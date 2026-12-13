@@ -183,6 +183,23 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
+Each screen pipe has four image slots when reuse is enabled. At most two
+are reserved. The first candidate is the input to the current edit.
+The second is the input to the last operation that requests a fixed
+image domain while the viewport moves. The active chain determines
+both positions. A disabled edit can still use its predecessor when
+the user toggles it back on. Candidates that coincide use one slot.
+When an edit immediately follows an unscaled window, prefer the fixed
+image if it fits. A spare slot can keep an already materialized canvas
+result for undo. A preview picker takes priority for its input and,
+when requested, its unblended output.
+
+The remaining slots rotate as working storage. Completed host pixels
+in those slots can answer a later request until another operation
+needs the space. A writer always skips its live input. A GPU result
+needs an extra readback for reuse only if the planner reserved its
+slot. A device-only intermediate leaves its host slot invalid.
+
 The screen pipe checks its byte budget between attempts and after
 publication. The accepted frame already owns its pixels. Even the last
 input and the focused module's pre-blend storage can be released at
@@ -317,8 +334,9 @@ propagation. A later fixed-input boundary can start a new grid.
 
 The cache covers each horizontal band with consecutive spans. All
 contributors must have matching descriptors and cover the entire
-request. A gap leaves the request to normal processing. A swap slot
-keeps assembly from evicting any contributor. The resulting contiguous
+request. Assembly needs a working slot outside the set of contributors.
+A gap or a lack of spare storage leaves the request to normal processing.
+The resulting contiguous
 buffer has the requested origin and stride. No partially filled line
 is published. See the [viewport tests](../src/tests/unittests/catalog/test_catalog_regions.c)
 and [cache tests](../src/tests/unittests/iop/test_computation.c).

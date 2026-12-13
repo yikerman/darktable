@@ -256,6 +256,53 @@ static void _source_format(void **state)
   assert_float_equal(pipe->dsc.temperature.coeffs[0], 2.f, 0.f);
 }
 
+static void _retained_inputs(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
+  dt_iop_module_t *const window = calloc(1, sizeof(*window));
+  dt_iop_module_t *const edit = calloc(1, sizeof(*edit));
+  assert_false(dt_iop_load_module_by_so(window, dt_iop_get_module_so("demosaicscale"), &dev));
+  assert_false(dt_iop_load_module_by_so(edit, dt_iop_get_module_so("exposure"), &dev));
+  window->enabled = edit->enabled = TRUE;
+  edit->multi_priority = 1;
+  dev.iop = g_list_append(dev.iop, window);
+  dev.iop = g_list_append(dev.iop, edit);
+  dev.history_last_module = edit;
+  pipe->image.flags = DT_IMAGE_RAW;
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  const dt_dev_pixelpipe_iop_t *const whole = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const crop = pipe->nodes->next->data;
+  dt_dev_pixelpipe_iop_t *const target = pipe->nodes->next->next->data;
+  dt_iop_commit_params(window, window->default_params, window->default_blendop_params, pipe, crop);
+  dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
+  _commit(pipe, 1.f, FALSE);
+
+  _render(pipe, 0, 0, 8, 8, 1.f);
+  assert_true(whole->plan.slot > 0);
+  assert_int_equal(crop->plan.slot, 0);
+  const int before = runs;
+  float expected[8 * 8 * 4];
+  memcpy(expected, _render(pipe, 8, 4, 8, 8, 1.f), sizeof(expected));
+  assert_int_equal(runs, before);
+
+  // the window fits but the full input would exhaust the budget
+  dt_dev_pixelpipe_cache_flush(pipe);
+  pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));
+  assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
+  assert_int_equal(whole->plan.slot, 0);
+  assert_true(crop->plan.slot > 0);
+  assert_true(pipe->cache.allmem <= dt_get_available_mem() / pipe->cache.mem_fraction);
+  *(float *)edit->get_p(edit->default_params, "exposure") = 1.f;
+  dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
+  const int limited = runs;
+  const float *const brighter = _render(pipe, 8, 4, 8, 8, 1.f);
+  assert_int_equal(runs, limited);
+  assert_float_equal(brighter[0], 2.f * expected[0], 1e-5f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -267,7 +314,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_refresh),
     cmocka_unit_test(_incompatible),
     cmocka_unit_test(_source_grid),
-    cmocka_unit_test(_source_format)
+    cmocka_unit_test(_source_format),
+    cmocka_unit_test(_retained_inputs)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
