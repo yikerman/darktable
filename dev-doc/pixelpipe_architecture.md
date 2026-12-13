@@ -169,7 +169,10 @@ Choose the dependency's owner according to its lifetime.
   colorin and colorout. Legacy RGB operations and display-space masks use fixed
   coefficients outside that interval. A picker or a scene-space mask uses the
   current profile. Changing the live order or editing colorin cannot change a
-  render already in progress.
+  render already in progress. Color balance RGB, color equalizer and saturation
+  curve resolve gamut tables here too. The table depends on the profile matrix
+  and saturation formula. A profile change can leave the module parameters
+  untouched.
 - **Commit display controls with the pipe.** The clipping indicators resolve
   their thresholds and marker colors before lookup. Both backends consume
   those values. Changing the solid RAW marker color leaves CFA mode unchanged.

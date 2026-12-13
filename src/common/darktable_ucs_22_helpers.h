@@ -29,7 +29,7 @@ static inline void dt_UCS_22_build_gamut_LUT(dt_colormatrix_t input_matrix, floa
 
   // init the LUT between -180° and 180°
   for(size_t k = 0; k < LUT_ELEM; k++) gamut_LUT[k] = 0.f;
-  float *const restrict sampler = dt_calloc_align_float(LUT_ELEM);
+  float sampler[LUT_ELEM] DT_ALIGNED_ARRAY = { 0.f };
 
   dt_aligned_pixel_t D65_xyY = { D65xyY.x,  D65xyY.y,  1.f, 0.f };
 
@@ -105,7 +105,6 @@ static inline void dt_UCS_22_build_gamut_LUT(dt_colormatrix_t input_matrix, floa
   }
   for(size_t k = 0; k < LUT_ELEM; k++)
     gamut_LUT[k] = gamut_LUT[k] / fmaxf(1.0f, sampler[k]);
-  dt_free_align(sampler);
 }
 
 

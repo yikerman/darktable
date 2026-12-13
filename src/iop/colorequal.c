@@ -57,7 +57,7 @@ None;midi:CC24=iop/colorequal/brightness/magenta
 
 #include "bauhaus/bauhaus.h"
 #include "common/chromatic_adaptation.h"
-#include "common/darktable_ucs_22_helpers.h"
+#include "common/gamut_mapping.h"
 #include "common/darktable.h"
 #include "common/bilinear.h"
 #include "common/eigf.h"
@@ -159,18 +159,16 @@ typedef enum dt_iop_colorequal_channel_t
 
 typedef struct dt_iop_colorequal_data_t
 {
-  float *LUT_saturation;
-  float *LUT_hue;
-  float *LUT_brightness;
-  float *gamut_LUT;
-  gboolean lut_inited;
+  float LUT_saturation[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float LUT_hue[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float LUT_brightness[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
   float white_level;
   float chroma_size;
   float chroma_feathering;
   float param_size;
   float param_feathering;
   gboolean use_filter;
-  dt_iop_order_iccprofile_info_t *work_profile;
   float hue_shift;
   float threshold;
   float max_brightness;
@@ -1606,10 +1604,14 @@ int process_cl(dt_iop_module_t *self,
 
   const cl_mem input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
   const cl_mem output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  const cl_mem gamut_LUT = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_LUT);
-  const cl_mem LUT_saturation = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_saturation);
-  const cl_mem LUT_hue = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_hue);
-  const cl_mem LUT_brightness = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_brightness);
+  const cl_mem gamut_LUT =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
+  const cl_mem LUT_saturation =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_saturation), (void *)d->LUT_saturation);
+  const cl_mem LUT_hue =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_hue), (void *)d->LUT_hue);
+  const cl_mem LUT_brightness =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_brightness), (void *)d->LUT_brightness);
   const cl_mem weight = dt_opencl_copy_host_to_device_constant(devid, (2 * SATSIZE + 1) * sizeof(float), satweights);
 
   const cl_mem pixout = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
@@ -1788,18 +1790,18 @@ static inline void _periodic_RBF_interpolate(float nodes[NODES],
   }
 }
 
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_colorequal_data_t *const d = piece->data;
+  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+}
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc_aligned(sizeof(dt_iop_colorequal_data_t));
-  dt_iop_colorequal_data_t *d = piece->data;
-  d->LUT_saturation = dt_alloc_align_float(LUT_ELEM);
-  d->LUT_hue = dt_alloc_align_float(LUT_ELEM);
-  d->LUT_brightness = dt_alloc_align_float(LUT_ELEM);
-  d->gamut_LUT = dt_alloc_align_float(LUT_ELEM);
-  d->lut_inited = FALSE;
-  d->work_profile = NULL;
+  piece->data = dt_calloc1_align_type(dt_iop_colorequal_data_t);
+  piece->resolve = _resolve_gamut;
 }
 
 
@@ -1807,11 +1809,6 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_colorequal_data_t *d = piece->data;
-  dt_free_align(d->LUT_saturation);
-  dt_free_align(d->LUT_hue);
-  dt_free_align(d->LUT_brightness);
-  dt_free_align(d->gamut_LUT);
   dt_free_align(piece->data);
   piece->data = NULL;
 }
@@ -1901,30 +1898,6 @@ void commit_params(dt_iop_module_t *self,
   _periodic_RBF_interpolate(bright_values,
                             M_PI_F,
                             d->LUT_brightness, d->hue_shift, TRUE);
-
-  // Check if the RGB working profile has changed in pipe
-  // WARNING: this function is not triggered upon working profile change,
-  // so the gamut boundaries are wrong until we change some param in this module
-  struct dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-  if(work_profile == NULL)
-    return;
-  if(work_profile != d->work_profile)
-  {
-    d->lut_inited = FALSE;
-    d->work_profile = work_profile;
-  }
-
-  // find the maximum chroma allowed by the current working gamut in
-  // conjunction to hue this will be used to prevent users to mess up
-  // their images by pushing chroma out of gamut
-  if(!d->lut_inited)
-  {
-    dt_colormatrix_t input_matrix;
-    dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-    dt_UCS_22_build_gamut_LUT(input_matrix, d->gamut_LUT);
-    d->lut_inited = TRUE;
-  }
 }
 
 
