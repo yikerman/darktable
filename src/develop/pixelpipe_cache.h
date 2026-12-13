@@ -22,7 +22,7 @@
 
 struct dt_dev_pixelpipe_t;
 struct dt_iop_buffer_dsc_t;
-struct dt_iop_roi_t;
+struct dt_dev_pixelpipe_iop_t;
 
 /**
  * implements a simple pixel cache suitable for caching float images
@@ -36,13 +36,7 @@ typedef struct dt_dev_pixelpipe_cache_t
   size_t allmem;
   size_t max_allmem;
   size_t mem_fraction;
-  void **data;
-  size_t *size;
-  struct dt_iop_buffer_dsc_t *dsc;
-  dt_hash_t *hash;
-  gboolean *pending;
-  int32_t *used;
-  int32_t *ioporder;
+  struct dt_dev_pixelpipe_cacheline_t *lines;
   uint64_t calls;
   int32_t lastline;
   // profiling
@@ -67,13 +61,17 @@ void dt_dev_pixelpipe_cache_cleanup(struct dt_dev_pixelpipe_t *pipe);
 /** seal the new cache lines only after processing and device synchronization */
 void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
 
-/** returns a float data buffer in 'data' for the given hash from the cache, dsc is updated too.
-  If the hash does not match any cache line, use an old buffer or allocate a fresh one.
-  The size of the buffer in 'data' will be at least of size bytes.
-  Returned flag is TRUE for a new buffer
-*/
-gboolean dt_dev_pixelpipe_cache_get(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
-                               const size_t size, void **data, struct dt_iop_buffer_dsc_t **dsc, const struct dt_iop_module_t *module, const gboolean important);
+/** read a complete published image, stitching compatible regions when possible */
+gboolean dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe,
+                                     const struct dt_dev_pixelpipe_iop_t *piece,
+                                     dt_hash_t hash, size_t size, void **data,
+                                     struct dt_iop_buffer_dsc_t **dsc);
+
+/** reserve a distinct write buffer, pending until the attempt completes */
+gboolean dt_dev_pixelpipe_cache_reserve(struct dt_dev_pixelpipe_t *pipe,
+                                        const struct dt_dev_pixelpipe_iop_t *piece,
+                                        dt_hash_t hash, size_t size, void **data,
+                                        struct dt_iop_buffer_dsc_t **dsc, gboolean important);
 
 /** borrow a published image until the next cache allocation */
 void *dt_dev_pixelpipe_cache_peek(const struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,

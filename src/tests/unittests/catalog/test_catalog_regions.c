@@ -1,0 +1,192 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <cmocka.h>
+#include <glib/gstdio.h>
+
+#include "catalog_fixture.h"
+#include "common/iop_profile.h"
+#include "common/opencl.h"
+#include "develop/blend.h"
+#include "develop/frame.h"
+#include "develop/pixelpipe.h"
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
+
+static dt_develop_t dev;
+static dt_develop_t *saved;
+static dt_iop_module_t *exposure;
+static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
+static int runs;
+static gboolean gpu;
+
+static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const void *input, void *output,
+                     const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  runs++;
+  self->process_plain(self, piece, input, output, in, out);
+}
+
+#ifdef HAVE_OPENCL
+static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                       cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  runs++;
+  return self->so->process_cl(self, piece, input, output, in, out);
+}
+#endif
+
+static void _commit(dt_dev_pixelpipe_t *pipe, const float ev, const gboolean masked)
+{
+  *(float *)exposure->get_p(exposure->default_params, "exposure") = ev;
+  dt_develop_blend_params_t blend;
+  dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_SCENE);
+  if(masked)
+  {
+    blend.mask_mode = DEVELOP_MASK_ENABLED;
+    blend.opacity = 50.f;
+  }
+  dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, pipe->nodes->data);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 32, 16, &pipe->processed_width, &pipe->processed_height);
+}
+
+static int _setup(void **state)
+{
+  saved = darktable.develop;
+  dt_dev_init(&dev, TRUE);
+  dev.gui_attached = FALSE;
+  darktable.develop = &dev;
+  dev.image_storage.id = dt_test_catalog_image("mire1.cr2");
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
+  };
+  exposure = calloc(1, sizeof(*exposure));
+  assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
+  exposure->enabled = TRUE;
+  exposure->process = _process;
+#ifdef HAVE_OPENCL
+  exposure->process_cl = _process_cl;
+#endif
+  dev.iop = g_list_append(NULL, exposure);
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (float)(i % 509) / 2048.f;
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 16, 0, 8));
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  pipe->input_profile_info = pipe->work_profile_info;
+  *state = pipe;
+  return 0;
+}
+
+static int _teardown(void **state)
+{
+  dt_dev_cleanup(&dev);
+  darktable.develop = saved;
+  return 0;
+}
+
+static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y,
+                            const int w, const int h, const float scale)
+{
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_int_equal(pipe->plan_device >= 0, gpu);
+  return dt_frame_pixels(pipe->frame);
+}
+
+static void _window(dt_dev_pixelpipe_t *pipe)
+{
+  const int before = runs;
+  float warm[16 * 8 * 4];
+  memcpy(warm, _render(pipe, 8, 4, 16, 8, 1.f), sizeof(warm));
+  const int calls = runs - before;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const float *const fresh = _render(pipe, 8, 4, 16, 8, 1.f);
+  assert_memory_equal(warm, fresh, sizeof(warm));
+  assert_int_equal(calls, 0);
+}
+
+static void _contained(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  _window(pipe);
+}
+
+static void _assembled(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 16, 16, 1.f);
+  _render(pipe, 16, 0, 16, 8, 1.f);
+  _render(pipe, 16, 8, 16, 8, 1.f);
+  _window(pipe);
+}
+
+static void _incompatible(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 15, 16, 1.f);
+  _render(pipe, 16, 0, 16, 16, 1.f);
+  const int before = runs;
+  _render(pipe, 8, 4, 16, 8, 1.f);
+  assert_int_equal(runs, before + 1);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  _render(pipe, 0, 0, 16, 8, .5f);
+  assert_int_equal(runs, before + 3);
+  _commit(pipe, 2.f, FALSE);
+  _render(pipe, 0, 0, 16, 8, 1.f);
+  assert_int_equal(runs, before + 4);
+  _commit(pipe, 1.f, TRUE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  _render(pipe, 0, 0, 16, 8, 1.f);
+  assert_int_equal(runs, before + 6);
+}
+
+int main(int argc, char *argv[])
+{
+  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
+  if(dt_test_catalog_init(gpu)) return 1;
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_contained),
+    cmocka_unit_test(_assembled),
+    cmocka_unit_test(_incompatible)
+  };
+  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
+  dt_test_catalog_teardown(NULL);
+  return rc;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -424,6 +424,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   if(p->mode == LEVELS_MODE_AUTOMATIC)
   {
+    piece->region = DT_DEV_REGION_WINDOW;
     piece->histogram_domain = DT_DEV_HISTOGRAM_PROCESS;
     piece->histogram_bins = 16384;
     d->percentiles[0] = p->black;
@@ -432,6 +433,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   }
   else
   {
+    piece->region = DT_DEV_REGION_POINTWISE;
     piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
     piece->histogram_bins = 256;
 

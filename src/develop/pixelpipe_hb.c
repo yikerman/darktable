@@ -2418,6 +2418,38 @@ static gboolean _missing_raster(const dt_dev_pixelpipe_iop_t *piece)
   return FALSE;
 }
 
+// only a declared spatial contract permits a change of rectangle. A
+// window starts a grid at an exact upstream region (including its borders).
+// A point operation propagates that grid through a fixed translation
+static dt_hash_t _grid_key(const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  if(piece->region == DT_DEV_REGION_EXACT || !dt_pipe_is_canvas(pipe)
+     || pipe->want_detail_mask || _transform_for_blend(piece->module, piece)
+     || piece->plan.bpp != 4 * sizeof(float) || in->scale != 1.f || out->scale != 1.f
+     || out->width <= 0 || out->height <= 0
+     || in->x < 0 || in->y < 0 || out->x < 0 || out->y < 0
+     || out->width > piece->buf_out.width - out->x || out->height > piece->buf_out.height - out->y
+     || in->width > piece->buf_in.width - in->x || in->height > piece->buf_in.height - in->y)
+    return DT_INVALID_HASH;
+  dt_hash_t grid;
+  dt_iop_roi_t mapping = { .scale = out->scale };
+  if(piece->region == DT_DEV_REGION_WINDOW)
+    grid = dt_dev_pixelpipe_piece_hash(piece, in, FALSE);
+  else
+  {
+    if(in->width != out->width || in->height != out->height) return DT_INVALID_HASH;
+    grid = piece->plan.previous ? piece->plan.previous->plan.grid : pipe->source_key;
+    if(grid == DT_INVALID_HASH) return DT_INVALID_HASH;
+    mapping.x = in->x - out->x;
+    mapping.y = in->y - out->y;
+  }
+  const dt_hash_t result = dt_hash(grid, &piece->plan.output, sizeof(piece->plan.output));
+  return _region_hash(pipe, result, &mapping);
+}
+
 // a hit can skip processing, but later mask consumers still need the
 // current coordinate mapping at every boundary, including skipped ones
 static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
@@ -2448,6 +2480,7 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
       geometry = dt_hash(geometry, &p->processed_roi_out, sizeof(p->processed_roi_out));
     }
     p->plan.geometry = geometry;
+    if(p->plan.active) p->plan.grid = _grid_key(p);
     if((!p->plan.raster_ids && !pipe->store_all_raster_masks) || !dt_dev_pixelpipe_writes_raster(p))
     {
       if(p->raster_bytes) _discard_rasters(p);
@@ -2522,17 +2555,15 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   dt_hash_t hash = piece && dt_pipe_is_preview(pipe) && dt_iop_module_is_gamma(module) ? DT_INVALID_HASH
     : _region_hash(pipe, piece ? piece->plan.output : pipe->source_key, roi_out);
 
-  if(dt_dev_pixelpipe_cache_available(pipe, hash, bufsize))
+  if(piece && piece->plan.rebuild)
   {
-    if(!piece || !piece->plan.rebuild)
-    {
-      dt_dev_pixelpipe_cache_get(pipe, hash, bufsize, output, out_format, module, TRUE);
-      dt_print_pipe(DT_DEBUG_PIPE, "pipe data: cache HIT",
-                    pipe, module, DT_DEVICE_NONE, &roi_in, NULL);
-      return FALSE;
-    }
-    // rebuild the missing output in scratch without overwriting a valid image
-    hash = DT_INVALID_HASH;
+    if(dt_dev_pixelpipe_cache_available(pipe, hash, bufsize)) hash = DT_INVALID_HASH;
+  }
+  else if(dt_dev_pixelpipe_cache_read(pipe, piece, hash, bufsize, output, out_format))
+  {
+    dt_print_pipe(DT_DEBUG_PIPE, "pipe data: cache HIT",
+                  pipe, module, DT_DEVICE_NONE, &roi_in, roi_out);
+    return FALSE;
   }
 
   // if history changed, zoomed ... stop pipe processing, reasons will be handled in dt_dev_process_image_job()
@@ -2559,9 +2590,10 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                     "pipe data: full",
                     pipe, module, DT_DEVICE_NONE, &roi_in, roi_out);
     }
-    else if(dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
-                                       output, out_format, NULL, FALSE))
+    else
     {
+      if(!dt_dev_pixelpipe_cache_reserve(pipe, NULL, hash, bufsize, output, out_format, FALSE))
+        return TRUE;
       if(roi_in.scale == 1.0f)
       {
         /*  fast branch for 1:1 pixel copies. Supports all type of files via bpp.
@@ -2748,8 +2780,12 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                 && !memcmp(&roi_in, roi_out, sizeof(struct dt_iop_roi_t));
 
   // reserve new cache line for output
-  dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
-                             output, out_format, module, important_out && !visualize_mask);
+  if(!dt_dev_pixelpipe_cache_reserve(pipe, piece, hash, bufsize, output, out_format,
+                                     important_out && !visualize_mask))
+  {
+    dt_opencl_release_mem_object(cl_mem_input);
+    return TRUE;
+  }
 
   dt_times_t start;
   dt_get_perf_times(&start);

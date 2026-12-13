@@ -233,27 +233,40 @@ interrupt both pixel processing and measurement, replace a sample
 during processing and change selections before delivery. They also
 check the measured rectangle and the image key.
 
+## Regional coverage
+
+[Issue 15450](https://github.com/darktable-org/darktable/issues/15450)
+describes panning and shrinking a viewport. A cache line stores the
+descriptor, rectangular coverage and grid identity with its pixels.
+Exact lookup is available to every operation. A second lookup can
+assemble the requested rectangle from published regions on one grid.
+
+The initial contract covers four-float canvas pixels at unit scale.
+The source defines a grid. A pointwise operation propagates it with
+a fixed translation. An operation taking a window of a fixed input
+can establish a new grid from that exact input region. This allows
+a full demosaic to feed smaller viewports without assuming that
+demosaicing independent rectangles gives the same border pixels.
+Blending, detail masks, scaling and undeclared operations stop grid
+propagation. A later fixed-input boundary can start a new grid.
+
+The cache covers each horizontal band with consecutive spans. All
+contributors must have matching descriptors and cover the entire
+request. A gap leaves the request to normal processing. A swap slot
+keeps assembly from evicting any contributor. The resulting contiguous
+buffer has the requested origin and stride. No partially filled line
+is published. See the [viewport tests](../src/tests/unittests/catalog/test_catalog_regions.c)
+and [cache tests](../src/tests/unittests/iop/test_computation.c).
+
 ## What remains
 
-The current plan represents the active image chain and raster references.
-A piece can still depend on a whole-image statistic, a file or live data
-outside that chain. Migrate such dependencies explicitly, starting with
-a producer and all its consumers together.
-
-Other IOPs can still mutate descriptors or use live state. Some
-invalidation paths remain in the legacy executor. Pending writes
-protect the main pixel cache. They do not roll back arbitrary side
-effects inside a module.
+Some operations still consume live state, mutate descriptors or share
+statistics through their GUI. Pending writes protect the main pixel
+cache. They do not roll back arbitrary side effects inside a module.
+Extending reuse to neighborhood operations requires explicit valid
+coverage after accounting for halos and border conditions.
 
 ## Extending the planner
-
-Separate semantic identity, spatial coverage and physical storage.
-[Issue 15450](https://github.com/darktable-org/darktable/issues/15450)
-describes the panning workload. Start with exact ROI keys. A larger
-retained rectangle can satisfy a request only when its grid, coordinate
-mapping, boundary conditions and valid region agree. Neighborhoods need
-halos. Whole-image reductions retain their full input domain. Track
-memory and completion of host and device representations separately.
 
 A later backend can select precompiled implementations for contiguous
 operations. Resolve the actual order and instances first. Split at a

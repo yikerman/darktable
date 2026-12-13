@@ -139,6 +139,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_WINDOW;
   const dt_image_t *img = &pipe->image;
 
   /** FIXME currently we don't support linear sraw images as that requires
