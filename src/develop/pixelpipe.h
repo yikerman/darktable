@@ -37,6 +37,15 @@ typedef struct dt_iop_roi_t
   float scale;
 } dt_iop_roi_t;
 
+// window coordinates in an input buffer sampled on the same grid
+static inline dt_iop_roi_t dt_iop_roi_relative(const dt_iop_roi_t *input, const dt_iop_roi_t *output)
+{
+  dt_iop_roi_t window = *output;
+  window.x -= input->x;
+  window.y -= input->y;
+  return window;
+}
+
 /* The pixelpipe types here are all defined as a bit mask to ensure easy testing via & operator */
 typedef enum dt_dev_pixelpipe_type_t
 {

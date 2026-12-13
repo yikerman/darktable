@@ -77,12 +77,13 @@ typedef struct dt_dev_pixelpipe_linear_t
   float compensation; // EV the module adds on its own on top of its exposure setting
 } dt_dev_pixelpipe_linear_t;
 
-// spatial contract of a committed operation at unit scale
+// spatial contract of a committed operation
 typedef enum dt_dev_region_policy_t
 {
   DT_DEV_REGION_EXACT,       // no guarantee beyond the requested rectangle
   DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
-  DT_DEV_REGION_WINDOW       // a window of a fixed input region
+  DT_DEV_REGION_WINDOW,      // a window of a fixed input region
+  DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
 } dt_dev_region_policy_t;
 
 typedef struct dt_dev_pixelpipe_plan_t
@@ -94,6 +95,8 @@ typedef struct dt_dev_pixelpipe_plan_t
   gboolean rebuild; // a pixel hit would skip a required output
   dt_hash_t grid; // compatible coverage or DT_INVALID_HASH for exact lookup only
   dt_hash_t geometry; // distortion chain through this output
+  void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
+                       const float *, float *, const dt_iop_roi_t *, const dt_iop_roi_t *);
   size_t bpp;
   dt_hash_t input, output; // region-independent prefixes
   dt_hash_t operation; // before blending
@@ -112,6 +115,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   gboolean histogram_middle_grey;
   uint32_t histogram_bins;
   dt_hash_t histogram_hash;
+  dt_hash_t analysis_hash; // identity of the module's retained input statistic
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel

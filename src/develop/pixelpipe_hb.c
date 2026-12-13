@@ -1396,6 +1396,7 @@ static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
 {
   // a tile cannot publish the whole operation's raster plane
   return piece->process_tiling_ready
+        && piece->region != DT_DEV_REGION_WHOLE
         && !((piece->module->flags() & IOP_FLAGS_WRITE_RASTER)
              && (piece->plan.raster_ids || piece->pipe->store_all_raster_masks))
         && !(piece->pipe->want_detail_mask
@@ -2317,7 +2318,7 @@ static dt_hash_t _grid_key(const dt_dev_pixelpipe_iop_t *piece)
     return DT_INVALID_HASH;
   dt_hash_t grid;
   dt_iop_roi_t mapping = { .scale = out->scale };
-  if(piece->region == DT_DEV_REGION_WINDOW)
+  if(piece->region == DT_DEV_REGION_WINDOW || piece->region == DT_DEV_REGION_WHOLE)
     grid = dt_dev_pixelpipe_piece_hash(piece, in, FALSE);
   else
   {
@@ -2331,30 +2332,94 @@ static dt_hash_t _grid_key(const dt_dev_pixelpipe_iop_t *piece)
   return _region_hash(pipe, result, &mapping);
 }
 
+static void _window_mask(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                         const float *in, float *out, const dt_iop_roi_t *roi_in,
+                         const dt_iop_roi_t *roi_out)
+{
+  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+}
+
+// finalscale can round a full delivery to fewer rows than the sensor
+// supplied. Propagate the complete frame through the same transforms as
+// the viewport. Only the last global operation needs the larger request
+static dt_dev_pixelpipe_iop_t *_analysis_domain(const dt_dev_pixelpipe_t *pipe,
+                                                dt_dev_pixelpipe_iop_t *last,
+                                                const dt_iop_roi_t *request, dt_iop_roi_t *full)
+{
+  dt_dev_pixelpipe_iop_t *target = last;
+  while(target && target->region != DT_DEV_REGION_WHOLE)
+    target = target->plan.previous;
+  if(!target) return NULL;
+
+  const int width = pipe->processed_width * request->scale;
+  const int height = pipe->processed_height * request->scale;
+  *full = (dt_iop_roi_t){ .width = width, .height = height, .scale = request->scale };
+  if(!memcmp(full, request, sizeof(*full))) return NULL;
+
+  // some callbacks also set processing parameters, so plan the actual
+  // viewport last and keep the probe from disabling device processing
+  for(dt_dev_pixelpipe_iop_t *p = last; p != target; p = p->plan.previous)
+  {
+    const dt_iop_roi_t out = *full;
+    const gboolean ready = p->process_cl_ready;
+    p->module->modify_roi_in(p->module, p, &out, full);
+    p->process_cl_ready = ready;
+  }
+  return target;
+}
+
 // a hit can skip processing, but later mask consumers still need the
 // current coordinate mapping at every boundary, including skipped ones
 static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
                           const dt_iop_roi_t *output, dt_dev_observations_t *obs)
 {
+  dt_iop_roi_t full;
+  const dt_dev_pixelpipe_iop_t *const target = _analysis_domain(pipe, last, output, &full);
   for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
   {
     p->processed_roi_out = p->processed_roi_in = *output;
-    p->module->modify_roi_in(p->module, p, output, &p->processed_roi_in);
-    if((darktable.unmuted & DT_DEBUG_PIPE) && dt_iop_module_modifies_roi_in(p->module))
+    p->plan.distort_mask = p->module->distort_mask;
+    if(p == target)
+    {
+      // a distortion may request extra padding for a particular window
+      dt_iop_roi_t *const in = &p->processed_roi_in;
+      in->x = MIN(full.x, output->x);
+      in->y = MIN(full.y, output->y);
+      in->width = MAX(full.x + full.width, output->x + output->width) - in->x;
+      in->height = MAX(full.y + full.height, output->y + output->height) - in->y;
+      if(memcmp(output, in, sizeof(*in))) p->plan.distort_mask = _window_mask;
+    }
+    else
+      p->module->modify_roi_in(p->module, p, output, &p->processed_roi_in);
+    if((darktable.unmuted & DT_DEBUG_PIPE)
+       && (p->region == DT_DEV_REGION_WHOLE || dt_iop_module_modifies_roi_in(p->module)))
     {
       const gboolean modified = memcmp(output, &p->processed_roi_in, sizeof(*output));
       dt_print_pipe(DT_DEBUG_PIPE, modified ? "modified roi IN" : "identical roi IN",
-                    pipe, p->module, DT_DEVICE_NONE, output, &p->processed_roi_in, "ID=%i", pipe->image.id);
+                    pipe, p->module, DT_DEVICE_NONE, output, &p->processed_roi_in);
     }
     output = &p->processed_roi_in;
   }
 
   gboolean rebuild = pipe->nocache;
   dt_hash_t geometry = DT_INITHASH;
+  dt_hash_t domain = DT_INITHASH;
+  gboolean has_domain = FALSE;
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
-    if(p->plan.active && p->module->distort_mask)
+    // a downstream crop can change an upstream analysis without
+    // changing the particular window of pixels requested here
+    if(has_domain) p->plan.input = p->plan.previous->plan.output;
+    if(p->plan.active && p->region == DT_DEV_REGION_WHOLE)
+    {
+      const dt_iop_roi_t *const in = &p->processed_roi_in;
+      has_domain = TRUE;
+      domain = dt_hash(domain, in, sizeof(*in));
+      p->plan.operation = dt_hash(p->plan.operation, in, sizeof(*in));
+    }
+    if(has_domain) p->plan.output = dt_hash(p->plan.output, &domain, sizeof(domain));
+    if(p->plan.active && p->plan.distort_mask)
     {
       geometry = dt_hash(geometry, &p->plan.output, sizeof(p->plan.output));
       geometry = dt_hash(geometry, &p->processed_roi_in, sizeof(p->processed_roi_in));
@@ -2394,7 +2459,7 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
     _clear_piece_mask_caches(p);
-    if(discard || pipe->nocache) p->histogram_hash = DT_INVALID_HASH;
+    if(discard || pipe->nocache) p->histogram_hash = p->analysis_hash = DT_INVALID_HASH;
     if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
       _discard_rasters(p);
   }
@@ -3205,7 +3270,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         if(want_bcache) pipe->bcache_hash = DT_INVALID_HASH;
         _discard_rasters(piece);
         if(piece->plan.picker) obs->picked = FALSE;
-        piece->histogram_hash = DT_INVALID_HASH;
+        piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
         pixelpipe_flow = PIXELPIPE_FLOW_HISTOGRAM_NONE;
       }
     }
@@ -4015,7 +4080,7 @@ static void _clear_piece_mask_caches(dt_dev_pixelpipe_iop_t *piece)
 static inline gboolean _distort_piece_roi(const dt_dev_pixelpipe_iop_t *piece)
 {
   const gboolean missing =
-    (piece->module->distort_mask == NULL)
+    (piece->plan.distort_mask == NULL)
       && memcmp(&piece->processed_roi_in, &piece->processed_roi_out, sizeof(dt_iop_roi_t));
 
   if(missing)
@@ -4058,7 +4123,7 @@ static const float *_raster_at(const dt_dev_pixelpipe_iop_t *source, const dt_ma
                                const float *mask, dt_dev_pixelpipe_iop_t *target)
 {
   if(target == source) return mask;
-  const gboolean distort = target->module->distort_mask && !_empty_finalscale(target);
+  const gboolean distort = target->plan.distort_mask && !_empty_finalscale(target);
   dt_dev_distorted_mask_cache_t *const cache = &target->raster_mask_cache;
   const dt_hash_t hash = distort ? dt_dev_pixelpipe_raster_hash(source, target, id) : DT_INVALID_HASH;
   if(distort && cache->data && cache->hash == hash && !target->pipe->nocache && _use_mask_cache())
@@ -4074,7 +4139,7 @@ static const float *_raster_at(const dt_dev_pixelpipe_iop_t *source, const dt_ma
   const gboolean keep = dt_dev_pixelpipe_prepare_mask_cache(target, cache, count);
   float *const out = keep ? cache->data : _ensure_distort_buf(pipe, in == pipe->mask_distort_buf[0], count);
   if(!out) return NULL;
-  target->module->distort_mask(target->module, target, in, out, &target->processed_roi_in, roi);
+  target->plan.distort_mask(target->module, target, in, out, &target->processed_roi_in, roi);
   if(keep)
   {
     cache->hash = hash;
@@ -4284,7 +4349,7 @@ float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
         iter = g_list_previous(iter))
     {
       dt_dev_pixelpipe_iop_t *it_piece = iter->data;
-      if(it_piece->module->distort_mask && it_piece->detail_mask_cache.data &&
+      if(it_piece->plan.distort_mask && it_piece->detail_mask_cache.data &&
          !_skip_piece_on_tags(it_piece))
       {
         const dt_hash_t expected = _detail_mask_cache_hash(it_piece);
@@ -4325,7 +4390,7 @@ float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
     dt_dev_pixelpipe_iop_t *it_piece = iter->data;
     if(!_skip_piece_on_tags(it_piece))
     {
-      if(it_piece->module->distort_mask && !_empty_finalscale(it_piece))
+      if(it_piece->plan.distort_mask && !_empty_finalscale(it_piece))
       {
         dt_iop_roi_t *roi = &it_piece->processed_roi_in;
         dt_iop_roi_t *roo = &it_piece->processed_roi_out;
@@ -4343,7 +4408,7 @@ float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
                       roi,
                       roo);
 
-        it_piece->module->distort_mask(it_piece->module, it_piece, inmask, out, roi, roo);
+        it_piece->plan.distort_mask(it_piece->module, it_piece, inmask, out, roi, roo);
 
         // cache this intermediate result at the geometric boundary
         _update_detail_mask_cache(it_piece, out, roo, src_hash);

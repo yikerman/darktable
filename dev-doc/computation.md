@@ -190,6 +190,23 @@ gray compensation. Each piece owns its histogram. Display histograms
 cover the preview, while automatic levels consumes a separate working
 histogram. GTK sees only display results.
 
+## Whole-image analysis
+
+An operation that declares `DT_DEV_REGION_WHOLE` consumes the complete
+frame at the requested scale and writes the requested window. The
+planner maps the complete delivery through the downstream transforms
+to find this domain. A scaled export can exclude a row that is present
+in the nominal sensor extent. A downstream crop can change the domain
+even while the visible rectangle stays the same. The domain therefore
+enters the operation's key and every dependent result. Mask propagation
+uses the same window. Independent tiles cannot supply this domain.
+
+Drago computes its maximum luminance on the current pipe. The peak
+depends on the input and sampling domain, so a new bias or target can
+reuse it. Both the tone curve and the optional bilateral detail pass
+address the input relative to the requested window. The GUI can be
+absent, as in the [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
+
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
 It uses the offset of the requested rectangle for both CPU and OpenCL
@@ -197,6 +214,8 @@ output. The statistic belongs to the piece, so a full pipe no longer
 waits for a second worker to write levels into a widget's state. A new
 scale can change the distribution. A flat distribution has no range to
 stretch and uses the neutral curve.
+
+## Module picking
 
 The module picker can read a retained input. If the picker also needs
 the output, an unblended result supplies it directly. Blending makes the

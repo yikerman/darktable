@@ -490,14 +490,14 @@ pixelmax_second(global float* input, global float *result, const int length, loc
 /* kernel for the global tonemap plugin: reinhard */
 kernel void
 global_tonemap_reinhard (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-            const float4 parameters)
+            const int2 origin, const float4 parameters)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = Areadpixel(in, x + origin.x, y + origin.y);
 
   const float l = pixel.x * 0.01f;
 
@@ -511,7 +511,7 @@ global_tonemap_reinhard (read_only image2d_t in, write_only image2d_t out, const
 /* kernel for the global tonemap plugin: drago */
 kernel void
 global_tonemap_drago (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-            const float4 parameters)
+            const int2 origin, const float4 parameters)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -523,7 +523,7 @@ global_tonemap_drago (read_only image2d_t in, write_only image2d_t out, const in
   const float bl = parameters.z;
   const float lwmax = parameters.w;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = Areadpixel(in, x + origin.x, y + origin.y);
 
   const float lw = pixel.x * 0.01f;
   pixel.x = 100.0f * fp32_div(ldc * dtcl_log(fmax(eps, lw + 1.0f)), dtcl_log(fmax(eps, 2.0f + (dtcl_pow(fp32_div(lw, lwmax),bl)) * 8.0f)));
@@ -535,14 +535,14 @@ global_tonemap_drago (read_only image2d_t in, write_only image2d_t out, const in
 /* kernel for the global tonemap plugin: filmic */
 kernel void
 global_tonemap_filmic (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-            const float4 parameters)
+            const int2 origin, const float4 parameters)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = Areadpixel(in, x + origin.x, y + origin.y);
 
   const float m = fmax(0.0f, pixel.x * 0.01f - 0.004f);
   pixel.x = 100.0f * fp32_div(m*(6.2f*m+0.5f), m*(6.2f*m+1.7f)+0.06f);

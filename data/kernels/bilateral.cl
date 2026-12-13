@@ -234,6 +234,7 @@ slice_to_output(
     global float        *grid,
     const int            width,
     const int            height,
+    const int2           origin,
     const int            sizex,
     const int            sizey,
     const int            sizez,
@@ -254,10 +255,11 @@ slice_to_output(
   const int4   size  = (int4)(sizex, sizey, sizez, 0);
   const float4 sigma = (float4)(sigma_s, sigma_s, sigma_r, 0);
 
-  const float4 pixel  = read_imagef (in,   samplerc, (int2)(x, y));
+  const int2 pos = origin + (int2)(x, y);
+  const float4 pixel  = read_imagef (in, samplerc, pos);
   float4 pixel2 = read_imagef (target, samplerc, (int2)(x, y));
   const float L = pixel.x;
-  const float4 p = (float4)(x, y, L, 0);
+  const float4 p = (float4)(pos.x, pos.y, L, 0);
   const float4 gridp = image_to_grid(p, size, sigma);
   const int4 gridi = min(size - 2, (int4)(gridp.x, gridp.y, gridp.z, 0));
   const float fx = gridp.x - gridi.x;

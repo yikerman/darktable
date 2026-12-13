@@ -392,6 +392,27 @@ static void _export(void **state)
   if(own_b) dt_free_align(b);
 }
 
+static void _analysis_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  _add("globaltonemap");
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  pipe->store_all_raster_masks = TRUE;
+  _commit(pipe, .25f, 1.f, 0, NO_MASKID);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 4, 3, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  const dt_dev_pixelpipe_iop_t *const last = g_list_last(pipe->nodes)->data;
+  assert_int_equal(last->processed_roi_in.width, 8);
+  gboolean own;
+  float *const mask = dt_dev_export_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, &own);
+  assert_non_null(mask);
+  for(int i = 0; i < 12; i++)
+    assert_float_equal(mask[i], (i % 4 == 0 ? .25f : .75f), 1e-6f);
+  if(own) dt_free_align(mask);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -405,7 +426,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_instances),
     cmocka_unit_test(_two_pipes),
     cmocka_unit_test(_uncached),
-    cmocka_unit_test(_export)
+    cmocka_unit_test(_export),
+    cmocka_unit_test(_analysis_window)
   };
   return cmocka_run_group_tests(tests, _setup, _teardown);
 }

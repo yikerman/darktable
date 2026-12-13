@@ -437,33 +437,40 @@ void dt_bilateral_slice(const dt_bilateral_t *const b,
   }
 }
 
-DT_OMP_DECLARE_SIMD(aligned(out, in :64))
 void dt_bilateral_slice_to_output(const dt_bilateral_t *const b,
                                   const float *const in,
                                   float *out,
                                   const float detail)
 {
-  if(!b || !b->buf) return;
+  if(!b) return;
+  const dt_iop_roi_t whole = { .width = b->width, .height = b->height, .scale = 1.f };
+  dt_bilateral_slice_to_output_roi(b, in, out, detail, &whole);
+}
 
+void dt_bilateral_slice_to_output_roi(const dt_bilateral_t *const b, const float *const in,
+                                      float *out, const float detail, const dt_iop_roi_t *const window)
+{
   // detail: 0 is leave as is, -1 is bilateral filtered, +1 is contrast boost
   const float norm = -detail * b->sigma_r * 0.04f;
   const int ox = b->size_z;
   const int oy = b->size_x * b->size_z;
   const int oz = 1;
   float *const buf = b->buf;
-  const int width = b->width;
-  const int height = b->height;
+  const int width = window->width;
+  const int height = window->height;
 
   DT_OMP_FOR(collapse(2))
   for(int j = 0; j < height; j++)
   {
     for(int i = 0; i < width; i++)
     {
-      size_t index = 4 * (j * width + i);
+      const size_t index = 4 * ((size_t)j * width + i);
+      const int x = i + window->x;
+      const int y = j + window->y;
       float xf, yf, zf;
-      const float L = in[index];
+      const float L = in[4 * ((size_t)y * b->width + x)];
       // trilinear lookup:
-      const size_t gi = image_to_grid(b, i, j, L, &xf, &yf, &zf);
+      const size_t gi = image_to_grid(b, x, y, L, &xf, &yf, &zf);
       const float Lout = norm * (buf[gi] * (1.0f - xf) * (1.0f - yf) * (1.0f - zf)
                                  + buf[gi + ox] * (xf) * (1.0f - yf) * (1.0f - zf)
                                  + buf[gi + oy] * (1.0f - xf) * (yf) * (1.0f - zf)

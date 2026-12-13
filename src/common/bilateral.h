@@ -67,6 +67,10 @@ void dt_bilateral_slice(const dt_bilateral_t *const b, const float *const in, fl
 void dt_bilateral_slice_to_output(const dt_bilateral_t *const b, const float *const in, float *out,
                                   const float detail);
 
+struct dt_iop_roi_t;
+void dt_bilateral_slice_to_output_roi(const dt_bilateral_t *b, const float *in, float *out,
+                                      float detail, const struct dt_iop_roi_t *window);
+
 void dt_bilateral_free(dt_bilateral_t *b);
 
 // clang-format off
