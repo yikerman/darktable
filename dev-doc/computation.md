@@ -74,17 +74,41 @@ must release them without updating these readouts.
 
 ## Raster dependencies
 
-Planning establishes the active chain before resolving inputs. A producer
-checks the subsequent active pieces for the requested mask id. A classic
-blend selects an operation and instance directly. A flexi blend can name
-several producers in its snapshot of the form tree. Mask export requests
-all active producers. GUI registration remains useful for editing references
-but has no authority over which masks a render produces.
+Planning links the active pieces and records each requested output id on
+its producer. Classic blends name the operation and instance directly.
+The planner walks the pipe's copy of each flexi group to resolve its raster
+elements. Export can request all outputs. GUI registration remains useful
+for editing references.
 
-Both kinds of consumer look up an instance along their active input chain.
-The cached distortion at a geometry boundary depends on the source output
-and region, the mask id and the result at the boundary. Moving an observation
-between preview and export cannot change another pipe's source selection.
+The planner propagates the requested region back through the whole
+active chain before any pixel hit can stop execution. This matters when
+undoing a crop. A hit can supply the right image while the next blend
+still needs the coordinate mapping from an earlier source to that crop.
+
+A producer holds one region of mask planes, indexed by output id.
+The region key includes the producer result, sampling grid and device.
+Each distortion adds its operation prefix and input and output regions.
+A flexi group's cache uses the same source and geometry key as a classic
+blend. Consumers borrow coverage until the next lookup. The export
+adapter copies transformed masks so a subsequent lookup cannot overwrite
+an earlier OpenEXR channel.
+
+A missing plane forces execution from its producer. The prefix stays
+reusable. If the producer returns pixels without a requested plane,
+the consumer sees zero coverage for that render. Caching the downstream
+result could make the missing mask persist after recovery, so the
+remainder runs without caching. A module that produces its own raster
+runs on the full requested region until the tiler can assemble mask tiles.
+Masks produced by blending already cover the assembled output.
+
+The pipe counts source and intermediate masks against its memory budget.
+Under pressure it drops reusable raster storage after processing. Preview
+hover and export still need their source planes. Failed attempts discard
+raster planes and distortion entries before releasing the pipe.
+
+The [raster tests](../src/tests/unittests/catalog/test_catalog_raster.c)
+exercise crop undo, panning, eviction, an interrupted attempt, missing
+and replaced inputs, concurrent pipes and retained export layers.
 
 ## External raster inputs
 
@@ -179,7 +203,6 @@ a producer and all its consumers together.
 
 | Dependency | Representation to aim for | Check |
 | --- | --- | --- |
-| Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
 
 The planner currently forces evaluation from the earliest required

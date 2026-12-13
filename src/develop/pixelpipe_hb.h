@@ -82,6 +82,9 @@ typedef struct dt_dev_pixelpipe_plan_t
   struct dt_dev_pixelpipe_iop_t *previous;
   gboolean active;
   gboolean observe;
+  GSList *raster_ids; // mask outputs requested by this chain
+  gboolean rebuild; // a pixel hit would skip a missing raster output
+  dt_hash_t geometry; // distortion chain through this output
   size_t bpp;
   dt_hash_t input, output; // region-independent prefixes
   dt_hash_t operation; // before blending
@@ -124,7 +127,9 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_iop_buffer_dsc_t dsc_out;
   uint8_t xtrans[6][6];
   uint32_t filters;
-  GHashTable *raster_masks;
+  GHashTable *raster_masks; // output id -> float plane for one producer region
+  dt_hash_t raster_hash;
+  size_t raster_bytes;
 
   // cached distorted masks at geometric module boundaries
   dt_dev_distorted_mask_cache_t detail_mask_cache;
@@ -383,7 +388,7 @@ typedef struct dt_dev_pixelpipe_t
   // reusable ping-pong buffers for mask distortion walks
   float *mask_distort_buf[2];
   size_t mask_distort_buf_size[2];
-  // sum of all per-piece detail/raster mask caches currently allocated in this pipe
+  // source planes and all per-piece mask caches
   size_t mask_cache_size;
   gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
@@ -585,17 +590,19 @@ void dt_dev_pixelpipe_disable_after(dt_dev_pixelpipe_t *pipe, const char *op);
 // disable given op and all that comes before it in the pipe:
 void dt_dev_pixelpipe_disable_before(dt_dev_pixelpipe_t *pipe, const char *op);
 
-const dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
-                                                             const char *operation,
-                                                             int instance);
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
+                                                       const char *operation,
+                                                       int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
+dt_hash_t dt_dev_pixelpipe_raster_hash(const dt_dev_pixelpipe_iop_t *source,
+                                       const dt_dev_pixelpipe_iop_t *target, dt_mask_id_t id);
 
-// helper function to pass a raster mask through a (so far) processed pipe
-float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
-                              const struct dt_iop_module_t *raster_mask_source,
-                              const dt_mask_id_t raster_mask_id,
-                              const struct dt_iop_module_t *target_module,
-                              gboolean *free_mask);
+// borrowed until the next mask lookup on this pipe
+const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                     dt_dev_pixelpipe_iop_t *target);
+// export layers can outlive subsequent lookups
+float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                 gboolean *free_mask);
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 

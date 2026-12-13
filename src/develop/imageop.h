@@ -374,14 +374,9 @@ void dt_iop_commit_params(dt_iop_module_t *module,
                           struct dt_dev_pixelpipe_t *pipe,
                           struct dt_dev_pixelpipe_iop_t *piece);
 
-/** make sure that blend_params are in sync with the iop struct.
-   Also watch out for a raster mask source module: if `pipe` is given and that
-   pipe's own source piece has not yet stored a mask for the requested id,
-   invalidates the source's cachelines onward so it re-runs and writes one.
-*/
+/** update the module's blend parameters and editing references */
 void dt_iop_commit_blend_params(dt_iop_module_t *module,
-                                const struct dt_develop_blend_params_t *blendop_params,
-                                struct dt_dev_pixelpipe_t *pipe);
+                                const struct dt_develop_blend_params_t *blendop_params);
 /** make sure the raster mask is advertised if available */
 void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode);
 /** creates a label widget for the expander, with callback to enable/disable this module. */
@@ -520,7 +515,7 @@ gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask
 gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);
 
-/** set and clear the rastermasks, check the pixelpipe cache and report */
+/** transfer ownership of the blend mask to the current render */
 void dt_iop_piece_set_raster(struct dt_dev_pixelpipe_iop_t *piece,
                              float *mask,
                              const dt_iop_roi_t *const roi_in,

@@ -143,6 +143,7 @@ static void _bench_init(void)
 
 static void _bench_cleanup(void)
 {
+  g_slist_free(B.source_piece.plan.raster_ids);
   g_list_free(B.pipe.nodes);
   B.pipe.nodes = NULL;
   if(B.source.raster_mask.source.users)

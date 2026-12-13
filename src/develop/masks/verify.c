@@ -505,13 +505,8 @@ float *dt_masks_verify_render_mask(replay_t *r, float **image)
   // dev->forms since the last render
   r->pipe.forms = r->dev.forms;
 
-  // wired as in a live pipe: the classic raster branch reads
-  // module->raster_mask.sink.source, which only dt_iop_commit_blend_params()
-  // sets, and the same call registers the sources of the flexi raster
-  // elements (_reconcile_raster_form_users). Done for every edit, raster or
-  // not, so that there is one path
   dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed, &r->pipe);
+  dt_iop_commit_blend_params(&r->module, &committed);
 
   dt_develop_blend_process(&r->module, &r->piece, r->probe, r->out,
                            &r->roi, &r->roi);
@@ -561,7 +556,7 @@ static float *_render_mask_cl(replay_t *r, float **image)
   r->pipe.devid = r->devid;
 
   dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed, &r->pipe);
+  dt_iop_commit_blend_params(&r->module, &committed);
 
   if(!dt_develop_blend_process_cl(&r->module, &r->piece, dev_in, dev_out,
                                   &r->roi, &r->roi))
@@ -737,14 +732,11 @@ static const char *_attach_raster_source(replay_t *r,
   r->source_module.dev = &r->dev;
   r->source_module.multi_priority = bp->raster_mask_instance;
 
-  // the source must come earlier in the pipe, or dt_dev_get_raster_mask()
-  // refuses the fetch; in the edit it did. The order list cannot place it: a
+  // preserve the original precedence. The order list cannot place it: a
   // harvested instance often has no entry, and a source of the target's
   // operation differs from it by instance only
   r->source_module.iop_order = r->module.iop_order - 1.0;
 
-  // dt_dev_get_raster_mask() deletes the masks of a source that is disabled
-  // or writes none, so the stand-in must look like one that writes masks
   if(r->source_module.blend_params)
     r->source_module.blend_params->mask_mode =
       DEVELOP_MASK_ENABLED | DEVELOP_MASK_MASK;
@@ -767,8 +759,6 @@ static const char *_attach_raster_source(replay_t *r,
   g_hash_table_insert(r->source_piece.raster_masks,
                       GINT_TO_POINTER(bp->raster_mask_id), raster);
 
-  // source first: the fetch walks nodes forward from the source to the target,
-  // and stops as soon as it reaches the target module
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->source_piece);
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->piece);
   return NULL;
@@ -918,9 +908,6 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   // the downscale actually applied, so radii shrink with the raster
   r->roi.scale = full_width > 0 ? (float)width / (float)full_width : 1.0f;
 
-  // the raster fetch reads these off the target piece, to decide whether a
-  // module in between distorts the mask (equal rois: none does) and to check
-  // the size of the mask it returns
   r->piece.processed_roi_in = r->roi;
   r->piece.processed_roi_out = r->roi;
 

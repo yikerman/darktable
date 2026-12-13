@@ -124,10 +124,7 @@ gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
   for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
   {
     if(!cache->pending[k] && cache->size[k] == size && cache->hash[k] == hash)
-    {
-      cache->hits++;
       return TRUE;
-    }
   }
   return FALSE;
 }
@@ -207,14 +204,14 @@ static gboolean _get_by_hash(dt_dev_pixelpipe_t *pipe,
         dt_print_pipe(DT_DEBUG_ALWAYS, "CACHELINE_SIZE ERROR",
           pipe, module, DT_DEVICE_NONE, NULL, NULL);
       }
-      else if(pipe->mask_display || pipe->nocache)
+      else if(pipe->mask_display)
       {
         // this should not happen but we make sure
         cache->hash[k] = DT_INVALID_HASH;
       }
       else
       {
-        // we have a proper hit
+        cache->hits++;
         *data = cache->data[k];
         *dsc = &cache->dsc[k];
         // in case of a hit it's always good to further keep the cacheline as important
@@ -240,7 +237,7 @@ gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
     cache->used[k]++; // age all entries
 
   // cache keeps history and we have a cache hit, so no new buffer
-  if(cache->entries > DT_PIPECACHE_MIN
+  if(cache->entries > DT_PIPECACHE_MIN && !pipe->nocache
      && (hash != DT_INVALID_HASH)
      && _get_by_hash(pipe, module, hash, size, data, dsc))
   {
@@ -447,7 +444,8 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
   if(lowmem && trim) trim_limit = 0;
   if(trim) trim_limit /= 4;
 
-  while(cache->mem_fraction && (trim_limit < cache->allmem))
+  const size_t masks = pipe->mask_cache_size + pipe->mask_distort_buf_size[0] + pipe->mask_distort_buf_size[1];
+  while(cache->mem_fraction && trim_limit < cache->allmem + masks)
   {
     const int k = _get_oldest_cacheline(cache, DT_CACHETEST_USED);
     if(k == 0) break;

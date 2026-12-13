@@ -78,7 +78,9 @@ A render attempt starts after history replay, export filters and output
 resolution. Under `busy_mutex`, `dt_dev_pixelpipe_plan()` walks the pieces in
 processing order. Each active piece points back to the previous active piece
 of **this pipe**. The renderer follows those links backwards to request input
-regions, then computes forwards as the recursion returns. A CPU restart
+regions before looking up any pixels. This keeps the coordinate mapping
+for [raster consumers](computation.md#raster-dependencies) current even
+when the image comes from the cache. A CPU restart
 after a device error builds a fresh plan.
 
 The plan records a pair of region-independent hashes for each piece. The
