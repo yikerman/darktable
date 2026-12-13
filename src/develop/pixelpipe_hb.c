@@ -1716,34 +1716,57 @@ static void _cpu_benchmark(dt_dev_pixelpipe_t *pipe,
   darktable.unmuted = old_muted;
 }
 
-// the colorspace transform for blending runs in place on `tmp`, which is the
-// module's input itself when no input transform was needed. For non-raw images
-// (where rawprepare does not run), the first module's input can be pipe->input
-// itself (see "pipe data: full"), the source image every later run of the pipe
-// starts from again, and invalidating a cacheline does not restore it: each run
-// would convert it once more. Raw images always start with rawprepare, which
-// cannot blend, so their blending modules never read pipe->input directly.
-// A screen pipe therefore transforms a copy only for non-raw images; if
-// allocation fails, it reports to the log and falls back to in-place conversion
-static float *_blend_transform_buffer(const dt_dev_pixelpipe_t *pipe,
-                                      const dt_iop_module_t *module,
-                                      float *tmp,
-                                      const float *input,
-                                      const dt_iop_roi_t *roi,
-                                      const int ch)
+// the source may be the original image or a published cache line. Only a
+// conversion buffer owned by this invocation can be converted in place
+static float *_convert_host(dt_dev_pixelpipe_iop_t *piece, const float *source, float *pixels,
+                            const dt_iop_roi_t *roi, dt_iop_colorspace_type_t *space,
+                            const dt_iop_colorspace_type_t target)
 {
-  if(tmp != input || !dt_pipe_is_screen(pipe) || dt_image_is_rawprepare_supported(&pipe->image))
-    return tmp;
-  float *copy = dt_iop_image_alloc(roi->width, roi->height, ch);
-  if(!copy)
+  if(*space == target || *space == IOP_CS_RAW || target == IOP_CS_RAW) return pixels;
+  float *const out = source == pixels ? dt_iop_image_alloc(roi->width, roi->height, 4) : pixels;
+  if(!out) return NULL;
+  dt_ioppr_transform_image_colorspace(piece->module, pixels, out, roi->width, roi->height,
+                                      *space, target, space, dt_ioppr_get_pipe_work_profile_info(piece->pipe));
+  return out;
+}
+
+// both CPU and tiled OpenCL finish on the host. Consume the temporary
+// input here, after both picker taps and blending
+static gboolean _finish_host(dt_dev_pixelpipe_iop_t *piece, const float *source,
+                             float *input, float *output, const dt_iop_roi_t *roi_in,
+                             const dt_iop_roi_t *roi_out, dt_iop_colorspace_type_t space,
+                             dt_pixelpipe_flow_t *flow, dt_dev_observations_t *obs)
+{
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_iop_module_t *const module = piece->module;
+  const gboolean transform = _transform_for_blend(module, piece);
+  const dt_iop_colorspace_type_t blend = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
+  const gboolean picking = obs && obs->request->module == module;
+  const gboolean pick_blend = picking && transform && space != blend;
+  if(picking && !pick_blend)
+    _pick_module(obs, piece, input, output, roi_in, roi_out,
+                 space, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
+
+  if(transform)
   {
-    dt_print_pipe(DT_DEBUG_PIPE, "transform colorspace for blend",
-                  pipe, module, DT_DEVICE_CPU, roi, NULL,
-                  "cannot allocate temporary buffer, in-place transform may corrupt pipe input");
-    return tmp;
+    input = _convert_host(piece, source, input, roi_in, &space, blend);
+    if(!input) return TRUE;
+    dt_ioppr_transform_image_colorspace(module, output, output, roi_out->width, roi_out->height,
+                                        pipe->dsc.cst, blend, &pipe->dsc.cst,
+                                        dt_ioppr_get_pipe_work_profile_info(pipe));
+    if(pick_blend)
+      _pick_module(obs, piece, input, output, roi_in, roi_out,
+                   space, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
   }
-  dt_iop_image_copy_by_size(copy, input, roi->width, roi->height, ch);
-  return copy;
+
+  if(_piece_wants_blending(piece))
+  {
+    dt_develop_blend_process(module, piece, input, output, roi_in, roi_out);
+    *flow |= PIXELPIPE_FLOW_BLENDED_ON_CPU;
+    *flow &= ~PIXELPIPE_FLOW_BLENDED_ON_GPU;
+  }
+  if(input != source) dt_free_align(input);
+  return FALSE;
 }
 
 static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
@@ -1780,50 +1803,15 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     return FALSE;
   }
 
-  // Fetch RGB working profile
-  // if input is RAW, we can't color convert because RAW is not in a color space
-  // so we send NULL to by-pass
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    (input_format->cst != IOP_CS_RAW)
-      ? dt_ioppr_get_pipe_work_profile_info(pipe)
-      : NULL;
-
   const dt_iop_colorspace_type_t cst_from = input_format->cst;
   const dt_iop_colorspace_type_t cst_to = module->input_colorspace(module, pipe, piece);
   const dt_iop_colorspace_type_t cst_out = module->output_colorspace(module, pipe, piece);
 
   dt_dev_prepare_piece_cfa(piece, roi_in);
 
-  /* We don't want to modify the input cacheline data via colorspace transforms for less
-     required invalidations and thus more cacheline hits for the next pipe run.
-     So we use a temporary buffer for transformed content.
-     If allocation of that buffer fails, we fallback to invalidation.
-  */
   dt_iop_colorspace_type_t cst_tmp = cst_from;
-  float *tmp = cst_from != cst_to && dt_pipe_is_screen(pipe)
-                  ? dt_iop_image_alloc(roi_in->width, roi_in->height, piece->colors)
-                  : input;
-  if(tmp == NULL) tmp = input;
-
-  if(cst_from != cst_to)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE,
-                  "transform colorspace",
-                  pipe, module, DT_DEVICE_CPU, roi_in, NULL, "%s -> %s `%s'",
-                  dt_iop_colorspace_to_name(cst_from),
-                  dt_iop_colorspace_to_name(cst_to),
-                  work_profile
-                    ? dt_colorspaces_get_name(work_profile->type, work_profile->filename)
-                    : "no work profile");
-
-    // transform input cacheline to module input colorspace
-    dt_ioppr_transform_image_colorspace(module, input, tmp,
-                                      roi_in->width, roi_in->height,
-                                      cst_tmp, cst_to, &cst_tmp,
-                                      work_profile);
-    if(tmp == input) // sorry, buffer allocation failed
-      dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "inspace transform colorspace, no tmp");
-  }
+  float *const tmp = _convert_host(piece, input, input, roi_in, &cst_tmp, cst_to);
+  if(!tmp) return TRUE;
   _collect_histogram(piece, dev, tmp, roi_in, pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
 
   const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(input_format);
@@ -1924,11 +1912,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
 
   if(_module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
   {
-    if(input != tmp)
-    {
-      dt_free_align(tmp);
-      tmp = NULL;
-    }
+    if(input != tmp) dt_free_align(tmp);
     return TRUE;
   }
 
@@ -1943,57 +1927,35 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
   // and save the output colorspace
   pipe->dsc.cst = module->output_colorspace(module, pipe, piece);
 
-  dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-  const gboolean picking = obs && obs->request->module == module;
-  const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
-  // color picking for module
-  if(picking && !blend_picking)
-  {
-    _pick_module(obs, piece, tmp, *output, roi_in, roi_out,
-                 cst_tmp, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
-  }
-
-  // blend needs input/output images with default colorspace
-  if(_transform_for_blend(module, piece))
-  {
-    if(cst_tmp != blend_cst)
-    {
-      tmp = _blend_transform_buffer(pipe, module, tmp, input, roi_in, piece->colors);
-      dt_ioppr_transform_image_colorspace(module, tmp, tmp,
-                                        roi_in->width, roi_in->height,
-                                        cst_tmp, blend_cst, &cst_tmp,
-                                        work_profile);
-      if(tmp == input) // sorry, buffer allocation failed
-        dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "inspace transform colorspace, no tmp");
-    }
-
-    dt_ioppr_transform_image_colorspace(module, *output, *output,
-                                        roi_out->width, roi_out->height,
-                                        pipe->dsc.cst, blend_cst, &pipe->dsc.cst,
-                                        work_profile);
-    if(blend_picking)
-    {
-      _pick_module(obs, piece, tmp, *output, roi_in, roi_out,
-                   blend_cst, blend_cst, DT_DEVICE_CPU, NULL, 0);
-    }
-  }
-
-  /* process blending on CPU */
-  if(_piece_wants_blending(piece))
-  {
-    dt_develop_blend_process(module, piece, tmp, *output, roi_in, roi_out);
-    *pixelpipe_flow |= PIXELPIPE_FLOW_BLENDED_ON_CPU;
-    *pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_GPU;
-  }
-  if(tmp != input)
-  {
-    dt_free_align(tmp);
-    tmp = NULL;
-  }
-  return FALSE;
+  return _finish_host(piece, input, tmp, *output, roi_in, roi_out, cst_tmp, pixelpipe_flow, obs);
 }
 
 #ifdef HAVE_OPENCL
+// OpenCL requires distinct read and write images. When there is no host
+// copy, retain the first input until the module and its blend succeed
+static gboolean _convert_device(dt_dev_pixelpipe_iop_t *piece, void **pixels, cl_mem *original,
+                                const dt_iop_roi_t *roi, dt_iop_colorspace_type_t *space,
+                                const dt_iop_colorspace_type_t target)
+{
+  if(*space == target || *space == IOP_CS_RAW || target == IOP_CS_RAW) return TRUE;
+  const int devid = piece->pipe->devid;
+  cl_mem converted = dt_opencl_alloc_device(devid, roi->width, roi->height, 4 * sizeof(float));
+  if(!converted) return FALSE;
+  if(!dt_ioppr_transform_image_colorspace_cl(piece->module, devid, *pixels, converted,
+                                            roi->width, roi->height, *space, target, space,
+                                            dt_ioppr_get_pipe_work_profile_info(piece->pipe)))
+  {
+    dt_opencl_release_mem_object(converted);
+    return FALSE;
+  }
+  if(original && !*original)
+    *original = *pixels;
+  else
+    dt_opencl_release_mem_object(*pixels);
+  *pixels = converted;
+  return TRUE;
+}
+
 static inline gboolean _opencl_pipe_isok(const dt_dev_pixelpipe_t *pipe)
 {
   return darktable.opencl->inited
@@ -2801,20 +2763,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
 #ifdef HAVE_OPENCL
 
-  // Fetch RGB working profile
-  // if input is RAW, we can't color convert because RAW is not in a color space
-  // so we send NULL to by-pass
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    (input_format->cst != IOP_CS_RAW)
-    ? dt_ioppr_get_pipe_work_profile_info(pipe)
-    : NULL;
   const dt_opencl_t *cl = darktable.opencl;
 
   /* do we have opencl at all? did user tell us to use it? did we get a resource? */
   if(_opencl_pipe_isok(pipe))
   {
     gboolean success_opencl = TRUE;
-    dt_iop_colorspace_type_t input_cst_cl = input_format->cst;
+    const dt_iop_colorspace_type_t input_cst_cl = input_format->cst;
 
     /* if input is on gpu memory only, remember this fact to later take appropriate action */
     gboolean valid_input_on_gpu_only = (cl_mem_input != NULL);
@@ -2862,16 +2817,11 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
        && dt_iop_module_is(module, "demosaicscale"))
       possible_cl = FALSE;
 
-    /* A colorspace conversion of the input is done before the module runs into a second
-       image that replaces the original.
-       So one extra full-size buffer is live while it happens.
-       Reserve it in the untiled decision only: if the module has to tile, the conversion
-       is done on the host instead and no device buffer is needed.
-    */
-    const gboolean converting_cl = input_cst_cl != module->input_colorspace(module, pipe, piece);
-
-    // respect extra live image when checking for OpenCL tiled fitting
-    const float untiled_factor_cl = tiling.factor_cl + (converting_cl ? 1.0f : 0.0f);
+    const dt_iop_colorspace_type_t cst_to = module->input_colorspace(module, pipe, piece);
+    const gboolean convert = input_cst_cl != cst_to;
+    const gboolean blend_convert = _transform_for_blend(module, piece)
+      && dt_develop_blend_colorspace(piece, IOP_CS_NONE) != cst_to;
+    const float untiled_factor_cl = tiling.factor_cl + (convert || blend_convert ? 1.f : 0.f);
 
     const dt_opencl_tilemode_t fitter =
       dt_opencl_image_fits_device(pipe->devid, roi_in.width, roi_in.height,
@@ -2936,12 +2886,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       }
     }
 
-    if(*cl_mem_output) // release stale cl_mem image as soon as possible for less mem pressure
-    {
-      dt_opencl_release_mem_object(*cl_mem_output);
-      *cl_mem_output = NULL;
-    }
-
     if(possible_cl && cl_mem_input == NULL && fits_on_device)
     {
       cl_mem_input = dt_opencl_copy_host_to_image(pipe->devid, input, roi_in.width, roi_in.height, in_bpp);
@@ -2955,84 +2899,41 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
     if(possible_cl)
     {
-      const dt_iop_colorspace_type_t cst_from = input_cst_cl;
-      const dt_iop_colorspace_type_t cst_to = module->input_colorspace(module, pipe, piece);
       const dt_iop_colorspace_type_t cst_out = module->output_colorspace(module, pipe, piece);
-      const gboolean convert = cst_from != cst_to;
-      dt_iop_colorspace_type_t cst_tmp = cst_from;  // keep track on converted colorspace
-
+      dt_iop_colorspace_type_t cst_tmp = input_cst_cl;
+      const dt_iop_buffer_dsc_t was_dsc = pipe->dsc;
+      const dt_dev_pixelpipe_display_mask_t display = pipe->mask_display;
+      const gboolean bypass = pipe->bypass_blendif;
+      cl_mem original = NULL;
       const gboolean want_bcache = _piece_fast_blend(piece);
       const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out) : DT_INVALID_HASH;
       const gboolean bcaching = want_bcache && pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH;
 
-      /* if we are valid_input_on_gpu_only we want to copy back to host and update input_format->cst
-          - if input is marked as important
-          - if we later have to tile as cl_mem_input won't be used.
-      */
       if((important_input || !fits_on_device) && valid_input_on_gpu_only)
       {
-        if(_copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height, in_bpp, "input cacheline")
-            == CL_SUCCESS)
+        if(_copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height,
+                                   in_bpp, "input cacheline") != CL_SUCCESS)
         {
-          input_format->cst = input_cst_cl;
-          valid_input_on_gpu_only = FALSE;
-          if(!fits_on_device) // we have to opencl tile so won't need it
-          {
-            dt_opencl_release_mem_object(cl_mem_input);
-            cl_mem_input = NULL;
-          }
+          dt_opencl_release_mem_object(cl_mem_input);
+          pipe->opencl_error = TRUE;
+          return TRUE;
         }
-        else
+        valid_input_on_gpu_only = FALSE;
+        if(!fits_on_device)
         {
-          if(!fits_on_device)
-          {
-            /*  we couldn't copy to host - very likely a severe driver/cl_device problem -
-                so we can't do host bound tiling later on and will leave this for
-                final caretaking code to disable opencl for severe problems
-            */
-            success_opencl = FALSE;
-          }
-          dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "backcopy to host failed");
+          dt_opencl_release_mem_object(cl_mem_input);
+          cl_mem_input = NULL;
         }
       }
 
-      // make sure colorspace transforms happen on a temporary buffer
-      float *tmp = convert && cl_mem_input == NULL && dt_pipe_is_screen(pipe)
-                  ? dt_iop_image_alloc(roi_in.width, roi_in.height, piece->colors)
-                  : input;
-      if(tmp == NULL) tmp = input;
-
-      if(convert)
+      cl_mem *const save = valid_input_on_gpu_only ? &original : NULL;
+      float *tmp = input;
+      if(fits_on_device)
+        success_opencl = _convert_device(piece, &cl_mem_input, save, &roi_in, &cst_tmp, cst_to);
+      else
       {
-        dt_print_pipe(DT_DEBUG_PIPE, "transform colorspace", pipe, module, pipe->devid, &roi_in, NULL, "%s. %s -> %s `%s'",
-                          cl_mem_input ? "cl_mem" : "host",
-                          dt_iop_colorspace_to_name(cst_from),
-                          dt_iop_colorspace_to_name(cst_to),
-                          work_profile ? dt_colorspaces_get_name(work_profile->type, work_profile->filename) : "no work profile");
-
-        if(cl_mem_input)
-        {
-          /* The conversion hands back a different buffer holding the converted contents,
-             so the original is released for us and cl_mem_input has to follow it. On
-             failure it is left pointing at the untouched original. */
-          cl_mem converted = cl_mem_input;
-          success_opencl = dt_ioppr_transform_image_colorspace_replace_cl(module, pipe->devid,
-                                                                &converted, roi_in.width, roi_in.height,
-                                                                cst_from, cst_to, &cst_tmp, work_profile);
-          cl_mem_input = converted;
-        }
-        else // data for tiling have already been written to host so we transform but have to invalidate
-        {
-          dt_ioppr_transform_image_colorspace(module, input, tmp, roi_in.width, roi_in.height,
-                                              cst_from, cst_to, &cst_tmp, work_profile);
-          if(input == tmp)
-          {
-            /* input now holds the converted data; a CPU fallback must not
-               convert it a second time */
-            input_format->cst = cst_tmp;
-            dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "**inspace** transform colorspace after copy to host");
-          }
-        }
+        tmp = _convert_host(piece, input, input, &roi_in, &cst_tmp, cst_to);
+        if(!tmp) return TRUE;
       }
 
       dt_print_pipe(DT_DEBUG_PIPE,
@@ -3067,9 +2968,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
           cl_int err = CL_SUCCESS;
 
-          // keep track of status before processing OpenCL code as it might have to be reverted
-          // if we process also on CPU for debugging
-          const dt_iop_buffer_dsc_t was_dsc = pipe->dsc;
           if(bcaching)
           {
             *cl_mem_output = dt_opencl_copy_host_to_image(pipe->devid, pipe->bcache_data, roi_out->width, roi_out->height, out_bpp);
@@ -3159,29 +3057,12 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           pipe->dsc.cst = module->output_colorspace(module, pipe, piece);
         }
 
-        const dt_dev_pixelpipe_stopper_t cl_stopper = _module_pipe_stop(pipe, module, *output);
-        if(cl_stopper != DT_DEV_PIXELPIPE_STOP_NO)
+        if(_module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
         {
-          /*  In case of a DT_DEV_PIXELPIPE_STOP_DATA or DT_DEV_PIXELPIPE_STOP_PIECE shutdown
-              we try to make input cacheline valid for next pipe run.
-          */
-          if(valid_input_on_gpu_only
-              && (cl_stopper == DT_DEV_PIXELPIPE_STOP_DATA || cl_stopper == DT_DEV_PIXELPIPE_STOP_PIECE)
-              && !convert
-              && _copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height, in_bpp, "input cacheline")
-                    == CL_SUCCESS)
-          {
-            input_format->cst = input_cst_cl;
-            valid_input_on_gpu_only = FALSE;
-          }
-
-          if(valid_input_on_gpu_only)
-             dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "shutdown for GPU only");
-
           dt_opencl_release_mem_object(*cl_mem_output);
           *cl_mem_output = NULL;
           dt_opencl_release_mem_object(cl_mem_input);
-          cl_mem_input = NULL;
+          dt_opencl_release_mem_object(original);
           return TRUE;
         }
 
@@ -3202,25 +3083,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
            && _transform_for_blend(module, piece))
         {
 
-          cl_mem blend_in = cl_mem_input;
-          cl_mem blend_out = *cl_mem_output;
-
-          success_opencl = dt_ioppr_transform_image_colorspace_replace_cl(module, pipe->devid,
-                                                                  &blend_in,
-                                                                  roi_in.width, roi_in.height,
-                                                                  cst_tmp, blend_cst, &cst_tmp,
-                                                                  work_profile);
-
-          success_opencl &= dt_ioppr_transform_image_colorspace_replace_cl(module, pipe->devid,
-                                                                   &blend_out,
-                                                                   roi_out->width, roi_out->height,
-                                                                   pipe->dsc.cst, blend_cst, &pipe->dsc.cst,
-                                                                   work_profile);
-
-          /* Each conversion that succeeded replaced its buffer; the ones that did not
-             left theirs alone. Either way these now hold the buffers to carry on with. */
-          cl_mem_input = blend_in;
-          *cl_mem_output = blend_out;
+          success_opencl = _convert_device(piece, &cl_mem_input, save, &roi_in, &cst_tmp, blend_cst)
+            && _convert_device(piece, cl_mem_output, NULL, roi_out, &pipe->dsc.cst, blend_cst);
           if(success_opencl && blend_picking)
           {
             _pick_module(obs, piece, cl_mem_input, *cl_mem_output, &roi_in, roi_out,
@@ -3243,14 +3107,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       }
       else if(may_tile && success_opencl)
       {
-        /* Image is too big for direct opencl processing -> try to process image via tiling.
-           Original cl_mem data has already been written to host cacheline.
-           If an input colorspace transform was required, the transformed data are in tmp
-           buffer and colorspace is cst_tst.
-        */
-        dt_opencl_release_mem_object(cl_mem_input);
-        cl_mem_input = NULL;
-
         _collect_histogram(piece, dev, tmp, &roi_in, &pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
 
         /* now call process_tiling_cl of module; module should emit
@@ -3260,7 +3116,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           cl_int err = CL_SUCCESS;
 
           const size_t nfloats = out_bpp * roi_out->width * roi_out->height / sizeof(float);
-          const dt_iop_buffer_dsc_t was_dsc = pipe->dsc;
           if(bcaching)
           {
             dt_iop_image_copy(*output, pipe->bcache_data, nfloats);
@@ -3327,194 +3182,71 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
         if(_module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
         {
-          if(input != tmp)
-          {
-            dt_free_align(tmp);
-            tmp = NULL;
-          }
+          if(tmp != input) dt_free_align(tmp);
           return TRUE;
         }
-
-        dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-        const gboolean picking = obs && obs->request->module == module;
-        const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
-        // color picking for module
-        if(success_opencl && picking && !blend_picking)
-        {
-          _pick_module(obs, piece, tmp, *output, &roi_in, roi_out,
-                       cst_tmp, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
-        }
-
-        // blend needs input/output images with default colorspace
-        if(success_opencl && _transform_for_blend(module, piece))
-        {
-          if(cst_tmp != blend_cst)
-          {
-            tmp = _blend_transform_buffer(pipe, module, tmp, input, &roi_in, piece->colors);
-            dt_ioppr_transform_image_colorspace(module, tmp, tmp,
-                                              roi_in.width, roi_in.height,
-                                              cst_tmp, blend_cst, &cst_tmp,
-                                              work_profile);
-            if(tmp == input)
-              dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "inplace colorspace transform for blend");
-          }
-
-          dt_ioppr_transform_image_colorspace(module, *output, *output,
-                                              roi_out->width, roi_out->height,
-                                              pipe->dsc.cst, blend_cst, &pipe->dsc.cst,
-                                              work_profile);
-          if(blend_picking)
-          {
-            _pick_module(obs, piece, tmp, *output, &roi_in, roi_out,
-                         blend_cst, blend_cst, DT_DEVICE_CPU, NULL, 0);
-          }
-        }
-
-        /* do process blending on cpu (this is anyhow fast enough) */
-        if(success_opencl && _piece_wants_blending(piece))
-        {
-          dt_develop_blend_process(module, piece, tmp, *output, &roi_in, roi_out);
-          pixelpipe_flow |= PIXELPIPE_FLOW_BLENDED_ON_CPU;
-          pixelpipe_flow &= ~PIXELPIPE_FLOW_BLENDED_ON_GPU;
-        }
-        if(tmp != input)
-        {
-          dt_free_align(tmp);
-          tmp = NULL;
-        }
-
-        /* synchronization point for opencl pipe */
         if(success_opencl)
+        {
+          if(_finish_host(piece, input, tmp, *output, &roi_in, roi_out, cst_tmp, &pixelpipe_flow, obs))
+            return TRUE;
           success_opencl = dt_opencl_finish_sync_pipe(pipe->devid, pipe->type);
-      }
-      else
-      {
-        /* image is too big for direct opencl and tiling is not
-         * allowed -> no opencl processing for this module */
-        success_opencl = FALSE;
+        }
+        else if(tmp != input)
+          dt_free_align(tmp);
       }
 
-      /* finally check if we were successful processing this module either in tiled mode or not */
       if(success_opencl)
       {
-        /* Nice, everything went fine, we can now release cl_mem_input.
-           For opencl tiling this has been done before but dt_release is safe.
-        */
         dt_opencl_release_mem_object(cl_mem_input);
-        cl_mem_input = NULL;
-        // we speculate on the next module to possibly copy back
-        // cl_mem_output to output, so we're not just yet invalidating
-        // the (empty) output cache line.
+        dt_opencl_release_mem_object(original);
+        if(valid_input_on_gpu_only)
+          dt_dev_pixelpipe_clear_cacheline(pipe, input, "input=valid_input_on_gpu_only");
       }
       else
       {
-        /* Bad luck, opencl failed. Let's clean up and fall back to cpu process module */
-        dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_PIPE,
-           "process failure", pipe, module, pipe->devid, &roi_in, roi_out, "%s",
-                "couldn't run module on GPU, falling back to CPU");
-
-        /* we might need to free unused output buffer */
+        dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_PIPE, "process failure",
+                      pipe, module, pipe->devid, &roi_in, roi_out, "retry on CPU");
         dt_opencl_release_mem_object(*cl_mem_output);
         *cl_mem_output = NULL;
-
-        /* check where our input buffer is located */
-        if(cl_mem_input != NULL)
+        if(original)
         {
-          /* copy back input to host memory, then clean no longer needed opencl buffer.
-             Important info: in order to make this possible, opencl modules must
-             not spoil their input buffer, even in case of errors.
-
-             The input_cl_mem might have some colorspace transforms applied before processing
-             or while blending so if we are valid_input_on_gpu_only we write transformed cl_mem
-             data to be written for later CPU processing.
-             As RGB->LAB->RGB transforms might introduce diffs we invalidate the cacheline
-          */
-          if(valid_input_on_gpu_only)
-          {
-            if(_copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height, in_bpp, "opencl failed so write back to host")
-              != CL_SUCCESS)
-            {
-              dt_opencl_release_mem_object(cl_mem_input);
-              cl_mem_input = NULL;
-              pipe->opencl_error = TRUE;
-              return TRUE;
-            }
-            else
-            {
-              input_format->cst = cst_tmp;
-            }
-
-            // safe to use for this CPU process but not for next pixelpipe run.
-            if(cst_tmp != cst_from)
-              dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "converted GPU to CPU fallback");
-          }
-
-          /* this is a good place to release event handles as we move from gpu to cpu here */
-          dt_opencl_finish(pipe->devid);
           dt_opencl_release_mem_object(cl_mem_input);
-          cl_mem_input = NULL;
-          valid_input_on_gpu_only = FALSE;
+          cl_mem_input = original;
         }
-
-        if(input != tmp)
-        {
-          dt_free_align(tmp);
-          tmp = NULL;
-        }
-
-        if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in, output,
-                                     out_format,
-                                     roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
-          return TRUE;
+        pipe->dsc = piece->dsc_out = was_dsc;
+        pipe->mask_display = display;
+        pipe->bypass_blendif = bypass;
+        if(want_bcache) pipe->bcache_hash = DT_INVALID_HASH;
+        _discard_rasters(piece);
+        pixelpipe_flow = PIXELPIPE_FLOW_HISTOGRAM_NONE;
       }
     }
-    else // OpenCL path had been detected as impossible
+
+    if(!possible_cl || !success_opencl)
     {
-      *cl_mem_output = NULL;
-
-      /* cleanup unneeded opencl input buffer, and copy back to CPU */
-      if(cl_mem_input != NULL)
+      if(cl_mem_input)
       {
-        if(valid_input_on_gpu_only)
-        {
-          if(_copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height, in_bpp, "opencl not allowed")
-            != CL_SUCCESS)
-          {
-            dt_opencl_release_mem_object(cl_mem_input);
-            cl_mem_input = NULL;
-            pipe->opencl_error = TRUE;
-            return TRUE;
-          }
-          else
-          {
-            // Note: this copy to host bound input cacheline is safe as there was no colorspace transform.
-            input_format->cst = input_cst_cl;
-            dt_opencl_release_mem_object(cl_mem_input);
-            cl_mem_input = NULL;
-            valid_input_on_gpu_only = FALSE;
-          }
-        }
-
-        /* this is a good place to release event handles as we anyhow move from gpu to cpu here */
+        const gboolean failed = valid_input_on_gpu_only
+          && _copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height,
+                                     in_bpp, "input for CPU") != CL_SUCCESS;
         dt_opencl_finish(pipe->devid);
+        dt_opencl_release_mem_object(cl_mem_input);
+        if(failed)
+        {
+          pipe->opencl_error = TRUE;
+          return TRUE;
+        }
       }
-
       if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
-                                   output, out_format, roi_out,
-                                   module, piece, &tiling, &pixelpipe_flow, obs))
+                                   output, out_format, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
         return TRUE;
     }
-
-    if(valid_input_on_gpu_only)
-      dt_dev_pixelpipe_clear_cacheline(pipe, input, "input=valid_input_on_gpu_only");
   }
   else
 #endif // HAVE_OPENCL
   {
-    /* opencl is not included, not inited, not enabled or we got no resource/device -> everything runs on cpu */
     if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
-                                 output, out_format, roi_out,
-                                 module, piece, &tiling, &pixelpipe_flow, obs))
+                                 output, out_format, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
       return TRUE;
   }
 

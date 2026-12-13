@@ -151,6 +151,21 @@ changes metadata or removes a file between planning and processing.
 The current attempt retains its original input. The next plan sees the
 change.
 
+## Conversion and retry
+
+The source image and a cache hit are borrowed. A host conversion writes
+into temporary storage. A second conversion for blending can reuse that
+storage. CPU and tiled OpenCL processing share the same host picker taps,
+blend and release. Failure to allocate the temporary stops the attempt.
+
+When the only input is on the device, its first conversion retains the
+original device image until the operation and its blend succeed. A CPU
+retry reads the original and restores the output descriptor and mask
+display state from before the failed call. If the original cannot be
+read back, the whole pipe restarts from the source. The
+[conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
+repeat a Lab export and inject OpenCL errors before and after conversion.
+
 ## Render completion
 
 Each screen pipe has one worker at a time under its job mutex. A
@@ -208,8 +223,7 @@ a producer and all its consumers together.
 The planner currently forces evaluation from the earliest required
 observation. A future reduction node could read a retained intermediate
 directly. Other IOPs can still mutate descriptors or use live state.
-Existing in-place conversion and invalidation paths remain in the legacy
-executor. Pending writes protect the main pixel cache. They do not roll
+Some invalidation paths remain in the legacy executor. Pending writes protect the main pixel cache. They do not roll
 back arbitrary side effects inside a module.
 
 ## Extending the planner
