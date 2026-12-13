@@ -1301,8 +1301,7 @@ static void _pick(const dt_dev_observations_t *obs,
   const dt_picker_selection_t *const sample = obs->request->samples;
   if(dt_color_picker_box(piece->module, roi, sample, source, box)) return;
 
-  const dt_iop_order_iccprofile_info_t *const profile =
-    dt_ioppr_get_pipe_current_profile_info(piece->module, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_PICKER,
                 source == PIXELPIPE_PICKER_INPUT ? "pixelpipe IN picker" : "pixelpipe OUT picker",
                 piece->pipe, piece->module, devid, roi, NULL,
@@ -2177,12 +2176,26 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
     }
   }
 
+  // profile boundaries follow the committed instance order even when an
+  // export filter omits a conversion or history replay committed it last
+  const dt_iop_order_iccprofile_info_t *profile = pipe->input_profile_info;
+  const dt_iop_order_iccprofile_info_t *work_profile = NULL;
   for(GList *it = pipe->nodes; it; it = it->next)
   {
     dt_dev_pixelpipe_iop_t *const piece = it->data;
     dt_iop_module_t *const module = piece->module;
     dt_dev_pixelpipe_plan_t *const plan = &piece->plan;
     plan->input = hash;
+    const gboolean colorout = dt_iop_module_is(module, "colorout");
+    if(dt_iop_module_is(module, "colorin"))
+      profile = work_profile = pipe->work_profile_info;
+    else if(colorout)
+    {
+      profile = pipe->output_profile_info;
+      work_profile = NULL;
+    }
+    plan->profile = profile;
+    plan->work_profile = work_profile;
     if(plan->active)
     {
       if(piece->resolve) piece->resolve(piece, &pipe->dsc);
@@ -2193,7 +2206,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
       hash = dt_hash(hash, &module->multi_priority, sizeof(module->multi_priority));
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
 
-      if(dt_iop_module_is(module, "colorout"))
+      if(colorout)
       {
         hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
         hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
@@ -2926,7 +2939,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         if(bd->blend_cst == DEVELOP_BLEND_CS_RGB_SCENE
           && bd->mask_mode & DEVELOP_MASK_ENABLED)
         {
-          const dt_iop_order_iccprofile_info_t *profile = dt_ioppr_get_pipe_current_profile_info(module, pipe);
+          const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
           if(profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0]))
             possible_cl = FALSE;
         }

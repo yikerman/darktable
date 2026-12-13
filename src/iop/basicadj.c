@@ -1271,7 +1271,7 @@ static void _get_selected_area(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *pi
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   const int ch = piece->colors;
   dt_iop_basicadj_data_t *d = piece->data;
@@ -1406,7 +1406,7 @@ cleanup:
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   const int ch = piece->colors;
   dt_iop_basicadj_data_t *d = piece->data;

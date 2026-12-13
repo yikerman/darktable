@@ -1035,8 +1035,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     : DT_COLORSPACE_LIN_REC2020;
   const dt_iop_order_iccprofile_info_t *const lut_profile
     = dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL);
-  const dt_iop_order_iccprofile_info_t *const work_profile
-    = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
   gboolean transform = (work_profile != NULL && lut_profile != NULL) ? TRUE : FALSE;
   cl_mem clut_cl = NULL;
   cl_mem scratch = NULL;
@@ -1147,8 +1146,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     : DT_COLORSPACE_LIN_REC2020;
   const dt_iop_order_iccprofile_info_t *const lut_profile
     = dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL);
-  const dt_iop_order_iccprofile_info_t *const work_profile
-    = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
   const gboolean transform = (work_profile != NULL && lut_profile != NULL) ? TRUE : FALSE;
   if(clut)
   {

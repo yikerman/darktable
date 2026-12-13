@@ -585,8 +585,7 @@ void process(dt_iop_module_t *self,
 {
   dt_iop_colorbalancergb_data_t *d = piece->data;
   dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL) return; // no point
 
 
@@ -974,8 +973,7 @@ int process_cl(dt_iop_module_t *self,
   const int height = roi_in->height;
 
   // Get working color profile
-  const dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL) return err; // no point
 
   cl_mem dev_profile_info = NULL;

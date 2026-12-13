@@ -90,6 +90,9 @@ typedef struct dt_dev_pixelpipe_plan_t
 {
   struct dt_dev_pixelpipe_iop_t *previous;
   gboolean active;
+  const struct dt_iop_order_iccprofile_info_t *profile;
+  // legacy RGB operators use fixed coefficients outside the working space
+  const struct dt_iop_order_iccprofile_info_t *work_profile;
   gboolean picker, preview_histogram;
   GSList *raster_ids; // mask outputs requested by this chain
   gboolean rebuild; // a pixel hit would skip a required output
