@@ -99,9 +99,10 @@ request and device encoding used for UI tones.
 
 `dt_iop_commit_params()` records the operation, instance and parameter bytes
 it actually committed in `piece->params_hash`. The fast blend cache needs
-this identity before blending. The full `piece->hash` also covers blending,
-mask groups and the refinement bypass. Both keys include the resolved
-inputs described below. A change to blending alone can reuse the operation.
+this identity before blending. The committed `piece->hash` also covers blend
+settings and the refinement bypass. Planning hashes the form tree from
+the same snapshot used for rendering. A clone source affects the operation
+itself. A change to a blend mask alone can reuse the operation.
 
 `dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
 when `include` is true and the input prefix otherwise. A NULL ROI returns

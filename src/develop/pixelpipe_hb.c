@@ -2131,6 +2131,32 @@ static void _output_format(dt_dev_pixelpipe_iop_t *piece)
   module->output_format(module, pipe, piece, &pipe->dsc);
 }
 
+// commit can precede a linked shape edit. Use the tree that this
+// attempt will actually render, including module-owned cloning shapes
+static dt_hash_t _hash_forms(dt_dev_pixelpipe_iop_t *piece, dt_hash_t hash)
+{
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  if(!bp) return hash;
+  GList *const forms = piece->pipe->forms;
+  if(bp->mask_id && (piece->module->flags() & IOP_FLAGS_NO_MASKS))
+  {
+    dt_masks_form_t *const group = dt_masks_get_from_id_ext(forms, bp->mask_id);
+    if(group)
+    {
+      const dt_hash_t owned = dt_masks_group_hash_ext(DT_INITHASH, group, forms);
+      piece->plan.operation = dt_hash(piece->plan.operation, &owned, sizeof(owned));
+      hash = dt_hash(hash, &owned, sizeof(owned));
+    }
+  }
+  if(bp->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI))
+  {
+    const dt_mask_id_t id = dt_develop_blend_mask_group_id(piece->module, bp);
+    dt_masks_form_t *const group = dt_masks_get_from_id_ext(forms, id);
+    if(group) hash = dt_masks_group_hash_ext(hash, group, forms);
+  }
+  return hash;
+}
+
 // freeze the prefix at each piece before the first cache lookup. A hit can
 // skip every pixel callback in that prefix, including the observation producer
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
@@ -2209,6 +2235,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
       hash = dt_hash(hash, &module->multi_priority, sizeof(module->multi_priority));
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
+      hash = _hash_forms(piece, hash);
       const dt_dev_blend_view_t *const view = &plan->blend_view;
       if(view->mask || view->raster || view->suppress)
         hash = dt_hash(hash, view, sizeof(*view));

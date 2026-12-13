@@ -2374,12 +2374,6 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     {
       phash = dt_hash(phash, blendop_params, sizeof(dt_develop_blend_params_t));
 
-      GList *const forms = module->dev->forms;
-      dt_masks_form_t *const group = dt_masks_get_from_id_ext(forms, blendop_params->mask_id);
-      if(group) phash = dt_masks_group_hash_ext(phash, group, forms);
-      dt_masks_form_t *const blend = dt_masks_get_from_id_ext(forms, blendop_params->blend_mask_id);
-      if(blend) phash = dt_masks_group_hash_ext(phash, blend, forms);
-
       // previewing a refinement as off changes the render but no parameter, so
       // it enters the hash, from the snapshot above, not from blend_data
       const dt_hash_t bph = dt_masks_refine_bypass_hash(&piece->refine_bypass);

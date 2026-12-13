@@ -364,11 +364,56 @@ static void _linear_highlights(void **state)
         assert_float_equal(window[4 * (j * w + i) + c], reference[4 * ((j+y) * W/2 + x+i) + c], 1e-5f);
 }
 
+static void _clone_source(void **state)
+{
+  if(gpu) skip(); // the legacy spots module only implements process()
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.width = W;
+  dev.image_storage.height = H;
+  _load(pipe, "spots");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
+  for(int y = 0; y < H; y++)
+    for(int x = 0; x < W; x++)
+      for_four_channels(c) pixels[4 * (y * W + x) + c] = (float)x / W;
+
+  dt_masks_form_t *const form = dt_masks_create(DT_MASKS_CIRCLE | DT_MASKS_CLONE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .75f, .5f }, .radius = .15f, .border = .02f };
+  form->points = g_list_append(NULL, point);
+  form->source[0] = .25f;
+  form->source[1] = .5f;
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  dev.forms = g_list_append(dev.forms, form);
+  dev.forms = g_list_append(dev.forms, group);
+  dt_masks_group_add_form(group, form)->opacity = 1.f;
+  dt_develop_blend_params_t blend = *module->default_blendop_params;
+  blend.mask_id = group->formid;
+  blend.mask_mode = DEVELOP_MASK_DISABLED;
+  *(int *)module->get_p(module->default_params, "clone_algo") = 1;
+  *(int *)module->get_p(module->default_params, "clone_id") = form->formid;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_commit_params(module, module->default_params, &blend, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  const int center = 4 * (H/2 * W + W*3/4);
+  const float before = _render(pipe, 0, 0, W, H)[center];
+  const dt_hash_t op = piece->plan.operation;
+  const dt_hash_t key = piece->plan.output;
+  form->source[0] = .375f;
+  const float after = _render(pipe, 0, 0, W, H)[center];
+  assert_int_not_equal(piece->plan.output, key);
+  assert_int_not_equal(piece->plan.operation, op);
+  assert_true(after > before);
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_float_equal(_render(pipe, 0, 0, W, H)[center], after, 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),

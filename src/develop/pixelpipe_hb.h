@@ -144,7 +144,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
   int iwidth, iheight;            // width and height of input buffer
   dt_hash_t params_hash;          // committed parameters before blending
-  dt_hash_t hash;                 // includes blending and masks
+  dt_hash_t hash;                 // includes committed blend settings and refinement bypass
   dt_dev_pixelpipe_plan_t plan;
   dt_dev_region_policy_t region;
   // resolved once before cache lookup, immutable throughout the attempt
