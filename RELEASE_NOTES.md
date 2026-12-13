@@ -428,6 +428,9 @@ changes (where available).
 - Moving a module color picker can now reuse cached pixels. Module
   histograms also reuse their results when the input is unchanged.
 
+- Panning or shrinking the darkroom view at 100% can reuse pixels
+  from one or more cached regions that cover the new view.
+
 - darktable-cli uses less memory when exporting many images: it no
   longer keeps the decoded raw of every exported image in memory
   until its cache is full.
