@@ -731,6 +731,14 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed changes in brightness and color while panning with global
+  tonemap, haze removal or color reconstruction. These modules now
+  use the whole image at the current scale.
+
+- Fixed a crash in haze removal when memory was scarce and invalid
+  colors after a failed OpenCL calculation. If an analysis runs out
+  of memory, the darkroom keeps the last successfully rendered image.
+
 - Fixed a redraw sometimes canceling a pending darkroom update and
   leaving an outdated image on screen.
 
