@@ -145,6 +145,7 @@ kernel void hazeremoval_transision_map(const int width,
 
 kernel void hazeremoval_dehaze(const int width,
                                const int height,
+                               const int2 origin,
                                read_only image2d_t in,
                                read_only image2d_t trans_map,
                                write_only image2d_t out,
@@ -155,8 +156,8 @@ kernel void hazeremoval_dehaze(const int width,
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 pixel = Areadpixel(in, x, y);
-  const float t = fmax(Areadsingle(trans_map, x, y), t_min);
+  const float4 pixel = Areadpixel(in, x + origin.x, y + origin.y);
+  const float t = fmax(Areadsingle(trans_map, x + origin.x, y + origin.y), t_min);
 
   write_imagef(out, (int2)(x, y),
       (float4)(fp32_div(pixel.x - A0.x, t) + A0.x, fp32_div(pixel.y - A0.y, t) + A0.y, fp32_div(pixel.z - A0.z, t) + A0.z, pixel.w));

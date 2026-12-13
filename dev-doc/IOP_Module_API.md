@@ -374,12 +374,21 @@ dt_omploop_sfence();                    // memory fence after nontemporal writes
 
 ### Buffer Allocation
 
+If a CPU `process()` callback cannot produce its output, set
+`piece->process_failed` and return after releasing any owned buffers.
+The pipe tests this before blending and publishing the result. The
+next attempt starts with a fresh status. The OpenCL callback returns
+its error code directly.
+
 ```c
 float *temp = NULL;
 if(!dt_iop_alloc_image_buffers(module, roi_in, roi_out,
                                 4 | DT_IMGSZ_OUTPUT | DT_IMGSZ_CLEARBUF,
-                                &temp, NULL))
-  return;  // allocation failed — trouble message already set
+                                &temp, 0, NULL))
+{
+  piece->process_failed = TRUE;
+  return;
+}
 // ... use temp ...
 dt_free_align(temp);
 ```

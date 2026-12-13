@@ -184,6 +184,41 @@ static void _superseded(void **state)
   assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
 }
 
+static void _fail_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                          const void *input, void *output,
+                          const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  piece->process_failed = TRUE;
+}
+
+static void _failed_analysis(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const uint32_t previous = dt_frame_id(pipe->frame);
+  const int before = publications;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++) pixels[k] = .75f;
+
+  exposure->process = _fail_process;
+  dt_dev_pixelpipe_capture_observations(&dev);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  exposure->process = _process;
+  assert_true(stopped);
+  assert_false(pipe->plan_complete);
+  assert_int_equal(dt_frame_id(pipe->frame), previous);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before);
+
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before + 1);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .75f, 1e-6f);
+}
+
 static void _refresh_histogram(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -457,6 +492,7 @@ int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
+    cmocka_unit_test(_failed_analysis),
     cmocka_unit_test(_refresh_histogram),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_requests),
