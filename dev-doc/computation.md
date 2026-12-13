@@ -183,6 +183,13 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
+The screen pipe checks its byte budget between attempts and after
+publication. The accepted frame already owns its pixels. Even the last
+input and the focused module's pre-blend storage can be released at
+that point. A render can need more working memory than the amount
+allowed to remain between renders. An export borrows its final buffer
+until the encoder has consumed it.
+
 The planner first looks for a retained histogram or the pixels needed
 for the requested measurement. The histogram key includes the input
 prefix, region, input and histogram color spaces, bin count and middle

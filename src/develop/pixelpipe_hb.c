@@ -354,16 +354,6 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   return dt_dev_pixelpipe_cache_init(pipe, entries, size, fraction);
 }
 
-static inline size_t _get_pipe_cache_mem(const dt_dev_pixelpipe_t *pipe)
-{
-  return  pipe->cache.allmem
-        + pipe->scharr.size
-        + pipe->bcache_size
-        + pipe->mask_distort_buf_size[0]
-        + pipe->mask_distort_buf_size[1]
-        + pipe->mask_cache_size;
-}
-
 static inline size_t _dev_used_cachemem(void)
 {
   const dt_develop_t *dev = darktable.develop;
@@ -480,8 +470,6 @@ void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
   // so now it's safe to clean up cache:
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  dt_free_align(pipe->bcache_data);
-  pipe->bcache_size = 0;
   _free_distort_bufs(pipe);
 
   _release_measurements(pipe->measurements);
@@ -1470,10 +1458,16 @@ static inline float *_get_fast_blendcache(const size_t nfloats,
                                           const dt_hash_t phash,
                                           dt_dev_pixelpipe_t *pipe)
 {
-  dt_free_align(pipe->bcache_data);
-  pipe->bcache_data = phash != DT_INVALID_HASH ? dt_alloc_align_float(nfloats) : NULL;
-  pipe->bcache_size = pipe->bcache_data != NULL ? sizeof(float) * nfloats : 0;
-  pipe->bcache_hash = pipe->bcache_data != NULL ? phash : DT_INVALID_HASH;
+  const size_t size = nfloats * sizeof(float);
+  if(phash == DT_INVALID_HASH || size > _cache_limit(pipe)) return NULL;
+  if(pipe->bcache_size != size)
+  {
+    _free_blend_cache(pipe);
+    pipe->bcache_data = dt_alloc_align_float(nfloats);
+    if(!pipe->bcache_data) return NULL;
+    pipe->bcache_size = size;
+  }
+  pipe->bcache_hash = phash;
   return pipe->bcache_data;
 }
 
@@ -2458,8 +2452,7 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
 // preview hover still need their source planes after publication
 static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
 {
-  const size_t fraction = pipe->cache.mem_fraction;
-  const size_t limit = fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
+  const size_t limit = _cache_limit(pipe);
   const gboolean discard = !complete || pipe->mask_display;
   if(!discard && !pipe->nocache && pipe->mask_cache_size + pipe->mask_distort_buf_size[0]
                   + pipe->mask_distort_buf_size[1] <= limit)
@@ -3036,11 +3029,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
             *cl_mem_output = dt_opencl_copy_host_to_image(pipe->devid, pipe->bcache_data, roi_out->width, roi_out->height, out_bpp);
             if(*cl_mem_output == NULL)
             {
-              // for some reason reading from bcache failed so let's clear/invalidate it now and leave the error condition
-              dt_free_align(pipe->bcache_data);
-              pipe->bcache_data = NULL;
-              pipe->bcache_size = 0;
-              pipe->bcache_hash = DT_INVALID_HASH;
+              _free_blend_cache(pipe);
               err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
             }
           }
@@ -3063,14 +3052,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                 if(cache)
                 {
                   err = _copy_image_to_host_err(pipe->devid, cache, *cl_mem_output, roi_out->width, roi_out->height, out_bpp, "fast blendcache");
-                  if(err != CL_SUCCESS)
-                  {
-                    // for some reason writing to bcache failed so let's clear/invalidate it now and leave the error condition
-                    dt_free_align(cache);
-                    pipe->bcache_data = NULL;
-                    pipe->bcache_size = 0;
-                    pipe->bcache_hash = DT_INVALID_HASH;
-                  }
+                  if(err != CL_SUCCESS) _free_blend_cache(pipe);
                 }
               }
               else
