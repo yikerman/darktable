@@ -53,7 +53,9 @@ cl_int dt_bilateral_splat_cl(dt_bilateral_cl_t *b, cl_mem in);
 
 cl_int dt_bilateral_blur_cl(dt_bilateral_cl_t *b);
 
-cl_int dt_bilateral_slice_to_output_cl(dt_bilateral_cl_t *b, cl_mem in, cl_mem out, const float detail);
+struct dt_iop_roi_t;
+cl_int dt_bilateral_slice_to_output_cl(dt_bilateral_cl_t *b, cl_mem in, cl_mem out, float detail,
+                                      const struct dt_iop_roi_t *window);
 
 cl_int dt_bilateral_slice_cl(dt_bilateral_cl_t *b, cl_mem in, cl_mem out, const float detail);
 

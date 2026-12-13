@@ -311,27 +311,6 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   }
 }
 
-void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
-{
-  *roi_in = *roi_out;
-  if(piece->histogram_domain != DT_DEV_HISTOGRAM_PROCESS) return;
-
-  // a pan must sample the same distribution at a given scale
-  roi_in->x = MIN(0, roi_out->x);
-  roi_in->y = MIN(0, roi_out->y);
-  const int width = roundf(piece->buf_in.width * roi_out->scale);
-  const int height = roundf(piece->buf_in.height * roi_out->scale);
-  roi_in->width = MAX(width, roi_out->x + roi_out->width) - roi_in->x;
-  roi_in->height = MAX(height, roi_out->y + roi_out->height) - roi_in->y;
-}
-
-void distort_mask(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                  const float *in, float *out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
-{
-  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
-}
-
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -424,7 +403,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   if(p->mode == LEVELS_MODE_AUTOMATIC)
   {
-    piece->region = DT_DEV_REGION_WINDOW;
+    piece->region = DT_DEV_REGION_WHOLE;
     piece->histogram_domain = DT_DEV_HISTOGRAM_PROCESS;
     piece->histogram_bins = 16384;
     d->percentiles[0] = p->black;

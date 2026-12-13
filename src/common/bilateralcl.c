@@ -22,6 +22,7 @@
 #include "common/opencl.h"    // for dt_opencl_set_kernel_arg, dt_opencl_cr...
 #include "common/bilateral.h"
 #include "common/bilateralcl.h"
+#include "develop/pixelpipe.h"
 #include <glib.h>             // for MAX
 #include <math.h>             // for roundf
 #include <stdlib.h>           // for free, malloc
@@ -191,18 +192,22 @@ cl_int dt_bilateral_blur_cl(dt_bilateral_cl_t *b)
           CLARG(stride1), CLARG(stride2), CLARG(stride3), CLARG(b->size_x), CLARG(b->size_y), CLARG(b->size_z));
 }
 
-cl_int dt_bilateral_slice_to_output_cl(dt_bilateral_cl_t *b, cl_mem in, cl_mem out, const float detail)
+cl_int dt_bilateral_slice_to_output_cl(dt_bilateral_cl_t *b, cl_mem in, cl_mem out, const float detail,
+                                      const dt_iop_roi_t *const window)
 {
   cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-  cl_mem tmp = dt_opencl_alloc_device(b->devid, b->width, b->height, sizeof(float) * 4);
+  const int width = window->width;
+  const int height = window->height;
+  const int origin[2] = { window->x, window->y };
+  cl_mem tmp = dt_opencl_alloc_device(b->devid, width, height, sizeof(float) * 4);
   if(tmp == NULL) goto error;
 
-  const size_t region[2] = { b->width, b->height };
+  const size_t region[2] = { width, height };
   err = dt_opencl_enqueue_copy_image(b->devid, out, tmp, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
   if(err != CL_SUCCESS) goto error;
 
-  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_slice2, b->width, b->height,
-    CLARG(in), CLARG(tmp), CLARG(out), CLARG(b->dev_grid), CLARG(b->width), CLARG(b->height), CLARG(b->size_x),
+  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_slice2, width, height,
+    CLARG(in), CLARG(tmp), CLARG(out), CLARG(b->dev_grid), CLARG(width), CLARG(height), CLARG(origin), CLARG(b->size_x),
     CLARG(b->size_y), CLARG(b->size_z), CLARG(b->sigma_s), CLARG(b->sigma_r), CLARG(detail));
 
 error:

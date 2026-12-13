@@ -83,9 +83,11 @@ for [raster consumers](computation.md#raster-dependencies) current even
 when the image comes from the cache. A CPU restart
 after a device error builds a fresh plan.
 
-The plan records a pair of region-independent hashes for each piece. The
+The plan records a pair of hashes for each piece. The
 input hash identifies the preceding result. The output hash includes this
-piece. A skipped piece passes its input through unchanged. The source hash
+piece. A skipped piece passes its input through unchanged. The
+[analysis domain](computation.md#whole-image-analysis) becomes part of
+the prefix at the first operation that consumes it. The source hash
 includes the image id, input, working, output and export profile identities
 and output headroom. At colorout the key also acquires the resolved output
 encoding, proof request and device encoding used for UI tones.

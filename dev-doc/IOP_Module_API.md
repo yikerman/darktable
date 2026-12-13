@@ -110,11 +110,8 @@ needs but the pixel path does not. From the simplest up:
 - **`src/iop/graduatednd.c`** — `xa, ya, xb, yb, oldx, oldy, selected, dragging`: the
   on-canvas line as it is dragged. The params hold `rotation` and `offset`; these are the
   screen-space form derived from them.
-- **`src/iop/levels.c`** — `auto_levels[]` and `hash`: automatic levels computed by the
-  preview pipe and published under the lock, which the full pipe then waits for and reads
-  (`commit_params_late()`). The advanced case, and the deliberate exception to the
-  placement rule below; see
-  [GUI_Threading.md](GUI_Threading.md#passing-values-between-pipes-through-gui_data).
+- **`src/iop/levels.c`** — the controls consume a copy of the preview histogram.
+  Automatic levels uses the processing piece's own working histogram.
 
 **Deciding where a value goes.** Three questions, in order:
 
@@ -129,9 +126,8 @@ needs but the pixel path does not. From the simplest up:
 
 The line between 2 and 3 is the one that bites: **the pixel result must not depend on
 `gui_data`**, because the same `commit_params()` and `process()` run during export, where
-`g` is NULL. If the darkroom caches something the export path cannot have, the non-GUI
-branch has to compute it independently — which is exactly what `levels.c` does when the
-preview values are missing.
+`g` is NULL. For operations that need the complete input, see
+[whole-image analysis](computation.md#whole-image-analysis).
 
 Two corollaries. `gui_data` may hold a value copied out of `params` or `piece->data`, but
 never a pointer into `piece->data`: that buffer belongs to a pipe and dies with it.

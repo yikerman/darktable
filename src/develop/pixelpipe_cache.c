@@ -375,7 +375,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   {
     dt_dev_pixelpipe_iop_t *const piece = n->data;
     if(piece->module->iop_order >= order)
-      piece->histogram_hash = DT_INVALID_HASH;
+      piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
   }
   pipe->bcache_hash = DT_INVALID_HASH;
   if(invalidated)

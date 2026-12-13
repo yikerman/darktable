@@ -1,0 +1,230 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <cmocka.h>
+#include <glib/gstdio.h>
+
+#include "catalog_fixture.h"
+#include "develop/blend.h"
+#include "common/iop_profile.h"
+#include "common/opencl.h"
+#include "develop/pixelpipe.h"
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
+
+static dt_develop_t dev;
+static dt_develop_t *saved;
+static dt_dev_pixelpipe_t pipe_data;
+static dt_iop_module_t *module;
+static gboolean gpu;
+static int gpu_runs;
+
+enum { W = 128, H = 96 };
+static float pixels[W * H * 4] DT_ALIGNED_ARRAY;
+static float reference[W * H * 4] DT_ALIGNED_ARRAY;
+
+#ifdef HAVE_OPENCL
+static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                       cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
+  if(err == CL_SUCCESS) gpu_runs++;
+  return err;
+}
+#endif
+
+static int _setup(void **state)
+{
+  saved = darktable.develop;
+  dt_dev_init(&dev, TRUE);
+  dev.gui_attached = FALSE;
+  darktable.develop = &dev;
+  dev.image_storage.id = dt_test_catalog_image("mire1.cr2");
+  memset(&pipe_data, 0, sizeof(pipe_data));
+  assert_true(dt_dev_pixelpipe_init_export(&pipe_data, W, H, IMAGEIO_FLOAT, FALSE));
+  *state = &pipe_data;
+  return 0;
+}
+
+static int _teardown(void **state)
+{
+  dt_dev_pixelpipe_cleanup(&pipe_data);
+  dt_dev_cleanup(&dev);
+  darktable.develop = saved;
+  return 0;
+}
+
+static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
+{
+  module = calloc(1, sizeof(*module));
+  assert_false(dt_iop_load_module_by_so(module, dt_iop_get_module_so(op), &dev));
+  module->enabled = TRUE;
+  module->iop_order = 100;
+  dev.iop = g_list_append(NULL, module);
+#ifdef HAVE_OPENCL
+  if(gpu) module->process_cl = _process_cl;
+#endif
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 4, .datatype = TYPE_FLOAT, .cst = module->default_colorspace(module, pipe, NULL)
+  };
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, W, H, 1.f);
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  pipe->input_profile_info = pipe->work_profile_info;
+}
+
+static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y, const int w, const int h)
+{
+  const int before = gpu_runs;
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_int_equal(gpu_runs - before, gpu);
+  return pipe->backbuf;
+}
+
+static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
+{
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, pipe->nodes->data);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  memcpy(reference, _render(pipe, 0, 0, W, H), sizeof(reference));
+  // a non-zero origin and a narrow, odd stride catch reads in the wrong coordinates
+  const int x = 37, y = 23, w = 55, h = 41;
+  const float *const window = _render(pipe, x, y, w, h);
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+    {
+      const size_t src = 4 * ((y + j) * W + x + i);
+      const size_t dst = 4 * (j * w + i);
+      for_three_channels(c)
+        assert_float_equal(window[dst+c], reference[src+c], tolerance);
+      assert_float_equal(window[dst+3], reference[src+3], 0.f);
+      if(module->default_blendop_params->mask_mode == DEVELOP_MASK_DISABLED)
+        assert_float_equal(window[dst+3], pixels[src+3], 0.f);
+    }
+}
+
+static void _drago(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "globaltonemap");
+  for(int i = 0; i < W * H; i++)
+  {
+    pixels[4*i] = i % W < 24 ? 100.f : 10.f + i % 31;
+    pixels[4*i+1] = i % 13;
+    pixels[4*i+2] = -2.f;
+    pixels[4*i+3] = .625f;
+  }
+  _compare(pipe, 0.f);
+  assert_float_equal(reference[4*(23*W+37)], 23.63981f, 1e-4f);
+  *(float *)module->get_p(module->default_params, "detail") = .2f;
+  _compare(pipe, 1e-3f);
+  dt_develop_blend_init_blend_parameters(module->default_blendop_params, DEVELOP_BLEND_CS_LAB);
+  module->default_blendop_params->mask_mode = DEVELOP_MASK_ENABLED;
+  module->default_blendop_params->opacity = 50.f;
+  _compare(pipe, 1e-3f);
+}
+
+static void _peak_lifetime(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "globaltonemap");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 8, 0, 8));
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  for(int i = 0; i < W * H; i++)
+  {
+    pixels[4*i] = i % W < 24 ? 100.f : 20.f;
+    pixels[4*i+1] = pixels[4*i+2] = 0.f;
+    pixels[4*i+3] = 1.f;
+  }
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  const float first = _render(pipe, 32, 8, 32, 32)[0];
+  const dt_hash_t key = piece->analysis_hash;
+  assert_int_not_equal(key, DT_INVALID_HASH);
+  assert_float_equal(_render(pipe, 48, 8, 32, 32)[0], first, 0.f);
+  assert_int_equal(piece->analysis_hash, key);
+
+  // change only the patch outside the view and explicitly refresh the source
+  for(int i = 0; i < W * H; i++) pixels[4*i] = 20.f;
+  dt_dev_pixelpipe_cache_request(pipe, 0);
+  assert_true(_render(pipe, 48, 8, 32, 32)[0] > first);
+}
+
+static void _downstream_crop(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "globaltonemap");
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 12, 0, 8));
+  dt_iop_module_t *const crop = calloc(1, sizeof(*crop));
+  assert_false(dt_iop_load_module_by_so(crop, dt_iop_get_module_so("crop"), &dev));
+  crop->enabled = TRUE;
+  crop->iop_order = 200;
+  dev.iop = g_list_append(dev.iop, crop);
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+  for(int i = 0; i < W * H; i++)
+  {
+    pixels[4*i] = i % W >= W/2 ? 100.f : 20.f;
+    pixels[4*i+1] = pixels[4*i+2] = 0.f;
+    pixels[4*i+3] = 1.f;
+  }
+
+  // same requested pixels, different domain for the maximum
+  float value[2];
+  for(int i = 0; i < 2; i++)
+  {
+    *(float *)crop->get_p(crop->default_params, "cw") = i ? 1.f : .5f;
+    dt_iop_commit_params(crop, crop->default_params, crop->default_blendop_params,
+                         pipe, pipe->nodes->next->data);
+    dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+    value[i] = _render(pipe, 0, 0, 32, 32)[0];
+    assert_int_equal(piece->processed_roi_in.width, i ? W : W/2);
+  }
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const float fresh = _render(pipe, 0, 0, W, H)[0];
+  assert_true(value[0] > fresh);
+  assert_float_equal(value[1], fresh, 0.f);
+}
+
+int main(int argc, char *argv[])
+{
+  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
+  if(dt_test_catalog_init(gpu)) return 1;
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown)
+  };
+  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
+  dt_test_catalog_teardown(NULL);
+  return rc;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
