@@ -4286,44 +4286,33 @@ gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask
   return used;
 }
 
-// does an enabled module downstream of `piece` in its own pipe hold a raster
-// element reading mask `id` from piece's module? Judged from the pipe's nodes
-// and its forms snapshot, which dt_dev_pixelpipe_process() refreshed before
-// this run
-static gboolean _pipe_has_raster_form_consumer(const dt_dev_pixelpipe_iop_t *piece,
-                                               const dt_mask_id_t id)
-{
-  const GList *self = g_list_find(piece->pipe->nodes, piece);
-  for(const GList *n = self ? g_list_next(self) : NULL; n; n = g_list_next(n))
-  {
-    const dt_dev_pixelpipe_iop_t *sink = n->data;
-    const dt_develop_blend_params_t *bp = sink->blendop_data;
-    if(!sink->enabled || !bp || !(bp->mask_mode & DEVELOP_MASK_FLEXI)) continue;
-    const dt_masks_form_t *grp =
-      dt_masks_get_from_id_ext(piece->pipe->forms, dt_develop_blend_mask_group_id(sink->module, bp));
-    if(dt_masks_group_find_raster_of(piece->pipe->forms, grp, piece->module, id, FALSE))
-      return TRUE;
-  }
-  return FALSE;
-}
-
-/** checks if we should store the mask for export or use in subsequent modules.
-    The pipe->store_all_raster_masks is true if export has mask exporting so we
-    want the mask data.
-    This might be modifed if we don't want to include raster masks that are not
-    consumed by other modules.
-*/
+// the GUI registration table can be rebuilt by another pipe during a run.
+// only a later, active piece in this plan can request the producer's output
 gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id)
 {
-  if(piece->pipe->store_all_raster_masks)
-    return TRUE;
+  if(!piece->plan.active) return FALSE;
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if(pipe->store_all_raster_masks) return TRUE;
 
-  if(dt_iop_is_raster_mask_used(piece->module, id)) return TRUE;
-  // the users table is shared by every pipe, and another pipe's synch_all
-  // takes a raster element's module out of it while it replays history from
-  // the defaults (_reconcile_raster_form_users): a source processing then
-  // would drop the mask its consumer is about to read
-  return _pipe_has_raster_form_consumer(piece, id);
+  const GList *const source = g_list_find(pipe->nodes, piece);
+  for(const GList *n = source->next; n; n = n->next)
+  {
+    const dt_dev_pixelpipe_iop_t *const sink = n->data;
+    const dt_develop_blend_params_t *const bp = sink->blendop_data;
+    if(!sink->plan.active || !bp) continue;
+    if((bp->mask_mode & DEVELOP_MASK_RASTER)
+       && bp->raster_mask_id == id
+       && bp->raster_mask_instance == piece->module->multi_priority
+       && dt_iop_module_is(piece->module, bp->raster_mask_source))
+      return TRUE;
+    if(bp->mask_mode & DEVELOP_MASK_FLEXI)
+    {
+      const dt_mask_id_t group = dt_develop_blend_mask_group_id(sink->module, bp);
+      const dt_masks_form_t *const grp = dt_masks_get_from_id_ext(pipe->forms, group);
+      if(dt_masks_group_find_raster_of(pipe->forms, grp, piece->module, id, FALSE)) return TRUE;
+    }
+  }
+  return FALSE;
 }
 
 void dt_iop_piece_set_raster(dt_dev_pixelpipe_iop_t *piece,

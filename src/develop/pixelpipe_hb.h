@@ -535,15 +535,7 @@ void dt_dev_pixelpipe_synch_top(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *d
 // force a rebuild of the pipe, needed when a module order is changed for example
 void dt_dev_pixelpipe_rebuild(struct dt_develop_t *dev);
 
-/* drop the deleted, disabled or out-of-sync consumers from `module`'s raster
-   mask users, judging each consumer by its node in this pipe.
-
-   Called by synch_all and synch_top, and declared here only so the tests can
-   call it directly. It must handle two kinds of consumer, the raster sink and
-   a raster element of a mask, in every pipe, the export one included, where
-   piece->enabled is right and module->enabled is not. A wrong answer drops a
-   live consumer's mask, silently and only on export (integration test
-   0167-raster-mask) */
+// the GUI uses this table for editing references. Rendering follows the plan
 void dt_dev_pixelpipe_prune_stale_raster_users(dt_dev_pixelpipe_t *pipe,
                                                struct dt_iop_module_t *module);
 
@@ -569,6 +561,11 @@ gboolean dt_dev_pixelpipe_process_no_gamma(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_disable_after(dt_dev_pixelpipe_t *pipe, const char *op);
 // disable given op and all that comes before it in the pipe:
 void dt_dev_pixelpipe_disable_before(dt_dev_pixelpipe_t *pipe, const char *op);
+
+const dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
+                                                             const char *operation,
+                                                             int instance);
+gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
 
 // helper function to pass a raster mask through a (so far) processed pipe
 float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,

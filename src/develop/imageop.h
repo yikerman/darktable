@@ -530,7 +530,7 @@ static inline void dt_iop_raster_users_unlock(const dt_iop_module_t *const modul
 }
 /** iterates over the users hash table and checks if a specific mask is being used */
 gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask_id_t id);
-/** checks dt_iop_is_raster_mask_used() or writing for exports */
+/** whether this plan needs the mask for a consumer or mask export */
 gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);
 

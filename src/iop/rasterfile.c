@@ -634,7 +634,7 @@ int process_cl(dt_iop_module_t *self,
     err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
   }
 
-  if(dt_iop_is_raster_mask_used(piece->module, BLEND_RASTER_ID)
+  if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID)
      && (err == CL_SUCCESS))
   {
     float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
@@ -679,7 +679,7 @@ void process(dt_iop_module_t *self,
     dt_iop_copy_image_roi(out, in, ch, roi_in, roi_out);
 
   const gboolean fullpipe = dt_pipe_is_full(pipe);
-  const gboolean request = dt_iop_is_raster_mask_used(piece->module, BLEND_RASTER_ID);
+  const gboolean request = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
   const gboolean visual = fullpipe && dt_iop_has_focus(self);
   float *mask = visual || request ? _get_rasterfile_mask(piece, roi_in, roi_out) : NULL;
 
