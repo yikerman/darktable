@@ -915,11 +915,11 @@ static void _raster_sources_collect(dt_iop_module_t *module, GPtrArray *usable, 
       past = TRUE;
       continue;
     }
-    if(!iop->raster_mask.source.masks) continue;
+    if(!iop->raster_mask_names) continue;
 
     GHashTableIter masks_iter;
     gpointer key, value;
-    g_hash_table_iter_init(&masks_iter, iop->raster_mask.source.masks);
+    g_hash_table_iter_init(&masks_iter, iop->raster_mask_names);
     while(g_hash_table_iter_next(&masks_iter, &key, &value))
     {
       // the name the source advertises the mask under (module display name,
@@ -18234,13 +18234,6 @@ static void _rebuild_param_channel_buttons(dt_iop_module_t *module)
   _mask_display_buttons_sync(module);
 }
 
-// add a raster mask element referencing the given upstream source module + mask
-// id. Raster elements are first-class: several can coexist in a module's group,
-// each referencing a different source -- exactly like shapes and parametric
-// channels. The source->this-module
-// dependency is wired at commit time by _reconcile_raster_form_users
-// (imageop.c), which registers every raster FORM's source (and survives edit
-// reload), so nothing here touches the single legacy blend_params raster sink.
 static void _add_raster_mask(dt_iop_module_t *self,
                              dt_iop_module_t *src,
                              const dt_mask_id_t id)
@@ -18254,11 +18247,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
     _blendop_mask_enable(self);
   dt_iop_request_focus(self);
 
-  // if the source is not already storing a raster mask for anyone, it must be
-  // reprocessed so it starts storing one (its cache is otherwise valid and would
-  // not recompute); the commit-time reconciliation registers us as a user first.
-  const gboolean reprocess = !dt_iop_is_raster_mask_used(src, id);
-
   dt_masks_form_t *form = dt_masks_create(DT_MASKS_RASTER);
   dt_masks_point_raster_t *p = calloc(1, sizeof(dt_masks_point_raster_t));
   dt_strlcpy_to_fixed(p->source, src->op, sizeof(p->source));
@@ -18269,8 +18257,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
   dt_print(DT_DEBUG_MASKS, "[masks] add raster form to '%s' from '%s' id=%d", self->op,
            src->op, id);
 
-  // registers the form + adds it to the module's group (records masks history,
-  // which reprocesses -> commits -> reconciles the raster source registration)
   dt_masks_gui_form_save_creation(darktable.develop, self, form, NULL);
 
   // named by its type alone, the element shows its source's current name (see
@@ -18280,9 +18266,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
   dt_dev_add_masks_history_item(darktable.develop, self, TRUE);
 
   dt_masks_gui_build_list(self);
-  // full reprocess so the (possibly newly-used) source recomputes and stores its
-  // mask, and so this module's commit re-runs the source reconciliation
-  if(reprocess) dt_dev_reprocess_all(self->dev);
 }
 
 // ---- shortcut actions on "whatever is currently selected in the panel" -----

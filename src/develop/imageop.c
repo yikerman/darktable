@@ -400,13 +400,8 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
   module->suppress_mask = FALSE;
   module->enabled = module->default_enabled = FALSE; // all modules disabled by default.
   g_strlcpy(module->op, so->op, sizeof(module->op));
-  module->raster_mask.source.users = g_hash_table_new(NULL, NULL);
-  // recursive: the GUI asks whether a source's mask is used while holding its lock
-  dt_pthread_recursive_mutex_init(&module->raster_mask.source.users_lock);
-  module->raster_mask.source.masks =
+  module->raster_mask_names =
     g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
-  module->raster_mask.sink.source = NULL;
-  module->raster_mask.sink.id = INVALID_MASKID;
 
   // only reference cached results of dlopen:
   module->module = so->module;
@@ -2061,11 +2056,7 @@ void dt_iop_cleanup_module(dt_iop_module_t *module)
 
   free(module->histogram);
   module->histogram = NULL;
-  g_hash_table_destroy(module->raster_mask.source.users);
-  dt_pthread_mutex_destroy(&module->raster_mask.source.users_lock);
-  g_hash_table_destroy(module->raster_mask.source.masks);
-  module->raster_mask.source.users = NULL;
-  module->raster_mask.source.masks = NULL;
+  g_clear_pointer(&module->raster_mask_names, g_hash_table_destroy);
 }
 
 void dt_iop_unload_modules_so()
@@ -2092,7 +2083,7 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
     || (module->flags() & IOP_FLAGS_WRITE_RASTER))
   {
     gchar *modulename = dt_history_item_get_name(module);
-    if(g_hash_table_insert(module->raster_mask.source.masks, GINT_TO_POINTER(key), modulename))
+    if(g_hash_table_insert(module->raster_mask_names, GINT_TO_POINTER(key), modulename))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
         "raster mask advertised", NULL, module, DT_DEVICE_NONE, NULL, NULL);
@@ -2100,69 +2091,10 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
   }
   else
   {
-    if(g_hash_table_remove(module->raster_mask.source.masks, GINT_TO_POINTER(key)))
+    if(g_hash_table_remove(module->raster_mask_names, GINT_TO_POINTER(key)))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
         "NO raster mask support", NULL, module, DT_DEVICE_NONE, NULL, NULL);
-    }
-  }
-}
-
-/* register this module as a user of the source of every raster element of its
-   mask, and unregister it from the others, so that each source keeps its mask.
-   A module can hold several raster elements, each reading another source. The
-   raster sink of classic raster mode (blend_params.raster_mask_*) is left to
-   dt_iop_commit_blend_params. Runs at commit, so a reload needs no GUI.
-
-   raster_mask.source.users maps a consumer to one mask id, so a consumer can
-   read several sources but not two masks of one source (every element reads
-   BLEND_RASTER_ID). Rendering resolves its own references in the plan */
-static void _reconcile_raster_form_users(dt_iop_module_t *module,
-                                         const dt_develop_blend_params_t *bp)
-{
-  if(!module->dev) return;
-  dt_masks_form_t *grp =
-    dt_masks_get_from_id(module->dev, dt_develop_blend_mask_group_id(module, bp));
-
-  for(GList *iter = module->dev->iop; iter; iter = g_list_next(iter))
-  {
-    dt_iop_module_t *cand = iter->data;
-    if(cand == module) continue;
-    // leave the raster sink of classic raster mode alone
-    if((bp->mask_mode & DEVELOP_MASK_RASTER)
-       && dt_iop_module_is(cand, bp->raster_mask_source)
-       && cand->multi_priority == bp->raster_mask_instance)
-      continue;
-
-    // does a raster element of this module's mask read `cand`?
-    dt_mask_id_t want = INVALID_MASKID;
-    if(grp)
-    {
-      const dt_masks_point_raster_t *rp =
-        dt_masks_group_find_raster_of(module->dev->forms, grp, cand, NO_MASKID, TRUE);
-      if(rp) want = rp->id;
-    }
-
-    // `want` is a raster mask id, BLEND_RASTER_ID (0), not a form id: do not
-    // test it with dt_is_valid_maskid(), which rejects 0
-    if(want != INVALID_MASKID)
-    {
-      dt_iop_raster_users_lock(cand);
-      g_hash_table_insert(cand->raster_mask.source.users, module, GINT_TO_POINTER(want));
-      dt_iop_raster_users_unlock(cand);
-    }
-    else
-    {
-      dt_iop_raster_users_lock(cand);
-      const gboolean removed = g_hash_table_remove(cand->raster_mask.source.users, module);
-      dt_iop_raster_users_unlock(cand);
-      if(removed)
-        dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-                      "raster form unregister",
-                      NULL, module, DT_DEVICE_NONE, NULL, NULL,
-                      "from '%s%s' (grp=%s)",
-                      cand->op, dt_iop_get_instance_id(cand),
-                      grp ? "present" : "NULL");
     }
   }
 }
@@ -2192,81 +2124,6 @@ void dt_iop_commit_blend_params(dt_iop_module_t *module,
       dt_develop_blend_default_module_blend_colorspace(module);
   }
   dt_iop_advertise_rastermask(module, blendop_params->mask_mode);
-
-  // If we use default blending parameters or don't have a dev
-  // we don't manage raster mask users and set all stuff to defaults
-  if(blendop_params == module->default_blendop_params
-     || module->dev == NULL)
-  {
-    module->raster_mask.sink.source = NULL;
-    module->raster_mask.sink.id = INVALID_MASKID;
-    return;
-  }
-
-  // only a module in raster mode consumes the source it names; one that left
-  // raster mode keeps the name. Registered, it would be pruned on every run
-  // (dt_dev_pixelpipe_prune_stale_raster_users), and every commit would
-  // register it again
-  const gboolean raster_mode = blendop_params->mask_mode & DEVELOP_MASK_RASTER;
-  for(GList *iter = raster_mode ? module->dev->iop : NULL; iter; iter = g_list_next(iter))
-  {
-    dt_iop_module_t *candidate = iter->data;
-    if(dt_iop_module_is(candidate, blendop_params->raster_mask_source))
-    {
-      if(candidate->multi_priority == blendop_params->raster_mask_instance)
-      {
-        dt_iop_raster_users_lock(candidate);
-        const gboolean new = g_hash_table_insert(candidate->raster_mask.source.users,
-                            module,
-                            GINT_TO_POINTER(blendop_params->raster_mask_id));
-        dt_iop_raster_users_unlock(candidate);
-        module->raster_mask.sink.source = candidate;
-        module->raster_mask.sink.id = blendop_params->raster_mask_id;
-
-        // Only the genuinely-new case is interesting for the debug log: it's the
-        // one time this exact user/source pairing gets registered. Logging every
-        // "replaced" would just repeat on every commit for as long as the raster
-        // mask is in use.
-        if(new)
-          dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-                        "request raster mask",
-                        NULL,
-                        module,
-                        DT_DEVICE_NONE,
-                        NULL,
-                        NULL,
-                        "from '%s%s' new",
-                        candidate->op,
-                        dt_iop_get_instance_id(candidate));
-
-        // and the sources of the mask's raster elements
-        _reconcile_raster_form_users(module, blendop_params);
-        return;
-      }
-    }
-  }
-
-  /* We don't use a raster mask as source so we will remove this
-     module as a user from the hash table and set sink source and id
-     to default == 'nothing'
-  */
-  dt_iop_module_t *sink_source = module->raster_mask.sink.source;
-  if(sink_source)
-  {
-    dt_iop_raster_users_lock(sink_source);
-    if(g_hash_table_remove(sink_source->raster_mask.source.users, module))
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-                  "clear as raster user",
-                  NULL, module, DT_DEVICE_NONE, NULL, NULL, "from '%s%s'",
-                  sink_source->op, dt_iop_get_instance_id(sink_source));
-    dt_iop_raster_users_unlock(sink_source);
-  }
-  module->raster_mask.sink.source = NULL;
-  module->raster_mask.sink.id = INVALID_MASKID;
-
-  // the sources of the mask's raster elements: a flexi mask gets here, as it
-  // has no raster sink
-  _reconcile_raster_form_users(module, blendop_params);
 }
 
 gboolean _iop_validate_params(dt_introspection_field_t *field,
@@ -2476,8 +2333,6 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     piece->enabled && module->flags() & IOP_FLAGS_SUPPORTS_BLENDING &&
     (blendop_params->mask_mode != DEVELOP_MASK_DISABLED || dt_dev_gui_module() == module);
 
-  dt_iop_commit_blend_params(module, blendop_params);
-
 #ifdef HAVE_OPENCL
   // assume process_cl is ready, commit_params can overwrite this.
   if(module->process_cl)
@@ -2521,18 +2376,11 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     {
       phash = dt_hash(phash, blendop_params, sizeof(dt_develop_blend_params_t));
 
-      dt_masks_form_t *grp = dt_masks_get_from_id(darktable.develop, blendop_params->mask_id);
-      if(grp)
-      {
-        phash = dt_masks_group_hash(phash, grp);
-      }
-      // a NO_MASKS module's blend mask, apart from its own shapes above
-      dt_masks_form_t *blend_grp =
-        dt_masks_get_from_id(darktable.develop, blendop_params->blend_mask_id);
-      if(blend_grp)
-      {
-        phash = dt_masks_group_hash(phash, blend_grp);
-      }
+      GList *const forms = module->dev->forms;
+      dt_masks_form_t *const group = dt_masks_get_from_id_ext(forms, blendop_params->mask_id);
+      if(group) phash = dt_masks_group_hash_ext(phash, group, forms);
+      dt_masks_form_t *const blend = dt_masks_get_from_id_ext(forms, blendop_params->blend_mask_id);
+      if(blend) phash = dt_masks_group_hash_ext(phash, blend, forms);
 
       // previewing a refinement as off changes the render but no parameter, so
       // it enters the hash, from the snapshot above, not from blend_data
@@ -3395,11 +3243,15 @@ static gboolean _mask_indicator_tooltip(GtkWidget *treeview,
   g_hash_table_destroy(c.params);
 
   gchar *part2 = NULL;
-  if(raster && module->raster_mask.sink.source)
+  const dt_develop_blend_params_t *const bp = module->blend_params;
+  dt_iop_module_t *const producer = raster
+    ? dt_iop_get_module_by_op_priority(module->dev->iop, bp->raster_mask_source, bp->raster_mask_instance)
+    : NULL;
+  if(producer)
   {
     // the name is markup and the tooltip plain text: unescaped, a "&" in an
     // instance name would read "&amp;"
-    gchar *markup = dt_history_item_get_name(module->raster_mask.sink.source);
+    gchar *markup = dt_history_item_get_name(producer);
     gchar *source = NULL;
     if(!pango_parse_markup(markup, -1, 0, NULL, &source, NULL, NULL))
       source = g_strdup(markup);
@@ -4160,29 +4012,43 @@ void dt_iop_gui_set_state(dt_iop_module_t *module, dt_iop_module_state_t state)
   dt_iop_so_gui_set_state(module->so, state);
 }
 
+static void _renumber_raster(const dt_iop_module_t *source, const int priority,
+                             dt_develop_blend_params_t *bp)
+{
+  if(bp && bp->raster_mask_instance == source->multi_priority
+     && dt_iop_module_is(source, bp->raster_mask_source))
+    bp->raster_mask_instance = priority;
+}
+
+static void _renumber_forms(const dt_iop_module_t *source, const int priority, GList *forms)
+{
+  for(GList *n = forms; n; n = n->next)
+  {
+    const dt_masks_form_t *const form = n->data;
+    if(!(form->type & DT_MASKS_RASTER) || !form->points) continue;
+    dt_masks_point_raster_t *const ref = form->points->data;
+    if(ref->instance == source->multi_priority && dt_iop_module_is(source, ref->source))
+      ref->instance = priority;
+  }
+}
+
 void dt_iop_update_multi_priority(dt_iop_module_t *module, const int new_priority)
 {
-  GHashTableIter iter;
-  gpointer key, value;
-
-  dt_iop_raster_users_lock(module);
-  g_hash_table_iter_init(&iter, module->raster_mask.source.users);
-  while(g_hash_table_iter_next(&iter, &key, &value))
+  dt_develop_t *const dev = module->dev;
+  // a new instance receives its initial number before insertion. Its
+  // temporary zero still belongs to the existing base instance
+  if(g_list_find(dev->iop, module))
   {
-    dt_iop_module_t *sink_module = (dt_iop_module_t *)key;
-
-    sink_module->blend_params->raster_mask_instance = new_priority;
-
-    // also fix history entries
-    for(GList *hiter = module->dev->history; hiter; hiter = g_list_next(hiter))
+    for(GList *n = dev->iop; n; n = n->next)
+      _renumber_raster(module, new_priority, ((dt_iop_module_t *)n->data)->blend_params);
+    _renumber_forms(module, new_priority, dev->forms);
+    for(GList *n = dev->history; n; n = n->next)
     {
-      dt_dev_history_item_t *hist = hiter->data;
-      if(hist->module == sink_module)
-        hist->blend_params->raster_mask_instance = new_priority;
+      dt_dev_history_item_t *const item = n->data;
+      _renumber_raster(module, new_priority, item->blend_params);
+      _renumber_forms(module, new_priority, item->forms);
     }
   }
-  dt_iop_raster_users_unlock(module);
-
   module->multi_priority = new_priority;
 }
 
@@ -4208,20 +4074,6 @@ void dt_iop_update_multi_name(dt_iop_module_t *module,
   }
 
   g_free(l_name);
-}
-
-gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask_id_t id)
-{
-  GHashTableIter iter;
-  gpointer key, value;
-
-  gboolean used = FALSE;
-  dt_iop_raster_users_lock(module);
-  g_hash_table_iter_init(&iter, module->raster_mask.source.users);
-  while(!used && g_hash_table_iter_next(&iter, &key, &value))
-    used = GPOINTER_TO_INT(value) == id;
-  dt_iop_raster_users_unlock(module);
-  return used;
 }
 
 gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id)

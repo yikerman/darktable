@@ -1762,9 +1762,7 @@ void dt_dev_add_masks_history_item(dt_develop_t *dev,
   gboolean need_header_update = FALSE;
   if(dev->gui_attached)
   {
-    // auto-label under history_mutex so pixelpipe replay cannot overwrite
-    // module->blend_params concurrently, and refresh the GTK header after
-    // unlocking so GUI work does not run under the lock
+    // refresh the GTK header after unlocking so GUI work stays outside the lock
     if(module)
       need_header_update = _dev_auto_module_label_locked(dev, module);
 

@@ -409,7 +409,7 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
         TIFFSetField(tif, TIFFTAG_SUBFILETYPE, FILETYPE_PAGE);
         TIFFSetField(tif, TIFFTAG_PAGENUMBER, page, n_pages);
 
-        const char *pagename = g_hash_table_lookup(piece->module->raster_mask.source.masks, key);
+        const char *pagename = g_hash_table_lookup(piece->module->raster_mask_names, key);
         if(pagename)
           TIFFSetField(tif, TIFFTAG_PAGENAME, pagename);
         else

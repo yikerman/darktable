@@ -186,6 +186,19 @@ static void _sequence(dt_dev_pixelpipe_t *pipe, const dt_mask_id_t group)
   assert_memory_equal(warm, dt_frame_pixels(pipe->frame), sizeof(warm));
 }
 
+static void _isolated_commit(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  exposure->blend_params->opacity = 37.f;
+  const dt_develop_blend_params_t gui = *exposure->blend_params;
+  _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  const dt_develop_blend_params_t *const committed = sink->blendop_data;
+  assert_float_equal(committed->opacity, 100.f, 0.f);
+  assert_float_equal(exposure->blend_params->opacity, 37.f, 0.f);
+  assert_memory_equal(exposure->blend_params, &gui, sizeof(gui));
+}
+
 static void _classic(void **state)
 {
   _sequence(*state, NO_MASKID);
@@ -366,6 +379,7 @@ static void _export(void **state)
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_isolated_commit),
     cmocka_unit_test(_classic),
     cmocka_unit_test(_flexi),
     cmocka_unit_test(_pan),
