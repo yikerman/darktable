@@ -2157,6 +2157,8 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
   {
     dt_dev_pixelpipe_iop_t *const piece = it->data;
     g_slist_free(piece->plan.raster_ids);
+    // the previous frame may keep an analysis for GTK until this attempt
+    if(pipe->nocache) piece->analysis_hash = DT_INVALID_HASH;
     piece->plan = (dt_dev_pixelpipe_plan_t){ .active = !_skip_piece_on_tags(piece), .previous = last };
     if(!piece->plan.active) continue;
     last = piece;
@@ -2464,7 +2466,8 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
     _clear_piece_mask_caches(p);
-    if(discard || pipe->nocache) p->histogram_hash = p->analysis_hash = DT_INVALID_HASH;
+    if(discard || pipe->nocache) p->histogram_hash = DT_INVALID_HASH;
+    if(discard) p->analysis_hash = DT_INVALID_HASH;
     if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
       _discard_rasters(p);
   }

@@ -24,6 +24,7 @@
 
 #include "catalog_fixture.h"
 #include "develop/blend.h"
+#include "develop/imageop_math.h"
 #include "common/iop_profile.h"
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
@@ -38,6 +39,7 @@ static dt_dev_pixelpipe_t pipe_data;
 static dt_iop_module_t *module;
 static gboolean gpu;
 static int gpu_runs;
+static gboolean cancel;
 
 enum { W = 128, H = 96 };
 static float pixels[W * H * 4] DT_ALIGNED_ARRAY;
@@ -49,6 +51,7 @@ static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
   if(err == CL_SUCCESS) gpu_runs++;
+  if(cancel) dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
   return err;
 }
 #endif
@@ -264,6 +267,62 @@ static void _reconstruct(void **state)
   assert_float_equal(reference[patch+1], 0.f, 0.f);
 }
 
+static void _cancel_highlights(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                               const void *in, void *out, const dt_iop_roi_t *roi_in,
+                               const dt_iop_roi_t *roi_out)
+{
+  self->so->process_plain(self, piece, in, out, roi_in, roi_out);
+  dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
+}
+
+static void _bayer_highlights(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.flags = DT_IMAGE_RAW;
+  _load(pipe, "highlights");
+  const uint32_t filters = 0x94949494u;
+  pipe->image.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW, .filters = filters,
+    .processed_maximum = { 1.f, 1.f, 1.f, 1.f }
+  };
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  *(int *)module->get_p(module->default_params, "mode") = 5; // inpaint opposed
+  *(float *)module->get_p(module->default_params, "clip") = 1.f;
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  for(int i = 0; i < W * H; i++) pixels[i] = .5f;
+  _render(pipe, 0, 0, W, H);
+  assert_int_not_equal(piece->analysis_hash, DT_INVALID_HASH);
+
+  // replace pixels under the same source key. All clipped sites lie in
+  // the two columns left over when dividing the sensor into 3x3 cells
+  for(int y = 0; y < H; y++)
+    for(int x = 0; x < W; x++)
+      pixels[y * W + x] = FC(y, x, filters) == 1 ? .85f : .25f;
+  for(int y = 7; y < H - 2; y += 6)
+  {
+    for(int dy = -1; dy <= 1; dy++)
+      for(int x = W - 3; x <= W - 2; x++)
+        pixels[(y + dy) * W + x] = .91f;
+    pixels[y * W + W - 2] = 1.01f;
+  }
+  const int edge = 7 * W + W - 2;
+  assert_float_equal(_render(pipe, 0, 0, W, H)[edge], 1.48232f, 1e-5f);
+  for(int i = 0; i < W * H; i++) pixels[i] = .5f;
+  assert_float_equal(_render(pipe, 0, 0, W, H)[edge], .5f, 0.f);
+
+  // an interrupted calculation cannot supply the first-open clipping decision
+  cancel = TRUE;
+  module->process_plain = _cancel_highlights;
+  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f, DT_DEVICE_NONE);
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  module->process_plain = module->so->process_plain;
+  cancel = FALSE;
+  assert_true(stopped);
+  assert_int_equal(piece->analysis_hash, DT_INVALID_HASH);
+  assert_false(pipe->plan_complete);
+}
+
 static void _linear_highlights(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -310,6 +369,7 @@ int main(int argc, char *argv[])
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),

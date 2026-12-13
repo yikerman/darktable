@@ -201,6 +201,16 @@ even while the visible rectangle stays the same. The domain therefore
 enters the operation's key and every dependent result. Mask propagation
 uses the same window. Independent tiles cannot supply this domain.
 
+Inpaint opposed uses a fixed sensor domain. The clipping mask covers
+every photosite, including partial cells along the right and bottom
+edges. The rendering piece owns the chroma estimate and clipping
+decision. For linear RAW files the reconstruction writes a window
+directly at unit scale. Downsampling needs the reconstructed image.
+The first-open auto-disable check on GTK reads a result only from
+the current image's accepted full pipe. A canceled attempt or mask
+visualization discards that result. In two-slot mode the result stays
+readable for GTK until the next attempt, which recomputes it.
+
 Drago computes its maximum luminance on the current pipe. The peak
 depends on the input and sampling domain, so a new bias or target can
 reuse it. Both the tone curve and the optional bilateral detail pass

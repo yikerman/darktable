@@ -461,7 +461,7 @@ static void _process_segmentation(dt_dev_pixelpipe_iop_t *piece,
                                   float *const output,
                                   const dt_iop_roi_t *const roi_in,
                                   const dt_iop_roi_t *const roi_out,
-                                  dt_iop_highlights_data_t *d,
+                                  const dt_iop_highlights_params_t *d,
                                   const int vmode,
                                   float *tmpout)
 {

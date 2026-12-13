@@ -358,7 +358,7 @@ static float _calc_refavg(read_only image2d_t in,
                           int col,
                           int maxrow,
                           int maxcol,
-                          global const float *correction)
+                          const float4 correction)
 {
   float mean[3] = { 0.0f, 0.0f, 0.0f };
   int cnt[3]  = { 0, 0, 0 };
@@ -391,7 +391,7 @@ kernel void highlights_initmask(read_only image2d_t in,
                                 const int iheight,
                                 const unsigned int filters,
                                 global const unsigned char (*const xtrans)[6],
-                                global const float *clips)
+                                const float4 clips)
 {
   const int mcol = get_global_id(0);
   const int mrow = get_global_id(1);
@@ -399,23 +399,16 @@ kernel void highlights_initmask(read_only image2d_t in,
   if(mcol >= mwidth || mrow >= mheight)
     return;
 
-  int mdx = mad24(mrow, mwidth, mcol);
+  const int mdx = mad24(mrow, mwidth, mcol);
+  const int rowend = mrow == mheight - 1 ? iheight : 3 * (mrow + 1);
+  const int colend = mcol == mwidth - 1 ? iwidth : 3 * (mcol + 1);
   char mbuff[3] = { 0, 0, 0 };
-  int irow = 3*mrow;
-  int icol = 3*mcol;
-
-  for(int y = irow; y < irow + 3; y++)
-  {
-    for(int x = icol; x < icol + 3; x++)
+  for(int y = 3 * mrow; y < rowend; y++)
+    for(int x = 3 * mcol; x < colend; x++)
     {
-      if(y < iheight && x < iwidth)
-      {
-        int color = fcol(y, x, filters, xtrans);
-        float val = Areadsingle(in, x, y);
-        mbuff[color] += (val >= clips[color]) ? 1 : 0;
-      }
+      const int c = fcol(y, x, filters, xtrans);
+      mbuff[c] |= Areadsingle(in, x, y) >= clips[c];
     }
-  }
 
   for(int c = 0; c < 3; c++)
     inmask[c*msize + mdx] = mbuff[c] ? 1 : 0;
@@ -470,9 +463,9 @@ kernel void highlights_opposed(read_only image2d_t in,
                                const int dy,
                                const unsigned int filters,
                                global const unsigned char (*const xtrans)[6],
-                               global const float *clips,
-                               global const float *chroma,
-                               global const float *correction)
+                               const float4 clips,
+                               const float4 chroma,
+                               const float4 correction)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
