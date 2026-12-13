@@ -121,6 +121,10 @@ static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
       if(module->default_blendop_params->mask_mode == DEVELOP_MASK_DISABLED)
         assert_float_equal(window[dst+3], pixels[src+3], 0.f);
     }
+
+  const float *const point = _render(pipe, x, y, 1, 1);
+  for_four_channels(c)
+    assert_float_equal(point[c], reference[4 * (y * W + x) + c], tolerance);
 }
 
 static void _drago(void **state)
@@ -210,6 +214,27 @@ static void _downstream_crop(void **state)
   assert_float_equal(value[1], fresh, 0.f);
 }
 
+static void _haze(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "hazeremoval");
+  for(int i = 0; i < W * H; i++)
+  {
+    const float f = (i % W < 24 ? .8f : .2f) + .001f * (i % 113);
+    pixels[4*i] = f;
+    pixels[4*i+1] = f * .75f;
+    pixels[4*i+2] = f * .5f;
+    pixels[4*i+3] = .625f;
+  }
+  _compare(pipe, 1e-6f);
+  assert_float_equal(reference[4*(23*W+37)], .211311f, 1e-4f);
+
+  // older histories use a different quantile algorithm
+  *(gboolean *)module->get_p(module->default_params, "compatibility_mode") = TRUE;
+  *(gboolean *)module->get_p(module->default_params, "adaptive") = FALSE;
+  _compare(pipe, 1e-6f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -217,7 +242,8 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
-    cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown)
+    cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_haze, _setup, _teardown)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
   dt_test_catalog_teardown(NULL);

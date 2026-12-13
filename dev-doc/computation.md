@@ -207,6 +207,13 @@ reuse it. Both the tone curve and the optional bilateral detail pass
 address the input relative to the requested window. The GUI can be
 absent, as in the [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
 
+Haze removal keys atmospheric light and maximum distance on the input,
+dark channel radius and quantile algorithm. Both estimates survive a
+strength edit. The CPU reuses the two temporary planes used for the
+quantiles as transition maps. The compatibility path estimates ambient
+light on the host. A failed OpenCL analysis propagates its error to the
+normal retry path.
+
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
 It uses the offset of the requested rectangle for both CPU and OpenCL

@@ -1728,82 +1728,47 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     ? pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH
     : FALSE;
 
-  if(!fitting && _piece_may_tile(piece))
-  {
-    dt_print_pipe(DT_DEBUG_PIPE,
-                  bcaching ? "from blend cache tile" : "process tiles",
-                  pipe, module, DT_DEVICE_CPU, roi_in, roi_out, "%s%s%s",
-                  dt_iop_colorspace_to_name(cst_to),
-                  cst_to != cst_out ? " -> " : "",
-                  cst_to != cst_out ? dt_iop_colorspace_to_name(cst_out) : "");
+  const gboolean tiled = !fitting && _piece_may_tile(piece);
+  dt_print_pipe(DT_DEBUG_PIPE, bcaching ? "from blend cache" : tiled ? "process tiles" : "process",
+                pipe, module, DT_DEVICE_CPU, roi_in, roi_out, "%s%s%s%s %zuMB",
+                dt_iop_colorspace_to_name(cst_to), cst_to != cst_out ? " -> " : "",
+                cst_to != cst_out ? dt_iop_colorspace_to_name(cst_out) : "",
+                fitting || tiled ? "" : " Warning: processed without tiling even if memory requirements are not met",
+                (size_t)(tiling->factor * (m_width * m_height * m_bpp) + tiling->overhead) / DT_MEGA);
 
-    if(bcaching)
-    {
-      dt_iop_image_copy(*output, pipe->bcache_data, nfloats);
-    }
-    else
-    {
-      module->process_tiling(module, piece, tmp, *output, roi_in, roi_out, in_bpp);
-      if(want_bcache)
-      {
-        if(dt_pipe_no_mask_display(pipe))
-        {
-          float *cache = _get_fast_blendcache(nfloats, phash, pipe);
-          if(cache) dt_iop_image_copy(cache, *output, nfloats);
-        }
-        else
-          pipe->bcache_hash = DT_INVALID_HASH;
-      }
-    }
-    *pixelpipe_flow |= (PIXELPIPE_FLOW_PROCESSED_ON_CPU
-                        | PIXELPIPE_FLOW_PROCESSED_WITH_TILING);
-    *pixelpipe_flow &= ~(PIXELPIPE_FLOW_PROCESSED_ON_GPU);
-  }
+  piece->process_failed = FALSE;
+  if(bcaching)
+    dt_iop_image_copy(*output, pipe->bcache_data, nfloats);
+  else if(tiled)
+    module->process_tiling(module, piece, tmp, *output, roi_in, roi_out, in_bpp);
   else
   {
-    dt_print_pipe(DT_DEBUG_PIPE,
-       bcaching ? "from blend cache" : "process",
-       pipe, module, DT_DEVICE_CPU, roi_in, roi_out, "%s%s%s%s %zuMB",
-       dt_iop_colorspace_to_name(cst_to),
-       cst_to != cst_out ? " -> " : "",
-       cst_to != cst_out ? dt_iop_colorspace_to_name(cst_out) : "",
-       (fitting)
-       ? ""
-       : " Warning: processed without tiling even if memory requirements are not met",
-       (size_t)(tiling->factor * (m_width * m_height * m_bpp) + tiling->overhead) / DT_MEGA);
+    if(darktable.bench_module && _is_debug_pipe(pipe) && dt_str_commasubstring(darktable.bench_module, module->op))
+      _cpu_benchmark(pipe, module, piece, tmp, *output, roi_out, roi_in);
 
-    if(bcaching)
-    {
-      dt_iop_image_copy(*output, pipe->bcache_data, nfloats);
-    }
-    else
-    {
-      if(darktable.bench_module && _is_debug_pipe(pipe) && dt_str_commasubstring(darktable.bench_module, module->op))
-        _cpu_benchmark(pipe, module, piece, tmp, *output, roi_out, roi_in);
-
-      module->process(module, piece, tmp, *output, roi_in, roi_out);
-      if(want_bcache)
-      {
-        if(dt_pipe_no_mask_display(pipe))
-        {
-          float *cache = _get_fast_blendcache(nfloats, phash, pipe);
-          if(cache) dt_iop_image_copy(cache, *output, nfloats);
-        }
-        else
-          pipe->bcache_hash = DT_INVALID_HASH;
-      }
-    }
-
-    *pixelpipe_flow |= (PIXELPIPE_FLOW_PROCESSED_ON_CPU);
-    *pixelpipe_flow &= ~(PIXELPIPE_FLOW_PROCESSED_ON_GPU
-                         | PIXELPIPE_FLOW_PROCESSED_WITH_TILING);
+    module->process(module, piece, tmp, *output, roi_in, roi_out);
   }
 
-  if(_module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
+  if(piece->process_failed || _module_pipe_stop(pipe, module, *output) != DT_DEV_PIXELPIPE_STOP_NO)
   {
     if(input != tmp) dt_free_align(tmp);
     return TRUE;
   }
+
+  if(want_bcache && !bcaching)
+  {
+    if(dt_pipe_no_mask_display(pipe))
+    {
+      float *cache = _get_fast_blendcache(nfloats, phash, pipe);
+      if(cache) dt_iop_image_copy(cache, *output, nfloats);
+    }
+    else
+      pipe->bcache_hash = DT_INVALID_HASH;
+  }
+
+  *pixelpipe_flow &= ~(PIXELPIPE_FLOW_PROCESSED_ON_GPU | PIXELPIPE_FLOW_PROCESSED_WITH_TILING);
+  *pixelpipe_flow |= PIXELPIPE_FLOW_PROCESSED_ON_CPU;
+  if(tiled) *pixelpipe_flow |= PIXELPIPE_FLOW_PROCESSED_WITH_TILING;
 
   if(pfm_dump)
   {
