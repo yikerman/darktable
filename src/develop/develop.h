@@ -160,21 +160,12 @@ typedef struct dt_dev_viewport_t
   struct dt_develop_t *dev;
 } dt_dev_viewport_t;
 
-/* white balance and chromatic adaptation state, shared by all pipes of a dev
-   - temperature, adaptation: pipe threads set them
-   - as_shot: only temperature reads it, in its GUI and in commit_params()
-   - wb: what temperature's commit_params() last wrote, in any pipe. processing code reads
-     pipe->wb instead. GUI code calls dt_dev_get_gui_wb(). the exceptions are
-     temperature.c commit_params() and channelmixerrgb.c reload_defaults(), see their
-     comments.
-*/
+// camera references from temperature's most recent image default load
 typedef struct dt_dev_chroma_t
 {
-  struct dt_iop_module_t *temperature;  // always available for GUI reports
-  struct dt_iop_module_t *adaptation;   // set if one module is processing this without blending
-
+  dt_imgid_t imgid;
   double as_shot[4];
-  dt_dev_wb_t wb;
+  double D65coeffs[4];
 } dt_dev_chroma_t;
 
 // where a channelmixerrgb instance gets the illuminant for chromatic adaptation.
@@ -596,7 +587,7 @@ gboolean dt_dev_cat_is_active(dt_develop_t *dev);
 gboolean dt_dev_cat_overrides_wb(dt_develop_t *dev);
 
 /** the WB that temperature's current params give, as its commit_params()
-    would publish it; dev->chroma.wb if no temperature instance answers.
+    would publish it, or neutral before the image references are available.
     GTK main thread only: the accessor reads params. */
 void dt_dev_get_gui_wb(dt_develop_t *dev, dt_dev_wb_t *wb);
 
@@ -743,7 +734,6 @@ struct dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
 
 gboolean dt_dev_equal_chroma(const float *f, const double *d);
 void dt_dev_reset_chroma(dt_develop_t *dev);
-void dt_dev_init_chroma(dt_develop_t *dev);
 void dt_dev_clear_chroma_troubles(dt_develop_t *dev);
 static inline struct dt_iop_module_t *dt_dev_gui_module(void)
 {

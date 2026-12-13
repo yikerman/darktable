@@ -2046,14 +2046,6 @@ void dt_iop_cleanup_module(dt_iop_module_t *module)
      && darktable.lib->proxy.colorpicker.picker_proxy->module == module)
     darktable.lib->proxy.colorpicker.picker_proxy = NULL;
 
-  // nor the chroma cache: dt_dev_reset_chroma dereferences both pointers, and
-  // try_enter (darkroom.c) calls it on every darkroom entry
-  if(module->dev)
-  {
-    if(module->dev->chroma.temperature == module) module->dev->chroma.temperature = NULL;
-    if(module->dev->chroma.adaptation == module)  module->dev->chroma.adaptation = NULL;
-  }
-
   free(module->histogram);
   module->histogram = NULL;
   g_clear_pointer(&module->raster_mask_names, g_hash_table_destroy);

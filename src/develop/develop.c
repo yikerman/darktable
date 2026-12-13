@@ -143,7 +143,7 @@ void dt_dev_init(dt_develop_t *dev,
 
   dev->proxy.exposure.module = NULL;
 
-  dt_dev_init_chroma(dev);
+  dt_dev_reset_chroma(dev);
 
   dev->late_scaling.enabled = FALSE;
 
@@ -211,7 +211,6 @@ void dt_dev_cleanup(dt_develop_t *dev)
 {
   if(!dev) return;
   // image_cache does not have to be unref'd, this is done outside develop module.
-  dt_dev_init_chroma(dev);
 
   if(dev->full.pipe)
   {
@@ -520,9 +519,7 @@ static void _pin_image(dt_develop_t *dev)
   pinned_dev->history_last_module = _find_cloned_module(pinned_dev, dev->history_last_module);
   pinned_dev->iop_order_version  = dev->iop_order_version;
   pinned_dev->iop_order_list     = dt_ioppr_iop_order_copy_deep(dev->iop_order_list);
-  memcpy(&pinned_dev->chroma, &dev->chroma, sizeof(dt_dev_chroma_t));
-  pinned_dev->chroma.temperature = _find_cloned_module(pinned_dev, dev->chroma.temperature);
-  pinned_dev->chroma.adaptation  = _find_cloned_module(pinned_dev, dev->chroma.adaptation);
+  pinned_dev->chroma = dev->chroma;
   dt_pthread_mutex_unlock(&darktable.dev_threadsafe);
 
   dt_unlock_image(imgid);
@@ -2533,9 +2530,7 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
 
     dt_print(DT_DEBUG_PARAMS, "[dt_dev_read_history_ext] temporary history deleted");
 
-    // reset shared WB state so _dt_dev_load_pipeline_defaults() below
-    // computes correct defaults for all modules (defaults of temperature
-    // must be propagated to channelmixerrgb)
+    // the reverse defaults walk reaches color calibration before white balance
     dt_dev_reset_chroma(dev);
 
     // Make sure all modules default params are loaded to init
@@ -3921,41 +3916,16 @@ gboolean dt_dev_cat_overrides_wb(dt_develop_t *dev)
   return _cat_source(dev) == DT_DEV_CAT_OWN_ILLUMINANT;
 }
 
-static const dt_iop_module_t *_find_temperature(dt_develop_t *dev)
-{
-  for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
-  {
-    const dt_iop_module_t *mod = modules->data;
-
-    if(dt_iop_module_is(mod, "temperature"))
-      return mod;
-  }
-
-  return NULL;
-}
-
 void dt_dev_get_gui_wb(dt_develop_t *dev, dt_dev_wb_t *wb)
 {
-  if(!dev)
-  {
-    dt_dev_wb_set_neutral(wb);
-    return;
-  }
-
-  // only temperature's gui_init() sets the proxy, only on darktable.develop,
-  // and nothing clears it: other devs, and darktable-cli, keep it NULL. The
-  // throw-away instance from _init_module_so() sets it at startup, so a set
-  // proxy does not mean a live instance: look one up in dev->iop
-  const dt_iop_module_t *temperature = dev->proxy.gui_wb ? _find_temperature(dev) : NULL;
-
+  // the proxy can outlive the instance which installed it
+  const dt_iop_module_t *const temperature =
+    dev && dev->proxy.gui_wb && dev->chroma.imgid == dev->image_storage.id
+      ? dt_iop_get_module_by_op_priority(dev->iop, "temperature", -1) : NULL;
   if(temperature)
-  {
     dev->proxy.gui_wb(temperature, wb);
-  }
   else
-  {
-    memcpy(wb, &dev->chroma.wb, sizeof(dt_dev_wb_t));
-  }
+    dt_dev_wb_set_neutral(wb);
 }
 
 void dt_dev_modulegroups_set(dt_develop_t *dev,
@@ -4502,46 +4472,25 @@ gboolean dt_dev_equal_chroma(const float *f, const double *d)
       && feqf(f[2], (float)d[2], 0.00001f);
 }
 
-// dev->chroma.temperature/adaptation are raw module pointers that nothing owns.
-// dt_iop_cleanup_module clears the one it frees, but the cache is written from
-// too many places to rely on that alone: a module missing from dev->iop has
-// been freed, whatever freed it, and must not be dereferenced
-static gboolean _chroma_module_alive(const dt_develop_t *dev,
-                                     const dt_iop_module_t *const module)
-{
-  if(!module) return FALSE;
-  for(const GList *m = dev->iop; m; m = g_list_next(m))
-    if(m->data == module) return TRUE;
-
-  // loud on purpose: some write site left a dangling module in the cache
-  dt_print(DT_DEBUG_ALWAYS,
-           "[chroma] stale module %p in dev->chroma (not in dev->iop) -- ignored",
-           (const void *)module);
-  return FALSE;
-}
-
 void dt_dev_clear_chroma_troubles(dt_develop_t *dev)
 {
-  if(!dev->gui_attached)
-    return;
-
-  dt_dev_chroma_t *chr = &dev->chroma;
-  if(_chroma_module_alive(dev, chr->temperature))
-    dt_iop_clear_module_trouble_message(chr->temperature);
-  if(_chroma_module_alive(dev, chr->adaptation))
-    dt_iop_clear_module_trouble_message(chr->adaptation);
+  if(!dev->gui_attached) return;
+  for(GList *n = dev->iop; n; n = n->next)
+  {
+    dt_iop_module_t *const module = n->data;
+    if(dt_iop_module_is(module, "temperature") || dt_iop_module_is(module, "channelmixerrgb"))
+      dt_iop_clear_module_trouble_message(module);
+  }
 }
 
 void dt_dev_reset_chroma(dt_develop_t *dev)
 {
-  if(!dev)
-    return;
   dt_dev_clear_chroma_troubles(dev);
-  dt_dev_chroma_t *chr = &dev->chroma;
-  chr->adaptation = NULL;
-  chr->temperature = NULL;
-  for_four_channels(c)
-    chr->wb.coeffs[c] = 1.0f;
+  dev->chroma = (dt_dev_chroma_t){
+    .imgid = NO_IMGID,
+    .as_shot = { 1., 1., 1., 1. },
+    .D65coeffs = { 1., 1., 1., 1. }
+  };
 }
 
 void dt_dev_wb_set_neutral(dt_dev_wb_t *wb)
@@ -4553,15 +4502,6 @@ void dt_dev_wb_set_neutral(dt_dev_wb_t *wb)
     wb->coeffs[c] = 1.0f;
     wb->D65coeffs[c] = 1.0;
   }
-}
-
-void dt_dev_init_chroma(dt_develop_t *dev)
-{
-  dt_dev_reset_chroma(dev);
-  dt_dev_chroma_t *chr = &dev->chroma;
-  dt_dev_wb_set_neutral(&chr->wb);
-  for_four_channels(c)
-    chr->as_shot[c] = 1.0;
 }
 
 // clang-format off
