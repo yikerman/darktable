@@ -313,6 +313,7 @@ typedef struct dt_dev_pixelpipe_t
   dt_dev_pixelpipe_status_t status;
   gboolean loading;
   gboolean input_changed;
+  int plan_device; // persists after the executor releases the OpenCL device
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either

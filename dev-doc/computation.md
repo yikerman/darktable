@@ -35,6 +35,15 @@ and result at each step. There is no shared positional cursor on the IOP
 instance. Another pipe can choose a different chain. Late device failure
 discards unpublished work and replans from the synchronized pieces.
 
+The plan captures its selected device for the lifetime of the result.
+Regional cache keys distinguish the CPU from each OpenCL device. For
+example, background OpenCL initialization can finish after a CPU preview.
+The next preview must compute the GPU result before it can reuse it.
+Releasing the device leaves the completed frame's identity intact. A
+query without a region still describes the same edit across devices.
+This distinction covers whole attempts. A CPU operation inside an OpenCL
+attempt still belongs to that attempt.
+
 The first operation using resolved inputs is exposure.
 
 ```text
