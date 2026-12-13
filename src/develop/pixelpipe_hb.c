@@ -738,119 +738,6 @@ static void _dev_pixelpipe_synch(dt_dev_pixelpipe_t *pipe,
   }
 }
 
-/* does the consumer's mask hold a raster element reading `source`?
-
-   A raster element is a group member, not the module's raster sink: it leaves
-   blend_params.raster_mask_* alone, and its mask_mode is flexi, never RASTER.
-   Without this test a live consumer would be pruned, and the source would stop
-   keeping its mask.
-
-   `mask_id` comes from the consumer's piece->blendop_data, right in every
-   pipe, but the forms from dev->forms, not pipe->forms: the pipe's copy is
-   refreshed later, in dt_dev_pixelpipe_process(), and is the previous run's
-   here. dev->forms is right in the export pipe too, unlike module->enabled and
-   module->blend_params, which follow the darkroom and must not be read here */
-static gboolean _raster_form_consumes(dt_develop_t *dev,
-                                      const dt_mask_id_t mask_id,
-                                      const dt_iop_module_t *source)
-{
-  if(!dev || !dt_is_valid_maskid(mask_id)) return FALSE;
-  const dt_masks_form_t *grp = dt_masks_get_from_id(dev, mask_id);
-  return dt_masks_group_find_raster_of(dev->forms, grp, source, NO_MASKID, TRUE) != NULL;
-}
-
-/** remove stale entries (deleted, disabled or de-synced consumers) from a
-    raster mask source's users table, so it doesn't keep
-    publishing/invalidating forever */
-void dt_dev_pixelpipe_prune_stale_raster_users(dt_dev_pixelpipe_t *pipe,
-                                               dt_iop_module_t *module)
-{
-  GHashTable *users = module->raster_mask.source.users;
-  if(!module->dev || !users)
-    return;
-  dt_iop_raster_users_lock(module);
-  if(g_hash_table_size(users) == 0)
-  {
-    dt_iop_raster_users_unlock(module);
-    return;
-  }
-
-  /* Phantom users (deleted or de-synced consumers) keep the source republishing
-     -- and invalidating downstream -- every run. Judge each consumer from its
-     node in THIS pipe, never from module->enabled/blend_params: those track the
-     darkroom UI and are stale in the export pipe, where the piece is authoritative
-     (dropped a live export consumer's mask, regression 0167-raster-mask). We only
-     compare the consumer pointer, so a freed module is never dereferenced. */
-  GHashTableIter iter;
-  gpointer key, value;
-  g_hash_table_iter_init(&iter, users);
-  while(g_hash_table_iter_next(&iter, &key, &value))
-  {
-    dt_iop_module_t *sink = key;
-
-    // locate the consumer's node in this pipe (pointer-only match)
-    dt_dev_pixelpipe_iop_t *sink_piece = NULL;
-    for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
-    {
-      dt_dev_pixelpipe_iop_t *p = nodes->data;
-      if(p->module == sink)
-      {
-        sink_piece = p;
-        break;
-      }
-    }
-    if(!sink_piece)
-    {
-      g_hash_table_iter_remove(&iter);
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS,
-                    "prune stale raster user",
-                    pipe,
-                    module,
-                    DT_DEVICE_NONE,
-                    NULL,
-                    NULL,
-                    "dropped deleted consumer");
-      continue;
-    }
-
-    // a real consumer must still point back at us, have its node enabled in
-    // this pipe, and actually have its blending in raster-mask mode. A module
-    // that named us as raster source but is then disabled (or switched its mask
-    // to drawn/parametric) leaves a phantom entry that would otherwise keep us
-    // publishing -- and invalidating every downstream cacheline -- on every run.
-    // "points back" is read from the piece too: sink->raster_mask.sink is
-    // cleared while another pipe replays history
-    const dt_develop_blend_params_t *bp = sink_piece->blendop_data;
-    const gboolean points_back = bp && dt_iop_module_is(module, bp->raster_mask_source)
-                                 && module->multi_priority == bp->raster_mask_instance;
-    // as the module's raster sink, or through a raster element of its mask
-    const gboolean consumes =
-      sink_piece->enabled && bp
-      && ((points_back && (bp->mask_mode & DEVELOP_MASK_RASTER))
-          || _raster_form_consumes(module->dev,
-                                   dt_develop_blend_mask_group_id(sink_piece->module, bp),
-                                   module));
-    if(!consumes)
-    {
-      g_hash_table_iter_remove(&iter);
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS,
-                    "prune stale raster user",
-                    pipe,
-                    module,
-                    DT_DEVICE_NONE,
-                    NULL,
-                    NULL,
-                    "dropped '%s%s' (%s)",
-                    sink->op,
-                    dt_iop_get_instance_id(sink),
-                    !points_back                            ? "de-synced"
-                    : !sink_piece->enabled                  ? "disabled"
-                                                            : "not in raster mode");
-    }
-  }
-  dt_iop_raster_users_unlock(module);
-}
-
 void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
 {
   dt_pthread_mutex_lock(&pipe->busy_mutex);
@@ -907,12 +794,6 @@ void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
     history = g_list_next(history);
   }
 
-  // history has been (re)applied, so real raster consumers have re-registered;
-  // drop any phantom users left behind by deleted or de-synced consumers
-  for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
-    dt_dev_pixelpipe_prune_stale_raster_users(pipe,
-      ((dt_dev_pixelpipe_iop_t *)nodes->data)->module);
-
   /* decide from the actual state, not from a cross-synch_all compare of
      want_detail_mask: that flag is unreliable here, as node rebuilds reset it and
      it can flicker mid-drag. The buffer is the ground truth, and it belongs to its
@@ -958,12 +839,6 @@ void dt_dev_pixelpipe_synch_top(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
     dt_print_pipe(DT_DEBUG_PARAMS, "synch top history module missing!",
       pipe, NULL, DT_DEVICE_NONE, NULL, NULL);
   }
-
-  // clear any phantom raster users (deleted/de-synced consumers) so a source
-  // doesn't keep republishing its mask and invalidating downstream every run
-  for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
-    dt_dev_pixelpipe_prune_stale_raster_users(pipe,
-      ((dt_dev_pixelpipe_iop_t *)nodes->data)->module);
 
   dt_pthread_mutex_unlock(&pipe->busy_mutex);
 }

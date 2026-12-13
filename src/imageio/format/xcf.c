@@ -186,7 +186,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
         xcf_add_channel(xcf);
         xcf_set(xcf, XCF_PROP, XCF_PROP_VISIBLE, 0);
 
-        const char *pagename = g_hash_table_lookup(piece->module->raster_mask.source.masks, key);
+        const char *pagename = g_hash_table_lookup(piece->module->raster_mask_names, key);
         if(pagename)
           xcf_set(xcf, XCF_NAME, pagename);
         else

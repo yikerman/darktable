@@ -210,25 +210,7 @@ typedef struct dt_iop_module_t
   struct dt_develop_blend_params_t *blend_params, *default_blendop_params;
   /** holder for blending ui control */
   gpointer blend_data;
-  struct {
-    struct {
-      /** if this module generates a mask, is it used later on? needed
-          to decide if the mask should be stored.  maps
-          dt_iop_module_t* -> id
-      */
-      GHashTable *users;
-      /** guards users, see dt_iop_raster_users_lock() */
-      dt_pthread_mutex_t users_lock;
-      /** the masks this module has to offer. maps id -> name */
-      GHashTable *masks;
-    } source;
-    struct {
-      /** the module that provides the raster mask (if any). keep in
-       * sync with blend_params! */
-      struct dt_iop_module_t *source;
-      dt_mask_id_t id;
-    } sink;
-  } raster_mask;
+  GHashTable *raster_mask_names; // output id -> label for the UI and export
   /** child widget which is added to the GtkExpander. copied from module_so_t. */
   GtkWidget *widget;
   /** off button, somewhere in header, common to all plug-ins. */
@@ -365,7 +347,7 @@ void dt_iop_commit_params(dt_iop_module_t *module,
                           struct dt_dev_pixelpipe_t *pipe,
                           struct dt_dev_pixelpipe_iop_t *piece);
 
-/** update the module's blend parameters and editing references */
+/** update the blend parameters and advertised mask names of the edit */
 void dt_iop_commit_blend_params(dt_iop_module_t *module,
                                 const struct dt_develop_blend_params_t *blendop_params);
 /** make sure the raster mask is advertised if available */
@@ -488,20 +470,6 @@ void dt_iop_update_multi_name(dt_iop_module_t *module,
                               const gboolean enable,
                               const gboolean force);
 
-/** guard module->raster_mask.source.users: pipes read it while another pipe's
-    history replay rewrites it. Recursive */
-static inline void dt_iop_raster_users_lock(const dt_iop_module_t *const module)
-  ACQUIRE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_lock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
-static inline void dt_iop_raster_users_unlock(const dt_iop_module_t *const module)
-  RELEASE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_unlock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
-/** iterates over the users hash table and checks if a specific mask is being used */
-gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask_id_t id);
 /** whether this plan needs the mask for a consumer or mask export */
 gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);

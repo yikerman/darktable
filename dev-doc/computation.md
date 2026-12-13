@@ -77,8 +77,10 @@ must release them without updating these readouts.
 Planning links the active pieces and records each requested output id on
 its producer. Classic blends name the operation and instance directly.
 The planner walks the pipe's copy of each flexi group to resolve its raster
-elements. Export can request all outputs. GUI registration remains useful
-for editing references.
+elements. Export can request all outputs. Replaying a pipe writes the
+piece's blend parameters without changing the editable module. The
+mask menu holds output names. Renumbering a live source updates its
+references in the edit and history, including flexi form snapshots.
 
 The planner propagates the requested region back through the whole
 active chain before any pixel hit can stop execution. This matters when

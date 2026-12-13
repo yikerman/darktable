@@ -16,40 +16,8 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-// Which raster-mask consumers does the pipe consider live?
-//
-// A module that publishes a raster mask keeps a table of the modules consuming
-// it. dt_dev_pixelpipe_prune_stale_raster_users() decides, once per pipe run,
-// which of those entries are real. The consequences run both ways and neither
-// is cosmetic:
-//
-//   - keep a phantom, and the source republishes and invalidates every
-//     downstream cache line forever
-//   - drop a live one, and the source stops storing its mask, so the consumer
-//     silently blends with nothing
-//
-// This is the only mask decision in the tree that is made ACROSS modules, and
-// the only one whose inputs differ between the darkroom pipe and the export
-// pipe. Both make it hard to test any other way, and it can go wrong two
-// ways:
-//
-//   - judging consumers from module->enabled, which tracks the darkroom GUI
-//     and is unmaintained in the export pipe, drops a live export consumer's
-//     mask (integration test 0167-raster-mask). piece->enabled is the
-//     authority, and only in this pipe.
-//   - knowing only the exclusive raster sink (blend_params.mask_mode &
-//     DEVELOP_MASK_RASTER, raster_mask.sink.source) prunes a live flexi
-//     consumer: a DT_MASKS_RASTER form element is a group member, mask_mode
-//     is MASK/FLEXI and sink.source is unset.
-//
-// Two shapes of consumer times several ways to be stale is a matrix, and the
-// cells are only interesting together: fixing one can break another. So it is
-// swept as a matrix here rather than sampled.
-//
-// The pipe is built by hand rather than driven through synch_all(), which
-// would mean standing up a history stack to reach a decision that reads none
-// of it. Everything the function actually reads is real: the module and piece
-// structs, the users table, the form tree behind dev->forms.
+// A pipe may enable a different set of instances from the darkroom.
+// The consumer and its reference must both belong to the planned chain.
 
 #include "flexi_fixture.h"
 
@@ -78,20 +46,11 @@ typedef struct
   dt_dev_pixelpipe_iop_t source_piece, sink_piece;
   dt_develop_blend_params_t sink_bp;
 
-  GList *forms;          // owned: the sink's mask group and its members
   dt_mask_id_t next_fid;
 } bench_t;
 
 static bench_t B;
 
-/* The prune reads exactly six things: module->dev, the source's users table,
-   the source's op and multi_priority (through dt_iop_module_is), the pieces in
-   pipe->nodes with their ->enabled and ->blendop_data, the sink's flags()
-   (dt_develop_blend_mask_group_id), and dev->forms. It does
-   not read the sink's raster_mask.sink, which another pipe's history replay
-   clears. Everything else on these structs stays
-   zeroed on purpose -- a field this needed but did not set would show up as a
-   crash, not as a quietly wrong answer. */
 static void _bench_init(void)
 {
   memset(&B, 0, sizeof(B));
@@ -110,25 +69,9 @@ static void _bench_init(void)
   g_strlcpy(B.sink.op, SINK_OP, sizeof(B.sink.op));
   B.source.dev = &B.dev;
   B.sink.dev = &B.dev;
-  B.source.raster_mask.source.users = g_hash_table_new(NULL, NULL);
-  // the prune holds this while it reads the table, see dt_iop_raster_users_lock()
-  dt_pthread_recursive_mutex_init(&B.source.raster_mask.source.users_lock);
-
-  /* Zeroed, then set per case. The prune reads only mask_mode, mask_id and the
-     raster source (raster_mask_source/instance) of these params, so a real
-     default set would only add
-     noise, and leaving the rest at zero means a field it started reading would
-     surface as a wrong answer here rather than being papered over. */
-  memset(&B.sink_bp, 0, sizeof(B.sink_bp));
   B.sink.blend_params = &B.sink_bp;
-
-  /* The darkroom's arrangement: module and piece agree, and the module's
-     blend_params are the same object the piece points at. Every case starts
-     from that, so a prune reading the module instead of the piece still gets
-     the right answer -- and only the export case below, which desyncs them on
-     purpose, tells the two apart. Starting from a desynced bench instead would
-     make half the suite fail for the export bug and none of it point at the
-     export bug. */
+  B.dev.iop = g_list_append(NULL, &B.source);
+  B.dev.iop = g_list_append(B.dev.iop, &B.sink);
   B.source_piece.module = &B.source;
   B.source_piece.enabled = TRUE;
   B.source.enabled = TRUE;
@@ -146,50 +89,36 @@ static void _bench_cleanup(void)
   g_slist_free(B.source_piece.plan.raster_ids);
   g_list_free(B.pipe.nodes);
   B.pipe.nodes = NULL;
-  if(B.source.raster_mask.source.users)
-    g_hash_table_destroy(B.source.raster_mask.source.users);
-  B.source.raster_mask.source.users = NULL;
-  dt_pthread_mutex_destroy(&B.source.raster_mask.source.users_lock);
+  g_list_free(B.dev.iop);
   g_list_free_full(B.dev.forms, (GDestroyNotify)dt_masks_free_form);
   B.dev.forms = NULL;
 }
 
-/** register the sink as a consumer, the way dt_iop_piece_set_raster does */
-static void _register_user(void)
+static dt_iop_colorspace_type_t _rgb(dt_iop_module_t *module, dt_dev_pixelpipe_t *pipe,
+                                      dt_dev_pixelpipe_iop_t *piece)
 {
-  g_hash_table_insert(B.source.raster_mask.source.users, &B.sink,
-                      GINT_TO_POINTER(RASTER_ID));
+  return IOP_CS_RGB;
 }
 
-static gboolean _still_a_user(void)
+static gboolean _requested(const dt_mask_id_t id)
 {
-  return g_hash_table_contains(B.source.raster_mask.source.users, &B.sink);
+  B.source_piece.pipe = B.sink_piece.pipe = &B.pipe;
+  B.source.output_format = B.sink.output_format = default_output_format;
+  B.source.output_colorspace = B.sink.output_colorspace = _rgb;
+  dt_dev_pixelpipe_plan(&B.pipe, &B.dev, NULL);
+  return dt_iop_is_raster_mask_stored(&B.source_piece, id);
 }
-
-static void _prune(void)
-{
-  dt_dev_pixelpipe_prune_stale_raster_users(&B.pipe, &B.source);
-}
-
-// --- the two consumer shapes ------------------------------------------------
 
 /** the classic exclusive sink: the whole module blends through the raster mask */
 static void _make_classic_sink(void)
 {
   B.sink_bp.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_RASTER;
   B.sink_bp.mask_id = NO_MASKID;
-  // the piece's params name the source, as dt_iop_commit_blend_params reads them
   g_strlcpy(B.sink_bp.raster_mask_source, SOURCE_OP, sizeof(B.sink_bp.raster_mask_source));
   B.sink_bp.raster_mask_instance = 0;
   B.sink_bp.raster_mask_id = RASTER_ID;
-  B.sink.raster_mask.sink.source = &B.source;
-  B.sink.raster_mask.sink.id = RASTER_ID;
 }
 
-/** the flexi consumer: a DT_MASKS_RASTER element inside the sink's mask group.
-    Note what is NOT set -- mask_mode carries no DEVELOP_MASK_RASTER and
-    sink.source stays NULL, which is precisely why the legacy test is blind to
-    it. `instance` names which source instance the element points at. */
 static void _make_flexi_sink(const int instance)
 {
   dt_masks_form_t *elem = dt_masks_create(DT_MASKS_RASTER);
@@ -218,7 +147,7 @@ static void _make_flexi_sink(const int instance)
 
   B.sink_bp.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI;
   B.sink_bp.mask_id = grp->formid;
-  B.sink.raster_mask.sink.source = NULL;
+  B.pipe.forms = B.dev.forms;
 }
 
 /** drop the raster element from the flexi sink's group, leaving the group (and
@@ -232,212 +161,80 @@ static void _drop_flexi_element(void)
 }
 
 // ---------------------------------------------------------------------------
-// the matrix
-// ---------------------------------------------------------------------------
-
-/* Both consumer shapes, fully wired and enabled, are kept. The floor: if these
-   fail, every other cell below is measuring nothing. */
-static void test_a_live_consumer_survives(void **state)
+// transitions are evaluated by replanning the same pieces
+static void test_disabled_and_absent(void **state)
 {
-  _bench_init();
-  _make_classic_sink();
-  _register_user();
-  _prune();
-  assert_true(_still_a_user());
-  _bench_cleanup();
-
-  _bench_init();
-  _make_flexi_sink(0);
-  _register_user();
-  _prune();
-  assert_true(_still_a_user());
-  _bench_cleanup();
+  for(int flexi = 0; flexi < 2; flexi++)
+  {
+    _bench_init();
+    if(flexi) _make_flexi_sink(0);
+    else _make_classic_sink();
+    dt_develop_blend_params_t stale = { 0 };
+    B.sink.enabled = FALSE;
+    B.sink.blend_params = &stale;
+    assert_true(_requested(RASTER_ID));
+    B.sink_piece.enabled = FALSE;
+    assert_false(_requested(RASTER_ID));
+    B.sink_piece.enabled = TRUE;
+    assert_true(_requested(RASTER_ID));
+    B.pipe.nodes = g_list_remove(B.pipe.nodes, &B.sink_piece);
+    assert_false(_requested(RASTER_ID));
+    _bench_cleanup();
+  }
 }
 
-/* A consumer with no node in THIS pipe is gone: the module may have been
-   deleted, or may simply not be in this pipe. Only the pointer is compared,
-   so a freed module is never dereferenced -- which is the whole reason the
-   test is by pointer and not by op. */
-static void test_a_consumer_absent_from_the_pipe_is_dropped(void **state)
+static void test_changed_reference(void **state)
 {
   _bench_init();
+  assert_false(_requested(RASTER_ID));
   _make_classic_sink();
-  _register_user();
-
-  B.pipe.nodes = g_list_remove(B.pipe.nodes, &B.sink_piece);
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-}
-
-/* Disabled in this pipe, in both consumer shapes. The export pipe legitimately
-   carries nodes for modules the darkroom has switched off. */
-static void test_a_disabled_piece_is_dropped(void **state)
-{
-  _bench_init();
-  _make_classic_sink();
-  _register_user();
-  B.sink_piece.enabled = FALSE;   // the module stays enabled: the piece decides
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-
-  _bench_init();
-  _make_flexi_sink(0);
-  _register_user();
-  B.sink_piece.enabled = FALSE;
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-}
-
-/* THE EXPORT CELL.
-
-   In the export pipe module->enabled and module->blend_params track the
-   darkroom UI and are stale by construction; piece->enabled and
-   piece->blendop_data are the authority. A prune that consulted the module
-   would drop this consumer, and only on export -- the darkroom would look
-   perfectly fine.
-
-   Both shapes, because the flexi path resolves its forms through dev->forms
-   (also per-dev and correct in the export pipe) while the classic path reads
-   the piece's blendop_data, so they fail differently. */
-static void test_module_state_does_not_override_the_piece(void **state)
-{
-  // what the module carries in an export pipe: whatever the darkroom left
-  // there, which is not this consumer's current state
-  dt_develop_blend_params_t stale;
-  memset(&stale, 0, sizeof(stale));
-
-  _bench_init();
-  _make_classic_sink();
-  _register_user();
-  // what an export pipe looks like: the piece says yes, the module says no.
-  // Another pipe's history replay also clears the module's raster sink
-  B.sink.enabled = FALSE;
-  B.sink.blend_params = &stale;
-  B.sink.raster_mask.sink.source = NULL;
-  _prune();
-  assert_true(_still_a_user());
-  _bench_cleanup();
-
-  _bench_init();
-  _make_flexi_sink(0);
-  _register_user();
-  B.sink.enabled = FALSE;
-  B.sink.blend_params = &stale;
-  _prune();
-  assert_true(_still_a_user());
-  _bench_cleanup();
-}
-
-/* De-synced: the module is in the table but no longer points back at this
-   source. The classic sink switched to another source or to a drawn mask; the
-   flexi group had its raster row deleted. Both are phantoms. */
-static void test_a_desynced_consumer_is_dropped(void **state)
-{
-  _bench_init();
-  _make_classic_sink();
-  _register_user();
-  // switched its mask away from raster, the way the blend mode combo does
+  assert_true(_requested(RASTER_ID));
   B.sink_bp.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_MASK;
-  _prune();
-  assert_false(_still_a_user());
+  assert_false(_requested(RASTER_ID));
+  _make_classic_sink();
+  g_strlcpy(B.sink_bp.raster_mask_source, "colorin", sizeof(B.sink_bp.raster_mask_source));
+  assert_false(_requested(RASTER_ID));
   _bench_cleanup();
 
+  _bench_init();
+  _make_flexi_sink(1);
+  assert_false(_requested(RASTER_ID));
+  B.source.multi_priority = 1;
+  assert_true(_requested(RASTER_ID));
+  _drop_flexi_element();
+  assert_false(_requested(RASTER_ID));
+  B.sink_bp.mask_id = NO_MASKID;
+  assert_false(_requested(RASTER_ID));
+  B.sink_bp.mask_id = 9999;
+  assert_false(_requested(RASTER_ID));
+  _bench_cleanup();
+}
+
+static void test_renumber(void **state)
+{
   _bench_init();
   _make_classic_sink();
-  _register_user();
-  // repointed at another module: the piece's params name it
-  g_strlcpy(B.sink_bp.raster_mask_source, "colorin", sizeof(B.sink_bp.raster_mask_source));
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-
-  _bench_init();
+  dt_develop_blend_params_t old = B.sink_bp;
+  dt_develop_blend_params_t other = B.sink_bp;
+  other.raster_mask_instance = 2;
   _make_flexi_sink(0);
-  _register_user();
-  _drop_flexi_element();
-  _prune();
-  assert_false(_still_a_user());
+  dt_dev_history_item_t a = { .module = &B.sink, .blend_params = &old,
+                               .forms = dt_masks_dup_forms_deep(B.dev.forms, NULL) };
+  dt_dev_history_item_t b = { .module = &B.sink, .blend_params = &other };
+  B.dev.history = g_list_append(NULL, &a);
+  B.dev.history = g_list_append(B.dev.history, &b);
+  dt_iop_module_t added = { .so = B.source.so, .dev = &B.dev };
+  dt_iop_update_multi_priority(&added, 1);
+  assert_int_equal(old.raster_mask_instance, 0);
+  dt_iop_update_multi_priority(&B.source, 3);
+  assert_int_equal(old.raster_mask_instance, 3);
+  assert_int_equal(other.raster_mask_instance, 2);
+  assert_true(_requested(RASTER_ID));
+  B.pipe.forms = a.forms;
+  assert_true(_requested(RASTER_ID));
+  g_list_free_full(a.forms, (GDestroyNotify)dt_masks_free_form);
+  g_list_free(B.dev.history);
   _bench_cleanup();
-}
-
-/* The flexi element names its source by op AND instance, so a consumer reading
-   from a different instance of the same module is not a consumer of this one.
-   Multi-instance is where a name-only match quietly keeps the wrong source
-   publishing. */
-static void test_a_flexi_element_naming_another_instance_is_dropped(void **state)
-{
-  _bench_init();
-  _make_flexi_sink(1);          // source instance 0 is the one being pruned
-  _register_user();
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-
-  // ... and it is kept once the source really is that instance
-  _bench_init();
-  B.source.multi_priority = 1;
-  _make_flexi_sink(1);
-  _register_user();
-  _prune();
-  assert_true(_still_a_user());
-  _bench_cleanup();
-}
-
-/* A flexi consumer whose mask_id names nothing (a group deleted out from under
-   it) is a phantom, and resolving it must not crash. NO_MASKID and a dangling
-   id are different paths through _raster_form_consumes. */
-static void test_a_flexi_consumer_with_no_group_is_dropped(void **state)
-{
-  _bench_init();
-  _make_flexi_sink(0);
-  _register_user();
-  B.sink_bp.mask_id = NO_MASKID;
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-
-  _bench_init();
-  _make_flexi_sink(0);
-  _register_user();
-  B.sink_bp.mask_id = 9999;     // no such form
-  _prune();
-  assert_false(_still_a_user());
-  _bench_cleanup();
-}
-
-/* A source nobody consumes, and a source whose table is empty: the prune must
-   be a no-op rather than reaching into a NULL table. Cheap, and the early
-   return it guards is the one line a refactor is most likely to move. */
-static void test_an_empty_table_is_left_alone(void **state)
-{
-  _bench_init();
-  _prune();
-  assert_int_equal(g_hash_table_size(B.source.raster_mask.source.users), 0);
-  _bench_cleanup();
-
-  _bench_init();
-  g_hash_table_destroy(B.source.raster_mask.source.users);
-  B.source.raster_mask.source.users = NULL;
-  _prune();                     // must not crash
-  _bench_cleanup();
-}
-
-static dt_iop_colorspace_type_t _rgb(dt_iop_module_t *module, dt_dev_pixelpipe_t *pipe,
-                                      dt_dev_pixelpipe_iop_t *piece)
-{
-  return IOP_CS_RGB;
-}
-
-static gboolean _requested(const dt_mask_id_t id)
-{
-  B.source_piece.pipe = B.sink_piece.pipe = &B.pipe;
-  B.source.output_format = B.sink.output_format = default_output_format;
-  B.source.output_colorspace = B.sink.output_colorspace = _rgb;
-  dt_dev_pixelpipe_plan(&B.pipe, &B.dev, NULL);
-  return dt_iop_is_raster_mask_stored(&B.source_piece, id);
 }
 
 static void test_render_uses_the_planned_consumers(void **state)
@@ -452,7 +249,6 @@ static void test_render_uses_the_planned_consumers(void **state)
   B.sink_bp.raster_mask_instance++;
   assert_false(_requested(RASTER_ID));
   B.sink_bp.raster_mask_instance--;
-  _register_user();
   B.sink_piece.enabled = FALSE;
   assert_false(_requested(RASTER_ID));
   B.pipe.store_all_raster_masks = TRUE;
@@ -485,14 +281,9 @@ int main(void)
   {
     cmocka_unit_test(test_render_uses_the_planned_consumers),
     cmocka_unit_test(test_render_uses_the_forms_snapshot),
-    cmocka_unit_test(test_a_live_consumer_survives),
-    cmocka_unit_test(test_a_consumer_absent_from_the_pipe_is_dropped),
-    cmocka_unit_test(test_a_disabled_piece_is_dropped),
-    cmocka_unit_test(test_module_state_does_not_override_the_piece),
-    cmocka_unit_test(test_a_desynced_consumer_is_dropped),
-    cmocka_unit_test(test_a_flexi_element_naming_another_instance_is_dropped),
-    cmocka_unit_test(test_a_flexi_consumer_with_no_group_is_dropped),
-    cmocka_unit_test(test_an_empty_table_is_left_alone),
+    cmocka_unit_test(test_disabled_and_absent),
+    cmocka_unit_test(test_changed_reference),
+    cmocka_unit_test(test_renumber),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }

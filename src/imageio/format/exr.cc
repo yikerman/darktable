@@ -325,7 +325,7 @@ icc_end:
       g_hash_table_iter_init(&rm_iter, piece->raster_masks);
       while(g_hash_table_iter_next(&rm_iter, &key, &value))
       {
-        const char *pagename = (char *)g_hash_table_lookup(piece->module->raster_mask.source.masks, key);
+        const char *pagename = (char *)g_hash_table_lookup(piece->module->raster_mask_names, key);
         std::string layername;
         if(pagename)
           layername = std::string(pagename);
