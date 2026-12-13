@@ -364,7 +364,7 @@ void distort_mask(dt_iop_module_t *self,
   if(roi_out->scale != roi_in->scale)
   {
     const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    dt_interpolation_resample_roi_mask(itor, out, roi_out, in, roi_in);
+    dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
   }
   else
     dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
@@ -391,31 +391,9 @@ void modify_roi_in(dt_iop_module_t *self,
 {
   *roi_in = *roi_out;
 
-  dt_iop_highlights_data_t *d = piece->data;
-  const gboolean use_opposing = (d->mode == DT_IOP_HIGHLIGHTS_OPPOSED) || (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS);
-
-  // Whenever we use opposed we have to setup the desired roi_in area
-  if(!use_opposing)
-    return;
-
-  roi_in->scale = 1.0f;
-  if(piece->pipe->dsc.filters == 0)
-  {
-    // For linear raws we will use an internal downscaler as we normally do in demosaic
-    roi_in->x /= roi_out->scale;
-    roi_in->y /= roi_out->scale;
-    roi_in->width /= roi_out->scale;
-    roi_in->height /= roi_out->scale;
-  }
-  else
-  {
-    // We require the correct (full-image-data) expansion with a defined scale for all pixelpipes for proper
-    // aligning and scaling in the demosaicer
-    roi_in->x = 0;
-    roi_in->y = 0;
-    roi_in->width = piece->buf_in.width;
-    roi_in->height = piece->buf_in.height;
-  }
+  const dt_iop_highlights_data_t *const d = piece->data;
+  if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+    *roi_in = (dt_iop_roi_t){ .width = piece->buf_in.width, .height = piece->buf_in.height, .scale = 1.f };
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -480,8 +458,10 @@ void tiling_callback(dt_iop_module_t *self,
 
   if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED)
   {
-    tiling->factor += 0.5f; // enough for in&output buffers plus masks
-    tiling->factor_cl += 0.5f; // enough for in&output buffers plus masks
+    // linear raws need a reconstructed image before downsampling
+    const float extra = roi_out->scale == roi_in->scale ? 0.5f : 1.5f;
+    tiling->factor += extra;
+    tiling->factor_cl += extra;
     return;
   }
 
@@ -571,11 +551,11 @@ int process_cl(dt_iop_module_t *self,
 
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
-    if(!filters)
-      return dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_in, roi_out, roi_in);
+    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
+      return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
     else
     {
-      const size_t iorigin[2] = { roi_out->x, roi_out->y };
+      const size_t iorigin[2] = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
       const size_t region[2] = { roi_out->width, roi_out->height };
       return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
     }
@@ -629,12 +609,16 @@ int process_cl(dt_iop_module_t *self,
 
   if(!filters && dmode == DT_IOP_HIGHLIGHTS_OPPOSED)
   {
-    // linear raws, as process(): opposed on roi_in, then scaled to roi_out
-    dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
-    if(!dev_tmp) goto finish;
-    err = _process_linear_opposed_cl(self, piece, dev_in, dev_tmp, roi_in);
-    if(err == CL_SUCCESS)
-      err = dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_tmp, roi_out, roi_in);
+    const gboolean scale = roi_in->scale != roi_out->scale;
+    if(scale)
+    {
+      dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
+      if(!dev_tmp) goto finish;
+    }
+    err = _process_linear_opposed_cl(self, piece, dev_in, scale ? dev_tmp : dev_out, roi_in,
+                                    scale ? roi_in : roi_out);
+    if(err == CL_SUCCESS && scale)
+      err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_tmp, roi_out, roi_in);
   }
   else if(!filters)
   {
@@ -725,7 +709,7 @@ int process_cl(dt_iop_module_t *self,
     if(cpdata)
     {
       if(dt_opencl_copy_image_to_host(devid, cpdata, dev_out, roi_out->width, roi_out->height, ch * sizeof(float)) == CL_SUCCESS)
-        mask = _provide_raster_mask(roi_in, roi_out, cpdata, d->clip, piece);
+        mask = _provide_raster_mask(roi_in, roi_out, cpdata, clipper, piece);
       dt_free_align(cpdata);
     }
   }
@@ -824,14 +808,17 @@ static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
 
   if(filters == 0)
   {
-    const size_t npixels = roi_out->width * (size_t)roi_out->height;
+    const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
     DT_OMP_FOR()
-    for(size_t k = 0; k < 4*npixels; k += 4)
-    {
-      for_each_channel(c)
-        out[k+c] = (in[k+c] < clips[c]) ? 0.2f * in[k+c] : 1.0f;
-      out[k+3] = 0.0f;
-    }
+    for(int y = 0; y < window.height; y++)
+      for(int x = 0; x < window.width; x++)
+      {
+        const size_t src = 4 * ((size_t)(y + window.y) * roi_in->width + x + window.x);
+        const size_t dst = 4 * ((size_t)y * window.width + x);
+        for_three_channels(c)
+          out[dst+c] = (in[src+c] < clips[c]) ? 0.2f * in[src+c] : 1.0f;
+        out[dst+3] = 0.0f;
+      }
   }
   else
   {
@@ -872,10 +859,10 @@ void process(dt_iop_module_t *self,
 
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
-    if(!filters)
-      dt_iop_clip_and_zoom_roi((float *)ovoid, (float *)ivoid, roi_out, roi_in);
+    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
+      dt_iop_clip_and_zoom(ovoid, ivoid, roi_out, roi_in, FALSE);
     else
-      dt_iop_copy_image_roi((float *)ovoid, (float *)ivoid, 1, roi_in, roi_out);
+      dt_iop_copy_image_roi(ovoid, ivoid, filters ? 1 : 4, roi_in, roi_out);
     return;
   }
 
@@ -884,17 +871,14 @@ void process(dt_iop_module_t *self,
   const dt_iop_highlights_mode_t dmode = fastmode && (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
                                         ? DT_IOP_HIGHLIGHTS_OPPOSED
                                         : d->mode;
-  const gboolean scaled = filters == 0 && dmode != DT_IOP_HIGHLIGHTS_CLIP;
+  const gboolean scaled = !filters && roi_out->scale != roi_in->scale;
 
   float *out = scaled ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4) : NULL;
   const gboolean announce = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
 
   if(!out && scaled)
   {
-    dt_iop_clip_and_zoom_roi((float *)ovoid, (float *)ivoid, roi_out, roi_in);
-    dt_print_pipe(DT_DEBUG_ALWAYS,
-          "bypass highlights", pipe, self, DT_DEVICE_CPU, roi_in, roi_out,
-          "can't allocate temp buffer");
+    piece->process_failed = TRUE;
     dt_iop_piece_clear_raster(piece, NULL);
     return;
   }
@@ -914,7 +898,7 @@ void process(dt_iop_module_t *self,
         if(scaled)
         {
           process_visualize(piece, ivoid, out, roi_in, roi_in, d);
-          dt_iop_clip_and_zoom_roi((float *)ovoid, out, roi_out, roi_in);
+          dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
           dt_free_align(out);
         }
         else
@@ -938,9 +922,14 @@ void process(dt_iop_module_t *self,
     }
     else
     {
-      _process_linear_opposed(self, piece, ivoid, out, roi_in);
-      dt_iop_clip_and_zoom_roi((float *)ovoid, out, roi_out, roi_in);
-      dt_free_align(out);
+      _process_linear_opposed(self, piece, ivoid, scaled ? out : ovoid, roi_in, scaled ? roi_in : roi_out);
+      if(scaled)
+      {
+        if(!piece->process_failed)
+          dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
+        dt_free_align(out);
+      }
+      if(piece->process_failed) return;
     }
 
     float *mask = announce ? _provide_raster_mask(roi_in, roi_out, (float *)ovoid, clipper, piece) : NULL;
@@ -1073,6 +1062,7 @@ void commit_params(dt_iop_module_t *self,
 
   // no OpenCL for DT_IOP_HIGHLIGHTS_INPAINT and DT_IOP_HIGHLIGHTS_SEGMENTS
   const gboolean use_opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
+  piece->region = use_opposed && linear ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
 
   piece->process_cl_ready = ((d->mode == DT_IOP_HIGHLIGHTS_INPAINT) || (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)) ? FALSE : TRUE;
 

@@ -546,6 +546,8 @@ kernel void highlights_opposed_linear(read_only image2d_t in,
                                       write_only image2d_t out,
                                       const int width,
                                       const int height,
+                                      const int dx,
+                                      const int dy,
                                       const float4 clips,
                                       const float4 chroma)
 {
@@ -553,7 +555,7 @@ kernel void highlights_opposed_linear(read_only image2d_t in,
   const int y = get_global_id(1);
   if(x >= width || y >= height) return;
 
-  const float4 pixel = Areadpixel(in, x, y);
+  const float4 pixel = Areadpixel(in, x + dx, y + dy);
   const float clip[3] = { clips.x, clips.y, clips.z };
   const float chr[3] = { chroma.x, chroma.y, chroma.z };
   const float inval[3] = { fmax(0.0f, pixel.x), fmax(0.0f, pixel.y), fmax(0.0f, pixel.z) };
