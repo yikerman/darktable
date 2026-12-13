@@ -428,8 +428,6 @@ void gui_changed(dt_iop_module_t *self,
         }
       }
     }
-
-    self->histogram_middle_grey = p->compensate_middle_grey;
   }
 }
 
@@ -1638,15 +1636,11 @@ void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
 
-  self->request_histogram |= (DT_REQUEST_ON | DT_REQUEST_EXPANDED);
-
   dt_iop_rgbcurve_params_t *d = self->default_params;
 
   d->curve_nodes[0][1].x = d->curve_nodes[0][1].y =
   d->curve_nodes[1][1].x = d->curve_nodes[1][1].y =
   d->curve_nodes[2][1].x = d->curve_nodes[2][1].y = 1.0;
-
-  self->histogram_middle_grey = d->compensate_middle_grey;
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -1748,15 +1742,8 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_rgbcurve_data_t *d = piece->data;
   dt_iop_rgbcurve_params_t *p = (dt_iop_rgbcurve_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-  {
-    piece->request_histogram |= DT_REQUEST_ON;
-    self->histogram_middle_grey = p->compensate_middle_grey;
-  }
-  else
-  {
-    piece->request_histogram &= ~DT_REQUEST_ON;
-  }
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_middle_grey = p->compensate_middle_grey;
 
   for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
     d->curve_changed[ch] = d->params.curve_type[ch] != p->curve_type[ch];

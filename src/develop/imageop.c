@@ -382,7 +382,6 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
   module->hide_enable_button = FALSE;
   module->has_trouble = FALSE;
   module->request_color_pick = DT_REQUEST_COLORPICK_OFF;
-  module->request_histogram = DT_REQUEST_ONLY_IN_GUI;
   module->histogram_stats.bins_count = 0;
   module->histogram_stats.pixels = 0;
   module->multi_priority = 0;
@@ -394,11 +393,9 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
     module->picked_color_min[k] = module->picked_output_color_min[k] = 666.0f;
     module->picked_color_max[k] = module->picked_output_color_max[k] = -666.0f;
   }
-  module->histogram_cst = IOP_CS_NONE;
   module->histogram = NULL;
   module->histogram_max[0] = module->histogram_max[1] =
     module->histogram_max[2] = module->histogram_max[3] = 0;
-  module->histogram_middle_grey = FALSE;
   module->request_mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   module->suppress_mask = FALSE;
   module->enabled = module->default_enabled = FALSE; // all modules disabled by default.

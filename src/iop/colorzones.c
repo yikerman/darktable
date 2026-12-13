@@ -2611,8 +2611,6 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_colorzones_gui_data_t *g = IOP_GUI_ALLOC(colorzones);
   const dt_iop_colorzones_params_t *const p = self->default_params;
 
-  self->histogram_cst = IOP_CS_LCH;
-
   const int channel = dt_conf_get_int("plugins/darkroom/colorzones/gui_channel");
   dt_iop_gui_enter_critical_section(self);
   g->channel = channel;
@@ -2814,10 +2812,8 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)p1;
   dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_cst = IOP_CS_LCH;
 
 #if 0 // print new preset
   printf("p.channel = %d;\n", p->channel);
@@ -2977,7 +2973,6 @@ void init(dt_iop_module_t *self)
   self->default_enabled = FALSE;
   self->params_size = sizeof(dt_iop_colorzones_params_t);
   self->gui_data = NULL;
-  self->request_histogram |= DT_REQUEST_ON;
 
   _reset_parameters(self->default_params, DT_IOP_COLORZONES_h,
                     DT_IOP_COLORZONES_SPLINES_V2);

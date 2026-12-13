@@ -143,24 +143,24 @@ static void _observations(void **state)
   assert_ptr_equal(end.plan.previous, &piece);
   assert_null(piece.plan.previous);
   assert_int_equal(end.plan.input, piece.plan.output);
-  assert_true(end.plan.observe);
-  assert_false(piece.plan.observe);
+  assert_false(end.plan.picker);
+  assert_false(piece.plan.picker);
   const dt_hash_t key = end.plan.output;
 
   dev.gui_attached = TRUE;
   dt_dev_pixelpipe_plan(pipe, &dev, &module);
-  assert_true(piece.plan.observe);
+  assert_true(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
-  module.expanded = TRUE;
-  module.request_histogram = DT_REQUEST_EXPANDED;
+  piece.histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_true(piece.plan.observe);
+  assert_true(piece.plan.preview_histogram);
+  assert_false(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
   dev.gui_attached = FALSE;
   pipe->type = DT_DEV_PIXELPIPE_EXPORT;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_false(piece.plan.observe);
-  assert_false(end.plan.observe);
+  assert_false(piece.plan.preview_histogram);
+  assert_false(end.plan.picker);
 }
 
 static void _compensation(void **state)

@@ -188,8 +188,6 @@ typedef struct dt_iop_module_t
   /** set to DT_REQUEST_COLORPICK_MODULE if you want an input color
    * picked during next eval. gui mode only. */
   dt_dev_request_colorpick_flags_t request_color_pick;
-  /** (bitwise) set if you want an histogram generated during next eval */
-  dt_dev_request_flags_t request_histogram;
   /** set to 1 if you want the mask to be transferred into alpha
    * channel during next eval. gui mode only. */
   dt_dev_pixelpipe_display_mask_t request_mask_display;
@@ -207,13 +205,6 @@ typedef struct dt_iop_module_t
   dt_dev_histogram_stats_t histogram_stats;
   /** maximum levels in histogram, one per channel */
   uint32_t histogram_max[4];
-  /** requested colorspace for the histogram, valid options are:
-   * IOP_CS_NONE: module colorspace
-   * IOP_CS_LCH: for Lab modules
-   */
-  dt_iop_colorspace_type_t histogram_cst;
-  /** scale the histogram so the middle grey is at .5 */
-  gboolean histogram_middle_grey;
   /** the module is used in this develop module. */
   struct dt_develop_t *dev;
   /** TRUE if this node should be processed. */

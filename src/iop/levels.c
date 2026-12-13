@@ -485,34 +485,11 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_levels_data_t *d = piece->data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
-
-  piece->request_histogram |= DT_REQUEST_ONLY_IN_GUI;
-
-  piece->histogram_params.bins_count = 256;
-
   if(p->mode == LEVELS_MODE_AUTOMATIC)
   {
     d->mode = LEVELS_MODE_AUTOMATIC;
-
-    piece->request_histogram |= DT_REQUEST_ON;
-    self->request_histogram &= ~DT_REQUEST_ON;
-
-    if(!self->dev->gui_attached) piece->request_histogram &= ~DT_REQUEST_ONLY_IN_GUI;
-
-    piece->histogram_params.bins_count = 16384;
-
-    /*
-     * in principle, we do not need/want histogram in FULL pipe
-     * because we will use histogram from preview pipe there,
-     * but it might happen that for some reasons we do not have
-     * histogram of preview pipe yet - e.g. on first pipe run
-     * (just after setting mode to automatic)
-     */
-
+    piece->histogram_domain = DT_DEV_HISTOGRAM_PROCESS;
+    piece->histogram_bins = 16384;
     d->percentiles[0] = p->black;
     d->percentiles[1] = p->gray;
     d->percentiles[2] = p->white;
@@ -527,7 +504,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   {
     d->mode = LEVELS_MODE_MANUAL;
 
-    self->request_histogram |= DT_REQUEST_ON;
+    piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+    piece->histogram_bins = 256;
 
     d->levels[0] = p->levels[0];
     d->levels[1] = p->levels[1];
@@ -584,8 +562,6 @@ void gui_update(dt_iop_module_t *self)
 void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
-
-  self->request_histogram |= DT_REQUEST_ON;
 
   dt_iop_levels_params_t *d = self->default_params;
 

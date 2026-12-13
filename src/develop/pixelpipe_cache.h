@@ -75,6 +75,10 @@ void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboole
 gboolean dt_dev_pixelpipe_cache_get(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
                                const size_t size, void **data, struct dt_iop_buffer_dsc_t **dsc, const struct dt_iop_module_t *module, const gboolean important);
 
+/** borrow a published image until the next cache allocation */
+void *dt_dev_pixelpipe_cache_peek(const struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
+                                 size_t size, struct dt_iop_buffer_dsc_t *format);
+
 /** test availability of a cache line without destroying another, if it is not found. */
 gboolean dt_dev_pixelpipe_cache_available(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size);
 
