@@ -213,24 +213,59 @@ static void _publication(void **state)
   dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
   const size_t size = 4 * sizeof(float);
   void *data;
-  assert_true(dt_dev_pixelpipe_cache_get(pipe, 7, size, &data, &dsc, &module, FALSE));
+  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data, &dsc, FALSE));
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
   ((float *)data)[0] = .25f;
   dsc->processed_maximum[0] = 2.f;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
 
-  assert_true(dt_dev_pixelpipe_cache_get(pipe, 8, size, &data, &dsc, &module, FALSE));
+  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data, &dsc, FALSE));
   dt_dev_pixelpipe_cache_finish(pipe, FALSE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
-  assert_false(dt_dev_pixelpipe_cache_get(pipe, 7, size, &data, &dsc, &module, FALSE));
+  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 7, size, &data, &dsc));
   assert_float_equal(((float *)data)[0], .25f, 0.f);
   assert_float_equal(dsc->processed_maximum[0], 2.f, 0.f);
 
-  assert_true(dt_dev_pixelpipe_cache_get(pipe, 9, size, &data, &dsc, &module, FALSE));
+  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 9, size, &data, &dsc, FALSE));
   dt_dev_pixelpipe_invalidate_cacheline(pipe, data, NULL);
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
+}
+
+static void _coverage(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_buffer_dsc_t format = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
+  dt_iop_buffer_dsc_t *dsc = &format;
+  void *data;
+  const size_t size = 4 * 4 * 4 * sizeof(float);
+  piece.plan.grid = 42;
+  piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, 4, 4, 1.f };
+  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 1, size, &data, &dsc, FALSE));
+  memset(data, 0, size);
+  const dt_iop_roi_t small = { 1, 1, 2, 2, 1.f };
+  piece.processed_roi_out = small;
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  piece.plan.grid++;
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  piece.plan.grid--;
+  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  assert_int_equal(dsc->cst, IOP_CS_RGB);
+
+  // fully covered pixels cannot be joined across a descriptor change
+  piece.processed_roi_out = (dt_iop_roi_t){ 4, 0, 4, 4, 1.f };
+  format.cst = IOP_CS_LAB;
+  dsc = &format;
+  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 3, size, &data, &dsc, FALSE));
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  piece.processed_roi_out = (dt_iop_roi_t){ 2, 0, 4, 4, 1.f };
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 4, size, &data, &dsc));
+
+  dt_dev_pixelpipe_cache_flush(pipe);
+  piece.processed_roi_out = small;
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
 }
 
 static void _deflicker(void **state)
@@ -281,6 +316,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_compensation, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_coverage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
   };
   return cmocka_run_group_tests(tests, NULL, NULL);

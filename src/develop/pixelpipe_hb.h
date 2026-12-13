@@ -77,6 +77,14 @@ typedef struct dt_dev_pixelpipe_linear_t
   float compensation; // EV the module adds on its own on top of its exposure setting
 } dt_dev_pixelpipe_linear_t;
 
+// spatial contract of a committed operation at unit scale
+typedef enum dt_dev_region_policy_t
+{
+  DT_DEV_REGION_EXACT,       // no guarantee beyond the requested rectangle
+  DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
+  DT_DEV_REGION_WINDOW       // a window of a fixed input region
+} dt_dev_region_policy_t;
+
 typedef struct dt_dev_pixelpipe_plan_t
 {
   struct dt_dev_pixelpipe_iop_t *previous;
@@ -84,6 +92,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   gboolean picker, preview_histogram;
   GSList *raster_ids; // mask outputs requested by this chain
   gboolean rebuild; // a pixel hit would skip a required output
+  dt_hash_t grid; // compatible coverage or DT_INVALID_HASH for exact lookup only
   dt_hash_t geometry; // distortion chain through this output
   size_t bpp;
   dt_hash_t input, output; // region-independent prefixes
@@ -112,6 +121,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_hash_t params_hash;          // committed parameters before blending
   dt_hash_t hash;                 // includes blending and masks
   dt_dev_pixelpipe_plan_t plan;
+  dt_dev_region_policy_t region;
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
   const void *resolved;

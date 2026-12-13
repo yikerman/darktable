@@ -101,8 +101,8 @@ when `include` is true and the input prefix otherwise. A NULL ROI returns
 that prefix directly, as used by highlights' opposed reconstruction. A
 pixel lookup adds the device selected for the attempt, pipe type,
 detail request, exact ROI including scale, and Scharr hash. Each lookup takes
-constant time with respect to the number of preceding operations. Cache
-storage still uses exact regions.
+constant time with respect to the number of preceding operations. The canvas also supports [regional coverage](computation.md#regional-coverage)
+when the operation declares a compatible sampling contract.
 
 ### Resolved inputs and observations
 
