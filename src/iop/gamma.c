@@ -49,7 +49,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_FENCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_WRITE_PIPECACHE;
+  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_FENCE | IOP_FLAGS_UNSAFE_COPY;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -345,6 +345,13 @@ void process(dt_iop_module_t *self,
 
   if(mask_display)
     dt_dev_pixelpipe_invalidate_cacheline(piece->pipe, i, "gamma mask display");
+}
+
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params,
+                   dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  // mask displays are excluded from reuse. The normal display conversion is pointwise
+  piece->region = DT_DEV_REGION_POINTWISE;
 }
 
 void init(dt_iop_module_t *self)

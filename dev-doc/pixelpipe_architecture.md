@@ -105,7 +105,7 @@ inputs described below. A change to blending alone can reuse the operation.
 
 `dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
 when `include` is true and the input prefix otherwise. A NULL ROI returns
-that prefix directly, as used by highlights' opposed reconstruction. A
+that prefix directly. Inpaint opposed also needs its sensor region. A
 pixel lookup adds the device selected for the attempt, pipe type,
 detail request, exact ROI including scale, and Scharr hash. Each lookup takes
 constant time with respect to the number of preceding operations. The canvas also supports [regional coverage](computation.md#regional-coverage)
@@ -185,6 +185,11 @@ Choose the dependency's owner according to its lifetime.
   cached results for unchanged inputs.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
+Each canvas rotates working buffers and can reserve up to two inputs
+selected by the active plan. An input's position determines whether it
+is worth copying from a device. Its key determines whether it can be
+read. See [reading retained values](computation.md#reading-retained-values).
+
 A newly reserved line is pending. Both lookup paths ignore pending
 lines. After processing, final readback and the device event check,
 `dt_dev_pixelpipe_cache_finish()` makes the surviving writes reusable.

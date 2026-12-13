@@ -108,8 +108,6 @@ static int _setup(void **state)
   darktable.lib = &lib;
   dev.gui_attached = TRUE;
   dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
-  dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 12, 0, 32));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 8, 8, 1.f);
   dt_dev_pixelpipe_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
@@ -388,6 +386,7 @@ static void _uncached_preview(void **state)
   float frame[8 * 8 * 4];
   memcpy(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
 
+  const int entries = pipe->cache.entries;
   dt_dev_pixelpipe_cache_cleanup(pipe);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 32));
   _attempt(pipe, .25f, FALSE);
@@ -401,7 +400,7 @@ static void _uncached_preview(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   const uint64_t hits = pipe->cache.hits;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 12, 0, 32));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 0, 32));
   assert_int_equal(hits, 0);
   assert_int_not_equal(previous, dt_frame_id(pipe->frame));
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
@@ -454,9 +453,16 @@ static void _cached_input(void **state)
   prefix->enabled = TRUE;
   prefix->multi_priority = 1;
   dev.iop = g_list_prepend(dev.iop, prefix);
+  dt_iop_module_t *const suffix = calloc(1, sizeof(*suffix));
+  assert_false(dt_iop_load_module_by_so(suffix, dt_iop_get_module_so("exposure"), &dev));
+  suffix->enabled = TRUE;
+  suffix->multi_priority = 2;
+  dev.iop = g_list_insert_before(dev.iop, g_list_last(dev.iop), suffix);
   dt_dev_pixelpipe_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const second = pipe->nodes->next->data;
+  dt_iop_commit_params(suffix, suffix->default_params, suffix->default_blendop_params,
+                       pipe, pipe->nodes->next->next->data);
   *(float *)prefix->get_p(prefix->default_params, "exposure") = 1.f;
   dt_iop_commit_params(prefix, prefix->default_params, prefix->default_blendop_params, pipe, first);
   *(float *)exposure->get_p(exposure->default_params, "exposure") = 1.f;
@@ -486,6 +492,22 @@ static void _cached_input(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+
+  // without blending both sides of the middle instance remain available
+  // even after more picker moves than there are working buffers
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, second);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const int after = runs;
+  for(int i = 0; i < 8; i++)
+  {
+    sample.point[0] = (i + .5f) / 8.f;
+    _render(pipe, FALSE);
+    dt_dev_pixelpipe_apply_observations(&dev);
+    assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
+    assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
+    assert_int_equal(runs, after);
+  }
 }
 
 int main(int argc, char *argv[])

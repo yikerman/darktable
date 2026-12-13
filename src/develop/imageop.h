@@ -91,8 +91,6 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_EXPAND_ROI_IN = 1 << 17,     // we might have to take special care about roi expansion
   IOP_FLAGS_WRITE_DETAILS = 1 << 18,     // provides the scharr mask used by details
   IOP_FLAGS_WRITE_RASTER = 1 << 19,      // modules not supporting blending might still advertise a raster mask
-  IOP_FLAGS_WRITE_PIPECACHE = 1 << 20,   // enforce pipecache writing
-  IOP_FLAGS_WRITE_PIPECACHE_IN = 1 << 21, // makes input cacheline important, also ensure input pipecache writing for OpenCL code
   IOP_FLAGS_INPUT_SPECIFIC_COPY = 1 << 22, // copy as part of history only between non-raws, or raws of one camera model
 } dt_iop_flags_t;
 

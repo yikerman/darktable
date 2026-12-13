@@ -90,6 +90,7 @@ typedef struct dt_dev_pixelpipe_plan_t
 {
   struct dt_dev_pixelpipe_iop_t *previous;
   gboolean active;
+  int slot; // zero uses the rotating working buffers
   const struct dt_iop_order_iccprofile_info_t *profile;
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;

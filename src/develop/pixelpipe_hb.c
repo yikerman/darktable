@@ -257,28 +257,28 @@ gboolean dt_dev_pixelpipe_init_dummy(dt_dev_pixelpipe_t *pipe,
   return res;
 }
 
+static gboolean _init_screen_pipe(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_type_t type,
+                                 const int fraction, const uint32_t delay)
+{
+  const int entries = DT_PIPECACHE_MIN + (darktable.pipe_cache ? 2 : 0);
+  const gboolean res = _dev_pixelpipe_init_cached(pipe, 0, entries, fraction, delay);
+  pipe->type = type;
+  return res;
+}
+
 gboolean dt_dev_pixelpipe_init_preview(dt_dev_pixelpipe_t *pipe)
 {
-  const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, 0, darktable.pipe_cache ? 12 : DT_PIPECACHE_MIN, 32, DT_DEV_PREVIEW_AVERAGE_DELAY_START);
-  pipe->type = DT_DEV_PIXELPIPE_PREVIEW;
-  return res;
+  return _init_screen_pipe(pipe, DT_DEV_PIXELPIPE_PREVIEW, 32, DT_DEV_PREVIEW_AVERAGE_DELAY_START);
 }
 
 gboolean dt_dev_pixelpipe_init_preview2(dt_dev_pixelpipe_t *pipe)
 {
-  const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, 0, darktable.pipe_cache ? 5 : DT_PIPECACHE_MIN, 32, DT_DEV_AVERAGE_DELAY_START);
-  pipe->type = DT_DEV_PIXELPIPE_PREVIEW2;
-  return res;
+  return _init_screen_pipe(pipe, DT_DEV_PIXELPIPE_PREVIEW2, 32, DT_DEV_AVERAGE_DELAY_START);
 }
 
 gboolean dt_dev_pixelpipe_init(dt_dev_pixelpipe_t *pipe)
 {
-  const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, 0, darktable.pipe_cache ? 64 : DT_PIPECACHE_MIN, 8, DT_DEV_AVERAGE_DELAY_START);
-  pipe->type = DT_DEV_PIXELPIPE_FULL;
-  return res;
+  return _init_screen_pipe(pipe, DT_DEV_PIXELPIPE_FULL, 8, DT_DEV_AVERAGE_DELAY_START);
 }
 
 static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
@@ -2249,6 +2249,11 @@ static float *_retained(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *
   return dt_dev_pixelpipe_cache_peek(pipe, hash, bpp * roi->width * roi->height, format);
 }
 
+static gboolean _pick_output(const dt_dev_pixelpipe_iop_t *piece, const dt_dev_observations_t *obs)
+{
+  return piece->plan.picker && obs->request->samples[0].pick_output;
+}
+
 static gboolean _observe_retained(dt_dev_pixelpipe_iop_t *piece, dt_dev_observations_t *obs)
 {
   const gboolean histogram = piece->plan.preview_histogram
@@ -2262,7 +2267,7 @@ static gboolean _observe_retained(dt_dev_pixelpipe_iop_t *piece, dt_dev_observat
   const gboolean blend = _transform_for_blend(module, piece);
   dt_iop_buffer_dsc_t before, after = { 0 };
   const float *output = NULL;
-  if(piece->plan.picker && obs->request->samples[0].pick_output)
+  if(_pick_output(piece, obs))
   {
     // the cached image includes blending. The picker samples before it
     if(blend) return FALSE;
@@ -2376,7 +2381,8 @@ static dt_dev_pixelpipe_iop_t *_analysis_domain(const dt_dev_pixelpipe_t *pipe,
 // a hit can skip processing, but later mask consumers still need the
 // current coordinate mapping at every boundary, including skipped ones
 static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
-                          const dt_iop_roi_t *output, dt_dev_observations_t *obs)
+                          const dt_iop_roi_t *output, dt_dev_observations_t *obs,
+                          const dt_iop_module_t *edit)
 {
   dt_iop_roi_t full;
   const dt_dev_pixelpipe_iop_t *const target = _analysis_domain(pipe, last, output, &full);
@@ -2406,6 +2412,9 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
     output = &p->processed_roi_in;
   }
 
+  dt_dev_pixelpipe_iop_t *edit_input = NULL;
+  dt_dev_pixelpipe_iop_t *picker_output = NULL;
+  dt_dev_pixelpipe_iop_t *navigation = NULL;
   gboolean rebuild = pipe->nocache;
   dt_hash_t geometry = DT_INITHASH;
   dt_hash_t domain = DT_INITHASH;
@@ -2431,7 +2440,16 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
       geometry = dt_hash(geometry, &p->processed_roi_out, sizeof(p->processed_roi_out));
     }
     p->plan.geometry = geometry;
-    if(p->plan.active) p->plan.grid = _grid_key(p);
+    // toggling a module off still leaves its predecessor useful for the next edit
+    if(p->module == edit) edit_input = p->plan.previous;
+    if(p->plan.active)
+    {
+      p->plan.grid = _grid_key(p);
+      if(_pick_output(p, obs) && !_transform_for_blend(p->module, p))
+        picker_output = p;
+      if(p->region == DT_DEV_REGION_WINDOW || p->region == DT_DEV_REGION_WHOLE)
+        navigation = p->plan.previous;
+    }
     if((!p->plan.raster_ids && !pipe->store_all_raster_masks) || !dt_dev_pixelpipe_writes_raster(p))
     {
       if(p->raster_bytes) _discard_rasters(p);
@@ -2446,6 +2464,9 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
       rebuild = !_observe_retained(p, obs);
     p->plan.rebuild = rebuild;
   }
+
+  if(dt_pipe_is_screen(pipe) && !dt_pipe_is_fast(pipe) && !pipe->nocache)
+    _retain_inputs(pipe, edit_input, picker_output ? picker_output : navigation);
 }
 
 // GTK has its own copy of the histograms by now. Export layers and
@@ -2542,7 +2563,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     }
     else
     {
-      if(!dt_dev_pixelpipe_cache_reserve(pipe, NULL, hash, bufsize, output, FALSE))
+      if(!dt_dev_pixelpipe_cache_reserve(pipe, NULL, hash, bufsize, output))
         return TRUE;
       if(roi_in.scale == 1.0f)
       {
@@ -2705,7 +2726,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(&piece->dsc_in);
   const size_t out_bpp = dt_iop_buffer_dsc_to_bpp(&pipe->dsc);
 
-  const gboolean important_out = dt_pipe_is_screen(pipe) && (module->flags() & IOP_FLAGS_WRITE_PIPECACHE);
   /* special case: user requests to see channel data in the parametric
       mask of a module or the blending mask - only in full pipe.
       In that case we skip all modules manipulating pixel content and only
@@ -2725,7 +2745,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   // reserve new cache line for output
   dt_iop_buffer_dsc_t *const pending =
-    dt_dev_pixelpipe_cache_reserve(pipe, piece, hash, bufsize, output, important_out && !visualize_mask);
+    dt_dev_pixelpipe_cache_reserve(pipe, piece, hash, bufsize, output);
   if(!pending)
   {
     dt_opencl_release_mem_object(cl_mem_input);
@@ -2794,28 +2814,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   assert(tiling.factor > 0.0f);
   assert(tiling.factor_cl > 0.0f);
-
-  /* For a good UI responsiveness we try to keep "important" data with a higher
-      priority in the pixelpipe cache.
-      For CPU bound module processing we simply call dt_dev_pixelpipe_important_cacheline()
-      for the cacheline.
-      As the gpu memory is more limited we currently use host memory for the iop cache
-      too but have to make sure cl_mem bound data are backcopied to host. As this is an
-      expensive operation we only do that if of importance for a resonsive UI:
-      a) for the currently focused module, as that is most likely to change again
-      b) if there is a hint for changed parameters in history via the flag
-      c) modules having the IOP_FLAGS_WRITE_PIPECACHE_IN
-
-  */
-  const gboolean has_focus = module == dt_dev_gui_module() && module->enabled;
-  const gboolean last_history = darktable.develop->history_last_module == module;
-  const gboolean iop_wanting = module->flags() & IOP_FLAGS_WRITE_PIPECACHE_IN;
-  const gboolean important_input =
-          !pipe->nocache && dt_pipe_no_mask_display(pipe)
-            && dt_pipe_is_screen(pipe)
-            && !dt_pipe_is_fast(pipe)
-            && dev->gui_attached
-            && (has_focus || last_history || iop_wanting);
 
 #ifdef HAVE_OPENCL
 
@@ -2965,7 +2963,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out) : DT_INVALID_HASH;
       const gboolean bcaching = want_bcache && pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH;
 
-      if((important_input || !fits_on_device) && valid_input_on_gpu_only)
+      if(valid_input_on_gpu_only && (!fits_on_device || _retain_on_host(pipe, piece->plan.previous, input)))
       {
         if(_copy_image_to_host_err(pipe->devid, input, cl_mem_input, roi_in.width, roi_in.height,
                                    in_bpp, "input cacheline") != CL_SUCCESS)
@@ -3245,7 +3243,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         dt_opencl_release_mem_object(cl_mem_input);
         dt_opencl_release_mem_object(original);
         if(valid_input_on_gpu_only)
-          dt_dev_pixelpipe_clear_cacheline(pipe, input, "input=valid_input_on_gpu_only");
+          dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "device only");
       }
       else
       {
@@ -3295,17 +3293,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     if(_pixelpipe_process_on_CPU(pipe, dev, input, &roi_in,
                                  output, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
       return TRUE;
-  }
-
-  if(important_input && input)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE,
-                "importance hint", pipe, module, pipe->devid, &roi_in, NULL, "%s%s%s",
-                last_history ? "last_history " : "",
-                has_focus ? "focus " : "",
-                iop_wanting ? "iop_flags " : "");
-
-    dt_dev_pixelpipe_important_cacheline(pipe, input, roi_in.width * roi_in.height * in_bpp);
   }
 
   if(dt_pipe_mask_display(pipe))
@@ -3522,9 +3509,10 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
                                                         void **cl_mem_output,
                                                         const dt_iop_roi_t *roi_out,
                                                         dt_hash_t *output_hash,
-                                                        dt_preview_readout_t *readout)
+                                                        dt_preview_readout_t *readout,
+                                                        const dt_iop_module_t *edit)
 {
-  const dt_iop_module_t *const focus = dt_dev_gui_module();
+  const dt_iop_module_t *const focus = dev->gui_module;
   if(focus && (focus->flags() & IOP_FLAGS_ALLOW_FAST_PIPE)
      && dt_pipe_is_basic(pipe) && dt_dev_modulegroups_test_activated(darktable.develop))
     pipe->type |= DT_DEV_PIXELPIPE_FAST;
@@ -3535,7 +3523,7 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
     readout->observations = _begin_observations(pipe);
   const dt_iop_module_t *const picker = readout->observations ? readout->observations->request->module : NULL;
   dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev, picker);
-  _plan_regions(pipe, last, roi_out, readout->observations);
+  _plan_regions(pipe, last, roi_out, readout->observations, picker ? picker : edit ? edit : focus);
   gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
                                             roi_out, last, readout);
   *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
@@ -3758,6 +3746,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   dt_pthread_mutex_lock(&dev->history_mutex);
   if(pipe->forms) g_list_free_full(pipe->forms, (void (*)(void *))dt_masks_free_form);
   pipe->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
+  const dt_iop_module_t *const edit = dev->history_last_module;
   dt_pthread_mutex_unlock(&dev->history_mutex);
 
 // re-entry point: in case of late opencl errors we start all over
@@ -3791,7 +3780,7 @@ restart:
   dt_pthread_mutex_lock(&pipe->busy_mutex);
   dt_dev_pixelpipe_cache_begin(pipe);
   const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf, &cl_mem_out,
-                                                               &roi, &output_hash, &readout);
+                                                               &roi, &output_hash, &readout, edit);
   // get status summary of opencl queue by checking the eventlist
   const gboolean oclerr = (pipe->devid > DT_DEVICE_CPU)
                           ? (dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
