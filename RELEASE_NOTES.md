@@ -741,6 +741,13 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed raster masks disappearing or coming from a different edit
+  when multiple views render at the same time. Replacing an external
+  mask file now updates the mask on the next render.
+
+- Fixed previews reusing cached pixels from another processing device
+  when switching between CPU and OpenCL.
+
 - Automatic exposure now shows the computed correction when darktable
   reuses a cached preview. Interrupted renders no longer publish new
   pixel cache entries.
