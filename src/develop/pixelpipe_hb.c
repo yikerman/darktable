@@ -334,6 +334,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->output_clip = FALSE;
   memset(&pipe->output_encoding, 0, sizeof(pipe->output_encoding));
   pipe->output_encoding.type = DT_COLORSPACE_NONE;
+  pipe->plan_complete = FALSE;
   pipe->runs = 0;
   pipe->bcache_data = NULL;
   pipe->bcache_size = 0;
@@ -380,14 +381,8 @@ size_t dt_get_available_pipe_mem(const dt_dev_pixelpipe_t *pipe)
   return granted / (dt_pipe_is_thumb(pipe) ? 3 : 1);
 }
 
-static void get_output_format(dt_iop_module_t *module,
-                              dt_dev_pixelpipe_t *pipe,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              dt_iop_buffer_dsc_t *dsc)
+static void _source_format(const dt_dev_pixelpipe_t *pipe, dt_iop_buffer_dsc_t *dsc)
 {
-  if(module) return module->output_format(module, pipe, piece, dsc);
-
-  // first input.
   *dsc = pipe->image.buf_dsc;
 
   if(!(dt_image_is_raw(&pipe->image)))
@@ -409,7 +404,7 @@ void dt_dev_pixelpipe_set_input(dt_dev_pixelpipe_t *pipe,
   pipe->iscale = iscale;
   pipe->input = input;
   pipe->image = dev->image_storage;
-  get_output_format(NULL, pipe, NULL, &pipe->dsc);
+  _source_format(pipe, &pipe->dsc);
 }
 
 void dt_dev_pixelpipe_set_icc(dt_dev_pixelpipe_t *pipe,
@@ -1388,22 +1383,28 @@ error:
 }
 #endif
 
+// gamma is the final host operation. Its output stays borrowed until
+// publication, with separate storage only for mask display and native inks
+typedef struct dt_preview_readout_t
+{
+  dt_iop_module_t *module;
+  dt_iop_roi_t roi;
+  const float *pixels;
+  float *scratch;
+  float *inks;
+} dt_preview_readout_t;
+
 static void _pixelpipe_pick_samples(dt_develop_t *dev,
                                     dt_dev_pixelpipe_t *pipe,
-                                    dt_iop_module_t *module,
                                     const dt_iop_buffer_dsc_t *dsc,
-                                    const float *const input,
-                                    const dt_iop_roi_t *roi_in,
-                                    const float *inks)
+                                    const dt_preview_readout_t *readout,
+                                    const dt_iop_order_iccprofile_info_t *display_profile,
+                                    const dt_iop_order_iccprofile_info_t *histogram_profile)
 {
-  // the preview's own run: its encoding, not the frame it published last
-  const dt_iop_order_iccprofile_info_t *const histogram_profile =
-    dt_ioppr_get_scope_profile_info(dev, &pipe->view_encoding);
-  const dt_iop_order_iccprofile_info_t *const display_profile =
-    dt_ioppr_add_profile_info_for_content(dev, pipe->view_encoding.type,
-                                          pipe->view_encoding.filename,
-                                          pipe->view_encoding.profile,
-                                          INTENT_RELATIVE_COLORIMETRIC);
+  dt_iop_module_t *const module = readout->module;
+  const dt_iop_roi_t *const roi_in = &readout->roi;
+  const float *const input = readout->pixels;
+  const float *const inks = readout->inks;
   // the swatches are drawn by GTK, in what untagged values mean in the
   // window: the same profile on cairo, where the conversion is skipped
   const dt_color_encoding_t *device = &pipe->output.device;
@@ -1456,6 +1457,22 @@ static void _pixelpipe_pick_samples(dt_develop_t *dev,
       }
     }
   }
+}
+
+static void _publish_readout(dt_develop_t *dev,
+                             dt_dev_pixelpipe_t *pipe,
+                             const dt_iop_buffer_dsc_t *dsc,
+                             const dt_preview_readout_t *readout)
+{
+  const dt_color_encoding_t *const view = &pipe->view_encoding;
+  const dt_iop_order_iccprofile_info_t *const profile =
+    dt_ioppr_add_profile_info_for_content(dev, view->type, view->filename,
+                                         view->profile, INTENT_RELATIVE_COLORIMETRIC);
+  const dt_iop_order_iccprofile_info_t *const scope = dt_ioppr_get_scope_profile_info(dev, view);
+  if(darktable.lib->proxy.colorpicker.picker_proxy || darktable.lib->proxy.colorpicker.live_samples)
+    _pixelpipe_pick_samples(dev, pipe, dsc, readout, profile, scope);
+  darktable.lib->proxy.histogram.process(darktable.lib->proxy.histogram.module, readout->pixels,
+                                        readout->roi.width, readout->roi.height, profile, scope);
 }
 
 // returns TRUE if blend process need the module default colorspace
@@ -1532,23 +1549,16 @@ static void _collect_histogram_on_CPU(dt_dev_pixelpipe_t *pipe,
     - there is a module in focus and
     - we process any pipe writing to screen.
 
-  The validating hash is almost dt_dev_pixelpipe_cache_hash() except it
-  does *not* include the blending paramters for the module in focus.
+  The key stops at the operation before blending the focused module.
 
   As modules might change internal mask visualizing modes not visible via parameters
   we clear the blending cache line whenever we invalidate pixelpipe cache lines.
 */
 static inline dt_hash_t _bcache_hash(const dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_iop_roi_t *roi,
-                                     const int position)
+                                     const dt_iop_roi_t *roi)
 {
-  const dt_iop_module_t *module = piece->module;
-  dt_hash_t phash = dt_dev_pixelpipe_cache_hash(roi, piece->pipe, position -1);
-  phash = dt_hash(phash, roi, sizeof(dt_iop_roi_t));
-  phash = dt_hash(phash, &module->so->op, strlen(module->so->op));
-  phash = dt_hash(phash, &module->instance, sizeof(module->instance));
-  phash = dt_hash(phash, module->params, module->params_size);
-  return phash;
+  const dt_hash_t input = dt_dev_pixelpipe_piece_hash(piece, roi, FALSE);
+  return dt_hash(input, &piece->plan.operation, sizeof(piece->plan.operation));
 }
 
 static inline gboolean _piece_fast_blend(const dt_dev_pixelpipe_iop_t *piece)
@@ -1771,8 +1781,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
                                           dt_iop_module_t *module,
                                           dt_dev_pixelpipe_iop_t *piece,
                                           dt_develop_tiling_t *tiling,
-                                          dt_pixelpipe_flow_t *pixelpipe_flow,
-                                          const int position)
+                                          dt_pixelpipe_flow_t *pixelpipe_flow)
 {
   /*  The data buffers **must always have** an alignment to DT_CACHELINE_BYTES.
       Any not aligned buffer means there is a major architecture problem within
@@ -1860,7 +1869,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
 
   const size_t nfloats = bpp * roi_out->width * roi_out->height / sizeof(float);
   const gboolean want_bcache = _piece_fast_blend(piece);
-  const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out, position) : DT_INVALID_HASH;
+  const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out) : DT_INVALID_HASH;
   const gboolean bcaching = want_bcache
     ? pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH
     : FALSE;
@@ -2216,8 +2225,7 @@ static void _diff_against_cpu(dt_dev_pixelpipe_t *pipe,
   float *cpudata = dt_alloc_align_float((size_t)ow * oh * cho);
   if(!cpudata) return;
 
-  // modules like exposure update pipe->dsc in process_cl() and again in
-  // process(), so the CPU code has to start from what the OpenCL code got
+  // run the reference with the same descriptor as the OpenCL kernel
   pipe->dsc = *dsc_in;
   module->process(module, piece, clin, cpudata, roi_in, roi_out);
   if(cst == IOP_CS_LAB)
@@ -2298,6 +2306,75 @@ static inline gboolean _skip_piece_on_tags(const dt_dev_pixelpipe_iop_t *piece)
           && dt_pipe_is_basic(piece->pipe);
 }
 
+// freeze the prefix at each piece before the first cache lookup. A hit can
+// skip every pixel callback in that prefix, including the observation producer
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
+                                              const dt_develop_t *dev)
+{
+  pipe->plan_complete = FALSE;
+  dt_dev_pixelpipe_iop_t *last = NULL;
+  dt_iop_buffer_dsc_t dsc;
+  _source_format(pipe, &dsc);
+  dt_hash_t hash = dt_hash(DT_INITHASH, &pipe->image.id, sizeof(pipe->image.id));
+  hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
+  hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
+  hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
+  hash = dt_hash(hash, &pipe->export_profile_info, sizeof(pipe->export_profile_info));
+  // a target's profile does not fix its headroom
+  hash = dt_hash(hash, &pipe->output_headroom, sizeof(pipe->output_headroom));
+  pipe->source_key = hash;
+
+  gboolean observe = FALSE;
+  for(GList *it = pipe->nodes; it; it = it->next)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = it->data;
+    dt_iop_module_t *const module = piece->module;
+    dt_dev_pixelpipe_plan_t plan = { .active = !_skip_piece_on_tags(piece), .input = hash };
+    if(plan.active)
+    {
+      plan.previous = last;
+      last = piece;
+      if(piece->resolve) piece->resolve(piece, &dsc);
+      module->output_format(module, pipe, piece, &dsc);
+      plan.bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+      plan.operation = dt_hash(piece->params_hash, piece->resolved, piece->resolved_size);
+      hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
+      hash = dt_hash(hash, piece->resolved, piece->resolved_size);
+
+      if(dt_iop_module_is(module, "colorout"))
+      {
+        hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
+        hash = dt_hash(hash, &pipe->colorout_request, sizeof(pipe->colorout_request));
+        const dt_color_encoding_t *const device = &pipe->output.device;
+        hash = dt_hash(hash, &device->type, sizeof(device->type));
+        hash = dt_hash(hash, &device->profile, sizeof(device->profile));
+        hash = dt_hash(hash, &device->intent, sizeof(device->intent));
+      }
+
+      // a cached image cannot supply a module's input histogram or picker.
+      // keep the prefix before the first requested sample reusable
+      if(dt_pipe_is_preview(pipe)
+         && (dt_iop_module_is_gamma(module) || _request_color_pick(pipe, dev, module)
+             || (dev->gui_attached && module->expanded && (module->request_histogram & DT_REQUEST_EXPANDED))))
+        observe = TRUE;
+    }
+    plan.output = hash;
+    plan.observe = observe;
+    piece->plan = plan;
+  }
+  return last;
+}
+
+static dt_hash_t _region_hash(const dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
+                              const dt_iop_roi_t *roi)
+{
+  if(!roi) return hash;
+  hash = dt_hash(hash, &pipe->type, sizeof(pipe->type));
+  hash = dt_hash(hash, &pipe->want_detail_mask, sizeof(pipe->want_detail_mask));
+  hash = dt_hash(hash, roi, sizeof(*roi));
+  return dt_hash(hash, &pipe->scharr.hash, sizeof(pipe->scharr.hash));
+}
+
 static inline gboolean _dev_pixelpipe_early_exit(const dt_develop_t *dev,
                                                  const dt_dev_pixelpipe_t *pipe)
 {
@@ -2318,82 +2395,28 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            void **cl_mem_output,
                                            dt_iop_buffer_dsc_t **out_format,
                                            const dt_iop_roi_t *roi_out,
-                                           GList *modules,
-                                           GList *pieces,
-                                           const int pos)
+                                           dt_dev_pixelpipe_iop_t *piece,
+                                           dt_preview_readout_t *readout)
 {
   dt_iop_roi_t roi_in = *roi_out;
 
-  char module_name[256] = { 0 };
   void *input = NULL;
   void *cl_mem_input = NULL;
   *cl_mem_output = NULL;
-  dt_iop_module_t *module = NULL;
-  dt_dev_pixelpipe_iop_t *piece = NULL;
+  dt_iop_module_t *const module = piece ? piece->module : NULL;
+  if(!piece) _source_format(pipe, *out_format);
+  const size_t bpp = piece ? piece->plan.bpp : dt_iop_buffer_dsc_to_bpp(*out_format);
+  const size_t bufsize = bpp * roi_out->width * roi_out->height;
+  const dt_hash_t hash = piece && piece->plan.observe ? DT_INVALID_HASH
+    : _region_hash(pipe, piece ? piece->plan.output : pipe->source_key, roi_out);
 
-  const dt_iop_module_t *gui_module = dt_dev_gui_module();
-  // if a module is active, check if this module allow a fast pipe run
-  if(gui_module
-     && gui_module->flags() & IOP_FLAGS_ALLOW_FAST_PIPE
-     && dt_pipe_is_basic(pipe)
-     && dt_dev_modulegroups_test_activated(darktable.develop))
-  {
-    pipe->type |= DT_DEV_PIXELPIPE_FAST;
-  }
-  else
-    pipe->type &= ~DT_DEV_PIXELPIPE_FAST;
-
-  // recursively calling myself skipping the modules list
-  if(modules)
-  {
-    module = modules->data;
-    piece = pieces->data;
-    // skip this module?
-    if(_skip_piece_on_tags(piece))
-    {
-      return _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output, out_format,
-                                        &roi_in,
-                                        g_list_previous(modules),
-                                        g_list_previous(pieces), pos - 1);
-    }
-  }
-
-  if(module)
-    g_strlcpy(module_name, module->op, MIN(sizeof(module_name), sizeof(module->op)));
-
-  // also handles the last run with no module provided
-  get_output_format(module, pipe, piece, *out_format);
-  const size_t bpp = dt_iop_buffer_dsc_to_bpp(*out_format);
-  const size_t bufsize = (size_t)bpp * roi_out->width * roi_out->height;
-
-  // 1) if cached buffer is still available, return data
-  dt_hash_t hash = dt_dev_pixelpipe_cache_hash(roi_out, pipe, pos);
-
-  // we do not want data from the preview pixelpipe cache
-  // for gamma so we can compute the final scope
-  const gboolean gamma_preview =
-    dt_pipe_is_preview(pipe)
-    && module
-    && dt_iop_module_is_gamma(module);
-
-  // we also never want any cached data if in masking mode or nocache is active
-  // otherwise we check for a valid cacheline
-  const gboolean cache_available =
-      !gamma_preview
-      && dt_pipe_no_mask_display(pipe)
-      && !pipe->nocache
-      && dt_dev_pixelpipe_cache_available(pipe, hash, bufsize);
-
-  if(cache_available)
+  if(dt_dev_pixelpipe_cache_available(pipe, hash, bufsize))
   {
     dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
                                output, out_format, module, TRUE);
     dt_print_pipe(DT_DEBUG_PIPE,
                   "pipe data: cache HIT",
                   pipe, module, DT_DEVICE_NONE, &roi_in, NULL);
-    // we're done! as colorpicker/scopes only work on gamma iop
-    // input -- which is unavailable via cache -- there's no need to
-    // run these
     return FALSE;
   }
 
@@ -2401,10 +2424,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   if(_dev_pixelpipe_early_exit(dev, pipe))
     return TRUE;
 
-  /* The modules list is empty now after the list of unskipped modules has been traversed
-     and we did not get input from the pipe cache so we need pipe input
-  */
-  if(!modules)
+  if(!piece)
   {
     // import input array with given scale and roi
     dt_times_t start;
@@ -2579,14 +2599,11 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   dt_iop_buffer_dsc_t _input_format = { 0 };
   dt_iop_buffer_dsc_t *input_format = &_input_format;
 
-  piece = pieces->data;
-
   piece->processed_roi_in = roi_in;
   piece->processed_roi_out = *roi_out;
 
   if(_dev_pixelpipe_process_rec(pipe, dev, &input, &cl_mem_input, &input_format, &roi_in,
-                                g_list_previous(modules),
-                                g_list_previous(pieces), pos - 1))
+                                piece->plan.previous, readout))
     return TRUE;
 
   /*  finally we don't recurse any longer but process modules in correct iop_order.
@@ -2697,8 +2714,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   assert(tiling.factor > 0.0f);
   assert(tiling.factor_cl > 0.0f);
-
-  piece->module->position = pos;
 
   /* For a good UI responsiveness we try to keep "important" data with a higher
       priority in the pixelpipe cache.
@@ -2885,7 +2900,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       dt_iop_colorspace_type_t cst_tmp = cst_from;  // keep track on converted colorspace
 
       const gboolean want_bcache = _piece_fast_blend(piece);
-      const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out, pos) : DT_INVALID_HASH;
+      const dt_hash_t phash = want_bcache ? _bcache_hash(piece, roi_out) : DT_INVALID_HASH;
       const gboolean bcaching = want_bcache && pipe->bcache_data && phash == pipe->bcache_hash && phash != DT_INVALID_HASH;
 
       /* if we are valid_input_on_gpu_only we want to copy back to host and update input_format->cst
@@ -3470,7 +3485,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
         if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in, output,
                                      out_format,
-                                     roi_out, module, piece, &tiling, &pixelpipe_flow, pos))
+                                     roi_out, module, piece, &tiling, &pixelpipe_flow))
           return TRUE;
       }
     }
@@ -3507,7 +3522,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
       if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
                                    output, out_format, roi_out,
-                                   module, piece, &tiling, &pixelpipe_flow, pos))
+                                   module, piece, &tiling, &pixelpipe_flow))
         return TRUE;
     }
 
@@ -3520,7 +3535,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     /* opencl is not included, not inited, not enabled or we got no resource/device -> everything runs on cpu */
     if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
                                  output, out_format, roi_out,
-                                 module, piece, &tiling, &pixelpipe_flow, pos))
+                                 module, piece, &tiling, &pixelpipe_flow))
       return TRUE;
   }
 
@@ -3563,18 +3578,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   // in case we get this buffer from the cache in the future, cache some stuff:
   **out_format = piece->dsc_out = pipe->dsc;
-
-  // special cases for active modules with available gui
-  if(module
-      && darktable.develop->gui_attached
-      && module->enabled
-      && module->expanded
-      && dt_pipe_is_preview(pipe)
-      && (module->request_histogram & DT_REQUEST_EXPANDED))
-  {
-    pipe->nocache = TRUE;
-    dt_dev_pixelpipe_invalidate_cacheline(pipe, *output, "internal histogram");
-  }
 
   // warn on NaN or infinity
   if((darktable.unmuted & DT_DEBUG_NAN)
@@ -3678,25 +3681,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     }
   }
   if(measure)
-  {
-    if(pick) _pixelpipe_pick_samples(dev, pipe, module, *out_format, pixels, &roi_in, inks);
-    dt_free_align(inks);
-    const dt_iop_order_iccprofile_info_t *const display_profile
-      = dt_ioppr_add_profile_info_for_content(dev, pipe->view_encoding.type,
-                                              pipe->view_encoding.filename,
-                                              pipe->view_encoding.profile,
-                                              INTENT_RELATIVE_COLORIMETRIC);
-
-    // Since histogram is being treated as the second-to-last link
-    // in the pixelpipe and has a "process" call, why not treat it
-    // as an iop? Granted, other views such as tether may also
-    // benefit via a histogram.
-    darktable.lib->proxy.histogram.process(darktable.lib->proxy.histogram.module, pixels,
-                                           roi_in.width, roi_in.height,
-                                           display_profile,
-                                           dt_ioppr_get_scope_profile_info(dev, &pipe->view_encoding));
-    dt_free_align(scratch);
-  }
+    *readout = (dt_preview_readout_t){ .module = module, .roi = roi_in, .pixels = pixels,
+                                       .scratch = scratch, .inks = inks };
   return FALSE;
 }
 
@@ -3763,14 +3749,20 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
                                                         void **cl_mem_output,
                                                         dt_iop_buffer_dsc_t **out_format,
                                                         const dt_iop_roi_t *roi_out,
-                                                        GList *modules,
-                                                        GList *pieces,
-                                                        const int pos)
+                                                        dt_hash_t *output_hash,
+                                                        dt_preview_readout_t *readout)
 {
-  dt_pthread_mutex_lock(&pipe->busy_mutex);
-  gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output,
-                                            cl_mem_output, out_format, roi_out,
-                                            modules, pieces, pos);
+  const dt_iop_module_t *const focus = dt_dev_gui_module();
+  if(focus && (focus->flags() & IOP_FLAGS_ALLOW_FAST_PIPE)
+     && dt_pipe_is_basic(pipe) && dt_dev_modulegroups_test_activated(darktable.develop))
+    pipe->type |= DT_DEV_PIXELPIPE_FAST;
+  else
+    pipe->type &= ~DT_DEV_PIXELPIPE_FAST;
+
+  dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev);
+  gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
+                                            out_format, roi_out, last, readout);
+  *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
 #ifdef HAVE_OPENCL
   // copy back final opencl buffer (if any) to CPU
   if(ret)
@@ -3801,7 +3793,6 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
     }
   }
 #endif
-  dt_pthread_mutex_unlock(&pipe->busy_mutex);
   return ret;
 }
 
@@ -3901,11 +3892,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   pipe->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
   dt_pthread_mutex_unlock(&dev->history_mutex);
 
-  //  go through list of modules from the end:
-  const guint pos = g_list_length(pipe->iop);
-  GList *modules = g_list_last(pipe->iop);
-  GList *pieces = g_list_last(pipe->nodes);
-
 // re-entry point: in case of late opencl errors we start all over
 // again with opencl-support disabled
 restart:
@@ -3941,15 +3927,23 @@ restart:
                   pipe->image.filename, pipe->image.id, avail_mem / DT_MEGA);
   dt_print_mem_usage("before pixelpipe process");
 
-  // run pixelpipe recursively and get error status
-  const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf,
-                                                               &cl_mem_out, &out_format,
-                                                               &roi,
-                                                               modules, pieces, pos);
+  dt_hash_t output_hash;
+  dt_preview_readout_t readout = { 0 };
+  dt_pthread_mutex_lock(&pipe->busy_mutex);
+  const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf, &cl_mem_out,
+                                                               &out_format, &roi, &output_hash, &readout);
   // get status summary of opencl queue by checking the eventlist
   const gboolean oclerr = (pipe->devid > DT_DEVICE_CPU)
                           ? (dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
                           : FALSE;
+
+  const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe);
+  dt_dev_pixelpipe_cache_finish(pipe, complete);
+  if(complete && readout.pixels && !dev->gui_leaving && pipe->changed == DT_DEV_PIPE_UNCHANGED)
+    _publish_readout(dev, pipe, out_format, &readout);
+  dt_free_align(readout.inks);
+  dt_free_align(readout.scratch);
+  dt_pthread_mutex_unlock(&pipe->busy_mutex);
 
   // Check if we had opencl errors, those can come in two ways:
   //   processed pipe->opencl_error checked via 'err'
@@ -4013,9 +4007,7 @@ restart:
     pipe->devid = DT_DEVICE_CPU;
   }
 
-  // ... and in case of other errors ...
-  if(err)
-    return TRUE;
+  if(!complete) return TRUE;
 
   // terminate. a screen pipe publishes a frame, a copy: the cache line it
   // comes from is not pinned and changes with the next run
@@ -4053,7 +4045,7 @@ restart:
   }
 
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
-  pipe->backbuf_hash = dt_dev_pixelpipe_cache_hash(&roi, pipe, pos);
+  pipe->backbuf_hash = output_hash;
   if(frame)
   {
     dt_frame_t *old = pipe->frame;
@@ -4890,11 +4882,11 @@ failure:
   return NULL;
 }
 
-dt_hash_t dt_dev_pixelpipe_piece_hash(dt_dev_pixelpipe_iop_t *piece,
+dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,
                                       const gboolean include)
 {
-  return dt_dev_pixelpipe_cache_hash(roi, piece->pipe, piece->module->position - (include ? 0 : 1));
+  return _region_hash(piece->pipe, include ? piece->plan.output : piece->plan.input, roi);
 }
 
 

@@ -341,35 +341,16 @@ different:
   `gui_data` at all. Nothing is shared, so nothing needs locking, provided the accessor
   runs on the GTK thread, which owns `params`. The thread contract on
   `dt_dev_proxy_exposure_t` requires that of every caller (`src/develop/develop.h`).
-- **Deflicker mode** — the correction is computed from a histogram of the raw file,
-  which is nowhere in `params`, so there is nothing to derive from and the value has to
-  be published. The scalar that carries it follows the locking half of
-  [Pattern A](#pattern-a-critical-section--g_idle_add):
-  `_process_common_setup()` writes `g->deflicker_computed_exposure` inside a critical
-  section on the pipe worker thread, and both of its GTK-thread readers, the
-  `_show_computed()` idle callback and the proxy accessor, read it inside one
-  (`src/iop/exposure.c`). The idle callback is not a model for the other half: it
-  locks and reads `gui_data` without testing it at all, `gui_cleanup()` removes only one
-  queued source, and the module has no `change_image()`, all short of
-  [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image)
-  (#22007).
+- **Deflicker mode** uses the raw histogram owned by the pipe piece.
+  Planning resolves the correction before looking up pixels. On
+  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`, the GTK thread tries the preview
+  pipe's job and execution locks, checks completion, image and parameters,
+  and copies the scalar. It releases both locks before updating the label.
+  The label and proxy now read the same GTK-owned correction. A cache hit
+  can supply the correction without scheduling a worker-to-GTK idle callback.
 
-The histogram *behind* that scalar is a second piece of shared state, and it is not
-covered. Publishing a value safely does not make the state it was computed from safe;
-each shared field needs its own answer.
-
-> **In tree today:** `gui_update()` and `gui_changed()` free `g->deflicker_histogram` and
-> rebuild it on the GTK thread, while `_process_common_setup()` reads that pointer and
-> its statistics on a pipe worker thread — neither side takes `gui_lock`, and in
-> `gui_update()` the free sits between two critical sections that guard other fields.
-> That is the trap from
-> [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid),
-> live in the tree: a heap buffer in `gui_data` that one thread can free while the other
-> is walking it.
-
-So which shape a proxy accessor needs depends on which of the two cases it is. A
-derived value makes the accessor a plain function of `params`. A value that genuinely
-has to come from the pipe makes it this:
+For other modules that share a scalar in `gui_data` with the worker, take
+the GUI lock around the read as well as the write.
 
 ```c
 static float _mymodule_proxy_get_value(dt_iop_module_t *self)
@@ -840,10 +821,9 @@ if(g != NULL                          // GUI exists (not export) — the test th
 The pipe test is the one to think about rather than copy. `dt_pipe_is_full()` is right
 when the value only means something for the full-resolution render, and it keeps the two
 preview pipes from queueing an update apiece. When the value is produced elsewhere, test
-for that pipe instead: `exposure` computes its deflicker readout on the preview pipe and
-publishes it from there (`dt_pipe_is_preview()`, `src/iop/exposure.c`). What is never
-right is no pipe test at all — then every pipe running your module queues its own
-update.
+for that pipe instead. Where the result is available on a completed piece,
+the GUI can also pull it on the corresponding pipe-finished signal, as
+exposure does for deflicker.
 
 The middle line is the in-tree idiom, not a working guard — see
 [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params).

@@ -2569,12 +2569,15 @@ void dt_iop_commit_params(dt_iop_module_t *module,
   module->commit_params(module, params, pipe, piece);
 
   dt_hash_t phash = DT_INVALID_HASH;
+  pipe->plan_complete = FALSE;
+  piece->params_hash = DT_INVALID_HASH;
   // 2. compute the hash only if piece is enabled
   if(piece->enabled)
   {
     phash = dt_hash(DT_INITHASH, &module->so->op, strlen(module->so->op));
     phash = dt_hash(phash, &module->instance, sizeof(int32_t));
     phash = dt_hash(phash, params, module->params_size);
+    piece->params_hash = phash;
 
     if(is_blending)
     {
