@@ -19,7 +19,7 @@ Key members include:
 - `image`: The `dt_image_t` being processed.
 - `input`: The source image data (float buffer).
 - `cache`: The hash-based pixel cache (`dt_dev_pixelpipe_cache_t`).
-- `input_timestamp`: Timestamp of the input data, used for invalidation.
+- `dt_pipe_status()` reports whether this pipe needs work, is rendering or has finished.
 - `bypass_blendif`: (boolean) If true, blending is bypassed (e.g., for mask display).
 - `mask_display`: Controls how/if masks are displayed in the UI.
 - `output`, `output_encoding`, `frame`, `backbuf`: What a screen pipe is asked to render to, what its output values actually are, the last frame it published in that encoding, and, for the other pipes, the last module's output. See [display_presentation.md](display_presentation.md).
@@ -121,11 +121,13 @@ calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
 even when a cache hit skips exposure's pixel processing.
 
-Preview scopes, module pickers and expanded histograms still use processing
-callbacks. The plan marks the suffix starting at the earliest requested
+Module pickers and expanded histograms sample intermediate buffers during
+processing. The plan marks the suffix starting at the earliest requested
 observation. A cache hit there would skip the producer, so those outputs
 use scratch storage. The prefix remains reusable. Sampling coordinates
-belong to the observation and no longer enter the image hash.
+belong to the observation and no longer enter the image hash. The
+[frame handoff](computation.md#render-completion) determines whether
+those results reach the GUI.
 
 ### What the Cache Key Does Not Cover
 

@@ -310,7 +310,7 @@ typedef struct dt_dev_pixelpipe_t
   // event flag
   dt_dev_pixelpipe_change_t changed;
   // pipe status
-  dt_dev_pixelpipe_status_t status;
+  gint status; // atomic dt_dev_pixelpipe_status_t
   gboolean loading;
   gboolean input_changed;
   int plan_device; // persists after the executor releases the OpenCL device
@@ -318,6 +318,7 @@ typedef struct dt_dev_pixelpipe_t
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
   struct dt_frame_t *frame;
+  struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;
   int backbuf_width, backbuf_height;
   dt_hash_t backbuf_hash;
@@ -355,8 +356,6 @@ typedef struct dt_dev_pixelpipe_t
   gboolean mask_display_empty;
   // should this pixelpipe completely suppressed the blendif module?
   gboolean bypass_blendif;
-  // input data based on this timestamp:
-  int input_timestamp;
   gint64 average_delay;
   dt_dev_pixelpipe_type_t type;
   // the final output pixel format this pixelpipe will be converted to
@@ -389,6 +388,26 @@ typedef struct dt_dev_pixelpipe_t
 } dt_dev_pixelpipe_t;
 
 struct dt_develop_t;
+
+static inline dt_dev_pixelpipe_status_t dt_pipe_status(const dt_dev_pixelpipe_t *pipe)
+{
+  return (dt_dev_pixelpipe_status_t)g_atomic_int_get(&pipe->status);
+}
+
+static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
+{
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_DIRTY);
+}
+
+// the job mutex admits one writer per pipe. Only that writer can enter
+// RUNNING, so a request during rendering must win over its completion
+static inline gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe)
+{
+  return g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING,
+                                          DT_DEV_PIXELPIPE_VALID);
+}
+
+void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
 
 static inline gboolean dt_pipe_is_fast(const dt_dev_pixelpipe_t *pipe)
 {

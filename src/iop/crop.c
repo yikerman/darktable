@@ -325,7 +325,7 @@ static void _commit_box(dt_iop_module_t *self,
 {
   if(DT_IN_GUI_UPDATE())
     return;
-  if(self->dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID)
+  if(dt_pipe_status(self->dev->preview_pipe) != DT_DEV_PIXELPIPE_VALID)
     return;
 
   dt_iop_crop_gui_data_t *g = self->gui_data;
@@ -413,7 +413,7 @@ static gboolean _set_max_clip(dt_iop_module_t *self)
   dt_iop_crop_params_t *p = self->params;
 
   if(g->clip_max_pipe_hash == self->dev->preview_pipe->backbuf_hash) return TRUE;
-  if(self->dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID) return TRUE;
+  if(dt_pipe_status(self->dev->preview_pipe) != DT_DEV_PIXELPIPE_VALID) return TRUE;
 
   // we want to know the size of the actual buffer
   dt_dev_pixelpipe_t *fpipe = self->dev->full.pipe;
