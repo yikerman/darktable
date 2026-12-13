@@ -19,9 +19,7 @@
 #include "bauhaus/bauhaus.h"
 #include "common/imagebuf.h"
 #include "common/math.h"
-#include "common/tags.h"
 #include "common/variables.h"
-#include "common/datetime.h"
 #include "common/utility.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -50,11 +48,8 @@
 
 #include "common/file_location.h"
 #include "common/metadata.h"
-#include "common/utility.h"
 
 DT_MODULE_INTROSPECTION(7, dt_iop_watermark_params_t)
-
-// gchar *checksum = g_compute_checksum_for_data(G_CHECKSUM_MD5,data,length);
 
 typedef enum dt_iop_watermark_base_scale_t
 {
@@ -78,12 +73,6 @@ typedef enum dt_iop_watermark_svg_scale_t
   DT_SCALE_SVG_WIDTH                 = 0,  // $DESCRIPTION: "marker width"
   DT_SCALE_SVG_HEIGHT                = 1,  // $DESCRIPTION: "marker height"
 } dt_iop_watermark_svg_scale_t;            // advanced drop-down no. 1
-
-typedef enum dt_iop_watermark_type_t
-{
-  DT_WTM_SVG = 0,         // $DESCRIPTION: "vector .svg"
-  DT_WTM_PNG = 1          // $DESCRIPTION: "raster .png"
-} dt_iop_watermark_type_t;
 
 typedef struct dt_iop_watermark_params_t
 {
@@ -113,19 +102,9 @@ typedef struct dt_iop_watermark_params_t
 
 typedef struct dt_iop_watermark_data_t
 {
-  float opacity;
-  float scale;
-  float xoffset;
-  float yoffset;
-  int alignment;
-  float rotate;
-  dt_iop_watermark_base_scale_t scale_base;
-  dt_iop_watermark_svg_scale_t scale_svg;
-  dt_iop_watermark_img_scale_t scale_img;
-  char filename[DT_MAX_FILENAME_LEN];
-  char text[512];
-  float color[3];
-  char font[64];
+  dt_iop_watermark_params_t params;
+  gchar *document;
+  gboolean svg;
 } dt_iop_watermark_data_t;
 
 typedef struct dt_iop_watermark_gui_data_t
@@ -553,78 +532,224 @@ static gchar *_string_substitute(gchar *string,
   return result;
 }
 
-static gchar *_watermark_get_svgdoc(dt_iop_module_t *self,
-                                    const dt_iop_watermark_data_t *data,
-                                    const dt_image_t *image,
-                                    const gchar *filename)
+static gchar *_expand_svg(const dt_iop_watermark_params_t *p,
+                          const dt_imgid_t imgid,
+                          gchar *doc)
 {
-  gchar *svgdata = NULL;
-  gsize length = 0;
-  if(g_file_get_contents(filename, &svgdata, &length, NULL))
+  if(p->text[0]) doc = _string_substitute(doc, "$(WATERMARK_TEXT)", p->text);
+  if(strstr(doc, "$(WATERMARK_FONT_"))
   {
-    // File is loaded lets substitute strings if found...
-    // Simple text from watermark module
-    gchar buffer[1024];
-
-    // substitute $(WATERMARK_TEXT)
-    if(data->text[0])
-    {
-      g_strlcpy(buffer, data->text, sizeof(buffer));
-      svgdata = _string_substitute(svgdata, "$(WATERMARK_TEXT)", buffer);
-    }
-    // apply font style substitutions
-    PangoFontDescription *font = pango_font_description_from_string(data->font);
-    const PangoStyle font_style = pango_font_description_get_style(font);
-    const int font_weight = (int)pango_font_description_get_weight(font);
-
-    const gchar *family = pango_font_description_get_family(font);
-    g_strlcpy(buffer, family ? family : "", sizeof(buffer));
-    svgdata = _string_substitute(svgdata, "$(WATERMARK_FONT_FAMILY)", buffer);
-
-    switch(font_style)
-    {
-      case PANGO_STYLE_OBLIQUE:
-        g_strlcpy(buffer, "oblique", sizeof(buffer));
-        break;
-      case PANGO_STYLE_ITALIC:
-        g_strlcpy(buffer, "italic", sizeof(buffer));
-        break;
-      default:
-        g_strlcpy(buffer, "normal", sizeof(buffer));
-        break;
-    }
-    svgdata = _string_substitute(svgdata, "$(WATERMARK_FONT_STYLE)", buffer);
-
-    g_snprintf(buffer, sizeof(buffer), "%d", font_weight);
-    svgdata = _string_substitute(svgdata, "$(WATERMARK_FONT_WEIGHT)", buffer);
-
+    PangoFontDescription *font = pango_font_description_from_string(p->font);
+    const char *family = pango_font_description_get_family(font);
+    const PangoStyle style = pango_font_description_get_style(font);
+    gchar weight[16];
+    g_snprintf(weight, sizeof(weight), "%d", pango_font_description_get_weight(font));
+    doc = _string_substitute(doc, "$(WATERMARK_FONT_FAMILY)", family ? family : "");
+    doc = _string_substitute(doc, "$(WATERMARK_FONT_STYLE)",
+                             style == PANGO_STYLE_OBLIQUE ? "oblique" :
+                             style == PANGO_STYLE_ITALIC ? "italic" : "normal");
+    doc = _string_substitute(doc, "$(WATERMARK_FONT_WEIGHT)", weight);
     pango_font_description_free(font);
-
-    // watermark color
-    const GdkRGBA c = { data->color[0], data->color[1], data->color[2], 1.0f };
-    gchar *color = gdk_rgba_to_string(&c);
-    g_strlcpy(buffer, color, sizeof(buffer));
-    g_free(color);
-    svgdata = _string_substitute(svgdata, "$(WATERMARK_COLOR)", buffer);
-
-    // standard calculation on the remaining variables
-    const int32_t flags = dt_lib_export_metadata_get_conf_flags();
-    dt_variables_params_t *params;
-    dt_variables_params_init(&params);
-    char image_path[PATH_MAX] = { 0 };
-    dt_image_full_path(image->id, image_path, sizeof(image_path), NULL);
-    params->filename = image_path;
-    params->jobcode = "infos";
-    params->use_html_newline = TRUE;
-    params->sequence = 0;
-    params->imgid = image->id;
-    dt_variables_set_tags_flags(params, flags);
-    gchar *svgdoc = dt_variables_expand(params, svgdata, FALSE);  // returns a new string
-    dt_variables_params_destroy(params);
-    g_free(svgdata);  // free the old one
-    svgdata = svgdoc; // and make the expanded string our result
   }
-  return svgdata;
+  if(strstr(doc, "$(WATERMARK_COLOR)"))
+  {
+    const GdkRGBA c = { p->color[0], p->color[1], p->color[2], 1.f };
+    gchar *color = gdk_rgba_to_string(&c);
+    doc = _string_substitute(doc, "$(WATERMARK_COLOR)", color);
+    g_free(color);
+  }
+
+  // variable expansion also interprets backslash escapes in literal text
+  if(!strstr(doc, "$(") && !strchr(doc, '\\')) return doc;
+
+  dt_variables_params_t *params;
+  dt_variables_params_init(&params);
+  char image_path[PATH_MAX] = { 0 };
+  dt_image_full_path(imgid, image_path, sizeof(image_path), NULL);
+  params->filename = image_path;
+  params->jobcode = "infos";
+  params->use_html_newline = TRUE;
+  params->sequence = 0;
+  params->imgid = imgid;
+  dt_variables_set_tags_flags(params, dt_lib_export_metadata_get_conf_flags());
+  gchar *expanded = dt_variables_expand(params, doc, FALSE);
+  dt_variables_params_destroy(params);
+  g_free(doc);
+  return expanded;
+}
+
+static void _resolve_watermark(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_watermark_data_t *const d = piece->data;
+  const char *const filename = d->params.filename;
+  g_clear_pointer(&d->document, g_free);
+  gsize length = 0;
+  if(d->svg || dt_util_strcase_ends_with_extension(filename, "png"))
+  {
+    gchar *path = g_build_filename(darktable.configdir, "watermarks", filename, NULL);
+    if(!g_file_test(path, G_FILE_TEST_EXISTS))
+    {
+      g_free(path);
+      path = g_build_filename(darktable.datadir, "watermarks", filename, NULL);
+    }
+    if(g_file_get_contents(path, &d->document, &length, NULL) && d->svg)
+    {
+      d->document = _expand_svg(&d->params, piece->pipe->image.id, d->document);
+      length = strlen(d->document);
+    }
+    g_free(path);
+  }
+
+  // both the operation and blend caches must identify the bytes we render
+  piece->resolved = d->document;
+  piece->resolved_size = length;
+}
+
+typedef struct dt_watermark_layout_t
+{
+  float scale, width, height;
+  float x, y;
+} dt_watermark_layout_t;
+
+static dt_watermark_layout_t _layout(const dt_iop_watermark_params_t *p,
+                                      const float iw, const float ih,
+                                      const float mw, const float mh,
+                                      const float roi_scale, const float angle)
+{
+  // choose the reference edges once for both rasterization and placement
+  gboolean by_width = mw > mh;
+  float base = by_width ? iw : ih;
+  float wbase = iw, hbase = ih;
+  switch(p->scale_base)
+  {
+    case DT_SCALE_MAINMENU_LARGER_BORDER:
+      base = wbase = hbase = MAX(iw, ih);
+      break;
+    case DT_SCALE_MAINMENU_SMALLER_BORDER:
+      base = wbase = hbase = MIN(iw, ih);
+      break;
+    case DT_SCALE_MAINMENU_MARKERHEIGHT:
+      base = ih;
+      by_width = FALSE;
+      break;
+    case DT_SCALE_MAINMENU_ADVANCED:
+      by_width = p->scale_svg == DT_SCALE_SVG_WIDTH;
+      switch(p->scale_img)
+      {
+        case DT_SCALE_IMG_WIDTH: base = iw; break;
+        case DT_SCALE_IMG_HEIGHT: base = ih; break;
+        case DT_SCALE_IMG_LARGER: base = MAX(iw, ih); break;
+        default: base = MIN(iw, ih); break;
+      }
+      break;
+    default:
+      break;
+  }
+
+  const float fraction = p->scale / 100.f;
+  const float edge = base * fraction;
+  const float width = by_width ? edge : mw * (edge / mh);
+  const float height = by_width ? mh * (edge / mw) : edge;
+  const float dx = (fabsf(width * cosf(angle)) + fabsf(height * sinf(angle)) - width) / 2.f;
+  const float dy = (fabsf(width * sinf(angle)) + fabsf(height * cosf(angle)) - height) / 2.f;
+  const float x[] = { dx, (iw - width) / 2.f, iw - width - dx };
+  const float y[] = { dy, (ih - height) / 2.f, ih - height - dy };
+  const gboolean aligned = p->alignment >= 0 && p->alignment < 9;
+  return (dt_watermark_layout_t){
+    .scale = base / (by_width ? mw : mh) * roi_scale * fraction,
+    .width = width, .height = height,
+    .x = (aligned ? x[p->alignment % 3] : 0.f) + p->xoffset * wbase,
+    .y = (aligned ? y[p->alignment / 3] : 0.f) + p->yoffset * hbase
+  };
+}
+
+static cairo_status_t _read_png(void *stream, unsigned char *data, unsigned int length)
+{
+  gsize count;
+  return g_input_stream_read_all(stream, data, length, &count, NULL, NULL) && count == length
+    ? CAIRO_STATUS_SUCCESS : CAIRO_STATUS_READ_ERROR;
+}
+
+static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
+                                          const dt_iop_roi_t *roi_in,
+                                          const dt_iop_roi_t *roi_out)
+{
+  const dt_iop_watermark_data_t *const d = piece->data;
+  RsvgHandle *svg = NULL;
+  cairo_surface_t *marker = NULL;
+  int width, height;
+  if(d->svg)
+  {
+    GError *error = NULL;
+    svg = rsvg_handle_new_from_data(piece->resolved, piece->resolved_size, &error);
+    if(!svg)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[watermark] error processing svg file: %s", error->message);
+      g_error_free(error);
+      return NULL;
+    }
+    const RsvgDimensionData size = dt_get_svg_dimension(svg);
+    width = MAX(size.width, 1);
+    height = MAX(size.height, 1);
+  }
+  else
+  {
+    GInputStream *stream = g_memory_input_stream_new_from_data(piece->resolved, piece->resolved_size, NULL);
+    marker = cairo_image_surface_create_from_png_stream(_read_png, stream);
+    g_object_unref(stream);
+    if(cairo_surface_status(marker) != CAIRO_STATUS_SUCCESS)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[watermark] error processing png file: %s",
+               cairo_status_to_string(cairo_surface_status(marker)));
+      cairo_surface_destroy(marker);
+      return NULL;
+    }
+    width = cairo_image_surface_get_width(marker);
+    height = cairo_image_surface_get_height(marker);
+  }
+
+  const float angle = deg2radf(-d->params.rotate);
+  const dt_watermark_layout_t layout =
+    _layout(&d->params, piece->buf_in.width, piece->buf_in.height, width, height, roi_out->scale, angle);
+  const float margin = d->svg ? ceilf(3.f * layout.scale) : 0.f;
+  if(svg)
+  {
+    // rasterize before rotation to avoid distorted text in librsvg. Keep
+    // the historical margins for glyphs outside the document bounds
+    marker = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                        (int)(width * layout.scale + 3 * margin),
+                                        (int)(height * layout.scale + 3 * margin));
+    cairo_t *cr = cairo_create(marker);
+    cairo_translate(cr, margin, margin);
+    cairo_scale(cr, layout.scale, layout.scale);
+    dt_render_svg(svg, cr, width, height, 0, 0);
+    cairo_destroy(cr);
+    g_object_unref(svg);
+  }
+
+  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, roi_out->width, roi_out->height);
+  cairo_t *cr = cairo_create(surface);
+  const float cx = layout.width / 2.f * roi_out->scale;
+  const float cy = layout.height / 2.f * roi_out->scale;
+  cairo_translate(cr, -roi_in->x, -roi_in->y);
+  cairo_translate(cr, layout.x * roi_out->scale, layout.y * roi_out->scale);
+  cairo_translate(cr, cx, cy);
+  cairo_rotate(cr, angle);
+  cairo_translate(cr, -cx, -cy);
+  if(!d->svg) cairo_scale(cr, layout.scale, layout.scale);
+  cairo_set_source_surface(cr, marker, -margin, -margin);
+  cairo_paint(cr);
+  const cairo_status_t status = cairo_status(cr);
+  cairo_destroy(cr);
+  cairo_surface_destroy(marker);
+  if(status != CAIRO_STATUS_SUCCESS)
+  {
+    dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo error: %s", cairo_status_to_string(status));
+    cairo_surface_destroy(surface);
+    return NULL;
+  }
+  cairo_surface_flush(surface);
+  return surface;
 }
 
 void process(dt_iop_module_t *self,
@@ -634,469 +759,40 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_watermark_data_t *data = piece->data;
-  float *in = (float *)ivoid;
-  float *out = (float *)ovoid;
-  const int ch = piece->colors;
-  const float angle = deg2radf(-data->rotate);
-
-  gchar configdir[PATH_MAX] = { 0 };
-  gchar datadir[PATH_MAX] = { 0 };
-  gchar *filename;
-  dt_loc_get_datadir(datadir, sizeof(datadir));
-  dt_loc_get_user_config_dir(configdir, sizeof(configdir));
-  g_strlcat(datadir, "/watermarks/", sizeof(datadir));
-  g_strlcat(configdir, "/watermarks/", sizeof(configdir));
-  g_strlcat(datadir, data->filename, sizeof(datadir));
-  g_strlcat(configdir, data->filename, sizeof(configdir));
-
-  if(g_file_test(configdir, G_FILE_TEST_EXISTS))
-    filename = configdir;
-  else if(g_file_test(datadir, G_FILE_TEST_EXISTS))
-    filename = datadir;
-  else
+  const dt_iop_watermark_data_t *const d = piece->data;
+  cairo_surface_t *surface = NULL;
+  if(piece->resolved_size)
   {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
+    // font rendering in librsvg and cairo requires serialization
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    surface = _render_watermark(piece, roi_in, roi_out);
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+  }
+  if(!surface)
+  {
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
     return;
   }
 
-  // find out the watermark type
-  dt_iop_watermark_type_t type;
-  const gchar *extension = strrchr(data->filename, '.');
-  if(extension)
-  {
-    if(!g_ascii_strcasecmp(extension, ".svg"))
-      type = DT_WTM_SVG;
-    else if(!g_ascii_strcasecmp(extension, ".png"))
-      type = DT_WTM_PNG;
-    else // this should not happen
-    {
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      return;
-    }
-  }
-  else
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  /* Load svg if not loaded */
-  gchar *svgdoc = NULL;
-  if(type == DT_WTM_SVG)
-  {
-    svgdoc = _watermark_get_svgdoc(self, data, &piece->pipe->image, filename);
-    if(!svgdoc)
-    {
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      return;
-    }
-  }
-
-  /* setup stride for performance */
-  const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, roi_out->width);
-  if(stride == -1)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo stride error");
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  /* create a cairo memory surface that is later used for reading
-   * watermark overlay data */
-  guint8 *image = (guint8 *)g_try_malloc0_n(roi_out->height, stride);
-  if(!image)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[watermark] out of memory, could not allocate %d*%d",
-             roi_out->height, stride);
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-  cairo_surface_t *surface =
-    cairo_image_surface_create_for_data(image,
-                                        CAIRO_FORMAT_ARGB32,
-                                        roi_out->width,
-                                        roi_out->height, stride);
-
-  if((cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS)
-     || (image == NULL))
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo surface error: %s",
-             cairo_status_to_string(cairo_surface_status(surface)));
-    g_free(image);
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  // rsvg (or some part of cairo which is used underneath) isn't
-  // thread safe, for example when handling fonts
-  dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-
-  RsvgHandle *svg = NULL;
-  if(type == DT_WTM_SVG)
-  {
-    /* create the rsvghandle from parsed svg data */
-    GError *error = NULL;
-    svg = rsvg_handle_new_from_data((const guint8 *)svgdoc, strlen(svgdoc), &error);
-    g_free(svgdoc);
-    if(!svg || error)
-    {
-      cairo_surface_destroy(surface);
-      g_free(image);
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-      dt_print(DT_DEBUG_ALWAYS,
-               "[watermark] error processing svg file: %s",
-               error->message);
-      g_error_free(error);
-      return;
-    }
-  }
-
-  // we use a second surface
-  guint8 *image_two = NULL;
-  cairo_surface_t *surface_two = NULL;
-
-  /* get the dimension of svg or png */
-  RsvgDimensionData dimension;
-  switch(type)
-  {
-    case DT_WTM_SVG:
-      dimension = dt_get_svg_dimension(svg);
-      break;
-    case DT_WTM_PNG:
-      // load png into surface 2
-      surface_two = cairo_image_surface_create_from_png(filename);
-      if((cairo_surface_status(surface_two) != CAIRO_STATUS_SUCCESS))
-      {
-        dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo png surface 2 error: %s",
-                 cairo_status_to_string(cairo_surface_status(surface_two)));
-        cairo_surface_destroy(surface);
-        g_free(image);
-        dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-        dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-        return;
-      }
-      dimension.width = cairo_image_surface_get_width(surface_two);
-      dimension.height = cairo_image_surface_get_height(surface_two);
-      break;
-  }
-
-  // if no text is given dimensions are null
-  if(!dimension.width) dimension.width = 1;
-  if(!dimension.height) dimension.height = 1;
-
-  //  width/height of current (possibly cropped) image
-  const float iw = piece->buf_in.width;
-  const float ih = piece->buf_in.height;
-  const float uscale = data->scale / 100.0f; // user scale, from GUI in percent
-
-  // wbase, hbase are the base width and height, this is the
-  // multiplicator used for the offset computing scale is the scale of
-  // the watermark itself and is used only to render it.
-  // sbase is used for scale calculation in the larger/smaller modes
-  float wbase, hbase, scale, sbase;
-
-  // in larger/smaller (legacy) side mode, set wbase and hbase to the largest
-  // or smallest side of the image
-  const float larger = dimension.width > dimension.height
-    ? (float)dimension.width
-    : (float)dimension.height;
-
-  // set the base width and height to either large or smaller
-  // border of current image and calculate scale using either
-  // marker (SVG object) width or height
-  switch (data->scale_base)
-  {
-    case DT_SCALE_MAINMENU_LARGER_BORDER:
-      sbase = wbase = hbase = (iw > ih) ? iw : ih;
-      scale = sbase / larger;
-      break;
-    case DT_SCALE_MAINMENU_SMALLER_BORDER:
-      sbase = wbase = hbase = (iw < ih) ? iw : ih;
-      scale = sbase / larger;
-      break;
-    case DT_SCALE_MAINMENU_MARKERHEIGHT:
-      wbase = iw;
-      sbase = hbase = ih;
-      scale = sbase / dimension.height;
-      break;
-    case DT_SCALE_MAINMENU_ADVANCED:
-      wbase = iw;
-      hbase = ih;
-      if(data->scale_img == DT_SCALE_IMG_WIDTH)
-      {
-        sbase = iw;
-        scale = (data->scale_svg == DT_SCALE_SVG_WIDTH)
-          ? sbase / dimension.width
-          : sbase / dimension.height;
-      }
-      else if(data->scale_img == DT_SCALE_IMG_HEIGHT)
-      {
-        sbase = ih;
-        scale = (data->scale_svg == DT_SCALE_SVG_WIDTH)
-          ? sbase / dimension.width
-          : sbase / dimension.height;
-      }
-      else if(data->scale_img == DT_SCALE_IMG_LARGER)
-      {
-        sbase = (iw > ih) ? iw : ih;
-        scale = (data->scale_svg == DT_SCALE_SVG_WIDTH)
-          ? sbase / dimension.width
-          : sbase / dimension.height;
-      }
-      else // data->scale_img == DT_SCALE_IMG_SMALLER
-      {
-        sbase = (iw < ih) ? iw : ih;
-        scale = (data->scale_svg == DT_SCALE_SVG_WIDTH)
-          ? sbase / dimension.width
-          : sbase / dimension.height;
-      }
-      break;
-
-    // default to "image" mode
-    case DT_SCALE_MAINMENU_IMAGE:
-    default:
-      // in image mode, the wbase and hbase are just the image width and height
-      wbase = iw;
-      hbase = ih;
-      if(dimension.width > dimension.height)
-        scale = iw / dimension.width;
-      else
-        scale = ih / dimension.height;
-  }
-
-  scale *= roi_out->scale;
-  scale *= uscale;
-
-  // compute the width and height of the SVG object in image
-  // dimension. This is only used to properly layout the watermark
-  // based on the alignment.
-
-  float svg_width, svg_height;
-
-  // help to reduce the number of if clauses
-  gboolean svg_calc_heightfromwidth;   // calculate svg_height from svg_width if TRUE
-                                       // calculate svg_width from svg_height if FALSE
-  float svg_calc_base;                 // this value is used as svg_width or svg_height,
-                                       // depending on svg_calc_heightfromwidth
-
-  switch (data->scale_base)
-  {
-    case DT_SCALE_MAINMENU_LARGER_BORDER:
-      svg_calc_base = ((iw > ih) ? iw : ih) * uscale;
-      svg_calc_heightfromwidth = (dimension.width > dimension.height) ? TRUE : FALSE;
-      break;
-    case DT_SCALE_MAINMENU_SMALLER_BORDER:
-      svg_calc_base = ((iw < ih) ? iw : ih) * uscale;
-      svg_calc_heightfromwidth = (dimension.width > dimension.height) ? TRUE : FALSE;
-      break;
-    case DT_SCALE_MAINMENU_MARKERHEIGHT:
-      svg_calc_base = ih * uscale;
-      svg_calc_heightfromwidth = FALSE;
-      break;
-    case DT_SCALE_MAINMENU_ADVANCED:
-      if(data->scale_img == DT_SCALE_IMG_WIDTH)
-      {
-        svg_calc_base = iw * uscale;
-        svg_calc_heightfromwidth = (data->scale_svg == DT_SCALE_SVG_WIDTH) ? TRUE : FALSE;
-      }
-      else if(data->scale_img == DT_SCALE_IMG_HEIGHT)
-      {
-        svg_calc_base = ih * uscale;
-        svg_calc_heightfromwidth = (data->scale_svg == DT_SCALE_SVG_WIDTH) ? TRUE : FALSE;
-      }
-      else if(data->scale_img == DT_SCALE_IMG_LARGER)
-      {
-        svg_calc_base = ((iw > ih) ? iw : ih) * uscale;
-        svg_calc_heightfromwidth = (data->scale_svg == DT_SCALE_SVG_WIDTH) ? TRUE : FALSE;
-      }
-      else // data->scale_img == DT_SCALE_IMG_SMALLER
-      {
-        svg_calc_base = ((iw < ih) ? iw : ih) * uscale;
-        svg_calc_heightfromwidth = (data->scale_svg == DT_SCALE_SVG_WIDTH) ? TRUE : FALSE;
-      }
-      break;
-
-    // default to "image" mode
-    case DT_SCALE_MAINMENU_IMAGE:
-    default:
-      if(dimension.width > dimension.height)
-      {
-        svg_calc_base = iw * uscale;
-        svg_calc_heightfromwidth = TRUE;
-      }
-      else
-      {
-        svg_calc_base = ih * uscale;
-        svg_calc_heightfromwidth = FALSE;
-      }
-  }
-
-  if(svg_calc_heightfromwidth)
-  {
-    // calculate svg_height from svg_width
-    svg_width = svg_calc_base;
-    svg_height = dimension.height * (svg_width / dimension.width);
-  }
-  else
-  {
-    // calculate svg_width from svg_height
-    svg_height = svg_calc_base;
-    svg_width = dimension.width * (svg_height / dimension.height);
-  }
-
-
-  /* For the rotation we need an extra cairo image as rotations are
-     buggy via rsvg_handle_render_cairo.  distortions and blurred
-     images are obvious but you also can easily have crashes.
-  */
-
-  float svg_offset_x = 0;
-  float svg_offset_y = 0;
-  if(type == DT_WTM_SVG)
-  {
-    /* the svg_offsets allow safe text boxes as they might render out
-     * of the dimensions */
-    svg_offset_x = ceilf(3.0f * scale);
-    svg_offset_y = ceilf(3.0f * scale);
-
-    const int watermark_width  = (int)((dimension.width  * scale) + 3* svg_offset_x);
-    const int watermark_height = (int)((dimension.height * scale) + 3* svg_offset_y) ;
-
-    const int stride_two = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32,
-                                                         watermark_width);
-    image_two = g_try_malloc0_n(watermark_height, stride_two);
-    if(!image_two)
-    {
-      dt_print(DT_DEBUG_ALWAYS, "[watermark] out of memory, could not allocate %d*%d",
-               watermark_height, stride_two);
-      g_object_unref(svg);
-      g_free(image);
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-      return;
-    }
-    surface_two = cairo_image_surface_create_for_data(image_two,
-                                                      CAIRO_FORMAT_ARGB32,
-                                                      watermark_width,
-                                                      watermark_height,
-                                                      stride_two);
-    if((cairo_surface_status(surface_two) != CAIRO_STATUS_SUCCESS) || (image_two == NULL))
-    {
-      dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo surface 2 error: %s",
-               cairo_status_to_string(cairo_surface_status(surface_two)));
-      cairo_surface_destroy(surface);
-      g_object_unref(svg);
-      g_free(image);
-      g_free(image_two);
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-      return;
-    }
-  }
-
-  /* create cairo context and setup transformation/scale */
-  cairo_t *cr = cairo_create(surface);
-  /* create cairo context for the scaled watermark */
-  cairo_t *cr_two = cairo_create(surface_two);
-
-  // compute bounding box of rotated watermark
-  const float bb_width = fabsf(svg_width * cosf(angle)) + fabsf(svg_height * sinf(angle));
-  const float bb_height = fabsf(svg_width * sinf(angle)) + fabsf(svg_height * cosf(angle));
-  const float bX = bb_width / 2.0f - svg_width / 2.0f;
-  const float bY = bb_height / 2.0f - svg_height / 2.0f;
-
-  // compute translation for the given alignment in image dimension
-
-  float ty = 0, tx = 0;
-  if(data->alignment >= 0 && data->alignment < 3) // Align to verttop
-    ty = bY;
-  else if(data->alignment >= 3 && data->alignment < 6) // Align to vertcenter
-    ty = (ih / 2.0f) - (svg_height / 2.0f);
-  else if(data->alignment >= 6 && data->alignment < 9) // Align to vertbottom
-    ty = ih - svg_height - bY;
-
-  if(data->alignment == 0 || data->alignment == 3 || data->alignment == 6)
-    tx = bX;
-  else if(data->alignment == 1 || data->alignment == 4 || data->alignment == 7)
-    tx = (iw / 2.0f) - (svg_width / 2.0f);
-  else if(data->alignment == 2 || data->alignment == 5 || data->alignment == 8)
-    tx = iw - svg_width - bX;
-
-  // translate to position
-  cairo_translate(cr, -roi_in->x, -roi_in->y);
-
-  // add translation for the given value in GUI (xoffset,yoffset)
-  tx += data->xoffset * wbase;
-  ty += data->yoffset * hbase;
-
-  cairo_translate(cr, tx * roi_out->scale, ty * roi_out->scale);
-
-  // compute the center of the svg to rotate from the center
-  const float cX = svg_width / 2.0f * roi_out->scale;
-  const float cY = svg_height / 2.0f * roi_out->scale;
-
-  cairo_translate(cr, cX, cY);
-  cairo_rotate(cr, angle);
-  cairo_translate(cr, -cX, -cY);
-
-  // now set proper scale and translationfor the watermark itself
-  cairo_translate(cr_two, svg_offset_x, svg_offset_y);
-
-  switch(type)
-  {
-    case DT_WTM_SVG:
-      cairo_scale(cr_two, scale, scale);
-      /* render svg into surface*/
-      dt_render_svg(svg, cr_two, dimension.width, dimension.height, 0, 0);
-      break;
-    case DT_WTM_PNG:
-      cairo_scale(cr, scale, scale);
-      break;
-  }
-  cairo_surface_flush(surface_two);
-
-  // paint the watermark
-  cairo_set_source_surface(cr, surface_two, -svg_offset_x, -svg_offset_y);
-  cairo_paint(cr);
-
-  // no more non-thread safe rsvg usage
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
-  cairo_destroy(cr);
-  cairo_destroy(cr_two);
-
-  /* ensure that all operations on surface finishing up */
-  cairo_surface_flush(surface);
-
-  /* render surface on output */
-  guint8 *sd = image;
-  const float opacity = data->opacity / 100.0f;
+  const float *const restrict in = ivoid;
+  float *const restrict out = ovoid;
+  const guint8 *const pixels = cairo_image_surface_get_data(surface);
+  const float opacity = d->params.opacity / 100.f;
+  const size_t count = (size_t)roi_out->width * roi_out->height;
   DT_OMP_FOR()
-  for(int j = 0; j < roi_out->height * roi_out->width; j++)
+  for(size_t j = 0; j < count; j++)
   {
-    float *const i = in + ch*j;
-    float *const o = out + ch*j;
-    guint8 *const s = sd + 4*j;
-    const float alpha = (s[3] / 255.0f) * opacity;
-    /* svg uses a premultiplied alpha, so only use opacity for the blending */
-    o[0] = ((1.0f - alpha) * i[0]) + (opacity * (s[2] / 255.0f));
-    o[1] = ((1.0f - alpha) * i[1]) + (opacity * (s[1] / 255.0f));
-    o[2] = ((1.0f - alpha) * i[2]) + (opacity * (s[0] / 255.0f));
-    o[3] = in[3];
-    }
-
-  /* clean up */
-  cairo_surface_destroy(surface);
-  cairo_surface_destroy(surface_two);
-  g_free(image);
-  if(type == DT_WTM_SVG)
-  {
-    g_free(image_two);
-    g_object_unref(svg);
+    const float *const i = in + 4*j;
+    float *const o = out + 4*j;
+    const guint8 *const s = pixels + 4*j;
+    const float alpha = (s[3] / 255.f) * opacity;
+    // cairo supplies premultiplied color
+    o[0] = (1.f - alpha) * i[0] + opacity * (s[2] / 255.f);
+    o[1] = (1.f - alpha) * i[1] + opacity * (s[1] / 255.f);
+    o[2] = (1.f - alpha) * i[2] + opacity * (s[0] / 255.f);
+    o[3] = i[3];
   }
-
+  cairo_surface_destroy(surface);
 }
 
 static void _watermark_callback(GtkWidget *tb,
@@ -1214,6 +910,7 @@ static void _refresh_callback(GtkWidget *tb,
                               dt_iop_module_t *self)
 {
   _refresh_watermarks(self);
+  if(self->enabled) dt_dev_reprocess_all(self->dev);
 }
 
 static void _alignment_callback(const GtkWidget *tb,
@@ -1287,57 +984,48 @@ static void _fontsel_callback(GtkWidget *button,
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
+static void _terminate_strings(dt_iop_watermark_params_t *p)
+{
+  // the fixed-size fields in a history blob need not have a terminator
+  p->filename[sizeof(p->filename) - 1] = '\0';
+  p->text[sizeof(p->text) - 1] = '\0';
+  p->font[sizeof(p->font) - 1] = '\0';
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_watermark_params_t *p = (dt_iop_watermark_params_t *)p1;
-  dt_iop_watermark_data_t *d = piece->data;
-
-  d->opacity = p->opacity;
-  d->scale = p->scale;
-  d->rotate = p->rotate;
-  d->xoffset = p->xoffset;
-  d->yoffset = p->yoffset;
-  d->alignment = p->alignment;
-  d->scale_base = p->scale_base;
-  d->scale_img = p->scale_img;
-  d->scale_svg = p->scale_svg;
-  // stored params need not terminate the strings
-  dt_strlcpy_fixed_to_fixed(d->filename, sizeof(d->filename), p->filename, sizeof(p->filename));
-  dt_strlcpy_fixed_to_fixed(d->text, sizeof(d->text), p->text, sizeof(p->text));
-  for(int k=0; k<3; k++)
-    d->color[k] = p->color[k];
-  dt_strlcpy_fixed_to_fixed(d->font, sizeof(d->font), p->font, sizeof(p->font));
-
-// dt_print(DT_DEBUG_ALWAYS, "Commit params: %s...",d->filename);
+  dt_iop_watermark_data_t *const d = piece->data;
+  d->params = *(const dt_iop_watermark_params_t *)p1;
+  _terminate_strings(&d->params);
+  d->svg = dt_util_strcase_ends_with_extension(d->params.filename, "svg");
 }
 
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_watermark_data_t));
+  piece->data = calloc(1, sizeof(dt_iop_watermark_data_t));
+  piece->resolve = _resolve_watermark;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_iop_watermark_data_t *const d = piece->data;
+  g_free(d->document);
+  free(d);
   piece->data = NULL;
 }
-
 
 void gui_update(dt_iop_module_t *self)
 {
   const dt_iop_watermark_gui_data_t *g = self->gui_data;
   dt_iop_watermark_params_t *p = self->params;
-  // the GUI handlers read the stored strings as C strings
-  p->filename[sizeof(p->filename) - 1] = '\0';
-  p->text[sizeof(p->text) - 1] = '\0';
-  p->font[sizeof(p->font) - 1] = '\0';
+  _terminate_strings(p);
   for(int i = 0; i < 9; i++)
   {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->align[i]), FALSE);
@@ -1397,9 +1085,10 @@ void init(dt_iop_module_t *self)
   dt_strlcpy_to_fixed(d->font, "DejaVu Sans 10", sizeof(d->font));
 }
 
-static inline void _invalidate_tag_meta(dt_iop_module_t *self)
+static void _request_render(dt_iop_module_t *self)
 {
-  dt_iop_refresh_all(self);
+  // the plan compares expanded content. Thumbnails have a separate cache
+  dt_dev_reprocess_all(self->dev);
   dt_history_hash_unset_mipmap(self->dev->image_storage.id);
 }
 
@@ -1407,13 +1096,13 @@ static void _metadata_changed(gpointer instance,
                               const int type,
                               dt_iop_module_t *self)
 {
-  if(self && self->enabled) _invalidate_tag_meta(self);
+  if(self && self->enabled) _request_render(self);
 }
 
 static void _tag_changed(gpointer instance,
                          dt_iop_module_t *self)
 {
-  if(self && self->enabled) _invalidate_tag_meta(self);
+  if(self && self->enabled) _request_render(self);
 }
 
 void gui_init(dt_iop_module_t *self)

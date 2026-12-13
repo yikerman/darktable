@@ -107,6 +107,26 @@ See [the external raster tests](../src/tests/unittests/iop/test_rasterfile.c)
 for interleaved pipes, channel selection, replacement under the same
 path, removal and restoration.
 
+## Watermarks
+
+Before a cache lookup, the watermark piece selects the user file or the
+installed template and captures its bytes. For SVG, it substitutes the
+module's text and style and expands variables such as the rating, tags
+and metadata fields. The resulting document is both the resolved input
+to the key and the input to rasterization. For PNG, the renderer decodes
+the stored bytes through Cairo's stream interface.
+
+Changing an unused field can leave the document identical. Metadata
+signals request a render, and the normal lookup can then reuse the
+watermark output. A changed document keeps the upstream image reusable.
+The thumbnail history hash has its own lifetime. Replacing a file takes
+effect on the next render or when the user refreshes the marker list.
+
+The [catalog test](../src/tests/unittests/catalog/test_catalog_watermark.c)
+changes metadata or removes a file between planning and processing.
+The current attempt retains its original input. The next plan sees the
+change.
+
 ## What remains
 
 The current plan represents the active image chain and raster references.
@@ -117,7 +137,6 @@ a producer and all its consumers together.
 | Dependency | Representation to aim for | Check |
 | --- | --- | --- |
 | Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
-| Watermark | Resolved text, assets and rendering settings | Edit a rating while the preceding image is cached |
 | Module picker | Input or output sample with geometry and color encoding | Move the sample without changing the image identity |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
 | Render completion | Request revision carried with the frame and all observations | Finish two edits in reverse order and display only the current one |
