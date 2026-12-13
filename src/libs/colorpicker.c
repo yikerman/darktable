@@ -595,7 +595,7 @@ static void _live_sample_button_cb(GtkGestureSingle *gesture,
 
     if(picker && picker->module)
     {
-      picker->module->dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(picker->module->dev->preview_pipe);
     }
     else
     {

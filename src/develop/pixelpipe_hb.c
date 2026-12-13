@@ -283,13 +283,14 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->loading = FALSE;
   pipe->input_changed = FALSE;
   pipe->changed = DT_DEV_PIPE_UNCHANGED;
-  pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+  dt_pipe_request(pipe);
   pipe->processed_width = pipe->backbuf_width = pipe->iwidth = pipe->final_width = 0;
   pipe->processed_height = pipe->backbuf_height = pipe->iheight = pipe->final_height = 0;
   pipe->nodes = NULL;
   pipe->cache_obsolete_order = INT_MAX;
   pipe->backbuf = NULL;
   pipe->frame = NULL;
+  pipe->observations = NULL;
   pipe->output_imgid = NO_IMGID;
 
   memset(&pipe->scharr, 0, sizeof(dt_dev_detail_mask_t));
@@ -302,7 +303,6 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->mask_display_empty = FALSE;
   pipe->bypass_blendif = FALSE;
   pipe->average_delay = 1000 * delay;
-  pipe->input_timestamp = 0;
   pipe->levels = IMAGEIO_RGB | IMAGEIO_INT8;
   dt_pthread_mutex_init(&pipe->mutex);
   dt_pthread_mutex_init(&pipe->backbuf_mutex);
@@ -431,17 +431,19 @@ void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe,
       dt_dev_pixelpipe_shutdown_to_str(expected));
 }
 
+static void _discard_observations(struct dt_dev_observations_t *obs);
+
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
 {
-  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
-  // blocks while busy and sets shutdown bit:
   dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
   // so now it's safe to clean up cache:
   dt_dev_pixelpipe_cache_cleanup(pipe);
   dt_free_align(pipe->bcache_data);
   pipe->bcache_size = 0;
   _free_distort_bufs(pipe);
 
+  _discard_observations(pipe->observations);
   dt_frame_unref(pipe->frame);
   pipe->frame = NULL;
   pipe->backbuf = NULL;
@@ -1059,42 +1061,6 @@ static void _dump_pipe_pfm_diff(const char *mod,
   dt_free_align(mixed);
 }
 
-// helper to get per module histogram
-static void _histogram_collect(dt_dev_pixelpipe_iop_t *piece,
-                               const void *pixel,
-                               const dt_iop_roi_t *roi,
-                               uint32_t **histogram,
-                               uint32_t *histogram_max)
-{
-  dt_dev_histogram_collection_params_t histogram_params = piece->histogram_params;
-
-  dt_histogram_roi_t histogram_roi;
-
-  // if the current module does did not specified its own ROI, use the full ROI
-  if(histogram_params.roi == NULL)
-  {
-    histogram_roi = (dt_histogram_roi_t){
-      .width = roi->width,
-      .height = roi->height,
-      .crop_x = 0,
-      .crop_y = 0,
-      .crop_right = 0,
-      .crop_bottom = 0
-    };
-
-    histogram_params.roi = &histogram_roi;
-  }
-
-  const dt_iop_colorspace_type_t cst =
-    piece->module->input_colorspace(piece->module, piece->pipe, piece);
-
-  dt_histogram_helper(&histogram_params, &piece->histogram_stats, cst,
-                      piece->module->histogram_cst,
-                      pixel, histogram, histogram_max,
-                      piece->module->histogram_middle_grey,
-                      dt_ioppr_get_pipe_work_profile_info(piece->pipe));
-}
-
 #ifdef HAVE_OPENCL
 // helper for copy image to host with local error message
 static int _copy_image_to_host_err(const int devid,
@@ -1112,281 +1078,251 @@ static int _copy_image_to_host_err(const int devid,
       msg, devid, wd, ht, bpp, cl_errstr(err));
   return err;
 }
-
-// helper to get per module histogram for OpenCL
-//
-// this algorithm is inefficient as hell when it comes to larger
-// images. it's only acceptable as long as we work on small image
-// sizes like in image preview
-static void _histogram_collect_cl(const int devid,
-                                  dt_dev_pixelpipe_iop_t *piece,
-                                  cl_mem img,
-                                  const dt_iop_roi_t *roi,
-                                  uint32_t **histogram,
-                                  uint32_t *histogram_max,
-                                  float *buffer,
-                                  const size_t bufsize)
-{
-  dt_dev_histogram_collection_params_t histogram_params = piece->histogram_params;
-
-  dt_histogram_roi_t histogram_roi;
-
-  // if the current module does did not specified its own ROI, use the full ROI
-  if(histogram_params.roi == NULL)
-  {
-    histogram_roi = (dt_histogram_roi_t){
-      .width = roi->width,
-      .height = roi->height,
-      .crop_x = 0,
-      .crop_y = 0,
-      .crop_right = 0,
-      .crop_bottom = 0
-    };
-
-    histogram_params.roi = &histogram_roi;
-  }
-
-  const dt_iop_colorspace_type_t cst =
-    piece->module->input_colorspace(piece->module, piece->pipe, piece);
-  const dt_iop_order_iccprofile_info_t *const profile_info =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  // count on the device, so that only the bins are read back
-  if(dt_histogram_helper_cl(devid, &histogram_params, &piece->histogram_stats,
-                            cst, piece->module->histogram_cst,
-                            img, histogram, histogram_max,
-                            piece->module->histogram_middle_grey, profile_info))
-    return;
-
-  float *tmpbuf = NULL;
-  float *pixel = NULL;
-
-  // if buffer is supplied and if size fits let's use it
-  if(buffer && bufsize >= (size_t)roi->width * roi->height * 4 * sizeof(float))
-    pixel = buffer;
-  else
-    pixel = tmpbuf = dt_alloc_align_float((size_t)4 * roi->width * roi->height);
-
-  if(!pixel) return;
-
-  if(_copy_image_to_host_err(devid, pixel, img, roi->width, roi->height, sizeof(float) * 4, "histogramm collect")
-    != CL_SUCCESS)
-  {
-    dt_free_align(tmpbuf);
-    return;
-  }
-
-  dt_histogram_helper(&histogram_params, &piece->histogram_stats,
-                      cst, piece->module->histogram_cst,
-                      pixel, histogram, histogram_max,
-                      piece->module->histogram_middle_grey,
-                      profile_info);
-
-  dt_free_align(tmpbuf);
-}
 #endif
 
-
-// color picking for module
-// FIXME: make called with: lib_colorpicker_sample_statistics pick
-static void _pixelpipe_picker(dt_iop_module_t *module,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              dt_iop_buffer_dsc_t *dsc,
-                              const float *pixel,
-                              const dt_iop_roi_t *roi,
-                              float *picked_color,
-                              float *picked_color_min,
-                              float *picked_color_max,
-                              const dt_iop_colorspace_type_t image_cst,
-                              const dt_pixelpipe_picker_source_t picker_source)
+static void _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
+                               const dt_develop_t *dev,
+                               const void *input,
+                               const dt_iop_roi_t *roi,
+                               dt_pixelpipe_flow_t *flow,
+                               const int devid,
+                               float *buffer,
+                               const size_t bufsize)
 {
-  int box[4] = { 0 };
-  lib_colorpicker_stats pick;
+  if(!(piece->request_histogram & DT_REQUEST_ON)
+     || (!dev->gui_attached && (piece->request_histogram & DT_REQUEST_ONLY_IN_GUI)))
+    return;
 
-  const gboolean nobox =
-    dt_color_picker_box(module, roi,
-                        darktable.lib->proxy.colorpicker.primary_sample,
-                        picker_source, box);
-  if(!nobox)
+  dt_dev_histogram_collection_params_t params = piece->histogram_params;
+  dt_histogram_roi_t full = { .width = roi->width, .height = roi->height };
+  if(!params.roi) params.roi = &full;
+  dt_iop_module_t *const module = piece->module;
+  const dt_iop_colorspace_type_t cst = module->input_colorspace(module, piece->pipe, piece);
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  uint32_t **const bins = &piece->histogram;
+  uint32_t *const maximum = piece->histogram_max;
+  *flow &= ~(PIXELPIPE_FLOW_HISTOGRAM_ON_CPU | PIXELPIPE_FLOW_HISTOGRAM_ON_GPU);
+  *flow |= PIXELPIPE_FLOW_HISTOGRAM_NONE;
+
+  float *tmp = NULL;
+#ifdef HAVE_OPENCL
+  if(devid > DT_DEVICE_CPU)
   {
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_PICKER,
-                  picker_source == PIXELPIPE_PICKER_INPUT
-                    ? "pixelpipe IN picker"
-                    : "pixelpipe OUT picker",
-                  piece->pipe, module, DT_DEVICE_CPU, roi, NULL,
-                  "%s (%.3f %.3f %.3f) -> %s (%s), %sbox %i/%i -- %i/%i",
-                  dt_iop_colorspace_to_name(dsc->cst),
-                  dsc->temperature.coeffs[0], dsc->temperature.coeffs[1], dsc->temperature.coeffs[2],
-                  dt_iop_colorspace_to_name(image_cst),
-                  dt_iop_colorspace_to_name(dt_iop_color_picker_get_active_cst(module)),
-                  darktable.lib->proxy.colorpicker.primary_sample->denoise
-                    ? "denoised "
-                    : "",
-                  box[0], box[1], box[2], box[3]);
+    if(dt_histogram_helper_cl(devid, &params, &piece->histogram_stats, cst, module->histogram_cst,
+                              (cl_mem)input, bins, maximum, module->histogram_middle_grey, profile))
+    {
+      *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_GPU;
+      return;
+    }
 
-    dt_color_picker_helper(dsc, pixel, roi, box,
-                           darktable.lib->proxy.colorpicker.primary_sample->denoise,
-                           pick, image_cst,
-                           dt_iop_color_picker_get_active_cst(module),
-                           dt_ioppr_get_pipe_current_profile_info(module, piece->pipe));
+    // the host output is still empty and can hold a device readback
+    const size_t bytes = (size_t)roi->width * roi->height * 4 * sizeof(float);
+    if(bufsize < bytes) buffer = tmp = dt_alloc_aligned(bytes);
+    if(!buffer || _copy_image_to_host_err(devid, buffer, (cl_mem)input, roi->width, roi->height,
+                                          4 * sizeof(float), "histogram collection") != CL_SUCCESS)
+    {
+      dt_free_align(tmp);
+      return;
+    }
+    input = buffer;
   }
-
-  for_four_channels(k)
-  {
-    picked_color_min[k] = nobox ? FLT_MAX  : pick[DT_PICK_MIN][k];
-    picked_color_max[k] = nobox ? -FLT_MAX : pick[DT_PICK_MAX][k];
-    picked_color[k]     = nobox ? 0.0f     : pick[DT_PICK_MEAN][k];
-  }
+#endif
+  dt_histogram_helper(&params, &piece->histogram_stats, cst, module->histogram_cst,
+                      input, bins, maximum, module->histogram_middle_grey, profile);
+  *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_CPU;
+  dt_free_align(tmp);
 }
 
-
-#ifdef HAVE_OPENCL
-// helper for OpenCL color picking for module
-//
-// this algorithm is inefficient as hell when it comes to larger
-// images. it's only acceptable as long as we work on small image
-// sizes like in image preview an OpenCL picker implementation would
-// help
-//
-// FIXME: make called with: lib_colorpicker_sample_statistics pick
-static void _pixelpipe_picker_cl(const int devid,
-                                 dt_iop_module_t *module,
-                                 dt_dev_pixelpipe_iop_t *piece,
-                                 dt_iop_buffer_dsc_t *dsc,
-                                 const cl_mem img,
-                                 const dt_iop_roi_t *roi,
-                                 float *picked_color,
-                                 float *picked_color_min,
-                                 float *picked_color_max,
-                                 float *buffer,
-                                 const size_t bufsize,
-                                 const dt_iop_colorspace_type_t image_cst,
-                                 const dt_pixelpipe_picker_source_t picker_source)
+typedef struct dt_module_histogram_t
 {
-  int box[4] = { 0 };
+  dt_iop_module_t *module;
+  dt_dev_histogram_stats_t stats;
+  uint32_t maximum[4];
+  uint32_t *bins;
+} dt_module_histogram_t;
 
-  // make sure we return safe data in case of errors
-  for_four_channels(k)
+typedef struct dt_dev_observations_t
+{
+  GSList *histograms;
+  const dt_iop_color_picker_t *picker;
+  dt_iop_module_t *module;
+  dt_colorpicker_sample_t sample;
+  dt_iop_colorspace_type_t cst;
+  lib_colorpicker_stats input, output;
+  gboolean picked;
+} dt_dev_observations_t;
+
+static void _free_histogram(gpointer data)
+{
+  dt_module_histogram_t *const h = data;
+  free(h->bins);
+  g_free(h);
+}
+
+static void _discard_observations(dt_dev_observations_t *obs)
+{
+  if(!obs) return;
+  g_slist_free_full(obs->histograms, _free_histogram);
+  dt_free_align(obs);
+}
+
+// a piece keeps its working histogram (automatic levels reads it). The
+// module's copy is read by GTK and must stay intact until a frame commits
+static void _save_histogram(dt_dev_observations_t *obs, const dt_dev_pixelpipe_iop_t *piece)
+{
+  const size_t size = piece->histogram_stats.buf_size;
+  dt_module_histogram_t *const h = g_new(dt_module_histogram_t, 1);
+  h->module = piece->module;
+  h->stats = piece->histogram_stats;
+  memcpy(h->maximum, piece->histogram_max, sizeof(h->maximum));
+  h->bins = malloc(size);
+  if(!h->bins)
   {
-    picked_color_min[k] = FLT_MAX;
-    picked_color_max[k] = -FLT_MAX;
-    picked_color[k] = 0.0f;
-  }
-
-  if(dt_color_picker_box(module, roi,
-                         darktable.lib->proxy.colorpicker.primary_sample,
-                         picker_source, box))
+    g_free(h);
     return;
+  }
+  memcpy(h->bins, piece->histogram, size);
+  obs->histograms = g_slist_prepend(obs->histograms, h);
+}
 
-  // reduce on the device, so that only the statistics are read back
-  lib_colorpicker_stats pick;
-  if(dt_color_picker_helper_cl(devid, dsc, img, roi, box,
-                               darktable.lib->proxy.colorpicker.primary_sample->denoise,
-                               pick, image_cst,
-                               dt_iop_color_picker_get_active_cst(module),
-                               dt_ioppr_get_pipe_current_profile_info(module, piece->pipe)))
+static gboolean _same_picker(const dt_dev_observations_t *obs, const dt_develop_t *dev)
+{
+  if(!obs->picked) return FALSE;
+  const dt_iop_color_picker_t *const picker = darktable.lib->proxy.colorpicker.picker_proxy;
+  const dt_colorpicker_sample_t *const sample = darktable.lib->proxy.colorpicker.primary_sample;
+  if(!picker || picker != obs->picker || picker->module != obs->module
+     || dev->gui_module != obs->module || !obs->module->enabled
+     || obs->module->request_color_pick == DT_REQUEST_COLORPICK_OFF
+     || picker->picker_cst != obs->cst || sample->size != obs->sample.size
+     || sample->denoise != obs->sample.denoise || sample->pick_output != obs->sample.pick_output)
+    return FALSE;
+  return sample->size == DT_LIB_COLORPICKER_SIZE_POINT
+    ? !memcmp(sample->point, obs->sample.point, sizeof(sample->point))
+    : !memcmp(sample->box, obs->sample.box, sizeof(sample->box));
+}
+
+// preview-finished signals can queue up. Take the current frame's results
+// once, then release the frame lock before any widget or history callback
+void dt_dev_pixelpipe_apply_observations(dt_develop_t *dev)
+{
+  dt_dev_pixelpipe_t *const pipe = dev->preview_pipe;
+  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+  dt_dev_observations_t *const obs = pipe->observations;
+  pipe->observations = NULL;
+  const gboolean current = dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_VALID
+    && pipe->output_imgid == dev->image_storage.id && !dev->gui_leaving;
+  dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+
+  if(obs && current)
   {
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_PICKER,
-                  picker_source == PIXELPIPE_PICKER_INPUT
-                    ? "pixelpipe IN picker CL"
-                    : "pixelpipe OUT picker CL",
-                  piece->pipe, module, devid, roi, NULL,
-                  "%s -> %s (%s), %sbox %i/%i -- %i/%i on device",
-                  dt_iop_colorspace_to_name(dsc->cst),
-                  dt_iop_colorspace_to_name(image_cst),
-                  dt_iop_colorspace_to_name(dt_iop_color_picker_get_active_cst(module)),
-                  darktable.lib->proxy.colorpicker.primary_sample->denoise
-                    ? "denoised "
-                    : "",
-                  box[0], box[1], box[2], box[3]);
-
-    for_four_channels(k)
+    for(GSList *l = obs->histograms; l; l = l->next)
     {
-      picked_color_min[k] = pick[DT_PICK_MIN][k];
-      picked_color_max[k] = pick[DT_PICK_MAX][k];
-      picked_color[k] = pick[DT_PICK_MEAN][k];
+      dt_module_histogram_t *const h = l->data;
+      dt_iop_module_t *const m = h->module;
+      if(!g_list_find(dev->iop, m) || !(m->request_histogram & DT_REQUEST_ON)) continue;
+      free(m->histogram);
+      m->histogram = h->bins;
+      h->bins = NULL;
+      m->histogram_stats = h->stats;
+      memcpy(m->histogram_max, h->maximum, sizeof(h->maximum));
+      if(m->widget) dt_control_queue_redraw_widget(m->widget);
     }
-    return;
+    if(_same_picker(obs, dev))
+    {
+      dt_iop_module_t *const m = obs->module;
+      for_four_channels(c)
+      {
+        m->picked_color[c] = obs->input[DT_PICK_MEAN][c];
+        m->picked_color_min[c] = obs->input[DT_PICK_MIN][c];
+        m->picked_color_max[c] = obs->input[DT_PICK_MAX][c];
+        m->picked_output_color[c] = obs->output[DT_PICK_MEAN][c];
+        m->picked_output_color_min[c] = obs->output[DT_PICK_MIN][c];
+        m->picked_output_color_max[c] = obs->output[DT_PICK_MAX][c];
+      }
+      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, m, pipe);
+    }
   }
+  _discard_observations(obs);
+}
 
-  const size_t origin[2] = { box[0], box[1] };
-  const size_t region[2] = { box[2] - box[0], box[3] - box[1] };
-
-  float *pixel = NULL;
-  float *tmpbuf = NULL;
-
-  const size_t size = region[0] * region[1];
-
-  const size_t bpp = dt_iop_buffer_dsc_to_bpp(dsc);
-
-  // if a buffer is supplied and if size fits let's use it
-  if(buffer && bufsize >= size * bpp)
-    pixel = buffer;
-  else
-    pixel = tmpbuf = dt_alloc_aligned(size * bpp);
-
-  if(pixel == NULL) return;
-
-  // get the required part of the image from opencl device
-  if(dt_opencl_read_host_from_image_raw(devid, pixel, img,
-                                         origin, region, region[0] * bpp, TRUE) != CL_SUCCESS)
+static void _pick(const dt_dev_observations_t *obs,
+                  const dt_dev_pixelpipe_iop_t *piece,
+                  const dt_iop_buffer_dsc_t *dsc,
+                  const void *pixels,
+                  const dt_iop_roi_t *roi,
+                  const dt_iop_colorspace_type_t cst,
+                  const dt_pixelpipe_picker_source_t source,
+                  lib_colorpicker_stats result,
+                  const int devid,
+                  float *buffer,
+                  const size_t bufsize)
+{
+  for_four_channels(c)
   {
-    dt_print_pipe(DT_DEBUG_PIPE,
-                  picker_source == PIXELPIPE_PICKER_INPUT
-                  ? "pixelpipe IN picker CL"
-                  : "pixelpipe OUT picker CL",
-                  piece->pipe, module, devid, roi, NULL, "Couldn't read picker data");
-    goto error;
+    result[DT_PICK_MIN][c] = FLT_MAX;
+    result[DT_PICK_MAX][c] = -FLT_MAX;
+    result[DT_PICK_MEAN][c] = 0.f;
   }
+  int box[4];
+  if(dt_color_picker_box(piece->module, roi, &obs->sample, source, box)) return;
 
+  const dt_iop_order_iccprofile_info_t *const profile =
+    dt_ioppr_get_pipe_current_profile_info(piece->module, piece->pipe);
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_PICKER,
-                picker_source == PIXELPIPE_PICKER_INPUT
-                  ? "pixelpipe IN picker CL"
-                  : "pixelpipe OUT picker CL",
-                piece->pipe, module, devid, roi, NULL,
-                "%s (%.3f %.3f %.3f) -> %s (%s), %sbox %i/%i -- %i/%i",
-                dt_iop_colorspace_to_name(dsc->cst),
-                dsc->temperature.coeffs[0], dsc->temperature.coeffs[1], dsc->temperature.coeffs[2],
-                dt_iop_colorspace_to_name(image_cst),
-                dt_iop_colorspace_to_name(dt_iop_color_picker_get_active_cst(module)),
-                darktable.lib->proxy.colorpicker.primary_sample->denoise
-                  ? "denoised "
-                  : "",
+                source == PIXELPIPE_PICKER_INPUT ? "pixelpipe IN picker" : "pixelpipe OUT picker",
+                piece->pipe, piece->module, devid, roi, NULL,
+                "%s -> %s, %sbox %d/%d -- %d/%d", dt_iop_colorspace_to_name(cst),
+                dt_iop_colorspace_to_name(obs->cst), obs->sample.denoise ? "denoised " : "",
                 box[0], box[1], box[2], box[3]);
 
-  dt_iop_roi_t roi_copy = (dt_iop_roi_t)
-    {.x      = roi->x + box[0],
-     .y      = roi->y + box[1],
-     .width  = region[0],
-     .height = region[1] };
-
-  box[0] = 0;
-  box[1] = 0;
-  box[2] = region[0];
-  box[3] = region[1];
-
-  dt_color_picker_helper(dsc, pixel, &roi_copy, box,
-                         darktable.lib->proxy.colorpicker.primary_sample->denoise,
-                         pick, image_cst,
-                         dt_iop_color_picker_get_active_cst(module),
-                         dt_ioppr_get_pipe_current_profile_info(module, piece->pipe));
-
-  for_four_channels(k)
+#ifdef HAVE_OPENCL
+  if(devid > DT_DEVICE_CPU)
   {
-    picked_color_min[k] = pick[DT_PICK_MIN][k];
-    picked_color_max[k] = pick[DT_PICK_MAX][k];
-    picked_color[k] = pick[DT_PICK_MEAN][k];
-  }
+    cl_mem img = (cl_mem)pixels;
+    if(dt_color_picker_helper_cl(devid, dsc, img, roi, box, obs->sample.denoise,
+                                 result, cst, obs->cst, profile))
+      return;
 
-error:
-  dt_free_align(tmpbuf);
-}
+    // where a reduction has no device kernel, read only the selected box
+    const size_t origin[2] = { box[0], box[1] };
+    const size_t region[2] = { box[2] - box[0], box[3] - box[1] };
+    const size_t bpp = dt_iop_buffer_dsc_to_bpp(dsc);
+    const size_t bytes = region[0] * region[1] * bpp;
+    float *const tmp = bufsize >= bytes ? buffer : dt_alloc_aligned(bytes);
+    if(!tmp) return;
+    if(dt_opencl_read_host_from_image_raw(devid, tmp, img, origin, region,
+                                         region[0] * bpp, TRUE) == CL_SUCCESS)
+    {
+      const dt_iop_roi_t area = { roi->x + box[0], roi->y + box[1], region[0], region[1], roi->scale };
+      const int local[4] = { 0, 0, area.width, area.height };
+      dt_color_picker_helper(dsc, tmp, &area, local, obs->sample.denoise,
+                             result, cst, obs->cst, profile);
+    }
+    if(tmp != buffer) dt_free_align(tmp);
+    return;
+  }
 #endif
+  dt_color_picker_helper(dsc, pixels, roi, box, obs->sample.denoise, result, cst, obs->cst, profile);
+}
+
+static void _pick_module(dt_dev_observations_t *obs, dt_dev_pixelpipe_iop_t *piece,
+                         const void *input, const void *output,
+                         const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                         const dt_iop_colorspace_type_t in_cst, const dt_iop_colorspace_type_t out_cst,
+                         const int devid, float *buffer, const size_t bufsize)
+{
+  _pick(obs, piece, &piece->dsc_in, input, roi_in, in_cst, PIXELPIPE_PICKER_INPUT,
+        obs->input, devid, buffer, bufsize);
+  _pick(obs, piece, &piece->pipe->dsc, output, roi_out, out_cst, PIXELPIPE_PICKER_OUTPUT,
+        obs->output, devid, buffer, bufsize);
+  obs->picked = TRUE;
+}
 
 // gamma is the final host operation. Its output stays borrowed until
 // publication, with separate storage only for mask display and native inks
 typedef struct dt_preview_readout_t
 {
+  dt_dev_observations_t *observations;
   dt_iop_module_t *module;
   dt_iop_roi_t roi;
   const float *pixels;
@@ -1507,37 +1443,6 @@ static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
   return piece->process_tiling_ready
         && !(piece->pipe->want_detail_mask
              && piece->module->flags() & IOP_FLAGS_WRITE_DETAILS);
-}
-
-static void _collect_histogram_on_CPU(dt_dev_pixelpipe_t *pipe,
-                                      dt_develop_t *dev,
-                                      const float *input,
-                                      const dt_iop_roi_t *roi_in,
-                                      dt_iop_module_t *module,
-                                      dt_dev_pixelpipe_iop_t *piece,
-                                      dt_pixelpipe_flow_t *pixelpipe_flow)
-{
-  // histogram collect for iop_module
-  if((dev->gui_attached || !(piece->request_histogram & DT_REQUEST_ONLY_IN_GUI))
-     && (piece->request_histogram & DT_REQUEST_ON))
-  {
-    _histogram_collect(piece, input, roi_in, &piece->histogram, piece->histogram_max);
-    *pixelpipe_flow |= (PIXELPIPE_FLOW_HISTOGRAM_ON_CPU);
-    *pixelpipe_flow &= ~(PIXELPIPE_FLOW_HISTOGRAM_NONE | PIXELPIPE_FLOW_HISTOGRAM_ON_GPU);
-
-    if(piece->histogram
-       && (module->request_histogram & DT_REQUEST_ON)
-       && dt_pipe_is_preview(pipe))
-    {
-      const size_t buf_size = 4 * piece->histogram_stats.bins_count * sizeof(uint32_t);
-      module->histogram = realloc(module->histogram, buf_size);
-      memcpy(module->histogram, piece->histogram, buf_size);
-      module->histogram_stats = piece->histogram_stats;
-      memcpy(module->histogram_max, piece->histogram_max, sizeof(piece->histogram_max));
-      if(module->widget)
-        dt_control_queue_redraw_widget(module->widget);
-    }
-  }
 }
 
 /* About the module-in-focus blending cache
@@ -1781,7 +1686,8 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
                                           dt_iop_module_t *module,
                                           dt_dev_pixelpipe_iop_t *piece,
                                           dt_develop_tiling_t *tiling,
-                                          dt_pixelpipe_flow_t *pixelpipe_flow)
+                                          dt_pixelpipe_flow_t *pixelpipe_flow,
+                                          dt_dev_observations_t *obs)
 {
   /*  The data buffers **must always have** an alignment to DT_CACHELINE_BYTES.
       Any not aligned buffer means there is a major architecture problem within
@@ -1847,7 +1753,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     if(tmp == input) // sorry, buffer allocation failed
       dt_dev_pixelpipe_invalidate_cacheline(pipe, input, "inspace transform colorspace, no tmp");
   }
-  _collect_histogram_on_CPU(pipe, dev, tmp, roi_in, module, piece, pixelpipe_flow);
+  _collect_histogram(piece, dev, tmp, roi_in, pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
 
   const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(input_format);
   const size_t bpp = dt_iop_buffer_dsc_to_bpp(*out_format);
@@ -1967,25 +1873,13 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
   pipe->dsc.cst = module->output_colorspace(module, pipe, piece);
 
   dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-  const gboolean blend_picking = _request_color_pick(pipe, dev, module)
-                                && _transform_for_blend(module, piece)
-                                && blend_cst != cst_to;
+  const gboolean picking = obs && obs->module == module;
+  const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
   // color picking for module
-  if(_request_color_pick(pipe, dev, module) && !blend_picking)
+  if(picking && !blend_picking)
   {
-    _pixelpipe_picker(module, piece, &piece->dsc_in, tmp, roi_in,
-                      module->picked_color,
-                      module->picked_color_min,
-                      module->picked_color_max,
-                      cst_tmp, PIXELPIPE_PICKER_INPUT);
-
-    _pixelpipe_picker(module, piece, &pipe->dsc, (float *)(*output), roi_out,
-                      module->picked_output_color,
-                      module->picked_output_color_min,
-                      module->picked_output_color_max,
-                      pipe->dsc.cst, PIXELPIPE_PICKER_OUTPUT);
-
-    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+    _pick_module(obs, piece, tmp, *output, roi_in, roi_out,
+                 cst_tmp, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
   }
 
   // blend needs input/output images with default colorspace
@@ -2008,18 +1902,8 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
                                         work_profile);
     if(blend_picking)
     {
-      _pixelpipe_picker(module, piece, &piece->dsc_in, tmp, roi_in,
-                        module->picked_color,
-                        module->picked_color_min,
-                        module->picked_color_max,
-                        blend_cst, PIXELPIPE_PICKER_INPUT);
-
-      _pixelpipe_picker(module, piece, &pipe->dsc, (float *)(*output), roi_out,
-                        module->picked_output_color,
-                        module->picked_output_color_min,
-                        module->picked_output_color_max,
-                        blend_cst, PIXELPIPE_PICKER_OUTPUT);
-      DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+      _pick_module(obs, piece, tmp, *output, roi_in, roi_out,
+                   blend_cst, blend_cst, DT_DEVICE_CPU, NULL, 0);
     }
   }
 
@@ -2417,6 +2301,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   void *cl_mem_input = NULL;
   *cl_mem_output = NULL;
   dt_iop_module_t *const module = piece ? piece->module : NULL;
+  dt_dev_observations_t *const obs = readout->observations;
   if(!piece) _source_format(pipe, *out_format);
   const size_t bpp = piece ? piece->plan.bpp : dt_iop_buffer_dsc_to_bpp(*out_format);
   const size_t bufsize = bpp * roi_out->width * roi_out->height;
@@ -2997,36 +2882,9 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
       if(fits_on_device)
       {
-        // histogram collection for module
-        if(success_opencl
-           && (dev->gui_attached
-               || !(piece->request_histogram & DT_REQUEST_ONLY_IN_GUI))
-           && (piece->request_histogram & DT_REQUEST_ON))
-        {
-          const size_t outbufsize = bpp * roi_out->width * roi_out->height;
-
-          _histogram_collect_cl(pipe->devid, piece, cl_mem_input,
-                                &roi_in, &piece->histogram,
-                                piece->histogram_max, *output, outbufsize);
-          pixelpipe_flow |= (PIXELPIPE_FLOW_HISTOGRAM_ON_GPU);
-          pixelpipe_flow &= ~(PIXELPIPE_FLOW_HISTOGRAM_NONE
-                              | PIXELPIPE_FLOW_HISTOGRAM_ON_CPU);
-
-          if(piece->histogram
-             && (module->request_histogram & DT_REQUEST_ON)
-             && dt_pipe_is_preview(pipe))
-          {
-            const size_t buf_size =
-              sizeof(uint32_t) * 4 * piece->histogram_stats.bins_count;
-            module->histogram = realloc(module->histogram, buf_size);
-            memcpy(module->histogram, piece->histogram, buf_size);
-            module->histogram_stats = piece->histogram_stats;
-            memcpy(module->histogram_max, piece->histogram_max,
-                   sizeof(piece->histogram_max));
-
-            if(module->widget) dt_control_queue_redraw_widget(module->widget);
-          }
-        }
+        if(success_opencl)
+          _collect_histogram(piece, dev, cl_mem_input, &roi_in, &pixelpipe_flow, pipe->devid,
+                             *output, bpp * roi_out->width * roi_out->height);
 
         dt_dev_prepare_piece_cfa(piece, &roi_in);
 
@@ -3164,32 +3022,15 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         }
 
         const dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-        const gboolean blend_picking = _request_color_pick(pipe, dev, module)
-                                    && _transform_for_blend(module, piece)
-                                    && blend_cst != cst_tmp;
+        const gboolean picking = obs && obs->module == module;
+        const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_tmp;
         const size_t outbufsize = bpp * roi_out->width * roi_out->height;
 
         // color picking for module
-        if(success_opencl
-           && !blend_picking
-           && _request_color_pick(pipe, dev, module))
+        if(success_opencl && picking && !blend_picking)
         {
-          // we abuse the empty output buffer on host for intermediate storage of data in
-          // pixelpipe_picker_cl()
-          _pixelpipe_picker_cl(pipe->devid, module, piece, &piece->dsc_in,
-                               cl_mem_input, &roi_in,
-                               module->picked_color, module->picked_color_min,
-                               module->picked_color_max,
-                               *output, outbufsize, cst_tmp,
-                               PIXELPIPE_PICKER_INPUT);
-          _pixelpipe_picker_cl(pipe->devid, module, piece, &pipe->dsc,
-                               *cl_mem_output, roi_out,
-                               module->picked_output_color,
-                               module->picked_output_color_min,
-                               module->picked_output_color_max,
-                               *output, outbufsize, pipe->dsc.cst,
-                               PIXELPIPE_PICKER_OUTPUT);
-          DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+          _pick_module(obs, piece, cl_mem_input, *cl_mem_output, &roi_in, roi_out,
+                       cst_tmp, pipe->dsc.cst, pipe->devid, *output, outbufsize);
         }
 
         // blend needs input/output images with default colorspace
@@ -3218,20 +3059,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           *cl_mem_output = blend_out;
           if(success_opencl && blend_picking)
           {
-            _pixelpipe_picker_cl(pipe->devid, module, piece, &piece->dsc_in,
-                               cl_mem_input, &roi_in,
-                               module->picked_color, module->picked_color_min,
-                               module->picked_color_max,
-                               *output, outbufsize, blend_cst,
-                               PIXELPIPE_PICKER_INPUT);
-            _pixelpipe_picker_cl(pipe->devid, module, piece, &pipe->dsc,
-                               *cl_mem_output, roi_out,
-                               module->picked_output_color,
-                               module->picked_output_color_min,
-                               module->picked_output_color_max,
-                               *output, outbufsize, blend_cst,
-                               PIXELPIPE_PICKER_OUTPUT);
-            DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+            _pick_module(obs, piece, cl_mem_input, *cl_mem_output, &roi_in, roi_out,
+                         blend_cst, blend_cst, pipe->devid, *output, outbufsize);
           }
         }
 
@@ -3258,11 +3087,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         dt_opencl_release_mem_object(cl_mem_input);
         cl_mem_input = NULL;
 
-        // histogram collection for module
-        if(success_opencl)
-        {
-          _collect_histogram_on_CPU(pipe, dev, tmp, &roi_in, module, piece, &pixelpipe_flow);
-        }
+        _collect_histogram(piece, dev, tmp, &roi_in, &pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
 
         /* now call process_tiling_cl of module; module should emit
            meaningful messages in case of error */
@@ -3347,25 +3172,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         }
 
         dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-        const gboolean blend_picking = _request_color_pick(pipe, dev, module)
-                                    && _transform_for_blend(module, piece)
-                                    && blend_cst != cst_to;
+        const gboolean picking = obs && obs->module == module;
+        const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
         // color picking for module
-        if(success_opencl && !blend_picking && _request_color_pick(pipe, dev, module))
+        if(success_opencl && picking && !blend_picking)
         {
-          _pixelpipe_picker(module, piece, &piece->dsc_in, tmp,
-                            &roi_in, module->picked_color,
-                            module->picked_color_min,
-                            module->picked_color_max,
-                            cst_tmp,
-                            PIXELPIPE_PICKER_INPUT);
-          _pixelpipe_picker(module, piece, &pipe->dsc, (float *)(*output),
-                            roi_out, module->picked_output_color,
-                            module->picked_output_color_min,
-                            module->picked_output_color_max,
-                            pipe->dsc.cst,
-                            PIXELPIPE_PICKER_OUTPUT);
-          DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+          _pick_module(obs, piece, tmp, *output, &roi_in, roi_out,
+                       cst_tmp, pipe->dsc.cst, DT_DEVICE_CPU, NULL, 0);
         }
 
         // blend needs input/output images with default colorspace
@@ -3388,19 +3201,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                               work_profile);
           if(blend_picking)
           {
-            _pixelpipe_picker(module, piece, &piece->dsc_in, tmp,
-                              &roi_in, module->picked_color,
-                              module->picked_color_min,
-                              module->picked_color_max,
-                              blend_cst,
-                              PIXELPIPE_PICKER_INPUT);
-            _pixelpipe_picker(module, piece, &pipe->dsc, (float *)(*output),
-                              roi_out, module->picked_output_color,
-                              module->picked_output_color_min,
-                              module->picked_output_color_max,
-                              blend_cst,
-                              PIXELPIPE_PICKER_OUTPUT);
-            DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_CONTROL_PICKERDATA_READY, module, pipe);
+            _pick_module(obs, piece, tmp, *output, &roi_in, roi_out,
+                         blend_cst, blend_cst, DT_DEVICE_CPU, NULL, 0);
           }
         }
 
@@ -3498,7 +3300,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
         if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in, output,
                                      out_format,
-                                     roi_out, module, piece, &tiling, &pixelpipe_flow))
+                                     roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
           return TRUE;
       }
     }
@@ -3535,7 +3337,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
       if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
                                    output, out_format, roi_out,
-                                   module, piece, &tiling, &pixelpipe_flow))
+                                   module, piece, &tiling, &pixelpipe_flow, obs))
         return TRUE;
     }
 
@@ -3548,7 +3350,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     /* opencl is not included, not inited, not enabled or we got no resource/device -> everything runs on cpu */
     if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
                                  output, out_format, roi_out,
-                                 module, piece, &tiling, &pixelpipe_flow))
+                                 module, piece, &tiling, &pixelpipe_flow, obs))
       return TRUE;
   }
 
@@ -3565,6 +3367,11 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   if(dt_pipe_mask_display(pipe))
     dt_dev_pixelpipe_invalidate_cacheline(pipe, *output, "pipe mask display");
+
+  if(readout->observations && piece->histogram
+     && (module->request_histogram & DT_REQUEST_ON)
+     && !(pixelpipe_flow & PIXELPIPE_FLOW_HISTOGRAM_NONE))
+    _save_histogram(readout->observations, piece);
 
   char histogram_log[32] = "";
   if(!(pixelpipe_flow & PIXELPIPE_FLOW_HISTOGRAM_NONE))
@@ -3694,8 +3501,13 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     }
   }
   if(measure)
-    *readout = (dt_preview_readout_t){ .module = module, .roi = roi_in, .pixels = pixels,
-                                       .scratch = scratch, .inks = inks };
+  {
+    readout->module = module;
+    readout->roi = roi_in;
+    readout->pixels = pixels;
+    readout->scratch = scratch;
+    readout->inks = inks;
+  }
   return FALSE;
 }
 
@@ -3773,6 +3585,23 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
     pipe->type &= ~DT_DEV_PIXELPIPE_FAST;
 
   dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev);
+  if(dev->gui_attached && pipe == dev->preview_pipe)
+  {
+    dt_dev_observations_t *const obs = dt_calloc1_align_type(dt_dev_observations_t);
+    readout->observations = obs;
+    if(obs && dev->gui_module && _request_color_pick(pipe, dev, dev->gui_module))
+    {
+      const dt_colorpicker_sample_t *const sample = darktable.lib->proxy.colorpicker.primary_sample;
+      obs->module = dev->gui_module;
+      obs->picker = darktable.lib->proxy.colorpicker.picker_proxy;
+      obs->cst = dt_iop_color_picker_get_active_cst(obs->module);
+      obs->sample.size = sample->size;
+      obs->sample.denoise = sample->denoise;
+      obs->sample.pick_output = sample->pick_output;
+      memcpy(obs->sample.point, sample->point, sizeof(sample->point));
+      memcpy(obs->sample.box, sample->box, sizeof(sample->box));
+    }
+  }
   gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
                                             out_format, roi_out, last, readout);
   *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
@@ -3856,6 +3685,91 @@ static void _resolve_output_encoding(dt_dev_pixelpipe_t *pipe,
       .profile = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC2020, "", DT_PROFILE_DIRECTION_OUT)->profile,
       .headroom = pipe->resolved_proof.headroom };
   dt_pthread_mutex_unlock(&pipe->busy_mutex);
+}
+
+// the cache line can be reused by the next run, so the frame owns a copy
+static dt_frame_t *_make_frame(dt_dev_pixelpipe_t *pipe,
+                               const float *buf,
+                               const dt_iop_roi_t *roi,
+                               const dt_dev_zoom_pos_t pts)
+{
+  dt_frame_geometry_t geometry = { .width = roi->width, .height = roi->height, .scale = roi->scale };
+  for(int i = 0; i < 6; i++) geometry.zoom_pos[i] = pts[i] * pipe->iscale;
+  const dt_frame_proof_t proof = {
+    .mode = pipe->proof.mode,
+    .problem = pipe->resolved_proof.problem,
+    .paper = pipe->resolved_proof.paper,
+    .device_headroom = pipe->resolved_proof.headroom,
+    .delivery = pipe->delivery.profile,
+    .headroom = pipe->delivery.target.headroom,
+    .sdr_base = pipe->resolved_proof.sdr_base,
+    .driver_managed = pipe->proof.driver_managed && !pipe->delivery.separation.profile,
+    .simulation = pipe->resolved_proof.simulation
+  };
+  const dt_color_encoding_t *const encoding =
+    pipe->mask_display ? &pipe->output_encoding : &pipe->view_encoding;
+  dt_frame_t *const frame = dt_frame_new(buf, &geometry, encoding, pipe->output.serial, &proof);
+  // the renditions the GUI draws, made here rather than in its draw: the
+  // output's, and GTK's for navigation, the filmstrip and focus peaking
+  if(frame)
+  {
+    if(pipe->output.format == DT_FRAME_RGB24)
+      dt_frame_surface(frame, &pipe->output.image);
+    else
+      dt_frame_float(frame, &pipe->output.image);
+  }
+  if(frame && !dt_pipe_is_image(pipe)
+     && (dt_pipe_is_preview(pipe)
+         || (darktable.gui && g_atomic_int_get(&darktable.gui->show_focus_peaking))))
+    dt_frame_surface(frame, &pipe->output.device);
+  return frame;
+}
+
+static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
+                                dt_develop_t *dev,
+                                const dt_iop_roi_t *roi,
+                                const dt_dev_zoom_pos_t pts,
+                                const dt_hash_t hash,
+                                void *buf,
+                                const dt_iop_buffer_dsc_t *dsc,
+                                dt_preview_readout_t *readout)
+{
+  const gboolean screen = dt_pipe_is_screen(pipe);
+  dt_frame_t *frame = NULL;
+  if(screen)
+  {
+    if(dt_pipe_status(pipe) != DT_DEV_PIXELPIPE_RUNNING || dev->gui_leaving) return FALSE;
+    frame = _make_frame(pipe, buf, roi, pts);
+    if(!frame) return FALSE;
+  }
+
+  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+  const gboolean accepted = dt_pipe_processing(pipe)
+    && (!screen || (!(pipe->changed & ~DT_DEV_PIPE_ZOOMED) && dt_pipe_accept(pipe)));
+  if(accepted)
+  {
+    pipe->backbuf_hash = hash;
+    pipe->backbuf_width = roi->width;
+    pipe->backbuf_height = roi->height;
+    if(screen)
+    {
+      dt_frame_t *old = pipe->frame;
+      pipe->frame = frame;
+      frame = old;
+      pipe->output_imgid = pipe->image.id;
+      dt_dev_observations_t *const pending = pipe->observations;
+      pipe->observations = readout->observations;
+      readout->observations = pending;
+    }
+    else
+      pipe->backbuf = buf;
+  }
+  dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+  dt_frame_unref(frame);
+
+  if(accepted && readout->pixels && !dev->gui_leaving)
+    _publish_readout(dev, pipe, dsc, readout);
+  return accepted;
 }
 
 gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
@@ -3950,10 +3864,10 @@ restart:
                           ? (dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
                           : FALSE;
 
-  const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe);
+  const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe)
+    && _publish_output(pipe, dev, &roi, pts, output_hash, buf, out_format, &readout);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
-  if(complete && readout.pixels && !dev->gui_leaving && pipe->changed == DT_DEV_PIPE_UNCHANGED)
-    _publish_readout(dev, pipe, out_format, &readout);
+  _discard_observations(readout.observations);
   dt_free_align(readout.inks);
   dt_free_align(readout.scratch);
   dt_pthread_mutex_unlock(&pipe->busy_mutex);
@@ -4021,58 +3935,6 @@ restart:
   }
 
   if(!complete) return TRUE;
-
-  // terminate. a screen pipe publishes a frame, a copy: the cache line it
-  // comes from is not pinned and changes with the next run
-  dt_frame_t *frame = NULL;
-  if(dt_pipe_is_screen(pipe))
-  {
-    dt_frame_geometry_t geometry = { .width = width, .height = height, .scale = scale };
-    for(int i = 0; i < 6; i++) geometry.zoom_pos[i] = pts[i] * pipe->iscale;
-    const dt_frame_proof_t proof = {
-      .mode = pipe->proof.mode,
-      .problem = pipe->resolved_proof.problem,
-      .paper = pipe->resolved_proof.paper,
-      .device_headroom = pipe->resolved_proof.headroom,
-      .delivery = pipe->delivery.profile,
-      .headroom = pipe->delivery.target.headroom,
-      .sdr_base = pipe->resolved_proof.sdr_base,
-      .driver_managed = pipe->proof.driver_managed && !pipe->delivery.separation.profile,
-      .simulation = pipe->resolved_proof.simulation
-    };
-    frame = dt_frame_new(buf, &geometry, pipe->mask_display ? &pipe->output_encoding : &pipe->view_encoding,
-                         pipe->output.serial, &proof);
-    // the renditions the GUI draws, made here rather than in its draw: the
-    // output's, and GTK's for navigation, the filmstrip and focus peaking
-    if(frame)
-    {
-      if(pipe->output.format == DT_FRAME_RGB24)
-        dt_frame_surface(frame, &pipe->output.image);
-      else
-        dt_frame_float(frame, &pipe->output.image);
-    }
-    if(frame && !dt_pipe_is_image(pipe)
-       && (dt_pipe_is_preview(pipe)
-           || (darktable.gui && g_atomic_int_get(&darktable.gui->show_focus_peaking))))
-      dt_frame_surface(frame, &pipe->output.device);
-  }
-
-  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
-  pipe->backbuf_hash = output_hash;
-  if(frame)
-  {
-    dt_frame_t *old = pipe->frame;
-    pipe->frame = frame;
-    frame = old;
-    pipe->output_imgid = pipe->image.id;
-  }
-  else if(!dt_pipe_is_screen(pipe))
-    pipe->backbuf = buf;
-  pipe->backbuf_width = width;
-  pipe->backbuf_height = height;
-  dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
-  // the frame it replaced, still shown by whoever holds it
-  dt_frame_unref(frame);
 
   if(!claimed)
     dt_dev_pixelpipe_cache_report(pipe);

@@ -563,40 +563,23 @@ static gboolean _pipe_outdated(dt_dev_pixelpipe_t *pipe)
 {
   const uint32_t serial = dt_colorspaces_get_display_serial(pipe->window);
   if(dt_pthread_mutex_trylock(&pipe->mutex)) return FALSE;
-  const gboolean outdated = pipe->status == DT_DEV_PIXELPIPE_VALID
+  const gboolean outdated = dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_VALID
                             && pipe->output.serial != serial;
   dt_pthread_mutex_unlock(&pipe->mutex);
   return outdated;
 }
 
-static inline gboolean _full_request(dt_develop_t *dev)
+static gboolean _pipe_requested(dt_dev_pixelpipe_t *pipe)
 {
-  return
-        dev->full.pipe->status == DT_DEV_PIXELPIPE_DIRTY
-     || dev->full.pipe->status == DT_DEV_PIXELPIPE_INVALID
-     || dev->full.pipe->input_timestamp < dev->preview_pipe->input_timestamp
-     || _pipe_outdated(dev->full.pipe);
-}
-
-static inline gboolean _preview_request(dt_develop_t *dev)
-{
-  return
-        dev->preview_pipe->status == DT_DEV_PIXELPIPE_DIRTY
-     || dev->preview_pipe->status == DT_DEV_PIXELPIPE_INVALID
-     || dev->full.pipe->input_timestamp > dev->preview_pipe->input_timestamp
-     || _pipe_outdated(dev->preview_pipe);
+  const dt_dev_pixelpipe_status_t status = dt_pipe_status(pipe);
+  return status == DT_DEV_PIXELPIPE_DIRTY || status == DT_DEV_PIXELPIPE_INVALID
+         || _pipe_outdated(pipe);
 }
 
 static inline gboolean _preview2_request(dt_develop_t *dev)
 {
-  return
-     (dev->preview2.pipe->status == DT_DEV_PIXELPIPE_DIRTY
-       || dev->preview2.pipe->status == DT_DEV_PIXELPIPE_INVALID
-       || dev->full.pipe->input_timestamp > dev->preview2.pipe->input_timestamp
-       || _pipe_outdated(dev->preview2.pipe))
-     && dev->gui_attached
-     && dev->preview2.widget
-     && GTK_IS_WIDGET(dev->preview2.widget);
+  return dev->gui_attached && GTK_IS_WIDGET(dev->preview2.widget)
+         && _pipe_requested(dev->preview2.pipe);
 }
 
 static void _module_gui_post_expose(dt_iop_module_t *module,
@@ -913,7 +896,7 @@ void expose(dt_view_t *self,
                         sb_boxh / 2);
 
   _empty_mask_hint_update(dev,
-                          port->pipe->status == DT_DEV_PIXELPIPE_VALID,
+                          dt_pipe_status(port->pipe) == DT_DEV_PIXELPIPE_VALID,
                           port->pipe->mask_display_empty);
 
   const gboolean expose_full =
@@ -1058,8 +1041,8 @@ void expose(dt_view_t *self,
     g_free(load_txt);
   }
 
-  if(_full_request(dev)) dt_dev_process_image(dev);
-  if(_preview_request(dev)) dt_dev_process_preview(dev);
+  if(_pipe_requested(dev->full.pipe)) dt_dev_process_image(dev);
+  if(_pipe_requested(dev->preview_pipe)) dt_dev_process_preview(dev);
   if(_preview2_request(dev)) dt_dev_process_preview2(dev);
 
   /* if we are in full preview mode, we don"t want anything else than the image */
@@ -1484,7 +1467,7 @@ static void _dev_change_image(dt_develop_t *dev,
 
   // update aspect ratio
   if(dev->preview_pipe->frame
-     && dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
+     && dt_pipe_status(dev->preview_pipe) == DT_DEV_PIXELPIPE_VALID)
   {
     const float aspect_ratio =
       (float)dev->preview_pipe->backbuf_width / (float)dev->preview_pipe->backbuf_height;
@@ -2897,8 +2880,8 @@ static float _action_process_preview(gpointer target,
     else
     {
       if(effect != DT_ACTION_EFFECT_OFF &&
-         lib->preview_pipe->status != DT_DEV_PIXELPIPE_DIRTY &&
-         lib->preview_pipe->status != DT_DEV_PIXELPIPE_INVALID)
+         dt_pipe_status(lib->preview_pipe) != DT_DEV_PIXELPIPE_DIRTY &&
+         dt_pipe_status(lib->preview_pipe) != DT_DEV_PIXELPIPE_INVALID)
       {
         lib->full_preview = TRUE;
         // we hide all panels
@@ -4282,7 +4265,7 @@ void leave(dt_view_t *self)
   dt_overlay_add_from_history(imgid);
 
   // update aspect ratio
-  if(dev->preview_pipe->frame && dev->preview_pipe->status == DT_DEV_PIXELPIPE_VALID)
+  if(dev->preview_pipe->frame && dt_pipe_status(dev->preview_pipe) == DT_DEV_PIXELPIPE_VALID)
   {
     const float aspect_ratio =
       (float)dev->preview_pipe->backbuf_width / (float)dev->preview_pipe->backbuf_height;
@@ -4484,7 +4467,7 @@ void mouse_moved(dt_view_t *self,
     {
       dt_color_picker_backtransform_box(dev, 1, pbox, sample->point);
     }
-    dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_pipe_request(dev->preview_pipe);
     dt_control_queue_redraw_center();
     handled = TRUE;
   }
@@ -4570,7 +4553,7 @@ int button_released(dt_view_t *self,
     // only sample box picker at end, for speed
     if(darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
     {
-      dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(dev->preview_pipe);
       dt_control_queue_redraw_center();
       dt_control_change_cursor("default");
     }
@@ -4660,7 +4643,7 @@ int button_pressed(dt_view_t *self,
         dt_lib_colorpicker_set_point(darktable.lib, sample->point);
       }
 
-      dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(dev->preview_pipe);
       dt_control_queue_redraw_center();
 
       return 1;
@@ -4705,7 +4688,7 @@ int button_pressed(dt_view_t *self,
       }
 
       dt_color_picker_backtransform_box(dev, 1, sample->point, sample->point);
-      dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(dev->preview_pipe);
       dt_control_queue_redraw_center();
       return 1;
     }
@@ -4747,7 +4730,7 @@ int button_pressed(dt_view_t *self,
           }
           else
             continue;
-          dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+          dt_pipe_request(dev->preview_pipe);
           dt_control_queue_redraw_center();
           return 1;
         }
@@ -4757,7 +4740,7 @@ int button_pressed(dt_view_t *self,
         dt_pickerbox_t box;
         dt_lib_colorpicker_reset_box_area(box);
         dt_lib_colorpicker_set_box_area(darktable.lib, box);
-        dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+        dt_pipe_request(dev->preview_pipe);
         dt_control_queue_redraw_center();
       }
 
@@ -5197,10 +5180,8 @@ static void _second_window_draw(GtkWidget *widget,
     // Process pinned image pipeline - process if no backbuf, pipe dirty, zoom/pan
     // or the window's output changed
     if(!port->pipe->frame
-       || port->pipe->status == DT_DEV_PIXELPIPE_DIRTY
-       || port->pipe->status == DT_DEV_PIXELPIPE_INVALID
        || port->pipe->changed != DT_DEV_PIPE_UNCHANGED
-       || _pipe_outdated(port->pipe))
+       || _pipe_requested(port->pipe))
     {
       dt_dev_process_preview2(pinned_dev);
     }
@@ -5494,7 +5475,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
     dev->preview2.orig_height = event->height;
 
     // pipe needs to be reconstructed
-    dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_pipe_request(dev->preview2.pipe);
     dev->preview2.pipe->changed |= DT_DEV_PIPE_REMOVE;
     dev->preview2.pipe->cache_obsolete_order = 0;
 
@@ -5507,7 +5488,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
       pinned_port->height = event->height;
       pinned_port->orig_width = event->width;
       pinned_port->orig_height = event->height;
-      pinned_port->pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(pinned_port->pipe);
       pinned_port->pipe->changed |= DT_DEV_PIPE_REMOVE;
       pinned_port->pipe->cache_obsolete_order = 0;
     }

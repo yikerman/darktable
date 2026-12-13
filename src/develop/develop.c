@@ -75,7 +75,6 @@ void dt_dev_init(dt_develop_t *dev,
   memset(dev, 0, sizeof(dt_develop_t));
   dev->full_preview = FALSE;
   dev->gui_module = NULL;
-  dev->timestamp = 0;
   dev->gui_leaving = FALSE;
   dev->gui_synch = FALSE;
 
@@ -336,23 +335,17 @@ void dt_dev_process_preview2(dt_develop_t *dev)
 
 void dt_dev_invalidate(dt_develop_t *dev)
 {
-  dev->full.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
-  dev->timestamp++;
-  if(dev->preview_pipe)
-    dev->preview_pipe->input_timestamp = dev->timestamp;
-  if(dev->preview2.pipe)
-    dev->preview2.pipe->input_timestamp = dev->timestamp;
+  dt_pipe_request(dev->full.pipe);
 }
 
 void dt_dev_invalidate_all(dt_develop_t *dev)
 {
   if(dev->full.pipe)
-    dev->full.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_pipe_request(dev->full.pipe);
   if(dev->preview_pipe)
-    dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_pipe_request(dev->preview_pipe);
   if(dev->preview2.pipe)
-    dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
-  dev->timestamp++;
+    dt_pipe_request(dev->preview2.pipe);
 }
 
 // Helper to find the cloned module in pinned_dev that corresponds to a module in src_dev
@@ -472,7 +465,7 @@ static void _activate_pinned_dev(dt_develop_t *dev, dt_develop_t *new_pinned_dev
   new_pinned_dev->full.pipe->loading     = FALSE;
   new_pinned_dev->preview_pipe->loading  = FALSE;
   new_pinned_dev->preview2.pipe->loading = TRUE;
-  new_pinned_dev->preview2.pipe->status  = DT_DEV_PIXELPIPE_DIRTY;
+  dt_pipe_request(new_pinned_dev->preview2.pipe);
   new_pinned_dev->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
 
   dt_develop_t *old_pinned_dev  = dev->preview2_pinned_dev;
@@ -544,7 +537,7 @@ static void _unpin_image(dt_develop_t *dev)
     dev->preview2_pinned_dev = NULL;
   }
   // Force main dev's preview2 pipe to update
-  dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+  dt_pipe_request(dev->preview2.pipe);
   dev->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
 
   // Update the pin button without re-firing its toggled callback.
@@ -622,12 +615,7 @@ void dt_dev_pin_image(dt_develop_t *dev, const dt_imgid_t imgid)
 void dt_dev_invalidate_preview(dt_develop_t *dev)
 {
   assert(dev);
-  dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
-  dev->timestamp++;
-  if(dev->full.pipe)
-    dev->full.pipe->input_timestamp = dev->timestamp;
-  if(dev->preview2.pipe)
-    dev->preview2.pipe->input_timestamp = dev->timestamp;
+  dt_pipe_request(dev->preview_pipe);
 }
 
 static void _dev_average_delay_update(gint64 elapsed,
@@ -716,9 +704,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   }
 
   dt_control_busy_enter();
-  pipe->input_timestamp = dev->timestamp;
-  // let gui know to draw preview instead of us, if it's there:
-  pipe->status = DT_DEV_PIXELPIPE_RUNNING;
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
 
   dt_times_t start;
   dt_get_perf_times(&start);
@@ -736,7 +722,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   if(!buf.buf)
   {
     dt_control_busy_leave();
-    pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_pipe_request(pipe);
     dt_pthread_mutex_unlock(&pipe->mutex);
     dev->image_invalid_cnt++;
     return; // not loaded yet. load will issue a gtk redraw on
@@ -765,10 +751,10 @@ void dt_dev_process_image_job(dt_develop_t *dev,
       {
         // during load, a mipf update could have been issued.
         dev->preview_pipe->input_changed = TRUE;
-        dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+        dt_pipe_request(dev->preview_pipe);
         dev->preview_pipe->changed |= DT_DEV_PIPE_SYNCH;
         dev->preview2.pipe->input_changed = TRUE;
-        dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+        dt_pipe_request(dev->preview2.pipe);
         dev->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
         dev->gui_synch = TRUE; // notify gui thread we want to synch
                                // (call gui_update on the modules)
@@ -805,13 +791,13 @@ restart:
   {
     dt_mipmap_cache_release(&buf);
     dt_control_busy_leave();
-    pipe->status = DT_DEV_PIXELPIPE_INVALID;
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
     dt_pthread_mutex_unlock(&pipe->mutex);
     return;
   }
 
-  if(port == &dev->full)
-    pipe->input_timestamp = dev->timestamp;
+  // requests made during loading are covered by the following synchronization
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
 
   // dt_dev_image() fixes the output of its pipe itself
   if(!dt_pipe_is_image(pipe))
@@ -954,13 +940,13 @@ restart:
       }
       dt_mipmap_cache_release(&buf);
       dt_control_busy_leave();
-      pipe->status = DT_DEV_PIXELPIPE_INVALID;
+      g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
       dt_pthread_mutex_unlock(&pipe->mutex);
       return;
     }
 
     // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
-    if(shutdown > DT_DEV_PIXELPIPE_PROCESSING)
+    if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, DT_DEVICE_NONE, &proi, NULL);
       goto restart;
@@ -972,7 +958,7 @@ restart:
        a history change without taken dt_dev_pixelpipe_change()
      - DT_DEV_PIPE_ZOOMED if we miss pixelpipe dimension.
   */
-  if(port && pipe->changed != DT_DEV_PIPE_UNCHANGED)
+  if(pipe->changed != DT_DEV_PIPE_UNCHANGED)
   {
     /* A "special case" handling
         If a non-image pixelpipe finished with `stopped == FALSE` and `changed == DT_DEV_PIPE_ZOOMED`
@@ -996,6 +982,15 @@ restart:
     }
   }
 
+  if(stopped)
+  {
+    g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING, DT_DEV_PIXELPIPE_INVALID);
+    dt_mipmap_cache_release(&buf);
+    dt_control_busy_leave();
+    dt_pthread_mutex_unlock(&pipe->mutex);
+    return;
+  }
+
   dt_show_times_f(&start,
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);
@@ -1007,7 +1002,6 @@ restart:
     pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "took %dms, average=%dms\n",
     (int)elapsed / 1000, (int)pipe->average_delay / 1000);
 
-  pipe->status = DT_DEV_PIXELPIPE_VALID;
   pipe->loading = FALSE;
   dev->image_invalid_cnt = 0;
   dt_mipmap_cache_release(&buf);
@@ -1158,7 +1152,7 @@ void dt_dev_load_image(dt_develop_t *dev,
     dev->full.pipe->processed_width = 0;
     dev->full.pipe->processed_height = 0;
     dev->full.pipe->loading = dev->preview_pipe->loading = dev->preview2.pipe->loading = TRUE;
-    dev->full.pipe->status = dev->preview_pipe->status = dev->preview2.pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+    dt_dev_invalidate_all(dev);
   }
   dev->first_load = TRUE;
 

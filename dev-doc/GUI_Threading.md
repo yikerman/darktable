@@ -83,20 +83,19 @@ callbacks such as `flags()` and `operation_tags()`, but their signatures give th
 module instance, so they cannot touch `gui_data`. (`input_format()` is declared but has
 no caller in the tree, so it is not listed.)
 
-`color_picker_apply()` is on the left even though the pipe measured the values it reads,
-because the pipe does not call it. Once the preview pipe has sampled the picker area, it
-raises `DT_SIGNAL_CONTROL_PICKERDATA_READY`. That signal is asynchronous, so its handler
-runs later on the GTK main loop, and that handler is the callback's only caller
-(`src/gui/color_picker_proxy.c`, `src/control/signal.c`). A picker callback may call GTK,
-and needs the lock only for the `gui_data` fields a pipe callback also touches, as in
-[a widget callback](#writing-gui_data-from-a-widget-callback).
+`color_picker_apply()` runs on the GTK thread. Each preview attempt
+keeps the picked input and output statistics and copies of module
+histograms private. The accepted frame and its pending observations
+share the same publication lock. On the preview-finished signal, GTK
+takes the pending results once and releases the lock.
 
-> **In tree today:** the picked values themselves are not handed over under any lock. The
-> preview pipe writes `self->picked_color`, `picked_color_min` and `picked_color_max`, and
-> the `picked_output_*` arrays beside them, with no lock held, just before it raises the
-> signal (`src/develop/pixelpipe_hb.c`). Nothing orders the callback's later read against
-> the preview pipe's next run, which rewrites the same arrays. A module cannot close that
-> window: the pipe takes no lock that the callback could take too.
+`dt_dev_pixelpipe_apply_observations()` transfers the histograms to live
+modules. For a matching picker, it copies the statistics into the
+module's `picked_color` and `picked_output_color` arrays and their
+minima and maxima, then raises `DT_SIGNAL_CONTROL_PICKERDATA_READY`.
+The picker proxy calls `color_picker_apply()` when the sample has changed.
+No worker writes the module's picker arrays while that callback runs.
+Use the GUI lock for any other fields that a worker also accesses.
 
 Each column covers the static helpers called from it too. A `process()` that hands
 `gui_data` to a helper does not make the access GTK-thread-safe, and that is where

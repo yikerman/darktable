@@ -275,7 +275,7 @@ static gboolean _color_picker_callback_button_press(GtkWidget *button,
     }
     else if(module)
     {
-      module->dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(module->dev->preview_pipe);
       dt_iop_request_focus(module);
       // force applying the next incoming sample
       self->changed = TRUE;
@@ -450,14 +450,6 @@ static void _iop_color_picker_pickerdata_ready_callback(gpointer instance,
   dt_iop_color_picker_t *picker = darktable.lib->proxy.colorpicker.picker_proxy;
   if(!picker) return;
 
-  // Invalidate the cache to ensure it will be fully recomputed.
-  // modules between colorin & colorout may need the work_profile
-  // to work properly. This will force colorin to be run and it
-  // will set the work_profile if needed.
-  // FIXME: is this overdoing it? see #14812
-  pipe->changed |= DT_DEV_PIPE_REMOVE;
-  pipe->cache_obsolete_order = module->iop_order;
-
   // iops only need new picker data if the pointer has moved
   if(_record_point_area(picker))
   {
@@ -486,6 +478,9 @@ static void _iop_color_picker_pickerdata_ready_callback(gpointer instance,
 static void _color_picker_proxy_preview_pipe_callback(gpointer instance,
                                                       gpointer user_data)
 {
+  if(darktable.develop && darktable.develop->preview_pipe)
+    dt_dev_pixelpipe_apply_observations(darktable.develop);
+
   dt_iop_color_picker_t *picker = darktable.lib->proxy.colorpicker.picker_proxy;
   if(picker)
   {

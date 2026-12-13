@@ -127,6 +127,33 @@ changes metadata or removes a file between planning and processing.
 The current attempt retains its original input. The next plan sees the
 change.
 
+## Render completion
+
+Each screen pipe has one worker at a time under its job mutex. A
+request marks just the affected pipe dirty. A worker can exchange
+`RUNNING` for `VALID` only if no newer request has marked it dirty.
+This check happens at the frame swap, after device completion and
+frame construction. A superseded attempt drops its pending cache writes
+and observations. The preceding frame stays available during the retry.
+
+The frame itself identifies an accepted result. Its pending module
+observations occupy the same slot under `backbuf_mutex`. Replacing a
+frame drops any unclaimed observations with it. A queued preview-finished
+signal tells GTK to take the latest results once. The signal carries
+no pointers to working histograms or picker statistics.
+
+Automatic levels can read a histogram while processing. The GUI reads
+its own completed copy. A module picker samples the input and output
+using the same selection and requested color space. GTK checks the
+active picker, module, coordinates and options before delivering the
+result. Moving the selection can make the measurement obsolete without
+changing the image. The global scopes and picker still run on the
+worker, after frame acceptance, using the proofed measurement buffer.
+
+The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
+request a replacement inside an operation, change a sample before GTK
+delivery and check that an unrelated view request leaves the preview valid.
+
 ## What remains
 
 The current plan represents the active image chain and raster references.
@@ -137,11 +164,9 @@ a producer and all its consumers together.
 | Dependency | Representation to aim for | Check |
 | --- | --- | --- |
 | Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
-| Module picker | Input or output sample with geometry and color encoding | Move the sample without changing the image identity |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
-| Render completion | Request revision carried with the frame and all observations | Finish two edits in reverse order and display only the current one |
+| Global samples | Snapshot the complete live sample list and scope selection | Lock or move a live sample during processing |
 
-Module-local pickers and histograms still execute inside their callbacks.
 The planner currently forces evaluation from the earliest required
 observation. A future reduction node could read a retained intermediate
 directly. Other IOPs can still mutate descriptors or use live state.

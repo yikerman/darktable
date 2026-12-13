@@ -989,7 +989,7 @@ static float _preview_correction(const dt_iop_module_t *self)
 
   // the job owns the image and status, the execution lock owns the pieces
   if(dt_pthread_mutex_trylock(&pipe->mutex)) return ev;
-  if(pipe->status == DT_DEV_PIXELPIPE_VALID
+  if(dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_VALID
      && pipe->changed == DT_DEV_PIPE_UNCHANGED && pipe->image.id == dev->image_storage.id
      && !dt_pthread_mutex_trylock(&pipe->busy_mutex))
   {

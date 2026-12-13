@@ -60,9 +60,11 @@ cache hit, so its `process()` is skipped. In other words, the flag controls *com
 
 ### Pipe status
 
-`pipe->status` is one of `DT_DEV_PIXELPIPE_DIRTY` (needs reprocessing), `RUNNING` (a thread is
-processing it now), `VALID` (finished with a valid result) or `INVALID` (finished with an
-unusable result).
+Use `dt_pipe_status()` to read a screen pipe's atomic state. A request sets
+`DIRTY`. The job enters `RUNNING` before synchronizing and can publish a frame
+only if it can still transition from `RUNNING` to `VALID`. A newer request
+leaves the pipe dirty, even if the worker finishes every pixel. `INVALID`
+means the job could not produce a result.
 
 ### `focus_hash`
 
@@ -254,7 +256,7 @@ without this function.
 2. `dt_iop_gui_changed()` runs the module's `gui_changed()` (module-specific; it may update
    dependent widgets), then `dt_dev_add_history_item_target()`.
 3. `_dev_add_history_item_ext()` chooses one of the two branches above.
-4. `dt_dev_invalidate_all()` marks all pipes `DIRTY` and increments `dev->timestamp`.
+4. `dt_dev_invalidate_all()` requests all three screen pipes.
 5. `DT_SIGNAL_DEVELOP_HISTORY_CHANGE` is emitted **only when `need_end_record` is true**, not
    on every slider tick. It is tied to the undo-record start/end pairing, so one logical edit
    emits the signal once.
@@ -441,8 +443,9 @@ and color calibration share state](iop/wb_and_colorcalibration/README.md) has th
 
 How pixels actually flow once the pipes are marked dirty:
 
-- `dt_dev_process_image_job()` (develop.c) is the entry point. It locks the pipe and records
-  `dev->timestamp` as the pipe's input timestamp.
+- `dt_dev_process_image_job()` (develop.c) holds the job mutex for one pipe
+  across all attempts. An edit can still request another render while the
+  worker holds this mutex.
 - `dt_dev_pixelpipe_process()` calls `_dev_pixelpipe_process_rec()` (pixelpipe_hb.c), which
   recurses from the last module back toward the input, pulling each module's input on demand.
 - For each module, the cache key is the **cumulative hash** described in
@@ -456,8 +459,9 @@ How pixels actually flow once the pipes are marked dirty:
   after zooming back.
 - The cache is a fixed-size LRU, and eviction is automatic. There is no explicit invalidation
   on a param change; a changed hash simply misses.
-- After all modules finish, `pipe->status` becomes `VALID` and a finished signal (for example
-  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`) triggers the GTK redraw.
+- The pipe accepts the frame and pending observations together. On
+  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`, GTK takes the current
+  preview's module observations once. See [render completion](computation.md#render-completion).
 - The full and preview pipes run identical logic at different input resolutions and can run in
   parallel on separate threads.
 
@@ -480,7 +484,7 @@ section above.
 | `dt_dev_pop_history_items` / `_ext` | Reset to defaults, then replay history up to a position |
 | `dt_dev_reload_history_items` | Undo/redo: reset, re-read the history, replay |
 | `dt_dev_module_remove` | Removes a module instance and prunes its history entries |
-| `dt_dev_invalidate_all` | Marks all pipes dirty, bumps `dev->timestamp` |
+| `dt_dev_invalidate_all` | Requests each screen pipe independently |
 | `_dev_auto_apply_presets` | Auto-presets; gated on `DT_IMAGE_AUTO_PRESETS_APPLIED` |
 | `dt_dev_process_image_job` | Pixel-processing entry point |
 
