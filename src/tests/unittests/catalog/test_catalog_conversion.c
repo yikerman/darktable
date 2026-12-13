@@ -24,6 +24,7 @@
 
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
+#include "common/mipmap_cache.h"
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
 
@@ -180,12 +181,17 @@ static void _whole_levels(void **state)
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 0, 4, 8, 1.f, DT_DEVICE_NONE));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const float shifted = ((float *)pipe->backbuf)[0];
+  // two working buffers must not carry a previous export's distribution
+  for(int k = 0; k < 64; k++) input[4*k] *= .5f;
+  _run(pipe, FALSE, gpu);
+  const float rescaled = ((float *)pipe->backbuf)[0];
   *mode = 0;
   pipe->image.buf_dsc.cst = IOP_CS_RGB;
   assert_float_equal(whole, 12.5f, .01f);
   assert_float_equal(left, whole, 1e-6f);
   assert_float_equal(shifted, right, 1e-6f);
   assert_int_equal(count, 64);
+  assert_float_equal(rescaled, whole, .01f);
 }
 
 static void _retry(void **state)
@@ -216,6 +222,44 @@ static void _retry(void **state)
   assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
 }
 
+static float _deflicker_gain(dt_dev_pixelpipe_t *pipe, const int crop_right)
+{
+  pipe->image.crop_right = crop_right;
+  dt_dev_pixelpipe_cache_begin(pipe);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  return piece->linear.scale;
+}
+
+static void _sensor_crop(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_mipmap_buffer_t buf;
+  dt_mipmap_cache_get(&buf, dev.image_storage.id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+  assert_non_null(buf.buf);
+  // planning reads the raw mipmap independently of the pipe's input
+  dt_dev_pixelpipe_set_input(pipe, &dev, NULL, buf.width, buf.height, 1.f);
+  dt_mipmap_cache_release(&buf);
+  pipe->image.width = pipe->iwidth;
+  pipe->image.height = pipe->iheight;
+  pipe->image.flags = DT_IMAGE_RAW;
+  pipe->image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 1, .datatype = TYPE_UINT16,
+    .cst = IOP_CS_RAW, .rawprepare.raw_white_point = 16383 };
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  *(int *)exposure->get_p(exposure->default_params, "mode") = 1;
+  *(float *)exposure->get_p(exposure->default_params, "deflicker_percentile") = 50.f;
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params,
+                       pipe, pipe->nodes->data);
+  const int crop = pipe->iwidth * 3 / 4;
+  const float whole = _deflicker_gain(pipe, 0);
+  const float left = _deflicker_gain(pipe, crop);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 8));
+  assert_true(whole != left);
+  assert_float_equal(whole, _deflicker_gain(pipe, 0), 0.f);
+  assert_float_equal(left, _deflicker_gain(pipe, crop), 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -225,7 +269,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_near_black),
     cmocka_unit_test(_constant),
     cmocka_unit_test(_whole_levels),
-    cmocka_unit_test(_retry)
+    cmocka_unit_test(_retry),
+    cmocka_unit_test(_sensor_crop)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);

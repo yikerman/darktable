@@ -175,6 +175,14 @@ repeat a Lab export and inject OpenCL errors before and after conversion.
 
 ## Reading retained values
 
+Two working slots suffice for the main image chain. Exports, thumbnails
+and screen pipes started with `--disable-pipecache` use those slots only.
+Each attempt recomputes the pipe's reductions, including automatic levels
+and the RAW histogram for deflicker. A preview still publishes its own
+histogram and picker values. A layered export still owns the mask planes
+the encoder needs. Reusing an allocation does not validate its contents.
+Module-private state outside this contract is discussed [below](#what-remains).
+
 The planner first looks for a retained histogram or the pixels needed
 for the requested measurement. The histogram key includes the input
 prefix, region, input and histogram color spaces, bin count and middle

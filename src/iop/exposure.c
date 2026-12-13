@@ -101,8 +101,8 @@ typedef struct dt_iop_exposure_data_t
 {
   dt_iop_exposure_params_t params;
   float effective_ev;
-  // cache the raw source histogram per pipe: cleanup is serialized with
-  // processing, and image changes rebuild the pipe nodes
+  dt_imgid_t deflicker_imgid;
+  dt_histogram_roi_t deflicker_roi;
   uint32_t *deflicker_histogram;
   dt_dev_histogram_stats_t deflicker_histogram_stats;
 } dt_iop_exposure_data_t;
@@ -381,34 +381,31 @@ void reload_defaults(dt_iop_module_t *self)
   }
 }
 
-static void _deflicker_prepare_histogram(const dt_image_t *image,
-                                         uint32_t **histogram,
-                                         dt_dev_histogram_stats_t *histogram_stats)
+static void _deflicker_prepare_histogram(const dt_dev_pixelpipe_t *pipe, dt_iop_exposure_data_t *d)
 {
+  const dt_image_t *const image = &pipe->image;
+  const dt_histogram_roi_t roi = { .width = image->width, .height = image->height,
+                                   .crop_x = image->crop_x, .crop_y = image->crop_y,
+                                   .crop_right = image->crop_right, .crop_bottom = image->crop_bottom };
+  if(!pipe->nocache && d->deflicker_histogram && d->deflicker_imgid == image->id
+     && !memcmp(&roi, &d->deflicker_roi, sizeof(roi)))
+    return;
+
   dt_mipmap_buffer_t buf;
   dt_mipmap_cache_get(&buf, image->id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
   if(!buf.buf)
   {
+    g_clear_pointer(&d->deflicker_histogram, dt_free_align_ptr);
     dt_control_log(_("failed to get raw buffer from image `%s'"), image->filename);
     dt_mipmap_cache_release(&buf);
     return;
   }
 
-  dt_dev_histogram_collection_params_t histogram_params = { 0 };
-
-  dt_histogram_roi_t histogram_roi = {.width = image->width,
-                                      .height = image->height,
-                                      .crop_x = image->crop_x,
-                                      .crop_y = image->crop_y,
-                                      .crop_right = image->crop_right,
-                                      .crop_bottom = image->crop_bottom };
-
-  histogram_params.roi = &histogram_roi;
-  histogram_params.bins_count = DEFLICKER_BINS_COUNT;
-
-  dt_histogram_helper(&histogram_params, histogram_stats, IOP_CS_RAW, IOP_CS_NONE,
-                      buf.buf, histogram, NULL, FALSE, NULL);
-
+  dt_dev_histogram_collection_params_t params = { .roi = &roi, .bins_count = DEFLICKER_BINS_COUNT };
+  dt_histogram_helper(&params, &d->deflicker_histogram_stats, IOP_CS_RAW, IOP_CS_NONE,
+                      buf.buf, &d->deflicker_histogram, NULL, FALSE, NULL);
+  d->deflicker_imgid = image->id;
+  d->deflicker_roi = roi;
   dt_mipmap_cache_release(&buf);
 }
 
@@ -469,14 +466,14 @@ static void _black_and_scale(const float exposure, const float black_param,
 static void _resolve_deflicker(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_exposure_data_t *const d = piece->data;
-  if(!d->deflicker_histogram)
-    _deflicker_prepare_histogram(&piece->pipe->image, &d->deflicker_histogram,
-                                 &d->deflicker_histogram_stats);
+  _deflicker_prepare_histogram(piece->pipe, d);
 
   d->effective_ev = d->deflicker_histogram
     ? _compute_deflicker_correction(&d->params, input, d->deflicker_histogram,
                                     &d->deflicker_histogram_stats)
     : d->params.exposure + piece->linear.compensation;
+  if(piece->pipe->nocache)
+    g_clear_pointer(&d->deflicker_histogram, dt_free_align_ptr);
   _black_and_scale(d->effective_ev, d->params.black, &piece->linear.offset, &piece->linear.scale);
 }
 

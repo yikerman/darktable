@@ -119,8 +119,9 @@ next operation takes its input snapshot from that descriptor. A cache
 miss follows the same rule and stores the result after processing.
 
 Exposure demonstrates the distinction. Manual compensation is resolved at
-commit. Automatic exposure uses the raw histogram owned by the pipe piece
-and the raw levels from the preceding format. Both paths yield a linear
+commit. Automatic exposure uses the piece's raw histogram, keyed by
+image and sensor crop, and the raw levels from the preceding format.
+Both paths yield a linear
 transform. The same coefficients feed the CPU, OpenCL and descriptor
 calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
