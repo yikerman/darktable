@@ -83,7 +83,7 @@ void dt_preview_data_store(dt_preview_data_t *pd,
   if(can_fill && pd->buf)
   {
     fill(user_data, pd->buf, nelems);
-    pd->hash = dt_dev_pixelpipe_piece_hash((dt_dev_pixelpipe_iop_t *)piece,
+    pd->hash = dt_dev_pixelpipe_piece_hash(piece,
                                            &piece->processed_roi_out, TRUE);
   }
 
@@ -134,7 +134,7 @@ void dt_preview_data_set_hash(dt_preview_data_t *pd,
   if(!pd || !pd->module) return;
 
   dt_iop_gui_enter_critical_section((dt_iop_module_t *)pd->module);
-  pd->hash = dt_dev_pixelpipe_piece_hash((dt_dev_pixelpipe_iop_t *)piece,
+  pd->hash = dt_dev_pixelpipe_piece_hash(piece,
                                          &piece->processed_roi_out, TRUE);
   dt_iop_gui_leave_critical_section((dt_iop_module_t *)pd->module);
 }
@@ -218,7 +218,7 @@ gboolean dt_preview_data_is_fresh(dt_preview_data_t *pd)
           break;
         }
       }
-      if(!piece)
+      if(!pipe->plan_complete || !piece || !piece->plan.active)
         fresh = FALSE;
       else
       {

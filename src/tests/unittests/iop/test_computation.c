@@ -1,0 +1,278 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <cmocka.h>
+
+#include "iop/exposure.c"
+#include "libs/lib.h"
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
+
+static dt_develop_t dev;
+static dt_dev_pixelpipe_t pipe_data;
+static dt_iop_module_so_t so = { .op = "exposure" };
+static dt_iop_module_t module;
+static dt_dev_pixelpipe_iop_t piece;
+static dt_iop_exposure_params_t params;
+static const dt_iop_roi_t roi = { .width = 1, .height = 1, .scale = 1.f };
+
+static int _setup(void **state)
+{
+  darktable.num_openmp_threads = 1;
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  memset(pipe, 0, sizeof(*pipe));
+  dt_pthread_mutex_init(&pipe->mutex);
+  dt_pthread_mutex_init(&pipe->busy_mutex);
+  dev.preview_pipe = pipe;
+  dev.image_storage.id = 42;
+  pipe->image = dev.image_storage;
+  pipe->type = DT_DEV_PIXELPIPE_PREVIEW;
+  params = (dt_iop_exposure_params_t){ .exposure = 1.f };
+  module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &params,
+                              .output_format = output_format, .output_colorspace = default_colorspace };
+  piece = (dt_dev_pixelpipe_iop_t){ .module = &module, .pipe = pipe, .enabled = TRUE,
+                                    .colors = 4, .hash = 42, .params_hash = 41 };
+  init_pipe(&module, pipe, &piece);
+  pipe->nodes = g_list_append(NULL, &piece);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 6, 0, 0));
+  *state = pipe;
+  return 0;
+}
+
+static int _teardown(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  g_list_free(pipe->nodes);
+  cleanup_pipe(&module, pipe, &piece);
+  dt_pthread_mutex_destroy(&pipe->busy_mutex);
+  dt_pthread_mutex_destroy(&pipe->mutex);
+  return 0;
+}
+
+static void _retry(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  const dt_iop_buffer_dsc_t input = { .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
+  pipe->dsc = input;
+  output_format(&module, pipe, &piece, &pipe->dsc);
+  const float in[4] DT_ALIGNED_ARRAY = { -.5f, .25f, 1.5f, 1.f };
+  float out[4] DT_ALIGNED_ARRAY;
+  const float expected[] = { -1.f, .5f, 3.f, 2.f };
+  const float maximum[] = { 2.f, 4.f, 8.f, 1.f };
+  params.exposure = 3.f;
+  for(int attempt = 0; attempt < 2; attempt++)
+  {
+    process(&module, &piece, in, out, &roi, &roi);
+    assert_memory_equal(out, expected, sizeof(expected));
+    assert_memory_equal(pipe->dsc.processed_maximum, maximum, sizeof(maximum));
+  }
+  const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_not_equal(dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE), key);
+}
+
+static void _prefix(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  piece.enabled = FALSE;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  const dt_hash_t source = piece.plan.output;
+  module.enabled = TRUE;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_equal(piece.plan.output, source);
+  piece.enabled = TRUE;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_equal(piece.plan.input, source);
+  assert_int_not_equal(piece.plan.output, source);
+  const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
+  dt_iop_roi_t moved = roi;
+  moved.x++;
+  assert_int_not_equal(key, dt_dev_pixelpipe_piece_hash(&piece, &moved, TRUE));
+  assert_int_equal(dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE), piece.plan.output);
+
+  const dt_hash_t operation = piece.plan.operation;
+  piece.hash++;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_equal(piece.plan.operation, operation);
+  assert_int_not_equal(key, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+}
+
+static int _tags(void)
+{
+  return 0;
+}
+
+static void _observations(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_module_so_t gamma = { .op = "gamma" };
+  dt_iop_module_t sink = { .dev = &dev, .so = &gamma, .operation_tags = _tags,
+                           .output_format = default_output_format,
+                           .output_colorspace = default_colorspace };
+  dt_dev_pixelpipe_iop_t end = { .module = &sink, .pipe = pipe, .enabled = TRUE, .hash = 50 };
+  dt_dev_pixelpipe_iop_t skipped = { .module = &module, .pipe = pipe };
+  pipe->nodes = g_list_append(pipe->nodes, &skipped);
+  pipe->nodes = g_list_append(pipe->nodes, &end);
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  assert_ptr_equal(dt_dev_pixelpipe_plan(pipe, &dev), &end);
+  assert_ptr_equal(end.plan.previous, &piece);
+  assert_null(piece.plan.previous);
+  assert_int_equal(end.plan.input, piece.plan.output);
+  assert_true(end.plan.observe);
+  assert_false(piece.plan.observe);
+  const dt_hash_t key = end.plan.output;
+
+  dt_iop_color_picker_t picker = { 0 };
+  dt_lib_t lib = { 0 };
+  lib.proxy.colorpicker.picker_proxy = &picker;
+  darktable.lib = &lib;
+  dev.gui_attached = TRUE;
+  module.operation_tags_filter = _tags;
+  dev.gui_module = &module;
+  module.enabled = TRUE;
+  module.request_color_pick = DT_REQUEST_COLORPICK_MODULE;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_true(piece.plan.observe);
+  assert_int_equal(end.plan.output, key);
+  module.request_color_pick = DT_REQUEST_COLORPICK_OFF;
+  module.expanded = TRUE;
+  module.request_histogram = DT_REQUEST_EXPANDED;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_true(piece.plan.observe);
+  assert_int_equal(end.plan.output, key);
+  dev.gui_module = NULL;
+  dev.gui_attached = FALSE;
+  darktable.lib = NULL;
+  pipe->type = DT_DEV_PIXELPIPE_EXPORT;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_false(piece.plan.observe);
+  assert_false(end.plan.observe);
+}
+
+static void _compensation(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  params.compensate_exposure_bias = TRUE;
+  params.compensate_hilite_pres = TRUE;
+  pipe->image.exif_exposure_bias = 2.f;
+  pipe->image.exif_highlight_preservation = 1.f;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_float_equal(piece.linear.scale, 1.f, 1e-6f);
+  const dt_hash_t before = piece.plan.output;
+  const dt_hash_t preblend = piece.plan.operation;
+  pipe->image.exif_exposure_bias = 1.f;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_float_equal(piece.linear.scale, 2.f, 1e-6f);
+  assert_int_not_equal(before, piece.plan.output);
+  assert_int_not_equal(preblend, piece.plan.operation);
+}
+
+static void _publication(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
+  const size_t size = 4 * sizeof(float);
+  void *data;
+  assert_true(dt_dev_pixelpipe_cache_get(pipe, 7, size, &data, &dsc, &module, FALSE));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
+  ((float *)data)[0] = .25f;
+  dsc->processed_maximum[0] = 2.f;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
+
+  assert_true(dt_dev_pixelpipe_cache_get(pipe, 8, size, &data, &dsc, &module, FALSE));
+  dt_dev_pixelpipe_cache_finish(pipe, FALSE);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
+  assert_false(dt_dev_pixelpipe_cache_get(pipe, 7, size, &data, &dsc, &module, FALSE));
+  assert_float_equal(((float *)data)[0], .25f, 0.f);
+  assert_float_equal(dsc->processed_maximum[0], 2.f, 0.f);
+
+  assert_true(dt_dev_pixelpipe_cache_get(pipe, 9, size, &data, &dsc, &module, FALSE));
+  dt_dev_pixelpipe_invalidate_cacheline(pipe, data, NULL);
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
+}
+
+static void _deflicker(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  pipe->image.flags = DT_IMAGE_RAW;
+  pipe->image.buf_dsc.channels = 1;
+  pipe->image.buf_dsc.datatype = TYPE_UINT16;
+  pipe->image.buf_dsc.rawprepare.raw_white_point = 16;
+  params.mode = EXPOSURE_MODE_DEFLICKER;
+  params.deflicker_percentile = 50.f;
+  params.deflicker_target_level = -1.f;
+  dt_iop_exposure_data_t *const d = piece.data;
+  d->deflicker_histogram = dt_calloc_align_type(uint32_t, 17);
+  d->deflicker_histogram[2] = d->deflicker_histogram[8] = 1;
+  d->deflicker_histogram_stats.pixels = 2;
+  d->deflicker_histogram_stats.bins_count = 17;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_false(piece.linear.valid);
+  assert_float_equal(piece.linear.scale, 4.f, 1e-6f);
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  pipe->status = DT_DEV_PIXELPIPE_RUNNING;
+  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  pipe->status = DT_DEV_PIXELPIPE_VALID;
+  // the readout exists even when a downstream hit skips process()
+  assert_float_equal(_preview_correction(&module), 2.f, 1e-6f);
+  params.deflicker_percentile = 75.f;
+  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_cache_finish(pipe, FALSE);
+  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_float_equal(_preview_correction(&module), 0.f, 1e-6f);
+  assert_float_equal(piece.linear.scale, 1.f, 1e-6f);
+  pipe->image.id++;
+  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+}
+
+int main(int argc, char *argv[])
+{
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_retry, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_prefix, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_observations, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_compensation, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
+  };
+  return cmocka_run_group_tests(tests, NULL, NULL);
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

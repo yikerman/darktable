@@ -72,28 +72,59 @@ Lab modules downstream continue to use the pipeline's normal conversions.
 
 ## Pipeline Caching
 
-Darktable employs a sophisticated caching mechanism to avoid redundant processing. This is implemented in `src/develop/pixelpipe_cache.c`.
-
 ### Hash-based Caching
-Each module instance in the pipeline (`dt_dev_pixelpipe_iop_t`) maintains a `hash` that represents its state. The hash is computed cumulatively. For a given module at position $N$, the key of a cache lookup is built from two groups of inputs.
 
-**Always:**
-1.  The image ID.
-2.  The color profiles: input, working, output and export ICC profile info (`pipe->input_profile_info` and friends), by pointer identity — see [What the Cache Key Does Not Cover](#what-the-cache-key-does-not-cover).
-3.  The hashes of all preceding enabled/non-skipped modules (0 to $N-1$).
-4.  The parameters of the current module (via `piece->hash`, which covers operation name, instance, params, and blending).
+A render attempt starts after history replay, export filters and output
+resolution. Under `busy_mutex`, `dt_dev_pixelpipe_plan()` walks the pieces in
+processing order. Each active piece points back to the previous active piece
+of **this pipe**. The renderer follows those links backwards to request input
+regions, then computes forwards as the recursion returns. A CPU restart
+after a device error builds a fresh plan.
 
-**Only when the lookup supplies a ROI** — which is the normal processing case:
+The plan records a pair of region-independent hashes for each piece. The
+input hash identifies the preceding result. The output hash includes this
+piece. A skipped piece passes its input through unchanged. The source hash
+includes the image id, input, working, output and export profile identities
+and output headroom. At colorout the key also acquires the resolved output
+encoding, proof request and device encoding used for UI tones.
 
-5.  The pipe type (preview, full, export, etc.).
-6.  The detail mask state.
-7.  The ROI itself — including its `scale` (`dt_iop_roi_t`, `src/develop/pixelpipe.h`) — plus `pipe->scharr.hash` and the color picker's sample when an included module is picking.
+`dt_iop_commit_params()` records the operation, instance and parameter bytes
+it actually committed in `piece->params_hash`. The fast blend cache needs
+this identity before blending. The full `piece->hash` also covers blending,
+mask groups and the refinement bypass. Both keys include the resolved
+inputs described below. A change to blending alone can reuse the operation.
 
-Together these are the key as `dt_dev_pixelpipe_cache_hash()` builds it, not a hash of the whole pipe. The split matters because the reduced form is useful on its own: without a ROI, what remains — image, profiles, preceding pieces, this piece — is a hash of the parameter state of the pipe up to that position, independent of any particular region. That reduced form is what `dt_dev_pixelpipe_piece_hash()` produces when it is passed a NULL ROI, as `hlreconstruct`'s `opposed` code does for its own cache; it is not a cache-line lookup.
+`dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
+when `include` is true and the input prefix otherwise. A NULL ROI returns
+that prefix directly, as used by highlights' opposed reconstruction. A
+pixel lookup adds the pipe type, detail request, exact ROI including scale,
+and Scharr hash. Each lookup takes constant time with respect to the number
+of preceding operations. Cache storage still uses exact regions.
 
-Because a normal lookup already carries the pipe type, the scale and the color profiles, those do not need to be in a module's `params` — deliberately so. See [IOP_Module_API.md](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data) for the rule this puts on `commit_params()`.
+### Resolved inputs and observations
 
-When `dt_iop_commit_params` is called (usually after a param change), the `piece->hash` is updated. This hash change propagates down the pipeline.
+A piece can register a byte span (`resolved`, `resolved_size`) of additional
+inputs that the operation consumes. The piece owns the storage. Use fully
+initialized values, including any padding. Keep pointers to scratch buffers
+out of this span. For values depending on earlier pieces, `resolve` runs
+once per active piece before its output format and keys are determined.
+The descriptor available at this point contains source and format information
+such as rawprepare levels. Values computed while processing pixels only
+become available on the forward return through the pipe.
+
+Exposure demonstrates the distinction. Manual compensation is resolved at
+commit. Automatic exposure uses the raw histogram owned by the pipe piece
+and the raw levels from the preceding format. Both paths yield a linear
+transform. The same coefficients feed the CPU, OpenCL and descriptor
+calculation. The descriptor propagates the maximum once for the operation,
+regardless of the number of tiles or attempts. The effective EV exists
+even when a cache hit skips exposure's pixel processing.
+
+Preview scopes, module pickers and expanded histograms still use processing
+callbacks. The plan marks the suffix starting at the earliest requested
+observation. A cache hit there would skip the producer, so those outputs
+use scratch storage. The prefix remains reusable. Sampling coordinates
+belong to the observation and no longer enter the image hash.
 
 ### What the Cache Key Does Not Cover
 
@@ -103,16 +134,26 @@ The key does not hash the pipe or the image record wholesale. It hashes selected
 - **Profile contents.** The four profiles are in the key by identity — the pipe's profile-info *pointers* are hashed, not what they point at. They are in the base hash of every lookup, rather than in a `piece->hash`, because profile changes are committed globally rather than per-module and so cannot be tracked per piece. A develop keeps one profile info per profile content (`dt_ioppr_add_profile_info_to_list()`): by type and file name, and for the system display entries, whose profile changes under the same name with their window's device encoding, also by the registry's `cmsHPROFILE`, so such a change gets a new info, and a new key.
 - **Preferences and other process-global state.** `colorout` reads `plugins/lighttable/export/force_lcms2` from the config, and on a presented pipe the soft proof's settings, the export module's color settings among them (`src/iop/colorout.c`). What it resolves from them reaches the key through `pipe->colorout_request`, below.
 
-A module cannot add to the key: `dt_iop_commit_params()` builds `piece->hash` *after* the module's `commit_params()` has returned and assigns it unconditionally (`src/develop/imageop.c`), and `src/iop/iop_api.h` declares nothing else for the purpose. Three routes remain:
+Choose the dependency's owner according to its lifetime.
 
-- **Put the value in `module->params`.** That is the buffer the wrapper hashes — not the `params` argument the callback was handed, which on the defaults sync is a different object. Getting it there means the normal UI-and-history path, so the value persists to history and XMP as well: this suits small, stable, serializable values only. `overlay` keeps the overlay image's path in its params for exactly this reason, and zero-fills the buffer before writing so that trailing bytes of a previous path cannot bleed into the hash (`src/iop/overlay.c`).
+- **Persist editing choices in history.** The wrapper hashes the parameters
+  passed to the commit, including defaults or an export-only history.
+- **Resolve derived values on the piece.** See [Resolved inputs and observations](#resolved-inputs-and-observations).
 - **Use a pipe field the framework already hashes.** `colorout` publishes its export profile with `dt_ioppr_set_pipe_export_profile_info()` precisely so that part *is* hashed. Likewise colorout hashes the target it resolved, a soft proof's included, into `pipe->colorout_request`, which the key takes from colorout's node on, with the window's device encoding, which the UI tones of the gamut check and the clipping indicators are authored in: only colorout and the stages after it read them, so a proof toggle keeps the cache lines before it. The headroom the target renders for is in the base hash, because tone mappers before colorout render for it. This is not a general escape hatch — these, the four profile-info pointers, the pipe type and the detail-mask flag are fixed slots, not somewhere to hang arbitrary state.
 - **Invalidate explicitly.** For anything that cannot reach the key at all — an external file's contents, the image's tags — drop the stale cache lines yourself. `dt_iop_refresh_center()` and its siblings (see [IOP_Module_API.md — Pipeline Refresh Functions](IOP_Module_API.md#pipeline-refresh-functions)) invalidate every cache line from a given `iop_order` onwards immediately; `dt_dev_reprocess_center()` records the same boundary and the next pipe run applies it. The call is the easy half — the hard half is knowing when to make it, and neither example in the tree has a precise trigger. `rasterfile` hashes its own params and image id to decide when to re-read its file (`src/iop/rasterfile.c`), which catches a change of *which* file but not an edit to the file at that path, so it also reprocesses unconditionally from `gui_focus()`. Database metadata is the same shape: `DT_SIGNAL_METADATA_CHANGED` and `DT_SIGNAL_TAG_CHANGED` announce that something changed, but neither carries an image id, and `DT_SIGNAL_TAG_CHANGED` also fires for tag-dictionary edits that touch no image at all (`src/common/tags.c`). Either invalidate on every event, or re-read the value you depend on and compare it with the one you last used.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
-The cache stores processed buffers keyed by these hashes. When the pipeline runs, it checks if a valid buffer exists for the current hash at each stage.
--   **Hit**: The cached buffer is reused. Processing for this module (and potentially previous ones) is skipped.
--   **Miss**: The module's `process()` method is executed.
+A newly reserved line is pending. Both lookup paths ignore pending
+lines. After processing, final readback and the device event check,
+`dt_dev_pixelpipe_cache_finish()` makes the surviving writes reusable.
+Invalidation during processing takes precedence. A failed attempt drops
+its pending keys and the fast blend result. Previously completed entries
+that survived eviction and invalidation remain valid. OpenCL restart still
+flushes the cache.
+
+The plan and preview data become eligible for reading after successful
+completion. See [the computation RFC](computation.md) for the limits of
+this first implementation.
 
 ### Invalidation
 Cache invalidation is handled via `dt_dev_pixelpipe_cache_invalidate_later` and `dt_dev_pixelpipe_cache_flush`.

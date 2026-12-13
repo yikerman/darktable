@@ -67,17 +67,25 @@ typedef struct dt_dev_refine_bypass_t
   int nkeys;
 } dt_dev_refine_bypass_t;
 
-// the uniform transform out = (in - offset) * scale that a piece applies, published from
-// commit_params() on the pipe thread so that a later module of the same pipe can undo
-// it without reading another module's GUI-owned params. Only the exposure module fills it.
-// compensation lets a later module report a value in the module's own (slider) units
+// exposure applies (in - offset) * scale. In manual mode a later module can
+// undo the adjustment and use compensation to report it in slider units
 typedef struct dt_dev_pixelpipe_linear_t
 {
-  gboolean valid; // FALSE if the transform is not known for the current params
+  gboolean valid; // the transform corresponds to a manual slider adjustment
   float offset;
   float scale;
   float compensation; // EV the module adds on its own on top of its exposure setting
 } dt_dev_pixelpipe_linear_t;
+
+typedef struct dt_dev_pixelpipe_plan_t
+{
+  struct dt_dev_pixelpipe_iop_t *previous;
+  gboolean active;
+  gboolean observe;
+  size_t bpp;
+  dt_hash_t input, output; // region-independent prefixes
+  dt_hash_t operation; // before blending
+} dt_dev_pixelpipe_plan_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
 {
@@ -95,7 +103,13 @@ typedef struct dt_dev_pixelpipe_iop_t
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
   int iwidth, iheight;            // width and height of input buffer
-  dt_hash_t hash;                 // hash of params and enabled.
+  dt_hash_t params_hash;          // committed parameters before blending
+  dt_hash_t hash;                 // includes blending and masks
+  dt_dev_pixelpipe_plan_t plan;
+  // resolved once before cache lookup, immutable throughout the attempt
+  void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
+  const void *resolved;
+  size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
   int colors;                     // how many colors per pixel
   dt_iop_roi_t buf_in;            // theoretical full buffer regions of interest, as passed through modify_roi_out
@@ -291,6 +305,8 @@ typedef struct dt_dev_pixelpipe_t
 
   // instances of pixelpipe, stored in GList of dt_dev_pixelpipe_iop_t
   GList *nodes;
+  dt_hash_t source_key;
+  gboolean plan_complete; // under busy_mutex, including the device completion check
   // event flag
   dt_dev_pixelpipe_change_t changed;
   // pipe status
@@ -433,6 +449,9 @@ static inline gboolean dt_pipe_started(dt_dev_pixelpipe_t *pipe)
 {
   return dt_atomic_get_int(&pipe->shutdown) >= DT_DEV_PIXELPIPE_PROCESSING;
 }
+
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
+                                              const struct dt_develop_t *dev);
 
 // report pipe->type as textual string
 const char *dt_dev_pixelpipe_type_to_str(const dt_dev_pixelpipe_type_t pipe_type);
@@ -589,7 +608,7 @@ float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
                                   const struct dt_iop_module_t *target_module,
                                   const dt_hash_t src_hash);
 
-dt_hash_t dt_dev_pixelpipe_piece_hash(dt_dev_pixelpipe_iop_t *piece,
+dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,
                                       const gboolean include);
 

@@ -19,8 +19,6 @@
 #include "develop/pixelpipe_cache.h"
 #include "develop/format.h"
 #include "develop/pixelpipe.h"
-#include "libs/lib.h"
-#include "libs/colorpicker.h"
 #include <stdlib.h>
 
 gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
@@ -34,13 +32,15 @@ gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
   cache->allmem = cache->max_allmem = cache->hits = cache->calls = cache->tests = 0;
   cache->mem_fraction = fraction;
 
-  const size_t csize = sizeof(void *) + sizeof(size_t) + sizeof(dt_iop_buffer_dsc_t) + 2*sizeof(int32_t) + sizeof(uint64_t);
+  const size_t csize = sizeof(void *) + sizeof(size_t) + sizeof(dt_iop_buffer_dsc_t) + 2*sizeof(int32_t)
+                       + sizeof(dt_hash_t) + sizeof(gboolean);
   cache->data = (void **) calloc(entries, csize);
   cache->size = (size_t *)((void *)cache->data + entries * sizeof(void *));
   cache->dsc = (dt_iop_buffer_dsc_t *)((void *)cache->size + entries * sizeof(size_t));
   cache->hash = (dt_hash_t *)((void *)cache->dsc + entries * sizeof(dt_iop_buffer_dsc_t));
   cache->used = (int32_t *)((void *)cache->hash + entries * sizeof(dt_hash_t));
-  cache->ioporder = (int32_t *)((void *)cache->used + entries * sizeof(int32_t));
+  cache->ioporder = cache->used + entries;
+  cache->pending = (gboolean *)(cache->ioporder + entries);
 
   for(int k = 0; k < entries; k++)
   {
@@ -96,94 +96,17 @@ void dt_dev_pixelpipe_cache_cleanup(dt_dev_pixelpipe_t *pipe)
   cache->data = NULL;
 }
 
-static dt_hash_t _dev_pixelpipe_cache_basichash(dt_dev_pixelpipe_t *pipe,
-                                                const int position,
-                                                const dt_iop_roi_t *roi)
+void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean success)
 {
-  /* What do we use for the basic hash
-       1) imgid as all structures using the hash might possibly contain data from other images
-       2) pipe->type for the cache it's important to keep status of fast mode included here
-           also, we might use the hash also for different pipe.
-       3) pipe->want_detail_mask make sure old cachelines from before activating details are
-          not valid any more.
-          Do we have to keep the roi of details mask? No as that is always defined by roi_in
-          of the mask writing module (rawprepare or demosaic)
-       4) If we change any color profile they are committed for every history entry so we can't check
-          for them in the piece->hash but must use the final profiles available via pipe->xxx_profile_info
-       5) Please note that position is not the iop_order but the position in the pipe
-       6) Please note that pipe->type, want_details and request_color_pick are only used if a roi is provided
-          for better support of dt_dev_pixelpipe_piece_hash()
-  */
-  const uint32_t hashing_pipemode[3] = {(uint32_t)pipe->image.id,
-                                        (uint32_t)pipe->type,
-                                        (uint32_t)pipe->want_detail_mask };
-  dt_hash_t hash = dt_hash(DT_INITHASH, &hashing_pipemode, sizeof(uint32_t) * (roi ? 3 : 1));
-  hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
-  hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
-  hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
-  hash = dt_hash(hash, &pipe->export_profile_info, sizeof(pipe->export_profile_info));
-  // a target's profile does not fix its headroom: a PQ peak is its own
-  hash = dt_hash(hash, &pipe->output_headroom, sizeof(pipe->output_headroom));
-
-  // go through all modules up to position and compute a hash using the operation and params.
-  GList *pieces = pipe->nodes;
-  for(int k = 0; k < position && pieces; k++)
+  pipe->plan_complete = success;
+  if(!success) pipe->bcache_hash = DT_INVALID_HASH;
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
   {
-    dt_dev_pixelpipe_iop_t *piece = pieces->data;
-    // As this runs through all pipe nodes - also the ones not commited -
-    // we can safely avoid disabled modules/pieces
-    const gboolean included = piece->module->enabled || piece->enabled;
-    // don't take skipped modules into account
-    const gboolean skipped = dt_iop_module_is_skipped(piece->module->dev, piece->module)
-      && dt_pipe_is_basic(pipe);
-    if(!skipped && included)
-    {
-      hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
-      if(piece->module->request_color_pick != DT_REQUEST_COLORPICK_OFF && roi)
-      {
-        if(darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_BOX)
-        {
-          hash = dt_hash(hash, darktable.lib->proxy.colorpicker.primary_sample->box, sizeof(dt_pickerbox_t));
-        }
-        else if(darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_POINT)
-        {
-          hash = dt_hash(hash, darktable.lib->proxy.colorpicker.primary_sample->point, 2 * sizeof(float));
-        }
-      }
-    }
-    // for colorout and the stages after it: its output, as the profile
-    // info's matrix stand-in is the same sRGB for every LUT profile, what
-    // it resolved, soft proof included, and the device encoding of the UI
-    // tones after it
-    if(dt_iop_module_is(piece->module, "colorout"))
-    {
-      hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
-      hash = dt_hash(hash, &pipe->colorout_request, sizeof(pipe->colorout_request));
-      const dt_color_encoding_t *const device = &pipe->output.device;
-      hash = dt_hash(hash, &device->type, sizeof(device->type));
-      hash = dt_hash(hash, &device->profile, sizeof(device->profile));
-      hash = dt_hash(hash, &device->intent, sizeof(device->intent));
-    }
-    pieces = g_list_next(pieces);
+    if(!cache->pending[k]) continue;
+    if(!success) cache->hash[k] = DT_INVALID_HASH;
+    cache->pending[k] = FALSE;
   }
-  return hash;
-}
-
-/* If we don't provide a roi this reflects the parameters including blending of all used pieces
-   in the pipe until the provided postion.
-*/
-dt_hash_t dt_dev_pixelpipe_cache_hash(const dt_iop_roi_t *roi,
-                                      dt_dev_pixelpipe_t *pipe,
-                                      const int position)
-{
-  dt_hash_t hash = _dev_pixelpipe_cache_basichash(pipe, position, roi);
-  // also include roi data if provided
-  if(roi)
-  {
-    hash = dt_hash(hash, roi, sizeof(dt_iop_roi_t));
-    hash = dt_hash(hash, &pipe->scharr.hash, sizeof(pipe->scharr.hash));
-  }
-  return hash;
 }
 
 gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
@@ -200,7 +123,7 @@ gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
   // search for hash in cache and make the sizes are identical
   for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
   {
-    if((cache->size[k] == size) && (cache->hash[k] == hash))
+    if(!cache->pending[k] && cache->size[k] == size && cache->hash[k] == hash)
     {
       cache->hits++;
       return TRUE;
@@ -271,7 +194,7 @@ static gboolean _get_by_hash(dt_dev_pixelpipe_t *pipe,
   dt_dev_pixelpipe_cache_t *cache = &pipe->cache;
   for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
   {
-    if(cache->hash[k] == hash)
+    if(!cache->pending[k] && cache->hash[k] == hash)
     {
       if(cache->size[k] != size)
       {
@@ -362,7 +285,8 @@ gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
   *dsc = &cache->dsc[cline];
 
   const gboolean masking = pipe->mask_display != DT_DEV_PIXELPIPE_DISPLAY_NONE;
-  cache->hash[cline]      = masking ? DT_INVALID_HASH : hash;
+  cache->hash[cline] = masking || pipe->nocache ? DT_INVALID_HASH : hash;
+  cache->pending[cline] = TRUE;
 
   const dt_iop_buffer_dsc_t *cdsc = *dsc;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "pipe cache get",

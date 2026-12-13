@@ -118,7 +118,7 @@ An IOP `params_t` is not converted to a neutral representation before it is stor
 - the tail of a fixed-size `char[]` past the terminating NUL
 - any field a migration or a custom initializer forgets to write
 
-Two things go wrong when those bytes are indeterminate. Whatever the allocator last left in them is written to disk, and travels on into XMP sidecars and exported images that users share. And they reach `dt_iop_commit_params()`, which hashes `module->params` over its full `params_size` (`src/develop/imageop.c`): two blocks differing only in padding hash differently, so the pixelpipe cache misses on an edit that changed nothing.
+Two things go wrong when those bytes are indeterminate. Whatever the allocator last left in them is written to disk, and travels on into XMP sidecars and exported images that users share. And they reach `dt_iop_commit_params()`, which hashes the committed parameter block over its full `params_size` (`src/develop/imageop.c`): two blocks differing only in padding hash differently, so the pixelpipe cache misses on an edit that changed nothing.
 
 The framework starts you off correctly. `dt_iop_default_init()` `calloc()`s both `params` and `default_params` before writing the introspected `$DEFAULT` values (`src/develop/imageop.c`) — a change made in `b661b4675c`, after Valgrind reported branches depending on uninitialized values in `colorbalance` and `watermark`. What you must not do is defeat it afterwards:
 

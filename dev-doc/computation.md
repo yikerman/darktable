@@ -1,0 +1,113 @@
+# RFC 23005 - rendering from committed inputs
+
+[Issue 23005](https://github.com/darktable-org/darktable/issues/23005)
+asks how an edit, a cached result and an observation can describe the
+same computation. This document distinguishes the contract we want from
+the subset implemented in the [pixelpipe](pixelpipe_architecture.md).
+
+## Contract
+
+1. **Explicit inputs.** The history owner resolves the selected history,
+   defaults, instance order and any export style. Each operation consumes
+   committed inputs. Capture external resources at the boundary that owns
+   them. A cache key identifies those same inputs for their lifetime.
+2. **Explicit outputs.** Pixels, their interpretation, masks, reductions
+   and observations are values. A consumer requests a value. Reuse of
+   cached pixels must leave the requested value available.
+3. **Equivalent execution.** Fix the sampling geometry, quality and
+   numerical contract. Under those conditions a cache hit, a fresh render,
+   a tiled render and a retry must agree. A fused implementation must
+   preserve every requested intermediate value.
+
+History remains the persistent representation. A render request adds the
+viewport or export geometry, the resolved delivery and proof settings,
+and the observations to produce. A change to the viewer can reuse the
+photographic result. A mastering peak change reaches tone mappers that
+consume it. These dependencies follow the [delivery and frame
+model](display_presentation.md).
+
+## First implementation
+
+The existing pipe serializes its own synchronization and execution.
+Under that ownership, an attempt resolves a linked chain of active
+pieces. It records the identities of the input, operation before blending
+and result at each step. There is no shared positional cursor on the IOP
+instance. Another pipe can choose a different chain. Late device failure
+discards unpublished work and replans from the synchronized pieces.
+
+The first operation using resolved inputs is exposure.
+
+```text
+raw samples + sensor crop  -> histogram
+histogram + percentile + raw levels + target  -> effective EV
+manual slider + EXIF compensation             -> manual EV
+
+selected EV + black  -> offset and scale
+                              |
+             +----------------+------------------+
+             v                                   v
+     input pixels -> output pixels       input maximum -> output maximum
+```
+
+The raw histogram belongs to the image's piece. A percentile edit reuses
+it. The effective EV is also the preview observation. The GTK thread
+reads that value on preview completion, after checking image, settings
+and plan. The exposure kernels only transform pixels. The output format
+propagates the maximum from the upstream descriptor. Tiling and device
+retry therefore cannot multiply the maximum repeatedly.
+
+The global picker and scopes share the preview's proofed pixels, view
+encoding and scope profile. Their input stays borrowed through the device
+event check. Mask display can require a separate measurement image. A
+device proof can also supply native ink values. The attempt owns both
+temporary buffers through publication or discard. An interrupted attempt
+must release them without updating these readouts.
+
+## What remains
+
+The current plan represents the active image chain. A piece can still
+depend on an earlier mask, a whole-image statistic, a file or live data
+outside that chain. Migrate such dependencies explicitly, starting with
+a producer and all its consumers together.
+
+| Dependency | Representation to aim for | Check |
+| --- | --- | --- |
+| Raster mask | Producer instance, mask output and ordered geometric transforms | Compare a fresh render with reuse after moving a crop or changing the source instance |
+| External file | Immutable content or an owner-provided revision covering the bytes read | Replace a mask under the same path |
+| Watermark | Resolved text, assets and rendering settings | Edit a rating while the preceding image is cached |
+| Module picker | Input or output sample with geometry and color encoding | Move the sample without changing the image identity |
+| Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
+| Render completion | Request revision carried with the frame and all observations | Finish two edits in reverse order and display only the current one |
+
+Module-local pickers and histograms still execute inside their callbacks.
+The planner currently forces evaluation from the earliest required
+observation. A future reduction node could read a retained intermediate
+directly. Other IOPs can still mutate descriptors or use live state.
+Existing in-place conversion and invalidation paths remain in the legacy
+executor. Pending writes protect the main pixel cache. They do not roll
+back arbitrary side effects inside a module.
+
+## Extending the planner
+
+Separate semantic identity, spatial coverage and physical storage.
+[Issue 15450](https://github.com/darktable-org/darktable/issues/15450)
+describes the panning workload. Start with exact ROI keys. A larger
+retained rectangle can satisfy a request only when its grid, coordinate
+mapping, boundary conditions and valid region agree. Neighborhoods need
+halos. Whole-image reductions retain their full input domain. Track
+memory and completion of host and device representations separately.
+
+A later backend can select precompiled implementations for contiguous
+operations. Resolve the actual order and instances first. Split at a
+requested output, a required cache boundary or an incompatible numerical
+contract. An export and a slider drag can choose different boundaries.
+The unfused plan remains the reference for each schedule. A failed attempt
+must restart from an intact value with no device-only dependency on the
+failed context.
+
+Before extending coverage, compare cold and warm renders, cancelled and
+retried work, and each device against the same edit. Check intermediate
+values and readouts as well as exported pixels. Record transfer volume,
+peak memory and interaction latency separately from export throughput.
+The focused executable tests are in
+[`test_computation.c`](../src/tests/unittests/iop/test_computation.c).
