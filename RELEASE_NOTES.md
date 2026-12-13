@@ -741,6 +741,9 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed raster masks using the previous crop after undoing a change
+  and editing a module that uses the mask.
+
 - Fixed live color samples and scopes showing stale measurements when
   you move, lock or remove a sample while the preview is rendering.
   A histogram restricted to a point now counts the selected pixel.
