@@ -1552,9 +1552,9 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget,
       {
         dt_colorpicker_sample_t *sample = samples->data;
 
-        picker_scale(sample->lab[DT_PICK_MEAN], picker_mean);
-        picker_scale(sample->lab[DT_PICK_MIN], picker_min);
-        picker_scale(sample->lab[DT_PICK_MAX], picker_max);
+        picker_scale(sample->result.lab[DT_PICK_MEAN], picker_mean);
+        picker_scale(sample->result.lab[DT_PICK_MIN], picker_min);
+        picker_scale(sample->result.lab[DT_PICK_MAX], picker_max);
 
         // Convert abcissa to log coordinates if needed
         picker_min[ch] = to_log(picker_min[ch], g->loglogscale, ch, g->semilog, 0);

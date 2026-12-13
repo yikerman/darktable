@@ -951,20 +951,20 @@ static gboolean _area_draw_callback(GtkWidget *widget,
             // this functions need a 4c image
             for(int k = 0; k < 3; k++)
             {
-              picker_mean[k] = sample->scope[DT_PICK_MEAN][k];
-              picker_min[k] = sample->scope[DT_PICK_MIN][k];
-              picker_max[k] = sample->scope[DT_PICK_MAX][k];
+              picker_mean[k] = sample->result.scope[DT_PICK_MEAN][k];
+              picker_min[k] = sample->result.scope[DT_PICK_MIN][k];
+              picker_max[k] = sample->result.scope[DT_PICK_MAX][k];
             }
             picker_mean[3] = picker_min[3] = picker_max[3] = 1.f;
 
             dt_ioppr_transform_image_colorspace_rgb(picker_mean, picker_mean,
-                                                    1, 1, sample->scope_profile,
+                                                    1, 1, sample->result.scope_profile,
                                                     work_profile, "rgb curve");
             dt_ioppr_transform_image_colorspace_rgb(picker_min, picker_min,
-                                                    1, 1, sample->scope_profile, work_profile,
+                                                    1, 1, sample->result.scope_profile, work_profile,
                                                     "rgb curve");
             dt_ioppr_transform_image_colorspace_rgb(picker_max, picker_max,
-                                                    1, 1, sample->scope_profile, work_profile,
+                                                    1, 1, sample->result.scope_profile, work_profile,
                                                     "rgb curve");
 
             picker_scale(picker_mean, picker_mean, p, work_profile);

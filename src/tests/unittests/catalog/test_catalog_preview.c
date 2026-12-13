@@ -22,11 +22,13 @@
 #include <cmocka.h>
 
 #include "catalog_fixture.h"
+#include "common/iop_profile.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
 #include "gui/color_picker_proxy.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
+#include "libs/scopes.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -40,7 +42,32 @@ static dt_lib_t lib;
 static dt_colorpicker_sample_t sample = { .point = { .5f, .5f }, .pick_output = TRUE };
 static dt_iop_color_picker_t picker;
 static float pixels[8 * 8 * 4] DT_ALIGNED_ARRAY;
-static gboolean interrupt;
+static gboolean interrupt, interrupt_scope;
+static dt_colorpicker_sample_t live = { .id = 1, .point = { .5f, .5f } };
+static dt_colorpicker_sample_t replacement = { .id = 2, .point = { .5f, .5f } };
+static dt_histogram_roi_t measured;
+static int publications;
+
+static void _measure(const dt_scope_request_t *request, dt_scope_result_t *result,
+                     const float *input, const dt_histogram_roi_t *roi,
+                     const dt_iop_order_iccprofile_info_t *from,
+                     const dt_iop_order_iccprofile_info_t *to)
+{
+  measured = *roi;
+  if(interrupt_scope) dt_dev_invalidate_preview(&dev);
+}
+
+static void _capture(dt_lib_module_t *self, dt_scope_request_t *request)
+{
+  request->measure = _measure;
+}
+
+static gboolean _publish(dt_lib_module_t *self, dt_scope_result_t *result)
+{
+  assert_int_equal(result->imgid, dev.image_storage.id);
+  publications++;
+  return TRUE;
+}
 
 static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const void *input, void *output,
@@ -48,6 +75,8 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   self->process_plain(self, piece, input, output, roi_in, roi_out);
   if(interrupt) dt_dev_invalidate_preview(self->dev);
+  if(lib.proxy.colorpicker.live_samples)
+    lib.proxy.colorpicker.live_samples->data = &replacement;
 }
 
 static int _setup(void **state)
@@ -64,6 +93,12 @@ static int _setup(void **state)
   exposure->process = _process;
   exposure->request_histogram = DT_REQUEST_ON | DT_REQUEST_EXPANDED;
   dev.iop = g_list_append(NULL, exposure);
+  dt_iop_module_t *const display = calloc(1, sizeof(*display));
+  assert_false(dt_iop_load_module_by_so(display, dt_iop_get_module_so("gamma"), &dev));
+  display->enabled = TRUE;
+  dev.iop = g_list_append(dev.iop, display);
+  lib.proxy.histogram.capture = _capture;
+  lib.proxy.histogram.publish = _publish;
   dev.image_storage.id = dt_test_catalog_image("mire1.cr2");
   dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
     .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
@@ -74,6 +109,9 @@ static int _setup(void **state)
   dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 8, 8, 1.f);
   dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  pipe->output.device.type = DT_COLORSPACE_LIN_REC2020;
+  pipe->output.device.profile = pipe->work_profile_info->profile;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   exposure->commit_params(exposure, exposure->default_params, pipe, piece);
   piece->request_histogram = DT_REQUEST_ON;
@@ -93,11 +131,13 @@ static void _attempt(dt_dev_pixelpipe_t *pipe, const float value, const gboolean
 {
   for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = value;
   interrupt = cancel;
+  dt_dev_pixelpipe_capture_observations(&dev);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  assert_int_equal(stopped, cancel);
-  assert_int_equal(dt_pipe_status(pipe), cancel ? DT_DEV_PIXELPIPE_DIRTY : DT_DEV_PIXELPIPE_VALID);
+  const gboolean superseded = cancel || interrupt_scope;
+  assert_int_equal(stopped, superseded);
+  assert_int_equal(dt_pipe_status(pipe), superseded ? DT_DEV_PIXELPIPE_DIRTY : DT_DEV_PIXELPIPE_VALID);
 }
 
 static void _superseded(void **state)
@@ -118,6 +158,15 @@ static void _superseded(void **state)
   assert_false(pipe->plan_complete);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_memory_equal(bins, exposure->histogram, sizeof(bins));
+  const int before = publications;
+  interrupt_scope = TRUE;
+  _attempt(pipe, .75f, FALSE);
+  interrupt_scope = FALSE;
+  assert_int_equal(dt_frame_id(pipe->frame), frame);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before);
+  assert_memory_equal(bins, exposure->histogram, sizeof(bins));
+
   _attempt(pipe, .75f, FALSE);
   assert_int_not_equal(dt_frame_id(pipe->frame), frame);
   assert_memory_equal(bins, exposure->histogram, sizeof(bins));
@@ -173,12 +222,106 @@ static void _requests(void **state)
   assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_DIRTY);
 }
 
+static void _samples(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _arm_picker();
+  lib.proxy.colorpicker.live_samples = g_slist_append(NULL, &live);
+  sample.result.scope[DT_PICK_MEAN][0] = -1.f;
+  replacement.result.scope[DT_PICK_MEAN][0] = -2.f;
+  _attempt(pipe, .625f, FALSE);
+  assert_float_equal(replacement.result.scope[DT_PICK_MEAN][0], -2.f, 0.f);
+  assert_float_equal(sample.result.scope[DT_PICK_MEAN][0], -1.f, 0.f);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(sample.result.scope[DT_PICK_MEAN][0], .625f, 1e-6f);
+  assert_float_equal(replacement.result.scope[DT_PICK_MEAN][0], -2.f, 0.f);
+  assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_DIRTY);
+
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(replacement.result.scope[DT_PICK_MEAN][0], .25f, 1e-6f);
+  const dt_picker_result_t previous = replacement.result;
+  _attempt(pipe, .75f, FALSE);
+  replacement.locked = TRUE;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_equal(&replacement.result, &previous, sizeof(previous));
+  _attempt(pipe, .125f, FALSE);
+  replacement.locked = FALSE;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_equal(&replacement.result, &previous, sizeof(previous));
+  _attempt(pipe, .5f, FALSE);
+  replacement.point[0] = .25f;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_equal(&replacement.result, &previous, sizeof(previous));
+  _attempt(pipe, .875f, FALSE);
+  g_clear_pointer(&lib.proxy.colorpicker.live_samples, g_slist_free);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_equal(&replacement.result, &previous, sizeof(previous));
+}
+
+static void _restriction(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _arm_picker();
+  picker.module = NULL;
+  lib.proxy.colorpicker.restrict_histogram = TRUE;
+  const int before = publications;
+  _attempt(pipe, .25f, FALSE);
+  const dt_hash_t hash = pipe->backbuf_hash;
+  assert_int_equal(measured.crop_x, 4);
+  assert_int_equal(measured.crop_y, 4);
+  assert_int_equal(measured.crop_right, 3);
+  assert_int_equal(measured.crop_bottom, 3);
+  sample.point[0] = .25f;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before);
+
+  _attempt(pipe, .25f, FALSE);
+  assert_int_equal(pipe->backbuf_hash, hash);
+  assert_int_equal(measured.crop_x, 2);
+  lib.proxy.colorpicker.restrict_histogram = FALSE;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before);
+
+  _attempt(pipe, .25f, FALSE);
+  assert_int_equal(measured.crop_x, 0);
+  assert_int_equal(measured.crop_right, 0);
+  assert_int_equal(pipe->backbuf_hash, hash);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(publications, before + 1);
+
+  lib.proxy.colorpicker.restrict_histogram = TRUE;
+  sample.size = DT_LIB_COLORPICKER_SIZE_BOX;
+  const dt_pickerbox_t box = { .125f, .25f, .625f, .25f, .125f, .75f, .625f, .75f };
+  memcpy(sample.box, box, sizeof(box));
+  _attempt(pipe, .5f, FALSE);
+  assert_int_equal(measured.crop_x, 1);
+  assert_int_equal(measured.crop_y, 2);
+  assert_int_equal(measured.crop_right, 3);
+  assert_int_equal(measured.crop_bottom, 2);
+  dev.image_storage.id++;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  dev.image_storage.id--;
+  assert_int_equal(publications, before + 1);
+
+  // a crop can leave the selection outside the measured image
+  sample.size = DT_LIB_COLORPICKER_SIZE_POINT;
+  sample.point[0] = 1.f;
+  _attempt(pipe, .25f, FALSE);
+  assert_int_equal(measured.width - measured.crop_x - measured.crop_right, 0);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_VALID);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_picker),
-    cmocka_unit_test(_requests)
+    cmocka_unit_test(_requests),
+    cmocka_unit_test(_samples),
+    cmocka_unit_test(_restriction)
   };
   return cmocka_run_group_tests(tests, _setup, _teardown);
 }

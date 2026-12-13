@@ -18,7 +18,6 @@
 #include "common/gdk_event_utils.h"
 
 #include "common/darktable.h"
-#include "common/color_picker.h"
 #include "common/hdr-transfer.h"
 #include "gui/accelerators.h"
 #include "scopes.h"
@@ -79,110 +78,89 @@ int position(const dt_lib_module_t *self)
   return 1000;
 }
 
-static void _scope_process
-  (struct dt_lib_module_t *self,
-   const float *const input,
-   int width,
-   int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info_from,
-   const dt_iop_order_iccprofile_info_t *const profile_info_to)
+static void _scope_measure(const dt_scope_request_t *request, dt_scope_result_t *result,
+                           const float *input, const dt_histogram_roi_t *roi,
+                           const dt_iop_order_iccprofile_info_t *from,
+                           const dt_iop_order_iccprofile_info_t *to)
 {
   dt_times_t start;
   dt_get_perf_times(&start);
 
-  dt_scopes_t *const s = self->data;
-
-  // special case, clear the scopes
-  if(!input)
-  {
-    dt_pthread_mutex_lock(&s->lock);
-    // FIXME: is better to do this or just advance update_counter by one?
-    for(dt_scopes_mode_type_t i = 0; i < DT_SCOPES_MODE_N; i++)
-      dt_scopes_call_if_exists(&s->modes[i], clear);
-    s->hdr_active = DT_HDR_NONE;
-    dt_pthread_mutex_unlock(&s->lock);
+  if(roi->crop_x + roi->crop_right == roi->width || roi->crop_y + roi->crop_bottom == roi->height)
     return;
-  }
 
-  // FIXME: scope goes black when click histogram lib colorpicker on
-  // -- is this meant to happen?
-  //
-  // FIXME: scope doesn't redraw when click histogram lib colorpicker
-  // off -- is this meant to happen?
-  dt_histogram_roi_t roi = { .width = width,
-                             .height = height,
-                             .crop_x = 0,
-                             .crop_y = 0,
-                             .crop_right = 0,
-                             .crop_bottom = 0 };
-
-  // Constraining the area if the colorpicker is active in area mode
-  //
-  // FIXME: only need to do colorspace conversion below on roi
-  //
-  // FIXME: if the only time we use roi in histogram to limit area is
-  // here, and whenever we use tether there is no colorpicker (true?),
-  // and if we're always doing a colorspace transform in darkroom and
-  // clip to roi during conversion, then can get rid of all roi code
-  // for common/histogram?  when darkroom colorpicker is active,
-  // gui_module is set to colorout
-  if(dt_view_get_current() == DT_VIEW_DARKROOM
-     && darktable.lib->proxy.colorpicker.restrict_histogram)
+  float *converted = NULL;
+  if(from != to)
   {
-    const dt_colorpicker_sample_t *const sample =
-      darktable.lib->proxy.colorpicker.primary_sample;
-    const dt_iop_color_picker_t *proxy = darktable.lib->proxy.colorpicker.picker_proxy;
-    if(proxy && !proxy->module)
-    {
-      // FIXME: for histogram process whole image, then pull point
-      // sample #'s from primary_picker->scope_mean (point) or _mean,
-      // _min, _max (as in rgb curve) and draw them as an overlay
-      //
-      // FIXME: for waveform point sample, could process whole image,
-      // then do an overlay of the point sample from
-      // primary_picker->scope_mean as red/green/blue dots (or short
-      // lines) at appropriate position at the horizontal/vertical
-      // position of sample
-      dt_boundingbox_t pos;
-      const gboolean isbox = sample->size == DT_LIB_COLORPICKER_SIZE_BOX;
-      const gboolean ispoint = sample->size == DT_LIB_COLORPICKER_SIZE_POINT;
-      if(ispoint || isbox)
-      {
-        dt_color_picker_transform_box(darktable.develop,
-                                     isbox ? 2 : 1,
-                                     isbox ? sample->box : sample->point,
-                                     pos, TRUE);
-        roi.crop_x = MIN(width, MAX(0, pos[0] * width));
-        roi.crop_y = MIN(height, MAX(0, pos[1] * height));
-        roi.crop_right = width -    MIN(width,  MAX(0, (isbox ? pos[2] : pos[0]) * width));
-        roi.crop_bottom = height -  MIN(height, MAX(0, (isbox ? pos[3] : pos[1]) * height));
-      }
-    }
+    converted = dt_alloc_align_float((size_t)4 * roi->width * roi->height);
+    if(!converted) return;
+    dt_ioppr_transform_image_colorspace_rgb(input, converted, roi->width, roi->height,
+                                            from, to, "final histogram");
+    input = converted;
   }
-
-  // matrix profiles already arrive in the encoding used for measurements
-  float *img_display = NULL;
-  if(profile_info_from != profile_info_to)
-  {
-    img_display = dt_alloc_align_float((size_t)4 * width * height);
-    if(!img_display) return;
-    dt_ioppr_transform_image_colorspace_rgb(input, img_display, width, height,
-                                            profile_info_from, profile_info_to,
-                                            "final histogram");
-  }
-  dt_pthread_mutex_lock(&s->lock);
-  s->hdr_active = dt_colorspaces_hdr_transfer(profile_info_to->type);
-
-  s->update_counter++;
-  dt_scopes_call(s->cur_mode, process, img_display ? img_display : input, &roi, profile_info_to);
-
-  dt_pthread_mutex_unlock(&s->lock);
-  dt_free_align(img_display);
-
-  dt_show_times_f(&start, "[histogram]", "final %s",
-                  dt_scopes_call(s->cur_mode, name));
+  result->request = *request;
+  if(request->background)
+    result->request.background = g_bytes_ref(request->background);
+  result->hdr_active = dt_colorspaces_hdr_transfer(to->type);
+  if(request->histogram) request->histogram(result, input, roi, to);
+  if(request->waveform) request->waveform(result, input, roi, to);
+  if(request->vectorscope) request->vectorscope(result, input, roi, to);
+  dt_free_align(converted);
+  dt_show_times_f(&start, "[histogram]", "final scopes");
 }
 
+static void _scope_capture(dt_lib_module_t *self, dt_scope_request_t *request)
+{
+  const dt_scopes_t *const s = self->data;
+  request->measure = _scope_measure;
+  dt_scopes_call(s->cur_mode, capture, request);
+  if(request->vectorscope || request->waveform)
+    request->transfer = dt_ioppr_add_profile_info_to_list(darktable.develop, DT_COLORSPACE_HLG_REC2020,
+                                                          "", DT_INTENT_PERCEPTUAL);
+  if(request->vectorscope && s->result.request.background)
+    request->background = g_bytes_ref(s->result.request.background);
+}
+
+static gboolean _scope_matches(const dt_scopes_t *s, const dt_scope_result_t *result)
+{
+  dt_scope_request_t want = { 0 };
+  dt_scopes_call(s->cur_mode, capture, &want);
+  const dt_scope_request_t *const have = &result->request;
+  return (!want.histogram || result->histogram)
+    && (!want.waveform || (result->waveform_bins && want.orient == have->orient))
+    && (!want.vectorscope || (result->vectorscope_graph
+                              && want.vectorscope_type == have->vectorscope_type
+                              && want.vectorscope_scale == have->vectorscope_scale));
+}
+
+static gboolean _scope_publish(dt_lib_module_t *self, dt_scope_result_t *result)
+{
+  dt_scopes_t *const s = self->data;
+  // an empty selection clears the graph for every mode
+  if(result->request.measure && !_scope_matches(s, result)) return FALSE;
+  dt_scope_result_clear(&s->result);
+  s->result = *result;
+  *result = (dt_scope_result_t){ 0 };
+  dt_scopes_refresh(s);
+  return TRUE;
+}
+
+// tethering supplies a complete image synchronously from expose()
+static void _scope_process(dt_lib_module_t *self, const float *input, int width, int height,
+                           const dt_iop_order_iccprofile_info_t *from,
+                           const dt_iop_order_iccprofile_info_t *to)
+{
+  dt_scopes_t *const s = self->data;
+  dt_scope_request_t request = { 0 };
+  if(input) _scope_capture(self, &request);
+  dt_scope_result_clear(&s->result);
+  if(input)
+  {
+    const dt_histogram_roi_t roi = { .width = width, .height = height };
+    _scope_measure(&request, &s->result, input, &roi, from, to);
+    g_clear_pointer(&request.background, g_bytes_unref);
+  }
+}
 
 void lib_histogram_draw_hdr_grid(cairo_t *cr,
                                  const int width,
@@ -300,20 +278,14 @@ static gboolean _drawable_draw_callback(GtkWidget *widget,
   dt_scopes_call_if_exists(cur_mode, draw_highlight,
                            cr, s->highlight, width, height);
 
-  // FIXME: should set histogram buffer to black if have just entered
-  // tether view and nothing is displayed
-  dt_pthread_mutex_lock(&s->lock);
-
-  // draw grid, under the lock: an HDR grid belongs to the data drawn on it
-  // FIXME: set this in individual draw code
   set_color(cr, darktable.bauhaus->graph_grid);
   dt_scopes_call_if_exists(cur_mode, draw_grid, cr, width, height);
 
   // darkroom view: draw scope so long as preview pipe is finished
   // tether view: draw whatever has come in from tether
   if((dt_view_get_current() == DT_VIEW_TETHERING
-      || dev->image_storage.id == dev->preview_pipe->output_imgid)
-     && (cur_mode->update_counter == s->update_counter))
+      || dev->image_storage.id == s->result.imgid)
+     && _scope_matches(s, &s->result))
   {
     if(dt_scopes_func_exists(cur_mode, draw_scope_channels))
       dt_scopes_call(cur_mode, draw_scope_channels,
@@ -321,7 +293,6 @@ static gboolean _drawable_draw_callback(GtkWidget *widget,
     else
       dt_scopes_call(cur_mode, draw_scope, cr, width, height);
   }
-  dt_pthread_mutex_unlock(&s->lock);
 
   // finally a thin border
   cairo_rectangle(cr, 0, 0, width, height);
@@ -506,9 +477,7 @@ static void _mode_toggle(GtkWidget *button, dt_scopes_t *s)
 
   // even if no current data, GUI should still respond to update
   dt_scopes_refresh(s);
-  // FIXME: does this comparison of update_counter need to be protected within a
-  // mutex?
-  if(s->update_counter != s->cur_mode->update_counter)
+  if(!_scope_matches(s, &s->result))
     dt_scopes_reprocess();
 }
 
@@ -697,48 +666,24 @@ static void _lib_histogram_collapse_callback(dt_action_t *action)
   dt_lib_set_visible(self, !visible);
 }
 
-// this is only called in darkroom view
-static void _lib_histogram_preview_updated_callback(gpointer instance,
-                                                    const dt_lib_module_t *self)
-{
-  // preview pipe has already given process() the high quality
-  // pre-gamma image. Now that preview pipe is complete, draw it
-  //
-  // FIXME: it would be nice if process() just queued a redraw if not
-  // in live view, but then our draw code would have to have some
-  // other way to assure that the histogram image is current besides
-  // checking the pixelpipe to see if it has processed the current
-  // image
-  //
-  // FIXME: now that have update_counter can we do this? and get rid of catching
-  // DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED?
-  const dt_scopes_t *s = self->data;
-  dt_scopes_refresh(s);
-}
-
 void view_enter(struct dt_lib_module_t *self,
                 struct dt_view_t *old_view,
                 struct dt_view_t *new_view)
 {
   const dt_scopes_t *s = self->data;
-  if(new_view->view(new_view) == DT_VIEW_DARKROOM)
-  {
-    DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _lib_histogram_preview_updated_callback);
-  }
   // button box should be hidden when enter view, unless mouse is over
   // histogram, in which case gtk kindly generates enter events
   gtk_widget_hide(s->button_box_left);
   gtk_widget_hide(s->button_box_right);
   gtk_widget_hide(s->button_box_split);
-
-  // FIXME: set histogram data to blank if enter tether with no active image
 }
 
 void view_leave(struct dt_lib_module_t *self,
                 struct dt_view_t *old_view,
                 struct dt_view_t *new_view)
 {
-  DT_CONTROL_SIGNAL_DISCONNECT(_lib_histogram_preview_updated_callback, self);
+  dt_scopes_t *const s = self->data;
+  dt_scope_result_clear(&s->result);
 }
 
 static gboolean _overlay_get_child_position(GtkOverlay *overlay,
@@ -776,7 +721,6 @@ void gui_init(dt_lib_module_t *self)
       &dt_scopes_functions_parade,
       &dt_scopes_functions_histogram,};
   const char *str = dt_conf_get_string_const("plugins/darkroom/histogram/mode");
-  s->update_counter = 1;
   s->dragging = FALSE;
   s->cur_mode = &s->modes[DT_SCOPES_MODE_WAVEFORM];  // failsafe
 
@@ -784,14 +728,11 @@ void gui_init(dt_lib_module_t *self)
   for(dt_scopes_mode_type_t i = 0; i < DT_SCOPES_MODE_N; i++)
   {
     s->modes[i].functions = dt_scopes_mode_func_tables[i];
-    s->modes[i].update_counter = 0;
     s->modes[i].scopes = s;
     dt_scopes_call(&s->modes[i], gui_init, s);
     if(g_strcmp0(str, dt_scopes_call(&s->modes[i], name)) == 0)
       s->cur_mode = &s->modes[i];
   }
-
-  dt_pthread_mutex_init(&s->lock);
 
   s->channels[DT_SCOPES_RGB_RED]
     = dt_conf_get_bool("plugins/darkroom/histogram/show_red");
@@ -805,6 +746,8 @@ void gui_init(dt_lib_module_t *self)
   // FIXME: do need to pass self, or can wrap a callback as a lambda
   darktable.lib->proxy.histogram.module = self;
   darktable.lib->proxy.histogram.process = _scope_process;
+  darktable.lib->proxy.histogram.capture = _scope_capture;
+  darktable.lib->proxy.histogram.publish = _scope_publish;
   darktable.lib->proxy.histogram.get_harmony = _lib_histogram_get_harmony;
   darktable.lib->proxy.histogram.set_harmony = _lib_histogram_set_harmony;
   darktable.lib->proxy.histogram.set_scope = _lib_histogram_set_scope;
@@ -1012,7 +955,7 @@ void gui_cleanup(dt_lib_module_t *self)
 
   for(dt_scopes_mode_type_t i = 0; i < DT_SCOPES_MODE_N; i++)
     dt_scopes_call(&s->modes[i], gui_cleanup);
-  dt_pthread_mutex_destroy(&s->lock);
+  dt_scope_result_clear(&s->result);
 
   dt_free_align(self->data);
   self->data = NULL;

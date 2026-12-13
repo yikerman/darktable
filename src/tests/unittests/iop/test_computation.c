@@ -74,7 +74,7 @@ static void _retry(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_iop_buffer_dsc_t input = { .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
   pipe->dsc = input;
   output_format(&module, pipe, &piece, &pipe->dsc);
@@ -91,7 +91,7 @@ static void _retry(void **state)
   }
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_not_equal(dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE), key);
 }
 
@@ -100,13 +100,13 @@ static void _prefix(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
   piece.enabled = FALSE;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t source = piece.plan.output;
   module.enabled = TRUE;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(piece.plan.output, source);
   piece.enabled = TRUE;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(piece.plan.input, source);
   assert_int_not_equal(piece.plan.output, source);
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
@@ -117,7 +117,7 @@ static void _prefix(void **state)
 
   const dt_hash_t operation = piece.plan.operation;
   piece.hash++;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(piece.plan.operation, operation);
   assert_int_not_equal(key, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
 }
@@ -139,7 +139,7 @@ static void _observations(void **state)
   pipe->nodes = g_list_append(pipe->nodes, &skipped);
   pipe->nodes = g_list_append(pipe->nodes, &end);
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  assert_ptr_equal(dt_dev_pixelpipe_plan(pipe, &dev), &end);
+  assert_ptr_equal(dt_dev_pixelpipe_plan(pipe, &dev, NULL), &end);
   assert_ptr_equal(end.plan.previous, &piece);
   assert_null(piece.plan.previous);
   assert_int_equal(end.plan.input, piece.plan.output);
@@ -147,29 +147,18 @@ static void _observations(void **state)
   assert_false(piece.plan.observe);
   const dt_hash_t key = end.plan.output;
 
-  dt_iop_color_picker_t picker = { 0 };
-  dt_lib_t lib = { 0 };
-  lib.proxy.colorpicker.picker_proxy = &picker;
-  darktable.lib = &lib;
   dev.gui_attached = TRUE;
-  module.operation_tags_filter = _tags;
-  dev.gui_module = &module;
-  module.enabled = TRUE;
-  module.request_color_pick = DT_REQUEST_COLORPICK_MODULE;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, &module);
   assert_true(piece.plan.observe);
   assert_int_equal(end.plan.output, key);
-  module.request_color_pick = DT_REQUEST_COLORPICK_OFF;
   module.expanded = TRUE;
   module.request_histogram = DT_REQUEST_EXPANDED;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_true(piece.plan.observe);
   assert_int_equal(end.plan.output, key);
-  dev.gui_module = NULL;
   dev.gui_attached = FALSE;
-  darktable.lib = NULL;
   pipe->type = DT_DEV_PIXELPIPE_EXPORT;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_false(piece.plan.observe);
   assert_false(end.plan.observe);
 }
@@ -182,13 +171,13 @@ static void _compensation(void **state)
   pipe->image.exif_exposure_bias = 2.f;
   pipe->image.exif_highlight_preservation = 1.f;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_float_equal(piece.linear.scale, 1.f, 1e-6f);
   const dt_hash_t before = piece.plan.output;
   const dt_hash_t preblend = piece.plan.operation;
   pipe->image.exif_exposure_bias = 1.f;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_float_equal(piece.linear.scale, 2.f, 1e-6f);
   assert_int_not_equal(before, piece.plan.output);
   assert_int_not_equal(preblend, piece.plan.operation);
@@ -199,11 +188,11 @@ static void _device_identity(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
   pipe->devid = DT_DEVICE_CPU;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t semantic = dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE);
   const dt_hash_t cpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
   pipe->devid = 0;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t gpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
   assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
   assert_int_not_equal(cpu, gpu);
@@ -211,10 +200,10 @@ static void _device_identity(void **state)
   // releasing the device must leave the completed preview's key unchanged
   pipe->devid = DT_DEVICE_CPU;
   assert_int_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
   pipe->devid = 1;
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_not_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
 }
 
@@ -260,7 +249,7 @@ static void _deflicker(void **state)
   d->deflicker_histogram_stats.pixels = 2;
   d->deflicker_histogram_stats.bins_count = 17;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_false(piece.linear.valid);
   assert_float_equal(piece.linear.scale, 4.f, 1e-6f);
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
@@ -272,10 +261,10 @@ static void _deflicker(void **state)
   params.deflicker_percentile = 75.f;
   assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   dt_dev_pixelpipe_cache_finish(pipe, FALSE);
   assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
-  dt_dev_pixelpipe_plan(pipe, &dev);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_float_equal(_preview_correction(&module), 0.f, 1e-6f);
   assert_float_equal(piece.linear.scale, 1.f, 1e-6f);

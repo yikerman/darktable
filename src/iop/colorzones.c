@@ -924,20 +924,20 @@ static void _draw_color_picker(dt_iop_module_t *self,
           // this functions need a 4c image
           for(int k = 0; k < 3; k++)
           {
-            pick_mean[k] = sample->scope[DT_PICK_MEAN][k];
-            pick_min[k] = sample->scope[DT_PICK_MIN][k];
-            pick_max[k] = sample->scope[DT_PICK_MAX][k];
+            pick_mean[k] = sample->result.scope[DT_PICK_MEAN][k];
+            pick_min[k] = sample->result.scope[DT_PICK_MIN][k];
+            pick_max[k] = sample->result.scope[DT_PICK_MAX][k];
           }
           pick_mean[3] = pick_min[3] = pick_max[3] = 1.f;
 
           dt_ioppr_transform_image_colorspace_rgb(pick_mean, pick_mean,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
           dt_ioppr_transform_image_colorspace_rgb(pick_min, pick_min,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
           dt_ioppr_transform_image_colorspace_rgb(pick_max, pick_max,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
 
           dt_ioppr_transform_image_colorspace(self, pick_mean, pick_mean,

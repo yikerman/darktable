@@ -78,11 +78,11 @@ static void _area_mean(void **state)
   const dt_iop_buffer_dsc_t dsc = { .channels = 4 };
   dt_aligned_pixel_t pixels[4] = { { 0 }, { 0 }, { 1.f, 1.f, 1.f, 1.f }, { 0 } };
   dt_hdr_encode(pixels[2], DT_HDR_PQ);
-  dt_colorpicker_sample_t sample = { 0 };
+  dt_picker_result_t sample = { 0 };
   // black and reference white average to L* 50, even with a PQ scope
-  assert_true(dt_color_picker_rgb_stats(&dsc, pixels[0], &roi, box, &sample, from, from));
+  assert_true(dt_color_picker_rgb_stats(&dsc, pixels[0], &roi, box, FALSE, &sample, from, from));
   assert_float_equal(sample.lab[DT_PICK_MEAN][0], 50.f, .01f);
-  assert_true(dt_color_picker_rgb_stats(&dsc, pixels[0], &roi, box, &sample, from, to));
+  assert_true(dt_color_picker_rgb_stats(&dsc, pixels[0], &roi, box, FALSE, &sample, from, to));
   assert_float_equal(sample.lab[DT_PICK_MEAN][0], 50.f, .01f);
   for(int c = 0; c < 3; c++)
   {
