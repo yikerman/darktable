@@ -37,16 +37,6 @@ image_to_grid(
     clamp(p.z/sigma.z, 0.0f, size.z-1.0f), 0.0f);
 }
 
-float2
-grid_rescale(
-    const int2 pxy,
-    const int2 roixy,
-    const int2 bxy,
-    const float scale)
-{
-  return convert_float2(roixy + pxy) * scale - convert_float2(bxy);
-}
-
 kernel void
 colorreconstruction_splat(
     read_only image2d_t  in,
@@ -214,9 +204,7 @@ colorreconstruction_slice(
     const float          sigma_s,
     const float          sigma_r,
     const float          threshold,
-    const int2           bxy,
-    const int2           roixy,
-    const float          scale)
+    const int2           origin)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -229,10 +217,10 @@ colorreconstruction_slice(
   const int4   size  = (int4)(sizex, sizey, sizez, 0);
   const float4 sigma = (float4)(sigma_s, sigma_s, sigma_r, 0);
 
-  float4 pixel = read_imagef (in, samplerc, (int2)(x, y));
+  const int2 pos = origin + (int2)(x, y);
+  float4 pixel = read_imagef(in, samplerc, pos);
   const float blend = clipf(20.0f / threshold * pixel.x - 19.0f);
-  const float2 pxy = grid_rescale((int2)(x, y), roixy, bxy, scale);
-  const float4 p = (float4)(pxy.x, pxy.y, pixel.x, 0);
+  const float4 p = (float4)(pos.x, pos.y, pixel.x, 0);
   const float4 gridp = image_to_grid(p, size, sigma);
   const int4 gridi = min(size - 2, (int4)(gridp.x, gridp.y, gridp.z, 0));
   float fx = gridp.x - gridi.x;

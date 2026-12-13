@@ -21,8 +21,7 @@ directions need care:
 
 - the pipe writing values for the GUI to display,
 - the GUI writing values the pipe will read,
-- and [one pipe writing values another pipe reads](#passing-values-between-pipes-through-gui_data),
-  because `gui_data` is where that channel lives too.
+- and [multiple pipes using the same GUI instance](#whole-image-analysis-on-a-pipe).
 
 The rules, in short:
 
@@ -48,7 +47,7 @@ The sections, in order:
 - [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params)
 - [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback)
 - [Publishing `gui_data` Through a Proxy](#publishing-gui_data-through-a-proxy)
-- [Passing Values Between Pipes Through `gui_data`](#passing-values-between-pipes-through-gui_data)
+- [Whole-image analysis on a pipe](#whole-image-analysis-on-a-pipe)
 - [The Lock Is Recursive](#the-lock-is-recursive)
   - [`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock)
 - [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid)
@@ -402,125 +401,24 @@ The producing side — usually `commit_params()` or `process()` — must take th
 Publishing a raw pointer into `gui_data` through a proxy is worse still: the reader then
 has no lock to take at all, and no way to know the GUI is being torn down.
 
-## Passing Values Between Pipes Through `gui_data`
+## Whole-image analysis on a pipe
 
-`gui_data` is also the channel one pipe uses to hand a value to another. A module that
-needs a property of the *whole* image usually cannot get it on the full pipe, which
-normally sees only the region of interest at the current zoom. The preview pipe does see
-the whole image, at reduced size, so the module computes the value there, publishes it
-into `gui_data`, and lets the full pipe pick it up.
+The preview and the full view can have different scales, histories and
+completion times. A worker must be able to compute its result without a
+running preview. Waiting on a hash in `gui_data` cannot guarantee that the
+matching payload is still there when the consumer reads it.
 
-The framework primitive for the handover is `dt_dev_sync_pixelpipe_hash()`
-(`src/develop/develop.c`). The publisher stores the value together with the cumulative
-hash of its own upstream pipe state. The consumer hands the primitive that hash cell and
-its `gui_lock`, and the primitive waits until the stored hash matches what the
-consumer's own upstream state hashes to.
+For a module whose analysis needs the whole image, declare
+`DT_DEV_REGION_WHOLE` on the committed piece. The planner identifies the
+input that would produce the whole delivery and the module writes only
+the requested window. See [whole-image analysis](computation.md#whole-image-analysis).
 
-Read that as evidence, not as proof. The primitive compares a hash it snapshotted
-against one it computes afterwards, and returns as soon as the two agree; it does not
-snapshot the payload, and it does not stop the publisher running again and replacing
-payload and hash before the consumer gets round to reading them. The hash it compares is
-also a hash of selected upstream `piece` values, not a full render identity — the cache
-key is a different and larger thing. So a match makes a leftover from the previous
-history state unlikely; it does not make it impossible.
-
-A handful of modules use it, each passing `&self->gui_lock` as the lock argument so
-that the primitive can read the publisher's hash safely while it waits.
-
-Not every hash in `gui_data` means this is happening. A module may keep one purely to
-memoize its own work, comparing it only against a hash it wrote itself on the same pipe,
-and never waiting for anybody. A hash beside a payload is a freshness marker; it is a
-handover only when one pipe waits on a hash another pipe wrote.
-
-The consuming side:
-
-```c
-// on the consuming pipe
-if(g && dt_pipe_is_full(piece->pipe))
-{
-  dt_iop_gui_enter_critical_section(self);
-  const dt_hash_t hash = g->hash;      // has anything been published yet?
-  dt_iop_gui_leave_critical_section(self);
-
-  if(hash != DT_INVALID_HASH
-     && !dt_dev_sync_pixelpipe_hash(self->dev, piece->pipe, self->iop_order,
-                                    DT_DEV_TRANSFORM_DIR_BACK_INCL,
-                                    &self->gui_lock, &g->hash))
-    dt_control_log(_("inconsistent output"));
-
-  dt_iop_gui_enter_critical_section(self);
-  d->value = g->published_value;       // the payload, whatever it is
-  dt_iop_gui_leave_critical_section(self);
-}
-```
-
-and the publishing side, usually in the same function:
-
-```c
-// on the producing pipe
-if(g && dt_pipe_is_preview(piece->pipe))
-{
-  const dt_hash_t hash = dt_dev_hash_plus(self->dev, piece->pipe, self->iop_order,
-                                          DT_DEV_TRANSFORM_DIR_BACK_INCL);
-  dt_iop_gui_enter_critical_section(self);
-  g->published_value = d->value;   // both go in under one lock, so no reader can
-  g->hash = hash;                  // catch the pair half-updated
-  dt_iop_gui_leave_critical_section(self);
-}
-```
-
-`src/iop/levels.c` carries both halves in one helper, `commit_params_late()`, called
-from `process()` and `process_cl()`.
-
-Four things about that shape do not follow from the rest of this document.
-
-**`g != NULL` is not testing for a GUI here.** Nothing is being displayed; the test is
-there because the channel itself lives in `gui_data` and so exists only when a GUI does.
-The rule from [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params)
-applies unchanged — processing must not depend on the cache — and these modules obey it.
-The in-tree consumers each recompute from scratch when they are on the producing pipe,
-or when the published value is still at its uninitialized sentinel. Note what that
-fallback does *not* cover: it triggers on a value that was never published, not on one
-that arrived late. After a timed-out wait the consumer uses whatever is in `gui_data`.
-Between that and the limits above, a module here has to be able to live with a stale
-value as well as with none.
-
-**`process()` may block here, and that is the supported idiom.** The wait is bounded by
-the `pixelpipe_synchronization_timeout` preference — or by
-`darktable.opencl->opencl_synchronization_timeout` on a GPU pipe — and it gives up early
-once the pipe is flagged for shutdown. Setting that preference to zero or less switches
-the wait off, and the primitive then reports success without checking anything. After a
-real timeout it still reports success if the history stack has changed underneath, since
-a reprocess is already on its way; it fails only when neither holds, and that failure is
-the `inconsistent output` in the snippet above. This is not the wait ruled out in
-[Which Thread Am I On?](#which-thread-am-i-on). What that section rules out is a
-synchronous round-trip through the GTK main loop, because the GTK thread may itself be
-waiting on a pipe. Waiting on another pipe is a different thing, and the framework
-supplies the primitive for it.
-
-**Do not hold `gui_lock` across the call.** The primitive takes and releases the lock you
-hand it on every polling iteration. Because the lock is
-[recursive](#the-lock-is-recursive), that release does not free the lock if you already
-hold it. While you hold it, the other pipe cannot publish a new matching hash, so the call
-may time out. It may also deadlock: every check hashes the upstream state, which takes
-`dev->history_mutex` while `gui_lock` is still held. That is the inversion described in
-[`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock), and it can freeze
-the darkroom. Snapshot what you need, release, then call, as the consuming snippet above does.
-
-**A scalar hands over cleanly; an allocation does not.** When the payload is a plain
-number, the span in which it must stay valid ends at the load and the short critical
-section above is exactly right. When it is a heap object, copying the pointer out under
-the lock buys nothing: only the pointer load is protected, and the publisher's next run
-may have freed the object before you are done with it.
-
-The hash handshake does not close that window. It establishes that the publisher has
-*finished* a run matching your upstream state; it does not stop the next slider move
-from starting another one that frees and replaces the object while you are still reading
-it. A widget callback that resets the published state can free it too. This is
-[Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid)
-wearing an inter-pipe costume: hold the lock through the last use, copy the data rather
-than the pointer, or transfer ownership so the publisher cannot free it. Pick one of the
-three before you publish an allocation.
+Drago stores a scalar on its piece. Haze removal keeps a small result
+whose key also includes the relevant algorithm settings. Color
+reconstruction builds a temporary bilateral grid and releases it after
+slicing. None of these operations transfers processing state through
+a widget. The separate [preview observations](computation.md#render-completion)
+are for the GUI to consume after a frame is accepted.
 
 ## The Lock Is Recursive
 
@@ -542,9 +440,7 @@ section before it waits or takes another mutex therefore does not release the lo
 you call it inside your own section: it still runs with `gui_lock` held.
 
 So recursion does not make it safe to wait for another thread while holding the lock, or
-to take another mutex in the wrong order. In particular, call
-`dt_dev_sync_pixelpipe_hash()` only after leaving your section, as described in
-[Passing Values Between Pipes Through `gui_data`](#passing-values-between-pipes-through-gui_data).
+to take another mutex in the wrong order.
 Keep sections short: while you hold the lock, other threads can neither publish nor read
 shared state.
 
@@ -568,11 +464,7 @@ dev->history_mutex  ->  pipe->busy_mutex  ->  gui_lock     commit_params(), node
                         pipe->busy_mutex  ->  gui_lock     process(), pipe run
 ```
 
-The two lines are two paths, not one order between `history_mutex` and `busy_mutex`.
-`process()` may take `history_mutex` under `busy_mutex` too: in the publishing snippet
-in [Passing Values Between Pipes Through `gui_data`](#passing-values-between-pipes-through-gui_data),
-`dt_dev_hash_plus()` takes and releases it before the snippet enters the section, and
-`src/iop/levels.c` does the same. What every path agrees on is where `gui_lock` goes.
+These are two paths. What they have in common is that `gui_lock` is taken last.
 
 So nothing may block on them the other way round. Holding `gui_lock` across a call that
 blocks on `history_mutex` or on a pipe's `busy_mutex` is an AB-BA inversion: your thread
@@ -591,8 +483,6 @@ take `history_mutex` (all in `src/develop/develop.c`):
 
 - `dt_dev_distort_transform_plus()` and `dt_dev_distort_backtransform_plus()`, the usual
   way to map a cursor position onto a buffer pixel;
-- `dt_dev_hash_plus()`, and through it `dt_dev_sync_pixelpipe_hash()`, whose own note is
-  in [Passing Values Between Pipes Through `gui_data`](#passing-values-between-pipes-through-gui_data);
 - `dt_dev_add_history_item()` and `dt_dev_add_masks_history_item()`.
 
 ```c
@@ -1090,7 +980,6 @@ Each row is one WRONG line and the section that explains it.
 | Entering the critical section without checking that the GUI exists | `dt_iop_gui_enter_critical_section(self);` in `commit_params()`, unguarded | [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params) |
 | No critical section in a widget callback either, when the pipe reads the field | `g->cache_valid = FALSE;` in a slider callback | [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback) |
 | Treating a reprocess request as a barrier | `dt_dev_reprocess_center(self->dev, self->iop_order);` after writing a shared field | [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback) |
-| Waiting for a pipe hash while holding `gui_lock` | `dt_dev_sync_pixelpipe_hash(..., &self->gui_lock, &g->hash);` between enter and leave | [Passing Values Between Pipes Through `gui_data`](#passing-values-between-pipes-through-gui_data) |
 | Holding `gui_lock` across a call that takes `history_mutex` or a pipe's `busy_mutex` | `g->exposure = _value_at_cursor(self);` between enter and leave, where the helper backtransforms the cursor | [`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock) |
 | Locking the pointer load and not the pointee | `my_cache_t *c = g->cache;` under the lock, `use_cache(c);` after it | [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid) |
 | Storing into or resizing the same preview buffer from its fill or resize callback | `dt_preview_data_resize(&g->pd, ...);` inside the callback handed to `dt_preview_data_store()` | [The Framework Service for Per-Pixel Readouts](#the-framework-service-for-per-pixel-readouts) |
