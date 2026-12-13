@@ -358,7 +358,7 @@ static float _calc_refavg(read_only image2d_t in,
                           int col,
                           int maxrow,
                           int maxcol,
-                          global const float *correction)
+                          const float4 correction)
 {
   float mean[3] = { 0.0f, 0.0f, 0.0f };
   int cnt[3]  = { 0, 0, 0 };
@@ -391,7 +391,7 @@ kernel void highlights_initmask(read_only image2d_t in,
                                 const int iheight,
                                 const unsigned int filters,
                                 global const unsigned char (*const xtrans)[6],
-                                global const float *clips)
+                                const float4 clips)
 {
   const int mcol = get_global_id(0);
   const int mrow = get_global_id(1);
@@ -399,23 +399,16 @@ kernel void highlights_initmask(read_only image2d_t in,
   if(mcol >= mwidth || mrow >= mheight)
     return;
 
-  int mdx = mad24(mrow, mwidth, mcol);
+  const int mdx = mad24(mrow, mwidth, mcol);
+  const int rowend = mrow == mheight - 1 ? iheight : 3 * (mrow + 1);
+  const int colend = mcol == mwidth - 1 ? iwidth : 3 * (mcol + 1);
   char mbuff[3] = { 0, 0, 0 };
-  int irow = 3*mrow;
-  int icol = 3*mcol;
-
-  for(int y = irow; y < irow + 3; y++)
-  {
-    for(int x = icol; x < icol + 3; x++)
+  for(int y = 3 * mrow; y < rowend; y++)
+    for(int x = 3 * mcol; x < colend; x++)
     {
-      if(y < iheight && x < iwidth)
-      {
-        int color = fcol(y, x, filters, xtrans);
-        float val = Areadsingle(in, x, y);
-        mbuff[color] += (val >= clips[color]) ? 1 : 0;
-      }
+      const int c = fcol(y, x, filters, xtrans);
+      mbuff[c] |= Areadsingle(in, x, y) >= clips[c];
     }
-  }
 
   for(int c = 0; c < 3; c++)
     inmask[c*msize + mdx] = mbuff[c] ? 1 : 0;
@@ -470,9 +463,9 @@ kernel void highlights_opposed(read_only image2d_t in,
                                const int dy,
                                const unsigned int filters,
                                global const unsigned char (*const xtrans)[6],
-                               global const float *clips,
-                               global const float *chroma,
-                               global const float *correction)
+                               const float4 clips,
+                               const float4 chroma,
+                               const float4 correction)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
@@ -564,117 +557,6 @@ kernel void highlights_opposed_linear(read_only image2d_t in,
     oval[c] = inval[c] >= clip[c] ? fmax(inval[c], _calc_linear_refavg(pixel, c) + chr[c]) : inval[c];
 
   write_imagef(out, (int2)(x, y), (float4)(oval[0], oval[1], oval[2], pixel.w));
-}
-
-// the chrominance sums of highlights_chroma_sums(_linear) for one work group:
-// sums[0..lsz-1] hold the per item sums, sums[lsz..2*lsz-1] the counts with
-// the number of clipped values in .w. The host adds the groups up in double,
-// so the float sums here never cover more than one work group
-static void _chroma_sums_reduce(local float4 *sums,
-                                const float4 sum,
-                                const float4 cnt,
-                                global float4 *accu)
-{
-  const int l = mad24((int)get_local_id(1), (int)get_local_size(0), (int)get_local_id(0));
-  const int lsz = mul24((int)get_local_size(0), (int)get_local_size(1));
-
-  sums[l] = sum;
-  sums[lsz + l] = cnt;
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  for(int offset = lsz / 2; offset > 0; offset = offset / 2)
-  {
-    if(l < offset)
-    {
-      sums[l] += sums[l + offset];
-      sums[lsz + l] += sums[lsz + l + offset];
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-
-  if(l == 0)
-  {
-    const int group = mad24((int)get_group_id(1), (int)get_num_groups(0), (int)get_group_id(0));
-    accu[2 * group] = sums[0];
-    accu[2 * group + 1] = sums[lsz];
-  }
-}
-
-static float4 _channel_value(const int color, const float val)
-{
-  return (float4)(color == 0 ? val : 0.0f, color == 1 ? val : 0.0f, color == 2 ? val : 0.0f, 0.0f);
-}
-
-// the unclipped photosites close to clipped ones, as in process_opposed()
-kernel void highlights_chroma_sums(read_only image2d_t in,
-                                   global const char *mask,
-                                   const int msize,
-                                   const int mwidth,
-                                   const int mheight,
-                                   const int iwidth,
-                                   const int iheight,
-                                   const unsigned int filters,
-                                   global const unsigned char (*const xtrans)[6],
-                                   global const float *clips,
-                                   global const float *correction,
-                                   global float4 *accu,
-                                   local float4 *sums)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  float4 sum = 0.0f;
-  float4 cnt = 0.0f;
-  if(x < iwidth && y < iheight)
-  {
-    const int color = fcol(y, x, filters, xtrans);
-    const float inval = Areadsingle(in, x, y);
-    const int mdx = mad24(clamp(y / 3, 0, mheight - 1), mwidth, clamp(x / 3, 0, mwidth - 1));
-    if(inval < clips[color] && inval > 0.2f * clips[color] && mask[color * msize + mdx])
-    {
-      sum = _channel_value(color, inval - _calc_refavg(in, xtrans, filters, y, x, iheight, iwidth, correction));
-      cnt = _channel_value(color, 1.0f);
-    }
-    cnt.w = inval >= clips[color] ? 1.0f : 0.0f;
-  }
-  _chroma_sums_reduce(sums, sum, cnt, accu);
-}
-
-// as in _process_linear_opposed(), which leaves out a 3 pixel border
-kernel void highlights_chroma_sums_linear(read_only image2d_t in,
-                                          global const char *mask,
-                                          const int msize,
-                                          const int mwidth,
-                                          const int mheight,
-                                          const int width,
-                                          const int height,
-                                          const float4 clips,
-                                          global float4 *accu,
-                                          local float4 *sums)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  float4 sum = 0.0f;
-  float4 cnt = 0.0f;
-  if(x < width && y < height)
-  {
-    const float4 pixel = Areadpixel(in, x, y);
-    const float clip[3] = { clips.x, clips.y, clips.z };
-    const float inval[3] = { pixel.x, pixel.y, pixel.z };
-    const int mdx = mad24(clamp(y / 3, 0, mheight - 1), mwidth, clamp(x / 3, 0, mwidth - 1));
-    const bool inner = x >= 3 && y >= 3 && x < width - 3 && y < height - 3;
-    for(int c = 0; c < 3; c++)
-    {
-      if(inner && inval[c] > 0.2f * clip[c] && inval[c] < clip[c] && mask[c * msize + mdx])
-      {
-        sum += _channel_value(c, inval[c] - _calc_linear_refavg(pixel, c));
-        cnt += _channel_value(c, 1.0f);
-      }
-      cnt.w += inval[c] >= clip[c] ? 1.0f : 0.0f;
-    }
-  }
-  _chroma_sums_reduce(sums, sum, cnt, accu);
 }
 
 #define SQRT3 1.7320508075688772935274463415058723669f
