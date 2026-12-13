@@ -37,23 +37,17 @@ typedef enum dt_lib_colorpicker_statistic_t
 
 typedef dt_aligned_pixel_t lib_colorpicker_stats[DT_PICK_N];
 
-/** The struct for primary and live color picker samples */
-typedef struct dt_colorpicker_sample_t
+typedef struct dt_picker_selection_t
 {
-  /** The sample area or point */
-  // For the primary sample, these are the current sample area,
-  // whether from colorpicker lib or an iop. They are used for showing
-  // the sample in the center view, and sampling in the pixelpipe.
-  dt_pickerpoint_t point;
-  dt_pickerbox_t box;
+  uint64_t id;
+  dt_pickerbox_t coordinates; // only the active point or rectangle
   dt_lib_colorpicker_size_t size;
   gboolean denoise;
   gboolean pick_output;
-  // NOTE: only applies to live samples
-  gboolean locked;
-  gboolean copied;
+} dt_picker_selection_t;
 
-  /** The actual picked colors */
+typedef struct dt_picker_result_t
+{
   // picked color in display profile, as picked from preview pixelpipe
   lib_colorpicker_stats display;
   // picked color converted to the profile the scopes show
@@ -66,6 +60,25 @@ typedef struct dt_colorpicker_sample_t
   gboolean has_ink;
   // picked color converted display profile -> Lab
   lib_colorpicker_stats lab;
+} dt_picker_result_t;
+
+/** The struct for primary and live color picker samples */
+typedef struct dt_colorpicker_sample_t
+{
+  uint64_t id; // zero for the primary sample
+  // For the primary sample, these are the current sample area,
+  // whether from colorpicker lib or an iop. They are used for showing
+  // the sample in the center view, and sampling in the pixelpipe.
+  dt_pickerpoint_t point;
+  dt_pickerbox_t box;
+  dt_lib_colorpicker_size_t size;
+  gboolean denoise;
+  gboolean pick_output;
+  // NOTE: only applies to live samples
+  gboolean locked;
+  gboolean copied;
+
+  dt_picker_result_t result;
   // in scope profile with current statistic
   int label_rgb[4];
   // in display profile with current statistic

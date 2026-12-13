@@ -42,7 +42,7 @@ void dt_color_picker_transform_box(dt_develop_t *dev,
                                    gboolean scale);
 gboolean dt_color_picker_box(dt_iop_module_t *module,
                              const dt_iop_roi_t *roi,
-                             const dt_colorpicker_sample_t *const sample,
+                             const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,
                              int *box);
 void dt_color_picker_helper(const struct dt_iop_buffer_dsc_t *dsc,
@@ -59,7 +59,8 @@ gboolean dt_color_picker_rgb_stats(const struct dt_iop_buffer_dsc_t *dsc,
                                    const float *const input,
                                    const dt_iop_roi_t *roi_in,
                                    const int *const box,
-                                   dt_colorpicker_sample_t *sample,
+                                   const gboolean denoise,
+                                   dt_picker_result_t *sample,
                                    const dt_iop_order_iccprofile_info_t *const display_profile,
                                    const dt_iop_order_iccprofile_info_t *const scope_profile);
 

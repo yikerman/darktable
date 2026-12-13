@@ -109,7 +109,7 @@ static dt_hash_t _plan(render_t *r, const char *filename)
   g_strlcpy(params.file, filename, sizeof(params.file));
   commit_params(&module, (dt_iop_params_t *)&params, &r->pipe, &r->piece);
   r->piece.hash = dt_hash(DT_INITHASH, &params, sizeof(params));
-  dt_dev_pixelpipe_plan(&r->pipe, &dev);
+  dt_dev_pixelpipe_plan(&r->pipe, &dev, NULL);
   return r->piece.plan.output;
 }
 
@@ -138,10 +138,10 @@ static void _channels(void **state)
   dt_iop_rasterfile_params_t p = live;
   p.mode = DT_RASTERFILE_MODE_RED;
   commit_params(&module, (dt_iop_params_t *)&p, &preview.pipe, &preview.piece);
-  dt_dev_pixelpipe_plan(&preview.pipe, &dev);
+  dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
   p.mode = DT_RASTERFILE_MODE_GREEN;
   commit_params(&module, (dt_iop_params_t *)&p, &export_render.pipe, &export_render.piece);
-  dt_dev_pixelpipe_plan(&export_render.pipe, &dev);
+  dt_dev_pixelpipe_plan(&export_render.pipe, &dev, NULL);
   float *red = _get_rasterfile_mask(&preview.piece, &roi, &roi);
   float *green = _get_rasterfile_mask(&export_render.piece, &roi, &roi);
   assert_non_null(red);
@@ -158,16 +158,16 @@ static void _replacement(void **state)
   const dt_hash_t prefix = preview.piece.plan.input;
   assert_int_equal(_plan(&export_render, "a.pfm"), first);
   assert_int_equal(g_rename(file_b, file_a), 0);
-  dt_dev_pixelpipe_plan(&preview.pipe, &dev);
+  dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
   assert_int_equal(preview.piece.plan.input, prefix);
   assert_int_not_equal(preview.piece.plan.output, first);
   _expect_mask(&preview, .75f);
   _expect_mask(&export_render, .25f);
   assert_int_equal(g_remove(file_a), 0);
-  dt_dev_pixelpipe_plan(&preview.pipe, &dev);
+  dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
   assert_null(_get_rasterfile_mask(&preview.piece, &roi, &roi));
   _write_mask(file_a, .25f);
-  dt_dev_pixelpipe_plan(&preview.pipe, &dev);
+  dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
   assert_int_equal(preview.piece.plan.output, first);
   _expect_mask(&preview, .25f);
 }

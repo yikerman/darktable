@@ -26,6 +26,7 @@
 #include "gui/draw.h"
 #include "scopes.h"
 
+#define WAVEFORM_TONES 160
 #define BLACK_POINT_REGION (2.0/9.0)
 
 typedef enum dt_wave_orient_t
@@ -42,8 +43,6 @@ static const gchar *dt_wave_orient_names[DT_WAVE_ORIENT_N] =
 
 typedef struct dt_scopes_wave_t
 {
-  uint8_t *waveform_img[3];           // image per RGB channel
-  int waveform_bins, waveform_tones, waveform_max_bins;
   GtkWidget *orient_button;           // GtkButton -- horizontal or vertical
   // state set by buttons
   dt_wave_orient_t orient;
@@ -55,12 +54,10 @@ const char* _wave_name(const dt_scopes_mode_t *const self)
   return N_("waveform");
 }
 
-static void _wave_process(dt_scopes_mode_t *const self,
-                          const float *const input,
-                          dt_histogram_roi_t *const roi,
+static void _wave_process(dt_scope_result_t *result, const float *input,
+                          const dt_histogram_roi_t *roi,
                           const dt_iop_order_iccprofile_info_t *vs_prof)
 {
-  dt_scopes_wave_t *const d = self->data;
   // FIXME: for point sample, calculate whole graph and the point
   // sample values, draw these on top of a dimmer graph
   const int sample_width = MAX(1, roi->width - roi->crop_right - roi->crop_x);
@@ -72,13 +69,13 @@ static void _wave_process(dt_scopes_mode_t *const self,
   // orientation, bin_width will generally be 4, for "portrait" it
   // will generally be 3. Note that waveform_bins varies, depending on
   // preview image width and # of bins.
-  const dt_wave_orient_t orient = d->orient;
+  const dt_wave_orient_t orient = result->request.orient;
   const int to_bin = orient == DT_WAVE_ORIENT_HORI ? sample_width : sample_height;
-  const size_t samples_per_bin = ceilf(to_bin / (float)d->waveform_max_bins);
+  const size_t samples_per_bin = ceilf(to_bin / (float)result->request.max_bins);
   const size_t num_bins = ceilf(to_bin / (float)samples_per_bin);
-  d->waveform_bins = num_bins;
-  const size_t num_tones = d->waveform_tones;
-  const float top = self->scopes->hdr_active ? 1.0f : 8.0f / 9.0f;
+  result->waveform_bins = num_bins;
+  const size_t num_tones = WAVEFORM_TONES;
+  const float top = result->hdr_active ? 1.0f : 8.0f / 9.0f;
 
   // Note that, with current constants, the input buffer is from the
   // preview pixelpipe and should be <= 1440x900x4. The output buffer
@@ -111,10 +108,7 @@ static void _wave_process(dt_scopes_mode_t *const self,
     }
   }
 
-  // shortcut to change from linear to display gamma -- borrow hybrid log-gamma LUT
-  const dt_iop_order_iccprofile_info_t *const profile =
-    dt_ioppr_add_profile_info_to_list(darktable.develop, DT_COLORSPACE_HLG_REC2020,
-                                      "", DT_INTENT_PERCEPTUAL);
+  const dt_iop_order_iccprofile_info_t *const profile = result->request.transfer;
   // lut for all three channels should be the same
   const float *const restrict lut =
     DT_IS_ALIGNED((const float *const restrict)profile->lut_out[0]);
@@ -122,6 +116,10 @@ static void _wave_process(dt_scopes_mode_t *const self,
   const size_t wf_img_stride = cairo_format_stride_for_width
     (CAIRO_FORMAT_A8,
      orient == DT_WAVE_ORIENT_HORI ? num_bins : num_tones);
+
+  const size_t rows = orient == DT_WAVE_ORIENT_HORI ? num_tones : num_bins;
+  for(int c = 0; c < 3; c++)
+    result->waveform_img[c] = dt_alloc_align_uint8(wf_img_stride * rows);
 
   // Every bin_width x height portion of the image is being described
   // in a 1 pixel x waveform_tones portion of the histogram.
@@ -142,7 +140,7 @@ static void _wave_process(dt_scopes_mode_t *const self,
       for(size_t tone = 0; tone < num_tones; tone++)
       {
         uint8_t *const restrict wf_img =
-          DT_IS_ALIGNED((uint8_t *const restrict)d->waveform_img[ch]);
+          DT_IS_ALIGNED((uint8_t *const restrict)result->waveform_img[ch]);
         uint32_t acc = 0;
         for(size_t n = 0; n < nthreads; n++)
         {
@@ -158,11 +156,14 @@ static void _wave_process(dt_scopes_mode_t *const self,
       }
 
   dt_free_align(partial_binned);
+}
 
-  // waveform and rgb parade share underlying data, so updates to one update both
-  self->scopes->modes[DT_SCOPES_MODE_WAVEFORM].update_counter =
-    self->scopes->modes[DT_SCOPES_MODE_PARADE].update_counter =
-      self->scopes->update_counter;
+static void _wave_capture(const dt_scopes_mode_t *self, dt_scope_request_t *request)
+{
+  const dt_scopes_wave_t *const d = self->data;
+  request->waveform = _wave_process;
+  request->orient = d->orient;
+  request->max_bins = darktable.mipmap_cache->max_width[DT_MIPMAP_F] / 2;
 }
 
 static void _wave_draw_grid(const dt_scopes_mode_t *const self,
@@ -171,9 +172,9 @@ static void _wave_draw_grid(const dt_scopes_mode_t *const self,
                             const int height)
 {
   const dt_scopes_wave_t *const d = self->data;
-  if(self->scopes->hdr_active)
+  if(self->scopes->result.hdr_active)
     lib_histogram_draw_hdr_grid(cr, width, height, d->orient == DT_WAVE_ORIENT_HORI,
-                                self->scopes->hdr_active);
+                                self->scopes->result.hdr_active);
   else
     dt_draw_waveform_lines(cr, 0, 0, width, height,
                            d->orient == DT_WAVE_ORIENT_HORI);
@@ -216,17 +217,15 @@ static void _wave_draw(const dt_scopes_mode_t *const self,
                        const scopes_channels_t channels)
 {
   const dt_scopes_wave_t *const d = self->data;
-
-  // FIXME: need this if we have a working update counter?
-  if(!d->waveform_bins) return;
+  const dt_scope_result_t *const result = &self->scopes->result;
 
   // composite before scaling to screen dimensions, as scaling each
   // layer on draw causes a >2x slowdown
   const double alpha_chroma = 0.75, desat_over = 0.75, alpha_over = 0.35;
   const int img_width = d->orient == DT_WAVE_ORIENT_HORI
-    ? d->waveform_bins : d->waveform_tones;
+    ? result->waveform_bins : WAVEFORM_TONES;
   const int img_height = d->orient == DT_WAVE_ORIENT_HORI
-    ? d->waveform_tones : d->waveform_bins;
+    ? WAVEFORM_TONES : result->waveform_bins;
   const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
   cairo_surface_t *cs[3] = { NULL, NULL, NULL };
   cairo_surface_t *cst = cairo_image_surface_create
@@ -237,7 +236,7 @@ static void _wave_draw(const dt_scopes_mode_t *const self,
   for(int ch = 0; ch < 3; ch++)
     if(channels[ch])
     {
-      cs[ch] = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
+      cs[ch] = cairo_image_surface_create_for_data(result->waveform_img[ch], CAIRO_FORMAT_A8,
                                                    img_width, img_height, img_stride);
       cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
       cairo_mask_surface(crt, cs[ch], 0., 0.);
@@ -297,13 +296,6 @@ static dt_scopes_highlight_t _wave_get_highlight(const dt_scopes_mode_t *const s
     return DT_SCOPES_HIGHLIGHT_EXPOSURE;
 }
 
-static void _wave_clear(dt_scopes_mode_t *const self)
-{
-  // FIXME: make sure this is actually called appropriately in histogram.c
-  dt_scopes_wave_t *const d = self->data;
-  d->waveform_bins = 0;
-}
-
 static void _wave_update_buttons(const dt_scopes_mode_t *const self)
 {
   dt_scopes_wave_t *d = self->data;
@@ -346,47 +338,6 @@ static void _wave_gui_init(dt_scopes_mode_t *const self,
   for(dt_wave_orient_t i=0; i<DT_WAVE_ORIENT_N; i++)
     if(g_strcmp0(str, dt_wave_orient_names[i]) == 0)
       d->orient = i;
-
-  // Waveform buffer doesn't need to be coupled with the scopes
-  // widget size. The waveform is almost always scaled when
-  // drawn. Choose buffer dimensions which produces workable detail,
-  // don't use too much CPU/memory, and allow reasonable gradations
-  // of tone.
-
-  // Don't use absurd amounts of memory, exceed width of DT_MIPMAP_F
-  // (which will be darktable.mipmap_cache->max_width[DT_MIPMAP_F]*2
-  // for mosaiced images), nor make it too slow to calculate
-  // (regardless of ppd). Try to get enough detail for a (default)
-  // 350px panel, possibly 2x that on hidpi.  The actual buffer
-  // width will vary with integral binning of image.
-  //
-  // FIXME: increasing waveform_max_bins increases processing speed
-  // less than increasing waveform_tones -- tune these better?
-  d->waveform_max_bins = darktable.mipmap_cache->max_width[DT_MIPMAP_F]/2;
-  // initially no waveform to draw
-  d->waveform_bins = 0;
-  // Should be at least 100 (approx. # of tones the eye can see) and
-  // multiple of 16 (for optimization), larger #'s will make a more
-  // detailed scope display at cost of a bit of CPU/memory.
-  // 175 rows is the default histogram widget height. It's OK if the
-  // widget height changes from this, as the width will almost always
-  // be scaled. 175 rows is reasonable CPU usage and represents plenty
-  // of tonal gradation. 256 would match the # of bins in a regular
-  // histogram.
-  d->waveform_tones = 160;
-  // FIXME: combine waveform_8bit and vectorscope_graph, as only ever
-  // use one or the other
-  //
-  // FIXME: keep alignment instead via single alloc via
-  // dt_alloc_perthread()?
-  const size_t bytes_hori =
-    d->waveform_tones
-    * cairo_format_stride_for_width(CAIRO_FORMAT_A8, d->waveform_max_bins);
-  const size_t bytes_vert =
-    d->waveform_max_bins
-    * cairo_format_stride_for_width(CAIRO_FORMAT_A8, d->waveform_tones);
-  for(int ch=0; ch<3; ch++)
-    d->waveform_img[ch] = dt_alloc_align_uint8(MAX(bytes_hori, bytes_vert));
 }
 
 static void _wave_orient_clicked(GtkWidget *button, dt_scopes_mode_t *const self)
@@ -395,7 +346,6 @@ static void _wave_orient_clicked(GtkWidget *button, dt_scopes_mode_t *const self
   d->orient = (d->orient + 1) % DT_WAVE_ORIENT_N;
   dt_conf_set_string("plugins/darkroom/histogram/orient",
                      dt_wave_orient_names[d->orient]);
-  d->waveform_bins = 0;
   _wave_update_buttons(self);
   dt_scopes_reprocess();
 }
@@ -418,10 +368,6 @@ static void _wave_add_options(dt_scopes_mode_t *const self,
 
 static void _wave_gui_cleanup(dt_scopes_mode_t *const self)
 {
-  dt_scopes_wave_t *d = self->data;
-  for(int ch=0; ch<3; ch++)
-    dt_free_align(d->waveform_img[ch]);
-
   dt_free_align(self->data);
   self->data = NULL;
 }
@@ -429,8 +375,7 @@ static void _wave_gui_cleanup(dt_scopes_mode_t *const self)
 // The function table for waveform mode. This must be public, i.e. no "static" keyword.
 const dt_scopes_functions_t dt_scopes_functions_waveform = {
   .name = _wave_name,
-  .process = _wave_process,
-  .clear = _wave_clear,
+  .capture = _wave_capture,
   .draw_bkgd = lib_histogram_draw_bkgd,
   .draw_grid = _wave_draw_grid,
   .draw_highlight = _wave_draw_highlight,
@@ -460,16 +405,14 @@ static void _parade_draw(const dt_scopes_mode_t *const self,
                          const int height)
 {
   const dt_scopes_wave_t *const d = self->data;
-
-  // FIXME: need this if we have a working update counter?
-  if(!d->waveform_bins) return;
+  const dt_scope_result_t *const result = &self->scopes->result;
 
   // same composite-to-temp optimization as in waveform code above
   const double alpha_chroma = 0.85, desat_over = 0.85, alpha_over = 0.65;
   const int img_width = d->orient == DT_WAVE_ORIENT_HORI
-    ? d->waveform_bins : d->waveform_tones;
+    ? result->waveform_bins : WAVEFORM_TONES;
   const int img_height = d->orient == DT_WAVE_ORIENT_HORI
-    ? d->waveform_tones : d->waveform_bins;
+    ? WAVEFORM_TONES : result->waveform_bins;
   const size_t img_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, img_width);
   cairo_surface_t *cst =
     cairo_image_surface_create(CAIRO_FORMAT_ARGB32, img_width, img_height);
@@ -485,7 +428,7 @@ static void _parade_draw(const dt_scopes_mode_t *const self,
   for(int ch = 0; ch < 3; ch++)
   {
     cairo_surface_t *cs
-      = cairo_image_surface_create_for_data(d->waveform_img[ch], CAIRO_FORMAT_A8,
+      = cairo_image_surface_create_for_data(result->waveform_img[ch], CAIRO_FORMAT_A8,
                                             img_width, img_height, img_stride);
     cairo_set_source_rgba(crt, ch==0 ? 1.:0., ch==1 ? 1.:0., ch==2 ? 1.:0., alpha_chroma);
     cairo_set_operator(crt, CAIRO_OPERATOR_ADD);
@@ -541,8 +484,7 @@ static void _parade_gui_cleanup(dt_scopes_mode_t *const self)
 // FIXME: should rgb parade just be an option button for waveform?
 const dt_scopes_functions_t dt_scopes_functions_parade = {
   .name = _parade_name,
-  .process = _wave_process,
-  .clear = _wave_clear,
+  .capture = _wave_capture,
   .draw_bkgd = lib_histogram_draw_bkgd,
   .draw_grid = _wave_draw_grid,
   .draw_highlight = _wave_draw_highlight,

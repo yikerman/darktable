@@ -35,6 +35,7 @@
 #include "imageio/imageio_common.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
+#include "libs/scopes.h"
 #include "gui/color_picker_proxy.h"
 #include "imageio/imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
 
@@ -290,6 +291,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->cache_obsolete_order = INT_MAX;
   pipe->backbuf = NULL;
   pipe->frame = NULL;
+  pipe->measurements = NULL;
   pipe->observations = NULL;
   pipe->output_imgid = NO_IMGID;
 
@@ -431,6 +433,7 @@ void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe,
       dt_dev_pixelpipe_shutdown_to_str(expected));
 }
 
+static void _release_measurements(struct dt_dev_measurements_t *request);
 static void _discard_observations(struct dt_dev_observations_t *obs);
 
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
@@ -443,6 +446,7 @@ void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
   pipe->bcache_size = 0;
   _free_distort_bufs(pipe);
 
+  _release_measurements(pipe->measurements);
   _discard_observations(pipe->observations);
   dt_frame_unref(pipe->frame);
   pipe->frame = NULL;
@@ -1141,16 +1145,95 @@ typedef struct dt_module_histogram_t
   uint32_t *bins;
 } dt_module_histogram_t;
 
+typedef struct dt_dev_measurements_t
+{
+  dt_atomic_int refs;
+  const dt_iop_color_picker_t *picker; // identity only
+  dt_iop_module_t *module;
+  dt_iop_colorspace_type_t cst;
+  gboolean restricted;
+  dt_scope_request_t scope;
+  unsigned int count;
+  dt_picker_selection_t samples[];
+} dt_dev_measurements_t;
+
 typedef struct dt_dev_observations_t
 {
+  dt_dev_measurements_t *request;
   GSList *histograms;
-  const dt_iop_color_picker_t *picker;
-  dt_iop_module_t *module;
-  dt_colorpicker_sample_t sample;
-  dt_iop_colorspace_type_t cst;
+  dt_picker_result_t *colors;
+  dt_scope_result_t scope;
   lib_colorpicker_stats input, output;
   gboolean picked;
 } dt_dev_observations_t;
+
+static void _release_measurements(dt_dev_measurements_t *request)
+{
+  if(!request || dt_atomic_sub_int(&request->refs, 1) != 1) return;
+  g_clear_pointer(&request->scope.background, g_bytes_unref);
+  g_free(request);
+}
+
+static dt_picker_selection_t _selection(const dt_colorpicker_sample_t *sample)
+{
+  dt_picker_selection_t selection = {
+    .id = sample->id, .size = sample->size, .denoise = sample->denoise, .pick_output = sample->pick_output
+  };
+  if(sample->size == DT_LIB_COLORPICKER_SIZE_POINT)
+    memcpy(selection.coordinates, sample->point, sizeof(sample->point));
+  else
+    memcpy(selection.coordinates, sample->box, sizeof(sample->box));
+  return selection;
+}
+
+static gboolean _restricted(const dt_iop_color_picker_t *picker)
+{
+  return picker && !picker->module && darktable.lib->proxy.colorpicker.restrict_histogram;
+}
+
+// GTK owns the list and widgets. A restart can reuse this request even
+// after a sample has been removed or a new job has been queued
+void dt_dev_pixelpipe_capture_observations(dt_develop_t *dev)
+{
+  GSList *const live = darktable.lib->proxy.colorpicker.live_samples;
+  const unsigned int capacity = 1 + g_slist_length(live);
+  dt_dev_measurements_t *const request =
+    g_malloc0(sizeof(*request) + capacity * sizeof(dt_picker_selection_t));
+  dt_atomic_set_int(&request->refs, 1);
+  if(dt_iop_color_picker_is_visible(dev))
+  {
+    request->picker = darktable.lib->proxy.colorpicker.picker_proxy;
+    request->module = request->picker->module;
+    request->cst = dt_iop_color_picker_get_active_cst(request->module);
+    request->restricted = _restricted(request->picker);
+    request->samples[request->count++] = _selection(darktable.lib->proxy.colorpicker.primary_sample);
+  }
+  for(const GSList *l = live; l; l = l->next)
+  {
+    const dt_colorpicker_sample_t *const sample = l->data;
+    if(!sample->locked) request->samples[request->count++] = _selection(sample);
+  }
+
+  darktable.lib->proxy.histogram.capture(darktable.lib->proxy.histogram.module, &request->scope);
+  dt_dev_pixelpipe_t *const pipe = dev->preview_pipe;
+  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+  dt_dev_measurements_t *const previous = pipe->measurements;
+  pipe->measurements = request;
+  dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+  _release_measurements(previous);
+}
+
+static dt_dev_observations_t *_begin_observations(dt_dev_pixelpipe_t *pipe)
+{
+  dt_dev_observations_t *const obs = dt_calloc1_align_type(dt_dev_observations_t);
+  dt_pthread_mutex_lock(&pipe->backbuf_mutex);
+  obs->request = pipe->measurements;
+  dt_atomic_incr_int(&obs->request->refs);
+  dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
+  if(obs->request->count)
+    obs->colors = dt_calloc_align_type(dt_picker_result_t, obs->request->count);
+  return obs;
+}
 
 static void _free_histogram(gpointer data)
 {
@@ -1162,6 +1245,9 @@ static void _free_histogram(gpointer data)
 static void _discard_observations(dt_dev_observations_t *obs)
 {
   if(!obs) return;
+  _release_measurements(obs->request);
+  dt_free_align(obs->colors);
+  dt_scope_result_clear(&obs->scope);
   g_slist_free_full(obs->histograms, _free_histogram);
   dt_free_align(obs);
 }
@@ -1185,20 +1271,50 @@ static void _save_histogram(dt_dev_observations_t *obs, const dt_dev_pixelpipe_i
   obs->histograms = g_slist_prepend(obs->histograms, h);
 }
 
-static gboolean _same_picker(const dt_dev_observations_t *obs, const dt_develop_t *dev)
+static gboolean _same_selection(const dt_picker_selection_t *selection,
+                                const dt_colorpicker_sample_t *sample)
 {
-  if(!obs->picked) return FALSE;
-  const dt_iop_color_picker_t *const picker = darktable.lib->proxy.colorpicker.picker_proxy;
-  const dt_colorpicker_sample_t *const sample = darktable.lib->proxy.colorpicker.primary_sample;
-  if(!picker || picker != obs->picker || picker->module != obs->module
-     || dev->gui_module != obs->module || !obs->module->enabled
-     || obs->module->request_color_pick == DT_REQUEST_COLORPICK_OFF
-     || picker->picker_cst != obs->cst || sample->size != obs->sample.size
-     || sample->denoise != obs->sample.denoise || sample->pick_output != obs->sample.pick_output)
-    return FALSE;
-  return sample->size == DT_LIB_COLORPICKER_SIZE_POINT
-    ? !memcmp(sample->point, obs->sample.point, sizeof(sample->point))
-    : !memcmp(sample->box, obs->sample.box, sizeof(sample->box));
+  const dt_picker_selection_t current = _selection(sample);
+  return current.id == selection->id && current.size == selection->size
+    && current.denoise == selection->denoise && current.pick_output == selection->pick_output
+    && !memcmp(current.coordinates, selection->coordinates, sizeof(current.coordinates));
+}
+
+static gboolean _apply_samples(dt_dev_observations_t *obs, dt_develop_t *dev)
+{
+  const dt_dev_measurements_t *const request = obs->request;
+  const dt_iop_color_picker_t *const picker = dt_iop_color_picker_is_visible(dev)
+    ? darktable.lib->proxy.colorpicker.picker_proxy : NULL;
+  dt_colorpicker_sample_t *const primary = darktable.lib->proxy.colorpicker.primary_sample;
+  const gboolean match = picker && picker == request->picker && picker->module == request->module
+    && picker->picker_cst == request->cst && _same_selection(request->samples, primary);
+  if(match && obs->colors[0].scope_profile) primary->result = obs->colors[0];
+
+  // live samples are appended in id order. Removal, locking and address
+  // reuse must never redirect an earlier measurement to another sample
+  gboolean refresh = picker && !match;
+  unsigned int i = request->picker ? 1 : 0;
+  for(const GSList *l = darktable.lib->proxy.colorpicker.live_samples; l; l = l->next)
+  {
+    dt_colorpicker_sample_t *const sample = l->data;
+    if(sample->locked) continue;
+    while(i < request->count && request->samples[i].id < sample->id) i++;
+    if(i == request->count || !_same_selection(&request->samples[i], sample))
+      refresh = TRUE;
+    else if(obs->colors[i].scope_profile)
+      sample->result = obs->colors[i];
+  }
+
+  if(request->restricted != _restricted(picker) || (request->restricted && !match)
+     || !darktable.lib->proxy.histogram.publish(darktable.lib->proxy.histogram.module, &obs->scope))
+    refresh = TRUE;
+  // a worker may have restarted before GTK queued the changed selection
+  if(refresh)
+  {
+    dt_dev_invalidate_preview(dev);
+    dt_control_queue_redraw_center();
+  }
+  return match && obs->picked;
 }
 
 // preview-finished signals can queue up. Take the current frame's results
@@ -1227,9 +1343,9 @@ void dt_dev_pixelpipe_apply_observations(dt_develop_t *dev)
       memcpy(m->histogram_max, h->maximum, sizeof(h->maximum));
       if(m->widget) dt_control_queue_redraw_widget(m->widget);
     }
-    if(_same_picker(obs, dev))
+    if(_apply_samples(obs, dev))
     {
-      dt_iop_module_t *const m = obs->module;
+      dt_iop_module_t *const m = obs->request->module;
       for_four_channels(c)
       {
         m->picked_color[c] = obs->input[DT_PICK_MEAN][c];
@@ -1264,7 +1380,8 @@ static void _pick(const dt_dev_observations_t *obs,
     result[DT_PICK_MEAN][c] = 0.f;
   }
   int box[4];
-  if(dt_color_picker_box(piece->module, roi, &obs->sample, source, box)) return;
+  const dt_picker_selection_t *const sample = obs->request->samples;
+  if(dt_color_picker_box(piece->module, roi, sample, source, box)) return;
 
   const dt_iop_order_iccprofile_info_t *const profile =
     dt_ioppr_get_pipe_current_profile_info(piece->module, piece->pipe);
@@ -1272,15 +1389,15 @@ static void _pick(const dt_dev_observations_t *obs,
                 source == PIXELPIPE_PICKER_INPUT ? "pixelpipe IN picker" : "pixelpipe OUT picker",
                 piece->pipe, piece->module, devid, roi, NULL,
                 "%s -> %s, %sbox %d/%d -- %d/%d", dt_iop_colorspace_to_name(cst),
-                dt_iop_colorspace_to_name(obs->cst), obs->sample.denoise ? "denoised " : "",
+                dt_iop_colorspace_to_name(obs->request->cst), sample->denoise ? "denoised " : "",
                 box[0], box[1], box[2], box[3]);
 
 #ifdef HAVE_OPENCL
   if(devid > DT_DEVICE_CPU)
   {
     cl_mem img = (cl_mem)pixels;
-    if(dt_color_picker_helper_cl(devid, dsc, img, roi, box, obs->sample.denoise,
-                                 result, cst, obs->cst, profile))
+    if(dt_color_picker_helper_cl(devid, dsc, img, roi, box, sample->denoise,
+                                 result, cst, obs->request->cst, profile))
       return;
 
     // where a reduction has no device kernel, read only the selected box
@@ -1295,14 +1412,14 @@ static void _pick(const dt_dev_observations_t *obs,
     {
       const dt_iop_roi_t area = { roi->x + box[0], roi->y + box[1], region[0], region[1], roi->scale };
       const int local[4] = { 0, 0, area.width, area.height };
-      dt_color_picker_helper(dsc, tmp, &area, local, obs->sample.denoise,
-                             result, cst, obs->cst, profile);
+      dt_color_picker_helper(dsc, tmp, &area, local, sample->denoise,
+                             result, cst, obs->request->cst, profile);
     }
     if(tmp != buffer) dt_free_align(tmp);
     return;
   }
 #endif
-  dt_color_picker_helper(dsc, pixels, roi, box, obs->sample.denoise, result, cst, obs->cst, profile);
+  dt_color_picker_helper(dsc, pixels, roi, box, sample->denoise, result, cst, obs->request->cst, profile);
 }
 
 static void _pick_module(dt_dev_observations_t *obs, dt_dev_pixelpipe_iop_t *piece,
@@ -1330,85 +1447,52 @@ typedef struct dt_preview_readout_t
   float *inks;
 } dt_preview_readout_t;
 
-static void _pixelpipe_pick_samples(dt_develop_t *dev,
-                                    dt_dev_pixelpipe_t *pipe,
-                                    const dt_iop_buffer_dsc_t *dsc,
-                                    const dt_preview_readout_t *readout,
-                                    const dt_iop_order_iccprofile_info_t *display_profile,
-                                    const dt_iop_order_iccprofile_info_t *histogram_profile)
+static void _measure_preview(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
+                             const dt_iop_buffer_dsc_t *dsc, const dt_preview_readout_t *readout)
 {
-  dt_iop_module_t *const module = readout->module;
-  const dt_iop_roi_t *const roi_in = &readout->roi;
-  const float *const input = readout->pixels;
-  const float *const inks = readout->inks;
-  // the swatches are drawn by GTK, in what untagged values mean in the
-  // window: the same profile on cairo, where the conversion is skipped
-  const dt_color_encoding_t *device = &pipe->output.device;
-  const dt_iop_order_iccprofile_info_t *const gtk_profile =
-    dt_ioppr_add_profile_info_for_content(dev, device->type, device->filename,
-                                          device->profile, INTENT_RELATIVE_COLORIMETRIC);
-
-  // if we have a primary picker, prepend to the list of any live
-  // samples, so that we don't have to differentiate when looping
-  // through the pixels
-  GSList *samples = darktable.lib->proxy.colorpicker.live_samples;
-  GSList primary;
-  if(darktable.lib->proxy.colorpicker.picker_proxy)
-  {
-    primary.data = darktable.lib->proxy.colorpicker.primary_sample;
-    primary.next = samples;
-    samples = &primary;
-  }
-
-  for(; samples; samples = g_slist_next(samples))
-  {
-    int box[4];
-    dt_colorpicker_sample_t *sample = samples->data;
-    if(!sample->locked &&
-       !dt_color_picker_box(module, roi_in, sample, PIXELPIPE_PICKER_INPUT, box))
-    {
-      // pixel input is in display profile, hence the sample output will be as well
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_PICKER,
-                    "pixelpipe pick samples",
-                    NULL, module, DT_DEVICE_NONE, roi_in, NULL, " %sbox %i/%i -- %i/%i",
-                    darktable.lib->proxy.colorpicker.primary_sample->denoise
-                      ? "denoised "
-                      : "",
-                    box[0], box[1], box[2], box[3]);
-
-      if(!dt_color_picker_rgb_stats(dsc, input, roi_in, box, sample, display_profile, histogram_profile))
-        continue;
-
-      sample->has_ink = inks != NULL;
-      if(inks)
-        dt_color_picker_helper(dsc, inks, roi_in, box, sample->denoise, sample->ink,
-                               IOP_CS_RGB, IOP_CS_RGB, NULL);
-      if(display_profile && gtk_profile && gtk_profile != display_profile)
-      {
-        lib_colorpicker_stats picked;
-        memcpy(picked, sample->display, sizeof(picked));
-        dt_ioppr_transform_image_colorspace_rgb(picked[0], sample->display[0], 3, 1,
-                                                display_profile, gtk_profile,
-                                                "picker swatch");
-      }
-    }
-  }
-}
-
-static void _publish_readout(dt_develop_t *dev,
-                             dt_dev_pixelpipe_t *pipe,
-                             const dt_iop_buffer_dsc_t *dsc,
-                             const dt_preview_readout_t *readout)
-{
+  dt_dev_observations_t *const obs = readout->observations;
+  const dt_dev_measurements_t *const request = obs->request;
+  const dt_iop_roi_t *const roi = &readout->roi;
   const dt_color_encoding_t *const view = &pipe->view_encoding;
   const dt_iop_order_iccprofile_info_t *const profile =
     dt_ioppr_add_profile_info_for_content(dev, view->type, view->filename,
                                          view->profile, INTENT_RELATIVE_COLORIMETRIC);
   const dt_iop_order_iccprofile_info_t *const scope = dt_ioppr_get_scope_profile_info(dev, view);
-  if(darktable.lib->proxy.colorpicker.picker_proxy || darktable.lib->proxy.colorpicker.live_samples)
-    _pixelpipe_pick_samples(dev, pipe, dsc, readout, profile, scope);
-  darktable.lib->proxy.histogram.process(darktable.lib->proxy.histogram.module, readout->pixels,
-                                        readout->roi.width, readout->roi.height, profile, scope);
+  const dt_color_encoding_t *const device = &pipe->output.device;
+  const dt_iop_order_iccprofile_info_t *const gtk_profile = request->count
+    ? dt_ioppr_add_profile_info_for_content(dev, device->type, device->filename,
+                                            device->profile, INTENT_RELATIVE_COLORIMETRIC)
+    : NULL;
+  // a restricted selection outside the crop has no pixels
+  dt_histogram_roi_t area = { .width = roi->width, .height = roi->height,
+                              .crop_right = request->restricted ? roi->width : 0,
+                              .crop_bottom = request->restricted ? roi->height : 0 };
+  for(unsigned int i = 0; i < request->count; i++)
+  {
+    const dt_picker_selection_t *const sample = &request->samples[i];
+    int box[4];
+    if(dt_color_picker_box(readout->module, roi, sample, PIXELPIPE_PICKER_INPUT, box)) continue;
+    if(i == 0 && request->restricted)
+    {
+      area.crop_x = box[0];
+      area.crop_y = box[1];
+      area.crop_right = roi->width - box[2];
+      area.crop_bottom = roi->height - box[3];
+    }
+
+    dt_picker_result_t *const result = &obs->colors[i];
+    if(!dt_color_picker_rgb_stats(dsc, readout->pixels, roi, box, sample->denoise, result,
+                                  profile, scope)) continue;
+    result->has_ink = readout->inks != NULL;
+    if(readout->inks)
+      dt_color_picker_helper(dsc, readout->inks, roi, box, sample->denoise, result->ink,
+                             IOP_CS_RGB, IOP_CS_RGB, NULL);
+    if(profile && gtk_profile && gtk_profile != profile)
+      dt_ioppr_transform_image_colorspace_rgb(result->display[0], result->display[0], DT_PICK_N, 1,
+                                              profile, gtk_profile, "picker swatch");
+  }
+  request->scope.measure(&request->scope, &obs->scope, readout->pixels, &area, profile, scope);
+  obs->scope.imgid = pipe->image.id;
 }
 
 // returns TRUE if blend process need the module default colorspace
@@ -1417,24 +1501,6 @@ static gboolean _transform_for_blend(const dt_iop_module_t *const self,
 {
   const dt_develop_blend_params_t *const d = piece->blendop_data;
   return d && (d->mask_mode != DEVELOP_MASK_DISABLED) && (self->flags() & IOP_FLAGS_SUPPORTS_BLENDING);
-}
-
-static gboolean _request_color_pick(const dt_dev_pixelpipe_t *pipe,
-                                    const dt_develop_t *dev,
-                                    const dt_iop_module_t *module)
-{
-  // Does the current active module need a picker?
-  return
-    // pick from preview pipe to get pixels outside the viewport
-    dev->gui_attached && pipe == dev->preview_pipe
-    // there is an active picker widget
-    && darktable.lib->proxy.colorpicker.picker_proxy
-    // only modules with focus can pick
-    && module == dev->gui_module
-    // and they are enabled
-    && dev->gui_module->enabled
-    // and they want to pick ;)
-    && module->request_color_pick != DT_REQUEST_COLORPICK_OFF;
 }
 
 // Is it worth to use a dt_iop_flags_t for this ?
@@ -1873,7 +1939,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
   pipe->dsc.cst = module->output_colorspace(module, pipe, piece);
 
   dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-  const gboolean picking = obs && obs->module == module;
+  const gboolean picking = obs && obs->request->module == module;
   const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
   // color picking for module
   if(picking && !blend_picking)
@@ -2193,7 +2259,8 @@ static inline gboolean _skip_piece_on_tags(const dt_dev_pixelpipe_iop_t *piece)
 // freeze the prefix at each piece before the first cache lookup. A hit can
 // skip every pixel callback in that prefix, including the observation producer
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
-                                              const dt_develop_t *dev)
+                                              const dt_develop_t *dev,
+                                              const dt_iop_module_t *picker)
 {
   pipe->plan_complete = FALSE;
   pipe->plan_device = pipe->devid;
@@ -2247,7 +2314,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
       // a cached image cannot supply a module's input histogram or picker.
       // keep the prefix before the first requested sample reusable
       if(dt_pipe_is_preview(pipe)
-         && (dt_iop_module_is_gamma(module) || _request_color_pick(pipe, dev, module)
+         && (dt_iop_module_is_gamma(module) || module == picker
              || (dev->gui_attached && module->expanded && (module->request_histogram & DT_REQUEST_EXPANDED))))
         observe = TRUE;
     }
@@ -3018,7 +3085,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         }
 
         const dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-        const gboolean picking = obs && obs->module == module;
+        const gboolean picking = obs && obs->request->module == module;
         const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_tmp;
         const size_t outbufsize = bpp * roi_out->width * roi_out->height;
 
@@ -3168,7 +3235,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         }
 
         dt_iop_colorspace_type_t blend_cst = dt_develop_blend_colorspace(piece, pipe->dsc.cst);
-        const gboolean picking = obs && obs->module == module;
+        const gboolean picking = obs && obs->request->module == module;
         const gboolean blend_picking = picking && _transform_for_blend(module, piece) && blend_cst != cst_to;
         // color picking for module
         if(success_opencl && picking && !blend_picking)
@@ -3467,9 +3534,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   // gamma is the last host stage. Keep delivery separations out of RGB
   // modules, and measure the same device samples that produced the proof
   if(!dt_iop_module_is_gamma(module)) return FALSE;
-  const gboolean measure = dev->gui_attached && !dev->gui_leaving && pipe == dev->preview_pipe;
-  const gboolean pick = measure && (darktable.lib->proxy.colorpicker.picker_proxy
-                                    || darktable.lib->proxy.colorpicker.live_samples);
+  const gboolean measure = obs && !dev->gui_leaving;
+  const gboolean pick = measure && obs->request->count;
   const size_t npixels = (size_t)roi_in.width * roi_in.height;
   const dt_color_device_t *device = &pipe->resolved_proof.device;
   float *inks = NULL;
@@ -3580,24 +3646,10 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
   else
     pipe->type &= ~DT_DEV_PIXELPIPE_FAST;
 
-  dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev);
   if(dev->gui_attached && pipe == dev->preview_pipe)
-  {
-    dt_dev_observations_t *const obs = dt_calloc1_align_type(dt_dev_observations_t);
-    readout->observations = obs;
-    if(obs && dev->gui_module && _request_color_pick(pipe, dev, dev->gui_module))
-    {
-      const dt_colorpicker_sample_t *const sample = darktable.lib->proxy.colorpicker.primary_sample;
-      obs->module = dev->gui_module;
-      obs->picker = darktable.lib->proxy.colorpicker.picker_proxy;
-      obs->cst = dt_iop_color_picker_get_active_cst(obs->module);
-      obs->sample.size = sample->size;
-      obs->sample.denoise = sample->denoise;
-      obs->sample.pick_output = sample->pick_output;
-      memcpy(obs->sample.point, sample->point, sizeof(sample->point));
-      memcpy(obs->sample.box, sample->box, sizeof(sample->box));
-    }
-  }
+    readout->observations = _begin_observations(pipe);
+  const dt_iop_module_t *const picker = readout->observations ? readout->observations->request->module : NULL;
+  dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev, picker);
   gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
                                             out_format, roi_out, last, readout);
   *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
@@ -3737,6 +3789,8 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
     if(dt_pipe_status(pipe) != DT_DEV_PIXELPIPE_RUNNING || dev->gui_leaving) return FALSE;
     frame = _make_frame(pipe, buf, roi, pts);
     if(!frame) return FALSE;
+    if(readout->pixels && dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_RUNNING)
+      _measure_preview(dev, pipe, dsc, readout);
   }
 
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
@@ -3763,8 +3817,6 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
   dt_pthread_mutex_unlock(&pipe->backbuf_mutex);
   dt_frame_unref(frame);
 
-  if(accepted && readout->pixels && !dev->gui_leaving)
-    _publish_readout(dev, pipe, dsc, readout);
   return accepted;
 }
 

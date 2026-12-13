@@ -22,6 +22,7 @@
 #include "common/image_cache.h"
 #include "common/math.h"
 #include "gui/accelerators.h"
+#include "gui/color_picker_proxy.h"
 #include "libs/colorpicker.h"
 #include "scopes.h"
 #include "scopes/vectorscope.h"
@@ -92,19 +93,21 @@ const gchar *dt_scopes_vec_color_harmony_width_names[DT_COLOR_HARMONY_WIDTH_N] =
 const float dt_scopes_vec_color_harmony_width[DT_COLOR_HARMONY_WIDTH_N] =
   { 0.5f/12.f, 0.75f/12.f, 0.25f/12.f, 0.0f };
 
+#define VECTORSCOPE_DIAMETER 384
+
+typedef struct dt_vec_background_t
+{
+  const dt_iop_order_iccprofile_info_t *profile;
+  dt_scopes_vec_scale_t vectorscope_scale;
+  dt_scopes_vec_vectorscope_type_t vectorscope_type;
+  double vectorscope_radius;
+  float hue_ring[6][VECTORSCOPE_HUES][2];
+  float rgb2ryb_ypp[G_N_ELEMENTS(dt_color_ryb_x_vtx)];
+  uint8_t pixels[4 * VECTORSCOPE_DIAMETER * VECTORSCOPE_DIAMETER];
+} dt_vec_background_t;
+
 typedef struct dt_scopes_vec_t
 {
-  uint8_t *vectorscope_graph, *vectorscope_bkgd;
-  float vectorscope_pt[2];            // point colorpicker position
-  GSList *vectorscope_samples;        // live samples position
-  int selected_sample;                // position of the selected live sample in the list
-  int vectorscope_diameter_px;
-  float hue_ring[6][VECTORSCOPE_HUES][2] DT_ALIGNED_ARRAY;
-  const dt_iop_order_iccprofile_info_t *hue_ring_prof;
-  dt_scopes_vec_scale_t hue_ring_scale;
-  dt_scopes_vec_vectorscope_type_t hue_ring_colorspace;
-  double vectorscope_radius;
-
   GtkWidget *color_harmony_box;        // GtkBox -- contains color harmony buttons
   GtkWidget *harmony_viewport;         // GtkViewport -- contains moveable color harmony buttons
   GtkWidget *vec_scale_button;         // GtkButton -- linear or logarithmic vectorscope
@@ -118,8 +121,6 @@ typedef struct dt_scopes_vec_t
   dt_scopes_vec_scale_t vectorscope_scale;
   double vectorscope_angle;
   gboolean red, green, blue;
-  float *rgb2ryb_ypp;
-  float *ryb2rgb_ypp;
   dt_color_harmony_guide_t harmony_guide;
   dt_color_harmony_type_t harmony_prelight;
   dt_color_harmony_type_t ignore_prelight;
@@ -193,15 +194,28 @@ static inline void log_scale(float *x, float *y, const float r)
   }
 }
 
-static void _lib_histogram_vectorscope_bkgd(dt_scopes_vec_t *d,
-                                            const dt_iop_order_iccprofile_info_t *const vs_prof)
+static const dt_vec_background_t *_vec_background(dt_scope_request_t *request,
+                                             const dt_iop_order_iccprofile_info_t *vs_prof)
 {
-  // FIXME: we use vectorscope_radius == 0.f as a flag to force recalc, but really should distinguish between full recalc needed (background + process data) or just needing to reprocess data
-  if(vs_prof == d->hue_ring_prof
-     && d->vectorscope_scale == d->hue_ring_scale
-     && d->vectorscope_type == d->hue_ring_colorspace
-     && d->vectorscope_radius != 0.f)
-    return;
+  if(request->background)
+  {
+    const dt_vec_background_t *const cached = g_bytes_get_data(request->background, NULL);
+    if(cached->profile == vs_prof && cached->vectorscope_scale == request->vectorscope_scale
+       && cached->vectorscope_type == request->vectorscope_type)
+      return cached;
+    g_bytes_unref(request->background);
+  }
+  dt_vec_background_t *const d = g_new(dt_vec_background_t, 1);
+  d->profile = vs_prof;
+  d->vectorscope_scale = request->vectorscope_scale;
+  d->vectorscope_type = request->vectorscope_type;
+  const int n = G_N_ELEMENTS(dt_color_ryb_x_vtx);
+  float *const rgb2ryb = interpolate_set(n, (float *)dt_color_ryb_x_vtx,
+                                         (float *)dt_color_ryb_y_vtx, CUBIC_SPLINE);
+  memcpy(d->rgb2ryb_ypp, rgb2ryb, sizeof(d->rgb2ryb_ypp));
+  g_free(rgb2ryb);
+  float *const ryb2rgb = interpolate_set(n, (float *)dt_color_ryb_x_vtx,
+                                         (float *)rgb_y_vtx, CUBIC_SPLINE);
 
   // Calculate "hue ring" by tracing along the edges of the "RGB cube"
   // which do not touch the white or black vertex. This should be the
@@ -270,7 +284,7 @@ static void _lib_histogram_vectorscope_bkgd(dt_scopes_vec_t *d,
         case DT_SCOPES_VEC_VECTORSCOPE_RYB:
         {
           // get the color to be displayed
-          _ryb2rgb(rgb_scope, rgb_display, d->ryb2rgb_ypp);
+          _ryb2rgb(rgb_scope, rgb_display, ryb2rgb);
           const float alpha = M_PI_F * (DT_ONE_THIRD * ((float)k + (float)i / VECTORSCOPE_HUES));
           chromaticity[1] = cosf(alpha) * 0.01;
           chromaticity[2] = sinf(alpha) * 0.01;
@@ -369,7 +383,7 @@ static void _lib_histogram_vectorscope_bkgd(dt_scopes_vec_t *d,
                                           first_rgb_display[2]);
   cairo_mesh_pattern_end_patch(p);
 
-  const int diam_px = d->vectorscope_diameter_px;
+  const int diam_px = VECTORSCOPE_DIAMETER;
   const double pattern_max_radius = hypotf(diam_px, diam_px);
   cairo_matrix_t matrix;
   cairo_matrix_init_scale(&matrix, max_radius / pattern_max_radius,
@@ -380,7 +394,7 @@ static void _lib_histogram_vectorscope_bkgd(dt_scopes_vec_t *d,
   // rasterize chromaticities pattern for drawing speed
   cairo_surface_t *bkgd_surface =
     cairo_image_surface_create_for_data
-    (d->vectorscope_bkgd, CAIRO_FORMAT_RGB24,
+    (d->pixels, CAIRO_FORMAT_RGB24,
      diam_px, diam_px,
      cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, diam_px));
 
@@ -399,9 +413,9 @@ static void _lib_histogram_vectorscope_bkgd(dt_scopes_vec_t *d,
         log_scale(&d->hue_ring[k][i][0], &d->hue_ring[k][i][1], max_radius);
 
   d->vectorscope_radius = max_radius;
-  d->hue_ring_prof = vs_prof;
-  d->hue_ring_scale = d->vectorscope_scale;
-  d->hue_ring_colorspace = d->vectorscope_type;
+  g_free(ryb2rgb);
+  request->background = g_bytes_new_take(d, sizeof(*d));
+  return d;
 }
 
 static void _get_chromaticity(const dt_aligned_pixel_t RGB,
@@ -471,23 +485,21 @@ static void _get_chromaticity(const dt_aligned_pixel_t RGB,
   }
 }
 
-static void _vec_process(dt_scopes_mode_t *const self,
-                         const float *const input,
-                         dt_histogram_roi_t *const roi,
-                         const dt_iop_order_iccprofile_info_t *vs_prof)
+static void _vec_process(dt_scope_result_t *result, const float *input,
+                          const dt_histogram_roi_t *roi,
+                          const dt_iop_order_iccprofile_info_t *vs_prof)
 {
-  dt_scopes_vec_t *const d = self->data;
-
-  const int diam_px = d->vectorscope_diameter_px;
+  const dt_vec_background_t *const d = _vec_background(&result->request, vs_prof);
+  const int diam_px = VECTORSCOPE_DIAMETER;
   const dt_scopes_vec_vectorscope_type_t vs_type = d->vectorscope_type;
   const dt_scopes_vec_scale_t vs_scale = d->vectorscope_scale;
 
-  _lib_histogram_vectorscope_bkgd(d, vs_prof);
   // FIXME: particularly for u*v*, center on hue ring bounds rather
   // than plot center, to be able to show a larger plot?
   const float max_radius = d->vectorscope_radius;
   const float max_diam = max_radius * 2.f;
 
+  int x0 = roi->crop_x, y0 = roi->crop_y;
   int sample_width = MAX(1, roi->width - roi->crop_right - roi->crop_x);
   int sample_height = MAX(1, roi->height - roi->crop_bottom - roi->crop_y);
   if(sample_width == 1 && sample_height == 1)
@@ -495,7 +507,7 @@ static void _vec_process(dt_scopes_mode_t *const self,
     // point sample still calculates graph based on whole image
     sample_width = roi->width;
     sample_height = roi->height;
-    roi->crop_x = roi->crop_y = 0;
+    x0 = y0 = 0;
   }
 
   const float *rgb2ryb_ypp = d->rgb2ryb_ypp;
@@ -559,7 +571,7 @@ static void _vec_process(dt_scopes_mode_t *const self,
       // a bit faster than skipping rows
       const float *const restrict px =
         DT_IS_ALIGNED((const float *const restrict)input +
-                      4U * ((y + roi->crop_y) * roi->width + x + roi->crop_x));
+                      4U * ((y + y0) * roi->width + x + x0));
       for(size_t xx=0; xx<2; xx++)
         for(size_t yy=0; yy<2; yy++)
           for_each_channel(ch, aligned(px,RGB:16))
@@ -581,71 +593,12 @@ static void _vec_process(dt_scopes_mode_t *const self,
         dt_atomic_add_int(binned + out_y * diam_px + out_x, 1);
     }
 
-  dt_aligned_pixel_t RGB = {0.f}, chromaticity;
-  const dt_lib_colorpicker_statistic_t statistic =
-    darktable.lib->proxy.colorpicker.statistic;
-  dt_colorpicker_sample_t *sample;
-
-  // find position of the primary sample
-  sample = darktable.lib->proxy.colorpicker.primary_sample;
-  memcpy(RGB, sample->scope[statistic], sizeof(dt_aligned_pixel_t));
-
-  _get_chromaticity(RGB, chromaticity, vs_type, vs_prof, rgb2ryb_ypp);
-
-  if(vs_scale == DT_SCOPES_VEC_SCALE_LOGARITHMIC)
-    log_scale(&chromaticity[1], &chromaticity[2], max_radius);
-
-  d->vectorscope_pt[0] = chromaticity[1];
-  d->vectorscope_pt[1] = chromaticity[2];
-
-  // if live simple visualized, find their position
-  if(d->vectorscope_samples && darktable.lib->proxy.colorpicker.display_samples)
-  {
-    g_slist_free_full((GSList *)d->vectorscope_samples, free);
-    d->vectorscope_samples = NULL;
-    d->selected_sample = -1;
-  }
-  GSList *samples = darktable.lib->proxy.colorpicker.live_samples;
-  if(samples)
-  {
-    const dt_colorpicker_sample_t *selected =
-      darktable.lib->proxy.colorpicker.selected_sample;
-
-    int pos = 0;
-    for(; samples; samples = g_slist_next(samples))
-    {
-      sample = samples->data;
-      if(sample == selected) d->selected_sample = pos;
-      pos++;
-
-      //find coordinates
-      memcpy(RGB, sample->scope[statistic], sizeof(dt_aligned_pixel_t));
-
-      const dt_iop_order_iccprofile_info_t *profile = sample->locked && sample->scope_profile
-        ? sample->scope_profile : vs_prof;
-      _get_chromaticity(RGB, chromaticity, vs_type, profile, rgb2ryb_ypp);
-
-      if(vs_scale == DT_SCOPES_VEC_SCALE_LOGARITHMIC)
-        log_scale(&chromaticity[1], &chromaticity[2], max_radius);
-
-      float *sample_xy = (float *)calloc(2, sizeof(float));
-
-      sample_xy[0] = chromaticity[1];
-      sample_xy[1] = chromaticity[2];
-
-      d->vectorscope_samples = g_slist_append(d->vectorscope_samples, sample_xy);
-    }
-  }
-
-  // shortcut to change from linear to display gamma
-  const dt_iop_order_iccprofile_info_t *const profile =
-    dt_ioppr_add_profile_info_to_list(darktable.develop,
-                                      DT_COLORSPACE_HLG_REC2020, "", DT_INTENT_PERCEPTUAL);
+  const dt_iop_order_iccprofile_info_t *const profile = result->request.transfer;
   const float *const restrict lut =
     DT_IS_ALIGNED((const float *const restrict)profile->lut_out[0]);
   const float lutmax = profile->lutsize - 1;
   const int out_stride = cairo_format_stride_for_width(CAIRO_FORMAT_A8, diam_px);
-  uint8_t *const graph = d->vectorscope_graph;
+  uint8_t *const graph = result->vectorscope_graph = dt_alloc_align_uint8(out_stride * diam_px);
 
   // FIXME: should count the max bin size, and vary the scale such that it is always 1?
   const float gain = 1.f / 30.f;
@@ -662,14 +615,30 @@ static void _vec_process(dt_scopes_mode_t *const self,
     }
 
   dt_free_align(binned);
-  self->update_counter = self->scopes->update_counter;
 }
 
-static void _vec_clear(dt_scopes_mode_t *const self)
+static void _vec_capture(const dt_scopes_mode_t *self, dt_scope_request_t *request)
 {
-  // FIXME: make sure this is actually called appropriately in histogram.c
-  dt_scopes_vec_t *const d = self->data;
-  d->vectorscope_radius = 0.f;
+  const dt_scopes_vec_t *const d = self->data;
+  request->vectorscope = _vec_process;
+  request->vectorscope_type = d->vectorscope_type;
+  request->vectorscope_scale = d->vectorscope_scale;
+}
+
+static void _vec_marker(cairo_t *cr, const dt_vec_background_t *bg,
+                        const dt_colorpicker_sample_t *sample, const double scale,
+                        const double radius, const gboolean fill)
+{
+  const dt_picker_result_t *const result = &sample->result;
+  if(!result->scope_profile) return;
+  dt_aligned_pixel_t xy;
+  _get_chromaticity(result->scope[darktable.lib->proxy.colorpicker.statistic], xy,
+                    bg->vectorscope_type, result->scope_profile, bg->rgb2ryb_ypp);
+  if(bg->vectorscope_scale == DT_SCOPES_VEC_SCALE_LOGARITHMIC)
+    log_scale(&xy[1], &xy[2], bg->vectorscope_radius);
+  cairo_arc(cr, scale * xy[1], scale * xy[2], DT_PIXEL_APPLY_DPI(radius), 0., M_PI * 2.);
+  if(fill) cairo_fill(cr);
+  else cairo_stroke(cr);
 }
 
 static void _vec_draw(const dt_scopes_mode_t *const self,
@@ -679,8 +648,10 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
 {
   dt_scopes_vec_t *const d = self->data;
 
-  const float vs_radius = d->vectorscope_radius;
-  const int diam_px = d->vectorscope_diameter_px;
+  const dt_scope_result_t *const result = &self->scopes->result;
+  const dt_vec_background_t *const bg = g_bytes_get_data(result->request.background, NULL);
+  const float vs_radius = bg->vectorscope_radius;
+  const int diam_px = VECTORSCOPE_DIAMETER;
   const double node_radius = DT_PIXEL_APPLY_DPI(2.);
   const int min_size = MIN(width, height) - node_radius * 2.0;
   const double scale = min_size / (vs_radius * 2.);
@@ -721,7 +692,7 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
   // concentric circles as a scale
   set_color(cr, darktable.bauhaus->graph_grid);
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
-  const float grid_radius = d->hue_ring_colorspace == DT_SCOPES_VEC_VECTORSCOPE_CIELUV
+  const float grid_radius = bg->vectorscope_type == DT_SCOPES_VEC_VECTORSCOPE_CIELUV
     ? 100. : 0.01;
   for(int i = 1; i < 1.f + ceilf(vs_radius/grid_radius); i++)
   {
@@ -735,7 +706,7 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
   // chromaticities for drawing both hue ring and graph
   cairo_surface_t *bkgd_surface =
     dt_cairo_image_surface_create_for_data
-    (d->vectorscope_bkgd, CAIRO_FORMAT_RGB24,
+    ((uint8_t *)bg->pixels, CAIRO_FORMAT_RGB24,
      diam_px, diam_px,
      cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, diam_px));
   cairo_pattern_t *bkgd_pat = cairo_pattern_create_for_surface(bkgd_surface);
@@ -776,8 +747,8 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
     {
       // note that hue_ring coords are calculated as float but
       // converted here to double
-      const float x = d->hue_ring[n][h][0];
-      const float y = d->hue_ring[n][h][1];
+      const float x = bg->hue_ring[n][h][0];
+      const float y = bg->hue_ring[n][h][1];
       cairo_line_to(cr, x*scale, y*scale);
     }
   cairo_close_path(cr);
@@ -788,8 +759,8 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
   // primary/secondary nodes
   for(int n = 0; n < 6; n++)
   {
-    const float x = d->hue_ring[n][0][0];
-    const float y = d->hue_ring[n][0][1];
+    const float x = bg->hue_ring[n][0][0];
+    const float y = bg->hue_ring[n][0][1];
     cairo_arc(cr, x*scale, y*scale, node_radius, 0., M_PI * 2.);
     cairo_set_source(cr, bkgd_pat);
     cairo_fill_preserve(cr);
@@ -801,7 +772,7 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
   // FIXME: use cairo_pattern_set_filter()?
   cairo_surface_t *graph_surface =
     dt_cairo_image_surface_create_for_data
-    (d->vectorscope_graph, CAIRO_FORMAT_A8,
+    (result->vectorscope_graph, CAIRO_FORMAT_A8,
      diam_px, diam_px,
      cairo_format_stride_for_width(CAIRO_FORMAT_A8, diam_px));
   cairo_pattern_t *graph_pat = cairo_pattern_create_for_surface(graph_surface);
@@ -809,10 +780,12 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
 
   cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
 
-  const gboolean display_primary_sample =
-    darktable.lib->proxy.colorpicker.restrict_histogram
-    && darktable.lib->proxy.colorpicker.primary_sample->size == DT_LIB_COLORPICKER_SIZE_POINT;
-  const gboolean display_live_samples = d->vectorscope_samples
+  const dt_colorpicker_sample_t *const primary = darktable.lib->proxy.colorpicker.primary_sample;
+  const dt_iop_color_picker_t *const picker = darktable.lib->proxy.colorpicker.picker_proxy;
+  const gboolean display_primary_sample = picker && !picker->module
+    && darktable.lib->proxy.colorpicker.restrict_histogram
+    && primary->size == DT_LIB_COLORPICKER_SIZE_POINT;
+  const gboolean display_live_samples = darktable.lib->proxy.colorpicker.live_samples
     && darktable.lib->proxy.colorpicker.display_samples;
 
   // we draw the color harmony guidelines (only in RYB mode)
@@ -954,44 +927,17 @@ static void _vec_draw(const dt_scopes_mode_t *const self,
 
   if(display_primary_sample)
   {
-    // point sample
     set_color(cr, darktable.bauhaus->graph_fg);
-    cairo_arc(cr, scale*d->vectorscope_pt[0], scale*d->vectorscope_pt[1],
-              DT_PIXEL_APPLY_DPI(3.), 0., M_PI * 2.);
-    cairo_fill(cr);
+    _vec_marker(cr, bg, primary, scale, 3., TRUE);
   }
 
-  // live samples
   if(display_live_samples)
-  {
-    GSList *samples = d->vectorscope_samples;
-    const float *sample_xy = NULL;
-    int pos = 0;
-    for( ; samples; samples = g_slist_next(samples))
+    for(const GSList *l = darktable.lib->proxy.colorpicker.live_samples; l; l = l->next)
     {
-      sample_xy = samples->data;
-      if(pos == d->selected_sample)
-      {
-        set_color(cr, darktable.bauhaus->graph_fg_active);
-        cairo_arc(cr,
-                  scale * sample_xy[0],
-                  scale * sample_xy[1],
-                  DT_PIXEL_APPLY_DPI(6.),
-                  0., M_PI * 2.);
-        cairo_fill(cr);
-      }
-      else
-      {
-        set_color(cr, darktable.bauhaus->graph_fg);
-        cairo_arc(cr,
-                  scale * sample_xy[0],
-                  scale * sample_xy[1],
-                  DT_PIXEL_APPLY_DPI(4.), 0., M_PI * 2.);
-        cairo_stroke(cr);
-      }
-      pos++;
+      const gboolean selected = l->data == darktable.lib->proxy.colorpicker.selected_sample;
+      set_color(cr, selected ? darktable.bauhaus->graph_fg_active : darktable.bauhaus->graph_fg);
+      _vec_marker(cr, bg, l->data, scale, selected ? 6. : 4., selected);
     }
-  }
   cairo_restore(cr);
 }
 
@@ -1356,32 +1302,6 @@ static void _vec_gui_init(dt_scopes_mode_t *const self,
   const int a = dt_conf_get_int("plugins/darkroom/histogram/vectorscope/angle");
   d->vectorscope_angle = deg2rad(a);
 
-  // FIXME: what is the appropriate resolution for this: balance
-  // memory use, processing speed, helpful resolution
-  //
-  // FIXME: make this and waveform params #DEFINEd or const above,
-  // rather than set here?
-  d->vectorscope_diameter_px = 384;
-  d->vectorscope_graph = dt_alloc_align_uint8(d->vectorscope_diameter_px *
-     cairo_format_stride_for_width(CAIRO_FORMAT_A8, d->vectorscope_diameter_px));
-  d->vectorscope_bkgd =
-    dt_alloc_align_uint8(4U * d->vectorscope_diameter_px *
-                         cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, d->vectorscope_diameter_px));
-  d->hue_ring_prof = NULL;
-  d->hue_ring_scale = DT_SCOPES_VEC_SCALE_N;
-  d->hue_ring_colorspace = DT_SCOPES_VEC_VECTORSCOPE_N;
-  // initially no vectorscope to draw
-  d->vectorscope_radius = 0.f;
-
-  // initially no live samples
-  d->vectorscope_samples = NULL;
-  d->selected_sample = -1;
-
-  d->rgb2ryb_ypp = interpolate_set(sizeof(dt_color_ryb_x_vtx)/sizeof(float),
-                                   (float *)dt_color_ryb_x_vtx, (float *)dt_color_ryb_y_vtx, CUBIC_SPLINE);
-  d->ryb2rgb_ypp = interpolate_set(sizeof(dt_color_ryb_x_vtx)/sizeof(float),
-                                   (float *)dt_color_ryb_x_vtx, (float *)rgb_y_vtx, CUBIC_SPLINE);
-
   // set the default harmony (last used), the actual harmony for the image
   // will be restored later.
   // FIXME: this is always overwritten when load the first image
@@ -1465,17 +1385,6 @@ static void _vec_add_options(dt_scopes_mode_t *const self,
 
 static void _vec_gui_cleanup(dt_scopes_mode_t *const self)
 {
-  dt_scopes_vec_t *d = self->data;
-
-  dt_free_align(d->vectorscope_graph);
-  dt_free_align(d->vectorscope_bkgd);
-  if(d->vectorscope_samples)
-    g_slist_free_full((GSList *)d->vectorscope_samples, free);
-  d->vectorscope_samples = NULL;
-  d->selected_sample = -1;
-  g_free(d->rgb2ryb_ypp);
-  g_free(d->ryb2rgb_ypp);
-
   dt_free_align(self->data);
   self->data = NULL;
 }
@@ -1484,8 +1393,7 @@ static void _vec_gui_cleanup(dt_scopes_mode_t *const self)
 const dt_scopes_functions_t dt_scopes_functions_vectorscope =
 {
   .name = _vec_name,
-  .process = _vec_process,
-  .clear = _vec_clear,
+  .capture = _vec_capture,
   // grid is drawn with scope, as it depends on chromaticity scale
   // FIXME: now that there is no auto-scale but logarithmic/linear, can draw grid here again?
   .draw_bkgd = NULL,

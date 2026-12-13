@@ -30,15 +30,11 @@ const char* _split_name(const dt_scopes_mode_t *const self)
   return N_("split");
 }
 
-static void _split_process(dt_scopes_mode_t *const self,
-                          const float *const input,
-                          dt_histogram_roi_t *const roi,
-                          const dt_iop_order_iccprofile_info_t *vs_prof)
+static void _split_capture(const dt_scopes_mode_t *self, dt_scope_request_t *request)
 {
-  dt_scopes_split_t *const d = self->data;
-  dt_scopes_call(d->left, process, input, roi, vs_prof);
-  dt_scopes_call(d->right, process, input, roi, vs_prof);
-  self->update_counter = self->scopes->update_counter;
+  const dt_scopes_split_t *const d = self->data;
+  dt_scopes_call(d->left, capture, request);
+  dt_scopes_call(d->right, capture, request);
 }
 
 static void _split_draw_highlight(const dt_scopes_mode_t *const self,
@@ -95,30 +91,18 @@ static void _split_draw(const dt_scopes_mode_t *const self,
   const dt_scopes_split_t *const d = self->data;
   const int half_width = width / 2;
 
-  if(d->left->update_counter == self->scopes->update_counter)
+  const dt_scopes_mode_t *const halves[] = { d->left, d->right };
+  for(int i = 0; i < 2; i++)
   {
+    const dt_scopes_mode_t *const mode = halves[i];
     cairo_save(cr);
+    cairo_translate(cr, i * half_width, 0);
     cairo_rectangle(cr, 0, 0, half_width, height);
     cairo_clip(cr);
-    if(d->left->functions->draw_scope_channels)
-      dt_scopes_call(d->left, draw_scope_channels,
-                     cr, half_width, height, self->scopes->channels);
+    if(mode->functions->draw_scope_channels)
+      dt_scopes_call(mode, draw_scope_channels, cr, half_width, height, channels);
     else
-      dt_scopes_call(d->left, draw_scope, cr, half_width, height);
-    cairo_restore(cr);
-  }
-  // FIXME: make slight gap/line between two scopes, as it is crammed, especially visibile in RYB vectorscope where color harmony name is awkwardly close to waveform
-  if(d->right->update_counter == self->scopes->update_counter)
-  {
-    cairo_save(cr);
-    cairo_translate(cr, half_width, 0);
-    cairo_rectangle(cr, 0, 0, half_width, height);
-    cairo_clip(cr);
-    if(d->right->functions->draw_scope_channels)
-      dt_scopes_call(d->right, draw_scope_channels,
-                     cr, half_width, height, self->scopes->channels);
-    else
-      dt_scopes_call(d->right, draw_scope, cr, half_width, height);
+      dt_scopes_call(mode, draw_scope, cr, half_width, height);
     cairo_restore(cr);
   }
 }
@@ -160,14 +144,6 @@ static dt_scopes_highlight_t _split_get_highlight(const dt_scopes_mode_t *const 
   if((posx >= 0.5) && d->right->functions->get_highlight)
     return dt_scopes_call(d->right, get_highlight, posx*2.0-1.0, posy);
   return DT_SCOPES_HIGHLIGHT_NONE;
-}
-
-static void _split_clear(dt_scopes_mode_t *const self)
-{
-  // FIXME: make sure this is actually called appropriately in libs/histogram.c
-  dt_scopes_split_t *const d = self->data;
-  dt_scopes_call(d->left, clear);
-  dt_scopes_call(d->right, clear);
 }
 
 static void _split_eventbox_scroll(dt_scopes_mode_t *const self,
@@ -270,9 +246,6 @@ static void _split_mode_enter(dt_scopes_mode_t *const self)
   _responsive_buttons(self->scopes);
   dt_scopes_call(d->left, mode_enter);
   dt_scopes_call(d->right, mode_enter);
-  self->update_counter = MAX(d->left->update_counter, d->right->update_counter);
-  if(d->left->update_counter != d->right->update_counter)
-    dt_scopes_reprocess();
 
   // reparent waveform and RGB channel buttons to left split options
   _reparent(self->scopes->button_box_right, self->scopes->button_box_split,
@@ -338,8 +311,7 @@ static void _split_gui_cleanup(dt_scopes_mode_t *const self)
 // The function table for split mode. This must be public, i.e. no "static" keyword.
 const dt_scopes_functions_t dt_scopes_functions_split = {
   .name = _split_name,
-  .process = _split_process,
-  .clear = _split_clear,
+  .capture = _split_capture,
   .draw_grid = _split_draw_grid,
   .draw_bkgd = _split_draw_bkgd,
   .draw_highlight = _split_draw_highlight,

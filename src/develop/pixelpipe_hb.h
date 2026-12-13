@@ -318,6 +318,7 @@ typedef struct dt_dev_pixelpipe_t
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
   struct dt_frame_t *frame;
+  struct dt_dev_measurements_t *measurements; // latest request from GTK
   struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;
   int backbuf_width, backbuf_height;
@@ -407,6 +408,7 @@ static inline gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe)
                                           DT_DEV_PIXELPIPE_VALID);
 }
 
+void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
 
 static inline gboolean dt_pipe_is_fast(const dt_dev_pixelpipe_t *pipe)
@@ -471,7 +473,8 @@ static inline gboolean dt_pipe_started(dt_dev_pixelpipe_t *pipe)
 }
 
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
-                                              const struct dt_develop_t *dev);
+                                              const struct dt_develop_t *dev,
+                                              const struct dt_iop_module_t *picker);
 
 // report pipe->type as textual string
 const char *dt_dev_pixelpipe_type_to_str(const dt_dev_pixelpipe_type_t pipe_type);

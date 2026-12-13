@@ -136,7 +136,7 @@ This check happens at the frame swap, after device completion and
 frame construction. A superseded attempt drops its pending cache writes
 and observations. The preceding frame stays available during the retry.
 
-The frame itself identifies an accepted result. Its pending module
+The frame itself identifies an accepted result. Its pending
 observations occupy the same slot under `backbuf_mutex`. Replacing a
 frame drops any unclaimed observations with it. A queued preview-finished
 signal tells GTK to take the latest results once. The signal carries
@@ -147,12 +147,28 @@ its own completed copy. A module picker samples the input and output
 using the same selection and requested color space. GTK checks the
 active picker, module, coordinates and options before delivering the
 result. Moving the selection can make the measurement obsolete without
-changing the image. The global scopes and picker still run on the
-worker, after frame acceptance, using the proofed measurement buffer.
+changing the image.
+
+GTK captures the primary picker, unlocked live samples and requested
+scope reductions before queuing the preview. A worker holds a reference
+to this request through the attempt. The final picker and a restricted
+scope use the same transformed pixel rectangle. A point covers one
+pixel. The vectorscope shows a point as a marker over the full graph.
+A selection outside the crop clears the restricted graph.
+
+The worker computes private statistics and graphs before the frame
+swap. GTK matches each live sample by its creation id and selection.
+A locked sample keeps its values and profile. Vectorscope markers use
+those profiles at draw time, so changing the selected marker needs
+only a redraw. A split scope requests waveform and vectorscope results
+together. Parade uses the same data as waveform. If a worker restarted
+before GTK queued the latest selection, GTK requests the missing
+measurement on the next preview.
 
 The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
-request a replacement inside an operation, change a sample before GTK
-delivery and check that an unrelated view request leaves the preview valid.
+interrupt both pixel processing and measurement, replace a sample
+during processing and change selections before delivery. They also
+check the measured rectangle and the image key.
 
 ## What remains
 
@@ -165,7 +181,6 @@ a producer and all its consumers together.
 | --- | --- | --- |
 | Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
-| Global samples | Snapshot the complete live sample list and scope selection | Lock or move a live sample during processing |
 
 The planner currently forces evaluation from the earliest required
 observation. A future reduction node could read a retained intermediate

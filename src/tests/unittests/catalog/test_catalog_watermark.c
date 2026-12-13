@@ -78,7 +78,7 @@ static void _svg(void **state)
                     "<rect width=\"8\" height=\"8\" fill=\"$(Xmp.dc.title)\"/></svg>";
   assert_true(g_file_set_contents(file, svg, -1, NULL));
   dt_metadata_set(id, "Xmp.dc.title", "red", FALSE);
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   const dt_dev_pixelpipe_plan_t red = piece.plan;
 
   // changing a dependency between planning and processing must leave the
@@ -88,20 +88,20 @@ static void _svg(void **state)
   _render(out);
   assert_float_equal(out[0], 1.f, 1e-6f);
   assert_float_equal(out[2], 0.f, 1e-6f);
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.input, red.input);
   assert_int_not_equal(piece.plan.output, red.output);
   assert_int_not_equal(piece.plan.operation, red.operation);
 
   const dt_hash_t blue = piece.plan.output;
   dt_metadata_set(id, "Xmp.dc.description", "unused", FALSE);
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.output, blue);
   const char *empty = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>";
   assert_true(g_file_set_contents(file, empty, -1, NULL));
   _render(out);
   assert_float_equal(out[2], 1.f, 1e-6f);
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_not_equal(piece.plan.output, blue);
   _render(out);
   assert_float_equal(out[2], 0.f, 1e-6f);
@@ -124,14 +124,14 @@ static void _png(void **state)
   assert_int_equal(cairo_surface_write_to_png(surface, file), CAIRO_STATUS_SUCCESS);
   cairo_surface_destroy(surface);
 
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   const dt_hash_t key = piece.plan.output;
   assert_int_equal(g_remove(file), 0);
   g_free(file);
   float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
   _render(out);
   assert_float_equal(out[1], 1.f, 1e-6f);
-  dt_dev_pixelpipe_plan(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_not_equal(piece.plan.output, key);
   _render(out);
   assert_float_equal(out[1], 0.f, 1e-6f);
