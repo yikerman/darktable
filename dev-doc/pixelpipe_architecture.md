@@ -140,7 +140,13 @@ Choose the dependency's owner according to its lifetime.
   passed to the commit, including defaults or an export-only history.
 - **Resolve derived values on the piece.** See [Resolved inputs and observations](#resolved-inputs-and-observations).
 - **Use a pipe field the framework already hashes.** `colorout` publishes its export profile with `dt_ioppr_set_pipe_export_profile_info()` precisely so that part *is* hashed. Likewise colorout hashes the target it resolved, a soft proof's included, into `pipe->colorout_request`, which the key takes from colorout's node on, with the window's device encoding, which the UI tones of the gamut check and the clipping indicators are authored in: only colorout and the stages after it read them, so a proof toggle keeps the cache lines before it. The headroom the target renders for is in the base hash, because tone mappers before colorout render for it. This is not a general escape hatch — these, the four profile-info pointers, the pipe type and the detail-mask flag are fixed slots, not somewhere to hang arbitrary state.
-- **Invalidate explicitly.** For anything that cannot reach the key at all — an external file's contents, the image's tags — drop the stale cache lines yourself. `dt_iop_refresh_center()` and its siblings (see [IOP_Module_API.md — Pipeline Refresh Functions](IOP_Module_API.md#pipeline-refresh-functions)) invalidate every cache line from a given `iop_order` onwards immediately; `dt_dev_reprocess_center()` records the same boundary and the next pipe run applies it. The call is the easy half — the hard half is knowing when to make it, and neither example in the tree has a precise trigger. `rasterfile` hashes its own params and image id to decide when to re-read its file (`src/iop/rasterfile.c`), which catches a change of *which* file but not an edit to the file at that path, so it also reprocesses unconditionally from `gui_focus()`. Database metadata is the same shape: `DT_SIGNAL_METADATA_CHANGED` and `DT_SIGNAL_TAG_CHANGED` announce that something changed, but neither carries an image id, and `DT_SIGNAL_TAG_CHANGED` also fires for tag-dictionary edits that touch no image at all (`src/common/tags.c`). Either invalidate on every event, or re-read the value you depend on and compare it with the one you last used.
+- **Resolve external resources before lookup.** The
+  [rasterfile example](computation.md#external-raster-inputs) holds a
+  reference to exactly the pixels covered by its content hash.
+- **Invalidate explicitly for remaining live state.** For example, a
+  watermark can still expand tags on a worker. Metadata and tag signals
+  carry no image id, so the refresh can be broader than the actual
+  dependency. See [pipeline refresh](IOP_Module_API.md#pipeline-refresh-functions).
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
 A newly reserved line is pending. Both lookup paths ignore pending
