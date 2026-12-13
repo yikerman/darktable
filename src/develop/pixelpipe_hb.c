@@ -2316,6 +2316,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
                                               const dt_develop_t *dev)
 {
   pipe->plan_complete = FALSE;
+  pipe->plan_device = pipe->devid;
   dt_dev_pixelpipe_iop_t *last = NULL;
   dt_iop_buffer_dsc_t dsc;
   _source_format(pipe, &dsc);
@@ -2380,6 +2381,7 @@ static dt_hash_t _region_hash(const dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
                               const dt_iop_roi_t *roi)
 {
   if(!roi) return hash;
+  hash = dt_hash(hash, &pipe->plan_device, sizeof(pipe->plan_device));
   hash = dt_hash(hash, &pipe->type, sizeof(pipe->type));
   hash = dt_hash(hash, &pipe->want_detail_mask, sizeof(pipe->want_detail_mask));
   hash = dt_hash(hash, roi, sizeof(*roi));

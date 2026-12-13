@@ -97,9 +97,10 @@ inputs described below. A change to blending alone can reuse the operation.
 `dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
 when `include` is true and the input prefix otherwise. A NULL ROI returns
 that prefix directly, as used by highlights' opposed reconstruction. A
-pixel lookup adds the pipe type, detail request, exact ROI including scale,
-and Scharr hash. Each lookup takes constant time with respect to the number
-of preceding operations. Cache storage still uses exact regions.
+pixel lookup adds the device selected for the attempt, pipe type,
+detail request, exact ROI including scale, and Scharr hash. Each lookup takes
+constant time with respect to the number of preceding operations. Cache
+storage still uses exact regions.
 
 ### Resolved inputs and observations
 

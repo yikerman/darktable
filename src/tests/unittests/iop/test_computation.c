@@ -194,6 +194,30 @@ static void _compensation(void **state)
   assert_int_not_equal(preblend, piece.plan.operation);
 }
 
+static void _device_identity(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  pipe->devid = DT_DEVICE_CPU;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  const dt_hash_t semantic = dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE);
+  const dt_hash_t cpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
+  pipe->devid = 0;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  const dt_hash_t gpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
+  assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
+  assert_int_not_equal(cpu, gpu);
+
+  // releasing the device must leave the completed preview's key unchanged
+  pipe->devid = DT_DEVICE_CPU;
+  assert_int_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+  pipe->devid = 1;
+  dt_dev_pixelpipe_plan(pipe, &dev);
+  assert_int_not_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+}
+
 static void _publication(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -266,6 +290,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_prefix, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_observations, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_compensation, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
   };
