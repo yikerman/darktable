@@ -744,6 +744,11 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed automatic levels changing as you pan and producing invalid
+  values when the black and white points coincide. The levels module
+  also preserves alpha and handles near-black colors consistently on
+  CPU and OpenCL.
+
 - Fixed color conversions changing the source image during export
   or leaving incorrect colors when processing retried on the CPU.
 
