@@ -246,6 +246,12 @@ the current image's accepted full pipe. A canceled attempt or mask
 visualization discards that result. In two-slot mode the result stays
 readable for GTK until the next attempt, which recomputes it.
 
+OpenCL expands the clipping mask while summing color differences.
+Each group returns its sums, clipping flag and sample counts in eight
+floats. The host combines the sums in double precision and applies the
+same minimum sample counts as the CPU. Neither the mask nor the sensor
+image needs a host copy for this calculation.
+
 Drago computes its maximum luminance on the current pipe. The peak
 depends on the input and sampling domain, so a new bias or target can
 reuse it. Both the tone curve and the optional bilateral detail pass

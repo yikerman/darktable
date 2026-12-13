@@ -325,52 +325,60 @@ static cl_int _opposed_analyze_cl(dt_dev_pixelpipe_iop_t *piece, const dt_oppose
   const dt_iop_highlights_global_data_t *const gd = piece->module->global_data;
   const int devid = piece->pipe->devid;
   const int mw = op->mw, mh = op->mh, msize = mw * mh;
-  const size_t bytes = (size_t)3 * msize;
   const uint32_t filters = piece->filters;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem mask = dt_opencl_alloc_device_buffer(devid, bytes);
-  cl_mem dilated = dt_opencl_alloc_device_buffer(devid, bytes);
-  char *coverage = NULL;
-  float *input = NULL;
-  if(!mask || !dilated) goto finish;
 
-  if(filters)
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask, mw, mh,
-      CLARG(dev_in), CLARG(mask), CLARG(msize), CLARG(mw), CLARG(mh), CLARG(roi->width), CLARG(roi->height),
-      CLARG(filters), CLARG(dev_xtrans), CLARG(op->clips));
-  else
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask_linear, mw, mh,
-      CLARG(dev_in), CLARG(mask), CLARG(msize), CLARG(mw), CLARG(mh), CLARG(roi->width), CLARG(roi->height),
-      CLARG(op->clips));
+  // at most 50x50 samples per group, so the counts in a float8 are exact
+  dt_opencl_local_buffer_t layout = {
+    .xfactor = 1, .yfactor = 1, .cellsize = 8 * sizeof(float), .sizex = 16, .sizey = 16
+  };
+  cl_int err = dt_opencl_local_buffer_opt(devid, gd->kernel_highlights_chroma, &layout);
+  if(err != CL_SUCCESS) return err;
+  const size_t local[2] = { layout.sizex, layout.sizey };
+  const size_t sizes[2] = { ROUNDUP(mw, layout.sizex), ROUNDUP(mh, layout.sizey) };
+  const size_t groups = (sizes[0] / local[0]) * (sizes[1] / local[1]);
+  const size_t bytes = groups * layout.cellsize;
+
+  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_mem mask = dt_opencl_alloc_device_buffer(devid, (size_t)3 * msize);
+  cl_mem partials = dt_opencl_alloc_device_buffer(devid, bytes);
+  float *host = NULL;
+  if(!mask || !partials) goto finish;
+
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask, mw, mh,
+    CLARG(dev_in), CLARG(mask), CLARG(msize), CLARG(mw), CLARG(mh), CLARG(roi->width), CLARG(roi->height),
+    CLARG(filters), CLARG(dev_xtrans), CLARG(op->clips));
   if(err != CL_SUCCESS) goto finish;
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_dilatemask, mw, mh,
-    CLARG(mask), CLARG(dilated), CLARG(msize), CLARG(mw), CLARG(mh));
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_highlights_chroma, sizes, local,
+    CLARG(dev_in), CLARG(mask), CLARG(partials), CLARG(msize), CLARG(mw), CLARG(mh),
+    CLARG(roi->width), CLARG(roi->height), CLARG(filters), CLARG(dev_xtrans),
+    CLARG(op->clips), CLARG(op->correction), CLLOCAL(local[0] * local[1] * layout.cellsize));
   if(err != CL_SUCCESS) goto finish;
 
   err = DT_OPENCL_SYSMEM_ALLOCATION;
-  coverage = dt_alloc_aligned(bytes);
-  if(!coverage) goto finish;
-  err = dt_opencl_read_buffer_from_device(devid, coverage, dilated, 0, bytes, TRUE);
+  host = dt_alloc_aligned(bytes);
+  if(!host) goto finish;
+  err = dt_opencl_read_buffer_from_device(devid, host, partials, 0, bytes, TRUE);
   if(err != CL_SUCCESS) goto finish;
-  // dilation cannot turn an empty mask into a nonempty one
-  if(memchr(coverage, 1, bytes))
+
+  int counts[3] = { 0 };
+  double sums[3] = { 0 };
+  gboolean clipped = FALSE;
+  for(size_t k = 0; k < groups; k++)
   {
-    const int channels = filters ? 1 : 4;
-    err = DT_OPENCL_SYSMEM_ALLOCATION;
-    input = dt_alloc_align_float((size_t)roi->width * roi->height * channels);
-    if(!input) goto finish;
-    err = dt_opencl_copy_image_to_host(devid, input, dev_in, roi->width, roi->height, channels * sizeof(float));
-    if(err != CL_SUCCESS) goto finish;
-    _opposed_chroma(piece, op, input, roi, coverage);
+    const float *const group = host + 8 * k;
+    clipped |= group[3] > 0.f;
+    for_three_channels(c)
+    {
+      sums[c] += group[c];
+      counts[c] += (int)group[c + 4];
+    }
   }
-  else
-    _opposed_result(piece, FALSE, (double[3]){ 0 }, (int[3]){ 0 });
+  _opposed_result(piece, clipped, sums, counts);
 
 finish:
   dt_opencl_release_mem_object(mask);
-  dt_opencl_release_mem_object(dilated);
-  dt_free_align(coverage);
-  dt_free_align(input);
+  dt_opencl_release_mem_object(partials);
+  dt_free_align(host);
   return err;
 }
 

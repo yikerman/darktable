@@ -406,15 +406,23 @@ kernel void highlights_initmask(read_only image2d_t in,
   for(int y = 3 * mrow; y < rowend; y++)
     for(int x = 3 * mcol; x < colend; x++)
     {
-      const int c = fcol(y, x, filters, xtrans);
-      mbuff[c] |= Areadsingle(in, x, y) >= clips[c];
+      if(filters)
+      {
+        const int c = fcol(y, x, filters, xtrans);
+        mbuff[c] |= Areadsingle(in, x, y) >= clips[c];
+      }
+      else
+      {
+        const float4 rgb = readpixel(in, x, y);
+        for(int c = 0; c < 3; c++) mbuff[c] |= rgb[c] >= clips[c];
+      }
     }
 
   for(int c = 0; c < 3; c++)
     inmask[c*msize + mdx] = mbuff[c] ? 1 : 0;
 }
 
-static char _mask_dilated(global char *in, const int w1)
+static char _mask_dilated(global const char *in, const int w1)
 {
   if(in[0])
     return 1;
@@ -431,26 +439,6 @@ static char _mask_dilated(global char *in, const int w1)
           in[w1-3]  | in[w1-2]  | in[w1+2]  | in[w1+3]  |
           in[w2-3]  | in[w2-2]  | in[w2-1]  | in[w2]    | in[w2+1]  | in[w2+2]  | in[w2+3] |
           in[w3-2]  | in[w3-1]  | in[w3]    | in[w3+1]  | in[w3+2]) ? 1 : 0;
-}
-
-kernel void highlights_dilatemask(global char *in,
-                                  global char *out,
-                                  const int msize,
-                                  const int mwidth,
-                                  const int mheight)
-{
-  const int col = get_global_id(0);
-  const int row = get_global_id(1);
-
-  if(col >= mwidth || row >= mheight)
-    return;
-
-  int mx = mad24(row, mwidth, col);
-  bool safe = col >= 3 && row >= 3 && col < mwidth - 3 && row < mheight - 3;
-
-  out[mx] =         safe ? _mask_dilated(in + mx, mwidth)           : in[mx];
-  out[mx+msize] =   safe ? _mask_dilated(in + mx + msize, mwidth)   : in[mx + msize];
-  out[mx+2*msize] = safe ? _mask_dilated(in + mx + 2*msize, mwidth) : in[mx + 2*msize];
 }
 
 kernel void highlights_opposed(read_only image2d_t in,
@@ -496,43 +484,84 @@ static float _calc_linear_refavg(const float4 pixel, const int color)
   return fcube(opp[color]);
 }
 
-// a mask cell covers 3x3 pixels; the last row and column of cells also take
-// the pixels left over by the division, as _raw_to_cmap() clamps to them
-kernel void highlights_initmask_linear(read_only image2d_t in,
-                                       global char *inmask,
-                                       const int msize,
-                                       const int mwidth,
-                                       const int mheight,
-                                       const int iwidth,
-                                       const int iheight,
-                                       const float4 clips)
+// one mask cell per lane. The fourth sum tracks nonempty masks, including
+// cells without enough neighboring samples for a chroma correction
+kernel void highlights_chroma(read_only image2d_t in,
+                              global const char *mask,
+                              global float8 *partials,
+                              const int msize,
+                              const int mw,
+                              const int mh,
+                              const int width,
+                              const int height,
+                              const unsigned int filters,
+                              global const unsigned char (*const xtrans)[6],
+                              const float4 clips,
+                              const float4 correction,
+                              local float8 *scratch)
 {
-  const int mcol = get_global_id(0);
-  const int mrow = get_global_id(1);
-
-  if(mcol >= mwidth || mrow >= mheight)
-    return;
-
-  const int irow = 3*mrow;
-  const int icol = 3*mcol;
-  const int rowend = mrow == mheight - 1 ? iheight : irow + 3;
-  const int colend = mcol == mwidth - 1 ? iwidth : icol + 3;
-  char mbuff[3] = { 0, 0, 0 };
-
-  for(int y = irow; y < rowend; y++)
+  const int mx = get_global_id(0);
+  const int my = get_global_id(1);
+  float4 sums = 0.0f;
+  float4 counts = 0.0f;
+  if(mx < mw && my < mh)
   {
-    for(int x = icol; x < colend; x++)
+    const int cell = mad24(my, mw, mx);
+    const int interior = mx >= 3 && my >= 3 && mx < mw - 3 && my < mh - 3;
+    int near_clip[3];
+    for(int c = 0; c < 3; c++)
     {
-      const float4 val = readpixel(in, x, y);
-      mbuff[0] |= val.x >= clips.x;
-      mbuff[1] |= val.y >= clips.y;
-      mbuff[2] |= val.z >= clips.z;
+      const int index = cell + c * msize;
+      near_clip[c] = interior ? _mask_dilated(mask + index, mw) : mask[index];
+    }
+
+    if(near_clip[0] || near_clip[1] || near_clip[2])
+    {
+      sums.w = 1.0f;
+      const int end_y = my == mh - 1 ? height : 3 * (my + 1);
+      const int end_x = mx == mw - 1 ? width : 3 * (mx + 1);
+      if(filters)
+      {
+        for(int y = 3 * my; y < end_y; y++)
+          for(int x = 3 * mx; x < end_x; x++)
+          {
+            const int c = fcol(y, x, filters, xtrans);
+            const float value = Areadsingle(in, x, y);
+            if(near_clip[c] && value > 0.2f * clips[c] && value < clips[c])
+            {
+              sums[c] += value - _calc_refavg(in, xtrans, filters, y, x, height, width, correction);
+              counts[c] += 1.0f;
+            }
+          }
+      }
+      else
+      {
+        for(int y = max(3, 3 * my); y < min(height - 3, end_y); y++)
+          for(int x = max(3, 3 * mx); x < min(width - 3, end_x); x++)
+          {
+            const float4 rgb = readpixel(in, x, y);
+            for(int c = 0; c < 3; c++)
+              if(near_clip[c] && rgb[c] > 0.2f * clips[c] && rgb[c] < clips[c])
+              {
+                sums[c] += rgb[c] - _calc_linear_refavg(rgb, c);
+                counts[c] += 1.0f;
+              }
+          }
+      }
     }
   }
 
-  const int mdx = mad24(mrow, mwidth, mcol);
-  for(int c = 0; c < 3; c++)
-    inmask[c*msize + mdx] = mbuff[c] ? 1 : 0;
+  const int lane = get_local_id(1) * get_local_size(0) + get_local_id(0);
+  const int lanes = get_local_size(0) * get_local_size(1);
+  scratch[lane] = (float8)(sums, counts);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for(int step = lanes / 2; step > 0; step >>= 1)
+  {
+    if(lane < step) scratch[lane] += scratch[lane + step];
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  if(lane == 0)
+    partials[get_group_id(1) * get_num_groups(0) + get_group_id(0)] = scratch[0];
 }
 
 kernel void highlights_opposed_linear(read_only image2d_t in,
