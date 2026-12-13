@@ -175,6 +175,14 @@ gray compensation. Each piece owns its histogram. Display histograms
 cover the preview, while automatic levels consumes a separate working
 histogram. GTK sees only display results.
 
+Automatic levels requests its whole input at the current scale. Its
+percentiles therefore describe the same distribution when panning.
+It uses the offset of the requested rectangle for both CPU and OpenCL
+output. The statistic belongs to the piece, so a full pipe no longer
+waits for a second worker to write levels into a widget's state. A new
+scale can change the distribution. A flat distribution has no range to
+stretch and uses the neutral curve.
+
 The module picker can read a retained input. If the picker also needs
 the output, an unblended result supplies it directly. Blending makes the
 cached image unsuitable for a pre-blend tap. In that case the operation
@@ -231,10 +239,6 @@ The current plan represents the active image chain and raster references.
 A piece can still depend on a whole-image statistic, a file or live data
 outside that chain. Migrate such dependencies explicitly, starting with
 a producer and all its consumers together.
-
-| Dependency | Representation to aim for | Check |
-| --- | --- | --- |
-| Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
 
 Other IOPs can still mutate descriptors or use live state. Some
 invalidation paths remain in the legacy executor. Pending writes

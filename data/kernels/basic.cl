@@ -3254,14 +3254,16 @@ levels (read_only image2d_t in,
         read_only image2d_t lut,
         const float in_low,
         const float in_high,
-        const float in_inv_gamma)
+        const float in_inv_gamma,
+        const int dx,
+        const int dy)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  float4 pixel = Areadpixel(in, x, y);
+  float4 pixel = Areadpixel(in, x + dx, y + dy);
   const float L = pixel.x;
   const float L_in = pixel.x/100.0f;
 
@@ -3280,16 +3282,7 @@ levels (read_only image2d_t in,
     pixel.x = lookup(lut, percentage);
   }
 
-  if(L_in > 0.01f)
-  {
-    pixel.y *= pixel.x/L;
-    pixel.z *= pixel.x/L;
-  }
-  else
-  {
-    pixel.y *= pixel.x;
-    pixel.z *= pixel.x;
-  }
+  pixel.yz *= pixel.x / fmax(L, 0.01f);
 
   write_imagef (out, (int2)(x, y), pixel);
 }

@@ -117,6 +117,77 @@ static void _source(void **state)
   assert_memory_equal(reference, pipe->backbuf, sizeof(reference));
 }
 
+static void _near_black(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  pipe->image.buf_dsc.cst = IOP_CS_LAB;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  for(int k = 0; k < 64; k++)
+  {
+    input[4*k] = .5f;
+    input[4*k+1] = .125f;
+    input[4*k+2] = -.125f;
+    input[4*k+3] = .75f;
+  }
+  _run(pipe, FALSE, gpu);
+  pipe->image.buf_dsc.cst = IOP_CS_RGB;
+  const float *const px = pipe->backbuf;
+  assert_float_equal(px[1], px[0] * .25f, 1e-6f);
+  assert_float_equal(px[3], .75f, 0.f);
+}
+
+static void _constant(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  int *const mode = levels->get_p(levels->default_params, "mode");
+  float *const black = levels->get_p(levels->default_params, "black");
+  *mode = 1;
+  *black = 10.f;
+  pipe->image.buf_dsc.cst = IOP_CS_LAB;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  for(int k = 0; k < 64; k++) input[4*k] = 50.f;
+  _run(pipe, FALSE, gpu);
+  const float L = ((float *)pipe->backbuf)[0];
+  *mode = 0;
+  *black = 0.f;
+  pipe->image.buf_dsc.cst = IOP_CS_RGB;
+  assert_float_equal(L, 50.f, 1e-4f);
+}
+
+static void _whole_levels(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->next->data;
+  int *const mode = levels->get_p(levels->default_params, "mode");
+  *mode = 1;
+  pipe->image.buf_dsc.cst = IOP_CS_LAB;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  for(int k = 0; k < 64; k++)
+  {
+    input[4*k] = 10.f * (1 + k % 8);
+    input[4*k+1] = input[4*k+2] = 0.f;
+    input[4*k+3] = .75f;
+  }
+  _run(pipe, FALSE, gpu);
+  const float whole = ((float *)pipe->backbuf)[0];
+  const float right = ((float *)pipe->backbuf)[4 * 4];
+  dt_iop_commit_params(levels, levels->default_params, levels->default_blendop_params, pipe, piece);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 8, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  const float left = ((float *)pipe->backbuf)[0];
+  const int count = piece->histogram_stats.pixels;
+  dt_iop_commit_params(levels, levels->default_params, levels->default_blendop_params, pipe, piece);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 0, 4, 8, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  const float shifted = ((float *)pipe->backbuf)[0];
+  *mode = 0;
+  pipe->image.buf_dsc.cst = IOP_CS_RGB;
+  assert_float_equal(whole, 12.5f, .01f);
+  assert_float_equal(left, whole, 1e-6f);
+  assert_float_equal(shifted, right, 1e-6f);
+  assert_int_equal(count, 64);
+}
+
 static void _retry(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -149,7 +220,13 @@ int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
-  const struct CMUnitTest tests[] = { cmocka_unit_test(_source), cmocka_unit_test(_retry) };
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_source),
+    cmocka_unit_test(_near_black),
+    cmocka_unit_test(_constant),
+    cmocka_unit_test(_whole_levels),
+    cmocka_unit_test(_retry)
+  };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;

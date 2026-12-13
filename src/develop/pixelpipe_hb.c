@@ -1095,7 +1095,7 @@ static dt_hash_t _histogram_key(dt_dev_pixelpipe_iop_t *piece)
   return dt_hash(key, &piece->histogram_middle_grey, sizeof(piece->histogram_middle_grey));
 }
 
-static void _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
+static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
                                const void *input,
                                const dt_iop_roi_t *roi,
                                dt_pixelpipe_flow_t *flow,
@@ -1103,9 +1103,9 @@ static void _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
                                float *buffer,
                                const size_t bufsize)
 {
-  if(!piece->plan.preview_histogram && piece->histogram_domain != DT_DEV_HISTOGRAM_PROCESS) return;
-  const dt_hash_t key = piece->plan.preview_histogram ? _histogram_key(piece) : DT_INVALID_HASH;
-  if(key != DT_INVALID_HASH && piece->histogram_hash == key && !piece->pipe->nocache) return;
+  if(!piece->plan.preview_histogram && piece->histogram_domain != DT_DEV_HISTOGRAM_PROCESS) return TRUE;
+  const dt_hash_t key = _histogram_key(piece);
+  if(key != DT_INVALID_HASH && piece->histogram_hash == key && !piece->pipe->nocache) return TRUE;
   piece->histogram_hash = DT_INVALID_HASH;
 
   const dt_histogram_roi_t full = { .width = roi->width, .height = roi->height };
@@ -1125,9 +1125,9 @@ static void _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
     if(dt_histogram_helper_cl(devid, &params, &piece->histogram_stats, cst, piece->histogram_cst,
                               (cl_mem)input, bins, maximum, piece->histogram_middle_grey, profile))
     {
-      piece->histogram_hash = key;
+      piece->histogram_hash = piece->pipe->nocache ? DT_INVALID_HASH : key;
       *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_GPU;
-      return;
+      return TRUE;
     }
 
     // the host output is still empty and can hold a device readback
@@ -1137,16 +1137,18 @@ static void _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
                                           4 * sizeof(float), "histogram collection") != CL_SUCCESS)
     {
       dt_free_align(tmp);
-      return;
+      return FALSE;
     }
     input = buffer;
   }
 #endif
   dt_histogram_helper(&params, &piece->histogram_stats, cst, piece->histogram_cst,
                       input, bins, maximum, piece->histogram_middle_grey, profile);
-  piece->histogram_hash = key;
-  *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_CPU;
   dt_free_align(tmp);
+  if(!*bins) return FALSE;
+  piece->histogram_hash = piece->pipe->nocache ? DT_INVALID_HASH : key;
+  *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_CPU;
+  return TRUE;
 }
 
 typedef struct dt_module_histogram_t
@@ -1822,7 +1824,11 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
   dt_iop_colorspace_type_t cst_tmp = cst_from;
   float *const tmp = _convert_host(piece, input, input, roi_in, &cst_tmp, cst_to);
   if(!tmp) return TRUE;
-  _collect_histogram(piece, tmp, roi_in, pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
+  if(!_collect_histogram(piece, tmp, roi_in, pixelpipe_flow, DT_DEVICE_CPU, NULL, 0))
+  {
+    if(tmp != input) dt_free_align(tmp);
+    return TRUE;
+  }
 
   const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(input_format);
   const size_t bpp = dt_iop_buffer_dsc_to_bpp(*out_format);
@@ -2388,7 +2394,11 @@ static gboolean _observe_retained(dt_dev_pixelpipe_iop_t *piece, dt_dev_observat
   if(histogram)
   {
     dt_pixelpipe_flow_t flow = PIXELPIPE_FLOW_HISTOGRAM_NONE;
-    _collect_histogram(piece, pixels, in, &flow, DT_DEVICE_CPU, NULL, 0);
+    if(!_collect_histogram(piece, pixels, in, &flow, DT_DEVICE_CPU, NULL, 0))
+    {
+      if(input != pixels) dt_free_align(pixels);
+      return FALSE;
+    }
   }
   if(piece->plan.picker)
   {
@@ -3017,8 +3027,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       if(fits_on_device)
       {
         if(success_opencl)
-          _collect_histogram(piece, cl_mem_input, &roi_in, &pixelpipe_flow, pipe->devid,
-                             *output, bpp * roi_out->width * roi_out->height);
+          success_opencl = _collect_histogram(piece, cl_mem_input, &roi_in, &pixelpipe_flow, pipe->devid,
+                                              *output, bpp * roi_out->width * roi_out->height);
 
         dt_dev_prepare_piece_cfa(piece, &roi_in);
 
@@ -3176,7 +3186,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
       }
       else if(may_tile && success_opencl)
       {
-        _collect_histogram(piece, tmp, &roi_in, &pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
+        success_opencl = _collect_histogram(piece, tmp, &roi_in, &pixelpipe_flow, DT_DEVICE_CPU, NULL, 0);
 
         /* now call process_tiling_cl of module; module should emit
            meaningful messages in case of error */
