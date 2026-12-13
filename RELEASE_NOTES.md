@@ -731,6 +731,18 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed stale colors after changing the working profile or the output
+  profile used by AgX. Color balance RGB, color equalizer and saturation
+  curve now use the new gamut on the first render after a change.
+
+- Fixed the saturation curve picker giving different readings before
+  the main darkroom image finished rendering.
+
+- Fixed stale clipping indicators after changing their settings. The
+  solid color RAW clipping indicator now runs on OpenCL, and running
+  out of memory while drawing the indicators no longer drops the
+  markers or crashes the darkroom.
+
 - Fixed changes in brightness and color while panning with global
   tonemap, haze removal or color reconstruction. These modules now
   use the whole image at the current scale.
