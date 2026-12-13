@@ -578,7 +578,7 @@ void dt_iop_gui_changed(dt_action_t *action,
                         GtkWidget *widget,
                         gpointer data);
 
-gboolean dt_iop_module_is_skipped(const struct dt_develop_t *dev,
+gboolean dt_iop_module_is_skipped(const struct dt_dev_pixelpipe_t *pipe,
                                   const dt_iop_module_t *module);
 
 // copy the RGB channels of a pixel using nontemporal stores if

@@ -2329,7 +2329,7 @@ void dt_iop_commit_params(dt_iop_module_t *module,
   */
   const gboolean is_blending =
     piece->enabled && module->flags() & IOP_FLAGS_SUPPORTS_BLENDING &&
-    (blendop_params->mask_mode != DEVELOP_MASK_DISABLED || dt_dev_gui_module() == module);
+    (blendop_params->mask_mode != DEVELOP_MASK_DISABLED || dt_pipe_has_focus(piece));
 
 #ifdef HAVE_OPENCL
   // assume process_cl is ready, commit_params can overwrite this.
@@ -4451,13 +4451,11 @@ void dt_iop_gui_changed(dt_action_t *action, GtkWidget *widget, gpointer data)
   dt_dev_add_history_item_target(darktable.develop, module, TRUE, widget);
 }
 
-gboolean dt_iop_module_is_skipped(const dt_develop_t *dev,
+gboolean dt_iop_module_is_skipped(const dt_dev_pixelpipe_t *pipe,
                                   const dt_iop_module_t *module)
 {
-  return dev->gui_module
-      && dev->gui_module != module
-      && (dev->gui_module->operation_tags_filter() & module->operation_tags())
-      && (dev->gui_module->iop_order < module->iop_order);
+  return pipe->view.filter && pipe->view.filter_order < module->iop_order
+      && (pipe->view.filter & module->operation_tags());
 }
 
 gboolean dt_iop_module_modifies_roi_out(const dt_iop_module_t *module)

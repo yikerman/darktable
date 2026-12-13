@@ -590,7 +590,7 @@ void process(dt_iop_module_t *self,
   dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
   gboolean show_display = FALSE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe) && dt_iop_has_focus(self))
+  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece))
   {
     dt_iop_gui_enter_critical_section(self);
     show_display = g->display_mask;

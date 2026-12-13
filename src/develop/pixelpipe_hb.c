@@ -307,6 +307,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   pipe->opencl_error = FALSE;
   pipe->tiling = FALSE;
+  pipe->requested_view = pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
   pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   pipe->mask_display_empty = FALSE;
   pipe->bypass_blendif = FALSE;
@@ -863,6 +864,7 @@ void dt_dev_pixelpipe_synch_top(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
 void dt_dev_pixelpipe_change(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
 {
   dt_pthread_mutex_lock(&dev->history_mutex);
+  pipe->view = pipe->requested_view;
   dt_print_pipe(DT_DEBUG_PIPE, "dev_pixelpipe_change",
                 pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%s%s%s%s%s",
                 pipe->changed & DT_DEV_PIPE_ZOOMED      ? "zoomed, " : "",
@@ -1446,7 +1448,7 @@ static inline gboolean _piece_fast_blend(const dt_dev_pixelpipe_iop_t *piece)
   const dt_iop_module_t *module = piece->module;
   return dt_pipe_is_canvas(piece->pipe)
          && !piece->pipe->nocache
-         && dt_iop_has_focus(module)
+         && dt_pipe_has_focus(piece)
          // IOP_FLAGS_NO_MASKS modules (retouch, spots) consume their drawn forms
          // inside process(), so the cached output depends on shape geometry that
          // the fast-blend hash ignores. Skip the fast path for them.
@@ -1586,7 +1588,7 @@ void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t 
 
 static inline gboolean _piece_wants_blending(const dt_dev_pixelpipe_iop_t *piece)
 {
-  if(piece->pipe->bypass_blendif && dt_iop_has_focus(piece->module))
+  if(piece->pipe->bypass_blendif && dt_pipe_has_focus(piece))
     return FALSE;
 
   if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
@@ -2096,8 +2098,7 @@ static inline gboolean _skip_piece_on_tags(const dt_dev_pixelpipe_iop_t *piece)
   if(!piece->enabled || piece->module->iop_order == INT_MAX)
     return TRUE;
 
-  return dt_iop_module_is_skipped(piece->module->dev, piece->module)
-          && dt_pipe_is_basic(piece->pipe);
+  return dt_iop_module_is_skipped(piece->pipe, piece->module);
 }
 
 static void _request_raster(const dt_dev_pixelpipe_iop_t *sink, const char *op,
@@ -2158,6 +2159,17 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
     last = piece;
     const dt_develop_blend_params_t *const bp = piece->blendop_data;
     if(!bp) continue;
+    if(dt_pipe_has_focus(piece) && dt_pipe_is_full(pipe) && bp->mask_mode != DEVELOP_MASK_DISABLED)
+    {
+      dt_dev_blend_view_t *const view = &piece->plan.blend_view;
+      // details alone can produce a mask without a drawn or parametric input
+      if((bp->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_CONDITIONAL | DEVELOP_MASK_FLEXI))
+         || bp->details != 0.f)
+        view->mask = pipe->view.display;
+      if(bp->mask_mode & DEVELOP_MASK_RASTER)
+        view->raster = pipe->view.display;
+      view->suppress = pipe->view.suppress && (bp->mask_mode & ~DEVELOP_MASK_ENABLED);
+    }
     if(bp->mask_mode & DEVELOP_MASK_RASTER)
       _request_raster(piece, bp->raster_mask_source, bp->raster_mask_instance, bp->raster_mask_id);
     if(bp->mask_mode & DEVELOP_MASK_FLEXI)
@@ -2197,6 +2209,9 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
       hash = dt_hash(hash, &module->multi_priority, sizeof(module->multi_priority));
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
+      const dt_dev_blend_view_t *const view = &plan->blend_view;
+      if(view->mask || view->raster || view->suppress)
+        hash = dt_hash(hash, view, sizeof(*view));
 
       if(colorout)
       {
@@ -2456,6 +2471,8 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
       if(p->raster_hash != expected) _discard_rasters(p);
       rebuild = rebuild || pipe->store_all_raster_masks || _missing_raster(p);
     }
+    // an overlay also reports whether the mask was empty
+    if(p->plan.blend_view.mask || p->plan.blend_view.raster) rebuild = TRUE;
     if(!rebuild && obs && p->plan.active)
       rebuild = !_observe_retained(p, obs);
     p->plan.rebuild = rebuild;
@@ -3075,7 +3092,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
             {
               const gboolean visualize = darktable.cldiff_stats
                                     && dt_pipe_is_full(pipe)
-                                    && dt_iop_has_focus(module);
+                                    && dt_pipe_has_focus(piece);
               float *clout = _opencl_dump_diff_pipe_pfm(pipe, module, piece, &was_dsc, cl_mem_input, *cl_mem_output, roi_out, &roi_in, cst_out, visualize);
               if(visualize)
               {
@@ -3192,7 +3209,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
             // can be compared on the whole image
             const gboolean visualize = darktable.cldiff_stats
                                   && dt_pipe_is_full(pipe)
-                                  && dt_iop_has_focus(module);
+                                  && dt_pipe_has_focus(piece);
             gboolean do_diffstat, do_dumpfile;
             float *clout = _want_diff_against_cpu(module, in_bpp, out_bpp / sizeof(float), &do_diffstat, &do_dumpfile)
                            ? dt_alloc_align_float(nfloats) : NULL;
@@ -3508,9 +3525,8 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
                                                         dt_preview_readout_t *readout,
                                                         const dt_iop_module_t *edit)
 {
-  const dt_iop_module_t *const focus = dev->gui_module;
-  if(focus && (focus->flags() & IOP_FLAGS_ALLOW_FAST_PIPE)
-     && dt_pipe_is_basic(pipe) && dt_dev_modulegroups_test_activated(darktable.develop))
+  const dt_iop_module_t *const focus = pipe->view.focus;
+  if(pipe->view.fast)
     pipe->type |= DT_DEV_PIXELPIPE_FAST;
   else
     pipe->type &= ~DT_DEV_PIXELPIPE_FAST;
@@ -3742,6 +3758,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   dt_pthread_mutex_lock(&dev->history_mutex);
   if(pipe->forms) g_list_free_full(pipe->forms, (void (*)(void *))dt_masks_free_form);
   pipe->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
+  pipe->view = pipe->requested_view;
   const dt_iop_module_t *const edit = dev->history_last_module;
   dt_pthread_mutex_unlock(&dev->history_mutex);
 
@@ -3752,8 +3769,8 @@ restart:
   // disabling, before the cache keys hash output_profile_info
   _resolve_output_encoding(pipe, dev);
 
-  // mask display off as a starting point
   pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  pipe->mask_display_empty = FALSE;
   // and blendif active
   pipe->bypass_blendif = FALSE;
 

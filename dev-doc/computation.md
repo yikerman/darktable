@@ -79,6 +79,13 @@ change which adaptation a new instance saves in history.
 
 ## Raster dependencies
 
+GTK captures the focused instance, active module group, operation tag
+filter and mask controls before dispatch. The worker uses the resulting
+view for geometry, processing and blending. A suppression request changes
+the blend result while leaving the pre-blend operation reusable. A visible
+overlay also needs the blend step's empty-mask decision. CPU and OpenCL
+publish that decision through the same helper.
+
 Planning links the active pieces and records each requested output id on
 its producer. Classic blends name the operation and instance directly.
 The planner walks the pipe's copy of each flexi group to resolve its raster

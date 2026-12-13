@@ -86,11 +86,28 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
 } dt_dev_region_policy_t;
 
+// GTK resolves the active module group and its controls at dispatch
+typedef struct dt_dev_pixelpipe_view_t
+{
+  const struct dt_iop_module_t *focus;
+  int filter, filter_order;
+  gboolean fast;
+  dt_dev_pixelpipe_display_mask_t display;
+  gboolean suppress;
+} dt_dev_pixelpipe_view_t;
+
+typedef struct dt_dev_blend_view_t
+{
+  dt_dev_pixelpipe_display_mask_t mask, raster;
+  gboolean suppress;
+} dt_dev_blend_view_t;
+
 typedef struct dt_dev_pixelpipe_plan_t
 {
   struct dt_dev_pixelpipe_iop_t *previous;
   gboolean active;
   int slot; // zero uses the rotating working buffers
+  dt_dev_blend_view_t blend_view;
   const struct dt_iop_order_iccprofile_info_t *profile;
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
@@ -372,10 +389,11 @@ typedef struct dt_dev_pixelpipe_t
   gboolean opencl_error;
   // running in a tiling context?
   gboolean tiling;
+  dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex
+  dt_dev_pixelpipe_view_t view; // owned by the rendering worker
   // should this pixelpipe display a mask in the end?
   dt_dev_pixelpipe_display_mask_t mask_display;
-  // the focused module's requested mask overlay is empty (uniform mask), so
-  // none is drawn; kept from the last run that reached its blend step
+  // the focused module requested an overlay but its mask was empty
   gboolean mask_display_empty;
   // should this pixelpipe completely suppressed the blendif module?
   gboolean bypass_blendif;
@@ -432,6 +450,13 @@ static inline gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe)
 
 void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
+
+void dt_dev_pixelpipe_capture_view(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
+
+static inline gboolean dt_pipe_has_focus(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return piece->pipe->view.focus == piece->module;
+}
 
 static inline gboolean dt_pipe_is_fast(const dt_dev_pixelpipe_t *pipe)
 {

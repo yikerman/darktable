@@ -651,7 +651,7 @@ static void _vectorize_button_clicked(GtkWidget *widget,
 static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
-  d->visual = dt_pipe_is_full(piece->pipe) && dt_iop_has_focus(piece->module);
+  d->visual = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
   d->requested = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
   g_clear_pointer(&d->mask.pixels, g_bytes_unref);
   d->mask = d->visual || d->requested

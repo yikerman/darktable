@@ -4046,8 +4046,7 @@ static int call_distort_transform(const dt_develop_t *dev,
   if(!piece) return ret;
   if(piece->module == self
       // && *piece->enabled see note below
-      && !(dt_iop_module_is_skipped(dev, piece->module)
-            && dt_pipe_is_basic(pipe)))
+      && !dt_iop_module_is_skipped(pipe, piece->module))
   {
     ret = piece->module->distort_transform(piece->module, piece, points, points_count);
   }
@@ -5625,7 +5624,7 @@ void commit_params(dt_iop_module_t *self,
   d->orthocorr = (p->mode == ASHIFT_MODE_GENERIC) ? 0.0f : p->orthocorr;
   d->aspect = (p->mode == ASHIFT_MODE_GENERIC) ? 1.0f : p->aspect;
 
-  if(dt_iop_has_focus(self)
+  if(dt_pipe_has_focus(piece)
      || dt_isnan(p->cl)
      || dt_isnan(p->cr)
      || dt_isnan(p->ct)

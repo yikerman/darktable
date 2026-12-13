@@ -269,6 +269,59 @@ static void _cancel(void **state)
   _check(pipe, 0, .75f, 8.f);
 }
 
+static void _capture_view(dt_dev_pixelpipe_t *pipe)
+{
+  dev.gui_attached = TRUE;
+  dt_dev_pixelpipe_capture_view(&dev, pipe);
+  dev.gui_attached = FALSE;
+}
+
+static void _mask_view(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.gui_module = exposure;
+  _capture_view(pipe);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  for(GList *it = pipe->nodes; it; it = it->next)
+    ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = TRUE;
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+
+  // the GUI can advance while the worker still owns the previous request
+  exposure->suppress_mask = TRUE;
+  assert_null(_process(pipe));
+  _check(pipe, 0, .75f, 2.f);
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  const dt_hash_t normal = pipe->backbuf_hash;
+  const dt_hash_t operation = sink->plan.operation;
+  const dt_hash_t input_key = sink->plan.input;
+
+  _capture_view(pipe);
+  exposure->suppress_mask = FALSE;
+  assert_null(_process(pipe));
+  assert_int_not_equal(pipe->backbuf_hash, normal);
+  assert_int_equal(sink->plan.input, input_key);
+  assert_int_equal(sink->plan.operation, operation);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+
+  exposure->request_mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  _capture_view(pipe);
+  exposure->request_mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  assert_null(_process(pipe));
+  assert_int_not_equal(pipe->backbuf_hash, normal);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_MASK);
+
+  _capture_view(pipe);
+  assert_null(_process(pipe));
+  assert_int_equal(pipe->backbuf_hash, normal);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_NONE);
+  _check(pipe, 0, .75f, 2.f);
+  dev.gui_module = NULL;
+  _capture_view(pipe);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  for(GList *it = pipe->nodes; it; it = it->next)
+    ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = TRUE;
+}
+
 static void _eviction(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -435,6 +488,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_retry),
     cmocka_unit_test(_instances),
     cmocka_unit_test(_two_pipes),
+    cmocka_unit_test(_mask_view),
     cmocka_unit_test(_uncached),
     cmocka_unit_test(_export),
     cmocka_unit_test(_analysis_window)
