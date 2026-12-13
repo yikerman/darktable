@@ -176,7 +176,6 @@ typedef struct dt_iop_channelmixer_rgb_gui_data_t
   gboolean run_validation;      // order a profile validation at next pipeline recompute
   gboolean profile_ready;       // notify that a profile is ready to be applied
   gboolean checker_ready;       // notify that a checker bounding box is ready to be used
-  gboolean is_blending;         // it this instance blending?
   dt_colormatrix_t mix;
 
   gboolean is_profiling_started;
@@ -1256,49 +1255,6 @@ static inline void _auto_detect_WB(const float *const restrict in,
 
 #endif // AI_ACTIVATED
 
-static void _declare_cat_on_pipe(dt_iop_module_t *self, const gboolean preset)
-{
-  // Avertise in dev->chroma that we are doing chromatic adaptation here
-  // preset = TRUE allows to capture the CAT a priori at init time
-  const dt_iop_channelmixer_rgb_params_t *p = self->params;
-  const dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-  if(!g) return;
-
-  dt_dev_chroma_t *chr = &self->dev->chroma;
-  const dt_iop_module_t *origcat = chr->adaptation;
-
-  if(preset
-    || (self->enabled
-        && !g->is_blending
-        && !(p->adaptation == DT_ADAPTATION_RGB || p->illuminant == DT_ILLUMINANT_PIPE)))
-  {
-    // We do CAT here so we need to register this instance as CAT-handler.
-    if(chr->adaptation == NULL)
-    {
-      // We are the first to try to register, let's go !
-      chr->adaptation = self;
-    }
-    else if(chr->adaptation == self)
-    {
-    }
-    else
-    {
-      // Another instance already registered.
-      // If we are lower in the pipe than it, register in its place.
-      if(dt_iop_is_first_instance(self->dev->iop, self))
-        chr->adaptation = self;
-    }
-  }
-
-  if(origcat != chr->adaptation)
-    dt_print(DT_DEBUG_PIPE, "changed CAT for %s%s from %s%s to %s%s",
-      self->op, dt_iop_get_instance_id(self),
-      origcat ? origcat->name() : "none",
-      origcat ? dt_iop_get_instance_id(origcat) : "",
-      chr->adaptation ? chr->adaptation->op : "none",
-      chr->adaptation ? dt_iop_get_instance_id(chr->adaptation) : "");
-}
-
 static void _update_illuminants(const dt_iop_module_t *self);
 static void _update_approx_cct(const dt_iop_module_t *self);
 static void _update_illuminant_color(const dt_iop_module_t *self);
@@ -2174,19 +2130,32 @@ static gboolean _applies_cat(const dt_iop_module_t *self)
          && !dt_image_is_monochrome(&self->dev->image_storage);
 }
 
+static gboolean _masked(const dt_iop_module_t *module)
+{
+  const dt_develop_mask_mode_t mode = module->blend_params->mask_mode;
+  return (mode & DEVELOP_MASK_ENABLED) && mode >= DEVELOP_MASK_MASK;
+}
+
+// defaults and warnings must agree even before the first preview or
+// after a pipe rebuild. The edit is already in processing order
+static dt_iop_module_t *_first_unmasked_cat(const dt_develop_t *dev)
+{
+  if(dev->chroma.imgid != dev->image_storage.id) return NULL;
+  for(const GList *n = dev->iop; n; n = n->next)
+  {
+    dt_iop_module_t *const module = n->data;
+    if(module->iop_order != INT_MAX && dt_iop_module_is(module, "channelmixerrgb")
+       && _applies_cat(module) && !_masked(module))
+      return module;
+  }
+  return NULL;
+}
+
 static void _set_trouble_messages(dt_iop_module_t *self)
 {
-  const dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-  const dt_iop_channelmixer_rgb_params_t *p = self->params;
-  const dt_develop_t *dev = self->dev;
-  const dt_dev_chroma_t *chr = &dev->chroma;
-
-  // module handle snapshots: dt_dev_reset_chroma() may NULL them
-  // from the pipe worker thread. single aligned pointer loads can't tear;
-  // the pointed-to modules are only freed on this (main) thread,
-  // so the snapshots stay valid for this call
-  dt_iop_module_t *const temperature = chr->temperature;
-  dt_iop_module_t *const adaptation = chr->adaptation;
+  const dt_iop_channelmixer_rgb_params_t *const p = self->params;
+  dt_iop_module_t *const temperature = dt_iop_get_module_by_op_priority(self->dev->iop, "temperature", -1);
+  dt_iop_module_t *const adaptation = _first_unmasked_cat(self->dev);
 
   dt_print(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "trouble message for %s%s : temp=%p adapt=%p",
     self->op, dt_iop_get_instance_id(self), temperature, adaptation);
@@ -2199,14 +2168,12 @@ static void _set_trouble_messages(dt_iop_module_t *self)
                             && !wb.camera_reference
                             && !_dev_is_D65_chroma(&wb);
 
-  // comes before the returns below, which depend on the one instance in
-  // chr->adaptation: a masked instance never gets there (_declare_cat_on_pipe())
+  // a masked instance can follow white balance without owning the global warning
   if(wb_unprepared
      && _applies_cat(self)
      && p->illuminant == DT_ILLUMINANT_FROM_WB)
   {
-    // temperature has one message, which the registered instance sets, as below.
-    // Only if every instance is masked does no other instance warn there
+    // the first unmasked instance owns the shared white balance warning
     if(adaptation == self || !adaptation)
       dt_iop_set_module_trouble_message(temperature,
           _("not prepared for color calibration's illuminant (<u>details</u>)"),
@@ -2256,7 +2223,6 @@ static void _set_trouble_messages(dt_iop_module_t *self)
   const gboolean valid = _applies_cat(self);
 
   const gboolean temperature_enabled = temperature->enabled;
-  const gboolean adaptation_enabled = adaptation->enabled;
 
   // this instance does CAT while WB uses an incompatible setup (neither camera reference
   // D65, nor another mode with late_correction)
@@ -2268,15 +2234,13 @@ static void _set_trouble_messages(dt_iop_module_t *self)
   // another channelmixerrgb instance is doing CAT
   // earlier in the pipe, and we don't use masking here
   const gboolean double_cat = valid
-                            && _applies_cat(adaptation)
                             && temperature_enabled
                             && adaptation != self
-                            && !g->is_blending;
+                            && !_masked(self);
 
   // white balance is off on an image that needs it (default_enabled), but we rely on
   // it to pre-process the data (neutralizing coeffs + late_correction, or D65 coeffs)
   const gboolean wb_missing = valid
-                            && adaptation_enabled
                             && !temperature_enabled
                             && temperature->default_enabled;
 
@@ -2414,9 +2378,6 @@ void process(dt_iop_module_t *self,
                                         ivoid, ovoid, roi_in, roi_out))
     return; // image has been copied through to output and module's
             // trouble flag has been updated
-
-  if(dt_pipe_is_preview(pipe))
-    _declare_cat_on_pipe(self, FALSE);
 
   dt_colormatrix_t RGB_to_XYZ;
   dt_colormatrix_t XYZ_to_RGB;
@@ -2562,9 +2523,6 @@ int process_cl(dt_iop_module_t *self,
   const dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_order_iccprofile_info_t *const work_profile =
     dt_ioppr_get_pipe_current_profile_info(self, pipe);
-
-  if(dt_pipe_is_preview(pipe))
-    _declare_cat_on_pipe(self, FALSE);
 
   dt_aligned_pixel_t illuminant;
   _get_pipe_illuminant(self, pipe, d, illuminant);
@@ -3502,12 +3460,6 @@ void commit_params(dt_iop_module_t *self,
       piece->process_cl_ready = FALSE;
     }
   }
-
-  // if this module has some mask applied we assume it's safe so give no warning
-  const dt_develop_blend_params_t *b = (const dt_develop_blend_params_t *)piece->blendop_data;
-  const dt_develop_mask_mode_t mask_mode = b ? b->mask_mode : DEVELOP_MASK_DISABLED;
-  const gboolean is_blending = (mask_mode & DEVELOP_MASK_ENABLED) && (mask_mode >= DEVELOP_MASK_MASK);
-  if(g) g->is_blending = is_blending;
 }
 
 static void _update_illuminants(const dt_iop_module_t *self)
@@ -4096,7 +4048,6 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_dev_reset_chroma(self->dev);
   dt_free_align(piece->data);
   piece->data = NULL;
 }
@@ -4234,23 +4185,11 @@ void reload_defaults(dt_iop_module_t *self)
   d->illuminant = self->get_f("illuminant")->Enum.Default;
   d->adaptation = self->get_f("adaptation")->Enum.Default;
 
-  const gboolean is_workflow_none = dt_conf_is_equal("plugins/darkroom/workflow", "none");
-  const gboolean is_modern = dt_is_scene_referred() || is_workflow_none;
-
-  // note that if there is already an instance of this module with an
-  // adaptation set we default to RGB (none) in this instance.
-  // try to register the CAT here
-  _declare_cat_on_pipe(self, is_modern);
-  const dt_image_t *img = &self->dev->image_storage;
-
-  // check if we could register
-  const gboolean CAT_already_applied =
-    (self->dev->chroma.adaptation != NULL)       // CAT exists
-    && (self->dev->chroma.adaptation != self); // and it is not us
-
+  const dt_image_t *const img = &self->dev->image_storage;
+  const dt_iop_module_t *const adaptation = _first_unmasked_cat(self->dev);
   self->default_enabled = FALSE;
 
-  if(CAT_already_applied || dt_image_is_monochrome(img))
+  if((adaptation && adaptation != self) || dt_image_is_monochrome(img))
   {
     // simple channel mixer
     d->illuminant = DT_ILLUMINANT_PIPE;
@@ -4260,17 +4199,15 @@ void reload_defaults(dt_iop_module_t *self)
   {
     d->adaptation = DT_ADAPTATION_CAT16;
 
-    // can't get WB via dt_dev_get_gui_wb() here: while defaults load, temperature's
-    // params still belong to the previous image, or are temperature's defaults
+    dt_dev_wb_t wb;
+    dt_dev_get_gui_wb(self->dev, &wb);
     dt_aligned_pixel_t correction_ratios;
-    if(!_get_d65_correction_ratios(self, &self->dev->chroma.wb, correction_ratios))
+    if(!_get_d65_correction_ratios(self, &wb, correction_ratios))
     {
       if(find_illuminant_xy_from_as_shot_coeffs(img, correction_ratios, &(d->x), &(d->y)))
         d->illuminant = DT_ILLUMINANT_CAMERA;
 
-      // the white balance read above may be another edit's, so it must not decide
-      // this: ask only about the image. x and y stay as computed: they are the
-      // saved values that gui_changed() replaces when the user changes the illuminant
+      // eligibility to follow white balance depends only on the camera
       const dt_aligned_pixel_t no_correction = { 1.f, 1.f, 1.f, 1.f };
       float as_shot_x, as_shot_y;
       const gboolean follow_wb =
@@ -4542,8 +4479,6 @@ void gui_changed(dt_iop_module_t *self,
   // therefore, make the control insensitive
   dt_bauhaus_combobox_set_from_value(g->adaptation, p->adaptation);
   gtk_widget_set_sensitive(g->adaptation, p->illuminant != DT_ILLUMINANT_CAMERA && p->illuminant != DT_ILLUMINANT_FROM_WB);
-
-  _declare_cat_on_pipe(self, FALSE);
 
   DT_LEAVE_GUI_UPDATE();
 }
@@ -5179,12 +5114,6 @@ void gui_cleanup(dt_iop_module_t *self)
   dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
   DT_CONTROL_SIGNAL_DISCONNECT(_dt_active_images_callback, g);
 
-  if(self && self->dev)
-  {
-    dt_dev_chroma_t *chr = &self->dev->chroma;
-    if(chr->adaptation == self)
-      chr->adaptation = NULL;
-  }
   self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
 
   dt_conf_set_int("plugins/darkroom/channelmixerrgb/gui_page",

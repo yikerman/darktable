@@ -145,7 +145,7 @@ described in [section 3f](#3f-undo-redo-and-history-panel-navigation).)
 history):
 
 - Clear the scratch `memory.history` table.
-- **`dt_dev_reset_chroma()`** resets part of the shared white balance state, `dev->chroma`
+- **`dt_dev_reset_chroma()`** clears the camera references in `dev->chroma`
   (see [section 5](#5-pipeline-ordering-asymmetry) for why).
 - **`_dt_dev_load_pipeline_defaults()`** calls `dt_iop_reload_defaults()` on every module
   instance already in `dev->iop`, in **reverse** pipe order
@@ -369,13 +369,10 @@ history up to the given position, updates every module's GUI, then calls
 
 ### 4a. White balance -> color calibration (through `dev->chroma` and `pipe->wb`)
 
-White balance (`temperature.c`) and color calibration (`channelmixerrgb.c`) share state in
-`dev->chroma` and in each pipe's `pipe->wb`. There is no signal. White balance writes the
-camera's reference coefficients into `dev->chroma` in `reload_defaults()`. In
-`commit_params()`, it writes the coefficients it applies into `dev->chroma` and into its pipe's
-`pipe->wb`. Color calibration reads `dev->chroma` in `reload_defaults()`, and `pipe->wb` in
-`commit_params()` and `process()`. Its GUI calls `dt_dev_get_gui_wb()`, which asks white
-balance, through a proxy, for the values that white balance's current params give.
+White balance records the image id and camera references in `dev->chroma` on image
+load. Its `commit_params()` writes the effective coefficients into `pipe->wb`.
+Color calibration reads that value in `commit_params()` and during processing.
+Its GUI uses `dt_dev_get_gui_wb()` to resolve the editable settings.
 
 Commit order does not guarantee that white balance commits first: `synch_all` replays the
 history in history order, and `synch_top` re-commits only the top item. Color calibration

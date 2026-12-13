@@ -72,6 +72,11 @@ device proof can also supply native ink values. The attempt owns both
 temporary buffers through publication or discard. An interrupted attempt
 must release them without updating these readouts.
 
+White balance resolves one set of coefficients per pipe. Color calibration
+[chooses the first unmasked adaptation](iop/wb_and_colorcalibration/README.md#which-instance-performs-chromatic-adaptation)
+from the edit when setting defaults or warnings. Rebuilding a preview cannot
+change which adaptation a new instance saves in history.
+
 ## Raster dependencies
 
 Planning links the active pieces and records each requested output id on
