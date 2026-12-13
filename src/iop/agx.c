@@ -293,8 +293,12 @@ typedef struct dt_iop_agx_data_t
 {
   tone_mapping_params_t tone_mapping_params;
   primaries_params_t primaries_params;
-  // to rebuild the curve for the output headroom, only known at process time
   dt_iop_agx_params_t params;
+  struct
+  {
+    const dt_iop_order_iccprofile_info_t *base;
+    float headroom;
+  } resolved;
 } dt_iop_agx_data_t;
 
 static void _set_scene_referred_default_params(dt_iop_agx_params_t *p);
@@ -438,87 +442,23 @@ static void _set_smooth_primaries(dt_iop_agx_params_t *p)
   p->blue_unrotation = p->blue_rotation;
 }
 
-// user-selected base profile
 static const dt_iop_order_iccprofile_info_t *
-_agx_get_base_profile(dt_develop_t *dev,
-                      const dt_iop_order_iccprofile_info_t *
-                      pipe_work_profile,
-                      const dt_iop_agx_base_primaries_t
-                      base_primaries_selection)
+_agx_get_base_profile(dt_develop_t *dev, const dt_dev_pixelpipe_t *pipe,
+                      const dt_iop_agx_base_primaries_t selection)
 {
-  dt_iop_order_iccprofile_info_t *selected_profile_info = NULL;
+  if(selection == DT_AGX_WORK_PROFILE)
+    return dt_ioppr_get_pipe_work_profile_info(pipe);
 
-  switch(base_primaries_selection)
-  {
-    case DT_AGX_EXPORT_PROFILE:
-    {
-      dt_colorspaces_color_profile_type_t profile_type;
-      const char *profile_filename;
+  const dt_iop_order_iccprofile_info_t *const profile = selection == DT_AGX_EXPORT_PROFILE
+    ? pipe->export_profile_info
+    : dt_ioppr_add_profile_info_to_list(dev, _get_base_profile_type_from_enum(selection), "",
+                                        DT_INTENT_RELATIVE_COLORIMETRIC);
+  if(profile && dt_is_valid_colormatrix(profile->matrix_in_transposed[0][0]))
+    return profile;
 
-      dt_ioppr_get_export_profile_type(dev, &profile_type, &profile_filename);
-
-      if(profile_type != DT_COLORSPACE_NONE && profile_filename != NULL)
-      {
-        // intent does not matter, we just need the primaries
-        selected_profile_info =
-            dt_ioppr_add_profile_info_to_list(dev, profile_type, profile_filename, INTENT_PERCEPTUAL);
-        if(!selected_profile_info
-           || !dt_is_valid_colormatrix(selected_profile_info->matrix_in_transposed[0][0]))
-        {
-          dt_print(DT_DEBUG_PIPE,
-                   "[agx] Export profile '%s' unusable or missing matrix, falling back to Rec2020.",
-                   dt_colorspaces_get_name(profile_type, profile_filename));
-          selected_profile_info = NULL; // Force fallback
-        }
-      }
-      else
-      {
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[agx] Failed to get configured export profile settings, falling back to Rec2020.");
-        // fallback handled below
-      }
-    }
-    break;
-
-    case DT_AGX_WORK_PROFILE:
-      return pipe_work_profile;
-
-    case DT_AGX_REC2020:
-    case DT_AGX_DISPLAY_P3:
-    case DT_AGX_ADOBE_RGB:
-    case DT_AGX_SRGB:
-    {
-      const dt_colorspaces_color_profile_type_t profile_type =
-          _get_base_profile_type_from_enum(base_primaries_selection);
-      // Use relative intent for standard profiles when used as base
-      selected_profile_info =
-          dt_ioppr_add_profile_info_to_list(dev, profile_type, "", DT_INTENT_RELATIVE_COLORIMETRIC);
-      if(!selected_profile_info
-         || !dt_is_valid_colormatrix(selected_profile_info->matrix_in_transposed[0][0]))
-      {
-        dt_print(DT_DEBUG_PIPE,
-                 "[agx] Standard base profile '%s' unusable or missing matrix, falling back to Rec2020.",
-                 dt_colorspaces_get_name(profile_type, ""));
-        selected_profile_info = NULL; // Force fallback
-      }
-    }
-    break;
-  }
-
-  // fallback: selected profile not found or invalid
-  if(!selected_profile_info)
-  {
-    selected_profile_info = dt_ioppr_add_profile_info_to_list(dev,
-                                                              DT_COLORSPACE_LIN_REC2020,
-                                                              "",
-                                                              DT_INTENT_RELATIVE_COLORIMETRIC);
-
-    // if even Rec2020 fails, something is very wrong, but let the caller handle NULL if necessary.
-    if(!selected_profile_info)
-      dt_print(DT_DEBUG_ALWAYS, "[agx] CRITICAL: Failed to get even Rec2020 base profile info.");
-  }
-
-  return selected_profile_info;
+  dt_print(DT_DEBUG_PIPE, "[agx] missing base profile or matrix, using Rec2020");
+  return dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_LIN_REC2020, "",
+                                          DT_INTENT_RELATIVE_COLORIMETRIC);
 }
 
 static inline float _luminance_from_matrix(const dt_aligned_pixel_t pixel,
@@ -1493,13 +1433,13 @@ void process(dt_iop_module_t *self,
   const size_t n_pixels = (size_t)roi_in->width * roi_in->height;
 
   // Get profiles and create matrices
-  const dt_iop_order_iccprofile_info_t *const base_profile =
-    _agx_get_base_profile(self->dev, pipe_work_profile, d->primaries_params.base_primaries);
+  const dt_iop_order_iccprofile_info_t *const base_profile = d->resolved.base;
 
   if(!base_profile)
   {
     dt_print(DT_DEBUG_ALWAYS,
-             "[agx process] Failed to obtain a valid base profile. Module will not run correctly.");
+             "[agx process] failed to obtain a valid base profile");
+    piece->process_failed = TRUE;
     return;
   }
 
@@ -1521,9 +1461,7 @@ void process(dt_iop_module_t *self,
   rendering_profile.nonlinearlut = FALSE; // no LUT for this linear transform
 
   const gboolean base_working_same_profile = pipe_work_profile == base_profile;
-  const tone_mapping_params_t tone_mapping_params = d->params.target_white_from_output
-    ? _pipe_tone_mapping_params(&d->params, piece->pipe->output_headroom)
-    : d->tone_mapping_params;
+  const tone_mapping_params_t tone_mapping_params = d->tone_mapping_params;
 
   DT_OMP_FOR()
   for(size_t k = 0; k < 4 * n_pixels; k += 4)
@@ -1856,11 +1794,26 @@ void init(dt_iop_module_t *self)
   dt_iop_default_init(self);
 }
 
+// colorout may commit after AgX. Resolve its profile and peak after
+// history replay so the key and both processing paths share the values
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_agx_data_t *const d = piece->data;
+  d->resolved.base = _agx_get_base_profile(piece->module->dev, piece->pipe,
+                                           d->primaries_params.base_primaries);
+  d->resolved.headroom = d->params.target_white_from_output ? piece->pipe->output_headroom : 1.f;
+  d->tone_mapping_params = _pipe_tone_mapping_params(&d->params, d->resolved.headroom);
+}
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc1_align_type(dt_iop_agx_data_t);
+  dt_iop_agx_data_t *const d = dt_calloc1_align_type(dt_iop_agx_data_t);
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup(dt_iop_module_t *self)
@@ -2927,8 +2880,6 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_agx_data_t *processing_params = piece->data;
   const dt_iop_agx_params_t *p = gui_params;
 
-  // Calculate curve parameters once
-  processing_params->tone_mapping_params = _calculate_tone_mapping_params(p);
   processing_params->primaries_params = _get_primaries_params(p);
   processing_params->params = *p;
 }
@@ -2996,8 +2947,7 @@ int process_cl(dt_iop_module_t *self,
   // Get profiles and create matrices
   const dt_iop_order_iccprofile_info_t *const pipe_work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *const base_profile =
-    _agx_get_base_profile(self->dev, pipe_work_profile, d->primaries_params.base_primaries);
+  const dt_iop_order_iccprofile_info_t *const base_profile = d->resolved.base;
 
   if(!base_profile)
   {
@@ -3045,9 +2995,7 @@ int process_cl(dt_iop_module_t *self,
   }
 
   const int base_working_same_profile = pipe_work_profile == base_profile;
-  const tone_mapping_params_t tone_mapping_params = d->params.target_white_from_output
-    ? _pipe_tone_mapping_params(&d->params, piece->pipe->output_headroom)
-    : d->tone_mapping_params;
+  const tone_mapping_params_t tone_mapping_params = d->tone_mapping_params;
 
   err = dt_opencl_enqueue_kernel_2d_args(
     devid, gd->kernel_agx, width, height,

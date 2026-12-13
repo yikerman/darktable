@@ -982,7 +982,7 @@ static void _image_target(dt_color_target_t *const t,
 }
 
 static void _request_output(dt_iop_colorout_request_t *const req,
-                            const dt_iop_colorout_params_t *const p,
+                            const dt_color_target_t *const image,
                             dt_dev_pixelpipe_t *const pipe)
 {
   memset(req, 0, sizeof(*req));
@@ -993,8 +993,6 @@ static void _request_output(dt_iop_colorout_request_t *const req,
                             && proof->mode != DT_PROFILE_NORMAL;
   if(proofing) req->mode = dt_pipe_is_full(pipe) ? proof->mode : DT_PROFILE_SOFTPROOF;
 
-  dt_color_target_t image;
-  _image_target(&image, p);
   dt_color_target_t override = proofing ? proof->output : pipe->icc;
   if(dt_pipe_is_thumb(pipe))
   {
@@ -1004,7 +1002,7 @@ static void _request_output(dt_iop_colorout_request_t *const req,
     override.intent = window.device.intent;
   }
   dt_color_delivery_t *delivery = &pipe->delivery;
-  dt_color_delivery_resolve(delivery, &image, &override);
+  dt_color_delivery_resolve(delivery, image, &override);
   if(req->presented)
     pipe->resolved_proof = dt_color_proof_resolve(delivery, proof, req->mode);
   req->target = delivery->target;
@@ -1279,11 +1277,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_colorout_params_t *p = (dt_iop_colorout_params_t *)p1;
   dt_iop_colorout_data_t *d = piece->data;
 
+  // AgX uses the primaries chosen in this module even when the export
+  // format or proof requests a different delivery profile
+  dt_color_target_t image;
+  _image_target(&image, p);
+  dt_ioppr_set_pipe_export_profile_info(self->dev, pipe, image.type, image.filename, DT_INTENT_PERCEPTUAL);
   dt_iop_colorout_request_t req;
-  _request_output(&req, p, pipe);
-  // keep history and defaults immutable across successive renditions
-  dt_ioppr_set_pipe_export_profile_info(self->dev, pipe, pipe->delivery.target.type,
-                                        pipe->delivery.target.filename, pipe->delivery.target.intent);
+  _request_output(&req, &image, pipe);
 
   // every field of the request
   dt_hash_t request = dt_hash(DT_INITHASH, &req.target.type, sizeof(req.target.type));

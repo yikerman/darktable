@@ -287,7 +287,7 @@ typedef struct dt_dev_pixelpipe_t
   struct dt_iop_order_iccprofile_info_t *input_profile_info;
   /** output profile info **/
   struct dt_iop_order_iccprofile_info_t *output_profile_info;
-  /** used only as a cache-identity tag to invalidate the cache **/
+  /** image primaries selected by colorout, before any delivery override */
   struct dt_iop_order_iccprofile_info_t *export_profile_info;
   /** peak luminance of the output relative to the 203 nit reference white,
       1.0 for SDR; set with the output profile, read by tone mappers **/
