@@ -747,6 +747,9 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed a redraw sometimes canceling a pending darkroom update and
+  leaving an outdated image on screen.
+
 - Fixed a new color calibration instance sometimes applying chromatic
   adaptation a second time after a preview refresh.
 
