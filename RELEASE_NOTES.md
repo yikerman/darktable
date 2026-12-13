@@ -440,6 +440,9 @@ changes (where available).
   Both renditions use the primaries of the selected PQ or HLG output
   profile. This format requires the optional libultrahdr library.
 
+- Moving a module color picker can now reuse cached pixels. Module
+  histograms also reuse their results when the input is unchanged.
+
 - darktable-cli uses less memory when exporting many images: it no
   longer keeps the decoded raw of every exported image in memory
   until its cache is full.
