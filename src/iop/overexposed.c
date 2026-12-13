@@ -32,12 +32,17 @@
 
 DT_MODULE(3)
 
-typedef enum dt_iop_overexposed_colorscheme_t
+typedef struct dt_iop_overexposed_data_t
 {
-  DT_IOP_OVEREXPOSED_BLACKWHITE = 0,
-  DT_IOP_OVEREXPOSED_REDBLUE = 1,
-  DT_IOP_OVEREXPOSED_PURPLEGREEN = 2
-} dt_iop_overexposed_colorscheme_t;
+  dt_dev_overexposed_colorscheme_t colorscheme;
+  struct
+  {
+    dt_aligned_pixel_t colors[2];
+    const dt_iop_order_iccprofile_info_t *current, *scope;
+    dt_clipping_preview_mode_t mode;
+    float lower, upper, upper_luminance;
+  } resolved;
+} dt_iop_overexposed_data_t;
 
 static const float DT_ALIGNED_ARRAY dt_iop_overexposed_colors[][2][4]
     = { {
@@ -52,16 +57,6 @@ static const float DT_ALIGNED_ARRAY dt_iop_overexposed_colors[][2][4]
           { 0.371f, 0.434f, 0.934f, 1.0f }, // purple (#5f6fef)
           { 0.512f, 0.934f, 0.371f, 1.0f }  // green  (#83ef5f)
         } };
-
-// the indicators are UI tones, authored as device values of the window
-static void _indicator_colors(dt_iop_module_t *self,
-                              const dt_dev_pixelpipe_t *pipe,
-                              dt_aligned_pixel_t colors[2])
-{
-  const int colorscheme = self->dev->overexposed.colorscheme;
-  for(int k = 0; k < 2; k++) copy_pixel(colors[k], dt_iop_overexposed_colors[colorscheme][k]);
-  dt_ioppr_device_to_output(self->dev, pipe, colors[0], 2, 1);
-}
 
 typedef struct dt_iop_overexposed_global_data_t
 {
@@ -95,22 +90,22 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-// void init_key_accels(dt_iop_module_so_t *self)
-// {
-//   dt_accel_register_slider_iop(self, FALSE, NC_("accel", "lower threshold"));
-//   dt_accel_register_slider_iop(self, FALSE, NC_("accel", "upper threshold"));
-//   dt_accel_register_slider_iop(self, FALSE, NC_("accel", "color scheme"));
-// }
-//
-// void connect_key_accels(dt_iop_module_t *self)
-// {
-//   dt_iop_overexposed_gui_data_t *g =
-//     (dt_iop_overexposed_gui_data_t*)self->gui_data;
-//
-//   dt_accel_connect_slider_iop(self, "lower threshold", GTK_WIDGET(g->lower));
-//   dt_accel_connect_slider_iop(self, "upper threshold", GTK_WIDGET(g->upper));
-//   dt_accel_connect_slider_iop(self, "color scheme", GTK_WIDGET(g->colorscheme));
-// }
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_overexposed_data_t *const d = piece->data;
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_develop_t *const dev = piece->module->dev;
+  // measure this render in the scope encoding, including a LUT output profile
+  const dt_color_encoding_t *const encoding = &pipe->output_encoding;
+  d->resolved.current = dt_ioppr_add_profile_info_for_content(dev, encoding->type, encoding->filename,
+                                                              encoding->profile, DT_INTENT_RELATIVE_COLORIMETRIC);
+  d->resolved.scope = dt_ioppr_get_scope_profile_info(dev, encoding);
+  d->resolved.upper_luminance = d->resolved.upper * pipe->output_headroom;
+  // the indicators are UI tones, authored as device values of the window
+  for(int k = 0; k < 2; k++)
+    copy_pixel(d->resolved.colors[k], dt_iop_overexposed_colors[d->colorscheme][k]);
+  dt_ioppr_device_to_output(dev, pipe, d->resolved.colors[0], 2, 1);
+}
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
@@ -119,57 +114,39 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
                                          ivoid, ovoid, roi_in, roi_out))
     return; // image has been copied through to output and module's trouble flag has been updated
 
-  dt_develop_t *dev = self->dev;
-
+  const dt_iop_overexposed_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const work_profile = d->resolved.scope;
+  if(!d->resolved.current || !work_profile)
+  {
+    dt_control_log(_("module overexposed failed in color conversion"));
+    piece->process_failed = TRUE;
+    return;
+  }
   const int ch = 4;
-
   float *restrict img_tmp = NULL;
   if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, ch, &img_tmp, 0))
   {
-    dt_iop_copy_image_roi(ovoid, ivoid, ch, roi_in, roi_out);
     dt_control_log(_("module overexposed failed in buffer allocation"));
+    piece->process_failed = TRUE;
     return;
   }
 
-  const float lower = exp2f(fminf(dev->overexposed.lower, -4.f));   // in EV
-  const float upper = dev->overexposed.upper / 100.0f;              // in %
-
-  dt_aligned_pixel_t colors[2];
-  _indicator_colors(self, piece->pipe, colors);
-  const float *const upper_color = colors[0];
-  const float *const lower_color = colors[1];
+  const float lower = d->resolved.lower;
+  const float upper = d->resolved.upper;
+  const float upper_luminance = d->resolved.upper_luminance;
+  const float *const upper_color = d->resolved.colors[0];
+  const float *const lower_color = d->resolved.colors[1];
 
   const float *const restrict in = DT_IS_ALIGNED((const float *const restrict)ivoid);
   float *const restrict out = DT_IS_ALIGNED((float *const restrict)ovoid);
 
-  // what the pixels are, as the scopes read them: the matrix stand-in of a
-  // LUT profile would misread them
-  const dt_color_encoding_t *const encoding = &piece->pipe->output_encoding;
-  const dt_iop_order_iccprofile_info_t *const current_profile =
-    dt_ioppr_add_profile_info_for_content(dev, encoding->type, encoding->filename,
-                                          encoding->profile, DT_INTENT_RELATIVE_COLORIMETRIC);
-  // the preview may still hold a frame from before this run's proof change
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_scope_profile_info(dev, &piece->pipe->output_encoding);
-
-  // the values in the encoding the scopes show
-  // FIXME: the histogram already does this work -- use that data instead?
-  if(current_profile && work_profile)
-    dt_ioppr_transform_image_colorspace_rgb(in, img_tmp, roi_out->width, roi_out->height, current_profile,
-                                            work_profile, self->op);
-  else
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overexposed process] can't create transform profile");
-    dt_iop_copy_image_roi(ovoid, ivoid, ch, roi_in, roi_out);
-    dt_control_log(_("module overexposed failed in color conversion"));
-    goto process_finish;
-  }
-  const float upper_luminance = upper * piece->pipe->output_headroom;
+  dt_ioppr_transform_image_colorspace_rgb(in, img_tmp, roi_out->width, roi_out->height,
+                                          d->resolved.current, work_profile, self->op);
 
   // flush denormals to zero to avoid performance penalty if there are a lot of near-zero values
   const unsigned int oldMode = dt_mm_enable_flush_zero();
 
-  if(dev->overexposed.mode == DT_CLIPPING_PREVIEW_ANYRGB)
+  if(d->resolved.mode == DT_CLIPPING_PREVIEW_ANYRGB)
   {
     // Any of the RGB channels is out of bounds
     DT_OMP_FOR()
@@ -192,7 +169,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     }
   }
 
-  else if(dev->overexposed.mode == DT_CLIPPING_PREVIEW_LUMINANCE && work_profile)
+  else if(d->resolved.mode == DT_CLIPPING_PREVIEW_LUMINANCE)
   {
     // Luminance channel is out of bounds
     DT_OMP_FOR()
@@ -218,7 +195,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
 
   else
   {
-    const gboolean show_luminance = dev->overexposed.mode == DT_CLIPPING_PREVIEW_GAMUT;
+    const gboolean show_luminance = d->resolved.mode == DT_CLIPPING_PREVIEW_GAMUT;
     DT_OMP_FOR()
     for(size_t k = 0; k < (size_t)ch * roi_out->width * roi_out->height; k += ch)
     {
@@ -260,7 +237,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
     dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
 
-process_finish:
   dt_free_align(img_tmp);
 }
 
@@ -268,7 +244,7 @@ process_finish:
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_develop_t *dev = self->dev;
+  const dt_iop_overexposed_data_t *const d = piece->data;
   dt_iop_overexposed_global_data_t *gd = self->global_data;
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
@@ -284,16 +260,9 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const int width = roi_out->width;
   const int height = roi_out->height;
 
-  // what the pixels are, as the scopes read them: the matrix stand-in of a
-  // LUT profile would misread them
-  const dt_color_encoding_t *const encoding = &piece->pipe->output_encoding;
-  const dt_iop_order_iccprofile_info_t *const current_profile =
-    dt_ioppr_add_profile_info_for_content(dev, encoding->type, encoding->filename,
-                                          encoding->profile, DT_INTENT_RELATIVE_COLORIMETRIC);
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_scope_profile_info(dev, &piece->pipe->output_encoding);
+  const dt_iop_order_iccprofile_info_t *const work_profile = d->resolved.scope;
+  if(!d->resolved.current || !work_profile) return DT_OPENCL_PROCESS_CL;
 
-  // the values in the encoding the scopes show
   dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * ch);
   if(dev_tmp == NULL)
   {
@@ -302,40 +271,22 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     goto error;
   }
 
-  if(!current_profile || !work_profile)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overexposed process_cl] can't create transform profile");
-    dt_control_log(_("module overexposed failed in color conversion"));
-    goto error;
-  }
-
   if(!dt_ioppr_transform_image_colorspace_rgb_cl(devid, dev_in, dev_tmp, roi_out->width, roi_out->height,
-                                                 current_profile, work_profile, self->op))
+                                                 d->resolved.current, work_profile, self->op))
   {
     err = DT_OPENCL_PROCESS_CL;
     goto error;
   }
 
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-
   err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid, &profile_info_cl, &profile_lut_cl,
                                             &dev_profile_info, &dev_profile_lut);
   if(err != CL_SUCCESS) goto error;
 
-  const float lower = exp2f(fminf(dev->overexposed.lower, -4.f));   // in EV
-  const float upper = dev->overexposed.upper / 100.0f;              // in %
-  const float upper_luminance = upper * piece->pipe->output_headroom;
-  dt_aligned_pixel_t colors[2];
-  _indicator_colors(self, piece->pipe, colors);
-  const float *upper_color = colors[0];
-  const float *lower_color = colors[1];
-  const int mode = dev->overexposed.mode;
-
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_overexposed, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(dev_tmp), CLARG(width), CLARG(height), CLARG(lower), CLARG(upper),
-    CLARG(upper_luminance),
-    CLARRAY(4, lower_color), CLARRAY(4, upper_color),
-    CLARG(dev_profile_info), CLARG(dev_profile_lut), CLARG(use_work_profile), CLARG(mode));
+    CLARG(dev_in), CLARG(dev_out), CLARG(dev_tmp), CLARG(width), CLARG(height),
+    CLARG(d->resolved.lower), CLARG(d->resolved.upper), CLARG(d->resolved.upper_luminance),
+    CLARG(d->resolved.colors[1]), CLARG(d->resolved.colors[0]),
+    CLARG(dev_profile_info), CLARG(dev_profile_lut), CLARG(d->resolved.mode));
 
 error:
   dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
@@ -378,16 +329,29 @@ void cleanup_global(dt_iop_module_so_t *self)
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->enabled = self->dev->overexposed.enabled && dt_pipe_is_full(piece->pipe) && self->dev->gui_attached;
+  const dt_develop_t *const dev = self->dev;
+  piece->enabled = dt_pipe_is_full(pipe) && dev->gui_attached && dev->overexposed.enabled;
+  if(!piece->enabled) return;
+  dt_iop_overexposed_data_t *const d = piece->data;
+  d->colorscheme = dev->overexposed.colorscheme;
+  d->resolved.mode = dev->overexposed.mode;
+  d->resolved.lower = exp2f(fminf(dev->overexposed.lower, -4.f));
+  d->resolved.upper = dev->overexposed.upper / 100.f;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = NULL;
+  dt_iop_overexposed_data_t *const d = dt_calloc1_align_type(dt_iop_overexposed_data_t);
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  dt_free_align(piece->data);
+  piece->data = NULL;
 }
 
 void init(dt_iop_module_t *self)

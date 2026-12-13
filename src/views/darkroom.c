@@ -2261,12 +2261,22 @@ static void _guides_view_changed(gpointer instance,
   dt_guides_update_button_state();
 }
 
+static void _indicator_changed(dt_develop_t *dev, const gboolean enabled, GtkWidget *button)
+{
+  if(enabled)
+    dt_dev_reprocess_center(dev, INT_MAX);
+  else
+    gtk_button_clicked(GTK_BUTTON(button));
+}
+
 /* overexposed */
 static void _overexposed_quickbutton_clicked(GtkWidget *w,
                                              gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
+  dt_develop_t *const d = user_data;
+  dt_pthread_mutex_lock(&d->history_mutex);
   d->overexposed.enabled = !d->overexposed.enabled;
+  dt_pthread_mutex_unlock(&d->history_mutex);
   dt_conf_set_bool("darkroom/ui/overexposed/enabled", d->overexposed.enabled);
   dt_dev_reprocess_center(d, INT_MAX);
 }
@@ -2274,53 +2284,55 @@ static void _overexposed_quickbutton_clicked(GtkWidget *w,
 static void _colorscheme_callback(GtkWidget *combo,
                                   gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->overexposed.colorscheme = dt_bauhaus_combobox_get(combo);
-  if(d->overexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const int value = dt_bauhaus_combobox_get(combo);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->overexposed.colorscheme = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->overexposed.enabled, d->overexposed.button);
 }
 
 static void _lower_callback(GtkWidget *slider,
                             gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->overexposed.lower = dt_bauhaus_slider_get(slider);
-  if(d->overexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const float value = dt_bauhaus_slider_get(slider);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->overexposed.lower = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->overexposed.enabled, d->overexposed.button);
 }
 
 static void _upper_callback(GtkWidget *slider,
                             gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->overexposed.upper = dt_bauhaus_slider_get(slider);
-  if(d->overexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const float value = dt_bauhaus_slider_get(slider);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->overexposed.upper = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->overexposed.enabled, d->overexposed.button);
 }
 
 static void _mode_callback(GtkWidget *slider,
                            gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->overexposed.mode = dt_bauhaus_combobox_get(slider);
-  if(d->overexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->overexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const int value = dt_bauhaus_combobox_get(slider);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->overexposed.mode = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->overexposed.enabled, d->overexposed.button);
 }
 
 /* rawoverexposed */
 static void _rawoverexposed_quickbutton_clicked(GtkWidget *w,
                                                 gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
+  dt_develop_t *const d = user_data;
+  dt_pthread_mutex_lock(&d->history_mutex);
   d->rawoverexposed.enabled = !d->rawoverexposed.enabled;
+  dt_pthread_mutex_unlock(&d->history_mutex);
   dt_conf_set_bool("darkroom/ui/rawoverexposed/enabled", d->rawoverexposed.enabled);
   dt_dev_reprocess_center(d, INT_MAX);
 }
@@ -2328,34 +2340,34 @@ static void _rawoverexposed_quickbutton_clicked(GtkWidget *w,
 static void _rawoverexposed_mode_callback(GtkWidget *combo,
                                           gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->rawoverexposed.mode = dt_bauhaus_combobox_get(combo);
-  if(d->rawoverexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const int value = dt_bauhaus_combobox_get(combo);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->rawoverexposed.mode = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->rawoverexposed.enabled, d->rawoverexposed.button);
 }
 
 static void _rawoverexposed_colorscheme_callback(GtkWidget *combo,
                                                  gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->rawoverexposed.colorscheme = dt_bauhaus_combobox_get(combo);
-  if(d->rawoverexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const int value = dt_bauhaus_combobox_get(combo);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->rawoverexposed.colorscheme = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->rawoverexposed.enabled, d->rawoverexposed.button);
 }
 
 static void _rawoverexposed_threshold_callback(GtkWidget *slider,
                                                gpointer user_data)
 {
-  dt_develop_t *d = (dt_develop_t *)user_data;
-  d->rawoverexposed.threshold = dt_bauhaus_slider_get(slider);
-  if(d->rawoverexposed.enabled == FALSE)
-    gtk_button_clicked(GTK_BUTTON(d->rawoverexposed.button));
-  else
-    dt_dev_reprocess_center(d, 0);
+  dt_develop_t *const d = user_data;
+  const float value = dt_bauhaus_slider_get(slider);
+  dt_pthread_mutex_lock(&d->history_mutex);
+  d->rawoverexposed.threshold = value;
+  dt_pthread_mutex_unlock(&d->history_mutex);
+  _indicator_changed(d, d->rawoverexposed.enabled, d->rawoverexposed.button);
 }
 
 /* softproof */

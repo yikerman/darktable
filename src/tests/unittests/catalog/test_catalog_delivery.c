@@ -188,6 +188,71 @@ static void _headroom(void **state)
   }
 }
 
+static void _raw_clipping(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_iop_module_t *const marker = _add("rawoverexposed", 300);
+  dt_dev_pixelpipe_set_input(pipe, &dev, NULL, 8, 8, 1.f);
+  pipe->image.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 1, .cst = IOP_CS_RAW, .datatype = TYPE_UINT16, .filters = 0x94949494u,
+    .rawprepare.raw_white_point = 16383
+  };
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  for(GList *it = pipe->nodes; it; it = it->next)
+    ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
+  dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
+
+  // a zero threshold marks every sensor sample, even the masked borders
+  dev.rawoverexposed.enabled = TRUE;
+  dev.rawoverexposed.mode = DT_DEV_RAWOVEREXPOSED_MODE_MARK_SOLID;
+  dev.rawoverexposed.threshold = 0.f;
+  dev.rawoverexposed.colorscheme = DT_DEV_RAWOVEREXPOSED_RED;
+  dev.gui_attached = TRUE;
+  dt_iop_commit_params(marker, marker->params, marker->default_blendop_params, pipe, piece);
+  dev.gui_attached = FALSE;
+  assert_ptr_equal(dt_dev_pixelpipe_plan(pipe, &dev, NULL), piece);
+  const dt_hash_t red = piece->plan.output;
+  dev.rawoverexposed.colorscheme = DT_DEV_RAWOVEREXPOSED_GREEN;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_equal(piece->plan.output, red);
+  const dt_iop_roi_t roi = { .width = 8, .height = 8, .scale = 1.f };
+  marker->process(marker, piece, input, reference, &roi, &roi);
+  assert_false(piece->process_failed);
+  for(int k = 0; k < 8 * 8 * 4; k += 4)
+  {
+    assert_float_equal(reference[k], 1.f, 0.f);
+    assert_float_equal(reference[k + 1], 0.f, 0.f);
+    assert_float_equal(reference[k + 3], input[k + 3], 0.f);
+  }
+#ifdef HAVE_OPENCL
+  if(gpu)
+  {
+    pipe->devid = dt_opencl_lock_device(pipe->type);
+    assert_true(pipe->devid > DT_DEVICE_CPU);
+    float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
+    cl_mem src = dt_opencl_copy_host_to_image(pipe->devid, input, 8, 8, 4 * sizeof(float));
+    cl_mem dst = dt_opencl_alloc_device(pipe->devid, 8, 8, 4 * sizeof(float));
+    assert_non_null(src);
+    assert_non_null(dst);
+    assert_int_equal(marker->process_cl(marker, piece, src, dst, &roi, &roi), CL_SUCCESS);
+    assert_int_equal(dt_opencl_copy_image_to_host(pipe->devid, out, dst, 8, 8, 4 * sizeof(float)), CL_SUCCESS);
+    dt_opencl_release_mem_object(src);
+    dt_opencl_release_mem_object(dst);
+    dt_opencl_unlock_device(pipe->devid);
+    pipe->devid = DT_DEVICE_NONE;
+    assert_memory_equal(out, reference, sizeof(out));
+  }
+#endif
+  dev.gui_attached = TRUE;
+  dt_iop_commit_params(marker, marker->params, marker->default_blendop_params, pipe, piece);
+  dev.gui_attached = FALSE;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, red);
+  marker->process(marker, piece, input, reference, &roi, &roi);
+  assert_float_equal(reference[0], 0.f, 0.f);
+  assert_float_equal(reference[1], 1.f, 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -195,7 +260,8 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_live_profile),
     cmocka_unit_test(_override),
-    cmocka_unit_test(_headroom)
+    cmocka_unit_test(_headroom),
+    cmocka_unit_test(_raw_clipping)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
