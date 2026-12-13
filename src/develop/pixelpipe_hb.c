@@ -71,8 +71,15 @@ static inline gboolean _is_debug_pipe(dt_dev_pixelpipe_t *pipe)
 
 // forward declarations for mask cache helpers
 static void _clear_piece_mask_caches(dt_dev_pixelpipe_iop_t *piece);
-static void _clear_piece_distortion_caches(dt_dev_pixelpipe_iop_t *piece);
 static void _free_distort_bufs(dt_dev_pixelpipe_t *pipe);
+
+static void _discard_rasters(dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->pipe->mask_cache_size -= piece->raster_bytes;
+  piece->raster_bytes = 0;
+  piece->raster_hash = DT_INVALID_HASH;
+  g_hash_table_remove_all(piece->raster_masks);
+}
 
 typedef enum dt_pixelpipe_flow_t
 {
@@ -488,6 +495,8 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
     piece->blendop_data = NULL;
     dt_free_align(piece->histogram);
     piece->histogram = NULL;
+    g_slist_free(piece->plan.raster_ids);
+    _discard_rasters(piece);
     g_hash_table_destroy(piece->raster_masks);
     piece->raster_masks = NULL;
     _clear_piece_mask_caches(piece);
@@ -882,20 +891,13 @@ void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
      We suppress that per-module flush during replay and settle the buffer once,
      after the whole history has been committed (see below).
 
-     The per-piece distortion caches are still dropped every synch_all as before
-     (hash-guarded and cheap); only the scharr buffer is preserved.
-
-     The drawn-mask cache is NOT dropped here, unlike the two above. It exists
-     precisely because refilling it is expensive, and a synch_all runs before
-     essentially every interactive render -- every history change, every mask
-     edit, every overlay toggle -- so clearing it here meant it could never hit
-     in the darkroom and the memoization bought nothing. It does not need the
-     blanket clear either: its key (group hash, refine-bypass hash, roi_out,
-     mask_mode, scharr hash; blend.c) already covers everything a replay can
-     change about the rendered mask. It is still freed with the piece and
-     whenever the scharr is dropped. */
-  for(GList *n = pipe->nodes; n; n = g_list_next(n))
-    _clear_piece_distortion_caches(n->data);
+     Raster distortions carry the source and geometry keys. The drawn
+     mask cache also survives replay, see _render_drawn_mask_cached(). */
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    dt_dev_pixelpipe_clear_mask_cache(pipe, &piece->detail_mask_cache);
+  }
 
   pipe->want_detail_mask = FALSE;
 
@@ -1506,7 +1508,10 @@ static gboolean _transform_for_blend(const dt_iop_module_t *const self,
 // Is it worth to use a dt_iop_flags_t for this ?
 static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
 {
+  // a tile cannot publish the whole operation's raster plane
   return piece->process_tiling_ready
+        && !((piece->module->flags() & IOP_FLAGS_WRITE_RASTER)
+             && (piece->plan.raster_ids || piece->pipe->store_all_raster_masks))
         && !(piece->pipe->want_detail_mask
              && piece->module->flags() & IOP_FLAGS_WRITE_DETAILS);
 }
@@ -1536,7 +1541,7 @@ static inline gboolean _piece_fast_blend(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_module_t *module = piece->module;
   return dt_pipe_is_canvas(piece->pipe)
-         && darktable.pipe_cache
+         && !piece->pipe->nocache && darktable.pipe_cache
          && dt_iop_has_focus(module)
          // IOP_FLAGS_NO_MASKS modules (retouch, spots) consume their drawn forms
          // inside process(), so the cached output depends on shape geometry that
@@ -2256,6 +2261,26 @@ static inline gboolean _skip_piece_on_tags(const dt_dev_pixelpipe_iop_t *piece)
           && dt_pipe_is_basic(piece->pipe);
 }
 
+static void _request_raster(const dt_dev_pixelpipe_iop_t *sink, const char *op,
+                            const int instance, const dt_mask_id_t id)
+{
+  dt_dev_pixelpipe_iop_t *const src = dt_dev_pixelpipe_raster_source(sink, op, instance);
+  if(src && !g_slist_find(src->plan.raster_ids, GINT_TO_POINTER(id)))
+    src->plan.raster_ids = g_slist_prepend(src->plan.raster_ids, GINT_TO_POINTER(id));
+}
+
+static gboolean _request_raster_form(const dt_masks_point_group_t *pt,
+                                     const dt_masks_form_t *form,
+                                     const dt_masks_form_t *owner, void *sink)
+{
+  if(form && (form->type & DT_MASKS_RASTER) && form->points)
+  {
+    const dt_masks_point_raster_t *const ref = form->points->data;
+    _request_raster(sink, ref->source, ref->instance, ref->id);
+  }
+  return FALSE;
+}
+
 // freeze the prefix at each piece before the first cache lookup. A hit can
 // skip every pixel callback in that prefix, including the observation producer
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
@@ -2281,8 +2306,20 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
   for(GList *it = pipe->nodes; it; it = it->next)
   {
     dt_dev_pixelpipe_iop_t *const piece = it->data;
+    g_slist_free(piece->plan.raster_ids);
     piece->plan = (dt_dev_pixelpipe_plan_t){ .active = !_skip_piece_on_tags(piece), .previous = last };
-    if(piece->plan.active) last = piece;
+    if(!piece->plan.active) continue;
+    last = piece;
+    const dt_develop_blend_params_t *const bp = piece->blendop_data;
+    if(!bp) continue;
+    if(bp->mask_mode & DEVELOP_MASK_RASTER)
+      _request_raster(piece, bp->raster_mask_source, bp->raster_mask_instance, bp->raster_mask_id);
+    if(bp->mask_mode & DEVELOP_MASK_FLEXI)
+    {
+      const dt_mask_id_t group = dt_develop_blend_mask_group_id(piece->module, bp);
+      dt_masks_group_walk(pipe->forms, dt_masks_get_from_id_ext(pipe->forms, group),
+                          _request_raster_form, piece);
+    }
   }
 
   gboolean observe = FALSE;
@@ -2299,6 +2336,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
       plan->bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
       plan->operation = dt_hash(piece->params_hash, piece->resolved, piece->resolved_size);
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
+      hash = dt_hash(hash, &module->multi_priority, sizeof(module->multi_priority));
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
 
       if(dt_iop_module_is(module, "colorout"))
@@ -2335,6 +2373,78 @@ static dt_hash_t _region_hash(const dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
   return dt_hash(hash, &pipe->scharr.hash, sizeof(pipe->scharr.hash));
 }
 
+static gboolean _missing_raster(const dt_dev_pixelpipe_iop_t *piece)
+{
+  for(const GSList *id = piece->plan.raster_ids; id; id = id->next)
+    if(!g_hash_table_contains(piece->raster_masks, id->data)) return TRUE;
+  return FALSE;
+}
+
+// a hit can skip processing, but later mask consumers still need the
+// current coordinate mapping at every boundary, including skipped ones
+static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
+                          const dt_iop_roi_t *output)
+{
+  for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
+  {
+    p->processed_roi_out = p->processed_roi_in = *output;
+    p->module->modify_roi_in(p->module, p, output, &p->processed_roi_in);
+    if((darktable.unmuted & DT_DEBUG_PIPE) && dt_iop_module_modifies_roi_in(p->module))
+    {
+      const gboolean modified = memcmp(output, &p->processed_roi_in, sizeof(*output));
+      dt_print_pipe(DT_DEBUG_PIPE, modified ? "modified roi IN" : "identical roi IN",
+                    pipe, p->module, DT_DEVICE_NONE, output, &p->processed_roi_in, "ID=%i", pipe->image.id);
+    }
+    output = &p->processed_roi_in;
+  }
+
+  gboolean rebuild = FALSE;
+  dt_hash_t geometry = DT_INITHASH;
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const p = n->data;
+    if(p->plan.active && p->module->distort_mask)
+    {
+      geometry = dt_hash(geometry, &p->plan.output, sizeof(p->plan.output));
+      geometry = dt_hash(geometry, &p->processed_roi_in, sizeof(p->processed_roi_in));
+      geometry = dt_hash(geometry, &p->processed_roi_out, sizeof(p->processed_roi_out));
+    }
+    p->plan.geometry = geometry;
+    if((!p->plan.raster_ids && !pipe->store_all_raster_masks) || !dt_dev_pixelpipe_writes_raster(p))
+    {
+      if(p->raster_bytes) _discard_rasters(p);
+    }
+    else
+    {
+      const dt_hash_t expected = dt_dev_pixelpipe_piece_hash(p, &p->processed_roi_out, TRUE);
+      if(p->raster_hash != expected) _discard_rasters(p);
+      rebuild = rebuild || pipe->store_all_raster_masks || _missing_raster(p);
+    }
+    p->plan.rebuild = rebuild;
+  }
+}
+
+// export layers and preview hover still read the producer after rendering.
+// Intermediate distortions can always be rebuilt from the source planes
+static void _finish_rasters(dt_dev_pixelpipe_t *pipe, const gboolean complete)
+{
+  const size_t fraction = pipe->cache.mem_fraction;
+  const size_t limit = fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
+  const gboolean discard = !complete || pipe->mask_display;
+  if(!discard && pipe->mask_cache_size + pipe->mask_distort_buf_size[0]
+                  + pipe->mask_distort_buf_size[1] <= limit)
+    return;
+
+  _free_distort_bufs(pipe);
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const p = n->data;
+    dt_dev_pixelpipe_clear_mask_cache(pipe, &p->raster_mask_cache);
+    if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
+      _discard_rasters(p);
+  }
+}
+
 static inline gboolean _dev_pixelpipe_early_exit(const dt_develop_t *dev,
                                                  const dt_dev_pixelpipe_t *pipe)
 {
@@ -2358,7 +2468,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            dt_dev_pixelpipe_iop_t *piece,
                                            dt_preview_readout_t *readout)
 {
-  dt_iop_roi_t roi_in = *roi_out;
+  dt_iop_roi_t roi_in = piece ? piece->processed_roi_in : *roi_out;
 
   void *input = NULL;
   void *cl_mem_input = NULL;
@@ -2368,17 +2478,20 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   if(!piece) _source_format(pipe, *out_format);
   const size_t bpp = piece ? piece->plan.bpp : dt_iop_buffer_dsc_to_bpp(*out_format);
   const size_t bufsize = bpp * roi_out->width * roi_out->height;
-  const dt_hash_t hash = piece && piece->plan.observe ? DT_INVALID_HASH
+  dt_hash_t hash = piece && piece->plan.observe ? DT_INVALID_HASH
     : _region_hash(pipe, piece ? piece->plan.output : pipe->source_key, roi_out);
 
   if(dt_dev_pixelpipe_cache_available(pipe, hash, bufsize))
   {
-    dt_dev_pixelpipe_cache_get(pipe, hash, bufsize,
-                               output, out_format, module, TRUE);
-    dt_print_pipe(DT_DEBUG_PIPE,
-                  "pipe data: cache HIT",
-                  pipe, module, DT_DEVICE_NONE, &roi_in, NULL);
-    return FALSE;
+    if(!piece || !piece->plan.rebuild)
+    {
+      dt_dev_pixelpipe_cache_get(pipe, hash, bufsize, output, out_format, module, TRUE);
+      dt_print_pipe(DT_DEBUG_PIPE, "pipe data: cache HIT",
+                    pipe, module, DT_DEVICE_NONE, &roi_in, NULL);
+      return FALSE;
+    }
+    // rebuild the missing output in scratch without overwriting a valid image
+    hash = DT_INVALID_HASH;
   }
 
   // if history changed, zoomed ... stop pipe processing, reasons will be handled in dt_dev_process_image_job()
@@ -2542,26 +2655,10 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     return FALSE;
   }
 
-  // 3b) still recurse from end of list to first, obtain output array in &input
-
-  // get region of interest which is needed in input
-  module->modify_roi_in(module, piece, roi_out, &roi_in);
-  if((darktable.unmuted & DT_DEBUG_PIPE) && dt_iop_module_modifies_roi_in(module))
-  {
-    const gboolean modified = memcmp(roi_out, &roi_in, sizeof(dt_iop_roi_t));
-    dt_print_pipe(DT_DEBUG_PIPE,
-                  modified ? "modified roi IN" : "identical roi IN",
-                  pipe, module, DT_DEVICE_NONE, roi_out, &roi_in, "ID=%i",
-                  pipe->image.id);
-  }
-
-  // recurse to get actual data of input buffer
+  if(piece->raster_bytes) _discard_rasters(piece);
 
   dt_iop_buffer_dsc_t _input_format = { 0 };
   dt_iop_buffer_dsc_t *input_format = &_input_format;
-
-  piece->processed_roi_in = roi_in;
-  piece->processed_roi_out = *roi_out;
 
   if(_dev_pixelpipe_process_rec(pipe, dev, &input, &cl_mem_input, &input_format, &roi_in,
                                 piece->plan.previous, readout))
@@ -3140,7 +3237,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
         if(success_opencl)
           success_opencl = dt_opencl_finish_sync_pipe(pipe->devid, pipe->type);
       }
-      else if(piece->process_tiling_ready && success_opencl)
+      else if(may_tile && success_opencl)
       {
         /* Image is too big for direct opencl processing -> try to process image via tiling.
            Original cl_mem data has already been written to host cacheline.
@@ -3431,6 +3528,18 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   if(dt_pipe_mask_display(pipe))
     dt_dev_pixelpipe_invalidate_cacheline(pipe, *output, "pipe mask display");
 
+  if(g_hash_table_size(piece->raster_masks))
+  {
+    piece->raster_hash = pipe->nocache ? DT_INVALID_HASH : dt_dev_pixelpipe_piece_hash(piece, roi_out, TRUE);
+    piece->raster_bytes = sizeof(float) * roi_out->width * roi_out->height
+                          * g_hash_table_size(piece->raster_masks);
+    pipe->mask_cache_size += piece->raster_bytes;
+  }
+
+  // a missing plane gives zero coverage for this render. A later retry
+  // can supply it without changing the image key, so keep the suffix private
+  if(_missing_raster(piece)) pipe->nocache = TRUE;
+
   if(readout->observations && piece->histogram
      && (module->request_histogram & DT_REQUEST_ON)
      && !(pixelpipe_flow & PIXELPIPE_FLOW_HISTOGRAM_NONE))
@@ -3650,6 +3759,7 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
     readout->observations = _begin_observations(pipe);
   const dt_iop_module_t *const picker = readout->observations ? readout->observations->request->module : NULL;
   dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev, picker);
+  _plan_regions(pipe, last, roi_out);
   gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
                                             out_format, roi_out, last, readout);
   *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
@@ -3835,7 +3945,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
   */
   if(dt_atomic_get_int(&pipe->shutdown) !=  DT_DEV_PIXELPIPE_STOP_NODES)
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_PROCESSING);
-  pipe->nocache = dt_pipe_is_image(pipe);
   pipe->runs++;
   pipe->opencl_enabled = dt_opencl_running();
 
@@ -3870,6 +3979,7 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
 // re-entry point: in case of late opencl errors we start all over
 // again with opencl-support disabled
 restart:
+  pipe->nocache = dt_pipe_is_image(pipe);
 
   // after every resync, the OpenCL restart's too, and the export filters'
   // disabling, before the cache keys hash output_profile_info
@@ -3914,6 +4024,7 @@ restart:
 
   const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe)
     && _publish_output(pipe, dev, &roi, pts, output_hash, buf, out_format, &readout);
+  _finish_rasters(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
   _discard_observations(readout.observations);
   dt_free_align(readout.inks);
@@ -4101,18 +4212,11 @@ static dt_hash_t _detail_mask_cache_hash(dt_dev_pixelpipe_iop_t *piece)
   return hash;
 }
 
-// compute a hash for a cached raster mask at a given piece's output.
-static dt_hash_t _raster_mask_cache_hash(dt_dev_pixelpipe_iop_t *piece,
-                                         dt_dev_pixelpipe_iop_t *source_piece,
-                                         const dt_mask_id_t raster_mask_id)
+dt_hash_t dt_dev_pixelpipe_raster_hash(const dt_dev_pixelpipe_iop_t *source,
+                                       const dt_dev_pixelpipe_iop_t *target, const dt_mask_id_t id)
 {
-  dt_hash_t hash = DT_INITHASH;
-  hash = dt_hash(hash, &raster_mask_id, sizeof(raster_mask_id));
-  const dt_hash_t source = dt_dev_pixelpipe_piece_hash(source_piece, &source_piece->processed_roi_out, TRUE);
-  hash = dt_hash(hash, &source, sizeof(source));
-  const dt_hash_t piece_hash = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE);
-  hash = dt_hash(hash, &piece_hash, sizeof(piece_hash));
-  return hash;
+  const dt_hash_t key = dt_hash(source->raster_hash, &id, sizeof(id));
+  return dt_hash(key, &target->plan.geometry, sizeof(target->plan.geometry));
 }
 
 /* The per-piece distorted mask caches are a pure performance optimization, without
@@ -4148,7 +4252,7 @@ gboolean dt_dev_pixelpipe_prepare_mask_cache(dt_dev_pixelpipe_iop_t *piece,
   const size_t needed = num_floats * sizeof(float);
 
   // also releases data kept from before the user lowered the resource level
-  if(!_use_mask_cache() || num_floats == 0)
+  if(pipe->nocache || !_use_mask_cache() || num_floats == 0)
   {
     dt_dev_pixelpipe_clear_mask_cache(pipe, c);
     return FALSE;
@@ -4185,37 +4289,10 @@ _update_detail_mask_cache(dt_dev_pixelpipe_iop_t *piece, const float *data,
   }
 }
 
-// update the raster mask cache on a geometric piece after distortion.
-static void _update_raster_mask_cache(dt_dev_pixelpipe_iop_t *piece,
-                                      const float *data,
-                                      const dt_iop_roi_t *roi,
-                                      dt_dev_pixelpipe_iop_t *source_piece,
-                                      const dt_mask_id_t raster_mask_id)
-{
-  dt_dev_distorted_mask_cache_t *c = &piece->raster_mask_cache;
-  const size_t num_floats = (size_t)roi->width * roi->height;
-
-  if(dt_dev_pixelpipe_prepare_mask_cache(piece, c, num_floats))
-  {
-    dt_iop_image_copy(c->data, data, num_floats);
-    c->roi = *roi;
-    c->hash = _raster_mask_cache_hash(piece, source_piece, raster_mask_id);
-  }
-}
-
-// the distortion caches only: what a history replay may safely drop, because
-// refilling them is cheap. Kept apart from the drawn-mask cache, which is
-// expensive to refill and carries a key that already covers everything a
-// replay can change -- see dt_dev_pixelpipe_synch_all().
-static void _clear_piece_distortion_caches(dt_dev_pixelpipe_iop_t *piece)
+static void _clear_piece_mask_caches(dt_dev_pixelpipe_iop_t *piece)
 {
   dt_dev_pixelpipe_clear_mask_cache(piece->pipe, &piece->detail_mask_cache);
   dt_dev_pixelpipe_clear_mask_cache(piece->pipe, &piece->raster_mask_cache);
-}
-
-static void _clear_piece_mask_caches(dt_dev_pixelpipe_iop_t *piece)
-{
-  _clear_piece_distortion_caches(piece);
   dt_dev_pixelpipe_clear_mask_cache(piece->pipe, &piece->drawn_mask_cache);
 }
 
@@ -4242,11 +4319,11 @@ static inline gboolean _empty_finalscale(const dt_dev_pixelpipe_iop_t *piece)
 
 }
 
-const dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
-                                                             const char *operation,
-                                                             const int instance)
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
+                                                       const char *operation,
+                                                       const int instance)
 {
-  for(const dt_dev_pixelpipe_iop_t *p = sink->plan.previous; p; p = p->plan.previous)
+  for(dt_dev_pixelpipe_iop_t *p = sink->plan.previous; p; p = p->plan.previous)
     if(p->module->multi_priority == instance && dt_iop_module_is(p->module, operation))
       return p;
   return NULL;
@@ -4259,283 +4336,65 @@ gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece)
                                 || (piece->module->flags() & IOP_FLAGS_WRITE_RASTER));
 }
 
-/* this looks for a raster mask (mask output) generated by raster_mask_source, the size of
-   the mask must now be equal to the roi_out of the requesting (target_module) module.
+// only a boundary with a matching source and coordinate mapping can
+// terminate the walk before it reaches the source
+static const float *_raster_at(const dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
+                               const float *mask, dt_dev_pixelpipe_iop_t *target)
+{
+  if(target == source) return mask;
+  const gboolean distort = target->module->distort_mask && !_empty_finalscale(target);
+  dt_dev_distorted_mask_cache_t *const cache = &target->raster_mask_cache;
+  const dt_hash_t hash = distort ? dt_dev_pixelpipe_raster_hash(source, target, id) : DT_INVALID_HASH;
+  if(distort && cache->data && cache->hash == hash && !target->pipe->nocache && _use_mask_cache())
+    return cache->data;
 
-   As the raster mask was generated with roi_out size of the source module we always have
-   to check for a necessary transformation by all modules between in the pixelpipe.
+  const float *const in = _raster_at(source, id, mask, target->plan.previous);
+  if(!in || _distort_piece_roi(target)) return NULL;
+  if(!distort) return in;
 
-   The functions returns a pointer the the mask data or NULL if none was available.
-   Also the boolean at free_mask is set to TRUE if mask has been somehow transformed,
-   all callers must check this flag and de-allocate after usage (dt_free_align).
-*/
+  const dt_iop_roi_t *const roi = &target->processed_roi_out;
+  const size_t count = (size_t)roi->width * roi->height;
+  dt_dev_pixelpipe_t *const pipe = target->pipe;
+  const gboolean keep = dt_dev_pixelpipe_prepare_mask_cache(target, cache, count);
+  float *const out = keep ? cache->data : _ensure_distort_buf(pipe, in == pipe->mask_distort_buf[0], count);
+  if(!out) return NULL;
+  target->module->distort_mask(target->module, target, in, out, &target->processed_roi_in, roi);
+  if(keep)
+  {
+    cache->hash = hash;
+    cache->roi = *roi;
+  }
+  return out;
+}
 
-float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
-                              const dt_iop_module_t *raster_mask_source,
-                              const dt_mask_id_t raster_mask_id,
-                              const dt_iop_module_t *target_module,
-                              gboolean *free_mask)
+const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
+                                     dt_dev_pixelpipe_iop_t *target)
+{
+  if(!source || !dt_dev_pixelpipe_writes_raster(source)) return NULL;
+  const float *const mask = g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id));
+  return mask ? _raster_at(source, id, mask, target) : NULL;
+}
+
+float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
+                                 gboolean *free_mask)
 {
   *free_mask = FALSE;
+  dt_dev_pixelpipe_iop_t *last = g_list_last(source->pipe->nodes)->data;
+  if(!last->plan.active) last = last->plan.previous;
+  const float *const mask = dt_dev_get_raster_mask(source, id, last);
+  float *const original = g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id));
+  if(mask == original) return original;
+  if(!mask) return NULL;
 
-  if(!raster_mask_source)
+  // OpenEXR retains all channel pointers until the file is written
+  const dt_iop_roi_t *const roi = &last->processed_roi_out;
+  float *const copy = dt_iop_image_alloc(roi->width, roi->height, 1);
+  if(copy)
   {
-    dt_print(DT_DEBUG_PIPE, "[dt_dev_get_raster_mask] no raster mask source provided");
-    return NULL;
+    dt_iop_image_copy(copy, mask, (size_t)roi->width * roi->height);
+    *free_mask = TRUE;
   }
-
-  dt_dev_pixelpipe_iop_t *source_piece = NULL;
-  GList *source_iter;
-  for(source_iter = piece->pipe->nodes;
-      source_iter;
-      source_iter = g_list_next(source_iter))
-  {
-    dt_dev_pixelpipe_iop_t *candidate = source_iter->data;
-
-    if(target_module
-       && ((candidate->module == target_module)
-           || (candidate->module->iop_order >= target_module->iop_order)))
-    {
-      dt_control_log
-        (_("module '%s' can't get raster mask from module\n"
-           "'%s' as that is processed later in the pixel pipe.\n"
-           "raster mask is ignored."),
-         target_module->name(), raster_mask_source->name());
-
-      dt_print(DT_DEBUG_ALWAYS,
-               "module `%s%s' can't get raster mask id=%i from module `%s%s'"
-               " as that is processed later in the pixel pipe",
-               target_module->op, dt_iop_get_instance_id(target_module),
-               raster_mask_id,
-               raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source));
-      return NULL;
-    }
-
-    if(candidate->module == raster_mask_source)
-    {
-      source_piece = candidate;
-      break;
-    }
-  }
-
-  if(!source_piece)
-  {
-    dt_print(DT_DEBUG_PIPE, "[dt_dev_get_raster_mask] no raster mask source '%s%s' found",
-      raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source));
-    return NULL;
-  }
-  // we found the raster_mask source piece and can proceed further
-
-  float *raster_mask = NULL;
-  dt_iop_roi_t *final_roi = &piece->processed_roi_out;
-
-  if(!dt_dev_pixelpipe_writes_raster(source_piece))
-  {
-    const gboolean deleted = g_hash_table_remove(source_piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
-    dt_print_pipe(DT_DEBUG_PIPE,
-                    "no raster mask",
-                    piece->pipe, piece->module, DT_DEVICE_NONE, NULL, NULL,
-                    "as source module `%s%s' %s%s",
-                    raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source),
-                    !source_piece->plan.active ? "is disabled" : "does not write raster masks",
-                    deleted ? ", stale mask deleted" : "");
-    return NULL;
-  }
-  else
-  {
-    raster_mask = g_hash_table_lookup(source_piece->raster_masks, GINT_TO_POINTER(raster_mask_id));
-    if(!raster_mask)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-                      "no raster mask found",
-                      piece->pipe, piece->module, DT_DEVICE_NONE, NULL, NULL,
-                      "raster mask seems to be lost in module `%s%s'",
-                      raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source));
-      return NULL;
-    }
-    else
-    {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-                    "source raster mask",
-                    piece->pipe,
-                    source_piece->module,
-                    DT_DEVICE_NONE,
-                    &source_piece->processed_roi_in,
-                    &source_piece->processed_roi_out);
-
-      // search backward from target for a valid cached raster mask
-      GList *start_iter = NULL;
-      const float *start_data = NULL;
-      // the length of start_data, for the final copy to check against rather
-      // than trust final_roi. 0 while start_data is the source mask, which is
-      // never copied out
-      size_t start_floats = 0;
-
-      // find target position so we can walk backward
-      GList *target_iter = NULL;
-      for(GList *iter = g_list_next(source_iter); iter; iter = g_list_next(iter))
-      {
-        dt_dev_pixelpipe_iop_t *it_piece = iter->data;
-        if(target_module && it_piece->module == target_module)
-        {
-          target_iter = iter;
-          break;
-        }
-      }
-
-      if(target_iter && _use_mask_cache())
-      {
-        for(GList *iter = g_list_previous(target_iter); iter != source_iter;
-            iter = g_list_previous(iter))
-        {
-          dt_dev_pixelpipe_iop_t *it_piece = iter->data;
-          if(it_piece->module->distort_mask && it_piece->raster_mask_cache.data &&
-             it_piece->plan.active)
-          {
-            const dt_hash_t expected =
-              _raster_mask_cache_hash(it_piece, source_piece, raster_mask_id);
-            if(expected != DT_INVALID_HASH && it_piece->raster_mask_cache.hash == expected)
-            {
-              start_iter = g_list_next(iter);
-              start_data = it_piece->raster_mask_cache.data;
-              start_floats = it_piece->raster_mask_cache.size / sizeof(float);
-              final_roi = &it_piece->raster_mask_cache.roi;
-              dt_print_pipe(DT_DEBUG_MASKS | DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-                            "raster mask cache hit",
-                            piece->pipe,
-                            it_piece->module,
-                            DT_DEVICE_NONE,
-                            NULL,
-                            NULL,
-                            "");
-              break;
-            }
-          }
-        }
-      }
-
-      // if no cache hit, start from the source
-      if(!start_iter)
-      {
-        start_iter = g_list_next(source_iter);
-        start_data = raster_mask;
-        start_floats = 0;
-      }
-
-      // walk forward using ping-pong buffers
-      int buf_idx = 0;
-      const float *inmask = start_data;
-      size_t inmask_floats = start_floats;
-
-      for(GList *iter = start_iter; iter; iter = g_list_next(iter))
-      {
-        dt_dev_pixelpipe_iop_t *it_piece = iter->data;
-        if(it_piece->plan.active)
-        {
-          if(it_piece->module->distort_mask && !_empty_finalscale(it_piece))
-          {
-            dt_iop_roi_t *roi = &it_piece->processed_roi_in;
-            dt_iop_roi_t *roo = &it_piece->processed_roi_out;
-            const size_t num_floats = (size_t)roo->width * roo->height;
-
-            float *out = _ensure_distort_buf(piece->pipe, buf_idx, num_floats);
-            if(!out)
-            {
-              dt_print_pipe(DT_DEBUG_ALWAYS,
-                            "no distort raster mask",
-                            piece->pipe,
-                            it_piece->module,
-                            DT_DEVICE_NONE,
-                            roi,
-                            roo,
-                            "skipped transforming mask due to lack of memory");
-              goto failure;
-            }
-
-            dt_print_pipe(DT_DEBUG_MASKS | DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-                          "distort raster mask",
-                          piece->pipe,
-                          it_piece->module,
-                          DT_DEVICE_NONE,
-                          roi,
-                          roo);
-
-            it_piece->module->distort_mask(it_piece->module, it_piece, inmask, out, roi, roo);
-
-            // cache at this geometric boundary
-            _update_raster_mask_cache(it_piece, out, roo, source_piece, raster_mask_id);
-
-            inmask = out;
-            inmask_floats = piece->pipe->mask_distort_buf_size[buf_idx] / sizeof(float);
-            final_roi = roo;
-            buf_idx = 1 - buf_idx;
-          }
-          else if(_distort_piece_roi(it_piece)) goto failure;
-        }
-
-        if(target_module && it_piece->module == target_module)
-          break;
-      }
-
-      // Any data that does not come from the source module's raster_masks
-      // table (ping-pong buffers and cached intermediate masks) has its
-      // lifetime managed by the pixelpipe, so we must not hand it out
-      // directly. Allocate our own copy and flag it via free_mask so the
-      // caller knows to free it.
-      if(inmask != raster_mask)
-      {
-        const size_t num_floats = (size_t)final_roi->width * final_roi->height;
-
-        /* final_roi and inmask are set together above, so this should hold.
-           Check it anyway rather than read past the end of the buffer, and log
-           both sizes if it ever fails
-        */
-        if(num_floats > inmask_floats)
-        {
-          dt_print_pipe(DT_DEBUG_ALWAYS,
-                        "RASTER BUFFER TOO SMALL",
-                        piece->pipe, target_module, DT_DEVICE_NONE, NULL, final_roi,
-                        "from module `%s%s', mask holds %zu floats, roi wants %zu",
-                        raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source),
-                        inmask_floats, num_floats);
-          goto failure;
-        }
-
-        float *result = dt_iop_image_alloc(final_roi->width, final_roi->height, 1);
-        if(result)
-        {
-          dt_iop_image_copy(result, inmask, num_floats);
-          raster_mask = result;
-          *free_mask = TRUE;
-        }
-        else
-          goto failure;
-      }
-    }
-  }
-
-  const gboolean correct = (target_module == NULL)
-                        || (piece->processed_roi_out.width == final_roi->width
-                             && piece->processed_roi_out.height == final_roi->height);
-
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS,
-                correct ? "got raster mask" : "RASTER SIZE MISMATCH",
-                piece->pipe, target_module, DT_DEVICE_NONE, NULL, NULL,
-                "from module `%s%s'%s %ix%i",
-                raster_mask_source->op, dt_iop_get_instance_id(raster_mask_source),
-                *free_mask ? ", distorted to" : "",
-                final_roi->width, final_roi->height);
-
-  if(correct)
-    return raster_mask;
-
-failure:
-  if(*free_mask)
-  {
-    dt_free_align(raster_mask);
-    *free_mask = FALSE;
-  }
-  return NULL;
+  return copy;
 }
 
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe)

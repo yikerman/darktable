@@ -336,7 +336,7 @@ icc_end:
         header.channels().insert(layername, Imf::Channel(pixel_type, 1, 1, true));
 
         gboolean free_mask;
-        float *raster_mask = dt_dev_get_raster_mask(piece, piece->module, GPOINTER_TO_INT(key), NULL, &free_mask);
+        float *raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
 
         if(!raster_mask)
           return 1;

@@ -490,7 +490,7 @@ static gboolean _raster_source_hash(const dt_masks_point_group_t *pt,
   const dt_dev_pixelpipe_iop_t *const src =
     dt_dev_pixelpipe_raster_source(h->piece, p->source, p->instance);
   const dt_hash_t source_hash = src
-    ? dt_dev_pixelpipe_piece_hash(src, &src->processed_roi_out, TRUE)
+    ? dt_dev_pixelpipe_raster_hash(src, h->piece, p->id)
     : DT_INVALID_HASH;
   h->hash = dt_hash(h->hash, &source_hash, sizeof(source_hash));
   return FALSE;
@@ -613,14 +613,30 @@ static float _get_feathering_eps(const dt_dev_pixelpipe_iop_t *piece)
   return (cst == IOP_CS_RGB && fmode) ? 0.5f : 1.0f;
 }
 
-// resolved from the piece, like feather_version: the module's raster_mask.sink
-// is cleared while another pipe replays history
-static const dt_iop_module_t *_raster_source(const dt_dev_pixelpipe_iop_t *piece)
+// the classic blend and its OpenCL upload consume the same coverage
+static gboolean _raster_mask(dt_dev_pixelpipe_iop_t *piece, float *mask,
+                             const dt_iop_roi_t *roi, const float opacity)
 {
   const dt_develop_blend_params_t *const d = piece->blendop_data;
   const dt_dev_pixelpipe_iop_t *const src =
     dt_dev_pixelpipe_raster_source(piece, d->raster_mask_source, d->raster_mask_instance);
-  return src ? src->module : NULL;
+  const float *const raster = dt_dev_get_raster_mask(src, d->raster_mask_id, piece);
+  if(!raster)
+  {
+    dt_iop_image_fill(mask, 0.f, roi->width, roi->height, 1);
+    return FALSE;
+  }
+
+  if(d->raster_mask_invert)
+  {
+    const size_t count = (size_t)roi->width * roi->height;
+    DT_OMP_FOR_SIMD(aligned(mask, raster:64))
+    for(size_t i = 0; i < count; i++)
+      mask[i] = (1.f - raster[i]) * opacity;
+  }
+  else
+    dt_iop_image_scaled_copy(mask, raster, opacity, roi->width, roi->height, 1);
+  return TRUE;
 }
 
 static void _develop_blend_process_feather(const float *const guide,
@@ -918,7 +934,7 @@ static gboolean _render_drawn_mask_cached(dt_iop_module_t *self,
   const int oheight = roi_out->height;
 
   dt_dev_distorted_mask_cache_t *const mc = &piece->drawn_mask_cache;
-  const gboolean cacheable = !_group_reads_pixels(form, piece);
+  const gboolean cacheable = !piece->pipe->nocache && !_group_reads_pixels(form, piece);
   const dt_hash_t msrc = piece->pipe->scharr.hash;
   dt_hash_t mkey = DT_INVALID_HASH;
   if(cacheable)
@@ -1104,44 +1120,9 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   }
   else if(raster)
   {
-    /* use a raster mask from another module earlier in the pipe
-       dt_dev_get_raster_mask() sets a flag if the returned mask has been
-       distorted and thus must be deallocated by the caller
-    */
-    gboolean free_mask;
-    float *raster_mask = dt_dev_get_raster_mask(piece,
-                                                _raster_source(piece),
-                                                d->raster_mask_id,
-                                                self, &free_mask);
-    if(raster_mask)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-         "blend raster",
-         piece->pipe, self, DT_DEVICE_CPU, roi_in, roi_out, "%s%s%s",
-         dt_iop_colorspace_to_name(cst),
-         free_mask ? " temp" : " permanent",
-         d->raster_mask_invert ? " inverted" : "");
-      // invert if required
-      if(d->raster_mask_invert)
-      {
-        DT_OMP_FOR_SIMD(aligned(mask, raster_mask:64))
-        for(size_t i = 0; i < obuffsize; i++)
-          mask[i] = (1.0f - raster_mask[i]) * opacity;
-      }
-      else
-      {
-        // mask[k] = opacity * raster_mask[k];
-        dt_iop_image_scaled_copy(mask, raster_mask, opacity, owidth, oheight, 1);
-      }
-      if(free_mask) dt_free_align(raster_mask);
+    if(_raster_mask(piece, mask, roi_out, opacity))
       _refine_with_detail_mask(self, piece, mask, roi_in, roi_out,
-                             global_refine_bypass ? 0.0f : d->details);
-    }
-    else
-    {
-      // fallback if no raster mask is available
-      dt_iop_image_fill(mask, 0.0f, owidth, oheight, 1);  // mask[k] = value;
-    }
+                               global_refine_bypass ? 0.0f : d->details);
   }
   else
   {
@@ -1765,45 +1746,9 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
   }
   else if(raster)
   {
-    /* use a raster mask from another module earlier in the pipe
-       dt_dev_get_raster_mask() sets a flag if the returned mask has been
-       distorted and thus must be deallocated by the caller
-    */
-    gboolean free_mask;
-    float *raster_mask = dt_dev_get_raster_mask(piece,
-                                                _raster_source(piece),
-                                                d->raster_mask_id,
-                                                self,
-                                                &free_mask);
-    if(raster_mask)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-         "blend raster",
-        piece->pipe, self, piece->pipe->devid, roi_in, roi_out, "%s%s%s",
-        dt_iop_colorspace_to_name(cst),
-        d->raster_mask_invert ? " inverted" : "",
-        free_mask ? " temp" : " permanent");
-      // invert if required
-      if(d->raster_mask_invert)
-      {
-        DT_OMP_FOR_SIMD(aligned(mask, raster_mask:64))
-        for(size_t i = 0; i < obuffsize; i++)
-          mask[i] = (1.0f - raster_mask[i]) * opacity;
-      }
-      else
-      {
-        // mask[k] = opacity * raster_mask[k];
-        dt_iop_image_scaled_copy(mask, raster_mask, opacity, owidth, oheight, 1);
-      }
-      if(free_mask) dt_free_align(raster_mask);
+    if(_raster_mask(piece, mask, roi_out, opacity))
       _refine_with_detail_mask_cl(self, piece, mask, roi_in, roi_out,
-                                global_refine_bypass ? 0.0f : d->details, devid);
-    }
-    else
-    {
-      // fallback if no raster mask is applied
-      dt_iop_image_fill(mask, 0.0f, owidth, oheight, 1); //mask[k] = value;
-    }
+                                  global_refine_bypass ? 0.0f : d->details, devid);
 
     err = dt_opencl_write_host_to_image(devid, mask, dev_mask, owidth, oheight, sizeof(float));
     if(err != CL_SUCCESS) goto error;

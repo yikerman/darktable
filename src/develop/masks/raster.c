@@ -318,19 +318,7 @@ static int _raster_get_mask_roi(const dt_iop_module_t *const module,
 
   const dt_dev_pixelpipe_iop_t *const source =
     dt_dev_pixelpipe_raster_source(piece, p->source, p->instance);
-  if(!source)
-  {
-    dt_print(DT_DEBUG_MASKS, "[masks] raster form %d: source '%s' not found in pipe",
-             form->formid, p->source);
-    return _raster_unresolved(buffer, roi);
-  }
-
-  // the source mask distorted to the piece's output roi, the group's roi here,
-  // or NULL if it is not available. With free_mask set it was allocated for
-  // us and must be freed
-  gboolean free_mask = FALSE;
-  float *raster = dt_dev_get_raster_mask((dt_dev_pixelpipe_iop_t *)piece, source->module, p->id,
-                                         module, &free_mask);
+  const float *const raster = dt_dev_get_raster_mask(source, p->id, (dt_dev_pixelpipe_iop_t *)piece);
   if(!raster)
   {
     dt_print(DT_DEBUG_MASKS, "[masks] raster form %d: no raster mask from '%s' id=%d",
@@ -343,7 +331,6 @@ static int _raster_get_mask_roi(const dt_iop_module_t *const module,
   // invert (DT_MASKS_STATE_INVERSE) are applied there like any other element
   memcpy(buffer, raster, npix * sizeof(float));
 
-  if(free_mask) dt_free_align(raster);
   return 1;
 }
 
