@@ -77,6 +77,27 @@ The cached distortion at a geometry boundary depends on the source output
 and region, the mask id and the result at the boundary. Moving an observation
 between preview and export cannot change another pipe's source selection.
 
+## External raster inputs
+
+An active external raster source resolves its mask before image cache
+lookup when a later operation or mask display needs it. The source
+selection comes from the committed parameters and the pipe's image id.
+The module keeps a single decoded result. A pipe holds its own reference
+to the immutable float pixels, so changing the shared entry cannot
+change a running render. Vectorization acquires the GUI selection through
+the same loader.
+
+The image key includes a hash of the decoded dimensions and samples.
+The loader checks the file identity, etag and change time to decide
+whether it can reuse a decode. If the filesystem reports no identity or
+etag, it decodes on each request. A filesystem that reports an unchanged
+revision for modified bytes can still hide a change. A new render checks
+the file. There is no background file watcher.
+
+See [the external raster tests](../src/tests/unittests/iop/test_rasterfile.c)
+for interleaved pipes, channel selection, replacement under the same
+path, removal and restoration.
+
 ## What remains
 
 The current plan represents the active image chain and raster references.
@@ -87,7 +108,6 @@ a producer and all its consumers together.
 | Dependency | Representation to aim for | Check |
 | --- | --- | --- |
 | Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
-| External file | Immutable content or an owner-provided revision covering the bytes read | Replace a mask under the same path |
 | Watermark | Resolved text, assets and rendering settings | Edit a rating while the preceding image is cached |
 | Module picker | Input or output sample with geometry and color encoding | Move the sample without changing the image identity |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
