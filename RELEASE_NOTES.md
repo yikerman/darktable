@@ -725,6 +725,10 @@ changes (where available).
 
 ## Bug Fixes
 
+- Automatic exposure now shows the computed correction when darktable
+  reuses a cached preview. Interrupted renders no longer publish new
+  pixel cache entries.
+
 - Fixed a second color conversion when the image and printer profiles
   in the print view are the same. Soft proofing with print settings
   now uses the same sample precision as the print job.
