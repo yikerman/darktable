@@ -741,6 +741,9 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed color conversions changing the source image during export
+  or leaving incorrect colors when processing retried on the CPU.
+
 - Fixed raster masks using the previous crop after undoing a change
   and editing a module that uses the mask.
 
