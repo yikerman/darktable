@@ -3021,8 +3021,10 @@ void dt_dev_reprocess_center(dt_develop_t *dev, const int32_t iop_order)
   DT_GUARD_GUI_UPDATE();
   if(dev && dev->gui_attached)
   {
+    dt_pthread_mutex_lock(&dev->history_mutex);
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
     dt_dev_pixelpipe_cache_request(dev->full.pipe, iop_order);
+    dt_pthread_mutex_unlock(&dev->history_mutex);
 
     // invalidate buffers and force redraw of darkroom
     dt_dev_invalidate_all(dev);

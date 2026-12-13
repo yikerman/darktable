@@ -3368,7 +3368,6 @@ overexposed (read_only image2d_t in,
              const float4 upper_color,
              constant dt_colorspaces_iccprofile_info_cl_t *profile_info,
              read_only image2d_t lut,
-             const int use_work_profile,
              dt_clipping_preview_mode_t mode)
 {
   const int x = get_global_id(0);
@@ -3389,7 +3388,7 @@ overexposed (read_only image2d_t in,
       pixel.xyz = lower_color.xyz;
 
   }
-  else if(mode == DT_CLIPPING_PREVIEW_LUMINANCE && use_work_profile)
+  else if(mode == DT_CLIPPING_PREVIEW_LUMINANCE)
   {
     const float luminance = matrix_product(light, profile_info->matrix_in).y;
 
@@ -3399,7 +3398,7 @@ overexposed (read_only image2d_t in,
     else if(luminance <= lower)
       pixel.xyz = lower_color.xyz;
   }
-  else if(use_work_profile)
+  else
   {
     const float luminance = matrix_product(light, profile_info->matrix_in).y;
 
@@ -3430,122 +3429,37 @@ overexposed (read_only image2d_t in,
 
 /* kernel for the rawoverexposed plugin. */
 kernel void
-rawoverexposed_mark_cfa (read_only image2d_t in,
-                         write_only image2d_t out,
-                         global float *pi,
-                         const int width,
-                         const int height,
-                         read_only image2d_t raw,
-                         const int raw_width,
-                         const int raw_height,
-                         const unsigned int filters,
-                         global const unsigned char (*const xtrans)[6],
-                         global unsigned int *threshold,
-                         global float4 *colors)
+rawoverexposed(read_only image2d_t in,
+               write_only image2d_t out,
+               global const float2 *coords,
+               const int width,
+               const int height,
+               read_only image2d_t raw,
+               const int raw_width,
+               const int raw_height,
+               const unsigned int filters,
+               global const unsigned char (*const xtrans)[6],
+               const unsigned int level,
+               const int false_color,
+               const float4 red, const float4 green, const float4 blue, const float4 black)
 {
   const int x = get_global_id(0);
   const int y = get_global_id(1);
-
   if(x >= width || y >= height) return;
 
-  const int piwidth = 2*width;
-  global float *ppi = pi + mad24(y, piwidth, 2*x);
-
-  const int raw_x = ppi[0];
-  const int raw_y = ppi[1];
-
-  if(raw_x < 0 || raw_y < 0 || raw_x >= raw_width || raw_y >= raw_height) return;
-
-  const uint raw_pixel = read_imageui(raw, sampleri, (int2)(raw_x, raw_y)).x;
-
-  const int c = fcol(raw_y, raw_x, filters, xtrans);
-  if(raw_pixel < threshold[c]) return;
-
-  float4 pixel = fmax(0.0f, Areadpixel(in, x, y));
-  const float4 color = colors[c & 3];
-
-  // cfa color
-  pixel.xyz = color.xyz;
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-kernel void
-rawoverexposed_mark_solid (read_only image2d_t in,
-                           write_only image2d_t out,
-                           global float *pi,
-                           const int width,
-                           const int height,
-                           read_only image2d_t raw,
-                           const int raw_width,
-                           const int raw_height,
-                           const unsigned int filters,
-                           global const unsigned char (*const xtrans)[6],
-                           global unsigned int *threshold,
-                           const float4 solid_color)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  const int piwidth = 2*width;
-  global float *ppi = pi + mad24(y, piwidth, 2*x);
-
-  const int raw_x = ppi[0];
-  const int raw_y = ppi[1];
-
-  if(raw_x < 0 || raw_y < 0 || raw_x >= raw_width || raw_y >= raw_height) return;
-
-  const uint raw_pixel = read_imageui(raw, sampleri, (int2)(raw_x, raw_y)).x;
-
-  const int c = fcol(raw_y, raw_x, filters, xtrans);
-  if(raw_pixel < threshold[c]) return;
-
-  float4 pixel = fmax(0.0f, Areadpixel(in, x, y));
-
-  // solid color
-  pixel.xyz = solid_color.xyz;
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-kernel void
-rawoverexposed_falsecolor (read_only image2d_t in,
-                           write_only image2d_t out,
-                           global float *pi,
-                           const int width,
-                           const int height,
-                           read_only image2d_t raw,
-                           const int raw_width,
-                           const int raw_height,
-                           const unsigned int filters,
-                           global const unsigned char (*const xtrans)[6],
-                           global unsigned int *threshold)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  const int piwidth = 2*width;
-  global float *ppi = pi + mad24(y, piwidth, 2*x);
-
-  const int raw_x = ppi[0];
-  const int raw_y = ppi[1];
-
-  if(raw_x < 0 || raw_y < 0 || raw_x >= raw_width || raw_y >= raw_height) return;
-
-  const uint raw_pixel = read_imageui(raw, sampleri, (int2)(raw_x, raw_y)).x;
-
-  const int c = fcol(raw_y, raw_x, filters, xtrans);
-  if(raw_pixel < threshold[c]) return;
-
-  float4 pixel = fmax(0.0f, Areadpixel(in, x, y));
-  if(c == 2)      pixel.z = 0.0f;
-  else if(c == 1) pixel.y = 0.0f;
-  else if(c == 0) pixel.x = 0.0f;
-
-  write_imagef (out, (int2)(x, y), pixel);
+  float4 pixel = readpixel(in, x, y);
+  const int2 p = convert_int2_rtz(coords[mad24(y, width, x)]);
+  if(p.x >= 0 && p.y >= 0 && p.x < raw_width && p.y < raw_height
+     && read_imageui(raw, sampleri, p).x >= level)
+  {
+    const int c = fcol(p.y, p.x, filters, xtrans);
+    const float4 colors[4] = { red, green, blue, black };
+    if(false_color)
+      pixel[c] = 0.0f;
+    else
+      pixel.xyz = colors[c].xyz;
+  }
+  write_imagef(out, (int2)(x, y), pixel);
 }
 
 

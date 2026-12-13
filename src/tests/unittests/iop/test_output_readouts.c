@@ -105,7 +105,10 @@ static void _pq_saturation(void **state)
   dt_aligned_pixel_t pixels[2] DT_ALIGNED_ARRAY = { { gray, gray, gray, 1.f }, { 0.f, gray, 0.f, 1.f } };
   dt_aligned_pixel_t out[2] DT_ALIGNED_ARRAY;
   for(int k = 0; k < 2; k++) dt_hdr_encode(pixels[k], DT_HDR_PQ);
-  dev.overexposed.colorscheme = DT_IOP_OVEREXPOSED_REDBLUE;
+  pipe.type = DT_DEV_PIXELPIPE_FULL;
+  dev.gui_attached = TRUE;
+  dev.overexposed.enabled = TRUE;
+  init_pipe(&module, &pipe, &piece);
   dev.overexposed.lower = -12.69f;
   dev.overexposed.upper = 95.f;
   const dt_clipping_preview_mode_t modes[] =
@@ -113,9 +116,14 @@ static void _pq_saturation(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(modes); i++)
   {
     dev.overexposed.mode = modes[i];
+    dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_REDBLUE;
+    commit_params(&module, NULL, &pipe, &piece);
+    assert_true(piece.enabled);
+    dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_BLACKWHITE;
+    piece.resolve(&piece, &pipe.dsc);
     process(&module, &piece, pixels, out, &roi, &roi);
     assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
-    assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_IOP_OVEREXPOSED_REDBLUE][0],
+    assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][0],
                         sizeof(out[1]));
   }
 
@@ -126,10 +134,16 @@ static void _pq_saturation(void **state)
     pixels[1][c] = dt_hdr_pq_encode(exp2f(-14.f));
   }
   dev.overexposed.mode = DT_CLIPPING_PREVIEW_ANYRGB;
+  dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_REDBLUE;
+  commit_params(&module, NULL, &pipe, &piece);
+  dev.overexposed.upper = 5.f;
+  piece.resolve(&piece, &pipe.dsc);
   process(&module, &piece, pixels, out, &roi, &roi);
   assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
-  assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_IOP_OVEREXPOSED_REDBLUE][1],
+  assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][1],
                       sizeof(out[1]));
+  cleanup_pipe(&module, &pipe, &piece);
+  dev.gui_attached = FALSE;
 }
 
 static void _device_proof(void **state)
