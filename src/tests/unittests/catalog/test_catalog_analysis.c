@@ -235,6 +235,29 @@ static void _haze(void **state)
   _compare(pipe, 1e-6f);
 }
 
+static void _reconstruct(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "colorreconstruct");
+  for(int i = 0; i < W * H; i++)
+  {
+    const gboolean bright = i % W >= 32;
+    pixels[4*i] = bright ? 102.f : 96.f;
+    pixels[4*i+1] = bright ? 0.f : 12.f;
+    pixels[4*i+2] = bright ? 0.f : -6.f;
+    pixels[4*i+3] = .625f;
+  }
+  _compare(pipe, 1e-4f);
+  const size_t patch = 4 * (23 * W + 37);
+  assert_float_equal(reference[patch+1], 12.75f, 1e-4f);
+  assert_float_equal(reference[patch+2], -6.375f, 1e-4f);
+
+  // a different spatial scale must build a different grid
+  *(float *)module->get_p(module->default_params, "spatial") = 1.f;
+  _compare(pipe, 1e-4f);
+  assert_float_equal(reference[patch+1], 0.f, 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -243,7 +266,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
-    cmocka_unit_test_setup_teardown(_haze, _setup, _teardown)
+    cmocka_unit_test_setup_teardown(_haze, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_reconstruct, _setup, _teardown)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
   dt_test_catalog_teardown(NULL);

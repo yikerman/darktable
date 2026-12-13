@@ -1699,8 +1699,7 @@ finally:
                "[opencl_init] set scheduling profile to default, setup has changed\n");
       dt_control_log(_("OpenCL scheduling profile set to default, setup has changed"));
     }
-    // apply config settings for scheduling profile: sets device
-    // priorities and pixelpipe synchronization timeout
+    // apply the scheduling profile to device priorities
     dt_opencl_scheduling_profile_t profile = _opencl_get_scheduling_profile();
     _opencl_apply_scheduling_profile(profile);
   }
@@ -4120,15 +4119,6 @@ static dt_opencl_scheduling_profile_t _opencl_get_scheduling_profile(void)
   return profile;
 }
 
-/** set opencl specific synchronization timeout */
-static void _opencl_set_synchronization_timeout(const int value)
-{
-  darktable.opencl->opencl_synchronization_timeout = value;
-  dt_print_nts(DT_DEBUG_OPENCL,
-               "[opencl_synchronization_timeout] synchronization timeout set to %d\n",
-               value);
-}
-
 /** adjust opencl subsystem according to scheduling profile */
 static void _opencl_apply_scheduling_profile(dt_opencl_scheduling_profile_t profile)
 {
@@ -4139,17 +4129,13 @@ static void _opencl_apply_scheduling_profile(dt_opencl_scheduling_profile_t prof
   {
     case OPENCL_PROFILE_MULTIPLE_GPUS:
       _opencl_update_priorities("*/*/*/*/*");
-      _opencl_set_synchronization_timeout(20);
       break;
     case OPENCL_PROFILE_VERYFAST_GPU:
       _opencl_update_priorities("+*/+*/+*/+*/+*");
-      _opencl_set_synchronization_timeout(0);
       break;
     case OPENCL_PROFILE_DEFAULT:
     default:
       _opencl_update_priorities(dt_conf_get_string_const("opencl_device_priority"));
-      _opencl_set_synchronization_timeout
-        (dt_conf_get_int("pixelpipe_synchronization_timeout"));
       break;
   }
   dt_pthread_mutex_unlock(&darktable.opencl->lock);

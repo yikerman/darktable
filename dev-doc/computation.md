@@ -214,6 +214,13 @@ quantiles as transition maps. The compatibility path estimates ambient
 light on the host. A failed OpenCL analysis propagates its error to the
 normal retry path.
 
+Color reconstruction builds one bilateral grid per invocation. The
+memory estimate, CPU and OpenCL use the same grid dimensions. Each
+backend slices the window at its offset in that grid. The device
+alternates two allocations for the three blur passes, then slices
+directly from the last result. The preview retains no grid for another
+pipe to copy or wait for.
+
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
 It uses the offset of the requested rectangle for both CPU and OpenCL

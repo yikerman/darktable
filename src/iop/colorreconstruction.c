@@ -39,7 +39,6 @@
 
 #define DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S 500
 #define DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R 100
-#define DT_COLORRECONSTRUCT_SPATIAL_APPROX 100.0f
 
 DT_MODULE_INTROSPECTION(3, dt_iop_colorreconstruct_params_t)
 
@@ -67,15 +66,6 @@ typedef struct dt_iop_colorreconstruct_Lab_t
   float weight;
 } dt_iop_colorreconstruct_Lab_t;
 
-typedef struct dt_iop_colorreconstruct_bilateral_frozen_t
-{
-  size_t size_x, size_y, size_z;
-  int width, height, x, y;
-  float scale;
-  float sigma_s, sigma_r;
-  dt_iop_colorreconstruct_Lab_t *buf;
-} dt_iop_colorreconstruct_bilateral_frozen_t;
-
 typedef struct dt_iop_colorreconstruct_gui_data_t
 {
   GtkWidget *threshold;
@@ -83,8 +73,6 @@ typedef struct dt_iop_colorreconstruct_gui_data_t
   GtkWidget *range;
   GtkWidget *precedence;
   GtkWidget *hue;
-  dt_iop_colorreconstruct_bilateral_frozen_t *can;
-  dt_hash_t hash;
 } dt_iop_colorreconstruct_gui_data_t;
 
 typedef struct dt_iop_colorreconstruct_data_t
@@ -92,7 +80,7 @@ typedef struct dt_iop_colorreconstruct_data_t
   float threshold;
   float spatial;
   float range;
-  float hue;
+  float hue_params[4];
   dt_iop_colorreconstruct_precedence_t precedence;
 } dt_iop_colorreconstruct_data_t;
 
@@ -203,9 +191,8 @@ int legacy_params(dt_iop_module_t *self,
 
 typedef struct dt_iop_colorreconstruct_bilateral_t
 {
-  size_t size_x, size_y, size_z;
-  int width, height, x, y;
-  float scale;
+  int size_x, size_y, size_z;
+  int width, height;
   float sigma_s, sigma_r;
   dt_iop_colorreconstruct_Lab_t *buf;
 } dt_iop_colorreconstruct_bilateral_t;
@@ -236,140 +223,28 @@ static inline void image_to_grid(const dt_iop_colorreconstruct_bilateral_t *cons
   *z = CLAMPS(L / b->sigma_r, 0, b->size_z - 1);
 }
 
-static inline void grid_rescale(const dt_iop_colorreconstruct_bilateral_t *const b, const int i, const int j, const dt_iop_roi_t *roi,
-                         const float scale, float *px, float *py)
+// use one grid geometry for both backends and the memory estimate
+static dt_iop_colorreconstruct_bilateral_t _grid_layout(const dt_dev_pixelpipe_iop_t *piece,
+                                                       const dt_iop_roi_t *roi)
 {
-  *px = (roi->x + i) * scale - b->x;
-  *py = (roi->y + j) * scale - b->y;
+  const dt_iop_colorreconstruct_data_t *const d = piece->data;
+  const float scale = fmaxf(piece->iscale / roi->scale, 1.f);
+  const float sigma_s = d->spatial / scale;
+  const int nx = CLAMPS((int)roundf(roi->width / sigma_s), 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S);
+  const int ny = CLAMPS((int)roundf(roi->height / sigma_s), 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S);
+  const int nz = CLAMPS((int)roundf(100.f / d->range), 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R);
+  return (dt_iop_colorreconstruct_bilateral_t){
+    .width = roi->width, .height = roi->height,
+    .size_x = nx + 1, .size_y = ny + 1, .size_z = nz + 1,
+    .sigma_s = MAX(roi->height / (float)ny, roi->width / (float)nx),
+    .sigma_r = 100.f / nz
+  };
 }
 
-static void dt_iop_colorreconstruct_bilateral_dump(dt_iop_colorreconstruct_bilateral_frozen_t *bf)
+static size_t _grid_points(const dt_iop_colorreconstruct_bilateral_t *b)
 {
-  if(!bf) return;
-  dt_free_align(bf->buf);
-  free(bf);
+  return (size_t)b->size_x * b->size_y * b->size_z;
 }
-
-static void dt_iop_colorreconstruct_bilateral_free(dt_iop_colorreconstruct_bilateral_t *b)
-{
-  if(!b) return;
-  dt_free_align(b->buf);
-  free(b);
-}
-
-static dt_iop_colorreconstruct_bilateral_t *dt_iop_colorreconstruct_bilateral_init(const dt_iop_roi_t *roi, // dimensions of input image
-                                                                                   const float iscale,      // overall scale of input image
-                                                                                   const float sigma_s,     // spatial sigma (blur pixel coords)
-                                                                                   const float sigma_r)     // range sigma (blur luma values)
-{
-  dt_iop_colorreconstruct_bilateral_t *b = malloc(sizeof(dt_iop_colorreconstruct_bilateral_t));
-  if(!b)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (a)");
-    return NULL;
-  }
-  float _x = roundf(roi->width / sigma_s);
-  float _y = roundf(roi->height / sigma_s);
-  float _z = roundf(100.0f / sigma_r);
-  b->size_x = CLAMPS((int)_x, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  b->size_y = CLAMPS((int)_y, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  b->size_z = CLAMPS((int)_z, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R) + 1;
-  b->width = roi->width;
-  b->height = roi->height;
-  b->x = roi->x;
-  b->y = roi->y;
-  b->scale = iscale / roi->scale;
-  b->sigma_s = MAX(roi->height / (b->size_y - 1.0f), roi->width / (b->size_x - 1.0f));
-  b->sigma_r = 100.0f / (b->size_z - 1.0f);
-  b->buf = dt_alloc_align_type(dt_iop_colorreconstruct_Lab_t, b->size_x * b->size_y * b->size_z);
-  if(!b->buf)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (b)");
-    dt_iop_colorreconstruct_bilateral_free(b);
-    return NULL;
-  }
-
-  memset(b->buf, 0, sizeof(dt_iop_colorreconstruct_Lab_t) * b->size_x * b->size_y * b->size_z);
-#if 0
-  dt_print(DT_DEBUG_ALWAYS, "[bilateral] created grid [%d %d %d]"
-          " with sigma (%f %f) (%f %f)\n", b->size_x, b->size_y, b->size_z,
-          b->sigma_s, sigma_s, b->sigma_r, sigma_r);
-#endif
-  return b;
-}
-
-static dt_iop_colorreconstruct_bilateral_frozen_t *dt_iop_colorreconstruct_bilateral_freeze(dt_iop_colorreconstruct_bilateral_t *b)
-{
-  if(!b) return NULL;
-
-  dt_iop_colorreconstruct_bilateral_frozen_t *bf = malloc(sizeof(dt_iop_colorreconstruct_bilateral_frozen_t));
-  if(!bf)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (c)");
-    return NULL;
-  }
-
-  bf->size_x = b->size_x;
-  bf->size_y = b->size_y;
-  bf->size_z = b->size_z;
-  bf->width = b->width;
-  bf->height = b->height;
-  bf->x = b->x;
-  bf->y = b->y;
-  bf->scale = b->scale;
-  bf->sigma_s = b->sigma_s;
-  bf->sigma_r = b->sigma_r;
-  bf->buf = dt_alloc_align_type(dt_iop_colorreconstruct_Lab_t, b->size_x * b->size_y * b->size_z);
-  if(bf->buf && b->buf)
-  {
-    memcpy(bf->buf, b->buf, sizeof(dt_iop_colorreconstruct_Lab_t) * b->size_x * b->size_y * b->size_z);
-  }
-  else
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (d)");
-    dt_iop_colorreconstruct_bilateral_dump(bf);
-    return NULL;
-  }
-
-  return bf;
-}
-
-static dt_iop_colorreconstruct_bilateral_t *dt_iop_colorreconstruct_bilateral_thaw(dt_iop_colorreconstruct_bilateral_frozen_t *bf)
-{
-  if(!bf) return NULL;
-
-  dt_iop_colorreconstruct_bilateral_t *b = malloc(sizeof(dt_iop_colorreconstruct_bilateral_t));
-  if(!b)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (e)");
-    return NULL;
-  }
-
-  b->size_x = bf->size_x;
-  b->size_y = bf->size_y;
-  b->size_z = bf->size_z;
-  b->width = bf->width;
-  b->height = bf->height;
-  b->x = bf->x;
-  b->y = bf->y;
-  b->scale = bf->scale;
-  b->sigma_s = bf->sigma_s;
-  b->sigma_r = bf->sigma_r;
-  b->buf = dt_alloc_align_type(dt_iop_colorreconstruct_Lab_t, b->size_x * b->size_y * b->size_z);
-  if(b->buf && bf->buf)
-  {
-    memcpy(b->buf, bf->buf, sizeof(dt_iop_colorreconstruct_Lab_t) * b->size_x * b->size_y * b->size_z);
-  }
-  else
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[color reconstruction] not able to allocate buffer (f)");
-    dt_iop_colorreconstruct_bilateral_free(b);
-    return NULL;
-  }
-
-  return b;
-}
-
 
 static void dt_iop_colorreconstruct_bilateral_splat(
         dt_iop_colorreconstruct_bilateral_t *b,
@@ -378,8 +253,6 @@ static void dt_iop_colorreconstruct_bilateral_splat(
         dt_iop_colorreconstruct_precedence_t precedence,
         const float *params)
 {
-  if(!b) return;
-
   // splat into downsampled grid
   DT_OMP_FOR()
   for(int j = 0; j < b->height; j++)
@@ -503,8 +376,6 @@ static void blur_line(dt_iop_colorreconstruct_Lab_t *buf,
 
 static void dt_iop_colorreconstruct_bilateral_blur(dt_iop_colorreconstruct_bilateral_t *b)
 {
-  if(!b) return;
-
   // gaussian up to 3 sigma
   blur_line(b->buf, b->size_x * b->size_y, b->size_x, 1, b->size_z, b->size_y, b->size_x);
   // gaussian up to 3 sigma
@@ -515,12 +386,8 @@ static void dt_iop_colorreconstruct_bilateral_blur(dt_iop_colorreconstruct_bilat
 
 static void dt_iop_colorreconstruct_bilateral_slice(const dt_iop_colorreconstruct_bilateral_t *const b,
                                                     const float *const in, float *const out,
-                                                    const float threshold, const dt_iop_roi_t *const roi,
-                                                    const float iscale)
+                                                    const float threshold, const dt_iop_roi_t *const roi)
 {
-  if(!b) return;
-
-  const float rescale = iscale / (roi->scale * b->scale);
   const int ox = 1;
   const int oy = b->size_x;
   const int oz = b->size_y * b->size_x;
@@ -528,18 +395,17 @@ static void dt_iop_colorreconstruct_bilateral_slice(const dt_iop_colorreconstruc
   for(int j = 0; j < roi->height; j++)
   {
     size_t index = (size_t)4 * j * roi->width;
-    for(int i = 0; i < roi->width; i++, index += 4)
+    size_t src = 4 * ((size_t)(roi->y + j) * b->width + roi->x);
+    for(int i = 0; i < roi->width; i++, index += 4, src += 4)
     {
       float x, y, z;
-      float px, py;
-      const float Lin = out[index + 0] = in[index + 0];
-      const float ain = out[index + 1] = in[index + 1];
-      const float bin = out[index + 2] = in[index + 2];
-      out[index + 3] = in[index + 3];
+      const float Lin = out[index + 0] = in[src + 0];
+      const float ain = out[index + 1] = in[src + 1];
+      const float bin = out[index + 2] = in[src + 2];
+      out[index + 3] = in[src + 3];
       const float blend = CLAMPS(20.0f / threshold * Lin - 19.0f, 0.0f, 1.0f);
       if(blend == 0.0f) continue;
-      grid_rescale(b, i, j, roi, rescale, &px, &py);
-      image_to_grid(b, px, py, Lin, &x, &y, &z);
+      image_to_grid(b, roi->x + i, roi->y + j, Lin, &x, &y, &z);
       // trilinear lookup:
       const int xi = MIN((int)x, b->size_x - 2);
       const int yi = MIN((int)y, b->size_y - 2);
@@ -597,534 +463,104 @@ static void dt_iop_colorreconstruct_bilateral_slice(const dt_iop_colorreconstruc
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_colorreconstruct_data_t *data = piece->data;
-  dt_iop_colorreconstruct_gui_data_t *g = self->gui_data;
-  float *in = (float *)ivoid;
-  float *out = (float *)ovoid;
-
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const float sigma_r = fmax(data->range, 0.1f);
-  const float sigma_s = fmax(data->spatial, 1.0f) / scale;
-  const float hue = hue_conversion(data->hue); // convert to LCH hue which better fits to Lab colorspace
-
-  const dt_aligned_pixel_t params = { hue, M_PI_F*M_PI_F/8, 0.0f, 0.0f };
-
-  dt_iop_colorreconstruct_bilateral_t *b;
-  dt_iop_colorreconstruct_bilateral_frozen_t *can = NULL;
-
-  // color reconstruction often involves a massive spatial blur of the bilateral grid. this typically requires
-  // more or less the whole image to contribute to the grid. In pixelpipe FULL we can not rely on this
-  // as the pixelpipe might only see part of the image (region of interest). Therefore we "steal" the bilateral grid
-  // of the preview pipe if needed. However, the grid of the preview pipeline is coarser and may lead
-  // to other artifacts so we only want to use it when necessary. The threshold for data->spatial has been selected
-  // arbitrarily.
-  if(sigma_s > DT_COLORRECONSTRUCT_SPATIAL_APPROX
-     && self->dev->gui_attached
-     && g
-     && dt_pipe_is_full(piece->pipe))
+  const dt_iop_colorreconstruct_data_t *const d = piece->data;
+  dt_iop_colorreconstruct_bilateral_t grid = _grid_layout(piece, roi_in);
+  grid.buf = dt_calloc_align_type(dt_iop_colorreconstruct_Lab_t, _grid_points(&grid));
+  if(!grid.buf)
   {
-    // if we are zoomed in more than just a little bit, we try to use the canned grid of the preview pipeline
-    if(dt_dev_get_zoomed_in() > 1.05f)
-    {
-      if(!dt_dev_sync_pixelpipe_hash(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL, &self->gui_lock, &g->hash))
-        dt_control_log(_("inconsistent output"));
-
-      dt_iop_gui_enter_critical_section(self);
-      can = g->can;
-      dt_iop_gui_leave_critical_section(self);
-    }
+    dt_control_log(_("module `color reconstruction' failed"));
+    piece->process_failed = TRUE;
+    return;
   }
 
-  if(can)
-  {
-    b = dt_iop_colorreconstruct_bilateral_thaw(can);
-  }
-  else
-  {
-    b = dt_iop_colorreconstruct_bilateral_init(roi_in, piece->iscale, sigma_s, sigma_r);
-    dt_iop_colorreconstruct_bilateral_splat(b, in, data->threshold, data->precedence, params);
-    dt_iop_colorreconstruct_bilateral_blur(b);
-  }
-
-  if(!b) goto error;
-
-  dt_iop_colorreconstruct_bilateral_slice(b, in, out, data->threshold, roi_in, piece->iscale);
-
-  // here is where we generate the canned bilateral grid of the preview pipe for later use
-  if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_hash_t hash = dt_dev_hash_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL);
-    dt_iop_gui_enter_critical_section(self);
-    dt_iop_colorreconstruct_bilateral_dump(g->can);
-    g->can = dt_iop_colorreconstruct_bilateral_freeze(b);
-    g->hash = hash;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  dt_iop_colorreconstruct_bilateral_free(b);
-  return;
-
-error:
-  dt_control_log(_("module `color reconstruction' failed"));
-  dt_iop_colorreconstruct_bilateral_free(b);
-  dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
+  dt_iop_colorreconstruct_bilateral_splat(&grid, ivoid, d->threshold, d->precedence, d->hue_params);
+  dt_iop_colorreconstruct_bilateral_blur(&grid);
+  dt_iop_colorreconstruct_bilateral_slice(&grid, ivoid, ovoid, d->threshold, &window);
+  dt_free_align(grid.buf);
 }
 
 #ifdef HAVE_OPENCL
-typedef struct dt_iop_colorreconstruct_bilateral_cl_t
+static cl_int _blur_line_cl(const int devid, const int kernel, cl_mem in, cl_mem out,
+                            const int stride1, const int stride2, const int stride3,
+                            const int size1, const int size2, const int size3)
 {
-  dt_iop_colorreconstruct_global_data_t *global;
-  int devid;
-  int size_x, size_y, size_z;
-  int width, height, x, y;
-  float scale;
-  size_t blocksizex, blocksizey;
-  float sigma_s, sigma_r;
-  cl_mem dev_grid;
-  cl_mem dev_grid_tmp;
-} dt_iop_colorreconstruct_bilateral_cl_t;
-
-static void dt_iop_colorreconstruct_bilateral_free_cl(dt_iop_colorreconstruct_bilateral_cl_t *b)
-{
-  if(!b) return;
-  // be sure we're done with the memory:
-  dt_opencl_finish(b->devid);
-  // free device mem
-  dt_opencl_release_mem_object(b->dev_grid);
-  dt_opencl_release_mem_object(b->dev_grid_tmp);
-  free(b);
-}
-
-static dt_iop_colorreconstruct_bilateral_cl_t *dt_iop_colorreconstruct_bilateral_init_cl(
-                                        const int devid,
-                                        dt_iop_colorreconstruct_global_data_t *global,
-                                        const dt_iop_roi_t *roi, // dimensions of input image
-                                        const float iscale,      // overall scale of input image
-                                        const float sigma_s,     // spatial sigma (blur pixel coords)
-                                        const float sigma_r)     // range sigma (blur luma values)
-{
-  int blocksizex, blocksizey;
-
-  dt_opencl_local_buffer_t locopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 0, .xfactor = 1, .yoffset = 0, .yfactor = 1,
-                                  .cellsize = 4 * sizeof(float) + sizeof(int), .overhead = 0,
-                                  .sizex = 1 << 6, .sizey = 1 << 6 };
-
-  if(dt_opencl_local_buffer_opt(devid, global->kernel_colorreconstruct_splat, &locopt) == CL_SUCCESS)
-  {
-    blocksizex = locopt.sizex;
-    blocksizey = locopt.sizey;
-  }
-  else
-    blocksizex = blocksizey = 1;
-
-  if(blocksizex * blocksizey < 16 * 16)
-  {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_colorreconstruction] device %d does not offer sufficient resources to run bilateral grid",
-             devid);
-    return NULL;
-  }
-
-  dt_iop_colorreconstruct_bilateral_cl_t *b = malloc(sizeof(dt_iop_colorreconstruct_bilateral_cl_t));
-  if(!b)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate host buffer (a)");
-    return NULL;
-  }
-
-  float _x = roundf(roi->width / sigma_s);
-  float _y = roundf(roi->height / sigma_s);
-  float _z = roundf(100.0f / sigma_r);
-  b->size_x = CLAMPS((int)_x, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  b->size_y = CLAMPS((int)_y, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  b->size_z = CLAMPS((int)_z, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R) + 1;
-  b->width = roi->width;
-  b->height = roi->height;
-  b->x = roi->x;
-  b->y = roi->y;
-  b->scale = iscale / roi->scale;
-  b->blocksizex = blocksizex;
-  b->blocksizey = blocksizey;
-  b->sigma_s = MAX(roi->height / (b->size_y - 1.0f), roi->width / (b->size_x - 1.0f));
-  b->sigma_r = 100.0f / (b->size_z - 1.0f);
-  b->devid = devid;
-  b->global = global;
-  b->dev_grid = NULL;
-  b->dev_grid_tmp = NULL;
-
-  const size_t pts = (size_t)b->size_x * b->size_y * b->size_z;
-  // alloc grid buffer:
-  b->dev_grid = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * pts);
-  if(!b->dev_grid)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate device buffer (b)");
-    dt_iop_colorreconstruct_bilateral_free_cl(b);
-    return NULL;
-  }
-
-  // alloc temporary grid buffer
-  b->dev_grid_tmp
-      = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * b->size_x * b->size_y * b->size_z);
-  if(!b->dev_grid_tmp)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate device buffer (c)");
-    dt_iop_colorreconstruct_bilateral_free_cl(b);
-    return NULL;
-  }
-
-  // zero out grid
-  cl_int err = dt_opencl_fill_buffer(b->devid, b->dev_grid, pts, 4, 0.0f);
-  if(err != CL_SUCCESS)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] error running kernel colorreconstruct_zero: %d", err);
-    dt_iop_colorreconstruct_bilateral_free_cl(b);
-    return NULL;
-  }
-
-#if 0
-  dt_print(DT_DEBUG_ALWAYS, "[bilateral] created grid [%d %d %d]"
-          " with sigma (%f %f) (%f %f)\n", b->size_x, b->size_y, b->size_z,
-          b->sigma_s, sigma_s, b->sigma_r, sigma_r);
-#endif
-  return b;
-}
-
-static dt_iop_colorreconstruct_bilateral_frozen_t *dt_iop_colorreconstruct_bilateral_freeze_cl(dt_iop_colorreconstruct_bilateral_cl_t *b)
-{
-  if(!b) return NULL;
-
-  dt_iop_colorreconstruct_bilateral_frozen_t *bf = malloc(sizeof(dt_iop_colorreconstruct_bilateral_frozen_t));
-  if(!bf)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate host buffer (d)");
-    return NULL;
-  }
-
-  bf->size_x = b->size_x;
-  bf->size_y = b->size_y;
-  bf->size_z = b->size_z;
-  bf->width = b->width;
-  bf->height = b->height;
-  bf->x = b->x;
-  bf->y = b->y;
-  bf->scale = b->scale;
-  bf->sigma_s = b->sigma_s;
-  bf->sigma_r = b->sigma_r;
-  bf->buf = dt_alloc_align_type(dt_iop_colorreconstruct_Lab_t, b->size_x * b->size_y * b->size_z);
-  if(bf->buf && b->dev_grid)
-  {
-    // read bilateral grid from device memory to host buffer (blocking)
-    cl_int err = dt_opencl_read_buffer_from_device(b->devid, bf->buf, b->dev_grid, 0,
-                                    sizeof(dt_iop_colorreconstruct_Lab_t) * b->size_x * b->size_y * b->size_z, TRUE);
-    if(err != CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_OPENCL,
-           "[opencl_colorreconstruction] can not read bilateral grid from device %d", b->devid);
-      dt_iop_colorreconstruct_bilateral_dump(bf);
-      return NULL;
-    }
-  }
-  else
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate host buffer (e)");
-    dt_iop_colorreconstruct_bilateral_dump(bf);
-    return NULL;
-  }
-
-  return bf;
-}
-
-static dt_iop_colorreconstruct_bilateral_cl_t *dt_iop_colorreconstruct_bilateral_thaw_cl(dt_iop_colorreconstruct_bilateral_frozen_t *bf,
-                                                                                         const int devid,
-                                                                                         dt_iop_colorreconstruct_global_data_t *global)
-{
-  if(!bf || !bf->buf) return NULL;
-
-  int blocksizex, blocksizey;
-
-  dt_opencl_local_buffer_t locopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 0, .xfactor = 1, .yoffset = 0, .yfactor = 1,
-                                  .cellsize = 4 * sizeof(float) + sizeof(int), .overhead = 0,
-                                  .sizex = 1 << 6, .sizey = 1 << 6 };
-
-  if(dt_opencl_local_buffer_opt(devid, global->kernel_colorreconstruct_splat, &locopt) == CL_SUCCESS)
-  {
-    blocksizex = locopt.sizex;
-    blocksizey = locopt.sizey;
-  }
-  else
-    blocksizex = blocksizey = 1;
-
-  if(blocksizex * blocksizey < 16 * 16)
-  {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_colorreconstruction] device %d does not offer sufficient resources to run bilateral grid",
-             devid);
-    return NULL;
-  }
-
-  dt_iop_colorreconstruct_bilateral_cl_t *b = malloc(sizeof(dt_iop_colorreconstruct_bilateral_cl_t));
-  if(!b)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate host buffer (f)");
-    return NULL;
-  }
-
-  b->devid = devid;
-  b->blocksizex = blocksizex;
-  b->blocksizey = blocksizey;
-  b->global = global;
-  b->size_x = bf->size_x;
-  b->size_y = bf->size_y;
-  b->size_z = bf->size_z;
-  b->width = bf->width;
-  b->height = bf->height;
-  b->x = bf->x;
-  b->y = bf->y;
-  b->scale = bf->scale;
-  b->sigma_s = bf->sigma_s;
-  b->sigma_r = bf->sigma_r;
-  b->dev_grid = NULL;
-  b->dev_grid_tmp = NULL;
-
-  // alloc grid buffer:
-  b->dev_grid
-      = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * b->size_x * b->size_y * b->size_z);
-  if(!b->dev_grid)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate device buffer (g)");
-    dt_iop_colorreconstruct_bilateral_free_cl(b);
-    return NULL;
-  }
-
-  // alloc temporary grid buffer
-  b->dev_grid_tmp
-      = dt_opencl_alloc_device_buffer(b->devid, sizeof(float) * 4 * b->size_x * b->size_y * b->size_z);
-  if(!b->dev_grid_tmp)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_colorreconstruction] not able to allocate device buffer (h)");
-    dt_iop_colorreconstruct_bilateral_free_cl(b);
-    return NULL;
-  }
-
-  if(bf->buf)
-  {
-    // write bilateral grid from host buffer to device memory (blocking)
-    cl_int err = dt_opencl_write_buffer_to_device(b->devid, bf->buf, b->dev_grid, 0,
-                                    bf->size_x * bf->size_y * bf->size_z * sizeof(dt_iop_colorreconstruct_Lab_t), TRUE);
-    if(err != CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_OPENCL,
-           "[opencl_colorreconstruction] can not write bilateral grid to device %d", b->devid);
-      dt_iop_colorreconstruct_bilateral_free_cl(b);
-      return NULL;
-    }
-  }
-
-  return b;
-}
-
-static cl_int dt_iop_colorreconstruct_bilateral_splat_cl(dt_iop_colorreconstruct_bilateral_cl_t *b, cl_mem in, const float threshold,
-                                                         dt_iop_colorreconstruct_precedence_t precedence, const float *params)
-{
-  cl_int err = DT_OPENCL_PROCESS_CL;
-  if(!b) return err;
-  const int pref = precedence;
-  const size_t sizes[2] = { ROUNDUP(b->width, b->blocksizex), ROUNDUP(b->height, b->blocksizey) };
-  const size_t local[2] = { b->blocksizex, b->blocksizey };
-  err = dt_opencl_enqueue_kernel_2d_local_args(b->devid, b->global->kernel_colorreconstruct_splat, sizes, local,
-    CLARG(in), CLARG(b->dev_grid),
-    CLARG(b->width), CLARG(b->height), CLARG(b->size_x), CLARG(b->size_y), CLARG(b->size_z), CLARG(b->sigma_s),
-    CLARG(b->sigma_r), CLARG(threshold), CLARG(pref), CLARRAY(4, params), CLLOCAL(b->blocksizex * b->blocksizey * sizeof(int)),
-    CLLOCAL(b->blocksizex * b->blocksizey * 4 * sizeof(float)));
-  return err;
-}
-
-static cl_int dt_iop_colorreconstruct_bilateral_blur_cl(dt_iop_colorreconstruct_bilateral_cl_t *b)
-{
-  cl_int err = DT_OPENCL_PROCESS_CL;
-  if(!b) return err;
-
-  err = dt_opencl_enqueue_copy_buffer_to_buffer(b->devid, b->dev_grid, b->dev_grid_tmp, 0, 0,
-                                                sizeof(float) * b->size_x * b->size_y * b->size_z * 4);
-  if(err != CL_SUCCESS) return err;
-
-  int stride1, stride2, stride3;
-  stride1 = b->size_x * b->size_y;
-  stride2 = b->size_x;
-  stride3 = 1;
-  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_colorreconstruct_blur_line, b->size_z, b->size_y,
-    CLARG(b->dev_grid_tmp),
-    CLARG(b->dev_grid), CLARG(stride1), CLARG(stride2), CLARG(stride3), CLARG(b->size_z), CLARG(b->size_y),
-    CLARG(b->size_x));
-  if(err != CL_SUCCESS) return err;
-
-  stride1 = b->size_x * b->size_y;
-  stride2 = 1;
-  stride3 = b->size_x;
-  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_colorreconstruct_blur_line, b->size_z, b->size_x,
-    CLARG(b->dev_grid),
-    CLARG(b->dev_grid_tmp), CLARG(stride1), CLARG(stride2), CLARG(stride3), CLARG(b->size_z), CLARG(b->size_x),
-    CLARG(b->size_y));
-  if(err != CL_SUCCESS) return err;
-
-  stride1 = 1;
-  stride2 = b->size_x;
-  stride3 = b->size_x * b->size_y;
-
-  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_colorreconstruct_blur_line, b->size_x, b->size_y,
-    CLARG(b->dev_grid_tmp),
-    CLARG(b->dev_grid), CLARG(stride1), CLARG(stride2), CLARG(stride3), CLARG(b->size_x), CLARG(b->size_y),
-    CLARG(b->size_z));
-
-  return err;
-}
-
-static cl_int dt_iop_colorreconstruct_bilateral_slice_cl(dt_iop_colorreconstruct_bilateral_cl_t *b, cl_mem in, cl_mem out,
-                                                         const float threshold, const dt_iop_roi_t *roi, const float iscale)
-{
-  cl_int err = DT_OPENCL_PROCESS_CL;
-  if(!b) return err;
-  const int bxy[2] = { b->x, b->y };
-  const int roixy[2] = { roi->x, roi->y };
-  const float rescale = iscale / (roi->scale * b->scale);
-
-  err = dt_opencl_enqueue_kernel_2d_args(b->devid, b->global->kernel_colorreconstruct_slice, roi->width, roi->height,
-    CLARG(in), CLARG(out), CLARG(b->dev_grid), CLARG(roi->width), CLARG(roi->height), CLARG(b->size_x),
-    CLARG(b->size_y), CLARG(b->size_z), CLARG(b->sigma_s), CLARG(b->sigma_r), CLARG(threshold), CLARG(bxy),
-    CLARG(roixy), CLARG(rescale));
-  return err;
+  return dt_opencl_enqueue_kernel_2d_args(devid, kernel, size1, size2, CLARG(in), CLARG(out),
+                                         CLARG(stride1), CLARG(stride2), CLARG(stride3),
+                                         CLARG(size1), CLARG(size2), CLARG(size3));
 }
 
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_colorreconstruct_data_t *d = piece->data;
-  dt_iop_colorreconstruct_global_data_t *gd = self->global_data;
-  dt_iop_colorreconstruct_gui_data_t *g = self->gui_data;
+  const dt_iop_colorreconstruct_data_t *const d = piece->data;
+  const dt_iop_colorreconstruct_global_data_t *const gd = self->global_data;
+  const int devid = piece->pipe->devid;
+  dt_opencl_local_buffer_t spec = { .xfactor = 1, .yfactor = 1, .sizex = 64, .sizey = 64,
+                                    .cellsize = 4 * sizeof(float) + sizeof(int) };
+  cl_int err = dt_opencl_local_buffer_opt(devid, gd->kernel_colorreconstruct_splat, &spec);
+  if(err != CL_SUCCESS) return err;
+  if(spec.sizex * spec.sizey < 16 * 16) return DT_OPENCL_PROCESS_CL;
 
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const float sigma_r = fmax(d->range, 0.1f); // does not depend on scale
-  const float sigma_s = fmax(d->spatial, 1.0f) / scale;
-  const float hue = hue_conversion(d->hue); // convert to LCH hue which better fits to Lab colorspace
+  const dt_iop_colorreconstruct_bilateral_t b = _grid_layout(piece, roi_in);
+  const size_t points = _grid_points(&b);
+  const size_t bytes = points * sizeof(dt_iop_colorreconstruct_Lab_t);
+  cl_mem grid = dt_opencl_alloc_device_buffer(devid, bytes);
+  if(!grid) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_mem tmp = dt_opencl_alloc_device_buffer(devid, bytes);
+  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  if(!tmp) goto done;
+  err = dt_opencl_fill_buffer(devid, grid, points, 4, 0.f);
+  if(err != CL_SUCCESS) goto done;
 
-  const float params[4] = { hue, M_PI_F*M_PI_F/8.0f, 0.0f, 0.0f };
+  const int pref = d->precedence;
+  const size_t sizes[2] = { ROUNDUP(b.width, spec.sizex), ROUNDUP(b.height, spec.sizey) };
+  const size_t local[2] = { spec.sizex, spec.sizey };
+  const size_t threads = local[0] * local[1];
+  err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_colorreconstruct_splat, sizes, local,
+      CLARG(dev_in), CLARG(grid), CLARG(b.width), CLARG(b.height), CLARG(b.size_x), CLARG(b.size_y),
+      CLARG(b.size_z), CLARG(b.sigma_s), CLARG(b.sigma_r), CLARG(d->threshold), CLARG(pref),
+      CLARG(d->hue_params), CLLOCAL(threads * sizeof(int)), CLLOCAL(threads * 4 * sizeof(float)));
+  if(err != CL_SUCCESS) goto done;
 
-  cl_int err = DT_OPENCL_PROCESS_CL;
+  // each pass overwrites its entire destination. Slice the third result
+  // directly instead of copying the grid to choose an output buffer
+  const int blur = gd->kernel_colorreconstruct_blur_line;
+  const int x = b.size_x, y = b.size_y, z = b.size_z;
+  err = _blur_line_cl(devid, blur, grid, tmp, x*y, x, 1, z, y, x);
+  if(err != CL_SUCCESS) goto done;
+  err = _blur_line_cl(devid, blur, tmp, grid, x*y, 1, x, z, x, y);
+  if(err != CL_SUCCESS) goto done;
+  err = _blur_line_cl(devid, blur, grid, tmp, 1, x, x*y, x, y, z);
+  if(err != CL_SUCCESS) goto done;
 
-  dt_iop_colorreconstruct_bilateral_cl_t *b;
-  dt_iop_colorreconstruct_bilateral_frozen_t *can = NULL;
-
-  // see process() for more details on how we transfer a bilateral grid from the preview to the full pipeline
-  if(sigma_s > DT_COLORRECONSTRUCT_SPATIAL_APPROX
-     && self->dev->gui_attached
-     && g
-     && dt_pipe_is_full(piece->pipe))
-  {
-    // if we are zoomed in more than just a little bit, we try to use the canned grid of the preview pipeline
-    if(dt_dev_get_zoomed_in() > 1.05f)
-    {
-      if(!dt_dev_sync_pixelpipe_hash(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL, &self->gui_lock, &g->hash))
-        dt_control_log(_("inconsistent output"));
-
-      dt_iop_gui_enter_critical_section(self);
-      can = g->can;
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
-
-  if(can)
-  {
-    b = dt_iop_colorreconstruct_bilateral_thaw_cl(can, piece->pipe->devid, gd);
-    if(!b) goto error;
-  }
-  else
-  {
-    b = dt_iop_colorreconstruct_bilateral_init_cl(piece->pipe->devid, gd, roi_in, piece->iscale, sigma_s, sigma_r);
-    if(!b) goto error;
-    err = dt_iop_colorreconstruct_bilateral_splat_cl(b, dev_in, d->threshold, d->precedence, params);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_iop_colorreconstruct_bilateral_blur_cl(b);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  err = dt_iop_colorreconstruct_bilateral_slice_cl(b, dev_in, dev_out, d->threshold, roi_in, piece->iscale);
-  if(err != CL_SUCCESS) goto error;
-
-  if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_hash_t hash = dt_dev_hash_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL);
-    dt_iop_gui_enter_critical_section(self);
-    dt_iop_colorreconstruct_bilateral_dump(g->can);
-    g->can = dt_iop_colorreconstruct_bilateral_freeze_cl(b);
-    g->hash = hash;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-error:
-  dt_iop_colorreconstruct_bilateral_free_cl(b);
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
+  const int origin[2] = { window.x, window.y };
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorreconstruct_slice, window.width, window.height,
+      CLARG(dev_in), CLARG(dev_out), CLARG(tmp), CLARG(window.width), CLARG(window.height),
+      CLARG(x), CLARG(y), CLARG(z), CLARG(b.sigma_s), CLARG(b.sigma_r), CLARG(d->threshold), CLARG(origin));
+done:
+  dt_opencl_release_mem_object(grid);
+  dt_opencl_release_mem_object(tmp);
   return err;
 }
 #endif
-
-
-static size_t dt_iop_colorreconstruct_bilateral_memory_use(const int width,     // width of input image
-                                                           const int height,    // height of input image
-                                                           const float sigma_s, // spatial sigma (blur pixel coords)
-                                                           const float sigma_r) // range sigma (blur luma values)
-{
-  float _x = roundf(width / sigma_s);
-  float _y = roundf(height / sigma_s);
-  float _z = roundf(100.0f / sigma_r);
-  size_t size_x = CLAMPS((int)_x, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  size_t size_y = CLAMPS((int)_y, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  size_t size_z = CLAMPS((int)_z, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R) + 1;
-
-  return size_x * size_y * size_z * 4 * sizeof(float) * 2;   // in fact only the OpenCL path needs a second tmp buffer
-}
-
-
-static size_t dt_iop_colorreconstruct_bilateral_singlebuffer_size(const int width,     // width of input image
-                                                                  const int height,    // height of input image
-                                                                  const float sigma_s, // spatial sigma (blur pixel coords)
-                                                                  const float sigma_r) // range sigma (blur luma values)
-{
-  float _x = roundf(width / sigma_s);
-  float _y = roundf(height / sigma_s);
-  float _z = roundf(100.0f / sigma_r);
-  size_t size_x = CLAMPS((int)_x, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  size_t size_y = CLAMPS((int)_y, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_S) + 1;
-  size_t size_z = CLAMPS((int)_z, 4, DT_COLORRECONSTRUCT_BILATERAL_MAX_RES_R) + 1;
-
-  return size_x * size_y * size_z * 4 * sizeof(float);
-}
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_colorreconstruct_data_t *d = piece->data;
-  // the total scale is composed of scale before input to the pipeline (iscale),
-  // and the scale of the roi.
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_r = fmax(d->range, 0.1f);
-  const float sigma_s = fmax(d->spatial, 1.0f) / scale;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int channels = piece->colors;
-
-  const size_t basebuffer = sizeof(float) * channels * width * height;
-
-  tiling->factor = 2.0f + (float)dt_iop_colorreconstruct_bilateral_memory_use(width, height, sigma_s, sigma_r) / basebuffer;
-  tiling->maxbuf
-      = fmax(1.0f, (float)dt_iop_colorreconstruct_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r) / basebuffer);
+  const dt_iop_colorreconstruct_bilateral_t grid = _grid_layout(piece, roi_in);
+  const size_t pixels = (size_t)grid.width * grid.height;
+  const float fraction = (float)(_grid_points(&grid) * sizeof(dt_iop_colorreconstruct_Lab_t))
+                        / (pixels * piece->colors * sizeof(float));
+  tiling->factor = 2.f + fraction;
+  tiling->factor_cl = 2.f + 2.f * fraction;
+  tiling->maxbuf = tiling->maxbuf_cl = fmaxf(1.f, fraction);
   tiling->overhead = 0;
-  tiling->overlap = ceilf(4 * sigma_s);
+  tiling->overlap = 0;
   tiling->align = 1;
 }
-
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
@@ -1143,10 +579,12 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_colorreconstruct_data_t *d = piece->data;
 
   d->threshold = p->threshold;
-  d->spatial = p->spatial;
-  d->range = p->range;
+  d->spatial = fmaxf(p->spatial, 1.f);
+  d->range = fmaxf(p->range, 0.1f);
   d->precedence = p->precedence;
-  d->hue = p->hue;
+  d->hue_params[0] = hue_conversion(p->hue);
+  d->hue_params[1] = M_PI_F*M_PI_F/8.f;
+  piece->region = DT_DEV_REGION_WHOLE;
 
 #ifdef HAVE_OPENCL
   piece->process_cl_ready = (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
@@ -1155,8 +593,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorreconstruct_data_t *d = calloc(1, sizeof(dt_iop_colorreconstruct_data_t));
-  piece->data = (void *)d;
+  piece->data = calloc(1, sizeof(dt_iop_colorreconstruct_data_t));
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -1175,12 +612,6 @@ void gui_update(dt_iop_module_t *self)
   gtk_stack_set_visible_child_name(GTK_STACK(self->widget), !monochrome ? "default" : "monochrome");
 
   gtk_widget_set_visible(g->hue, p->precedence == COLORRECONSTRUCT_PRECEDENCE_HUE);
-
-  dt_iop_gui_enter_critical_section(self);
-  dt_iop_colorreconstruct_bilateral_dump(g->can);
-  g->can = NULL;
-  g->hash = DT_INVALID_HASH;
-  dt_iop_gui_leave_critical_section(self);
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -1207,9 +638,6 @@ void cleanup_global(dt_iop_module_so_t *self)
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_colorreconstruct_gui_data_t *g = IOP_GUI_ALLOC(colorreconstruct);
-
-  g->can = NULL;
-  g->hash = DT_INVALID_HASH;
 
   GtkWidget *box_enabled = self->widget = dt_gui_vbox();
 
@@ -1245,12 +673,6 @@ void gui_init(dt_iop_module_t *self)
   gtk_stack_set_homogeneous(GTK_STACK(self->widget), FALSE);
   gtk_stack_add_named(GTK_STACK(self->widget), monochromes, "monochrome");
   gtk_stack_add_named(GTK_STACK(self->widget), box_enabled, "default");
-}
-
-void gui_cleanup(dt_iop_module_t *self)
-{
-  dt_iop_colorreconstruct_gui_data_t *g = self->gui_data;
-  dt_iop_colorreconstruct_bilateral_dump(g->can);
 }
 
 // clang-format off

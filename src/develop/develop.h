@@ -680,21 +680,6 @@ struct dt_dev_pixelpipe_iop_t *dt_dev_distort_get_iop_pipe(dt_develop_t *dev,
 /*
  * hash functions
  */
-/** generate hash value out of all module settings of pixelpipe.
-    We specify iop with priority either up to iop_order or above iop_order depending on
-    transfer direction */
-dt_hash_t dt_dev_hash_plus(dt_develop_t *dev,
-                          struct dt_dev_pixelpipe_t *pipe,
-                          const int iop_order,
-                          const dt_dev_transform_direction_t transf_direction);
-/** synchronize pixelpipe by means hash values by waiting with timeout
- * and potential reprocessing */
-gboolean dt_dev_sync_pixelpipe_hash(dt_develop_t *dev,
-                               struct dt_dev_pixelpipe_t *pipe,
-                               const int iop_order,
-                               const dt_dev_transform_direction_t transf_direction,
-                               dt_pthread_mutex_t *lock,
-                               const volatile dt_hash_t *const hash);
 /** generate hash value out of module settings of all distorting modules of pixelpipe
     We can specify iop with priority between pmin and pmax */
 dt_hash_t dt_dev_hash_distort_plus(dt_develop_t *dev,

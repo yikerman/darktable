@@ -3510,10 +3510,6 @@ void process(dt_iop_module_t *self,
   if(g && self->dev->gui_attached && dt_pipe_is_preview(piece->pipe))
   {
     const gboolean isflipped = _is_portrait(piece);
-    // did modules prior to this one in pixelpipe have changed? -> check via hash value
-    const dt_hash_t hash = dt_dev_hash_plus(self->dev, self->dev->preview_pipe,
-                                           self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_EXCL);
-
     dt_iop_gui_enter_critical_section(self);
     g->isflipped = isflipped;
 
@@ -3530,7 +3526,7 @@ void process(dt_iop_module_t *self,
       g->buf = dt_alloc_align_float(4 * requested_size);
     }
 
-    if(g->buf /* && hash != g->buf_hash */)
+    if(g->buf)
     {
       // copy data using actual roi_in dimensions (can exceed buf_in when scale > 1.0)
       dt_iop_image_copy_by_size(g->buf, ivoid, roi_in->width, roi_in->height, ch);
@@ -3540,7 +3536,7 @@ void process(dt_iop_module_t *self,
       g->buf_x_off = roi_in->x;
       g->buf_y_off = roi_in->y;
       g->buf_scale = roi_in->scale;
-      g->buf_hash = hash;
+      g->buf_hash = dt_dev_pixelpipe_piece_hash(piece, roi_in, FALSE);
     }
 
     dt_iop_gui_leave_critical_section(self);
@@ -3624,10 +3620,6 @@ int process_cl(dt_iop_module_t *self,
   {
     const gboolean isflipped = _is_portrait(piece);
 
-    // do modules coming before this one in pixelpipe have changed? -> check via hash value
-    const dt_hash_t hash = dt_dev_hash_plus(self->dev, self->dev->preview_pipe,
-                                           self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_EXCL);
-
     dt_iop_gui_enter_critical_section(self);
     g->isflipped = isflipped;
 
@@ -3642,7 +3634,7 @@ int process_cl(dt_iop_module_t *self,
       g->buf = dt_alloc_align_float(4 * requested_size);
     }
 
-    if(g->buf /* && hash != g->buf_hash */)
+    if(g->buf)
     {
       // copy data using actual roi_in dimensions (can exceed buf_in when scale > 1.0)
       err = dt_opencl_copy_image_to_host(devid, g->buf, dev_in,
@@ -3653,7 +3645,7 @@ int process_cl(dt_iop_module_t *self,
       g->buf_x_off = roi_in->x;
       g->buf_y_off = roi_in->y;
       g->buf_scale = roi_in->scale;
-      g->buf_hash = hash;
+      g->buf_hash = dt_dev_pixelpipe_piece_hash(piece, roi_in, FALSE);
     }
     dt_iop_gui_leave_critical_section(self);
     if(err != CL_SUCCESS) goto error;
