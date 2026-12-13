@@ -274,8 +274,7 @@ miss:
 }
 
 gboolean dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_hash_t hash, const size_t size, void **data,
-                                     dt_iop_buffer_dsc_t **dsc)
+                                     const dt_hash_t hash, const size_t size, void **data)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   cache->tests++;
@@ -299,21 +298,20 @@ gboolean dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixe
 
   cache->hits++;
   *data = cache->lines[cache->lastline].data;
-  *dsc = &cache->lines[cache->lastline].dsc;
+  pipe->dsc = cache->lines[cache->lastline].dsc;
   return TRUE;
 }
 
-gboolean dt_dev_pixelpipe_cache_reserve(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
-                                        const dt_hash_t hash, const size_t size, void **data,
-                                        dt_iop_buffer_dsc_t **dsc, const gboolean important)
+dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
+    dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+    const dt_hash_t hash, const size_t size, void **data, const gboolean important)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   _age(cache);
   const int index = _get_cacheline(pipe);
   dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[index];
-  if(!_resize(cache, line, size)) return FALSE;
-  line->dsc = **dsc;
-  *dsc = &line->dsc;
+  if(!_resize(cache, line, size)) return NULL;
+  line->dsc = pipe->dsc;
   *data = line->data;
   line->hash = pipe->mask_display || pipe->nocache ? DT_INVALID_HASH : hash;
   line->grid = piece ? piece->plan.grid : DT_INVALID_HASH;
@@ -324,7 +322,7 @@ gboolean dt_dev_pixelpipe_cache_reserve(dt_dev_pixelpipe_t *pipe, const dt_dev_p
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "pipe cache get",
                 pipe, piece ? piece->module : NULL, DT_DEVICE_NONE, NULL, NULL,
                 "line %d at %p, hash=%" PRIx64, index, line->data, line->hash);
-  return TRUE;
+  return &line->dsc;
 }
 
 /* Note about cacheline invalidation, once allocated they will stay until the next

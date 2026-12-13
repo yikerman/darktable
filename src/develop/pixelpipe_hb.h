@@ -135,9 +135,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   gboolean process_cl_ready;      // set this to FALSE in commit_params to temporarily disable the use of process_cl
   gboolean process_tiling_ready;  // set this to FALSE in commit_params to temporarily disable tiling
 
-  // the following are used internally for caching:
+  // input to this operation before it updates the descriptor on the pipe
   dt_iop_buffer_dsc_t dsc_in;
-  dt_iop_buffer_dsc_t dsc_out;
   uint8_t xtrans[6][6];
   uint32_t filters;
   GHashTable *raster_masks; // output id -> float plane for one producer region

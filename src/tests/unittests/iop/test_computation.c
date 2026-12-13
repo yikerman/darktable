@@ -210,24 +210,24 @@ static void _device_identity(void **state)
 static void _publication(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
   const size_t size = 4 * sizeof(float);
   void *data;
-  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data, &dsc, FALSE));
+  dt_iop_buffer_dsc_t *const pending = dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data, FALSE);
+  assert_non_null(pending);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
   ((float *)data)[0] = .25f;
-  dsc->processed_maximum[0] = 2.f;
+  pending->processed_maximum[0] = 2.f;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
 
-  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data, &dsc, FALSE));
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data, FALSE));
   dt_dev_pixelpipe_cache_finish(pipe, FALSE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
-  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 7, size, &data, &dsc));
+  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 7, size, &data));
   assert_float_equal(((float *)data)[0], .25f, 0.f);
-  assert_float_equal(dsc->processed_maximum[0], 2.f, 0.f);
+  assert_float_equal(pipe->dsc.processed_maximum[0], 2.f, 0.f);
 
-  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 9, size, &data, &dsc, FALSE));
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 9, size, &data, FALSE));
   dt_dev_pixelpipe_invalidate_cacheline(pipe, data, NULL);
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
@@ -236,36 +236,34 @@ static void _publication(void **state)
 static void _coverage(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  dt_iop_buffer_dsc_t format = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
-  dt_iop_buffer_dsc_t *dsc = &format;
+  pipe->dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   void *data;
   const size_t size = 4 * 4 * 4 * sizeof(float);
   piece.plan.grid = 42;
   piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, 4, 4, 1.f };
-  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 1, size, &data, &dsc, FALSE));
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 1, size, &data, FALSE));
   memset(data, 0, size);
   const dt_iop_roi_t small = { 1, 1, 2, 2, 1.f };
   piece.processed_roi_out = small;
-  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   piece.plan.grid++;
-  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
   piece.plan.grid--;
-  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
-  assert_int_equal(dsc->cst, IOP_CS_RGB);
+  assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
+  assert_int_equal(pipe->dsc.cst, IOP_CS_RGB);
 
   // fully covered pixels cannot be joined across a descriptor change
   piece.processed_roi_out = (dt_iop_roi_t){ 4, 0, 4, 4, 1.f };
-  format.cst = IOP_CS_LAB;
-  dsc = &format;
-  assert_true(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 3, size, &data, &dsc, FALSE));
+  pipe->dsc.cst = IOP_CS_LAB;
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 3, size, &data, FALSE));
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   piece.processed_roi_out = (dt_iop_roi_t){ 2, 0, 4, 4, 1.f };
-  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 4, size, &data, &dsc));
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 4, size, &data));
 
   dt_dev_pixelpipe_cache_flush(pipe);
   piece.processed_roi_out = small;
-  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data, &dsc));
+  assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
 }
 
 static void _deflicker(void **state)

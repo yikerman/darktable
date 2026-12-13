@@ -1659,10 +1659,8 @@ static gboolean _finish_host(dt_dev_pixelpipe_iop_t *piece, const float *source,
 static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
                                           dt_develop_t *dev,
                                           float *input,
-                                          dt_iop_buffer_dsc_t *input_format,
                                           const dt_iop_roi_t *roi_in,
                                           void **output,
-                                          dt_iop_buffer_dsc_t **out_format,
                                           const dt_iop_roi_t *roi_out,
                                           dt_iop_module_t *module,
                                           dt_dev_pixelpipe_iop_t *piece,
@@ -1690,7 +1688,7 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     return FALSE;
   }
 
-  const dt_iop_colorspace_type_t cst_from = input_format->cst;
+  const dt_iop_colorspace_type_t cst_from = piece->dsc_in.cst;
   const dt_iop_colorspace_type_t cst_to = module->input_colorspace(module, pipe, piece);
   const dt_iop_colorspace_type_t cst_out = module->output_colorspace(module, pipe, piece);
 
@@ -1705,8 +1703,8 @@ static gboolean _pixelpipe_process_on_CPU(dt_dev_pixelpipe_t *pipe,
     return TRUE;
   }
 
-  const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(input_format);
-  const size_t bpp = dt_iop_buffer_dsc_to_bpp(*out_format);
+  const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(&piece->dsc_in);
+  const size_t bpp = dt_iop_buffer_dsc_to_bpp(&pipe->dsc);
   const size_t m_bpp = MAX(in_bpp, bpp);
   const size_t m_width = MAX(roi_in->width, roi_out->width);
   const size_t m_height = MAX(roi_in->height, roi_out->height);
@@ -2138,6 +2136,16 @@ static gboolean _request_raster_form(const dt_masks_point_group_t *pt,
   return FALSE;
 }
 
+// planning predicts the format. Execution repeats this step with the
+// actual upstream metadata, including updates made during processing
+static void _output_format(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_iop_module_t *const module = piece->module;
+  piece->dsc_in = pipe->dsc;
+  module->output_format(module, pipe, piece, &pipe->dsc);
+}
+
 // freeze the prefix at each piece before the first cache lookup. A hit can
 // skip every pixel callback in that prefix, including the observation producer
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
@@ -2147,8 +2155,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
   pipe->plan_complete = FALSE;
   pipe->plan_device = pipe->devid;
   dt_dev_pixelpipe_iop_t *last = NULL;
-  dt_iop_buffer_dsc_t dsc;
-  _source_format(pipe, &dsc);
+  _source_format(pipe, &pipe->dsc);
   dt_hash_t hash = dt_hash(DT_INITHASH, &pipe->image.id, sizeof(pipe->image.id));
   hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
   hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
@@ -2187,9 +2194,9 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
     plan->input = hash;
     if(plan->active)
     {
-      if(piece->resolve) piece->resolve(piece, &dsc);
-      module->output_format(module, pipe, piece, &dsc);
-      plan->bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+      if(piece->resolve) piece->resolve(piece, &pipe->dsc);
+      _output_format(piece);
+      plan->bpp = dt_iop_buffer_dsc_to_bpp(&pipe->dsc);
       plan->operation = dt_hash(piece->params_hash, piece->resolved, piece->resolved_size);
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
       hash = dt_hash(hash, &module->multi_priority, sizeof(module->multi_priority));
@@ -2416,7 +2423,6 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                            dt_develop_t *dev,
                                            void **output,
                                            void **cl_mem_output,
-                                           dt_iop_buffer_dsc_t **out_format,
                                            const dt_iop_roi_t *roi_out,
                                            dt_dev_pixelpipe_iop_t *piece,
                                            dt_preview_readout_t *readout)
@@ -2428,8 +2434,8 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   *cl_mem_output = NULL;
   dt_iop_module_t *const module = piece ? piece->module : NULL;
   dt_dev_observations_t *const obs = readout->observations;
-  if(!piece) _source_format(pipe, *out_format);
-  const size_t bpp = piece ? piece->plan.bpp : dt_iop_buffer_dsc_to_bpp(*out_format);
+  if(!piece) _source_format(pipe, &pipe->dsc);
+  const size_t bpp = piece ? piece->plan.bpp : dt_iop_buffer_dsc_to_bpp(&pipe->dsc);
   const size_t bufsize = bpp * roi_out->width * roi_out->height;
   dt_hash_t hash = piece && dt_pipe_is_preview(pipe) && dt_iop_module_is_gamma(module) ? DT_INVALID_HASH
     : _region_hash(pipe, piece ? piece->plan.output : pipe->source_key, roi_out);
@@ -2438,7 +2444,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   {
     if(dt_dev_pixelpipe_cache_available(pipe, hash, bufsize)) hash = DT_INVALID_HASH;
   }
-  else if(dt_dev_pixelpipe_cache_read(pipe, piece, hash, bufsize, output, out_format))
+  else if(dt_dev_pixelpipe_cache_read(pipe, piece, hash, bufsize, output))
   {
     dt_print_pipe(DT_DEBUG_PIPE, "pipe data: cache HIT",
                   pipe, module, DT_DEVICE_NONE, &roi_in, roi_out);
@@ -2471,7 +2477,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     }
     else
     {
-      if(!dt_dev_pixelpipe_cache_reserve(pipe, NULL, hash, bufsize, output, out_format, FALSE))
+      if(!dt_dev_pixelpipe_cache_reserve(pipe, NULL, hash, bufsize, output, FALSE))
         return TRUE;
       if(roi_in.scale == 1.0f)
       {
@@ -2609,10 +2615,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
 
   if(piece->raster_bytes) _discard_rasters(piece);
 
-  dt_iop_buffer_dsc_t _input_format = { 0 };
-  dt_iop_buffer_dsc_t *input_format = &_input_format;
-
-  if(_dev_pixelpipe_process_rec(pipe, dev, &input, &cl_mem_input, &input_format, &roi_in,
+  if(_dev_pixelpipe_process_rec(pipe, dev, &input, &cl_mem_input, &roi_in,
                                 piece->plan.previous, readout))
     return TRUE;
 
@@ -2633,12 +2636,9 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
     return TRUE;
   }
 
-  const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(input_format);
-  piece->dsc_out = piece->dsc_in = *input_format;
-  module->output_format(module, pipe, piece, &piece->dsc_out);
-
-  **out_format = pipe->dsc = piece->dsc_out;
-  const size_t out_bpp = dt_iop_buffer_dsc_to_bpp(*out_format);
+  _output_format(piece);
+  const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(&piece->dsc_in);
+  const size_t out_bpp = dt_iop_buffer_dsc_to_bpp(&pipe->dsc);
 
   const gboolean important_out = dt_pipe_is_screen(pipe) && (module->flags() & IOP_FLAGS_WRITE_PIPECACHE);
   /* special case: user requests to see channel data in the parametric
@@ -2659,8 +2659,9 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                                 && !memcmp(&roi_in, roi_out, sizeof(struct dt_iop_roi_t));
 
   // reserve new cache line for output
-  if(!dt_dev_pixelpipe_cache_reserve(pipe, piece, hash, bufsize, output, out_format,
-                                     important_out && !visualize_mask))
+  dt_iop_buffer_dsc_t *const pending =
+    dt_dev_pixelpipe_cache_reserve(pipe, piece, hash, bufsize, output, important_out && !visualize_mask);
+  if(!pending)
   {
     dt_opencl_release_mem_object(cl_mem_input);
     return TRUE;
@@ -2678,7 +2679,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
                     "pipe bypass", pipe, module, DT_DEVICE_NONE, &roi_in, roi_out);
     // since we're not actually running the module, the output format
     // is the same as the input format
-    **out_format = pipe->dsc = piece->dsc_out = piece->dsc_in;
+    *pending = pipe->dsc = piece->dsc_in;
 
 #ifdef HAVE_OPENCL
     if(_opencl_pipe_isok(pipe) && (cl_mem_input != NULL))
@@ -2759,7 +2760,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   if(_opencl_pipe_isok(pipe))
   {
     gboolean success_opencl = TRUE;
-    const dt_iop_colorspace_type_t input_cst_cl = input_format->cst;
+    const dt_iop_colorspace_type_t input_cst_cl = piece->dsc_in.cst;
 
     /* if input is on gpu memory only, remember this fact to later take appropriate action */
     gboolean valid_input_on_gpu_only = (cl_mem_input != NULL);
@@ -3203,7 +3204,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           dt_opencl_release_mem_object(cl_mem_input);
           cl_mem_input = original;
         }
-        pipe->dsc = piece->dsc_out = was_dsc;
+        pipe->dsc = was_dsc;
         pipe->mask_display = display;
         pipe->bypass_blendif = bypass;
         if(want_bcache) pipe->bcache_hash = DT_INVALID_HASH;
@@ -3229,16 +3230,16 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           return TRUE;
         }
       }
-      if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
-                                   output, out_format, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
+      if(_pixelpipe_process_on_CPU(pipe, dev, input, &roi_in,
+                                   output, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
         return TRUE;
     }
   }
   else
 #endif // HAVE_OPENCL
   {
-    if(_pixelpipe_process_on_CPU(pipe, dev, input, input_format, &roi_in,
-                                 output, out_format, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
+    if(_pixelpipe_process_on_CPU(pipe, dev, input, &roi_in,
+                                 output, roi_out, module, piece, &tiling, &pixelpipe_flow, obs))
       return TRUE;
   }
 
@@ -3291,18 +3292,17 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
           ? "GPU"
           : pixelpipe_flow & PIXELPIPE_FLOW_BLENDED_ON_CPU ? "CPU" : "");
 
-  // in case we get this buffer from the cache in the future, cache some stuff:
-  **out_format = piece->dsc_out = pipe->dsc;
+  *pending = pipe->dsc;
 
   // warn on NaN or infinity
   if((darktable.unmuted & DT_DEBUG_NAN)
       && !dt_iop_module_is_gamma(module)
-      && ((*out_format)->datatype == TYPE_FLOAT)
+      && (pipe->dsc.datatype == TYPE_FLOAT)
       && (bpp == sizeof(float) || bpp == 4*sizeof(float)))
   {
     gboolean valid_output = TRUE;
     float *analyse = (float *)*output;
-    const int ch = (*out_format)->channels;
+    const int ch = pipe->dsc.channels;
 
 #ifdef HAVE_OPENCL
     if(*cl_mem_output != NULL)
@@ -3466,7 +3466,6 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
                                                         dt_develop_t *dev,
                                                         void **output,
                                                         void **cl_mem_output,
-                                                        dt_iop_buffer_dsc_t **out_format,
                                                         const dt_iop_roi_t *roi_out,
                                                         dt_hash_t *output_hash,
                                                         dt_preview_readout_t *readout)
@@ -3484,7 +3483,7 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
   dt_dev_pixelpipe_iop_t *const last = dt_dev_pixelpipe_plan(pipe, dev, picker);
   _plan_regions(pipe, last, roi_out, readout->observations);
   gboolean ret = _dev_pixelpipe_process_rec(pipe, dev, output, cl_mem_output,
-                                            out_format, roi_out, last, readout);
+                                            roi_out, last, readout);
   *output_hash = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi_out);
 #ifdef HAVE_OPENCL
   // copy back final opencl buffer (if any) to CPU
@@ -3498,7 +3497,7 @@ static gboolean _dev_pixelpipe_process_rec_and_backcopy(dt_dev_pixelpipe_t *pipe
     if(*cl_mem_output != NULL)
     {
       cl_int err = _copy_image_to_host_err(pipe->devid, *output, *cl_mem_output,
-                    roi_out->width, roi_out->height, dt_iop_buffer_dsc_to_bpp(*out_format), "final backcopy");
+                    roi_out->width, roi_out->height, dt_iop_buffer_dsc_to_bpp(&pipe->dsc), "final backcopy");
       dt_opencl_release_mem_object(*cl_mem_output);
       *cl_mem_output = NULL;
 
@@ -3729,9 +3728,6 @@ restart:
   void *buf = NULL;
   void *cl_mem_out = NULL;
 
-  dt_iop_buffer_dsc_t _out_format = { 0 };
-  dt_iop_buffer_dsc_t *out_format = &_out_format;
-
   const size_t avail_mem =
   #ifdef HAVE_OPENCL
     pipe->devid > DT_DEVICE_CPU ? dt_opencl_get_device_available(pipe->devid) : dt_get_available_mem();
@@ -3747,14 +3743,14 @@ restart:
   dt_preview_readout_t readout = { 0 };
   dt_pthread_mutex_lock(&pipe->busy_mutex);
   const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf, &cl_mem_out,
-                                                               &out_format, &roi, &output_hash, &readout);
+                                                               &roi, &output_hash, &readout);
   // get status summary of opencl queue by checking the eventlist
   const gboolean oclerr = (pipe->devid > DT_DEVICE_CPU)
                           ? (dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
                           : FALSE;
 
   const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe)
-    && _publish_output(pipe, dev, &roi, pts, output_hash, buf, out_format, &readout);
+    && _publish_output(pipe, dev, &roi, pts, output_hash, buf, &pipe->dsc, &readout);
   _finish_rasters(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
   _discard_observations(readout.observations);

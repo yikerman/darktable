@@ -61,17 +61,15 @@ void dt_dev_pixelpipe_cache_cleanup(struct dt_dev_pixelpipe_t *pipe);
 /** seal the new cache lines only after processing and device synchronization */
 void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
 
-/** read a complete published image, stitching compatible regions when possible */
+/** restore pixels and pipe descriptor together, stitching compatible regions when possible */
 gboolean dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe,
                                      const struct dt_dev_pixelpipe_iop_t *piece,
-                                     dt_hash_t hash, size_t size, void **data,
-                                     struct dt_iop_buffer_dsc_t **dsc);
+                                     dt_hash_t hash, size_t size, void **data);
 
-/** reserve a distinct write buffer, pending until the attempt completes */
-gboolean dt_dev_pixelpipe_cache_reserve(struct dt_dev_pixelpipe_t *pipe,
-                                        const struct dt_dev_pixelpipe_iop_t *piece,
-                                        dt_hash_t hash, size_t size, void **data,
-                                        struct dt_iop_buffer_dsc_t **dsc, gboolean important);
+/** return the descriptor of a pending write, or NULL on allocation failure */
+struct dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
+    struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece,
+    dt_hash_t hash, size_t size, void **data, gboolean important);
 
 /** borrow a published image until the next cache allocation */
 void *dt_dev_pixelpipe_cache_peek(const struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,

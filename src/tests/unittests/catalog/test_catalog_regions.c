@@ -40,11 +40,18 @@ static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
 static int runs;
 static gboolean gpu;
 
+// this update is visible only after execution, never from output_format()
+static void _record_run(dt_dev_pixelpipe_iop_t *piece)
+{
+  runs++;
+  piece->pipe->dsc.processed_maximum[1] += 0.25f;
+}
+
 static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const void *input, void *output,
                      const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  runs++;
+  _record_run(piece);
   self->process_plain(self, piece, input, output, in, out);
 }
 
@@ -52,7 +59,7 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                        cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  runs++;
+  _record_run(piece);
   return self->so->process_cl(self, piece, input, output, in, out);
 }
 #endif
@@ -150,6 +157,30 @@ static void _assembled(void **state)
   _window(pipe);
 }
 
+static void _undo(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  const float maximum = pipe->dsc.processed_maximum[0];
+  const float measured = pipe->dsc.processed_maximum[1];
+  assert_true(measured > maximum);
+  _commit(pipe, 2.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_true(pipe->dsc.processed_maximum[0] > maximum);
+
+  _commit(pipe, 1.f, FALSE);
+  const int before = runs;
+  _render(pipe, 8, 4, 16, 8, 1.f);
+  assert_int_equal(runs, before);
+  assert_float_equal(pipe->dsc.processed_maximum[0], maximum, 0.f);
+  assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before);
+  assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
+}
+
 static void _incompatible(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -179,6 +210,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_contained),
     cmocka_unit_test(_assembled),
+    cmocka_unit_test(_undo),
     cmocka_unit_test(_incompatible)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

@@ -113,7 +113,10 @@ out of this span. For values depending on earlier pieces, `resolve` runs
 once per active piece before its output format and keys are determined.
 The descriptor available at this point contains source and format information
 such as rawprepare levels. Values computed while processing pixels only
-become available on the forward return through the pipe.
+become available on the forward return through the pipe. A cache hit
+restores the descriptor stored with the pixels into `pipe->dsc`. The
+next operation takes its input snapshot from that descriptor. A cache
+miss follows the same rule and stores the result after processing.
 
 Exposure demonstrates the distinction. Manual compensation is resolved at
 commit. Automatic exposure uses the raw histogram owned by the pipe piece
