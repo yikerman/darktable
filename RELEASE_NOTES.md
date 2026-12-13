@@ -725,6 +725,10 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed an outdated preview replacing the current image or updating
+  module histograms during a rapid edit. Moving a color picker now
+  discards pending measurements from its previous position.
+
 - Fixed raster masks disappearing or coming from a different edit
   when multiple views render at the same time. Replacing an external
   mask file now updates the mask on the next render.
