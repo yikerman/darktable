@@ -144,10 +144,10 @@ Choose the dependency's owner according to its lifetime.
 - **Resolve external resources before lookup.** The
   [rasterfile example](computation.md#external-raster-inputs) holds a
   reference to exactly the pixels covered by its content hash.
-- **Invalidate explicitly for remaining live state.** For example, a
-  watermark can still expand tags on a worker. Metadata and tag signals
-  carry no image id, so the refresh can be broader than the actual
-  dependency. See [pipeline refresh](IOP_Module_API.md#pipeline-refresh-functions).
+- **Capture the result of variable expansion.** The
+  [watermark](computation.md#watermarks) hashes the expanded SVG, so
+  metadata and tag notifications can request a render while retaining
+  cached results for unchanged inputs.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
 A newly reserved line is pending. Both lookup paths ignore pending
