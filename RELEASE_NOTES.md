@@ -731,6 +731,10 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed a background render overwriting the blend settings being
+  edited. Raster mask references now follow a renumbered instance
+  in both classic and flexi masks.
+
 - Fixed automatic levels changing as you pan and producing invalid
   values when the black and white points coincide. The levels module
   also preserves alpha and handles near-black colors consistently on
