@@ -747,6 +747,9 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed a new color calibration instance sometimes applying chromatic
+  adaptation a second time after a preview refresh.
+
 - Fixed a background render overwriting the blend settings being
   edited. Raster mask references now follow a renumbered instance
   in both classic and flexi masks.
