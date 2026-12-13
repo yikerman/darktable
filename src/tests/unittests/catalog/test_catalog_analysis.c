@@ -93,13 +93,19 @@ static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
   pipe->input_profile_info = pipe->work_profile_info;
 }
 
-static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y, const int w, const int h)
+static const float *_render_scaled(dt_dev_pixelpipe_t *pipe, const int x, const int y,
+                                   const int w, const int h, const float scale)
 {
   const int before = gpu_runs;
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale, DT_DEVICE_NONE));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_int_equal(gpu_runs - before, gpu);
   return pipe->backbuf;
+}
+
+static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y, const int w, const int h)
+{
+  return _render_scaled(pipe, x, y, w, h, 1.f);
 }
 
 static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
@@ -258,11 +264,53 @@ static void _reconstruct(void **state)
   assert_float_equal(reference[patch+1], 0.f, 0.f);
 }
 
+static void _linear_highlights(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.flags = DT_IMAGE_S_RAW;
+  dev.image_storage.width = W;
+  dev.image_storage.height = H;
+  dev.image_storage.linear_response_limit = 1.f;
+  _load(pipe, "highlights");
+  *(int *)module->get_p(module->default_params, "mode") = 5; // inpaint opposed
+  *(float *)module->get_p(module->default_params, "clip") = 1.f;
+
+  // identical clipped patches have different neighbors in each half
+  for(int y = 0; y < H; y++)
+    for(int x = 0; x < W; x++)
+    {
+      float *const p = pixels + 4 * (y * W + x);
+      const gboolean patch = !(x % 6 || y % 6);
+      p[0] = patch ? 1.01f : x < W/2 ? .85f : .25f;
+      p[1] = p[2] = patch ? 1.1f : x < W/2 ? .25f : .5f;
+      p[3] = .625f;
+    }
+  _compare(pipe, 1e-5f);
+  assert_float_equal(reference[0], 1.2781845f, 1e-5f);
+
+  pipe->store_all_raster_masks = TRUE;
+  _render(pipe, 0, 0, W, H);
+  const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const float *const mask = g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  assert_non_null(mask);
+  assert_float_equal(mask[12 * W + 12], .057802f, 1e-5f);
+
+  pipe->store_all_raster_masks = FALSE;
+  memcpy(reference, _render_scaled(pipe, 0, 0, W/2, H/2, .5f), sizeof(reference) / 4);
+  const int x = 15, y = 7, w = 42, h = 29;
+  const float *const window = _render_scaled(pipe, x, y, w, h, .5f);
+  for(int j = 0; j < h; j++)
+    for(int i = 0; i < w; i++)
+      for_four_channels(c)
+        assert_float_equal(window[4 * (j * w + i) + c], reference[4 * ((j+y) * W/2 + x+i) + c], 1e-5f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),

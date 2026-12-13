@@ -83,8 +83,10 @@ static void _process_linear_opposed(dt_iop_module_t *self,
                                     dt_dev_pixelpipe_iop_t *piece,
                                     const float *const input,
                                     float *const output,
-                                    const dt_iop_roi_t *const roi_in)
+                                    const dt_iop_roi_t *const roi_in,
+                                    const dt_iop_roi_t *const roi_out)
 {
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
   dt_iop_highlights_data_t *d = piece->data;
   dt_iop_highlights_gui_data_t *g = self->gui_data;
   const float clipval = highlights_clip_magics[DT_IOP_HIGHLIGHTS_OPPOSED] * d->clip;
@@ -123,7 +125,7 @@ static void _process_linear_opposed(dt_iop_module_t *self,
 
   if(is_hashed && unclipped)
   {
-    dt_iop_image_copy(output, input, width * height * 4);
+    dt_iop_copy_image_roi(output, input, 4, roi_in, roi_out);
     return;
   }
 
@@ -214,25 +216,28 @@ static void _process_linear_opposed(dt_iop_module_t *self,
       dt_free_align(omask);
     }
     else
-      dt_print_pipe(DT_DEBUG_ALWAYS,
-          "invalid opposed chroma", piece->pipe, self, DT_DEVICE_CPU, NULL, NULL,
-          "allocation for mask generation failed");
-  }
-
-  DT_OMP_FOR(collapse(2))
-  for(size_t row = 0; row < height; row++)
-  {
-    for(size_t col = 0; col < width; col++)
     {
-      const size_t idx = (row * width + col) * 4;
-      for_three_channels(c)
-      {
-        const float ref = _calc_linear_refavg(&input[idx], c);
-        const float inval = fmaxf(0.0f, input[idx+c]);
-        output[idx+c] = (inval >= clips[c]) ? fmaxf(inval, ref + chrominance[c]) : inval;
-      }
+      dt_free_align(mask);
+      dt_free_align(omask);
+      piece->process_failed = TRUE;
+      return;
     }
   }
+
+  DT_OMP_FOR()
+  for(int row = 0; row < window.height; row++)
+    for(int col = 0; col < window.width; col++)
+    {
+      const size_t src = 4 * ((row + window.y) * width + col + window.x);
+      const size_t dst = 4 * ((size_t)row * window.width + col);
+      for_three_channels(c)
+      {
+        const float value = fmaxf(0.f, input[src+c]);
+        output[dst+c] = value >= clips[c]
+          ? fmaxf(value, _calc_linear_refavg(input + src, c) + chrominance[c]) : value;
+      }
+      output[dst + 3] = input[src + 3];
+    }
 }
 
 static float *_process_opposed(dt_iop_module_t *self,
@@ -660,13 +665,14 @@ static cl_int process_opposed_cl(dt_iop_module_t *self,
 #endif
 
 #ifdef HAVE_OPENCL
-// _process_linear_opposed() into dev_out, which has the size of roi_in
 static cl_int _process_linear_opposed_cl(dt_iop_module_t *self,
                                          dt_dev_pixelpipe_iop_t *piece,
                                          cl_mem dev_in,
                                          cl_mem dev_out,
-                                         const dt_iop_roi_t *const roi_in)
+                                         const dt_iop_roi_t *const roi_in,
+                                         const dt_iop_roi_t *const roi_out)
 {
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
   dt_iop_highlights_data_t *d = piece->data;
   const dt_iop_highlights_global_data_t *gd = self->global_data;
   dt_iop_highlights_gui_data_t *g = self->gui_data;
@@ -708,8 +714,9 @@ static cl_int _process_linear_opposed_cl(dt_iop_module_t *self,
 
   if(is_hashed && unclipped)
   {
-    const size_t region[2] = { width, height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+    const size_t origin[2] = { window.x, window.y };
+    const size_t region[2] = { window.width, window.height };
+    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, origin, CLIMG_ORIGIN, region);
   }
 
   cl_int err = CL_SUCCESS;
@@ -797,8 +804,8 @@ static cl_int _process_linear_opposed_cl(dt_iop_module_t *self,
     }
   }
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed_linear, width, height,
-          CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed_linear, window.width, window.height,
+          CLARG(dev_in), CLARG(dev_out), CLARG(window.width), CLARG(window.height), CLARG(window.x), CLARG(window.y),
           CLARG(clips), CLARG(chrominance));
 
 error:

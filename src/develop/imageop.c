@@ -202,7 +202,8 @@ static void default_process(dt_iop_module_t *self,
                             const dt_iop_roi_t *const roi_out)
 {
   // a single output sample can still have a complete analysis image
-  const int min_output = piece->region == DT_DEV_REGION_WHOLE ? 1 : 2;
+  const int min_output =
+    piece->region == DT_DEV_REGION_WHOLE || piece->region == DT_DEV_REGION_WINDOW ? 1 : 2;
   if(roi_in->width <= 1
      || roi_in->height <= 1
      || roi_out->width < min_output
