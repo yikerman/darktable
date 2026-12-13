@@ -5310,8 +5310,8 @@ void gui_reset(dt_iop_module_t *self)
   _do_clean_structure(self, p, FALSE);
   _gui_update_structure_states(self, NULL);
   // force to reprocess the preview, otherwise the buffer is ko
+  dt_dev_pixelpipe_cache_request(self->dev->preview_pipe, 0);
   dt_dev_invalidate_all(self->dev);
-  dt_dev_pixelpipe_cache_flush(self->dev->preview_pipe);
 }
 
 static void cropmode_callback(GtkWidget *widget, dt_iop_module_t *self)

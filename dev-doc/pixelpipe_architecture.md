@@ -170,9 +170,16 @@ completion. See [the computation RFC](computation.md) for the limits of
 this first implementation.
 
 ### Invalidation
-Cache invalidation is handled via `dt_dev_pixelpipe_cache_invalidate_later` and `dt_dev_pixelpipe_cache_flush`.
--   `invalidate_later(pipe, order)`: Invalidates all cache lines for modules with `iop_order` >= `order`.
--   `flush(pipe)`: Invalidates everything.
+The GUI queues a refresh with `dt_dev_pixelpipe_cache_request(pipe, order)`.
+Requests combine by taking the earliest order. A redraw at `INT_MAX`
+leaves the pending range unchanged. The worker takes that range before
+lookup and invalidates both cached pixels and retained histograms from
+that operation onward. Requests arriving after that point remain pending
+for the next attempt.
+
+Only the worker may invalidate a range immediately with
+`dt_dev_pixelpipe_cache_invalidate_later()` or clear the whole range with
+`dt_dev_pixelpipe_cache_flush()`.
 
 Debugging flags:
 -   Running darktable with `-d pipe` shows cache hits/misses.

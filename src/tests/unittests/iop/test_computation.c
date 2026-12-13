@@ -233,6 +233,26 @@ static void _publication(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
 }
 
+static void _pending_refresh(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const size_t size = 4 * sizeof(float);
+  void *data;
+  dt_dev_pixelpipe_cache_begin(pipe);
+  module.iop_order = 100;
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data, FALSE));
+  dt_dev_pixelpipe_cache_request(pipe, 200);
+  module.iop_order = 200;
+  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data, FALSE));
+  dt_dev_pixelpipe_cache_request(pipe, 300);
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 8, size));
+
+  dt_dev_pixelpipe_cache_begin(pipe);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
+}
+
 static void _coverage(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -314,6 +334,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_compensation, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_pending_refresh, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_coverage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
   };

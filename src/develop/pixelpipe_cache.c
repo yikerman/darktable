@@ -38,7 +38,7 @@ gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
                                      const int32_t fraction)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  *cache = (dt_dev_pixelpipe_cache_t){ .mem_fraction = fraction };
+  *cache = (dt_dev_pixelpipe_cache_t){ .mem_fraction = fraction, .invalidate_from = INT_MAX };
   if(!entries) return TRUE;
   cache->lines = dt_calloc_align_type(dt_dev_pixelpipe_cacheline_t, entries);
   if(!cache->lines) return FALSE;
@@ -76,6 +76,32 @@ void dt_dev_pixelpipe_cache_cleanup(dt_dev_pixelpipe_t *pipe)
     dt_free_align(cache->lines[k].data);
   dt_free_align(cache->lines);
   *cache = (dt_dev_pixelpipe_cache_t){ 0 };
+}
+
+// an earlier order covers every later request, including a redraw
+// (INT_MAX) that needs no invalidation of its own
+void dt_dev_pixelpipe_cache_request(dt_dev_pixelpipe_t *pipe, const int32_t order)
+{
+  gint *const pending = &pipe->cache.invalidate_from;
+  gint current;
+  do
+  {
+    current = g_atomic_int_get(pending);
+    if(order >= current) return;
+  } while(!g_atomic_int_compare_and_exchange(pending, current, order));
+}
+
+void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
+{
+  gint *const pending = &pipe->cache.invalidate_from;
+  gint order;
+  do
+  {
+    order = g_atomic_int_get(pending);
+    if(order == INT_MAX) return;
+  } while(!g_atomic_int_compare_and_exchange(pending, order, INT_MAX));
+
+  dt_dev_pixelpipe_cache_invalidate_later(pipe, order, "refresh");
 }
 
 void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean success)
@@ -343,6 +369,12 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
     }
   }
 
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    if(piece->module->iop_order >= order)
+      piece->histogram_hash = DT_INVALID_HASH;
+  }
   pipe->bcache_hash = DT_INVALID_HASH;
   if(invalidated)
     dt_print_pipe(DT_DEBUG_PIPE,
@@ -356,8 +388,6 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_cache_flush(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_cache_invalidate_later(pipe, 0, "flush: ");
-  for(GList *n = pipe->nodes; n; n = n->next)
-    ((dt_dev_pixelpipe_iop_t *)n->data)->histogram_hash = DT_INVALID_HASH;
 }
 
 void dt_dev_pixelpipe_important_cacheline(const dt_dev_pixelpipe_t *pipe,
