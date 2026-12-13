@@ -356,6 +356,22 @@ static void _two_pipes(void **state)
   _check(b, 0, .75f, 4.f);
 }
 
+static void _uncached(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 8));
+  for(int i = 0; i < 3; i++)
+  {
+    const gboolean right = i == 1;
+    _commit(pipe, right ? .5f : 0.f, 1.f, 0, NO_MASKID);
+    assert_null(_process(pipe));
+    const float *const pixels = dt_frame_pixels(pipe->frame);
+    assert_float_equal(pixels[0], .125f * (right ? 1.75f : 1.25f), 1e-6f);
+    assert_int_equal(pipe->mask_cache_size, 0);
+  }
+}
+
 static void _export(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -388,6 +404,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_retry),
     cmocka_unit_test(_instances),
     cmocka_unit_test(_two_pipes),
+    cmocka_unit_test(_uncached),
     cmocka_unit_test(_export)
   };
   return cmocka_run_group_tests(tests, _setup, _teardown);

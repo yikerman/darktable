@@ -999,7 +999,7 @@ static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
     if(dt_histogram_helper_cl(devid, &params, &piece->histogram_stats, cst, piece->histogram_cst,
                               (cl_mem)input, bins, maximum, piece->histogram_middle_grey, profile))
     {
-      piece->histogram_hash = piece->pipe->nocache ? DT_INVALID_HASH : key;
+      piece->histogram_hash = key;
       *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_GPU;
       return TRUE;
     }
@@ -1020,7 +1020,7 @@ static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece,
                       input, bins, maximum, piece->histogram_middle_grey, profile);
   dt_free_align(tmp);
   if(!*bins) return FALSE;
-  piece->histogram_hash = piece->pipe->nocache ? DT_INVALID_HASH : key;
+  piece->histogram_hash = key;
   *flow = (*flow & ~PIXELPIPE_FLOW_HISTOGRAM_NONE) | PIXELPIPE_FLOW_HISTOGRAM_ON_CPU;
   return TRUE;
 }
@@ -1427,7 +1427,7 @@ static inline gboolean _piece_fast_blend(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_module_t *module = piece->module;
   return dt_pipe_is_canvas(piece->pipe)
-         && !piece->pipe->nocache && darktable.pipe_cache
+         && !piece->pipe->nocache
          && dt_iop_has_focus(module)
          // IOP_FLAGS_NO_MASKS modules (retouch, spots) consume their drawn forms
          // inside process(), so the cached output depends on shape geometry that
@@ -2349,7 +2349,7 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
     output = &p->processed_roi_in;
   }
 
-  gboolean rebuild = FALSE;
+  gboolean rebuild = pipe->nocache;
   dt_hash_t geometry = DT_INITHASH;
   for(GList *n = pipe->nodes; n; n = n->next)
   {
@@ -2378,14 +2378,14 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
   }
 }
 
-// export layers and preview hover still read the producer after rendering.
-// Intermediate distortions can always be rebuilt from the source planes
-static void _finish_rasters(dt_dev_pixelpipe_t *pipe, const gboolean complete)
+// GTK has its own copy of the histograms by now. Export layers and
+// preview hover still need their source planes after publication
+static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
 {
   const size_t fraction = pipe->cache.mem_fraction;
   const size_t limit = fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
   const gboolean discard = !complete || pipe->mask_display;
-  if(!discard && pipe->mask_cache_size + pipe->mask_distort_buf_size[0]
+  if(!discard && !pipe->nocache && pipe->mask_cache_size + pipe->mask_distort_buf_size[0]
                   + pipe->mask_distort_buf_size[1] <= limit)
     return;
 
@@ -2393,8 +2393,8 @@ static void _finish_rasters(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
-    dt_dev_pixelpipe_clear_mask_cache(pipe, &p->raster_mask_cache);
-    if(discard) p->histogram_hash = DT_INVALID_HASH;
+    _clear_piece_mask_caches(p);
+    if(discard || pipe->nocache) p->histogram_hash = DT_INVALID_HASH;
     if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
       _discard_rasters(p);
   }
@@ -2741,7 +2741,7 @@ static gboolean _dev_pixelpipe_process_rec(dt_dev_pixelpipe_t *pipe,
   const gboolean last_history = darktable.develop->history_last_module == module;
   const gboolean iop_wanting = module->flags() & IOP_FLAGS_WRITE_PIPECACHE_IN;
   const gboolean important_input =
-          dt_pipe_no_mask_display(pipe)
+          !pipe->nocache && dt_pipe_no_mask_display(pipe)
             && dt_pipe_is_screen(pipe)
             && !dt_pipe_is_fast(pipe)
             && dev->gui_attached
@@ -3704,8 +3704,6 @@ gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
 // re-entry point: in case of late opencl errors we start all over
 // again with opencl-support disabled
 restart:
-  pipe->nocache = dt_pipe_is_image(pipe);
-
   // after every resync, the OpenCL restart's too, and the export filters'
   // disabling, before the cache keys hash output_profile_info
   _resolve_output_encoding(pipe, dev);
@@ -3742,7 +3740,7 @@ restart:
 
   const gboolean complete = !err && !oclerr && dt_pipe_processing(pipe)
     && _publish_output(pipe, dev, &roi, pts, output_hash, buf, &pipe->dsc, &readout);
-  _finish_rasters(pipe, complete);
+  _finish_auxiliary(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
   _discard_observations(readout.observations);
   dt_free_align(readout.inks);
@@ -4280,7 +4278,7 @@ float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
     }
   }
 
-  if(target_iter && _use_mask_cache())
+  if(target_iter && !pipe->nocache && _use_mask_cache())
   {
     for(GList *iter = g_list_previous(target_iter); iter != source_iter;
         iter = g_list_previous(iter))

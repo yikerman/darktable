@@ -297,6 +297,7 @@ static void _deflicker(void **state)
   params.deflicker_percentile = 50.f;
   params.deflicker_target_level = -1.f;
   dt_iop_exposure_data_t *const d = piece.data;
+  d->deflicker_imgid = pipe->image.id;
   d->deflicker_histogram = dt_calloc_align_type(uint32_t, 17);
   d->deflicker_histogram[2] = d->deflicker_histogram[8] = 1;
   d->deflicker_histogram_stats.pixels = 2;

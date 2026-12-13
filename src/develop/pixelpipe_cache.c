@@ -93,6 +93,8 @@ void dt_dev_pixelpipe_cache_request(dt_dev_pixelpipe_t *pipe, const int32_t orde
 
 void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
 {
+  // the two working buffers carry no results across attempts
+  pipe->nocache = dt_pipe_is_image(pipe) || pipe->cache.entries == DT_PIPECACHE_MIN;
   gint *const pending = &pipe->cache.invalidate_from;
   gint order;
   do

@@ -339,6 +339,41 @@ static void _restriction(void **state)
   assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_VALID);
 }
 
+static void _uncached_preview(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _arm_picker();
+  sample.size = DT_LIB_COLORPICKER_SIZE_POINT;
+  sample.pick_output = TRUE;
+  lib.proxy.colorpicker.restrict_histogram = FALSE;
+  _attempt(pipe, .75f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  uint32_t bins[4 * 256];
+  memcpy(bins, exposure->histogram, sizeof(bins));
+  float frame[8 * 8 * 4];
+  memcpy(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
+
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 32));
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
+  const uint32_t previous = dt_frame_id(pipe->frame);
+
+  // replacing the source under the same key exposes any retained reduction
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = .75f;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const uint64_t hits = pipe->cache.hits;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 12, 0, 32));
+  assert_int_equal(hits, 0);
+  assert_int_not_equal(previous, dt_frame_id(pipe->frame));
+  assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
+  assert_float_equal(exposure->picked_color[0], .75f, 1e-6f);
+  assert_memory_equal(bins, exposure->histogram, sizeof(bins));
+}
+
 static void _warm_picker(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -427,6 +462,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_requests),
     cmocka_unit_test(_samples),
     cmocka_unit_test(_restriction),
+    cmocka_unit_test(_uncached_preview),
     cmocka_unit_test(_warm_picker),
     cmocka_unit_test(_cached_input)
   };
