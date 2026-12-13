@@ -630,7 +630,7 @@ static void _picture_shift(const dt_dev_pixelpipe_iop_t *piece,
     if(found && p->enabled && dt_iop_module_is_finalscale(p->module)) return;
     // the same pieces as _dev_distort_transform_locked() in develop.c
     if(!p->enabled || !p->data || !p->module->distort_transform
-       || (dt_pipe_is_basic(piece->pipe) && dt_iop_module_is_skipped(p->module->dev, p->module)))
+       || dt_iop_module_is_skipped(piece->pipe, p->module))
       continue;
 
     if(found)

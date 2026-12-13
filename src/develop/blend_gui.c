@@ -8369,7 +8369,7 @@ static void _refresh_mask_display(const dt_iop_module_t *module)
   DT_GUARD_GUI_UPDATE();
   dt_develop_t *dev = module->dev;
   if(!dev || !dev->gui_attached) return;
-  dt_dev_pixelpipe_cache_request(dev->full.pipe, module->iop_order);
+  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
   dt_dev_invalidate(dev);
   dt_control_queue_redraw_center();
 }

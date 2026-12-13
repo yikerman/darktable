@@ -296,9 +296,41 @@ static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
   return elapsed < pipe->average_delay/2;
 }
 
+void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
+{
+  dt_dev_pixelpipe_view_t view = { 0 };
+  dt_iop_module_t *const module = dev->gui_module;
+  if(dev->gui_attached && module)
+  {
+    if(dt_pipe_is_basic(pipe))
+    {
+      view.filter = module->operation_tags_filter();
+      view.filter_order = module->iop_order;
+    }
+    if(dt_iop_has_focus(module))
+    {
+      view.focus = module;
+      view.fast = dt_pipe_is_basic(pipe) && (module->flags() & IOP_FLAGS_ALLOW_FAST_PIPE);
+      if(pipe == dev->full.pipe)
+      {
+        view.display = module->request_mask_display;
+        view.suppress = module->suppress_mask;
+      }
+    }
+  }
+  // a change of focus can alter committed geometry. Toggling an
+  // overlay on the same module only changes the render request
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter)
+    pipe->changed |= DT_DEV_PIPE_SYNCH;
+  pipe->requested_view = view;
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+}
+
 void dt_dev_process_image(dt_develop_t *dev)
 {
   if(!dev->gui_attached) return;
+  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
   if(dt_pipe_processing(dev->full.pipe))
   {
     if(_inside_pipe_ui_frame(dev->full.pipe))
@@ -314,6 +346,7 @@ void dt_dev_process_image(dt_develop_t *dev)
 void dt_dev_process_preview(dt_develop_t *dev)
 {
   if(!dev->gui_attached) return;
+  dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
   dt_dev_pixelpipe_capture_observations(dev);
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
   if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview] job queue exceeded!");
@@ -322,6 +355,7 @@ void dt_dev_process_preview(dt_develop_t *dev)
 void dt_dev_process_preview2(dt_develop_t *dev)
 {
   if(!dev->gui_attached && !dev->preview2.widget) return;
+  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
   if(dt_pipe_processing(dev->preview2.pipe))
   {
     if(_inside_pipe_ui_frame(dev->preview2.pipe))
@@ -3266,8 +3300,7 @@ static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
                && module->iop_order <= iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_BACK_EXCL
                && module->iop_order < iop_order))
-       && !(dt_iop_module_is_skipped(dev, module)
-            && (pipe->type & DT_DEV_PIXELPIPE_BASIC)))
+       && !dt_iop_module_is_skipped(pipe, module))
     {
       if(log)
       {

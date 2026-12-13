@@ -1006,6 +1006,23 @@ static gboolean _render_drawn_mask_cached(dt_iop_module_t *self,
   return form_ok;
 }
 
+static void _publish_mask_display(dt_dev_pixelpipe_iop_t *piece, const gboolean uniform_fallback)
+{
+  const dt_dev_blend_view_t *const view = &piece->plan.blend_view;
+  // the empty mask has no overlay, but a requested channel is already in the pixels
+  dt_dev_pixelpipe_display_mask_t display = view->mask;
+  if(uniform_fallback && (display & DT_DEV_PIXELPIPE_DISPLAY_MASK))
+  {
+    piece->pipe->mask_display_empty = TRUE;
+    display &= ~DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  }
+  const int visible = DT_DEV_PIXELPIPE_DISPLAY_MASK | DT_DEV_PIXELPIPE_DISPLAY_CHANNEL;
+  if(display & visible)
+    piece->pipe->mask_display = display;
+  else if(view->raster & visible)
+    piece->pipe->mask_display = view->raster;
+}
+
 /* we test in pixelpipe processing if this required */
 void dt_develop_blend_process(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
@@ -1020,7 +1037,6 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   const gboolean raster = mask_mode & DEVELOP_MASK_RASTER;
   // a flexi mask renders through the drawn group renderer
   const gboolean mode_drawn = mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI);
-  const gboolean mode_parametric = mask_mode & DEVELOP_MASK_CONDITIONAL;
 
   const size_t ch = piece->colors;           // the number of channels in the buffer
   const int owidth = roi_out->width;
@@ -1051,29 +1067,10 @@ void dt_develop_blend_process(dt_iop_module_t *self,
     return;
   }
 
-  const gboolean valid_request = dt_iop_has_focus(self) && (piece->pipe == self->dev->full.pipe);
-
-  // does user want us to display a specific channel? The details threshold
-  // carves a mask out of the image's detail even with no drawn, parametric or
-  // raster mask, so it has something to show too
-  const dt_dev_pixelpipe_display_mask_t request_mask_display =
-      valid_request && (mode_parametric || mode_drawn || d->details != 0.0f)
-        ? self->request_mask_display
-        : DT_DEV_PIXELPIPE_DISPLAY_NONE;
-
-  const dt_dev_pixelpipe_display_mask_t request_raster_display =
-      valid_request && raster
-        ? self->request_mask_display
-        : DT_DEV_PIXELPIPE_DISPLAY_NONE;
-
-  // get channel max values depending on colorspace
+  const dt_dev_pixelpipe_display_mask_t request_mask_display = piece->plan.blend_view.mask;
   const dt_develop_blend_colorspace_t blend_csp = d->blend_cst;
   const dt_iop_colorspace_type_t cst = dt_develop_blend_colorspace(piece, IOP_CS_NONE);
-
-  // check if mask should be suppressed temporarily (i.e. just set to global opacity value)
-  const gboolean suppress_mask = self->suppress_mask
-                                 && valid_request
-                                 && (mask_mode & ~DEVELOP_MASK_ENABLED);
+  const gboolean suppress_mask = piece->plan.blend_view.suppress;
   const gboolean uniform = mask_mode == DEVELOP_MASK_ENABLED || suppress_mask;
 
   // obtaining the list of mask operations to perform. Previewing the whole
@@ -1335,30 +1332,7 @@ void dt_develop_blend_process(dt_iop_module_t *self,
       break;
   }
 
-  // register if _this_ module should expose mask or display channel. A mask
-  // that is only the uniform fallback (mask_is_uniform_fallback) still applies
-  // everywhere; only its overlay is skipped. A channel display stays: the
-  // blend above already wrote the channel into the output, which gamma would
-  // otherwise pass through as the image
-  const dt_dev_pixelpipe_display_mask_t shown_mask_display =
-    mask_is_uniform_fallback ? request_mask_display & ~DT_DEV_PIXELPIPE_DISPLAY_MASK
-                             : request_mask_display;
-  // the darkroom draws a hint over the image in place of the missing overlay.
-  // Not reset at run start: a run whose cache lines hit never reaches this
-  // module, and would wrongly report a non-empty mask
-  if(valid_request)
-    piece->pipe->mask_display_empty =
-      mask_is_uniform_fallback && (request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK);
-  if(shown_mask_display
-     & (DT_DEV_PIXELPIPE_DISPLAY_MASK | DT_DEV_PIXELPIPE_DISPLAY_CHANNEL))
-  {
-    piece->pipe->mask_display = shown_mask_display;
-  }
-  else if(request_raster_display
-          & (DT_DEV_PIXELPIPE_DISPLAY_MASK | DT_DEV_PIXELPIPE_DISPLAY_CHANNEL))
-  {
-    piece->pipe->mask_display = request_raster_display;
-  }
+  _publish_mask_display(piece, mask_is_uniform_fallback);
 
   // check if we should store the mask for export or use in subsequent modules
   if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
@@ -1580,38 +1554,17 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
   // only non-zero if mask_display was set by an _earlier_ module
   const dt_dev_pixelpipe_display_mask_t mask_display = piece->pipe->mask_display;
 
-  const gboolean valid_request = dt_iop_has_focus(self) && (piece->pipe == self->dev->full.pipe);
-
   const gboolean raster = mask_mode & DEVELOP_MASK_RASTER;
   // a flexi mask renders through the drawn group renderer
   const gboolean mode_drawn = mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI);
-  const gboolean mode_parametric = mask_mode & DEVELOP_MASK_CONDITIONAL;
 
   // see the same flag in dt_develop_blend_process
   gboolean mask_is_uniform_fallback = FALSE;
 
-  // does user want us to display a specific channel? The details threshold
-  // carves a mask out of the image's detail even with no drawn, parametric or
-  // raster mask, so it has something to show too
-  const dt_dev_pixelpipe_display_mask_t request_mask_display =
-      valid_request && (mode_parametric || mode_drawn || d->details != 0.0f)
-        ? self->request_mask_display
-        : DT_DEV_PIXELPIPE_DISPLAY_NONE;
-
-  const dt_dev_pixelpipe_display_mask_t request_raster_display =
-      valid_request && raster
-        ? self->request_mask_display
-        : DT_DEV_PIXELPIPE_DISPLAY_NONE;
-
-  // get channel max values depending on colorspace
+  const dt_dev_pixelpipe_display_mask_t request_mask_display = piece->plan.blend_view.mask;
   const dt_develop_blend_colorspace_t blend_csp = d->blend_cst;
   const dt_iop_colorspace_type_t cst = dt_develop_blend_colorspace(piece, IOP_CS_NONE);
-
-  // check if mask should be suppressed temporarily (i.e. just set to global opacity value)
-  const gboolean suppress_mask = self->suppress_mask
-                                 && valid_request
-                                 && (mask_mode & ~DEVELOP_MASK_ENABLED);
-
+  const gboolean suppress_mask = piece->plan.blend_view.suppress;
   const gboolean uniform = mask_mode == DEVELOP_MASK_ENABLED || suppress_mask;
 
   // obtaining the list of mask operations to perform. Previewing the whole
@@ -2060,27 +2013,7 @@ gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
     }
   }
 
-  // register if _this_ module should expose mask or display channel; the
-  // uniform fallback drops only the mask overlay (see dt_develop_blend_process)
-  const dt_dev_pixelpipe_display_mask_t shown_mask_display =
-    mask_is_uniform_fallback ? request_mask_display & ~DT_DEV_PIXELPIPE_DISPLAY_MASK
-                             : request_mask_display;
-  // the darkroom draws a hint over the image in place of the missing overlay.
-  // Not reset at run start: a run whose cache lines hit never reaches this
-  // module, and would wrongly report a non-empty mask
-  if(valid_request)
-    piece->pipe->mask_display_empty =
-      mask_is_uniform_fallback && (request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK);
-  if(shown_mask_display
-     & (DT_DEV_PIXELPIPE_DISPLAY_MASK | DT_DEV_PIXELPIPE_DISPLAY_CHANNEL))
-  {
-    piece->pipe->mask_display = shown_mask_display;
-  }
-  else if(request_raster_display
-          & (DT_DEV_PIXELPIPE_DISPLAY_MASK | DT_DEV_PIXELPIPE_DISPLAY_CHANNEL))
-  {
-    piece->pipe->mask_display = request_raster_display;
-  }
+  _publish_mask_display(piece, mask_is_uniform_fallback);
 
   // check if we should store the mask for export or use in subsequent modules
   if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))

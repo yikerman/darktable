@@ -3914,7 +3914,7 @@ void process(dt_iop_module_t *self,
   retouch_user_data_t usr_data = { 0 };
   dwt_params_t *dwt_p = NULL;
 
-  const gboolean display_wavelet_scale = g && dt_iop_has_focus(self) ? g->display_wavelet_scale : FALSE;
+  const gboolean display_wavelet_scale = g && dt_pipe_has_focus(piece) ? g->display_wavelet_scale : FALSE;
 
   // we will do all the clone, heal, etc on the input image,
   // this way the source for one algorithm can be the destination from a previous one
@@ -3933,7 +3933,7 @@ void process(dt_iop_module_t *self,
   usr_data.mask_display = FALSE;
   usr_data.suppress_mask = (g
                             && g->suppress_mask
-                            && dt_iop_has_focus(self)
+                            && dt_pipe_has_focus(piece)
                             && (piece->pipe == self->dev->full.pipe));
   usr_data.display_scale = p->curr_scale;
 
@@ -3950,7 +3950,7 @@ void process(dt_iop_module_t *self,
   // check if this module should expose mask.
   if(dt_pipe_is_full(piece->pipe) && g
      && (g->mask_display || display_wavelet_scale)
-     && dt_iop_has_focus(self) && (piece->pipe == self->dev->full.pipe))
+     && dt_pipe_has_focus(piece) && (piece->pipe == self->dev->full.pipe))
   {
     for(size_t j = 0; j < (size_t)roi_rt->width * roi_rt->height * 4; j += 4)
       in_retouch[j + 3] = 0.f;
@@ -3964,7 +3964,7 @@ void process(dt_iop_module_t *self,
   if(dt_pipe_is_full(piece->pipe))
   {
     // check if the image support this number of scales
-    if(dt_iop_has_focus(self))
+    if(dt_pipe_has_focus(piece))
     {
       const int max_scales = dwt_get_max_scale(dwt_p);
       if(dwt_p->scales > max_scales)
@@ -4733,7 +4733,7 @@ int process_cl(dt_iop_module_t *self,
   retouch_user_data_t usr_data = { 0 };
   dwt_params_cl_t *dwt_p = NULL;
 
-  const gboolean display_wavelet_scale = g && dt_iop_has_focus(self) ? g->display_wavelet_scale : FALSE;
+  const gboolean display_wavelet_scale = g && dt_pipe_has_focus(piece) ? g->display_wavelet_scale : FALSE;
 
   // we will do all the clone, heal, etc on the input image, this way
   // the source for one algorithm can be the destination from a
@@ -4756,7 +4756,7 @@ int process_cl(dt_iop_module_t *self,
   usr_data.mask_display = FALSE;
   usr_data.suppress_mask = (g
                             && g->suppress_mask
-                            && dt_iop_has_focus(self)
+                            && dt_pipe_has_focus(piece)
                             && (piece->pipe == self->dev->full.pipe));
   usr_data.display_scale = p->curr_scale;
 
@@ -4776,7 +4776,7 @@ int process_cl(dt_iop_module_t *self,
   // check if this module should expose mask.
   if(dt_pipe_is_full(piece->pipe)
      && g && g->mask_display
-     && dt_iop_has_focus(self)
+     && dt_pipe_has_focus(piece)
      && (piece->pipe == self->dev->full.pipe))
   {
     const int kernel = gd->kernel_retouch_clear_alpha;
@@ -4795,7 +4795,7 @@ int process_cl(dt_iop_module_t *self,
   if(dt_pipe_is_full(piece->pipe))
   {
     // check if the image support this number of scales
-    if(dt_iop_has_focus(self))
+    if(dt_pipe_has_focus(piece))
     {
       const int max_scales = dwt_get_max_scale_cl(dwt_p);
       if(dwt_p->scales > max_scales)

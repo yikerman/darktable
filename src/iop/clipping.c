@@ -1313,7 +1313,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->k_apply = 0;
   }
 
-  if(dt_iop_has_focus(self))
+  if(dt_pipe_has_focus(piece))
   {
     d->cx = 0.0f;
     d->cy = 0.0f;
