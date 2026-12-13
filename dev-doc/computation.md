@@ -166,6 +166,22 @@ read back, the whole pipe restarts from the source. The
 [conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
 repeat a Lab export and inject OpenCL errors before and after conversion.
 
+## Reading retained values
+
+The planner first looks for a retained histogram or the pixels needed
+for the requested measurement. The histogram key includes the input
+prefix, region, input and histogram color spaces, bin count and middle
+gray compensation. Each piece owns its histogram. Display histograms
+cover the preview, while automatic levels consumes a separate working
+histogram. GTK sees only display results.
+
+The module picker can read a retained input. If the picker also needs
+the output, an unblended result supplies it directly. Blending makes the
+cached image unsuitable for a pre-blend tap. In that case the operation
+runs again or supplies its pre-blend buffer. A required value that has
+been evicted forces evaluation from the earliest missing producer. Valid
+image keys stay independent of sample coordinates.
+
 ## Render completion
 
 Each screen pipe has one worker at a time under its job mutex. A
@@ -220,11 +236,10 @@ a producer and all its consumers together.
 | --- | --- | --- |
 | Histogram | Reduction over a specified image domain | Change the viewport while retaining a whole-image distribution |
 
-The planner currently forces evaluation from the earliest required
-observation. A future reduction node could read a retained intermediate
-directly. Other IOPs can still mutate descriptors or use live state.
-Some invalidation paths remain in the legacy executor. Pending writes protect the main pixel cache. They do not roll
-back arbitrary side effects inside a module.
+Other IOPs can still mutate descriptors or use live state. Some
+invalidation paths remain in the legacy executor. Pending writes
+protect the main pixel cache. They do not roll back arbitrary side
+effects inside a module.
 
 ## Extending the planner
 

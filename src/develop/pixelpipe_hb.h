@@ -81,9 +81,9 @@ typedef struct dt_dev_pixelpipe_plan_t
 {
   struct dt_dev_pixelpipe_iop_t *previous;
   gboolean active;
-  gboolean observe;
+  gboolean picker, preview_histogram;
   GSList *raster_ids; // mask outputs requested by this chain
-  gboolean rebuild; // a pixel hit would skip a missing raster output
+  gboolean rebuild; // a pixel hit would skip a required output
   dt_hash_t geometry; // distortion chain through this output
   size_t bpp;
   dt_hash_t input, output; // region-independent prefixes
@@ -98,8 +98,11 @@ typedef struct dt_dev_pixelpipe_iop_t
   void *blendop_data;              // to be used by the module to store blendop per pipe piece
   gboolean enabled; // used to disable parts of the pipe for export, independent on module itself.
 
-  dt_dev_request_flags_t request_histogram;              // (bitwise) set if you want an histogram captured
-  dt_dev_histogram_collection_params_t histogram_params; // set histogram generation params
+  dt_dev_histogram_domain_t histogram_domain;
+  dt_iop_colorspace_type_t histogram_cst;
+  gboolean histogram_middle_grey;
+  uint32_t histogram_bins;
+  dt_hash_t histogram_hash;
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel

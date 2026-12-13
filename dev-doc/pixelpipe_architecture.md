@@ -123,11 +123,11 @@ calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
 even when a cache hit skips exposure's pixel processing.
 
-Module pickers and expanded histograms sample intermediate buffers during
-processing. The plan marks the suffix starting at the earliest requested
-observation. A cache hit there would skip the producer, so those outputs
-use scratch storage. The prefix remains reusable. Sampling coordinates
-belong to the observation and no longer enter the image hash. The
+Module pickers and preview histograms can [read retained
+values](computation.md#reading-retained-values) before execution. Only
+a missing measurement forces the pipe to evaluate its producer. A
+picker that requests the operation's output needs its value before
+blending. Sampling coordinates belong to the observation. The
 [frame handoff](computation.md#render-completion) determines whether
 those results reach the GUI.
 

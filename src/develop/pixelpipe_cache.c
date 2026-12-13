@@ -109,24 +109,31 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
   }
 }
 
+static int _find(const dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size)
+{
+  if(pipe->mask_display || pipe->nocache || hash == DT_INVALID_HASH) return -1;
+  const dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
+    if(!cache->pending[k] && cache->size[k] == size && cache->hash[k] == hash)
+      return k;
+  return -1;
+}
+
+void *dt_dev_pixelpipe_cache_peek(const dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
+                                 const size_t size, dt_iop_buffer_dsc_t *format)
+{
+  const int k = _find(pipe, hash, size);
+  if(k < 0) return NULL;
+  *format = pipe->cache.dsc[k];
+  return pipe->cache.data[k];
+}
+
 gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
                                           const dt_hash_t hash,
                                           const size_t size)
 {
-  if(pipe->mask_display
-     || pipe->nocache
-     || (hash == DT_INVALID_HASH))
-    return FALSE;
-
-  dt_dev_pixelpipe_cache_t *cache = &pipe->cache;
-  cache->tests++;
-  // search for hash in cache and make the sizes are identical
-  for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
-  {
-    if(!cache->pending[k] && cache->size[k] == size && cache->hash[k] == hash)
-      return TRUE;
-  }
-  return FALSE;
+  pipe->cache.tests++;
+  return _find(pipe, hash, size) >= 0;
 }
 
 // While looking for the oldest cacheline we always ignore the first two lines as they are used
@@ -180,49 +187,6 @@ static int _get_cacheline(dt_dev_pixelpipe_t *pipe)
   return cache->lastline;
 }
 
-// return TRUE in case of a hit
-static gboolean _get_by_hash(dt_dev_pixelpipe_t *pipe,
-                             const dt_iop_module_t *module,
-                             const dt_hash_t hash,
-                             const size_t size,
-                             void **data,
-                             dt_iop_buffer_dsc_t **dsc)
-{
-  dt_dev_pixelpipe_cache_t *cache = &pipe->cache;
-  for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
-  {
-    if(!cache->pending[k] && cache->hash[k] == hash)
-    {
-      if(cache->size[k] != size)
-      {
-        /* We check for situation with a hash identity but buffer sizes don't match.
-           This could happen because of "hash overlaps" or other situations where the hash
-           doesn't reflect the complete status.
-           Anyway this has to be accepted as a dt bug so we always report
-        */
-        cache->hash[k] = DT_INVALID_HASH;
-        dt_print_pipe(DT_DEBUG_ALWAYS, "CACHELINE_SIZE ERROR",
-          pipe, module, DT_DEVICE_NONE, NULL, NULL);
-      }
-      else if(pipe->mask_display)
-      {
-        // this should not happen but we make sure
-        cache->hash[k] = DT_INVALID_HASH;
-      }
-      else
-      {
-        cache->hits++;
-        *data = cache->data[k];
-        *dsc = &cache->dsc[k];
-        // in case of a hit it's always good to further keep the cacheline as important
-        cache->used[k] = -cache->entries;
-        return TRUE;
-      }
-    }
-  }
-  return FALSE;
-}
-
 gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
                                     const dt_hash_t hash,
                                     const size_t size,
@@ -236,11 +200,13 @@ gboolean dt_dev_pixelpipe_cache_get(dt_dev_pixelpipe_t *pipe,
   for(int k = 0; k < cache->entries; k++)
     cache->used[k]++; // age all entries
 
-  // cache keeps history and we have a cache hit, so no new buffer
-  if(cache->entries > DT_PIPECACHE_MIN && !pipe->nocache
-     && (hash != DT_INVALID_HASH)
-     && _get_by_hash(pipe, module, hash, size, data, dsc))
+  const int hit = _find(pipe, hash, size);
+  if(hit >= 0)
   {
+    cache->hits++;
+    *data = cache->data[hit];
+    *dsc = &cache->dsc[hit];
+    cache->used[hit] = -cache->entries;
     const dt_iop_buffer_dsc_t *cdsc = *dsc;
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "cache HIT",
           pipe, module, DT_DEVICE_NONE, NULL, NULL,
@@ -331,6 +297,8 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_cache_flush(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_cache_invalidate_later(pipe, 0, "flush: ");
+  for(GList *n = pipe->nodes; n; n = n->next)
+    ((dt_dev_pixelpipe_iop_t *)n->data)->histogram_hash = DT_INVALID_HASH;
 }
 
 void dt_dev_pixelpipe_important_cacheline(const dt_dev_pixelpipe_t *pipe,

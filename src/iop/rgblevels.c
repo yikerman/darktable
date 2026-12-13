@@ -839,12 +839,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_rgblevels_data_t *d = piece->data;
   dt_iop_rgblevels_params_t *p = (dt_iop_rgblevels_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
-
-  piece->request_histogram |= DT_REQUEST_EXPANDED;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 
   memcpy(&(d->params), p, sizeof(dt_iop_rgblevels_params_t));
 
@@ -909,8 +904,6 @@ void gui_reset(dt_iop_module_t *self)
 void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
-
-  self->request_histogram |= (DT_REQUEST_ON | DT_REQUEST_EXPANDED);
 
   dt_iop_rgblevels_params_t *d = self->default_params;
 

@@ -59,14 +59,12 @@ typedef enum dt_dev_pixelpipe_type_t
   DT_DEV_PIXELPIPE_BASIC = DT_DEV_PIXELPIPE_FULL | DT_DEV_PIXELPIPE_PREVIEW
 } dt_dev_pixelpipe_type_t;
 
-/** when to collect histogram */
-typedef enum dt_dev_request_flags_t
+typedef enum dt_dev_histogram_domain_t
 {
-  DT_REQUEST_NONE = 0,
-  DT_REQUEST_ON = 1 << 0,
-  DT_REQUEST_ONLY_IN_GUI = 1 << 1,
-  DT_REQUEST_EXPANDED = 1 << 2 //
-} dt_dev_request_flags_t;
+  DT_DEV_HISTOGRAM_NONE,
+  DT_DEV_HISTOGRAM_PREVIEW, // whole preview, delivered to GTK
+  DT_DEV_HISTOGRAM_PROCESS  // working input to the operation itself
+} dt_dev_histogram_domain_t;
 
 typedef enum dt_dev_pixelpipe_display_mask_t
 {
