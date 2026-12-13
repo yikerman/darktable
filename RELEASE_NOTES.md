@@ -725,6 +725,10 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed live color samples and scopes showing stale measurements when
+  you move, lock or remove a sample while the preview is rendering.
+  A histogram restricted to a point now counts the selected pixel.
+
 - Fixed an outdated preview replacing the current image or updating
   module histograms during a rapid edit. Moving a color picker now
   discards pending measurements from its previous position.
