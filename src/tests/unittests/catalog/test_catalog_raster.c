@@ -215,8 +215,31 @@ static void _flexi(void **state)
   dev.forms = g_list_append(dev.forms, raster);
   dev.forms = g_list_append(dev.forms, group);
   group->points = g_list_append(NULL, dt_masks_marker_new(dev.forms, group, 0));
-  dt_masks_group_add_form(group, raster)->opacity = 1.f;
-  _sequence(*state, group->formid);
+  dt_masks_point_group_t *const link = dt_masks_group_add_form(group, raster);
+  link->opacity = 1.f;
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _sequence(pipe, group->formid);
+
+  // another instance can edit the link without recommitting this module
+  _commit(pipe, .5f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  const dt_hash_t original = sink->plan.output;
+  const dt_hash_t operation = sink->plan.operation;
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
+  link->opacity = .25f;
+  assert_null(_process(pipe));
+  const dt_hash_t edited = sink->plan.output;
+  assert_int_not_equal(edited, original);
+  assert_int_equal(sink->plan.operation, operation);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .1484375f, 1e-6f);
+  _commit(pipe, .5f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_int_equal(sink->plan.output, edited);
+  link->opacity = 1.f;
+  assert_null(_process(pipe));
+  assert_int_equal(sink->plan.output, original);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
 }
 
 static void _pan(void **state)
