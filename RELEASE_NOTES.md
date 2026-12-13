@@ -890,7 +890,8 @@ changes (where available).
 - Fixed crash when navigating images in the darkroom with an
   image pinned in the 2nd window.
 
-- Fixed darkroom watermark issues related to tag & metadata changes.
+- Watermarks now pick up changes to SVG and PNG files on the next render.
+  Changing tags or metadata keeps earlier processing steps cached.
 
 - Fixed refinements to forwarded raster masks being ignored along
   the OpenCL path.
