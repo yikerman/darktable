@@ -233,6 +233,37 @@ static void _publication(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
 }
 
+static void _idle_budget(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const dt_sys_resources_t saved = darktable.dtresources;
+  int memory[4] = { 4096 };
+  darktable.dtresources = (dt_sys_resources_t){ .refresource = memory, .level = -1 };
+  for(int entries = 6; entries >= DT_PIPECACHE_MIN; entries -= 2)
+  {
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 0, 8));
+    dt_dev_pixelpipe_cache_begin(pipe);
+    for(int k = 1; k <= 4; k++)
+    {
+      void *data;
+      assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, k, 64, &data, TRUE));
+    }
+    pipe->bcache_data = dt_alloc_aligned(64);
+    pipe->bcache_size = 64;
+    pipe->bcache_hash = 1;
+    dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+    assert_true(pipe->cache.allmem > 0);
+    // the last input, important results and blend storage are all idle
+    dt_dev_pixelpipe_cache_checkmem(pipe, TRUE);
+    assert_int_equal(pipe->cache.allmem, 0);
+    assert_null(pipe->bcache_data);
+    assert_int_equal(pipe->bcache_size, 0);
+    assert_int_equal(pipe->bcache_hash, DT_INVALID_HASH);
+  }
+  darktable.dtresources = saved;
+}
+
 static void _pending_refresh(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -335,6 +366,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_compensation, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_idle_budget, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_pending_refresh, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_coverage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)

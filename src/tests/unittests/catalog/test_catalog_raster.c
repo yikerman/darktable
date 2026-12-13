@@ -278,18 +278,28 @@ static void _eviction(void **state)
   assert_int_equal(src->raster_bytes, 16 * 8 * sizeof(float));
   assert_true(pipe->mask_cache_size >= src->raster_bytes);
 
-  // keep the cached image but force retirement of the producer's plane
-  pipe->cache.mem_fraction = SIZE_MAX;
-  assert_null(_process(pipe));
-  assert_int_equal(src->raster_bytes, 0);
+  // the producer's plane can be missing even with a complete image
+  dt_iop_piece_clear_raster(src, NULL);
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
-  pipe->cache.mem_fraction = 8;
   assert_true(dt_dev_pixelpipe_cache_available(pipe, pipe->backbuf_hash, 8 * 8 * 4 * sizeof(float)));
   assert_null(_process(pipe));
   assert_true(src->plan.rebuild);
   _check(pipe, 0, .75f, 2.f);
   assert_null(_process(pipe));
   assert_false(src->plan.rebuild);
+  _check(pipe, 0, .75f, 2.f);
+
+  // a zero budget can drop both results once the frame owns its pixels
+  float frame[8 * 8 * 4];
+  memcpy(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
+  pipe->cache.mem_fraction = SIZE_MAX;
+  assert_null(_process(pipe));
+  assert_int_equal(src->raster_bytes, 0);
+  assert_int_equal(g_hash_table_size(src->raster_masks), 0);
+  assert_int_equal(pipe->cache.allmem, 0);
+  assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
+  pipe->cache.mem_fraction = 8;
+  assert_null(_process(pipe));
   _check(pipe, 0, .75f, 2.f);
 }
 

@@ -32,6 +32,30 @@ typedef struct dt_dev_pixelpipe_cacheline_t
   gboolean pending;
 } dt_dev_pixelpipe_cacheline_t;
 
+static inline size_t _get_pipe_cache_mem(const dt_dev_pixelpipe_t *pipe)
+{
+  return  pipe->cache.allmem
+        + pipe->scharr.size
+        + pipe->bcache_size
+        + pipe->mask_distort_buf_size[0]
+        + pipe->mask_distort_buf_size[1]
+        + pipe->mask_cache_size;
+}
+
+static size_t _cache_limit(const dt_dev_pixelpipe_t *pipe)
+{
+  const size_t fraction = pipe->cache.mem_fraction;
+  return fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
+}
+
+static void _free_blend_cache(dt_dev_pixelpipe_t *pipe)
+{
+  dt_free_align(pipe->bcache_data);
+  pipe->bcache_data = NULL;
+  pipe->bcache_size = 0;
+  pipe->bcache_hash = DT_INVALID_HASH;
+}
+
 gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
                                      const int entries,
                                      const size_t size,
@@ -57,6 +81,7 @@ gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
     line->size = size;
     cache->allmem += size;
   }
+  cache->max_allmem = cache->allmem;
   return TRUE;
 }
 
@@ -75,6 +100,7 @@ void dt_dev_pixelpipe_cache_cleanup(dt_dev_pixelpipe_t *pipe)
   for(int k = 0; k < cache->entries; k++)
     dt_free_align(cache->lines[k].data);
   dt_free_align(cache->lines);
+  _free_blend_cache(pipe);
   *cache = (dt_dev_pixelpipe_cache_t){ 0 };
 }
 
@@ -117,6 +143,10 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
     if(!success) cache->lines[k].hash = DT_INVALID_HASH;
     cache->lines[k].pending = FALSE;
   }
+
+  // a screen frame owns its pixels, while export still borrows the final buffer
+  if(dt_pipe_is_screen(pipe) && _get_pipe_cache_mem(pipe) > _cache_limit(pipe))
+    dt_dev_pixelpipe_cache_checkmem(pipe, FALSE);
 }
 
 static int _find(const dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size)
@@ -151,12 +181,13 @@ gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
 static int _get_oldest_cacheline(dt_dev_pixelpipe_cache_t *cache,
                                  const dt_dev_pixelpipe_cache_test_t mode)
 {
-  // we never want the latest used cacheline! It was <= 0 and the weight has increased just now
-  int age = 1;
+  // between attempts the last input and important results can be freed
+  const gboolean idle = mode == DT_CACHETEST_USED;
+  int age = idle ? INT_MIN : 1;
   int id = 0;
   for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
   {
-    gboolean older = (cache->lines[k].used > age) && (k != cache->lastline);
+    gboolean older = cache->lines[k].used > age && (idle || k != cache->lastline);
     if(older)
     {
       if(mode == DT_CACHETEST_USED)         older = cache->lines[k].data != NULL;
@@ -214,6 +245,7 @@ static gboolean _resize(dt_dev_pixelpipe_cache_t *cache, dt_dev_pixelpipe_cachel
   line->data = dt_alloc_aligned(size);
   line->size = line->data ? size : 0;
   cache->allmem += line->size;
+  cache->max_allmem = MAX(cache->max_allmem, cache->allmem);
   return line->data != NULL;
 }
 
@@ -476,14 +508,17 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
 {
   dt_dev_pixelpipe_cache_t *cache = &pipe->cache;
 
-  cache->max_allmem = MAX(cache->max_allmem, cache->allmem);
-  // we have pixelpipes like export & thumbnail that just use
-  // alternating buffers so no cleanup
-  if(cache->entries <= DT_PIPECACHE_MIN) return;
-
-  // swap slots can hold a prior viewport as large as the window
+  if(!dt_pipe_is_screen(pipe)) return;
+  size_t limit = _cache_limit(pipe);
   if(trim)
-    for(int k = 0; k < DT_PIPECACHE_MIN; k++)
+  {
+    limit = dt_get_available_mem() < 6000 * DT_MEGA ? 0 : limit / 4;
+    _free_blend_cache(pipe);
+  }
+
+  // reclaim idle working storage before dropping expensive results
+  for(int k = 0; k < MIN(cache->entries, DT_PIPECACHE_MIN); k++)
+    if(trim || _get_pipe_cache_mem(pipe) > limit)
       _free_cacheline(cache, k);
 
   // We always free cachelines marked as not valid
@@ -500,13 +535,7 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
     }
   }
 
-  size_t trim_limit = cache->mem_fraction == 0 ? 0 : dt_get_available_mem() / cache->mem_fraction;
-  const gboolean lowmem = dt_get_available_mem() < DT_MEGA * 6000;
-  if(lowmem && trim) trim_limit = 0;
-  if(trim) trim_limit /= 4;
-
-  const size_t masks = pipe->mask_cache_size + pipe->mask_distort_buf_size[0] + pipe->mask_distort_buf_size[1];
-  while(cache->mem_fraction && trim_limit < cache->allmem + masks)
+  while(_get_pipe_cache_mem(pipe) > limit)
   {
     const int k = _get_oldest_cacheline(cache, DT_CACHETEST_USED);
     if(k == 0) break;
@@ -515,13 +544,15 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
     free_cnt++;
   }
 
+  if(_get_pipe_cache_mem(pipe) > limit)
+    _free_blend_cache(pipe);
+
   if(free_cnt + free_invalid_cnt)
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, trim ? "pipe cache trim" : "pipe cache check",
       pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
-      "%sFreed lines invalid=%i used=%i. Freed mem invalid %zuMB used %zuMB. Now %zuMB limit=%zuMB max=%zuMB",
-      lowmem & trim ? "lowmem" : "",
-      free_invalid_cnt, free_cnt, freed_invalid/DT_MEGA, freed / DT_MEGA,
-      cache->allmem / DT_MEGA, trim_limit / DT_MEGA, cache->max_allmem / DT_MEGA);
+      "freed %i lines (%zu MB), invalid %i (%zu MB), now %zu MB, limit %zu MB",
+      free_cnt, freed / DT_MEGA, free_invalid_cnt, freed_invalid / DT_MEGA,
+      _get_pipe_cache_mem(pipe) / DT_MEGA, limit / DT_MEGA);
 }
 
 void dt_dev_pixelpipe_cache_report(dt_dev_pixelpipe_t *pipe)
