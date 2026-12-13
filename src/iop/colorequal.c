@@ -1042,8 +1042,7 @@ void process(dt_iop_module_t *self,
 
   // STEP 0: prepare the RGB <-> XYZ D65 matrices
   // see colorbalancergb.c process() for the details, it's exactly the same
-  const struct dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL) return; // no point
 
   dt_colormatrix_t input_matrix;
@@ -1572,8 +1571,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_colorequal_global_data_t *const gd = (dt_iop_colorequal_global_data_t *)self->global_data;
 
   // Get working color profile
-  const struct dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(piece->colors != 4 || work_profile == NULL)
     return DT_OPENCL_PROCESS_CL;
 

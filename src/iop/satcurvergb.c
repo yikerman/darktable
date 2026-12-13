@@ -769,7 +769,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_iop_satcurve_data_t *d = piece->data;
   dt_iop_satcurve_gui_data_t *g = self->gui_data;
 
-  const dt_iop_order_iccprofile_info_t *work_profile = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *work_profile = piece->plan.profile;
   if(!work_profile || piece->colors != 4)
   {
     dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
@@ -1065,8 +1065,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   if(piece->colors != 4)
     return err;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-      dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL)
     return err;
 

@@ -2367,8 +2367,7 @@ void process(dt_iop_module_t *self,
 {
   dt_iop_channelmixer_rbg_data_t *data = piece->data;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   const dt_iop_order_iccprofile_info_t *const input_profile =
     dt_ioppr_get_pipe_input_profile_info(pipe);
   dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
@@ -2521,8 +2520,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_channelmixer_rgb_global_data_t *const gd = self->global_data;
 
   const dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
 
   dt_aligned_pixel_t illuminant;
   _get_pipe_illuminant(self, pipe, d, illuminant);

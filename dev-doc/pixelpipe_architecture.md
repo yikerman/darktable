@@ -164,6 +164,15 @@ Choose the dependency's owner according to its lifetime.
   actual output profile. AgX and sigmoid include the mastering peak when following
   the output. The [delivery tests](../src/tests/unittests/catalog/test_catalog_delivery.c)
   cover edits during a render, a fixed export override and a changing peak.
+- **Read RGB profiles from the plan.** The ordered walk sets `piece->plan.profile`
+  to the profile at that instance. `piece->plan.work_profile` is available between
+  colorin and colorout. Legacy RGB operations and display-space masks use fixed
+  coefficients outside that interval. A picker or a scene-space mask uses the
+  current profile. Changing the live order or editing colorin cannot change a
+  render already in progress.
+- **Commit display controls with the pipe.** The clipping indicators resolve
+  their thresholds and marker colors before lookup. Both backends consume
+  those values. Changing the solid RAW marker color leaves CFA mode unchanged.
 - **Resolve external resources before lookup.** The
   [rasterfile example](computation.md#external-raster-inputs) holds a
   reference to exactly the pixels covered by its content hash.

@@ -669,8 +669,7 @@ int process_cl_fusion(dt_iop_module_t *self,
 {
   dt_iop_basecurve_data_t *d = piece->data;
   dt_iop_basecurve_global_data_t *gd = self->global_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_iop_work_profile_info(piece->module, piece->module->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
 
@@ -897,8 +896,7 @@ int process_cl_lut(dt_iop_module_t *self,
 {
   dt_iop_basecurve_data_t *d = piece->data;
   dt_iop_basecurve_global_data_t *gd = self->global_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_iop_work_profile_info(piece->module, piece->module->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   cl_mem dev_m = NULL;
   cl_mem dev_coeffs = NULL;
@@ -1191,8 +1189,7 @@ void process_fusion(dt_iop_module_t *self,
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
   dt_iop_basecurve_data_t *const d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile
-    = dt_ioppr_get_iop_work_profile_info(piece->module, piece->module->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   // allocate temporary buffer for wavelet transform + blending
   const int wd = roi_in->width, ht = roi_in->height;
@@ -1366,7 +1363,7 @@ void process_lut(dt_iop_module_t *self,
   //however the for loops only handled RGBA - FIXME, determine what possible data formats and channel
   //configurations we might encounter here and handle those too
   dt_iop_basecurve_data_t *const d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_iop_work_profile_info(piece->module, piece->module->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   const int wd = roi_in->width, ht = roi_in->height;
 
