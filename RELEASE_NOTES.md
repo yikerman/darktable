@@ -731,6 +731,14 @@ changes (where available).
 
 ## Bug Fixes
 
+- Fixed highlight reconstruction changing colors while panning on
+  linear raws. The inpaint opposed method now detects clipped pixels
+  at the edges of the sensor. Canceling a render can no longer cause
+  it to switch itself off on a later edit.
+
+- Fixed highlight reconstruction using a different clipping threshold
+  for its raster mask on OpenCL than on the CPU.
+
 - Fixed stale colors after changing the working profile or the output
   profile used by AgX. Color balance RGB, color equalizer and saturation
   curve now use the new gamut on the first render after a change.
