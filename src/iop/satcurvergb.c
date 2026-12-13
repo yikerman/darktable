@@ -20,7 +20,7 @@
 #include "bauhaus/bauhaus.h"
 #include "common/chromatic_adaptation.h"
 #include "common/color_picker.h"
-#include "common/darktable_ucs_22_helpers.h"
+#include "common/gamut_mapping.h"
 #include "common/dtpthread.h"
 #include "common/gdk_event_utils.h"
 #include "common/guided_filter.h"
@@ -105,9 +105,7 @@ typedef struct dt_iop_satcurve_data_t
 {
   dt_iop_satcurve_formula_t formula;
   dt_iop_satcurve_channel_data_t channel[DT_IOP_SATCURVE_CHANNELS];
-  float *gamut_lut;
-  gboolean lut_inited;
-  const struct dt_iop_order_iccprofile_info_t *work_profile;
+  float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
 
   gboolean use_guided_filter;
   float gf_radius;
@@ -150,6 +148,8 @@ typedef struct dt_iop_satcurve_gui_data_t
   float histogram_max;
   dt_pthread_mutex_t histogram_lock;
 
+  dt_hash_t gamut_hash;
+  float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
   gboolean picker_valid;
   float picked_s;
   float picked_s_min;
@@ -1103,7 +1103,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
 
   input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  gamut_lut_cl = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_lut);
+  gamut_lut_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_lut), (void *)d->gamut_lut);
 
   if(input_matrix_cl == NULL || gamut_lut_cl == NULL)
   {
@@ -1297,9 +1297,6 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
     d->channel[ch].curve_num_nodes = 0;
   }
 
-  d->gamut_lut = dt_alloc_align_float(LUT_ELEM);
-  d->lut_inited = FALSE;
-  d->work_profile = NULL;
   piece->data = d;
 }
 
@@ -1316,21 +1313,16 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
     dt_free_align(d->channel[ch].lut);
   }
 
-  dt_free_align(d->gamut_lut);
   dt_free_align(d);
   piece->data = NULL;
 }
 
-static void build_jzazbz_gamut_lut(dt_iop_satcurve_data_t *d,
-                                   const dt_iop_order_iccprofile_info_t *work_profile)
+static void _build_jzazbz(dt_colormatrix_t inputmatrix, float *lut)
 {
-  dt_colormatrix_t inputmatrix = {{0.0f}};
-  dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-
   dt_colormatrix_t inputmatrix_trans;
   dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
 
-  float *sampler = dt_calloc_align_float(LUT_ELEM);
+  float sampler[LUT_ELEM] DT_ALIGNED_ARRAY = { 0.f };
 
   DT_OMP_FOR(reduction(max : sampler[:LUT_ELEM]) collapse(3))
   for(int r = 0; r < DT_IOP_SATCURVE_GAMUT_STEPS; r++)
@@ -1353,29 +1345,18 @@ static void build_jzazbz_gamut_lut(dt_iop_satcurve_data_t *d,
         sampler[index] = MAX(sampler[index], sat);
       }
 
-  for(size_t i = 2; i < LUT_ELEM - 2; i++)
-    d->gamut_lut[i] = (sampler[i - 2] + sampler[i - 1] + sampler[i] + sampler[i + 1] + sampler[i + 2]) / 5.f;
-  d->gamut_lut[0] = (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2]) / 5.f;
-  d->gamut_lut[1] = (sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2] + sampler[3]) / 5.f;
-  d->gamut_lut[LUT_ELEM - 2] = (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0]) / 5.f;
-  d->gamut_lut[LUT_ELEM - 1] = (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1]) / 5.f;
-
-  dt_free_align(sampler);
+  dt_gamut_smooth(sampler, lut);
 }
 
-static void build_gamut_lut(dt_iop_satcurve_data_t *d,
-                            const dt_iop_order_iccprofile_info_t *work_profile)
+static dt_gamut_builder_t _gamut_builder(const dt_iop_satcurve_formula_t formula)
 {
-  if(d->formula == DT_IOP_SATCURVE_DTUCS)
-  {
-    dt_colormatrix_t inputmatrix = {{0.0f}};
-    dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-    dt_UCS_22_build_gamut_LUT(inputmatrix, d->gamut_lut);
-  }
-  else
-  {
-    build_jzazbz_gamut_lut(d, work_profile);
-  }
+  return formula == DT_IOP_SATCURVE_DTUCS ? dt_UCS_22_build_gamut_LUT : _build_jzazbz;
+}
+
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_satcurve_data_t *const d = piece->data;
+  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, _gamut_builder(d->formula), d->gamut_lut);
 }
 
 // Synchronizes a dt_draw_curve_t (identified by its curve/curve_type/
@@ -1426,11 +1407,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_satcurve_data_t *d = piece->data;
   const dt_iop_satcurve_params_t *p = (const dt_iop_satcurve_params_t *)p1;
 
-  if(d->formula != p->formula)
-  {
-    d->formula = p->formula;
-    d->lut_inited = FALSE;
-  }
+  piece->resolve = _resolve_gamut;
+  d->formula = p->formula;
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
     sync_channel_curve(&d->channel[ch], &p->channel[ch]);
@@ -1442,15 +1420,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->gf_protect_to = p->gf_protect_to;
   d->noise_protection = p->noise_protection;
 
-  const dt_iop_order_iccprofile_info_t *work_profile =
-      dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-
-  if(work_profile && (!d->lut_inited || work_profile != d->work_profile))
-  {
-    build_gamut_lut(d, work_profile);
-    d->work_profile = work_profile;
-    d->lut_inited = TRUE;
-  }
 #ifdef HAVE_OPENCL
   // As the OpenCL code uses atomic_inc() we must not use OpenCL in that case
   piece->process_cl_ready = piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid);
@@ -1877,34 +1846,6 @@ static void area_motion_notify(GtkEventControllerMotion *controller, gdouble x, 
   }
 }
 
-static const float *_get_gamut_lut_for_picker(dt_iop_module_t *self)
-{
-  static float unity_gamut_lut[LUT_ELEM];
-  static gboolean unity_inited = FALSE;
-
-  if(!unity_inited)
-  {
-    for(int i = 0; i < LUT_ELEM; i++)
-      unity_gamut_lut[i] = 1.f;
-    unity_inited = TRUE;
-  }
-
-  for(GList *nodes = self->dev->full.pipe ? self->dev->full.pipe->nodes : NULL;
-       nodes;
-       nodes = g_list_next(nodes))
-  {
-    dt_dev_pixelpipe_iop_t *piece = nodes->data;
-    if(piece->module == self && piece->data)
-    {
-      const dt_iop_satcurve_data_t *d = piece->data;
-      if(d->lut_inited && d->gamut_lut)
-        return d->gamut_lut;
-    }
-  }
-
-  return unity_gamut_lut;
-}
-
 void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpipe_t *pipe)
 {
   dt_iop_satcurve_gui_data_t *g = self->gui_data;
@@ -1921,7 +1862,6 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpi
   dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
   dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
 
-  const float *const gamut_lut = _get_gamut_lut_for_picker(self);
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
   const dt_aligned_pixel_t mean_rgb = {self->picked_color[0], self->picked_color[1], self->picked_color[2], 0.f};
@@ -1929,6 +1869,8 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpi
   const dt_aligned_pixel_t max_rgb = {self->picked_color_max[0], self->picked_color_max[1], self->picked_color_max[2], 0.f};
 
   const dt_iop_satcurve_formula_t formula = ((const dt_iop_satcurve_params_t *)self->params)->formula;
+  dt_gamut_resolve(&g->gamut_hash, work_profile, _gamut_builder(formula), g->gamut_lut);
+  const float *const gamut_lut = g->gamut_lut;
 
   g->picked_s = pixel_s_in_norm(formula, mean_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
   g->picked_s_min = pixel_s_in_norm(formula, min_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);

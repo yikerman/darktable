@@ -18,8 +18,44 @@
 
 #pragma once
 
+#include "common/darktable_ucs_22_helpers.h"
 #include "common/dttypes.h"
 #include "common/iop_profile.h"
+
+
+typedef void (*dt_gamut_builder_t)(dt_colormatrix_t matrix, float *lut);
+
+// only the matrix and the saturation formula determine this table. The
+// builder identifies the formula locally and never enters a history hash
+static inline void dt_gamut_resolve(dt_hash_t *key,
+                                    const dt_iop_order_iccprofile_info_t *profile,
+                                    dt_gamut_builder_t build, float *lut)
+{
+  if(!profile) return;
+  dt_hash_t hash = dt_hash(DT_INITHASH, &build, sizeof(build));
+  for(int i = 0; i < 3; i++)
+    hash = dt_hash(hash, profile->matrix_in[i], 3 * sizeof(float));
+  if(hash != DT_INVALID_HASH && *key == hash) return;
+
+  dt_colormatrix_t matrix = { { 0.f } };
+  dt_colormatrix_mul(matrix, XYZ_D50_to_D65_CAT16, profile->matrix_in);
+  build(matrix, lut);
+  *key = hash;
+}
+
+// circular five-tap box filter on the sampled hues
+static inline void dt_gamut_smooth(const float *const sampler, float *const lut)
+{
+  for(int i = 2; i < LUT_ELEM - 2; i++)
+    lut[i] = (sampler[i - 2] + sampler[i - 1] + sampler[i] + sampler[i + 1] + sampler[i + 2]) / 5.f;
+
+  lut[0] = (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2]) / 5.f;
+  lut[1] = (sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2] + sampler[3]) / 5.f;
+  lut[LUT_ELEM - 1] = (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1]
+                       + sampler[0] + sampler[1]) / 5.f;
+  lut[LUT_ELEM - 2] = (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2]
+                       + sampler[LUT_ELEM - 1] + sampler[0]) / 5.f;
+}
 
 
 // Pipeline and ICC luminance is CIE Y 1931

@@ -21,7 +21,6 @@
 #include "common/exif.h"
 #include "common/dttypes.h"
 #include "common/chromatic_adaptation.h"
-#include "common/darktable_ucs_22_helpers.h"
 #include "common/gamut_mapping.h"
 #include "common/opencl.h"
 #include "develop/blend.h"
@@ -149,13 +148,11 @@ typedef struct dt_iop_colorbalancergb_data_t
   float hue_angle;
   float shadows_weight, highlights_weight, midtones_weight, mask_grey_fulcrum;
   float white_fulcrum, grey_fulcrum;
-  float *gamut_LUT;
+  float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
   float max_chroma;
   dt_aligned_pixel_t checker_color_1, checker_color_2;
   dt_iop_colorbalancrgb_saturation_t saturation_formula;
   size_t checker_size;
-  gboolean lut_inited;
-  struct dt_iop_order_iccprofile_info_t *work_profile;
 } dt_iop_colorbalancergb_data_t;
 
 typedef struct dt_iop_colorbalance_global_data_t
@@ -1027,7 +1024,7 @@ int process_cl(dt_iop_module_t *self,
 
   input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
   output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  gamut_LUT_cl = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_LUT);
+  gamut_LUT_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
 
   // Size of the checker
   gboolean mask_display = FALSE;
@@ -1177,93 +1174,60 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->mask_grey_fulcrum = powf(p->mask_grey_fulcrum, 0.4101205819200422f);
   }
 
-  if(p->saturation_formula != d->saturation_formula) d->lut_inited = FALSE;
   d->saturation_formula = p->saturation_formula;
+}
 
-  // Check if the RGB working profile has changed in pipe
-  // WARNING: this function is not triggered upon working profile change,
-  // so the gamut boundaries are wrong until we change some param in this module
-  dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-  if(work_profile == NULL) return;
-  if(work_profile != d->work_profile)
-  {
-    d->lut_inited = FALSE;
-    d->work_profile = work_profile;
-  }
+static void _build_jzazbz(dt_colormatrix_t input_matrix, float *lut)
+{
+  float sampler[LUT_ELEM] DT_ALIGNED_ARRAY = { 0.f };
+  DT_OMP_FOR(reduction(max: sampler[:LUT_ELEM]) collapse(3))
+  for(size_t r = 0; r < STEPS; r++)
+    for(size_t g = 0; g < STEPS; g++)
+      for(size_t b = 0; b < STEPS; b++)
+      {
+        const dt_aligned_pixel_t rgb = { (float)r / (float)(STEPS - 1), (float)g / (float)(STEPS - 1),
+                                        (float)b / (float)(STEPS - 1), 0.f };
+        dt_aligned_pixel_t XYZ = { 0.f };
+        float saturation = 0.f;
+        float hue = 0.f;
 
-  // find the maximum chroma allowed by the current working gamut in conjunction to hue
-  // this will be used to prevent users to mess up their images by pushing chroma out of gamut
-  if(!d->lut_inited)
-  {
-    // Premultiply both matrices to go from D50 pipeline RGB to D65 XYZ in a single matrix dot product
-    // instead of D50 pipeline to D50 XYZ (work_profile->matrix_in) and then D50 XYZ to D65 XYZ
-    dt_colormatrix_t input_matrix;
-    dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-    float *gamut_LUT = d->gamut_LUT;
-    // make RGB values vary between [0; 1] in working space, convert to Ych and get the max(c(h)))
-    if(p->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ)
-    {
-      float *const restrict sampler = dt_calloc_align_float(LUT_ELEM);
-      DT_OMP_FOR(reduction(max: sampler[:LUT_ELEM]) collapse(3))
-      for(size_t r = 0; r < STEPS; r++)
-        for(size_t g = 0; g < STEPS; g++)
-          for(size_t b = 0; b < STEPS; b++)
-          {
-            const dt_aligned_pixel_t rgb = { (float)r / (float)(STEPS - 1), (float)g / (float)(STEPS - 1),
-                                            (float)b / (float)(STEPS - 1), 0.f };
-            dt_aligned_pixel_t XYZ = { 0.f };
-            float saturation = 0.f;
-            float hue = 0.f;
+        dot_product(rgb, input_matrix, XYZ); // Go from D50 pipeline RGB to D65 XYZ in one step
 
-            dot_product(rgb, input_matrix, XYZ); // Go from D50 pipeline RGB to D65 XYZ in one step
+        dt_aligned_pixel_t Jab, Jch;
+        dt_XYZ_2_JzAzBz(XYZ, Jab);           // this one expects D65 XYZ
 
-            dt_aligned_pixel_t Jab, Jch;
-            dt_XYZ_2_JzAzBz(XYZ, Jab);           // this one expects D65 XYZ
+        Jch[0] = Jab[0];
+        Jch[1] = dt_fast_hypotf(Jab[2], Jab[1]);
+        Jch[2] = atan2f(Jab[2], Jab[1]);
 
-            Jch[0] = Jab[0];
-            Jch[1] = dt_fast_hypotf(Jab[2], Jab[1]);
-            Jch[2] = atan2f(Jab[2], Jab[1]);
+        saturation = (Jch[0] > 0.f) ? Jch[1] / Jch[0] : 0.f;
+        hue = Jch[2];
 
-            saturation = (Jch[0] > 0.f) ? Jch[1] / Jch[0] : 0.f;
-            hue = Jch[2];
+        int index = roundf((LUT_ELEM - 1) * (hue + M_PI_F) / DT_2PI_F);
+        index += (index < 0) ? LUT_ELEM : 0;
+        index -= (index >= LUT_ELEM) ? LUT_ELEM : 0;
+        sampler[index] = fmaxf(sampler[index], saturation);
+      }
 
-            int index = roundf((LUT_ELEM - 1) * (hue + M_PI_F) / DT_2PI_F);
-            index += (index < 0) ? LUT_ELEM : 0;
-            index -= (index >= LUT_ELEM) ? LUT_ELEM : 0;
-            sampler[index] = fmaxf(sampler[index], saturation);
-          }
+  dt_gamut_smooth(sampler, lut);
+}
 
-     // anti-aliasing on the LUT (simple 5-taps 1D box average)
-      for(size_t k = 2; k < LUT_ELEM - 2; k++)
-        d->gamut_LUT[k] = (sampler[k - 2] + sampler[k - 1] + sampler[k] + sampler[k + 1] + sampler[k + 2]) / 5.f;
-
-      // handle bounds
-      d->gamut_LUT[0] = (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2]) / 5.f;
-      d->gamut_LUT[1] = (sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2] + sampler[3]) / 5.f;
-      d->gamut_LUT[LUT_ELEM - 1] = (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1]) / 5.f;
-      d->gamut_LUT[LUT_ELEM - 2] = (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0]) / 5.f;
-      dt_free_align(sampler);
-    }
-    else if(p->saturation_formula == DT_COLORBALANCE_SATURATION_DTUCS)
-      dt_UCS_22_build_gamut_LUT(input_matrix, gamut_LUT);
-
-    d->lut_inited = TRUE;
-  }
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_colorbalancergb_data_t *const d = piece->data;
+  const dt_gamut_builder_t build = d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
+    ? _build_jzazbz : dt_UCS_22_build_gamut_LUT;
+  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, build, d->gamut_LUT);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_colorbalancergb_data_t);
-  dt_iop_colorbalancergb_data_t *d = piece->data;
-  d->gamut_LUT = dt_alloc_align_float(LUT_ELEM);
-  d->lut_inited = FALSE;
-  d->work_profile = NULL;
+  piece->resolve = _resolve_gamut;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_colorbalancergb_data_t *d = piece->data;
-  if(d->gamut_LUT) dt_free_align(d->gamut_LUT);
   dt_free_align(piece->data);
   piece->data = NULL;
 }

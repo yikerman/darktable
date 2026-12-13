@@ -57,7 +57,7 @@ static dt_iop_module_t *_add(const char *op, const int order)
   assert_false(dt_iop_load_module_by_so(m, dt_iop_get_module_so(op), &dev));
   m->enabled = TRUE;
   m->iop_order = order;
-  dev.iop = g_list_append(dev.iop, m);
+  dev.iop = g_list_insert_sorted(dev.iop, m, dt_sort_iop_by_order);
   return m;
 }
 
@@ -80,6 +80,9 @@ static int _setup(void **state)
   if(gpu) agx->process_cl = _count_cl;
 #endif
   for(int i = 0; i < 8 * 8 * 4; i++) input[i] = (i % 31 + 1) / 32.f;
+  input[0] = 1.65f;
+  input[1] = .003f;
+  input[2] = .005f;
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
   assert_true(dt_dev_pixelpipe_init_export(pipe, 8, 8, IMAGEIO_FLOAT, FALSE));
   dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
@@ -201,11 +204,7 @@ static void _mask_profile(void **state)
 #ifdef HAVE_OPENCL
   if(gpu) exposure->process_cl = _count_cl;
 #endif
-  // the input is already in the working space. Its red sample crosses
-  // the luminance ramp only when the committed primaries change
-  input[0] = 1.65f;
-  input[1] = .003f;
-  input[2] = .005f;
+  // the red sample crosses the luminance ramp when the committed primaries change
   dt_develop_blend_params_t blend;
   dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_DISPLAY);
   blend.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL;
@@ -239,6 +238,55 @@ static void _mask_profile(void **state)
   exposure->iop_order = order;
 }
 
+static void _create_disabled_nodes(dt_dev_pixelpipe_t *pipe)
+{
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  for(GList *it = pipe->nodes; it; it = it->next)
+    ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
+}
+
+static void _gamut_profile(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_iop_module_t *const balance = _add("colorbalancergb", 110);
+  dt_iop_module_t *const equalizer = _add("colorequal", 120);
+  dt_iop_module_t *const curve = _add("satcurvergb", 130);
+  *(float *)balance->get_p(balance->default_params, "saturation_global") = .6f;
+  *(float *)equalizer->get_p(equalizer->default_params, "sat_red") = 2.f;
+  *(gboolean *)equalizer->get_p(equalizer->default_params, "use_filter") = FALSE;
+  *(float *)curve->get_p(curve->default_params, "channel[0].curve[0].y") = .85f;
+  _create_disabled_nodes(pipe);
+
+  dt_iop_module_t *const modules[] = { balance, equalizer, curve };
+  for(int i = 0; i < G_N_ELEMENTS(modules); i++)
+  {
+    dt_iop_module_t *const m = modules[i];
+    dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, m);
+    piece->enabled = TRUE;
+#ifdef HAVE_OPENCL
+    if(gpu) m->process_cl = _count_cl;
+#endif
+    dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+    dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+    _render(pipe);
+    memcpy(reference, pipe->backbuf, sizeof(reference));
+
+    // replay may commit colorin after this module, or change only colorin
+    dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC709, "", INTENT_RELATIVE_COLORIMETRIC);
+    _render(pipe);
+    assert_memory_not_equal(pipe->backbuf, reference, sizeof(reference));
+    const dt_hash_t key = piece->plan.output;
+    memcpy(reference, pipe->backbuf, sizeof(reference));
+    dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+    _render(pipe);
+    assert_int_equal(piece->plan.output, key);
+    for(int k = 0; k < G_N_ELEMENTS(reference); k++)
+      assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
+    piece->enabled = FALSE;
+  }
+}
+
 static void _raw_clipping(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -248,9 +296,7 @@ static void _raw_clipping(void **state)
     .channels = 1, .cst = IOP_CS_RAW, .datatype = TYPE_UINT16, .filters = 0x94949494u,
     .rawprepare.raw_white_point = 16383
   };
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
-  for(GList *it = pipe->nodes; it; it = it->next)
-    ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
+  _create_disabled_nodes(pipe);
   dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
 
   // a zero threshold marks every sensor sample, even the masked borders
@@ -313,6 +359,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_override),
     cmocka_unit_test(_headroom),
     cmocka_unit_test(_mask_profile),
+    cmocka_unit_test(_gamut_profile),
     cmocka_unit_test(_raw_clipping)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
