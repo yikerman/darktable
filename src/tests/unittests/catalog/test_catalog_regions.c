@@ -75,7 +75,8 @@ static void _commit(dt_dev_pixelpipe_t *pipe, const float ev, const gboolean mas
     blend.opacity = 50.f;
   }
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, pipe->nodes->data);
-  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 32, 16, &pipe->processed_width, &pipe->processed_height);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, pipe->iwidth, pipe->iheight,
+                                  &pipe->processed_width, &pipe->processed_height);
 }
 
 static int _setup(void **state)
@@ -220,6 +221,41 @@ static void _incompatible(void **state)
   assert_int_equal(runs, before + 6);
 }
 
+static void _source_grid(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 0.f, FALSE);
+  const float row = _render(pipe, 0, 0, 16, 8, 1.f)[4 * 16];
+  // the same image id and rectangle now address a different source stride
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 16, 8, 2.f);
+  _commit(pipe, 0.f, FALSE);
+  const float smaller = _render(pipe, 0, 0, 16, 8, 1.f)[4 * 16];
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const float fresh = _render(pipe, 0, 0, 16, 8, 1.f)[4 * 16];
+  assert_true(row != fresh);
+  assert_float_equal(smaller, fresh, 0.f);
+  const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  assert_int_equal(piece->iwidth, 16);
+  assert_int_equal(piece->iheight, 8);
+  assert_float_equal(piece->iscale, 2.f, 0.f);
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
+}
+
+static void _source_format(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  dev.image_storage.buf_dsc.temperature.enabled = TRUE;
+  dev.image_storage.buf_dsc.temperature.coeffs[0] = 2.f;
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_true(pipe->dsc.temperature.enabled);
+  assert_float_equal(pipe->dsc.temperature.coeffs[0], 2.f, 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -229,7 +265,9 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_assembled),
     cmocka_unit_test(_undo),
     cmocka_unit_test(_refresh),
-    cmocka_unit_test(_incompatible)
+    cmocka_unit_test(_incompatible),
+    cmocka_unit_test(_source_grid),
+    cmocka_unit_test(_source_format)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);

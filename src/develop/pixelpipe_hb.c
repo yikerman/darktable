@@ -400,6 +400,33 @@ static void _source_format(const dt_dev_pixelpipe_t *pipe, dt_iop_buffer_dsc_t *
   }
 }
 
+static void _piece_input_grid(dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->iwidth = piece->pipe->iwidth;
+  piece->iheight = piece->pipe->iheight;
+  piece->iscale = piece->pipe->iscale;
+}
+
+// the same image and ROI can address different source rows. Hash the
+// normalized descriptor fields individually to exclude alignment padding
+static dt_hash_t _source_key(const dt_dev_pixelpipe_t *pipe)
+{
+  const dt_iop_buffer_dsc_t *const d = &pipe->dsc;
+  dt_hash_t hash = dt_hash(DT_INITHASH, &pipe->image.id, sizeof(pipe->image.id));
+  hash = dt_hash(hash, &pipe->iwidth, sizeof(pipe->iwidth));
+  hash = dt_hash(hash, &pipe->iheight, sizeof(pipe->iheight));
+  hash = dt_hash(hash, &pipe->iscale, sizeof(pipe->iscale));
+  hash = dt_hash(hash, &d->channels, sizeof(d->channels));
+  hash = dt_hash(hash, &d->datatype, sizeof(d->datatype));
+  hash = dt_hash(hash, &d->filters, sizeof(d->filters));
+  if(d->filters == 9) hash = dt_hash(hash, d->xtrans, sizeof(d->xtrans));
+  hash = dt_hash(hash, &d->rawprepare, sizeof(d->rawprepare));
+  hash = dt_hash(hash, &d->temperature.enabled, sizeof(d->temperature.enabled));
+  hash = dt_hash(hash, d->temperature.coeffs, sizeof(d->temperature.coeffs));
+  hash = dt_hash(hash, d->processed_maximum, sizeof(d->processed_maximum));
+  return dt_hash(hash, &d->cst, sizeof(d->cst));
+}
+
 void dt_dev_pixelpipe_set_input(dt_dev_pixelpipe_t *pipe,
                                 dt_develop_t *dev,
                                 float *input,
@@ -407,9 +434,14 @@ void dt_dev_pixelpipe_set_input(dt_dev_pixelpipe_t *pipe,
                                 const int height,
                                 const float iscale)
 {
-  pipe->iwidth = width;
-  pipe->iheight = height;
-  pipe->iscale = iscale;
+  if(pipe->iwidth != width || pipe->iheight != height || pipe->iscale != iscale)
+  {
+    pipe->iwidth = width;
+    pipe->iheight = height;
+    pipe->iscale = iscale;
+    for(GList *n = pipe->nodes; n; n = n->next)
+      _piece_input_grid(n->data);
+  }
   pipe->input = input;
   pipe->image = dev->image_storage;
   _source_format(pipe, &pipe->dsc);
@@ -558,11 +590,9 @@ void dt_dev_pixelpipe_create_nodes(dt_dev_pixelpipe_t *pipe,
     piece->histogram_stats.bins_count = 0;
     piece->histogram_stats.pixels = 0;
     piece->colors = module->default_colorspace(module, pipe, NULL) == IOP_CS_RAW ? 1 : 4;
-    piece->iscale = pipe->iscale;
-    piece->iwidth = pipe->iwidth;
-    piece->iheight = pipe->iheight;
     piece->module = module;
     piece->pipe = pipe;
+    _piece_input_grid(piece);
     piece->data = NULL;
     piece->hash = DT_INVALID_HASH;
     piece->process_cl_ready = FALSE;
@@ -2117,7 +2147,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
   pipe->plan_device = pipe->devid;
   dt_dev_pixelpipe_iop_t *last = NULL;
   _source_format(pipe, &pipe->dsc);
-  dt_hash_t hash = dt_hash(DT_INITHASH, &pipe->image.id, sizeof(pipe->image.id));
+  dt_hash_t hash = _source_key(pipe);
   hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
   hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
   hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));

@@ -88,8 +88,12 @@ input hash identifies the preceding result. The output hash includes this
 piece. A skipped piece passes its input through unchanged. The
 [analysis domain](computation.md#whole-image-analysis) becomes part of
 the prefix at the first operation that consumes it. The source hash
-includes the image id, input, working, output and export profile identities
-and output headroom. At colorout the key also acquires the resolved output
+includes the image id, input dimensions, source scale and normalized
+buffer descriptor. An input with a different row stride or white balance
+requires a new result even if the requested rectangle is identical.
+Replacing pixels in place under the same id and layout still requires a
+source refresh. The source hash also includes input, working, output and
+export profile identities and output headroom. At colorout the key also acquires the resolved output
 encoding, proof request and device encoding used for UI tones.
 
 `dt_iop_commit_params()` records the operation, instance and parameter bytes
