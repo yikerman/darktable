@@ -92,9 +92,10 @@ includes the image id, input dimensions, source scale and normalized
 buffer descriptor. An input with a different row stride or white balance
 requires a new result even if the requested rectangle is identical.
 Replacing pixels in place under the same id and layout still requires a
-source refresh. The source hash also includes input, working, output and
-export profile identities and output headroom. At colorout the key also acquires the resolved output
-encoding, proof request and device encoding used for UI tones.
+source refresh. Input and working profiles are shared dependencies.
+Output-dependent operations include the values they actually use.
+At colorout the key also includes the output profile, encoding, proof
+request and device encoding used for UI tones.
 
 `dt_iop_commit_params()` records the operation, instance and parameter bytes
 it actually committed in `piece->params_hash`. The fast blend cache needs
@@ -146,7 +147,10 @@ those results reach the GUI.
 The key does not hash the pipe or the image record wholesale. It hashes selected fields, so "I can reach it through `piece->pipe` or `self->dev`" is not a reason to assume an input is covered. Three cases worth knowing:
 
 - **Image metadata other than the id.** The id identifies the image; it does not version it. Most of `dt_image_t` is capture data fixed at import, and the darkroom works from a copy of the record taken when the image was loaded (`dev->image_storage`, `src/develop/develop.c`), so that part cannot move under a running pipe. The database-backed part can, and none of it is read from that copy: on every call, `dt_variables_expand()` takes the rating from the live image-cache record and the color labels, tags and user metadata from their own tables (`src/common/variables.c`). Where each can be edited differs — the rating and the color labels from within the darkroom, the tagging panel there too when `plugins/darkroom/tagging/visible` is set, the user-metadata editor in lighttable and tethering only (`src/libs/metadata.c`).
-- **Profile contents.** The four profiles are in the key by identity — the pipe's profile-info *pointers* are hashed, not what they point at. They are in the base hash of every lookup, rather than in a `piece->hash`, because profile changes are committed globally rather than per-module and so cannot be tracked per piece. A develop keeps one profile info per profile content (`dt_ioppr_add_profile_info_to_list()`): by type and file name, and for the system display entries, whose profile changes under the same name with their window's device encoding, also by the registry's `cmsHPROFILE`, so such a change gets a new info, and a new key.
+- **Profile contents.** Interned profile-info pointers identify profiles within a develop session.
+  The profile registry supplies an identity for the loaded content. A system display
+  profile can change under the same filename, so that lookup also uses the registry's
+  `cmsHPROFILE`. Temporary allocation addresses cannot serve as profile identities.
 - **Preferences and other process-global state.** `colorout` reads `plugins/lighttable/export/force_lcms2` from the config, and on a presented pipe the soft proof's settings, the export module's color settings among them (`src/iop/colorout.c`). What it resolves from them reaches the key through `pipe->colorout_request`, below.
 
 Choose the dependency's owner according to its lifetime.
@@ -154,7 +158,12 @@ Choose the dependency's owner according to its lifetime.
 - **Persist editing choices in history.** The wrapper hashes the parameters
   passed to the commit, including defaults or an export-only history.
 - **Resolve derived values on the piece.** See [Resolved inputs and observations](#resolved-inputs-and-observations).
-- **Use a pipe field the framework already hashes.** `colorout` publishes its export profile with `dt_ioppr_set_pipe_export_profile_info()` precisely so that part *is* hashed. Likewise colorout hashes the target it resolved, a soft proof's included, into `pipe->colorout_request`, which the key takes from colorout's node on, with the window's device encoding, which the UI tones of the gamut check and the clipping indicators are authored in: only colorout and the stages after it read them, so a proof toggle keeps the cache lines before it. The headroom the target renders for is in the base hash, because tone mappers before colorout render for it. This is not a general escape hatch — these, the four profile-info pointers, the pipe type and the detail-mask flag are fixed slots, not somewhere to hang arbitrary state.
+- **Declare values from other operations.** AgX resolves its base primaries after
+  colorout commits. Its "export profile" choice means the profile set on the image,
+  before any format or proof override. Filmic RGB v4 and v5 color science use the
+  actual output profile. AgX and sigmoid include the mastering peak when following
+  the output. The [delivery tests](../src/tests/unittests/catalog/test_catalog_delivery.c)
+  cover edits during a render, a fixed export override and a changing peak.
 - **Resolve external resources before lookup.** The
   [rasterfile example](computation.md#external-raster-inputs) holds a
   reference to exactly the pixels covered by its content hash.

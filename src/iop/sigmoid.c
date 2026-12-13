@@ -412,6 +412,8 @@ void commit_params(dt_iop_module_t *self,
   d->contrast_skewness = p->contrast_skewness;
   d->black_target = 0.01f * p->display_black_target;
   d->white_target_from_output = p->white_target_from_output;
+  piece->resolved = &pipe->output_headroom;
+  piece->resolved_size = d->white_target_from_output ? sizeof(pipe->output_headroom) : 0;
   _compute_curve(d, 0.01f * p->display_white_target);
 
   d->color_processing = p->color_processing;

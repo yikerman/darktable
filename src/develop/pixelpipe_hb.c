@@ -2150,10 +2150,6 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
   dt_hash_t hash = _source_key(pipe);
   hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
   hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
-  hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
-  hash = dt_hash(hash, &pipe->export_profile_info, sizeof(pipe->export_profile_info));
-  // a target's profile does not fix its headroom
-  hash = dt_hash(hash, &pipe->output_headroom, sizeof(pipe->output_headroom));
   pipe->source_key = hash;
 
   // source resolution can depend on downstream requests, so establish
@@ -2195,6 +2191,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
 
       if(dt_iop_module_is(module, "colorout"))
       {
+        hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
         hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
         hash = dt_hash(hash, &pipe->colorout_request, sizeof(pipe->colorout_request));
         const dt_color_encoding_t *const device = &pipe->output.device;

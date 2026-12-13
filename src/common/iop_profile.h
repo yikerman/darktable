@@ -141,8 +141,7 @@ dt_ioppr_set_pipe_output_profile_info(struct dt_develop_t *dev,
                                       cmsHPROFILE profile,
                                       const int intent);
 
-/** Record the export profile, used as a cache-identity tag. Returns the (possibly NULL)
-   interned profile-info pointer, no fallback for sRGB in case of failure. */
+/** record the image's output profile before delivery overrides, without an sRGB fallback */
 dt_iop_order_iccprofile_info_t *
 dt_ioppr_set_pipe_export_profile_info(struct dt_develop_t *dev,
                                       struct dt_dev_pixelpipe_t *pipe,

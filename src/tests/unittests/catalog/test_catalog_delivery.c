@@ -1,0 +1,208 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <cmocka.h>
+#include <glib/gstdio.h>
+
+#include "catalog_fixture.h"
+#include "common/iop_profile.h"
+#include "common/opencl.h"
+#include "develop/pixelpipe.h"
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
+
+static dt_develop_t dev;
+static dt_develop_t *saved;
+static dt_dev_pixelpipe_t pipe_data;
+static dt_iop_module_t *exposure, *agx, *colorout;
+static float input[8 * 8 * 4] DT_ALIGNED_ARRAY;
+static float reference[8 * 8 * 4] DT_ALIGNED_ARRAY;
+static gboolean gpu;
+static int gpu_runs;
+
+#ifdef HAVE_OPENCL
+static int _agx_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
+  if(err == CL_SUCCESS) gpu_runs++;
+  return err;
+}
+#endif
+
+static dt_iop_module_t *_add(const char *op, const int order)
+{
+  dt_iop_module_t *const m = calloc(1, sizeof(*m));
+  assert_false(dt_iop_load_module_by_so(m, dt_iop_get_module_so(op), &dev));
+  m->enabled = TRUE;
+  m->iop_order = order;
+  dev.iop = g_list_append(dev.iop, m);
+  return m;
+}
+
+static int _setup(void **state)
+{
+  saved = darktable.develop;
+  dt_dev_init(&dev, TRUE);
+  dev.gui_attached = FALSE;
+  darktable.develop = &dev;
+  dev.image_storage.id = dt_test_catalog_image("mire1.cr2");
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
+  };
+  exposure = _add("exposure", 50);
+  agx = _add("agx", 100);
+  colorout = _add("colorout", 200);
+#ifdef HAVE_OPENCL
+  if(gpu) agx->process_cl = _agx_cl;
+#endif
+  for(int i = 0; i < 8 * 8 * 4; i++) input[i] = (i % 31 + 1) / 32.f;
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  assert_true(dt_dev_pixelpipe_init_export(pipe, 8, 8, IMAGEIO_FLOAT, FALSE));
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, pipe->nodes->data);
+  *state = pipe;
+  return 0;
+}
+
+static int _teardown(void **state)
+{
+  dt_dev_pixelpipe_cleanup(&pipe_data);
+  dt_dev_cleanup(&dev);
+  darktable.develop = saved;
+  return 0;
+}
+
+static void _commit_output(dt_dev_pixelpipe_t *pipe, dt_colorspaces_color_profile_type_t type,
+                           const float peak)
+{
+  *(dt_colorspaces_color_profile_type_t *)colorout->get_p(colorout->params, "type") = type;
+  *(float *)colorout->get_p(colorout->params, "headroom") = peak;
+  dt_iop_commit_params(colorout, colorout->params, colorout->default_blendop_params,
+                       pipe, g_list_last(pipe->nodes)->data);
+}
+
+static void _commit_agx(dt_dev_pixelpipe_t *pipe, const gboolean follow)
+{
+  // use the export profile primaries from the output color profile module
+  *(int *)agx->get_p(agx->default_params, "base_primaries") = 0;
+  *(gboolean *)agx->get_p(agx->default_params, "target_white_from_output") = follow;
+  dt_iop_commit_params(agx, agx->default_params, agx->default_blendop_params,
+                       pipe, pipe->nodes->next->data);
+}
+
+static void _render(dt_dev_pixelpipe_t *pipe)
+{
+  const int before = gpu_runs;
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_int_equal(gpu_runs - before, gpu);
+}
+
+static void _live_profile(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  _commit_agx(pipe, FALSE);
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  _render(pipe);
+  const dt_hash_t key = tone->plan.output;
+  memcpy(reference, pipe->backbuf, sizeof(reference));
+
+  // the GUI can advance while the pipe still renders its previous commit
+  *(dt_colorspaces_color_profile_type_t *)colorout->get_p(colorout->params, "type") = DT_COLORSPACE_LIN_REC2020;
+  _render(pipe);
+  assert_int_equal(key, tone->plan.output);
+  assert_memory_equal(reference, pipe->backbuf, sizeof(reference));
+  _commit_output(pipe, DT_COLORSPACE_LIN_REC2020, 1.f);
+  _render(pipe);
+  assert_int_not_equal(key, tone->plan.output);
+  assert_memory_not_equal(reference, pipe->backbuf, sizeof(reference));
+}
+
+static void _override(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  const dt_color_target_t override = { .type = DT_COLORSPACE_SRGB, .intent = DT_INTENT_PERCEPTUAL };
+  dt_dev_pixelpipe_set_icc(pipe, &override);
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  _commit_agx(pipe, FALSE);
+  _render(pipe);
+  const dt_hash_t key = tone->plan.output;
+  const dt_hash_t upstream = tone->plan.input;
+  memcpy(reference, pipe->backbuf, sizeof(reference));
+
+  // holding delivery fixed must not hide a change in the authored primaries
+  _commit_output(pipe, DT_COLORSPACE_LIN_REC2020, 1.f);
+  _render(pipe);
+  assert_int_equal(pipe->delivery.target.type, DT_COLORSPACE_SRGB);
+  assert_int_equal(tone->plan.input, upstream);
+  assert_int_not_equal(tone->plan.output, key);
+  assert_memory_not_equal(reference, pipe->backbuf, sizeof(reference));
+}
+
+static void _headroom(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  const dt_color_target_t inherit = DT_COLOR_TARGET_KEEP;
+  dt_dev_pixelpipe_set_icc(pipe, &inherit);
+  for(int follow = 0; follow <= 1; follow++)
+  {
+    _commit_output(pipe, DT_COLORSPACE_PQ_REC2020, 2.f);
+    _commit_agx(pipe, follow);
+    _render(pipe);
+    const dt_hash_t upstream = tone->plan.input;
+    const dt_hash_t key = tone->plan.output;
+    const dt_hash_t delivered = pipe->backbuf_hash;
+    _commit_output(pipe, DT_COLORSPACE_PQ_REC2020, 5.f);
+    _render(pipe);
+    assert_float_equal(pipe->output_headroom, 5.f, 1e-6f);
+    assert_int_equal(tone->plan.input, upstream);
+    assert_int_equal(tone->plan.output != key, follow);
+    assert_int_not_equal(pipe->backbuf_hash, delivered);
+  }
+}
+
+int main(int argc, char *argv[])
+{
+  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
+  if(dt_test_catalog_init(gpu)) return 1;
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_live_profile),
+    cmocka_unit_test(_override),
+    cmocka_unit_test(_headroom)
+  };
+  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
+  dt_test_catalog_teardown(NULL);
+  return rc;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

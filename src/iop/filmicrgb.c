@@ -3128,6 +3128,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->reconstruct_grey_vs_color = (p->reconstruct_grey_vs_color / 100.0f + 1.f) / 2.f;
 
   d->enable_highlight_reconstruction = p->enable_highlight_reconstruction;
+
+  // the newer gamut mapping uses the actual output profile
+  piece->resolved = &pipe->output_profile_info;
+  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->output_profile_info) : 0;
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
