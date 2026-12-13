@@ -424,10 +424,66 @@ static void test_an_empty_table_is_left_alone(void **state)
   _bench_cleanup();
 }
 
+static dt_iop_colorspace_type_t _rgb(dt_iop_module_t *module, dt_dev_pixelpipe_t *pipe,
+                                      dt_dev_pixelpipe_iop_t *piece)
+{
+  return IOP_CS_RGB;
+}
+
+static gboolean _requested(const dt_mask_id_t id)
+{
+  B.source_piece.pipe = B.sink_piece.pipe = &B.pipe;
+  B.source.output_format = B.sink.output_format = default_output_format;
+  B.source.output_colorspace = B.sink.output_colorspace = _rgb;
+  dt_dev_pixelpipe_plan(&B.pipe, &B.dev);
+  return dt_iop_is_raster_mask_stored(&B.source_piece, id);
+}
+
+static void test_render_uses_the_planned_consumers(void **state)
+{
+  _bench_init();
+  _make_classic_sink();
+  B.sink.enabled = FALSE;
+  assert_true(_requested(RASTER_ID));
+  assert_ptr_equal(dt_dev_pixelpipe_raster_source(&B.sink_piece, SOURCE_OP, 0), &B.source_piece);
+  assert_null(dt_dev_pixelpipe_raster_source(&B.sink_piece, SOURCE_OP, 1));
+  assert_false(_requested(RASTER_ID + 1));
+  B.sink_bp.raster_mask_instance++;
+  assert_false(_requested(RASTER_ID));
+  B.sink_bp.raster_mask_instance--;
+  _register_user();
+  B.sink_piece.enabled = FALSE;
+  assert_false(_requested(RASTER_ID));
+  B.pipe.store_all_raster_masks = TRUE;
+  assert_true(_requested(RASTER_ID));
+  B.source_piece.enabled = FALSE;
+  assert_false(_requested(RASTER_ID));
+  _bench_cleanup();
+}
+
+static void test_render_uses_the_forms_snapshot(void **state)
+{
+  _bench_init();
+  _make_flexi_sink(0);
+  B.pipe.forms = dt_masks_dup_forms_deep(B.dev.forms, NULL);
+  _drop_flexi_element();
+  assert_true(_requested(RASTER_ID));
+  assert_false(_requested(RASTER_ID + 1));
+  B.source.multi_priority++;
+  assert_false(_requested(RASTER_ID));
+  B.source.multi_priority--;
+  B.pipe.nodes = g_list_reverse(B.pipe.nodes);
+  assert_false(_requested(RASTER_ID));
+  g_list_free_full(B.pipe.forms, (GDestroyNotify)dt_masks_free_form);
+  _bench_cleanup();
+}
+
 int main(void)
 {
   const struct CMUnitTest tests[] =
   {
+    cmocka_unit_test(test_render_uses_the_planned_consumers),
+    cmocka_unit_test(test_render_uses_the_forms_snapshot),
     cmocka_unit_test(test_a_live_consumer_survives),
     cmocka_unit_test(test_a_consumer_absent_from_the_pipe_is_dropped),
     cmocka_unit_test(test_a_disabled_piece_is_dropped),

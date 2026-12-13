@@ -35,12 +35,8 @@
  * distorted to the requesting module's output roi. The group renders on the
  * CPU in the OpenCL pipe too, so it works the same there.
  *
- * _reconcile_raster_form_users() (imageop.c) registers each element's source,
- * so that the source keeps its mask, at commit_params time, which covers a
- * reload with no GUI. A module can hold several raster elements, each naming
- * another source. The classic blend_params.raster_mask_* fields are not used:
- * nothing writes them for a raster form, so module->raster_mask.sink.source is
- * not this form's source.
+ * each element resolves its source in the active prefix of this pipe.
+ * The GUI registration table can change while another pipe replays history.
  *
  * It has no shape to draw. Hovering its row in the panel while the masks are
  * shown on the canvas tints the area its mask covers, read from the preview
@@ -123,7 +119,7 @@ static gboolean _source_mask_on_preview(const dt_masks_form_t *const form,
   const dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(dev, pipe, source);
   const dt_masks_point_raster_t *const ref = form->points->data;
   const float *const mask =
-    piece && !dt_masks_raster_is_unresolved(source, piece, form)
+    piece && pipe->plan_complete && dt_dev_pixelpipe_writes_raster(piece)
     ? g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(ref->id)) : NULL;
   if(mask && piece->processed_roi_out.width > 0 && piece->processed_roi_out.height > 0)
   {
@@ -290,34 +286,17 @@ gboolean dt_masks_raster_is_unresolved(const dt_iop_module_t *module,
 {
   if(!form || !(form->type & DT_MASKS_RASTER) || !form->points) return FALSE;
 
-  const dt_iop_module_t *source = _raster_resolve_source(module, form->points->data);
-  if(!source) return TRUE;
-
-  // whether the source is on. Inside a pipe its piece decides:
-  // module->enabled is not maintained in an export pipe
-  gboolean enabled = source->enabled;
-  const dt_develop_blend_params_t *sbp = source->blend_params;
-  if(piece && piece->pipe)
+  const dt_masks_point_raster_t *const p = form->points->data;
+  if(piece)
   {
-    const dt_dev_pixelpipe_iop_t *source_piece = NULL;
-    for(GList *n = piece->pipe->nodes; n; n = g_list_next(n))
-    {
-      const dt_dev_pixelpipe_iop_t *cand = n->data;
-      if(cand->module == source)
-      {
-        source_piece = cand;
-        break;
-      }
-    }
-    // in this pipe the module does not exist at all
-    if(!source_piece) return TRUE;
-    enabled = source_piece->enabled;
-    // the same goes for its blend params: the module's are rewritten with the
-    // defaults while another pipe replays history
-    sbp = source_piece->blendop_data;
+    const dt_dev_pixelpipe_iop_t *const src =
+      dt_dev_pixelpipe_raster_source(piece, p->source, p->instance);
+    return !src || !dt_dev_pixelpipe_writes_raster(src);
   }
-  if(!enabled) return TRUE;
 
+  const dt_iop_module_t *const source = _raster_resolve_source(module, p);
+  if(!source || !source->enabled) return TRUE;
+  const dt_develop_blend_params_t *const sbp = source->blend_params;
   // and whether it writes a mask: one with no mask of its own and no
   // IOP_FLAGS_WRITE_RASTER never does, the test dt_dev_get_raster_mask()
   // makes (pixelpipe_hb.c)
@@ -337,7 +316,8 @@ static int _raster_get_mask_roi(const dt_iop_module_t *const module,
   if(!form->points) return 0;
   const dt_masks_point_raster_t *const p = form->points->data;
 
-  dt_iop_module_t *source = _raster_resolve_source(module, p);
+  const dt_dev_pixelpipe_iop_t *const source =
+    dt_dev_pixelpipe_raster_source(piece, p->source, p->instance);
   if(!source)
   {
     dt_print(DT_DEBUG_MASKS, "[masks] raster form %d: source '%s' not found in pipe",
@@ -349,7 +329,7 @@ static int _raster_get_mask_roi(const dt_iop_module_t *const module,
   // or NULL if it is not available. With free_mask set it was allocated for
   // us and must be freed
   gboolean free_mask = FALSE;
-  float *raster = dt_dev_get_raster_mask((dt_dev_pixelpipe_iop_t *)piece, source, p->id,
+  float *raster = dt_dev_get_raster_mask((dt_dev_pixelpipe_iop_t *)piece, source->module, p->id,
                                          module, &free_mask);
   if(!raster)
   {

@@ -685,7 +685,6 @@ void dt_masks_verify_replay_cleanup(replay_t *r)
   if(r->piece.raster_masks) g_hash_table_destroy(r->piece.raster_masks);
   if(r->source_piece.raster_masks) g_hash_table_destroy(r->source_piece.raster_masks);
   g_list_free(r->pipe.nodes);
-  g_list_free(r->dev.iop);
   dt_free_align(r->probe);
   dt_free_align(r->modout);
   dt_free_align(r->out);
@@ -724,14 +723,8 @@ static float *_synthetic_raster_mask(const int w, const int h)
   return m;
 }
 
-/** give the replay the source piece a raster edit reads from. The classic
-    raster branch and the flexi raster element both fetch through
-    dt_dev_get_raster_mask(), which walks pipe->nodes for the source piece and
-    dev->iop for the source module: without them both sides get no mask and
-    match on nothing. The fetch is shared, so the comparison isolates what
-    differs: classic's inline opacity and raster_mask_invert against the flexi
-    group combining the raster as an element. NULL on success, else a skip
-    reason */
+// classic and flexi must both find the producer and a real mask, or two
+// empty results would pass the comparison
 static const char *_attach_raster_source(replay_t *r,
                                          const dt_develop_blend_params_t *bp)
 {
@@ -762,6 +755,9 @@ static const char *_attach_raster_source(replay_t *r,
   r->source_piece.pipe = &r->pipe;
   r->source_piece.module = &r->source_module;
   r->source_piece.enabled = TRUE;
+  r->source_piece.plan.active = TRUE;
+  r->source_piece.blendop_data = r->source_module.blend_params;
+  r->piece.plan.previous = &r->source_piece;
   r->source_piece.colors = 4;
   r->source_piece.iscale = 1.0f;
   r->source_piece.processed_roi_in = r->roi;
@@ -775,12 +771,6 @@ static const char *_attach_raster_source(replay_t *r,
   // and stops as soon as it reaches the target module
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->source_piece);
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->piece);
-  // _raster_resolve_source() (masks/raster.c) matches op + multi_priority
-  // against dev->iop, which is how the flexi side finds the same module the
-  // classic side reaches through blend_params
-  r->dev.iop = g_list_append(r->dev.iop, &r->source_module);
-  r->dev.iop = g_list_append(r->dev.iop, &r->module);
-
   return NULL;
 }
 
@@ -884,6 +874,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   r->piece.blendop_data = r->module.blend_params;
   r->piece.colors = 4;
   r->piece.enabled = TRUE;
+  r->piece.plan.active = TRUE;
   // not 0: radii are converted to pixels as `roi_out->scale / piece->iscale`
   // (blend.c), and a zero iscale asks the guided filter for an infinite window,
   // which runs forever

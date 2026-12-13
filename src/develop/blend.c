@@ -487,16 +487,11 @@ static gboolean _raster_source_hash(const dt_masks_point_group_t *pt,
   if(!form || !(form->type & DT_MASKS_RASTER) || !form->points) return FALSE;
   const dt_masks_point_raster_t *const p = form->points->data;
   // a missing source hashes as such, so its (dis)appearance moves the key
-  dt_hash_t source_hash = DT_INVALID_HASH;
-  for(GList *n = h->piece->pipe->nodes; n; n = g_list_next(n))
-  {
-    dt_dev_pixelpipe_iop_t *const src = n->data;
-    if(!dt_iop_module_is(src->module, p->source)
-       || src->module->multi_priority != p->instance)
-      continue;
-    source_hash = dt_dev_pixelpipe_piece_hash(src, &src->processed_roi_out, TRUE);
-    break;
-  }
+  const dt_dev_pixelpipe_iop_t *const src =
+    dt_dev_pixelpipe_raster_source(h->piece, p->source, p->instance);
+  const dt_hash_t source_hash = src
+    ? dt_dev_pixelpipe_piece_hash(src, &src->processed_roi_out, TRUE)
+    : DT_INVALID_HASH;
   h->hash = dt_hash(h->hash, &source_hash, sizeof(source_hash));
   return FALSE;
 }
@@ -623,14 +618,9 @@ static float _get_feathering_eps(const dt_dev_pixelpipe_iop_t *piece)
 static const dt_iop_module_t *_raster_source(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_develop_blend_params_t *const d = piece->blendop_data;
-  for(const GList *n = piece->pipe->nodes; n; n = g_list_next(n))
-  {
-    const dt_iop_module_t *candidate = ((dt_dev_pixelpipe_iop_t *)n->data)->module;
-    if(dt_iop_module_is(candidate, d->raster_mask_source)
-       && candidate->multi_priority == d->raster_mask_instance)
-      return candidate;
-  }
-  return NULL;
+  const dt_dev_pixelpipe_iop_t *const src =
+    dt_dev_pixelpipe_raster_source(piece, d->raster_mask_source, d->raster_mask_instance);
+  return src ? src->module : NULL;
 }
 
 static void _develop_blend_process_feather(const float *const guide,

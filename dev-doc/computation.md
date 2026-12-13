@@ -63,16 +63,30 @@ device proof can also supply native ink values. The attempt owns both
 temporary buffers through publication or discard. An interrupted attempt
 must release them without updating these readouts.
 
+## Raster dependencies
+
+Planning establishes the active chain before resolving inputs. A producer
+checks the subsequent active pieces for the requested mask id. A classic
+blend selects an operation and instance directly. A flexi blend can name
+several producers in its snapshot of the form tree. Mask export requests
+all active producers. GUI registration remains useful for editing references
+but has no authority over which masks a render produces.
+
+Both kinds of consumer look up an instance along their active input chain.
+The cached distortion at a geometry boundary depends on the source output
+and region, the mask id and the result at the boundary. Moving an observation
+between preview and export cannot change another pipe's source selection.
+
 ## What remains
 
-The current plan represents the active image chain. A piece can still
-depend on an earlier mask, a whole-image statistic, a file or live data
+The current plan represents the active image chain and raster references.
+A piece can still depend on a whole-image statistic, a file or live data
 outside that chain. Migrate such dependencies explicitly, starting with
 a producer and all its consumers together.
 
 | Dependency | Representation to aim for | Check |
 | --- | --- | --- |
-| Raster mask | Producer instance, mask output and ordered geometric transforms | Compare a fresh render with reuse after moving a crop or changing the source instance |
+| Raster storage | Retain mask values alongside cached image regions | Compare a fresh render with reuse after moving a crop or changing the source instance |
 | External file | Immutable content or an owner-provided revision covering the bytes read | Replace a mask under the same path |
 | Watermark | Resolved text, assets and rendering settings | Edit a rating while the preceding image is cached |
 | Module picker | Input or output sample with geometry and color encoding | Move the sample without changing the image identity |

@@ -118,6 +118,8 @@ static void _bench_init(void)
   B.piece.module = &B.source;
   B.piece.pipe = &B.pipe;
   B.piece.enabled = TRUE;
+  B.piece.plan.active = TRUE;
+  B.pipe.plan_complete = TRUE;
   B.piece.blendop_data = &B.source_bp;
   B.piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, MASK_W, MASK_H, 1.0f };
   B.piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
@@ -262,6 +264,7 @@ static void test_a_disabled_source_draws_nothing(void **state)
 {
   _bench_init();
   B.piece.enabled = FALSE;
+  B.piece.plan.active = FALSE;
   _draw();
   _assert_untouched();
   _bench_cleanup();
