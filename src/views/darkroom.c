@@ -5477,7 +5477,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
     // pipe needs to be reconstructed
     dt_pipe_request(dev->preview2.pipe);
     dev->preview2.pipe->changed |= DT_DEV_PIPE_REMOVE;
-    dev->preview2.pipe->cache_obsolete_order = 0;
+    dt_dev_pixelpipe_cache_request(dev->preview2.pipe, 0);
 
     // If we have a pinned image, update its viewport dimensions too
     dt_develop_t *pinned_dev = dev->preview2_pinned ? dev->preview2_pinned_dev : NULL;
@@ -5490,7 +5490,7 @@ static gboolean _second_window_configure_callback(GtkWidget *da,
       pinned_port->orig_height = event->height;
       dt_pipe_request(pinned_port->pipe);
       pinned_port->pipe->changed |= DT_DEV_PIPE_REMOVE;
-      pinned_port->pipe->cache_obsolete_order = 0;
+      dt_dev_pixelpipe_cache_request(pinned_port->pipe, 0);
     }
   }
 

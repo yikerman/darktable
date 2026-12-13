@@ -181,6 +181,23 @@ static void _undo(void **state)
   assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
 }
 
+static void _refresh(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  const int before = runs;
+
+  // a later redraw must not cancel a pending refresh
+  dt_dev_pixelpipe_cache_request(pipe, 0);
+  dt_dev_pixelpipe_cache_request(pipe, INT_MAX);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+}
+
 static void _incompatible(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -211,6 +228,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_contained),
     cmocka_unit_test(_assembled),
     cmocka_unit_test(_undo),
+    cmocka_unit_test(_refresh),
     cmocka_unit_test(_incompatible)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

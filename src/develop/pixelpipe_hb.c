@@ -295,7 +295,6 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->processed_width = pipe->backbuf_width = pipe->iwidth = pipe->final_width = 0;
   pipe->processed_height = pipe->backbuf_height = pipe->iheight = pipe->final_height = 0;
   pipe->nodes = NULL;
-  pipe->cache_obsolete_order = INT_MAX;
   pipe->backbuf = NULL;
   pipe->frame = NULL;
   pipe->measurements = NULL;
@@ -527,9 +526,9 @@ void dt_dev_pixelpipe_rebuild(dt_develop_t *dev)
   dev->preview_pipe->changed |= DT_DEV_PIPE_REMOVE;
   dev->preview2.pipe->changed |= DT_DEV_PIPE_REMOVE;
 
-  dev->full.pipe->cache_obsolete_order = 0;
-  dev->preview_pipe->cache_obsolete_order = 0;
-  dev->preview2.pipe->cache_obsolete_order = 0;
+  dt_dev_pixelpipe_cache_request(dev->full.pipe, 0);
+  dt_dev_pixelpipe_cache_request(dev->preview_pipe, 0);
+  dt_dev_pixelpipe_cache_request(dev->preview2.pipe, 0);
 
   // invalidate buffers and force redraw of darkroom
   dt_dev_invalidate_all(dev);
@@ -3715,11 +3714,6 @@ restart:
   // disabling, before the cache keys hash output_profile_info
   _resolve_output_encoding(pipe, dev);
 
-  // check if we should obsolete caches
-  if(pipe->cache_obsolete_order != INT_MAX)
-    dt_dev_pixelpipe_cache_invalidate_later(pipe, pipe->cache_obsolete_order, "pre pixelpipe run");
-  pipe->cache_obsolete_order = INT_MAX;
-
   // mask display off as a starting point
   pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   // and blendif active
@@ -3742,6 +3736,7 @@ restart:
   dt_hash_t output_hash;
   dt_preview_readout_t readout = { 0 };
   dt_pthread_mutex_lock(&pipe->busy_mutex);
+  dt_dev_pixelpipe_cache_begin(pipe);
   const gboolean err = _dev_pixelpipe_process_rec_and_backcopy(pipe, dev, &buf, &cl_mem_out,
                                                                &roi, &output_hash, &readout);
   // get status summary of opencl queue by checking the eventlist

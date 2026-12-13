@@ -39,6 +39,7 @@ typedef struct dt_dev_pixelpipe_cache_t
   struct dt_dev_pixelpipe_cacheline_t *lines;
   uint64_t calls;
   int32_t lastline;
+  gint invalidate_from; // earliest pending order, exchanged atomically with the worker
   // profiling
   uint64_t tests;
   uint64_t hits;
@@ -57,6 +58,12 @@ typedef enum dt_dev_pixelpipe_cache_test_t
 */
 gboolean dt_dev_pixelpipe_cache_init(struct dt_dev_pixelpipe_t *pipe, const int entries, const size_t size, const int32_t fraction);
 void dt_dev_pixelpipe_cache_cleanup(struct dt_dev_pixelpipe_t *pipe);
+
+/** request a refresh from this order on the next attempt, safe from the GUI */
+void dt_dev_pixelpipe_cache_request(struct dt_dev_pixelpipe_t *pipe, int32_t order);
+
+/** consume pending requests before the first lookup on the worker */
+void dt_dev_pixelpipe_cache_begin(struct dt_dev_pixelpipe_t *pipe);
 
 /** seal the new cache lines only after processing and device synchronization */
 void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
@@ -78,10 +85,10 @@ void *dt_dev_pixelpipe_cache_peek(const struct dt_dev_pixelpipe_t *pipe, dt_hash
 /** test availability of a cache line without destroying another, if it is not found. */
 gboolean dt_dev_pixelpipe_cache_available(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size);
 
-/** invalidates all cachelines. */
+/** invalidate all cache lines on the worker */
 void dt_dev_pixelpipe_cache_flush(struct dt_dev_pixelpipe_t *pipe);
 
-/** invalidates all cachelines for modules with at least the same iop_order */
+/** invalidate this suffix immediately on the worker */
 void dt_dev_pixelpipe_cache_invalidate_later(struct dt_dev_pixelpipe_t *pipe, const int32_t order, const char *info);
 
 /** makes this buffer very important after it has been pulled from the cache. */

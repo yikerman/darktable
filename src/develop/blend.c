@@ -897,9 +897,8 @@ static void _recompute_next_run(const dt_iop_module_t *self,
                                 dt_dev_pixelpipe_iop_t *piece,
                                 const dt_masks_form_t *form)
 {
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  if(form->points && self->iop_order < pipe->cache_obsolete_order)
-    pipe->cache_obsolete_order = self->iop_order;
+  if(form->points)
+    dt_dev_pixelpipe_cache_request(piece->pipe, self->iop_order);
 }
 
 // Rasterize the module's drawn mask group into `mask`, reusing a previously

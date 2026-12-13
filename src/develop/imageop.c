@@ -4305,7 +4305,7 @@ void dt_iop_refresh_center(const dt_iop_module_t *module)
   dt_develop_t *dev = module->dev;
   if(dev && dev->gui_attached)
   {
-    dt_dev_pixelpipe_cache_invalidate_later(dev->full.pipe, module->iop_order, "refresh: ");
+    dt_dev_pixelpipe_cache_request(dev->full.pipe, module->iop_order);
     //ensure that commit_params gets called to pick up any GUI changes
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
     dt_dev_invalidate(dev);
@@ -4319,7 +4319,7 @@ void dt_iop_refresh_preview(const dt_iop_module_t *module)
   dt_develop_t *dev = module->dev;
   if(dev && dev->gui_attached)
   {
-    dt_dev_pixelpipe_cache_invalidate_later(dev->preview_pipe, module->iop_order, "refresh: ");
+    dt_dev_pixelpipe_cache_request(dev->preview_pipe, module->iop_order);
     //ensure that commit_params gets called to pick up any GUI changes
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
     dt_dev_invalidate_all(dev);
@@ -4333,7 +4333,7 @@ void dt_iop_refresh_preview2(const dt_iop_module_t *module)
   dt_develop_t *dev = module->dev;
   if(dev && dev->gui_attached)
   {
-    dt_dev_pixelpipe_cache_invalidate_later(dev->preview2.pipe, module->iop_order, "refresh: ");
+    dt_dev_pixelpipe_cache_request(dev->preview2.pipe, module->iop_order);
     //ensure that commit_params gets called to pick up any GUI changes
     dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
     dt_dev_invalidate_all(dev);

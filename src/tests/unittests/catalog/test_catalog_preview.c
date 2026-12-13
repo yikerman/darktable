@@ -184,6 +184,21 @@ static void _superseded(void **state)
   assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
 }
 
+static void _refresh_histogram(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  uint32_t bins[4 * 256];
+  memcpy(bins, exposure->histogram, sizeof(bins));
+
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = .75f;
+  dt_dev_pixelpipe_cache_request(pipe, 0);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
+}
+
 static void _arm_picker(void)
 {
   sample.point[0] = .5f;
@@ -407,6 +422,7 @@ int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
+    cmocka_unit_test(_refresh_histogram),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_requests),
     cmocka_unit_test(_samples),

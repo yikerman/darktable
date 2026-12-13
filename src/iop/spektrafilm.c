@@ -4875,8 +4875,7 @@ static void _update_data_row(dt_iop_module_t *self)
           = { dev->full.pipe, dev->preview_pipe, dev->preview2.pipe };
       for(size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++)
         if(pipes[i])
-          dt_dev_pixelpipe_cache_invalidate_later(pipes[i], self->iop_order,
-                                                  "spektrafilm data pack installed");
+          dt_dev_pixelpipe_cache_request(pipes[i], self->iop_order);
       dt_dev_reprocess_all(dev);
     }
     return; /* gui_update() calls back into here with the settled state */
