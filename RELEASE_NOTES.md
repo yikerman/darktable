@@ -334,6 +334,10 @@ changes (where available).
 
 ## Performance Improvements
 
+- The darkroom keeps fewer full-precision images in memory. Panning
+  and adjusting sliders can reuse the input to the current edit.
+  Toggling a module or undoing an edit may require more processing.
+
 - New edits convert the input color profile directly to the working RGB
   profile, avoiding an unnecessary round trip through Lab. Existing edits
   keep their previous color processing.
@@ -746,6 +750,9 @@ changes (where available).
   that way.
 
 ## Bug Fixes
+
+- Fixed stale previews after editing a linked mask, moving a clone
+  source or temporarily suppressing a module's mask.
 
 - Fixed highlight reconstruction changing colors while panning on
   linear raws. The inpaint opposed method now detects clipped pixels
