@@ -440,13 +440,7 @@ static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_DIRTY);
 }
 
-// the job mutex admits one writer per pipe. Only that writer can enter
-// RUNNING, so a request during rendering must win over its completion
-static inline gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe)
-{
-  return g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING,
-                                          DT_DEV_PIXELPIPE_VALID);
-}
+gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
 
 void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);

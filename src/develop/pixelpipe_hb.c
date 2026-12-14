@@ -444,6 +444,14 @@ void dt_dev_pixelpipe_set_icc(dt_dev_pixelpipe_t *pipe,
   pipe->icc = *override;
 }
 
+// the job mutex admits one writer per pipe. Only that writer can enter
+// RUNNING, so a request during rendering must win over its completion
+gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe)
+{
+  return g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING,
+                                          DT_DEV_PIXELPIPE_VALID);
+}
+
 void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe,
                                    const dt_dev_pixelpipe_stopper_t stopper)
 {
