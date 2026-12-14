@@ -108,12 +108,16 @@ adapter copies transformed masks so a subsequent lookup cannot overwrite
 an earlier OpenEXR channel.
 
 A missing plane forces execution from its producer. The prefix stays
-reusable. If the producer returns pixels without a requested plane,
-the consumer sees zero coverage for that render. Caching the downstream
-result could make the missing mask persist after recovery, so the
-remainder runs without caching. A module that produces its own raster
-runs on the full requested region until the tiler can assemble mask tiles.
-Masks produced by blending already cover the assembled output.
+reusable. If the producer returns pixels without a requested plane, the
+rest of that attempt runs without caching. The next render can then pick
+up the recovered plane. Classic blending uses zero coverage for the
+missing plane. Flexi passes a zero mask to the group. If the producer
+normally supplies a mask, the group can still invert that zero on the
+affected frame.
+
+A module that produces its own raster runs on the full requested region
+until the tiler can assemble mask tiles. Masks produced by blending
+already cover the assembled output.
 
 The pipe counts source and intermediate masks against its memory budget.
 Under pressure it drops reusable raster storage after processing. Preview
@@ -350,9 +354,14 @@ and [cache tests](../src/tests/unittests/iop/test_computation.c).
 
 ## What remains
 
+The pipe can discard an attempt only when it learns that work failed or
+was canceled. The [CPU blend](../src/develop/blend.c) returns no status.
+If mask allocation or refinement silently stops, the pipe can still
+accept and reuse the resulting pixels.
+
 Some operations still consume live state, mutate descriptors or share
-statistics through their GUI. Pending writes protect the main pixel
-cache. They do not roll back arbitrary side effects inside a module.
+statistics through their GUI. Discarding pending writes leaves any
+side effects inside the module intact.
 Extending reuse to neighborhood operations requires explicit valid
 coverage after accounting for halos and border conditions.
 
