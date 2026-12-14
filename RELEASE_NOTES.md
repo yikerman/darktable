@@ -368,7 +368,9 @@ changes (where available).
   CPU & GPU.
 
 - Highlight reconstruction's inpaint opposed method now runs on OpenCL
-  for linear raws, such as sRAW and linear DNG files.
+  for linear raws, such as sRAW and linear DNG files. On both mosaic
+  and linear raws, it computes color statistics on the GPU without
+  copying the full sensor image back to the CPU.
 
 - Enlarge canvas now runs on OpenCL, so it no longer moves the image
   back to the CPU in the middle of an otherwise GPU pipeline.
