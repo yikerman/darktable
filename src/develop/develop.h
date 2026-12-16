@@ -31,6 +31,21 @@
 
 G_BEGIN_DECLS
 
+// the editor owns the settings of every instance, including defaults.
+// revisions distinguish publications within one document, never pixel values
+typedef struct dt_dev_module_edit_t
+{
+  struct dt_iop_module_t *module;
+  uint64_t revision;
+  int multi_priority;
+  dt_iop_params_t *params;
+  struct dt_develop_blend_params_t *blend_params;
+  gboolean enabled, default_enabled;
+  int iop_order;
+  char multi_name[128];
+  gboolean multi_name_hand_edited;
+} dt_dev_module_edit_t;
+
 typedef struct dt_dev_history_item_t
 {
   struct dt_iop_module_t *module; // pointer to image operation module
@@ -44,6 +59,7 @@ typedef struct dt_dev_history_item_t
   gboolean multi_name_hand_edited;
   GList *forms;        // snapshot of dt_develop_t->forms
   int num;             // num of history on database
+  gboolean auto_init;  // persist an empty blob for a preset resolved on image load
   gboolean focus_hash;  // used to determine whether or not to start a
                        // new item or to merge down
 } dt_dev_history_item_t;
@@ -216,8 +232,12 @@ typedef struct dt_develop_t
   GList *history;
   // some modules don't want to add new history items while active
   gboolean history_postpone_invalidate;
-  // avoid checking for latest added module into history via list traversal
-  struct dt_iop_module_t *history_last_module;
+
+  // published document in processing order, under history_mutex. The
+  // editor can be rearranging iop while the worker binds this list
+  GList *edits; // dt_dev_module_edit_t
+  uint64_t revision;
+  struct dt_iop_module_t *last_edit;
 
   // operations pipeline
   int32_t iop_instance;
@@ -349,9 +369,6 @@ typedef struct dt_develop_t
   // for exposing and handling the crop
   struct
   {
-    // set by dt_dev_pixelpipe_synch() if an enabled crop module is included in history
-    struct dt_iop_module_t *exposer;
-
     // proxy to change crop settings via flip module
     struct dt_iop_module_t *flip_handler;
     void (*flip_callback)(struct dt_iop_module_t *crop,
@@ -474,6 +491,9 @@ void dt_dev_add_masks_history_item_ext(dt_develop_t *dev,
 void dt_dev_add_masks_history_item(dt_develop_t *dev,
                                    struct dt_iop_module_t *_module,
                                    const gboolean enable);
+// publish the instance's working settings under history_mutex, independently of undo
+const dt_dev_module_edit_t *dt_dev_publish_edit(dt_develop_t *dev, struct dt_iop_module_t *module);
+void dt_dev_clear_document(dt_develop_t *dev);
 void dt_dev_reload_history_items(dt_develop_t *dev);
 void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt);
 void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt);

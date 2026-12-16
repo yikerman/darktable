@@ -1193,24 +1193,23 @@ void expose(dt_view_t *self,
     // true if anything could be exposed
     if(dmod && dmod != dev->proxy.rotate)
     {
-      // the cropping.exposer->gui_post_expose needs special care
-      if(expose_full
-        && (dmod->operation_tags_filter() & IOP_TAG_CROPPING)
-        && dev->cropping.exposer
-        && (dmod->iop_order < dev->cropping.exposer->iop_order))
+      if(expose_full && (dmod->operation_tags_filter() & IOP_TAG_CROPPING))
       {
-        dt_print_pipe(DT_DEBUG_EXPOSE,
-                      "expose cropper",
-                      port->pipe, dev->cropping.exposer,
-                      DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
-                      width, height, pointerx, pointery);
-        if(dev->cropping.exposer && dev->cropping.exposer->gui_post_expose)
+        for(GList *n = g_list_last(dev->iop); n; n = n->prev)
         {
+          dt_iop_module_t *const crop = n->data;
+          if(crop->iop_order <= dmod->iop_order) break;
+          if(!crop->enabled || crop->iop_order == INT_MAX || !(crop->flags() & IOP_FLAGS_CROP_EXPOSER))
+            continue;
+          dt_print_pipe(DT_DEBUG_EXPOSE, "expose cropper", port->pipe, crop,
+                        DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
+                        width, height, pointerx, pointery);
           dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
                                                   zoom_x, zoom_y, &pzx, &pzy, &zoom_scale);
-          _module_gui_post_expose(dev->cropping.exposer, cri, wd, ht, pzx, pzy, zoom_scale);
+          _module_gui_post_expose(crop, cri, wd, ht, pzx, pzy, zoom_scale);
+          guides = FALSE;
+          break;
         }
-        guides = FALSE;
       }
 
       // gui active module
@@ -1583,13 +1582,7 @@ static gboolean _dev_load_requested_image(gpointer user_data)
   }
   dt_masks_change_form_gui(NULL);
 
-  while(dev->history)
-  {
-    // clear history of old image
-    dt_dev_history_item_t *hist = dev->history->data;
-    dt_dev_free_history_item(hist);
-    dev->history = g_list_delete_link(dev->history, dev->history);
-  }
+  dt_dev_clear_document(dev);
 
   // get new image:
   dt_dev_reload_image(dev, imgid);
@@ -1658,10 +1651,6 @@ static gboolean _dev_load_requested_image(gpointer user_data)
   g_list_free_full(dev->allforms, (void (*)(void *))dt_masks_free_form);
   dev->allforms = NULL;
 
-  dt_dev_pixelpipe_create_nodes(dev->full.pipe, dev);
-  dt_dev_pixelpipe_create_nodes(dev->preview_pipe, dev);
-  if(dev->preview2.widget && GTK_IS_WIDGET(dev->preview2.widget))
-    dt_dev_pixelpipe_create_nodes(dev->preview2.pipe, dev);
   dt_dev_read_history(dev);
 
   // we have to init all module instances other than "base" instance
@@ -4318,14 +4307,7 @@ void leave(dt_view_t *self)
   dt_dev_pixelpipe_cleanup_nodes(dev->preview2.pipe);
   dt_dev_pixelpipe_cleanup_nodes(dev->preview_pipe);
 
-  while(dev->history)
-  {
-    dt_dev_history_item_t *hist = dev->history->data;
-    // printf("removing history item %d - %s, data %f %f\n", hist->module->instance, hist->module->op, *(float
-    // *)hist->params, *((float *)hist->params+1));
-    dt_dev_free_history_item(hist);
-    dev->history = g_list_delete_link(dev->history, dev->history);
-  }
+  dt_dev_clear_document(dev);
 
   while(dev->iop)
   {

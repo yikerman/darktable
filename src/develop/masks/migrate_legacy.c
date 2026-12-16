@@ -1329,8 +1329,8 @@ static void _invert_root_for(dt_develop_t *dev,
 
    - the live tree, by each module's params at history_end. Export renders it
      straight after this load without popping the history (dt_dev_load_image
-     in dt_imageio_export_with_flags), with the pipe taking each module's
-     params from its items, so this is the state that has to be exact
+     in dt_imageio_export_with_flags), so the restored document needs
+     the same mask tree as the selected history position
    - every stored snapshot, by the params at the end of the span it serves
      (at history_end for the current one), which is where undoing onto it
      lands

@@ -1082,10 +1082,10 @@ void toneeq_process(dt_iop_module_t *self,
     dt_iop_gui_enter_critical_section(self);
     mask_display = g->mask_display;
     // If the module instance has changed order in the pipe, invalidate the caches
-    if(g->pipe_order != piece->module->iop_order)
+    if(g->pipe_order != piece->iop_order)
     {
       g->ui_preview_hash = DT_INVALID_HASH;
-      g->pipe_order = piece->module->iop_order;
+      g->pipe_order = piece->iop_order;
       g->luminance_valid = FALSE;
       g->histogram_valid = FALSE;
       dt_preview_data_invalidate(&g->pd);
@@ -1622,10 +1622,10 @@ int process_cl(dt_iop_module_t *self,
     dt_iop_gui_enter_critical_section(self);
     mask_display = g->mask_display;
     // If the module instance has changed order in the pipe, invalidate the caches
-    if(g->pipe_order != piece->module->iop_order)
+    if(g->pipe_order != piece->iop_order)
     {
       g->ui_preview_hash = DT_INVALID_HASH;
-      g->pipe_order = piece->module->iop_order;
+      g->pipe_order = piece->iop_order;
       g->luminance_valid = FALSE;
       g->histogram_valid = FALSE;
       dt_preview_data_invalidate(&g->pd);
@@ -2143,53 +2143,34 @@ static inline void compute_lut_correction(dt_iop_toneequalizer_gui_data_t *g,
 
 
 
+static gboolean _solve_curve(const dt_iop_toneequalizer_params_t *p,
+                             float matrix[CHANNELS * PIXEL_CHAN],
+                             float samples[CHANNELS],
+                             float weights[PIXEL_CHAN],
+                             const gboolean verbose)
+{
+  get_channels_factors(samples, p);
+  build_interpolation_matrix(matrix, p->smoothing);
+  float factors[CHANNELS] DT_ALIGNED_ARRAY;
+  dt_simd_memcpy(samples, factors, CHANNELS);
+  const gboolean valid = pseudo_solve(matrix, factors, CHANNELS, PIXEL_CHAN, verbose);
+  dt_simd_memcpy(factors, weights, PIXEL_CHAN);
+  return valid;
+}
+
 static inline gboolean update_curve_lut(dt_iop_module_t *self)
 {
   const dt_iop_toneequalizer_params_t *p = self->params;
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  if(g == NULL) return FALSE;
-
-  gboolean valid = TRUE;
-
-  dt_iop_gui_enter_critical_section(self);
-
-  if(!g->interpolation_valid)
-  {
-    build_interpolation_matrix(g->interpolation_matrix, g->sigma);
-    g->interpolation_valid = TRUE;
-    g->factors_valid = FALSE;
-  }
-
-  if(!g->user_param_valid)
-  {
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    get_channels_factors(factors, p);
-    dt_simd_memcpy(factors, g->temp_user_params, CHANNELS);
-    g->user_param_valid = TRUE;
-    g->factors_valid = FALSE;
-  }
-
-  if(!g->factors_valid && g->user_param_valid)
-  {
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    dt_simd_memcpy(g->temp_user_params, factors, CHANNELS);
-    valid = pseudo_solve(g->interpolation_matrix, factors, CHANNELS, PIXEL_CHAN, FALSE);
-    if(valid) dt_simd_memcpy(factors, g->factors, PIXEL_CHAN);
-
-    g->factors_valid = valid;
-    g->lut_valid = FALSE;
-  }
-
-  if(!g->lut_valid) // && g->factors_valid)
-  {
-    compute_lut_correction(g, 0.5f, 4.0f);
-    g->lut_valid = TRUE;
-  }
-
-  dt_iop_gui_leave_critical_section(self);
-
-  return valid;
+  // the on-canvas controls need the curve even when the graph is hidden
+  g->sigma = p->smoothing;
+  g->factors_valid = _solve_curve(p, g->interpolation_matrix, g->temp_user_params, g->factors, FALSE);
+  g->interpolation_valid = TRUE;
+  g->user_param_valid = TRUE;
+  compute_lut_correction(g, 0.5f, 4.0f);
+  g->lut_valid = TRUE;
+  return g->factors_valid;
 }
 
 
@@ -2275,7 +2256,6 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_toneequalizer_params_t *p = (dt_iop_toneequalizer_params_t *)p1;
   dt_iop_toneequalizer_data_t *d = piece->data;
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
   // Trivial params passing
   d->method = p->method;
@@ -2295,33 +2275,9 @@ void commit_params(dt_iop_module_t *self,
   d->contrast_boost = exp2f(p->contrast_boost);
   d->exposure_boost = exp2f(p->exposure_boost);
 
-  /*
-   * Perform a radial-based interpolation using a series gaussian functions
-   */
-  if(self->dev->gui_attached && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->sigma != p->smoothing)
-      g->interpolation_valid = FALSE;
-    g->sigma = p->smoothing;
-    g->user_param_valid = FALSE; // force updating channels factors
-    update_curve_lut(self);
-
-    dt_simd_memcpy(g->factors, d->factors, PIXEL_CHAN);
-    dt_iop_gui_leave_critical_section(self);
-  }
-  else
-  {
-    // No cache : Build / Solve interpolation matrix
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    get_channels_factors(factors, p);
-
-    float A[CHANNELS * PIXEL_CHAN] DT_ALIGNED_ARRAY;
-    build_interpolation_matrix(A, p->smoothing);
-    pseudo_solve(A, factors, CHANNELS, PIXEL_CHAN, TRUE);
-
-    dt_simd_memcpy(factors, d->factors, PIXEL_CHAN);
-  }
+  float matrix[CHANNELS * PIXEL_CHAN] DT_ALIGNED_ARRAY;
+  float samples[CHANNELS] DT_ALIGNED_ARRAY;
+  _solve_curve(p, matrix, samples, d->factors, TRUE);
 
   // compute the correction LUT here to spare some time in process
   // when computing several times toneequalizer with same parameters
@@ -2386,9 +2342,11 @@ static void show_guiding_controls(const dt_iop_module_t *self)
   }
 }
 
-void update_exposure_sliders(const dt_iop_toneequalizer_gui_data_t *g,
-                             const dt_iop_toneequalizer_params_t *p)
+static void _update_exposure_sliders(dt_iop_module_t *self)
 {
+  const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  const dt_iop_toneequalizer_params_t *p = self->params;
+  update_curve_lut(self);
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->noise, p->noise);
   dt_bauhaus_slider_set(g->ultra_deep_blacks, p->ultra_deep_blacks);
@@ -2414,6 +2372,7 @@ void gui_update(dt_iop_module_t *self)
   invalidate_luminance_cache(self);
 
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), g->mask_display);
+  gui_changed(self, NULL, NULL);
 }
 
 void gui_changed(dt_iop_module_t *self,
@@ -2441,6 +2400,11 @@ void gui_changed(dt_iop_module_t *self,
     invalidate_luminance_cache(self);
     dt_bauhaus_widget_set_quad_active(w, FALSE);
   }
+  else
+  {
+    update_curve_lut(self);
+    gtk_widget_queue_draw(GTK_WIDGET(g->area));
+  }
 }
 
 static void smoothing_callback(GtkWidget *slider, dt_iop_module_t *self)
@@ -2451,16 +2415,12 @@ static void smoothing_callback(GtkWidget *slider, dt_iop_module_t *self)
 
   p->smoothing= powf(M_SQRT2_F, 1.0f +  dt_bauhaus_slider_get(slider));
 
-  float factors[CHANNELS] DT_ALIGNED_ARRAY;
-  get_channels_factors(factors, p);
-
   // Solve the interpolation by least-squares to check the validity of the smoothing param
   if(!update_curve_lut(self))
     dt_control_log
       (_("the interpolation is unstable, decrease the curve smoothing"));
 
   // Redraw graph before launching computation
-  // Don't do this again: update_curve_lut(self);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
@@ -2917,7 +2877,7 @@ int scrolled(dt_iop_module_t *self,
   if(commit)
   {
     // Update GUI with new params
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
   }
@@ -3316,11 +3276,12 @@ static gboolean area_draw(GtkWidget *widget,
 
   // Refresh cached UI elements
   update_histogram(self);
-  update_curve_lut(self);
+  if(!g->lut_valid)
+  {
+    compute_lut_correction(g, 0.5f, 4.0f);
+    g->lut_valid = TRUE;
+  }
 
-  // The pipe thread rebuilds the curve cache from commit_params() at
-  // any time, so take one coherent snapshot of everything we are about
-  // to draw while holding the lock, then paint from the local copies.
   float gui_lut[UI_SAMPLES] DT_ALIGNED_ARRAY;
   float nodes_x[CHANNELS] DT_ALIGNED_ARRAY;
   float nodes_y[CHANNELS] DT_ALIGNED_ARRAY;
@@ -3509,12 +3470,10 @@ static void area_leave_notify(GtkEventControllerMotion *controller,
 
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
-
   if(g->area_dragging)
   {
     // cursor left area : force commit to avoid glitches
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
   }
@@ -3566,7 +3525,7 @@ static void area_button_press(GtkGestureSingle *gesture,
     p->speculars = d->speculars;
 
     // update UI sliders
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     // Redraw graph
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
@@ -3657,12 +3616,10 @@ static void area_button_release(GtkGestureSingle *gesture,
   // Give focus to module
   dt_iop_request_focus(self);
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
-
   if(g->area_dragging)
   {
     // Update GUI with new params
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
 

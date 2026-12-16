@@ -7,7 +7,7 @@ the subset implemented in the [pixelpipe](pixelpipe_architecture.md).
 
 ## Contract
 
-1. **Explicit inputs.** The history owner resolves the selected history,
+1. **Explicit inputs.** The editor resolves the selected history,
    defaults, instance order and any export style. Each operation consumes
    committed inputs. Capture external resources at the boundary that owns
    them. A cache key identifies those same inputs for their lifetime.
@@ -26,7 +26,27 @@ photographic result. A mastering peak change reaches tone mappers that
 consume it. These dependencies follow the [delivery and frame
 model](display_presentation.md).
 
-## First implementation
+## The document boundary
+
+`dev->edits` contains one entry per instance in processing order. It
+includes disabled instances and resolved defaults. `dt_dev_publish_edit()`
+publishes working settings. Recording an undo step is a separate operation.
+Loading an image or selecting a history position restores this same
+representation. Pinning the open image copies the document without copying
+its history.
+
+At binding, each pipe takes its own view and copy of the shared forms.
+A shape change can be visible during a drag before the editor records an
+undo step. Subsequent changes reach the next bind. Geometry, raster source
+lookup and execution use the same ordered pieces.
+
+Two pipes can miss different sets of edits. Each compares its pieces with
+the published revisions, then commits the changed instances in order. A
+full bind must give the same result. Revision numbers stay out of the
+pixel keys. The [document tests](../src/tests/unittests/catalog/test_catalog_document.c)
+exercise both paths, including publication without a history change.
+
+## Execution
 
 The existing pipe serializes its own synchronization and execution.
 Under that ownership, an attempt resolves a linked chain of active
@@ -89,8 +109,8 @@ publish that decision through the same helper.
 Planning links the active pieces and records each requested output id on
 its producer. Classic blends name the operation and instance directly.
 The planner walks the pipe's copy of each flexi group to resolve its raster
-elements. Export can request all outputs. Replaying a pipe writes the
-piece's blend parameters without changing the editable module. The
+elements. Export can request all outputs. Binding a pipe copies the
+published blend parameters into the piece. The
 mask menu holds output names. Renumbering a live source updates its
 references in the edit and history, including flexi form snapshots.
 
@@ -109,9 +129,10 @@ an earlier OpenEXR channel.
 
 A missing plane forces execution from its producer. The prefix stays
 reusable. If the producer returns pixels without a requested plane, the
-rest of that attempt runs without caching. The next render can then pick
-up the recovered plane. Classic blending uses zero coverage for the
-missing plane. Flexi passes a zero mask to the group. If the producer
+rest of that attempt runs without caching. The same restriction applies
+to downstream statistics, so the next render uses the recovered plane for
+analysis too. Classic blending uses zero coverage for the missing plane.
+Flexi passes a zero mask to the group. If the producer
 normally supplies a mask, the group can still invert that zero on the
 affected frame.
 
@@ -279,9 +300,9 @@ stretch and uses the neutral curve.
 The module picker can read a retained input. If the picker also needs
 the output, an unblended result supplies it directly. Blending makes the
 cached image unsuitable for a pre-blend tap. In that case the operation
-runs again or supplies its pre-blend buffer. A required value that has
-been evicted forces evaluation from the earliest missing producer. Valid
-image keys stay independent of sample coordinates.
+runs again or supplies its pre-blend buffer with its output descriptor.
+An evicted value forces evaluation from the earliest missing producer.
+Image keys stay independent of sample coordinates.
 
 ## Render completion
 
@@ -361,7 +382,9 @@ accept and reuse the resulting pixels.
 
 Some operations still consume live state, mutate descriptors or share
 statistics through their GUI. Discarding pending writes leaves any
-side effects inside the module intact.
+side effects inside the module intact. A device retry keeps the bound
+pieces, forms and view, but planning can read external resources again.
+
 Extending reuse to neighborhood operations requires explicit valid
 coverage after accounting for halos and border conditions.
 

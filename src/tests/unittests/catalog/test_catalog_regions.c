@@ -102,7 +102,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_cache_cleanup(pipe);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, 16, 0, 8));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->input_profile_info = pipe->work_profile_info;
   *state = pipe;
@@ -180,6 +180,32 @@ static void _undo(void **state)
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_int_equal(runs, before);
   assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
+}
+
+static void _blend_descriptor(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  pipe->requested_view.focus = exposure;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  _commit(pipe, 1.f, TRUE);
+  const int before = runs;
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+  const float maximum = pipe->dsc.processed_maximum[1];
+
+  // only the blend changes. The unblended result includes its descriptor
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_develop_blend_params_t blend = *(dt_develop_blend_params_t *)piece->blendop_data;
+  blend.opacity = 75.f;
+  dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, piece);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+  assert_float_equal(pipe->dsc.processed_maximum[1], maximum, 0.f);
+  pipe->requested_view.focus = NULL;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_null(pipe->bcache_data);
+  assert_int_equal(pipe->bcache_size, 0);
 }
 
 static void _refresh(void **state)
@@ -270,12 +296,12 @@ static void _retained_inputs(void **state)
   edit->multi_priority = 1;
   dev.iop = g_list_append(dev.iop, window);
   dev.iop = g_list_append(dev.iop, edit);
-  dev.history_last_module = edit;
   pipe->image.flags = DT_IMAGE_RAW;
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   const dt_dev_pixelpipe_iop_t *const whole = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const crop = pipe->nodes->next->data;
   dt_dev_pixelpipe_iop_t *const target = pipe->nodes->next->next->data;
+  pipe->edit = target;
   dt_iop_commit_params(window, window->default_params, window->default_blendop_params, pipe, crop);
   dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
   _commit(pipe, 1.f, FALSE);
@@ -311,6 +337,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_contained),
     cmocka_unit_test(_assembled),
     cmocka_unit_test(_undo),
+    cmocka_unit_test(_blend_descriptor),
     cmocka_unit_test(_refresh),
     cmocka_unit_test(_incompatible),
     cmocka_unit_test(_source_grid),

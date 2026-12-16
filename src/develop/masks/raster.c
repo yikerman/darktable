@@ -36,7 +36,7 @@
  * CPU in the OpenCL pipe too, so it works the same there.
  *
  * each element resolves its source in the active prefix of this pipe.
- * The GUI registration table can change while another pipe replays history.
+ * the editor can renumber instances while this pipe is rendering
  *
  * It has no shape to draw. Hovering its row in the panel while the masks are
  * shown on the canvas tints the area its mask covers, read from the preview

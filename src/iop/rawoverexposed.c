@@ -118,7 +118,7 @@ static void _raw_coordinates(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_r
     coords[2 * i] = (float)(roi->x + i) / roi->scale;
     coords[2 * i + 1] = (float)(roi->y + row) / roi->scale;
   }
-  dt_dev_distort_backtransform_plus(piece->module->dev, piece->pipe, piece->module->iop_order,
+  dt_dev_distort_backtransform_plus(piece->module->dev, piece->pipe, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, coords, roi->width);
 }
 

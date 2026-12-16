@@ -2678,12 +2678,10 @@ void dt_iop_request_focus(dt_iop_module_t *module)
   dev->gui_module = module;
   dev->focus_hash = TRUE;
 
-  dt_free_align(dev->full.pipe->bcache_data);
-  dev->full.pipe->bcache_data = NULL;
-  dt_free_align(dev->preview_pipe->bcache_data);
-  dev->preview_pipe->bcache_data = NULL;
-  dt_free_align(dev->preview2.pipe->bcache_data);
-  dev->preview2.pipe->bcache_data = NULL;
+  // a worker may restart on this focus change before the next expose
+  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
+  dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
+  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
 
   /* lets lose the focus of previous focus module*/
   if(out_focus_module)
@@ -4032,7 +4030,16 @@ void dt_iop_update_multi_priority(dt_iop_module_t *module, const int new_priorit
   if(g_list_find(dev->iop, module))
   {
     for(GList *n = dev->iop; n; n = n->next)
-      _renumber_raster(module, new_priority, ((dt_iop_module_t *)n->data)->blend_params);
+    {
+      dt_iop_module_t *const consumer = n->data;
+      _renumber_raster(module, new_priority, consumer->blend_params);
+    }
+    for(GList *n = dev->edits; n; n = n->next)
+    {
+      dt_dev_module_edit_t *const edit = n->data;
+      _renumber_raster(module, new_priority, edit->blend_params);
+      if(edit->module == module) edit->multi_priority = new_priority;
+    }
     _renumber_forms(module, new_priority, dev->forms);
     for(GList *n = dev->history; n; n = n->next)
     {

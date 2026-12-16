@@ -21,6 +21,7 @@
 #include "common/debug.h"
 #include "common/film.h"
 #include "common/image.h"
+#include "develop/develop.h"
 
 #include <glib/gstdio.h>
 
@@ -62,6 +63,14 @@ int dt_test_catalog_init(const gboolean opencl)
     if(!dt_is_valid_imgid(imgid)) return -1;
   }
   return 0;
+}
+
+void dt_test_catalog_create_nodes(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
+{
+  dt_dev_clear_document(dev);
+  for(GList *n = dev->iop; n; n = n->next)
+    dt_dev_publish_edit(dev, n->data);
+  dt_dev_pixelpipe_create_nodes(pipe, dev);
 }
 
 int dt_test_catalog_setup(void **state)

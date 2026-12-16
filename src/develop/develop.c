@@ -69,6 +69,159 @@
 // Forward declaration
 static inline void _dt_dev_load_raw(dt_develop_t *dev, const dt_imgid_t imgid);
 
+// lens correction, crop and capture sharpening need the sensor dimensions
+// before any pixels run. Only the darkroom document owns the catalog value
+static void _resolve_sensor_size(dt_develop_t *dev, const dt_dev_module_edit_t *edit)
+{
+  dt_image_t *const image = &dev->image_storage;
+  dt_iop_module_t *const raw = edit->module;
+  if(!dt_image_is_rawprepare_supported(image)) return;
+  const int left = *(const int32_t *)raw->get_p(edit->params, "left");
+  const int top = *(const int32_t *)raw->get_p(edit->params, "top");
+  const int right = *(const int32_t *)raw->get_p(edit->params, "right");
+  const int bottom = *(const int32_t *)raw->get_p(edit->params, "bottom");
+  const gboolean valid = left >= 0 && right >= 0 && top >= 0 && bottom >= 0
+    && (int64_t)left + right < image->width / 2
+    && (int64_t)top + bottom < image->height / 2;
+
+  if(!valid)
+    dt_iop_set_module_trouble_message(raw, _("invalid crop parameters"),
+      _("please reset to defaults, update your preset or set to something correct"),
+      "invalid crop parameters");
+
+  const int width = image->width - (valid ? left + right : 0);
+  const int height = image->height - (valid ? top + bottom : 0);
+  if(width == image->p_width && height == image->p_height) return;
+
+  if(valid) dt_iop_clear_module_trouble_message(raw);
+  image->p_width = width;
+  image->p_height = height;
+  dt_dev_pipe_synch_all(dev);
+
+  if(dev->gui_attached && dev == darktable.develop)
+  {
+    dt_image_t *const stored = dt_image_cache_get(image->id, 'w');
+    stored->p_width = width;
+    stored->p_height = height;
+    dt_image_cache_write_release(stored, DT_IMAGE_CACHE_RELAXED);
+    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_UPDATE);
+  }
+}
+
+static void _free_edit(gpointer data)
+{
+  dt_dev_module_edit_t *const edit = data;
+  g_free(edit->params);
+  g_free(edit->blend_params);
+  g_free(edit);
+}
+
+static dt_dev_module_edit_t *_new_edit(dt_iop_module_t *module)
+{
+  dt_dev_module_edit_t *edit = g_new0(dt_dev_module_edit_t, 1);
+  edit->module = module;
+  edit->params = g_malloc(module->params_size);
+  edit->blend_params = g_new(dt_develop_blend_params_t, 1);
+  return edit;
+}
+
+static void _set_edit(dt_develop_t *dev, dt_dev_module_edit_t *edit,
+                      const dt_iop_params_t *params,
+                      const dt_develop_blend_params_t *blend,
+                      const gboolean enabled, const char *name, const gboolean hand_edited)
+{
+  edit->revision = ++dev->revision;
+  memcpy(edit->params, params, edit->module->params_size);
+  *edit->blend_params = *blend;
+  edit->enabled = enabled;
+  edit->default_enabled = edit->module->default_enabled;
+  g_strlcpy(edit->multi_name, name, sizeof(edit->multi_name));
+  edit->multi_name_hand_edited = hand_edited;
+}
+
+static gint _edit_order(gconstpointer a, gconstpointer b)
+{
+  const dt_dev_module_edit_t *const first = a;
+  const dt_dev_module_edit_t *const second = b;
+  return (first->iop_order > second->iop_order) - (first->iop_order < second->iop_order);
+}
+
+static void _publish_order(dt_develop_t *dev)
+{
+  for(GList *n = dev->edits; n; n = n->next)
+  {
+    dt_dev_module_edit_t *const edit = n->data;
+    edit->iop_order = edit->module->iop_order;
+    edit->multi_priority = edit->module->multi_priority;
+  }
+  dev->edits = g_list_sort(dev->edits, _edit_order);
+}
+
+static GList *_find_edit(const dt_develop_t *dev, const dt_iop_module_t *module)
+{
+  for(GList *n = dev->edits; n; n = n->next)
+    if(((dt_dev_module_edit_t *)n->data)->module == module)
+      return n;
+  return NULL;
+}
+
+const dt_dev_module_edit_t *dt_dev_publish_edit(dt_develop_t *dev, dt_iop_module_t *module)
+{
+  GList *const n = _find_edit(dev, module);
+  dt_dev_module_edit_t *edit = n ? n->data : NULL;
+  if(!edit)
+  {
+    edit = _new_edit(module);
+    dev->edits = g_list_append(dev->edits, edit);
+  }
+  _set_edit(dev, edit, module->params, module->blend_params, module->enabled,
+            module->multi_name, module->multi_name_hand_edited);
+  _publish_order(dev);
+  dev->last_edit = module;
+  if(dt_iop_module_is(module, "rawprepare")) _resolve_sensor_size(dev, edit);
+  return edit;
+}
+
+// a forms snapshot describes the entire document and may outlive the
+// settings on the row that carried it
+static GList *_restore_edits(dt_develop_t *dev)
+{
+  GHashTable *const selected = g_hash_table_new(g_direct_hash, g_direct_equal);
+  GList *forms = NULL;
+  GList *row = dev->history;
+  for(int i = 0; row && i < dev->history_end; i++, row = row->next)
+  {
+    dt_dev_history_item_t *const h = row->data;
+    g_hash_table_insert(selected, h->module, h);
+    if(h->forms) forms = h->forms;
+  }
+
+  g_list_free_full(dev->edits, _free_edit);
+  dev->edits = NULL;
+  dev->last_edit = NULL;
+  const dt_dev_module_edit_t *raw = NULL;
+  for(GList *n = dev->iop; n; n = n->next)
+  {
+    dt_iop_module_t *const module = n->data;
+    const dt_dev_history_item_t *const h = g_hash_table_lookup(selected, module);
+    dt_dev_module_edit_t *const edit = _new_edit(module);
+    if(h)
+      _set_edit(dev, edit, h->params, h->blend_params, h->enabled, h->multi_name, h->multi_name_hand_edited);
+    else
+      _set_edit(dev, edit, module->default_params, module->default_blendop_params,
+                module->default_enabled, "", FALSE);
+    edit->iop_order = h ? h->iop_order : module->multi_priority ? INT_MAX
+      : dt_ioppr_get_iop_order(dev->iop_order_list, module->op, 0);
+    edit->multi_priority = module->multi_priority;
+    if(dt_iop_module_is(module, "rawprepare")) raw = edit;
+    dev->edits = g_list_prepend(dev->edits, edit);
+  }
+  g_hash_table_destroy(selected);
+  dev->edits = g_list_reverse(dev->edits);
+  if(raw) _resolve_sensor_size(dev, raw);
+  return forms;
+}
+
 void dt_dev_init(dt_develop_t *dev,
                  const gboolean gui_attached)
 {
@@ -227,11 +380,7 @@ void dt_dev_cleanup(dt_develop_t *dev)
     dt_dev_pixelpipe_cleanup(dev->preview2.pipe);
     free(dev->preview2.pipe);
   }
-  while(dev->history)
-  {
-    dt_dev_free_history_item(((dt_dev_history_item_t *)dev->history->data));
-    dev->history = g_list_delete_link(dev->history, dev->history);
-  }
+  dt_dev_clear_document(dev);
   while(dev->iop)
   {
     dt_iop_cleanup_module((dt_iop_module_t *)dev->iop->data);
@@ -321,7 +470,8 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   // a change of focus can alter committed geometry. Toggling an
   // overlay on the same module only changes the render request
   dt_pthread_mutex_lock(&dev->history_mutex);
-  if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter)
+  if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter
+     || pipe->requested_view.filter_order != view.filter_order)
     pipe->changed |= DT_DEV_PIPE_SYNCH;
   pipe->requested_view = view;
   dt_pthread_mutex_unlock(&dev->history_mutex);
@@ -382,25 +532,18 @@ void dt_dev_invalidate_all(dt_develop_t *dev)
     dt_pipe_request(dev->preview2.pipe);
 }
 
-// Helper to find the cloned module in pinned_dev that corresponds to a module in src_dev
-static dt_iop_module_t *_find_cloned_module(dt_develop_t *dev, dt_iop_module_t *src_mod)
+static void _apply_edit(dt_iop_module_t *module, const dt_dev_module_edit_t *edit)
 {
-  if(!src_mod) return NULL;
-  for(GList *iter = dev->iop; iter; iter = g_list_next(iter))
-  {
-    dt_iop_module_t *mod = (dt_iop_module_t *)iter->data;
-    // During cloning we preserve the instance ID and other unique fields
-    if(mod->instance == src_mod->instance
-       && g_strcmp0(mod->op, src_mod->op) == 0
-       && mod->multi_priority == src_mod->multi_priority)
-      return mod;
-  }
-  return NULL;
+  memcpy(module->params, edit->params, module->params_size);
+  dt_iop_commit_blend_params(module, edit->blend_params);
+  module->enabled = edit->enabled;
+  module->multi_name_hand_edited = edit->multi_name_hand_edited;
+  g_strlcpy(module->multi_name, edit->multi_name, sizeof(module->multi_name));
 }
 
-// Helper to clone a module for pinned dev
-static dt_iop_module_t *_clone_module(dt_develop_t *dev, dt_iop_module_t *src_mod)
+static dt_iop_module_t *_clone_module(dt_develop_t *dev, const dt_dev_module_edit_t *edit)
 {
+  const dt_iop_module_t *const src_mod = edit->module;
   dt_iop_module_t *new_mod = calloc(1, sizeof(dt_iop_module_t));
   if(dt_iop_load_module_by_so(new_mod, src_mod->so, dev))
   {
@@ -409,44 +552,33 @@ static dt_iop_module_t *_clone_module(dt_develop_t *dev, dt_iop_module_t *src_mo
   }
 
   new_mod->instance = src_mod->instance;
-  new_mod->enabled = src_mod->enabled;
-  new_mod->iop_order = src_mod->iop_order;
-  new_mod->multi_priority = src_mod->multi_priority;
-  g_strlcpy(new_mod->multi_name, src_mod->multi_name, sizeof(new_mod->multi_name));
-  new_mod->multi_name_hand_edited = src_mod->multi_name_hand_edited;
+  new_mod->default_enabled = edit->default_enabled;
+  memcpy(new_mod->default_params, src_mod->default_params, src_mod->params_size);
+  *new_mod->default_blendop_params = *src_mod->default_blendop_params;
+  new_mod->iop_order = edit->iop_order;
+  new_mod->multi_priority = edit->multi_priority;
   new_mod->hide_enable_button = src_mod->hide_enable_button;
 
-  if(src_mod->params)
-      memcpy(new_mod->params, src_mod->params, src_mod->params_size);
-
-  if(new_mod->blend_params && src_mod->blend_params)
-      memcpy(new_mod->blend_params, src_mod->blend_params, sizeof(dt_develop_blend_params_t));
-
+  _apply_edit(new_mod, edit);
+  dt_dev_module_edit_t *const copy = _new_edit(new_mod);
+  _set_edit(dev, copy, edit->params, edit->blend_params, edit->enabled,
+            edit->multi_name, edit->multi_name_hand_edited);
+  copy->iop_order = edit->iop_order;
+  copy->multi_priority = edit->multi_priority;
+  dev->edits = g_list_append(dev->edits, copy);
   return new_mod;
 }
 
 static GList *_duplicate_iop_list(dt_develop_t *pinned_dev, dt_develop_t *main_dev)
 {
   GList *new_list = NULL;
-  for(GList *iter = main_dev->iop; iter; iter = g_list_next(iter))
+  for(GList *iter = main_dev->edits; iter; iter = iter->next)
   {
-    dt_iop_module_t *src_mod = (dt_iop_module_t *)iter->data;
-    dt_iop_module_t *new_mod = _clone_module(pinned_dev, src_mod);
+    dt_iop_module_t *new_mod = _clone_module(pinned_dev, iter->data);
     if(new_mod)
       new_list = g_list_append(new_list, new_mod);
   }
   return new_list;
-}
-
-static GList *_duplicate_history_list(dt_develop_t *pinned_dev, GList *src_history)
-{
-  GList *new_history = dt_history_duplicate(src_history);
-  for(GList *iter = new_history; iter; iter = g_list_next(iter))
-  {
-    dt_dev_history_item_t *item = (dt_dev_history_item_t *)iter->data;
-    item->module = _find_cloned_module(pinned_dev, item->module);
-  }
-  return new_history;
 }
 
 // Allocate a new pinned develop struct, initialise it without GUI, copy the
@@ -544,16 +676,13 @@ static void _pin_image(dt_develop_t *dev)
 
   dt_pthread_mutex_lock(&darktable.dev_threadsafe);
   pinned_dev->iop = _duplicate_iop_list(pinned_dev, dev);
-  for(GList *m = pinned_dev->iop; m; m = g_list_next(m))
-    dt_iop_reload_defaults((dt_iop_module_t *)m->data);
   pinned_dev->forms              = dt_masks_dup_forms_deep(dev->forms, NULL);
   pinned_dev->iop_instance       = dev->iop_instance;
-  pinned_dev->history            = _duplicate_history_list(pinned_dev, dev->history);
-  pinned_dev->history_end        = dev->history_end;
-  pinned_dev->history_last_module = _find_cloned_module(pinned_dev, dev->history_last_module);
   pinned_dev->iop_order_version  = dev->iop_order_version;
   pinned_dev->iop_order_list     = dt_ioppr_iop_order_copy_deep(dev->iop_order_list);
   pinned_dev->chroma = dev->chroma;
+  pinned_dev->image_storage.p_width = dev->image_storage.p_width;
+  pinned_dev->image_storage.p_height = dev->image_storage.p_height;
   dt_pthread_mutex_unlock(&darktable.dev_threadsafe);
 
   dt_unlock_image(imgid);
@@ -764,17 +893,11 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
                              port ? 1.0 : buf.iscale);
 
-  // We require calculation of pixelpipe dimensions via dt_dev_pixelpipe_change() in these cases
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 
-  // adjust pipeline according to changed flag set by {add,pop}_history_item.
   if(pipe->loading)
   {
-    // init pixel pipeline
-    dt_pthread_mutex_lock(&dev->history_mutex);
-    dt_dev_pixelpipe_cleanup_nodes(pipe);
-    dt_dev_pixelpipe_create_nodes(pipe, dev);
-    dt_pthread_mutex_unlock(&dev->history_mutex);
+    pipe->changed |= DT_DEV_PIPE_REMOVE;
     if(pipe == dev->full.pipe)
     {
       if(dev->image_force_reload) dt_dev_pixelpipe_cache_flush(pipe);
@@ -846,22 +969,15 @@ restart:
     }
   }
 
-  const gboolean changing = (pipe->changed != DT_DEV_PIPE_UNCHANGED) || initial_change;
   const gboolean port_loading = port && pipe->loading;
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
-  initial_change = FALSE; // don't enforce dt_dev_pixelpipe_change() for restarts
+  initial_change = FALSE;
 
   const float anticipate_move = pipe->changed & DT_DEV_PIPE_ZOOMED
               ? dt_conf_get_float("darkroom/ui/anticipate_move")
               : 1.0f;
 
-  /* dt_dev_pixelpipe_change()
-      locks history mutex while syncing nodes
-      finally calculates dimensions
-      leaves clean pipe->changed
-  */
-  if(changing || port_loading)
-    dt_dev_pixelpipe_change(pipe, dev);
+  dt_dev_pixelpipe_change(pipe, dev);
 
   float scale = 1.0f;
   int window_width = G_MAXINT;
@@ -1039,8 +1155,6 @@ restart:
   dt_mipmap_cache_release(&buf);
   // if a widget needs to be redrawn there's the DT_SIGNAL_*_PIPE_FINISHED signals
   dt_control_busy_leave();
-  if(dt_pipe_is_full(pipe))
-    dev->history_last_module = NULL;
   dt_pthread_mutex_unlock(&pipe->mutex);
 
   const gboolean signalling = dev->gui_attached && !dev->gui_leaving && signal != -1;
@@ -1311,7 +1425,7 @@ static void _dev_write_history_item(const dt_imgid_t imgid,
      -1, &stmt, NULL);
   // clang-format on
   DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, h->module->op, -1, SQLITE_TRANSIENT);
-  DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 2, h->params, h->module->params_size, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_BLOB(stmt, 2, h->params, h->auto_init ? 0 : h->module->params_size, SQLITE_TRANSIENT);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 3, h->module->version());
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 4, h->enabled);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 5, imgid);
@@ -1412,6 +1526,76 @@ static void _dev_auto_module_label(dt_develop_t *dev,
     dt_iop_gui_update_header(module);
 }
 
+static void _record_edit(dt_develop_t *dev, const dt_dev_module_edit_t *edit,
+                         const gboolean new_item, const gboolean include_masks)
+{
+  dt_iop_module_t *const module = edit->module;
+  GList *const tail = g_list_last(dev->history);
+  dt_dev_history_item_t *hist = tail ? tail->data : NULL;
+  const gboolean same = hist && hist->module == module;
+  const gboolean params_changed = same && (include_masks
+    || memcmp(hist->params, edit->params, module->params_size));
+  const gboolean sealed_change = same && dev->history_sealed
+    && (params_changed || hist->enabled != edit->enabled
+        || ((module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
+            && memcmp(hist->blend_params, edit->blend_params, sizeof(*edit->blend_params))));
+  if(!same || new_item || sealed_change || (dev->focus_hash != hist->focus_hash && params_changed))
+  {
+    // new operation, push new item
+    dev->history_end++;
+    dev->history_sealed = FALSE;
+
+    hist = calloc(1, sizeof(dt_dev_history_item_t));
+
+    g_strlcpy(hist->op_name, module->op, sizeof(hist->op_name));
+    hist->focus_hash = dev->focus_hash;
+    hist->module = module;
+    hist->params = malloc(module->params_size);
+    hist->blend_params = malloc(sizeof(dt_develop_blend_params_t));
+    dev->history = g_list_append(dev->history, hist);
+  }
+
+  hist->auto_init = FALSE;
+  hist->enabled = edit->enabled;
+  hist->iop_order = edit->iop_order;
+  hist->multi_priority = edit->multi_priority;
+  hist->multi_name_hand_edited = edit->multi_name_hand_edited;
+  g_strlcpy(hist->multi_name, edit->multi_name, sizeof(hist->multi_name));
+  memcpy(hist->params, edit->params, module->params_size);
+  *hist->blend_params = *edit->blend_params;
+  if(include_masks)
+  {
+    g_list_free_full(hist->forms, (GDestroyNotify)dt_masks_free_form);
+    hist->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
+  }
+}
+
+static void _discard_redo(dt_develop_t *dev, const dt_dev_module_edit_t *current)
+{
+  GList *const redo = g_list_nth(dev->history, dev->history_end);
+  if(!redo) return;
+  if(redo->prev)
+    redo->prev->next = NULL;
+  else
+    dev->history = NULL;
+  g_list_free_full(redo, dt_dev_free_history_item);
+
+  // persist the defaults in effect at the cursor, never a later edit
+  GHashTable *const recorded = g_hash_table_new(g_direct_hash, g_direct_equal);
+  for(GList *n = dev->history; n; n = n->next)
+    g_hash_table_add(recorded, ((dt_dev_history_item_t *)n->data)->module);
+  for(GList *n = dev->edits; n; n = n->next)
+  {
+    const dt_dev_module_edit_t *const edit = n->data;
+    dt_iop_module_t *const module = edit->module;
+    if(edit != current && !edit->multi_priority && edit->default_enabled
+       && !(module->flags() & IOP_FLAGS_NO_HISTORY_STACK)
+       && !g_hash_table_contains(recorded, module))
+      _record_edit(dev, edit, TRUE, FALSE);
+  }
+  g_hash_table_destroy(recorded);
+}
+
 static void _dev_add_history_item_ext(dt_develop_t *dev,
                                       dt_iop_module_t *module,
                                       const gboolean enable,
@@ -1426,150 +1610,28 @@ static void _dev_add_history_item_ext(dt_develop_t *dev,
     _dev_auto_module_label(dev, module);
   }
 
-  int kept_module = 0;
-  GList *history = g_list_nth(dev->history, dev->history_end);
-  // look for leaks on top of history in two steps
-  // first remove obsolete items above history_end
-  // but keep the always-on modules
-  while(history)
-  {
-    GList *next = g_list_next(history);
-    dt_dev_history_item_t *hist = history->data;
-    // printf("removing obsoleted history item: %s\n", hist->module->op);
-
-    //check if an earlier instance of the module exists
-    gboolean earlier_entry = FALSE;
-    GList *prior_history = g_list_nth(dev->history, dev->history_end - 1);
-    while(prior_history)
-    {
-      dt_dev_history_item_t *prior_hist = prior_history->data;
-      if(prior_hist->module->so == hist->module->so)
-      {
-        earlier_entry = TRUE;
-        break;
-      }
-      prior_history = g_list_previous(prior_history);
-    }
-
-    if((!hist->module->hide_enable_button && !hist->module->default_enabled)
-        || earlier_entry)
-    {
-      dt_dev_free_history_item(hist);
-      dev->history = g_list_delete_link(dev->history, history);
-    }
-    else
-      kept_module++;
-    history = next;
-  }
-  // then remove NIL items there
-  while((dev->history_end>0) && (! g_list_nth(dev->history, dev->history_end - 1)))
-    dev->history_end--;
-
-  dev->history_end += kept_module;
-
-  history = g_list_nth(dev->history, dev->history_end - 1);
-  dt_dev_history_item_t *hist = history ? (dt_dev_history_item_t *)(history->data) : 0;
-
-  // after dt_dev_history_seal() any real change to the top item's module starts
-  // a new item: its parameters, blending, enabled state or masks differ
-  const gboolean sealed_change = dev->history_sealed && hist && module == hist->module
-    && (include_masks
-        || module->enabled != hist->enabled
-        || (module->params_size && memcmp(hist->params, module->params, module->params_size))
-        || ((module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
-            && memcmp(hist->blend_params, module->blend_params,
-                      sizeof(dt_develop_blend_params_t))));
-
   // if module should be enabled, do it now
   if(enable)
   {
     module->enabled = TRUE;
-    if(!no_image)
+    if(!no_image && module->off)
     {
-      if(module->off)
-      {
-        DT_ENTER_GUI_UPDATE();
-        dt_iop_gui_set_enable_button(module);
-        DT_LEAVE_GUI_UPDATE();
-      }
+      DT_ENTER_GUI_UPDATE();
+      dt_iop_gui_set_enable_button(module);
+      DT_LEAVE_GUI_UPDATE();
     }
   }
 
-  if(!history                                              // no history yet, push new item
-     || new_item                                           // a new item is requested
-     || sealed_change                                      // or the top item was committed
-     || module != hist->module
-     || module->instance != hist->module->instance         // add new item for different op
-     || module->multi_priority != hist->module->multi_priority // or instance
-     || ((dev->focus_hash != hist->focus_hash)                 // or if focused out and in
-         // but only add item if there is a difference at all for the same module
-         && ((module->params_size != hist->module->params_size)
-             || include_masks
-             || (module->params_size == hist->module->params_size
-                 && memcmp(hist->params, module->params, module->params_size)))))
+  const dt_dev_module_edit_t *const edit = dt_dev_publish_edit(dev, module);
+  _discard_redo(dev, edit);
+  _record_edit(dev, edit, new_item, include_masks);
+
+  if(!no_image)
   {
-    // new operation, push new item
-    dev->history_end++;
-    dev->history_sealed = FALSE;
-
-    hist = calloc(1, sizeof(dt_dev_history_item_t));
-
-    g_strlcpy(hist->op_name, module->op, sizeof(hist->op_name));
-    hist->focus_hash = dev->focus_hash;
-    hist->enabled = module->enabled;
-    hist->module = module;
-    hist->params = malloc(module->params_size);
-    hist->iop_order = module->iop_order;
-    hist->multi_priority = module->multi_priority;
-    hist->multi_name_hand_edited = module->multi_name_hand_edited;
-    g_strlcpy(hist->multi_name, module->multi_name, sizeof(hist->multi_name));
-    /* allocate and set hist blend_params */
-    hist->blend_params = malloc(sizeof(dt_develop_blend_params_t));
-    memcpy(hist->params, module->params, module->params_size);
-    memcpy(hist->blend_params, module->blend_params, sizeof(dt_develop_blend_params_t));
-    if(include_masks)
-      hist->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
-    else
-      hist->forms = NULL;
-
-    dev->history = g_list_append(dev->history, hist);
-    if(!no_image)
-    {
-      dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
-      // topology remains, as modules are fixed for now:
-      dev->preview_pipe->changed |= DT_DEV_PIPE_SYNCH;
-      dev->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
-    }
+    dev->full.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
+    dev->preview_pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
+    dev->preview2.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
   }
-  else
-  {
-    // same operation, change params
-    hist = (dt_dev_history_item_t *)history->data;
-    memcpy(hist->params, module->params, module->params_size);
-
-    if(module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
-      memcpy(hist->blend_params, module->blend_params, sizeof(dt_develop_blend_params_t));
-
-    hist->iop_order = module->iop_order;
-    hist->multi_priority = module->multi_priority;
-    hist->multi_name_hand_edited = module->multi_name_hand_edited;
-    memcpy(hist->multi_name, module->multi_name, sizeof(module->multi_name));
-    hist->enabled = module->enabled;
-
-    if(include_masks)
-    {
-      g_list_free_full(hist->forms, (void (*)(void *))dt_masks_free_form);
-      hist->forms = dt_masks_dup_forms_deep(dev->forms, NULL);
-    }
-    if(!no_image)
-    {
-      dev->full.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-      dev->preview_pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-      dev->preview2.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-    }
-  }
-  if(module->enabled && !no_image)
-    dev->history_last_module = module;
 
   // possibly save database and sidecar file
   if(dev->autosaving)
@@ -1832,6 +1894,18 @@ void dt_dev_free_history_item(gpointer data)
   free(item);
 }
 
+void dt_dev_clear_document(dt_develop_t *dev)
+{
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  g_list_free_full(dev->edits, _free_edit);
+  dev->edits = NULL;
+  dev->last_edit = NULL;
+  g_list_free_full(dev->history, dt_dev_free_history_item);
+  dev->history = NULL;
+  dev->history_end = 0;
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+}
+
 void dt_dev_reload_history_items(dt_develop_t *dev)
 {
   dev->focus_hash = FALSE;
@@ -1839,20 +1913,11 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
 
   dt_lock_image(dev->image_storage.id);
 
+  // an already running worker can restart during reload. Keep the reset
+  // and the replacement, including new instances, in one publication
+  dt_pthread_mutex_lock(&dev->history_mutex);
   dt_dev_pop_history_items(dev, 0);
-
-  // remove unused history items:
-  GList *history = g_list_nth(dev->history, dev->history_end);
-  while(history)
-  {
-    GList *next = g_list_next(history);
-    dt_dev_history_item_t *hist = history->data;
-    hist->module->multi_name_hand_edited = FALSE;
-    g_strlcpy(hist->module->multi_name, "", sizeof(hist->module->multi_name));
-    dt_dev_free_history_item(hist);
-    dev->history = g_list_delete_link(dev->history, history);
-    history = next;
-  }
+  dt_dev_clear_document(dev);
   dt_dev_read_history(dev);
   dt_ioppr_set_default_iop_order(dev, dev->image_storage.id);
 
@@ -1887,6 +1952,7 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
   }
 
   dt_dev_pop_history_items(dev, dev->history_end);
+  dt_pthread_mutex_unlock(&dev->history_mutex);
 
   dt_ioppr_resync_iop_list(dev);
 
@@ -1909,77 +1975,30 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
   const int end_prev = dev->history_end;
   dev->history_end = cnt;
 
-  // reset gui params for all modules
-  for(GList *modules = dev->iop; modules; modules = g_list_next(modules))
+  GList *const forms = _restore_edits(dev);
+  for(GList *n = dev->edits; n; n = n->next)
   {
-    dt_iop_module_t *module = modules->data;
-    memcpy(module->params, module->default_params, module->params_size);
-    dt_iop_commit_blend_params(module, module->default_blendop_params);
-    module->enabled = module->default_enabled;
-
-    // reset the instance name too: per-position state restored from
-    // history below, else a later rename would leak into earlier positions
-    module->multi_name_hand_edited = FALSE;
-    g_strlcpy(module->multi_name, "", sizeof(module->multi_name));
-
-    if(module->multi_priority == 0)
-      module->iop_order =
-        dt_ioppr_get_iop_order(dev->iop_order_list, module->op, module->multi_priority);
-    else
-    {
-      module->iop_order = INT_MAX;
-    }
+    const dt_dev_module_edit_t *const edit = n->data;
+    _apply_edit(edit->module, edit);
+    edit->module->iop_order = edit->iop_order;
   }
-
-  // go through history and set gui params
-  GList *forms = NULL;
-  GList *history = dev->history;
-  for(int i = 0; i < cnt && history; i++)
-  {
-    dt_dev_history_item_t *hist = history->data;
-    if(hist->module->params_size == 0)
-      memcpy(hist->module->params, hist->module->default_params, hist->module->params_size);
-    else
-      memcpy(hist->module->params, hist->params, hist->module->params_size);
-    dt_iop_commit_blend_params(hist->module, hist->blend_params);
-
-    hist->module->iop_order = hist->iop_order;
-    hist->module->enabled = hist->enabled;
-    g_strlcpy(hist->module->multi_name, hist->multi_name, sizeof(hist->module->multi_name));
-    if(hist->forms) forms = hist->forms;
-    hist->module->multi_name_hand_edited = hist->multi_name_hand_edited;
-
-    history = g_list_next(history);
-  }
-
   dt_ioppr_resync_modules_order(dev);
-
   dt_ioppr_check_duplicate_iop_order(&dev->iop, dev->history);
+  _publish_order(dev);
 
   dt_ioppr_check_iop_order(dev, 0, "dt_dev_pop_history_items_ext end");
 
-  // check if masks have changed
-  gboolean masks_changed = FALSE;
-  if(cnt < end_prev)
-    history = g_list_nth(dev->history, cnt);
-  else if(cnt > end_prev)
-    history = g_list_nth(dev->history, end_prev);
-  else
-    history = NULL;
-
-  for(int i = MIN(cnt, end_prev);
-      i < MAX(cnt, end_prev) && history && !masks_changed;
-      i++)
+  // keep the live shape objects when moving across parameter edits only
+  GList *row = g_list_nth(dev->history, MIN(cnt, end_prev));
+  for(int i = MIN(cnt, end_prev); row && i < MAX(cnt, end_prev); i++, row = row->next)
   {
-    dt_dev_history_item_t *hist = history->data;
-
-    if(hist->forms != NULL)
-      masks_changed = TRUE;
-
-    history = g_list_next(history);
+    const dt_dev_history_item_t *const h = row->data;
+    if(h->forms)
+    {
+      dt_masks_replace_current_forms(dev, forms);
+      break;
+    }
   }
-  if(masks_changed)
-    dt_masks_replace_current_forms(dev, forms);
 }
 
 // compress (or, with compress FALSE, truncate at history_end) the history
@@ -2037,7 +2056,6 @@ void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt)
 {
   dt_pthread_mutex_lock(&dev->history_mutex);
   DT_ENTER_GUI_UPDATE();
-  GList *dev_iop = g_list_copy(dev->iop);
 
   dt_dev_pop_history_items_ext(dev, cnt);
 
@@ -2054,38 +2072,7 @@ void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt)
 
   darktable.develop->history_updating = FALSE;
 
-  // check if the order of modules has changed
-  gboolean dev_iop_changed = (g_list_length(dev_iop) != g_list_length(dev->iop));
-  if(!dev_iop_changed)
-  {
-    modules = dev->iop;
-    GList *modules_old = dev_iop;
-    while(modules && modules_old)
-    {
-      dt_iop_module_t *module = modules->data;
-      const dt_iop_module_t *module_old = modules_old->data;
-
-      if(module->iop_order != module_old->iop_order)
-      {
-        dev_iop_changed = TRUE;
-        break;
-      }
-
-      modules = g_list_next(modules);
-      modules_old = g_list_next(modules_old);
-    }
-  }
-  g_list_free(dev_iop);
-
-  if(!dev_iop_changed)
-  {
-    dt_dev_pipe_synch_all(dev);
-  }
-  else
-  {
-    dt_dev_pixelpipe_rebuild(dev);
-  }
-
+  dt_dev_pipe_synch_all(dev);
   DT_LEAVE_GUI_UPDATE();
   dt_dev_invalidate_all(dev);
   dt_pthread_mutex_unlock(&dev->history_mutex);
@@ -2859,8 +2846,8 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
     // Copy module params if valid, else try to convert legacy params
     if(param_length == 0)
     {
-      // special case of auto-init presets being loaded in history
-      memcpy(hist->params, hist->module->default_params, hist->module->params_size);
+      // a catalog-only load has no image-specific defaults yet
+      hist->auto_init = no_image;
     }
     else if(is_valid_module_version && is_valid_params_size && is_valid_module_name)
     {
@@ -2962,6 +2949,7 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
 
   dt_ioppr_check_iop_order(dev, imgid, "dt_dev_read_history_no_image end");
 
+  dt_pthread_mutex_lock(&dev->history_mutex);
   // history_end is final: create the forms of the queued mask migrations, for
   // the read below to pick up
   dt_masks_finish_flexi_migrations(dev);
@@ -2971,16 +2959,16 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   // after the read, which replaces dev->forms: this converts groups already in
   // the database
   dt_masks_normalize_flexi_groups(dev);
+  _restore_edits(dev);
 
-  // FIXME : this probably needs to capture dev thread lock
   if(dev->gui_attached && !no_image)
   {
     dt_dev_pipe_synch_all(dev);
     dt_dev_invalidate_all(dev);
-
-    /* signal history changed */
-    dt_dev_undo_end_record(dev);
   }
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+
+  if(dev->gui_attached && !no_image) dt_dev_undo_end_record(dev);
   dt_dev_masks_list_change(dev);
 
   // make sure module_dev is in sync with history
@@ -3269,38 +3257,31 @@ static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
                                               float *points,
                                               const size_t points_count)
 {
-  GList *modules = back ? g_list_last(pipe->iop) : g_list_first(pipe->iop);
-  GList *pieces = back ? g_list_last(pipe->nodes) : g_list_first(pipe->nodes);
   const gboolean log = (darktable.unmuted & (DT_DEBUG_CONTROL|DT_DEBUG_VERBOSE)) == (DT_DEBUG_CONTROL|DT_DEBUG_VERBOSE);
 
-  while(modules)
+  for(GList *n = back ? g_list_last(pipe->nodes) : pipe->nodes; n; n = back ? n->prev : n->next)
   {
-    if(!pieces)
-    {
-      return FALSE;
-    }
-    dt_iop_module_t *module = modules->data;
-    dt_dev_pixelpipe_iop_t *piece = pieces->data;
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    dt_iop_module_t *const module = piece->module;
     gboolean (*transform)(dt_iop_module_t*, dt_dev_pixelpipe_iop_t*, float*, size_t) =
       back
       ? module->distort_backtransform
       : module->distort_transform;
 
-    if(piece->enabled
+    if(dt_dev_pixelpipe_piece_active(piece)
        && transform
        && piece->data
        && ((transf_direction == DT_DEV_TRANSFORM_DIR_ALL)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY
                && !(module->operation_tags() & IOP_TAG_GEOMETRY))
            || (transf_direction == DT_DEV_TRANSFORM_DIR_FORW_INCL
-               && module->iop_order >= iop_order)
+               && piece->iop_order >= iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_FORW_EXCL
-               && module->iop_order > iop_order)
+               && piece->iop_order > iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_BACK_INCL
-               && module->iop_order <= iop_order)
+               && piece->iop_order <= iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_BACK_EXCL
-               && module->iop_order < iop_order))
-       && !dt_iop_module_is_skipped(pipe, module))
+               && piece->iop_order < iop_order)))
     {
       if(log)
       {
@@ -3326,8 +3307,6 @@ static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
       else
         transform(module, piece, points, points_count);
     }
-    modules = back ? g_list_previous(modules) : g_list_next(modules);
-    pieces = back ? g_list_previous(pieces) : g_list_next(pieces);
   }
   return TRUE;
 }
@@ -4154,33 +4133,32 @@ void dt_dev_module_remove(dt_develop_t *dev,
   {
     dt_dev_undo_start_record(dev);
 
-    GList *elem = dev->history;
-    while(elem != NULL)
+    int position = 0;
+    for(GList *elem = dev->history; elem; )
     {
-      GList *next = g_list_next(elem);
-      dt_dev_history_item_t *hist = elem->data;
-
+      GList *const next = elem->next;
+      dt_dev_history_item_t *const hist = elem->data;
       if(module == hist->module)
       {
+        if(position < dev->history_end) dev->history_end--;
         dt_dev_free_history_item(hist);
         dev->history = g_list_delete_link(dev->history, elem);
-        dev->history_end--;
         del = 1;
       }
+      else
+        position++;
       elem = next;
     }
   }
 
-  // and we remove it from the list
-  for(GList *modules = dev->iop; modules; modules = g_list_next(modules))
+  GList *const node = _find_edit(dev, module);
+  if(node)
   {
-    dt_iop_module_t *mod = modules->data;
-    if(mod == module)
-    {
-      dev->iop = g_list_remove_link(dev->iop, modules);
-      break;
-    }
+    _free_edit(node->data);
+    dev->edits = g_list_delete_link(dev->edits, node);
   }
+  if(dev->last_edit == module) dev->last_edit = NULL;
+  dev->iop = g_list_remove(dev->iop, module);
   dt_pthread_mutex_unlock(&dev->history_mutex);
 
   if(dev->gui_attached && del)
@@ -4271,32 +4249,22 @@ dt_hash_t dt_dev_hash_distort_plus(dt_develop_t *dev,
 {
   dt_hash_t hash = DT_INITHASH;
   dt_pthread_mutex_lock(&dev->history_mutex);
-  GList *modules = g_list_last(pipe->iop);
-  GList *pieces = g_list_last(pipe->nodes);
-  while(modules)
+  for(GList *n = g_list_last(pipe->nodes); n; n = n->prev)
   {
-    if(!pieces)
-    {
-      dt_pthread_mutex_unlock(&dev->history_mutex);
-      return DT_INVALID_HASH;
-    }
-    dt_iop_module_t *module = modules->data;
-    dt_dev_pixelpipe_iop_t *piece = pieces->data;
-    if(piece->enabled && module->operation_tags() & IOP_TAG_DISTORT
+    const dt_dev_pixelpipe_iop_t *const piece = n->data;
+    if(dt_dev_pixelpipe_piece_active(piece) && (piece->module->operation_tags() & IOP_TAG_DISTORT)
        && ((transf_direction == DT_DEV_TRANSFORM_DIR_ALL)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_FORW_INCL
-               && module->iop_order >= iop_order)
+               && piece->iop_order >= iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_FORW_EXCL
-               && module->iop_order > iop_order)
+               && piece->iop_order > iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_BACK_INCL
-               && module->iop_order <= iop_order)
+               && piece->iop_order <= iop_order)
            || (transf_direction == DT_DEV_TRANSFORM_DIR_BACK_EXCL
-               && module->iop_order < iop_order)))
+               && piece->iop_order < iop_order)))
     {
       hash = dt_hash(hash, &piece->hash, sizeof(piece->hash));
     }
-    modules = g_list_previous(modules);
-    pieces = g_list_previous(pieces);
   }
   dt_pthread_mutex_unlock(&dev->history_mutex);
   return hash;

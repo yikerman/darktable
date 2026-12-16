@@ -153,9 +153,9 @@ the picture is narrower:
   snapshots, the duplicate manager, the tethering view's histogram of the last captured
   image, and the `overlay` module rendering its second image, among others — belongs to
   a separate `dt_develop_t` with its own module instances and no GUI
-  (`gui_data == NULL`). Most of those develop contexts are built for one render and
-  thrown away, but not all: the pinned second-window preview keeps its own develop
-  context, history, modules and pipes until it is unpinned (`src/develop/develop.c`).
+  (`gui_data == NULL`). Most of those develop contexts last for one render.
+  The pinned second-window preview keeps its own document, modules and pipes
+  until it is unpinned (`src/develop/develop.c`).
   What they have in common is the absent `gui_data`, not a short life. Several of them
   run the pipe synchronously from a GTK draw handler, so there the very same callbacks
   *do* run on the GTK main thread.
@@ -199,51 +199,27 @@ Two preconditions, both mandatory:
   critical section — `dt_iop_gui_enter_critical_section()`, i.e. the module's `gui_lock`
   — is only initialized by `dt_iop_gui_init()`. Entering it without a GUI locks a mutex
   that was never set up.
-- **Processing must not depend on the GUI cache.** The same `commit_params()` runs
-  during export, where there is nothing to read. Whatever the cache saves for the
-  darkroom, the non-GUI branch has to compute independently.
+- **Build processing data from the supplied parameters.** The darkroom and
+  export both use the instance's committed edit or its defaults.
+  `self->params` can already contain a newer widget value. Even holding
+  `gui_lock` cannot make a curve computed from that value match the edit
+  being rendered. See [the callback contract](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data).
 
-The shape:
+For example, `src/iop/toneequal.c` uses the same solver for two independent
+curves. In `commit_params()` each pipe computes its own weights from the
+argument `p1`.
 
 ```c
-void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, ...)
-{
-  dt_iop_mymodule_params_t *p = (dt_iop_mymodule_params_t *)params;
-  dt_iop_mymodule_gui_data_t *g = self->gui_data;
-  ...
-  if(self->dev->gui_attached && g)
-  {
-    // darkroom: refresh and reuse the GUI-side cache
-    dt_iop_gui_enter_critical_section(self);
-    if(g->smoothing != p->smoothing) g->interpolation_valid = FALSE;
-    g->smoothing = p->smoothing;
-    dt_iop_gui_leave_critical_section(self);
-
-    _rebuild_lut(self, p);
-    ...
-  }
-  else
-  {
-    // export or headless: solve from scratch, with no cache to lean on
-    _solve_from_scratch(p, ...);
-    ...
-  }
-}
+const dt_iop_toneequalizer_params_t *p = p1;
+dt_iop_toneequalizer_data_t *d = piece->data;
+float matrix[CHANNELS * PIXEL_CHAN] DT_ALIGNED_ARRAY;
+float samples[CHANNELS] DT_ALIGNED_ARRAY;
+_solve_curve(p, matrix, samples, d->factors, TRUE);
 ```
 
-Two things to copy and one to watch. Copy the guard and the critical section around the
-fields both sides touch. Copy the `else` branch too — the export path has to reach the
-same processing result without the cache, and a module that quietly depends on the cache
-exports differently from how it previewed. What to watch is the helper: pass it `p`, the
-argument this commit was handed, and not `self->params`. Those are the same object in
-the normal case and different on the pipe's defaults sync, which passes `default_params`
-(see
-[IOP_Module_API.md](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data)).
-The helper takes the lock itself. Calling it inside the section would also work, because
-the lock is [recursive](#the-lock-is-recursive); calling it after the section keeps the
-hold short.
-
-`src/iop/toneequal.c`'s `commit_params()` is the in-tree instance of this split.
+On the GTK thread, `update_curve_lut()` uses `self->params` for the live controls
+and keeps its weights in `gui_data`. The luminance readout still crosses threads
+and uses the [preview data service](#the-framework-service-for-per-pixel-readouts).
 
 `g != NULL` is the whole guard, because a dev whose modules were loaded without a GUI
 leaves `gui_data` NULL, and on the normal lifecycle the lock is ready by then:
@@ -273,7 +249,7 @@ into, which clears the field before it loads a single module (`src/develop/devel
 is not even a test for "a GUI exists".
 
 Dereferencing `self->dev` to reach it is safe here, because a module only ever reaches
-a pipe through `dev->iop` and so always has a `dev` by the time `commit_params()` or
+a pipe through the published document and so always has a `dev` by the time `commit_params()` or
 `process()` runs. That is not true everywhere — one instance in the tree has
 `gui_data` without a `dev`; see
 [Publishing `gui_data` Through a Proxy](#publishing-gui_data-through-a-proxy).
@@ -383,7 +359,7 @@ or testing it on its own if you need something from it:
 
 Inside `process()` and `commit_params()` none of this arises, for the reason given in
 [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params): a module
-reaches a pipe only through `dev->iop`, so it always has a `dev` there and either order
+reaches a pipe through the published document, so it always has a `dev` there and either order
 is safe. That is why the `commit_params()` example earlier in this document can write
 `self->dev->gui_attached && g` without qualification.
 
@@ -453,9 +429,9 @@ inside your section.
 
 Every pipe path that takes `gui_lock` takes it last. `dt_dev_pixelpipe_change()` takes
 `dev->history_mutex` and keeps it across the whole node sync. The sync takes the pipe's
-`busy_mutex` and, inside both, calls `commit_params()`: only for the top history item's
-module when that item is all that changed (`dt_dev_pixelpipe_synch_top()`), for every
-module on a full sync (`dt_dev_pixelpipe_synch_all()`). `process()` runs with
+`busy_mutex` and calls `commit_params()` under both locks. An incremental update
+commits the instances whose revisions changed. A full synchronization commits
+every instance once in pipe order (`dt_dev_pixelpipe_synch_all()`). `process()` runs with
 `busy_mutex` held for the whole pipe run (`src/develop/pixelpipe_hb.c`). A module that
 uses `gui_data` from either callback therefore takes `gui_lock` inside those:
 

@@ -318,10 +318,10 @@ static void _pending_refresh(void **state)
   const size_t size = 4 * sizeof(float);
   void *data;
   dt_dev_pixelpipe_cache_begin(pipe);
-  module.iop_order = 100;
+  piece.iop_order = 100;
   assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data));
   dt_dev_pixelpipe_cache_request(pipe, 200);
-  module.iop_order = 200;
+  piece.iop_order = 200;
   assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data));
   dt_dev_pixelpipe_cache_request(pipe, 300);
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);

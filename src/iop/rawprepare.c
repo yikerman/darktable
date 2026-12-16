@@ -20,7 +20,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/opencl.h"
 #include "common/imagebuf.h"
-#include "common/image_cache.h"
 #include "common/dng_opcode.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -372,7 +371,7 @@ void process(dt_iop_module_t *self,
     }
 
     piece->pipe->dsc.filters =
-      dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
+      dt_rawspeed_crop_dcraw_filters(piece->pipe->image.buf_dsc.filters, csx, csy);
     _adjust_xtrans_filters(piece->pipe, csx, csy);
   }
   else if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1
@@ -400,7 +399,7 @@ void process(dt_iop_module_t *self,
     }
 
     piece->pipe->dsc.filters =
-      dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
+      dt_rawspeed_crop_dcraw_filters(piece->pipe->image.buf_dsc.filters, csx, csy);
     _adjust_xtrans_filters(piece->pipe, csx, csy);
   }
   else
@@ -634,7 +633,7 @@ finish:
     if(piece->pipe->dsc.filters)
     {
       piece->pipe->dsc.filters =
-        dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
+        dt_rawspeed_crop_dcraw_filters(piece->pipe->image.buf_dsc.filters, csx, csy);
       _adjust_xtrans_filters(piece->pipe, csx, csy);
     }
     for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
@@ -658,48 +657,6 @@ static int _image_is_normalized(const dt_image_t *const image)
 
   // else, assume normalized
   return image->buf_dsc.channels == 1 && image->buf_dsc.datatype == TYPE_FLOAT;
-}
-
-static gboolean _image_set_rawcrops(dt_iop_module_t *self,
-                                    const dt_imgid_t imgid,
-                                    const int left,
-                                    const int right,
-                                    const int top,
-                                    const int bottom)
-{
-  dt_image_t *img = &self->dev->image_storage;
-
-  const gboolean cropvalid = (left >= 0) && (right >= 0) && (top >= 0) && (bottom >= 0)
-    && (left+right < img->width / 2) && (top + bottom < img->height /2);
-
-  const gboolean testdim =
-      (img->p_width == img->width - left - right)
-   && (img->p_height == img->height - top - bottom);
-
-  if(testdim && cropvalid) return FALSE;
-
-  if(!cropvalid)
-  {
-    dt_print
-      (DT_DEBUG_ALWAYS,
-       "[rawprepare] got wrong crop parameters left=%i, right=%i, top=%i, bottom=%i for size=%ix%i\n",
-       left, right, top, bottom, img->width, img->height);
-    dt_iop_set_module_trouble_message(self,
-     _("invalid crop parameters"),
-     _("please reset to defaults, update your preset or set to something correct"),
-       "invalid crop parameters");
-  }
-  else
-    dt_iop_clear_module_trouble_message(self);
-
-  // we update p_width & height both in the image_storage for fast access within the pipeline
-  // and the database so we can access that also via dt_image_cache_get()
-  dt_image_t *image = dt_image_cache_get(imgid, 'w');
-  image->p_width = img->p_width = img->width - (cropvalid ? left + right : 0);
-  image->p_height = img->p_height = img->height - (cropvalid ? top + bottom : 0);
-  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
-
-  return TRUE;
 }
 
 // check if image contains GainMaps of the exact type that we can apply here
@@ -879,15 +836,9 @@ void commit_params(dt_iop_module_t *self,
     ? dt_dng_gain_map_opcode3(&piece->pipe->image)
     : NULL;
 
-  if(_image_set_rawcrops(self, pipe->image.id, d->left, d->right, d->top, d->bottom))
-    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_UPDATE);
-
   if(!(dt_image_is_rawprepare_supported(&piece->pipe->image))
      || _image_is_normalized(&piece->pipe->image))
     piece->enabled = FALSE;
-
-  if(piece->pipe->want_detail_mask)
-    piece->process_tiling_ready = FALSE;
 
   if(white_invalid && piece->enabled)
   {
