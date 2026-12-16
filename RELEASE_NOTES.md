@@ -735,6 +735,30 @@ changes (where available).
 
 ## Bug Fixes
 
+- Starting a new edit after undo now keeps the selected raw crop.
+  Removing a module instance after undo also preserves unrelated edits.
+
+- Applying a style that initializes a module from the image defaults
+  now preserves the module's earlier settings in the history stack.
+
+- Fixed automatic capture sharpening changing in a pinned view after
+  saving an edit to the original image.
+
+- Fixed the tone equalizer using a newer slider value while rendering
+  an earlier edit.
+
+- Fixed drawn masks remaining in their old positions after a crop
+  change.
+
+- Fixed misplaced borders and enlarged canvases when zoomed in, and
+  seams in resized exports processed in tiles.
+
+- Fixed filmic RGB highlight reconstruction changing the texture of
+  bright areas when panning or processing an image in tiles.
+
+- Fixed denoised color picker readings when OpenCL processing falls
+  back to the CPU.
+
 - Fixed stale previews after editing a linked mask, moving a clone
   source or temporarily suppressing a module's mask.
 
