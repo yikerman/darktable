@@ -37,43 +37,32 @@ typedef struct dt_iop_border_positions_t
   int fl_bot;			//ib..fb is the bottom border inside the frameline
   int border_bot;		//fb..bt is the frameline
   int height;			//bt..height is the bottom border outside the frameline
-  int stride;			// width of input roi
-
-  int border_in_x;
-  int border_in_y;
-
-  int border_size_t;  // border size top
-  int border_size_b;  //             bottom
-  int border_size_l;  //             left
-  int border_size_r;  //             right
-
-  int frame_size;     // size of the internal frame
-
-  int frame_tl_in_x;  // the frame start/end
-  int frame_tl_out_x; //  in  : inside pos  (from image to frame)
-  int frame_tl_in_y;  //  out : outside pos (from frame to border)
-  int frame_tl_out_y;
-
-  int frame_br_in_x;  // the border start/end
-  int frame_br_out_x;
-  int frame_br_in_y;
-  int frame_br_out_y;
+  dt_iop_roi_t input;
+  int src_x, src_y; // first visible pixel within input
+  int frame_size;
 } dt_iop_border_positions_t;
+
+dt_iop_border_positions_t dt_iop_border_layout(const dt_dev_pixelpipe_iop_t *piece,
+                                               const dt_iop_roi_t *out,
+                                               float pos_h, float pos_v,
+                                               const float *color, const float *frame_color,
+                                               float frame_size, float frame_offset);
+
+void dt_iop_border_transform(const dt_iop_border_positions_t *binfo, gboolean back,
+                             float *points, size_t count);
+
+void dt_iop_copy_mask_with_border(float *out, const float *in,
+                                  int stride, const dt_iop_border_positions_t *binfo);
 
 void dt_iop_copy_image_with_border(float *out,
                                    const float *const in,
+                                   const int stride,
                                    const dt_iop_border_positions_t *binfo);
 
-void dt_iop_setup_binfo(const dt_dev_pixelpipe_iop_t *piece,
-                        const dt_iop_roi_t *const roi_in,
-                        const dt_iop_roi_t *const roi_out,
-                        const float pos_v,
-                        const float pos_h,
-                        const float *bcolor,
-                        const float *fcolor,
-                        const float f_size,
-                        const float f_offset,
-                        dt_iop_border_positions_t *binfo);
+#ifdef HAVE_OPENCL
+int dt_iop_copy_image_with_border_cl(int devid, int kernel, cl_mem in, cl_mem out,
+                                     const dt_iop_border_positions_t *binfo);
+#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

@@ -461,7 +461,7 @@ static void _process_segmentation(dt_dev_pixelpipe_iop_t *piece,
                                   float *const output,
                                   const dt_iop_roi_t *const roi_in,
                                   const dt_iop_roi_t *const roi_out,
-                                  dt_iop_highlights_data_t *d,
+                                  const dt_iop_highlights_params_t *d,
                                   const int vmode,
                                   float *tmpout)
 {
@@ -471,11 +471,11 @@ static void _process_segmentation(dt_dev_pixelpipe_iop_t *piece,
   const gboolean fullpipe = dt_pipe_is_full(pipe);
   const float clipval = MAX(0.1f, highlights_clip_magics[DT_IOP_HIGHLIGHTS_SEGMENTS] * d->clip);
 
-  const dt_aligned_pixel_t icoeffs = { pipe->dsc.temperature.coeffs[0], pipe->dsc.temperature.coeffs[1], pipe->dsc.temperature.coeffs[2]};
+  const float *const icoeffs = piece->dsc_in.temperature.coeffs;
   const dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2]};
 
   const dt_dev_wb_t *wb = &pipe->wb;
-  const gboolean late = dt_dev_wb_late_correction(wb, &pipe->dsc);
+  const gboolean late = dt_dev_wb_late_correction(wb, &piece->dsc_in);
   dt_aligned_pixel_t correction;
   dt_dev_wb_get_rgb_correction(wb, late, correction);
   const dt_aligned_pixel_t cube_coeffs = { cbrtf(clips[0] * correction[0]),

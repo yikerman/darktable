@@ -32,30 +32,6 @@ G_BEGIN_DECLS
 
 #define DT_PIPECACHE_MIN 2
 
-/** cached distorted mask at a geometric module's output boundary.
- *  used to avoid re-distorting masks from scratch when multiple
- *  downstream modules request the same mask type. */
-typedef struct dt_dev_distorted_mask_cache_t
-{
-  float *data;      // the cached distorted mask at this piece's output
-  size_t size;      // allocated size of data, accounted in pipe->mask_cache_size
-  dt_iop_roi_t roi; // the roi this mask corresponds to (piece->processed_roi_out)
-  dt_hash_t hash;     // hash of pipe/geometry state for invalidation
-  dt_hash_t src_hash; // hash of source data (e.g. threshold) for invalidation
-} dt_dev_distorted_mask_cache_t;
-
-/** make sure a mask cacheline can hold num_floats, reallocating as required,
- *  and account the memory in pipe->mask_cache_size. Returns FALSE if we can't
- *  or don't want to cache (low memory), having released any data it held.
- *  Every mask cacheline must be filled through this and released through
- *  dt_dev_pixelpipe_clear_mask_cache(), or its memory escapes the pipe's cache
- *  budget and the low-memory opt-out. */
-gboolean dt_dev_pixelpipe_prepare_mask_cache(struct dt_dev_pixelpipe_iop_t *piece,
-                                             dt_dev_distorted_mask_cache_t *c,
-                                             const size_t num_floats);
-void dt_dev_pixelpipe_clear_mask_cache(struct dt_dev_pixelpipe_t *pipe,
-                                       dt_dev_distorted_mask_cache_t *c);
-
 /** the pipe's snapshot of the refinements previewed as off. The set itself
  *  (dt_iop_gui_blend_data_t.masks_refine_bypassed) changes on the GTK thread,
  *  where the renderer must not read it, so dt_masks_refine_bypass_commit()
@@ -68,17 +44,74 @@ typedef struct dt_dev_refine_bypass_t
   int nkeys;
 } dt_dev_refine_bypass_t;
 
-// the uniform transform out = (in - offset) * scale that a piece applies, published from
-// commit_params() on the pipe thread so that a later module of the same pipe can undo
-// it without reading another module's GUI-owned params. Only the exposure module fills it.
-// compensation lets a later module report a value in the module's own (slider) units
+// exposure applies (in - offset) * scale. In manual mode a later module can
+// undo the adjustment and use compensation to report it in slider units
 typedef struct dt_dev_pixelpipe_linear_t
 {
-  gboolean valid; // FALSE if the transform is not known for the current params
+  gboolean valid; // the transform corresponds to a manual slider adjustment
   float offset;
   float scale;
   float compensation; // EV the module adds on its own on top of its exposure setting
 } dt_dev_pixelpipe_linear_t;
+
+// spatial contract of a committed operation
+typedef enum dt_dev_region_policy_t
+{
+  DT_DEV_REGION_EXACT,       // no guarantee beyond the requested rectangle
+  DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
+  DT_DEV_REGION_WINDOW,      // a window of a fixed input region
+  DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
+} dt_dev_region_policy_t;
+
+// GTK resolves the active module group and its controls at dispatch
+typedef struct dt_dev_pixelpipe_view_t
+{
+  const struct dt_iop_module_t *focus;
+  const struct dt_iop_module_t *display_owner;
+  int filter, filter_order;
+  gboolean fast, late_scaling;
+  dt_dev_pixelpipe_display_mask_t display;
+  int operation_display;
+  float mask_mix;
+  gboolean false_color;
+  double dpi_factor;
+  gboolean suppress;
+} dt_dev_pixelpipe_view_t;
+
+typedef struct dt_dev_blend_view_t
+{
+  dt_dev_pixelpipe_display_mask_t mask, raster;
+  gboolean suppress;
+} dt_dev_blend_view_t;
+
+typedef struct dt_dev_pixelpipe_plan_t
+{
+  struct dt_dev_pixelpipe_iop_t *previous, *next;
+  gboolean active;
+  dt_dev_blend_view_t blend_view;
+  int display;
+  const struct dt_iop_order_iccprofile_info_t *profile;
+  // legacy RGB operators use fixed coefficients outside the working space
+  const struct dt_iop_order_iccprofile_info_t *work_profile;
+  gboolean picker, preview_histogram, readout;
+  GBytes *info; // resolved for the frame before any execution attempt
+  GSList *raster_ids; // mask outputs requested by this chain
+  void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
+                       const float *, float *, const dt_iop_roi_t *, const dt_iop_roi_t *);
+  dt_iop_colorspace_type_t input_cst, blend_cst;
+  dt_iop_buffer_dsc_t format; // result before blending
+  size_t bpp;
+  dt_hash_t input, operation, output; // ordered prefixes before processing, after processing and after blending
+} dt_dev_pixelpipe_plan_t;
+
+typedef enum dt_dev_readout_source_t
+{
+  DT_DEV_READOUT_NONE,
+  DT_DEV_READOUT_PREVIEW_INPUT,
+  DT_DEV_READOUT_PREVIEW,
+  DT_DEV_READOUT_FULL,
+  DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
+} dt_dev_readout_source_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
 {
@@ -86,17 +119,31 @@ typedef struct dt_dev_pixelpipe_iop_t
   struct dt_dev_pixelpipe_t *pipe; // the pipe this piece belongs to
   void *data;                      // to be used by the module to store stuff per pipe piece
   void *blendop_data;              // to be used by the module to store blendop per pipe piece
-  gboolean enabled; // used to disable parts of the pipe for export, independent on module itself.
+  uint64_t edit_revision;
+  int iop_order, multi_priority; // the editor can reorder or renumber the next request
+  gboolean enabled, filtered;
 
-  dt_dev_request_flags_t request_histogram;              // (bitwise) set if you want an histogram captured
-  dt_dev_histogram_collection_params_t histogram_params; // set histogram generation params
+  dt_dev_histogram_domain_t histogram_domain;
+  dt_iop_colorspace_type_t histogram_cst;
+  gboolean histogram_middle_grey;
+  uint32_t histogram_bins;
+  dt_hash_t histogram_hash;
+  dt_hash_t analysis_hash; // identity of the module's retained input statistic
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
+  dt_dev_readout_source_t readout_source;
+  struct dt_dev_readout_t *readout;
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
   int iwidth, iheight;            // width and height of input buffer
-  dt_hash_t hash;                 // hash of params and enabled.
+  dt_hash_t hash;                 // committed operation parameters
+  dt_dev_pixelpipe_plan_t plan;
+  dt_dev_region_policy_t region;
+  // resolved once before cache lookup, immutable throughout the attempt
+  void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
+  const void *resolved;
+  size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
   int colors;                     // how many colors per pixel
   dt_iop_roi_t buf_in;            // theoretical full buffer regions of interest, as passed through modify_roi_out
@@ -105,23 +152,17 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_iop_roi_t processed_roi_out;
   gboolean process_cl_ready;      // set this to FALSE in commit_params to temporarily disable the use of process_cl
   gboolean process_tiling_ready;  // set this to FALSE in commit_params to temporarily disable tiling
+  gboolean process_failed; // a void CPU callback could not produce valid output
 
-  // the following are used internally for caching:
+  // upstream image, before any conversion for the operation
   dt_iop_buffer_dsc_t dsc_in;
-  dt_iop_buffer_dsc_t dsc_out;
   uint8_t xtrans[6][6];
   uint32_t filters;
-  GHashTable *raster_masks;
+  GHashTable *raster_masks; // output id -> float plane for one producer region
+  dt_hash_t raster_hash;
+  size_t raster_bytes;
 
-  // cached distorted masks at geometric module boundaries
-  dt_dev_distorted_mask_cache_t detail_mask_cache;
-  dt_dev_distorted_mask_cache_t raster_mask_cache;
-  // the output of dt_masks_group_render_roi, before the whole-mask refinement
-  // and inversion (key: see _render_drawn_mask_cached in blend.c). src_hash is
-  // pipe->scharr.hash, for element details thresholds. Not filled when the
-  // group's parametric members or feathering read the module's pixels
-  dt_dev_distorted_mask_cache_t drawn_mask_cache;
-
+  const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
@@ -144,7 +185,7 @@ typedef struct dt_dev_pixelpipe_iop_t
 typedef enum dt_dev_pixelpipe_change_t
 {
   DT_DEV_PIPE_UNCHANGED   = 0,      // no event
-  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // only params of top element changed
+  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // one or more new edits
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
@@ -159,56 +200,14 @@ typedef enum dt_dev_pixelpipe_status_t
   DT_DEV_PIXELPIPE_INVALID = 3  // pixelpipe has finished; invalid result
 } dt_dev_pixelpipe_status_t;
 
-/* dt_dev_pixelpipe_stopper_t is used for shutdown in dt_dev_pixelpipe_t.
-    By design we can write atomically on a pipe->shutdown to request an early exit
-    of the pixepipe process _dev_pixelpipe_process_rec().
-
-    When setting pipe->shutdown we should use dt_dev_pixelpipe_set_shutdown(),
-    it uses dt_atomic_CAS_int so having only one shutdown request per pipe run.
-    The "expected" state is DT_DEV_PIXELPIPE_PROCESSING, in other states the
-    set_shutdown() request is ignored.
-    As we never have valid output data we always invalidate output cacheline.
-
-    A summary about how these shutdown modes are supposed to work:
-
-    DT_DEV_PIXELPIPE_STOP_NO
-    Set whenever we initialize or clean up the pipe, means "pipe is idle"
-
-    DT_DEV_PIXELPIPE_PROCESSING
-    Set whenever a pipe is started making this different from idling mode STOP_NO.
-    Please note there is a very small timelap after the pipe thread has started.
-
-    DT_DEV_PIXELPIPE_STOP_NODES
-    Set if the pipe should stop as the pipe nodes are changed.
-
-    DT_DEV_PIXELPIPE_STOP_HQ
-    Used to switch between darkroom HQ modes.
-
-    DT_DEV_PIXELPIPE_STOP_ZOOM
-    A request to restart with different darkroom position or scale.
-    We might get back to last zoom setting pretty soon so we keep cachlines
-    as we do for above shutdown modes.
-
-    DT_DEV_PIXELPIPE_STOP_DATA
-    A request to restart with different module parameters,
-    writing back input cl_mem to host for a faster restart if possible.
-
-    DT_DEV_PIXELPIPE_STOP_PIECE
-    A module has stopped within the piece process() variants.
-    As we missed processing the correct output and all following modules
-    will give different results accordingly we clear cachelines for following
-    modules (possibly writing back input cl_mem to host for a faster restart).
-*/
-
+// the first cancellation request ends the attempt and records its reason
 typedef enum dt_dev_pixelpipe_stopper_t
 {
   DT_DEV_PIXELPIPE_STOP_NO = 0,
   DT_DEV_PIXELPIPE_PROCESSING,
   DT_DEV_PIXELPIPE_STOP_NODES,
-  DT_DEV_PIXELPIPE_STOP_HQ,
   DT_DEV_PIXELPIPE_STOP_ZOOM,
   DT_DEV_PIXELPIPE_STOP_DATA,
-  DT_DEV_PIXELPIPE_STOP_PIECE,
 } dt_dev_pixelpipe_stopper_t;
 
 typedef struct dt_dev_detail_mask_t
@@ -229,8 +228,6 @@ typedef struct dt_dev_pixelpipe_t
 {
   // store history/zoom caches
   dt_dev_pixelpipe_cache_t cache;
-  // set to an iop_order to invalidate cachelines >= given order before next pixelpipe run
-  uint32_t cache_obsolete_order;
   uint64_t runs; // used only for pixelpipe cache statistics
   // input buffer
   float *input;
@@ -241,13 +238,7 @@ typedef struct dt_dev_pixelpipe_t
   // dimensions of processed buffer
   int processed_width, processed_height;
 
-  // this one actually contains the expected output format,
-  // and should be modified by process*(), if necessary.
-  dt_iop_buffer_dsc_t dsc;
-
-  // white balance of the generation this pipe is rendering, written by
-  // temperature's commit_params. dev->chroma is shared by all pipes and can
-  // change while this one runs, so modules must read it from here, not from dev
+  // white balance of this render, committed by temperature
   dt_dev_wb_t wb;
 
   /** work profile info of the image */
@@ -279,6 +270,8 @@ typedef struct dt_dev_pixelpipe_t
   dt_color_delivery_t delivery;
   dt_color_proof_t resolved_proof;
   dt_color_warning_t gamut_warning;
+  int gamut_colorscheme;
+  int colorout_order;
   /** what colorout was asked to render to, hashed by its commit_params():
       the resolved target, a soft proof's included, which the params of a
       presented pipe do not hold **/
@@ -295,39 +288,37 @@ typedef struct dt_dev_pixelpipe_t
 
   // instances of pixelpipe, stored in GList of dt_dev_pixelpipe_iop_t
   GList *nodes;
+  dt_hash_t source_key;
+  gboolean plan_complete; // under busy_mutex, including the device completion check
   // event flag
   dt_dev_pixelpipe_change_t changed;
   // pipe status
-  dt_dev_pixelpipe_status_t status;
+  gint status; // atomic dt_dev_pixelpipe_status_t
   gboolean loading;
   gboolean input_changed;
+  int plan_device; // persists after the executor releases the OpenCL device
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
   struct dt_frame_t *frame;
+  struct dt_dev_measurements_t *measurements; // latest request from GTK
+  struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;
+  dt_iop_buffer_dsc_t backbuf_dsc;
   int backbuf_width, backbuf_height;
   dt_hash_t backbuf_hash;
   dt_pthread_mutex_t mutex, backbuf_mutex, busy_mutex;
   int final_width, final_height;
 
-  // the data for the luminance mask are kept in a buffer written by demosaic or rawprepare
-  // as we have to scale the mask later we keep size at that stage
+  // the demand and its active producer are determined before evaluation
   gboolean want_detail_mask;
+  dt_dev_pixelpipe_iop_t *detail_source;
   struct dt_dev_detail_mask_t scharr;
 
   // avoid cached data for processed module
   gboolean nocache;
 
   dt_imgid_t output_imgid;
-  /* Testing for shutting down and a running pixelpipe
-     can be used in various ways defined in dt_dev_pixelpipe_stopper_t, in all cases the
-       running pipe is stopped asap
-     If we don't use one of the enum values this is interpreted as the iop_order of the module
-     that has set this in case of an error condition or other reasons that request a re-run of the pipe.
-     In those cases we assume cachelines after this module and the input of the stopper module
-     are not valid cachelines any more so the pixelpipe takes care of this.
-  */
   dt_atomic_int shutdown;
   // opencl enabled for this pixelpipe?
   gboolean opencl_enabled;
@@ -335,15 +326,14 @@ typedef struct dt_dev_pixelpipe_t
   gboolean opencl_error;
   // running in a tiling context?
   gboolean tiling;
+  dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex
+  dt_dev_pixelpipe_view_t view; // owned by the rendering worker
   // should this pixelpipe display a mask in the end?
   dt_dev_pixelpipe_display_mask_t mask_display;
-  // the focused module's requested mask overlay is empty (uniform mask), so
-  // none is drawn; kept from the last run that reached its blend step
+  // the focused module requested an overlay but its mask was empty
   gboolean mask_display_empty;
   // should this pixelpipe completely suppressed the blendif module?
   gboolean bypass_blendif;
-  // input data based on this timestamp:
-  int input_timestamp;
   gint64 average_delay;
   dt_dev_pixelpipe_type_t type;
   // the final output pixel format this pixelpipe will be converted to
@@ -354,28 +344,51 @@ typedef struct dt_dev_pixelpipe_t
   dt_image_t image;
   // replaces the image's own output, unless its type is DT_COLORSPACE_NONE
   dt_color_target_t icc;
-  // snapshot of modules
-  GList *iop;
-  // snapshot of modules iop_order
-  GList *iop_order_list;
-  // snapshot of mask list
-  GList *forms;
+  const dt_dev_pixelpipe_iop_t *edit; // last edit when the request was bound
+  GList *forms; // owned by this pipe until the next synchronization
   // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
   gboolean store_all_raster_masks;
-  // module blending cache
-  float *bcache_data;
-  dt_hash_t bcache_hash;
-  size_t bcache_size;
 
   // reusable ping-pong buffers for mask distortion walks
   float *mask_distort_buf[2];
   size_t mask_distort_buf_size[2];
-  // sum of all per-piece detail/raster mask caches currently allocated in this pipe
+  // bytes held by raster producers
   size_t mask_cache_size;
   gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
 
 struct dt_develop_t;
+
+static inline dt_dev_pixelpipe_status_t dt_pipe_status(const dt_dev_pixelpipe_t *pipe)
+{
+  return (dt_dev_pixelpipe_status_t)g_atomic_int_get(&pipe->status);
+}
+
+static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
+{
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_DIRTY);
+}
+
+gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
+
+// small, module-specific values delivered with the accepted full frame
+void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *data, size_t size);
+gboolean dt_dev_pixelpipe_read_result(const struct dt_iop_module_t *module, void *data, size_t size);
+
+void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
+void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
+
+void dt_dev_pixelpipe_capture_view(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
+
+static inline gboolean dt_dev_pixelpipe_piece_active(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return piece->enabled && !piece->filtered && piece->iop_order != INT_MAX;
+}
+
+static inline gboolean dt_pipe_has_focus(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return piece->pipe->view.focus == piece->module;
+}
 
 static inline gboolean dt_pipe_is_fast(const dt_dev_pixelpipe_t *pipe)
 {
@@ -437,6 +450,10 @@ static inline gboolean dt_pipe_started(dt_dev_pixelpipe_t *pipe)
 {
   return dt_atomic_get_int(&pipe->shutdown) >= DT_DEV_PIXELPIPE_PROCESSING;
 }
+
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
+                                              const struct dt_develop_t *dev,
+                                              const struct dt_iop_module_t *picker);
 
 // report pipe->type as textual string
 const char *dt_dev_pixelpipe_type_to_str(const dt_dev_pixelpipe_type_t pipe_type);
@@ -505,34 +522,29 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
 // destroys all allocated data.
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe);
 
-// wrapper for cleanup_nodes, create_nodes, synch_all and synch_top,
-// decides upon changed event which one to take on. also locks
-// dev->history_mutex.
+// bind the document and view before deriving geometry
 void dt_dev_pixelpipe_change(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
 // cleanup all nodes except clean input/output
 void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe);
-// sync with develop_t history stack from scratch (new node added, have to pop old ones)
+// one piece per instance in processing order
 void dt_dev_pixelpipe_create_nodes(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
-// sync with develop_t history stack by just copying the top item params (same op, new params on top)
+// commit the current document in processing order
 void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
-// adjust output node according to history stack (history pop event)
+// bring the pipe up to date with all edits since it last ran
 void dt_dev_pixelpipe_synch_top(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
 // force a rebuild of the pipe, needed when a module order is changed for example
 void dt_dev_pixelpipe_rebuild(struct dt_develop_t *dev);
 
-/* drop the deleted, disabled or out-of-sync consumers from `module`'s raster
-   mask users, judging each consumer by its node in this pipe.
+typedef struct dt_dev_render_request_t
+{
+  dt_iop_roi_t roi;
+  gboolean omit_gamma;
+  gboolean omit_finalscale;
+} dt_dev_render_request_t;
 
-   Called by synch_all and synch_top, and declared here only so the tests can
-   call it directly. It must handle two kinds of consumer, the raster sink and
-   a raster element of a mask, in every pipe, the export one included, where
-   piece->enabled is right and module->enabled is not. A wrong answer drops a
-   live consumer's mask, silently and only on export (integration test
-   0167-raster-mask) */
-void dt_dev_pixelpipe_prune_stale_raster_users(dt_dev_pixelpipe_t *pipe,
-                                               struct dt_iop_module_t *module);
-
-// process region of interest of pixels. returns TRUE if pipe was altered during processing.
+// returns TRUE if the request could not be published
+gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev,
+                                 const dt_dev_render_request_t *request, int devid);
 gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
                              struct dt_develop_t *dev,
                              const int x,
@@ -550,17 +562,21 @@ gboolean dt_dev_pixelpipe_process_no_gamma(dt_dev_pixelpipe_t *pipe,
                                       const int height,
                                       const float scale);
 
-// disable given op and all that comes after it in the pipe:
+// exclude everything after the last instance for this binding
 void dt_dev_pixelpipe_disable_after(dt_dev_pixelpipe_t *pipe, const char *op);
-// disable given op and all that comes before it in the pipe:
+// exclude everything before the first instance for this binding
 void dt_dev_pixelpipe_disable_before(dt_dev_pixelpipe_t *pipe, const char *op);
 
-// helper function to pass a raster mask through a (so far) processed pipe
-float *dt_dev_get_raster_mask(dt_dev_pixelpipe_iop_t *piece,
-                              const struct dt_iop_module_t *raster_mask_source,
-                              const dt_mask_id_t raster_mask_id,
-                              const struct dt_iop_module_t *target_module,
-                              gboolean *free_mask);
+dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
+                                                       const char *operation,
+                                                       int instance);
+gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
+// borrowed until the next mask lookup on this pipe
+const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                     dt_dev_pixelpipe_iop_t *target);
+// export layers can outlive subsequent lookups
+float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                 gboolean *free_mask);
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 
@@ -587,13 +603,10 @@ void dt_print_pipe_ext(const char *title,
                        const char *msg, ...)
   __attribute__((format(printf, 7, 8)));
 
-// helper function writing the pipe-processed ctmask data to dest
-float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
-                                  const float *src,
-                                  const struct dt_iop_module_t *target_module,
-                                  const dt_hash_t src_hash);
+// borrowed until the next mask lookup, like a raster plane
+const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);
 
-dt_hash_t dt_dev_pixelpipe_piece_hash(dt_dev_pixelpipe_iop_t *piece,
+dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,
                                       const gboolean include);
 

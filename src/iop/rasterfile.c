@@ -80,19 +80,33 @@ typedef struct dt_iop_rasterfile_params_t
   char entry_producer[DT_DTDATA_PRODUCER_LEN];
 } dt_iop_rasterfile_params_t;
 
-typedef struct dt_iop_rasterfile_data_t
+typedef struct dt_rasterfile_source_t
 {
   dt_iop_rasterfile_mode_t mode;
   char filepath[PATH_MAX];
   dt_dtdata_ref_t ref;
+} dt_rasterfile_source_t;
+
+typedef struct dt_rasterfile_mask_t
+{
+  GBytes *pixels;
+  int width, height;
+  dt_hash_t content;
+} dt_rasterfile_mask_t;
+
+typedef struct dt_iop_rasterfile_data_t
+{
+  dt_rasterfile_source_t source;
+  dt_rasterfile_mask_t mask;
+  gboolean requested;
 } dt_iop_rasterfile_data_t;
 
 typedef struct dt_rasterfile_cache_t
 {
-  dt_pthread_mutex_t lock;  // all access to cache data MUST be done in mutex locked state !
-  volatile dt_hash_t hash;  // as the hash is shared between threads make sure it's actually read from mem
-  int width, height;
-  float *volatile mask;
+  dt_pthread_mutex_t lock;
+  dt_hash_t source, revision;
+  char path[PATH_MAX];
+  dt_rasterfile_mask_t mask;
 } dt_rasterfile_cache_t;
 
 const char *name()
@@ -225,41 +239,9 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->height = piece->buf_in.height;
 }
 
-static void _vectorize_button_clicked(GtkWidget *widget,
-                                      dt_iop_module_t *self)
-{
-  dt_develop_t *dev = darktable.develop;
-
-  dt_rasterfile_cache_t *cd = self->data;
-
-  dt_pthread_mutex_lock(&cd->lock);
-
-  const dt_image_t *const image = &(self->dev->image_storage);
-  GList *forms = ras2forms(cd->mask, cd->width, cd->height, image,
-                           SET_THRESHOLD, 0, 0.0, NULL);
-
-  dt_pthread_mutex_unlock(&cd->lock);
-
-  const int nbform = g_list_length(forms);
-  if(nbform == 0)
-  {
-    dt_control_log(_("no mask extracted from the raster file\n"
-                     "make sure the masks have proper contrast"));
-  }
-  else
-  {
-    dt_control_log(ngettext("%d mask extracted from the raster file",
-                            "%d masks extracted from the raster file", nbform), nbform);
-
-    // add all forms into the mask manager
-
-    dt_masks_register_forms(dev, self, forms);
-  }
-}
-
 // sbpc, when given, is the depth worth storing: 16 for a 16-bit PNG or a
 // float PFM, 8 otherwise
-static float *_read_rasterfile(char *filename,
+static float *_read_rasterfile(const char *filename,
                                const dt_iop_rasterfile_mode_t mode,
                                int *swidth,
                                int *sheight,
@@ -278,8 +260,8 @@ static float *_read_rasterfile(char *filename,
     dt_imageio_png_t png;
     if(!dt_imageio_png_read_header(filename, &png))
     {
-      dt_print(DT_DEBUG_ALWAYS, "failed to read PNG header from '%s'", filename ? filename : "???");
-      dt_control_log(_("can't read raster mask file '%s'"), filename ? filename : "???");
+      dt_print(DT_DEBUG_ALWAYS, "failed to read PNG header from '%s'", filename);
+      dt_control_log(_("can't read raster mask file '%s'"), filename);
       return NULL;
     }
 
@@ -289,16 +271,16 @@ static float *_read_rasterfile(char *filename,
     {
       fclose(png.f);
       png_destroy_read_struct(&png.png_ptr, &png.info_ptr, NULL);
-      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename ? filename : "???");
-      dt_control_log(_("can't read raster mask file '%s'"), filename ? filename : "???");
+      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
+      dt_control_log(_("can't read raster mask file '%s'"), filename);
       return NULL;
     }
 
     if(!dt_imageio_png_read_image(&png, buf))
     {
       dt_free_align(buf);
-      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename ? filename : "???");
-      dt_control_log(_("can't read raster mask file '%s'"), filename ? filename : "???");
+      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
+      dt_control_log(_("can't read raster mask file '%s'"), filename);
       return NULL;
     }
 
@@ -308,8 +290,8 @@ static float *_read_rasterfile(char *filename,
     if(!mask)
     {
       dt_free_align(buf);
-      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename ? filename : "???");
-      dt_control_log(_("can't read raster mask file '%s'"), filename ? filename : "???");
+      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
+      dt_control_log(_("can't read raster mask file '%s'"), filename);
       return NULL;
     }
 
@@ -354,15 +336,14 @@ static float *_read_rasterfile(char *filename,
 
   int width, height, channels, error = 0;
   float *image = dt_read_pfm(filename, &error, &width, &height, &channels, 3);
-  float *mask = dt_iop_image_alloc(width, height, 1);
-  if(!image || !mask)
+  float *mask = image ? dt_iop_image_alloc(width, height, 1) : NULL;
+  if(!mask)
   {
     dt_print(DT_DEBUG_ALWAYS,
-             "can't read raster mask file '%s'", filename ? filename : "???");
-    dt_control_log(_("can't read raster mask file '%s'"), filename ? filename : "???");
+             "can't read raster mask file '%s'", filename);
+    dt_control_log(_("can't read raster mask file '%s'"), filename);
 
     dt_free_align(image);
-    dt_free_align(mask);
     return NULL;
   }
 
@@ -537,73 +518,169 @@ static void _update_import_tooltip(dt_iop_module_t *self)
            "sidecar files are disabled in preferences, so the mask is referenced by its path"));
 }
 
-static void _clear_cache(dt_rasterfile_cache_t *cache)
+static void _source_from_params(dt_rasterfile_source_t *d, const dt_iop_rasterfile_params_t *p)
 {
-  dt_free_align(cache->mask);
-  cache->mask = NULL;
-  cache->width = cache->height = 0;
-  cache->hash = DT_INVALID_HASH;
+  d->mode = p->mode;
+  // stored params need not terminate the path or file name
+  gchar *path = g_strndup(p->path, sizeof(p->path));
+  gchar *file = g_strndup(p->file, sizeof(p->file));
+  gchar *fullpath = g_build_filename(path, file, NULL);
+  dt_strlcpy_to_fixed(d->filepath, fullpath, sizeof(d->filepath));
+  g_free(fullpath);
+  g_free(file);
+  g_free(path);
+  _ref_from_params(p, &d->ref);
 }
 
-static inline dt_hash_t _get_cache_hash(dt_iop_module_t *self)
+// file identity catches atomic replacements. The etag and change time
+// cover ordinary writes and writers that preserve the modification time
+static dt_hash_t _file_revision(const char *path)
 {
-  dt_hash_t hash = dt_hash(DT_INITHASH, self->params, self->params_size);
-  // not technically required but possibly reduces mem footprint
-  hash = dt_hash(hash,
-                 &self->dev->image_storage.id,
-                 sizeof(self->dev->image_storage.id));
-  return hash;
+  GFile *file = g_file_new_for_path(path);
+  GFileInfo *info = g_file_query_info(file, G_FILE_ATTRIBUTE_ID_FILE ","
+                                     G_FILE_ATTRIBUTE_ETAG_VALUE ","
+                                     G_FILE_ATTRIBUTE_TIME_CHANGED ","
+                                     G_FILE_ATTRIBUTE_TIME_CHANGED_USEC,
+                                     G_FILE_QUERY_INFO_NONE, NULL, NULL);
+  g_object_unref(file);
+  if(!info) return DT_INVALID_HASH;
+  const char *const id = g_file_info_get_attribute_string(info, G_FILE_ATTRIBUTE_ID_FILE);
+  const char *const etag = g_file_info_get_etag(info);
+  dt_hash_t revision = DT_INVALID_HASH;
+  if(id && etag)
+  {
+    const guint64 changed = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_CHANGED);
+    const guint32 usec = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_TIME_CHANGED_USEC);
+    revision = dt_hash(DT_INITHASH, id, strlen(id) + 1);
+    revision = dt_hash(revision, etag, strlen(etag) + 1);
+    revision = dt_hash(revision, &changed, sizeof(changed));
+    revision = dt_hash(revision, &usec, sizeof(usec));
+  }
+  g_object_unref(info);
+  return revision;
+}
+
+static dt_rasterfile_mask_t _acquire_mask(dt_rasterfile_cache_t *cache,
+                                          const dt_rasterfile_source_t *source,
+                                          const dt_imgid_t imgid)
+{
+  const gboolean sidecar = source->ref.entry[0] != 0;
+  if(!sidecar && !source->filepath[0]) return (dt_rasterfile_mask_t){ 0 };
+
+  const char *const name = sidecar ? source->ref.entry : source->filepath;
+  dt_hash_t key = dt_hash(DT_INITHASH, &imgid, sizeof(imgid));
+  key = dt_hash(key, &sidecar, sizeof(sidecar));
+  key = dt_hash(key, name, strlen(name));
+  if(!sidecar) key = dt_hash(key, &source->mode, sizeof(source->mode));
+
+  dt_pthread_mutex_lock(&cache->lock);
+  if(key != cache->source || !cache->revision || _file_revision(cache->path) != cache->revision)
+  {
+    g_clear_pointer(&cache->mask.pixels, g_bytes_unref);
+    cache->mask = (dt_rasterfile_mask_t){ 0 };
+    cache->source = key;
+    cache->revision = DT_INVALID_HASH;
+
+    int width = 0, height = 0;
+    float *pixels;
+    dt_hash_t before = DT_INVALID_HASH;
+    if(sidecar)
+      pixels = dt_dtdata_read_gray_from(imgid, &source->ref, &width, &height,
+                                        cache->path, sizeof(cache->path));
+    else
+    {
+      g_strlcpy(cache->path, source->filepath, sizeof(cache->path));
+      before = _file_revision(cache->path);
+      pixels = _read_rasterfile(source->filepath, source->mode, &width, &height, NULL);
+    }
+    if(pixels)
+    {
+      // an entry is content addressed. A folder file replaced during
+      // decoding is usable for this attempt only
+      const dt_hash_t after = _file_revision(cache->path);
+      if(sidecar || before == after) cache->revision = after;
+      const size_t size = (size_t)width * height * sizeof(float);
+      dt_hash_t hash = dt_hash(DT_INITHASH, &width, sizeof(width));
+      hash = dt_hash(hash, &height, sizeof(height));
+      cache->mask = (dt_rasterfile_mask_t){
+        .pixels = g_bytes_new_with_free_func(pixels, size, dt_free_align_ptr, pixels),
+        .width = width, .height = height, .content = dt_hash(hash, pixels, size)
+      };
+    }
+  }
+  // each pipe holds its own reference for the whole attempt, even when
+  // another pipe selects a different source in the meantime
+  dt_rasterfile_mask_t mask = cache->mask;
+  if(mask.pixels) g_bytes_ref(mask.pixels);
+  dt_pthread_mutex_unlock(&cache->lock);
+  return mask;
+}
+
+static void _vectorize_button_clicked(GtkWidget *widget,
+                                      dt_iop_module_t *self)
+{
+  dt_develop_t *dev = darktable.develop;
+
+  dt_rasterfile_source_t source;
+  _source_from_params(&source, self->params);
+  const dt_image_t *const image = &self->dev->image_storage;
+  dt_rasterfile_mask_t mask = _acquire_mask(self->data, &source, image->id);
+  GList *forms = mask.pixels
+    ? ras2forms(g_bytes_get_data(mask.pixels, NULL), mask.width, mask.height, image,
+                SET_THRESHOLD, 0, 0.0, NULL)
+    : NULL;
+  g_clear_pointer(&mask.pixels, g_bytes_unref);
+
+  const int nbform = g_list_length(forms);
+  if(nbform == 0)
+  {
+    dt_control_log(_("no mask extracted from the raster file\n"
+                     "make sure the masks have proper contrast"));
+  }
+  else
+  {
+    dt_control_log(ngettext("%d mask extracted from the raster file",
+                            "%d masks extracted from the raster file", nbform), nbform);
+
+    // add all forms into the mask manager
+
+    dt_masks_register_forms(dev, self, forms);
+  }
+}
+
+static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_rasterfile_data_t *const d = piece->data;
+  piece->plan.display = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
+#ifdef HAVE_OPENCL
+  piece->process_cl_ready = piece->module->process_cl && !piece->plan.display;
+#endif
+  d->requested = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
+  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+  d->mask = piece->plan.display || d->requested
+    ? _acquire_mask(piece->module->data, &d->source, piece->pipe->image.id)
+    : (dt_rasterfile_mask_t){ 0 };
 }
 
 static float *_get_rasterfile_mask(dt_dev_pixelpipe_iop_t *piece,
                                    const dt_iop_roi_t *const roi,
                                    const dt_iop_roi_t *const roo)
 {
-  dt_iop_module_t *self = piece->module;
-  dt_iop_rasterfile_data_t *d = piece->data;
-
-  dt_rasterfile_cache_t *cd = self->data;
-  float *res = NULL;
-
-  dt_pthread_mutex_lock(&cd->lock);
-  const dt_hash_t hash = _get_cache_hash(self);
-  if(hash != cd->hash)
+  const dt_iop_rasterfile_data_t *const d = piece->data;
+  const dt_rasterfile_mask_t *const mask = &d->mask;
+  if(!mask->pixels) return NULL;
+  const float *pixels = g_bytes_get_data(mask->pixels, NULL);
+  float *scaled = NULL;
+  if(mask->width != roi->width || mask->height != roi->height)
   {
-    _clear_cache(cd);
-    if(d->ref.entry[0])
-    {
-      dt_print(DT_DEBUG_PIPE, "read sidecar raster entry `%s'", d->ref.entry);
-      cd->mask = dt_dtdata_read_gray(self->dev->image_storage.id, &d->ref,
-                                     &cd->width, &cd->height);
-    }
-    else
-    {
-      dt_print(DT_DEBUG_PIPE,
-               "read image raster file `%s'", d->filepath);
-      cd->mask = _read_rasterfile(d->filepath, d->mode, &cd->width, &cd->height, NULL);
-    }
-    cd->hash = cd->mask ? hash : DT_INVALID_HASH;
-    dt_print(DT_DEBUG_PIPE,
-             "got raster mask data %p %dx%d", cd->mask, cd->width, cd->height);
+    scaled = dt_iop_image_alloc(roi->width, roi->height, 1);
+    if(!scaled) return NULL;
+    interpolate_bilinear(pixels, mask->width, mask->height, scaled, roi->width, roi->height, 1);
+    pixels = scaled;
   }
-  if(cd->mask)
-  {
-    const gboolean scale = cd->width != roi->width || cd->height != roi->height;
-    float *tmp = scale ? dt_iop_image_alloc(roi->width, roi->height, 1) : cd->mask;
-    if(tmp)
-    {
-      if(scale)
-        interpolate_bilinear(cd->mask, cd->width, cd->height, tmp,
-                             roi->width, roi->height, 1);
-      res = dt_iop_image_alloc(roo->width, roo->height, 1);
-      if(res)
-        self->distort_mask(self, piece, tmp, res, roi, roo);
-      if(scale)
-        dt_free_align(tmp);
-    }
-  }
-
-  dt_pthread_mutex_unlock(&cd->lock);
+  float *res = dt_iop_image_alloc(roo->width, roo->height, 1);
+  if(res) piece->module->distort_mask(piece->module, piece, pixels, res, roi, roo);
+  dt_free_align(scaled);
   return res;
 }
 
@@ -616,14 +693,11 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_out)
 {
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const ssize_t ch = pipe->dsc.filters ? 1 : 4;
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
-  const gboolean visual = fullpipe && dt_iop_has_focus(self);
+  const ssize_t ch = piece->dsc_in.channels;
+  const dt_iop_rasterfile_data_t *const d = piece->data;
 
   const int devid = pipe->devid;
-  cl_int err = DT_OPENCL_PROCESS_CL;
-
-  if(visual) return err;
+  cl_int err;
 
   if(roi_out->scale != roi_in->scale && ch == 4)
     err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
@@ -634,8 +708,7 @@ int process_cl(dt_iop_module_t *self,
     err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
   }
 
-  if(dt_iop_is_raster_mask_used(piece->module, BLEND_RASTER_ID)
-     && (err == CL_SUCCESS))
+  if(d->requested && err == CL_SUCCESS)
   {
     float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
     if(mask)
@@ -654,7 +727,21 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_rasterfile_data_t));
+  dt_iop_rasterfile_data_t *const d = calloc(1, sizeof(*d));
+  piece->data = d;
+  piece->resolve = _resolve_mask;
+  piece->resolved = &d->mask.content;
+  piece->resolved_size = sizeof(d->mask.content);
+}
+
+void cleanup_pipe(dt_iop_module_t *self,
+                  dt_dev_pixelpipe_t *pipe,
+                  dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_rasterfile_data_t *const d = piece->data;
+  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+  free(d);
+  piece->data = NULL;
 }
 
 void process(dt_iop_module_t *self,
@@ -667,8 +754,7 @@ void process(dt_iop_module_t *self,
   const float *const in = (float *)ivoid;
   float *const out = (float *)ovoid;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const uint32_t filters = pipe->dsc.filters;
-  const ssize_t ch = filters ? 1 : 4;
+  const ssize_t ch = piece->dsc_in.channels;
 
   if(roi_out->scale != roi_in->scale && ch == 4)
   {
@@ -678,12 +764,10 @@ void process(dt_iop_module_t *self,
   else
     dt_iop_copy_image_roi(out, in, ch, roi_in, roi_out);
 
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
-  const gboolean request = dt_iop_is_raster_mask_used(piece->module, BLEND_RASTER_ID);
-  const gboolean visual = fullpipe && dt_iop_has_focus(self);
-  float *mask = visual || request ? _get_rasterfile_mask(piece, roi_in, roi_out) : NULL;
+  const dt_iop_rasterfile_data_t *const d = piece->data;
+  float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
 
-  if(visual)
+  if(piece->plan.display)
   {
     pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
     if(ch == 1)
@@ -711,13 +795,10 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  if(request && mask)
+  if(d->requested && mask)
     dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else
-  {
-    dt_iop_piece_clear_raster(piece, NULL);
-    dt_free_align(mask);
-  }
+    dt_iop_piece_clear_raster(piece, mask);
 }
 
 // lets the sidecar sweep see which entry a stored params blob references
@@ -748,16 +829,8 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_rasterfile_params_t *p = (dt_iop_rasterfile_params_t *)p1;
   dt_iop_rasterfile_data_t *d = piece->data;
 
-  d->mode = p->mode;
-  // stored params need not terminate the path or file name
-  gchar *path = g_strndup(p->path, sizeof(p->path));
-  gchar *file = g_strndup(p->file, sizeof(p->file));
-  gchar *fullpath = g_build_filename(path, file, NULL);
-  dt_strlcpy_to_fixed(d->filepath, fullpath, sizeof(d->filepath));
-  g_free(fullpath);
-  g_free(file);
-  g_free(path);
-  _ref_from_params(p, &d->ref);
+  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+  _source_from_params(&d->source, p);
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -814,19 +887,6 @@ void gui_changed(dt_iop_module_t *self,
     _update_import_tooltip(self);
   }
 
-  if(!w)
-  {
-    dt_rasterfile_cache_t *cd = self->data;
-    dt_pthread_mutex_lock(&cd->lock);
-    const dt_hash_t hash = _get_cache_hash(self);
-    const gboolean other = hash != cd->hash;
-    if(other) _clear_cache(cd);
-    dt_pthread_mutex_unlock(&cd->lock);
-
-    if(other)
-      dt_dev_reprocess_center(self->dev, self->iop_order);
-  }
-
   gtk_widget_set_sensitive(g->vectorize, _has_source(p));
 }
 
@@ -847,28 +907,8 @@ void init(dt_iop_module_t *self)
   memset(d->path, 0, sizeof(d->path));
   memset(d->file, 0, sizeof(d->file));
 
-  /*
-    Implementation note and reminder:
-
-    Here we allocate per-module-instance memory shared by all pipes.
-    To be sure data are valid and access is safe we
-
-    a) ensure validity via a hash. Here it's just based on the
-       parameters of the module's instance in other situations we
-       might have to use the piece hash
-
-    b) **always** access any module->data within a mutex-locked state.
-
-    In this module the data do **not** depend on the using pipe.  In
-    other cases, the pipe changing data according to a diffenrent hash
-    must make sure the other pipes get restarted afterwards.
-  */
-
   dt_rasterfile_cache_t *cd = calloc(1, sizeof(dt_rasterfile_cache_t));
-  cd->hash = DT_INVALID_HASH;
   dt_pthread_mutex_init(&cd->lock);
-  cd->mask = NULL;
-  cd->width = cd->height = 0;
   self->data = cd;
 }
 
@@ -877,7 +917,7 @@ void cleanup(dt_iop_module_t *self)
   dt_iop_default_cleanup(self);
 
   dt_rasterfile_cache_t *cd = self->data;
-  _clear_cache(cd);
+  g_clear_pointer(&cd->mask.pixels, g_bytes_unref);
   dt_pthread_mutex_destroy(&cd->lock);
   free(cd);
   self->data = NULL;

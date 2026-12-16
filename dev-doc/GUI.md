@@ -131,7 +131,7 @@ Framework calls reload_defaults(), then your change_image() [if implemented]
 (the base instance is kept, so gui_data describing the old
  image must be reset there — see IOP_Module_API.md, GUI_Threading.md)
     ↓
-Framework loads the image's history params into self->params
+Framework copies the committed edit or defaults into self->params
     ↓
 Framework calls your gui_update()  →  you sync widgets,
                                       gui_changed(self, NULL, NULL) [if implemented]

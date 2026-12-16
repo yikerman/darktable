@@ -63,8 +63,7 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
-         | IOP_FLAGS_AIMS_AT_OUTPUT;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
 }
 
 int default_group()
@@ -289,9 +288,14 @@ typedef struct primaries_params_t
 
 typedef struct dt_iop_agx_data_t
 {
+  tone_mapping_params_t tone_mapping_params;
   primaries_params_t primaries_params;
-  // to build the curve for the output headroom, only known at process time
   dt_iop_agx_params_t params;
+  struct
+  {
+    const dt_iop_order_iccprofile_info_t *base;
+    float headroom;
+  } resolved;
 } dt_iop_agx_data_t;
 
 static void _set_scene_referred_default_params(dt_iop_agx_params_t *p);
@@ -440,7 +444,6 @@ static void _set_smooth_primaries(dt_iop_agx_params_t *p)
   p->blue_unrotation = p->blue_rotation;
 }
 
-// user-selected base profile
 static const dt_iop_order_iccprofile_info_t *
 _agx_get_base_profile(dt_develop_t *dev,
                       const dt_dev_pixelpipe_t *pipe,
@@ -1434,13 +1437,13 @@ void process(dt_iop_module_t *self,
   const size_t n_pixels = (size_t)roi_in->width * roi_in->height;
 
   // Get profiles and create matrices
-  const dt_iop_order_iccprofile_info_t *const base_profile =
-    _agx_get_base_profile(self->dev, piece->pipe, d->primaries_params.base_primaries);
+  const dt_iop_order_iccprofile_info_t *const base_profile = d->resolved.base;
 
   if(!base_profile)
   {
     dt_print(DT_DEBUG_ALWAYS,
-             "[agx process] Failed to obtain a valid base profile. Module will not run correctly.");
+             "[agx process] failed to obtain a valid base profile");
+    piece->process_failed = TRUE;
     return;
   }
 
@@ -1462,8 +1465,7 @@ void process(dt_iop_module_t *self,
   rendering_profile.nonlinearlut = FALSE; // no LUT for this linear transform
 
   const gboolean base_working_same_profile = pipe_work_profile == base_profile;
-  const tone_mapping_params_t tone_mapping_params =
-    _pipe_tone_mapping_params(&d->params, piece->pipe->image_headroom);
+  const tone_mapping_params_t tone_mapping_params = d->tone_mapping_params;
 
   DT_OMP_FOR()
   for(size_t k = 0; k < 4 * n_pixels; k += 4)
@@ -1796,11 +1798,27 @@ void init(dt_iop_module_t *self)
   dt_iop_default_init(self);
 }
 
+// colorout commits after AgX. resolve the curve once its profile and peak are known
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_agx_data_t *const d = piece->data;
+  d->resolved.base = _agx_get_base_profile(piece->module->dev, piece->pipe,
+                                           d->primaries_params.base_primaries);
+  d->resolved.headroom = piece->pipe->image_headroom;
+  d->tone_mapping_params = _pipe_tone_mapping_params(&d->params, d->resolved.headroom);
+  if(dt_pipe_is_full(piece->pipe))
+    piece->plan.info = g_bytes_new(&piece->pipe->image_headroom, sizeof(float));
+}
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc1_align_type(dt_iop_agx_data_t);
+  dt_iop_agx_data_t *const d = dt_calloc1_align_type(dt_iop_agx_data_t);
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup(dt_iop_module_t *self)
@@ -2580,19 +2598,10 @@ static void _notebook_page_changed(GtkNotebook *notebook,
 static void _ui_pipe_finished(gpointer instance,
                               dt_iop_module_t *self)
 {
-  dt_iop_agx_gui_data_t *g = self->gui_data;
-  dt_dev_pixelpipe_t *pipe = self->dev->full.pipe;
-  if(!g || !pipe) return;
-
-  // read on every finished run, cache hits included, since AgX's
-  // process() does not run then. colorout sets the headroom while
-  // synching under busy_mutex; a pipe that is busy again will signal
-  // once more, and a blocking lock could deadlock against process()
-  if(dt_pthread_mutex_trylock(&pipe->busy_mutex)) return;
-  const float headroom = pipe->image_headroom;
-  dt_pthread_mutex_unlock(&pipe->busy_mutex);
-
-  if(headroom == g->image_headroom) return;
+  dt_iop_agx_gui_data_t *const g = self->gui_data;
+  float headroom;
+  if(!dt_dev_pixelpipe_read_result(self, &headroom, sizeof(headroom)) || headroom == g->image_headroom)
+    return;
 
   g->image_headroom = headroom;
   _update_curve_warnings(self);
@@ -2921,8 +2930,7 @@ int process_cl(dt_iop_module_t *self,
   // Get profiles and create matrices
   const dt_iop_order_iccprofile_info_t *const pipe_work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *const base_profile =
-    _agx_get_base_profile(self->dev, piece->pipe, d->primaries_params.base_primaries);
+  const dt_iop_order_iccprofile_info_t *const base_profile = d->resolved.base;
 
   if(!base_profile)
   {
@@ -2970,8 +2978,7 @@ int process_cl(dt_iop_module_t *self,
   }
 
   const int base_working_same_profile = pipe_work_profile == base_profile;
-  const tone_mapping_params_t tone_mapping_params =
-    _pipe_tone_mapping_params(&d->params, piece->pipe->image_headroom);
+  const tone_mapping_params_t tone_mapping_params = d->tone_mapping_params;
 
   err = dt_opencl_enqueue_kernel_2d_args(
     devid, gd->kernel_agx, width, height,

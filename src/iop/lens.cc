@@ -187,7 +187,6 @@ typedef struct dt_iop_lens_gui_data_t
   // the shading compensation warning is up, GUI thread only
   gboolean shading_warned;
   gboolean lensfun_trouble;
-  gboolean vig_masking;
   const lfCamera *camera;
 } dt_iop_lens_gui_data_t;
 
@@ -231,7 +230,6 @@ typedef struct dt_iop_lens_grid_cache_t
   dt_iop_roi_t roi_out;
   float orig_w;
   float orig_h;
-  int lf_mask;
   gboolean pass_mode;
   int modflags;
   // whether a grid of step 1 has its data
@@ -273,11 +271,7 @@ typedef struct dt_iop_lens_data_t
   float cor_rgb[3][MAXKNOTS];
   float vig[MAXKNOTS];
   float v_strength;
-  float v_radius;
-  float v_steepness;
-  float reserved[2];
   float vigspline[VIGSPLINES];
-  dt_hash_t vighash;
   dt_iop_lens_grid_cache_t *grid_cache;
   // the committed params, which the grids are valid for
   dt_hash_t params_hash;
@@ -1337,7 +1331,6 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
                                                    const dt_iop_roi_t *const roi_out,
                                                    const float orig_w,
                                                    const float orig_h,
-                                                   const int used_lf_mask,
                                                    const gboolean pass_mode,
                                                    const gboolean buffer)
 {
@@ -1347,7 +1340,6 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
      && !memcmp(&c->roi_in, roi_in, sizeof(dt_iop_roi_t))
      && !memcmp(&c->roi_out, roi_out, sizeof(dt_iop_roi_t))
      && c->orig_w == orig_w && c->orig_h == orig_h
-     && c->lf_mask == used_lf_mask
      && c->pass_mode == pass_mode
      && c->modflags == modflags
      && (c->buffer || !buffer))
@@ -1363,7 +1355,6 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
   c->roi_out = *roi_out;
   c->orig_w = orig_w;
   c->orig_h = orig_h;
-  c->lf_mask = used_lf_mask;
   c->pass_mode = pass_mode;
   c->modflags = modflags;
   c->buffer = buffer;
@@ -1414,12 +1405,8 @@ static void _process_lf(dt_iop_module_t *self,
     return;
   }
 
-  const gboolean raw_monochrome = dt_image_is_monochrome(&self->dev->image_storage);
-  const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-  const int used_lf_mask = (raw_monochrome || pass_mode)
-    ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-    : LF_MODIFY_ALL;
+  const gboolean pass_mode = mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const int used_lf_mask = pass_mode ? LF_MODIFY_ALL & ~LF_MODIFY_TCA : LF_MODIFY_ALL;
 
   const float orig_w = roi_in->scale * piece->buf_in.width;
   const float orig_h = roi_in->scale * piece->buf_in.height;
@@ -1434,7 +1421,7 @@ static void _process_lf(dt_iop_module_t *self,
 
   const dt_iop_lens_grid_cache_t *const grids =
     _lens_grids(d, modifier, modflags, roi_in, roi_out,
-                orig_w, orig_h, used_lf_mask, pass_mode, FALSE);
+                orig_w, orig_h, pass_mode, FALSE);
   if(!grids)
   {
     dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid,
@@ -1654,11 +1641,8 @@ static int _process_cl_lf(dt_iop_module_t *self,
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
   dt_iop_lens_global_data_t *gd = (dt_iop_lens_global_data_t *)self->global_data;
 
-  const gboolean raw_monochrome = dt_image_is_monochrome(&self->dev->image_storage);
   const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-  const int used_lf_mask = (raw_monochrome || pass_mode)
-    ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-    : LF_MODIFY_ALL;
+  const int used_lf_mask = pass_mode ? LF_MODIFY_ALL & ~LF_MODIFY_TCA : LF_MODIFY_ALL;
 
   cl_mem dev_coords = NULL;
   cl_mem dev_vig = NULL;
@@ -1724,7 +1708,7 @@ static int _process_cl_lf(dt_iop_module_t *self,
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
 
   grids = _lens_grids(d, modifier, modflags, roi_in, roi_out,
-                      orig_w, orig_h, used_lf_mask, pass_mode, TRUE);
+                      orig_w, orig_h, pass_mode, TRUE);
   if(!grids) goto error;
   coord_step = grids->coords.step;
   coord_gwidth = grids->coords.gwidth;
@@ -1845,7 +1829,7 @@ static void _tiling_callback_lf(dt_iop_module_t *self,
   tiling->overlap = 4;
   tiling->align = 1;
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  if(d->v_strength != 0.0f) tiling->factor += 1.0f;
+  if(piece->plan.display || d->v_strength > 0.0f) tiling->factor += 1.0f;
 }
 
 static gboolean _distort_transform_lf(dt_iop_module_t *self,
@@ -1860,12 +1844,8 @@ static gboolean _distort_transform_lf(dt_iop_module_t *self,
   const float orig_h = piece->buf_in.height;
   int modflags;
 
-  const int used_lf_mask = (dt_image_is_monochrome(&self->dev->image_storage))
-    ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-    : LF_MODIFY_ALL;
-
   const lfModifier *modifier =
-    _get_modifier(&modflags, orig_w, orig_h, d, used_lf_mask, TRUE);
+    _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, TRUE);
 
   if(modflags & (LF_MODIFY_TCA
                  | LF_MODIFY_DISTORTION
@@ -1898,15 +1878,11 @@ static gboolean _distort_backtransform_lf(dt_iop_module_t *self,
 
   if(!d->lens || !d->lens->Maker || d->crop <= 0.0f) return FALSE;
 
-  const int used_lf_mask = (dt_image_is_monochrome(&self->dev->image_storage))
-    ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-    : LF_MODIFY_ALL;
-
   const float orig_w = piece->buf_in.width;
   const float orig_h = piece->buf_in.height;
   int modflags;
   const lfModifier *modifier =
-    _get_modifier(&modflags, orig_w, orig_h, d, used_lf_mask, FALSE);
+    _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, FALSE);
 
   if(modflags & (LF_MODIFY_TCA
                  | LF_MODIFY_DISTORTION
@@ -2240,20 +2216,15 @@ static void _commit_params_lf(dt_iop_module_t *self,
 }
 /* Lensfun processing end*/
 
-static void _init_vignette_spline(dt_iop_lens_data_t *d)
+static void _init_vignette_spline(dt_iop_lens_data_t *d, const dt_iop_lens_params_t *p)
 {
-  dt_hash_t vhash = dt_hash(DT_INITHASH, &d->v_radius, 2 * sizeof(float));
-  if(d->vighash == vhash) return;
-  d->vighash = vhash;
-
-  /* basic math idea from rawtherapee code */
-  DT_OMP_FOR()
+  // basic math idea from rawtherapee code
+  const double v = p->v_steepness;
+  const double b = 1.0 + p->v_radius * 10.0;
+  const double mul = -v / tanh(b);
   for(int i = 0; i < VIGSPLINES; i++)
   {
     const double radius = (double)i / (double)(VIGSPLINES - 1);
-    const double v = d->v_steepness;
-    const double b = 1.0 + d->v_radius * 10.0;
-    const double mul = -v / tanh (b);
     d->vigspline[i] = (float)(v + mul * tanh(b * (1.0 - radius)));
   }
 }
@@ -2279,8 +2250,7 @@ static void _preprocess_vignette(dt_iop_module_t *self,
                                  const dt_iop_roi_t *const roi,
                                  const gboolean mask)
 {
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  _init_vignette_spline(d);
+  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
 
   const float w2 = 0.5f * roi->scale * piece->buf_in.width;
   const float h2 = 0.5f * roi->scale * piece->buf_in.height;
@@ -2468,10 +2438,9 @@ static int _init_coeffs_md_v1(const dt_image_t *img,
   return 0;
 }
 
-static float _get_autoscale_md_v1(dt_iop_module_t *self,
+static float _get_autoscale_md_v1(const dt_image_t *img,
                                   dt_iop_lens_params_t *p)
 {
-  const dt_image_t *img = &(self->dev->image_storage);
   if(img->exif_correction_type == CORRECTION_TYPE_DNG)
     return 1.0f;
 
@@ -2887,11 +2856,11 @@ static void _commit_params_md(dt_iop_module_t *self,
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
   dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
 
-  const dt_image_t *img = &self->dev->image_storage;
+  const dt_image_t *img = &pipe->image;
 
   d->nc = 0;
 
-  if(!_have_embedded_metadata(self))
+  if(!img->exif_correction_type)
     return;
 
   d->cor_dist_ft = p->cor_dist_ft;
@@ -2904,7 +2873,7 @@ static void _commit_params_md(dt_iop_module_t *self,
     d->scale_md_v1 = p->scale_md_v1;
     if((d->scale_md_v1 < 0.9f)
        || (d->scale_md_v1 > 1.1f)) // enforce an autoscale if unproper data
-      d->scale_md_v1 = _get_autoscale_md_v1(self, p);
+      d->scale_md_v1 = _get_autoscale_md_v1(img, p);
 
     d->nc = _init_coeffs_md_v1(img, p,
                                1.0f / d->scale_md_v1,
@@ -3118,6 +3087,11 @@ static void _process_md(dt_iop_module_t *self,
   {
     const size_t bufsize = (size_t) roi_in->width * roi_in->height * 4;
     buf = dt_alloc_align_float(bufsize);
+    if(!buf)
+    {
+      piece->process_failed = TRUE;
+      return;
+    }
     dt_iop_image_copy(buf, (float*)ivoid, bufsize);
   }
 
@@ -3355,6 +3329,14 @@ static void _modify_roi_in_vg(dt_iop_module_t *self,
 
 /* embedded metadata processing end */
 
+static gboolean _manual_vignette(const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
+  if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU) return FALSE;
+  if(piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  return piece->plan.display || d->v_strength > 0.0f;
+}
+
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -3362,30 +3344,18 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
-  gboolean mask = FALSE;
-  if(g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask = g->vig_masking;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  const gboolean pre_vignette = mask || (d->v_strength > 0.0f);
-  const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
   float *data = (float *)ivoid;
 
-  if(mask)
-    piece->pipe->mask_display =  DT_DEV_PIXELPIPE_DISPLAY_MASK;
-
-  if(pre_vignette && !pass_mode)
+  if(_manual_vignette(piece))
   {
     data = dt_alloc_align_float((size_t) 4 * roi_in->width * roi_in->height);
-    if(data)
-      _preprocess_vignette(self, piece, (float *)ivoid, data, roi_in, mask);
-    else
-      data = (float *)ivoid;
+    if(!data)
+    {
+      piece->process_failed = TRUE;
+      return;
+    }
+    _preprocess_vignette(self, piece, (const float *)ivoid, data, roi_in, piece->plan.display);
   }
 
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
@@ -3394,7 +3364,7 @@ void process(dt_iop_module_t *self,
   }
   else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
   {
-    _process_md(self, piece, data, ovoid, roi_in, roi_out, pre_vignette);
+    _process_md(self, piece, data, ovoid, roi_in, roi_out, data != ivoid);
   }
   else
     dt_iop_copy_image_roi((float *)ovoid, data, 4, roi_in, roi_out);
@@ -3414,8 +3384,6 @@ cl_int _preprocess_vignette_cl(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
   dt_iop_lens_global_data_t *gd = (dt_iop_lens_global_data_t *)self->global_data;
-
-  _init_vignette_spline(d);
 
   cl_mem dev_spline = (cl_mem)dt_opencl_copy_host_to_device_constant(piece->pipe->devid, sizeof(d->vigspline), d->vigspline);
   if(dev_spline == NULL) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -3445,42 +3413,23 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  // process_cl is called only for Lensfun method
   cl_mem data = dev_in;
 
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
-
-  gboolean mask = FALSE;
-  if(g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask = g->vig_masking ;
-    dt_iop_gui_leave_critical_section(self);
-  }
-  const gboolean pre_vignette = mask || (d->v_strength > 0.0f);
-  const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-  if(mask)
-    piece->pipe->mask_display =  DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
 
   cl_int err = CL_SUCCESS;
-  if(pre_vignette && !pass_mode)
+  if(_manual_vignette(piece))
   {
     data = (cl_mem)dt_opencl_alloc_device(piece->pipe->devid,
                                           roi_in->width,
                                           roi_in->height, 4 * sizeof(float));
-    if(data)
+    if(!data) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+    err = _preprocess_vignette_cl(self, piece, dev_in, data, roi_in, piece->plan.display);
+    if(err != CL_SUCCESS)
     {
-      err = _preprocess_vignette_cl(self, piece, dev_in, data, roi_in, mask);
-      if(err != CL_SUCCESS)
-      {
-        dt_opencl_release_mem_object(data);
-        data = dev_in;
-      }
+      dt_opencl_release_mem_object(data);
+      return err;
     }
-    else
-      data = dev_in;
   }
 
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
@@ -3600,25 +3549,10 @@ void modify_roi_in(dt_iop_module_t *self,
     _modify_roi_in_vg(self, piece, roi_out, roi_in);
 }
 
-// _get_method returns the method to use based on the provided
-// preferred method and available methods.
-const dt_iop_lens_method_t _get_method(dt_iop_module_t *self,
-                                       dt_iop_lens_method_t method)
+static dt_iop_lens_method_t _get_method(const dt_image_t *image, const dt_iop_lens_method_t method)
 {
-  // currently we have only two methods. If new methods will be added
-  // a default order of fallback methods should be defined to keeps
-  // reproducibilty
-
-  // prefer provided method if available
-  if(method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA
-     && !_have_embedded_metadata(self))
-  {
-    // fallback to Lensfun method
-    method = DT_IOP_LENS_METHOD_LENSFUN;
-  }
-
-  // FIXME: do we want to fallback to vignette only?
-  return method;
+  return method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA && !image->exif_correction_type
+    ? DT_IOP_LENS_METHOD_LENSFUN : method;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -3626,50 +3560,44 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_lens_params_t *p = (dt_iop_lens_params_t *)p1;
+  const dt_iop_lens_params_t *const input = (const dt_iop_lens_params_t *)p1;
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(!p->has_been_set)
-  {
-    /*
-     * user did not modify anything in gui after autodetection - let's
-     * use current default_params as params with the exception of the
-     * method that must be kept for presets and mass-export
-     */
-    const dt_iop_lens_method_t method = p->method;
-    p = (dt_iop_lens_params_t *)self->default_params;
-    p->method = _get_method(self, method);
-  }
+  // presets can select a method while leaving the camera and lens on autodetect
+  dt_iop_lens_params_t p;
+  memcpy(&p, input->has_been_set ? input : self->default_params, sizeof(p));
+  if(!input->has_been_set) p.method = _get_method(&pipe->image, input->method);
 
   // stored params need not terminate the camera and lens names
-  p->camera[sizeof(p->camera) - 1] = '\0';
-  p->lens[sizeof(p->lens) - 1] = '\0';
+  p.camera[sizeof(p.camera) - 1] = '\0';
+  p.lens[sizeof(p.lens) - 1] = '\0';
 
-  d->method = p->method;
-  d->modify_flags = p->modify_flags;
+  d->method = p.method;
+  d->modify_flags = p.modify_flags;
 
-  if(dt_image_is_monochrome(&self->dev->image_storage))
+  if(dt_image_is_monochrome(&pipe->image))
     d->modify_flags &= ~DT_IOP_LENS_MODIFY_FLAG_TCA;
 
-  d->params_hash = dt_hash(DT_INITHASH, p, sizeof(dt_iop_lens_params_t));
+  d->params_hash = dt_hash(DT_INITHASH, &p, sizeof(p));
   d->params_hash = dt_hash(d->params_hash, &d->modify_flags, sizeof(d->modify_flags));
+  piece->resolved = &d->params_hash;
+  piece->resolved_size = sizeof(d->params_hash);
 
-  d->v_strength = p->v_strength;
-  d->v_radius = p->v_radius;
-  d->v_steepness = p->v_steepness;
+  d->v_strength = p.v_strength;
+  _init_vignette_spline(d, &p);
 
   piece->process_cl_ready = TRUE;
 
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
   {
-    _commit_params_lf(self, p, pipe, piece);
+    _commit_params_lf(self, &p, pipe, piece);
   }
   else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
   {
-    _commit_params_md(self, p, pipe, piece);
+    _commit_params_md(self, &p, pipe, piece);
   }
   else
-   _commit_params_vig(self, p, pipe, piece);
+   _commit_params_vig(self, &p, pipe, piece);
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -4853,17 +4781,21 @@ static void _have_corrections_done(gpointer instance, dt_iop_module_t *self)
     _display_errors(self);
 }
 
+static void _set_vignette_display(dt_iop_module_t *self, const gboolean display)
+{
+  const dt_iop_lens_gui_data_t *const g = (const dt_iop_lens_gui_data_t *)self->gui_data;
+  dt_iop_request_operation_display(self, display);
+  dt_bauhaus_widget_set_quad_active(g->v_strength, display);
+}
+
 static void _visualize_callback(GtkWidget *quad,
                                 dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
-  dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  g->vig_masking = dt_bauhaus_widget_get_quad_active(quad);
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  const gboolean display = dt_bauhaus_widget_get_quad_active(quad);
+  dt_iop_request_focus(self);
+  if(display && self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
+  _set_vignette_display(self, display);
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -5111,18 +5043,7 @@ void gui_init(dt_iop_module_t *self)
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
-  if(!in)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean was_visualize = g->vig_masking;
-    dt_bauhaus_widget_set_quad_active(g->v_strength, FALSE);
-    g->vig_masking = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(was_visualize)
-      dt_dev_reprocess_center(self->dev, self->iop_order);
-  }
+  if(!in) _set_vignette_display(self, FALSE);
   _display_errors(self);
 }
 
@@ -5132,6 +5053,7 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_lens_gui_data_t *g = (dt_iop_lens_gui_data_t *)self->gui_data;
   dt_iop_lens_params_t *p = (dt_iop_lens_params_t *)self->params;
 
+  _set_vignette_display(self, FALSE);
   if(!p->has_been_set)
   {
     /*
@@ -5141,7 +5063,7 @@ void gui_update(dt_iop_module_t *self)
      */
     const dt_iop_lens_method_t method = p->method;
     memcpy(self->params, self->default_params, sizeof(dt_iop_lens_params_t));
-    p->method = _get_method(self, method);
+    p->method = _get_method(&self->dev->image_storage, method);
   }
 
   // the GUI handlers read the stored camera and lens names as C strings

@@ -28,6 +28,7 @@
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
+#include "develop/preview_data.h"
 #include "develop/tiling.h"
 #include "dtgtk/drawingarea.h"
 #include "dtgtk/resetlabel.h"
@@ -66,11 +67,14 @@ typedef enum dt_iop_colormapping_flags_t
   NEUTRAL = 0,
   HAS_SOURCE = 1 << 0,
   HAS_TARGET = 1 << 1,
-  HAS_SOURCE_TARGET = HAS_SOURCE | HAS_TARGET,
-  ACQUIRE = 1 << 2,
-  GET_SOURCE = 1 << 3,
-  GET_TARGET = 1 << 4
+  HAS_SOURCE_TARGET = HAS_SOURCE | HAS_TARGET
 } dt_iop_colormapping_flags_t;
+
+typedef struct dt_iop_colormapping_request_t
+{
+  dt_iop_colormapping_flags_t side;
+  float2 seeds[MAXN];
+} dt_iop_colormapping_request_t;
 
 typedef struct dt_iop_colormapping_flowback_t
 {
@@ -110,17 +114,20 @@ typedef struct dt_iop_colormapping_params_t
   float target_weight[MAXN];
 } dt_iop_colormapping_params_t;
 
-/** and pixelpipe data is just the same */
-typedef struct dt_iop_colormapping_params_t dt_iop_colormapping_data_t;
-
+typedef struct dt_iop_colormapping_data_t
+{
+  gboolean apply;
+  int n;
+  float equalization;
+  int target_hist[HISTN];
+  float source_ihist[HISTN];
+  float2 target_mean[MAXN], source_mean[MAXN];
+  float2 var_ratio[MAXN];
+  int mapio[MAXN];
+} dt_iop_colormapping_data_t;
 
 typedef struct dt_iop_colormapping_gui_data_t
 {
-  int flag;
-  float *buffer;
-  int width;
-  int height;
-  int ch;
   int flowback_set;
   dt_iop_colormapping_flowback_t flowback;
   GtkWidget *acquire_source_button;
@@ -212,39 +219,33 @@ static void invert_histogram(const int *hist, float *inv_hist)
   // HISTN-1)]);
 }
 
-static void get_cluster_mapping(const int n, float2 *mi, const float *wi, float2 *mo, const float *wo,
-                                const float dominance, int *mapio)
+static void _map_clusters(const dt_iop_colormapping_params_t *const p, dt_iop_colormapping_data_t *const d)
 {
-  const float weightscale = 10000.0f;
-
-  for(int ki = 0; ki < n; ki++)
+  const float dominance = p->dominance / 100.f;
+  for(int k = 0; k < d->n; k++)
   {
-    // for each input cluster
-    float mdist = FLT_MAX;
-    for(int ko = 0; ko < n; ko++)
+    float minimum = FLT_MAX;
+    for(int j = 0; j < d->n; j++)
     {
-      // find the best target cluster (the same could be used more than once)
-      const float colordist = (mo[ko][0] - mi[ki][0]) * (mo[ko][0] - mi[ki][0])
-                              + (mo[ko][1] - mi[ki][1]) * (mo[ko][1] - mi[ki][1]);
-      const float weightdist = weightscale * (wo[ko] - wi[ki]) * (wo[ko] - wi[ki]);
-      const float dist = colordist * (1.0f - dominance) + weightdist * dominance;
-      if(dist < mdist)
+      const float a = p->source_mean[j][0] - p->target_mean[k][0];
+      const float b = p->source_mean[j][1] - p->target_mean[k][1];
+      const float w = p->source_weight[j] - p->target_weight[k];
+      const float distance = (a * a + b * b) * (1.f - dominance) + (10000.f * w * w) * dominance;
+      if(distance < minimum)
       {
-        // printf("[%d] => [%d] dominance: %f, colordist: %f, weightdist: %f, dist: %f\n", ki, ko, dominance,
-        // colordist, weightdist, dist);
-        mdist = dist;
-        mapio[ki] = ko;
+        minimum = distance;
+        d->mapio[k] = j;
       }
     }
-  }
 
-  // printf("cluster mapping:\n");
-  // for(int i=0;i<n;i++) printf("[%d] => [%d]\n", i, mapio[i]);
+    for(int c = 0; c < 2; c++)
+      d->var_ratio[k][c] = p->target_var[k][c] > 0.f
+        ? p->source_var[d->mapio[k]][c] / p->target_var[k][c] : 0.f;
+  }
 }
 
-
 // inverse distant weighting according to D. Shepard's method; with power parameter 2.0
-static void get_clusters(const float *col, const int n, float2 *mean, float *weight)
+static void get_clusters(const float *col, const int n, const float2 *mean, float *weight)
 {
   float mdist = FLT_MAX;
   for(int k = 0; k < n; k++)
@@ -281,14 +282,13 @@ static int get_cluster(const float *col, const int n, float2 *mean)
   return cluster;
 }
 
-static void kmeans(const float *col, const int width, const int height, const int n, float2 *mean_out,
-                   float2 *var_out, float *weight_out)
+static void kmeans(const float *col, const int width, const int height, const int n, const float2 *seeds,
+                   float2 *mean_out, float2 *var_out, float *weight_out)
 {
   const int nit = 40;                       // max number of iterations
 
-  float2 *const mean = malloc(sizeof(float2) * n);
-  float2 *const var = malloc(sizeof(float2) * n);
-  int *const cnt = malloc(sizeof(int) * n);
+  float2 mean[MAXN], var[MAXN];
+  int cnt[MAXN];
   int count;
 
   float a_min = FLT_MAX, b_min = FLT_MAX, a_max = -FLT_MAX, b_max = -FLT_MAX;
@@ -309,8 +309,8 @@ static void kmeans(const float *col, const int width, const int height, const in
   // init n clusters for a, b channels at random
   for(int k = 0; k < n; k++)
   {
-    mean_out[k][0] = 0.9f * (a_min + (a_max - a_min) * dt_points_get());
-    mean_out[k][1] = 0.9f * (b_min + (b_max - b_min) * dt_points_get());
+    mean_out[k][0] = 0.9f * (a_min + (a_max - a_min) * seeds[k][0]);
+    mean_out[k][1] = 0.9f * (b_min + (b_max - b_min) * seeds[k][1]);
     var_out[k][0] = var_out[k][1] = weight_out[k] = 0.0f;
     mean[k][0] = mean[k][1] = var[k][0] = var[k][1] = 0.0f;
   }
@@ -381,10 +381,6 @@ static void kmeans(const float *col, const int width, const int height, const in
     // var_out[k][0], var_out[k][1], weight_out[k]);
   }
 
-  free(cnt);
-  free(var);
-  free(mean);
-
   for(int k = 0; k < n; k++)
   {
     // "eliminate" clusters with a variance of zero
@@ -427,9 +423,8 @@ static void kmeans(const float *col, const int width, const int height, const in
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_colormapping_data_t *const restrict data = piece->data;
-  dt_iop_colormapping_gui_data_t *const restrict g = self->gui_data;
-  float *const restrict in = (float *)ivoid;
+  const dt_iop_colormapping_data_t *const restrict data = piece->data;
+  const float *const restrict in = ivoid;
   float *const restrict out = (float *)ovoid;
 
   const int width = roi_in->width;
@@ -442,46 +437,9 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   const float sigma_s = 50.0f / scale;
   const float sigma_r = 8.0f; // does not depend on scale
 
-  // save a copy of preview input buffer so we can get histogram and color statistics out of it
-  if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe) && (data->flag & ACQUIRE))
+  if(data->apply)
   {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->buffer) dt_free_align(g->buffer);
-
-    g->buffer = dt_iop_image_alloc(width, height, 4);
-    g->width = width;
-    g->height = height;
-    g->ch = 4;
-
-    if(g->buffer) dt_iop_image_copy_by_size(g->buffer, in, width, height, 4);
-
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  // process image if all mapping information is present in the parameter set
-  if(data->flag & HAS_TARGET && data->flag & HAS_SOURCE)
-  {
-    // for all pixels: find input cluster, transfer to mapped target cluster and apply histogram
-
-    const float dominance = data->dominance / 100.0f;
-    const float equalization = data->equalization / 100.0f;
-
-    // get mapping from input clusters to target clusters
-    int *const mapio = malloc(sizeof(int) * data->n);
-
-    get_cluster_mapping(data->n, data->target_mean, data->target_weight, data->source_mean,
-                        data->source_weight, dominance, mapio);
-
-    float2 *const var_ratio = malloc(sizeof(float2) * data->n);
-
-    for(int i = 0; i < data->n; i++)
-    {
-      var_ratio[i][0]
-          = (data->target_var[i][0] > 0.0f) ? data->source_var[mapio[i]][0] / data->target_var[i][0] : 0.0f;
-      var_ratio[i][1]
-          = (data->target_var[i][1] > 0.0f) ? data->source_var[mapio[i]][1] / data->target_var[i][1] : 0.0f;
-    }
-
+    const float equalization = data->equalization;
     const size_t npixels = (size_t)height * width;
 // first get delta L of equalized L minus original image L, scaled to fit into [0 .. 100]
     DT_OMP_FOR()
@@ -500,8 +458,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       dt_bilateral_t *b = dt_bilateral_init(width, height, sigma_s, sigma_r);
       if(!b)
       {
-        free(var_ratio);
-        free(mapio);
+        piece->process_failed = TRUE;
         return;
       }
       dt_bilateral_splat(b, out);
@@ -510,13 +467,10 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       dt_bilateral_free(b);
     }
 
-    size_t allocsize;
-    float *const weight_buf = dt_alloc_perthread(data->n, sizeof(float), &allocsize);
-
     DT_OMP_FOR()
     for(size_t j = 0; j < 4*npixels; j += 4)
     {
-      float *const restrict weight = dt_get_perthread(weight_buf,allocsize);
+      float weight[MAXN];
       const float L = in[j];
       const dt_aligned_pixel_t Lab = { L, in[j + 1], in[j + 2] };
 
@@ -530,10 +484,10 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       // then accumulate a weighted average for a and b
       for(int c = 0; c < data->n; c++)
       {
-        out[j + 1] += weight[c] * ((Lab[1] - data->target_mean[c][0]) * var_ratio[c][0]
-                                   + data->source_mean[mapio[c]][0]);
-        out[j + 2] += weight[c] * ((Lab[2] - data->target_mean[c][1]) * var_ratio[c][1]
-                                   + data->source_mean[mapio[c]][1]);
+        out[j + 1] += weight[c] * ((Lab[1] - data->target_mean[c][0]) * data->var_ratio[c][0]
+                                   + data->source_mean[data->mapio[c]][0]);
+        out[j + 2] += weight[c] * ((Lab[2] - data->target_mean[c][1]) * data->var_ratio[c][1]
+                                   + data->source_mean[data->mapio[c]][1]);
       }
       // black has no chroma: L clamped to 0 with a/b kept has zero
       // luminance, so a later luminance ratio (basecurve) picks black or
@@ -542,10 +496,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       // pass through the alpha channel
       out[j + 3] = in[j + 3];
     }
-
-    dt_free_align(weight_buf);
-    free(var_ratio);
-    free(mapio);
   }
   // incomplete parameter set -> do nothing
   else
@@ -561,21 +511,18 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
 {
   dt_iop_colormapping_data_t *data = piece->data;
   dt_iop_colormapping_global_data_t *gd = self->global_data;
-  dt_iop_colormapping_gui_data_t *g = self->gui_data;
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
   const int devid = piece->pipe->devid;
 
   const int width = roi_in->width;
   const int height = roi_in->height;
-  const int ch = piece->colors;
 
   const float scale = piece->iscale / roi_in->scale;
   const float sigma_s = 50.0f / scale;
   const float sigma_r = 8.0f; // does not depend on scale
 
-  float dominance = data->dominance / 100.0f;
-  float equalization = data->equalization / 100.0f;
+  const float equalization = data->equalization;
 
   dt_bilateral_cl_t *b = NULL;
   cl_mem dev_tmp = NULL;
@@ -586,44 +533,8 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   cl_mem dev_var_ratio = NULL;
   cl_mem dev_mapio = NULL;
 
-
-  // save a copy of preview input buffer so we can get histogram and color statistics out of it
-  if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe) && (data->flag & ACQUIRE))
+  if(data->apply)
   {
-    dt_iop_gui_enter_critical_section(self);
-    dt_free_align(g->buffer);
-
-    g->buffer = dt_iop_image_alloc(width, height, ch);
-    g->width = width;
-    g->height = height;
-    g->ch = ch;
-
-    if(g->buffer)
-      err = dt_opencl_copy_image_to_host(devid, g->buffer, dev_in, width, height, ch * sizeof(float));
-
-    dt_iop_gui_leave_critical_section(self);
-
-    if(err != CL_SUCCESS) goto error;
-  }
-
-
-  // process image if all mapping information is present in the parameter set
-  if(data->flag & HAS_TARGET && data->flag & HAS_SOURCE)
-  {
-    // get mapping from input clusters to target clusters
-    int mapio[MAXN];
-    get_cluster_mapping(data->n, data->target_mean, data->target_weight, data->source_mean,
-                        data->source_weight, dominance, mapio);
-
-    float2 var_ratio[MAXN];
-    for(int i = 0; i < data->n; i++)
-    {
-      var_ratio[i][0]
-          = (data->target_var[i][0] > 0.0f) ? data->source_var[mapio[i]][0] / data->target_var[i][0] : 0.0f;
-      var_ratio[i][1]
-          = (data->target_var[i][1] > 0.0f) ? data->source_var[mapio[i]][1] / data->target_var[i][1] : 0.0f;
-    }
-
     err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
     dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
     if(dev_tmp == NULL) goto error;
@@ -643,10 +554,10 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
         = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * MAXN * 2, data->source_mean);
     if(dev_source_mean == NULL) goto error;
 
-    dev_var_ratio = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * MAXN * 2, var_ratio);
+    dev_var_ratio = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->var_ratio), data->var_ratio);
     if(dev_var_ratio == NULL) goto error;
 
-    dev_mapio = dt_opencl_copy_host_to_device_constant(devid, sizeof(int) * MAXN, mapio);
+    dev_mapio = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->mapio), data->mapio);
     if(dev_mapio == NULL) goto error;
 
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_histogram, width, height,
@@ -657,7 +568,11 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
     if(equalization > 0.001f)
     {
       b = dt_bilateral_init_cl(devid, width, height, sigma_s, sigma_r);
-      if(!b) goto error;
+      if(!b)
+      {
+        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        goto error;
+      }
       err = dt_bilateral_splat_cl(b, dev_out);
       if(err != CL_SUCCESS) goto error;
       err = dt_bilateral_blur_cl(b);
@@ -723,17 +638,24 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colormapping_params_t *p = (dt_iop_colormapping_params_t *)p1;
-  dt_iop_colormapping_data_t *d = piece->data;
+  const dt_iop_colormapping_params_t *const p = p1;
+  dt_iop_colormapping_data_t *const d = piece->data;
 
-  memcpy(d, p, sizeof(dt_iop_colormapping_params_t));
-  // the stored cluster count indexes the fixed MAXN arrays and sizes stack arrays
-  d->n = CLAMP(d->n, 0, MAXN);
-  // the stored histogram values index source_ihist in process() and the kernel
+  *d = (dt_iop_colormapping_data_t){
+    .apply = (p->flag & HAS_SOURCE_TARGET) == HAS_SOURCE_TARGET,
+    .n = CLAMP(p->n, 0, MAXN),
+    .equalization = p->equalization / 100.f
+  };
+  if(!d->apply) return;
+
+  memcpy(d->target_mean, p->target_mean, sizeof(d->target_mean));
+  memcpy(d->source_mean, p->source_mean, sizeof(d->source_mean));
+  memcpy(d->source_ihist, p->source_ihist, sizeof(d->source_ihist));
   for(int k = 0; k < HISTN; k++)
-    d->target_hist[k] = CLAMP(d->target_hist[k], 0, HISTN - 1);
+    d->target_hist[k] = CLAMP(p->target_hist[k], 0, HISTN - 1);
+  _map_clusters(p, d);
 #ifdef HAVE_OPENCL
-  if(d->equalization > 0.1f)
+  if(p->equalization > 0.1f)
     piece->process_cl_ready = (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
 #endif
 }
@@ -758,28 +680,6 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
     dt_control_queue_redraw_widget(g->source_area);
     dt_control_queue_redraw_widget(g->target_area);
   }
-}
-
-static void acquire_source_button_pressed(GtkButton *button, dt_iop_module_t *self)
-{
-  DT_GUARD_GUI_UPDATE();
-  dt_iop_colormapping_params_t *p = self->params;
-  p->flag |= ACQUIRE;
-  p->flag |= GET_SOURCE;
-  p->flag &= ~HAS_SOURCE;
-  dt_iop_request_focus(self);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void acquire_target_button_pressed(GtkButton *button, dt_iop_module_t *self)
-{
-  DT_GUARD_GUI_UPDATE();
-  dt_iop_colormapping_params_t *p = self->params;
-  p->flag |= ACQUIRE;
-  p->flag |= GET_TARGET;
-  p->flag &= ~HAS_TARGET;
-  dt_iop_request_focus(self);
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -893,67 +793,37 @@ static gboolean cluster_preview_draw(GtkWidget *widget, cairo_t *crf, dt_iop_mod
 }
 
 
-static void process_clusters(gpointer instance, dt_iop_module_t *self)
+static GBytes *_measure_clusters(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                                 const dt_iop_params_t *params, const void *request)
 {
-  dt_iop_colormapping_params_t *p = self->params;
-  dt_iop_colormapping_gui_data_t *g = self->gui_data;
-  int new_source_clusters = 0;
-
-  if(!g || !g->buffer) return;
-  if(!(p->flag & ACQUIRE)) return;
-  // kmeans() writes n clusters into the fixed MAXN arrays
-  if(p->n < 1 || p->n > MAXN) return;
-
-  DT_ENTER_GUI_UPDATE();
-
-  dt_iop_gui_enter_critical_section(self);
-  const int width = g->width;
-  const int height = g->height;
-  const int ch = g->ch;
-  float *const restrict buffer = dt_iop_image_alloc(width, height, ch);
-  if(!buffer)
-  {
-    dt_iop_gui_leave_critical_section(self);
-    DT_LEAVE_GUI_UPDATE();
-    return;
-  }
-  dt_iop_image_copy_by_size(buffer, g->buffer, width, height, ch);
-  dt_iop_gui_leave_critical_section(self);
-
-  if(p->flag & GET_SOURCE)
+  const dt_iop_colormapping_request_t *const q = request;
+  dt_iop_colormapping_params_t *const p = g_new(dt_iop_colormapping_params_t, 1);
+  memcpy(p, params, sizeof(*p));
+  const int width = piece->processed_roi_in.width;
+  const int height = piece->processed_roi_in.height;
+  if(q->side == HAS_SOURCE)
   {
     int hist[HISTN];
-
-    // get histogram of L
-    capture_histogram(buffer, width, height, hist);
-
-    // invert histogram
+    capture_histogram(pixels, width, height, hist);
     invert_histogram(hist, p->source_ihist);
-
-    // get n color clusters
-    kmeans(buffer, width, height, p->n, p->source_mean, p->source_var, p->source_weight);
-
-    p->flag |= HAS_SOURCE;
-    new_source_clusters = 1;
-
-    dt_control_queue_redraw_widget(g->source_area);
+    kmeans(pixels, width, height, p->n, q->seeds, p->source_mean, p->source_var, p->source_weight);
   }
-  else if(p->flag & GET_TARGET)
+  else
   {
-    // get histogram of L
-    capture_histogram(buffer, width, height, p->target_hist);
-
-    // get n color clusters
-    kmeans(buffer, width, height, p->n, p->target_mean, p->target_var, p->target_weight);
-
-    p->flag |= HAS_TARGET;
-
-    dt_control_queue_redraw_widget(g->target_area);
+    capture_histogram(pixels, width, height, p->target_hist);
+    kmeans(pixels, width, height, p->n, q->seeds, p->target_mean, p->target_var, p->target_weight);
   }
+  p->flag = (p->flag & HAS_SOURCE_TARGET) | q->side;
+  return g_bytes_new_take(p, sizeof(*p));
+}
 
-  dt_free_align(buffer);
-
-  if(new_source_clusters)
+static void _apply_clusters(dt_iop_module_t *self, const void *request, GBytes *result)
+{
+  const dt_iop_colormapping_request_t *const q = request;
+  dt_iop_colormapping_gui_data_t *const g = self->gui_data;
+  dt_iop_colormapping_params_t *const p = self->params;
+  memcpy(p, g_bytes_get_data(result, NULL), sizeof(*p));
+  if(q->side == HAS_SOURCE)
   {
     memcpy(g->flowback.hist, p->source_ihist, sizeof(float) * HISTN);
     memcpy(g->flowback.mean, p->source_mean, sizeof(float) * MAXN * 2);
@@ -970,26 +840,36 @@ static void process_clusters(gpointer instance, dt_iop_module_t *self)
       fclose(f);
     }
   }
-
-  p->flag &= ~(GET_TARGET | GET_SOURCE | ACQUIRE);
-  DT_LEAVE_GUI_UPDATE();
-
-  if(p->flag & HAS_SOURCE) dt_dev_add_history_item(darktable.develop, self, TRUE);
-
-  dt_control_queue_redraw();
+  dt_dev_add_history_item(self->dev, self, TRUE);
+  gtk_widget_queue_draw(q->side == HAS_SOURCE ? g->source_area : g->target_area);
 }
 
+static void _acquire(GtkButton *button, dt_iop_module_t *self)
+{
+  DT_GUARD_GUI_UPDATE();
+  const dt_iop_colormapping_gui_data_t *const g = self->gui_data;
+  const dt_iop_colormapping_params_t *const p = self->params;
+  if(p->n < 1 || p->n > MAXN) return;
+
+  dt_iop_request_focus(self);
+  if(!self->enabled) dt_dev_add_history_item(self->dev, self, TRUE);
+  // a retry of the same click must start with the same cluster centers
+  dt_iop_colormapping_request_t q = {
+    .side = GTK_WIDGET(button) == g->acquire_source_button ? HAS_SOURCE : HAS_TARGET
+  };
+  for(int k = 0; k < p->n; k++)
+    for(int c = 0; c < 2; c++) q.seeds[k][c] = dt_points_get();
+  dt_preview_request_measurement(self, FALSE, &q, sizeof(q), _measure_clusters, _apply_clusters);
+}
 
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_colormapping_gui_data_t *g = IOP_GUI_ALLOC(colormapping);
 
-  g->flag = NEUTRAL;
   g->flowback_set = 0;
   cmsHPROFILE hsRGB = dt_colorspaces_get_profile(DT_COLORSPACE_SRGB, "", DT_PROFILE_DIRECTION_IN)->profile;
   cmsHPROFILE hLab = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
   g->xform = cmsCreateTransform(hLab, TYPE_Lab_DBL, hsRGB, TYPE_RGB_DBL, INTENT_PERCEPTUAL, 0);
-  g->buffer = NULL;
 
   g->source_area = dtgtk_drawing_area_new_with_aspect_ratio(1.0 / 3.0);
   g_signal_connect(G_OBJECT(g->source_area), "draw", G_CALLBACK(cluster_preview_draw), self);
@@ -1000,13 +880,13 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
 
   g->acquire_source_button = dt_iop_button_new(self, N_("acquire as source"),
-                                               G_CALLBACK(acquire_source_button_pressed), FALSE, 0, 0,
+                                               G_CALLBACK(_acquire), FALSE, 0, 0,
                                                NULL, 0, box);
   gtk_label_set_ellipsize(GTK_LABEL(gtk_bin_get_child(GTK_BIN(g->acquire_source_button))), PANGO_ELLIPSIZE_START);
   gtk_widget_set_tooltip_text(g->acquire_source_button, _("analyze this image as a source image"));
 
   g->acquire_target_button = dt_iop_button_new(self, N_("acquire as target"),
-                                               G_CALLBACK(acquire_target_button_pressed), FALSE, 0, 0,
+                                               G_CALLBACK(_acquire), FALSE, 0, 0,
                                                NULL, 0, box);
   gtk_label_set_ellipsize(GTK_LABEL(gtk_bin_get_child(GTK_BIN(g->acquire_target_button))), PANGO_ELLIPSIZE_START);
   gtk_widget_set_tooltip_text(g->acquire_target_button, _("analyze this image as a target image"));
@@ -1026,9 +906,6 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->equalization, _("level of histogram equalization"));
   dt_bauhaus_slider_set_format(g->equalization, "%");
 
-  /* add signal handler for preview pipe finished: process clusters if requested */
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, process_clusters);
-
   FILE *f = g_fopen("/tmp/dt_colormapping_loaded", "rb");
   if(f)
   {
@@ -1042,7 +919,6 @@ void gui_cleanup(dt_iop_module_t *self)
   dt_iop_colormapping_gui_data_t *g = self->gui_data;
 
   cmsDeleteTransform(g->xform);
-  dt_free_align(g->buffer);
 }
 
 // clang-format off

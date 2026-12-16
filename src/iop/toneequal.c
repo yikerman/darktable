@@ -237,33 +237,17 @@ typedef struct dt_iop_toneequalizer_gui_data_t
   int histogram[UI_SAMPLES] DT_ALIGNED_ARRAY; // histogram for the UI graph
   float temp_user_params[CHANNELS] DT_ALIGNED_ARRAY;
   float cursor_exposure; // store the exposure value at current cursor position
-  float step; // scrolling step
 
-  // 14 int to pack - contiguous memory
-  gboolean mask_display;
   int max_histogram;
-  int buf_width;
-  int buf_height;
-  int cursor_pos_x;
-  int cursor_pos_y;
-  int pipe_order;
+  float cursor_pos_x;
+  float cursor_pos_y;
 
-  // 6 uint64 to pack - contiguous-ish memory
-  dt_hash_t ui_preview_hash;
-  size_t full_preview_buf_width, full_preview_buf_height;
-
-  // shared preview pipe under-cursor data (buffer + freshness hash)
   dt_preview_data_t pd;
 
-  // Misc stuff, contiguity, length and alignment unknown
-  float scale;
   float sigma;
   float histogram_average;
   float histogram_first_decile;
   float histogram_last_decile;
-
-  // Heap arrays, 64 bits-aligned, unknown length
-  float *full_preview_buf;
 
   // GTK garbage, nobody cares, no SIMD here
   GtkWidget *noise, *ultra_deep_blacks, *deep_blacks, *blacks, *shadows, *midtones, *highlights, *whites, *speculars;
@@ -311,24 +295,15 @@ typedef struct dt_iop_toneequalizer_gui_data_t
                                // but not released and cursor motion
                                // is recorded
   gboolean cursor_valid;       // TRUE if mouse cursor is over the preview image
-  gboolean has_focus;          // TRUE if the widget has the focus from GTK
 
   // Flags for buffer caches invalidation
   gboolean interpolation_valid; // TRUE if the interpolation_matrix is ready
-  gboolean luminance_valid;     // TRUE if the luminance cache is ready
   gboolean histogram_valid;     // TRUE if the histogram cache and stats are ready
   gboolean lut_valid;           // TRUE if the gui_lut is ready
   gboolean user_param_valid;    // TRUE if users params set in
                                 // interactive view are in bounds
   gboolean factors_valid;       // TRUE if radial-basis coeffs are ready
-
-  gboolean distort_signal_actif;
 } dt_iop_toneequalizer_gui_data_t;
-
-/* the signal DT_SIGNAL_DEVELOP_DISTORT is used to refresh the internal
-   cached image buffer used for the on-canvas luminance picker. */
-static void _set_distort_signal(dt_iop_module_t *self);
-static void _unset_distort_signal(dt_iop_module_t *self);
 
 const char *name()
 {
@@ -627,86 +602,12 @@ static gboolean in_mask_editing(const dt_iop_module_t *self)
   return dev->form_gui && dev->form_visible;
 }
 
-static void hash_set_get(const dt_hash_t *hash_in,
-                         dt_hash_t *hash_out,
-                         dt_pthread_mutex_t *lock)
+static void _luminance_changed(dt_iop_module_t *self)
 {
-  // Set or get a hash in a struct the thread-safe way
-  dt_pthread_mutex_lock(lock);
-  *hash_out = *hash_in;
-  dt_pthread_mutex_unlock(lock);
-}
-
-
-static dt_hash_t _luminance_mask_hash(dt_dev_pixelpipe_iop_t *piece,
-                                      const dt_iop_roi_t *const roi_out)
-{
-  // freshness key of the cached luminance mask: the upstream pipe and roi
-  // (include = FALSE leaves our own params out, the mask ignores the band
-  // factors and `smoothing`) plus the params the mask builders read.
-  // keep in sync with compute_luminance_mask(), _compute_luminance_mask_cl()
-  // and the invalidate list of gui_changed()
-  const dt_iop_toneequalizer_data_t *const d = piece->data;
-
-  const float mask_floats[] = { d->blending, d->feathering, d->contrast_boost,
-                                d->exposure_boost, d->quantization };
-  const int mask_ints[] = { d->radius, d->iterations,
-                            (int)d->method, (int)d->details };
-
-  dt_hash_t hash = dt_dev_pixelpipe_piece_hash(piece, roi_out, FALSE);
-  hash = dt_hash(hash, mask_floats, sizeof(mask_floats));
-  hash = dt_hash(hash, mask_ints, sizeof(mask_ints));
-  return hash;
-}
-
-
-static void invalidate_luminance_cache(dt_iop_module_t *const self)
-{
-  // Invalidate the private luminance cache and histogram when
-  // the luminance mask extraction parameters have changed
-  dt_iop_toneequalizer_gui_data_t *const restrict g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  g->max_histogram = 1;
-  g->luminance_valid = FALSE;
+  dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
   g->histogram_valid = FALSE;
-  g->ui_preview_hash = DT_INVALID_HASH;
-  dt_iop_gui_leave_critical_section(self);
-  dt_preview_data_invalidate(&g->pd);
-  dt_iop_refresh_all(self);
-}
-
-static void _toneeq_preview_resized(void *const user_data)
-{
-  // Called under the module GUI lock when the preview buffer has been
-  // reallocated: don't let the GUI read it before it has been recomputed.
-  dt_iop_module_t *const self = (dt_iop_module_t *)user_data;
-  dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
-  if(g) g->luminance_valid = FALSE;
-}
-
-static float *_full_preview_buffer(dt_iop_module_t *const self,
-                                   const size_t width,
-                                   const size_t height)
-{
-  // the full pipe luminance mask cache, shared by the CPU and OpenCL paths.
-  // only that pipe's thread touches the buffer, so it needs no lock; the
-  // hash keying it is also written by invalidate_luminance_cache() on the
-  // GUI thread, so that one does
-  dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
-
-  if(g->full_preview_buf_width != width || g->full_preview_buf_height != height)
-  {
-    dt_free_align(g->full_preview_buf);
-    g->full_preview_buf = dt_alloc_align_float(width * height);
-    // a fresh buffer holds no mask: never let a matching hash pass it off as one
-    const gboolean ok = g->full_preview_buf != NULL;
-    g->full_preview_buf_width = ok ? width : 0;
-    g->full_preview_buf_height = ok ? height : 0;
-    const dt_hash_t invalid = DT_INVALID_HASH;
-    hash_set_get(&invalid, &g->ui_preview_hash, &self->gui_lock);
-  }
-  return g->full_preview_buf;
+  if(!g->pd.buf) g->cursor_valid = FALSE;
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
 // gaussian-ish kernel - sum is == 1.0f so we don't care much about actual coeffs
@@ -723,9 +624,6 @@ static float get_luminance_from_buffer(const float *const buffer,
                                        const size_t y)
 {
   // Get the weighted average luminance of the 3×3 pixels region centered in (x, y)
-  // x and y are ratios in [0, 1] of the width and height
-
-  if(y >= height || x >= width) return NAN;
 
   const size_t y_abs[4] DT_ALIGNED_PIXEL =
                           { MAX(y, 1) - 1,              // previous line
@@ -763,30 +661,15 @@ static float get_luminance_from_buffer(const float *const buffer,
   return luminance;
 }
 
-static void _get_point(const dt_iop_module_t *self,
-                       const int c_x,
-                       const int c_y,
-                       int *x,
-                       int *y)
+static gboolean _read_exposure(dt_iop_toneequalizer_gui_data_t *g, const float x, const float y)
 {
-  // TODO: For this to fully work non depending on the place of the module
-  //       in the pipe we need a dt_dev_distort_backtransform_plus that
-  //       can skip crop only. With the current version if toneequalizer
-  //       is moved below rotation & perspective it will fail as we are
-  //       then missing all the transform after tone-eq.
-  const int crop_order = dt_ioppr_get_iop_order(self->dev->iop_order_list, "crop", 0);
-
-  float pts[2] = { c_x, c_y };
-
-  // only a forward backtransform as the buffer already contains all the transforms
-  // done before toneequal and we are speaking of on-screen cursor coordinates.
-  // also we do transform only after crop as crop does change roi for the whole pipe
-  // and so it is already part of the preview buffer cached in this implementation.
-  dt_dev_distort_backtransform_plus(darktable.develop, darktable.develop->preview_pipe,
-                                    crop_order,
-                                    DT_DEV_TRANSFORM_DIR_FORW_EXCL, pts, 1);
-  *x = pts[0];
-  *y = pts[1];
+  const dt_preview_data_t *const pd = &g->pd;
+  size_t px, py;
+  if(!dt_preview_data_position(pd, x, y, &px, &py)) return FALSE;
+  const float exposure = log2f(get_luminance_from_buffer(pd->buf, pd->width, pd->height, px, py));
+  if(!dt_isfinite(exposure)) return FALSE;
+  g->cursor_exposure = exposure;
+  return TRUE;
 }
 
 /***
@@ -1040,163 +923,6 @@ static inline void display_luminance_mask(const float *const restrict in,
 }
 
 
-__DT_CLONE_TARGETS__
-static
-void toneeq_process(dt_iop_module_t *self,
-                    dt_dev_pixelpipe_iop_t *piece,
-                    const void *const restrict ivoid,
-                    void *const restrict ovoid,
-                    const dt_iop_roi_t *const roi_in,
-                    const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_toneequalizer_data_t *const d = piece->data;
-  dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
-
-  const float *const restrict in = (float *const)ivoid;
-  float *const restrict out = (float *const)ovoid;
-  float *restrict luminance = NULL;
-
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-  const size_t num_elem = width * height;
-
-  // Freshness key of the luminance mask cache
-  const dt_hash_t hash = _luminance_mask_hash(piece, roi_out);
-
-  // Sanity checks
-  if(width < 1 || height < 1) return;
-  if(roi_in->width < roi_out->width || roi_in->height < roi_out->height)
-    return; // input should be at least as large as output
-  if(piece->colors != 4) return;  // we need RGB signal
-
-  // Init the luminance masks buffers
-  gboolean cached = FALSE;
-
-  gboolean mask_display = FALSE;
-  if(self->dev->gui_attached)
-  {
-    /** Let's do all of this inside a gui critical section block,
-        As that is guarded with a recursive mutex we don't have to fiddle around
-        if called functions don't use other locks.
-    */
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    // If the module instance has changed order in the pipe, invalidate the caches
-    if(g->pipe_order != piece->module->iop_order)
-    {
-      g->ui_preview_hash = DT_INVALID_HASH;
-      g->pipe_order = piece->module->iop_order;
-      g->luminance_valid = FALSE;
-      g->histogram_valid = FALSE;
-      dt_preview_data_invalidate(&g->pd);
-    }
-
-    if(dt_pipe_is_full(piece->pipe))
-    {
-      // For DT_DEV_PIXELPIPE_FULL, we cache the luminance mask for performance
-      // but it's not accessed from GUI
-      luminance = _full_preview_buffer(self, width, height);
-      cached = TRUE;
-    }
-    else if(dt_pipe_is_preview(piece->pipe))
-    {
-      // For preview pipe we need to cache it too because we have to
-      // compute the full image stats upon user request in GUI threads.
-      // The shared under-cursor service owns the buffer and its locks.
-      // The resize and the luminance_valid invalidation happen under one
-      // GUI lock so the GUI never reads a resized, not-yet-recomputed buffer.
-      luminance = dt_preview_data_resize(&g->pd, width, height, _toneeq_preview_resized, self);
-      cached = TRUE;
-    }
-    else // just to please GCC
-    {
-      luminance = dt_alloc_align_float(num_elem);
-    }
-    dt_iop_gui_leave_critical_section(self);
-  }
-  else
-  {
-    // no interactive editing/caching : just allocate a local temp buffer
-    luminance = dt_alloc_align_float(num_elem);
-  }
-
-  // Check if the luminance buffer exists
-  if(!luminance)
-  {
-    dt_control_log(_("tone equalizer failed to allocate memory, check your RAM settings"));
-    return;
-  }
-
-  // Compute the luminance mask
-  if(cached)
-  {
-    // caching path : store the luminance mask for GUI access
-
-    if(dt_pipe_is_full(piece->pipe))
-    {
-      dt_hash_t saved_hash;
-      hash_set_get(&g->ui_preview_hash, &saved_hash, &self->gui_lock);
-
-      dt_iop_gui_enter_critical_section(self);
-      const gboolean luminance_valid = g->luminance_valid;
-      dt_iop_gui_leave_critical_section(self);
-
-      if(hash != saved_hash || !luminance_valid)
-      {
-        /* compute only if upstream pipe state has changed */
-        compute_luminance_mask(in, luminance, width, height, d);
-        hash_set_get(&hash, &g->ui_preview_hash, &self->gui_lock);
-      }
-    }
-    else if(dt_pipe_is_preview(piece->pipe))
-    {
-      dt_iop_gui_enter_critical_section(self);
-      if(dt_preview_data_get_hash(&g->pd) != hash || !g->luminance_valid)
-      {
-        /* compute only if upstream pipe state has changed */
-        // Flag the cache as being recomputed so the GUI threads never
-        // read a partially filled buffer, then commit hash + validity
-        // once the data is ready.
-        g->histogram_valid = FALSE;
-        g->luminance_valid = FALSE;
-
-        compute_luminance_mask(in, luminance, width, height, d);
-        dt_preview_data_set_hash_value(&g->pd, hash);
-
-        g->luminance_valid = TRUE;
-      }
-      dt_iop_gui_leave_critical_section(self);
-    }
-    else // make it dummy-proof
-    {
-      compute_luminance_mask(in, luminance, width, height, d);
-    }
-  }
-  else
-  {
-    // no caching path : compute no matter what
-    compute_luminance_mask(in, luminance, width, height, d);
-  }
-
-  // Display output
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
-  {
-    if(mask_display)
-    {
-      display_luminance_mask(in, luminance, out, roi_in, roi_out);
-      piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    }
-    else
-      apply_toneequalizer(in, luminance, out, roi_in, roi_out, d);
-  }
-  else
-  {
-    apply_toneequalizer(in, luminance, out, roi_in, roi_out, d);
-  }
-
-  if(!cached) dt_free_align(luminance);
-}
-
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const restrict ivoid,
@@ -1204,7 +930,33 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  toneeq_process(self, piece, ivoid, ovoid, roi_in, roi_out);
+  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
+    return;
+
+  const dt_iop_toneequalizer_data_t *const d = piece->data;
+  const size_t width = roi_in->width;
+  const size_t height = roi_in->height;
+  float *const luminance = dt_alloc_align_float(width * height);
+  if(!luminance)
+  {
+    dt_control_log(_("tone equalizer failed to allocate memory, check your RAM settings"));
+    piece->process_failed = TRUE;
+    return;
+  }
+
+  compute_luminance_mask(ivoid, luminance, width, height, d);
+  if(piece->plan.display)
+  {
+    display_luminance_mask(ivoid, luminance, ovoid, roi_in, roi_out);
+    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  }
+  else
+    apply_toneequalizer(ivoid, luminance, ovoid, roi_in, roi_out, d);
+
+  if(piece->plan.readout)
+    dt_preview_data_record(piece, luminance, width, height, 1);
+  else
+    dt_free_align(luminance);
 }
 
 
@@ -1590,131 +1342,18 @@ int process_cl(dt_iop_module_t *self,
 {
   const dt_iop_toneequalizer_data_t *const d = piece->data;
   const dt_iop_toneequalizer_global_data_t *const gd = self->global_data;
-  dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
 
+  if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;
   const int devid = piece->pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
   const size_t num_elem = (size_t)width * height;
-
-  // Freshness key of the luminance mask cache
-  const dt_hash_t hash = _luminance_mask_hash(piece, roi_out);
-
-  // Sanity checks
-  if(width < 1 || height < 1) return DT_OPENCL_PROCESS_CL;
-  if(roi_in->width < roi_out->width || roi_in->height < roi_out->height)
-    return DT_OPENCL_PROCESS_CL; // input should be at least as large as output
-  if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;  // we need RGB signal
-
-  // Both darkroom pipes keep a host copy of the mask, shared with
-  // toneeq_process() so a CPU fallback stays in sync: the preview pipe one
-  // feeds the GUI histogram and the exposure under the cursor, the full pipe
-  // one is the cache a band slider drag reuses instead of rebuilding the mask
-  gboolean cached = FALSE;
-  gboolean fresh = FALSE;
-  float *luminance = NULL;
-
-  gboolean mask_display = FALSE;
-  if(self->dev->gui_attached && g)
-  {
-    // gui_lock is recursive, so the dt_preview_data_*() calls below may
-    // take it again from inside this section
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    // If the module instance has changed order in the pipe, invalidate the caches
-    if(g->pipe_order != piece->module->iop_order)
-    {
-      g->ui_preview_hash = DT_INVALID_HASH;
-      g->pipe_order = piece->module->iop_order;
-      g->luminance_valid = FALSE;
-      g->histogram_valid = FALSE;
-      dt_preview_data_invalidate(&g->pd);
-    }
-
-    if(dt_pipe_is_full(piece->pipe))
-    {
-      luminance = _full_preview_buffer(self, width, height);
-      cached = TRUE;
-      fresh = luminance && hash == g->ui_preview_hash && g->luminance_valid;
-    }
-    else if(dt_pipe_is_preview(piece->pipe))
-    {
-      // The shared under-cursor service owns the buffer and its locks.
-      // The resize and the luminance_valid invalidation happen under one
-      // GUI lock so the GUI never reads a resized, not-yet-recomputed buffer.
-      luminance = dt_preview_data_resize(&g->pd, width, height,
-                                         _toneeq_preview_resized, self);
-      cached = TRUE;
-      fresh = luminance && hash == dt_preview_data_get_hash(&g->pd)
-              && g->luminance_valid;
-    }
-    dt_iop_gui_leave_critical_section(self);
-
-    if(cached && !luminance)
-    {
-      dt_control_log(_("tone equalizer failed to allocate memory, check your RAM settings"));
-      return DT_OPENCL_PROCESS_CL;
-    }
-  }
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   const size_t bsize = num_elem * sizeof(float);
-
   cl_mem dev_luminance = dt_opencl_alloc_device_buffer(devid, bsize);
-  if(!dev_luminance) goto error;
+  if(!dev_luminance) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
 
-  if(fresh)
-  {
-    // the host copy is current: uploading it is far cheaper than rebuilding
-    // the mask, which is what every frame of a band slider drag would pay
-    err = dt_opencl_write_buffer_to_device(devid, luminance, dev_luminance,
-                                           0, bsize, TRUE);
-    if(err != CL_SUCCESS) goto error;
-  }
-  else
-  {
-    err = _compute_luminance_mask_cl(devid, gd, dev_in, dev_luminance,
-                                     width, height, d);
-    if(err != CL_SUCCESS) goto error;
-
-    if(cached)
-    {
-      // copy the mask back for the GUI and the next run.  The transfer is
-      // blocking: later runs rewrite and reallocate the host copy, and it is
-      // only issued when the mask changed, i.e. when the device just did the
-      // expensive part anyway.  Invalidate first and commit the key once the
-      // data is complete, so a failed transfer never passes a half filled
-      // buffer off as the mask
-      const gboolean preview = dt_pipe_is_preview(piece->pipe);
-
-      dt_iop_gui_enter_critical_section(self);
-      if(preview)
-      {
-        g->histogram_valid = FALSE;
-        g->luminance_valid = FALSE;
-      }
-      else
-        g->ui_preview_hash = DT_INVALID_HASH;
-      dt_iop_gui_leave_critical_section(self);
-
-      // unlike the CPU fill, keep the read outside the critical section: it
-      // waits for every kernel queued before it, and a GUI thread blocked on
-      // gui_lock would wait for all of that GPU work too
-      err = dt_opencl_read_buffer_from_device(devid, luminance, dev_luminance,
-                                              0, bsize, TRUE);
-      if(err != CL_SUCCESS) goto error;
-
-      dt_iop_gui_enter_critical_section(self);
-      if(preview)
-      {
-        dt_preview_data_set_hash_value(&g->pd, hash);
-        g->luminance_valid = TRUE;
-      }
-      else
-        g->ui_preview_hash = hash;
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
+  cl_int err = _compute_luminance_mask_cl(devid, gd, dev_in, dev_luminance, width, height, d);
+  if(err != CL_SUCCESS) goto error;
 
   // The output dimensions need to be smaller or equal to the input ones
   const int out_width = MIN(width, roi_out->width);
@@ -1722,8 +1361,7 @@ int process_cl(dt_iop_module_t *self,
   const int offset_x = (roi_in->x < roi_out->x) ? roi_out->x - roi_in->x : 0;
   const int offset_y = (roi_in->y < roi_out->y) ? roi_out->y - roi_in->y : 0;
 
-  // Display output
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe) && mask_display)
+  if(piece->plan.display)
   {
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_display_mask,
             out_width, out_height,
@@ -1752,6 +1390,21 @@ int process_cl(dt_iop_module_t *self,
             CLARG(offset_x), CLARG(offset_y),
             CLFLARRAY(4, factors_low), CLFLARRAY(4, factors_high),
             CLARG(gauss_denom));
+  }
+
+  if(err == CL_SUCCESS && piece->plan.readout)
+  {
+    float *const luminance = dt_alloc_align_float(num_elem);
+    if(!luminance)
+    {
+      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      goto error;
+    }
+    err = dt_opencl_read_buffer_from_device(devid, luminance, dev_luminance, 0, bsize, TRUE);
+    if(err == CL_SUCCESS)
+      dt_preview_data_record(piece, luminance, width, height, 1);
+    else
+      dt_free_align(luminance);
   }
 
 error:
@@ -1958,53 +1611,6 @@ static void commit_channels_gains(const float factors[CHANNELS],
 }
 
 
-/***
- * Cache invalidation and initializatiom
- ***/
-
-
-static void gui_cache_init(dt_iop_module_t *self)
-{
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  if(g == NULL) return;
-
-  dt_iop_gui_enter_critical_section(self);
-  g->ui_preview_hash = DT_INVALID_HASH;
-  dt_preview_data_alloc(&g->pd, self);
-  g->max_histogram = 1;
-  g->scale = 1.0f;
-  g->sigma = M_SQRT2_F;
-  g->mask_display = FALSE;
-
-  g->interpolation_valid = FALSE;  // TRUE if the interpolation_matrix is ready
-  g->luminance_valid = FALSE;      // TRUE if the luminance cache is ready
-  g->histogram_valid = FALSE;      // TRUE if the histogram cache and stats are ready
-  g->lut_valid = FALSE;            // TRUE if the gui_lut is ready
-  g->user_param_valid = FALSE;     // TRUE if users params set in interactive view are in bounds
-  g->factors_valid = TRUE;         // TRUE if radial-basis coeffs are ready
-
-  g->valid_nodes_x = FALSE;        // TRUE if x coordinates of graph nodes have been inited
-  g->valid_nodes_y = FALSE;        // TRUE if y coordinates of graph nodes have been inited
-  g->area_cursor_valid = FALSE;    // TRUE if mouse cursor is over the graph area
-  g->area_dragging = FALSE;        // TRUE if left-button has been pushed but not released and cursor motion is recorded
-  g->cursor_valid = FALSE;         // TRUE if mouse cursor is over the preview image
-  g->has_focus = FALSE;            // TRUE if module has focus from GTK
-
-  g->full_preview_buf = NULL;
-  g->full_preview_buf_width = 0;
-  g->full_preview_buf_height = 0;
-
-  g->desc = NULL;
-  g->layout = NULL;
-  g->cr = NULL;
-  g->cst = NULL;
-  g->context = NULL;
-
-  g->pipe_order = 0;
-  dt_iop_gui_leave_critical_section(self);
-}
-
-
 static inline void build_interpolation_matrix(float A[CHANNELS * PIXEL_CHAN],
                                               const float sigma)
 {
@@ -2103,8 +1709,7 @@ static inline void update_histogram(dt_iop_module_t *const self)
   dt_iop_toneequalizer_gui_data_t *const g = self->gui_data;
   if(g == NULL) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  if(!g->histogram_valid && g->luminance_valid)
+  if(!g->histogram_valid && g->pd.buf)
   {
     const size_t num_elem = g->pd.height * g->pd.width;
     compute_log_histogram_and_stats(g->pd.buf, g->histogram, num_elem,
@@ -2113,7 +1718,6 @@ static inline void update_histogram(dt_iop_module_t *const self)
     g->histogram_average = (g->histogram_first_decile + g->histogram_last_decile) / 2.0f;
     g->histogram_valid = TRUE;
   }
-  dt_iop_gui_leave_critical_section(self);
 }
 
 
@@ -2143,53 +1747,34 @@ static inline void compute_lut_correction(dt_iop_toneequalizer_gui_data_t *g,
 
 
 
+static gboolean _solve_curve(const dt_iop_toneequalizer_params_t *p,
+                             float matrix[CHANNELS * PIXEL_CHAN],
+                             float samples[CHANNELS],
+                             float weights[PIXEL_CHAN],
+                             const gboolean verbose)
+{
+  get_channels_factors(samples, p);
+  build_interpolation_matrix(matrix, p->smoothing);
+  float factors[CHANNELS] DT_ALIGNED_ARRAY;
+  dt_simd_memcpy(samples, factors, CHANNELS);
+  const gboolean valid = pseudo_solve(matrix, factors, CHANNELS, PIXEL_CHAN, verbose);
+  dt_simd_memcpy(factors, weights, PIXEL_CHAN);
+  return valid;
+}
+
 static inline gboolean update_curve_lut(dt_iop_module_t *self)
 {
   const dt_iop_toneequalizer_params_t *p = self->params;
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  if(g == NULL) return FALSE;
-
-  gboolean valid = TRUE;
-
-  dt_iop_gui_enter_critical_section(self);
-
-  if(!g->interpolation_valid)
-  {
-    build_interpolation_matrix(g->interpolation_matrix, g->sigma);
-    g->interpolation_valid = TRUE;
-    g->factors_valid = FALSE;
-  }
-
-  if(!g->user_param_valid)
-  {
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    get_channels_factors(factors, p);
-    dt_simd_memcpy(factors, g->temp_user_params, CHANNELS);
-    g->user_param_valid = TRUE;
-    g->factors_valid = FALSE;
-  }
-
-  if(!g->factors_valid && g->user_param_valid)
-  {
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    dt_simd_memcpy(g->temp_user_params, factors, CHANNELS);
-    valid = pseudo_solve(g->interpolation_matrix, factors, CHANNELS, PIXEL_CHAN, FALSE);
-    if(valid) dt_simd_memcpy(factors, g->factors, PIXEL_CHAN);
-
-    g->factors_valid = valid;
-    g->lut_valid = FALSE;
-  }
-
-  if(!g->lut_valid) // && g->factors_valid)
-  {
-    compute_lut_correction(g, 0.5f, 4.0f);
-    g->lut_valid = TRUE;
-  }
-
-  dt_iop_gui_leave_critical_section(self);
-
-  return valid;
+  // the on-canvas controls need the curve even when the graph is hidden
+  g->sigma = p->smoothing;
+  g->factors_valid = _solve_curve(p, g->interpolation_matrix, g->temp_user_params, g->factors, FALSE);
+  g->interpolation_valid = TRUE;
+  g->user_param_valid = TRUE;
+  compute_lut_correction(g, 0.5f, 4.0f);
+  g->lut_valid = TRUE;
+  return g->factors_valid;
 }
 
 
@@ -2275,7 +1860,6 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_toneequalizer_params_t *p = (dt_iop_toneequalizer_params_t *)p1;
   dt_iop_toneequalizer_data_t *d = piece->data;
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
   // Trivial params passing
   d->method = p->method;
@@ -2295,33 +1879,9 @@ void commit_params(dt_iop_module_t *self,
   d->contrast_boost = exp2f(p->contrast_boost);
   d->exposure_boost = exp2f(p->exposure_boost);
 
-  /*
-   * Perform a radial-based interpolation using a series gaussian functions
-   */
-  if(self->dev->gui_attached && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->sigma != p->smoothing)
-      g->interpolation_valid = FALSE;
-    g->sigma = p->smoothing;
-    g->user_param_valid = FALSE; // force updating channels factors
-    update_curve_lut(self);
-
-    dt_simd_memcpy(g->factors, d->factors, PIXEL_CHAN);
-    dt_iop_gui_leave_critical_section(self);
-  }
-  else
-  {
-    // No cache : Build / Solve interpolation matrix
-    float factors[CHANNELS] DT_ALIGNED_ARRAY;
-    get_channels_factors(factors, p);
-
-    float A[CHANNELS * PIXEL_CHAN] DT_ALIGNED_ARRAY;
-    build_interpolation_matrix(A, p->smoothing);
-    pseudo_solve(A, factors, CHANNELS, PIXEL_CHAN, TRUE);
-
-    dt_simd_memcpy(factors, d->factors, PIXEL_CHAN);
-  }
+  float matrix[CHANNELS * PIXEL_CHAN] DT_ALIGNED_ARRAY;
+  float samples[CHANNELS] DT_ALIGNED_ARRAY;
+  _solve_curve(p, matrix, samples, d->factors, TRUE);
 
   // compute the correction LUT here to spare some time in process
   // when computing several times toneequalizer with same parameters
@@ -2334,6 +1894,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_toneequalizer_data_t);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
 }
 
 
@@ -2386,9 +1947,11 @@ static void show_guiding_controls(const dt_iop_module_t *self)
   }
 }
 
-void update_exposure_sliders(const dt_iop_toneequalizer_gui_data_t *g,
-                             const dt_iop_toneequalizer_params_t *p)
+static void _update_exposure_sliders(dt_iop_module_t *self)
 {
+  const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  const dt_iop_toneequalizer_params_t *p = self->params;
+  update_curve_lut(self);
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->noise, p->noise);
   dt_bauhaus_slider_set(g->ultra_deep_blacks, p->ultra_deep_blacks);
@@ -2410,10 +1973,8 @@ void gui_update(dt_iop_module_t *self)
 
   dt_bauhaus_slider_set(g->smoothing, logf(p->smoothing) / logf(M_SQRT2_F) - 1.0f);
 
-  show_guiding_controls(self);
-  invalidate_luminance_cache(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), g->mask_display);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), self->request_operation_display);
+  gui_changed(self, NULL, NULL);
 }
 
 void gui_changed(dt_iop_module_t *self,
@@ -2422,25 +1983,12 @@ void gui_changed(dt_iop_module_t *self,
 {
   const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  if(w == g->method
-     || w == g->blending
-     || w == g->feathering
-     || w == g->iterations
-     || w == g->quantization)
-  {
-    invalidate_luminance_cache(self);
-  }
-  else if(w == g->details)
-  {
-    invalidate_luminance_cache(self);
-    show_guiding_controls(self);
-  }
-  else if(w == g->contrast_boost
-          || w == g->exposure_boost)
-  {
-    invalidate_luminance_cache(self);
+  if(!w || w == g->details) show_guiding_controls(self);
+  if(w == g->contrast_boost || w == g->exposure_boost)
     dt_bauhaus_widget_set_quad_active(w, FALSE);
-  }
+
+  update_curve_lut(self);
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
 static void smoothing_callback(GtkWidget *slider, dt_iop_module_t *self)
@@ -2451,16 +1999,12 @@ static void smoothing_callback(GtkWidget *slider, dt_iop_module_t *self)
 
   p->smoothing= powf(M_SQRT2_F, 1.0f +  dt_bauhaus_slider_get(slider));
 
-  float factors[CHANNELS] DT_ALIGNED_ARRAY;
-  get_channels_factors(factors, p);
-
   // Solve the interpolation by least-squares to check the validity of the smoothing param
   if(!update_curve_lut(self))
     dt_control_log
       (_("the interpolation is unstable, decrease the curve smoothing"));
 
   // Redraw graph before launching computation
-  // Don't do this again: update_curve_lut(self);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
@@ -2484,15 +2028,12 @@ static void auto_adjust_exposure_boost(GtkWidget *quad, dt_iop_module_t *self)
     dt_bauhaus_slider_set(g->exposure_boost, p->exposure_boost);
     DT_LEAVE_GUI_UPDATE();
 
-    invalidate_luminance_cache(self);
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     return;
   }
 
-  dt_iop_gui_enter_critical_section(self);
-  if(!g->luminance_valid || dt_pipe_processing(self->dev->full.pipe) || !g->histogram_valid)
+  if(!dt_preview_data_is_fresh(&g->pd))
   {
-    dt_iop_gui_leave_critical_section(self);
     dt_control_log(_("wait for the preview to finish recomputing"));
     return;
   }
@@ -2502,10 +2043,7 @@ static void auto_adjust_exposure_boost(GtkWidget *quad, dt_iop_module_t *self)
   // Controls nodes are between -8 and 0 EV,
   // so we aim at centering the exposure distribution on -4 EV
 
-  g->histogram_valid = FALSE;
-
   update_histogram(self);
-  dt_iop_gui_leave_critical_section(self);
 
   // calculate exposure correction
   const float fd_new = exp2f(g->histogram_first_decile);
@@ -2527,7 +2065,6 @@ static void auto_adjust_exposure_boost(GtkWidget *quad, dt_iop_module_t *self)
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->exposure_boost, p->exposure_boost);
   DT_LEAVE_GUI_UPDATE();
-  invalidate_luminance_cache(self);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
   // Unlock the colour picker so we can display our own custom cursor
@@ -2551,24 +2088,18 @@ static void auto_adjust_contrast_boost(GtkWidget *quad, dt_iop_module_t *self)
     dt_bauhaus_slider_set(g->contrast_boost, p->contrast_boost);
     DT_LEAVE_GUI_UPDATE();
 
-    invalidate_luminance_cache(self);
     dt_dev_add_history_item(darktable.develop, self, TRUE);
     return;
   }
 
-  dt_iop_gui_enter_critical_section(self);
-  if(!g->luminance_valid || dt_pipe_processing(self->dev->full.pipe) || !g->histogram_valid)
+  if(!dt_preview_data_is_fresh(&g->pd))
   {
     dt_control_log(_("wait for the preview to finish recomputing"));
-    dt_iop_gui_leave_critical_section(self);
     return;
   }
 
   // The goal is to spread 90 % of the exposure histogram in the [-7, -1] EV
-  g->histogram_valid = FALSE;
-
   update_histogram(self);
-  dt_iop_gui_leave_critical_section(self);
 
   // calculate contrast correction
   const float fd_new = exp2f(g->histogram_first_decile);
@@ -2606,7 +2137,6 @@ static void auto_adjust_contrast_boost(GtkWidget *quad, dt_iop_module_t *self)
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_slider_set(g->contrast_boost, p->contrast_boost);
   DT_LEAVE_GUI_UPDATE();
-  invalidate_luminance_cache(self);
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 
   // Unlock the colour picker so we can display our own custom cursor
@@ -2627,24 +2157,16 @@ static void show_luminance_mask_callback(GtkGestureSingle *gesture,
 
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  // if blend module is displaying mask do not display it here
-  dt_iop_gui_enter_critical_section(self);
-  if(self->request_mask_display)
-    g->mask_display = FALSE;
-  else
-    g->mask_display = !g->mask_display;
-  const gboolean mask_display = g->mask_display;
-  dt_iop_gui_leave_critical_section(self);
-
   if(self->request_mask_display)
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
+    dt_iop_request_operation_display(self, FALSE);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), FALSE);
     return;
   }
 
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), mask_display);
-  dt_iop_refresh_center(self);
+  dt_iop_request_operation_display(self, !self->request_operation_display);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), self->request_operation_display);
 
   // Unlock the colour picker so we can display our own custom cursor
   dt_iop_color_picker_reset(self, TRUE);
@@ -2671,18 +2193,8 @@ static void switch_cursors(dt_iop_module_t *self)
     return;
   }
 
-  // check if module is expanded
-  dt_iop_gui_enter_critical_section(self);
-  g->has_focus = self->expanded;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(!g->has_focus)
-  {
-    // if module lost focus or is disabled
-    // do nothing and let the app decide
-    return;
-  }
-  else if(g->cursor_valid)
+  if(!dt_iop_has_focus(self) || !self->expanded) return;
+  if(g->cursor_valid)
   {
     // if cursor is on the preview, hide GTK cursor because we display
     // our custom one.  We do this whether or not the pipe is still
@@ -2691,22 +2203,10 @@ static void switch_cursors(dt_iop_module_t *self)
     dt_control_hinter_message(_("scroll over image to change tone exposure\n"
                                 "shift+scroll for large steps; "
                                 "ctrl+scroll for small steps"));
-
-    dt_control_queue_redraw_center();
-  }
-  else if(!g->cursor_valid)
-  {
-    // if module is active and opened but cursor is out of the preview,
-    // display default cursor
-    dt_control_change_cursor("default");
-    dt_control_queue_redraw_center();
   }
   else
-  {
-    // in any other situation where module has focus,
-    // reset the cursor but don't launch a redraw
     dt_control_change_cursor("default");
-  }
+  dt_control_queue_redraw_center();
 }
 
 int mouse_moved(dt_iop_module_t *self,
@@ -2716,49 +2216,12 @@ int mouse_moved(dt_iop_module_t *self,
                 const int which,
                 const float zoom_scale)
 {
-  // Whenever the mouse moves over the picture preview, store its
-  // coordinates in the GUI struct for later use.
-
-  const dt_develop_t *dev = self->dev;
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-
   if(g == NULL) return 0;
 
-  // compute the on-screen point where the mouse cursor is
-  float wd, ht;
-  if(!dt_dev_get_preview_size(dev, &wd, &ht)) return 0;
-
-  const int x_pointer = pzx * wd;
-  const int y_pointer = pzy * ht;
-  const gboolean inside = x_pointer >= 0 && x_pointer < wd && y_pointer >= 0 && y_pointer < ht;
-
-  // get buffer x,y given the cursor position
-  int b_x = 0;
-  int b_y = 0;
-
-  if(inside)
-    _get_point(self, x_pointer, y_pointer, &b_x, &b_y);
-
-  dt_iop_gui_enter_critical_section(self);
-  // Cursor is valid if it's inside the picture frame
-  if(inside)
-  {
-    g->cursor_valid = TRUE;
-    g->cursor_pos_x = x_pointer;
-    g->cursor_pos_y = y_pointer;
-  }
-  else
-  {
-    g->cursor_valid = FALSE;
-    g->cursor_pos_x = 0;
-    g->cursor_pos_y = 0;
-  }
-
-  // store the actual exposure too, to spare I/O op
-  if(g->cursor_valid && !dt_pipe_processing(dev->full.pipe) && g->luminance_valid)
-    g->cursor_exposure = log2f(get_luminance_from_buffer(g->pd.buf, g->pd.width, g->pd.height, b_x, b_y));
-  dt_iop_gui_leave_critical_section(self);
-
+  g->cursor_valid = pzx >= 0.f && pzx < 1.f && pzy >= 0.f && pzy < 1.f;
+  g->cursor_pos_x = pzx;
+  g->cursor_pos_y = pzy;
   switch_cursors(self);
 
   return 1;
@@ -2771,10 +2234,8 @@ int mouse_leave(dt_iop_module_t *self)
 
   if(g == NULL) return 0;
 
-  dt_iop_gui_enter_critical_section(self);
   g->cursor_valid = FALSE;
   g->area_active_node = -1;
-  dt_iop_gui_leave_critical_section(self);
 
   // display default cursor
   dt_control_change_cursor("default");
@@ -2850,13 +2311,12 @@ int scrolled(dt_iop_module_t *self,
              const int up,
              const uint32_t state)
 {
-  const dt_develop_t *dev = self->dev;
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
   dt_iop_toneequalizer_params_t *p = self->params;
 
   DT_GUARD_GUI_UPDATE(1);
   if(g == NULL) return 0;
-  if(!g->has_focus) return 0;
+  if(!dt_iop_has_focus(self)) return 0;
 
   // turn-on the module if off
   if(!self->enabled)
@@ -2864,34 +2324,9 @@ int scrolled(dt_iop_module_t *self,
 
   if(in_mask_editing(self)) return 0;
 
-  // if GUI buffers not ready, exit but still handle the cursor
-  dt_iop_gui_enter_critical_section(self);
-
-  const gboolean fail = !g->cursor_valid
-                     || !g->luminance_valid
-                     || !g->interpolation_valid
-                     || !g->user_param_valid
-                     || dt_pipe_processing(dev->full.pipe)
-                     || !g->has_focus;
-  const int c_x = g->cursor_pos_x;
-  const int c_y = g->cursor_pos_y;
-  dt_iop_gui_leave_critical_section(self);
-  if(fail) return 1;
-
-  int b_x = 0;
-  int b_y = 0;
-  _get_point(self, c_x, c_y, &b_x, &b_y);
-
-  // re-read the exposure in case it has changed
-  // keep critical section as short as possible and avoid mutex locking
-  dt_iop_gui_enter_critical_section(self);
-  const float exposure = g->luminance_valid && !dt_pipe_processing(dev->full.pipe)
-      ? log2f(get_luminance_from_buffer(g->pd.buf, g->pd.width, g->pd.height, b_x, b_y))
-      : NAN;
-  const gboolean ok = dt_isfinite(exposure);
-  if(ok) g->cursor_exposure = exposure;
-  dt_iop_gui_leave_critical_section(self);
-  if(!ok) return 1;
+  if(!g->cursor_valid || !g->interpolation_valid || !g->user_param_valid
+     || !_read_exposure(g, x, y))
+    return 1;
 
   // Set the correction from mouse scroll input
   const float increment = (up) ? +1.0f : -1.0f;
@@ -2907,17 +2342,15 @@ int scrolled(dt_iop_module_t *self,
   const float offset = step * ((float)increment);
 
   // Get the desired correction on exposure channels
-  dt_iop_gui_enter_critical_section(self);
   const gboolean commit = set_new_params_interactive(g->cursor_exposure, offset,
                                                 g->sigma * g->sigma / 2.0f, g, p);
-  dt_iop_gui_leave_critical_section(self);
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 
   if(commit)
   {
     // Update GUI with new params
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
   }
@@ -2963,39 +2396,20 @@ void gui_post_expose(dt_iop_module_t *self,
 
   // if we are editing masks, do not display controls
   if(in_mask_editing(self)) return;
+  if(!g->cursor_valid || !g->interpolation_valid || !dt_iop_has_focus(self)) return;
 
-  dt_iop_gui_enter_critical_section(self);
-
-  const gboolean fail = !g->cursor_valid
-                     || !g->interpolation_valid
-                     || !g->has_focus;
-  const int c_x = g->cursor_pos_x;
-  const int c_y = g->cursor_pos_y;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(fail) return;
-
-  int b_x = 0;
-  int b_y = 0;
-  _get_point(self, c_x, c_y, &b_x, &b_y);
-
-  // Re-read the exposure in case it has changed.  While the pipe is busy
-  // the module buffer may be mid-recompute, so keep the last value and
-  // stay drawing the indicator (no blinking cursor during reprocess).
-  dt_iop_gui_enter_critical_section(self);
-  if(g->luminance_valid && self->enabled && !dt_pipe_processing(dev->full.pipe))
-    g->cursor_exposure = log2f(get_luminance_from_buffer(g->pd.buf, g->pd.width, g->pd.height, b_x, b_y));
+  const gboolean luminance_valid = self->enabled && _read_exposure(g, g->cursor_pos_x, g->cursor_pos_y);
 
   // Get coordinates
-  const double x_pointer = g->cursor_pos_x;
-  const double y_pointer = g->cursor_pos_y;
+  const double x_pointer = g->cursor_pos_x * width;
+  const double y_pointer = g->cursor_pos_y * height;
 
   float exposure_in = 0.0f;
   float luminance_in = 0.0f;
   float correction = 0.0f;
   float exposure_out = 0.0f;
   float luminance_out = 0.0f;
-  if(g->luminance_valid && self->enabled)
+  if(luminance_valid)
   {
     // Get the corresponding exposure
     exposure_in = g->cursor_exposure;
@@ -3006,13 +2420,9 @@ void gui_post_expose(dt_iop_module_t *self,
     exposure_out = exposure_in + correction;
     luminance_out = exp2f(exposure_out);
   }
-  const gboolean luminance_valid = g->luminance_valid;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(dt_isnan(exposure_in)) return; // something went wrong
 
   char text[256];
-  if(luminance_valid && self->enabled)
+  if(luminance_valid)
     snprintf(text, sizeof(text), _("%+.1f EV"), exposure_in);
   else
     snprintf(text, sizeof(text), "? EV");
@@ -3040,7 +2450,7 @@ void gui_post_expose(dt_iop_module_t *self,
                             inner_color, log2f(luminance_out) > 0.0f,
                             text);
 
-  if(luminance_valid && self->enabled)
+  if(luminance_valid)
   {
     // Search for nearest node in graph and highlight it
     const float radius_threshold = 0.45f;
@@ -3057,73 +2467,21 @@ void gui_post_expose(dt_iop_module_t *self,
   }
 }
 
-static void _develop_distort_callback(gpointer instance,
-                                      dt_iop_module_t *self)
-{
-  const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  if(g == NULL) return;
-  if(!g->distort_signal_actif) return;
-
-  /* disable the distort signal now to avoid recursive call on this signal as we are
-     about to reprocess the preview pipe which has some module doing distortion. */
-
-  _unset_distort_signal(self);
-
-  /* we do reprocess the preview to get a new internal image buffer with the proper
-     image geometry. */
-  if(self->enabled)
-    dt_dev_reprocess_preview(darktable.develop, self->iop_order);
-}
-
-static void _set_distort_signal(dt_iop_module_t *self)
-{
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  if(self->enabled && !g->distort_signal_actif)
-  {
-    DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_DISTORT, _develop_distort_callback);
-    g->distort_signal_actif = TRUE;
-  }
-}
-
-static void _unset_distort_signal(dt_iop_module_t *self)
-{
-  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  if(g->distort_signal_actif)
-  {
-    DT_CONTROL_SIGNAL_DISCONNECT(_develop_distort_callback, self);
-    g->distort_signal_actif = FALSE;
-  }
-}
-
 void gui_focus(dt_iop_module_t *self, const gboolean in)
 {
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
-  dt_iop_gui_enter_critical_section(self);
-  g->has_focus = in;
-  const gboolean was_mask = g->mask_display;
-  //lost focus - stop showing mask
-  if(!in)
-    g->mask_display = FALSE;
-  dt_iop_gui_leave_critical_section(self);
-
   switch_cursors(self);
   if(!in)
   {
+    dt_iop_request_operation_display(self, FALSE);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), FALSE);
-    if(was_mask)
-      dt_dev_reprocess_center(self->dev, self->iop_order);
     dt_collection_hint_message(darktable.collection);
-
-    // no need for the distort signal anymore
-    _unset_distort_signal(self);
   }
   else
   {
     dt_control_hinter_message(_("scroll over image to change tone exposure\n"
                                 "shift+scroll for large steps; "
                                 "ctrl+scroll for small steps"));
-    // listen to distort change again
-    _set_distort_signal(self);
   }
 }
 
@@ -3264,7 +2622,6 @@ static inline gboolean _init_drawing(dt_iop_module_t *const restrict self,
 }
 
 
-// must be called while holding self->gui_lock
 static inline void init_nodes_x(dt_iop_toneequalizer_gui_data_t *g)
 {
   if(g == NULL) return;
@@ -3278,7 +2635,6 @@ static inline void init_nodes_x(dt_iop_toneequalizer_gui_data_t *g)
 }
 
 
-// must be called while holding self->gui_lock
 static inline void init_nodes_y(dt_iop_toneequalizer_gui_data_t *g)
 {
   if(g == NULL) return;
@@ -3309,35 +2665,19 @@ static gboolean area_draw(GtkWidget *widget,
   // since the widget sizes are not cached and invalidated properly
   // above (yet…)  force the invalidation of the nodes coordinates to
   // account for possible widget resizing
-  dt_iop_gui_enter_critical_section(self);
   g->valid_nodes_x = FALSE;
   g->valid_nodes_y = FALSE;
-  dt_iop_gui_leave_critical_section(self);
 
   // Refresh cached UI elements
   update_histogram(self);
-  update_curve_lut(self);
+  if(!g->lut_valid)
+  {
+    compute_lut_correction(g, 0.5f, 4.0f);
+    g->lut_valid = TRUE;
+  }
 
-  // The pipe thread rebuilds the curve cache from commit_params() at
-  // any time, so take one coherent snapshot of everything we are about
-  // to draw while holding the lock, then paint from the local copies.
-  float gui_lut[UI_SAMPLES] DT_ALIGNED_ARRAY;
-  float nodes_x[CHANNELS] DT_ALIGNED_ARRAY;
-  float nodes_y[CHANNELS] DT_ALIGNED_ARRAY;
-
-  dt_iop_gui_enter_critical_section(self);
   init_nodes_x(g);
   init_nodes_y(g);
-  const gboolean lut_valid = g->lut_valid;
-  const gboolean factors_valid = g->factors_valid;
-  const gboolean user_param_valid = g->user_param_valid;
-  const gboolean nodes_valid = g->valid_nodes_x && g->valid_nodes_y;
-  const gboolean hist_valid = g->histogram_valid;
-  const float sigma = g->sigma;
-  dt_simd_memcpy(g->gui_lut, gui_lut, UI_SAMPLES);
-  dt_simd_memcpy(g->nodes_x, nodes_x, CHANNELS);
-  dt_simd_memcpy(g->nodes_y, nodes_y, CHANNELS);
-  dt_iop_gui_leave_critical_section(self);
 
   // Draw graph background
   cairo_set_line_width(g->cr, DT_PIXEL_APPLY_DPI(0.5));
@@ -3357,7 +2697,7 @@ static gboolean area_draw(GtkWidget *widget,
   cairo_line_to(g->cr, g->graph_width, 0.5 * g->graph_height);
   cairo_stroke(g->cr);
 
-  if(hist_valid && self->enabled)
+  if(g->pd.buf && g->histogram_valid && self->enabled)
   {
     // draw the inset histogram
     set_color(g->cr, darktable.bauhaus->inset_histogram);
@@ -3401,22 +2741,22 @@ static gboolean area_draw(GtkWidget *widget,
     }
   }
 
-  if(lut_valid)
+  if(g->lut_valid)
   {
     // draw the interpolation curve
-    if(factors_valid)
+    if(g->factors_valid)
       set_color(g->cr,  darktable.bauhaus->graph_fg);
     else
       cairo_set_source_rgb(g->cr, 0.75, .5, 0.);
 
-    cairo_move_to(g->cr, 0, gui_lut[0] * g->graph_height);
+    cairo_move_to(g->cr, 0, g->gui_lut[0] * g->graph_height);
     cairo_set_line_width(g->cr, DT_PIXEL_APPLY_DPI(3));
 
     for(int k = 1; k < UI_SAMPLES; k++)
     {
       // the x range is [-8;+0] EV
       const float x_temp = (8.0f * (((float)k) / ((float)(UI_SAMPLES - 1)))) - 8.0f;
-      const float y_temp = gui_lut[k];
+      const float y_temp = g->gui_lut[k];
 
       cairo_line_to(g->cr, (x_temp + 8.0f) * g->graph_width / 8.0f,
                             y_temp * g->graph_height );
@@ -3424,13 +2764,13 @@ static gboolean area_draw(GtkWidget *widget,
     cairo_stroke(g->cr);
   }
 
-  if(user_param_valid && nodes_valid)
+  if(g->user_param_valid && g->valid_nodes_x && g->valid_nodes_y)
   {
     // draw nodes positions
     for(int k = 0; k < CHANNELS; k++)
     {
-      const float xn = nodes_x[k];
-      const float yn = nodes_y[k];
+      const float xn = g->nodes_x[k];
+      const float yn = g->nodes_y[k];
 
       // fill bars
       cairo_set_line_width(g->cr, DT_PIXEL_APPLY_DPI(6));
@@ -3458,10 +2798,10 @@ static gboolean area_draw(GtkWidget *widget,
   {
     if(g->area_cursor_valid)
     {
-      const float radius = sigma * g->graph_width / 8.0f / M_SQRT2_F;
+      const float radius = g->sigma * g->graph_width / 8.0f / M_SQRT2_F;
       cairo_set_line_width(g->cr, DT_PIXEL_APPLY_DPI(1.5));
       const float y =
-        gui_lut[(int)CLAMP(((UI_SAMPLES - 1) * g->area_x / g->graph_width),
+        g->gui_lut[(int)CLAMP(((UI_SAMPLES - 1) * g->area_x / g->graph_width),
                            0, UI_SAMPLES - 1)];
       cairo_arc(g->cr, g->area_x, y * g->graph_height, radius, 0, 2. * M_PI);
       set_color(g->cr, darktable.bauhaus->graph_fg);
@@ -3509,22 +2849,18 @@ static void area_leave_notify(GtkEventControllerMotion *controller,
 
   dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
-
   if(g->area_dragging)
   {
     // cursor left area : force commit to avoid glitches
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
   }
-  dt_iop_gui_enter_critical_section(self);
   g->area_x = g->inset;
   g->area_y = g->inset;
   g->area_dragging = FALSE;
   g->area_active_node = -1;
   g->area_cursor_valid = FALSE;
-  dt_iop_gui_leave_critical_section(self);
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
@@ -3566,7 +2902,7 @@ static void area_button_press(GtkGestureSingle *gesture,
     p->speculars = d->speculars;
 
     // update UI sliders
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     // Redraw graph
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
@@ -3600,7 +2936,6 @@ static void area_motion_notify(GtkEventControllerMotion *controller,
   if(g->area_dragging)
   {
     // vertical distance travelled since button_pressed event
-    dt_iop_gui_enter_critical_section(self);
     // graph spans over 4 EV
     const float offset = (-y + g->area_y) / g->graph_height * 4.0f;
     const float cursor_exposure = g->area_x / g->graph_width * 8.0f - 8.0f;
@@ -3608,10 +2943,8 @@ static void area_motion_notify(GtkEventControllerMotion *controller,
     // Get the desired correction on exposure channels
     g->area_dragging = set_new_params_interactive(cursor_exposure, offset,
                                                   g->sigma * g->sigma / 2.0f, g, p);
-    dt_iop_gui_leave_critical_section(self);
   }
 
-  dt_iop_gui_enter_critical_section(self);
   g->area_x = x - g->inset;
   g->area_y = y;
   g->area_cursor_valid = (g->area_x > 0.0f
@@ -3634,7 +2967,6 @@ static void area_motion_notify(GtkEventControllerMotion *controller,
       }
     }
   }
-  dt_iop_gui_leave_critical_section(self);
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
@@ -3657,18 +2989,14 @@ static void area_button_release(GtkGestureSingle *gesture,
   // Give focus to module
   dt_iop_request_focus(self);
 
-  const dt_iop_toneequalizer_params_t *p = self->params;
-
   if(g->area_dragging)
   {
     // Update GUI with new params
-    update_exposure_sliders(g, p);
+    _update_exposure_sliders(self);
 
     dt_dev_add_history_item(darktable.develop, self, FALSE);
 
-    dt_iop_gui_enter_critical_section(self);
     g->area_dragging = FALSE;
-    dt_iop_gui_leave_critical_section(self);
   }
 }
 
@@ -3721,18 +3049,10 @@ static void _develop_ui_pipe_started_callback(gpointer instance,
   switch_cursors(self);
 
   if(!self->expanded || !self->enabled)
-  {
-    // if module is not active, disable mask preview
-    dt_iop_gui_enter_critical_section(self);
-    g->mask_display = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-  }
+    dt_iop_request_operation_display(self, FALSE);
 
   DT_ENTER_GUI_UPDATE();
-  dt_iop_gui_enter_critical_section(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), g->mask_display);
-  dt_iop_gui_leave_critical_section(self);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_luminance_mask), self->request_operation_display);
   DT_LEAVE_GUI_UPDATE();
 }
 
@@ -3742,12 +3062,6 @@ static void _develop_preview_pipe_finished_callback(gpointer instance,
 {
   const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
   if(g == NULL) return;
-
-  // now that the preview pipe is termintated, set back the distort signal to catch
-  // any new changes from a module doing distortion. this signal has been disconnected
-  // at the time the DT_SIGNAL_DEVELOP_DISTORT has been handled (see ) and a full
-  // reprocess of the preview has been scheduled.
-  _set_distort_signal(self);
 
   switch_cursors(self);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
@@ -3780,7 +3094,11 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_toneequalizer_gui_data_t *g = IOP_GUI_ALLOC(toneequalizer);
 
-  gui_cache_init(self);
+  dt_preview_data_alloc(&g->pd, self);
+  g->pd.changed = _luminance_changed;
+  g->max_histogram = 1;
+  g->sigma = M_SQRT2_F;
+  g->factors_valid = TRUE;
 
   static dt_action_def_t notebook_def = { };
   g->notebook = dt_ui_notebook_new(&notebook_def);
@@ -3970,14 +3288,13 @@ void gui_init(dt_iop_module_t *self)
 
 void gui_cleanup(dt_iop_module_t *self)
 {
-  const dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
+  dt_iop_toneequalizer_gui_data_t *g = self->gui_data;
   self->request_color_pick = DT_REQUEST_COLORPICK_OFF;
 
   dt_conf_set_int("plugins/darkroom/toneequal/gui_page",
                   gtk_notebook_get_current_page (g->notebook));
 
-  dt_preview_data_free((dt_preview_data_t *)&g->pd);
-  dt_free_align(g->full_preview_buf);
+  dt_preview_data_free(&g->pd);
 
   if(g->desc)   pango_font_description_free(g->desc);
   if(g->layout) g_object_unref(g->layout);

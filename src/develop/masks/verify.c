@@ -505,14 +505,10 @@ float *dt_masks_verify_render_mask(replay_t *r, float **image)
   // dev->forms since the last render
   r->pipe.forms = r->dev.forms;
 
-  // wired as in a live pipe: the classic raster branch reads
-  // module->raster_mask.sink.source, which only dt_iop_commit_blend_params()
-  // sets, and the same call registers the sources of the flexi raster
-  // elements (_reconcile_raster_form_users). Done for every edit, raster or
-  // not, so that there is one path
   dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed, &r->pipe);
+  dt_iop_commit_blend_params(&r->module, &committed);
 
+  r->piece.process_failed = FALSE;
   dt_develop_blend_process(&r->module, &r->piece, r->probe, r->out,
                            &r->roi, &r->roi);
 
@@ -561,8 +557,9 @@ static float *_render_mask_cl(replay_t *r, float **image)
   r->pipe.devid = r->devid;
 
   dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed, &r->pipe);
+  dt_iop_commit_blend_params(&r->module, &committed);
 
+  r->piece.process_failed = FALSE;
   if(!dt_develop_blend_process_cl(&r->module, &r->piece, dev_in, dev_out,
                                   &r->roi, &r->roi))
     goto done;
@@ -685,7 +682,6 @@ void dt_masks_verify_replay_cleanup(replay_t *r)
   if(r->piece.raster_masks) g_hash_table_destroy(r->piece.raster_masks);
   if(r->source_piece.raster_masks) g_hash_table_destroy(r->source_piece.raster_masks);
   g_list_free(r->pipe.nodes);
-  g_list_free(r->dev.iop);
   dt_free_align(r->probe);
   dt_free_align(r->modout);
   dt_free_align(r->out);
@@ -724,14 +720,8 @@ static float *_synthetic_raster_mask(const int w, const int h)
   return m;
 }
 
-/** give the replay the source piece a raster edit reads from. The classic
-    raster branch and the flexi raster element both fetch through
-    dt_dev_get_raster_mask(), which walks pipe->nodes for the source piece and
-    dev->iop for the source module: without them both sides get no mask and
-    match on nothing. The fetch is shared, so the comparison isolates what
-    differs: classic's inline opacity and raster_mask_invert against the flexi
-    group combining the raster as an element. NULL on success, else a skip
-    reason */
+// classic and flexi must both find the producer and a real mask, or two
+// empty results would pass the comparison
 static const char *_attach_raster_source(replay_t *r,
                                          const dt_develop_blend_params_t *bp)
 {
@@ -744,14 +734,11 @@ static const char *_attach_raster_source(replay_t *r,
   r->source_module.dev = &r->dev;
   r->source_module.multi_priority = bp->raster_mask_instance;
 
-  // the source must come earlier in the pipe, or dt_dev_get_raster_mask()
-  // refuses the fetch; in the edit it did. The order list cannot place it: a
+  // preserve the original precedence. The order list cannot place it: a
   // harvested instance often has no entry, and a source of the target's
   // operation differs from it by instance only
   r->source_module.iop_order = r->module.iop_order - 1.0;
 
-  // dt_dev_get_raster_mask() deletes the masks of a source that is disabled
-  // or writes none, so the stand-in must look like one that writes masks
   if(r->source_module.blend_params)
     r->source_module.blend_params->mask_mode =
       DEVELOP_MASK_ENABLED | DEVELOP_MASK_MASK;
@@ -761,7 +748,13 @@ static const char *_attach_raster_source(replay_t *r,
 
   r->source_piece.pipe = &r->pipe;
   r->source_piece.module = &r->source_module;
+  r->source_piece.iop_order = r->source_module.iop_order;
+  r->source_piece.multi_priority = r->source_module.multi_priority;
   r->source_piece.enabled = TRUE;
+  r->source_piece.plan.active = TRUE;
+  r->source_piece.blendop_data = r->source_module.blend_params;
+  r->piece.plan.previous = &r->source_piece;
+  r->source_piece.plan.next = &r->piece;
   r->source_piece.colors = 4;
   r->source_piece.iscale = 1.0f;
   r->source_piece.processed_roi_in = r->roi;
@@ -771,16 +764,8 @@ static const char *_attach_raster_source(replay_t *r,
   g_hash_table_insert(r->source_piece.raster_masks,
                       GINT_TO_POINTER(bp->raster_mask_id), raster);
 
-  // source first: the fetch walks nodes forward from the source to the target,
-  // and stops as soon as it reaches the target module
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->source_piece);
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->piece);
-  // _raster_resolve_source() (masks/raster.c) matches op + multi_priority
-  // against dev->iop, which is how the flexi side finds the same module the
-  // classic side reaches through blend_params
-  r->dev.iop = g_list_append(r->dev.iop, &r->source_module);
-  r->dev.iop = g_list_append(r->dev.iop, &r->module);
-
   return NULL;
 }
 
@@ -822,13 +807,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
 
   r->dev.forms = forms;
 
-  /* darktable.develop must be this dev while the replay renders:
-     dt_masks_group_hash() resolves members through it, and hashes a member's
-     state, opacity and refinement only when it finds the member's form.
-     Headless it is NULL, so the hash would not follow the mask, blend.c's
-     drawn-mask cache would serve the first render's mask to every later one,
-     and a check comparing two renders would pass on nothing. Restored on
-     cleanup */
+  // shape editing callbacks resolve the active forms through darktable.develop
   r->saved_develop = darktable.develop;
   darktable.develop = &r->dev;
 
@@ -884,6 +863,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   r->piece.blendop_data = r->module.blend_params;
   r->piece.colors = 4;
   r->piece.enabled = TRUE;
+  r->piece.plan.active = TRUE;
   // not 0: radii are converted to pixels as `roi_out->scale / piece->iscale`
   // (blend.c), and a zero iscale asks the guided filter for an infinite window,
   // which runs forever
@@ -900,6 +880,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   r->dev.iop_order_list = darktable.iop_order_list;
   r->module.iop_order =
     dt_ioppr_get_iop_order(r->dev.iop_order_list, r->module.op, r->module.multi_priority);
+  r->piece.iop_order = r->module.iop_order;
 
   dt_ioppr_set_pipe_work_profile_info(&r->dev, &r->pipe,
                                       DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
@@ -927,9 +908,6 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   // the downscale actually applied, so radii shrink with the raster
   r->roi.scale = full_width > 0 ? (float)width / (float)full_width : 1.0f;
 
-  // the raster fetch reads these off the target piece, to decide whether a
-  // module in between distorts the mask (equal rois: none does) and to check
-  // the size of the mask it returns
   r->piece.processed_roi_in = r->roi;
   r->piece.processed_roi_out = r->roi;
 

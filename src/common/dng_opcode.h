@@ -55,7 +55,7 @@ struct dt_iop_roi_t;
    three colour planes and no CFA layout is involved.
 
    Callers are demosaic for CFA raws and rawprepare for linear DNGs, which are
-   mutually exclusive on pipe->dsc.filters. */
+   mutually exclusive on the input CFA layout. */
 const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
 
 /* Multiply the GainMap into 4-channel float data. in and out may be the same

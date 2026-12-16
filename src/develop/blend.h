@@ -760,7 +760,7 @@ dt_blendop_cl_global_t *dt_develop_blend_init_cl_global(void);
 /** global cleanup of blendops */
 void dt_develop_blend_free_cl_global(dt_blendop_cl_global_t *b);
 
-/** apply blend */
+/** apply blend, setting piece->process_failed if the mask or blend cannot be computed */
 void dt_develop_blend_process(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
                               const void *const i,
@@ -1168,14 +1168,11 @@ typedef struct dt_develop_blend_cl_context_t
   // released by the blend
   cl_mem dev_ones;
   cl_mem dev_mask;
-  // an element could not be rendered on the device: the blend fails, and the
-  // pipe redoes the module on the CPU
-  gboolean failed;
 } dt_develop_blend_cl_context_t;
 
 /** evaluate blendif settings `d` on the device into `mask`, sized by
  * piece->blend_refine_roi_out, as the make_mask functions do on the host for a
- * mask of ones. Sets the context's failed flag on an OpenCL error */
+ * mask of ones. Sets piece->process_failed on an OpenCL error */
 void dt_develop_blendif_make_mask_cl(dt_dev_pixelpipe_iop_t *piece,
                                      const dt_develop_blend_params_t *const d,
                                      float *const mask);

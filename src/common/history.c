@@ -478,13 +478,10 @@ gboolean dt_history_merge_module_into_history(dt_develop_t *dev_dest,
       module->multi_name_hand_edited = mod_src->multi_name_hand_edited;
     }
 
-    if(auto_init)
-    {
-      module->params = NULL;
-      module->params_size = 0;
-    }
-    else
-      memcpy(module->params, mod_src->params, module->params_size);
+    // auto-init belongs to this row. Changing the instance's parameter
+    // size would also erase every earlier edit when saving history
+    memcpy(module->params, auto_init ? module->default_params : mod_src->params,
+           module->params_size);
 
     if(module->flags() & IOP_FLAGS_SUPPORTS_BLENDING)
     {
@@ -623,6 +620,12 @@ gboolean dt_history_merge_module_into_history(dt_develop_t *dev_dest,
       dt_dev_add_masks_history_item_ext(dev_dest, module, FALSE, TRUE);
     else
       dt_dev_add_history_item_ext(dev_dest, module, FALSE, TRUE);
+
+    if(auto_init)
+    {
+      dt_dev_history_item_t *const item = g_list_nth_data(dev_dest->history, dev_dest->history_end - 1);
+      item->auto_init = TRUE;
+    }
 
     if(mod_replace == NULL)
     {

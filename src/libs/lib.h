@@ -33,6 +33,8 @@
 
 struct dt_lib_module_t;
 struct dt_colorpicker_sample_t;
+struct dt_scope_request_t;
+struct dt_scope_result_t;
 
 /** struct responsible for all library related shared routines and plugins. */
 typedef struct dt_lib_t
@@ -75,6 +77,8 @@ typedef struct dt_lib_t
                       const dt_iop_order_iccprofile_info_t *const profile_info_to,
                       // the target peak, in nits
                       const float peak);
+      void (*capture)(struct dt_lib_module_t *self, struct dt_scope_request_t *request);
+      gboolean (*publish)(struct dt_lib_module_t *self, struct dt_scope_result_t *result);
       void (*get_harmony)(struct dt_lib_module_t *self, dt_color_harmony_guide_t *guide);
       void (*set_harmony)(struct dt_lib_module_t *self, const dt_color_harmony_guide_t *guide);
       void (*set_scope)(struct dt_lib_module_t *self, int scope);

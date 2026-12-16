@@ -207,12 +207,10 @@ for an earlier serial.
   pipe, the final working profile;
 - type `DT_COLORSPACE_NONE` when no profile describes the values.
 
-The pipe resolves the encoding at the start of every run, after
-synchronization, because a history replay can commit colorin after
-colorout (`_resolve_output_encoding()` in `pixelpipe_hb.c`). The scopes
-and picker consume `view_encoding`, which normally equals
-`output_encoding`. A device proof, or an output for paper, changes the view
-to linear Rec.2020.
+At the start of every run, `_resolve_output_encoding()` in `pixelpipe_hb.c`
+checks whether colorout remains enabled after synchronization and export
+filtering. The scopes and picker consume `view_encoding`, which normally equals
+`output_encoding`. A device proof or an output for paper changes the view to linear Rec.2020.
 The native device values remain separate, so K is never read as alpha.
 `output_profile_info` is the matrix stand-in for code that needs matrices.
 

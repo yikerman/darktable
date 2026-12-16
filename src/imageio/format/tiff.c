@@ -393,7 +393,7 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
       while(g_hash_table_iter_next(&rm_iter, &key, &value))
       {
         if(free_mask) dt_free_align(raster_mask);
-        raster_mask = dt_dev_get_raster_mask(piece, piece->module, GPOINTER_TO_INT(key), NULL, &free_mask);
+        raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
 
 
         size_t w = d->global.width, h = d->global.height;
@@ -409,7 +409,7 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
         TIFFSetField(tif, TIFFTAG_SUBFILETYPE, FILETYPE_PAGE);
         TIFFSetField(tif, TIFFTAG_PAGENUMBER, page, n_pages);
 
-        const char *pagename = g_hash_table_lookup(piece->module->raster_mask.source.masks, key);
+        const char *pagename = g_hash_table_lookup(piece->module->raster_mask_names, key);
         if(pagename)
           TIFFSetField(tif, TIFFTAG_PAGENAME, pagename);
         else

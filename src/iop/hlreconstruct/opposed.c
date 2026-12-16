@@ -38,13 +38,6 @@
    Again the algorithm has been developed in collaboration by @garagecoder and @Iain from gmic team and @jenshannoschwalm from dt.
 */
 
-static dt_hash_t _opposed_hash(dt_dev_pixelpipe_iop_t *piece)
-{
-  const dt_iop_highlights_data_t *d = piece->data;
-  dt_hash_t hash = dt_dev_pixelpipe_piece_hash(piece, NULL, FALSE);
-  return dt_hash(hash, &d->clip, sizeof(d->clip));
-}
-
 static inline float _calc_linear_refavg(const float *in, const int color)
 {
   const dt_aligned_pixel_t ins = { cbrtf(fmaxf(0.0f, in[0])), cbrtf(fmaxf(0.0f, in[1])), cbrtf(fmaxf(0.0f, in[2])), 0.0f };
@@ -78,761 +71,345 @@ static inline char _mask_dilated(const char *in, const size_t w1)
 }
 
 
-// A slightly modified version for sraws
-static void _process_linear_opposed(dt_iop_module_t *self,
-                                    dt_dev_pixelpipe_iop_t *piece,
-                                    const float *const input,
-                                    float *const output,
-                                    const dt_iop_roi_t *const roi_in)
+typedef struct dt_opposed_input_t
 {
-  dt_iop_highlights_data_t *d = piece->data;
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  const float clipval = highlights_clip_magics[DT_IOP_HIGHLIGHTS_OPPOSED] * d->clip;
-  const dt_iop_buffer_dsc_t *dsc = &piece->pipe->dsc;
-  const gboolean wbon = dsc->temperature.enabled;
-  const dt_aligned_pixel_t icoeffs = { wbon ? dsc->temperature.coeffs[0] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[1] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[2] : 1.0f,
-                                       1.0f };
-  const dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2], 1.0f };
+  dt_aligned_pixel_t clips, correction;
+  int mw, mh;
+} dt_opposed_input_t;
 
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-  const size_t mwidth  = width / 3;
-  const size_t mheight = height / 3;
-  const size_t msize = mwidth * mheight;
-
-  dt_aligned_pixel_t chrominance = {0.0f, 0.0f, 0.0f, 0.0f};
-  const dt_hash_t opphash = _opposed_hash(piece);
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  gboolean is_hashed = FALSE;
-  gboolean unclipped = FALSE;
-  if(self->dev->gui_attached && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    is_hashed = opphash == g->opphash && !darktable.cldiff_stats;
-    unclipped = !g->oppclipped;
-    if(is_hashed)
-    {
-      for_three_channels(c)
-        chrominance[c] = g->oppchroma[c];
-    }
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  if(is_hashed && unclipped)
-  {
-    dt_iop_image_copy(output, input, width * height * 4);
-    return;
-  }
-
-  if(!is_hashed)
-  {
-    char *mask = dt_calloc_aligned(3*msize);
-    char *omask = dt_alloc_aligned(3*msize);
-    if(mask && omask)
-    {
-      gboolean anyclipped = FALSE;
-      DT_OMP_FOR(reduction( | : anyclipped))
-      for(size_t row = 0; row < height; row++)
-      {
-        for(size_t col = 0; col < width; col++)
-        {
-          const size_t idx = (row * width + col) * 4;
-          const size_t mdx = _raw_to_cmap(mwidth, mheight, row, col);
-          for_three_channels(c)
-          {
-            if((input[idx+c] >= clips[c]) && (mask[c*msize + mdx] == 0))
-            {
-              mask[c * msize + mdx] |= 1;
-              anyclipped |= TRUE;
-            }
-          }
-        }
-      }
-
-      /* We want to use the photosites closely around clipped data to be taken into account.
-         The mask buffers holds data for each color channel, we dilate the mask buffer slightly
-         to get those locations.
-      */
-      double sums[3] = { 0.0, 0.0, 0.0 };
-      int cnts[3] = { 0, 0, 0 };
-
-      if(anyclipped)
-      {
-        DT_OMP_FOR(collapse(2))
-        for(size_t row = 0; row < mheight; row++)
-        {
-          for(size_t col = 0; col < mwidth; col++)
-          {
-            const size_t mx = row * mwidth + col;
-            const gboolean safe = col >= 3 && row >= 3 && col < mwidth - 3 && row < mheight - 3;
-            omask[mx] =           safe ? _mask_dilated(mask + mx, mwidth)           : mask[mx];
-            omask[msize + mx] =   safe ? _mask_dilated(mask + msize + mx, mwidth)   : mask[mx + msize];
-            omask[2*msize + mx] = safe ? _mask_dilated(mask + 2*msize + mx, mwidth) : mask[mx + 2*msize];
-          }
-        }
-
-        DT_OMP_FOR(reduction(+ : sums, cnts))
-        for(size_t row = 3; row < height - 3; row++)
-        {
-          for(size_t col = 3; col < width - 3; col++)
-          {
-            const size_t idx = (row * width + col) * 4;
-            for_three_channels(c)
-            {
-              const float inval = input[idx+c];
-              if((inval > 0.2f * clips[c]) && (inval < clips[c]) && (omask[c * msize + _raw_to_cmap(mwidth, mheight, row, col)]))
-              {
-                sums[c] += (double)(inval - _calc_linear_refavg(&input[idx], c));
-                cnts[c] += 1;
-              }
-            }
-          }
-        }
-        for_three_channels(c)
-          chrominance[c] = cnts[c] > 30 ? (float)(sums[c] / (double)cnts[c]) : 0.0f;
-
-        if(self->dev->gui_attached && g && fullpipe)
-        {
-          dt_iop_gui_enter_critical_section(self);
-          for_three_channels(c)
-            g->oppchroma[c] = chrominance[c];
-          g->opphash = opphash;
-          g->oppclipped = anyclipped;
-          g->oppresult = TRUE;
-          dt_iop_gui_leave_critical_section(self);
-        }
-        dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-            "opposed chroma", piece->pipe, self, DT_DEVICE_CPU, roi_in, NULL,
-            "RGB %3.4f %3.4f %3.4f clipped=%s",
-            chrominance[0], chrominance[1], chrominance[2],
-            STR_YESNO(anyclipped));
-      }
-      dt_free_align(mask);
-      dt_free_align(omask);
-    }
-    else
-      dt_print_pipe(DT_DEBUG_ALWAYS,
-          "invalid opposed chroma", piece->pipe, self, DT_DEVICE_CPU, NULL, NULL,
-          "allocation for mask generation failed");
-  }
-
-  DT_OMP_FOR(collapse(2))
-  for(size_t row = 0; row < height; row++)
-  {
-    for(size_t col = 0; col < width; col++)
-    {
-      const size_t idx = (row * width + col) * 4;
-      for_three_channels(c)
-      {
-        const float ref = _calc_linear_refavg(&input[idx], c);
-        const float inval = fmaxf(0.0f, input[idx+c]);
-        output[idx+c] = (inval >= clips[c]) ? fmaxf(inval, ref + chrominance[c]) : inval;
-      }
-    }
-  }
+static dt_opposed_input_t _opposed_input(const dt_dev_pixelpipe_iop_t *piece,
+                                          const dt_iop_roi_t *roi, const float clip)
+{
+  const dt_iop_buffer_dsc_t *const dsc = &piece->dsc_in;
+  const dt_dev_wb_t *const wb = &piece->pipe->wb;
+  dt_opposed_input_t input = { .mw = MAX(1, roi->width / 3), .mh = MAX(1, roi->height / 3) };
+  for_three_channels(c)
+    input.clips[c] = clip * (dsc->temperature.enabled ? dsc->temperature.coeffs[c] : 1.f);
+  dt_dev_wb_get_rgb_correction(wb, dt_dev_wb_late_correction(wb, dsc), input.correction);
+  return input;
 }
 
-static float *_process_opposed(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               const float *const input,
-                               float *const output,
-                               const dt_iop_roi_t *const roi_in,
-                               const dt_iop_roi_t *const roi_out,
-                               const gboolean keep,
-                               const float clipval)
+static dt_hash_t _opposed_hash(const dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  const uint8_t(*const xtrans)[6] = (const uint8_t(*const)[6])piece->xtrans;
+  return dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_in, TRUE);
+}
+
+static gboolean _opposed_ready(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return piece->analysis_hash != DT_INVALID_HASH && piece->analysis_hash == _opposed_hash(piece);
+}
+
+static void _opposed_result(dt_dev_pixelpipe_iop_t *piece, const gboolean clipped,
+                            const double sums[3], const int counts[3])
+{
+  dt_iop_highlights_data_t *const data = piece->data;
+  const int minimum = piece->filters ? 100 : 30;
+  for_three_channels(c)
+    data->chroma[c] = counts[c] > minimum ? (float)(sums[c] / counts[c]) : 0.f;
+  data->clipped = clipped;
+  piece->analysis_hash = _opposed_hash(piece);
+  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "opposed chroma", piece->pipe, piece->module,
+                piece->pipe->devid, NULL, NULL, "%12.7f (%d)%12.7f (%d)%12.7f (%d) clipped=%s",
+                data->chroma[0], counts[0], data->chroma[1], counts[1], data->chroma[2], counts[2],
+                STR_YESNO(clipped));
+}
+
+// a cell spans three photosites in each direction. The final cell also
+// owns the remainder, as in _raw_to_cmap. One writer per cell avoids
+// overlapping rows in the linear RAW mask
+static gboolean _opposed_mask(const dt_dev_pixelpipe_iop_t *piece,
+                              const dt_opposed_input_t *op, const float *input,
+                              const dt_iop_roi_t *roi, char *mask)
+{
+  const int mw = op->mw, mh = op->mh;
+  const size_t msize = (size_t)mw * mh;
   const uint32_t filters = piece->filters;
-
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
-  const gboolean wbon = dsc->temperature.enabled;
-  const dt_aligned_pixel_t icoeffs = { wbon ? dsc->temperature.coeffs[0] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[1] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[2] : 1.0f,
-                                       1.0f };
-  const dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2], 1.0f };
-
-  const dt_dev_wb_t *wb = &pipe->wb;
-  const gboolean late = dt_dev_wb_late_correction(wb, dsc);
-  dt_aligned_pixel_t correction;
-  dt_dev_wb_get_rgb_correction(wb, late, correction);
-
-  const size_t iwidth = roi_in->width;
-  const size_t iheight = roi_in->height;
-  const size_t mwidth  = iwidth / 3;
-  const size_t mheight = iheight / 3;
-  const size_t msize = mwidth * mheight;
-
-  dt_aligned_pixel_t chrominance = {0.0f, 0.0f, 0.0f, 0.0f};
-
-  const dt_hash_t opphash = _opposed_hash(piece);
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  gboolean is_hashed = FALSE;
-  gboolean unclipped = FALSE;
-  if(self->dev->gui_attached && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    is_hashed = opphash == g->opphash && !darktable.cldiff_stats;
-    unclipped = !g->oppclipped;
-    if(is_hashed)
+  gboolean clipped = FALSE;
+  DT_OMP_FOR(reduction(| : clipped))
+  for(int my = 0; my < mh; my++)
+    for(int mx = 0; mx < mw; mx++)
     {
-      for_three_channels(c)
-        chrominance[c] = g->oppchroma[c];
+      const int bottom = my == mh - 1 ? roi->height : 3 * (my + 1);
+      const int right = mx == mw - 1 ? roi->width : 3 * (mx + 1);
+      char cell[3] = { 0 };
+      if(filters)
+      {
+        for(int y = 3 * my; y < bottom; y++)
+          for(int x = 3 * mx; x < right; x++)
+          {
+            const int c = fcol(y, x, filters, piece->xtrans);
+            cell[c] |= input[(size_t)y * roi->width + x] >= op->clips[c];
+          }
+      }
+      else
+      {
+        for(int y = 3 * my; y < bottom; y++)
+          for(int x = 3 * mx; x < right; x++)
+          {
+            const float *const rgb = input + 4 * ((size_t)y * roi->width + x);
+            for_three_channels(c) cell[c] |= rgb[c] >= op->clips[c];
+          }
+      }
+      for_three_channels(c) mask[c * msize + my * mw + mx] = cell[c];
+      clipped |= cell[0] | cell[1] | cell[2];
     }
-    dt_iop_gui_leave_critical_section(self);
-  }
+  return clipped;
+}
 
-  if(is_hashed && unclipped)
+static void _opposed_chroma(dt_dev_pixelpipe_iop_t *piece, const dt_opposed_input_t *op,
+                             const float *input, const dt_iop_roi_t *roi, const char *mask)
+{
+  const int width = roi->width, height = roi->height;
+  const int mw = op->mw, mh = op->mh;
+  const size_t msize = (size_t)mw * mh;
+  const uint32_t filters = piece->filters;
+  double sums[3] = { 0 };
+  int counts[3] = { 0 };
+
+  // only unclipped samples near a clipped photosite contribute
+  if(filters)
   {
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-                "copy unclipped opposed",
-                piece->pipe, self, piece->pipe->devid, roi_in, roi_out);
+    DT_OMP_FOR(reduction(+ : sums, counts) collapse(2))
+    for(int y = 0; y < height; y++)
+      for(int x = 0; x < width; x++)
+      {
+        const int c = fcol(y, x, filters, piece->xtrans);
+        const float value = input[(size_t)y * width + x];
+        if(value < op->clips[c] && value > .2f * op->clips[c]
+           && mask[c * msize + _raw_to_cmap(mw, mh, y, x)])
+        {
+          sums[c] += value - _calc_refavg(input, piece->xtrans, filters, y, x, roi, op->correction, TRUE);
+          counts[c]++;
+        }
+      }
+  }
+  else
+  {
+    DT_OMP_FOR(reduction(+ : sums, counts))
+    for(int y = 3; y < height - 3; y++)
+      for(int x = 3; x < width - 3; x++)
+      {
+        const float *const rgb = input + 4 * ((size_t)y * width + x);
+        for_three_channels(c)
+        {
+          if(rgb[c] > .2f * op->clips[c] && rgb[c] < op->clips[c]
+             && mask[c * msize + _raw_to_cmap(mw, mh, y, x)])
+          {
+            sums[c] += rgb[c] - _calc_linear_refavg(rgb, c);
+            counts[c]++;
+          }
+        }
+      }
+  }
+  _opposed_result(piece, TRUE, sums, counts);
+}
+
+static void _opposed_analyze(dt_dev_pixelpipe_iop_t *piece, const dt_opposed_input_t *op,
+                             const float *input, const dt_iop_roi_t *roi)
+{
+  if(_opposed_ready(piece)) return;
+  const int mw = op->mw, mh = op->mh;
+  const size_t msize = (size_t)mw * mh;
+  char *const mask = dt_alloc_aligned(3 * msize);
+  if(!mask)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
+  if(_opposed_mask(piece, op, input, roi, mask))
+  {
+    char *const dilated = dt_alloc_aligned(3 * msize);
+    if(dilated)
+    {
+      DT_OMP_FOR()
+      for(int y = 0; y < mh; y++)
+        for(int x = 0; x < mw; x++)
+        {
+          const gboolean interior = x >= 3 && y >= 3 && x < mw - 3 && y < mh - 3;
+          for_three_channels(c)
+          {
+            const size_t index = c * msize + y * mw + x;
+            dilated[index] = interior ? _mask_dilated(mask + index, mw) : mask[index];
+          }
+        }
+      _opposed_chroma(piece, op, input, roi, dilated);
+      dt_free_align(dilated);
+    }
+    else
+      piece->process_failed = TRUE;
+  }
+  else
+    _opposed_result(piece, FALSE, (double[3]){ 0 }, (int[3]){ 0 });
+  dt_free_align(mask);
+}
+
+static void _process_linear_opposed(dt_dev_pixelpipe_iop_t *piece,
+                                    const float *input, float *output,
+                                    const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                                    const float clip)
+{
+  const dt_opposed_input_t op = _opposed_input(piece, roi_in, clip);
+  _opposed_analyze(piece, &op, input, roi_in);
+  if(piece->process_failed) return;
+
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
+  DT_OMP_FOR()
+  for(int y = 0; y < window.height; y++)
+    for(int x = 0; x < window.width; x++)
+    {
+      const size_t src = 4 * ((size_t)(y + window.y) * roi_in->width + x + window.x);
+      const size_t dst = 4 * ((size_t)y * window.width + x);
+      for_three_channels(c)
+      {
+        const float value = fmaxf(0.f, input[src+c]);
+        output[dst+c] = value >= op.clips[c]
+          ? fmaxf(value, _calc_linear_refavg(input + src, c) + data->chroma[c]) : value;
+      }
+      output[dst + 3] = input[src + 3];
+    }
+}
+
+static float *_process_opposed(dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,
+                               const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                               const gboolean keep, const float clip)
+{
+  const dt_opposed_input_t op = _opposed_input(piece, roi_in, clip);
+  _opposed_analyze(piece, &op, input, roi_in);
+  if(piece->process_failed) return NULL;
+
+  const dt_iop_highlights_data_t *const data = piece->data;
+  if(!data->clipped && !keep)
+  {
     dt_iop_copy_image_roi(output, input, 1, roi_in, roi_out);
     return NULL;
   }
 
-  if(!is_hashed)
+  // segmentation consumes the reconstructed sensor image before cropping
+  float *const result = keep ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height) : output;
+  if(!result)
   {
-    char *mask = dt_calloc_aligned(3 * msize);
-    char *omask = dt_alloc_aligned(3 * msize);
-    if(mask && omask)
-    {
-      gboolean anyclipped = FALSE;
-      DT_OMP_FOR(reduction( | : anyclipped))
-      for(int mrow = 0; mrow < mheight; mrow++)
-      {
-        const int irow = 3*mrow;
-        for(int mcol = 0; mcol < mwidth; mcol++)
-        {
-          const int icol = 3*mcol;
-          char mbuff[3] = { 0, 0, 0 };
-          for(int y = irow; y < irow + 3; y++)
-          {
-            for(int x = icol; x < icol + 3; x++)
-            {
-              if(y < iheight && x < iwidth)
-              {
-                const size_t idx = y * iwidth + x;
-                const int color = fcol(y, x, filters, xtrans);
-                const gboolean clipped = input[idx] >= clips[color];
-                mbuff[color] += clipped ? 1 : 0;
-              }
-            }
-          }
-          for_three_channels(c)
-          {
-            mask[c * msize + mrow * mwidth + mcol] = mbuff[c] ? 1 : 0;
-            anyclipped |= mbuff[c] ? 1 : 0;
-          }
-        }
-      }
-
-      double sums[3] = { 0.0, 0.0, 0.0 };
-      int cnts[3] = { 0, 0, 0 };
-
-      if(anyclipped)
-      {
-        /* We want to use the photosites closely around clipped data to be taken into account.
-           The mask buffers holds data for each color channel, we dilate the mask buffer slightly
-           to get those locations.
-        */
-        DT_OMP_FOR(collapse(2))
-        for(size_t row = 0; row < mheight; row++)
-        {
-          for(size_t col = 0; col < mwidth; col++)
-          {
-            const size_t mx = row * mwidth + col;
-            const gboolean safe = col >= 3 && row >= 3 && col < mwidth - 3 && row < mheight - 3;
-            omask[mx] =           safe ? _mask_dilated(mask + mx, mwidth)           : mask[mx];
-            omask[msize + mx] =   safe ? _mask_dilated(mask + msize + mx, mwidth)   : mask[mx + msize];
-            omask[2*msize + mx] = safe ? _mask_dilated(mask + 2*msize + mx, mwidth) : mask[mx + 2*msize];
-          }
-        }
-
-        const dt_aligned_pixel_t lo_clips = { 0.2f * clips[0], 0.2f * clips[1], 0.2f * clips[2], 1.0f };
-        // After having the surrounding mask for each color channel we can calculate the chrominance corrections.
-        DT_OMP_FOR(reduction(+ : sums, cnts) collapse(2))
-        for(size_t row = 0; row < iheight; row++)
-        {
-          for(size_t col = 0; col < iwidth; col++)
-          {
-            const size_t idx = row * iwidth + col;
-            const int color = fcol(row, col, filters, xtrans);
-            const float inval = input[idx];
-
-            /* we only use the unclipped photosites very close the true clipped data to calculate the chrominance offset */
-            if((inval < clips[color])
-              && (inval > lo_clips[color])
-              && (omask[color * msize + _raw_to_cmap(mwidth, mheight, row, col)]))
-            {
-              sums[color] += (double)(inval - _calc_refavg(input, xtrans, filters, row, col, roi_in, correction, TRUE));
-              cnts[color] += 1;
-            }
-          }
-        }
-
-        for_three_channels(c)
-          chrominance[c] = (cnts[c] > 100) ? (float)(sums[c] / (double)cnts[c]) : 0.0f;
-      }
-
-      if(self->dev->gui_attached && g && fullpipe)
-      {
-        dt_iop_gui_enter_critical_section(self);
-        for_three_channels(c)
-          g->oppchroma[c] = chrominance[c];
-        g->opphash = opphash;
-        g->oppclipped = anyclipped;
-        g->oppresult = TRUE;
-        dt_iop_gui_leave_critical_section(self);
-      }
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-          "opposed chroma", piece->pipe, self, DT_DEVICE_CPU, NULL, NULL,
-           "%12.7f (%d)%12.7f (%d)%12.7f (%d) clipped=%s",
-          chrominance[0], cnts[0],
-          chrominance[1], cnts[1],
-          chrominance[2], cnts[2],
-          STR_YESNO(anyclipped));
-    }
-    else
-      dt_print_pipe(DT_DEBUG_ALWAYS,
-          "invalid opposed chroma", piece->pipe, self, DT_DEVICE_CPU, NULL, NULL,
-          "allocation for mask generation failed");
-    dt_free_align(mask);
-    dt_free_align(omask);
+    piece->process_failed = TRUE;
+    return NULL;
   }
-
-  float *tmpout = keep ? dt_alloc_align_float(iwidth * iheight) : NULL;
-  if(tmpout)
-  {
-    DT_OMP_FOR(collapse(2))
-    for(size_t row = 0; row < iheight; row++)
-    {
-      for(size_t col = 0; col < iwidth; col++)
-      {
-        const size_t idx = row * iwidth + col;
-        const int color = fcol(row, col, filters, xtrans);
-        const float inval = input[idx];
-        if(inval >= clips[color])
-        {
-          const float ref = _calc_refavg(input, xtrans, filters, row, col, roi_in, correction, TRUE);
-          tmpout[idx] = MAX(inval, ref + chrominance[color]);
-        }
-        else
-          tmpout[idx] = inval;
-      }
-    }
-  }
-
-  DT_OMP_FOR(collapse(2))
-  for(size_t row = 0; row < roi_out->height; row++)
-  {
-    for(size_t col = 0; col < roi_out->width; col++)
-    {
-      const size_t odx = row * roi_out->width + col;
-      const size_t irow = row + roi_out->y;
-      const size_t icol = col + roi_out->x;
-      const size_t ix = irow * roi_in->width + icol;
-      float oval = 0.0f;
-      if(irow < iheight && icol < iwidth)
-      {
-        if(tmpout)
-          oval = tmpout[ix];
-        else
-        {
-          const int color = fcol(irow, icol, filters, xtrans);
-          oval = input[ix];
-          if(oval >= clips[color])
-          {
-            const float ref = _calc_refavg(input, xtrans, filters, irow, icol, roi_in, correction, TRUE);
-            oval = MAX(oval, ref + chrominance[color]);
-          }
-        }
-      }
-      output[odx] = oval;
-    }
-  }
-  return tmpout;
-}
-
-#ifdef HAVE_OPENCL
-// work groups for highlights_chroma_sums(_linear), each holding two float4 per item.
-// at most 8x8, so a float sum in local memory never covers more than 32 values of
-// one channel; the host adds the many more group sums in double
-static cl_int _chroma_sums_layout_cl(const int devid,
-                                     const int kernel,
-                                     const int width,
-                                     const int height,
-                                     size_t sizes[2],
-                                     size_t local[2])
-{
-  dt_opencl_local_buffer_t locopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 0, .xfactor = 1, .yoffset = 0, .yfactor = 1,
-                                  .cellsize = 8 * sizeof(float), .overhead = 0,
-                                  .sizex = 1 << 3, .sizey = 1 << 3 };
-  const cl_int err = dt_opencl_local_buffer_opt(devid, kernel, &locopt);
-  if(err != CL_SUCCESS) return err;
-
-  local[0] = locopt.sizex;
-  local[1] = locopt.sizey;
-  sizes[0] = ROUNDUP(width, locopt.sizex);
-  sizes[1] = ROUNDUP(height, locopt.sizey);
-  return CL_SUCCESS;
-}
-
-// adds up the per work group sums in double as the CPU code does, in a fixed
-// order so the result does not change between runs
-static cl_int _chroma_sums_collect_cl(const int devid,
-                                      cl_mem dev_accu,
-                                      const size_t groups,
-                                      double sums[3],
-                                      int cnts[3],
-                                      gboolean *anyclipped)
-{
-  float *accu = dt_alloc_align_float(8 * groups);
-  if(!accu) return DT_OPENCL_SYSMEM_ALLOCATION;
-
-  const cl_int err = dt_opencl_read_buffer_from_device(devid, accu, dev_accu, 0, 8 * sizeof(float) * groups, TRUE);
-  if(err == CL_SUCCESS)
-  {
-    double clipped = 0.0;
-    for(size_t k = 0; k < groups; k++)
-    {
-      for_three_channels(c)
-      {
-        sums[c] += accu[8*k + c];
-        cnts[c] += (int)accu[8*k + 4 + c];
-      }
-      clipped += accu[8*k + 7];
-    }
-    *anyclipped = clipped > 0.0;
-  }
-  dt_free_align(accu);
-  return err;
-}
-
-static cl_int process_opposed_cl(dt_iop_module_t *self,
-                                 dt_dev_pixelpipe_iop_t *piece,
-                                 cl_mem dev_in,
-                                 cl_mem dev_out,
-                                 const dt_iop_roi_t *const roi_in,
-                                 const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_highlights_data_t *d = piece->data;
-  const dt_iop_highlights_global_data_t *gd = self->global_data;
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const int devid = pipe->devid;
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, keep ? roi_in : roi_out);
   const uint32_t filters = piece->filters;
-
-  const float clipval = highlights_clip_magics[DT_IOP_HIGHLIGHTS_OPPOSED] * d->clip;
-  const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
-  const gboolean wbon = dsc->temperature.enabled;
-  const dt_aligned_pixel_t icoeffs = { wbon ? dsc->temperature.coeffs[0] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[1] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[2] : 1.0f,
-                                       1.0f };
-
-  dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2], 1.0f};
-
-  const dt_dev_wb_t *wb = &pipe->wb;
-  const gboolean late = dt_dev_wb_late_correction(wb, dsc);
-  dt_aligned_pixel_t correction;
-  dt_dev_wb_get_rgb_correction(wb, late, correction);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_chrominance = NULL;
-  cl_mem dev_xtrans = NULL;
-  cl_mem dev_clips = NULL;
-  cl_mem dev_inmask = NULL;
-  cl_mem dev_outmask = NULL;
-  cl_mem dev_correction = NULL;
-  cl_mem dev_accu = NULL;
-
-  dt_aligned_pixel_t chrominance = {0.0f, 0.0f, 0.0f, 0.0f};
-
-  const dt_hash_t opphash = _opposed_hash(piece);
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  gboolean is_hashed = FALSE;
-  gboolean unclipped = FALSE;
-  if(self->dev->gui_attached && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    is_hashed = opphash == g->opphash && !darktable.cldiff_stats;
-    unclipped = !g->oppclipped;
-    if(is_hashed)
+  DT_OMP_FOR()
+  for(int y = 0; y < window.height; y++)
+    for(int x = 0; x < window.width; x++)
     {
-      for_three_channels(c)
-        chrominance[c] = g->oppchroma[c];
+      const int row = y + window.y, col = x + window.x;
+      const size_t dst = (size_t)y * window.width + x;
+      float value = 0.f;
+      if(row >= 0 && col >= 0 && row < roi_in->height && col < roi_in->width)
+      {
+        const int c = fcol(row, col, filters, piece->xtrans);
+        value = input[(size_t)row * roi_in->width + col];
+        if(value >= op.clips[c])
+        {
+          const float ref = _calc_refavg(input, piece->xtrans, filters, row, col, roi_in, op.correction, TRUE);
+          value = MAX(value, ref + data->chroma[c]);
+        }
+      }
+      result[dst] = value;
     }
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  if(is_hashed && unclipped)
-  {
-    const size_t iorigin[2] = { roi_out->x, roi_out->y };
-    const size_t region[2] = { roi_out->width, roi_out->height };
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-                "copy unclipped opposed",
-                piece->pipe, self, devid, roi_in, roi_out);
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
-  }
-
-  dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-  if(dev_xtrans == NULL) goto error;
-  dev_clips = dt_opencl_copy_host_to_device_constant(devid, 4 * sizeof(float), clips);
-  if(dev_clips == NULL) goto error;
-  dev_correction = dt_opencl_copy_host_to_device_constant(devid, 4 * sizeof(float), correction);
-  if(dev_correction == NULL) goto error;
-
-  if(!is_hashed)
-  {
-    // We don't have valid chrominance correction so go the hard way
-    const int iwidth = roi_in->width;
-    const int iheight = roi_in->height;
-    const int mwidth  = iwidth / 3;
-    const int mheight = iheight / 3;
-    const int msize = mwidth * mheight;
-    const size_t mbufsize = 3 * msize;
-
-    dev_inmask = dt_opencl_alloc_device_buffer(devid, mbufsize);
-    if(dev_inmask == NULL) goto error;
-
-    dev_outmask =  dt_opencl_alloc_device_buffer(devid, mbufsize);
-    if(dev_outmask == NULL) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask, mwidth, mheight,
-            CLARG(dev_in), CLARG(dev_inmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight), CLARG(iwidth), CLARG(iheight),
-            CLARG(filters), CLARG(dev_xtrans),
-            CLARG(dev_clips));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_dilatemask, mwidth, mheight,
-            CLARG(dev_inmask), CLARG(dev_outmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight));
-    if(err != CL_SUCCESS) goto error;
-
-    dt_opencl_release_mem_object(dev_inmask);
-    dev_inmask = NULL;
-
-    size_t sizes[2], local[2];
-    err = _chroma_sums_layout_cl(devid, gd->kernel_highlights_chroma_sums, iwidth, iheight, sizes, local);
-    if(err != CL_SUCCESS) goto error;
-    const size_t groups = (sizes[0] / local[0]) * (sizes[1] / local[1]);
-
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_accu = dt_opencl_alloc_device_buffer(devid, 8 * sizeof(float) * groups);
-    if(dev_accu == NULL) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_highlights_chroma_sums, sizes, local,
-            CLARG(dev_in), CLARG(dev_outmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight), CLARG(iwidth), CLARG(iheight),
-            CLARG(filters), CLARG(dev_xtrans),
-            CLARG(dev_clips), CLARG(dev_correction), CLARG(dev_accu),
-            CLLOCAL(8 * sizeof(float) * local[0] * local[1]));
-    if(err != CL_SUCCESS) goto error;
-
-    double sums[3] = { 0.0, 0.0, 0.0 };
-    int cnts[3] = { 0, 0, 0 };
-    gboolean anyclipped = FALSE;
-    err = _chroma_sums_collect_cl(devid, dev_accu, groups, sums, cnts, &anyclipped);
-    if(err != CL_SUCCESS) goto error;
-
-    for_three_channels(c)
-      chrominance[c] = cnts[c] > 100 ? (float)(sums[c] / (double)cnts[c]) : 0.0f;
-
-    if(self->dev->gui_attached && g && fullpipe)
-    {
-      dt_iop_gui_enter_critical_section(self);
-      for_three_channels(c)
-        g->oppchroma[c] = chrominance[c];
-      g->opphash = opphash;
-      g->oppclipped = anyclipped;
-      g->oppresult = TRUE;
-      dt_iop_gui_leave_critical_section(self);
-    }
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-        "opposed chroma", piece->pipe, self, piece->pipe->devid, NULL, NULL,
-        "%12.7f (%d)%12.7f (%d)%12.7f (%d) clipped=%s",
-        chrominance[0], cnts[0],
-        chrominance[1], cnts[1],
-        chrominance[2], cnts[2],
-        STR_YESNO(anyclipped));
-  }
-
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_chrominance = dt_opencl_copy_host_to_device_constant(devid, 4 * sizeof(float), chrominance);
-  if(dev_chrominance == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed, roi_out->width, roi_out->height,
-          CLARG(dev_in), CLARG(dev_out),
-          CLARG(roi_out->width), CLARG(roi_out->height),
-          CLARG(roi_in->width), CLARG(roi_in->height),
-          CLARG(roi_out->x), CLARG(roi_out->y),
-          CLARG(filters), CLARG(dev_xtrans),
-          CLARG(dev_clips),
-          CLARG(dev_chrominance),
-          CLARG(dev_correction));
-
-  error:
-  if(err != CL_SUCCESS)
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
-          "opposed processing failed", piece->pipe, self, devid, NULL, NULL,
-          "error=%s", cl_errstr(err));
-
-  dt_opencl_release_mem_object(dev_clips);
-  dt_opencl_release_mem_object(dev_xtrans);
-  dt_opencl_release_mem_object(dev_chrominance);
-  dt_opencl_release_mem_object(dev_inmask);
-  dt_opencl_release_mem_object(dev_outmask);
-  dt_opencl_release_mem_object(dev_correction);
-  dt_opencl_release_mem_object(dev_accu);
-  return err;
+  if(keep) dt_iop_copy_image_roi(output, result, 1, roi_in, roi_out);
+  return keep ? result : NULL;
 }
-#endif
 
 #ifdef HAVE_OPENCL
-// _process_linear_opposed() into dev_out, which has the size of roi_in
-static cl_int _process_linear_opposed_cl(dt_iop_module_t *self,
-                                         dt_dev_pixelpipe_iop_t *piece,
-                                         cl_mem dev_in,
-                                         cl_mem dev_out,
-                                         const dt_iop_roi_t *const roi_in)
+static cl_int _opposed_analyze_cl(dt_dev_pixelpipe_iop_t *piece, const dt_opposed_input_t *op,
+                                  cl_mem dev_in, cl_mem dev_xtrans, const dt_iop_roi_t *roi)
 {
-  dt_iop_highlights_data_t *d = piece->data;
-  const dt_iop_highlights_global_data_t *gd = self->global_data;
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
+  if(_opposed_ready(piece)) return CL_SUCCESS;
+  const dt_iop_highlights_global_data_t *const gd = piece->module->global_data;
   const int devid = piece->pipe->devid;
+  const int mw = op->mw, mh = op->mh, msize = mw * mh;
+  const size_t bytes = (size_t)3 * msize;
+  const uint32_t filters = piece->filters;
+  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  cl_mem mask = dt_opencl_alloc_device_buffer(devid, bytes);
+  cl_mem dilated = dt_opencl_alloc_device_buffer(devid, bytes);
+  char *coverage = NULL;
+  float *input = NULL;
+  if(!mask || !dilated) goto finish;
 
-  const float clipval = highlights_clip_magics[DT_IOP_HIGHLIGHTS_OPPOSED] * d->clip;
-  const dt_iop_buffer_dsc_t *dsc = &piece->pipe->dsc;
-  const gboolean wbon = dsc->temperature.enabled;
-  const dt_aligned_pixel_t icoeffs = { wbon ? dsc->temperature.coeffs[0] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[1] : 1.0f,
-                                       wbon ? dsc->temperature.coeffs[2] : 1.0f,
-                                       1.0f };
-  const dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2], 1.0f };
+  if(filters)
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask, mw, mh,
+      CLARG(dev_in), CLARG(mask), CLARG(msize), CLARG(mw), CLARG(mh), CLARG(roi->width), CLARG(roi->height),
+      CLARG(filters), CLARG(dev_xtrans), CLARG(op->clips));
+  else
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask_linear, mw, mh,
+      CLARG(dev_in), CLARG(mask), CLARG(msize), CLARG(mw), CLARG(mh), CLARG(roi->width), CLARG(roi->height),
+      CLARG(op->clips));
+  if(err != CL_SUCCESS) goto finish;
+  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_dilatemask, mw, mh,
+    CLARG(mask), CLARG(dilated), CLARG(msize), CLARG(mw), CLARG(mh));
+  if(err != CL_SUCCESS) goto finish;
 
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int mwidth  = width / 3;
-  const int mheight = height / 3;
-  const int msize = mwidth * mheight;
-
-  dt_aligned_pixel_t chrominance = {0.0f, 0.0f, 0.0f, 0.0f};
-  const dt_hash_t opphash = _opposed_hash(piece);
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  gboolean is_hashed = FALSE;
-  gboolean unclipped = FALSE;
-  if(self->dev->gui_attached && g)
+  err = DT_OPENCL_SYSMEM_ALLOCATION;
+  coverage = dt_alloc_aligned(bytes);
+  if(!coverage) goto finish;
+  err = dt_opencl_read_buffer_from_device(devid, coverage, dilated, 0, bytes, TRUE);
+  if(err != CL_SUCCESS) goto finish;
+  // dilation cannot turn an empty mask into a nonempty one
+  if(memchr(coverage, 1, bytes))
   {
-    dt_iop_gui_enter_critical_section(self);
-    is_hashed = opphash == g->opphash && !darktable.cldiff_stats;
-    unclipped = !g->oppclipped;
-    if(is_hashed)
-    {
-      for_three_channels(c)
-        chrominance[c] = g->oppchroma[c];
-    }
-    dt_iop_gui_leave_critical_section(self);
+    const int channels = filters ? 1 : 4;
+    err = DT_OPENCL_SYSMEM_ALLOCATION;
+    input = dt_alloc_align_float((size_t)roi->width * roi->height * channels);
+    if(!input) goto finish;
+    err = dt_opencl_copy_image_to_host(devid, input, dev_in, roi->width, roi->height, channels * sizeof(float));
+    if(err != CL_SUCCESS) goto finish;
+    _opposed_chroma(piece, op, input, roi, coverage);
   }
+  else
+    _opposed_result(piece, FALSE, (double[3]){ 0 }, (int[3]){ 0 });
 
-  if(is_hashed && unclipped)
+finish:
+  dt_opencl_release_mem_object(mask);
+  dt_opencl_release_mem_object(dilated);
+  dt_free_align(coverage);
+  dt_free_align(input);
+  return err;
+}
+
+static cl_int _process_opposed_cl(dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
+                                 const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                                 const float clip)
+{
+  const dt_iop_highlights_global_data_t *const gd = piece->module->global_data;
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const int devid = piece->pipe->devid;
+  const uint32_t filters = piece->filters;
+  const dt_opposed_input_t op = _opposed_input(piece, roi_in, clip);
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
+  cl_mem dev_xtrans = NULL;
+  if(filters == 9u)
   {
-    const size_t region[2] = { width, height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
+    if(!dev_xtrans) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
   }
+  cl_int err = _opposed_analyze_cl(piece, &op, dev_in, dev_xtrans, roi_in);
+  if(err != CL_SUCCESS) goto finish;
 
-  cl_int err = CL_SUCCESS;
-  cl_mem dev_inmask = NULL;
-  cl_mem dev_outmask = NULL;
-  cl_mem dev_accu = NULL;
-
-  if(!is_hashed)
+  if(!filters)
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed_linear, window.width, window.height,
+      CLARG(dev_in), CLARG(dev_out), CLARG(window.width), CLARG(window.height), CLARG(window.x), CLARG(window.y),
+      CLARG(op.clips), CLARG(data->chroma));
+  else if(data->clipped)
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed, window.width, window.height,
+      CLARG(dev_in), CLARG(dev_out), CLARG(window.width), CLARG(window.height),
+      CLARG(roi_in->width), CLARG(roi_in->height), CLARG(window.x), CLARG(window.y),
+      CLARG(filters), CLARG(dev_xtrans), CLARG(op.clips), CLARG(data->chroma), CLARG(op.correction));
+  else
   {
-    const size_t mbufsize = 3 * (size_t)msize;
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_inmask = dt_opencl_alloc_device_buffer(devid, mbufsize);
-    dev_outmask = dt_opencl_alloc_device_buffer(devid, mbufsize);
-    if(!dev_inmask || !dev_outmask) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_initmask_linear, mwidth, mheight,
-            CLARG(dev_in), CLARG(dev_inmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight), CLARG(width), CLARG(height),
-            CLARG(clips));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_dilatemask, mwidth, mheight,
-            CLARG(dev_inmask), CLARG(dev_outmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight));
-    if(err != CL_SUCCESS) goto error;
-
-    size_t sizes[2], local[2];
-    err = _chroma_sums_layout_cl(devid, gd->kernel_highlights_chroma_sums_linear, width, height, sizes, local);
-    if(err != CL_SUCCESS) goto error;
-    const size_t groups = (sizes[0] / local[0]) * (sizes[1] / local[1]);
-
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_accu = dt_opencl_alloc_device_buffer(devid, 8 * sizeof(float) * groups);
-    if(dev_accu == NULL) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_highlights_chroma_sums_linear, sizes, local,
-            CLARG(dev_in), CLARG(dev_outmask),
-            CLARG(msize), CLARG(mwidth), CLARG(mheight), CLARG(width), CLARG(height),
-            CLARG(clips), CLARG(dev_accu),
-            CLLOCAL(8 * sizeof(float) * local[0] * local[1]));
-    if(err != CL_SUCCESS) goto error;
-
-    double sums[3] = { 0.0, 0.0, 0.0 };
-    int cnts[3] = { 0, 0, 0 };
-    gboolean anyclipped = FALSE;
-    err = _chroma_sums_collect_cl(devid, dev_accu, groups, sums, cnts, &anyclipped);
-    if(err != CL_SUCCESS) goto error;
-
-    if(anyclipped)
-    {
-      for_three_channels(c)
-        chrominance[c] = cnts[c] > 30 ? (float)(sums[c] / (double)cnts[c]) : 0.0f;
-
-      if(self->dev->gui_attached && g && fullpipe)
-      {
-        dt_iop_gui_enter_critical_section(self);
-        for_three_channels(c)
-          g->oppchroma[c] = chrominance[c];
-        g->opphash = opphash;
-        g->oppclipped = anyclipped;
-        g->oppresult = TRUE;
-        dt_iop_gui_leave_critical_section(self);
-      }
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-          "opposed chroma", piece->pipe, self, devid, roi_in, NULL,
-          "RGB %3.4f %3.4f %3.4f clipped=%s",
-          chrominance[0], chrominance[1], chrominance[2],
-          STR_YESNO(anyclipped));
-    }
+    const size_t origin[2] = { window.x, window.y };
+    const size_t region[2] = { window.width, window.height };
+    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, origin, CLIMG_ORIGIN, region);
   }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_opposed_linear, width, height,
-          CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-          CLARG(clips), CLARG(chrominance));
-
-error:
-  if(err != CL_SUCCESS)
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
-          "linear opposed processing failed", piece->pipe, self, devid, NULL, NULL,
-          "error=%s", cl_errstr(err));
-
-  dt_opencl_release_mem_object(dev_inmask);
-  dt_opencl_release_mem_object(dev_outmask);
-  dt_opencl_release_mem_object(dev_accu);
+finish:
+  dt_opencl_release_mem_object(dev_xtrans);
   return err;
 }
 #endif

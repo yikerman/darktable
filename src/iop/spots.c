@@ -527,7 +527,7 @@ static int masks_point_calc_delta(dt_iop_module_t *self,
   masks_point_denormalize(piece, roi, source, 1, points + 2);
 
   const int res =
-    dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order,
+    dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                   DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2);
   if(!res) return res;
 
@@ -613,7 +613,7 @@ static void _process(dt_iop_module_t *self,
         masks_point_denormalize(piece, roi_in, circle->center, 1, points);
         masks_point_denormalize(piece, roi_in, form->source, 1, points + 2);
 
-        if(!dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order,
+        if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                           DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2))
         {
           continue;

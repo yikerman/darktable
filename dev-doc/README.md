@@ -14,7 +14,8 @@ This guide covers building Image Operation (IOP) modules for darktable's darkroo
 |------|-------------|
 | **[IOP_Module_API.md](IOP_Module_API.md)** | Module API reference: params_t vs data_t, processing, commit_params, lifecycle |
 | **[pixelpipe_architecture.md](pixelpipe_architecture.md)** | Pixelpipe data flow, caching, ROI, ordering asymmetry |
-| **[Module_Lifecycle.md](Module_Lifecycle.md)** | When callbacks fire: image load, edits, history replay, pipe flags, cross-module data flow |
+| **[computation.md](computation.md)** | RFC 23005, rendering dependencies, cache publication and migration |
+| **[Module_Lifecycle.md](Module_Lifecycle.md)** | Image load, document edits, history navigation, pipe flags and cross-module data flow |
 | **[introspection.md](introspection.md)** | Introspection system for parameters and GUI |
 | **[Shortcuts.md](Shortcuts.md)** | The Action/Shortcut system and `dt_action_def_t` |
 | **[Module_Groups.md](Module_Groups.md)** | Module grouping explanation and `default_group()` |
@@ -142,7 +143,7 @@ Before hand-rolling buffer, hash and lock plumbing to show a per-pixel value und
 | `gui_cleanup()` | Free any manually allocated resources |
 | `change_image()` | Clear GUI state describing the old image — an image switch keeps the base instance, so `gui_cleanup()` never runs for it; also where pipe-scheduled GUI updates are cancelled ([details](IOP_Module_API.md#change_image---reset-gui-state-for-the-new-image)) |
 | `init_pipe()` | Allocate `piece->data` — needed for a `data_t` larger than `params_t`, or one with sub-allocations ([when the defaults suffice](IOP_Module_API.md#init_pipe--cleanup_pipe)) |
-| `commit_params()` | Transform the `params` argument it is handed — `self->params` normally, `default_params` on the pipe's defaults sync ([details](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data)) — into processing-ready `piece->data` for `process()` |
+| `commit_params()` | Transform the supplied [committed settings or defaults](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data) into `piece->data` for `process()` |
 | `cleanup_pipe()` | Free `piece->data` and any sub-allocations |
 | `color_picker_apply()` | Handle color picker results (if using pickers) |
 | `reload_defaults()` | Update defaults for different image types |
@@ -155,7 +156,7 @@ Before hand-rolling buffer, hash and lock plumbing to show a per-pixel value und
 
 | Struct | Stored in | Purpose |
 |--------|-----------|---------|
-| `params_t` | `self->params`, database | User-facing parameters — controlled by UI widgets, serialized to database |
+| `params_t` | `self->params`, `dev->edits`, history | Editable settings, the committed copy per instance and the saved history |
 | `data_t` (optional) | `piece->data` | Processing-optimized version of params — precomputed LUTs, transformed values, runtime state. Built by `commit_params()`, consumed by `process()`. If not defined, `piece->data` is a plain copy of `params_t`. The default allocation is sized by `params_t` either way, so a larger `data_t` needs its own `init_pipe()`. |
 | `gui_data_t` | `self->gui_data` | Widget references and GUI-only state — exists only where the module has a GUI: the darkroom, plus a throw-away instance built at startup |
 
@@ -176,8 +177,8 @@ self->params updated
                       ↓
 dt_dev_add_history_item() → commit_params() → process()
          │                        │                │
-    records params         transforms params    reads piece->data
-    to history stack       into piece->data     (data_t or params_t)
+    updates the document   transforms params    reads piece->data
+    and records history    into piece->data     (data_t or params_t)
 ```
 
 1. Do **not** call `gui_update()` from `gui_init()` — params may not be ready yet.

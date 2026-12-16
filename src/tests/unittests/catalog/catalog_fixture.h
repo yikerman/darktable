@@ -23,8 +23,14 @@
 // darktable started without GUI on an in-memory library, as darktable-cli
 // does, with the integration test images imported. One per test process:
 // call from the group setup and teardown.
+int dt_test_catalog_init(gboolean opencl);
 int dt_test_catalog_setup(void **state);
 int dt_test_catalog_teardown(void **state);
+
+// build a pipe from synthetic instances without a catalog history
+struct dt_dev_pixelpipe_t;
+struct dt_develop_t;
+void dt_test_catalog_create_nodes(struct dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
 
 // id of an imported test image, by file name (e.g. "mire1.cr2")
 dt_imgid_t dt_test_catalog_image(const char *filename);

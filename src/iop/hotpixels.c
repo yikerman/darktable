@@ -47,12 +47,10 @@ typedef struct dt_iop_hotpixels_gui_data_t
   GtkWidget *markfixed;
   GtkWidget *permissive;
   GtkLabel *message;
-  int pixels_fixed;
 } dt_iop_hotpixels_gui_data_t;
 
 typedef struct dt_iop_hotpixels_data_t
 {
-  uint32_t filters;
   float threshold;
   float multiplier;
   gboolean permissive;
@@ -333,7 +331,6 @@ static int _process_xtrans(const dt_iop_hotpixels_data_t *data,
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_hotpixels_gui_data_t *g = self->gui_data;
   const dt_iop_hotpixels_data_t *data = piece->data;
 
   // The processing loop should output only a few pixels, so just copy everything first
@@ -346,7 +343,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   {
     fixed = _process_monochrome(data, ivoid, ovoid, roi_out, planes);
   }
-  else if(piece->pipe->dsc.filters == 9u)
+  else if(piece->filters == 9u)
   {
     fixed = _process_xtrans(data, ivoid, ovoid, roi_out, piece->xtrans);
   }
@@ -355,11 +352,10 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     fixed = _process_bayer(data, ivoid, ovoid, roi_out);
   }
 
-  if(g && self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
+  if(piece->plan.readout)
   {
-    dt_iop_gui_enter_critical_section(self);
-    g->pixels_fixed = fixed;
-    dt_iop_gui_leave_critical_section(self);
+    const uint32_t count = fixed;
+    dt_dev_pixelpipe_record_result(piece, &count, sizeof(count));
   }
 }
 
@@ -371,7 +367,6 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_hotpixels_gui_data_t *g = self->gui_data;
   const dt_iop_hotpixels_data_t *data = piece->data;
   const dt_iop_hotpixels_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
@@ -380,7 +375,7 @@ int process_cl(dt_iop_module_t *self,
   // monochrome raw comes as 4 channels: both stay on the CPU
   if(data->markfixed || data->pure_monochrome) return DT_OPENCL_PROCESS_CL;
 
-  const gboolean xtrans = !data->monochrome && piece->pipe->dsc.filters == 9u;
+  const gboolean xtrans = !data->monochrome && piece->filters == 9u;
   const int mode = data->monochrome ? 1 : xtrans ? 2 : 0;
 
   // the four nearest like-colored sensels for each cell of the X-Trans
@@ -428,14 +423,12 @@ int process_cl(dt_iop_module_t *self,
   if(err != CL_SUCCESS) goto error;
 
   // reading the count waits for the kernel, so only the darkroom does it
-  if(g && self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
+  if(piece->plan.readout)
   {
     uint32_t count = 0;
     err = dt_opencl_read_buffer_from_device(devid, &count, dev_fixed, 0, sizeof(count), TRUE);
     if(err != CL_SUCCESS) goto error;
-    dt_iop_gui_enter_critical_section(self);
-    g->pixels_fixed = count;
-    dt_iop_gui_leave_critical_section(self);
+    dt_dev_pixelpipe_record_result(piece, &count, sizeof(count));
   }
 
 error:
@@ -476,7 +469,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   dt_iop_hotpixels_params_t *p = (dt_iop_hotpixels_params_t *)params;
   dt_iop_hotpixels_data_t *d = piece->data;
-  d->filters = piece->pipe->dsc.filters;
   d->multiplier = p->strength / 2.0;
   d->threshold = p->threshold;
   d->permissive = p->permissive;
@@ -493,6 +485,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = malloc(sizeof(dt_iop_hotpixels_data_t));
+  piece->readout_source = DT_DEV_READOUT_FULL;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -508,7 +501,6 @@ void gui_update(dt_iop_module_t *self)
   dt_iop_hotpixels_params_t *p = self->params;
   dt_bauhaus_toggle_set(g->markfixed, p->markfixed);
   dt_bauhaus_toggle_set(g->permissive, p->permissive);
-  g->pixels_fixed = -1;
   gtk_label_set_text(g->message, "");
 
   const dt_image_t *img = &self->dev->image_storage;
@@ -520,37 +512,22 @@ void gui_update(dt_iop_module_t *self)
   gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->hide_enable_button ? "non_raw" : "raw");
 }
 
-static gboolean _draw(GtkWidget *widget, cairo_t *cr, dt_iop_module_t *self)
+static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  dt_iop_hotpixels_gui_data_t *g = self->gui_data;
-  DT_GUARD_GUI_UPDATE(FALSE);
-
-  dt_iop_gui_enter_critical_section(self);
-  const int pixels_fixed = g->pixels_fixed;
-  g->pixels_fixed = -1;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(pixels_fixed < 0) return FALSE;
-
-  char *str = g_strdup_printf(ngettext("fixed %d pixel", "fixed %d pixels", pixels_fixed), pixels_fixed);
-
-  DT_ENTER_GUI_UPDATE();
-  gtk_label_set_text(g->message, str);
-  DT_LEAVE_GUI_UPDATE();
-
+  dt_iop_hotpixels_gui_data_t *const g = self->gui_data;
+  uint32_t count;
+  char *const str = dt_dev_pixelpipe_read_result(self, &count, sizeof(count))
+    ? g_strdup_printf(ngettext("fixed %d pixel", "fixed %d pixels", count), (int)count)
+    : NULL;
+  gtk_label_set_text(g->message, str ? str : "");
   g_free(str);
-
-  return FALSE;
 }
 
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_hotpixels_gui_data_t *g = IOP_GUI_ALLOC(hotpixels);
 
-  g->pixels_fixed = -1;
-
   GtkWidget *box_raw = self->widget = dt_gui_vbox();
-  g_signal_connect(G_OBJECT(box_raw), "draw", G_CALLBACK(_draw), self);
 
   g->threshold = dt_bauhaus_slider_from_params(self, N_("threshold"));
   dt_bauhaus_slider_set_digits(g->threshold, 4);
@@ -566,7 +543,7 @@ void gui_init(dt_iop_module_t *self)
   // mark fixed pixels
   GtkWidget *hbox = self->widget = dt_gui_hbox();
   g->markfixed = dt_bauhaus_toggle_from_params(self, "markfixed");
-  g->message = GTK_LABEL(gtk_label_new("")); // This gets filled in by process
+  g->message = GTK_LABEL(dt_ui_label_new(""));
   dt_gui_box_add(hbox, g->message);
   dt_gui_box_add(box_raw, hbox);
 
@@ -578,6 +555,7 @@ void gui_init(dt_iop_module_t *self)
 
   gtk_stack_add_named(GTK_STACK(self->widget), label_non_raw, "non_raw");
   gtk_stack_add_named(GTK_STACK(self->widget), box_raw, "raw");
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _ui_pipe_done);
 }
 
 // clang-format off

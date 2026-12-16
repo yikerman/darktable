@@ -25,6 +25,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces.h"
+#include "common/imagebuf.h"
 #include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -42,9 +43,6 @@
 
 
 #define DT_GUI_CURVE_EDITOR_INSET DT_PIXEL_APPLY_DPI(5)
-// special marker value for uninitialized (and thus invalid) levels.  Use this in preference
-// to NAN so that we can enable optimizations from -ffinite-math-only.
-#define DT_LEVELS_UNINIT (-FLT_MAX)
 
 DT_MODULE_INTROSPECTION(2, dt_iop_levels_params_t)
 
@@ -87,14 +85,11 @@ typedef struct dt_iop_levels_gui_data_t
   GtkWidget *percentile_black;
   GtkWidget *percentile_grey;
   GtkWidget *percentile_white;
-  float auto_levels[3];
-  dt_hash_t hash;
   GtkWidget *blackpick, *greypick, *whitepick;
 } dt_iop_levels_gui_data_t;
 
 typedef struct dt_iop_levels_data_t
 {
-  dt_iop_levels_mode_t mode;
   float percentiles[3];
   float levels[3];
   float in_inv_gamma;
@@ -211,49 +206,33 @@ static void dt_iop_levels_compute_levels_manual(const uint32_t *histogram, float
   levels[1] = levels[0] / 2 + levels[2] / 2;
 }
 
-static void dt_iop_levels_compute_levels_automatic(dt_dev_pixelpipe_iop_t *piece)
+static float _percentile(const dt_dev_pixelpipe_iop_t *piece, const float percent)
 {
-  dt_iop_levels_data_t *d = piece->data;
-
-  uint32_t total = piece->histogram_stats.pixels;
-
-  dt_aligned_pixel_t thr;
-  for(int k = 0; k < 3; k++)
+  const float threshold = (float)piece->histogram_stats.pixels * percent / 100.f;
+  const uint32_t last = piece->histogram_stats.bins_count - 1;
+  size_t count = 0;
+  for(uint32_t i = 0; i < last; i++)
   {
-    thr[k] = (float)total * d->percentiles[k] / 100.0f;
-    d->levels[k] = DT_LEVELS_UNINIT;
+    count += piece->histogram[4*i];
+    if(count >= threshold) return (float)i / (float)last;
   }
-
-  if(piece->histogram == NULL) return;
-
-  // find min and max levels
-  size_t n = 0;
-  for(uint32_t i = 0; i < piece->histogram_stats.bins_count; i++)
-  {
-    n += piece->histogram[4 * i];
-
-    for(int k = 0; k < 3; k++)
-    {
-      if(d->levels[k] == DT_LEVELS_UNINIT && (n >= thr[k]))
-      {
-        d->levels[k] = (float)i / (float)(piece->histogram_stats.bins_count - 1);
-      }
-    }
-  }
-  // for numerical reasons sometimes the threshold is sharp but in float and n is size_t.
-  // in this case we want to make sure we don't keep the marker that it is uninitialized:
-  if(d->levels[2] == DT_LEVELS_UNINIT)
-    d->levels[2] = 1.0f;
-
-  // compute middle level from min and max levels
-  float center = d->percentiles[1] / 100.0f;
-  if(d->levels[0] != DT_LEVELS_UNINIT && d->levels[2] != DT_LEVELS_UNINIT)
-    d->levels[1] = (1.0f - center) * d->levels[0] + center * d->levels[2];
+  return 1.f;
 }
 
 static void compute_lut(dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_levels_data_t *d = piece->data;
+
+  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS)
+  {
+    const float black = _percentile(piece, d->percentiles[0]);
+    const float white = _percentile(piece, d->percentiles[2]);
+    // coincident percentiles contain no range to stretch
+    const float center = black < white ? d->percentiles[1] / 100.f : .5f;
+    d->levels[0] = black < white ? black : 0.f;
+    d->levels[2] = black < white ? white : 1.f;
+    d->levels[1] = (1.f - center) * d->levels[0] + center * d->levels[2];
+  }
 
   // Building the lut for values in the [0,1] range
   float delta = (d->levels[2] - d->levels[0]) / 2.0f;
@@ -332,60 +311,6 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   }
 }
 
-/*
- * WARNING: unlike commit_params, which is thread safe wrt gui thread and
- * pipes, this function lives in the pipeline thread, and NOT thread safe!
- */
-static void commit_params_late(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece)
-{
-  dt_iop_levels_data_t *d = piece->data;
-  dt_iop_levels_gui_data_t *g = self->gui_data;
-
-  if(d->mode == LEVELS_MODE_AUTOMATIC)
-  {
-    if(g && dt_pipe_is_full(piece->pipe))
-    {
-      dt_iop_gui_enter_critical_section(self);
-      const dt_hash_t hash = g->hash;
-      dt_iop_gui_leave_critical_section(self);
-
-      // note that the case 'hash == 0' on first invocation in a session implies that d->levels[]
-      // contains NANs which initiates special handling below to avoid inconsistent results. in all
-      // other cases we make sure that the preview pipe has left us with proper readings for
-      // g->auto_levels[]. if data are not yet there we need to wait (with timeout).
-      if(hash != DT_INVALID_HASH && !dt_dev_sync_pixelpipe_hash(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL, &self->gui_lock, &g->hash))
-        dt_control_log(_("inconsistent output"));
-
-      dt_iop_gui_enter_critical_section(self);
-      d->levels[0] = g->auto_levels[0];
-      d->levels[1] = g->auto_levels[1];
-      d->levels[2] = g->auto_levels[2];
-      dt_iop_gui_leave_critical_section(self);
-
-      compute_lut(piece);
-    }
-
-    if(dt_pipe_is_preview(piece->pipe)
-       || d->levels[0] == DT_LEVELS_UNINIT || d->levels[1] == DT_LEVELS_UNINIT
-       || d->levels[2] == DT_LEVELS_UNINIT)
-    {
-      dt_iop_levels_compute_levels_automatic(piece);
-      compute_lut(piece);
-    }
-
-    if(g && dt_pipe_is_preview(piece->pipe) && d->mode == LEVELS_MODE_AUTOMATIC)
-    {
-      dt_hash_t hash = dt_dev_hash_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL);
-      dt_iop_gui_enter_critical_section(self);
-      g->auto_levels[0] = d->levels[0];
-      g->auto_levels[1] = d->levels[1];
-      g->auto_levels[2] = d->levels[2];
-      g->hash = hash;
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
-}
-
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid,
@@ -398,41 +323,33 @@ void process(dt_iop_module_t *self,
     return;
   const dt_iop_levels_data_t *const d = piece->data;
 
-  if(d->mode == LEVELS_MODE_AUTOMATIC)
-  {
-    commit_params_late(self, piece);
-  }
+  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS) compute_lut(piece);
 
   const float *const restrict in = (float*)ivoid;
   float *const restrict out = (float*)ovoid;
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
+  const size_t offset = (size_t)(roi_out->y - roi_in->y) * roi_in->width + (roi_out->x - roi_in->x);
   const float level_black = d->levels[0];
   const float level_range = d->levels[2] - d->levels[0];
   const float inv_gamma = d->in_inv_gamma;
   const float *lut = d->lut;
 
   DT_OMP_FOR()
-  for(size_t i = 0; i < 4 * npixels; i += 4)
+  for(size_t y = 0; y < roi_out->height; y++)
   {
-    const float L_in = in[i] / 100.0f;
-    float L_out;
-    if(L_in <= level_black)
+    const float *const row = in + 4 * (offset + y * roi_in->width);
+    float *const dest = out + 4 * y * roi_out->width;
+    for(size_t i = 0; i < 4U * roi_out->width; i += 4)
     {
-      // Anything below the lower threshold just clips to zero
-      L_out = 0.0f;
+      const float L = row[i] / 100.f;
+      const float value = L <= level_black ? 0.f : (L - level_black) / level_range;
+      const float mapped = value < 1.f ? lut[(unsigned int)(value * 0x10000ul)]
+                                       : 100.f * powf(value, inv_gamma);
+      const float denom = MAX(row[i], .01f);
+      dest[i] = mapped;
+      dest[i+1] = row[i+1] * mapped / denom;
+      dest[i+2] = row[i+2] * mapped / denom;
+      dest[i+3] = row[i+3];
     }
-    else
-    {
-      const float percentage = (L_in - level_black) / level_range;
-      // Within the expected input range we can use the lookup table, else we need to compute from scratch
-      L_out = percentage < 1.0f ? lut[(int)(percentage * 0x10000ul)] : 100.0f * powf(percentage, inv_gamma);
-    }
-
-    // Preserving contrast
-    const float denom = (in[i] > 0.01f) ? in[i] : 0.01f;
-    out[i] = L_out;
-    out[i+1] = in[i+1] * L_out / denom;
-    out[i+2] = in[i+2] * L_out / denom;
   }
 }
 
@@ -443,10 +360,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   dt_iop_levels_data_t *d = piece->data;
   dt_iop_levels_global_data_t *gd = self->global_data;
 
-  if(d->mode == LEVELS_MODE_AUTOMATIC)
-  {
-    commit_params_late(self, piece);
-  }
+  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS) compute_lut(piece);
 
   cl_mem dev_lut = NULL;
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
@@ -455,12 +369,14 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const int width = roi_out->width;
   const int height = roi_out->height;
 
+  const int dx = roi_out->x - roi_in->x;
+  const int dy = roi_out->y - roi_in->y;
   dev_lut = dt_opencl_copy_host_to_image(devid, d->lut, 256, 256, sizeof(float));
   if(dev_lut == NULL) goto error;
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_levels, width, height,
     CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_lut), CLARG(d->levels[0]),
-    CLARG(d->levels[2]), CLARG(d->in_inv_gamma));
+    CLARG(d->levels[2]), CLARG(d->in_inv_gamma), CLARG(dx), CLARG(dy));
 
 error:
   dt_opencl_release_mem_object(dev_lut);
@@ -485,49 +401,20 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_levels_data_t *d = piece->data;
   dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
-
-  piece->request_histogram |= DT_REQUEST_ONLY_IN_GUI;
-
-  piece->histogram_params.bins_count = 256;
-
   if(p->mode == LEVELS_MODE_AUTOMATIC)
   {
-    d->mode = LEVELS_MODE_AUTOMATIC;
-
-    piece->request_histogram |= DT_REQUEST_ON;
-    self->request_histogram &= ~DT_REQUEST_ON;
-
-    if(!self->dev->gui_attached) piece->request_histogram &= ~DT_REQUEST_ONLY_IN_GUI;
-
-    piece->histogram_params.bins_count = 16384;
-
-    /*
-     * in principle, we do not need/want histogram in FULL pipe
-     * because we will use histogram from preview pipe there,
-     * but it might happen that for some reasons we do not have
-     * histogram of preview pipe yet - e.g. on first pipe run
-     * (just after setting mode to automatic)
-     */
-
+    piece->region = DT_DEV_REGION_WHOLE;
+    piece->histogram_domain = DT_DEV_HISTOGRAM_PROCESS;
+    piece->histogram_bins = 16384;
     d->percentiles[0] = p->black;
     d->percentiles[1] = p->gray;
     d->percentiles[2] = p->white;
-
-    d->levels[0] = DT_LEVELS_UNINIT;
-    d->levels[1] = DT_LEVELS_UNINIT;
-    d->levels[2] = DT_LEVELS_UNINIT;
-
-    // commit_params_late() will compute LUT later
   }
   else
   {
-    d->mode = LEVELS_MODE_MANUAL;
-
-    self->request_histogram |= DT_REQUEST_ON;
+    piece->region = DT_DEV_REGION_POINTWISE;
+    piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+    piece->histogram_bins = 256;
 
     d->levels[0] = p->levels[0];
     d->levels[1] = p->levels[1];
@@ -571,21 +458,12 @@ void gui_update(dt_iop_module_t *self)
 
   gui_changed(self, g->mode, 0);
 
-  dt_iop_gui_enter_critical_section(self);
-  g->auto_levels[0] = DT_LEVELS_UNINIT;
-  g->auto_levels[1] = DT_LEVELS_UNINIT;
-  g->auto_levels[2] = DT_LEVELS_UNINIT;
-  g->hash = DT_INVALID_HASH;
-  dt_iop_gui_leave_critical_section(self);
-
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
 void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
-
-  self->request_histogram |= DT_REQUEST_ON;
 
   dt_iop_levels_params_t *d = self->default_params;
 
@@ -613,13 +491,6 @@ void cleanup_global(dt_iop_module_so_t *self)
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_levels_gui_data_t *g = IOP_GUI_ALLOC(levels);
-
-  dt_iop_gui_enter_critical_section(self);
-  g->auto_levels[0] = DT_LEVELS_UNINIT;
-  g->auto_levels[1] = DT_LEVELS_UNINIT;
-  g->auto_levels[2] = DT_LEVELS_UNINIT;
-  g->hash = DT_INVALID_HASH;
-  dt_iop_gui_leave_critical_section(self);
 
   g->modes = NULL;
 

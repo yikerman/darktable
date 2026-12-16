@@ -325,7 +325,7 @@ icc_end:
       g_hash_table_iter_init(&rm_iter, piece->raster_masks);
       while(g_hash_table_iter_next(&rm_iter, &key, &value))
       {
-        const char *pagename = (char *)g_hash_table_lookup(piece->module->raster_mask.source.masks, key);
+        const char *pagename = (char *)g_hash_table_lookup(piece->module->raster_mask_names, key);
         std::string layername;
         if(pagename)
           layername = std::string(pagename);
@@ -336,7 +336,7 @@ icc_end:
         header.channels().insert(layername, Imf::Channel(pixel_type, 1, 1, true));
 
         gboolean free_mask;
-        float *raster_mask = dt_dev_get_raster_mask(piece, piece->module, GPOINTER_TO_INT(key), NULL, &free_mask);
+        float *raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
 
         if(!raster_mask)
           return 1;

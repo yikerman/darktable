@@ -20,7 +20,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/opencl.h"
 #include "common/imagebuf.h"
-#include "common/image_cache.h"
 #include "common/dng_opcode.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -297,23 +296,20 @@ void output_format(dt_iop_module_t *self,
 {
   default_output_format(self, pipe, piece, dsc);
 
-  dt_iop_rawprepare_data_t *d = piece->data;
-
+  const dt_iop_rawprepare_data_t *const d = piece->data;
   dsc->rawprepare.raw_black_level = d->rawprepare.raw_black_level;
   dsc->rawprepare.raw_white_point = d->rawprepare.raw_white_point;
-}
+  for_four_channels(k) dsc->processed_maximum[k] = 1.f;
 
-static void _adjust_xtrans_filters(dt_dev_pixelpipe_t *pipe,
-                                   const uint32_t crop_x,
-                                   const uint32_t crop_y)
-{
-  for(int i = 0; i < 6; ++i)
-  {
-    for(int j = 0; j < 6; ++j)
-    {
-      pipe->dsc.xtrans[j][i] = pipe->image.buf_dsc.xtrans[(j + crop_y) % 6][(i + crop_x) % 6];
-    }
-  }
+  const dt_iop_buffer_dsc_t *const input = &piece->dsc_in;
+  if(!input->filters) return;
+  const uint32_t x = _compute_proper_crop(piece, &piece->processed_roi_in, d->left);
+  const uint32_t y = _compute_proper_crop(piece, &piece->processed_roi_in, d->top);
+  dsc->filters = dt_rawspeed_crop_dcraw_filters(input->filters, x, y);
+  if(input->filters == 9u)
+    for(int j = 0; j < 6; j++)
+      for(int i = 0; i < 6; i++)
+        dsc->xtrans[j][i] = input->xtrans[(j + y) % 6][(i + x) % 6];
 }
 
 static int _BL(const dt_iop_roi_t *const roi_out,
@@ -338,7 +334,7 @@ void process(dt_iop_module_t *self,
 
   float *const out = (float *const)ovoid;
 
-  if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1
+  if(piece->dsc_in.filters && piece->dsc_in.channels == 1
      && piece->dsc_in.datatype == TYPE_UINT16)
   { // raw mosaic
 
@@ -370,12 +366,8 @@ void process(dt_iop_module_t *self,
         out[pout] = oval;
       }
     }
-
-    piece->pipe->dsc.filters =
-      dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    _adjust_xtrans_filters(piece->pipe, csx, csy);
   }
-  else if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1
+  else if(piece->dsc_in.filters && piece->dsc_in.channels == 1
           && piece->dsc_in.datatype == TYPE_FLOAT)
   { // raw mosaic, fp, unnormalized
 
@@ -398,10 +390,6 @@ void process(dt_iop_module_t *self,
         out[pout] = oval;
       }
     }
-
-    piece->pipe->dsc.filters =
-      dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-    _adjust_xtrans_filters(piece->pipe, csx, csy);
   }
   else
   { // pre-downsampled buffer that needs black/white scaling
@@ -429,7 +417,7 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  if(piece->pipe->dsc.filters && piece->dsc_in.channels == 1 && d->apply_gainmaps)
+  if(piece->dsc_in.filters && piece->dsc_in.channels == 1 && d->apply_gainmaps)
   {
     const uint32_t map_w = d->gainmaps[0]->map_points_h;
     const uint32_t map_h = d->gainmaps[0]->map_points_v;
@@ -484,11 +472,8 @@ void process(dt_iop_module_t *self,
                           1.0f / roi_out->scale);
   }
 
-  const gboolean color_sraw = !(dt_image_is_raw(&piece->pipe->image) ||  dt_image_is_mono_sraw(&piece->pipe->image));
-  if(color_sraw && piece->pipe->want_detail_mask)
+  if(piece == piece->pipe->detail_source)
     dt_dev_write_scharr_mask(piece, out, roi_out, FALSE);
-
-  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
 }
 
 #ifdef HAVE_OPENCL
@@ -514,7 +499,7 @@ int process_cl(dt_iop_module_t *self,
   int kernel = -1;
   gboolean gainmap_args = FALSE;
 
-  if(piece->pipe->dsc.filters
+  if(piece->dsc_in.filters
      && piece->dsc_in.channels == 1
      && piece->dsc_in.datatype == TYPE_UINT16)
   {
@@ -528,7 +513,7 @@ int process_cl(dt_iop_module_t *self,
       kernel = gd->kernel_rawprepare_1f;
     }
   }
-  else if(piece->pipe->dsc.filters
+  else if(piece->dsc_in.filters
           && piece->dsc_in.channels == 1
           && piece->dsc_in.datatype == TYPE_FLOAT)
   {
@@ -629,19 +614,8 @@ finish:
   for(int i = 0; i < 4; i++)
     dt_opencl_release_mem_object(dev_gainmap[i]);
 
-  if(err == CL_SUCCESS)
-  {
-    if(piece->pipe->dsc.filters)
-    {
-      piece->pipe->dsc.filters =
-        dt_rawspeed_crop_dcraw_filters(self->dev->image_storage.buf_dsc.filters, csx, csy);
-      _adjust_xtrans_filters(piece->pipe, csx, csy);
-    }
-    for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
-    const gboolean color_sraw = !(dt_image_is_raw(&piece->pipe->image) ||  dt_image_is_mono_sraw(&piece->pipe->image));
-    if(color_sraw && piece->pipe->want_detail_mask)
-      err = dt_dev_write_scharr_mask_cl(piece, dev_out, roi_out, FALSE);
-  }
+  if(err == CL_SUCCESS && piece == piece->pipe->detail_source)
+    err = dt_dev_write_scharr_mask_cl(piece, dev_out, roi_out, FALSE);
 
   return err;
 }
@@ -658,48 +632,6 @@ static int _image_is_normalized(const dt_image_t *const image)
 
   // else, assume normalized
   return image->buf_dsc.channels == 1 && image->buf_dsc.datatype == TYPE_FLOAT;
-}
-
-static gboolean _image_set_rawcrops(dt_iop_module_t *self,
-                                    const dt_imgid_t imgid,
-                                    const int left,
-                                    const int right,
-                                    const int top,
-                                    const int bottom)
-{
-  dt_image_t *img = &self->dev->image_storage;
-
-  const gboolean cropvalid = (left >= 0) && (right >= 0) && (top >= 0) && (bottom >= 0)
-    && (left+right < img->width / 2) && (top + bottom < img->height /2);
-
-  const gboolean testdim =
-      (img->p_width == img->width - left - right)
-   && (img->p_height == img->height - top - bottom);
-
-  if(testdim && cropvalid) return FALSE;
-
-  if(!cropvalid)
-  {
-    dt_print
-      (DT_DEBUG_ALWAYS,
-       "[rawprepare] got wrong crop parameters left=%i, right=%i, top=%i, bottom=%i for size=%ix%i\n",
-       left, right, top, bottom, img->width, img->height);
-    dt_iop_set_module_trouble_message(self,
-     _("invalid crop parameters"),
-     _("please reset to defaults, update your preset or set to something correct"),
-       "invalid crop parameters");
-  }
-  else
-    dt_iop_clear_module_trouble_message(self);
-
-  // we update p_width & height both in the image_storage for fast access within the pipeline
-  // and the database so we can access that also via dt_image_cache_get()
-  dt_image_t *image = dt_image_cache_get(imgid, 'w');
-  image->p_width = img->p_width = img->width - (cropvalid ? left + right : 0);
-  image->p_height = img->p_height = img->height - (cropvalid ? top + bottom : 0);
-  dt_image_cache_write_release(image, DT_IMAGE_CACHE_RELAXED);
-
-  return TRUE;
 }
 
 // check if image contains GainMaps of the exact type that we can apply here
@@ -725,9 +657,8 @@ static gboolean _gain_map_covers_image(const dt_dng_gain_map_t *g,
     && g->right == image->width;
 }
 
-static gboolean _check_gain_maps(dt_iop_module_t *self, dt_dng_gain_map_t **gainmaps_out)
+static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **gainmaps_out)
 {
-  const dt_image_t *const image = &(self->dev->image_storage);
   dt_dng_gain_map_t *gainmaps[4] = {0};
   const guint n_maps = g_list_length(image->dng_gain_maps);
 
@@ -802,6 +733,8 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_rawprepare_params_t *const p = (dt_iop_rawprepare_params_t *)params;
   dt_iop_rawprepare_data_t *d = piece->data;
 
+  piece->detail_roi = dt_image_is_raw(&pipe->image) || dt_image_is_mono_sraw(&pipe->image)
+    ? NULL : &piece->processed_roi_out;
   d->left = p->left;
   d->top = p->top;
   d->right = p->right;
@@ -818,7 +751,7 @@ void commit_params(dt_iop_module_t *self,
   const gboolean white_invalid = p->raw_white_point <= max_black;
   const uint16_t raw_white_point = white_invalid ? UINT16_MAX : p->raw_white_point;
 
-  if(piece->pipe->dsc.filters)
+  if(pipe->image.buf_dsc.filters)
   {
     const float white = (float)raw_white_point;
     for(int i = 0; i < 4; i++)
@@ -854,7 +787,7 @@ void commit_params(dt_iop_module_t *self,
   d->rawprepare.raw_white_point = raw_white_point;
 
   if(p->flat_field == FLAT_FIELD_EMBEDDED)
-    d->apply_gainmaps = _check_gain_maps(self, d->gainmaps);
+    d->apply_gainmaps = _check_gain_maps(&pipe->image, d->gainmaps);
   else
     d->apply_gainmaps = FALSE;
 
@@ -874,20 +807,14 @@ void commit_params(dt_iop_module_t *self,
      here instead. Following the OpcodeList2 maps, it is offered under the same
      "flat field" control. */
   d->gainmap_opcode3 = (p->flat_field == FLAT_FIELD_EMBEDDED
-                        && !piece->pipe->dsc.filters
+                        && !pipe->image.buf_dsc.filters
                         && piece->colors == 4)
     ? dt_dng_gain_map_opcode3(&piece->pipe->image)
     : NULL;
 
-  if(_image_set_rawcrops(self, pipe->image.id, d->left, d->right, d->top, d->bottom))
-    DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_UPDATE);
-
   if(!(dt_image_is_rawprepare_supported(&piece->pipe->image))
      || _image_is_normalized(&piece->pipe->image))
     piece->enabled = FALSE;
-
-  if(piece->pipe->want_detail_mask)
-    piece->process_tiling_ready = FALSE;
 
   if(white_invalid && piece->enabled)
   {
@@ -923,7 +850,7 @@ void reload_defaults(dt_iop_module_t *self)
   const dt_image_t *const image = &(self->dev->image_storage);
 
   // if there are embedded GainMaps, they should be applied by default to avoid uneven color cast
-  const gboolean has_gainmaps = _check_gain_maps(self, NULL);
+  const gboolean has_gainmaps = _check_gain_maps(image, NULL);
 
   *d = (dt_iop_rawprepare_params_t){.left = image->crop_x,
                                     .top = image->crop_y,
@@ -1004,7 +931,7 @@ void gui_update(dt_iop_module_t *self)
 
   gtk_widget_set_visible(g->black_level_separate[3], !(is_monochrome || is_sraw));
 
-  gtk_widget_set_visible(g->flat_field, _check_gain_maps(self, NULL));
+  gtk_widget_set_visible(g->flat_field, _check_gain_maps(&self->dev->image_storage, NULL));
   dt_bauhaus_combobox_set(g->flat_field, p->flat_field);
 }
 

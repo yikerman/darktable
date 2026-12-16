@@ -95,10 +95,6 @@ typedef struct dt_iop_atrous_gui_data_t
   float draw_xs[RES], draw_ys[RES];
   float draw_min_xs[RES], draw_min_ys[RES];
   float draw_max_xs[RES], draw_max_ys[RES];
-  float band_hist[MAX_NUM_SCALES];
-  float band_max;
-  float sample[MAX_NUM_SCALES];
-  int num_samples;
   gboolean in_curve;
 } dt_iop_atrous_gui_data_t;
 
@@ -109,11 +105,19 @@ typedef struct dt_iop_atrous_global_data_t
   int kernel_addbuffers;
 } dt_iop_atrous_global_data_t;
 
+typedef struct dt_iop_atrous_scales_t
+{
+  int count;
+  float position[MAX_NUM_SCALES];
+} dt_iop_atrous_scales_t;
+
 typedef struct dt_iop_atrous_data_t
 {
-  // demosaic pattern
-  int32_t octaves;
   dt_draw_curve_t *curve[atrous_none];
+  dt_iop_atrous_scales_t scales;
+  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
+  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
+  float sharp[MAX_NUM_SCALES];
 } dt_iop_atrous_data_t;
 
 
@@ -192,115 +196,63 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-static int get_samples(float *t,
-                       const dt_iop_atrous_data_t *const d,
-                       const dt_iop_roi_t *roi_in,
-                       const dt_dev_pixelpipe_iop_t *const piece)
+// a filter of radius 2 * (1 << count) must fit even on a partial tile
+static int _scale_limit(const dt_iop_roi_t *roi)
 {
-  const float scale = roi_in->scale;
-  const float supp0 =
-    MIN(2 * (2 << (MAX_NUM_SCALES - 1)) + 1,
-        MAX(piece->buf_in.height,
-            piece->buf_in.width) * 0.2f);
-  const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-  int i = 0;
-  for(; i < MAX_NUM_SCALES; i++)
-  {
-    // actual filter support on scaled buffer
-    const float supp = 2 * (2 << i) + 1;
-    // approximates this filter size on unscaled input image:
-    const float supp_in = supp * (1.0f / scale);
-    const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
-    t[i] = 1.0f - (i_in + .5f) / i0;
-    if(t[i] < 0.0f) break;
-  }
-  return i;
+  const int side = MIN(roi->width, roi->height);
+  int count = 0;
+  while(count < MAX_NUM_SCALES && (8 << count) <= side) count++;
+  return count;
 }
 
-static int get_scales(float (*thrs)[4],
-                      float (*boost)[4],
-                      float *sharp, const
-                      dt_iop_atrous_data_t *const d,
-                      const dt_iop_roi_t *roi_in,
-                      const dt_dev_pixelpipe_iop_t *const piece)
+static void _resolve_scales(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  // we want coeffs to span max 20% of the image
-  // finest is 5x5 filter
-  //
-  // 1:1 : w=20% buf_in.width                     w=5x5
-  //     : ^ ...            ....            ....  ^
-  // buf :  17x17  9x9  5x5     2*2^k+1
-  // .....
-  // . . . . .
-  // .   .   .   .   .
-  // cut off too fine ones, if image is not detailed enough (due to roi_in->scale)
-  const float scale = roi_in->scale / piece->iscale;
-  // largest desired filter on input buffer (20% of input dim)
-  const float supp0 =
-    MIN(2 * (2 << (MAX_NUM_SCALES - 1)) + 1,
-        MAX(piece->buf_in.height * piece->iscale,
-            piece->buf_in.width * piece->iscale) * 0.2f);
+  dt_iop_atrous_data_t *const d = piece->data;
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  const int limit = _scale_limit(roi);
+  d->scales = (dt_iop_atrous_scales_t){ 0 };
+  if(!limit) return;
+
+  // the finest filter is 5x5, the largest spans at most 20% of the input
+  const float scale = roi->scale / piece->iscale;
+  const float supp0 = MIN(2 * (2 << (MAX_NUM_SCALES - 1)) + 1,
+                          MAX(piece->buf_in.height * piece->iscale,
+                              piece->buf_in.width * piece->iscale) * 0.2f);
   const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-  int i = 0;
-  for(; i < MAX_NUM_SCALES; i++)
+  for(int i = 0; i < limit; i++)
   {
-    // actual filter support on scaled buffer
     const float supp = 2 * (2 << i) + 1;
-    // approximates this filter size on unscaled input image:
     const float supp_in = supp * (1.0f / scale);
     const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
-    // i_in = max_scale .. .. .. 0
     const float t = 1.0f - (i_in + .5f) / i0;
-    boost[i][3] = boost[i][0] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_L], t);
-    boost[i][1] = boost[i][2] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_c], t);
-    for(int k = 0; k < 4; k++) boost[i][k] *= boost[i][k];
-    thrs[i][0] = thrs[i][3] = powf(2.0f, -7.0f * (1.0f - t)) * 10.0f
-                              * dt_draw_curve_calc_value(d->curve[atrous_Lt], t);
-    thrs[i][1] = thrs[i][2] = powf(2.0f, -7.0f * (1.0f - t)) * 20.0f
-                              * dt_draw_curve_calc_value(d->curve[atrous_ct], t);
-    sharp[i] = 0.0025f * dt_draw_curve_calc_value(d->curve[atrous_s], t);
-    // printf("scale %d boost %f %f thrs %f %f sharpen %f\n", i, boost[i][0], boost[i][2], thrs[i][0],
-    // thrs[i][1], sharp[i]);
-    if(t < 0.0f) break;
+    if(t < 0.f) break;
+    d->scales.position[i] = t;
+    d->scales.count++;
+    d->boost[i][3] = d->boost[i][0] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_L], t);
+    d->boost[i][1] = d->boost[i][2] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_c], t);
+    for(int k = 0; k < 4; k++) d->boost[i][k] *= d->boost[i][k];
+    d->thrs[i][0] = d->thrs[i][3] = powf(2.0f, -7.0f * (1.0f - t)) * 10.0f
+                                    * dt_draw_curve_calc_value(d->curve[atrous_Lt], t);
+    d->thrs[i][1] = d->thrs[i][2] = powf(2.0f, -7.0f * (1.0f - t)) * 20.0f
+                                    * dt_draw_curve_calc_value(d->curve[atrous_ct], t);
+    d->sharp[i] = 0.0025f * dt_draw_curve_calc_value(d->curve[atrous_s], t);
   }
-  // ensure that return value max_scale is such that
-  // 2 * 2 *(1 << max_scale) <= min(width, height)
-  const int max_scale_roi =
-    (int)floorf(dt_log2f((float)MIN(roi_in->width, roi_in->height))) - 2;
-  return MIN(max_scale_roi, i);
+  if(dt_pipe_is_full(piece->pipe))
+    piece->plan.info = g_bytes_new(&d->scales, sizeof(d->scales));
 }
 
-/* just process the supplied image buffer, upstream
- * default_process_tiling() does the rest */
-static void process_wavelets(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             const void *const i,
-                             void *const o,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
+void process(dt_iop_module_t *self,
+             dt_dev_pixelpipe_iop_t *piece,
+             const void *const i,
+             void *const o,
+             const dt_iop_roi_t *const roi_in,
+             const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_atrous_data_t *d = piece->data;
-  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
-  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
-  float sharp[MAX_NUM_SCALES];
-  const int max_scale = get_scales(thrs, boost, sharp, d, roi_in, piece);
-  const int max_mult = 1u << (max_scale - 1);
-
+  const dt_iop_atrous_data_t *const d = piece->data;
+  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
   const int width = roi_out->width;
   const int height = roi_out->height;
-
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_atrous_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    g->num_samples = get_samples(g->sample, d, roi_in, piece);
-    dt_iop_gui_leave_critical_section(self);
-    // To be checked: redraw widget here?
-  }
-
-  // corner case of extremely small image. this is not really likely
-  // to happen but would lead to out of bounds memory access
-  if(width < 2 * max_mult || height < 2 * max_mult)
+  if(!max_scale)
   {
     dt_iop_image_copy_by_size(o, i, width, height, 4);
     return;
@@ -310,9 +262,9 @@ static void process_wavelets(dt_iop_module_t *self,
   float *restrict tmp = NULL;
   float *restrict tmp2 = NULL;
 
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 4, &tmp, 4, &tmp2, 0))
+  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 4, &tmp, 4, &tmp2, 0, NULL))
   {
-    dt_iop_copy_image_roi(out, i, piece->colors, roi_in, roi_out);
+    piece->process_failed = TRUE;
     return;
   }
 
@@ -327,8 +279,8 @@ static void process_wavelets(dt_iop_module_t *self,
   // it past the current scale's iteration
   for(int scale = 0; scale < max_scale; scale++)
   {
-    eaw_decompose_and_synthesize(buf2, buf1, out, scale, sharp[scale], thrs[scale],
-                                 boost[scale], width, height);
+    eaw_decompose_and_synthesize(buf2, buf1, out, scale, d->sharp[scale], d->thrs[scale],
+                                 d->boost[scale], width, height);
     if(scale == 0) buf1 = (float *)tmp2; // now switch to second
                                          // scratch for buffer
                                          // ping-pong between buf1 and
@@ -345,17 +297,6 @@ static void process_wavelets(dt_iop_module_t *self,
 
   dt_free_align(tmp);
   dt_free_align(tmp2);
-  return;
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  process_wavelets(self, piece, i, o, roi_in, roi_out);
 }
 
 #ifdef HAVE_OPENCL
@@ -372,20 +313,13 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_atrous_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
 
-  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
-  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
-  float sharp[MAX_NUM_SCALES];
-  const int max_scale = get_scales(thrs, boost, sharp, d, roi_in, piece);
+  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
 
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
+  if(!max_scale)
   {
-    dt_iop_atrous_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    g->num_samples = get_samples(g->sample, d, roi_in, piece);
-    dt_iop_gui_leave_critical_section(self);
-    // To be checked: redraw widget here?
+    const size_t size[2] = { roi_out->width, roi_out->height };
+    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, size);
   }
-
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   cl_mem dev_filter = NULL;
   cl_mem dev_tmp = NULL;
@@ -434,7 +368,7 @@ int process_cl(dt_iop_module_t *self,
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
                               CLARG(pp_in), CLARG(pp_coarse), CLARG(dev_detail),
                               CLARG(width), CLARG(height),
-                              CLARG(scale), CLARG(sharp[s]), CLARG(dev_filter));
+                              CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
     if(err != CL_SUCCESS) goto error;
 
     // now immediately run the synthesis for the current scale, accumulating the details into dev_out
@@ -443,7 +377,7 @@ int process_cl(dt_iop_module_t *self,
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_synthesize, width, height,
                               CLARG(dev_out), CLARG(pp_coarse), CLARG(dev_detail),
                               CLARG(width), CLARG(height),
-                              CLARG(thrs[scale]), CLARG(boost[scale]));
+                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
     if(err != CL_SUCCESS) goto error;
 
     // swap scratch buffers but leave as is for the final round to keep pp_coarse correct
@@ -491,19 +425,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_atrous_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
 
-  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
-  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
-  float sharp[MAX_NUM_SCALES];
-  const int max_scale = get_scales(thrs, boost, sharp, d, roi_in, piece);
-
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_atrous_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    g->num_samples = get_samples(g->sample, d, roi_in, piece);
-    dt_iop_gui_leave_critical_section(self);
-    // To be checked: redraw widget here?
-  }
+  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
   cl_mem dev_filter = NULL;
@@ -550,12 +472,12 @@ int process_cl(dt_iop_module_t *self,
       err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
                                 CLARG(dev_tmp), CLARG(dev_out),
                                 CLARG(dev_detail[s]), CLARG(width), CLARG(height),
-                                CLARG(scale), CLARG(sharp[s]), CLARG(dev_filter));
+                                CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
     else
       err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
                                 CLARG(dev_out), CLARG(dev_tmp),
                                 CLARG(dev_detail[s]), CLARG(width), CLARG(height),
-                                CLARG(scale), CLARG(sharp[s]), CLARG(dev_filter));
+                                CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
     if(err != CL_SUCCESS) goto error;
   }
 
@@ -567,14 +489,14 @@ int process_cl(dt_iop_module_t *self,
                               CLARG(dev_tmp), CLARG(dev_out),
                               CLARG(dev_detail[scale]),
                               CLARG(width), CLARG(height),
-                              CLARG(thrs[scale]), CLARG(boost[scale]));
+                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
 
     else
       err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_synthesize, width, height,
                               CLARG(dev_out), CLARG(dev_tmp),
                               CLARG(dev_detail[scale]),
                               CLARG(width), CLARG(height),
-                              CLARG(thrs[scale]), CLARG(boost[scale]));
+                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
     if(err != CL_SUCCESS) goto error;
   }
   dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
@@ -597,12 +519,8 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_atrous_data_t *d = piece->data;
-  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
-  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
-  float sharp[MAX_NUM_SCALES];
-  const int max_scale = get_scales(thrs, boost, sharp, d, roi_in, piece);
-  const int max_filter_radius = 2 * (1 << max_scale); // 2 * 2^max_scale
+  const dt_iop_atrous_data_t *const d = piece->data;
+  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
 
   tiling->factor = 4.0f;                // in + out + 2*tmp
   //  tiling->factor_cl = 5.0f; // in + out + details + 2*tmp - new flipping code
@@ -610,7 +528,7 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->maxbuf = 1.0f;
   tiling->maxbuf_cl = 1.0f;
   tiling->overhead = 0;
-  tiling->overlap = max_filter_radius;
+  tiling->overlap = 2 * (1 << max_scale);
   tiling->align = 1;
   return;
 }
@@ -675,7 +593,6 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_atrous_params_t *p = (dt_iop_atrous_params_t *)params;
   dt_iop_atrous_data_t *d = piece->data;
 
-  d->octaves = p->octaves;
   for(int ch = 0; ch < atrous_none; ch++)
     for(int k = 0; k < BANDS; k++)
     {
@@ -683,22 +600,18 @@ void commit_params(dt_iop_module_t *self,
       _apply_mix(self, ch, k, p->mix, p->x[ch][k], p->y[ch][k], &x, &y);
       dt_draw_curve_set_point(d->curve[ch], k, x, y);
     }
-  int l = 0;
-  for(int k = (int)MIN(pipe->iwidth * pipe->iscale, pipe->iheight * pipe->iscale);
-      k;
-      k >>= 1)
-    l++;
-
-  d->octaves = MIN(BANDS, l);
 }
 
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_atrous_data_t *d = malloc(sizeof(dt_iop_atrous_data_t));
+  dt_iop_atrous_data_t *const d = dt_calloc1_align_type(dt_iop_atrous_data_t);
   const dt_iop_atrous_params_t *const default_params = self->default_params;
-  piece->data = (void *)d;
+  piece->data = d;
+  piece->resolve = _resolve_scales;
+  piece->resolved = &d->scales;
+  piece->resolved_size = sizeof(d->scales);
   for(int ch = 0; ch < atrous_none; ch++)
   {
     d->curve[ch] = dt_draw_curve_new(0.0, 1.0, CATMULL_ROM);
@@ -706,13 +619,6 @@ void init_pipe(dt_iop_module_t *self,
       (void)dt_draw_curve_add_point(d->curve[ch],
                                     default_params->x[ch][k], default_params->y[ch][k]);
   }
-  int l = 0;
-  for(int k = (int)MIN(pipe->iwidth * pipe->iscale, pipe->iheight * pipe->iscale);
-      k;
-      k >>= 1)
-    l++;
-
-  d->octaves = MIN(BANDS, l);
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -722,7 +628,7 @@ void cleanup_pipe(dt_iop_module_t *self,
   dt_iop_atrous_data_t *d = piece->data;
   for(int ch = 0; ch < atrous_none; ch++)
     dt_draw_curve_destroy(d->curve[ch]);
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
@@ -1078,10 +984,7 @@ static gboolean area_draw(GtkWidget *widget,
   dt_iop_atrous_gui_data_t *g = self->gui_data;
   dt_iop_atrous_params_t p = *(dt_iop_atrous_params_t *)self->params;
 
-  dt_iop_gui_enter_critical_section(self);
   const float mix = g->in_curve ? 1.0f : p.mix;
-  const int num_samples = g->num_samples;
-  dt_iop_gui_leave_critical_section(self);
 
   for(int k = 0; k < BANDS; k++)
   {
@@ -1166,44 +1069,29 @@ static gboolean area_draw(GtkWidget *widget,
   cairo_set_line_width(cr, DT_PIXEL_APPLY_DPI(1.));
   cairo_translate(cr, 0, height);
 
-// draw frequency histogram in bg.
-#if 1
-  if(num_samples > 0)
+  dt_iop_atrous_scales_t scales;
+  if(dt_dev_pixelpipe_read_result(self, &scales, sizeof(scales)) && scales.count > 0)
   {
     cairo_save(cr);
-    for(int k = 1; k < num_samples; k += 2)
+    for(int k = 1; k < scales.count; k += 2)
     {
       cairo_set_source_rgba(cr, graph_bg.red, graph_bg.green, graph_bg.blue, .3);
-      cairo_move_to(cr, width * g->sample[k - 1], 0.0f);
-      cairo_line_to(cr, width * g->sample[k - 1], -height);
-      cairo_line_to(cr, width * g->sample[k], -height);
-      cairo_line_to(cr, width * g->sample[k], 0.0f);
+      cairo_move_to(cr, width * scales.position[k - 1], 0.0f);
+      cairo_line_to(cr, width * scales.position[k - 1], -height);
+      cairo_line_to(cr, width * scales.position[k], -height);
+      cairo_line_to(cr, width * scales.position[k], 0.0f);
       cairo_fill(cr);
     }
-    if(num_samples & 1)
+    if(scales.count & 1)
     {
-      cairo_move_to(cr, width * g->sample[num_samples - 1], 0.0f);
-      cairo_line_to(cr, width * g->sample[num_samples - 1], -height);
+      cairo_move_to(cr, width * scales.position[scales.count - 1], 0.0f);
+      cairo_line_to(cr, width * scales.position[scales.count - 1], -height);
       cairo_line_to(cr, 0.0f, -height);
       cairo_line_to(cr, 0.0f, 0.0f);
       cairo_fill(cr);
     }
     cairo_restore(cr);
   }
-  if(g->band_max > 0)
-  {
-    cairo_save(cr);
-    cairo_scale(cr, width / (BANDS - 1.0),
-                -(height - DT_PIXEL_APPLY_DPI(5)) / g->band_max);
-    cairo_set_source_rgba(cr, graph_bg.red, graph_bg.green, graph_bg.blue, .3);
-    cairo_move_to(cr, 0, 0);
-    for(int k = 0; k < BANDS; k++) cairo_line_to(cr, k, g->band_hist[k]);
-    cairo_line_to(cr, BANDS - 1.0, 0.);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-    cairo_restore(cr);
-  }
-#endif
 
   // cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
   cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
@@ -1760,8 +1648,6 @@ void gui_init(dt_iop_module_t *self)
   dt_iop_atrous_gui_data_t *g = IOP_GUI_ALLOC(atrous);
   const dt_iop_atrous_params_t *const p = self->default_params;
 
-  g->num_samples = 0;
-  g->band_max = 0;
   g->channel = g->channel2 = dt_conf_get_int("plugins/darkroom/atrous/gui_channel");
   int ch = (int)g->channel;
   g->minmax_curve = dt_draw_curve_new(0.0, 1.0, CATMULL_ROM);

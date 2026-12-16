@@ -37,53 +37,14 @@
   look for high frequency content.)  A threshold value of 0.0 means
   bypassing.
 
-  So the first important point is:
+  The planner selects one source of detail. Demosaic produces it on the
+  input grid before resampling. Rawprepare produces it after cropping.
+  The pipe retains the Scharr response on that grid so each refinement
+  can apply its own threshold and blur at a constant scale.
 
-  We make sure taking the input data for the DM right from the
-  demosaicer for normal raws or from rawprepare in case of
-  monochromes. This means some additional housekeeping for the
-  pixelpipe.
-
-  If any mask in any module selects a threshold of != 0.0 we leave a
-  flag in the pipe struct telling a) we want a DM and b) we want it
-  from either demosaic or from rawprepare.  If such a flag has not
-  been previously set we will force a pipeline reprocessing.
-
-  gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
-                                     float *const rgb,
-                                     const dt_iop_roi_t *const roi_in,
-                                     const gboolean rawmode)
-  or it's _cl equivalent write a preliminary mask holding signal-change values
-  for every pixel. These mask values are calculated as
-  a) get Y0 for every pixel
-  b) apply a scharr operator on it
-
-  This scharr mask (SM) is not scaled but only cropped to the roi
-  of the writing module (demosaic or rawprepare).  The pipe gets roi
-  copy of the writing module so we can later scale/distort the LM.
-
-  Calculating the SM is done for performance and lower mem pressure
-  reasons, so we don't have to pass full data to the module.
-
-  If a mask uses the details refinement step it takes the scharr
-  mask and calculates an intermediate mask (IM) which is still not
-  scaled but has the roi of the writing module.
-
-  For every pixel we calculate the IM value via a sigmoid function
-  with the threshold and scharr as parameters.
-
-  At last the IM is slightly blurred to avoid hard transitions, as
-  there still is no scaling we can use a constant sigma.
-  Now we have an unscaled detail mask which requires to be transformed
-  through the pipeline using
-
-  float *dt_dev_distort_detail_mask(const dt_dev_pixelpipe_t *pipe, float *src, const dt_iop_module_t *target_module)
-
-  returning a pointer to a distorted mask (DT) with same size as used
-  in the module wanting the refinement.  This DM is finally used to
-  refine the original mask.
-
-  All other refinements and parametric parameters are untouched.
+  dt_dev_distort_detail_mask() then applies exactly the transforms from
+  that grid through the consuming operation. The result is borrowed
+  until the next mask lookup.
 
   Some additional comments:
 
@@ -110,7 +71,7 @@
 #include "common/math.h"
 #include "develop/masks.h"
 
-float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
+float *dt_masks_calc_scharr_mask(const dt_iop_buffer_dsc_t *format,
                                  float *const restrict src,
                                  const int width,
                                  const int height,
@@ -128,9 +89,9 @@ float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
   }
 
   dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
-  if(pipe->dsc.temperature.enabled && rawmode)
+  if(format->temperature.enabled && rawmode)
     for(int i=0; i < 3; i++)
-      wb[i] /= pipe->dsc.temperature.coeffs[i];
+      wb[i] /= format->temperature.coeffs[i];
 
   DT_OMP_FOR_SIMD(aligned(tmp : 64))
   for(size_t idx =0; idx < msize; idx++)

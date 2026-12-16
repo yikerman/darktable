@@ -999,7 +999,7 @@ static void _fold_first_maximum(float *const restrict buffer,
 // it, so an empty intersection group never blanks the mask. Classic masks render
 // through the sequential fold below
 static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict module,
-                                     const dt_dev_pixelpipe_iop_t *const restrict piece,
+                                     dt_dev_pixelpipe_iop_t *const restrict piece,
                                      dt_masks_form_t *const form,
                                      const dt_iop_roi_t *const roi,
                                      float *const restrict buffer)
@@ -1062,7 +1062,11 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
     if(!in_place && !bufs)
     {
       bufs = dt_alloc_align_float(npixels);
-      if(!bufs) return 0;
+      if(!bufs)
+      {
+        piece->process_failed = TRUE;
+        return 0;
+      }
     }
     float *const restrict dest = in_place ? buffer : bufs;
 
@@ -1097,6 +1101,7 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
     _pixels_missing = FALSE;
     const int rendered =
       dt_masks_get_mask_roi(module, piece, sel, roi, dest, use_extent ? &extent : NULL);
+    if(piece->process_failed) break;
     if(use_extent && rendered && extent.x1 < extent.x0)
       dt_print(DT_DEBUG_ALWAYS, "[masks] %s drew without setting its extent", sel->name);
     if(!rendered)
@@ -1118,9 +1123,8 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
     // the member's own refinement, on its raw mask before inversion and
     // combining, where the classic fold below applies it too
     if(elem_refine)
-      dt_develop_blend_refine_form_mask((dt_iop_module_t *)module,
-                                        (dt_dev_pixelpipe_iop_t *)piece, dest, roi,
-                                        &m->refinement);
+      dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, dest, roi, &m->refinement);
+    if(piece->process_failed) break;
 
     const float op = m->opacity;
     // a raster element that cannot obtain a mask renders 0. Inverted, it
@@ -1162,6 +1166,7 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
   }
   dt_free_align(bufs);
 
+  if(piece->process_failed) return 0;
   if(bypassed || nb_members == 0)
   {
     // nothing contributed (bypassed, or every member hidden, disabled or
@@ -1178,9 +1183,8 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
   const gboolean group_bypassed =
     dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_group(head->formid));
   if(head->refinement.enabled == DT_MASKS_REFINE_GROUP && !group_bypassed)
-    dt_develop_blend_refine_form_mask((dt_iop_module_t *)module,
-                                      (dt_dev_pixelpipe_iop_t *)piece, buffer, roi,
-                                      &head->refinement);
+    dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, buffer, roi, &head->refinement);
+  if(piece->process_failed) return 0;
 
   // invert-output (true group invert, see DT_MASKS_STATE_OP_INVERT): applied
   // to the folded mask, after any group refinement
@@ -1199,7 +1203,7 @@ static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict modul
 }
 
 static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
-                               const dt_dev_pixelpipe_iop_t *const restrict piece,
+                               dt_dev_pixelpipe_iop_t *const restrict piece,
                                dt_masks_form_t *const form,
                                const dt_iop_roi_t *const roi,
                                float *const restrict buffer)
@@ -1227,7 +1231,11 @@ static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
   // we need to allocate a zeroed temporary buffer for intermediate
   // creation of individual shapes
   float *const restrict bufs = dt_alloc_align_float(npixels);
-  if(bufs == NULL) return 0;
+  if(!bufs)
+  {
+    piece->process_failed = TRUE;
+    return 0;
+  }
 
   // and we get all masks
   for(GList *fpts = form->points; fpts; fpts = g_list_next(fpts))
@@ -1243,6 +1251,7 @@ static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
       // was previously written into 'bufs'
       memset(bufs, 0, npixels*sizeof(float));
       const int ok = dt_masks_get_mask_roi(module, piece, sel, roi, bufs, NULL);
+      if(piece->process_failed) break;
       const float op = fpt->opacity;
       const int state = fpt->state;
 
@@ -1276,9 +1285,8 @@ static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
         // the shape's own refinement, on its raw mask before inversion and
         // combining
         if(fpt->refinement.enabled)
-          dt_develop_blend_refine_form_mask((dt_iop_module_t *)module,
-                                            (dt_dev_pixelpipe_iop_t *)piece, bufs, roi,
-                                            &fpt->refinement);
+          dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, bufs, roi, &fpt->refinement);
+        if(piece->process_failed) break;
 
         // first see if we need to invert this shape, unless it is a raster
         // element that renders 0 for want of a mask (see
@@ -1343,7 +1351,7 @@ static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
   // and we free the intermediate buffer
   dt_free_align(bufs);
 
-  return nb_ok != 0;
+  return !piece->process_failed && nb_ok != 0;
 }
 
 int dt_masks_group_render_roi(dt_iop_module_t *module,
@@ -1447,7 +1455,7 @@ static int _group_get_mask_roi_guarded(const dt_iop_module_t *const restrict mod
 {
   if(_render_depth > DT_MASKS_NESTING_MAX) return 0;
   _render_depth++;
-  const int ok = _group_get_mask_roi(module, piece, form, roi, buffer);
+  const int ok = _group_get_mask_roi(module, (dt_dev_pixelpipe_iop_t *)piece, form, roi, buffer);
   _render_depth--;
   return ok;
 }

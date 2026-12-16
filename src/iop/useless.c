@@ -235,13 +235,6 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   memcpy(piece->data, p1, self->params_size);
-
-  // there is no real need for this, but if the number of masks can be
-  // changed by the user this is the way to go.  otherwise we can have
-  // old stale masks floating around
-  g_hash_table_remove_all(self->raster_mask.source.masks);
-  g_hash_table_insert(self->raster_mask.source.masks,
-                      GINT_TO_POINTER(mask_id), g_strdup(mask_name));
 }
 
 #if 0
@@ -366,7 +359,7 @@ void process(dt_iop_module_t *self,
 
   // we create a raster mask as an example
   float *mask = NULL;
-  if(dt_iop_is_raster_mask_used(self, mask_id))
+  if(dt_iop_is_raster_mask_stored(piece, mask_id))
   {
     // Attempt to allocate all of the buffers we need.  For this
     // example, we need one buffer that is equal in dimensions to the
@@ -443,6 +436,7 @@ void init(dt_iop_module_t *self)
   // default_params can be overwritten by reload_params on a per-image
   // basis.
   dt_iop_default_init(self);
+  g_hash_table_insert(self->raster_mask_names, GINT_TO_POINTER(mask_id), g_strdup(mask_name));
 
   // Any non-default settings; for example disabling the on/off switch:
   self->hide_enable_button = TRUE;

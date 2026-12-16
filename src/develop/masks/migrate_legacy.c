@@ -806,10 +806,7 @@ static void _migrate_parametric_only(dt_iop_module_t *module,
 
 // DEVELOP_MASK_RASTER: one group holding one DT_MASKS_RASTER element,
 // referencing the same source the classic raster_mask_* fields already
-// describe. Those fields are left untouched and unused: the element carries
-// its own source, which _reconcile_raster_form_users() (imageop.c) registers
-// and masks/raster.c renders from, while dt_iop_commit_blend_params() only
-// reads the fields in classic raster mode, which a flexi mask never is.
+// describe. The pipe resolves the element directly from the form snapshot
 static void _migrate_raster(dt_iop_module_t *module,
                             const dt_develop_blend_params_t *const o,
                             dt_develop_blend_params_t *n,
@@ -1332,8 +1329,8 @@ static void _invert_root_for(dt_develop_t *dev,
 
    - the live tree, by each module's params at history_end. Export renders it
      straight after this load without popping the history (dt_dev_load_image
-     in dt_imageio_export_with_flags), with the pipe taking each module's
-     params from its items, so this is the state that has to be exact
+     in dt_imageio_export_with_flags), so the restored document needs
+     the same mask tree as the selected history position
    - every stored snapshot, by the params at the end of the span it serves
      (at history_end for the current one), which is where undoing onto it
      lands

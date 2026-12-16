@@ -108,7 +108,6 @@ static void _bench_init(void)
   g_strlcpy(B.source.op, SOURCE_OP, sizeof(B.source.op));
   B.dev.iop = g_list_append(NULL, &B.source);
 
-  B.pipe.iop = g_list_append(NULL, &B.source);
   B.pipe.iscale = 1.0f;
   B.pipe.processed_width = MASK_W;
   B.pipe.processed_height = MASK_H;
@@ -116,8 +115,11 @@ static void _bench_init(void)
   B.dev.preview_pipe = &B.pipe;
 
   B.piece.module = &B.source;
+  B.piece.iop_order = B.source.iop_order;
   B.piece.pipe = &B.pipe;
   B.piece.enabled = TRUE;
+  B.piece.plan.active = TRUE;
+  B.pipe.plan_complete = TRUE;
   B.piece.blendop_data = &B.source_bp;
   B.piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, MASK_W, MASK_H, 1.0f };
   B.piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
@@ -163,7 +165,6 @@ static void _bench_cleanup(void)
   cairo_surface_destroy(B.surface);
   g_list_free_full(B.dev.forms, (GDestroyNotify)dt_masks_free_form);
   g_list_free(B.dev.iop);
-  g_list_free(B.pipe.iop);
   g_list_free(B.pipe.nodes);
   g_hash_table_destroy(B.piece.raster_masks);
   dt_pthread_mutex_destroy(&B.pipe.busy_mutex);
@@ -262,6 +263,7 @@ static void test_a_disabled_source_draws_nothing(void **state)
 {
   _bench_init();
   B.piece.enabled = FALSE;
+  B.piece.plan.active = FALSE;
   _draw();
   _assert_untouched();
   _bench_cleanup();

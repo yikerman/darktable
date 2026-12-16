@@ -57,7 +57,7 @@ None;midi:CC24=iop/colorequal/brightness/magenta
 
 #include "bauhaus/bauhaus.h"
 #include "common/chromatic_adaptation.h"
-#include "common/darktable_ucs_22_helpers.h"
+#include "common/gamut_mapping.h"
 #include "common/darktable.h"
 #include "common/bilinear.h"
 #include "common/eigf.h"
@@ -159,22 +159,20 @@ typedef enum dt_iop_colorequal_channel_t
 
 typedef struct dt_iop_colorequal_data_t
 {
-  float *LUT_saturation;
-  float *LUT_hue;
-  float *LUT_brightness;
-  float *gamut_LUT;
-  gboolean lut_inited;
+  float LUT_saturation[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float LUT_hue[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float LUT_brightness[LUT_ELEM] DT_ALIGNED_ARRAY;
+  float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
   float white_level;
   float chroma_size;
   float chroma_feathering;
   float param_size;
   float param_feathering;
   gboolean use_filter;
-  dt_iop_order_iccprofile_info_t *work_profile;
   float hue_shift;
   float threshold;
   float max_brightness;
-  float contrast;
+  float satweights[2 * SATSIZE + 1] DT_ALIGNED_ARRAY;
 } dt_iop_colorequal_data_t;
 
 typedef struct dt_iop_colorequal_global_data_t
@@ -254,7 +252,6 @@ typedef struct dt_iop_colorequal_gui_data_t
   GtkWidget *sat_sliders[NODES];
   GtkWidget *hue_sliders[NODES];
   GtkWidget *bright_sliders[NODES];
-  int page_num;
 
   GtkNotebook *notebook;
   GtkDrawingArea *area;
@@ -276,7 +273,6 @@ typedef struct dt_iop_colorequal_gui_data_t
 
   float *gamut_LUT;
 
-  int mask_mode;
   gboolean dragging;
   gboolean on_node;
   int selected;
@@ -291,12 +287,6 @@ typedef struct dt_iop_colorequal_gui_data_t
   float cursor_pos_x;
   float cursor_pos_y;
 
-  // TRUE once a preview reprocess has been requested to (re)fill pd and
-  // no fresh data has been observed since. Prevents flooding the pipeline
-  // with redundant reprocess requests while hovering with a stale/missing
-  // buffer (see mouse_moved()/gui_focus()).
-  gboolean reprocess_pending;
-
   // Last cursor position within the graph/histogram widget, in widget
   // pixel coordinates, and whether it is currently valid. Independent of
   // cursor_pos_x/y (which track the mouse over the main image) so that
@@ -305,10 +295,7 @@ typedef struct dt_iop_colorequal_gui_data_t
   float graph_cursor_x;
   gboolean graph_cursor_valid;
 
-  // Shared preview pipe under-cursor data (buffer + freshness hash),
-  // filled by process() for the preview pipe (CPU and OpenCL paths).
-  // Enables direct reading of the UCS hue (radians) under the cursor
-  // without depending on the GTK color picker (asynchronous).
+  // UCS hue, saturation and brightness before corrections
   dt_preview_data_t pd;
 } dt_iop_colorequal_gui_data_t;
 
@@ -465,13 +452,8 @@ static inline float _conventional_hue_deg_to_ucs_rad(const float angle)
 /* We use precalculated data for the logistic weighting function for performance and stability
    and do linear interpolation at runtime. Avoids banding effects and allows a sharp transition.
 */
-static float satweights[2 * SATSIZE + 1];
-static float lastcontrast = NAN;
-static void _init_satweights(const float contrast)
+static void _init_satweights(float *const satweights, const float contrast)
 {
-  if(lastcontrast == contrast)
-    return;
-  lastcontrast = contrast;
   const double factor = -60.0 - 40.0 * (double)contrast;
   for(int i = -SATSIZE; i < SATSIZE + 1; i++)
   {
@@ -480,7 +462,7 @@ static void _init_satweights(const float contrast)
   }
 }
 
-static inline float _get_satweight(const float sat)
+static inline float _get_satweight(const float *const satweights, const float sat)
 {
   const float isat = (float)SATSIZE * (1.0f + CLAMP(sat, -1.0f, 1.0f-(1.0f/SATSIZE)));
   const float base = floorf(isat);
@@ -586,6 +568,7 @@ static void _prepare_prefilter(const size_t pixels,
 
 DT_OMP_DECLARE_SIMD(aligned(a, b, saturation, UV: 64))
 static void _apply_prefilter(const size_t npixels,
+                             const float *const restrict satweights,
                              const float sat_shift,
                              float *const restrict UV,
                              const float *const restrict saturation,
@@ -602,13 +585,14 @@ static void _apply_prefilter(const size_t npixels,
 
     // we avoid chroma blurring into achromatic areas by interpolating
     // input UV vs corrected UV
-    const float satweight = _get_satweight(saturation[k] - sat_shift);
+    const float satweight = _get_satweight(satweights, saturation[k] - sat_shift);
     UV[2 * k + 0] = mixf(uv[0], cv[0], satweight);
     UV[2 * k + 1] = mixf(uv[1], cv[1], satweight);
   }
 }
 
 static void _prefilter_chromaticity(float *const restrict UV,
+                                    const float *const restrict satweights,
                                     const float *const restrict saturation,
                                     const int width,
                                     const int height,
@@ -707,13 +691,14 @@ static void _prefilter_chromaticity(float *const restrict UV,
   }
 
   // Apply the guided filter
-  _apply_prefilter(pixels, sat_shift, UV, saturation, a, b);
+  _apply_prefilter(pixels, satweights, sat_shift, UV, saturation, a, b);
 
   dt_free_align(a);
   dt_free_align(b);
 }
 
 static void _guide_with_chromaticity(float *const restrict UV,
+                              const float *const restrict satweights,
                               float *const restrict corrections,
                               const float *const restrict saturation,
                               float *const restrict b_corrections,
@@ -918,9 +903,9 @@ static void _guide_with_chromaticity(float *const restrict UV,
     const float uv[2] = { UV[2 * k + 0], UV[2 * k + 1] };
     const float cv[2] = { a[4 * k + 0] * uv[0] + a[4 * k + 1] * uv[1] + b[2 * k + 0],
                           a[4 * k + 2] * uv[0] + a[4 * k + 3] * uv[1] + b[2 * k + 1] };
-    corrections[2 * k + 1] = 1.0f + (cv[0] - 1.0f) * _get_satweight(saturation[k] - sat_shift);
+    corrections[2 * k + 1] = 1.0f + (cv[0] - 1.0f) * _get_satweight(satweights, saturation[k] - sat_shift);
     const float gradient_weight = 1.0f - CLIP(gradients[k]);
-    b_corrections[k] = cv[1] * gradient_weight * _get_satweight(saturation[k] - bright_shift);
+    b_corrections[k] = cv[1] * gradient_weight * _get_satweight(satweights, saturation[k] - bright_shift);
   }
   dt_free_align(a);
   dt_free_align(b);
@@ -969,24 +954,23 @@ static void _prepare_process(const float roi_scale,
   *sat_sigma = MAX(0.5f, roi_scale);
   *scharr_sigma = MAX(0.5f, roi_scale);
 
-  _init_satweights(d->contrast);
 }
 
-static void _copy_HSB_cb(void *const user_data,
-                         float *const buf,
-                         const size_t npixels)
+static gboolean _record_hsb(dt_dev_pixelpipe_iop_t *piece, const float *const src,
+                            const int width, const int height)
 {
-  // pix_out[0..2] = HSB of the module input pixel: hue (radians UCS),
-  // saturation, brightness — computed in process() before any correction.
-  // npixels covers components floats per pixel (3·width·height).
-  const float *const src = (const float *)user_data;
+  const size_t npixels = (size_t)width * height;
+  float *const buf = dt_alloc_align_float(3 * npixels);
+  if(!buf) return FALSE;
   DT_OMP_FOR()
-  for(size_t k = 0; k < npixels / 3; k++)
+  for(size_t k = 0; k < npixels; k++)
   {
     buf[k * 3 + 0] = src[k * 4 + 0];
     buf[k * 3 + 1] = src[k * 4 + 1];
     buf[k * 3 + 2] = src[k * 4 + 2];
   }
+  dt_preview_data_record(piece, buf, width, height, 3);
+  return TRUE;
 }
 
 void process(dt_iop_module_t *self,
@@ -1025,16 +1009,7 @@ void process(dt_iop_module_t *self,
     return;
   }
   const dt_iop_colorequal_data_t *d = piece->data;
-  const dt_iop_colorequal_gui_data_t *g = self->gui_data;
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  int mask_mode = 0;
-  if(self->dev->gui_attached && g && fullpipe)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_mode = g->mask_mode;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  const int mask_mode = piece->plan.display;
   const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
 
   const float *const restrict in = (float*)i;
@@ -1042,8 +1017,7 @@ void process(dt_iop_module_t *self,
 
   // STEP 0: prepare the RGB <-> XYZ D65 matrices
   // see colorbalancergb.c process() for the details, it's exactly the same
-  const struct dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL) return; // no point
 
   dt_colormatrix_t input_matrix;
@@ -1083,7 +1057,7 @@ void process(dt_iop_module_t *self,
 
   // STEP 2 : smoothen UV to avoid discontinuities in hue
   if(d->use_filter && !run_fast)
-    _prefilter_chromaticity(UV, saturation, width, height, hue_sigma, d->chroma_feathering, sat_shift);
+    _prefilter_chromaticity(UV, d->satweights, saturation, width, height, hue_sigma, d->chroma_feathering, sat_shift);
 
   // STEP 3 : carry-on with conversion from LUV to HSB
   DT_OMP_FOR()
@@ -1134,16 +1108,8 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  // Cache the HSB (hue in radians, saturation, brightness) of the module
-  // *input* pixel in the preview buffer for mouse_moved/scrolled and the
-  // cursor in/out colors.  The service resizes, fills and commits the
-  // freshness hash under one GUI lock so the GUI thread can never observe
-  // a resized but not-yet-filled buffer.
-  if(g && (piece->pipe->type & DT_DEV_PIXELPIPE_PREVIEW))
-  {
-    dt_iop_colorequal_gui_data_t *gui = self->gui_data; // non-const for writing
-    dt_preview_data_store(&gui->pd, width, height, piece, _copy_HSB_cb, (void *)out);
-  }
+  if(piece->plan.readout && !_record_hsb(piece, out, width, height))
+    piece->process_failed = TRUE;
 
   if(d->use_filter && !run_fast)
   {
@@ -1152,7 +1118,7 @@ void process(dt_iop_module_t *self,
 
     // STEP 4: apply a guided filter on the corrections, guided with UV chromaticity, to ensure spatially-contiguous corrections.
     // Even if the hue is not perfectly constant this will help avoiding chroma noise.
-    _guide_with_chromaticity(UV, corrections, saturation, b_corrections, Lscharr, width, height, par_sigma, d->param_feathering, bright_shift, sat_shift);
+    _guide_with_chromaticity(UV, d->satweights, corrections, saturation, b_corrections, Lscharr, width, height, par_sigma, d->param_feathering, bright_shift, sat_shift);
   }
 
   if(mask_mode == 0)
@@ -1202,10 +1168,10 @@ void process(dt_iop_module_t *self,
           corr = SAT_EFFECT * (corrections_out[1] - 1.0f);
           break;
         case BRIGHTNESS_GRAD:
-          corr = _get_satweight(saturation[k] - bright_shift) - 0.5f;
+          corr = _get_satweight(d->satweights, saturation[k] - bright_shift) - 0.5f;
           break;
         case SATURATION_GRAD:
-          corr = _get_satweight(saturation[k] - sat_shift) - 0.5f;
+          corr = _get_satweight(d->satweights, saturation[k] - sat_shift) - 0.5f;
           break;
 
         default:  // HUE
@@ -1232,7 +1198,7 @@ void process(dt_iop_module_t *self,
       const float eps = 0.5f / (float)height;
       for(int col = 0; col < 16 * width; col++)
       {
-        const float weight = _get_satweight((float)col / scaler - (mode == SATURATION_GRAD ? sat_shift : bright_shift));
+        const float weight = _get_satweight(d->satweights, (float)col / scaler - (mode == SATURATION_GRAD ? sat_shift : bright_shift));
         if(weight > eps && weight < 1.0f - eps)
         {
           const int row = (int)((1.0f - weight) * (float)(height-1));
@@ -1572,8 +1538,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_colorequal_global_data_t *const gd = (dt_iop_colorequal_global_data_t *)self->global_data;
 
   // Get working color profile
-  const struct dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(piece->colors != 4 || work_profile == NULL)
     return DT_OPENCL_PROCESS_CL;
 
@@ -1584,16 +1549,7 @@ int process_cl(dt_iop_module_t *self,
   const int height = roi_out->height;
   const size_t bsize = (size_t) width * height * sizeof(float);
 
-  const dt_iop_colorequal_gui_data_t *g = (dt_iop_colorequal_gui_data_t *)self->gui_data;
-  const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-
-  int mask_mode = 0;
-  if(self->dev->gui_attached && g && fullpipe)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_mode = g->mask_mode;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  const int mask_mode = piece->plan.display;
   const int guiding = d->use_filter;
   const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
 
@@ -1608,11 +1564,16 @@ int process_cl(dt_iop_module_t *self,
 
   const cl_mem input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
   const cl_mem output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  const cl_mem gamut_LUT = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_LUT);
-  const cl_mem LUT_saturation = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_saturation);
-  const cl_mem LUT_hue = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_hue);
-  const cl_mem LUT_brightness = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->LUT_brightness);
-  const cl_mem weight = dt_opencl_copy_host_to_device_constant(devid, (2 * SATSIZE + 1) * sizeof(float), satweights);
+  const cl_mem gamut_LUT =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
+  const cl_mem LUT_saturation =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_saturation), (void *)d->LUT_saturation);
+  const cl_mem LUT_hue =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_hue), (void *)d->LUT_hue);
+  const cl_mem LUT_brightness =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_brightness), (void *)d->LUT_brightness);
+  const cl_mem weight =
+    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->satweights), (void *)d->satweights);
 
   const cl_mem pixout = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
   const cl_mem UV = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
@@ -1650,23 +1611,19 @@ int process_cl(dt_iop_module_t *self,
                 CLARG(width),  CLARG(height));
   if(err != CL_SUCCESS) goto error;
 
-  // On the preview pipe, read the original (uncorrected) HSB back from the
-  // GPU pixout buffer to populate the shared preview buffer for
-  // mouse_moved/scrolled.  pixout[k].xyz contains the raw HSB of the
-  // module input (same as the CPU process() path).
-  if(self->gui_data && (piece->pipe->type & DT_DEV_PIXELPIPE_PREVIEW))
+  if(piece->plan.readout)
   {
-    dt_iop_colorequal_gui_data_t *gui = (dt_iop_colorequal_gui_data_t *)self->gui_data;
-    const size_t npixels = (size_t)width * height;
-    const size_t px_sz = 4 * npixels * sizeof(float);
-    float *host_pixout = dt_alloc_align_float(4 * npixels);
-    if(host_pixout)
+    float *const hsb = dt_alloc_align_float(4 * (size_t)width * height);
+    if(!hsb)
     {
-      err = dt_opencl_read_buffer_from_device(devid, host_pixout, pixout, 0, px_sz, TRUE);
-      if(err == CL_SUCCESS)
-        dt_preview_data_store(&gui->pd, width, height, piece, _copy_HSB_cb, (void *)host_pixout);
-      dt_free_align(host_pixout);
+      err = DT_OPENCL_SYSMEM_ALLOCATION;
+      goto error;
     }
+    err = dt_opencl_read_buffer_from_device(devid, hsb, pixout, 0, 4 * bsize, TRUE);
+    if(err == CL_SUCCESS && !_record_hsb(piece, hsb, width, height))
+      err = DT_OPENCL_SYSMEM_ALLOCATION;
+    dt_free_align(hsb);
+    if(err != CL_SUCCESS) goto error;
   }
 
   if(guiding && !run_fast)
@@ -1790,18 +1747,19 @@ static inline void _periodic_RBF_interpolate(float nodes[NODES],
   }
 }
 
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_colorequal_data_t *const d = piece->data;
+  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+}
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc_aligned(sizeof(dt_iop_colorequal_data_t));
-  dt_iop_colorequal_data_t *d = piece->data;
-  d->LUT_saturation = dt_alloc_align_float(LUT_ELEM);
-  d->LUT_hue = dt_alloc_align_float(LUT_ELEM);
-  d->LUT_brightness = dt_alloc_align_float(LUT_ELEM);
-  d->gamut_LUT = dt_alloc_align_float(LUT_ELEM);
-  d->lut_inited = FALSE;
-  d->work_profile = NULL;
+  piece->data = dt_calloc1_align_type(dt_iop_colorequal_data_t);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->resolve = _resolve_gamut;
 }
 
 
@@ -1809,11 +1767,6 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_colorequal_data_t *d = piece->data;
-  dt_free_align(d->LUT_saturation);
-  dt_free_align(d->LUT_hue);
-  dt_free_align(d->LUT_brightness);
-  dt_free_align(d->gamut_LUT);
   dt_free_align(piece->data);
   piece->data = NULL;
 }
@@ -1878,7 +1831,7 @@ void commit_params(dt_iop_module_t *self,
   d->hue_shift = p->hue_shift;
   // default inflection point at a sat of 6%; allow selection up to ~60%
   d->threshold = -0.015f + 0.3f * sqrf(5.0f * p->threshold);
-  d->contrast = p->contrast;
+  _init_satweights(d->satweights, p->contrast);
   float DT_ALIGNED_ARRAY sat_values[NODES];
   float DT_ALIGNED_ARRAY hue_values[NODES];
   float DT_ALIGNED_ARRAY bright_values[NODES];
@@ -1903,30 +1856,6 @@ void commit_params(dt_iop_module_t *self,
   _periodic_RBF_interpolate(bright_values,
                             M_PI_F,
                             d->LUT_brightness, d->hue_shift, TRUE);
-
-  // Check if the RGB working profile has changed in pipe
-  // WARNING: this function is not triggered upon working profile change,
-  // so the gamut boundaries are wrong until we change some param in this module
-  struct dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-  if(work_profile == NULL)
-    return;
-  if(work_profile != d->work_profile)
-  {
-    d->lut_inited = FALSE;
-    d->work_profile = work_profile;
-  }
-
-  // find the maximum chroma allowed by the current working gamut in
-  // conjunction to hue this will be used to prevent users to mess up
-  // their images by pushing chroma out of gamut
-  if(!d->lut_inited)
-  {
-    dt_colormatrix_t input_matrix;
-    dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-    dt_UCS_22_build_gamut_LUT(input_matrix, d->gamut_LUT);
-    d->lut_inited = TRUE;
-  }
 }
 
 
@@ -2121,21 +2050,18 @@ static void _init_graph_backgrounds(dt_iop_colorequal_gui_data_t *g,
   g->gradients_cached = TRUE;
 }
 
+static void _reset_display(dt_iop_module_t *self)
+{
+  dt_iop_colorequal_gui_data_t *const g = self->gui_data;
+  dt_iop_request_operation_display(self, 0);
+  dt_bauhaus_widget_set_quad_active(g->param_size, FALSE);
+  dt_bauhaus_widget_set_quad_active(g->threshold, FALSE);
+}
+
 void reload_defaults(dt_iop_module_t *self)
 {
-  // we might be called from presets update infrastructure => there is no image
-  if(!self->dev || !dt_is_valid_imgid(self->dev->image_storage.id)) return;
-
-  dt_iop_colorequal_gui_data_t *g = self->gui_data;
-  if(g)
-  {
-    // reset masking
-    dt_bauhaus_widget_set_quad_active(g->param_size, FALSE);
-    dt_bauhaus_widget_set_quad_active(g->threshold, FALSE);
-    dt_iop_gui_enter_critical_section(self);
-    g->mask_mode = 0;
-    dt_iop_gui_leave_critical_section(self);
-  }
+  if(self->gui_data && self->dev && dt_is_valid_imgid(self->dev->image_storage.id))
+    _reset_display(self);
 }
 
 void init_presets(dt_iop_module_so_t *self)
@@ -2363,43 +2289,30 @@ static void _switch_cursors(dt_iop_module_t *self)
   }
 }
 
+static void _preview_changed(dt_iop_module_t *self)
+{
+  dt_iop_colorequal_gui_data_t *const g = self->gui_data;
+  if(!g->pd.buf)
+  {
+    g->cursor_valid = FALSE;
+    g->cursor_hue = 0.f;
+    if(dt_iop_has_focus(self)) _switch_cursors(self);
+  }
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
+}
+
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  dt_iop_colorequal_gui_data_t *g = self->gui_data;
-  if(in)
-  {
-    // Opening/focusing the module does not by itself dirty the pipe, so the
-    // shared under-cursor buffer can still be NULL/stale (gui_init() always
-    // resets it). Kick a preview-only reprocess so hovering works right
-    // away instead of only after some unrelated trigger happens to also
-    // reprocess the preview pipe.
-    if(!dt_preview_data_is_fresh(&g->pd) && !g->reprocess_pending)
-    {
-      dt_iop_gui_enter_critical_section(self);
-      g->reprocess_pending = TRUE;
-      dt_iop_gui_leave_critical_section(self);
-      dt_dev_reprocess_preview(self->dev, self->iop_order);
-    }
-    _switch_cursors(self);
-  }
-  else
+  dt_iop_colorequal_gui_data_t *const g = self->gui_data;
+  if(!in)
   {
     dt_iop_color_picker_reset(self, FALSE);
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean buttons = g->mask_mode != 0;
-    g->mask_mode = 0;
-    g->cursor_valid = FALSE; // disables Gaussian mode when module loses focus
-    g->reprocess_pending = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-
-    dt_bauhaus_widget_set_quad_active(g->param_size, FALSE);
-    dt_bauhaus_widget_set_quad_active(g->threshold, FALSE);
+    g->cursor_valid = FALSE;
+    _reset_display(self);
     dt_bauhaus_widget_set_quad_active(g->hue_shift, FALSE);
-    dt_preview_data_invalidate(&g->pd);
-    if(buttons) dt_dev_reprocess_center(self->dev, self->iop_order);
-    _switch_cursors(self);
     dt_control_queue_redraw_center();
   }
+  _switch_cursors(self);
 }
 
 #define MINJZ 0.0001f
@@ -2709,21 +2622,17 @@ static void _pipe_RGB_to_Ych(dt_iop_module_t *self,
     Ych[2] = DT_2PI_F + Ych[2];
 }
 
-/* mouse_moved — updates the hue read under the mouse cursor.
- *
- * Reads directly from the preview buffer filled by process() to get
- * the UCS hue (radians) at the point under the cursor. No dependency
- * on the GTK color picker (asynchronous and unpredictable).
- *
- * The hue stored in the preview buffer (g->pd.buf) is in UCS radians [-π ; π]
- * (from atan2f(V, U) in dt_UCS_LUV_to_JCH).
- *
- * Conversion to GUI degrees:
- *   ucs_rad = deg2rad(gui_deg + ANGLE_SHIFT)
- *   → gui_deg = rad2deg(ucs_rad) − ANGLE_SHIFT
- *
- * Returns 0 to let darktable propagate the event normally.
- */
+static const float *_cursor_hsb(dt_iop_colorequal_gui_data_t *g, const float x, const float y)
+{
+  size_t px, py;
+  if(!dt_preview_data_position(&g->pd, x, y, &px, &py)) return NULL;
+  const float *const hsb = g->pd.buf + 3 * (py * g->pd.width + px);
+  g->cursor_hue = 360.f * _get_hueval(hsb[0] / DT_2PI_F);
+  g->cursor_pos_x = x;
+  g->cursor_pos_y = y;
+  return hsb;
+}
+
 int mouse_moved(dt_iop_module_t *self,
                 const float pzx,
                 const float pzy,
@@ -2731,110 +2640,20 @@ int mouse_moved(dt_iop_module_t *self,
                 const int which,
                 const float zoom_scale)
 {
-  dt_iop_colorequal_gui_data_t *g = self->gui_data;
-  if(!g) return 0;
-
-  // Disable cursor tracking when mask editor is visible
-  dt_iop_gui_enter_critical_section(self);
-  if(in_mask_editing(self))
-  {
-    g->cursor_valid = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-    _switch_cursors(self);
-    return 0;
-  }
-
-  // Read hue (component 0 of the stored HSB) from the preview buffer
-  float hue_rad = 0.f;
-  gboolean have_hue = FALSE;
-  const float *buf    = g->pd.buf;
-  const int    bwidth  = g->pd.width;
-  const int    bheight = g->pd.height;
-  if(buf != NULL && bwidth > 0 && bheight > 0)
-  {
-    const int cx = CLAMP((int)(pzx * bwidth),  0, bwidth  - 1);
-    const int cy = CLAMP((int)(pzy * bheight), 0, bheight - 1);
-    hue_rad = buf[3 * ((size_t)cy * bwidth + cx)];
-    have_hue = TRUE;
-  }
-  const gboolean pending = g->reprocess_pending;
-  if(!have_hue)
-  {
-    g->cursor_valid = FALSE;
-     if(!pending)
-      g->reprocess_pending = TRUE;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  if(!have_hue)
-  {
-    // The buffer is missing entirely (e.g. gui_init() just reset it, or the
-    // module was never reprocessed on the preview pipe yet). Nothing else
-    // will refill it on its own — ask for a preview reprocess, debounced so
-    // we don't flood the pipeline while hovering with no data available.
-    if(!pending)
-      dt_dev_reprocess_preview(self->dev, self->iop_order);
-    _switch_cursors(self);
-    return 0;
-  }
-
-  // UCS hue in radians (may be in [-π ; π])
-  if(hue_rad < 0.f) hue_rad += DT_2PI_F;
-
-  // Convert to GUI degrees: inverse of _conventional_hue_deg_to_ucs_rad()
-  dt_iop_gui_enter_critical_section(self);
-  g->cursor_hue = hue_rad * (180.f / M_PI_F) - ANGLE_SHIFT;
-
-  // Wrap into [0 ; 360[
-  if(g->cursor_hue < 0.f)    g->cursor_hue += 360.f;
-  if(g->cursor_hue >= 360.f) g->cursor_hue -= 360.f;
-
-  // Store normalized cursor position [0..1] for gui_post_expose
-  g->cursor_pos_x = pzx;
-  g->cursor_pos_y = pzy;
-
-  // Validate buffer freshness against the cumulative pipe hash.
-  // cursor_valid is set TRUE only when the hash matches, so the GUI
-  // indicator (gui_post_expose) and the graph Gaussian mode
-  // (_area_scrolled_callback) never see stale pipeline data.
-  g->cursor_valid = dt_preview_data_is_fresh(&g->pd);
-  const gboolean cursor_valid = g->cursor_valid;
-  const gboolean reprocess_pending = g->reprocess_pending;
-  if(cursor_valid)
-    g->reprocess_pending = FALSE;
-  else if(!reprocess_pending)
-    g->reprocess_pending = TRUE;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(cursor_valid)
-  {
-    dt_control_queue_redraw_center();
-  }
-  else if(!reprocess_pending)
-  {
-    // Buffer exists but is stale (params changed since it was filled) —
-    // same debounced reprocess request as above so tracking self-heals
-    // instead of staying frozen until an unrelated trigger (e.g. scroll)
-    // happens to kick a reprocess.
-    dt_dev_reprocess_preview(self->dev, self->iop_order);
-  }
+  dt_iop_colorequal_gui_data_t *const g = self->gui_data;
+  const gboolean was_valid = g->cursor_valid;
+  g->cursor_valid = !in_mask_editing(self) && _cursor_hsb(g, pzx, pzy);
+  if(was_valid || g->cursor_valid) dt_control_queue_redraw_center();
   _switch_cursors(self);
   return 0;
 }
 
-/* mouse_leave — invalidates hue tracking when the mouse leaves the image.
- *
- * Without this, cursor_valid would remain TRUE with stale hue data,
- * and the scroll wheel would continue affecting sliders even outside the image.
- */
 int mouse_leave(dt_iop_module_t *self)
 {
   dt_iop_colorequal_gui_data_t *g = self->gui_data;
   if(!g) return 0;
 
-  dt_iop_gui_enter_critical_section(self);
   g->cursor_valid = FALSE;
-  dt_iop_gui_leave_critical_section(self);
 
   _switch_cursors(self);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
@@ -2874,6 +2693,8 @@ void gui_post_expose(dt_iop_module_t *self,
   // Hide cursor indicator when mask editor is visible
   if(in_mask_editing(self)) return;
 
+  const float *const hsb = _cursor_hsb(g, g->cursor_pos_x, g->cursor_pos_y);
+
   // Sampled display color under the cursor + contrasting line color,
   // shared with the tone equalizer's cursor via gui/draw.h.
   float bg_rgb[3];
@@ -2906,82 +2727,54 @@ void gui_post_expose(dt_iop_module_t *self,
     correction_norm = value - 1.0f;
   }
 
-  // Module input/output colors at the cursor, read from the shared
-  // preview buffer (same HSB of the module *input* pixel that mouse_moved
-  // and scrolled use, stored by process() from the pre-correction values).
-  // The "out" color replays the exact process() correction math — the three
-  // RBF LUTs from the current params combined as in STEP 4/5 of process().
   float in_color[3]  = { bg_rgb[0], bg_rgb[1], bg_rgb[2] };
   float out_color[3] = { bg_rgb[0], bg_rgb[1], bg_rgb[2] };
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->pd.buf && g->pd.width > 0 && g->pd.height > 0 && g->gamut_LUT)
+  if(hsb && g->gamut_LUT)
   {
-    const int p_cx = CLAMP((int)(g->cursor_pos_x * g->pd.width),  0, (int)g->pd.width  - 1);
-    const int p_cy = CLAMP((int)(g->cursor_pos_y * g->pd.height), 0, (int)g->pd.height - 1);
+    const float hue_in = hsb[0], sat_in = hsb[1], bright_in = hsb[2];
+    // Rebuild the three RBF LUTs from the current params, exactly as
+    // commit_params() does for the pipe data.
+    float DT_ALIGNED_ARRAY sat_values[NODES];
+    float DT_ALIGNED_ARRAY hue_values[NODES];
+    float DT_ALIGNED_ARRAY bright_values[NODES];
+    float DT_ALIGNED_ARRAY LUT_hue[LUT_ELEM];
+    float DT_ALIGNED_ARRAY LUT_sat[LUT_ELEM];
+    float DT_ALIGNED_ARRAY LUT_bright[LUT_ELEM];
 
-    // Read the 3 HSB components under one lock, like mouse_moved does.
-    float hue_in = 0.f, sat_in = 0.f, bright_in = 0.f;
-    gboolean have_hsb = FALSE;
-    const float *buf = g->pd.buf;
-    if(buf)
-    {
-      const size_t idx = (size_t)p_cy * g->pd.width + p_cx;
-      hue_in    = buf[3 * idx + 0];
-      sat_in    = buf[3 * idx + 1];
-      bright_in = buf[3 * idx + 2];
-      have_hsb = TRUE;
-    }
+    _pack_saturation(p, sat_values);
+    _periodic_RBF_interpolate(sat_values, M_PI_F, LUT_sat, p->hue_shift, TRUE);
+    _pack_hue(p, hue_values);
+    _periodic_RBF_interpolate(hue_values, 1.f / p->smoothing_hue * M_PI_F,
+                              LUT_hue, p->hue_shift, FALSE);
+    _pack_brightness(p, bright_values);
+    _periodic_RBF_interpolate(bright_values, M_PI_F, LUT_bright, p->hue_shift, TRUE);
 
-    dt_iop_gui_leave_critical_section(self);
-    if(have_hsb)
-    {
-      // Rebuild the three RBF LUTs from the current params, exactly as
-      // commit_params() does for the pipe data.
-      float DT_ALIGNED_ARRAY sat_values[NODES];
-      float DT_ALIGNED_ARRAY hue_values[NODES];
-      float DT_ALIGNED_ARRAY bright_values[NODES];
-      float DT_ALIGNED_ARRAY LUT_hue[LUT_ELEM];
-      float DT_ALIGNED_ARRAY LUT_sat[LUT_ELEM];
-      float DT_ALIGNED_ARRAY LUT_bright[LUT_ELEM];
+    // Corrections as in process() STEP 3/4 (hue is an offset, sat a gain,
+    // brightness a gain applied through b_corrections).
+    const float corr_hue  = lookup_gamut(LUT_hue, hue_in);
+    const float corr_sat  = lookup_gamut(LUT_sat, hue_in);
+    const float b_corr    = sat_in * (lookup_gamut(LUT_bright, hue_in) - 1.0f);
 
-      _pack_saturation(p, sat_values);
-      _periodic_RBF_interpolate(sat_values, M_PI_F, LUT_sat, p->hue_shift, TRUE);
-      _pack_hue(p, hue_values);
-      _periodic_RBF_interpolate(hue_values, 1.f / p->smoothing_hue * M_PI_F,
-                                LUT_hue, p->hue_shift, FALSE);
-      _pack_brightness(p, bright_values);
-      _periodic_RBF_interpolate(bright_values, M_PI_F, LUT_bright, p->hue_shift, TRUE);
+    const float hue_out    = hue_in + corr_hue;
+    const float sat_out    = MAX(0.f, sat_in * (1.f + SAT_EFFECT * (corr_sat - 1.f)));
+    const float bright_out = MAX(0.f, bright_in * (1.f + BRIGHT_EFFECT * b_corr));
 
-      // Corrections as in process() STEP 3/4 (hue is an offset, sat a gain,
-      // brightness a gain applied through b_corrections).
-      const float corr_hue  = lookup_gamut(LUT_hue, hue_in);
-      const float corr_sat  = lookup_gamut(LUT_sat, hue_in);
-      const float b_corr    = sat_in * (lookup_gamut(LUT_bright, hue_in) - 1.0f);
+    // gamut-map + convert to display RGB, same path as the module's
+    // sliders/graphs (g->white_adapted_profile may be NULL → sRGB fallback
+    // inside _build_dt_UCS_HSB_gradients).
+    dt_aligned_pixel_t RGB = { 1.f };
+    _build_dt_UCS_HSB_gradients((dt_aligned_pixel_t){ hue_in, sat_in, bright_in, 1.0f },
+                                RGB, g->white_adapted_profile, g->gamut_LUT);
+    in_color[0] = RGB[0];
+    in_color[1] = RGB[1];
+    in_color[2] = RGB[2];
 
-      const float hue_out    = hue_in + corr_hue;
-      const float sat_out    = MAX(0.f, sat_in * (1.f + SAT_EFFECT * (corr_sat - 1.f)));
-      const float bright_out = MAX(0.f, bright_in * (1.f + BRIGHT_EFFECT * b_corr));
-
-      // gamut-map + convert to display RGB, same path as the module's
-      // sliders/graphs (g->white_adapted_profile may be NULL → sRGB fallback
-      // inside _build_dt_UCS_HSB_gradients).
-      dt_aligned_pixel_t RGB = { 1.f };
-      _build_dt_UCS_HSB_gradients((dt_aligned_pixel_t){ hue_in, sat_in, bright_in, 1.0f },
-                                  RGB, g->white_adapted_profile, g->gamut_LUT);
-      in_color[0] = RGB[0];
-      in_color[1] = RGB[1];
-      in_color[2] = RGB[2];
-
-      _build_dt_UCS_HSB_gradients((dt_aligned_pixel_t){ hue_out, sat_out, bright_out, 1.0f },
-                                  RGB, g->white_adapted_profile, g->gamut_LUT);
-      out_color[0] = RGB[0];
-      out_color[1] = RGB[1];
-      out_color[2] = RGB[2];
-    }
+    _build_dt_UCS_HSB_gradients((dt_aligned_pixel_t){ hue_out, sat_out, bright_out, 1.0f },
+                                RGB, g->white_adapted_profile, g->gamut_LUT);
+    out_color[0] = RGB[0];
+    out_color[1] = RGB[1];
+    out_color[2] = RGB[2];
   }
-  else
-    dt_iop_gui_leave_critical_section(self);
 
   dt_draw_correction_cursor(cr, cx, cy, zoom_scale, correction_norm,
                             frame_color,
@@ -3177,22 +2970,6 @@ static gboolean _adjust_params_gaussian(dt_iop_module_t *self,
   return changed;
 }
 
-/* scrolled — IOP hook called by darktable when the scroll wheel is used
- * WHILE THE MOUSE IS OVER THE IMAGE in the darkroom (not over the GUI panel).
- *
- * This function — not _area_scrolled_callback — intercepts the event
- * before darktable sends it to the zoom handler.
- * Returning 1 consumes the event and BLOCKS image zoom.
- * Returning 0 lets darktable zoom normally.
- *
- * Logic:
- *   - Reads the hue directly from the cached preview buffer
- *     (not via mouse_moved, to avoid gating on pipeline hash)
- *   - If a valid hue is available under the cursor
- *     → applies Gaussian weighting to the active channel's sliders
- *     → returns 1 to block zoom
- *   - Otherwise → returns 0, normal zoom
- */
 int scrolled(dt_iop_module_t *self,
              const float x,
              const float y,
@@ -3215,40 +2992,14 @@ int scrolled(dt_iop_module_t *self,
     return 1; // consumes the event → blocks image zoom, same as the normal path
   }
 
-  // Read the hue directly from the cached preview buffer (race-safe).
-  // We do NOT call mouse_moved() here because that would gate on the
-  // pipeline hash — scroll-based adjustment should work even with
-  // slightly stale data rather than falling through to image zoom.
-  float hue_rad = 0.f;
-  gboolean have_hue = FALSE;
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->pd.buf && g->pd.width > 0 && g->pd.height > 0)
-  {
-    const int cx = CLAMP((int)(x * g->pd.width),  0, (int)g->pd.width  - 1);
-    const int cy = CLAMP((int)(y * g->pd.height), 0, (int)g->pd.height - 1);
-    have_hue = dt_preview_data_get(&g->pd, cx, cy, 0, &hue_rad);
-  }
-  if(!have_hue)
-  {
-    dt_iop_gui_leave_critical_section(self);
+  // a burst of scroll events can outpace the render. Keep the last hue
+  // only for the same point while a replacement preview is pending
+  if(!_cursor_hsb(g, x, y)
+     && !(g->cursor_valid && x == g->cursor_pos_x && y == g->cursor_pos_y
+          && !dt_preview_data_is_fresh(&g->pd)))
     return 0;
-  }
-
-  // Convert UCS hue → GUI degrees
-  if(hue_rad < 0.f) hue_rad += DT_2PI_F;
-  float hue_deg = hue_rad * (180.f / M_PI_F) - ANGLE_SHIFT;
-  if(hue_deg < 0.f)    hue_deg += 360.f;
-  if(hue_deg >= 360.f) hue_deg -= 360.f;
-  g->cursor_hue = hue_deg;
-  g->cursor_pos_x = x;
-  g->cursor_pos_y = y;
   g->cursor_valid = TRUE;
-
-  // Step: 1.0 for hue (°), 0.01 for sat/bright (%)
-  // Ctrl for fine precision (÷10)
   const float base_step = (g->channel == HUE) ? 1.0f : 0.01f;
-  dt_iop_gui_leave_critical_section(self);
   const float step = dt_modifier_is(state, GDK_CONTROL_MASK) ? base_step * 0.1f : base_step;
   // up=1 → scroll up → increase value
   const float move = up ? +step : -step;
@@ -3288,10 +3039,8 @@ static void _masking_callback_p(GtkWidget *quad, dt_iop_module_t *self)
   DT_GUARD_GUI_UPDATE();
   dt_iop_colorequal_gui_data_t *g = self->gui_data;
   dt_bauhaus_widget_set_quad_active(g->threshold, FALSE);
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_mode = (dt_bauhaus_widget_get_quad_active(quad)) ? g->channel + 1 : 0;
-  dt_iop_gui_leave_critical_section(self);
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_focus(self);
+  dt_iop_request_operation_display(self, dt_bauhaus_widget_get_quad_active(quad) ? g->channel + 1 : 0);
 }
 
 static void _masking_callback_t(GtkWidget *quad, dt_iop_module_t *self)
@@ -3299,10 +3048,15 @@ static void _masking_callback_t(GtkWidget *quad, dt_iop_module_t *self)
   DT_GUARD_GUI_UPDATE();
   dt_iop_colorequal_gui_data_t *g = self->gui_data;
   dt_bauhaus_widget_set_quad_active(g->param_size, FALSE);
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_mode = (dt_bauhaus_widget_get_quad_active(quad)) ? GRAD_SWITCH + g->channel + 1 : 0;
-  dt_iop_gui_leave_critical_section(self);
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_focus(self);
+  dt_iop_request_operation_display(self, dt_bauhaus_widget_get_quad_active(quad) ? GRAD_SWITCH + g->channel + 1 : 0);
+}
+
+static void _show_channel(dt_iop_colorequal_gui_data_t *g)
+{
+  const char name[] = { '0' + g->channel, 0 };
+  gtk_stack_set_visible_child_name(g->stack, name);
+  gtk_widget_set_visible(g->smoothing_hue, g->channel == HUE);
 }
 
 static void _channel_tabs_switch_callback(GtkNotebook *notebook,
@@ -3313,29 +3067,11 @@ static void _channel_tabs_switch_callback(GtkNotebook *notebook,
   DT_GUARD_GUI_UPDATE();
   dt_iop_colorequal_gui_data_t *g = self->gui_data;
 
-  dt_iop_gui_enter_critical_section(self);
-  // the tabs are only the color channels, so map the page straight to
-  // the active channel and redraw the graph
   g->channel = (dt_iop_colorequal_channel_t)page_num;
-  g->page_num = page_num;
-
-  const int old_mask_mode = g->mask_mode;
-  dt_iop_gui_leave_critical_section(self);
-
-  const gboolean masking_p = dt_bauhaus_widget_get_quad_active(g->param_size);
-  const gboolean masking_t = dt_bauhaus_widget_get_quad_active(g->threshold);
-  gui_update(self);
-
-  dt_bauhaus_widget_set_quad_active(g->param_size, masking_p);
-  dt_bauhaus_widget_set_quad_active(g->threshold, masking_t);
-
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_mode = masking_p ? g->channel + 1 : (masking_t ? GRAD_SWITCH + g->channel + 1 : 0);
-  const gboolean changed_mode = g->mask_mode != old_mask_mode;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(changed_mode)
-    dt_dev_reprocess_center(self->dev, self->iop_order);
+  _show_channel(g);
+  if(self->request_operation_display)
+    dt_iop_request_operation_display(self, g->channel + 1
+                                     + (self->request_operation_display > GRAD_SWITCH ? GRAD_SWITCH : 0));
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
@@ -3472,14 +3208,7 @@ static void _area_scrolled_callback(GtkEventControllerScroll *controller,
   // falling back to the last hue seen on the main image (g->cursor_hue) only
   // if the graph has not seen a motion event yet.
 
-  // If no preview buffer has been allocated yet, fall back to classic
-  // single-node adjustment.  Otherwise use Gaussian weighting — we
-  // check buffer existence rather than cursor_valid (which gates on
-  // pipe hash) so that the graph remains usable with slightly stale data.
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean no_pdbuf = g->pd.buf == NULL;
-  dt_iop_gui_leave_critical_section(self);
-  if(no_pdbuf)
+  if(!g->pd.buf)
   {
     const float base_step = (g->channel == HUE) ? 1.0f : 0.01f;
     const float step = dt_modifier_is(state, GDK_CONTROL_MASK)
@@ -3661,11 +3390,7 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   gtk_widget_set_visible(GTK_WIDGET(g->chroma_size), guiding);
   gtk_widget_set_visible(GTK_WIDGET(g->param_size), guiding);
 
-  // Only show hue smoothing where effective
-  gtk_widget_set_visible(GTK_WIDGET(g->smoothing_hue), g->channel == HUE);
-
-  if(w == g->use_filter && !guiding)
-    g->mask_mode = 0;
+  if(w == g->use_filter && !guiding) _reset_display(self);
 
   if((work_profile != g->work_profile) || (w == g->hue_shift))
     _init_sliders(self);
@@ -3707,14 +3432,8 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_toggle_set(g->use_filter, p->use_filter);
   gui_changed(self, NULL, NULL);
 
-  // reset masking
-  g->mask_mode = 0;
-  dt_bauhaus_widget_set_quad_active(g->param_size, FALSE);
-  dt_bauhaus_widget_set_quad_active(g->threshold, FALSE);
-
-  // show the slider page matching the selected channel tab
-  const char numstr[] = {'0' + g->page_num, 0};
-  gtk_stack_set_visible_child_name(g->stack, numstr);
+  _reset_display(self);
+  _show_channel(g);
 }
 
 static float _action_process_colorequal(const gpointer target,
@@ -3768,11 +3487,10 @@ void gui_init(dt_iop_module_t *self)
   g->cursor_valid = FALSE;
   g->cursor_pos_x = 0.f;
   g->cursor_pos_y = 0.f;
-  g->reprocess_pending = FALSE;
   g->graph_cursor_x = 0.f;
   g->graph_cursor_valid = FALSE;
   dt_preview_data_alloc(&g->pd, self);
-  g->pd.components = 3; // store the HSB of the module input pixel per sample
+  g->pd.changed = _preview_changed;
   for(dt_iop_colorequal_channel_t chan = 0; chan < NUM_CHANNELS; chan++)
   {
     g->b_data[chan] = NULL;
@@ -3974,7 +3692,6 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_show(gtk_notebook_get_nth_page(g->notebook, active_page));
   gtk_notebook_set_current_page(g->notebook, active_page);
   g->channel = (dt_iop_colorequal_channel_t)active_page;
-  g->page_num = active_page;
 
   self->widget = GTK_WIDGET(box);
 

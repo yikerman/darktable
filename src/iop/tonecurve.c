@@ -136,6 +136,7 @@ typedef struct dt_iop_tonecurve_gui_data_t
 
 typedef struct dt_iop_tonecurve_data_t
 {
+  const dt_iop_order_iccprofile_info_t *prophoto;
   dt_draw_curve_t *curve[3];     // curves for pipe piece and pixel processing
   int curve_nodes[3];            // number of nodes
   int curve_type[3];             // curve style (e.g. CUBIC_SPLINE)
@@ -323,16 +324,12 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const float low_approximation = d->table[0][(int)(0.01f * 0x10000ul)];
   const int preserve_colors = d->preserve_colors;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile
-    = dt_ioppr_add_profile_info_to_list(self->dev, DT_COLORSPACE_PROPHOTO_RGB, "",
-                                        INTENT_PERCEPTUAL);
-
   cl_mem dev_profile_info = NULL;
   cl_mem dev_profile_lut = NULL;
   dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
   cl_float *profile_lut_cl = NULL;
 
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid,
+  err = dt_ioppr_build_iccprofile_params_cl(d->prophoto, devid,
                                             &profile_info_cl, &profile_lut_cl,
                                             &dev_profile_info, &dev_profile_lut);
   if(err != CL_SUCCESS) goto error;
@@ -395,9 +392,6 @@ void process(dt_iop_module_t *self,
             // trouble flag has been updated
 
   const dt_iop_tonecurve_data_t *const restrict d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile
-    = dt_ioppr_add_profile_info_to_list(self->dev, DT_COLORSPACE_PROPHOTO_RGB, "",
-                                        INTENT_PERCEPTUAL);
   const float xm_L = 1.0f / d->unbounded_coeffs_L[0];
   const float xm_ar = 1.0f / d->unbounded_coeffs_ab[0];
   const float xm_al = 1.0f - 1.0f / d->unbounded_coeffs_ab[3];
@@ -485,7 +479,7 @@ void process(dt_iop_module_t *self,
       else
       {
         float ratio = 1.f;
-        const float lum = dt_rgb_norm(rgb, d->preserve_colors, work_profile);
+        const float lum = dt_rgb_norm(rgb, d->preserve_colors, d->prophoto);
         if(lum > 0.f)
         {
           const float curve_lum = (lum < xm_L)
@@ -738,10 +732,10 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_tonecurve_data_t *d = piece->data;
   dt_iop_tonecurve_params_t *p = (dt_iop_tonecurve_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
+  d->prophoto = piece->enabled
+    ? dt_ioppr_add_profile_info_to_list(self->dev, DT_COLORSPACE_PROPHOTO_RGB, "", INTENT_PERCEPTUAL)
+    : NULL;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 
   for(int ch = 0; ch < ch_max; ch++)
   {
@@ -932,8 +926,6 @@ void gui_update(dt_iop_module_t *self)
 void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
-
-  self->request_histogram |=  (DT_REQUEST_ON | DT_REQUEST_EXPANDED);
 
   dt_iop_tonecurve_params_t *d = self->default_params;
 
@@ -1552,9 +1544,9 @@ static gboolean dt_iop_tonecurve_draw(GtkWidget *widget,
       {
         dt_colorpicker_sample_t *sample = samples->data;
 
-        picker_scale(sample->lab[DT_PICK_MEAN], picker_mean);
-        picker_scale(sample->lab[DT_PICK_MIN], picker_min);
-        picker_scale(sample->lab[DT_PICK_MAX], picker_max);
+        picker_scale(sample->result.lab[DT_PICK_MEAN], picker_mean);
+        picker_scale(sample->result.lab[DT_PICK_MIN], picker_min);
+        picker_scale(sample->result.lab[DT_PICK_MAX], picker_max);
 
         // Convert abcissa to log coordinates if needed
         picker_min[ch] = to_log(picker_min[ch], g->loglogscale, ch, g->semilog, 0);

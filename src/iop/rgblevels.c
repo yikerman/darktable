@@ -24,6 +24,7 @@
 #include "common/rgb_norms.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/preview_data.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
@@ -60,8 +61,6 @@ typedef struct dt_iop_rgblevels_params_t
 
 typedef struct dt_iop_rgblevels_gui_data_t
 {
-  dt_iop_rgblevels_params_t params;
-
   GtkWidget *cmb_autoscale; // (DT_IOP_RGBLEVELS_INDEPENDENT_CHANNELS, DT_IOP_RGBLEVELS_LINKED_CHANNELS)
   GtkDrawingArea *area;
   GtkWidget *cmb_preserve_colors;
@@ -69,10 +68,8 @@ typedef struct dt_iop_rgblevels_gui_data_t
   GtkWidget *bt_auto_levels;
   GtkWidget *bt_select_region;
 
-  int call_auto_levels;                         // should we calculate levels automatically?
   int draw_selected_region;                     // are we drawing the selected region?
   float posx_from, posx_to, posy_from, posy_to; // coordinates of the area
-  dt_boundingbox_t box_cood;                    // normalized coordinates
   int button_down;                              // user pressed the mouse button?
 
   double mouse_x, mouse_y;
@@ -126,6 +123,9 @@ const char **description(dt_iop_module_t *self)
                                       _("non-linear, RGB, display-referred"));
 }
 
+static void _auto_levels(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                         int *box, int channel, dt_iop_params_t *params);
+
 static void _turn_select_region_off(dt_iop_module_t *self)
 {
   dt_iop_rgblevels_gui_data_t *g = self->gui_data;
@@ -140,42 +140,6 @@ static void _turn_selregion_picker_off(dt_iop_module_t *self)
 {
   _turn_select_region_off(self);
   dt_iop_color_picker_reset(self, TRUE);
-}
-
-static void _develop_ui_pipe_finished_callback(gpointer instance, dt_iop_module_t *self)
-{
-  dt_iop_rgblevels_params_t *p = self->params;
-  dt_iop_rgblevels_gui_data_t *g = self->gui_data;
-
-  if(g == NULL) return;
-
-  // FIXME: this doesn't seems the right place to update params and GUI ...
-  // update auto levels
-  dt_iop_gui_enter_critical_section(self);
-  if(g->call_auto_levels == 2)
-  {
-    g->call_auto_levels = -1;
-
-    dt_iop_gui_leave_critical_section(self);
-
-    memcpy(p, &g->params, sizeof(dt_iop_rgblevels_params_t));
-
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-
-    dt_iop_gui_enter_critical_section(self);
-    g->call_auto_levels = 0;
-    dt_iop_gui_leave_critical_section(self);
-
-    DT_ENTER_GUI_UPDATE();
-
-    gui_update(self);
-
-    DT_LEAVE_GUI_UPDATE();
-  }
-  else
-  {
-    dt_iop_gui_leave_critical_section(self);
-  }
 }
 
 static void _compute_lut(dt_dev_pixelpipe_iop_t *piece)
@@ -264,34 +228,16 @@ int button_released(dt_iop_module_t *self,
                     const uint32_t state,
                     const float zoom_scale)
 {
-  int handled = 0;
-  dt_iop_rgblevels_gui_data_t *g = self->gui_data;
-  if(g && g->draw_selected_region && self->enabled)
+  dt_iop_rgblevels_gui_data_t *const g = self->gui_data;
+  if(!g || !g->draw_selected_region || !self->enabled) return 0;
+
+  g->button_down = 0;
+  if(fabsf(g->posx_from - g->posx_to) > 1 && fabsf(g->posy_from - g->posy_to) > 1)
   {
-    if(fabsf(g->posx_from - g->posx_to) > 1 && fabsf(g->posy_from - g->posy_to) > 1)
-    {
-      g->box_cood[0] = g->posx_from;
-      g->box_cood[1] = g->posy_from;
-      g->box_cood[2] = g->posx_to;
-      g->box_cood[3] = g->posy_to;
-      dt_dev_distort_backtransform(darktable.develop, g->box_cood, 2);
-      g->box_cood[0] /= darktable.develop->preview_pipe->iwidth;
-      g->box_cood[1] /= darktable.develop->preview_pipe->iheight;
-      g->box_cood[2] /= darktable.develop->preview_pipe->iwidth;
-      g->box_cood[3] /= darktable.develop->preview_pipe->iheight;
-
-      g->button_down = 0;
-      g->call_auto_levels = 1;
-
-      dt_dev_reprocess_all(self->dev);
-    }
-    else
-      g->button_down = 0;
-
-    handled = 1;
+    const dt_boundingbox_t box = { g->posx_from, g->posy_from, g->posx_to, g->posy_to };
+    dt_preview_request_adjustment(self, box, g->channel, _auto_levels);
   }
-
-  return handled;
+  return 1;
 }
 
 int button_pressed(dt_iop_module_t *self,
@@ -688,15 +634,7 @@ static void _auto_levels_callback(GtkButton *button,
 
   _turn_selregion_picker_off(self);
 
-  dt_iop_gui_enter_critical_section(self);
-  if(g->call_auto_levels == 0)
-  {
-    g->box_cood[0] = g->box_cood[1] = g->box_cood[2] = g->box_cood[3] = 0.f;
-    g->call_auto_levels = 1;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_all(self->dev);
+  dt_preview_request_adjustment(self, NULL, g->channel, _auto_levels);
 }
 
 static void _select_region_toggled_callback(GtkToggleButton *togglebutton,
@@ -715,18 +653,8 @@ static void _select_region_toggled_callback(GtkToggleButton *togglebutton,
 
   dt_iop_color_picker_reset(self, TRUE);
 
-  dt_iop_gui_enter_critical_section(self);
-
-  if(gtk_toggle_button_get_active(togglebutton))
-  {
-    g->draw_selected_region = 1;
-  }
-  else
-    g->draw_selected_region = 0;
-
+  g->draw_selected_region = gtk_toggle_button_get_active(togglebutton);
   g->posx_from = g->posx_to = g->posy_from = g->posy_to = 0;
-
-  dt_iop_gui_leave_critical_section(self);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -839,12 +767,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_rgblevels_data_t *d = piece->data;
   dt_iop_rgblevels_params_t *p = (dt_iop_rgblevels_params_t *)p1;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
-
-  piece->request_histogram |= DT_REQUEST_EXPANDED;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 
   memcpy(&(d->params), p, sizeof(dt_iop_rgblevels_params_t));
 
@@ -910,8 +833,6 @@ void init(dt_iop_module_t *self)
 {
   dt_iop_default_init(self);
 
-  self->request_histogram |= (DT_REQUEST_ON | DT_REQUEST_EXPANDED);
-
   dt_iop_rgblevels_params_t *d = self->default_params;
 
   for(int c = 0; c < DT_IOP_RGBLEVELS_MAX_CHANNELS; c++)
@@ -943,10 +864,8 @@ void change_image(dt_iop_module_t *self)
   dt_iop_rgblevels_gui_data_t *g = self->gui_data;
 
   g->channel = DT_IOP_RGBLEVELS_R;
-  g->call_auto_levels = 0;
   g->draw_selected_region = 0;
   g->posx_from = g->posx_to = g->posy_from = g->posy_to = 0.f;
-  g->box_cood[0] = g->box_cood[1] = g->box_cood[2] = g->box_cood[3] = 0.f;
   g->button_down = 0;
 }
 
@@ -1093,147 +1012,46 @@ void gui_init(dt_iop_module_t *self)
   g->cmb_preserve_colors = dt_bauhaus_combobox_from_params(self, "preserve_colors");
   gtk_widget_set_tooltip_text(g->cmb_preserve_colors,
                               _("method to preserve colors when applying contrast"));
-
-  // add signal handler for preview pipe finish
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _develop_ui_pipe_finished_callback);
 }
 
-static void _get_selected_area(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               dt_iop_rgblevels_gui_data_t *g,
-                               const dt_iop_roi_t *const roi_in,
-                               int *box_out)
+static void _auto_levels(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                         int *box, int channel, dt_iop_params_t *params)
 {
-  box_out[0] = box_out[1] = box_out[2] = box_out[3] = 0;
-
-  if(g)
-  {
-    const int width = roi_in->width;
-    const int height = roi_in->height;
-    dt_boundingbox_t box_cood = { g->box_cood[0], g->box_cood[1],
-                                  g->box_cood[2], g->box_cood[3] };
-
-    box_cood[0] *= piece->pipe->iwidth;
-    box_cood[1] *= piece->pipe->iheight;
-    box_cood[2] *= piece->pipe->iwidth;
-    box_cood[3] *= piece->pipe->iheight;
-
-    dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order,
-                                  DT_DEV_TRANSFORM_DIR_BACK_INCL,
-                                  box_cood, 2);
-
-    box_cood[0] *= roi_in->scale;
-    box_cood[1] *= roi_in->scale;
-    box_cood[2] *= roi_in->scale;
-    box_cood[3] *= roi_in->scale;
-
-    box_cood[0] -= roi_in->x;
-    box_cood[1] -= roi_in->y;
-    box_cood[2] -= roi_in->x;
-    box_cood[3] -= roi_in->y;
-
-    int DT_ALIGNED_ARRAY box[4];
-
-    // re-order edges of bounding box
-    box[0] = fminf(box_cood[0], box_cood[2]);
-    box[1] = fminf(box_cood[1], box_cood[3]);
-    box[2] = fmaxf(box_cood[0], box_cood[2]);
-    box[3] = fmaxf(box_cood[1], box_cood[3]);
-
-    // do not continue if box is completely outside of roi
-    if(!(box[0] >= width || box[1] >= height || box[2] < 0 || box[3] < 0))
-    {
-      // clamp bounding box to roi
-      for(int k = 0; k < 4; k += 2) box[k] = MIN(width - 1, MAX(0, box[k]));
-      for(int k = 1; k < 4; k += 2) box[k] = MIN(height - 1, MAX(0, box[k]));
-
-      // safety check: area needs to have minimum 1 pixel width and height
-      if(!(box[2] - box[0] < 1 || box[3] - box[1] < 1))
-      {
-        box_out[0] = box[0];
-        box_out[1] = box[1];
-        box_out[2] = box[2];
-        box_out[3] = box[3];
-      }
-    }
-  }
-}
-
-static void _auto_levels(const float *const img,
-                         const int width,
-                         const int height,
-                         int *box_area,
-                         dt_iop_rgblevels_params_t *p,
-                         const int _channel,
-                         const dt_iop_order_iccprofile_info_t *const work_profile)
-{
-  int y_from, y_to, x_from, x_to;
-  const int ch = 4;
-  const int channel =
-    (p->autoscale == DT_IOP_RGBLEVELS_INDEPENDENT_CHANNELS) ? _channel : 0;
-  if(box_area[2] > box_area[0] && box_area[3] > box_area[1])
-  {
-    y_from = box_area[1];
-    y_to = box_area[3];
-    x_from = box_area[0];
-    x_to = box_area[2];
-  }
-  else
-  {
-    y_from = 0;
-    y_to = height - 1;
-    x_from = 0;
-    x_to = width - 1;
-  }
+  dt_iop_rgblevels_params_t *const p = params;
+  const dt_iop_order_iccprofile_info_t *const work_profile =
+    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const int width = piece->processed_roi_in.width;
+  const gboolean linked = p->autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS;
+  const gboolean norm = linked && p->preserve_colors != DT_RGB_NORM_NONE;
+  const int samples = linked && !norm ? 3 : 1;
+  if(linked) channel = 0;
 
   float max = -FLT_MAX;
   float min = FLT_MAX;
-
-  for(int y = y_from; y <= y_to; y++)
+  for(int y = box[1]; y <= box[3]; y++)
   {
-    const float *const in = img + ch * width * y;
-    for(int x = x_from; x <= x_to; x++)
+    const float *const in = pixels + (size_t)4 * width * y;
+    for(int x = box[0]; x <= box[2]; x++)
     {
-      const float *const pixel = in + x * ch;
-
-      if(p->autoscale == DT_IOP_RGBLEVELS_INDEPENDENT_CHANNELS
-         || p->preserve_colors == DT_RGB_NORM_NONE)
+      const float *const pixel = in + x * 4;
+      for(int c = 0; c < samples; c++)
       {
-        if(p->autoscale == DT_IOP_RGBLEVELS_INDEPENDENT_CHANNELS)
+        const float value = norm ? dt_rgb_norm(pixel, p->preserve_colors, work_profile) : pixel[channel + c];
+        if(value >= 0.f)
         {
-          if(pixel[channel] >= 0.f)
-          {
-            max = fmaxf(max, pixel[channel]);
-            min = fminf(min, pixel[channel]);
-          }
-        }
-        else
-        {
-          for(int c = 0; c < 3; c++)
-          {
-            if(pixel[c] >= 0.f)
-            {
-              max = fmaxf(max, pixel[c]);
-              min = fminf(min, pixel[c]);
-            }
-          }
-        }
-      }
-      else
-      {
-        const float lum = dt_rgb_norm(pixel, p->preserve_colors, work_profile);
-        if(lum >= 0.f)
-        {
-          max = fmaxf(max, lum);
-          min = fminf(min, lum);
+          max = fmaxf(max, value);
+          min = fminf(min, value);
         }
       }
     }
   }
 
-  p->levels[channel][0] = CLAMP(min, 0.f, 1.f);
-  p->levels[channel][2] = CLAMP(max, 0.f, 1.f);
-  p->levels[channel][1] = (p->levels[channel][2] + p->levels[channel][0]) / 2.f;
+  const float black = CLIP(min);
+  const float white = CLIP(max);
+  if(black >= white) return;
+  p->levels[channel][0] = black;
+  p->levels[channel][1] = (white + black) / 2.f;
+  p->levels[channel][2] = white;
 }
 
 void process(dt_iop_module_t *self,
@@ -1250,37 +1068,8 @@ void process(dt_iop_module_t *self,
             // trouble flag has been updated
 
   const dt_iop_rgblevels_data_t *const d = (dt_iop_rgblevels_data_t *)piece->data;
-  dt_iop_rgblevels_params_t *p = (dt_iop_rgblevels_params_t *)&d->params;
-  dt_iop_rgblevels_gui_data_t *g = self->gui_data;
   const dt_iop_order_iccprofile_info_t *const work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  // process auto levels
-  if(g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->call_auto_levels == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->call_auto_levels = -1;
-
-      dt_iop_gui_leave_critical_section(self);
-
-      memcpy(&g->params, p, sizeof(dt_iop_rgblevels_params_t));
-
-      int box[4] = { 0 };
-      _get_selected_area(self, piece, g, roi_in, box);
-      _auto_levels((const float *const)ivoid, roi_in->width, roi_in->height, box,
-                   &(g->params), g->channel, work_profile);
-
-      dt_iop_gui_enter_critical_section(self);
-      g->call_auto_levels = 2;
-      dt_iop_gui_leave_critical_section(self);
-    }
-    else
-    {
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
 
   const dt_aligned_pixel_t mult =
     { 1.f / (d->params.levels[0][2] - d->params.levels[0][0]),
@@ -1379,15 +1168,10 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_order_iccprofile_info_t *const work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
 
-  const int ch = piece->colors;
-  dt_iop_rgblevels_data_t *d = piece->data;
-  dt_iop_rgblevels_params_t *p = &d->params;
-  dt_iop_rgblevels_gui_data_t *g = self->gui_data;
-  dt_iop_rgblevels_global_data_t *gd = self->global_data;
+  dt_iop_rgblevels_data_t *const d = piece->data;
+  const dt_iop_rgblevels_global_data_t *const gd = self->global_data;
 
   cl_int err = CL_SUCCESS;
-
-  float *src_buffer = NULL;
 
   cl_mem dev_lutr = NULL;
   cl_mem dev_lutg = NULL;
@@ -1407,55 +1191,6 @@ int process_cl(dt_iop_module_t *self,
 
   const int width = roi_out->width;
   const int height = roi_out->height;
-
-  // process auto levels
-  if(g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->call_auto_levels == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->call_auto_levels = -1;
-
-      dt_iop_gui_leave_critical_section(self);
-
-      // get the image, this works only in C
-      src_buffer = dt_alloc_align_float((size_t)ch * width * height);
-      if(src_buffer == NULL)
-      {
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[rgblevels process_cl] error allocating memory for temp table 1");
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto cleanup;
-      }
-
-      err = dt_opencl_copy_image_to_host(devid, src_buffer,
-                                          dev_in, width, height, ch * sizeof(float));
-      if(err != CL_SUCCESS)
-      {
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[rgblevels process_cl] error allocating memory for temp table 2");
-        goto cleanup;
-      }
-
-      memcpy(&g->params, p, sizeof(dt_iop_rgblevels_params_t));
-
-      int box[4] = { 0 };
-      _get_selected_area(self, piece, g, roi_in, box);
-      _auto_levels(src_buffer, roi_in->width, roi_in->height, box,
-                   &(g->params), g->channel, work_profile);
-
-      dt_free_align(src_buffer);
-      src_buffer = NULL;
-
-      dt_iop_gui_enter_critical_section(self);
-      g->call_auto_levels = 2;
-      dt_iop_gui_leave_critical_section(self);
-    }
-    else
-    {
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
 
   const int autoscale = d->params.autoscale;
   const int preserve_colors = d->params.preserve_colors;
@@ -1517,7 +1252,6 @@ cleanup:
   dt_ioppr_free_iccprofile_params_cl(&profile_info_cl,
                                      &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
 
-  dt_free_align(src_buffer);
   return err;
 }
 #endif

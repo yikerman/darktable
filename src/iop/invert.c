@@ -223,12 +223,23 @@ static void colorpicker_callback(GtkColorButton *widget, dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  // only the mosaiced paths clamp inverted samples to the unit interval
+  if(dsc->filters)
+    for_four_channels(k) dsc->processed_maximum[k] = 1.f;
+}
+
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
   const dt_iop_invert_data_t *const d = piece->data;
 
-  const float *const m = piece->pipe->dsc.processed_maximum;
+  const float *const m = piece->dsc_in.processed_maximum;
 
   const dt_aligned_pixel_t film_rgb_f
       = { d->color[0] * m[0], d->color[1] * m[1], d->color[2] * m[2], d->color[3] * m[3] };
@@ -238,8 +249,8 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   // do nothing
   //   }
 
-  const uint32_t filters = piece->pipe->dsc.filters;
-  const uint8_t(*const xtrans)[6] = (const uint8_t(*const)[6])piece->pipe->dsc.xtrans;
+  const uint32_t filters = piece->dsc_in.filters;
+  const uint8_t(*const xtrans)[6] = piece->dsc_in.xtrans;
 
   const float *const in = (const float *const)ivoid;
   float *const out = (float *const)ovoid;
@@ -290,9 +301,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
         out[p+i] = CLAMP(film_rgb_f[FCxtrans(j, i, roi_out, xtrans)] - in[p+i], 0.0f, 1.0f);
 
     }
-
-    for(int k = 0; k < 4; k++)
-      piece->pipe->dsc.processed_maximum[k] = 1.0f;
   }
   else if(filters)
   { // bayer float mosaiced
@@ -330,9 +338,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       for(; i < roi_out->width; i++)
         out[p+i] = CLAMP(film_rgb_f[FC(j + y, i + x, filters)] - in[p+i], 0.0f, 1.0f);
     }
-
-    for(int k = 0; k < 4; k++)
-      piece->pipe->dsc.processed_maximum[k] = 1.0f;
   }
   else
   { // non-mosaiced
@@ -361,7 +366,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   dt_iop_invert_global_data_t *gd = self->global_data;
 
   const int devid = piece->pipe->devid;
-  const uint32_t filters = piece->pipe->dsc.filters;
+  const uint32_t filters = piece->dsc_in.filters;
   cl_mem dev_color = NULL;
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
   int kernel = -1;
@@ -372,7 +377,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   {
     kernel = gd->kernel_invert_1f;
 
-    const float *const m = piece->pipe->dsc.processed_maximum;
+    const float *const m = piece->dsc_in.processed_maximum;
     for(int c = 0; c < 4; c++) film_rgb_f[c] *= m[c];
   }
   else
@@ -392,7 +397,6 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
 
 finish:
   dt_opencl_release_mem_object(dev_color);
-  for(int k = 0; k < 4; k++) piece->pipe->dsc.processed_maximum[k] = 1.0f;
   return err;
 }
 #endif
@@ -460,7 +464,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   if(pipe->image.buf_dsc.filters == 9u) piece->process_cl_ready = FALSE;
 
   // 4Bayer images not implemented in OpenCL yet
-  if(self->dev->image_storage.flags & DT_IMAGE_4BAYER) piece->process_cl_ready = FALSE;
+  if(pipe->image.flags & DT_IMAGE_4BAYER) piece->process_cl_ready = FALSE;
 
   if(self->hide_enable_button) piece->enabled = FALSE;
 }

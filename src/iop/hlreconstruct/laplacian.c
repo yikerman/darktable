@@ -596,16 +596,13 @@ static void process_laplacian_bayer(dt_iop_module_t *self,
                                     const dt_iop_roi_t *const roi_out,
                                     const dt_aligned_pixel_t clips)
 {
-  dt_iop_highlights_data_t *data = piece->data;
+  const dt_iop_highlights_data_t *const state = piece->data;
+  const dt_iop_highlights_params_t *const data = &state->params;
 
   const uint32_t filters = piece->filters;
   dt_aligned_pixel_t wb = { 1.f, 1.f, 1.f, 1.f };
-  if(piece->pipe->dsc.temperature.coeffs[0] != 0.f)
-  {
-    wb[0] = piece->pipe->dsc.temperature.coeffs[0];
-    wb[1] = piece->pipe->dsc.temperature.coeffs[1];
-    wb[2] = piece->pipe->dsc.temperature.coeffs[2];
-  }
+  if(piece->dsc_in.temperature.coeffs[0] != 0.f)
+    for_three_channels(c) wb[c] = piece->dsc_in.temperature.coeffs[c];
 
   const size_t height = roi_in->height;
   const size_t width = roi_in->width;
@@ -797,7 +794,8 @@ static cl_int process_laplacian_bayer_cl(dt_iop_module_t *self,
                                          const dt_iop_roi_t *const roi_out,
                                          const dt_aligned_pixel_t clips)
 {
-  dt_iop_highlights_data_t *data = piece->data;
+  const dt_iop_highlights_data_t *const state = piece->data;
+  const dt_iop_highlights_params_t *const data = &state->params;
   dt_iop_highlights_global_data_t *gd = self->global_data;
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -812,12 +810,8 @@ static cl_int process_laplacian_bayer_cl(dt_iop_module_t *self,
   const uint32_t filters = piece->filters;
 
   dt_aligned_pixel_t wb = { 1.f, 1.f, 1.f, 1.f };
-  if(piece->pipe->dsc.temperature.coeffs[0] != 0.f)
-  {
-    wb[0] = piece->pipe->dsc.temperature.coeffs[0];
-    wb[1] = piece->pipe->dsc.temperature.coeffs[1];
-    wb[2] = piece->pipe->dsc.temperature.coeffs[2];
-  }
+  if(piece->dsc_in.temperature.coeffs[0] != 0.f)
+    for_three_channels(c) wb[c] = piece->dsc_in.temperature.coeffs[c];
 
   const float scale = fmaxf(DS_FACTOR * piece->iscale / (roi_in->scale), 1.f);
   const float final_radius = (float)((int)(1 << data->scales)) / scale;

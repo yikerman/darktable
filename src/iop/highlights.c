@@ -128,15 +128,15 @@ typedef struct dt_iop_highlights_gui_data_t
   GtkWidget *combine;
   GtkWidget *recovery;
   GtkWidget *strength;
-  dt_highlights_mask_t hlr_mask_mode;
-  dt_aligned_pixel_t oppchroma;
-  gboolean oppclipped;
-  dt_hash_t opphash;
-  gboolean oppresult;
-  gboolean opprequest;
+  gboolean check_clipping;
 } dt_iop_highlights_gui_data_t;
 
-typedef dt_iop_highlights_params_t dt_iop_highlights_data_t;
+typedef struct dt_iop_highlights_data_t
+{
+  dt_iop_highlights_params_t params;
+  dt_aligned_pixel_t chroma;
+  gboolean clipped;
+} dt_iop_highlights_data_t;
 
 typedef struct dt_iop_highlights_global_data_t
 {
@@ -155,8 +155,6 @@ typedef struct dt_iop_highlights_global_data_t
   int kernel_highlights_dilatemask;
   int kernel_highlights_initmask_linear;
   int kernel_highlights_opposed_linear;
-  int kernel_highlights_chroma_sums;
-  int kernel_highlights_chroma_sums_linear;
 
   int kernel_highlights_false_color;
 
@@ -198,6 +196,25 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   // This module might possible work in RAW or RGB (e.g. for TIFF files) color space
   // depending on the input but will not change it.
   return (pipe && !dt_image_is_raw(&pipe->image)) ? IOP_CS_RGB : IOP_CS_RAW;
+}
+
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_mode_t mode = data->params.mode;
+  if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED) return;
+
+  // opposed, segmentation and guided laplacians preserve scene-referred levels
+  if(mode == DT_IOP_HIGHLIGHTS_CLIP
+     || (dsc->filters && (mode == DT_IOP_HIGHLIGHTS_LCH || mode == DT_IOP_HIGHLIGHTS_INPAINT)))
+  {
+    const float level = dsc->filters ? max3f(dsc->processed_maximum) : min3f(dsc->processed_maximum);
+    for_three_channels(c) dsc->processed_maximum[c] = fmaxf(1.f, level);
+  }
 }
 
 int legacy_params(dt_iop_module_t *self,
@@ -364,7 +381,7 @@ void distort_mask(dt_iop_module_t *self,
   if(roi_out->scale != roi_in->scale)
   {
     const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    dt_interpolation_resample_roi_mask(itor, out, roi_out, in, roi_in);
+    dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
   }
   else
     dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
@@ -391,31 +408,10 @@ void modify_roi_in(dt_iop_module_t *self,
 {
   *roi_in = *roi_out;
 
-  dt_iop_highlights_data_t *d = piece->data;
-  const gboolean use_opposing = (d->mode == DT_IOP_HIGHLIGHTS_OPPOSED) || (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS);
-
-  // Whenever we use opposed we have to setup the desired roi_in area
-  if(!use_opposing)
-    return;
-
-  roi_in->scale = 1.0f;
-  if(piece->pipe->dsc.filters == 0)
-  {
-    // For linear raws we will use an internal downscaler as we normally do in demosaic
-    roi_in->x /= roi_out->scale;
-    roi_in->y /= roi_out->scale;
-    roi_in->width /= roi_out->scale;
-    roi_in->height /= roi_out->scale;
-  }
-  else
-  {
-    // We require the correct (full-image-data) expansion with a defined scale for all pixelpipes for proper
-    // aligning and scaling in the demosaicer
-    roi_in->x = 0;
-    roi_in->y = 0;
-    roi_in->width = piece->buf_in.width;
-    roi_in->height = piece->buf_in.height;
-  }
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_params_t *const d = &data->params;
+  if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+    *roi_in = (dt_iop_roi_t){ .width = piece->buf_in.width, .height = piece->buf_in.height, .scale = 1.f };
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -424,8 +420,9 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_highlights_data_t *d = piece->data;
-  const uint32_t filters = piece->pipe->dsc.filters;
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_params_t *const d = &data->params;
+  const uint32_t filters = piece->dsc_in.filters;
 
   const gboolean is_bayer = filters && (filters != 9u);
   const gboolean is_xtrans = filters && (filters == 9u);
@@ -440,7 +437,7 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->overlap = 0;
 
   dt_develop_blend_params_t *const bldata = piece->blendop_data;
-  if(bldata && dt_iop_is_raster_mask_used(self, BLEND_RASTER_ID))
+  if(bldata && dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
   {
     tiling->factor += 0.5f;
     tiling->factor_cl += 0.5f;
@@ -480,8 +477,10 @@ void tiling_callback(dt_iop_module_t *self,
 
   if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED)
   {
-    tiling->factor += 0.5f; // enough for in&output buffers plus masks
-    tiling->factor_cl += 0.5f; // enough for in&output buffers plus masks
+    // linear raws need a reconstructed image before downsampling
+    const float extra = roi_out->scale == roi_in->scale ? 0.5f : 1.5f;
+    tiling->factor += extra;
+    tiling->factor_cl += extra;
     return;
   }
 
@@ -508,9 +507,9 @@ static float *_provide_raster_mask(const dt_iop_roi_t *const roi_in,
   }
 
   const uint32_t filters = piece->filters;
-  const float clips[4] = { clip * piece->pipe->dsc.processed_maximum[0],
-                           clip * piece->pipe->dsc.processed_maximum[1],
-                           clip * piece->pipe->dsc.processed_maximum[2], clip };
+  // a mosaic retains the per-photosite thresholds for its clipping mask
+  const float *const levels = filters ? piece->dsc_in.processed_maximum : piece->plan.format.processed_maximum;
+  const float clips[4] = { clip * levels[0], clip * levels[1], clip * levels[2], clip };
 
   if(filters == 0)  // sraw
   {
@@ -562,8 +561,8 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_out)
 {
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  dt_iop_highlights_data_t *d = piece->data;
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_params_t *const d = &data->params;
   dt_iop_highlights_global_data_t *gd = self->global_data;
 
   const uint32_t filters = piece->filters;
@@ -571,70 +570,66 @@ int process_cl(dt_iop_module_t *self,
 
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
-    if(!filters)
-      return dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_in, roi_out, roi_in);
+    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
+      return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
     else
     {
-      const size_t iorigin[2] = { roi_out->x, roi_out->y };
+      const size_t iorigin[2] = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
       const size_t region[2] = { roi_out->width, roi_out->height };
       return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
     }
   }
 
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
-  const dt_iop_highlights_mode_t dmode =  d->mode;
+  const dt_iop_highlights_mode_t dmode = d->mode;
   const float clipper = d->clip * highlights_clip_magics[dmode];
 
-  gboolean announce = dt_iop_is_raster_mask_used(self, BLEND_RASTER_ID);
+  gboolean announce = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   cl_mem dev_xtrans = NULL;
   cl_mem dev_tmp = NULL;
 
-  if(self->dev->gui_attached && g && fullpipe)
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
   {
-    dt_iop_gui_enter_critical_section(self);
-    const dt_highlights_mask_t g_hlr_mask_mode = g->hlr_mask_mode;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(g_hlr_mask_mode != DT_HIGHLIGHTS_MASK_OFF)
+    pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
     {
-      pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-      if(g_hlr_mask_mode == DT_HIGHLIGHTS_MASK_CLIPPED)
-      {
-        const float *c = pipe->dsc.temperature.coeffs;
-        float clips[4] = { clipper * (c[RED]   <= 0.0f ? 1.0f : c[RED]),
-                           clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]),
-                           clipper * (c[BLUE]  <= 0.0f ? 1.0f : c[BLUE]),
-                           clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]) };
+      const float *c = piece->dsc_in.temperature.coeffs;
+      float clips[4] = { clipper * (c[RED]   <= 0.0f ? 1.0f : c[RED]),
+                         clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]),
+                         clipper * (c[BLUE]  <= 0.0f ? 1.0f : c[BLUE]),
+                         clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]) };
 
-        dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-        if(!dev_xtrans) goto finish;
+      dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
+      if(!dev_xtrans) goto finish;
 
-        const int dy = roi_out->y - roi_in->y;
-        const int dx = roi_out->x - roi_in->x;
+      const int dy = roi_out->y - roi_in->y;
+      const int dx = roi_out->x - roi_in->x;
 
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_false_color, roi_out->width, roi_out->height,
-          CLARG(dev_in), CLARG(dev_out),
-          CLARG(roi_out->width), CLARG(roi_out->height),
-          CLARG(roi_in->width), CLARG(roi_in->height),
-          CLARG(dx), CLARG(dy),
-          CLARG(filters), CLARG(dev_xtrans),
-          CLARG(clips));
-        announce = FALSE;
-        goto finish;
-      }
+      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_false_color, roi_out->width, roi_out->height,
+        CLARG(dev_in), CLARG(dev_out),
+        CLARG(roi_out->width), CLARG(roi_out->height),
+        CLARG(roi_in->width), CLARG(roi_in->height),
+        CLARG(dx), CLARG(dy),
+        CLARG(filters), CLARG(dev_xtrans),
+        CLARG(clips));
+      announce = FALSE;
+      goto finish;
     }
   }
 
   if(!filters && dmode == DT_IOP_HIGHLIGHTS_OPPOSED)
   {
-    // linear raws, as process(): opposed on roi_in, then scaled to roi_out
-    dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
-    if(!dev_tmp) goto finish;
-    err = _process_linear_opposed_cl(self, piece, dev_in, dev_tmp, roi_in);
-    if(err == CL_SUCCESS)
-      err = dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_tmp, roi_out, roi_in);
+    const gboolean scale = roi_in->scale != roi_out->scale;
+    if(scale)
+    {
+      dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
+      if(!dev_tmp) goto finish;
+    }
+    err = _process_opposed_cl(piece, dev_in, scale ? dev_tmp : dev_out, roi_in,
+                              scale ? roi_in : roi_out, clipper);
+    if(err == CL_SUCCESS && scale)
+      err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_tmp, roi_out, roi_in);
   }
   else if(!filters)
   {
@@ -645,7 +640,7 @@ int process_cl(dt_iop_module_t *self,
   }
   else if(dmode == DT_IOP_HIGHLIGHTS_OPPOSED)
   {
-    err = process_opposed_cl(self, piece, dev_in, dev_out, roi_in, roi_out);
+    err = _process_opposed_cl(piece, dev_in, dev_out, roi_in, roi_out, clipper);
   }
   else if(dmode == DT_IOP_HIGHLIGHTS_LCH && filters != 9u)
   {
@@ -686,16 +681,16 @@ int process_cl(dt_iop_module_t *self,
   }
   else if(dmode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
   {
-    const dt_aligned_pixel_t clips = { clipper * pipe->dsc.processed_maximum[0],
-                                       clipper * pipe->dsc.processed_maximum[1],
-                                       clipper * pipe->dsc.processed_maximum[2], 1.0f };
+    const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
+                                       clipper * piece->dsc_in.processed_maximum[1],
+                                       clipper * piece->dsc_in.processed_maximum[2], 1.0f };
     err = process_laplacian_bayer_cl(self, piece, dev_in, dev_out, roi_in, roi_out, clips);
   }
   else // (dmode == DT_IOP_HIGHLIGHTS_CLIP)
   {
     dt_aligned_pixel_t clips = { clipper, clipper, clipper, clipper};
     const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &pipe->dsc))
+    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
     {
       clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
       clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
@@ -716,6 +711,8 @@ int process_cl(dt_iop_module_t *self,
       CLARG(filters), CLARG(dev_xtrans));
   }
   if(err != CL_SUCCESS) goto finish;
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
 
   float *mask = NULL;
   if(announce)
@@ -725,21 +722,12 @@ int process_cl(dt_iop_module_t *self,
     if(cpdata)
     {
       if(dt_opencl_copy_image_to_host(devid, cpdata, dev_out, roi_out->width, roi_out->height, ch * sizeof(float)) == CL_SUCCESS)
-        mask = _provide_raster_mask(roi_in, roi_out, cpdata, d->clip, piece);
+        mask = _provide_raster_mask(roi_in, roi_out, cpdata, clipper, piece);
       dt_free_align(cpdata);
     }
   }
   if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else      dt_iop_piece_clear_raster(piece, NULL);
-
-  // update processed maximum
-  if((err == CL_SUCCESS) && (d->mode != DT_IOP_HIGHLIGHTS_LAPLACIAN) && (d->mode != DT_IOP_HIGHLIGHTS_OPPOSED))
-  {
-    // The guided laplacian and opposed are the modes that keeps signal scene-referred and don't clip highlights to 1
-    // For the other modes, we need to notify the pipeline that white point has changed
-    const float m = dt_iop_get_processed_maximum(piece);
-    for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-  }
 
   finish:
   if(err != CL_SUCCESS) dt_iop_piece_clear_raster(piece, NULL);
@@ -776,7 +764,7 @@ static void process_clip(dt_iop_module_t *self,
     dt_aligned_pixel_t clips = { clip, clip, clip, clip};
     dt_dev_pixelpipe_t *pipe = piece->pipe;
     const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &pipe->dsc))
+    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
     {
       clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
       clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
@@ -808,7 +796,7 @@ static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
                               void *const ovoid,
                               const dt_iop_roi_t *const roi_in,
                               const dt_iop_roi_t *const roi_out,
-                              dt_iop_highlights_data_t *d)
+                              const dt_iop_highlights_params_t *d)
 {
   const uint8_t(*const xtrans)[6] = piece->xtrans;
   const uint32_t filters = piece->filters;
@@ -816,7 +804,7 @@ static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
   float *const out = (float *const)ovoid;
 
   const float mclip = d->clip * highlights_clip_magics[d->mode];
-  const float *cf = piece->pipe->dsc.temperature.coeffs;
+  const float *cf = piece->dsc_in.temperature.coeffs;
   const float clips[4] = { mclip * (cf[RED]   <= 0.0f ? 1.0f : cf[RED]),
                            mclip * (cf[GREEN] <= 0.0f ? 1.0f : cf[GREEN]),
                            mclip * (cf[BLUE]  <= 0.0f ? 1.0f : cf[BLUE]),
@@ -824,14 +812,17 @@ static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
 
   if(filters == 0)
   {
-    const size_t npixels = roi_out->width * (size_t)roi_out->height;
+    const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
     DT_OMP_FOR()
-    for(size_t k = 0; k < 4*npixels; k += 4)
-    {
-      for_each_channel(c)
-        out[k+c] = (in[k+c] < clips[c]) ? 0.2f * in[k+c] : 1.0f;
-      out[k+3] = 0.0f;
-    }
+    for(int y = 0; y < window.height; y++)
+      for(int x = 0; x < window.width; x++)
+      {
+        const size_t src = 4 * ((size_t)(y + window.y) * roi_in->width + x + window.x);
+        const size_t dst = 4 * ((size_t)y * window.width + x);
+        for_three_channels(c)
+          out[dst+c] = (in[src+c] < clips[c]) ? 0.2f * in[src+c] : 1.0f;
+        out[dst+3] = 0.0f;
+      }
   }
   else
   {
@@ -867,62 +858,50 @@ void process(dt_iop_module_t *self,
 {
   dt_dev_pixelpipe_t *pipe = piece->pipe;
   const uint32_t filters = piece->filters;
-  dt_iop_highlights_data_t *d = piece->data;
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_params_t *const d = &data->params;
 
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
-    if(!filters)
-      dt_iop_clip_and_zoom_roi((float *)ovoid, (float *)ivoid, roi_out, roi_in);
+    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
+      dt_iop_clip_and_zoom(ovoid, ivoid, roi_out, roi_in, FALSE);
     else
-      dt_iop_copy_image_roi((float *)ovoid, (float *)ivoid, 1, roi_in, roi_out);
+      dt_iop_copy_image_roi(ovoid, ivoid, filters ? 1 : 4, roi_in, roi_out);
     return;
   }
 
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
   const gboolean fastmode = dt_pipe_is_fast(pipe);
   const dt_iop_highlights_mode_t dmode = fastmode && (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
                                         ? DT_IOP_HIGHLIGHTS_OPPOSED
                                         : d->mode;
-  const gboolean scaled = filters == 0 && dmode != DT_IOP_HIGHLIGHTS_CLIP;
+  const gboolean scaled = !filters && roi_out->scale != roi_in->scale;
 
   float *out = scaled ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4) : NULL;
-  const gboolean announce = dt_iop_is_raster_mask_used(self, BLEND_RASTER_ID);
+  const gboolean announce = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
 
   if(!out && scaled)
   {
-    dt_iop_clip_and_zoom_roi((float *)ovoid, (float *)ivoid, roi_out, roi_in);
-    dt_print_pipe(DT_DEBUG_ALWAYS,
-          "bypass highlights", pipe, self, DT_DEVICE_CPU, roi_in, roi_out,
-          "can't allocate temp buffer");
+    piece->process_failed = TRUE;
     dt_iop_piece_clear_raster(piece, NULL);
     return;
   }
 
-  dt_highlights_mask_t g_hlr_mask_mode = DT_HIGHLIGHTS_MASK_OFF;
-  if(self->dev->gui_attached && g && fullpipe)
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
   {
-    dt_iop_gui_enter_critical_section(self);
-    g_hlr_mask_mode = g->hlr_mask_mode;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(g_hlr_mask_mode != DT_HIGHLIGHTS_MASK_OFF)
+    pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
     {
-      pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-      if(g_hlr_mask_mode == DT_HIGHLIGHTS_MASK_CLIPPED)
+      if(scaled)
       {
-        if(scaled)
-        {
-          process_visualize(piece, ivoid, out, roi_in, roi_in, d);
-          dt_iop_clip_and_zoom_roi((float *)ovoid, out, roi_out, roi_in);
-          dt_free_align(out);
-        }
-        else
-          process_visualize(piece, ivoid, ovoid, roi_in, roi_out, d);
-
-        dt_iop_piece_clear_raster(piece, NULL);
-        return;
+        process_visualize(piece, ivoid, out, roi_in, roi_in, d);
+        dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
+        dt_free_align(out);
       }
+      else
+        process_visualize(piece, ivoid, ovoid, roi_in, roi_out, d);
+
+      dt_iop_piece_clear_raster(piece, NULL);
+      return;
     }
   }
 
@@ -931,16 +910,17 @@ void process(dt_iop_module_t *self,
   if(filters == 0)
   {
     if(dmode == DT_IOP_HIGHLIGHTS_CLIP)
-    {
       process_clip(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
-      const float m = dt_iop_get_processed_minimum(piece);
-      for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-    }
     else
     {
-      _process_linear_opposed(self, piece, ivoid, out, roi_in);
-      dt_iop_clip_and_zoom_roi((float *)ovoid, out, roi_out, roi_in);
-      dt_free_align(out);
+      _process_linear_opposed(piece, ivoid, scaled ? out : ovoid, roi_in, scaled ? roi_in : roi_out, clipper);
+      if(scaled)
+      {
+        if(!piece->process_failed)
+          dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
+        dt_free_align(out);
+      }
+      if(piece->process_failed) return;
     }
 
     float *mask = announce ? _provide_raster_mask(roi_in, roi_out, (float *)ovoid, clipper, piece) : NULL;
@@ -954,9 +934,9 @@ void process(dt_iop_module_t *self,
   {
     case DT_IOP_HIGHLIGHTS_INPAINT: // a1ex's (magiclantern) idea of color inpainting:
     {
-      const float clips[4] = { clipper * pipe->dsc.processed_maximum[0],
-                               clipper * pipe->dsc.processed_maximum[1],
-                               clipper * pipe->dsc.processed_maximum[2], 1.0f };
+      const float clips[4] = { clipper * piece->dsc_in.processed_maximum[0],
+                               clipper * piece->dsc_in.processed_maximum[1],
+                               clipper * piece->dsc_in.processed_maximum[2], 1.0f };
 
       if(filters == 9u)
       {
@@ -1005,11 +985,9 @@ void process(dt_iop_module_t *self,
 
     case DT_IOP_HIGHLIGHTS_SEGMENTS:
     {
-      const dt_highlights_mask_t vmode = g_hlr_mask_mode != DT_HIGHLIGHTS_MASK_CLIPPED ? g_hlr_mask_mode : DT_HIGHLIGHTS_MASK_OFF;
-
-      float *tmp = _process_opposed(self, piece, ivoid, ovoid, roi_in, roi_out, TRUE, clipper);
+      float *tmp = _process_opposed(piece, ivoid, ovoid, roi_in, roi_out, TRUE, clipper);
       if(tmp)
-        _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, d, vmode, tmp);
+        _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, d, piece->plan.display, tmp);
       dt_free_align(tmp);
       break;
     }
@@ -1022,32 +1000,26 @@ void process(dt_iop_module_t *self,
 
     case DT_IOP_HIGHLIGHTS_LAPLACIAN:
     {
-      const dt_aligned_pixel_t clips = { clipper * pipe->dsc.processed_maximum[0],
-                                         clipper * pipe->dsc.processed_maximum[1],
-                                         clipper * pipe->dsc.processed_maximum[2], clipper };
+      const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
+                                         clipper * piece->dsc_in.processed_maximum[1],
+                                         clipper * piece->dsc_in.processed_maximum[2], clipper };
       process_laplacian_bayer(self, piece, ivoid, ovoid, roi_in, roi_out, clips);
       break;
     }
 
     default:
     {
-      _process_opposed(self, piece, ivoid, ovoid, roi_in, roi_out, FALSE, clipper);
+      _process_opposed(piece, ivoid, ovoid, roi_in, roi_out, FALSE, clipper);
       break;
     }
   }
 
-  float *mask = announce ? _provide_raster_mask(roi_in, roi_out, (float *)ovoid, clipper, piece) : NULL;
+  if(piece->process_failed) return;
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
+  float *mask = announce ? _provide_raster_mask(roi_in, roi_out, ovoid, clipper, piece) : NULL;
   if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else      dt_iop_piece_clear_raster(piece, NULL);
-
-  // update processed maximum
-  if((dmode != DT_IOP_HIGHLIGHTS_LAPLACIAN) && (dmode != DT_IOP_HIGHLIGHTS_SEGMENTS) && (dmode != DT_IOP_HIGHLIGHTS_OPPOSED))
-  {
-    // The guided laplacian, inpaint opposed and segmentation modes keep signal scene-referred and don't clip highlights to 1
-    // For the other modes, we need to notify the pipeline that white point has changed
-    const float m = dt_iop_get_processed_maximum(piece);
-    for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-  }
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -1055,10 +1027,9 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_highlights_params_t *p = (dt_iop_highlights_params_t *)p1;
-  dt_iop_highlights_data_t *d = piece->data;
-
-  memcpy(d, p, sizeof(*p));
+  dt_iop_highlights_data_t *const data = piece->data;
+  dt_iop_highlights_params_t *const d = &data->params;
+  *d = *(const dt_iop_highlights_params_t *)p1;
 
   const dt_image_t *img = &piece->pipe->image;
   const uint32_t filters = img->buf_dsc.filters;
@@ -1071,60 +1042,28 @@ void commit_params(dt_iop_module_t *self,
   if(!rawprep || is_4bayer || (unsigned)d->mode > DT_IOP_HIGHLIGHTS_OPPOSED)
     d->mode = DT_IOP_HIGHLIGHTS_CLIP;
 
-  // no OpenCL for DT_IOP_HIGHLIGHTS_INPAINT and DT_IOP_HIGHLIGHTS_SEGMENTS
-  const gboolean use_opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
-
-  piece->process_cl_ready = ((d->mode == DT_IOP_HIGHLIGHTS_INPAINT) || (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)) ? FALSE : TRUE;
-
-  if((d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS) || use_opposed)
+  const gboolean opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
+  piece->readout_source = opposed && !linear ? DT_DEV_READOUT_FULL_IMAGE : DT_DEV_READOUT_NONE;
+  piece->region = opposed && linear ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
+  if(opposed || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
     piece->process_tiling_ready = FALSE;
-
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  if(self->dev->gui_attached && g)
-  {
-    const gboolean fullpipe = dt_pipe_is_full(piece->pipe);
-    const gboolean fresh_raw = dt_image_is_raw(img) && !dt_image_altered(img->id);
-    dt_iop_gui_enter_critical_section(self);
-    if(linear && fullpipe)
-    {
-      if(g->hlr_mask_mode == DT_HIGHLIGHTS_MASK_CLIPPED)
-        piece->process_cl_ready = FALSE;
-    }
-
-    /** Please note that as dt_image_altered() uses hash from the database this might
-        report an image as not altered until first edits are written to it.
-    */
-    if(fullpipe && !g->oppresult && fresh_raw && use_opposed)
-      g->opprequest = TRUE;
-    dt_iop_gui_leave_critical_section(self);
-  }
 }
 
 static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  if(!(self->dev->gui_attached && g))
-    return;
+  dt_iop_highlights_gui_data_t *const g = self->gui_data;
+  dt_develop_t *const dev = self->dev;
+  gboolean clipped;
+  if(!g->check_clipping || !self->enabled
+     || !dt_dev_pixelpipe_read_result(self, &clipped, sizeof(clipped))) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean result = g->oppresult && g->opprequest;
-  const gboolean clipped = g->oppclipped;
-  if(result)
-  {
-    g->oppresult = FALSE;
-    g->opprequest = FALSE;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  if(!result || clipped) return;
-
+  g->check_clipping = FALSE;
+  if(clipped || dev->altered_at_load) return;
   DT_TRY_GUI_UPDATE();
-  dt_develop_t *dev = self->dev;
-  dt_dev_pixelpipe_stop_and_lock_all(dev);
   self->enabled = FALSE;
-  dt_dev_pixelpipe_unlock_all(dev);
+  dt_iop_gui_set_enable_button(self);
   DT_LEAVE_GUI_UPDATE();
-  dt_dev_add_history_item(darktable.develop, self, FALSE);
+  dt_dev_add_history_item(dev, self, FALSE);
 }
 
 void init_global(dt_iop_module_so_t *self)
@@ -1146,8 +1085,6 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_highlights_dilatemask = dt_opencl_create_kernel(program, "highlights_dilatemask");
   gd->kernel_highlights_initmask_linear = dt_opencl_create_kernel(program, "highlights_initmask_linear");
   gd->kernel_highlights_opposed_linear = dt_opencl_create_kernel(program, "highlights_opposed_linear");
-  gd->kernel_highlights_chroma_sums = dt_opencl_create_kernel(program, "highlights_chroma_sums");
-  gd->kernel_highlights_chroma_sums_linear = dt_opencl_create_kernel(program, "highlights_chroma_sums_linear");
   gd->kernel_highlights_false_color = dt_opencl_create_kernel(program, "highlights_false_color");
 
   const int wavelets = 35; // bspline.cl, from programs.conf
@@ -1173,8 +1110,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_highlights_dilatemask);
   dt_opencl_free_kernel(gd->kernel_highlights_initmask_linear);
   dt_opencl_free_kernel(gd->kernel_highlights_opposed_linear);
-  dt_opencl_free_kernel(gd->kernel_highlights_chroma_sums);
-  dt_opencl_free_kernel(gd->kernel_highlights_chroma_sums_linear);
   dt_opencl_free_kernel(gd->kernel_highlights_false_color);
 
   dt_opencl_free_kernel(gd->kernel_filmic_bspline_vertical);
@@ -1185,29 +1120,39 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
+#ifdef HAVE_OPENCL
+static void _resolve_display(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_mode_t mode = data->params.mode;
+  piece->process_cl_ready = piece->module->process_cl
+    && mode != DT_IOP_HIGHLIGHTS_INPAINT && mode != DT_IOP_HIGHLIGHTS_SEGMENTS
+    && (input->filters || piece->plan.display != DT_HIGHLIGHTS_MASK_CLIPPED);
+}
+#endif
+
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_highlights_data_t));
+  piece->data = dt_calloc1_align_type(dt_iop_highlights_data_t);
+#ifdef HAVE_OPENCL
+  piece->resolve = _resolve_display;
+#endif
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
-static void _set_quads(dt_iop_highlights_gui_data_t *g, GtkWidget *w)
+static void _set_display(dt_iop_module_t *self, const dt_highlights_mask_t display)
 {
-  g->hlr_mask_mode = w && dt_bauhaus_widget_get_quad_active(w)
-                   ? w == g->clip     ? DT_HIGHLIGHTS_MASK_CLIPPED
-                   : w == g->combine  ? DT_HIGHLIGHTS_MASK_COMBINE
-                   : w == g->strength ? DT_HIGHLIGHTS_MASK_STRENGTH
-                   : DT_HIGHLIGHTS_MASK_CANDIDATING
-                   : DT_HIGHLIGHTS_MASK_OFF;
-  if(w != g->clip       ) dt_bauhaus_widget_set_quad_active(g->clip,        FALSE);
-  if(w != g->candidating) dt_bauhaus_widget_set_quad_active(g->candidating, FALSE);
-  if(w != g->combine    ) dt_bauhaus_widget_set_quad_active(g->combine,     FALSE);
-  if(w != g->strength   ) dt_bauhaus_widget_set_quad_active(g->strength,    FALSE);
+  const dt_iop_highlights_gui_data_t *const g = self->gui_data;
+  dt_iop_request_operation_display(self, display);
+  dt_bauhaus_widget_set_quad_active(g->clip, display == DT_HIGHLIGHTS_MASK_CLIPPED);
+  dt_bauhaus_widget_set_quad_active(g->candidating, display == DT_HIGHLIGHTS_MASK_CANDIDATING);
+  dt_bauhaus_widget_set_quad_active(g->combine, display == DT_HIGHLIGHTS_MASK_COMBINE);
+  dt_bauhaus_widget_set_quad_active(g->strength, display == DT_HIGHLIGHTS_MASK_STRENGTH);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -1257,29 +1202,19 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   gtk_widget_set_visible(g->strength, use_recovery);
   dt_bauhaus_widget_set_quad_visibility(g->strength, use_recovery);
 
-  // The special case for strength button active needs further care here
-  if((use_segmentation && (p->recovery == DT_RECOVERY_MODE_OFF)) && (g->hlr_mask_mode == DT_HIGHLIGHTS_MASK_STRENGTH))
-  {
-    dt_bauhaus_widget_set_quad_active(g->strength, FALSE);
-    g->hlr_mask_mode = DT_HIGHLIGHTS_MASK_OFF;
-  }
-
-  if(w == g->mode)
-  {
-    _set_quads(g, NULL);
-  }
+  if(w == g->mode || (!use_recovery && self->request_operation_display == DT_HIGHLIGHTS_MASK_STRENGTH))
+    _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 }
 
 void gui_update(dt_iop_module_t *self)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
   const dt_image_t *img = &self->dev->image_storage;
   const gboolean monochrome = dt_image_is_monochrome(img);
   // enable this per default if raw or sraw if not real monochrome
   self->default_enabled = dt_image_is_rawprepare_supported(img) && !monochrome;
   self->hide_enable_button = monochrome;
   gtk_stack_set_visible_child_name(GTK_STACK(self->widget), !monochrome ? "default" : "notapplicable");
-  _set_quads(g, NULL);
+  _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 
   gui_changed(self, NULL, NULL);
 }
@@ -1335,12 +1270,8 @@ void reload_defaults(dt_iop_module_t *self)
                                                                    : DT_IOP_HIGHLIGHTS_LAPLACIAN);
     }
 
-    dt_iop_gui_enter_critical_section(self);
-    g->oppclipped = TRUE;
-    g->opphash = DT_INVALID_HASH;
-    g->oppresult = FALSE;
-   _set_quads(g, NULL);
-    dt_iop_gui_leave_critical_section(self);
+    g->check_clipping = TRUE;
+    _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
   }
   d->clip = MIN(d->clip, img->linear_response_limit);
   d->mode = rawprep && !is_4bayer ? DT_IOP_HIGHLIGHTS_OPPOSED : DT_IOP_HIGHLIGHTS_CLIP;
@@ -1349,37 +1280,25 @@ void reload_defaults(dt_iop_module_t *self)
 static void _quad_callback(GtkWidget *quad, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  _set_quads(g, quad);
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_focus(self);
+  const dt_iop_highlights_gui_data_t *const g = self->gui_data;
+  _set_display(self, !dt_bauhaus_widget_get_quad_active(quad) ? DT_HIGHLIGHTS_MASK_OFF
+                     : quad == g->clip ? DT_HIGHLIGHTS_MASK_CLIPPED
+                     : quad == g->combine ? DT_HIGHLIGHTS_MASK_COMBINE
+                     : quad == g->strength ? DT_HIGHLIGHTS_MASK_STRENGTH
+                     : DT_HIGHLIGHTS_MASK_CANDIDATING);
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  if(!in)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean was_visualize = (g->hlr_mask_mode != DT_HIGHLIGHTS_MASK_OFF);
-    _set_quads(g, NULL);
-    dt_iop_gui_leave_critical_section(self);
-
-    if(was_visualize) dt_dev_reprocess_center(self->dev, self->iop_order);
-  }
+  if(!in) _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 }
 
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_highlights_gui_data_t *g = IOP_GUI_ALLOC(highlights);
   GtkWidget *box_raw = self->widget = dt_gui_vbox();
-  g->opphash = DT_INVALID_HASH;
-  g->oppclipped = TRUE;
-  g->oppresult = FALSE;
-  g->opprequest = FALSE;
+  g->check_clipping = TRUE;
   g->mode = dt_bauhaus_combobox_from_params(self, "mode");
   gtk_widget_set_tooltip_text(g->mode, _("highlight reconstruction method"));
 

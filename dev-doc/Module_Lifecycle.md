@@ -1,9 +1,8 @@
 # Module Lifecycle: What Happens When the User Interacts
 
-[IOP_Module_API.md](IOP_Module_API.md) documents the callback API: what each function signature
-means and what a module must implement. This document is its companion. It describes *when*
-those callbacks fire and *what else* the system does around them: pipe change flags, cache
-invalidation, history replay, and cross-module data flow.
+[IOP_Module_API.md](IOP_Module_API.md) documents the callback API. This companion describes
+when the callbacks fire and how document edits, pipe change flags, cache invalidation and
+cross-module data flow interact.
 
 After reading the API doc you can implement a module. After reading this one you should also
 have a mental model of what darktable does when the user loads an image, drags a slider,
@@ -23,10 +22,15 @@ dev, module instance, pipe, and piece.
 
 ### History stack (`dt_dev_history_item_t`)
 
-An ordered list of per-module parameter snapshots on the dev
-([`dt_develop_t`](pixelpipe_architecture.md#dt_develop_t)). `dev->history_end` is the active
-cursor: only the entries in the range `[0, history_end)` are "live". Note that a history item's
-**`enabled` flag is stored separately from `params`**: it is not part of the params buffer.
+The [dev](pixelpipe_architecture.md#dt_develop_t) holds the history and its
+cursor, `dev->history_end`. When restoring the document, the editor uses the
+last entry for each instance in `[0, history_end)`, or its image-specific defaults,
+to populate `dev->edits` in processing order.
+This includes disabled instances. Each entry stores `enabled` separately from `params`.
+
+The last entry carrying a forms snapshot supplies the shared mask tree, even if
+a later entry has superseded that instance's parameters. A pipe reads the
+document directly. It needs no history to render a pinned copy.
 
 ### Pipe types
 
@@ -48,21 +52,23 @@ pixelpipe_hb.h.
 
 | Flag | Meaning | Strategy |
 |---|---|---|
-| `DT_DEV_PIPE_TOP_CHANGED` | Only the topmost history item changed | `synch_top`: re-commit that one module; the other pieces are not touched |
-| `DT_DEV_PIPE_SYNCH` | All items need a param resync, topology unchanged | `synch_all`: commit every piece's defaults, then every active history item in history order |
-| `DT_DEV_PIPE_REMOVE` | A module was added or removed; topology must be rebuilt | full `cleanup_nodes` + `create_nodes` + `synch_all` |
-| `DT_DEV_PIPE_ZOOMED` | Zoom or pan only | no param sync; only the ROIs change |
+| `DT_DEV_PIPE_TOP_CHANGED` | Settings changed | `synch_top` commits every instance whose revision changed |
+| `DT_DEV_PIPE_SYNCH` | Refresh the settings with the existing topology | `synch_all` commits each instance once in processing order |
+| `DT_DEV_PIPE_REMOVE` | The topology changed | `cleanup_nodes` + `create_nodes` + `synch_all` |
+| `DT_DEV_PIPE_ZOOMED` | Zoom or pan only | Reuse the committed parameters |
 
-`synch_all` re-commits every module, but a module whose hash did not change still produces a
-cache hit, so its `process()` is skipped. In other words, the flag controls *committing*, not
-*reprocessing*. Reprocessing is decided per module by the cache (see
-[section 6](#6-pipeline-execution-detail)).
+Full synchronization takes precedence over an incremental update. Even when no
+parameter commit is needed, `dt_dev_pixelpipe_change()` takes a fresh snapshot of the
+view and mask forms under `dev->history_mutex`. A shared shape can change independently
+of the parameters of its consumers.
 
 ### Pipe status
 
-`pipe->status` is one of `DT_DEV_PIXELPIPE_DIRTY` (needs reprocessing), `RUNNING` (a thread is
-processing it now), `VALID` (finished with a valid result) or `INVALID` (finished with an
-unusable result).
+Use `dt_pipe_status()` to read a screen pipe's atomic state. A request sets
+`DIRTY`. The job enters `RUNNING` before synchronizing and can publish a frame
+only if it can still transition from `RUNNING` to `VALID`. A newer request
+leaves the pipe dirty, even if the worker finishes every pixel. `INVALID`
+means the job could not produce a result.
 
 ### `focus_hash`
 
@@ -71,41 +77,23 @@ the user moves focus to a different module (opens its panel or clicks into one o
 and `dt_dev_reload_history_items()` sets it back to `FALSE`. Each new history item stores the
 value it had when the item was created.
 
-`_dev_add_history_item_ext()` (develop.c) compares the two. Editing the module that is already
-at the top of the history normally updates that item in place, but when `dev->focus_hash`
-differs from the item's stored value and the params differ, it pushes a new item instead:
-
-```c
-|| ((dev->focus_hash != hist->focus_hash)                 // or if focused out and in
-    // but only add item if there is a difference at all for the same module
-    && (... memcmp(hist->params, module->params, module->params_size)))
-```
-
-A new item takes the `SYNCH` path instead of the cheaper `TOP_CHANGED` path. If you write
-deferred or batched parameter changes, keep this in mind, because it changes how much of the
-pipe re-commits.
+`_record_edit()` normally updates the last item when it describes the same
+instance. A change in focus together with a change in parameters or masks
+starts a new item. This grouping decision is independent of rendering.
 
 ### Pixelpipe cache
 
-The cache is hash-based with lazy invalidation. The key for a module's output is the
-**cumulative hash** of every upstream `piece->hash` value (each computed in
-`dt_iop_commit_params()` from the op name, instance, params, blend params and mask), combined
-with the image id, the color-profile information and the requested ROI. It is *not* a hash of
-one module's data on its own. `_dev_pixelpipe_cache_basichash()` in pixelpipe_cache.c walks all
-enabled modules up to the requested position.
-
-When the key matches a cached entry, the output is reused and `process()` is skipped. Stale
-entries are not actively deleted on a param change; they simply stop being looked up, and the
-fixed-size LRU evicts them later. For the full caching model see
+Each active piece's output key includes its input, committed settings, resolved values
+and relevant forms from the pipe's snapshot. A full parameter commit can still reuse
+pixels when the requested region and all inputs match. See
 [pixelpipe_architecture.md](pixelpipe_architecture.md#pipeline-caching).
 
 ### `module->params` vs `module->default_params`
 
-`default_params` is **image-specific**: it is set by `reload_defaults()` (see
-[IOP_Module_API.md](IOP_Module_API.md#reload_defaults---per-image-defaults)). `params` is the
-**live editing state**. `dt_dev_pop_history_items_ext()` resets every module to its
-`default_params` and then replays the history entries on top. As a result, a module with no
-history entry runs with its image-specific defaults, not with compile-time constants.
+[`reload_defaults()`](IOP_Module_API.md#reload_defaults---per-image-defaults) sets
+image-specific defaults. The pipe uses these for instances with no committed edit.
+`module->params` holds the editor's working copy. A slider can change it while a
+pipe still processes the previous edit.
 
 ---
 
@@ -125,25 +113,16 @@ callers.
    preview generation.)
 2. Mark all pipes `DIRTY` and set `loading = TRUE`.
 3. **`dt_iop_load_modules()`** builds the IOP module list (`dev->iop`).
-4. **`dt_dev_read_history_ext()`** loads defaults and presets, and builds `dev->history`.
-   See below.
-
-`dt_dev_load_image()` itself does not load defaults. That happens inside
-`dt_dev_read_history_ext()`. Neither function copies the history into `module->params`: the
-caller does that afterwards (see [After loading](#after-loading-replay-into-the-modules)).
+4. **`dt_dev_read_history_ext()`** loads defaults, presets, history and masks, then
+   restores the document. The darkroom updates `module->params`
+   [after loading](#after-loading-replay-into-the-modules).
 
 ### Inside `dt_dev_read_history_ext()` (develop.c)
 
-This function applies saved history by **building `dev->history` directly from the
-database**: it allocates one history item per stored row and appends it to the list. (This is
-a different mechanism from the reset-then-replay path that undo/redo uses later; that one is
-described in [section 3f](#3f-undo-redo-and-history-panel-navigation).)
-
-**For every image** (the `if(!no_image)` block, which runs whether or not the image has saved
-history):
+When the image is available, the `if(!no_image)` block prepares its defaults and presets.
 
 - Clear the scratch `memory.history` table.
-- **`dt_dev_reset_chroma()`** resets part of the shared white balance state, `dev->chroma`
+- **`dt_dev_reset_chroma()`** clears the camera references in `dev->chroma`
   (see [section 5](#5-pipeline-ordering-asymmetry) for why).
 - **`_dt_dev_load_pipeline_defaults()`** calls `dt_iop_reload_defaults()` on every module
   instance already in `dev->iop`, in **reverse** pipe order
@@ -162,21 +141,10 @@ history):
 - **`_dev_merge_history()`** merges the in-memory default and preset history into
   `main.history`, so the database read below picks it up.
 
-**Then, for all images,** the same database-read loop runs. For each `main.history` row it
-allocates a `hist` item, copies the params (falling back to the module's `default_params`
-when the row has none, which is how auto-applied presets are stored), sets `hist->enabled`,
-appends to `dev->history`, and increments `history_end`:
-
-```c
-if(param_length == 0)
-  memcpy(hist->params, hist->module->default_params, hist->module->params_size);
-...
-dev->history = g_list_append(dev->history, hist);
-dev->history_end++;
-```
-
-Modules with no database row keep the image-specific `default_params` set earlier by
-`_dt_dev_load_pipeline_defaults()`.
+The database loop builds `dev->history`. Each item starts with its instance's defaults.
+An empty parameter blob asks for automatic initialization. A catalog-only load keeps
+`hist->auto_init` set so the writer preserves the empty blob until the image is available.
+The module's parameter size stays the same for every row.
 
 A row can name an instance that is not in `dev->iop` yet, for example a second exposure
 instance (`multi_priority > 0`). The loop then creates it with `dt_iop_load_module()`
@@ -191,20 +159,16 @@ calibration (`channelmixerrgb`) are enabled in the history, the function calls
 `params` is only partially updated; see the `reload_defaults()` caveat in
 [IOP_Module_API.md](IOP_Module_API.md#reload_defaults---per-image-defaults).
 
-The function then re-reads `history_end` from `main.images`, and, when the GUI is attached,
-calls `dt_dev_pipe_synch_all()` and `dt_dev_invalidate_all()` so the pipes will commit and
-reprocess. The pipes stay `DIRTY`, and the pipeline threads run on the next redraw
-([section 6](#6-pipeline-execution-detail)).
+Once the cursor is known, the loader finishes mask migrations, reads and normalizes
+the forms, then calls `_restore_edits()` under `dev->history_mutex`. In the darkroom,
+`dt_dev_pipe_synch_all()` and `dt_dev_invalidate_all()` request a full synchronization
+on the next render ([section 6](#6-pipeline-execution-detail)).
 
 ### After loading: replay into the modules
 
-`dt_dev_read_history_ext()` fills `dev->history`, but it does not copy the history params into
-`module->params`, and it does not update any widget. In darkroom, the caller does this with
-`dt_dev_pop_history_items(dev, dev->history_end)`, after the module GUIs exist. That call
-resets every module to `default_params`, replays the active history entries into
-`module->params`, calls `gui_update()` on every module, and schedules pipe synchronization
-(see [section 3f](#3f-undo-redo-and-history-panel-navigation)). Only after this call are
-`module->params` and the widgets current for the new image.
+Once the module GUIs exist, `dt_dev_pop_history_items(dev, dev->history_end)`
+restores the selected settings into the editable modules, updates the widgets and
+requests pipe synchronization (see [section 3f](#3f-undo-redo-and-history-panel-navigation)).
 
 The two darkroom paths differ in what runs before that call (both in views/darkroom.c):
 
@@ -222,28 +186,20 @@ The two darkroom paths differ in what runs before that call (both in views/darkr
 So a module cannot assume that `reload_defaults()`, or any side effect in it, has run for an
 instance created from the history.
 
-**Headless callers** call `dt_dev_load_image()`, and not all of them replay. Export in
-imageio.c, for example, calls `dt_dev_pop_history_items_ext()` only when it needs a history
-end different from the stored one. The pipe does not read `module->params`:
-`dt_dev_pixelpipe_synch_all()` commits each module's `default_params` and then the
-`hist->params` of the history entries up to `history_end`, so the pipe output is correct
-without a replay into the modules.
+**Headless callers** can render the saved cursor directly after `dt_dev_load_image()`.
+Export can also select another cursor or apply a style to its own dev before
+synchronizing the pipe. See the [document tests](../src/tests/unittests/catalog/test_catalog_document.c).
 
 ---
 
 ## 3. Editing operations
 
-The edits in 3a-3d end in `_dev_add_history_item_ext()` (develop.c), which chooses between two
-branches:
-
-- **update in place** (`TOP_CHANGED`): the module is already at the top of the history, and
-  the `focus_hash` test above does not ask for a new item. The item's params and `enabled`
-  flag are overwritten and `pipe->changed |= DT_DEV_PIPE_TOP_CHANGED`.
-- **new item** (`SYNCH`): anything else, such as a different module or instance. A new history
-  entry is pushed and `pipe->changed |= DT_DEV_PIPE_SYNCH`.
-
-Removing an instance (3e) and undo, redo or history navigation (3f) change the history
-without this function.
+`dt_dev_publish_edit()` copies the instance's settings and publishes the
+current order. It can run independently of undo. For an ordinary edit,
+`_dev_add_history_item_ext()` publishes the settings, drops the redo branch,
+then calls `_record_edit()` to append or update an item. An explicit request
+for a new step or a change after `dt_dev_history_seal()` can start a new item
+even when focus stays on the same instance.
 
 ### 3a. Adjust a slider: the common `TOP_CHANGED` path
 
@@ -253,18 +209,14 @@ without this function.
    `dt_dev_add_history_item()` from its own callback instead.
 2. `dt_iop_gui_changed()` runs the module's `gui_changed()` (module-specific; it may update
    dependent widgets), then `dt_dev_add_history_item_target()`.
-3. `_dev_add_history_item_ext()` chooses one of the two branches above.
-4. `dt_dev_invalidate_all()` marks all pipes `DIRTY` and increments `dev->timestamp`.
+3. `_dev_add_history_item_ext()` publishes the edit and records it in history.
+4. `dt_dev_invalidate_all()` requests all three screen pipes.
 5. `DT_SIGNAL_DEVELOP_HISTORY_CHANGE` is emitted **only when `need_end_record` is true**, not
    on every slider tick. It is tied to the undo-record start/end pairing, so one logical edit
    emits the signal once.
-6. On the pipeline thread, `dt_dev_pixelpipe_change()` dispatches on the flag:
-   - `TOP_CHANGED` -> `dt_dev_pixelpipe_synch_top()`: runs `commit_params()` for that one
-     module only.
-   - `SYNCH` -> `dt_dev_pixelpipe_synch_all()`: commits every piece's defaults, then every
-     active history item in history order. Unchanged hashes still hit the cache.
-7. The pipeline runs: modules with unchanged hashes reuse their cached output; the changed
-   module and everything downstream of it reprocess.
+6. On the worker, `dt_dev_pixelpipe_change()` uses the [pipe change flags](#pipe-change-flags)
+   to commit changed instances or the whole document.
+7. The planner determines which outputs the request needs and which can be reused.
 
 ### 3b. Enable / disable a module
 
@@ -272,8 +224,7 @@ without this function.
    (imageop.c).
 2. The callback sets `module->enabled` and calls `dt_dev_add_history_item()`. The
    `hist->enabled` flag is recorded **separately from params**.
-3. If the module is already at the top of the history, its item is updated in place
-   (`TOP_CHANGED`); otherwise a new item is pushed (`SYNCH`).
+3. The next request sees the new enabled state and the same parameter block.
 
 ### 3c. Reset to defaults
 
@@ -293,11 +244,8 @@ A shortcut reaches `_gui_reset_callback()`, which has the same logic. A plain re
    params are reset to `default_blendop_params`.
 3. `dt_iop_gui_reset(module)` calls the module's `gui_reset()`, if it has one, and
    `dt_iop_gui_update(module)` syncs the widgets to the new params.
-4. `dt_dev_add_history_item(module->dev, module, TRUE)` adds or updates a **single** history
-   entry, with the same `TOP_CHANGED` / `SYNCH` choice as any other edit. It does not rebuild
-   the whole stack. Without a drawn mask, this is the only history change of the reset. With
-   a drawn mask, step 1 has already set `SYNCH`, so the pipe runs
-   `dt_dev_pixelpipe_synch_all()` even if this step updates the item in place.
+4. `dt_dev_add_history_item(module->dev, module, TRUE)` publishes the reset
+   and records it. A previous mask edit may already have requested a full sync.
 
 **Ctrl+reset** first calls `dt_gui_presets_autoapply_for_module()` (gui/presets.c). If an
 auto-apply preset matches the image, or the module has a built-in preset for the current
@@ -318,48 +266,29 @@ matches, a plain reset is done.
 
 ### 3e. Remove a module instance (- button)
 
-`dt_dev_module_remove()` (develop.c) does the teardown. Inside its `if(dev->gui_attached)`
-block (true in the interactive darkroom) it **prunes the history**. It walks `dev->history`
-and, for each entry whose module is the one being removed, frees the item, unlinks it, and
-decrements `history_end`:
-
-```c
-if(module == hist->module)
-{
-  dt_dev_free_history_item(hist);
-  dev->history = g_list_delete_link(dev->history, elem);
-  dev->history_end--;
-}
-```
-
-It then removes the module from `dev->iop`, and the pipes are marked for a topology rebuild
-(`REMOVE`: `cleanup_nodes` + `create_nodes`).
-
-So a removed instance's history entries are **actively deleted**, not merely skipped. In a
-headless context, where `gui_attached` is false, this pruning block does not run, but
-interactive removal is the case this document covers.
+`dt_dev_module_remove()` removes the instance from `dev->edits` and `dev->iop`,
+clearing `dev->last_edit` if it named that instance. In the darkroom it also
+prunes the instance's history entries. Only entries below the cursor count
+toward the reduction in `history_end`. The screen pipes rebuild their nodes.
 
 ### 3f. Undo, redo, and history-panel navigation
 
-During an active editing session these are the main way `module->params` are rewritten
-from saved entries. Both end in `dt_dev_pop_history_items()`, the same call that finishes a
-darkroom image load ([After loading](#after-loading-replay-into-the-modules)). It calls
-`dt_dev_pop_history_items_ext()` to reset all modules to their `default_params` and replay the
-history up to the given position, updates every module's GUI, then calls
-`dt_dev_pipe_synch_all()` (or `dt_dev_pixelpipe_rebuild()` when the module order changed) and
-`dt_dev_invalidate_all()`.
+`dt_dev_pop_history_items_ext()` selects the cursor and calls `_restore_edits()`.
+Each module gets its committed settings or defaults. Extra instances absent at
+this position get `iop_order = INT_MAX` and stay outside the active chain.
+Moving across a mask snapshot replaces the live forms with a copy of the latest
+snapshot below the new cursor. Parameter-only moves preserve the live shapes.
+
+The darkroom wrapper `dt_dev_pop_history_items()` also updates the widgets,
+requests a full synchronization or topology rebuild and marks the pipes dirty.
 
 **Clicking an entry in the history panel** (`libs/history.c`) calls
 `dt_dev_pop_history_items(dev, num)` directly, with the clicked position.
 
-**Undo and redo** (`_pop_undo()` in `libs/history.c`) swap in the saved history list and
-`history_end`, mark the pipes for a rebuild, write the history to the database, and call
-`dt_dev_reload_history_items()` (develop.c), which:
-
-1. clears `dev->focus_hash`,
-2. calls `dt_dev_pop_history_items(dev, 0)` to reset all modules to their `default_params`,
-3. drops the history items beyond `history_end`, and re-reads the history from the database,
-4. calls `dt_dev_pop_history_items(dev, history_end)` to replay up to the target position.
+**Undo and redo** (`_pop_undo()` in `libs/history.c`) swap in the saved history,
+cursor and module order, mark the pipes for a rebuild and write the history
+to the database. `dt_dev_reload_history_items()` clears the previous settings
+and history, reloads the document and restores the widgets at the saved cursor.
 
 ---
 
@@ -367,18 +296,15 @@ history up to the given position, updates every module's GUI, then calls
 
 ### 4a. White balance -> color calibration (through `dev->chroma` and `pipe->wb`)
 
-White balance (`temperature.c`) and color calibration (`channelmixerrgb.c`) share state in
-`dev->chroma` and in each pipe's `pipe->wb`. There is no signal. White balance writes the
-camera's reference coefficients into `dev->chroma` in `reload_defaults()`. In
-`commit_params()`, it writes the coefficients it applies into `dev->chroma` and into its pipe's
-`pipe->wb`. Color calibration reads `dev->chroma` in `reload_defaults()`, and `pipe->wb` in
-`commit_params()` and `process()`. Its GUI calls `dt_dev_get_gui_wb()`, which asks white
-balance, through a proxy, for the values that white balance's current params give.
+White balance records the image id and camera references in `dev->chroma` on image
+load. Its `commit_params()` writes the effective coefficients into `pipe->wb`.
+Color calibration reads that value in `commit_params()` and during processing.
+Its GUI uses `dt_dev_get_gui_wb()` to resolve the editable settings.
 
-Commit order does not guarantee that white balance commits first: `synch_all` replays the
-history in history order, and `synch_top` re-commits only the top item. Color calibration
-therefore recomputes the two illuminants that depend on white balance, `DT_ILLUMINANT_CAMERA`
-and `DT_ILLUMINANT_FROM_WB`, in `process()`, which runs after all the pipe's commits are done.
+A full synchronization commits white balance before color calibration in the
+usual pipe order. A single-instance update can change `pipe->wb` alone.
+Color calibration therefore looks up `DT_ILLUMINANT_CAMERA` and
+`DT_ILLUMINANT_FROM_WB` again in `process()` and `process_cl()`.
 
 [How white balance and color calibration
 share state](iop/wb_and_colorcalibration/README.md) lists which module writes and reads each
@@ -387,46 +313,24 @@ shows why the reverse-order default load stays correct.
 
 ### 4b. Color-profile change (colorin / colorout)
 
-This follows the same flow as a slider adjust: `TOP_CHANGED` or `SYNCH`, depending on the
-history and `focus_hash`. There is no `REMOVE`, because the topology does not change.
-`commit_params()` rebuilds the color transforms; no cross-module signal is needed. Because the
-transform changes the pixels, all downstream cache hashes change and everything downstream
-reprocesses.
+A profile change follows the same path as a slider edit. The module's
+`commit_params()` rebuilds the color transforms. The new profile changes
+the keys of the downstream operations that consume it.
 
 ---
 
 ## 5. Pipeline ordering asymmetry
 
-Three operations walk the modules in **different** orders, which is a common source of
-confusion. (See also the
-[ordering-asymmetry note](pixelpipe_architecture.md#pipeline-ordering-asymmetry) in
-pixelpipe_architecture.md.)
-
-- **Processing** runs in pipe order: an upstream module's `process()` finishes before a
-  downstream one starts.
-- **`commit_params()` (through `synch_all`)** first commits every piece's defaults in pipe
-  order, then replays the history items in **history order**. History order is the order of
-  the user's edits, not pipe order, so a downstream module can commit before an upstream one.
-- **`_dt_dev_load_pipeline_defaults()`** iterates in **reverse** pipe order (last module
-  first):
-
-  ```c
-  for(const GList *modules = g_list_last(dev->iop);
-      modules;
-      modules = g_list_previous(modules))
-  {
-    dt_iop_reload_defaults(modules->data);
-  }
-  ```
-
-  So a downstream module's `reload_defaults()` runs **before** an upstream one's. The source
-  documents no rationale for the direction.
+The loader calls `_dt_dev_load_pipeline_defaults()` in **reverse pipe order**.
+The editor reads history in chronological order when restoring the document.
+Full synchronization and pixel processing follow **forward pipe order**.
+For example, editing white balance last still puts its commit before color
+calibration during a full synchronization in the usual pipe order.
 
 ### Developer rule
 
-Neither `reload_defaults()` nor `commit_params()` can assume that earlier-in-pipe modules have
-already written shared state for the current image or edit. Only `process()` runs in pipe
-order.
+An upstream edit can leave a downstream piece's `commit_params()` untouched.
+Use the planning or processing pass for dependencies that must track such changes.
 
 Shared state that a `reload_defaults()` depends on must therefore be **reset to a neutral
 value before the reverse default-load**. The framework does this for white balance: it calls
@@ -441,23 +345,19 @@ and color calibration share state](iop/wb_and_colorcalibration/README.md) has th
 
 How pixels actually flow once the pipes are marked dirty:
 
-- `dt_dev_process_image_job()` (develop.c) is the entry point. It locks the pipe and records
-  `dev->timestamp` as the pipe's input timestamp.
-- `dt_dev_pixelpipe_process()` calls `_dev_pixelpipe_process_rec()` (pixelpipe_hb.c), which
-  recurses from the last module back toward the input, pulling each module's input on demand.
-- For each module, the cache key is the **cumulative hash** described in
-  [section 1](#pixelpipe-cache). On a key match, the cached output is reused and `process()` is
-  skipped. On a miss, `process()` (or `process_cl()` on an OpenCL device) runs and the result
-  is stored.
-- `modify_roi_in()` and `modify_roi_out()` run on every module during the ROI-propagation
-  phase, before processing, translating between the output-side and input-side regions. Under
-  the `ZOOMED` flag only the ROIs change, not the module hashes. The ROI is part of the cache
-  key, so a module gets a cache hit only for a region it has already produced, for example
-  after zooming back.
-- The cache is a fixed-size LRU, and eviction is automatic. There is no explicit invalidation
-  on a param change; a changed hash simply misses.
-- After all modules finish, `pipe->status` becomes `VALID` and a finished signal (for example
-  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`) triggers the GTK redraw.
+- `dt_dev_process_image_job()` (develop.c) holds the job mutex for one pipe
+  across all attempts. An edit can still request another render while the
+  worker holds this mutex.
+- The job calls `dt_dev_pixelpipe_change()` before calculating the viewport.
+  The pipe's pieces supply the order and enabled state for dimensions,
+  coordinate transforms and rendering.
+- `_plan_request()` links the active pieces and determines mask demand,
+  regions, formats and [output keys](#pixelpipe-cache). Each attempt checks
+  which results are already available. `_execute()` evaluates the missing
+  operations in pipe order.
+- The pipe accepts the frame and pending observations together. On
+  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`, GTK takes the current
+  preview's module observations once. See [render completion](computation.md#render-completion).
 - The full and preview pipes run identical logic at different input resolutions and can run in
   parallel on separate threads.
 
@@ -473,14 +373,15 @@ section above.
 | Symbol | Role |
 |---|---|
 | `dt_dev_load_image` | Top-level image load |
-| `dt_dev_read_history_ext` | Loads defaults/presets and builds `dev->history` from the DB |
+| `dt_dev_read_history_ext` | Loads defaults, presets, history and masks, then restores the document |
+| `_restore_edits` | Selects the latest settings per instance and the shared forms snapshot at the cursor |
 | `_dt_dev_load_pipeline_defaults` | Calls `reload_defaults` on the instances already in `dev->iop`, in reverse pipe order |
 | `dt_dev_reset_chroma` | Resets shared white balance state before the reverse default-load |
-| `dt_dev_add_history_item` / `_dev_add_history_item_ext` | Add/update a history entry; choose `TOP_CHANGED` vs `SYNCH` (the `focus_hash` test lives here) |
-| `dt_dev_pop_history_items` / `_ext` | Reset to defaults, then replay history up to a position |
-| `dt_dev_reload_history_items` | Undo/redo: reset, re-read the history, replay |
+| `dt_dev_add_history_item` / `_dev_add_history_item_ext` | Publish the edit and record the history step |
+| `dt_dev_pop_history_items` / `_ext` | Restore the selected document and editable settings |
+| `dt_dev_reload_history_items` | Reload the document and update the darkroom after undo or redo |
 | `dt_dev_module_remove` | Removes a module instance and prunes its history entries |
-| `dt_dev_invalidate_all` | Marks all pipes dirty, bumps `dev->timestamp` |
+| `dt_dev_invalidate_all` | Requests each screen pipe independently |
 | `_dev_auto_apply_presets` | Auto-presets; gated on `DT_IMAGE_AUTO_PRESETS_APPLIED` |
 | `dt_dev_process_image_job` | Pixel-processing entry point |
 
@@ -503,19 +404,19 @@ section above.
 | Symbol | Role |
 |---|---|
 | `DT_DEV_PIPE_*` flags | Pipe change flags (defined in pixelpipe_hb.h) |
-| `dt_dev_pixelpipe_change` | Dispatches on the change flag |
-| `dt_dev_pixelpipe_synch_top` | Re-commits the top history item only |
-| `dt_dev_pixelpipe_synch_all` | Commits all defaults, then all active history items |
-| `_dev_pixelpipe_process_rec` | Recursive per-module processing |
+| `dt_dev_pixelpipe_change` | Binds the document and computes dimensions |
+| `dt_dev_pixelpipe_synch_top` | Commits every instance that changed since this pipe last ran |
+| `dt_dev_pixelpipe_synch_all` | Commits each instance once in pipe order |
+| `_plan_request` | Resolves active pieces, dependencies, regions and output formats |
+| `_execute` | Evaluates a plan from the latest usable input |
 
 **Other**
 
 | Symbol | File | Role |
 |---|---|---|
-| `_dev_pixelpipe_cache_basichash` | pixelpipe_cache.c | Builds the cache key from image id, profiles, and all modules up to a position |
 | `_pop_undo` | libs/history.c | Undo/redo handler |
-| `enter` | views/darkroom.c | Darkroom entry: load image, create GUIs, reload defaults, replay history |
-| `_dev_load_requested_image` | views/darkroom.c | Darkroom image switch: keep base instances, read history, replay |
+| `enter` | views/darkroom.c | Loads the image and initializes widgets from the document |
+| `_dev_load_requested_image` | views/darkroom.c | Keeps base instances and restores the new image's document |
 
 The white balance and color calibration symbols (`temperature.*`, `channelmixerrgb.*`, and the
 `dev->chroma` helpers) are listed in [How white balance and color calibration share

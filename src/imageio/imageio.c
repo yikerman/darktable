@@ -1412,25 +1412,13 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     }
   }
 
-  dt_dev_pixelpipe_iop_t *finalscale = NULL;
-  if(!high_quality_processing && scale <= 1.0f)
-  {
-    // low-quality downsampling happens after demosaic
-    for(GList *n = g_list_last(pipe.nodes); n; n = g_list_previous(n))
-    {
-      dt_dev_pixelpipe_iop_t *piece = n->data;
-      if(piece->enabled && dt_iop_module_is_finalscale(piece->module))
-      {
-        finalscale = piece;
-        piece->enabled = FALSE;
-        break;
-      }
-    }
-  }
+  const dt_dev_render_request_t request = {
+    .roi = { 0, 0, processed_width, processed_height, scale },
+    .omit_gamma = TRUE,
+    .omit_finalscale = !high_quality_processing && scale <= 1.0f
+  };
   dt_get_perf_times(&start);
-  const gboolean failed = dt_dev_pixelpipe_process_no_gamma(&pipe, &dev, 0, 0,
-                                                            processed_width, processed_height, scale);
-  if(finalscale) finalscale->enabled = TRUE;
+  const gboolean failed = dt_dev_pixelpipe_render(&pipe, &dev, &request, DT_DEVICE_NONE);
   if(failed || !pipe.backbuf) goto error;
   dt_show_times(&start,
                 thumbnail_export

@@ -31,6 +31,21 @@
 
 G_BEGIN_DECLS
 
+// the editor owns the settings of every instance, including defaults.
+// revisions distinguish publications within one document, never pixel values
+typedef struct dt_dev_module_edit_t
+{
+  struct dt_iop_module_t *module;
+  uint64_t revision;
+  int multi_priority;
+  dt_iop_params_t *params;
+  struct dt_develop_blend_params_t *blend_params;
+  gboolean enabled, default_enabled;
+  int iop_order;
+  char multi_name[128];
+  gboolean multi_name_hand_edited;
+} dt_dev_module_edit_t;
+
 typedef struct dt_dev_history_item_t
 {
   struct dt_iop_module_t *module; // pointer to image operation module
@@ -44,6 +59,7 @@ typedef struct dt_dev_history_item_t
   gboolean multi_name_hand_edited;
   GList *forms;        // snapshot of dt_develop_t->forms
   int num;             // num of history on database
+  gboolean auto_init;  // persist an empty blob for a preset resolved on image load
   gboolean focus_hash;  // used to determine whether or not to start a
                        // new item or to merge down
 } dt_dev_history_item_t;
@@ -152,21 +168,12 @@ typedef struct dt_dev_viewport_t
   struct dt_develop_t *dev;
 } dt_dev_viewport_t;
 
-/* white balance and chromatic adaptation state, shared by all pipes of a dev
-   - temperature, adaptation: pipe threads set them
-   - as_shot: only temperature reads it, in its GUI and in commit_params()
-   - wb: what temperature's commit_params() last wrote, in any pipe. processing code reads
-     pipe->wb instead. GUI code calls dt_dev_get_gui_wb(). the exceptions are
-     temperature.c commit_params() and channelmixerrgb.c reload_defaults(), see their
-     comments.
-*/
+// camera references from temperature's most recent image default load
 typedef struct dt_dev_chroma_t
 {
-  struct dt_iop_module_t *temperature;  // always available for GUI reports
-  struct dt_iop_module_t *adaptation;   // set if one module is processing this without blending
-
+  dt_imgid_t imgid;
   double as_shot[4];
-  dt_dev_wb_t wb;
+  double D65coeffs[4];
 } dt_dev_chroma_t;
 
 // where a channelmixerrgb instance gets the illuminant for chromatic adaptation.
@@ -195,7 +202,6 @@ typedef struct dt_develop_t
   gboolean autosaving;
   double autosave_time;
   int32_t image_invalid_cnt;
-  uint32_t timestamp;
   struct dt_iop_module_t *gui_module; // this module claims gui expose/event callbacks.
   struct dt_iop_module_t *header_buttons_module; // module whose header buttons are currently shown (if any)
 
@@ -218,8 +224,13 @@ typedef struct dt_develop_t
   GList *history;
   // some modules don't want to add new history items while active
   gboolean history_postpone_invalidate;
-  // avoid checking for latest added module into history via list traversal
-  struct dt_iop_module_t *history_last_module;
+
+  // published document in processing order, under history_mutex. The
+  // editor can be rearranging iop while the worker binds this list
+  GList *edits; // dt_dev_module_edit_t
+  gboolean altered_at_load; // first-open defaults stay fixed across saves and pinned copies
+  uint64_t revision;
+  struct dt_iop_module_t *last_edit;
 
   // operations pipeline
   int32_t iop_instance;
@@ -351,9 +362,6 @@ typedef struct dt_develop_t
   // for exposing and handling the crop
   struct
   {
-    // set by dt_dev_pixelpipe_synch() if an enabled crop module is included in history
-    struct dt_iop_module_t *exposer;
-
     // proxy to change crop settings via flip module
     struct dt_iop_module_t *flip_handler;
     void (*flip_callback)(struct dt_iop_module_t *crop,
@@ -474,6 +482,9 @@ void dt_dev_add_masks_history_item_ext(dt_develop_t *dev,
 void dt_dev_add_masks_history_item(dt_develop_t *dev,
                                    struct dt_iop_module_t *_module,
                                    const gboolean enable);
+// publish the instance's working settings under history_mutex, independently of undo
+const dt_dev_module_edit_t *dt_dev_publish_edit(dt_develop_t *dev, struct dt_iop_module_t *module);
+void dt_dev_clear_document(dt_develop_t *dev);
 void dt_dev_reload_history_items(dt_develop_t *dev);
 void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt);
 void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt);
@@ -586,7 +597,7 @@ gboolean dt_dev_cat_is_active(dt_develop_t *dev);
 gboolean dt_dev_cat_overrides_wb(dt_develop_t *dev);
 
 /** the WB that temperature's current params give, as its commit_params()
-    would publish it; dev->chroma.wb if no temperature instance answers.
+    would publish it, or neutral before the image references are available.
     GTK main thread only: the accessor reads params. */
 void dt_dev_get_gui_wb(dt_develop_t *dev, dt_dev_wb_t *wb);
 
@@ -644,6 +655,11 @@ gchar *dt_history_item_get_name(const struct dt_iop_module_t *module);
 /*
  * distort functions
  */
+// the caller owns the bound pipe or holds history_mutex across the walk
+gboolean dt_dev_pixelpipe_transform(const struct dt_dev_pixelpipe_t *pipe, gboolean back,
+                                    int iop_order, dt_dev_transform_direction_t direction,
+                                    float *points, size_t points_count);
+
 /** apply all transforms to the specified points (in preview pipe space) */
 gboolean dt_dev_distort_transform
   (dt_develop_t *dev,
@@ -679,21 +695,6 @@ struct dt_dev_pixelpipe_iop_t *dt_dev_distort_get_iop_pipe(dt_develop_t *dev,
 /*
  * hash functions
  */
-/** generate hash value out of all module settings of pixelpipe.
-    We specify iop with priority either up to iop_order or above iop_order depending on
-    transfer direction */
-dt_hash_t dt_dev_hash_plus(dt_develop_t *dev,
-                          struct dt_dev_pixelpipe_t *pipe,
-                          const int iop_order,
-                          const dt_dev_transform_direction_t transf_direction);
-/** synchronize pixelpipe by means hash values by waiting with timeout
- * and potential reprocessing */
-gboolean dt_dev_sync_pixelpipe_hash(dt_develop_t *dev,
-                               struct dt_dev_pixelpipe_t *pipe,
-                               const int iop_order,
-                               const dt_dev_transform_direction_t transf_direction,
-                               dt_pthread_mutex_t *lock,
-                               const volatile dt_hash_t *const hash);
 /** generate hash value out of module settings of all distorting modules of pixelpipe
     We can specify iop with priority between pmin and pmax */
 dt_hash_t dt_dev_hash_distort_plus(dt_develop_t *dev,
@@ -735,7 +736,6 @@ struct dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
 
 gboolean dt_dev_equal_chroma(const float *f, const double *d);
 void dt_dev_reset_chroma(dt_develop_t *dev);
-void dt_dev_init_chroma(dt_develop_t *dev);
 void dt_dev_clear_chroma_troubles(dt_develop_t *dev);
 static inline struct dt_iop_module_t *dt_dev_gui_module(void)
 {

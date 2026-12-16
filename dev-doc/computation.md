@@ -1,0 +1,450 @@
+# RFC 23005 - rendering from committed inputs
+
+[Issue 23005](https://github.com/darktable-org/darktable/issues/23005)
+asks how an edit, a cached result and an observation can describe the
+same computation. This document distinguishes the contract we want from
+the subset implemented in the [pixelpipe](pixelpipe_architecture.md).
+
+## Contract
+
+1. **Explicit inputs.** The editor resolves the selected history,
+   defaults, instance order and any export style. Each operation consumes
+   committed inputs. Capture external resources at the boundary that owns
+   them. A cache key identifies those same inputs for their lifetime.
+2. **Explicit outputs.** Pixels, their interpretation, masks, reductions
+   and observations are values. A consumer requests a value. Reuse of
+   cached pixels must leave the requested value available.
+3. **Equivalent execution.** Fix the sampling geometry, quality and
+   numerical contract. Under those conditions a cache hit, a fresh render,
+   a tiled render and a retry must agree. A fused implementation must
+   preserve every requested intermediate value.
+
+History remains the persistent representation. A render request adds the
+viewport or export geometry, the resolved delivery and proof settings,
+and the observations to produce. A change to the viewer can reuse the
+photographic result. A mastering peak change reaches tone mappers that
+consume it. These dependencies follow the [delivery and frame
+model](display_presentation.md).
+
+## The document boundary
+
+`dev->edits` contains one entry per instance in processing order. It
+includes disabled instances and resolved defaults. `dt_dev_publish_edit()`
+publishes working settings. Recording an undo step is a separate operation.
+Loading an image or selecting a history position restores this same
+representation. Pinning the open image copies the document without copying
+its history. The editor resolves first-open behavior when loading the
+document. Saving the original cannot change how a pinned view interprets
+a zero-radius capture sharpening preset.
+
+At binding, each pipe takes its own view and copy of the shared forms.
+A shape change can be visible during a drag before the editor records an
+undo step. Subsequent changes reach the next bind. Geometry, raster source
+lookup and execution use the same ordered pieces.
+
+Two pipes can miss different sets of edits. Each compares its pieces with
+the published revisions, then commits the changed instances in order. A
+full bind must give the same result. Revision numbers stay out of the
+pixel keys. The [document tests](../src/tests/unittests/catalog/test_catalog_document.c)
+exercise both paths, including publication without a history change.
+
+## Execution
+
+A request selects a window, scale, delivery and measurements. Each pipe
+owns its bound pieces through planning and all attempts. The planner
+links active operations, propagates regions backward, then computes
+formats and identities forward. A disabled or omitted operation passes
+its input through. An export can omit gamma or final scaling without
+changing the bound settings.
+
+For each active operation the input, the unblended result and the
+blended result can have different consumers. The executor searches
+backward for the latest usable input and evaluates the remaining
+operations in order. Host and device execution share the same order
+of conversions, measurements, processing and blending. An attempt
+owns its working buffers and unpublished results.
+
+A device failure can require a new attempt. Keep the plan, including
+any resolved file contents and measurement selections. Discard the
+failed attempt's work and bind storage for the new device.
+
+Exact pixel keys distinguish the CPU from each OpenCL device. For
+example, background OpenCL initialization can finish after a CPU preview.
+The next preview must compute the GPU result before it can reuse it.
+Releasing the device leaves the completed frame's identity intact. A
+query without a region still describes the same edit across devices.
+This distinction covers whole attempts. A CPU operation inside an OpenCL
+attempt still belongs to that attempt.
+
+Exposure illustrates the split between resolving settings and applying them.
+
+```text
+raw samples + sensor crop  -> histogram
+histogram + percentile + raw levels + target  -> effective EV
+manual slider + EXIF compensation             -> manual EV
+
+selected EV + black  -> offset and scale
+                              |
+             +----------------+------------------+
+             v                                   v
+     input pixels -> output pixels       input maximum -> output maximum
+```
+
+The raw histogram belongs to the image's piece. A percentile edit reuses
+it. The effective EV is also the preview observation. The label and proxy
+read the accepted result for the matching image and settings. The exposure kernels only transform pixels. The output format
+propagates the maximum from the upstream descriptor. Tiling and device
+retry therefore cannot multiply the maximum repeatedly.
+
+The global picker and scopes share the preview's proofed pixels, view
+encoding and scope profile. Their input stays borrowed through the device
+event check. Mask display can require a separate measurement image. A
+device proof can also supply native ink values. The attempt owns both
+temporary buffers through publication or discard. An interrupted attempt
+must release them without updating these readouts.
+
+White balance resolves one set of coefficients per pipe. Color calibration
+[chooses the first unmasked adaptation](iop/wb_and_colorcalibration/README.md#which-instance-performs-chromatic-adaptation)
+from the edit when setting defaults or warnings. Rebuilding a preview cannot
+change which adaptation a new instance saves in history.
+
+## Raster dependencies
+
+GTK captures the focused instance, operation tag filter, scaling policy
+and mask controls before dispatch. A module can request its own display
+from Quick Access even when it lacks blend focus. The worker uses the resulting
+view for geometry, processing and blending. A suppression request changes
+the blend result while preserving the identity of the operation. A visible
+overlay also needs the blend step's empty-mask decision. CPU and OpenCL
+publish that decision through the same helper.
+
+Planning links the active pieces and records each requested output id on
+its producer. Classic blends name the operation and instance directly.
+The planner walks the pipe's copy of each flexi group to resolve its raster
+elements. Export can request all outputs. Binding a pipe copies the
+published blend parameters into the piece. The
+mask menu holds output names. Renumbering a live source updates its
+references in the edit and history, including flexi form snapshots.
+
+The planner propagates the requested region back through the whole
+active chain before any pixel hit can stop execution. This matters when
+undoing a crop. A hit can supply the right image while the next blend
+still needs the coordinate mapping from an earlier source to that crop.
+
+Detail and raster planes use the same distortion path. Demosaic produces
+detail on its input grid, before resampling. Rawprepare produces it on
+its output grid, after cropping. Reusing the plane requires the same
+producer result and grid. A different edit can have the same dimensions.
+
+A raster producer holds one region of planes, indexed by output id.
+The region key includes the producer result, sampling grid and device.
+Classic and flexi blends transform a plane through the active chain
+using two alternating scratch buffers. They render drawn shapes against
+the current mapping. Moving a crop can leave the form and destination
+rectangle unchanged while moving the shape in that rectangle.
+Consumers borrow coverage until the next lookup. The export adapter
+copies transformed masks so a subsequent lookup cannot overwrite an
+earlier OpenEXR channel.
+
+A missing plane forces execution from its producer. The prefix stays
+reusable. If the producer returns pixels without a requested plane, the
+rest of that attempt runs without caching. The same restriction applies
+to downstream statistics, so the next render uses the recovered plane for
+analysis too. Classic blending uses zero coverage for the missing plane.
+Flexi passes a zero mask to the group. If the producer
+normally supplies a mask, the group can still invert that zero on the
+affected frame.
+
+A module that produces its own raster runs on the full requested region
+until the tiler can assemble mask tiles. Masks produced by blending
+already cover the assembled output.
+
+The pipe counts source planes and scratch buffers against its memory budget.
+Under pressure it drops reusable raster storage after processing. Preview
+hover and export still need their source planes. Failed attempts discard
+raster planes before releasing the pipe.
+
+The [raster tests](../src/tests/unittests/catalog/test_catalog_raster.c)
+exercise crop undo, panning, eviction, an interrupted attempt, missing
+and replaced inputs, concurrent pipes and retained export layers.
+
+## External raster inputs
+
+An active external raster source resolves its mask before image cache
+lookup when a later operation or mask display needs it. The source
+selection comes from the committed parameters and the pipe's image id.
+The module keeps a single decoded result. A pipe holds its own reference
+to the immutable float pixels, so changing the shared entry cannot
+change a running render. Vectorization acquires the GUI selection through
+the same loader.
+
+The image key includes a hash of the decoded dimensions and samples.
+The loader checks the file identity, etag and change time to decide
+whether it can reuse a decode. If the filesystem reports no identity or
+etag, it decodes on each request. A filesystem that reports an unchanged
+revision for modified bytes can still hide a change. A new render checks
+the file. There is no background file watcher.
+
+See [the external raster tests](../src/tests/unittests/iop/test_rasterfile.c)
+for interleaved pipes, channel selection, replacement under the same
+path, removal and restoration.
+
+## Watermarks
+
+Before a cache lookup, the watermark piece selects the user file or the
+installed template and captures its bytes. For SVG, it substitutes the
+module's text and style and expands variables such as the rating, tags
+and metadata fields. The resulting document is both the resolved input
+to the key and the input to rasterization. For PNG, the renderer decodes
+the stored bytes through Cairo's stream interface.
+
+Changing an unused field can leave the document identical. Metadata
+signals request a render, and the normal lookup can then reuse the
+watermark output. A changed document keeps the upstream image reusable.
+The thumbnail history hash has its own lifetime. Replacing a file takes
+effect on the next render or when the user refreshes the marker list.
+
+The [catalog test](../src/tests/unittests/catalog/test_catalog_watermark.c)
+changes metadata or removes a file between planning and processing.
+The current attempt retains its original input. The next plan sees the
+change.
+
+## Overlays and film simulation
+
+An overlay resolves its source image to one frame in a private develop
+context. Its dimensions and the composited input pixels enter the key.
+The frame remains available through retries. Reimporting a missing file
+can change its catalog id. Only GTK can relink the edit after the full
+view accepts the new result. The [overlay tests](../src/tests/unittests/catalog/test_catalog_overlay.c)
+cover replacement and cycles in saved histories.
+
+Spektrafilm resolves its simulation against the bound working profile
+and data pack. The preview publishes the resulting status independently
+of whether the operation ran. An unavailable pack leaves the image
+unchanged and a later request can try again.
+
+## Conversion and retry
+
+Each image travels with its format. Its pixels can be available on the
+host, on the device or on both. The source image and a cache hit are
+borrowed. A host conversion writes into temporary storage. A second
+conversion for blending can reuse that storage. Scaling the source on
+the device can feed the next kernel directly. Host consumers, selected
+retained results and the final output can request a readback. A tiled
+device kernel can return its assembled output on the host.
+
+When the only input is on the device, its first conversion retains the
+original device image until the operation and its blend succeed. A CPU
+retry reads the original and restores the output descriptor and mask
+display state from before the failed call. If the original cannot be
+read back, the whole pipe restarts from the source. The
+[conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
+repeat a Lab export and inject OpenCL errors before and after conversion.
+
+## Reading retained values
+
+Two working slots suffice for the main image chain. Exports, thumbnails
+and screen pipes started with `--disable-pipecache` use those slots only.
+Each attempt recomputes the pipe's reductions, including automatic levels
+and the RAW histogram for deflicker. A preview still publishes its own
+histogram and picker values. A layered export still owns the mask planes
+the encoder needs. Reusing an allocation does not validate its contents.
+Module-private state outside this contract is discussed [below](#what-remains).
+
+A screen pipe with reuse enabled has one extra slot for the input
+to the current edit. A module picker selects that edit while sampling.
+The working slots can also supply an exact result until they are reused.
+A writer always skips the live input, even if focus moved. A device-only
+intermediate needs no host slot.
+
+The executor finds the earliest producer of a missing result, such as
+a mask plane, histogram or picker sample. Only earlier operations can
+be skipped. Without a missing result the search starts at the end of
+the chain. Every hit supplies pixels and their descriptor for the
+exact requested region. An empty cache executes the same sequence
+from the source.
+
+Each piece owns its histogram. Its key covers the input prefix, region,
+input and histogram color spaces, bin count and middle gray compensation.
+Automatic levels consumes a separate working histogram. GTK sees only
+display results.
+
+The accepted frame owns its pixels. A screen pipe can release all its
+working storage after publication to stay within its byte budget.
+An export borrows its final buffer until the encoder has consumed it.
+
+## Whole-image analysis
+
+An operation that declares `DT_DEV_REGION_WHOLE` consumes the complete
+frame at the requested scale and writes the requested window. The
+planner maps the complete delivery through the downstream transforms
+to find this domain. A scaled export can exclude a row that is present
+in the nominal sensor extent. A downstream crop can change the domain
+even while the visible rectangle stays the same. The domain therefore
+enters the operation's key and every dependent result. Mask propagation
+uses the same window. Independent tiles cannot supply this domain.
+
+Filmic RGB uses this contract for highlight reconstruction. The decision
+to reconstruct depends on how many pixels clip, and the texture depends
+on noise coordinates and successive wavelet passes. Repeating these
+calculations on independent rectangles changes the image. Tone mapping
+alone is pointwise.
+
+Inpaint opposed uses a fixed sensor domain. The clipping mask covers
+every photosite, including partial cells along the right and bottom
+edges. The rendering piece owns the chroma estimate and clipping
+decision. For linear RAW files the reconstruction writes a window
+directly at unit scale. Downsampling needs the reconstructed image.
+The first-open auto-disable check on GTK reads a result only from
+the current image's accepted full pipe. A canceled attempt or mask
+visualization discards that result. In two-slot mode the result stays
+readable for GTK until the next attempt, which recomputes it.
+
+Drago computes its maximum luminance on the current pipe. The peak
+depends on the input and sampling domain, so a new bias or target can
+reuse it. Both the tone curve and the optional bilateral detail pass
+address the input relative to the requested window. The GUI can be
+absent, as in the [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
+
+Haze removal keys atmospheric light and maximum distance on the input,
+dark channel radius and quantile algorithm. Both estimates survive a
+strength edit. The CPU reuses the two temporary planes used for the
+quantiles as transition maps. The compatibility path estimates ambient
+light on the host. A failed OpenCL analysis propagates its error to the
+normal retry path.
+
+Color reconstruction builds one bilateral grid per invocation. The
+memory estimate, CPU and OpenCL use the same grid dimensions. Each
+backend slices the window at its offset in that grid. The device
+alternates two allocations for the three blur passes, then slices
+directly from the last result. The preview retains no grid for another
+pipe to copy or wait for.
+
+Automatic levels requests its whole input at the current scale. Its
+percentiles therefore describe the same distribution when panning.
+It uses the offset of the requested rectangle for both CPU and OpenCL
+output. The statistic belongs to the piece, so a full pipe no longer
+waits for a second worker to write levels into a widget's state. A new
+scale can change the distribution. A flat distribution has no range to
+stretch and uses the neutral curve.
+
+## Module picking
+
+A module picker requests a sample at the operation's input and
+optionally its unblended output. Both come from the ordinary execution
+path, even when the input was retained. The image key stays independent
+of sample coordinates. A denoised point depends on surrounding pixels.
+If the device cannot perform the reduction, the host picker receives
+the same image and selection.
+
+## Render completion
+
+Each screen pipe has one worker at a time under its job mutex. A
+request marks just the affected pipe dirty. A worker can exchange
+`RUNNING` for `VALID` only if no newer request has marked it dirty.
+The check happens at the frame swap after device completion and
+frame construction. Cancellation ends the attempt regardless of which
+operation is running. The worker discards pending writes and observations.
+The preceding frame stays available. Only a device error can trigger a
+CPU retry of the same plan.
+
+The frame itself identifies an accepted result. Its pending
+observations occupy the same slot under `backbuf_mutex`. Replacing a
+frame drops any unclaimed observations with it. A queued preview-finished
+signal tells GTK to take the latest results once. The signal carries
+no pointers to working histograms or picker statistics.
+
+Preview planes and one-dimensional reductions also travel with the
+accepted frame. The producer, a pending frame and GTK may share an
+immutable allocation. Changing the image or disabling the producer
+clears its readout. A cursor sample uses the bound operation order and
+input region. See [preview data](GUI_Threading.md#the-framework-service-for-per-pixel-readouts).
+
+A button can request a single [measurement](GUI_Threading.md#one-shot-measurements)
+on an operation's input or unblended output. Its result can propose an
+edit. If applying that edit changes a later operation's input, its
+measurement waits for a new frame. The document only records accepted
+edits.
+
+Automatic levels can read a histogram while processing. The GUI reads
+its own completed copy. A module picker samples the input and output
+using the same selection and requested color space. GTK checks the
+active picker, module, coordinates and options before delivering the
+result. Moving the selection can make the measurement obsolete without
+changing the image.
+
+GTK captures the primary picker, unlocked live samples and requested
+scope reductions before queuing the preview. A worker holds a reference
+to this request through the attempt. The final picker and a restricted
+scope use the same transformed pixel rectangle. A point covers one
+pixel. The vectorscope shows a point as a marker over the full graph.
+A selection outside the crop clears the restricted graph.
+
+The worker computes private statistics and graphs before the frame
+swap. GTK matches each live sample by its creation id and selection.
+A locked sample keeps its values and profile. Vectorscope markers use
+those profiles at draw time, so changing the selected marker needs
+only a redraw. A split scope requests waveform and vectorscope results
+together. Parade uses the same data as waveform. If a worker restarted
+before GTK queued the latest selection, GTK requests the missing
+measurement on the next preview.
+
+The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
+interrupt both pixel processing and measurement, replace a sample
+during processing and change selections before delivery. They also
+check the measured rectangle and the image key.
+
+## Geometry and tiling
+
+A window identifies a rectangle on a sampling grid. Changing the
+storage origin must preserve sample locations. Resampling computes
+taps in image coordinates before translating them into buffer indices.
+Borders and enlarged canvas use the same image placement for pixels,
+shapes and coordinates.
+
+The tiler partitions the output into disjoint rectangles. It adds
+overlap for neighborhood operations, maps the padded rectangle back
+through `modify_roi_in()` and checks the resulting input and output
+against the device limits. If either is too large it splits the
+interior and repeats. Only the interior is copied to the destination.
+CPU buffers, host-backed OpenCL tiles and device-resident OpenCL tiles
+share this calculation. A piece that requires a whole-image statistic
+runs on its declared domain.
+
+The [region tests](../src/tests/unittests/catalog/test_catalog_regions.c)
+check a transposed sensor window with an offset color filter array,
+overlap, a format change and a failed tile. The
+[document tests](../src/tests/unittests/catalog/test_catalog_document.c)
+compare resampled windows with their locations in the full output.
+Cross-region cache assembly, as discussed in
+[issue 15450](https://github.com/darktable-org/darktable/issues/15450),
+is outside this storage model.
+
+## What remains
+
+The executor can reject an attempt only when a producer reports a
+failure. CPU blending propagates failures through the same status as
+processing. Some shape callbacks still return the same result for an
+empty shape and a failed allocation.
+
+The legacy callbacks still receive a module pointer. They can reach
+global registries, logging and trouble reporting. The execution contract
+covers declared inputs and results. A rejected frame cannot retract a
+diagnostic already sent by a callback.
+
+## Extending the planner
+
+A later backend can select precompiled implementations for contiguous
+operations. Resolve the actual order and instances first. Split at a
+requested output, a required cache boundary or an incompatible numerical
+contract. An export and a slider drag can choose different boundaries.
+The unfused plan remains the reference for each schedule. A failed attempt
+must restart from an intact value with no device-only dependency on the
+failed context.
+
+When changing execution, compare cold and warm renders, canceled and
+retried work, and each device against the same edit. Check intermediate
+values and readouts as well as exported pixels. Record transfer volume,
+peak memory and interaction latency separately from export throughput.
+The focused executable tests are in
+[`test_computation.c`](../src/tests/unittests/iop/test_computation.c).

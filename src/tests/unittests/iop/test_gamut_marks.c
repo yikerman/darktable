@@ -34,7 +34,6 @@
 // what colorout marks in the fourth channel reaches the end of the pipe
 
 #define SIZE 32
-static const dt_iop_roi_t roi = { .width = SIZE, .height = SIZE, .scale = 1.0f };
 static dt_develop_t dev;
 static dt_dev_pixelpipe_t pipe_;
 static float *input, *output;
@@ -59,21 +58,24 @@ static void _run(const char *op, const char *field, const int choice, const floa
   blend.opacity = opacity;
   module->enabled = piece->enabled = TRUE;
   dt_iop_commit_params(module, module->params, &blend, &pipe_, piece);
-  piece->dsc_in = piece->dsc_out = pipe_.dsc;
+  dt_dev_pixelpipe_get_dimensions(&pipe_, &dev, SIZE, SIZE, &pipe_.processed_width, &pipe_.processed_height);
+  dt_dev_pixelpipe_cache_begin(&pipe_);
+  assert_ptr_equal(dt_dev_pixelpipe_plan(&pipe_, &dev, NULL), piece);
+  assert_int_equal(piece->plan.blend_cst != IOP_CS_NONE, opacity < 100.f);
 
-  dt_develop_tiling_t tiling = { 0 };
-  module->tiling_callback(module, piece, &roi, &roi, &tiling);
-  dt_iop_buffer_dsc_t format = pipe_.dsc, *out_format = &pipe_.dsc;
-  dt_pixelpipe_flow_t flow = 0;
-  void *out = output;
   for(size_t k = 0; k < 4 * SIZE * SIZE; k++)
   {
     input[k] = k % 4 == 3 ? _mark(k / 4) : .1f + .8f * (k % 101) / 101.f;
     output[k] = -9.f;
   }
-  assert_false(_pixelpipe_process_on_CPU(&pipe_, &dev, input, &format, &roi, &out, &out_format, &roi,
-                                         module, piece, &tiling, &flow, 1));
-  assert_int_equal(!!(flow & PIXELPIPE_FLOW_BLENDED_ON_CPU), opacity < 100.f);
+  dt_pipe_pixels_t image = { .format = piece->dsc_in, .host = input };
+  dt_preview_readout_t readout = { 0 };
+  dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_PROCESSING);
+  assert_true(_execute_step(piece, &image, &readout));
+  memcpy(output, image.host, 4 * SIZE * SIZE * sizeof(float));
+  dt_dev_pixelpipe_cache_finish(&pipe_, TRUE);
+  dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  piece->enabled = FALSE;
 }
 
 static size_t _lost(void)
@@ -112,10 +114,11 @@ static void _mask_view(void **state)
 static void _before_colorout(void **state)
 {
   dt_iop_module_t *module = dt_iop_get_module_from_list(dev.iop, "dither");
-  const int order = module->iop_order;
-  module->iop_order = dt_ioppr_get_iop_order(dev.iop_order_list, "colorout", 0) - 1;
+  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_, module);
+  const int order = piece->iop_order;
+  piece->iop_order = dt_ioppr_get_iop_order(dev.iop_order_list, "colorout", 0) - 1;
   _run("dither", "dither_type", 0, 100.f);
-  module->iop_order = order;
+  piece->iop_order = order;
   assert_true(_lost() > 0);
 }
 
@@ -152,32 +155,41 @@ static void _scaling(void **state)
   dt_free_align(out);
 }
 
-// a new target peak keeps the results of the modules that do not aim at it
-static void _target_peak_key(void **state)
+// the first operation that uses the target invalidates both its result and its blend
+static void _target_key(void **state)
 {
-  const char *aiming[] = { "sigmoid", "agx", "filmicrgb" };
+  const struct { const char *op; gboolean headroom; } aiming[] = {
+    { "sigmoid", TRUE }, { "agx", TRUE },
+    { "filmicrgb", FALSE }
+  };
   for(size_t i = 0; i < G_N_ELEMENTS(aiming); i++)
   {
-    dt_iop_module_t *module = dt_iop_get_module_from_list(dev.iop, aiming[i]);
+    dt_iop_module_t *module = dt_iop_get_module_from_list(dev.iop, aiming[i].op);
     assert_non_null(module);
     dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_, module);
     assert_non_null(piece);
-    const int position = g_list_index(pipe_.nodes, piece) + 1;
-    const gboolean enabled = module->enabled;
-    module->enabled = piece->enabled = TRUE;
-    dt_hash_t before[2], with[2], blend[2];
+    dt_develop_blend_params_t blend;
+    dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_SCENE);
+    blend.mask_mode = DEVELOP_MASK_ENABLED;
+    blend.opacity = 50.f;
+    piece->enabled = TRUE;
+    dt_iop_commit_params(module, module->default_params, &blend, &pipe_, piece);
+    dt_dev_pixelpipe_get_dimensions(&pipe_, &dev, SIZE, SIZE, &pipe_.processed_width, &pipe_.processed_height);
+    dt_hash_t before[2], with[2], blended[2];
     for(int k = 0; k < 2; k++)
     {
-      pipe_.image_headroom = k ? 5.f : 1.f;
-      before[k] = dt_dev_pixelpipe_cache_hash(&roi, &pipe_, position - 1);
-      with[k] = dt_dev_pixelpipe_cache_hash(&roi, &pipe_, position);
-      blend[k] = _bcache_hash(piece, &roi, position);
+      pipe_.image_headroom = aiming[i].headroom && k ? 5.f : 1.f;
+      const int type = !aiming[i].headroom && k ? DT_COLORSPACE_DISPLAY_P3 : DT_COLORSPACE_SRGB;
+      pipe_.image_profile_info = dt_ioppr_add_profile_info_to_list(&dev, type, "", DT_INTENT_RELATIVE_COLORIMETRIC);
+      assert_ptr_equal(dt_dev_pixelpipe_plan(&pipe_, &dev, NULL), piece);
+      before[k] = piece->plan.input;
+      with[k] = piece->plan.operation;
+      blended[k] = piece->plan.output;
     }
-    pipe_.image_headroom = 1.f;
-    module->enabled = piece->enabled = enabled;
-    assert_true(before[0] == before[1]);
-    assert_true(with[0] != with[1]);
-    assert_true(blend[0] != blend[1]);
+    piece->enabled = FALSE;
+    assert_int_equal(before[0], before[1]);
+    assert_int_not_equal(with[0], with[1]);
+    assert_int_not_equal(blended[0], blended[1]);
   }
 }
 
@@ -212,14 +224,18 @@ int main(int argc, char *argv[])
     dt_ioppr_resync_modules_order(&dev);
     input = dt_alloc_align_float(4 * SIZE * SIZE);
     output = dt_alloc_align_float(4 * SIZE * SIZE);
-    dt_dev_pixelpipe_init_dummy(&pipe_, SIZE, SIZE);
+    for(GList *n = dev.iop; n; n = n->next) dt_dev_publish_edit(&dev, n->data);
+    dt_dev_pixelpipe_init_export(&pipe_, SIZE, SIZE, IMAGEIO_RGB | IMAGEIO_INT8, FALSE);
     dt_dev_pixelpipe_set_input(&pipe_, &dev, input, SIZE, SIZE, 1.0f);
     dt_dev_pixelpipe_create_nodes(&pipe_, &dev);
-    pipe_.dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
+    for(GList *n = pipe_.nodes; n; n = n->next)
+      ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = FALSE;
+    dt_ioppr_set_pipe_work_profile_info(&dev, &pipe_, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC);
+    pipe_.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
 
     const struct CMUnitTest tests[] = {
       cmocka_unit_test(_modules), cmocka_unit_test(_mask_view), cmocka_unit_test(_before_colorout),
-      cmocka_unit_test(_scaling), cmocka_unit_test(_target_peak_key)
+      cmocka_unit_test(_scaling), cmocka_unit_test(_target_key)
     };
     result = cmocka_run_group_tests(tests, NULL, NULL);
     dt_dev_pixelpipe_cleanup(&pipe_);

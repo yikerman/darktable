@@ -38,7 +38,6 @@ static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
                           const float dual_threshold)
 {
   if(width < 16 || height < 16) return;
-  dt_dev_pixelpipe_t *p = piece->pipe;
 
   // If the threshold is zero and we don't want to see the blend mask we don't do anything
   if(dual_threshold <= 0.0f && !dual_mask) return;
@@ -46,10 +45,11 @@ static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
   const size_t msize = (size_t)width * height;
   const float contrastf = _slider2contrast(dual_threshold);
 
-  float *mask = dt_masks_calc_scharr_mask(p, high_data, width, height, TRUE);
+  float *mask = dt_masks_calc_scharr_mask(&piece->plan.format, high_data, width, height, TRUE);
   float *tmp = dt_iop_image_alloc(width, height, 1);
   if(!mask || !tmp)
   {
+    piece->process_failed = TRUE;
     dt_free_align(mask);
     dt_free_align(tmp);
     return;
@@ -81,6 +81,8 @@ static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
       }
       dt_free_align(vng_image);
     }
+    else
+      piece->process_failed = TRUE;
   }
   dt_free_align(mask);
   dt_free_align(tmp);
@@ -111,11 +113,12 @@ int dual_demosaic_cl(const dt_iop_module_t *self,
   cl_mem mask = dt_opencl_alloc_device_buffer(devid, bsize);
   if(!mask || !tmp) goto finish;
 
-  const gboolean wboff = !p->dsc.temperature.enabled;
+  const gboolean wboff = !piece->dsc_in.temperature.enabled;
+  const float *const coeffs = piece->dsc_in.temperature.coeffs;
   const dt_aligned_pixel_t wb =
-      { wboff ? 1.0f : 1.0f / p->dsc.temperature.coeffs[0],
-        wboff ? 1.0f : 1.0f / p->dsc.temperature.coeffs[1],
-        wboff ? 1.0f : 1.0f / p->dsc.temperature.coeffs[2], 1.0f };
+      { wboff ? 1.0f : 1.0f / coeffs[0],
+        wboff ? 1.0f : 1.0f / coeffs[1],
+        wboff ? 1.0f : 1.0f / coeffs[2], 1.0f };
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_calc_Y0_mask, width, height,
      CLARG(mask), CLARG(high_image), CLARG(width), CLARG(height), CLARG(wb));

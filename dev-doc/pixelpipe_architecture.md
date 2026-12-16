@@ -5,7 +5,12 @@ The **pixelpipe** is the core image processing engine of darktable. It is respon
 ## Core Structures
 
 ### `dt_develop_t`
-Defined in `src/develop/develop.h`. The dev: the working context for processing one image at a time. The darkroom has one, reused when switching images; exports, thumbnails and some other features create their own (see [Core_Concepts.md](Core_Concepts.md)). Besides the pixelpipes (below) it holds the module list (`dev->iop`, a `GList` of `dt_iop_module_t`), the history stack (`dev->history` plus the `dev->history_end` cursor), and shared inter-module state such as `dev->chroma` (white balance data passed from `temperature.c` to `channelmixerrgb.c`). Most lifecycle operations (image load, history replay, parameter commits) act on this structure. For the event-by-event walkthrough see [Module_Lifecycle.md](Module_Lifecycle.md).
+The [dev](Core_Concepts.md) is the working context for one image, defined in
+`src/develop/develop.h`. The document holds the ordered settings for every instance
+in `dev->edits` and the shared shapes in `dev->forms`. The
+editor restores that document from `dev->history` at `dev->history_end` on load or
+history navigation. Each pipe synchronizes directly from the document.
+See [Module Lifecycle](Module_Lifecycle.md) for the editing paths.
 
 ### `dt_dev_pixelpipe_t`
 Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single instance of a processing pipeline. A `dt_develop_t` (the main development state) holds several pipes:
@@ -15,11 +20,13 @@ Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single inst
 - Export pipes are created on the fly.
 
 Key members include:
-- `nodes`: A `GList` of `dt_dev_pixelpipe_iop_t` representing the processing chain.
+- `nodes` is the single ordered list of pieces used for processing and geometry.
+  Each piece points to its module.
+- `forms` holds a deep copy of the shared shapes until the next synchronization or node cleanup.
 - `image`: The `dt_image_t` being processed.
 - `input`: The source image data (float buffer).
 - `cache`: The hash-based pixel cache (`dt_dev_pixelpipe_cache_t`).
-- `input_timestamp`: Timestamp of the input data, used for invalidation.
+- `dt_pipe_status()` reports whether this pipe needs work, is rendering or has finished.
 - `bypass_blendif`: (boolean) If true, blending is bypassed (e.g., for mask display).
 - `mask_display`: Controls how/if masks are displayed in the UI.
 - `output`, `output_encoding`, `frame`, `backbuf`: What a screen pipe is asked to render to, what its output values actually are, the last frame it published in that encoding, and, for the other pipes, the last module's output. See [display_presentation.md](display_presentation.md).
@@ -30,8 +37,10 @@ Defined in `src/develop/pixelpipe_hb.h`. Represents a specific instance of a mod
 Key members:
 - `module`: Pointer to the logic definition (`dt_iop_module_t`).
 - `data`: Pointer to this piece's processing data — either a plain copy of the module's `params_t`, or a module-defined `data_t` produced by `commit_params()` (see [IOP_Module_API.md](IOP_Module_API.md#params_t-vs-data_t--the-two-parameter-structs)).
-- `enabled`: Whether this node is active in this run.
-- `roi_in`, `roi_out`: Regions of Interest (see below).
+- `iop_order` and `multi_priority` capture position and instance number at node creation.
+- `dt_dev_pixelpipe_piece_active()` requires an enabled, unfiltered piece with a position other than `INT_MAX`.
+- `processed_roi_in` and `processed_roi_out` are the planned input and output regions.
+- `dsc_in` describes the upstream image. `plan.format` describes the unblended result.
 - `blendop_data`: Pointer to the blending parameters for this instance.
 - `histogram`: Histogram data for this module.
 - `process_cl_ready`: (boolean) Flag indicating if OpenCL processing is ready/possible.
@@ -39,23 +48,27 @@ Key members:
 
 ## Processing Flow
 
-1.  **Change Detection**: `dt_dev_pixelpipe_change()` checks flags to see what changed (history, params, zoom).
-2.  **Node construction** — only when the topology changed (`DT_DEV_PIPE_REMOVE`), not on every run: `dt_dev_pixelpipe_cleanup_nodes()` tears the node list down and `dt_dev_pixelpipe_create_nodes()` rebuilds it.
-    -   Creation walks *every* module in `dev->iop`, enabled or not, and gives each one a `dt_dev_pixelpipe_iop_t`. Enablement is recorded in `piece->enabled`, not by leaving the node out.
-    -   Each node's `piece->data` is allocated here, by `dt_iop_init_pipe()` calling the module's `init_pipe()` (or the default, which `calloc()`s `params_size` bytes). Teardown calls `piece->module->cleanup_pipe()` directly.
-    -   This is the `piece->data` *lifetime*: it spans however many processing runs happen before the next topology change, and `commit_params()` overwrites its contents in place.
-3.  **Synchronization**:
-    -   `dt_dev_pixelpipe_synch_all()`: first commits every module's `default_params` over all nodes, then replays the history stack on top.
-    -   Calls `commit_params()` on modules to transform or copy parameters from the global module state into the pipe-specific `piece->data`.
-    -   This ensures thread safety: the pipe runs on a copy of parameters.
-4.  **Processing**: `dt_dev_pixelpipe_process()` is the main driver.
-    -   It determines the "Region of Interest" (ROI) starting from the requested output (screen area or export size).
-    -   **Back-propagation**: It iterates *backwards* from the last module to the first. It calls `modify_roi_in()` on each module to ask: "If I need this output area, what input area do you need?".
-        -   Calculates distorts, lens corrections, crops, etc.
-    -   **Forward-processing**: It iterates *forwards* from the first module.
-        -   Checks the cache (`pixelpipe_cache`). If a hash matches, it reuses the buffer.
-        -   If not cached, it calls `process()` (or `process_cl` for OpenCL).
-        -   Stores the result in the cache if appropriate.
+1.  **Bind the document.** `dt_dev_pixelpipe_change()` takes the history lock and
+    binds the current settings, view and mask forms before computing dimensions.
+2.  **Match the instances.** Each piece corresponds to one entry of `dev->edits`,
+    including disabled instances. A change of instance, order or priority, or
+    `DT_DEV_PIPE_REMOVE`, rebuilds the nodes. A piece owns its `data` between
+    `init_pipe()` and `cleanup_pipe()`.
+3.  **Commit settings.** Both synchronization paths use `_bind_document()`.
+    `dt_dev_pixelpipe_synch_all()` commits every instance in processing order.
+    `dt_dev_pixelpipe_synch_top()` commits all instances that have changed since
+    this pipe last ran. A revision identifies a publication within this dev.
+    Pixel reuse depends on the actual inputs.
+4.  **Plan the request.** `dt_dev_pixelpipe_render()` selects the active chain.
+    `modify_roi_in()` propagates the requested area backward. Each operation
+    then resolves its additional inputs and declares its output format.
+5.  **Execute.** `_first_required()` checks for missing measurements and masks.
+    `_execute()` finds the latest usable result, then evaluates the remaining
+    steps in processing order. Each image carries its descriptor and
+    the available host and device storage.
+6.  **Publish.** A frame becomes visible with its readouts after the
+    completion check. `backbuf_dsc` describes the accepted output. A
+    device retry repeats execution with the same plan.
 
 ### Input color profile output
 
@@ -75,61 +88,145 @@ Lab modules downstream continue to use the pipeline's normal conversions.
 
 ## Pipeline Caching
 
-Darktable employs a sophisticated caching mechanism to avoid redundant processing. This is implemented in `src/develop/pixelpipe_cache.c`.
-
 ### Hash-based Caching
-Each module instance in the pipeline (`dt_dev_pixelpipe_iop_t`) maintains a `hash` that represents its state. The hash is computed cumulatively. For a given module at position $N$, the key of a cache lookup is built from two groups of inputs.
 
-**Always:**
-1.  The image ID.
-2.  The input and working profile info by pointer identity. The image profile info and headroom enter the key at the first enabled module with `IOP_FLAGS_AIMS_AT_OUTPUT`, the resolved delivery and proof at colorout.
-3.  The hashes of all preceding enabled/non-skipped modules (0 to $N-1$).
-4.  The parameters of the current module (via `piece->hash`, which covers operation name, instance, params, and blending).
+A render attempt starts after synchronization, export filters and output
+resolution. Under `busy_mutex`, `_plan_request()` walks the pieces in
+processing order. Each active piece links to its neighbors in this pipe.
+The renderer follows those links backwards to request input regions
+before looking up any pixels. This keeps the coordinate mapping
+for [raster consumers](computation.md#raster-dependencies) current even
+when the image comes from the cache.
 
-**Only when the lookup supplies a ROI** — which is the normal processing case:
+The active pieces determine which raster outputs and detail masks are needed.
+Every plan recomputes this demand, so disabling an operation or removing its
+last detail threshold releases the requirement even on a single-instance update.
 
-5.  The pipe type (preview, full, export, etc.).
-6.  The detail mask state.
-7.  The ROI itself — including its `scale` (`dt_iop_roi_t`, `src/develop/pixelpipe.h`) — plus `pipe->scharr.hash` and the color picker's sample when an included module is picking.
+Each active piece records three ordered prefixes. `plan.input` identifies
+the preceding result. `plan.operation` adds this operation's inputs.
+`plan.output` adds blending when enabled. A skipped piece passes its
+input through unchanged. The
+[analysis domain](computation.md#whole-image-analysis) becomes part of
+the prefix at the first operation that consumes it. The source hash
+includes the image id, input dimensions, source scale and normalized
+buffer descriptor. An input with a different row stride or white balance
+requires a new result even if the requested rectangle is identical.
+Replacing pixels in place under the same id and layout still requires a
+source refresh. Input and working profiles are shared dependencies.
+Output-dependent operations include the values they actually use.
+At colorout the key also includes the output profile, encoding, proof
+request and device encoding used for UI tones.
 
-Together these are the key as `dt_dev_pixelpipe_cache_hash()` builds it, not a hash of the whole pipe. The split matters because the reduced form is useful on its own: without a ROI, what remains — image, profiles, preceding pieces, this piece — is a hash of the parameter state of the pipe up to that position, independent of any particular region. That reduced form is what `dt_dev_pixelpipe_piece_hash()` produces when it is passed a NULL ROI, as `hlreconstruct`'s `opposed` code does for its own cache; it is not a cache-line lookup.
+`dt_iop_commit_params()` records the operation, instance and committed
+parameter bytes in `piece->hash`. Planning hashes the form tree from the
+same snapshot used for rendering. A clone source affects the operation
+itself. A blend mask and the refinement bypass affect its blended result.
 
-Because a normal lookup already carries the pipe type, the scale and the color profiles, those do not need to be in a module's `params` — deliberately so. See [IOP_Module_API.md](IOP_Module_API.md#commit_params---transform-parameters-into-processing-data) for the rule this puts on `commit_params()`.
+`dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
+when `include` is true and the input prefix otherwise. A NULL ROI returns
+that prefix directly. Inpaint opposed also needs its sensor region. A
+pixel lookup adds the device selected for the attempt, pipe type,
+scaling policy, detail request and exact ROI including scale. Each lookup takes
+constant time with respect to the number of preceding operations.
 
-When `dt_iop_commit_params` is called (usually after a param change), the `piece->hash` is updated. This hash change propagates down the pipeline.
+### Resolved inputs and observations
+
+A piece can register a byte span (`resolved`, `resolved_size`) of additional
+inputs that the operation consumes. The piece owns the storage. Use fully
+initialized values, including any padding. Keep pointers to scratch buffers
+out of this span. For values depending on earlier pieces, `resolve` runs
+once per active piece before its output format and keys are determined.
+The descriptor includes the upstream white balance, crop phase, levels
+and processed maxima. The operation declares its own metadata once via
+`output_format()`. The pixel callbacks can therefore run any number of
+times without accumulating metadata changes. A color conversion for
+blending changes the color space of the result supplied downstream.
+
+Exposure demonstrates the distinction. Manual compensation is resolved at
+commit. Automatic exposure uses the piece's raw histogram, keyed by
+image and sensor crop, and the raw levels from the preceding format.
+Both paths yield a linear
+transform. The same coefficients feed the CPU, OpenCL and descriptor
+calculation. The descriptor propagates the maximum once for the operation,
+regardless of the number of tiles or attempts. The effective EV exists
+even when a cache hit skips exposure's pixel processing.
+
+A missing observation requires its producer to run. A module picker
+can [reuse its input](computation.md#reading-retained-values) and
+samples the operation's output before blending. Sampling coordinates
+belong to the observation. The [frame handoff](computation.md#render-completion) determines whether
+those results reach the GUI.
 
 ### What the Cache Key Does Not Cover
 
 The key does not hash the pipe or the image record wholesale. It hashes selected fields, so "I can reach it through `piece->pipe` or `self->dev`" is not a reason to assume an input is covered. Three cases worth knowing:
 
 - **Image metadata other than the id.** The id identifies the image; it does not version it. Most of `dt_image_t` is capture data fixed at import, and the darkroom works from a copy of the record taken when the image was loaded (`dev->image_storage`, `src/develop/develop.c`), so that part cannot move under a running pipe. The database-backed part can, and none of it is read from that copy: on every call, `dt_variables_expand()` takes the rating from the live image-cache record and the color labels, tags and user metadata from their own tables (`src/common/variables.c`). Where each can be edited differs — the rating and the color labels from within the darkroom, the tagging panel there too when `plugins/darkroom/tagging/visible` is set, the user-metadata editor in lighttable and tethering only (`src/libs/metadata.c`).
-- **Profile contents.** The profiles are in the key by identity — the pipe's profile-info *pointers* are hashed, not what they point at. A develop keeps one profile info per profile content (`dt_ioppr_add_profile_info_to_list()`): by type and file name, and for the system display entries, whose profile changes under the same name with their window's device encoding, also by the registry's `cmsHPROFILE`, so such a change gets a new info, and a new key.
+- **Profile contents.** Interned profile-info pointers identify profiles within a develop session.
+  The profile registry supplies an identity for the loaded content. A system display
+  profile can change under the same filename, so that lookup also uses the registry's
+  `cmsHPROFILE`. Temporary allocation addresses cannot serve as profile identities.
 - **Preferences and other process-global state.** `colorout` reads `plugins/lighttable/export/force_lcms2` from the config, and resolves the pipe's soft proof (`src/iop/colorout.c`). What it resolves from them reaches the key through `pipe->colorout_request`, below.
 
-A module cannot add to the key: `dt_iop_commit_params()` builds `piece->hash` *after* the module's `commit_params()` has returned and assigns it unconditionally (`src/develop/imageop.c`), and `src/iop/iop_api.h` declares nothing else for the purpose. Three routes remain:
+Choose the dependency's owner according to its lifetime.
 
-- **Put the value in `module->params`.** That is the buffer the wrapper hashes — not the `params` argument the callback was handed, which on the defaults sync is a different object. Getting it there means the normal UI-and-history path, so the value persists to history and XMP as well: this suits small, stable, serializable values only. `overlay` keeps the overlay image's path in its params for exactly this reason, and zero-fills the buffer before writing so that trailing bytes of a previous path cannot bleed into the hash (`src/iop/overlay.c`).
-- **Use a pipe field the framework already hashes.** A module that
-  reads `image_profile_info` or `image_headroom` must set
-  `IOP_FLAGS_AIMS_AT_OUTPUT`, which adds them from that module onward. From
-  colorout onward the key also includes `output_profile_info`,
-  `colorout_encoding`, the image output and proof settings in
-  `colorout_request`, and the window device encoding for UI tones. A proof
-  toggle therefore reuses all earlier processing.
-- **Invalidate explicitly.** For anything that cannot reach the key at all — an external file's contents, the image's tags — drop the stale cache lines yourself. `dt_iop_refresh_center()` and its siblings (see [IOP_Module_API.md — Pipeline Refresh Functions](IOP_Module_API.md#pipeline-refresh-functions)) invalidate every cache line from a given `iop_order` onwards immediately; `dt_dev_reprocess_center()` records the same boundary and the next pipe run applies it. The call is the easy half — the hard half is knowing when to make it, and neither example in the tree has a precise trigger. `rasterfile` hashes its own params and image id to decide when to re-read its file (`src/iop/rasterfile.c`), which catches a change of *which* file but not an edit to the file at that path, so it also reprocesses unconditionally from `gui_focus()`. Database metadata is the same shape: `DT_SIGNAL_METADATA_CHANGED` and `DT_SIGNAL_TAG_CHANGED` announce that something changed, but neither carries an image id, and `DT_SIGNAL_TAG_CHANGED` also fires for tag-dictionary edits that touch no image at all (`src/common/tags.c`). Either invalidate on every event, or re-read the value you depend on and compare it with the one you last used.
+- **Record editing choices in the document.** The wrapper hashes the parameters
+  passed to the commit, including defaults or an export-only style.
+- **Resolve derived values on the piece.** See [Resolved inputs and observations](#resolved-inputs-and-observations).
+- **Declare values from other operations.** AgX resolves its base primaries after
+  colorout commits. The image profile and peak include any export
+  override. Filmic RGB v4 and v5 use the image profile. AgX and
+  sigmoid include the target peak when following
+  the output. The [delivery tests](../src/tests/unittests/catalog/test_catalog_delivery.c)
+  cover edits during a render, a fixed export override and a changing peak.
+- **Read RGB profiles from the plan.** The ordered walk sets `piece->plan.profile`
+  to the profile at that instance. `piece->plan.work_profile` is available between
+  colorin and colorout. Legacy RGB operations and display-space masks use fixed
+  coefficients outside that interval. A picker or a scene-space mask uses the
+  current profile. Changing the live order or editing colorin cannot change a
+  render already in progress. Color balance RGB, color equalizer and saturation
+  curve resolve gamut tables here too. The table depends on the profile matrix
+  and saturation formula. A profile change can leave the module parameters
+  untouched.
+- **Commit display controls with the pipe.** The clipping indicators resolve
+  their thresholds and marker colors before lookup. Both backends consume
+  those values. Changing the solid RAW marker color leaves CFA mode unchanged.
+- **Resolve external resources before lookup.** The
+  [rasterfile example](computation.md#external-raster-inputs) holds a
+  reference to exactly the pixels covered by its content hash.
+- **Capture the result of variable expansion.** The
+  [watermark](computation.md#watermarks) hashes the expanded SVG, so
+  metadata and tag notifications can request a render while retaining
+  cached results for unchanged inputs.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
-The cache stores processed buffers keyed by these hashes. When the pipeline runs, it checks if a valid buffer exists for the current hash at each stage.
--   **Hit**: The cached buffer is reused. Processing for this module (and potentially previous ones) is skipped.
--   **Miss**: The module's `process()` method is executed.
+Two working buffers rotate through the image chain. Screen pipes can
+retain the current edit's input in a third slot. A read requires an exact
+key and byte count. See [reading retained values](computation.md#reading-retained-values).
+
+A newly reserved line stays private until processing, device synchronization
+and publication succeed. `dt_dev_pixelpipe_cache_finish()` discards pending
+keys on failure. Previously completed entries remain valid until eviction
+or invalidation.
+
+The plan and preview data become eligible for reading after successful
+completion. See [the computation RFC](computation.md) for the limits of
+this first implementation.
 
 ### Invalidation
-Cache invalidation is handled via `dt_dev_pixelpipe_cache_invalidate_later` and `dt_dev_pixelpipe_cache_flush`.
--   `invalidate_later(pipe, order)`: Invalidates all cache lines for modules with `iop_order` >= `order`.
--   `flush(pipe)`: Invalidates everything.
+The GUI queues a refresh with `dt_dev_pixelpipe_cache_request(pipe, order)`.
+Requests combine by taking the earliest order. A redraw at `INT_MAX`
+leaves the pending range unchanged. The worker takes that range before
+lookup and invalidates both cached pixels and retained histograms from
+that operation onward. Requests arriving after that point remain pending
+for the next attempt.
+
+Only the worker may invalidate a range immediately with
+`dt_dev_pixelpipe_cache_invalidate_later()` or clear the whole range with
+`dt_dev_pixelpipe_cache_flush()`.
 
 Debugging flags:
--   Running darktable with `-d pipe` shows cache hits/misses.
+-   Running darktable with `-d pipe` shows the operations that ran.
 -   `-d memory` shows cache memory usage.
 
 ## Regions of Interest (ROI)
@@ -145,6 +242,9 @@ How the two relate depends on what the module does:
 -   **Geometric operations** (lens correction, rotate): `roi_in` is a transformed version of `roi_out`.
 -   **Neighborhood operations** (blur, sharpen): `roi_in` is slightly larger than `roi_out` (padding).
 
+The [tiler](computation.md#geometry-and-tiling) uses this same mapping
+for CPU and OpenCL execution.
+
 ## Threading and OpenCL
 
 The pixelpipe is designed to be threaded.
@@ -153,14 +253,16 @@ The pixelpipe is designed to be threaded.
 
 ## Pipeline Ordering Asymmetry
 
-Two key pipeline operations iterate modules in **different** orders:
+Full synchronization follows forward pipe order. A single-instance update
+can change white balance while leaving the color calibration piece untouched.
+Color calibration therefore resolves the affected illuminants from `pipe->wb`
+at processing time.
 
-- **`commit_params()`** (through `synch_all`) first commits every piece's defaults in forward pipe order, then replays the history items in **history order**, which is the order of the user's edits. So a downstream module can commit before an upstream one. Only processing itself is guaranteed to run in pipe order.
-- **`_dt_dev_load_pipeline_defaults()`** runs in **reverse** pipe order (e.g., channelmixerrgb before temperature). It is called when an image is loaded (`dt_dev_read_history_ext()`).
-
-This matters for modules that communicate via shared state. For example, `temperature.c` writes white balance coefficients into `dev->chroma.wb.coeffs` and into each pipe's `pipe->wb`. `channelmixerrgb.c` reads `dev->chroma` in `reload_defaults()`, and `pipe->wb` in `commit_params()` and `process()`. During reverse-order default loading, channelmixerrgb runs first, before temperature has refreshed its values, so any shared state a `reload_defaults()` depends on must be reset to a neutral value beforehand. During history replay, channelmixerrgb may commit before temperature, so it recomputes its white-balance-dependent illuminant in `process()`.
-
-**Consequence:** Shared state (like `dev->chroma`) must be reset before reverse-order iteration. The framework does this via `dt_dev_reset_chroma()` immediately before `_dt_dev_load_pipeline_defaults()`; the neutral `wb.coeffs` it writes is what keeps the dependent defaults image-local. See [Module_Lifecycle.md](Module_Lifecycle.md#5-pipeline-ordering-asymmetry). For the white balance and color calibration case in full, see [How white balance and color calibration share state](iop/wb_and_colorcalibration/README.md).
+On image load, `_dt_dev_load_pipeline_defaults()` walks in reverse pipe order.
+`dt_dev_reset_chroma()` clears the camera references before that walk so color
+calibration can use neutral multipliers until white balance loads the new references.
+See [Module Lifecycle](Module_Lifecycle.md#5-pipeline-ordering-asymmetry) and
+[How white balance and color calibration share state](iop/wb_and_colorcalibration/README.md).
 
 ## Introspection Connection
 

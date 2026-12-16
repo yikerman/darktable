@@ -32,6 +32,7 @@
 #include "common/bspline.h"
 #include "common/gamut_mapping.h"
 #include "common/image.h"
+#include "common/imagebuf.h"
 #include "common/dttypes.h"
 #include "common/opencl.h"
 #include "control/control.h"
@@ -40,6 +41,7 @@
 #include "develop/imageop_gui.h"
 #include "develop/imageop_math.h"
 #include "develop/noise_generator.h"
+#include "develop/pixelpipe.h"
 #include "develop/tiling.h"
 #include "dtgtk/button.h"
 #include "dtgtk/drawingarea.h"
@@ -259,7 +261,6 @@ typedef struct dt_iop_filmicrgb_gui_data_t
   GtkNotebook *notebook;
   GtkDrawingArea *area;
   struct dt_iop_filmic_rgb_spline_t spline DT_ALIGNED_ARRAY;
-  gint show_mask;
   dt_iop_filmic_rgb_gui_mode_t gui_mode; // graph display mode
   gint gui_show_labels;
   gint gui_hover;
@@ -354,8 +355,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING
-         | IOP_FLAGS_AIMS_AT_OUTPUT;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -1287,25 +1287,24 @@ static inline gboolean reconstruct_highlights(const float *const restrict in,
                                           const dt_iop_filmicrgb_reconstruction_type_t variant,
                                           const dt_iop_filmicrgb_data_t *const data,
                                           const dt_dev_pixelpipe_iop_t *piece,
-                                          const dt_iop_roi_t *const roi_in,
-                                          const dt_iop_roi_t *const roi_out)
+                                          const dt_iop_roi_t *const roi)
 {
   gboolean success = TRUE;
 
   // wavelets scales
-  const int scales = get_scales(roi_in, piece);
+  const int scales = get_scales(roi, piece);
 
   // wavelets scales buffers
   float *const restrict LF_even
-    = dt_alloc_align_float(4 * roi_out->width * roi_out->height);  // low-frequencies RGB
+    = dt_alloc_align_float(4 * roi->width * roi->height);  // low-frequencies RGB
   float *const restrict LF_odd
-    = dt_alloc_align_float(4 * roi_out->width * roi_out->height);  // low-frequencies RGB
+    = dt_alloc_align_float(4 * roi->width * roi->height);  // low-frequencies RGB
   float *const restrict HF_RGB
-    = dt_alloc_align_float(4 * roi_out->width * roi_out->height);  // high-frequencies RGB
+    = dt_alloc_align_float(4 * roi->width * roi->height);  // high-frequencies RGB
 
   // alloc a permanent reusable buffer for intermediate computations - avoid multiple alloc/free
   size_t padded_size;
-  float *const restrict temp = dt_alloc_perthread_float(4 * roi_out->width, &padded_size);
+  float *const restrict temp = dt_alloc_perthread_float(4 * roi->width, &padded_size);
 
   if(!LF_even || !LF_odd || !HF_RGB || !temp)
   {
@@ -1315,7 +1314,7 @@ static inline gboolean reconstruct_highlights(const float *const restrict in,
   }
 
   // Init reconstructed with valid parts of image
-  init_reconstruct(in, mask, reconstructed, roi_out->width, roi_out->height);
+  init_reconstruct(in, mask, reconstructed, roi->width, roi->height);
 
   // structure inpainting vs. texture duplicating weight
   const float gamma = (data->reconstruct_structure_vs_texture);
@@ -1362,10 +1361,10 @@ static inline gboolean reconstruct_highlights(const float *const restrict in,
     const int mult = 1 << s; // fancy-pants C notation for 2^s with integer type, don't be afraid
 
     // Compute wavelets low-frequency scales
-    blur_2D_Bspline(detail, LF, temp, padded_size, roi_out->width, roi_out->height, mult, TRUE); // clip negatives
+    blur_2D_Bspline(detail, LF, temp, padded_size, roi->width, roi->height, mult, TRUE); // clip negatives
 
     // Compute wavelets high-frequency scales and save the minimum of texture over the RGB channels in HF
-    const size_t pts = roi_out->height * roi_out->width;
+    const size_t pts = roi->height * roi->width;
     DT_OMP_FOR_SIMD(aligned(HF, LF, detail : 64))
     for(size_t k = 0; k < pts; k++)
     {
@@ -1374,15 +1373,15 @@ static inline gboolean reconstruct_highlights(const float *const restrict in,
     }
 
     // interpolate/blur/inpaint (same thing) the RGB high-frequency to fill holes
-    blur_2D_Bspline(HF, HF_RGB, temp, padded_size, roi_out->width, roi_out->height, 1, TRUE); // clip negatives
+    blur_2D_Bspline(HF, HF_RGB, temp, padded_size, roi->width, roi->height, 1, TRUE); // clip negatives
     // FIXME: HF have legitimate negatives, so clipping them is wrong, but compatibility…
 
     // Reconstruct clipped parts
     if(variant == DT_FILMIC_RECONSTRUCT_RGB)
-      wavelets_reconstruct_RGB(HF_RGB, LF, HF, mask, reconstructed, roi_out->width, roi_out->height,
+      wavelets_reconstruct_RGB(HF_RGB, LF, HF, mask, reconstructed, roi->width, roi->height,
                                gamma, gamma_comp, beta, beta_comp, delta, s, scales);
     else if(variant == DT_FILMIC_RECONSTRUCT_RATIOS)
-      wavelets_reconstruct_ratios(HF_RGB, LF, HF, mask, reconstructed, roi_out->width, roi_out->height,
+      wavelets_reconstruct_ratios(HF_RGB, LF, HF, mask, reconstructed, roi->width, roi->height,
                                gamma, gamma_comp, beta, beta_comp, delta, s, scales);
   }
 
@@ -2019,9 +2018,7 @@ static inline void display_mask(const float *const restrict mask,
   DT_OMP_FOR()
   for(size_t k = 0; k < height * width; k++)
   {
-    dt_aligned_pixel_t pix;
-    for_each_channel(c,aligned(out))
-      pix[c] = mask[k];
+    const dt_aligned_pixel_t pix = { mask[k], mask[k], mask[k], 1.f };
     copy_pixel_nontemporal(out + 4*k, pix);
   }
   dt_omploop_sfence();	// ensure that nontemporal writes complete before we attempt to read output
@@ -2067,8 +2064,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const int scales = get_scales(roi_in, piece);
-  const int max_filter_radius = (1 << scales);
   const dt_iop_filmicrgb_data_t *const d = piece->data;
   const gboolean run_fast = !d->enable_highlight_reconstruction || dt_pipe_is_fast(piece->pipe);
 
@@ -2082,7 +2077,7 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   tiling->maxbuf = 1.0f;
   tiling->maxbuf_cl = 1.0f;
   tiling->overhead = 0;
-  tiling->overlap = max_filter_radius;
+  tiling->overlap = 0;
   tiling->align = 1;
   return;
 }
@@ -2096,107 +2091,77 @@ static const dt_iop_order_iccprofile_info_t *_image_profile(dt_develop_t *dev,
     : dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const restrict ivoid,
-             void *const restrict ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static void _process_frame(dt_dev_pixelpipe_iop_t *piece, const float *const source, float *const out,
+                           const dt_iop_roi_t *const roi)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
   const dt_iop_filmicrgb_data_t *const data = piece->data;
   const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *const image_profile = _image_profile(self->dev, piece->pipe);
 
-  /** The log2(x) -> -INF when x -> 0
-   * thus very low values (noise) will get even lower, resulting in noise negative amplification,
-   * which leads to pepper noise in shadows. To avoid that, we need to clip values that are noise for sure.
-   * Using 16 bits RAW data, the black value (known by rawspeed for every manufacturer) could be used as a
-   * threshold. However, at this point of the pixelpipe, the RAW levels have already been corrected and everything
-   * can happen with black levels in the exposure module. So we define the threshold as the first non-null 16 bit
-   * integer
-   */
-
-  const float *restrict in = (float *)ivoid;
-  float *const restrict out = (float *)ovoid;
-  float *const restrict mask = dt_alloc_align_float((size_t)roi_out->width * roi_out->height);
-
-  // used to adjuste noise level depending on size. Don't amplify noise if magnified > 100%
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-
-  // build a mask of clipped pixels
-  const gboolean recover_highlights = data->enable_highlight_reconstruction
-    && mask_clipped_pixels(in, mask, data->normalize, data->reconstruct_feather, roi_out->width, roi_out->height);
-
-  // display mask and exit
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe) && mask)
+  const float *in = source;
+  const gboolean need_mask = piece->plan.display || data->enable_highlight_reconstruction;
+  float *const restrict mask = need_mask ? dt_alloc_align_float((size_t)roi->width * roi->height) : NULL;
+  if(need_mask && !mask)
   {
-    const dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    dt_iop_gui_leave_critical_section(self);
-    if(show_mask)
-    {
-      display_mask(mask, out, roi_out->width, roi_out->height);
-      dt_free_align(mask);
-      return;
-    }
+    piece->process_failed = TRUE;
+    return;
   }
 
-  const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
-  // allocate reconstruction buffer, but only if we actually want to use it
-  float *const restrict reconstructed
-    = run_fast ? NULL : dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
+  // used to adjuste noise level depending on size. Don't amplify noise if magnified > 100%
+  const float scale = fmaxf(piece->iscale / roi->scale, 1.f);
 
-  // if fast mode is not in use and we we able to allocate buffer
-  if(!run_fast && recover_highlights && mask && reconstructed)
+  // build a mask of clipped pixels
+  const gboolean recover_highlights = need_mask
+    && mask_clipped_pixels(in, mask, data->normalize, data->reconstruct_feather, roi->width, roi->height);
+
+  if(piece->plan.display)
   {
-    // init the blown areas with noise to create particles
-    float *const restrict inpainted =  dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
-    gboolean success_1 = FALSE;
-    gboolean success_2 = TRUE;
-    if(inpainted)
+    display_mask(mask, out, roi->width, roi->height);
+    dt_free_align(mask);
+    return;
+  }
+
+  const dt_iop_order_iccprofile_info_t *const image_profile = _image_profile(piece->module->dev, piece->pipe);
+  float *reconstructed = NULL;
+  if(recover_highlights && !dt_pipe_is_fast(piece->pipe))
+  {
+    const size_t count = (size_t)roi->width * roi->height;
+    reconstructed = dt_alloc_align_float(4 * count);
+    float *const inpainted = dt_alloc_align_float(4 * count);
+    gboolean success = reconstructed && inpainted;
+    if(success)
     {
       inpaint_noise(in, mask, inpainted, data->noise_level / scale, data->reconstruct_threshold,
-                    data->noise_distribution, roi_out->width, roi_out->height);
-
-      // diffuse particles with wavelets reconstruction
-      // PASS 1 on RGB channels
-      success_1 = reconstruct_highlights(inpainted, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RGB,
-                                         data, piece, roi_in, roi_out);
-      dt_free_align(inpainted);
+                    data->noise_distribution, roi->width, roi->height);
+      success = reconstruct_highlights(inpainted, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RGB,
+                                       data, piece, roi);
     }
+    dt_free_align(inpainted);
 
-    if(data->high_quality_reconstruction > 0 && success_1)
+    if(success && data->high_quality_reconstruction > 0)
     {
-      float *const restrict norms = dt_alloc_align_float((size_t)roi_out->width * roi_out->height);
-      float *const restrict ratios = dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
-
-      // reconstruct highlights PASS 2 on ratios
-      if(norms && ratios)
+      float *const norms = dt_alloc_align_float(count);
+      float *const ratios = dt_alloc_align_float(4 * count);
+      success = norms && ratios;
+      for(int i = 0; success && i < data->high_quality_reconstruction; i++)
       {
-        for(int i = 0; i < data->high_quality_reconstruction; i++)
-        {
-          compute_ratios(reconstructed, norms, ratios, work_profile, DT_FILMIC_METHOD_EUCLIDEAN_NORM_V1,
-                         roi_out->width, roi_out->height);
-          success_2 = success_2
-                      && reconstruct_highlights(ratios, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RATIOS,
-                                                data, piece, roi_in, roi_out);
-          restore_ratios(reconstructed, norms, roi_out->width, roi_out->height);
-        }
+        compute_ratios(reconstructed, norms, ratios, work_profile, DT_FILMIC_METHOD_EUCLIDEAN_NORM_V1,
+                       roi->width, roi->height);
+        success = reconstruct_highlights(ratios, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RATIOS,
+                                         data, piece, roi);
+        if(success) restore_ratios(reconstructed, norms, roi->width, roi->height);
       }
-
       dt_free_align(norms);
       dt_free_align(ratios);
     }
-
-    if(success_1 && success_2) in = reconstructed; // use reconstructed buffer as tonemapping input
+    if(!success)
+    {
+      dt_free_align(mask);
+      dt_free_align(reconstructed);
+      piece->process_failed = TRUE;
+      return;
+    }
+    in = reconstructed;
   }
-
   dt_free_align(mask);
 
   const float white_display = powf(data->spline.y[4], data->output_power);
@@ -2204,8 +2169,8 @@ void process(dt_iop_module_t *self,
 
   if(data->version == DT_FILMIC_COLORSCIENCE_V5)
   {
-    filmic_v5(in, out, work_profile, image_profile, data, data->spline, roi_out->width,
-              roi_out->height, black_display, white_display);
+    filmic_v5(in, out, work_profile, image_profile, data, data->spline, roi->width,
+              roi->height, black_display, white_display);
   }
   else
   {
@@ -2213,31 +2178,55 @@ void process(dt_iop_module_t *self,
     {
       // no chroma preservation
       if(data->version == DT_FILMIC_COLORSCIENCE_V1)
-        filmic_split_v1(in, out, work_profile, data, data->spline, roi_out->width, roi_in->height);
+        filmic_split_v1(in, out, work_profile, data, data->spline, roi->width, roi->height);
       else if(data->version == DT_FILMIC_COLORSCIENCE_V2 || data->version == DT_FILMIC_COLORSCIENCE_V3)
-        filmic_split_v2_v3(in, out, work_profile, data, data->spline, roi_out->width, roi_in->height);
+        filmic_split_v2_v3(in, out, work_profile, data, data->spline, roi->width, roi->height);
       else if(data->version == DT_FILMIC_COLORSCIENCE_V4)
         filmic_split_v4(in, out, work_profile, image_profile, data, data->spline,
-                        data->preserve_color, roi_out->width, roi_out->height,
+                        data->preserve_color, roi->width, roi->height,
                         data->version, black_display, white_display);
     }
     else
     {
       // chroma preservation
       if(data->version == DT_FILMIC_COLORSCIENCE_V1)
-        filmic_chroma_v1(in, out, work_profile, data, data->spline, data->preserve_color, roi_out->width,
-                        roi_out->height);
+        filmic_chroma_v1(in, out, work_profile, data, data->spline, data->preserve_color, roi->width,
+                        roi->height);
       else if(data->version == DT_FILMIC_COLORSCIENCE_V2 || data->version == DT_FILMIC_COLORSCIENCE_V3)
-        filmic_chroma_v2_v3(in, out, work_profile, data, data->spline, data->preserve_color, roi_out->width,
-                            roi_out->height, data->version);
+        filmic_chroma_v2_v3(in, out, work_profile, data, data->spline, data->preserve_color, roi->width,
+                            roi->height, data->version);
       else if(data->version == DT_FILMIC_COLORSCIENCE_V4)
         filmic_chroma_v4(in, out, work_profile, image_profile, data, data->spline,
-                         data->preserve_color, roi_out->width, roi_out->height,
+                         data->preserve_color, roi->width, roi->height,
                          data->version, black_display, white_display);
     }
   }
 
+  dt_iop_alpha_copy(source, out, roi->width, roi->height);
   dt_free_align(reconstructed);
+}
+
+void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+             const void *const restrict ivoid, void *const restrict ovoid,
+             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+{
+  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
+                                        ivoid, ovoid, roi_in, roi_out))
+    return;
+
+  const gboolean window = roi_in->width != roi_out->width || roi_in->height != roi_out->height;
+  float *const frame = window ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4) : ovoid;
+  if(!frame)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
+  _process_frame(piece, ivoid, frame, roi_in);
+  if(window)
+  {
+    if(!piece->process_failed) dt_iop_copy_image_roi(ovoid, frame, 4, roi_in, roi_out);
+    dt_free_align(frame);
+  }
 }
 
 #ifdef HAVE_OPENCL
@@ -2382,11 +2371,8 @@ error:
 }
 
 
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
+               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
   const dt_iop_filmicrgb_data_t *const d = piece->data;
   const dt_iop_filmicrgb_global_data_t *const gd = self->global_data;
@@ -2403,6 +2389,8 @@ int process_cl(dt_iop_module_t *self,
   const int width = roi_in->width;
   const int height = roi_in->height;
 
+  const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
+  const int origin[2] = { window.x, window.y };
   cl_mem in = dev_in;
   cl_mem inpainted = NULL;
   cl_mem reconstructed = NULL;
@@ -2412,7 +2400,7 @@ int process_cl(dt_iop_module_t *self,
 
   // fetch working color profile
   const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *const image_profile = _image_profile(self->dev, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const image_profile = _image_profile(piece->module->dev, piece->pipe);
   const int use_work_profile = (work_profile == NULL) ? 0 : 1;
 
   // See colorbalancergb.c for details
@@ -2478,20 +2466,11 @@ int process_cl(dt_iop_module_t *self,
   dt_opencl_release_mem_object(clipped);
   clipped = NULL;
 
-  // display mask and exit
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
+  if(piece->plan.display)
   {
-    const dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(show_mask)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_show_mask, width, height,
-        CLARG(mask), CLARG(dev_out), CLARG(width), CLARG(height));
-      goto error;
-    }
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_show_mask, window.width, window.height,
+      CLARG(mask), CLARG(dev_out), CLARG(window.width), CLARG(window.height), CLARG(origin));
+    goto error;
   }
 
   const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
@@ -2518,26 +2497,28 @@ int process_cl(dt_iop_module_t *self,
       ratios = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
       norms = dt_opencl_alloc_device(devid, width, height, sizeof(float));
 
-      if(norms && ratios)
+      if(!norms || !ratios)
       {
-        for(int i = 0; i < d->high_quality_reconstruction; i++)
-        {
-          // break ratios and norms
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_compute_ratios, width, height,
-            CLARG(reconstructed), CLARG(norms),
-            CLARG(ratios), CLARG(d->preserve_color), CLARG(width), CLARG(height));
-          if(err != CL_SUCCESS) goto error;
+        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        goto error;
+      }
+      for(int i = 0; i < d->high_quality_reconstruction; i++)
+      {
+        // break ratios and norms
+        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_compute_ratios, width, height,
+          CLARG(reconstructed), CLARG(norms),
+          CLARG(ratios), CLARG(d->preserve_color), CLARG(width), CLARG(height));
+        if(err != CL_SUCCESS) goto error;
 
-          // second step of reconstruction over ratios
-          err = reconstruct_highlights_cl(ratios, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RATIOS, gd, d, piece, roi_in);
-          if(err != CL_SUCCESS) goto error;
+        // second step of reconstruction over ratios
+        err = reconstruct_highlights_cl(ratios, mask, reconstructed, DT_FILMIC_RECONSTRUCT_RATIOS, gd, d, piece, roi_in);
+        if(err != CL_SUCCESS) goto error;
 
-          // restore ratios to RGB
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_restore_ratios, width, height,
-            CLARG(reconstructed), CLARG(norms),
-            CLARG(reconstructed), CLARG(width), CLARG(height));
-          if(err != CL_SUCCESS) goto error;
-        }
+        // restore ratios to RGB
+        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_restore_ratios, width, height,
+          CLARG(reconstructed), CLARG(norms),
+          CLARG(reconstructed), CLARG(width), CLARG(height));
+        if(err != CL_SUCCESS) goto error;
       }
 
       dt_opencl_release_mem_object(ratios);
@@ -2559,9 +2540,9 @@ int process_cl(dt_iop_module_t *self,
 
   if(d->preserve_color == DT_FILMIC_METHOD_NONE && d->version != DT_FILMIC_COLORSCIENCE_V5)
   {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_rgb_split, width, height,
-      CLARG(in), CLARG(dev_out), CLARG(width),
-      CLARG(height), CLARG(d->dynamic_range), CLARG(d->black_source), CLARG(d->grey_source), CLARG(dev_profile_info),
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_rgb_split, window.width, window.height,
+      CLARG(in), CLARG(dev_in), CLARG(dev_out), CLARG(window.width), CLARG(window.height), CLARG(origin),
+      CLARG(d->dynamic_range), CLARG(d->black_source), CLARG(d->grey_source), CLARG(dev_profile_info),
       CLARG(dev_profile_lut), CLARG(use_work_profile), CLARG(d->sigma_toe), CLARG(d->sigma_shoulder),
       CLARG(d->saturation), CLARG(spline.M1), CLARG(spline.M2), CLARG(spline.M3), CLARG(spline.M4), CLARG(spline.M5),
       CLARG(spline.latitude_min), CLARG(spline.latitude_max), CLARG(d->output_power), CLARG(d->version),
@@ -2571,9 +2552,9 @@ int process_cl(dt_iop_module_t *self,
   }
   else
   {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_rgb_chroma, width, height,
-      CLARG(in), CLARG(dev_out), CLARG(width),
-      CLARG(height), CLARG(d->dynamic_range), CLARG(d->black_source), CLARG(d->grey_source), CLARG(dev_profile_info),
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_rgb_chroma, window.width, window.height,
+      CLARG(in), CLARG(dev_in), CLARG(dev_out), CLARG(window.width), CLARG(window.height), CLARG(origin),
+      CLARG(d->dynamic_range), CLARG(d->black_source), CLARG(d->grey_source), CLARG(dev_profile_info),
       CLARG(dev_profile_lut), CLARG(use_work_profile), CLARG(d->sigma_toe), CLARG(d->sigma_shoulder),
       CLARG(d->saturation), CLARG(spline.M1), CLARG(spline.M2), CLARG(spline.M3), CLARG(spline.M4), CLARG(spline.M5),
       CLARG(spline.latitude_min), CLARG(spline.latitude_max), CLARG(d->output_power), CLARG(d->preserve_color),
@@ -2596,6 +2577,7 @@ error:
   dt_opencl_release_mem_object(clipped);
   return err;
 }
+
 #endif
 
 static inline void _compute_output_power(const dt_iop_module_t *self,
@@ -2750,16 +2732,11 @@ static void show_mask_callback(GtkGestureSingle *gesture,
                                 double y,
                                 dt_iop_module_t *self)
 {
-  DT_TRY_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_request_focus(self);
   dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-  dt_iop_gui_enter_critical_section(self);
-  g->show_mask = !(g->show_mask);
-  const gboolean show_mask = g->show_mask;
-  dt_iop_gui_leave_critical_section(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), show_mask);
-  DT_LEAVE_GUI_UPDATE();
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_operation_display(self, !self->request_operation_display);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), self->request_operation_display);
 }
 
 #define ORDER_4 5
@@ -3138,6 +3115,12 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->reconstruct_grey_vs_color = (p->reconstruct_grey_vs_color / 100.0f + 1.f) / 2.f;
 
   d->enable_highlight_reconstruction = p->enable_highlight_reconstruction;
+  // the clipping decision, noise coordinates and wavelet passes share a single domain
+  piece->region = d->enable_highlight_reconstruction ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+
+  // the newer gamut mapping uses the actual output profile
+  piece->resolved = &pipe->image_profile_info;
+  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->image_profile_info) : 0;
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
@@ -3146,14 +3129,8 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
 
   if(!in)
   {
-    // lost focus - hide the mask
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    g->show_mask = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-
+    dt_iop_request_operation_display(self, FALSE);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), FALSE);
-    if(show_mask) dt_dev_reprocess_center(self->dev, self->iop_order);
   }
 }
 
@@ -3175,7 +3152,8 @@ void gui_update(dt_iop_module_t *self)
 
   dt_iop_color_picker_reset(self, TRUE);
 
-  g->show_mask = FALSE;
+  dt_iop_request_operation_display(self, FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), FALSE);
   g->gui_mode = dt_conf_get_int("plugins/darkroom/filmicrgb/graph_view");
   g->gui_show_labels = dt_conf_get_int("plugins/darkroom/filmicrgb/graph_show_labels");
   g->gui_hover = FALSE;
@@ -4356,7 +4334,6 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filmicrgb_gui_data_t *g = IOP_GUI_ALLOC(filmicrgb);
 
-  g->show_mask = FALSE;
   g->gui_mode = DT_FILMIC_GUI_LOOK;
   g->gui_show_labels = TRUE;
   g->gui_hover = FALSE;

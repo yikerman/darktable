@@ -78,9 +78,10 @@ Writers rewrite the whole zip to a temp file and rename it, holding the
 write side of a read-write lock; readers open the file per call under
 the read side, since Windows refuses the rename while the file is open.
 A zip that cannot be read to its end is never rewritten, swept or merged
-from. The rasterfile module caches the decoded mask by its params hash,
-and the SHA-1 in the entry name is part of those params, so the cache is
-content-addressed for free.
+from. The rasterfile module looks up a decoded entry by image id and
+committed entry name and checks the revision of the sidecar it came from.
+Each pipe keeps a reference to the decoded samples for its render.
+See [external raster inputs](computation.md#external-raster-inputs).
 
 ## Cleanup
 

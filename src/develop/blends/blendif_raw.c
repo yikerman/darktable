@@ -442,6 +442,8 @@ void dt_develop_blendif_raw_blend(dt_dev_pixelpipe_iop_t *piece,
       }
       dt_free_align(tmp_buffer);
     }
+    else
+      piece->process_failed = TRUE;
   }
 }
 

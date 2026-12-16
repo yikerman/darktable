@@ -65,7 +65,7 @@
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/imageop.h"
-#include "develop/pixelpipe_cache.h"
+#include "develop/preview_data.h"
 #include "develop/tiling.h"
 #include "develop/imageop_gui.h"
 #include "develop/imageop_math.h"
@@ -440,10 +440,7 @@ typedef struct dt_iop_spektrafilm_gui_data_t
   GtkWidget *upsampling;
   GList *tables; /* sf_table_entry_t*, owned; the loaded pack's tables */
   GtkWidget *gamut_compress;
-  /* Last status the preview pipe reported, copied out of piece->data at the
-     end of commit_params(). The GUI cannot read piece->data itself: it has no
-     piece, and the pipes are torn down and rebuilt underneath it. */
-  char status_error[256], status_warning[256];
+  dt_preview_data_t status;
   GtkWidget *print_exposure_ev, *print_auto_exposure, *print_contrast;
   GtkWidget *print_gamma_r, *print_gamma_g, *print_gamma_b;
   GtkWidget *filter_m, *filter_y, *couplers_amount;
@@ -490,11 +487,6 @@ typedef struct dt_iop_spektrafilm_gui_data_t
      built: entries ahead of it would otherwise silently shift it. */
   int paper_auto_pos;
   guint data_poll;      /* g_timeout id while a download runs, 0 otherwise */
-  /* g_idle id of a posted banner refresh, 0 when none is pending. The source
-     closes over the module, so it has to be removable at teardown. Written by
-     the pixelpipe thread that posts it and by the GTK thread that runs or
-     cancels it, so it lives under the module's GUI critical section. */
-  guint trouble_idle;
   uint32_t data_wanted;      /* spectral table the button will ask for */
   uint32_t data_wanted_pack; /* and the pack, which outranks the table */
   gboolean data_checked;  /* a check has run, so "up to date" means something */
@@ -563,9 +555,6 @@ static void _populate_format_combo(dt_iop_module_t *self)
                                DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(FORMAT_PRESETS_N), NULL, TRUE);
 }
 
-/* per-piece data: parameter snapshot + a lazily (re)built simulation.
-   The sim depends on the pipe's work profile, which is only reliably known in
-   process(), so the build happens there guarded by a mutex. */
 /* the device tables process_cl() caches in dt_iop_spektrafilm_data_t */
 typedef enum dt_iop_spektrafilm_cl_table_t
 {
@@ -595,11 +584,15 @@ typedef enum dt_iop_spektrafilm_cl_table_t
   SF_CL_TAB_COUNT
 } dt_iop_spektrafilm_cl_table_t;
 
+typedef struct dt_iop_spektrafilm_status_t
+{
+  char error[256], warning[256];
+} dt_iop_spektrafilm_status_t;
+
 typedef struct dt_iop_spektrafilm_data_t
 {
   dt_iop_spektrafilm_params_t p;
   /* engine cache */
-  dt_pthread_mutex_t lock;
   sf_sim_t *sim;
   sf_sim_gpu_t *gpu; /* float tables for process_cl */
   uint64_t sim_key;  /* hash of everything the sim build depends on */
@@ -607,13 +600,7 @@ typedef struct dt_iop_spektrafilm_data_t
      failed on a profile or in the engine, which the same key will fail on
      again, so it is not retried until the key changes. */
   gboolean sim_tried;
-  char sim_error[256];
-  char sim_warning[256];
-  /* Set by commit_params() for the preview pipe only, NULL everywhere else, so
-     that exactly one pipe publishes its status to the GUI (see _ensure_sim).
-     Letting every pipe write would have them racing over the same buffers for
-     no gain -- they all reach the same verdict from the same params. */
-  dt_iop_module_t *self;
+  dt_iop_spektrafilm_status_t status;
   /* the constant tables of process_cl() on the device, indexed by
      dt_iop_spektrafilm_cl_table_t: built from d->gpu, whose tables only
      change when d->gpu itself is rebuilt (a new film/paper choice), never
@@ -652,32 +639,17 @@ typedef struct dt_iop_spektrafilm_global_data_t
   int kernel_diffusion_accum, kernel_diffusion_mix;
 } dt_iop_spektrafilm_global_data_t;
 
-/* the data pack is large (spectra LUT ~12 MB) and shared by all pieces;
-   load it once per process (lazily, under _pack_lock), freed in
-   cleanup_global(). Kept in module-static storage so every pipe sees the same pack. */
+// keep one loaded pack across pipes. An edit can select a different
+// directory, and a download can replace the data in the same directory
 static sf_pack_t *_pack = NULL;
-/* Directory _pack was loaded from. Which directory that is depends on the edit:
-   an image developed against an older spectral table resolves to a different
-   pack than one developed against the current one. Keeping the path lets
-   _ensure_sim() notice the resolved directory has changed and reload.
-
-   It says which pack the last pipe used, not which pack the image in the GUI
-   needs: switching images leaves it on the previous image's pack until a pipe
-   runs the module for the new one. The GUI resolves the edit's own pack with
-   _edit_pack_dir() instead, which is the lookup _ensure_sim() loads from, so
-   the film list and the data behind it still come from one place. */
 static char _pack_path[SF_PATH_LEN] = { 0 };
+static guint _pack_gen = 0;
+static dt_pthread_mutex_t _pack_lock;
+
 /* sf_fetch_generation() when init_presets() last decided whether the shipped
    looks are registered, so _update_data_row() can rebuild them once an install
    or a manifest read changes that answer */
 static guint _presets_gen = 0;
-/* Value of sf_fetch_generation() when _pack / _pack_error were last decided.
-   A download can install a pack into a directory this module already probed
-   and rejected, which leaves the resolved path unchanged -- so a path
-   comparison alone cannot tell that the answer has changed. */
-static guint _pack_gen = 0;
-static char _pack_error[256] = { 0 };
-static dt_pthread_mutex_t _pack_lock;
 
 /* The last profile scan, kept so that resolving a stock hash does not cost a
    parse of every profile in the pack. _ensure_sim() scans on every rebuild,
@@ -787,7 +759,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   }
   _pack_path[0] = 0;
   _pack_gen = 0;
-  _pack_error[0] = 0;
   dt_pthread_mutex_unlock(&_pack_lock);
   dt_pthread_mutex_destroy(&_pack_lock);
   g_mutex_lock(&_prof_cache_lock);
@@ -1237,10 +1208,8 @@ typedef struct sf_table_entry_t
    inert on exactly the edits most likely to want it. Choosing a table from
    another pack moves the edit to that pack, which _upsampling_changed() does.
 
-   Read from the directories and not from the loaded pack, for the same reason
-   _scan_profiles() scans directories: _pack is assigned only by _ensure_sim(),
-   which runs in the pixelpipe, so it is still NULL while the GUI is built.
-   Peeking costs a pack.json parse and a 32-byte header per table */
+   The first render can come after the GUI is built, so _pack may still
+   be NULL. Peeking costs a pack.json parse and a 32-byte header per table */
 static GList *_scan_tables(void)
 {
   GList *list = NULL;
@@ -1503,6 +1472,8 @@ static gboolean _resolve_stock(GList *entries,
 /* pipeline plumbing                                                      */
 /* ---------------------------------------------------------------------- */
 
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
@@ -1510,8 +1481,10 @@ void init_pipe(dt_iop_module_t *self,
   dt_iop_spektrafilm_data_t *d = calloc(1, sizeof(dt_iop_spektrafilm_data_t));
   /* NULL on failure: every consumer of piece->data tests for it and passes
      the image through */
-  if(d) dt_pthread_mutex_init(&d->lock);
   piece->data = d;
+  if(!d) return;
+  piece->resolve = _resolve;
+  piece->resolved = &d->sim_key;
 }
 
 #ifdef HAVE_OPENCL
@@ -1529,20 +1502,22 @@ static void _sf_cl_tables_release(dt_iop_spektrafilm_data_t *d)
 }
 #endif
 
+static void _clear_sim(dt_iop_spektrafilm_data_t *d)
+{
+#ifdef HAVE_OPENCL
+  _sf_cl_tables_release(d);
+#endif
+  g_clear_pointer(&d->gpu, sf_sim_gpu_free);
+  g_clear_pointer(&d->sim, sf_sim_free);
+  d->sim_tried = FALSE;
+  d->status = (dt_iop_spektrafilm_status_t){ 0 };
+}
+
 void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_spektrafilm_data_t *d = (dt_iop_spektrafilm_data_t *)piece->data;
-  if(d)
-  {
-    if(d->gpu) sf_sim_gpu_free(d->gpu);
-    if(d->sim) sf_sim_free(d->sim);
-#ifdef HAVE_OPENCL
-    _sf_cl_tables_release(d);
-#endif
-    dt_pthread_mutex_destroy(&d->lock);
-  }
+  if(piece->data) _clear_sim(piece->data);
   free(piece->data);
   piece->data = NULL;
 }
@@ -1555,11 +1530,6 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_spektrafilm_data_t *d = (dt_iop_spektrafilm_data_t *)piece->data;
   if(!d) return;
   d->p = *(dt_iop_spektrafilm_params_t *)p1;
-  /* Only the preview pipe reports status to the module banner; see the field's
-     declaration. Re-set on every commit because a pipe can be rebuilt. */
-  d->self = dt_pipe_is_preview(pipe) ? self : NULL;
-  /* the sim itself is (re)built lazily in process(), where the pipe's work
-     profile is reliably known; a stale sim is detected via sim_key there. */
 }
 
 static uint64_t _mix64(uint64_t h,
@@ -1575,55 +1545,7 @@ static uint64_t _mix64(uint64_t h,
   return h;
 }
 
-/* make sure d->sim matches the current params + work profile; returns the sim
-   or NULL (passthrough). Called from process() under no assumption of being
-   single-threaded (full/preview pipes run concurrently). */
-/* forward: _ensure_sim() posts the banner refresh from the pipe thread */
-static gboolean _trouble_idle_cb(gpointer user_data);
-static void _update_trouble_message(dt_iop_module_t *self);
-
-/* Hand this run's verdict to the GUI. Called at every exit from _ensure_sim(),
-   including the early ones: a failure returns before the build and its message
-   is exactly the one worth showing, so every pack and profile failure has to
-   publish from where it is detected.
-
-   Only the preview pipe carries d->self, so only one pipe writes. The banner is
-   redrawn from gui_update(), which a pipe run does not call, so a change posts a
-   refresh through the main loop -- and only on a change, leaving a steady error
-   free. Call with d->lock held.
-
-   The status strings live in gui_data and are read on the GTK thread, so
-   d->lock -- which is per piece -- does not order those accesses against each
-   other. Take the module's GUI critical section for the compare-and-copy; the
-   readers take the same one. */
-static void _publish_status(const dt_iop_spektrafilm_data_t *d)
-{
-  dt_iop_module_t *self = d->self;
-  if(!self) return;
-  /* gui_data is read inside the section, which gui_cleanup() also takes, so
-     the whole test-and-write is ordered against teardown: the module cannot be
-     dismantled between finding a GUI here and writing into it. */
-  dt_iop_gui_enter_critical_section(self);
-  dt_iop_spektrafilm_gui_data_t *g = self->gui_data;
-  if(g)
-  {
-    const gboolean changed = strcmp(g->status_error, d->sim_error) != 0
-                             || strcmp(g->status_warning, d->sim_warning) != 0;
-    if(changed)
-    {
-      g_strlcpy(g->status_error, d->sim_error, sizeof g->status_error);
-      g_strlcpy(g->status_warning, d->sim_warning, sizeof g->status_warning);
-    }
-    if(changed && !g->trouble_idle)
-      g->trouble_idle = g_idle_add(_trouble_idle_cb, self);
-  }
-  dt_iop_gui_leave_critical_section(self);
-}
-
-/* Bring the cached sim's two output gains, and their float mirrors in the GPU
-   export, up to the current params. They are not part of the sim key. Call
-   with d->lock held; the piece's own pipe is the only thing rendering with
-   d->sim, and it is the caller. */
+// the output gains multiply scan values and leave the simulation tables unchanged
 static void _apply_output_gain(dt_iop_spektrafilm_data_t *d)
 {
   if(!d->sim) return;
@@ -1633,6 +1555,49 @@ static void _apply_output_gain(dt_iop_spektrafilm_data_t *d)
     d->gpu->out_luminance_boost = d->p.output_luminance_boost;
     d->gpu->out_scale = d->p.output_scale;
   }
+}
+
+// a hand install can make a missing pack available at the same path and
+// generation, so only a successful load belongs in the shared slot
+static sf_pack_t *_acquire_pack(const char *dir, const guint generation,
+                                dt_iop_spektrafilm_status_t *result)
+{
+  dt_pthread_mutex_lock(&_pack_lock);
+  if(!_pack || _pack_gen != generation || strcmp(_pack_path, dir))
+  {
+    g_clear_pointer(&_pack, sf_pack_free);
+    char *err = NULL;
+    sf_pack_status_t status;
+    _pack = sf_pack_load(dir, &err, &status);
+    if(_pack)
+    {
+      g_strlcpy(_pack_path, dir, sizeof _pack_path);
+      _pack_gen = generation;
+      dt_print(DT_DEBUG_DEV, "[spektrafilm] loaded data pack %s (spektrafilm %s)\n",
+               dir, sf_pack_version(_pack));
+    }
+    else
+    {
+      const char *msg =
+          status == SF_PACK_ERR_TOO_NEW
+              ? _("this data pack was made for a newer version of darktable\n"
+                  "update darktable to use it")
+          : status == SF_PACK_ERR_TOO_OLD
+              ? _("this data pack is too old for this version of darktable\n"
+                  "use the download button to fetch a current one")
+              : _("the data pack could not be read\n"
+                  "it may have downloaded incompletely -- use the download button"
+                  " to fetch it again");
+      g_strlcpy(result->error, msg, sizeof result->error);
+      dt_print(DT_DEBUG_DEV, "[spektrafilm] %s\n", err ? err : "unknown");
+      free(err);
+    }
+  }
+
+  // another pipe or the picker can replace the shared pack during sf_sim_build()
+  sf_pack_t *const pack = sf_pack_ref(_pack);
+  dt_pthread_mutex_unlock(&_pack_lock);
+  return pack;
 }
 
 static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
@@ -1708,145 +1673,29 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &p->push_pull_stops, sizeof p->push_pull_stops);
   key = _mix64(key, m_in, sizeof m_in);
   key = _mix64(key, m_out, sizeof m_out);
-  /* Installing a data pack changes no parameter, but it changes the data the sim
-     was built from and any mismatch warning it recorded, so the generation has
-     to be part of the key. It is bumped once per successful install, which
-     makes this force a rebuild exactly when new data arrived and never
-     otherwise. */
+  // the installed packs can change independently of the parameters
   const guint fetch_gen = sf_fetch_generation();
   key = _mix64(key, &fetch_gen, sizeof fetch_gen);
 
-  dt_pthread_mutex_lock(&d->lock);
-  /* a hit, or a build this key already failed: sim_error still holds why */
-  if(d->sim_key == key && (d->sim || d->sim_tried))
+  // failures after loading the pack are stable until the simulation inputs change
+  if(d->sim_key == key && d->sim_tried)
   {
-    sf_sim_t *s = d->sim;
     _apply_output_gain(d);
-    _publish_status(d);
-    dt_pthread_mutex_unlock(&d->lock);
-    return s;
+    return d->sim;
   }
 
-  /* (re)build */
-  if(d->gpu)
-  {
-    sf_sim_gpu_free(d->gpu);
-    d->gpu = NULL;
-    /* the device tables were uploaded from this gpu; release them now so
-       process_cl() uploads the new gpu's instead of reusing stale content. */
-#ifdef HAVE_OPENCL
-    _sf_cl_tables_release(d);
-#endif
-  }
-  if(d->sim)
-  {
-    sf_sim_free(d->sim);
-    d->sim = NULL;
-  }
+  _clear_sim(d);
   d->sim_key = key;
-  d->sim_tried = FALSE;
-  d->sim_error[0] = 0;
-  d->sim_warning[0] = 0;
 
-  /* Global pack, loaded once per resolved directory.
-     Which directory that is depends on the spectral table this edit recorded,
-     so switching to an image developed against a different table reloads. One pack is held at a
-     time:
-     the LUT is ~12 MB, and having two images from different table generations
-     open in the same session is rare enough that the reload costs less than
-     permanently carrying every pack the user has on disk. */
-  char want_dir[SF_PATH_LEN];
-  /* one lookup, shared with the module's data row: the two disagreeing about
-     which pack an edit needs is what left an edit unrenderable while the row
-     reported nothing missing */
-  const sf_edit_pack_t edit_pack = _edit_pack_dir(p, want_dir, sizeof want_dir, NULL);
+  char pack_dir[SF_PATH_LEN];
+  const sf_edit_pack_t edit_pack = _edit_pack_dir(p, pack_dir, sizeof pack_dir, NULL);
   if(edit_pack != SF_EDIT_PACK_OK)
     dt_print(DT_DEBUG_DEV, "[spektrafilm] edit's own pack is not installed (%d); using %s\n",
-             (int)edit_pack, want_dir);
+             (int)edit_pack, pack_dir);
 
-  const guint gen = fetch_gen;
+  sf_pack_t *const pack = _acquire_pack(pack_dir, fetch_gen, &d->status);
+  if(!pack) return NULL;
 
-  dt_pthread_mutex_lock(&_pack_lock);
-  /* The loaded pack and the error from failing to load both belong to one
-     directory at one point in time, so both go stale on either axis: the
-     resolved directory changing, or a download changing what that directory
-     holds. Both axes are tested, and the test runs whether or not a pack is
-     held -- otherwise _pack_error would latch after the first failure and a
-     pack installed mid-session would never be picked up. */
-  if(strcmp(_pack_path, want_dir) != 0 || _pack_gen != gen)
-  {
-    if(_pack) sf_pack_free(_pack);
-    _pack = NULL;
-    _pack_error[0] = 0;
-    _pack_path[0] = 0;
-  }
-  if(!_pack && !_pack_error[0])
-  {
-    char *err = NULL;
-    sf_pack_status_t status = SF_PACK_ERR_UNREADABLE;
-    _pack = sf_pack_load(want_dir, &err, &status);
-    /* Record the attempt on failure too: _pack_path is what the staleness
-       check above compares against, and leaving it empty after a failed load
-       would make every later call look stale and retry the same doomed load
-       once per pipe run. */
-    g_strlcpy(_pack_path, want_dir, sizeof _pack_path);
-    _pack_gen = gen;
-    if(!_pack)
-    {
-      /* The engine's own text names files and internal functions, which helps
-         in a log and not at all in the module header. Say what happened and
-         what to do about it there, and keep the detail for -d dev. */
-      const char *msg =
-          status == SF_PACK_ERR_TOO_NEW
-              ? _("this data pack was made for a newer version of darktable\n"
-                  "update darktable to use it")
-          : status == SF_PACK_ERR_TOO_OLD
-              ? _("this data pack is too old for this version of darktable\n"
-                  "use the download button to fetch a current one")
-              : _("the data pack could not be read\n"
-                  "it may have downloaded incompletely -- use the download button"
-                  " to fetch it again");
-      g_strlcpy(_pack_error, msg, sizeof _pack_error);
-      dt_print(DT_DEBUG_DEV, "[spektrafilm] %s\n", err ? err : "unknown");
-      free(err);
-    }
-    else
-      dt_print(DT_DEBUG_DEV, "[spektrafilm] loaded data pack %s (spektrafilm %s)\n",
-               want_dir, sf_pack_version(_pack));
-  }
-  /* Take a reference for the rest of this call. _pack is process-global and
-     another thread entering here -- a second pixelpipe, or the colour picker
-     from the GUI thread -- frees it whenever it resolves a different pack
-     directory or sees a newer fetch generation, both of which are ordinary
-     configurations rather than corner cases. The lock excludes only threads
-     inside the critical section, not one that has already left holding the
-     pointer, and the build below reads the spectra, the film defaults and the
-     illuminants for its whole multi-hundred-millisecond duration. */
-  sf_pack_t *pack = sf_pack_ref(_pack);
-  char pack_dir[SF_PATH_LEN];
-  char pack_error[sizeof _pack_error];
-  g_strlcpy(pack_dir, _pack_path, sizeof pack_dir);
-  g_strlcpy(pack_error, _pack_error, sizeof pack_error);
-  dt_pthread_mutex_unlock(&_pack_lock);
-  if(!pack)
-  {
-    /* Without this the module renders nothing behind an empty trouble banner
-       and the reason only ever reaches the terminal. */
-    g_strlcpy(d->sim_error,
-              pack_error[0] ? pack_error
-                            : _("no data pack installed\n"
-                                "use the download button in the module to fetch one"),
-              sizeof d->sim_error);
-    _publish_status(d);
-    dt_pthread_mutex_unlock(&d->lock);
-    return NULL;
-  }
-
-  /* From here on a failure belongs to this key: the pack is loaded, so what
-     can still go wrong is a profile or the build, and neither changes until a
-     parameter or the installed data does -- both of which change the key. A
-     missing pack above is left retrying on purpose: one copied in by hand
-     bumps no generation, and that path returns before anything expensive. */
   d->sim_tried = TRUE;
 
   /* resolve stocks */
@@ -1874,16 +1723,14 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   }
   if(!have_film)
   {
-    g_strlcpy(d->sim_error,
+    g_strlcpy(d->status.error,
               _("the installed data pack contains no film stocks\n"
                 "it may have downloaded incompletely -- try fetching it again"),
-              sizeof d->sim_error);
+              sizeof d->status.error);
     dt_print(DT_DEBUG_DEV, "[spektrafilm] no filming profiles under %s/profiles\n",
              pack_dir);
     g_list_free_full(entries, g_free);
     sf_pack_free(pack);
-    _publish_status(d);
-    dt_pthread_mutex_unlock(&d->lock);
     return NULL;
   }
   const char *target_print = NULL;
@@ -1901,16 +1748,14 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
      && !_resolve_stock(entries, p->paper_hash, TRUE, target_print, film_bw,
                         paper_stock, sizeof paper_stock))
   {
-    g_strlcpy(d->sim_error,
+    g_strlcpy(d->status.error,
               _("the installed data pack contains no print papers\n"
                 "it may have downloaded incompletely -- try fetching it again"),
-              sizeof d->sim_error);
+              sizeof d->status.error);
     dt_print(DT_DEBUG_DEV, "[spektrafilm] no printing profiles under %s/profiles\n",
              pack_dir);
     g_list_free_full(entries, g_free);
     sf_pack_free(pack);
-    _publish_status(d);
-    dt_pthread_mutex_unlock(&d->lock);
     return NULL;
   }
 
@@ -1943,8 +1788,8 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
      with a film in hand, so a load failure never reaches its own error
      reporting and would otherwise render as a silently disabled module. */
   if(!film || (!paper && !p->scan_film))
-    g_strlcpy(d->sim_error, err ? err : _("this film or paper could not be loaded"),
-              sizeof d->sim_error);
+    g_strlcpy(d->status.error, err ? err : _("this film or paper could not be loaded"),
+              sizeof d->status.error);
 
   if(film && (paper || p->scan_film))
   {
@@ -2025,7 +1870,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
        default rather than not at all, and say so below */
     if(sp.spectral_lut_hash && sf_pack_table_by_hash(pack, sp.spectral_lut_hash) < 0)
     {
-      snprintf(d->sim_warning, sizeof d->sim_warning,
+      snprintf(d->status.warning, sizeof d->status.warning,
                _("developed with a spectral table this data pack does not carry\n"
                  "recorded: %08x    rendering with: %s\n"
                  "the matching pack can be fetched with the button below"),
@@ -2033,26 +1878,26 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
       sp.spectral_lut_hash = 0u;
     }
     else if(edit_pack == SF_EDIT_PACK_LEGACY_GONE)
-      g_strlcpy(d->sim_warning,
+      g_strlcpy(d->status.warning,
                 _("made before data packs carried an identity, and the pack it\n"
                   "was made with is not installed: rendering with a later one\n"
                   "the matching pack can be fetched with the button below"),
-                sizeof d->sim_warning);
+                sizeof d->status.warning);
     else if(edit_pack == SF_EDIT_PACK_SUBSTITUTE && p->pack_hash)
-      snprintf(d->sim_warning, sizeof d->sim_warning,
+      snprintf(d->status.warning, sizeof d->status.warning,
                _("developed with data pack %08x, which is not installed\n"
                  "rendering with %s\n"
                  "the matching pack can be fetched with the button below"),
                p->pack_hash, sf_pack_version(pack));
 
     const uint32_t pack_lut = sf_pack_lut_hash(pack);
-    if(!d->sim_warning[0] && p->lut_hash && pack_lut && p->lut_hash != pack_lut)
+    if(!d->status.warning[0] && p->lut_hash && pack_lut && p->lut_hash != pack_lut)
       /* Print the hash as well as the name. The name carries the spektrafilm
          version string, and that is not a reliable identifier: an editable dev
          install reports whatever pyproject.toml says, so two materially
          different checkouts can both call themselves the same thing. Without
          the hash the message reads as nonsense when they do. */
-      snprintf(d->sim_warning, sizeof d->sim_warning,
+      snprintf(d->status.warning, sizeof d->status.warning,
                _("developed with a different spectral table\n"
                  "recorded: %08x    installed: %s (%08x)\n"
                  "the matching pack can be fetched with the button below"),
@@ -2061,7 +1906,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     d->sim = sf_sim_build(pack, film, paper, &sp, &err);
     if(!d->sim && err)
     {
-      g_strlcpy(d->sim_error, err, sizeof d->sim_error);
+      g_strlcpy(d->status.error, err, sizeof d->status.error);
       dt_print(DT_DEBUG_DEV, "[spektrafilm] %s\n", err);
     }
     else if(d->sim)
@@ -2079,15 +1924,22 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
 
   sf_pack_free(pack); /* the reference taken above; the sim keeps no pointer into it */
 
-  sf_sim_t *s = d->sim;
-  /* Hand the outcome to the GUI while it is fresh. The banner is set from
-     gui_update(), which has no piece to read this out of, and the strings are
-     only ever written here -- so copying them out at the one point they settle
-     is both the cheapest and the only reliable moment. Guarded on the module
-     having a GUI at all, since export pipes run with none. */
-  _publish_status(d);
-  dt_pthread_mutex_unlock(&d->lock);
-  return s;
+  return d->sim;
+}
+
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_spektrafilm_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  if(work)
+    _ensure_sim(d, work);
+  else
+    _clear_sim(d);
+
+  // installing a pack can replace passthrough pixels without a parameter edit
+  piece->resolved_size = d->sim ? sizeof(d->sim_key) : 0;
+  if(dt_pipe_is_preview(piece->pipe))
+    piece->plan.info = g_bytes_new(&d->status, sizeof(d->status));
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2432,7 +2284,7 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_spektrafilm_data_t *const d = (dt_iop_spektrafilm_data_t *)piece->data;
+  const dt_iop_spektrafilm_data_t *const d = piece->data;
   /* process the FULL input ROI (expanded by modify_roi_in), then crop roi_out.
      The work buffer is the whole input ROI up to the last blur with unbounded
      reach and a window of it from there on, see _sf_shrink_to_window(): w, h
@@ -2447,9 +2299,7 @@ void process(dt_iop_module_t *self,
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  sf_sim_t *sim = (d && work_profile) ? _ensure_sim(d, work_profile) : NULL;
+  const sf_sim_t *const sim = d ? d->sim : NULL;
   if(!sim)
   {
     _passthrough(in, out, w, oh, ow, ox, oy);
@@ -3349,9 +3199,7 @@ int process_cl(dt_iop_module_t *self,
      through */
   if(!gd || !d) return DT_OPENCL_DEFAULT_ERROR;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile
-      = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  sf_sim_t *sim = work_profile ? _ensure_sim(d, work_profile) : NULL;
+  const sf_sim_t *const sim = d->sim;
   const sf_sim_gpu_t *g = d->gpu;
 
   if(!sim) /* no data pack / profiles: crop passthrough */
@@ -4858,27 +4706,7 @@ static void _update_data_row(dt_iop_module_t *self)
       if(self->so->init_presets) self->so->init_presets(self->so);
     }
 
-    /* Drop the cached pipeline output from this module onwards before asking
-       for a reprocess.
-
-       The pixelpipe caches by a hash over module parameters, and installing a
-       pack changes none of them -- so the cacheline computed while the module
-       had no data (and therefore passed pixels through untouched) still
-       matches and gets reused. The symptom is a module that stays inert after
-       a successful download, starts working the moment any slider moves, and
-       goes inert again the instant that slider returns to its original value,
-       because that value hashes back onto the stale line. */
-    dt_develop_t *dev = darktable.develop;
-    if(dev)
-    {
-      dt_dev_pixelpipe_t *pipes[]
-          = { dev->full.pipe, dev->preview_pipe, dev->preview2.pipe };
-      for(size_t i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++)
-        if(pipes[i])
-          dt_dev_pixelpipe_cache_invalidate_later(pipes[i], self->iop_order,
-                                                  "spektrafilm data pack installed");
-      dt_dev_reprocess_all(dev);
-    }
+    dt_dev_reprocess_all(self->dev);
     return; /* gui_update() calls back into here with the settled state */
   }
   g->data_last_state = state;
@@ -5070,48 +4898,18 @@ static void _data_button_clicked(GtkButton *button,
   _update_data_row(self);
 }
 
-/* sim_error and sim_warning reach the user through the module's trouble
-   banner, darktable's own mechanism for this: a missing data pack, an
-   unreadable profile or a spectral-table mismatch would otherwise show only as
-   a blank or silently wrong render.
-
-   Refresh the banner from the main loop, posted by _ensure_sim() when the
-   status changed. Rechecks gui_data, since the module can be collapsed or the
-   darkroom left between the pipe run and this firing. */
-static gboolean _trouble_idle_cb(gpointer user_data)
-{
-  dt_iop_module_t *self = (dt_iop_module_t *)user_data;
-  dt_iop_spektrafilm_gui_data_t *g = self ? self->gui_data : NULL;
-  if(!g) return G_SOURCE_REMOVE;
-  /* Clear the id first: gui_cleanup() removes the source by it, and once this
-     callback is running there is nothing left to remove. */
-  dt_iop_gui_enter_critical_section(self);
-  g->trouble_idle = 0;
-  dt_iop_gui_leave_critical_section(self);
-  _update_trouble_message(self);
-  return G_SOURCE_REMOVE;
-}
-
 static void _update_trouble_message(dt_iop_module_t *self)
 {
-  const dt_iop_spektrafilm_gui_data_t *g =
-      (const dt_iop_spektrafilm_gui_data_t *)self->gui_data;
+  const dt_iop_spektrafilm_gui_data_t *const g = self->gui_data;
   _update_data_row(self);
-  if(!g) return;
-  /* Snapshot under the same section _publish_status() writes in: the writer is
-     a pixelpipe thread and this runs on GTK, so reading the arrays directly
-     races the copy. */
-  char err[sizeof g->status_error], warn[sizeof g->status_warning];
-  dt_iop_gui_enter_critical_section(self);
-  g_strlcpy(err, g->status_error, sizeof err);
-  g_strlcpy(warn, g->status_warning, sizeof warn);
-  dt_iop_gui_leave_critical_section(self);
-  if(err[0])
-    dt_iop_set_module_trouble_message(self, _("cannot render"), err, NULL);
-  else if(warn[0])
-    dt_iop_set_module_trouble_message(self, _("data mismatch"), warn, NULL);
+  const dt_iop_spektrafilm_status_t *const status =
+    g->status.value ? g_bytes_get_data(g->status.value, NULL) : NULL;
+  if(status && status->error[0])
+    dt_iop_set_module_trouble_message(self, _("cannot render"), status->error, NULL);
+  else if(status && status->warning[0])
+    dt_iop_set_module_trouble_message(self, _("data mismatch"), status->warning, NULL);
   else
-    dt_iop_set_module_trouble_message(self, NULL, NULL, NULL);
+    dt_iop_clear_module_trouble_message(self);
 }
 
 /* --- generated presets: begin --- */
@@ -5990,16 +5788,9 @@ void color_picker_apply(dt_iop_module_t *self,
      picker runs independently of any specific piece's cached data, so this
      is a one-off build for this measurement, not the pipe's own d->sim
      (which _ensure_sim also caches on -- see there for what gets set). */
-  dt_iop_spektrafilm_data_t d_tmp;
-  memset(&d_tmp, 0, sizeof(d_tmp));
-  d_tmp.p = *(dt_iop_spektrafilm_params_t *)self->params;
-  dt_pthread_mutex_init(&d_tmp.lock);
-  sf_sim_t *sim = _ensure_sim(&d_tmp, work_profile);
-  if(!sim)
-  {
-    dt_pthread_mutex_destroy(&d_tmp.lock);
-    return;
-  }
+  dt_iop_spektrafilm_data_t d_tmp = { .p = *(dt_iop_spektrafilm_params_t *)self->params };
+  const sf_sim_t *const sim = _ensure_sim(&d_tmp, work_profile);
+  if(!sim) return;
 
   /* the brightest tone in the picked area is what determines whether the
      compressor's knee engages usefully; picked_color_max is already an
@@ -6025,9 +5816,7 @@ void color_picker_apply(dt_iop_module_t *self,
   const float solved = is_scale ? _solve_scale_for_lightness(sim, rgb_max, target_L)
                                 : _solve_boost_for_lightness(sim, rgb_max, target_L);
 
-  if(d_tmp.gpu) sf_sim_gpu_free(d_tmp.gpu);
-  if(d_tmp.sim) sf_sim_free(d_tmp.sim);
-  dt_pthread_mutex_destroy(&d_tmp.lock);
+  _clear_sim(&d_tmp);
 
   dt_iop_spektrafilm_params_t *p = self->params;
   GtkWidget *w = is_scale ? g->output_scale : g->output_boost;
@@ -6199,6 +5988,8 @@ static GtkWidget *_section_add(dt_iop_module_t *self,
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_spektrafilm_gui_data_t *g = IOP_GUI_ALLOC(spektrafilm);
+  dt_preview_data_alloc(&g->status, self);
+  g->status.changed = _update_trouble_message;
   self->widget = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
   GtkWidget *sf_main_box = self->widget;
@@ -6886,20 +6677,7 @@ void gui_cleanup(dt_iop_module_t *self)
       g_source_remove(g->data_poll);
       g->data_poll = 0;
     }
-    /* The banner refresh is posted from the pixelpipe thread and closes over
-       the module, which the caller frees right after this returns. A preview
-       run whose status changed during teardown posts it after the last main
-       loop dispatch, so it would fire against freed memory. */
-    dt_iop_gui_enter_critical_section(self);
-    const guint trouble = g->trouble_idle;
-    g->trouble_idle = 0;
-    /* Removed inside the section, not after it: _publish_status() arms this
-       under the same section and only when the id is 0, so releasing first
-       leaves a window where it posts a fresh source that nothing then removes.
-       g_source_remove() does not wait for a running callback, so holding the
-       section across it cannot deadlock against _trouble_idle_cb(). */
-    if(trouble) g_source_remove(trouble);
-    dt_iop_gui_leave_critical_section(self);
+    dt_preview_data_free(&g->status);
     /* the section records: dt_gui_new_collapsible_section strdups confname */
     for(GList *l = g->sections; l; l = l->next)
     {

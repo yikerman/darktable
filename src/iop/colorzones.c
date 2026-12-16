@@ -119,7 +119,6 @@ typedef struct dt_iop_colorzones_gui_data_t
   float zoom_factor;
   float offset_x, offset_y;
   int edit_by_area;
-  gboolean display_mask;
 } dt_iop_colorzones_gui_data_t;
 
 typedef struct dt_iop_colorzones_data_t
@@ -440,14 +439,10 @@ void process_display(dt_iop_module_t *self,
                      const dt_iop_roi_t *const roi_out)
 {
   const dt_iop_colorzones_data_t *d = piece->data;
-  dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
   const int ch = piece->colors;
   const float normalize_C = 1.f / (128.0f * M_SQRT2_F);
-
-  dt_iop_gui_enter_critical_section(self);
-  const dt_iop_colorzones_channel_t display_channel = g->channel;
-  dt_iop_gui_leave_critical_section(self);
+  const int display_channel = piece->plan.display - 1;
 
   dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
 
@@ -587,17 +582,8 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_out)
 {
   dt_iop_colorzones_data_t *d = piece->data;
-  dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
-  gboolean show_display = FALSE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe) && dt_iop_has_focus(self))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    show_display = g->display_mask;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  if(show_display)
+  if(piece->plan.display)
     process_display(self, piece, ivoid, ovoid, roi_in, roi_out);
   else if(d->mode == DT_IOP_COLORZONES_MODE_SMOOTH)
     process_v3(self, piece, ivoid, ovoid, roi_in, roi_out);
@@ -606,6 +592,12 @@ void process(dt_iop_module_t *self,
 }
 
 #ifdef HAVE_OPENCL
+static void _resolve_display(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  // only the CPU implements the selected curve overlay
+  piece->process_cl_ready = piece->module->process_cl && !piece->plan.display;
+}
+
 int process_cl(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece,
                cl_mem dev_in, cl_mem dev_out,
@@ -810,11 +802,7 @@ static void _reset_display_selection(dt_iop_module_t *self)
   dt_iop_colorzones_gui_data_t *g = self->gui_data;
   if(g)
   {
-    if(g->display_mask)
-    {
-      g->display_mask = FALSE;
-      dt_iop_refresh_center(self);
-    }
+    dt_iop_request_operation_display(self, 0);
     if(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->bt_showmask)))
     {
       DT_ENTER_GUI_UPDATE();
@@ -924,20 +912,20 @@ static void _draw_color_picker(dt_iop_module_t *self,
           // this functions need a 4c image
           for(int k = 0; k < 3; k++)
           {
-            pick_mean[k] = sample->scope[DT_PICK_MEAN][k];
-            pick_min[k] = sample->scope[DT_PICK_MIN][k];
-            pick_max[k] = sample->scope[DT_PICK_MAX][k];
+            pick_mean[k] = sample->result.scope[DT_PICK_MEAN][k];
+            pick_min[k] = sample->result.scope[DT_PICK_MIN][k];
+            pick_max[k] = sample->result.scope[DT_PICK_MAX][k];
           }
           pick_mean[3] = pick_min[3] = pick_max[3] = 1.f;
 
           dt_ioppr_transform_image_colorspace_rgb(pick_mean, pick_mean,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
           dt_ioppr_transform_image_colorspace_rgb(pick_min, pick_min,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
           dt_ioppr_transform_image_colorspace_rgb(pick_max, pick_max,
-                                                  1, 1, sample->scope_profile, work_profile,
+                                                  1, 1, sample->result.scope_profile, work_profile,
                                                   "color zones");
 
           dt_ioppr_transform_image_colorspace(self, pick_mean, pick_mean,
@@ -2318,8 +2306,8 @@ static void _channel_tabs_switch_callback(GtkNotebook *notebook,
   DT_LEAVE_GUI_UPDATE();
 
   dt_iop_color_picker_reset(self, TRUE);
-  if(g->display_mask)
-    dt_iop_refresh_center(self);
+  if(self->request_operation_display)
+    dt_iop_request_operation_display(self, g->channel + 1);
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
 
@@ -2334,10 +2322,7 @@ void gui_changed(dt_iop_module_t *self,
   if(w == g->select_by)
   {
     _reset_parameters(p, p->channel, p->splines_version);
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean display_mask = g && g->display_mask;
-    dt_iop_gui_leave_critical_section(self);
-    if(display_mask) _reset_display_selection(self);
+    if(self->request_operation_display) _reset_display_selection(self);
     gtk_widget_queue_draw(GTK_WIDGET(g->area));
     gtk_widget_queue_draw(GTK_WIDGET(g->bottom_area));
   }
@@ -2383,11 +2368,7 @@ static void _display_mask_callback(GtkToggleButton *togglebutton,
   dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
   // if blend module is displaying mask do not display it here
-  dt_iop_gui_enter_critical_section(self);
-  gboolean display_mask = g->display_mask;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(self->request_mask_display && !display_mask)
+  if(self->request_mask_display && !self->request_operation_display)
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
 
@@ -2396,14 +2377,10 @@ static void _display_mask_callback(GtkToggleButton *togglebutton,
     DT_LEAVE_GUI_UPDATE();
     return;
   }
-  const gboolean is_toggle = gtk_toggle_button_get_active(togglebutton);
-  dt_iop_gui_enter_critical_section(self);
-  g->display_mask = is_toggle;
-  dt_iop_gui_leave_critical_section(self);
-
+  const int display = gtk_toggle_button_get_active(togglebutton) ? g->channel + 1 : 0;
   if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
   dt_iop_request_focus(self);
-  dt_iop_refresh_center(self);
+  dt_iop_request_operation_display(self, display);
 }
 
 void color_picker_apply(dt_iop_module_t *self,
@@ -2591,7 +2568,6 @@ void gui_reset(dt_iop_module_t *self)
   g->selected = -1;
   g->dragging = 0;
   g->edit_by_area = 0;
-  g->display_mask = FALSE;
   g->mouse_radius = 1.f / DT_IOP_COLORZONES_BANDS;
 
   _reset_display_selection(self);
@@ -2610,8 +2586,6 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_colorzones_gui_data_t *g = IOP_GUI_ALLOC(colorzones);
   const dt_iop_colorzones_params_t *const p = self->default_params;
-
-  self->histogram_cst = IOP_CS_LCH;
 
   const int channel = dt_conf_get_int("plugins/darkroom/colorzones/gui_channel");
   dt_iop_gui_enter_critical_section(self);
@@ -2634,7 +2608,6 @@ void gui_init(dt_iop_module_t *self)
   g->mouse_radius = 1.f / DT_IOP_COLORZONES_BANDS;
   g->dragging = 0;
   g->edit_by_area = 0;
-  g->display_mask = FALSE;
   dt_iop_gui_leave_critical_section(self);
 
   // tabs
@@ -2812,12 +2785,9 @@ void commit_params(dt_iop_module_t *self,
   // pull in new params to pipe
   dt_iop_colorzones_data_t *d = piece->data;
   dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)p1;
-  dt_iop_colorzones_gui_data_t *g = self->gui_data;
 
-  if(dt_pipe_is_preview(pipe))
-    piece->request_histogram |= DT_REQUEST_ON;
-  else
-    piece->request_histogram &= ~DT_REQUEST_ON;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_cst = IOP_CS_LCH;
 
 #if 0 // print new preset
   printf("p.channel = %d;\n", p->channel);
@@ -2828,15 +2798,6 @@ void commit_params(dt_iop_module_t *self,
     }
 #endif
 
-  // display selection don't work with opencl
-  gboolean display_mask = FALSE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    display_mask = g->display_mask;
-    dt_iop_gui_leave_critical_section(self);
-  }
-  piece->process_cl_ready = !display_mask;
   d->channel = (dt_iop_colorzones_channel_t)p->channel;
   d->mode = p->mode;
 
@@ -2941,6 +2902,9 @@ void init_pipe(dt_iop_module_t *self,
   dt_iop_colorzones_data_t *d = malloc(sizeof(dt_iop_colorzones_data_t));
   const dt_iop_colorzones_params_t *const default_params = self->default_params;
   piece->data = d;
+#ifdef HAVE_OPENCL
+  piece->resolve = _resolve_display;
+#endif
 
   for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
   {
@@ -2977,7 +2941,6 @@ void init(dt_iop_module_t *self)
   self->default_enabled = FALSE;
   self->params_size = sizeof(dt_iop_colorzones_params_t);
   self->gui_data = NULL;
-  self->request_histogram |= DT_REQUEST_ON;
 
   _reset_parameters(self->default_params, DT_IOP_COLORZONES_h,
                     DT_IOP_COLORZONES_SPLINES_V2);

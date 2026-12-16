@@ -22,40 +22,23 @@
 
 struct dt_dev_pixelpipe_t;
 struct dt_iop_buffer_dsc_t;
-struct dt_iop_roi_t;
+struct dt_dev_pixelpipe_iop_t;
 
-/**
- * implements a simple pixel cache suitable for caching float images
- * corresponding to history items and zoom/pan settings in the develop module.
- * correctness is secured via the hash so make sure everything is included here.
- * No caching cl_mem, instead copied cache buffers are used.
- */
+// two working buffers and an optional input to the current edit
 typedef struct dt_dev_pixelpipe_cache_t
 {
   int32_t entries;
   size_t allmem;
   size_t max_allmem;
   size_t mem_fraction;
-  void **data;
-  size_t *size;
-  struct dt_iop_buffer_dsc_t *dsc;
-  dt_hash_t *hash;
-  int32_t *used;
-  int32_t *ioporder;
-  uint64_t calls;
+  struct dt_dev_pixelpipe_cacheline_t *lines;
+  dt_hash_t retain;
   int32_t lastline;
+  gint invalidate_from; // earliest pending order, exchanged atomically with the worker
   // profiling
   uint64_t tests;
   uint64_t hits;
 } dt_dev_pixelpipe_cache_t;
-
-typedef enum dt_dev_pixelpipe_cache_test_t
-{
-  DT_CACHETEST_PLAIN = 0,
-  DT_CACHETEST_USED = 1,
-  DT_CACHETEST_FREE = 2,
-  DT_CACHETEST_INVALID = 3,
-} dt_dev_pixelpipe_cache_test_t;
 
 /** constructs a new cache with given cache line count (entries) and float buffer entry size in bytes.
   \param[out] returns 0 if fail to allocate mem cache.
@@ -63,40 +46,36 @@ typedef enum dt_dev_pixelpipe_cache_test_t
 gboolean dt_dev_pixelpipe_cache_init(struct dt_dev_pixelpipe_t *pipe, const int entries, const size_t size, const int32_t fraction);
 void dt_dev_pixelpipe_cache_cleanup(struct dt_dev_pixelpipe_t *pipe);
 
-/** creates a hopefully unique hash from the complete module stack up to the module-th, including the roi. */
-dt_hash_t dt_dev_pixelpipe_cache_hash(const struct dt_iop_roi_t *roi,
-                                     struct dt_dev_pixelpipe_t *pipe, const int position);
+/** request a refresh from this order on the next attempt, safe from the GUI */
+void dt_dev_pixelpipe_cache_request(struct dt_dev_pixelpipe_t *pipe, int32_t order);
 
-/** adds the image output to the hash if the piece's module has IOP_FLAGS_AIMS_AT_OUTPUT */
-dt_hash_t dt_dev_pixelpipe_output_hash(dt_hash_t hash, const struct dt_dev_pixelpipe_iop_t *piece);
+/** consume pending requests before the first lookup on the worker */
+void dt_dev_pixelpipe_cache_begin(struct dt_dev_pixelpipe_t *pipe);
 
-/** returns a float data buffer in 'data' for the given hash from the cache, dsc is updated too.
-  If the hash does not match any cache line, use an old buffer or allocate a fresh one.
-  The size of the buffer in 'data' will be at least of size bytes.
-  Returned flag is TRUE for a new buffer
-*/
-gboolean dt_dev_pixelpipe_cache_get(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
-                               const size_t size, void **data, struct dt_iop_buffer_dsc_t **dsc, const struct dt_iop_module_t *module, const gboolean important);
+/** seal the new cache lines only after processing and device synchronization */
+void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
+
+/** borrow the exact result and its format until the next write */
+void *dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
+                                  size_t size, struct dt_iop_buffer_dsc_t *format);
+
+/** return the descriptor of a pending write, or NULL on allocation failure */
+struct dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
+    struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece,
+    dt_hash_t hash, size_t size, void **data);
 
 /** test availability of a cache line without destroying another, if it is not found. */
 gboolean dt_dev_pixelpipe_cache_available(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size);
 
-/** invalidates all cachelines. */
+/** invalidate all cache lines on the worker */
 void dt_dev_pixelpipe_cache_flush(struct dt_dev_pixelpipe_t *pipe);
 
-/** invalidates all cachelines for modules with at least the same iop_order */
+/** invalidate this suffix immediately on the worker */
 void dt_dev_pixelpipe_cache_invalidate_later(struct dt_dev_pixelpipe_t *pipe, const int32_t order, const char *info);
-
-/** makes this buffer very important after it has been pulled from the cache. */
-void dt_dev_pixelpipe_important_cacheline(const struct dt_dev_pixelpipe_t *pipe, const void *data, const size_t size);
 
 /** mark the given cache line as invalid or to be ignored */
 void dt_dev_pixelpipe_invalidate_cacheline(const struct dt_dev_pixelpipe_t *pipe, const void *data, const char *info);
 
-/** removes cacheline and deallocates from pool. Note: use with great care! */
-void dt_dev_pixelpipe_clear_cacheline(struct dt_dev_pixelpipe_t *pipe, const void *data, const char *info);
-
-/** print out cache lines/hashes and do a cache cleanup */
 void dt_dev_pixelpipe_cache_report(struct dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_cache_checkmem(struct dt_dev_pixelpipe_t *pipe, const gboolean trim);
 

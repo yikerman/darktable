@@ -961,16 +961,16 @@ void dt_gui_presets_apply_blend_params(dt_iop_module_t *module,
   dt_develop_blend_params_t bp;
   if(dt_develop_blend_params_read(module, blendop_params, bl_length, blendop_version,
                                   &bp, -1, dt_develop_blend_mask_locked(&replaced), NULL))
-    dt_iop_commit_blend_params(module, module->default_blendop_params, NULL);
+    dt_iop_commit_blend_params(module, module->default_blendop_params);
   else
-    dt_iop_commit_blend_params(module, &bp, NULL);
+    dt_iop_commit_blend_params(module, &bp);
 
   // a locked mask survives the preset; committed again rather than patched
   // in place so a kept raster mask source is registered with its module
   dt_develop_blend_params_t kept = *module->blend_params;
   dt_develop_blend_keep_locked_mask(module, &kept, &replaced);
   if(memcmp(&kept, module->blend_params, sizeof(kept)))
-    dt_iop_commit_blend_params(module, &kept, NULL);
+    dt_iop_commit_blend_params(module, &kept);
 }
 
 void dt_gui_presets_apply_preset(const gchar* name,

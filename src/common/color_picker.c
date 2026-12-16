@@ -403,9 +403,9 @@ void dt_color_picker_transform_box(dt_develop_t *dev,
 }
 
 // calculate box in current module's coordinates for the color picker
-gboolean dt_color_picker_box(dt_iop_module_t *module,
+gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
                              const dt_iop_roi_t *roi,
-                             const dt_colorpicker_sample_t *const sample,
+                             const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,
                              int *box)
 {
@@ -413,9 +413,8 @@ gboolean dt_color_picker_box(dt_iop_module_t *module,
      && !sample->pick_output)
     return TRUE;
 
-  dt_develop_t *dev = darktable.develop;
-  const float wd = dev->preview_pipe->iwidth;
-  const float ht = dev->preview_pipe->iheight;
+  const float wd = piece->pipe->iwidth;
+  const float ht = piece->pipe->iheight;
 
   const int width = roi->width;
   const int height = roi->height;
@@ -429,16 +428,16 @@ gboolean dt_color_picker_box(dt_iop_module_t *module,
   dt_pickerbox_t fbox;
   for(int i = 0; i < 8; i += 2)
   {
-    fbox[i    ] = wd * (isbox ? sample->box[i    ] : sample->point[0]);
-    fbox[i + 1] = ht * (isbox ? sample->box[i + 1] : sample->point[1]);
+    fbox[i    ] = wd * sample->coordinates[isbox ? i : 0];
+    fbox[i + 1] = ht * sample->coordinates[isbox ? i + 1 : 1];
   }
 
-  const gboolean expanded = module->flags() & IOP_FLAGS_EXPAND_ROI_IN;
+  const gboolean expanded = piece->module->flags() & IOP_FLAGS_EXPAND_ROI_IN;
   const gboolean input = picker_source == PIXELPIPE_PICKER_INPUT;
-  dt_dev_distort_transform_plus(dev, dev->preview_pipe,
-                                module->iop_order - (expanded && input ? 1 : 0),
-                                input ? DT_DEV_TRANSFORM_DIR_BACK_INCL : DT_DEV_TRANSFORM_DIR_BACK_EXCL,
-                                fbox, 4);
+  dt_dev_pixelpipe_transform(piece->pipe, FALSE,
+                             piece->iop_order - (expanded && input ? 1 : 0),
+                             input ? DT_DEV_TRANSFORM_DIR_BACK_INCL : DT_DEV_TRANSFORM_DIR_BACK_EXCL,
+                             fbox, 4);
 
   _sort_coordinates(fbox);
   box[0] = 0.5f * (fbox[0] + fbox[2]) - roi->x;
@@ -582,11 +581,12 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
                                    const float *const input,
                                    const dt_iop_roi_t *roi_in,
                                    const int *const box,
-                                   dt_colorpicker_sample_t *sample,
+                                   const gboolean denoise,
+                                   dt_picker_result_t *sample,
                                    const dt_iop_order_iccprofile_info_t *const display_profile,
                                    const dt_iop_order_iccprofile_info_t *const scope_profile)
 {
-  const int reach = sample->denoise ? 2 : 0;
+  const int reach = denoise ? 2 : 0;
   const int x0 = MAX(box[0] - reach, 0), y0 = MAX(box[1] - reach, 0);
   const int x1 = MIN(box[2] + reach, roi_in->width), y1 = MIN(box[3] + reach, roi_in->height);
   const dt_iop_roi_t roi = { .width = x1 - x0, .height = y1 - y0, .scale = roi_in->scale };
@@ -605,7 +605,7 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
     memcpy(pixels + (size_t)4 * y * roi.width,
            input + (size_t)4 * ((size_t)(y0 + y) * roi_in->width + x0),
            sizeof(float) * 4 * roi.width);
-  dt_color_picker_helper(dsc, pixels, &roi, crop, sample->denoise, sample->display,
+  dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->display,
                          IOP_CS_RGB, IOP_CS_RGB, display_profile);
   if(display_profile && scope_profile)
   {
@@ -617,7 +617,7 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
       dt_ioppr_rgb_to_xyz(pixels + k, xyz, display_profile);
       dt_XYZ_to_Lab(xyz, lab + k);
     }
-    dt_color_picker_helper(dsc, lab, &roi, crop, sample->denoise, sample->lab,
+    dt_color_picker_helper(dsc, lab, &roi, crop, denoise, sample->lab,
                            IOP_CS_LAB, IOP_CS_LAB, NULL);
 
     if(display_profile == scope_profile)
@@ -626,14 +626,14 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
     {
       dt_ioppr_transform_image_colorspace_rgb(pixels, pixels, roi.width, roi.height,
                                               display_profile, scope_profile, "picker scope");
-      dt_color_picker_helper(dsc, pixels, &roi, crop, sample->denoise, sample->scope,
+      dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->scope,
                              IOP_CS_RGB, IOP_CS_RGB, scope_profile);
     }
     sample->scope_profile = scope_profile;
     DT_OMP_FOR()
     for(size_t k = 0; k < 4 * npixels; k += 4)
       dt_ioppr_decode_rgb(pixels + k, pixels + k, scope_profile);
-    dt_color_picker_helper(dsc, pixels, &roi, crop, sample->denoise, sample->light,
+    dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->light,
                            IOP_CS_RGB, IOP_CS_RGB, scope_profile);
   }
   dt_free_align(pixels);

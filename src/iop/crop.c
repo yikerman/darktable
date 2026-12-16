@@ -325,7 +325,7 @@ static void _commit_box(dt_iop_module_t *self,
 {
   if(DT_IN_GUI_UPDATE())
     return;
-  if(self->dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID)
+  if(dt_pipe_status(self->dev->preview_pipe) != DT_DEV_PIXELPIPE_VALID)
     return;
 
   dt_iop_crop_gui_data_t *g = self->gui_data;
@@ -413,7 +413,7 @@ static gboolean _set_max_clip(dt_iop_module_t *self)
   dt_iop_crop_params_t *p = self->params;
 
   if(g->clip_max_pipe_hash == self->dev->preview_pipe->backbuf_hash) return TRUE;
-  if(self->dev->preview_pipe->status != DT_DEV_PIXELPIPE_VALID) return TRUE;
+  if(dt_pipe_status(self->dev->preview_pipe) != DT_DEV_PIXELPIPE_VALID) return TRUE;
 
   // we want to know the size of the actual buffer
   dt_dev_pixelpipe_t *fpipe = self->dev->full.pipe;
@@ -622,10 +622,11 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   dt_iop_crop_params_t *p = (dt_iop_crop_params_t *)p1;
   dt_iop_crop_data_t *d = piece->data;
 
-  if(dt_iop_has_focus(self) && dt_pipe_is_basic(pipe))
+  if(dt_pipe_has_focus(piece) && dt_pipe_is_basic(pipe))
   {
     d->cx = 0.0f;
     d->cy = 0.0f;
@@ -646,7 +647,7 @@ void commit_params(dt_iop_module_t *self,
     d->aspect = 0.0f;           // freehand
     if(rn == 0 && abs(rd) == 1) // original image ratio
     {
-      const float pratio = dt_image_get_sensor_ratio(&self->dev->image_storage);
+      const float pratio = dt_image_get_sensor_ratio(&pipe->image);
       d->aspect = rd > 0 ? pratio : -pratio;
     }
     else if(rn == 0) { }

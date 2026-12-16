@@ -245,7 +245,6 @@ typedef struct dt_opencl_t
   gboolean migrate;
   int num_devs;
   int error_count;
-  int opencl_synchronization_timeout;
   gboolean api30;
   dt_opencl_scheduling_profile_t scheduling_profile;
   uint32_t crc;

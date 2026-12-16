@@ -4,9 +4,9 @@ darktable produces a displayed or exported image by passing image data through
 a sequence of _image operations_ (_IOPs_). Each one might change exposure, crop
 the image, or convert its colors. darktable records their settings in the
 _edit history_, which it stores in the library database and, by default, in an
-XMP sidecar file. It renders the image again from the source file and the edit
-history each time it needs to display or export it. Editing never changes the
-source image file.
+XMP sidecar file. Loading the image restores the current _document_ from the
+selected history. Each pipe renders from the source image and that document.
+Editing never changes the source image file.
 
 ## The main objects
 
@@ -31,29 +31,20 @@ instead.
 
 ## How the objects connect
 
-A dev holds module instances and edit history. It has at least one instance of
-every IOP, whether or not the edit uses it. An instance with no history items
-keeps its default settings and default enabled state, which is off for most
-IOPs.
+The editor works with module instances in `dev->iop`. The document holds
+one set of committed settings per instance in processing order (`dev->edits`)
+and the shared mask shapes (`dev->forms`). An instance with no history at the
+selected position takes its image-specific defaults.
 
-A dev used for display has three pipes: main-view, preview, and second-window.
-A dev used for export has none of its own; export creates a pipe and fills it
-from that dev's module instances and history. Each pipe has one piece per
-module instance, including disabled ones. Pieces are not copies of history
-items. Repeated edits to the same exposure module instance update one piece per
-pipe; adding another exposure module instance gives each pipe a second piece.
+A display dev owns a main-view pipe, a preview pipe and a second-window pipe.
+Export creates its own pipe. Each has one piece per module instance, including
+disabled ones. Editing exposure three times still gives each pipe one exposure
+piece. Adding a second exposure instance gives each pipe two.
 
-A module instance holds editable settings and whether it is enabled. In the
-darkroom it can also hold widgets; export uses module instances without them.
-Each piece holds processing data prepared for its pipe and its own enabled
-state. The pipe or the module's `commit_params()` can override that state for
-this pipe only; for example, demosaic is switched off for an image that isn't
-raw. `process()` reads `piece->data`.
-
-When darktable rebuilds a pipe's settings, it starts each piece with default
-settings, then applies the active history items in order. An edit that only
-changes the newest history item updates just the pieces of that module instance.
-An edit that adds a history item rebuilds the settings of all pieces as above.
+Each pipe binds the published settings to its own pieces. Each instance
+commits once on a full synchronization. On subsequent edits a pipe can
+update just the instances that changed since it last ran. A piece can
+disable demosaic for a non-raw source without changing the document.
 See [Module Lifecycle](Module_Lifecycle.md#3-editing-operations) for when each
 case applies.
 
@@ -74,15 +65,16 @@ temporary dev.
 
 | Term in code | Simple meaning |
 | --- | --- |
-| `self->params` (`params_t`) | The module instance's current editable settings. These are the values that edit history records. |
+| `self->params` (`params_t`) | The module instance's editable settings. A widget can be ahead of the last committed edit. |
+| _Module edit_ (`dt_dev_module_edit_t`) | The committed parameters, blending settings, enabled state, order and name for one instance. Disabling an instance preserves its settings. |
 | _History item_ (`dt_dev_history_item_t`) | A saved step in an image's edit history: a module instance's settings, whether it was enabled, and related blending settings. The user can select an earlier step in the history panel; the later items stay saved but are not applied. The applied items are the _active_ history. |
 | `piece->data` (often `data_t`) | The settings prepared for this pipe to use while processing. A simple IOP may keep a copy of `params_t` here; another may calculate a different `data_t`. |
 | `self->data` (module type level) in `init_global(dt_iop_module_so_t *self)` | Resources shared by all module instances of one type, often OpenCL kernels. Each instance accesses them through its `global_data` field. |
 | `self->data` (module instance level) in functions using `dt_iop_module_t *self` | Optional data shared by one module instance's pipes. Pipes run in parallel threads, so access must be locked. For example, `rasterfile` caches a _mask_ (an image marking where an edit applies) loaded from a file, and protects it with a mutex. |
 | `self->gui_data` (often `gui_data_t`) | Widgets and other interface state. It is absent when there is no module GUI, such as during export. |
 
-When settings change, darktable records the edit in edit history and updates
-the affected pipes. `commit_params()` prepares each pipe's `piece->data`
+When settings change, the editor updates the document, records the change in
+history and requests a render. `commit_params()` prepares each pipe's `piece->data`
 from the settings it is given. `process()` then reads that data and transforms
 input pixels into output pixels. Some IOPs can instead use `process_cl()` on an
 OpenCL device (usually a GPU); darktable falls back to `process()` if OpenCL

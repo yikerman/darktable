@@ -67,6 +67,7 @@ typedef struct dt_lib_colorpicker_t
   GtkWidget *add_sample_button;
   GtkWidget *display_samples_check_box;
   dt_colorpicker_sample_t primary_sample;
+  uint64_t last_sample_id;
   dt_colorpicker_sample_t *target_sample;
 } dt_lib_colorpicker_t;
 
@@ -193,12 +194,12 @@ static void _update_sample_label(dt_lib_module_t *self,
   dt_lib_colorpicker_t *data = self->data;
   const dt_lib_colorpicker_statistic_t statistic = data->statistic;
 
-  sample->swatch.red   = sample->display[statistic][0];
-  sample->swatch.green = sample->display[statistic][1];
-  sample->swatch.blue  = sample->display[statistic][2];
+  sample->swatch.red   = sample->result.display[statistic][0];
+  sample->swatch.green = sample->result.display[statistic][1];
+  sample->swatch.blue  = sample->result.display[statistic][2];
   for_each_channel(ch)
   {
-    sample->label_rgb[ch]  = (int)roundf(sample->scope[statistic][ch] * 255.f);
+    sample->label_rgb[ch]  = (int)roundf(sample->result.scope[statistic][ch] * 255.f);
   }
 
   // Setting the output label
@@ -215,30 +216,30 @@ static void _update_sample_label(dt_lib_module_t *self,
       // RGB reads the export's codes, as the scopes plot them; RGB% their
       // light, relative to reference white and unbounded, as HDRView does
       snprintf(text, sizeof(text), "%6.1f%% %6.1f%% %6.1f%%",
-               sample->light[statistic][0] * 100.f,
-               sample->light[statistic][1] * 100.f,
-               sample->light[statistic][2] * 100.f);
+               sample->result.light[statistic][0] * 100.f,
+               sample->result.light[statistic][1] * 100.f,
+               sample->result.light[statistic][2] * 100.f);
       break;
     case DT_LIB_COLORPICKER_MODEL_LAB:
       snprintf(text, sizeof(text), "%6.02f %6.02f %6.02f",
-               sample->lab[statistic][0],
-               sample->lab[statistic][1], sample->lab[statistic][2]);
+               sample->result.lab[statistic][0],
+               sample->result.lab[statistic][1], sample->result.lab[statistic][2]);
       break;
 
     case DT_LIB_COLORPICKER_MODEL_LCH:
-      dt_Lab_2_LCH(sample->lab[statistic], alt);
+      dt_Lab_2_LCH(sample->result.lab[statistic], alt);
       snprintf(text, sizeof(text), "%6.02f %6.02f %6.02f",
                alt[0], alt[1], alt[2] * 360.f);
       break;
 
     case DT_LIB_COLORPICKER_MODEL_HSL:
-      dt_RGB_2_HSL(sample->scope[statistic], alt);
+      dt_RGB_2_HSL(sample->result.scope[statistic], alt);
       snprintf(text, sizeof(text), "%6.02f %6.02f %6.02f",
                alt[0] * 360.f, alt[1] * 100.f, alt[2] * 100.f);
       break;
 
     case DT_LIB_COLORPICKER_MODEL_HSV:
-      dt_RGB_2_HSV(sample->scope[statistic], alt);
+      dt_RGB_2_HSV(sample->result.scope[statistic], alt);
       snprintf(text, sizeof(text), "%6.02f %6.02f %6.02f",
                alt[0] * 360.f, alt[1] * 100.f, alt[2] * 100.f);
       break;
@@ -252,15 +253,15 @@ static void _update_sample_label(dt_lib_module_t *self,
       break;
 
     case DT_LIB_COLORPICKER_MODEL_DEVICE:
-      if(!sample->device_channels)
+      if(!sample->result.device_channels)
         g_strlcpy(text, _("n/a"), sizeof(text));
       else
       {
         text[0] = '\0';
-        for(int c = 0; c < MIN(sample->device_channels, 4); c++)
+        for(int c = 0; c < MIN(sample->result.device_channels, 4); c++)
         {
           char value[16];
-          snprintf(value, sizeof(value), "%s%.1f%%", c ? " " : "", 100.f * sample->device[statistic][c]);
+          snprintf(value, sizeof(value), "%s%.1f%%", c ? " " : "", 100.f * sample->result.device[statistic][c]);
           g_strlcat(text, value, sizeof(text));
         }
       }
@@ -390,27 +391,27 @@ static gboolean _sample_tooltip_callback(GtkWidget *widget,
   {
     sample_parts[i] = g_strdup_printf
       ("<span background='#%02X%02X%02X'>%32s</span>",
-       (int)roundf(CLAMP(sample->display[i][0], 0.f, 1.f) * 255.f),
-       (int)roundf(CLAMP(sample->display[i][1], 0.f, 1.f) * 255.f),
-       (int)roundf(CLAMP(sample->display[i][2], 0.f, 1.f) * 255.f), " ");
+       (int)roundf(CLAMP(sample->result.display[i][0], 0.f, 1.f) * 255.f),
+       (int)roundf(CLAMP(sample->result.display[i][1], 0.f, 1.f) * 255.f),
+       (int)roundf(CLAMP(sample->result.display[i][2], 0.f, 1.f) * 255.f), " ");
 
     sample_parts[i + 4] = g_strdup_printf("<span foreground='#FF7F7F'>%6d</span>  "
                                           "<span foreground='#7FFF7F'>%6d</span>  "
                                           "<span foreground='#7F7FFF'>%6d</span>  %s",
-                                          (int)roundf(sample->scope[i][0] * 255.f),
-                                          (int)roundf(sample->scope[i][1] * 255.f),
-                                          (int)roundf(sample->scope[i][2] * 255.f),
+                                          (int)roundf(sample->result.scope[i][0] * 255.f),
+                                          (int)roundf(sample->result.scope[i][1] * 255.f),
+                                          (int)roundf(sample->result.scope[i][2] * 255.f),
                                           _(dt_lib_colorpicker_statistic_names[i]));
 
     sample_parts[i + 8] = g_strdup_printf("%6.02f  %6.02f  %6.02f  %s",
-                                          sample->lab[i][0],
-                                          sample->lab[i][1],
-                                          sample->lab[i][2],
+                                          sample->result.lab[i][0],
+                                          sample->result.lab[i][1],
+                                          sample->result.lab[i][2],
                                           _(dt_lib_colorpicker_statistic_names[i]));
   }
 
   dt_aligned_pixel_t color;
-  dt_Lab_2_LCH(sample->lab[DT_PICK_MEAN], color);
+  dt_Lab_2_LCH(sample->result.lab[DT_PICK_MEAN], color);
   sample_parts[11] = g_strdup_printf("\n<big><b>%14s</b></big>", _("color"));
   sample_parts[12] = g_strdup_printf("%6s", Lch_to_color_name(color));
 
@@ -453,8 +454,7 @@ static void _statistic_changed(GtkWidget *widget,
 
   _update_picker_output(self);
   _update_samples_output(self);
-  if(darktable.lib->proxy.colorpicker.display_samples)
-    dt_dev_invalidate_all(darktable.develop);
+  dt_control_queue_redraw();
 }
 
 static void _color_mode_changed(GtkWidget *widget,
@@ -497,28 +497,25 @@ static void _sample_enter_callback(GtkEventControllerMotion *controller,
                                      dt_colorpicker_sample_t *sample)
 {
   darktable.lib->proxy.colorpicker.selected_sample = sample;
-
-  if(darktable.lib->proxy.colorpicker.display_samples)
-    dt_dev_invalidate_all(darktable.develop);
-
-  dt_control_queue_redraw_center();
+  dt_control_queue_redraw();
 }
 
 static void _sample_leave_callback(GtkEventControllerMotion *controller,
                                      dt_colorpicker_sample_t *sample)
 {
-  if(darktable.lib->proxy.colorpicker.selected_sample)
+  if(darktable.lib->proxy.colorpicker.selected_sample == sample)
   {
     darktable.lib->proxy.colorpicker.selected_sample = NULL;
-    if(darktable.lib->proxy.colorpicker.display_samples)
-      dt_dev_invalidate_all(darktable.develop);
-
-    dt_control_queue_redraw_center();
+    dt_control_queue_redraw();
   }
 }
 
 static void _remove_sample(dt_colorpicker_sample_t *sample)
 {
+  dt_lib_colorpicker_t *const data = darktable.lib->proxy.colorpicker.module->data;
+  if(data->target_sample == sample) data->target_sample = NULL;
+  if(darktable.lib->proxy.colorpicker.selected_sample == sample)
+    darktable.lib->proxy.colorpicker.selected_sample = NULL;
   gtk_widget_destroy(sample->container);
   darktable.lib->proxy.colorpicker.live_samples
     = g_slist_remove(darktable.lib->proxy.colorpicker.live_samples, (gpointer)sample);
@@ -529,7 +526,7 @@ static void _remove_sample_cb(GtkButton *widget,
                               dt_colorpicker_sample_t *sample)
 {
   _remove_sample(sample);
-  dt_dev_invalidate_all(darktable.develop);
+  dt_control_queue_redraw();
 }
 
 static void _live_sample_button_cb(GtkGestureSingle *gesture,
@@ -543,6 +540,11 @@ static void _live_sample_button_cb(GtkGestureSingle *gesture,
   if(button == GDK_BUTTON_PRIMARY)
   {
     sample->locked = !sample->locked;
+    if(!sample->locked)
+    {
+      dt_dev_invalidate_preview(darktable.develop);
+      dt_control_queue_redraw_center();
+    }
     gtk_widget_queue_draw(widget);
   }
   else if(button == GDK_BUTTON_SECONDARY)
@@ -601,7 +603,7 @@ static void _live_sample_button_cb(GtkGestureSingle *gesture,
 
     if(picker && picker->module)
     {
-      picker->module->dev->preview_pipe->status = DT_DEV_PIXELPIPE_DIRTY;
+      dt_pipe_request(picker->module->dev->preview_pipe);
     }
     else
     {
@@ -628,6 +630,7 @@ static void _add_sample(GtkButton *widget,
   }
 
   memcpy(sample, &data->primary_sample, sizeof(dt_colorpicker_sample_t));
+  sample->id = ++data->last_sample_id;
   sample->locked = FALSE;
   sample->copied = FALSE;
 
@@ -677,8 +680,7 @@ static void _add_sample(GtkButton *widget,
 
   // Updating the display
   _update_samples_output(self);
-  if(darktable.lib->proxy.colorpicker.display_samples)
-    dt_dev_invalidate_all(darktable.develop);
+  dt_dev_invalidate_preview(darktable.develop);
 
   dt_control_queue_redraw_center();
 }
@@ -689,8 +691,7 @@ static void _display_samples_changed(GtkToggleButton *button,
   dt_conf_set_bool("ui_last/colorpicker_display_samples",
                    gtk_toggle_button_get_active(button));
   darktable.lib->proxy.colorpicker.display_samples = gtk_toggle_button_get_active(button);
-  dt_dev_invalidate_all(darktable.develop);
-  dt_control_queue_redraw_center();
+  dt_control_queue_redraw();
 }
 
 static void _restrict_histogram_changed(GtkToggleButton *button,
@@ -700,7 +701,7 @@ static void _restrict_histogram_changed(GtkToggleButton *button,
                    gtk_toggle_button_get_active(button));
   darktable.lib->proxy.colorpicker.restrict_histogram =
     gtk_toggle_button_get_active(button);
-  dt_dev_invalidate_all(darktable.develop);
+  dt_dev_invalidate_preview(darktable.develop);
   dt_control_queue_redraw_center();
 }
 
@@ -872,6 +873,9 @@ void gui_cleanup(dt_lib_module_t *self)
 {
   dt_iop_color_picker_reset(NULL, FALSE);
 
+  while(darktable.lib->proxy.colorpicker.live_samples)
+    _remove_sample(darktable.lib->proxy.colorpicker.live_samples->data);
+
   // Clearing proxy functions
   darktable.lib->proxy.colorpicker.module = NULL;
   darktable.lib->proxy.colorpicker.update_panel = NULL;
@@ -881,8 +885,6 @@ void gui_cleanup(dt_lib_module_t *self)
   darktable.lib->proxy.colorpicker.setup_sample = NULL;
 
   darktable.lib->proxy.colorpicker.primary_sample = NULL;
-  while(darktable.lib->proxy.colorpicker.live_samples)
-    _remove_sample(darktable.lib->proxy.colorpicker.live_samples->data);
 
   free(self->data);
   self->data = NULL;
@@ -900,22 +902,7 @@ void gui_reset(dt_lib_module_t *self)
   }
   dt_iop_color_picker_reset(NULL, FALSE);
 
-  // Resetting the picked colors
-  for(int i = 0; i < 3; i++)
-  {
-    for(int s = 0; s < DT_PICK_N; s++)
-    {
-      data->primary_sample.display[s][i] = 0.f;
-      data->primary_sample.scope[s][i] = 0.f;
-      data->primary_sample.light[s][i] = 0.f;
-      data->primary_sample.lab[s][i] = 0.f;
-    }
-    data->primary_sample.label_rgb[i] = 0;
-  }
-  data->primary_sample.device_channels = 0;
-  data->primary_sample.swatch.red = data->primary_sample.swatch.green
-    = data->primary_sample.swatch.blue = 0.0;
-
+  data->primary_sample.result = (dt_picker_result_t){ 0 };
   _update_picker_output(self);
 
   // Removing any live samples

@@ -17,6 +17,7 @@
 */
 
 #include "common/darktable.h"
+#include "common/imagebuf.h"
 #include "develop/borders_helper.h"
 
 // this will be called from inside an OpenMP parallel section, so no
@@ -45,6 +46,7 @@ static inline void copy_pixels(float *out,
 
 void dt_iop_copy_image_with_border(float *out,
                                    const float *const in,
+                                   const int stride,
                                    const dt_iop_border_positions_t *binfo)
 {
   const int image_width = binfo->image_right - binfo->image_left;
@@ -95,7 +97,7 @@ void dt_iop_copy_image_with_border(float *out,
       }
       // copy image row
       copy_pixels(outrow + 4*binfo->image_left,
-                  in + 4 * (row - binfo->image_top) * binfo->stride,
+                  in + 4 * ((row - binfo->image_top + binfo->src_y) * stride + binfo->src_x),
                   image_width);
       // set right border
       set_pixels(outrow + 4*binfo->image_right, binfo->bcolor,
@@ -115,144 +117,117 @@ void dt_iop_copy_image_with_border(float *out,
   dt_omploop_sfence();
 }
 
-void dt_iop_setup_binfo(const dt_dev_pixelpipe_iop_t *piece,
-                        const dt_iop_roi_t *const roi_in,
-                        const dt_iop_roi_t *const roi_out,
-                        const float pos_v,
-                        const float pos_h,
-                        const float *bcolor,
-                        const float *fcolor,
-                        const float f_size,
-                        const float f_offset,
-                        dt_iop_border_positions_t *binfo)
+dt_iop_border_positions_t dt_iop_border_layout(const dt_dev_pixelpipe_iop_t *piece,
+                                               const dt_iop_roi_t *out,
+                                               const float pos_h, const float pos_v,
+                                               const float *color, const float *frame_color,
+                                               const float frame_size, const float frame_offset)
 {
-  const gboolean has_left   = pos_h > 0.0f;
-  const gboolean has_right  = pos_h < 1.0f;
-  const gboolean has_top    = pos_v > 0.0f;
-  const gboolean has_bottom = pos_v < 1.0f;
+  const float scale = out->scale;
+  const int iw = MAX(1, (int)(piece->buf_in.width * scale));
+  const int ih = MAX(1, (int)(piece->buf_in.height * scale));
+  const int bw = ceilf((piece->buf_out.width - piece->buf_in.width) * scale);
+  const int bh = ceilf((piece->buf_out.height - piece->buf_in.height) * scale);
 
-  const int image_width  = roi_in->width;
-  const int image_height = roi_in->height;
+  // round once in canvas coordinates. rounding a translated half pixel moves the image by one
+  const int left = roundf(bw * pos_h);
+  const int top = roundf(bh * pos_v);
+  const int x = left - out->x;
+  const int y = top - out->y;
+  const int w = out->width;
+  const int h = out->height;
 
-  const int border_tot_width =
-    ceilf((piece->buf_out.width - piece->buf_in.width) * roi_in->scale);
-  const int border_tot_height =
-    ceilf((piece->buf_out.height - piece->buf_in.height) * roi_in->scale);
+  // upstream operations need two samples on each axis even for a window entirely in the border
+  const int min_w = MIN(iw, 2);
+  const int min_h = MIN(ih, 2);
+  const int sx = CLAMP(-x, 0, iw - min_w);
+  const int sy = CLAMP(-y, 0, ih - min_h);
+  dt_iop_border_positions_t b = {
+    .input = { sx, sy, MAX(min_w, MIN(iw, w - x) - sx),
+               MAX(min_h, MIN(ih, h - y) - sy), scale },
+    .src_x = CLAMP(-x, 0, iw - 1) - sx,
+    .src_y = CLAMP(-y, 0, ih - 1) - sy,
+    .width = w, .height = h,
+    .image_left = CLAMP(x, 0, w),
+    .image_top = CLAMP(y, 0, h),
+    .image_right = CLAMP(x + iw, 0, w),
+    .image_bot = CLAMP(y + ih, 0, h),
+    .bcolor = { color[0], color[1], color[2], 1.f },
+    .flcolor = { frame_color[0], frame_color[1], frame_color[2], 1.f }
+  };
 
-  binfo->border_size_t = has_top    ? roundf(border_tot_height * pos_v) : 0;
-  binfo->border_size_b = has_bottom ? border_tot_height - binfo->border_size_t : 0;
-  binfo->border_size_l = has_left   ? roundf(border_tot_width * pos_h) : 0;
-  binfo->border_size_r = has_right  ? border_tot_width - binfo->border_size_l : 0;
+  const int margin_x = MIN(left, bw - left);
+  const int margin_y = MIN(top, bh - top);
+  const int margin = MIN(margin_x, margin_y);
+  b.frame_size = roundf(margin * frame_size);
+  const int gap = b.frame_size ? roundf((margin - b.frame_size) * frame_offset) : 0;
+  const int outer = gap + b.frame_size;
 
-  int image_right   = 0;
-  int image_bottom  = 0;
-  int border_in_x   = 0;
-  int border_in_y   = 0;
+  // clip each edge independently so the frame line can cross a tile with no image pixels
+  b.fl_left = CLAMP(x - gap, 0, w);
+  b.fl_top = CLAMP(y - gap, 0, h);
+  b.fl_right = CLAMP(x + iw + gap, 0, w);
+  b.fl_bot = CLAMP(y + ih + gap, 0, h);
+  b.border_left = CLAMP(x - outer, 0, w);
+  b.border_top = CLAMP(y - outer, 0, h);
+  // keep a fully offset frame flush with the canvas despite rounding of the two margins
+  b.border_right = b.frame_size && frame_offset == 1.f && margin_x - margin < 2 ? w : CLAMP(x + iw + outer, 0, w);
+  b.border_bot = b.frame_size && frame_offset == 1.f && margin_y - margin < 2 ? h : CLAMP(y + ih + outer, 0, h);
+  return b;
+}
 
-  if(has_right)
+void dt_iop_border_transform(const dt_iop_border_positions_t *binfo, const gboolean back,
+                             float *const restrict points, const size_t count)
+{
+  const int dx = back ? -binfo->image_left : binfo->image_left;
+  const int dy = back ? -binfo->image_top : binfo->image_top;
+  DT_OMP_FOR(if(count > 100))
+  for(size_t i = 0; i < count * 2; i += 2)
   {
-    border_in_x = CLAMP(binfo->border_size_l - roi_out->x, 0, roi_out->width);
-    image_right = CLAMP(border_in_x + image_width, border_in_x, roi_out->width);
-  }
-  else
-  {
-    image_right = roi_out->width;
-    border_in_x = CLAMP(border_tot_width - roi_out->x, 0, roi_out->width);
-  }
-
-  if(has_bottom)
-  {
-    border_in_y  = CLAMP(binfo->border_size_t - roi_out->y, 0, roi_out->height);
-    image_bottom = CLAMP(border_in_y + image_height, border_in_y, roi_out->height);
-  }
-  else
-  {
-    image_bottom = roi_out->height;
-    border_in_y  = CLAMP(border_tot_height - roi_out->y, 0, roi_out->height);
-  }
-
-  for(int c=0; c<3; c++)
-  {
-    binfo->bcolor[c] = bcolor[c];
-    binfo->flcolor[c] = fcolor[c];
-  }
-  binfo->bcolor[3] = 1.0f;
-  binfo->flcolor[3] = 1.0f;
-
-  binfo->border_top   = border_in_y;
-  binfo->fl_top       = border_in_y;
-  binfo->image_top    = border_in_y;
-  binfo->border_left  = border_in_x;
-  binfo->fl_left      = border_in_x;
-  binfo->image_left   = border_in_x;
-  binfo->image_right  = image_right;
-  binfo->fl_right     = roi_out->width;
-  binfo->border_right = roi_out->width;
-  binfo->width        = roi_out->width;
-  binfo->image_bot    = image_bottom;
-  binfo->fl_bot       = roi_out->height;
-  binfo->border_bot   = roi_out->height;
-  binfo->height       = roi_out->height;
-  binfo->stride       = roi_in->width;
-  binfo->border_in_x  = border_in_x;
-  binfo->border_in_y  = border_in_y;
-
-  // compute frame line parameters
-  const int border_min_size = MIN(MIN(binfo->border_size_t,
-                                      binfo->border_size_b),
-                                  MIN(binfo->border_size_l,
-                                      binfo->border_size_r));
-  binfo->frame_size = roundf(border_min_size * f_size);
-
-  if(binfo->frame_size > 0)
-  {
-    const int image_lx = binfo->border_size_l - roi_out->x;
-    const int image_ty = binfo->border_size_t - roi_out->y;
-    const int frame_space = border_min_size - binfo->frame_size;
-    const int frame_offset = roundf(frame_space * f_offset);
-
-    binfo->frame_tl_in_x = MAX(border_in_x - frame_offset, 0);
-    binfo->frame_tl_out_x = MAX(binfo->frame_tl_in_x - binfo->frame_size, 0);
-    binfo->frame_tl_in_y = MAX(border_in_y - frame_offset, 0);
-    binfo->frame_tl_out_y = MAX(binfo->frame_tl_in_y - binfo->frame_size, 0);
-    binfo->border_top = binfo->frame_tl_out_y;
-    binfo->fl_top = binfo->frame_tl_in_y;
-    binfo->border_left = CLAMP(binfo->frame_tl_out_x, 0, roi_out->width);
-    binfo->fl_left = CLAMP(binfo->frame_tl_in_x, 0, roi_out->width);
-    const int frame_in_width =
-      floor((piece->buf_in.width * roi_in->scale) + frame_offset * 2);
-    const int frame_in_height =
-      floor((piece->buf_in.height * roi_in->scale) + frame_offset * 2);
-    const int frame_out_width = frame_in_width + binfo->frame_size * 2;
-    const int frame_out_height = frame_in_height + binfo->frame_size * 2;
-
-    binfo->frame_br_in_x
-      = CLAMP(image_lx - frame_offset + frame_in_width,
-              0, roi_out->width);
-    binfo->frame_br_in_y
-      = CLAMP(image_ty - frame_offset + frame_in_height,
-              0, roi_out->height);
-
-    // ... if 100% frame_offset we ensure frame_line "stick" the out border
-    binfo->frame_br_out_x
-        = (f_offset == 1.0f
-           && (MIN(binfo->border_size_l, binfo->border_size_r) - border_min_size < 2))
-              ? (roi_out->width)
-              : CLAMP(image_lx - frame_offset - binfo->frame_size + frame_out_width,
-                      0, roi_out->width);
-    binfo->frame_br_out_y
-        = (f_offset == 1.0f
-           && (MIN(binfo->border_size_t, binfo->border_size_b) - border_min_size < 2))
-              ? (roi_out->height)
-              : CLAMP(image_ty - frame_offset - binfo->frame_size + frame_out_height,
-                      0, roi_out->height);
-
-    binfo->fl_right     = binfo->frame_br_in_x;
-    binfo->border_right = binfo->frame_br_out_x;
-    binfo->fl_bot       = binfo->frame_br_in_y;
-    binfo->border_bot   = binfo->frame_br_out_y;
+    points[i] += dx;
+    points[i + 1] += dy;
   }
 }
+
+void dt_iop_copy_mask_with_border(float *const out, const float *const in,
+                                  const int stride, const dt_iop_border_positions_t *binfo)
+{
+  dt_iop_image_fill(out, 0.f, binfo->width, binfo->height, 1);
+  const int width = binfo->image_right - binfo->image_left;
+  DT_OMP_FOR()
+  for(int y = binfo->image_top; y < binfo->image_bot; y++)
+  {
+    float *const dst = out + (size_t)y * binfo->width + binfo->image_left;
+    const float *const src = in + (size_t)(y - binfo->image_top + binfo->src_y) * stride + binfo->src_x;
+    memcpy(dst, src, sizeof(float) * width);
+  }
+}
+
+#ifdef HAVE_OPENCL
+int dt_iop_copy_image_with_border_cl(const int devid, const int kernel, cl_mem in, cl_mem out,
+                                     const dt_iop_border_positions_t *b)
+{
+  cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, b->width, b->height,
+    CLARG(out), CLARGINT(0), CLARGINT(0), CLARG(b->width), CLARG(b->height), CLARG(b->bcolor));
+  if(err != CL_SUCCESS) return err;
+  if(b->frame_size)
+  {
+    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, b->width, b->height,
+      CLARG(out), CLARG(b->border_left), CLARG(b->border_top),
+      CLARGINT(b->border_right - b->border_left), CLARGINT(b->border_bot - b->border_top), CLARG(b->flcolor));
+    if(err != CL_SUCCESS) return err;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, b->width, b->height,
+      CLARG(out), CLARG(b->fl_left), CLARG(b->fl_top),
+      CLARGINT(b->fl_right - b->fl_left), CLARGINT(b->fl_bot - b->fl_top), CLARG(b->bcolor));
+    if(err != CL_SUCCESS) return err;
+  }
+  const size_t region[2] = { b->image_right - b->image_left, b->image_bot - b->image_top };
+  if(!region[0] || !region[1]) return CL_SUCCESS;
+  const size_t src[2] = { b->src_x, b->src_y };
+  const size_t dst[2] = { b->image_left, b->image_top };
+  return dt_opencl_enqueue_copy_image(devid, in, out, src, dst, region);
+}
+#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

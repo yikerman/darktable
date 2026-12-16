@@ -91,10 +91,7 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_EXPAND_ROI_IN = 1 << 17,     // we might have to take special care about roi expansion
   IOP_FLAGS_WRITE_DETAILS = 1 << 18,     // provides the scharr mask used by details
   IOP_FLAGS_WRITE_RASTER = 1 << 19,      // modules not supporting blending might still advertise a raster mask
-  IOP_FLAGS_WRITE_PIPECACHE = 1 << 20,   // enforce pipecache writing
-  IOP_FLAGS_WRITE_PIPECACHE_IN = 1 << 21, // makes input cacheline important, also ensure input pipecache writing for OpenCL code
   IOP_FLAGS_INPUT_SPECIFIC_COPY = 1 << 22, // copy as part of history only between non-raws, or raws of one camera model
-  IOP_FLAGS_AIMS_AT_OUTPUT = 1 << 23,      // reads image_profile_info or image_headroom of the pipe
 } dt_iop_flags_t;
 
 /** status of a module*/
@@ -170,18 +167,17 @@ typedef struct dt_iop_module_t
   int32_t instance;
   /** order of the module on the pipe. the pipe will be sorted by iop_order. */
   int iop_order;
-  /** position id of module in pipe */
-  int position;
   /** module sets this if the enable checkbox should be hidden. */
   gboolean hide_enable_button;
   /** set to DT_REQUEST_COLORPICK_MODULE if you want an input color
    * picked during next eval. gui mode only. */
   dt_dev_request_colorpick_flags_t request_color_pick;
-  /** (bitwise) set if you want an histogram generated during next eval */
-  dt_dev_request_flags_t request_histogram;
   /** set to 1 if you want the mask to be transferred into alpha
    * channel during next eval. gui mode only. */
   dt_dev_pixelpipe_display_mask_t request_mask_display;
+  int request_operation_display; // module-specific visualization selected on GTK
+  struct dt_preview_data_t *preview_data;
+  GBytes *preview_measurement; // pending one-shot calculation on GTK
   /** set to 1 if you want the blendif mask to be suppressed in the
    * module in focus. gui mode only. */
   gboolean suppress_mask;
@@ -196,13 +192,6 @@ typedef struct dt_iop_module_t
   dt_dev_histogram_stats_t histogram_stats;
   /** maximum levels in histogram, one per channel */
   uint32_t histogram_max[4];
-  /** requested colorspace for the histogram, valid options are:
-   * IOP_CS_NONE: module colorspace
-   * IOP_CS_LCH: for Lab modules
-   */
-  dt_iop_colorspace_type_t histogram_cst;
-  /** scale the histogram so the middle grey is at .5 */
-  gboolean histogram_middle_grey;
   /** the module is used in this develop module. */
   struct dt_develop_t *dev;
   /** TRUE if this node should be processed. */
@@ -222,25 +211,7 @@ typedef struct dt_iop_module_t
   struct dt_develop_blend_params_t *blend_params, *default_blendop_params;
   /** holder for blending ui control */
   gpointer blend_data;
-  struct {
-    struct {
-      /** if this module generates a mask, is it used later on? needed
-          to decide if the mask should be stored.  maps
-          dt_iop_module_t* -> id
-      */
-      GHashTable *users;
-      /** guards users, see dt_iop_raster_users_lock() */
-      dt_pthread_mutex_t users_lock;
-      /** the masks this module has to offer. maps id -> name */
-      GHashTable *masks;
-    } source;
-    struct {
-      /** the module that provides the raster mask (if any). keep in
-       * sync with blend_params! */
-      struct dt_iop_module_t *source;
-      dt_mask_id_t id;
-    } sink;
-  } raster_mask;
+  GHashTable *raster_mask_names; // output id -> label for the UI and export
   /** child widget which is added to the GtkExpander. copied from module_so_t. */
   GtkWidget *widget;
   /** off button, somewhere in header, common to all plug-ins. */
@@ -377,14 +348,9 @@ void dt_iop_commit_params(dt_iop_module_t *module,
                           struct dt_dev_pixelpipe_t *pipe,
                           struct dt_dev_pixelpipe_iop_t *piece);
 
-/** make sure that blend_params are in sync with the iop struct.
-   Also watch out for a raster mask source module: if `pipe` is given and that
-   pipe's own source piece has not yet stored a mask for the requested id,
-   invalidates the source's cachelines onward so it re-runs and writes one.
-*/
+/** update the blend parameters and advertised mask names of the edit */
 void dt_iop_commit_blend_params(dt_iop_module_t *module,
-                                const struct dt_develop_blend_params_t *blendop_params,
-                                struct dt_dev_pixelpipe_t *pipe);
+                                const struct dt_develop_blend_params_t *blendop_params);
 /** make sure the raster mask is advertised if available */
 void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode);
 /** creates a label widget for the expander, with callback to enable/disable this module. */
@@ -505,25 +471,11 @@ void dt_iop_update_multi_name(dt_iop_module_t *module,
                               const gboolean enable,
                               const gboolean force);
 
-/** guard module->raster_mask.source.users: pipes read it while another pipe's
-    history replay rewrites it. Recursive */
-static inline void dt_iop_raster_users_lock(const dt_iop_module_t *const module)
-  ACQUIRE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_lock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
-static inline void dt_iop_raster_users_unlock(const dt_iop_module_t *const module)
-  RELEASE(&module->raster_mask.source.users_lock)
-{
-  dt_pthread_mutex_unlock((dt_pthread_mutex_t *)&module->raster_mask.source.users_lock);
-}
-/** iterates over the users hash table and checks if a specific mask is being used */
-gboolean dt_iop_is_raster_mask_used(const dt_iop_module_t *module, const dt_mask_id_t id);
-/** checks dt_iop_is_raster_mask_used() or writing for exports */
+/** whether this plan needs the mask for a consumer or mask export */
 gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);
 
-/** set and clear the rastermasks, check the pixelpipe cache and report */
+/** transfer ownership of the blend mask to the current render */
 void dt_iop_piece_set_raster(struct dt_dev_pixelpipe_iop_t *piece,
                              float *mask,
                              const dt_iop_roi_t *const roi_in,
@@ -546,6 +498,7 @@ void dt_iop_connect_accels_all();
  * windows, rerunning the pixelpipe from */
 /** the given module */
 void dt_iop_refresh_center(const dt_iop_module_t *module);
+void dt_iop_request_operation_display(dt_iop_module_t *module, int mode);
 void dt_iop_refresh_preview(const dt_iop_module_t *module);
 void dt_iop_refresh_preview2(const dt_iop_module_t *module);
 void dt_iop_refresh_all(const dt_iop_module_t *module);
@@ -615,7 +568,7 @@ void dt_iop_gui_changed(dt_action_t *action,
                         GtkWidget *widget,
                         gpointer data);
 
-gboolean dt_iop_module_is_skipped(const struct dt_develop_t *dev,
+gboolean dt_iop_module_is_skipped(const struct dt_dev_pixelpipe_t *pipe,
                                   const dt_iop_module_t *module);
 
 G_END_DECLS

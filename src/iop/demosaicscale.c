@@ -41,8 +41,7 @@ const char *name()
 int flags()
 {
   return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_HIDDEN | IOP_FLAGS_FENCE
-    | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK
-    | IOP_FLAGS_WRITE_PIPECACHE_IN;
+    | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK;
 }
 
 int default_group()
@@ -139,6 +138,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_WINDOW;
   const dt_image_t *img = &pipe->image;
 
   /** FIXME currently we don't support linear sraw images as that requires
@@ -156,7 +156,7 @@ void commit_params(dt_iop_module_t *self,
       FIXME: probably works also for preview2 pipe and while running
       any pipe via dt_dev_image() like slideshow, snapshots and duplicates.
   */
-  if(dt_pipe_is_full(pipe) && darktable.develop->late_scaling.enabled)
+  if(dt_pipe_is_full(pipe) && pipe->view.late_scaling)
     piece->enabled = FALSE;
 }
 

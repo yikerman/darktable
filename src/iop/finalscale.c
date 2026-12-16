@@ -40,8 +40,7 @@ const char *name()
 int flags()
 {
   return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_HIDDEN | IOP_FLAGS_TILING_FULL_ROI
-    | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK
-    | IOP_FLAGS_WRITE_PIPECACHE_IN;
+    | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_NO_HISTORY_STACK;
 }
 
 int default_group()
@@ -59,7 +58,7 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 static inline gboolean _gui_fullpipe(dt_dev_pixelpipe_iop_t *piece)
 {
   return (dt_pipe_is_canvas(piece->pipe) || dt_pipe_is_image(piece->pipe))
-     && darktable.develop->late_scaling.enabled;
+     && piece->pipe->view.late_scaling;
 }
 
 static float _tiling_factor(const dt_iop_roi_t *const roi_in,
@@ -196,14 +195,14 @@ int process_cl(dt_iop_module_t *self,
   dt_print_pipe(DT_DEBUG_IMAGEIO,
                 exporting ? "clip_and_zoom_roi" : "clip_and_zoom",
                 piece->pipe, self, piece->pipe->devid, roi_in, roi_out, "device=%i", devid);
-  // when tiling, the roi offsets place the tile in the export; shifts are
-  // ignored otherwise
-  if(exporting && piece->pipe->tiling)
-    return dt_iop_clip_and_zoom_tile_cl(devid, dev_out, dev_in, roi_out, roi_in);
-  else if(exporting)
-    return dt_iop_clip_and_zoom_roi_cl(devid, dev_out, dev_in, roi_out, roi_in);
-  else
-    return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
+  // the export starts at the planned origins, including for a cropped render
+  if(exporting)
+  {
+    const dt_iop_roi_t in = dt_iop_roi_relative(&piece->processed_roi_in, roi_in);
+    const dt_iop_roi_t out = dt_iop_roi_relative(&piece->processed_roi_out, roi_out);
+    return dt_iop_clip_and_zoom_tile_cl(devid, dev_out, dev_in, &out, &in);
+  }
+  return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
 }
 #endif
 
@@ -219,13 +218,14 @@ void process(dt_iop_module_t *self,
                 exporting ? "clip_and_zoom_roi" : "clip_and_zoom",
                 piece->pipe, self, DT_DEVICE_CPU, roi_in, roi_out);
 
-  // see process_cl()
-  if(exporting && piece->pipe->tiling)
-    dt_iop_clip_and_zoom_tile((float *)ovoid, (float *)ivoid, roi_out, roi_in);
-  else if(exporting)
-    dt_iop_clip_and_zoom_roi((float *)ovoid, (float *)ivoid, roi_out, roi_in);
+  if(exporting)
+  {
+    const dt_iop_roi_t in = dt_iop_roi_relative(&piece->processed_roi_in, roi_in);
+    const dt_iop_roi_t out = dt_iop_roi_relative(&piece->processed_roi_out, roi_out);
+    dt_iop_clip_and_zoom_tile(ovoid, ivoid, &out, &in);
+  }
   else
-    dt_iop_clip_and_zoom((float *)ovoid, (float *)ivoid, roi_out, roi_in, FALSE);
+    dt_iop_clip_and_zoom(ovoid, ivoid, roi_out, roi_in, FALSE);
 }
 
 void commit_params(dt_iop_module_t *self,

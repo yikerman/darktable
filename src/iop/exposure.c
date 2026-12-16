@@ -23,7 +23,6 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/histogram.h"
-#include "common/image_cache.h"
 #include "common/mipmap_cache.h"
 #include "common/opencl.h"
 #include "control/control.h"
@@ -32,6 +31,7 @@
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/pixelpipe.h"
+#include "develop/preview_data.h"
 #include "dtgtk/paint.h"
 #include "dtgtk/resetlabel.h"
 #include "gui/accelerators.h"
@@ -85,7 +85,7 @@ typedef struct dt_iop_exposure_gui_data_t
   GtkLabel *deflicker_used_EC;
   GtkWidget *compensate_exposure_bias;
   GtkWidget *compensate_hilite_preserv;
-  float deflicker_computed_exposure;
+  dt_preview_data_t correction;
 
   GtkWidget *spot_mode;
   GtkWidget *lightness_spot;
@@ -98,14 +98,18 @@ typedef struct dt_iop_exposure_gui_data_t
 
 } dt_iop_exposure_gui_data_t;
 
+typedef struct dt_iop_exposure_correction_t
+{
+  dt_imgid_t imgid;
+  dt_iop_exposure_params_t params;
+  float ev;
+} dt_iop_exposure_correction_t;
+
 typedef struct dt_iop_exposure_data_t
 {
   dt_iop_exposure_params_t params;
-  gboolean deflicker;
-  float black;
-  float scale;
-  // cache the raw source histogram per pipe: cleanup is serialized with
-  // processing, and image changes rebuild the pipe nodes
+  dt_imgid_t deflicker_imgid;
+  dt_histogram_roi_t deflicker_roi;
   uint32_t *deflicker_histogram;
   dt_dev_histogram_stats_t deflicker_histogram_stats;
 } dt_iop_exposure_data_t;
@@ -114,8 +118,6 @@ typedef struct dt_iop_exposure_global_data_t
 {
   int kernel_exposure;
 } dt_iop_exposure_global_data_t;
-
-#define EXPOSURE_CORRECTION_UNDEFINED (-FLT_MAX)
 
 const char *name()
 {
@@ -384,42 +386,31 @@ void reload_defaults(dt_iop_module_t *self)
   }
 }
 
-static void _deflicker_prepare_histogram(dt_iop_module_t *self,
-                                         uint32_t **histogram,
-                                         dt_dev_histogram_stats_t *histogram_stats)
+static void _deflicker_prepare_histogram(const dt_dev_pixelpipe_t *pipe, dt_iop_exposure_data_t *d)
 {
-  const dt_image_t *img = dt_image_cache_get(self->dev->image_storage.id, 'r');
-  dt_image_t image = *img;
-  dt_image_cache_read_release(img);
-
-  if(!img || image.buf_dsc.channels != 1 || image.buf_dsc.datatype != TYPE_UINT16) return;
+  const dt_image_t *const image = &pipe->image;
+  const dt_histogram_roi_t roi = { .width = image->width, .height = image->height,
+                                   .crop_x = image->crop_x, .crop_y = image->crop_y,
+                                   .crop_right = image->crop_right, .crop_bottom = image->crop_bottom };
+  if(!pipe->nocache && d->deflicker_histogram && d->deflicker_imgid == image->id
+     && !memcmp(&roi, &d->deflicker_roi, sizeof(roi)))
+    return;
 
   dt_mipmap_buffer_t buf;
-  dt_mipmap_cache_get(&buf, self->dev->image_storage.id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
+  dt_mipmap_cache_get(&buf, image->id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
   if(!buf.buf)
   {
-    dt_control_log(_("failed to get raw buffer from image `%s'"), image.filename);
+    g_clear_pointer(&d->deflicker_histogram, dt_free_align_ptr);
+    dt_control_log(_("failed to get raw buffer from image `%s'"), image->filename);
     dt_mipmap_cache_release(&buf);
     return;
   }
 
-  dt_dev_histogram_collection_params_t histogram_params = { 0 };
-
-  dt_histogram_roi_t histogram_roi = {.width = image.width,
-                                      .height = image.height,
-
-                                      // FIXME: get those from rawprepare IOP somehow !!!
-                                      .crop_x = image.crop_x,
-                                      .crop_y = image.crop_y,
-                                      .crop_right = image.crop_right,
-                                      .crop_bottom = image.crop_bottom };
-
-  histogram_params.roi = &histogram_roi;
-  histogram_params.bins_count = DEFLICKER_BINS_COUNT;
-
-  dt_histogram_helper(&histogram_params, histogram_stats, IOP_CS_RAW, IOP_CS_NONE,
-                      buf.buf, histogram, NULL, FALSE, NULL);
-
+  dt_dev_histogram_collection_params_t params = { .roi = &roi, .bins_count = DEFLICKER_BINS_COUNT };
+  dt_histogram_helper(&params, &d->deflicker_histogram_stats, IOP_CS_RAW, IOP_CS_NONE,
+                      buf.buf, &d->deflicker_histogram, NULL, FALSE, NULL);
+  d->deflicker_imgid = image->id;
+  d->deflicker_roi = roi;
   dt_mipmap_cache_release(&buf);
 }
 
@@ -440,15 +431,11 @@ static double _raw_to_ev(const uint32_t raw,
   return raw_ev;
 }
 
-static void _compute_deflicker_correction(dt_iop_exposure_params_t *p,
-                                dt_dev_pixelpipe_t *pipe,
-                                const uint32_t *const histogram,
-                                const dt_dev_histogram_stats_t *const histogram_stats,
-                                float *correction)
+static float _compute_deflicker_correction(const dt_iop_exposure_params_t *p,
+                                            const dt_iop_buffer_dsc_t *input,
+                                            const uint32_t *histogram,
+                                            const dt_dev_histogram_stats_t *histogram_stats)
 {
-  // preserve caller's correction if we cannot compute anything
-  if(histogram == NULL) return;
-
   const double thr
       = CLAMP(((double)histogram_stats->pixels * (double)p->deflicker_percentile
                / (double)100.0), 0.0, (double)histogram_stats->pixels);
@@ -467,14 +454,10 @@ static void _compute_deflicker_correction(dt_iop_exposure_params_t *p,
     }
   }
 
-  const double ev
-      = _raw_to_ev(raw, (uint32_t)pipe->dsc.rawprepare.raw_black_level,
-                   pipe->dsc.rawprepare.raw_white_point);
-
-  *correction = p->deflicker_target_level - ev;
+  const double ev = _raw_to_ev(raw, input->rawprepare.raw_black_level,
+                               input->rawprepare.raw_white_point);
+  return p->deflicker_target_level - ev;
 }
-
-static gboolean _show_computed(gpointer user_data);
 
 // the black and scale that process() applies for a given total exposure (in EV)
 static void _black_and_scale(const float exposure, const float black_param,
@@ -485,36 +468,35 @@ static void _black_and_scale(const float exposure, const float black_param,
   *scale = 1.0f / (white - *black);
 }
 
-static void _process_common_setup(dt_iop_module_t *self,
-                                  dt_dev_pixelpipe_iop_t *piece)
+static void _resolve_deflicker(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  dt_iop_exposure_gui_data_t *g = self->gui_data;
-  dt_iop_exposure_data_t *d = piece->data;
+  dt_iop_exposure_data_t *const d = piece->data;
+  _deflicker_prepare_histogram(piece->pipe, d);
 
-  // the default is also the fallback for _compute_deflicker_correction below
-  float exposure = d->params.exposure;
-
-  if(d->deflicker)
+  const float ev = d->deflicker_histogram
+    ? _compute_deflicker_correction(&d->params, input, d->deflicker_histogram,
+                                    &d->deflicker_histogram_stats)
+    : d->params.exposure + piece->linear.compensation;
+  if(piece->pipe->nocache)
+    g_clear_pointer(&d->deflicker_histogram, dt_free_align_ptr);
+  _black_and_scale(ev, d->params.black, &piece->linear.offset, &piece->linear.scale);
+  if(dt_pipe_is_preview(piece->pipe))
   {
-    if(!d->deflicker_histogram)
-      _deflicker_prepare_histogram(self, &d->deflicker_histogram,
-                                   &d->deflicker_histogram_stats);
-    _compute_deflicker_correction(&d->params, piece->pipe,
-                                  d->deflicker_histogram, &d->deflicker_histogram_stats,
-                                  &exposure);
-
-    // second, show computed correction in UI.
-    if(g && dt_pipe_is_preview(piece->pipe))
-    {
-      dt_iop_gui_enter_critical_section(self);
-      g->deflicker_computed_exposure = exposure;
-      dt_iop_gui_leave_critical_section(self);
-
-      g_idle_add(_show_computed, self);
-    }
+    const dt_iop_exposure_correction_t correction = {
+      .imgid = piece->pipe->image.id, .params = d->params, .ev = ev
+    };
+    piece->plan.info = g_bytes_new(&correction, sizeof(correction));
   }
+}
 
-  _black_and_scale(exposure, d->params.black, &d->black, &d->scale);
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  // the descriptor belongs to the operation, independent of tiles and retries
+  for_three_channels(k) dsc->processed_maximum[k] *= piece->linear.scale;
 }
 
 #ifdef HAVE_OPENCL
@@ -525,25 +507,14 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_exposure_data_t *d = piece->data;
-  dt_iop_exposure_global_data_t *gd = self->global_data;
-
-  _process_common_setup(self, piece);
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
+  const dt_iop_exposure_global_data_t *const gd = self->global_data;
   const int width = roi_in->width;
   const int height = roi_in->height;
 
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_exposure, width, height,
+  return dt_opencl_enqueue_kernel_2d_args(piece->pipe->devid, gd->kernel_exposure, width, height,
                                          CLARG(dev_in), CLARG(dev_out),
                                          CLARG(width), CLARG(height),
-                                         CLARG((d->black)), CLARG((d->scale)));
-  if(err != CL_SUCCESS) goto error;
-  for(int k = 0; k < 3; k++) piece->pipe->dsc.processed_maximum[k] *= d->scale;
-
-error:
-  return err;
+                                         CLARG(piece->linear.offset), CLARG(piece->linear.scale));
 }
 #endif
 
@@ -554,87 +525,46 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_exposure_data_t *const d = piece->data;
-
-  _process_common_setup(self, piece);
-
   const int ch = piece->colors;
 
   const float *const restrict in = (float*)i;
   float *const restrict out = (float*)o;
-  const float black = d->black;
-  const float scale = d->scale;
+  const float black = piece->linear.offset;
+  const float scale = piece->linear.scale;
   const size_t npixels = (size_t)roi_out->width * roi_out->height;
   DT_OMP_FOR_SIMD(aligned(in, out : 64))
   for(size_t k = 0; k < ch * npixels; k++)
   {
     out[k] = (in[k] - black) * scale;
   }
-  for(int k = 0; k < 3; k++)
-    piece->pipe->dsc.processed_maximum[k] *= d->scale;
 }
 
 
-static float _get_exposure_bias(const dt_iop_module_t *self)
+static float _get_exposure_bias(const dt_image_t *image)
 {
-  float bias = 0.0f;
-
-  // just check that pointers exist and are initialized
-  if(self->dev && self->dev->image_storage.exif_exposure_bias)
-    bias = self->dev->image_storage.exif_exposure_bias;
-
-  // sanity checks, don't trust exif tags too much
-  if(bias != DT_EXIF_TAG_UNINITIALIZED)
-    return CLAMP(bias, -5.0f, 5.0f);
-  else
-    return 0.0f;
+  const float bias = image->exif_exposure_bias;
+  return bias != DT_EXIF_TAG_UNINITIALIZED ? CLAMP(bias, -5.f, 5.f) : 0.f;
 }
 
-static float _get_highlight_bias(const dt_iop_module_t *self)
+static float _get_highlight_bias(const dt_image_t *image)
 {
-  float bias = 0.0f;
-
-  // exif_highlight_preservation holds the exposure (EV) that the camera withheld
-  // in an HDR / dynamic-range / HLG tone mode; so we compensate for it in exposure.
-  // Per-camera detection happens in _check_highlight_preservation() in common/exif.cc.
-
-  if(self->dev && self->dev->image_storage.exif_highlight_preservation > 0.0f)
-    bias = self->dev->image_storage.exif_highlight_preservation;
-
-  // sanity checks, don't trust exif tags too much
-  if(bias != DT_EXIF_TAG_UNINITIALIZED)
-    return CLAMP(bias, -1.0f, 4.0f);
-  else
-    return 0.0f;
+  // the camera withheld this exposure for its HDR or dynamic range mode
+  const float bias = image->exif_highlight_preservation;
+  return bias > 0.f && bias != DT_EXIF_TAG_UNINITIALIZED ? MIN(bias, 4.f) : 0.f;
 }
 
-// The correction, in EV, that the module adds on top of the user's exposure parameter to
-// account for the two biases recorded in EXIF.
-// Both directions of the conversion (see below) go through this, so they
-// cannot drift apart.
-static inline float _exposure_compensation_ev(const dt_iop_module_t *const self,
-                                              const dt_iop_exposure_params_t *const p)
+static inline float _exposure_compensation_ev(const dt_image_t *image,
+                                              const dt_iop_exposure_params_t *p)
 {
-  float compensation = 0.0f;
-
-  // compensate the correction the user dialed into the camera
-  if(p->compensate_exposure_bias)
-    compensation -= _get_exposure_bias(self);
-
-  // undo the underexposure the camera applied automatically
-  if(p->compensate_hilite_pres)
-    compensation += _get_highlight_bias(self);
-
-  return compensation;
+  const float camera = p->compensate_exposure_bias ? _get_exposure_bias(image) : 0.f;
+  const float highlights = p->compensate_hilite_pres ? _get_highlight_bias(image) : 0.f;
+  return highlights - camera;
 }
 
-// The total exposure adjustment the pipe applies in manual mode: the slider plus the
-// exposure compensation. commit_params() and the proxy accessor both go through this,
-// so the value other modules read cannot drift away from the one that is processed.
-static inline float _total_adjustment_ev(const dt_iop_module_t *const self,
-                                         const dt_iop_exposure_params_t *const p)
+static inline float _total_adjustment_ev(const dt_iop_module_t *self,
+                                         const dt_iop_exposure_params_t *p)
 {
-  return p->exposure + _exposure_compensation_ev(self, p);
+  return p->exposure + _exposure_compensation_ev(&self->dev->image_storage, p);
 }
 
 // The inverse: the value to store in p->exposure (i.e. where to move the exposure slider)
@@ -645,7 +575,7 @@ static inline float _required_exposure_slider_ev(const dt_iop_module_t *const se
                                                  const dt_iop_exposure_params_t *const p,
                                                  const float total_adjustment_ev)
 {
-  return total_adjustment_ev - _exposure_compensation_ev(self, p);
+  return total_adjustment_ev - _exposure_compensation_ev(&self->dev->image_storage, p);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -653,33 +583,22 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_exposure_params_t *p = (dt_iop_exposure_params_t *)p1;
-  dt_iop_exposure_data_t *d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  const dt_iop_exposure_params_t *const p = (dt_iop_exposure_params_t *)p1;
+  dt_iop_exposure_data_t *const d = piece->data;
+  d->params = *p;
+  const dt_image_t *const image = &pipe->image;
+  const gboolean automatic = p->mode == EXPOSURE_MODE_DEFLICKER;
+  piece->resolve = automatic && dt_image_is_raw(image)
+    && image->buf_dsc.channels == 1 && image->buf_dsc.datatype == TYPE_UINT16
+    ? _resolve_deflicker : NULL;
 
-  d->params.black = p->black;
-  d->params.exposure = _total_adjustment_ev(self, p);
-  d->params.deflicker_percentile = p->deflicker_percentile;
-  d->params.deflicker_target_level = p->deflicker_target_level;
-
-  d->deflicker = FALSE;
-
-  if(p->mode == EXPOSURE_MODE_DEFLICKER
-     && dt_image_is_raw(&self->dev->image_storage)
-     && self->dev->image_storage.buf_dsc.channels == 1
-     && self->dev->image_storage.buf_dsc.datatype == TYPE_UINT16)
-  {
-    d->deflicker = TRUE;
-  }
-
-  // other modules of this pipe read this to undo exposure. Automatic (deflicker) mode
-  // has no exposure slider to report, so the record is only published in manual mode
-  piece->linear.valid = p->mode != EXPOSURE_MODE_DEFLICKER;
-  if(piece->linear.valid)
-  {
-    _black_and_scale(d->params.exposure, d->params.black,
+  // downstream calibration can undo a manual adjustment in slider units
+  piece->linear.valid = !automatic;
+  piece->linear.compensation = _exposure_compensation_ev(image, p);
+  if(!piece->resolve)
+    _black_and_scale(p->exposure + piece->linear.compensation, p->black,
                      &piece->linear.offset, &piece->linear.scale);
-    piece->linear.compensation = _exposure_compensation_ev(self, p);
-  }
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -687,7 +606,8 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1,sizeof(dt_iop_exposure_data_t));
-  piece->linear.valid = FALSE;
+  piece->resolved = &piece->linear;
+  piece->resolved_size = sizeof(piece->linear);
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -698,6 +618,24 @@ void cleanup_pipe(dt_iop_module_t *self,
   dt_free_align(d->deflicker_histogram);
   free(piece->data);
   piece->data = NULL;
+}
+
+static const dt_iop_exposure_correction_t *_preview_correction(const dt_iop_module_t *self)
+{
+  const dt_preview_data_t *const pd = self->preview_data;
+  if(!pd || !pd->value) return NULL;
+  const dt_iop_exposure_correction_t *const correction = g_bytes_get_data(pd->value, NULL);
+  return correction->imgid == self->dev->image_storage.id
+    && !memcmp(&correction->params, self->params, sizeof(correction->params)) ? correction : NULL;
+}
+
+static void _update_correction(dt_iop_module_t *self)
+{
+  const dt_iop_exposure_gui_data_t *const g = self->gui_data;
+  const dt_iop_exposure_correction_t *const correction = _preview_correction(self);
+  gchar *const text = correction ? g_strdup_printf(_("%.2f EV"), correction->ev) : NULL;
+  gtk_label_set_text(g->deflicker_used_EC, text ? text : "");
+  g_free(text);
 }
 
 static void _autoexp_disable(dt_iop_module_t *self)
@@ -728,11 +666,11 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_toggle_set(g->compensate_exposure_bias,
                         p->compensate_exposure_bias);
   gchar *label = g_strdup_printf(_("compensate camera exposure (%+.1f EV)"),
-                                 _get_exposure_bias(self));
+                                 _get_exposure_bias(&self->dev->image_storage));
   dt_bauhaus_widget_set_label_text(g->compensate_exposure_bias, label);
   g_free(label);
 
-  const float hlbias = _get_highlight_bias(self);
+  const float hlbias = _get_highlight_bias(&self->dev->image_storage);
   dt_bauhaus_toggle_set(g->compensate_hilite_preserv,
                         p->compensate_hilite_pres);
   /* xgettext:no-c-format */
@@ -754,10 +692,7 @@ void gui_update(dt_iop_module_t *self)
 
   dt_iop_gui_leave_critical_section(self);
 
-  gtk_label_set_text(g->deflicker_used_EC, "");
-  dt_iop_gui_enter_critical_section(self);
-  g->deflicker_computed_exposure = EXPOSURE_CORRECTION_UNDEFINED;
-  dt_iop_gui_leave_critical_section(self);
+  dt_preview_data_invalidate(&g->correction);
 
   switch(p->mode)
   {
@@ -835,28 +770,14 @@ static void _exposure_set_black(dt_iop_module_t *self,
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// The exposure that is actually applied, for other modules to read through
-// dev->proxy.exposure. Derived from the parameters on the caller's thread: a value cached
-// by the pipe would be one commit behind whenever the caller asks right after a change.
-// Reading params this way is only safe on the GTK thread, which owns them - see the
-// thread contract on dt_dev_proxy_exposure_t in develop.h.
+// manual changes are visible immediately on GTK. Deflicker needs the raw histogram
 static float _exposure_proxy_get_effective_exposure(dt_iop_module_t *self)
 {
   const dt_iop_exposure_params_t *const p = self->params;
-
   if(p->mode == EXPOSURE_MODE_DEFLICKER)
   {
-    // deflicker computes its correction from the raw histogram inside the pipe, so the
-    // value it caches is the only source; it stays undefined until the preview pipe has
-    // run once, and there is no GUI to cache it in outside the darkroom
-    const dt_iop_exposure_gui_data_t *const g = self->gui_data;
-    if(!g) return 0.f;
-
-    dt_iop_gui_enter_critical_section(self);
-    const float computed = g->deflicker_computed_exposure;
-    dt_iop_gui_leave_critical_section(self);
-
-    return computed == EXPOSURE_CORRECTION_UNDEFINED ? 0.f : computed;
+    const dt_iop_exposure_correction_t *const correction = _preview_correction(self);
+    return correction ? correction->ev : 0.f;
   }
 
   return _total_adjustment_ev(self, p);
@@ -1013,6 +934,8 @@ void gui_changed(dt_iop_module_t *self,
   dt_iop_exposure_gui_data_t *g = self->gui_data;
   dt_iop_exposure_params_t *p = self->params;
 
+  dt_preview_data_invalidate(&g->correction);
+
   if(w == g->mode)
   {
     switch(p->mode)
@@ -1064,25 +987,6 @@ void gui_changed(dt_iop_module_t *self,
   }
 }
 
-
-static gboolean _show_computed(gpointer user_data)
-{
-  dt_iop_module_t *self = user_data;
-  dt_iop_exposure_gui_data_t *g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->deflicker_computed_exposure != EXPOSURE_CORRECTION_UNDEFINED)
-  {
-    gchar *str = g_strdup_printf(_("%.2f EV"), g->deflicker_computed_exposure);
-
-    gtk_label_set_text(g->deflicker_used_EC, str);
-
-    g_free(str);
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  return G_SOURCE_REMOVE;
-}
 
 static gboolean _target_color_draw(GtkWidget *widget,
                                    cairo_t *crf,
@@ -1276,13 +1180,11 @@ void gui_init(dt_iop_module_t *self)
     (g->deflicker_target_level,
      _("where to place the exposure level for processed pics, EV below overexposure."));
 
-  g->deflicker_used_EC = GTK_LABEL(dt_ui_label_new("")); // This gets filled in by process
+  g->deflicker_used_EC = GTK_LABEL(dt_ui_label_new(""));
+  dt_preview_data_alloc(&g->correction, self);
+  g->correction.changed = _update_correction;
   gtk_widget_set_tooltip_text(GTK_WIDGET(g->deflicker_used_EC),
                               _("what exposure correction has actually been used"));
-
-  dt_iop_gui_enter_critical_section(self);
-  g->deflicker_computed_exposure = EXPOSURE_CORRECTION_UNDEFINED;
-  dt_iop_gui_leave_critical_section(self);
 
   dt_gui_box_add(vbox_deflicker, dt_gui_hbox(dt_ui_label_new(_("computed EC: ")),
                                              g->deflicker_used_EC));
@@ -1379,10 +1281,10 @@ void gui_init(dt_iop_module_t *self)
 
 void gui_cleanup(dt_iop_module_t *self)
 {
+  dt_iop_exposure_gui_data_t *const g = self->gui_data;
+  dt_preview_data_free(&g->correction);
   if(darktable.develop->proxy.exposure.module == self)
     darktable.develop->proxy.exposure.module = NULL;
-
-  g_idle_remove_by_data(self);
 }
 
 // clang-format off

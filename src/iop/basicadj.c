@@ -26,6 +26,7 @@
 #include "common/rgb_norms.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/preview_data.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "develop/tiling.h"
@@ -54,12 +55,8 @@ typedef struct dt_iop_basicadj_params_t
 
 typedef struct dt_iop_basicadj_gui_data_t
 {
-  dt_iop_basicadj_params_t params;
-
-  int call_auto_exposure;                       // should we calculate exposure automatically?
   int draw_selected_region;                     // are we drawing the selected region?
   float posx_from, posx_to, posy_from, posy_to; // coordinates of the area
-  dt_boundingbox_t box_cood;                    // normalized coordinates
   int button_down;                              // user pressed the mouse button?
 
   GtkWidget *bt_auto_levels;
@@ -188,6 +185,9 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
+static void _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                           int *box, int channel, dt_iop_params_t *params);
+
 static void _turn_select_region_off(struct dt_iop_module_t *self)
 {
   dt_iop_basicadj_gui_data_t *g = self->gui_data;
@@ -218,8 +218,6 @@ static void _auto_levels_callback(GtkButton *button, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
 
-  dt_iop_basicadj_gui_data_t *g = self->gui_data;
-
   dt_iop_request_focus(self);
   if(self->off)
   {
@@ -229,15 +227,7 @@ static void _auto_levels_callback(GtkButton *button, dt_iop_module_t *self)
 
   _turn_selregion_picker_off(self);
 
-  dt_iop_gui_enter_critical_section(self);
-  if(g->call_auto_exposure == 0)
-  {
-    g->box_cood[0] = g->box_cood[1] = g->box_cood[2] = g->box_cood[3] = 0.f;
-    g->call_auto_exposure = 1;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_all(self->dev);
+  dt_preview_request_adjustment(self, NULL, 0, _auto_exposure);
 }
 
 static void _select_region_toggled_callback(GtkToggleButton *togglebutton, dt_iop_module_t *self)
@@ -255,51 +245,8 @@ static void _select_region_toggled_callback(GtkToggleButton *togglebutton, dt_io
 
   dt_iop_color_picker_reset(self, TRUE);
 
-  dt_iop_gui_enter_critical_section(self);
-  if(gtk_toggle_button_get_active(togglebutton))
-  {
-    g->draw_selected_region = 1;
-  }
-  else
-    g->draw_selected_region = 0;
-
+  g->draw_selected_region = gtk_toggle_button_get_active(togglebutton);
   g->posx_from = g->posx_to = g->posy_from = g->posy_to = 0;
-  dt_iop_gui_leave_critical_section(self);
-}
-
-static void _develop_ui_pipe_finished_callback(gpointer instance, dt_iop_module_t *self)
-{
-  dt_iop_basicadj_params_t *p = self->params;
-  dt_iop_basicadj_gui_data_t *g = self->gui_data;
-
-  if(g == NULL) return;
-
-  // FIXME: this doesn't seems the right place to update params and GUI ...
-  // update auto levels
-  dt_iop_gui_enter_critical_section(self);
-  if(g->call_auto_exposure == 2)
-  {
-    g->call_auto_exposure = -1;
-    dt_iop_gui_leave_critical_section(self);
-
-    memcpy(p, &g->params, sizeof(dt_iop_basicadj_params_t));
-
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-
-    dt_iop_gui_enter_critical_section(self);
-    g->call_auto_exposure = 0;
-    dt_iop_gui_leave_critical_section(self);
-
-    DT_ENTER_GUI_UPDATE();
-
-    gui_update(self);
-
-    DT_LEAVE_GUI_UPDATE();
-  }
-  else
-  {
-    dt_iop_gui_leave_critical_section(self);
-  }
 }
 
 static void _signal_profile_user_changed(gpointer instance, uint8_t profile_type, dt_iop_module_t *self)
@@ -364,34 +311,16 @@ int button_released(dt_iop_module_t *self,
                     const uint32_t state,
                     const float zoom_scale)
 {
-  int handled = 0;
-  dt_iop_basicadj_gui_data_t *g = self->gui_data;
-  if(g && g->draw_selected_region && self->enabled)
+  dt_iop_basicadj_gui_data_t *const g = self->gui_data;
+  if(!g || !g->draw_selected_region || !self->enabled) return 0;
+
+  g->button_down = 0;
+  if(fabsf(g->posx_from - g->posx_to) > 1 && fabsf(g->posy_from - g->posy_to) > 1)
   {
-    if(fabsf(g->posx_from - g->posx_to) > 1 && fabsf(g->posy_from - g->posy_to) > 1)
-    {
-      g->box_cood[0] = g->posx_from;
-      g->box_cood[1] = g->posy_from;
-      g->box_cood[2] = g->posx_to;
-      g->box_cood[3] = g->posy_to;
-      dt_dev_distort_backtransform(darktable.develop, g->box_cood, 2);
-      g->box_cood[0] /= darktable.develop->preview_pipe->iwidth;
-      g->box_cood[1] /= darktable.develop->preview_pipe->iheight;
-      g->box_cood[2] /= darktable.develop->preview_pipe->iwidth;
-      g->box_cood[3] /= darktable.develop->preview_pipe->iheight;
-
-      g->button_down = 0;
-      g->call_auto_exposure = 1;
-
-      dt_dev_reprocess_all(self->dev);
-    }
-    else
-      g->button_down = 0;
-
-    handled = 1;
+    const dt_boundingbox_t box = { g->posx_from, g->posy_from, g->posx_to, g->posy_to };
+    dt_preview_request_adjustment(self, box, 0, _auto_exposure);
   }
-
-  return handled;
+  return 1;
 }
 
 int button_pressed(dt_iop_module_t *self,
@@ -597,10 +526,8 @@ void change_image(dt_iop_module_t *self)
 {
   dt_iop_basicadj_gui_data_t *g = self->gui_data;
 
-  g->call_auto_exposure = 0;
   g->draw_selected_region = 0;
   g->posx_from = g->posx_to = g->posy_from = g->posy_to = 0.f;
-  g->box_cood[0] = g->box_cood[1] = g->box_cood[2] = g->box_cood[3] = 0.f;
   g->button_down = 0;
 }
 
@@ -669,9 +596,6 @@ void gui_init(dt_iop_module_t *self)
   dt_bauhaus_slider_set_digits(g->sl_clip, 3);
   gtk_widget_set_tooltip_text(g->sl_clip, _("adjusts clipping value for auto exposure calculation"));
 
-  // add signal handler for preview pipe finish
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _develop_ui_pipe_finished_callback);
-  // and profile change
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED, _signal_profile_user_changed);
 }
 
@@ -755,79 +679,6 @@ static inline double igamma2(double x)
   return (x <= 0.03928) ? (x / 12.92) : (exp(log((x + 0.055) / 1.055) * sRGBGammaCurve));
 }
 
-static void _get_auto_exp_histogram(const float *const img, const int width, const int height, int *box_area,
-                                    uint32_t **_histogram, unsigned int *_hist_size, int *_histcompr)
-{
-  const int ch = 4;
-  const int histcompr = 3;
-  const unsigned int hist_size = 65536 >> histcompr;
-  uint32_t *histogram = NULL;
-  const float mul = hist_size;
-
-  histogram = dt_alloc_align_type(uint32_t, hist_size);
-  if(histogram == NULL) goto cleanup;
-
-  memset(histogram, 0, sizeof(uint32_t) * hist_size);
-
-  if(box_area[2] > box_area[0] && box_area[3] > box_area[1])
-  {
-    for(int y = box_area[1]; y <= box_area[3]; y++)
-    {
-      const float *const in = img + (size_t)ch * width * y;
-      for(int x = box_area[0]; x <= box_area[2]; x++)
-      {
-        const float *const pixel = in + x * ch;
-
-        for(int c = 0; c < 3; c++)
-        {
-          if(pixel[c] <= 0.f)
-          {
-            histogram[0]++;
-          }
-          else if(pixel[c] >= 1.f)
-          {
-            histogram[hist_size - 1]++;
-          }
-          else
-          {
-            const uint32_t R = (uint32_t)(pixel[c] * mul);
-            histogram[R]++;
-          }
-        }
-      }
-    }
-  }
-  else
-  {
-    for(int i = 0; i < width * height * ch; i += ch)
-    {
-      const float *const pixel = img + i;
-
-      for(int c = 0; c < 3; c++)
-      {
-        if(pixel[c] <= 0.f)
-        {
-          histogram[0]++;
-        }
-        else if(pixel[c] >= 1.f)
-        {
-          histogram[hist_size - 1]++;
-        }
-        else
-        {
-          const uint32_t R = (uint32_t)(pixel[c] * mul);
-          histogram[R]++;
-        }
-      }
-    }
-  }
-
-cleanup:
-  *_histogram = histogram;
-  *_hist_size = hist_size;
-  *_histcompr = histcompr;
-}
-
 static void _get_sum_and_average(const uint32_t *const histogram, const int hist_size, float *_sum, float *_avg)
 {
   float sum = 0.f;
@@ -876,10 +727,28 @@ static inline float hlcurve(const float level, const float hlcomp, const float h
   }
 }
 
-static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hist_size, const int histcompr,
-                          const float defgain, const float clip, const float midgray, float *_expcomp,
-                          float *_bright, float *_contr, float *_black, float *_hlcompr, float *_hlcomprthresh)
+static void _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                           int *box, int channel, dt_iop_params_t *params)
 {
+  dt_iop_basicadj_params_t *const p = params;
+  const float clip = p->clip;
+  const float midgray = p->middle_grey / 100.f;
+  const int width = piece->processed_roi_in.width;
+  enum { histcompr = 3, imax = 65536 >> histcompr };
+
+  // pool all three channels into bins of width 1 / imax
+  uint32_t histogram[imax] DT_ALIGNED_ARRAY = { 0 };
+  for(int y = box[1]; y <= box[3]; y++)
+  {
+    const float *const row = pixels + (size_t)4 * width * y;
+    for(int x = box[0]; x <= box[2]; x++)
+      for(int c = 0; c < 3; c++)
+      {
+        const int bin = CLAMPF(row[4 * x + c] * imax, 0.f, imax - 1.f);
+        histogram[bin]++;
+      }
+  }
+
   float expcomp = 0.f;
   float black = 0.f;
   float bright = 0.f;
@@ -887,15 +756,14 @@ static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hi
   float hlcompr = 0.f;
   float hlcomprthresh = 0.f;
 
-  float scale = 65536.0f;
+  const float scale = 65536.0f;
 
-  const int imax = 65536 >> histcompr;
   int overex = 0;
   float sum = 0.f, hisum = 0.f, losum = 0.f;
   float ave = 0.f;
 
   // find average luminance
-  _get_sum_and_average(histogram, hist_size, &sum, &ave);
+  _get_sum_and_average(histogram, imax, &sum, &ave);
 
   // find median of luminance
   int median = 0, count = histogram[0];
@@ -907,40 +775,12 @@ static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hi
   }
 
   if(median == 0 || ave < 1.f) // probably the image is a blackframe
-  {
-    expcomp = 0.f;
-    black = 0.f;
-    bright = 0.f;
-    contr = 0.f;
-    hlcompr = 0.f;
-    hlcomprthresh = 0.f;
     goto cleanup;
-  }
 
-  // compute std dev on the high and low side of median
-  // and octiles of histogram
-  float octile[8] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f }, ospread = 0.f;
+  // the two sides of the mean must both contribute to the histogram
+  float octile[8] = { 0.f }, ospread = 0.f;
   count = 0;
-
-  int i = 0;
-
-  for(; i < MIN((int)ave, imax); i++)
-  {
-    if(count < 8)
-    {
-      octile[count] += histogram[i];
-
-      if(octile[count] > sum / 8.f || (count == 7 && octile[count] > sum / 16.f))
-      {
-        octile[count] = xlog(1. + (float)i) / log(2.f);
-        count++;
-      }
-    }
-
-    losum += histogram[i];
-  }
-
-  for(; i < imax; i++)
+  for(int i = 0; i < imax; i++)
   {
     if(count < 8)
     {
@@ -953,20 +793,13 @@ static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hi
       }
     }
 
-    hisum += histogram[i];
+    if(i < (int)ave) losum += histogram[i];
+    else hisum += histogram[i];
   }
 
   // probably the image is a blackframe
   if(losum == 0.f || hisum == 0.f)
-  {
-    expcomp = 0.f;
-    black = 0.f;
-    bright = 0.f;
-    contr = 0.f;
-    hlcompr = 0.f;
-    hlcomprthresh = 0.f;
     goto cleanup;
-  }
 
   // if very overxposed image
   if(octile[6] > log1pf((float)imax) / log2(2.f))  //*** Is this correct?  log2(2) == 1
@@ -1009,15 +842,7 @@ static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hi
 
   // probably the image is a blackframe
   if(ospread <= 0.f)
-  {
-    expcomp = 0.f;
-    black = 0.f;
-    bright = 0.f;
-    contr = 0.f;
-    hlcompr = 0.f;
-    hlcomprthresh = 0.f;
     goto cleanup;
-  }
 
   // compute clipping points based on the original histograms (linear, without exp comp.)
   unsigned int clipped = 0;
@@ -1120,7 +945,7 @@ static void _get_auto_exp(const uint32_t *const histogram, const unsigned int hi
   float val = 0.f;
   const float increment = corr * (1 << histcompr);
 
-  for(int ii = 0; ii<65536>> histcompr; ii++)
+  for(int ii = 0; ii < imax; ii++)
   {
     // gavg += histogram[ii] * _get_LUTf(gamma2curve, gamma2curve_size, val);
     gavg += histogram[ii] * gamma2(val);
@@ -1158,130 +983,53 @@ cleanup:
   if(dt_isnan(expcomp))
   {
     expcomp = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] expcomp is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] expcomp is NaN!");
   }
   if(dt_isnan(black))
   {
     black = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] black is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] black is NaN!");
   }
   if(dt_isnan(bright))
   {
     bright = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] bright is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] bright is NaN!");
   }
   if(dt_isnan(contr))
   {
     contr = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] contr is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] contr is NaN!");
   }
   if(dt_isnan(hlcompr))
   {
     hlcompr = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] hlcompr is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] hlcompr is NaN!");
   }
   if(dt_isnan(hlcomprthresh))
   {
     hlcomprthresh = 0.f;
-    dt_print(DT_DEBUG_ALWAYS, "[_get_auto_exp] hlcomprthresh is NaN!");
+    dt_print(DT_DEBUG_ALWAYS, "[_auto_exposure] hlcomprthresh is NaN!");
   }
 
-  *_expcomp = expcomp;
-  *_black = black;
-  *_bright = bright;
-  *_contr = contr;
-  *_hlcompr = hlcompr;
-  *_hlcomprthresh = hlcomprthresh;
-}
-
-static void _auto_exposure(const float *const img, const int width, const int height, int *box_area,
-                           const float clip, const float midgray, float *_expcomp, float *_bright, float *_contr,
-                           float *_black, float *_hlcompr, float *_hlcomprthresh)
-{
-  uint32_t *histogram = NULL;
-  unsigned int hist_size = 0;
-  int histcompr = 0;
-
-  const float defGain = 0.0f;
-
-  _get_auto_exp_histogram(img, width, height, box_area, &histogram, &hist_size, &histcompr);
-  _get_auto_exp(histogram, hist_size, histcompr, defGain, clip, midgray, _expcomp, _bright, _contr, _black,
-                _hlcompr, _hlcomprthresh);
-
-  if(histogram) dt_free_align(histogram);
-}
-
-static void _get_selected_area(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                               dt_iop_basicadj_gui_data_t *g, const dt_iop_roi_t *const roi_in, int *box_out)
-{
-  box_out[0] = box_out[1] = box_out[2] = box_out[3] = 0;
-
-  if(g)
-  {
-    const int width = roi_in->width;
-    const int height = roi_in->height;
-    dt_boundingbox_t box_cood = { g->box_cood[0], g->box_cood[1], g->box_cood[2], g->box_cood[3] };
-
-    box_cood[0] *= piece->pipe->iwidth;
-    box_cood[1] *= piece->pipe->iheight;
-    box_cood[2] *= piece->pipe->iwidth;
-    box_cood[3] *= piece->pipe->iheight;
-
-    dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL,
-                                  box_cood, 2);
-
-    box_cood[0] *= roi_in->scale;
-    box_cood[1] *= roi_in->scale;
-    box_cood[2] *= roi_in->scale;
-    box_cood[3] *= roi_in->scale;
-
-    box_cood[0] -= roi_in->x;
-    box_cood[1] -= roi_in->y;
-    box_cood[2] -= roi_in->x;
-    box_cood[3] -= roi_in->y;
-
-    int box[4];
-
-    // re-order edges of bounding box
-    box[0] = fminf(box_cood[0], box_cood[2]);
-    box[1] = fminf(box_cood[1], box_cood[3]);
-    box[2] = fmaxf(box_cood[0], box_cood[2]);
-    box[3] = fmaxf(box_cood[1], box_cood[3]);
-
-    // do not continue if box is completely outside of roi
-    if(!(box[0] >= width || box[1] >= height || box[2] < 0 || box[3] < 0))
-    {
-      // clamp bounding box to roi
-      for(int k = 0; k < 4; k += 2) box[k] = MIN(width - 1, MAX(0, box[k]));
-      for(int k = 1; k < 4; k += 2) box[k] = MIN(height - 1, MAX(0, box[k]));
-
-      // safety check: area needs to have minimum 1 pixel width and height
-      if(!(box[2] - box[0] < 1 || box[3] - box[1] < 1))
-      {
-        box_out[0] = box[0];
-        box_out[1] = box[1];
-        box_out[2] = box[2];
-        box_out[3] = box[3];
-      }
-    }
-  }
+  p->exposure = expcomp;
+  p->black_point = black;
+  p->brightness = bright;
+  p->contrast = contr;
+  p->hlcompr = hlcompr;
+  p->hlcomprthresh = hlcomprthresh;
 }
 
 #ifdef HAVE_OPENCL
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
-  const int ch = piece->colors;
-  dt_iop_basicadj_data_t *d = piece->data;
-  dt_iop_basicadj_params_t *p = &d->params;
-  dt_iop_basicadj_gui_data_t *g = self->gui_data;
-  dt_iop_basicadj_global_data_t *gd = self->global_data;
+  dt_iop_basicadj_data_t *const d = piece->data;
+  const dt_iop_basicadj_params_t *const p = &d->params;
+  const dt_iop_basicadj_global_data_t *const gd = self->global_data;
 
   cl_int err = CL_SUCCESS;
-
-  float *src_buffer = NULL;
 
   cl_mem dev_gamma = NULL;
   cl_mem dev_contrast = NULL;
@@ -1294,52 +1042,6 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const int devid = piece->pipe->devid;
   const int width = roi_in->width;
   const int height = roi_in->height;
-
-  // process auto levels
-  if(g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->call_auto_exposure == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->call_auto_exposure = -1;
-      dt_iop_gui_leave_critical_section(self);
-
-      // get the image, this works only in C
-      src_buffer = dt_alloc_align_float((size_t)ch * width * height);
-      if(src_buffer == NULL)
-      {
-        dt_print(DT_DEBUG_ALWAYS, "[basicadj process_cl] error allocating memory for color transformation 1");
-        err = DT_OPENCL_SYSMEM_ALLOCATION;
-        goto cleanup;
-      }
-
-      err = dt_opencl_copy_image_to_host(devid, src_buffer, dev_in, width, height, ch * sizeof(float));
-      if(err != CL_SUCCESS)
-      {
-        dt_print(DT_DEBUG_ALWAYS, "[basicadj process_cl] error allocating memory for color transformation 2");
-        goto cleanup;
-      }
-
-      memcpy(&g->params, p, sizeof(dt_iop_basicadj_params_t));
-
-      int box[4] = { 0 };
-      _get_selected_area(self, piece, g, roi_in, box);
-      _auto_exposure(src_buffer, roi_in->width, roi_in->height, box, g->params.clip, g->params.middle_grey / 100.f,
-                     &g->params.exposure, &g->params.brightness, &g->params.contrast, &g->params.black_point,
-                     &g->params.hlcompr, &g->params.hlcomprthresh);
-
-      dt_free_align(src_buffer);
-      src_buffer = NULL;
-
-      dt_iop_gui_enter_critical_section(self);
-      g->call_auto_exposure = 2;
-      dt_iop_gui_leave_critical_section(self);
-    }
-    else
-    {
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
 
   const int use_work_profile = (work_profile == NULL) ? 0 : 1;
 
@@ -1398,7 +1100,6 @@ cleanup:
   dt_opencl_release_mem_object(dev_contrast);
   dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
 
-  dt_free_align(src_buffer);
   return err;
 }
 #endif
@@ -1406,39 +1107,11 @@ cleanup:
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_iop_work_profile_info(self, self->dev->iop);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
 
   const int ch = piece->colors;
-  dt_iop_basicadj_data_t *d = piece->data;
-  dt_iop_basicadj_params_t *p = &d->params;
-  dt_iop_basicadj_gui_data_t *g = self->gui_data;
-
-  // process auto levels
-  if(g && dt_pipe_is_preview(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->call_auto_exposure == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->call_auto_exposure = -1;
-      dt_iop_gui_leave_critical_section(self);
-
-      memcpy(&g->params, p, sizeof(dt_iop_basicadj_params_t));
-
-      int box[4] = { 0 };
-      _get_selected_area(self, piece, g, roi_in, box);
-      _auto_exposure((const float *const)ivoid, roi_in->width, roi_in->height, box, g->params.clip,
-                     g->params.middle_grey / 100.f, &g->params.exposure, &g->params.brightness,
-                     &g->params.contrast, &g->params.black_point, &g->params.hlcompr, &g->params.hlcomprthresh);
-
-      dt_iop_gui_enter_critical_section(self);
-      g->call_auto_exposure = 2;
-      dt_iop_gui_leave_critical_section(self);
-    }
-    else
-    {
-      dt_iop_gui_leave_critical_section(self);
-    }
-  }
+  const dt_iop_basicadj_data_t *const d = piece->data;
+  const dt_iop_basicadj_params_t *const p = &d->params;
 
   const float black_point = p->black_point;
   const float hlcompr = p->hlcompr;

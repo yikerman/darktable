@@ -195,6 +195,38 @@ dt_iop_colorspace_type_t output_colorspace(dt_iop_module_t *self,
   return (!d || d->output_rgb) ? IOP_CS_RGB : IOP_CS_LAB;
 }
 
+static gboolean _wb_correction(const dt_dev_pixelpipe_iop_t *piece, dt_aligned_pixel_t coeffs)
+{
+  const dt_iop_colorin_data_t *const d = piece->data;
+  const dt_dev_wb_t *const wb = &piece->pipe->wb;
+  const gboolean apply = d->type != DT_COLORSPACE_LAB && dt_dev_wb_late_correction(wb, &piece->dsc_in);
+  dt_dev_wb_get_rgb_correction(wb, apply, coeffs);
+  return apply;
+}
+
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  dt_aligned_pixel_t coeffs;
+  if(!_wb_correction(piece, coeffs)) return;
+
+  for_four_channels(k)
+  {
+    dsc->temperature.coeffs[k] = pipe->wb.D65coeffs[k];
+    dsc->processed_maximum[k] *= coeffs[k];
+  }
+  const dt_iop_colorin_data_t *const d = piece->data;
+  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
+    pipe, self, DT_DEVICE_NONE, NULL, NULL, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
+    dt_colorspaces_get_name(d->type, NULL),
+    dsc->temperature.coeffs[0], coeffs[0],
+    dsc->temperature.coeffs[1], coeffs[1],
+    dsc->temperature.coeffs[2], coeffs[2]);
+}
+
 static void _resolve_work_profile(dt_colorspaces_color_profile_type_t *work_type,
                                   char *work_filename)
 {
@@ -869,26 +901,8 @@ int process_cl(dt_iop_module_t *self,
     return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
   }
 
-  const dt_dev_wb_t *wb = &pipe->wb;
-  const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc) && d->type != DT_COLORSPACE_LAB;
   dt_aligned_pixel_t coeffs;
-  dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
-
-  if(corrected)
-  {
-    for_four_channels(k)
-    {
-      pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
-      // note: tiling takes care about processed_maximum
-      pipe->dsc.processed_maximum[k] *= coeffs[k];
-    }
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
-      pipe, self, devid, roi_in, roi_out, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
-      dt_colorspaces_get_name(d->type, NULL),
-      pipe->dsc.temperature.coeffs[0], coeffs[0],
-      pipe->dsc.temperature.coeffs[1], coeffs[1],
-      pipe->dsc.temperature.coeffs[2], coeffs[2]);
-  }
+  _wb_correction(piece, coeffs);
 
   // the LittleCMS path as a 3D LUT, as commit_params() allowed it
   // Lab input has no matrix either, but no transform: colorin_rgb handles it
@@ -1523,27 +1537,9 @@ void process(dt_iop_module_t *self,
     return;
 
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_dev_wb_t *wb = &pipe->wb;
   const dt_iop_colorin_data_t *const d = piece->data;
-  const gboolean corrected = dt_dev_wb_late_correction(wb, &pipe->dsc) && d->type != DT_COLORSPACE_LAB;
   dt_aligned_pixel_t coeffs;
-  dt_dev_wb_get_rgb_correction(wb, corrected, coeffs);
-
-  if(corrected)
-  {
-    for_four_channels(k)
-    {
-      pipe->dsc.temperature.coeffs[k] = wb->D65coeffs[k];
-      // note: tiling takes care about processed_maximum
-      pipe->dsc.processed_maximum[k] *= coeffs[k];
-    }
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
-      pipe, self, DT_DEVICE_CPU, roi_in, roi_out, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
-      dt_colorspaces_get_name(d->type, NULL),
-      pipe->dsc.temperature.coeffs[0], coeffs[0],
-      pipe->dsc.temperature.coeffs[1], coeffs[1],
-      pipe->dsc.temperature.coeffs[2], coeffs[2]);
-  }
+  _wb_correction(piece, coeffs);
 
   const gboolean blue_mapping =
     d->blue_mapping && dt_image_is_matrix_correction_supported(&pipe->image);
@@ -1610,6 +1606,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   const dt_iop_colorin_params_t *p = (dt_iop_colorin_params_t *)p1;
   dt_iop_colorin_data_t *d = piece->data;
 

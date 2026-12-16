@@ -49,7 +49,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_FENCE | IOP_FLAGS_UNSAFE_COPY | IOP_FLAGS_WRITE_PIPECACHE;
+  return IOP_FLAGS_HIDDEN | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_FENCE | IOP_FLAGS_UNSAFE_COPY;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -240,21 +240,20 @@ static void _channel_display_false_color(const float *const restrict in,
   }
 }
 
-DT_OMP_DECLARE_SIMD(aligned(in, out: 64) uniform(buffsize, alpha))
+DT_OMP_DECLARE_SIMD(aligned(in, out: 64) uniform(buffsize, mix))
 static void _mask_display(const float *const restrict in,
                           float *const restrict out,
                           const size_t buffsize,
-                          const float alpha)
+                          const float mix)
 {
   // yellow, "unused" element aids vectorization
   const dt_aligned_pixel_t mask_color = { 1.0f, 1.0f, 0.0f };
-  const float mix = CLIP(dt_conf_get_float("darkroom/ui/develop_mask_mix"));
   DT_OMP_FOR_SIMD(aligned(in, out: 64) aligned(mask_color: 16))
   for(size_t j = 0; j < buffsize; j+= 4)
   {
     const float gray = mixf(0.3f * in[j + 0] + 0.59f * in[j + 1] + 0.11f * in[j + 2], in[j + 3], mix);
     const dt_aligned_pixel_t pixel = { gray, gray, gray, gray };
-    _write_pixel(pixel, out + j, mask_color, in[j + 3] * alpha);
+    _write_pixel(pixel, out + j, mask_color, in[j + 3]);
   }
 }
 
@@ -289,7 +288,6 @@ void process(dt_iop_module_t *self,
     return;
 
   const dt_dev_pixelpipe_display_mask_t mask_display = piece->pipe->mask_display;
-  const gboolean fcolor = dt_conf_is_equal("channel_display", "false color");
 
   const size_t buffsize = (size_t)roi_out->width * roi_out->height * 4;
   const float alpha = (mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) ? 1.0f : 0.0f;
@@ -298,7 +296,7 @@ void process(dt_iop_module_t *self,
                            && (mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY);
   if(channel)
   {
-    if(fcolor)
+    if(piece->pipe->view.false_color)
     {
       _channel_display_false_color((const float *const restrict)i,
                                    (float *const restrict)o, buffsize, alpha,
@@ -315,14 +313,14 @@ void process(dt_iop_module_t *self,
     // the gray under the mask is a UI tone made from the image: from its
     // values in the window's encoding, whatever the output's transfer
     float *const device = dt_alloc_align_float(buffsize);
-    if(device)
+    if(!device)
     {
-      memcpy(device, i, buffsize * sizeof(float));
-      dt_ioppr_output_to_device(self->dev, piece->pipe, device,
-                                roi_out->width, roi_out->height);
+      piece->process_failed = TRUE;
+      return;
     }
-    _mask_display(device ? device : (const float *const restrict)i,
-                  (float *const restrict)o, buffsize, 1.0f);
+    memcpy(device, i, buffsize * sizeof(float));
+    dt_ioppr_output_to_device(self->dev, piece->pipe, device, roi_out->width, roi_out->height);
+    _mask_display(device, o, buffsize, piece->pipe->view.mask_mix);
     dt_free_align(device);
   }
   else
@@ -342,9 +340,13 @@ void process(dt_iop_module_t *self,
   if(piece->pipe->output_clip)
     dt_dev_pixelpipe_clip_output((float *const)o, (float *const)o,
                                  (size_t)roi_out->width * roi_out->height);
+}
 
-  if(mask_display)
-    dt_dev_pixelpipe_invalidate_cacheline(piece->pipe, i, "gamma mask display");
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params,
+                   dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  // mask displays are excluded from reuse. The normal display conversion is pointwise
+  piece->region = DT_DEV_REGION_POINTWISE;
 }
 
 void init(dt_iop_module_t *self)

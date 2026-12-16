@@ -1606,7 +1606,7 @@ static void _lib_history_button_clicked_callback(GtkGestureSingle *gesture,
   dt_dev_reorder_gui_module_list(darktable.develop);
   dt_image_update_final_size(imgid);
 
-  dt_dev_pixelpipe_cache_invalidate_later(darktable.develop->preview_pipe, 0, "history button: ");
+  dt_dev_pixelpipe_cache_request(darktable.develop->preview_pipe, 0);
 
   /* signal history changed */
   dt_dev_undo_end_record(darktable.develop);

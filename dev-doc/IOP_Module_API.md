@@ -51,17 +51,16 @@ lock:
 
 | Struct | Written by | Read by | What makes it safe |
 |--------|------------|---------|--------------------|
-| `params_t` | the GTK main thread alone: a `_from_params` widget writes its field directly (`src/bauhaus/bauhaus.c`), as do history replay, `init()`, `reload_defaults()` and presets | the GTK thread, in `gui_update()` and `gui_changed()` | no lock, and none is needed: it stays on the GTK thread, and the pipe works from a copy (below) |
+| `params_t` in `self->params` | in the darkroom, the GTK thread through widgets, history navigation, `init()`, `reload_defaults()` and presets | the GTK thread, in `gui_update()` and `gui_changed()` | the editor owns this copy and commits changes to `dev->edits` |
 | `data_t` | `init_pipe()`, `commit_params()` | `process()`, `process_cl()`, the tiling and ROI callbacks | it belongs to one pipe node. A pipe serializes its own synchronization against its own run, and every pipe has its own `piece`, so there is no sharing to protect |
 | `gui_data_t` | the GTK thread, and the pipe worker threads | both | nothing implicit. Every field both sides touch needs the module's `gui_lock` (`dt_iop_gui_enter_critical_section()`), and GTK calls have to be marshalled onto the main loop |
 
-**The pipe never reads `self->params`.** Synchronizing a pipe passes `hist->params` — the
-history item's own copy — to `dt_iop_commit_params()` (`_dev_pixelpipe_synch()` in
-`src/develop/pixelpipe_hb.c`), with `dev->history_mutex` held across the whole walk. So
-`commit_params()` must work from its `params` argument and `process()` from `piece->data`.
-Reaching for `self->params` in either is a race, and wrong on its own terms: the pipe's
-defaults sync hands `commit_params()` `default_params` instead, so the two do not even
-hold the same values.
+**Use the parameters supplied to the callback.** During synchronization, `_bind_document()` in
+`src/develop/pixelpipe_hb.c` passes the instance's committed parameters from `dev->edits`
+to `dt_iop_commit_params()`. These include defaults for unedited instances.
+The darkroom holds `dev->history_mutex` across the walk. A widget can already be changing
+`self->params`. Treat the `params` argument as borrowed and read-only. Prepare everything
+`process()` needs in the piece.
 
 `commit_params()` has no thread affinity of its own, not even on the darkroom instance,
 and the three darkroom pipes run concurrently over one module instance. See
@@ -77,7 +76,7 @@ which leaves `g` non-NULL in exactly two places:
   instances, so `process()` and `commit_params()` see the same non-NULL `g` on all three.
 - **A throw-away instance built at startup** to register the module's shortcuts
   (`_init_module_so()` in `src/develop/imageop.c`). Its `dev` is NULL, so `g != NULL` does
-  not by itself mean "darkroom"; see [GUI_Threading.md](GUI_Threading.md#guards-before-sending-gui-updates).
+  not by itself mean "darkroom"; see [GUI_Threading.md](GUI_Threading.md#publishing-gui_data-through-a-proxy).
 
 Everywhere else `self->gui_data` is NULL: export, thumbnailing, style application,
 snapshots and the pinned second-window preview each build their own `dt_develop_t` with
@@ -110,11 +109,8 @@ needs but the pixel path does not. From the simplest up:
 - **`src/iop/graduatednd.c`** — `xa, ya, xb, yb, oldx, oldy, selected, dragging`: the
   on-canvas line as it is dragged. The params hold `rotation` and `offset`; these are the
   screen-space form derived from them.
-- **`src/iop/levels.c`** — `auto_levels[]` and `hash`: automatic levels computed by the
-  preview pipe and published under the lock, which the full pipe then waits for and reads
-  (`commit_params_late()`). The advanced case, and the deliberate exception to the
-  placement rule below; see
-  [GUI_Threading.md](GUI_Threading.md#passing-values-between-pipes-through-gui_data).
+- **`src/iop/levels.c`** — the controls consume a copy of the preview histogram.
+  Automatic levels uses the processing piece's own working histogram.
 
 **Deciding where a value goes.** Three questions, in order:
 
@@ -129,9 +125,8 @@ needs but the pixel path does not. From the simplest up:
 
 The line between 2 and 3 is the one that bites: **the pixel result must not depend on
 `gui_data`**, because the same `commit_params()` and `process()` run during export, where
-`g` is NULL. If the darkroom caches something the export path cannot have, the non-GUI
-branch has to compute it independently — which is exactly what `levels.c` does when the
-preview values are missing.
+`g` is NULL. For operations that need the complete input, see
+[whole-image analysis](computation.md#whole-image-analysis).
 
 Two corollaries. `gui_data` may hold a value copied out of `params` or `piece->data`, but
 never a pointer into `piece->data`: that buffer belongs to a pipe and dies with it.
@@ -203,8 +198,8 @@ The `dt_iop_module_t` structure (defined in `src/iop/iop_api.h`) is the main han
 -   `gui_data`: Pointer to your GUI data struct.
 -   `dev`: Pointer to the `dt_develop_t` session.
 -   `widget`: The main widget container for the module.
--   `multi_priority` (or `instance`): The integer instance number (0 for the first instance).
--   `iop_order`: The module's execution order position in the pixelpipe.
+-   `multi_priority` distinguishes uses of the same IOP. A duplicate shares its base's `instance`.
+-   `iop_order` gives the current position. A pipe keeps its own `piece->iop_order` and `piece->multi_priority`.
 -   `enabled`: boolean flag for the module's enabled state.
 
 ### `params_t` vs `data_t` — The Two Parameter Structs
@@ -213,8 +208,8 @@ A common source of confusion is the relationship between the parameter struct (`
 
 | | `dt_iop_modulename_params_t` | `dt_iop_modulename_data_t` |
 |---|---|---|
-| **Where it lives** | `self->params` | `piece->data` |
-| **Source** | Database / UI widgets | Built by `commit_params()` |
+| **Where it lives** | Editable in `self->params`, committed in `dev->edits` | `piece->data` |
+| **Source** | Defaults, saved history or editor | Built by `commit_params()` |
 | **Purpose** | Record user intent in a stable, serializable format | Provide processing-ready values to `process()` |
 | **May contain** | Raw user values (e.g. EV, percentages, enum choices) | Precomputed LUTs, splines, normalized/transformed values, expensive one-time calculations |
 | **Constraints** | No pointers; must be serializable; changing it requires a version bump; every byte, padding included, has to be initialized ([introspection.md](introspection.md#serialization-and-initialization)) | No constraints — can contain pointers, LUTs, runtime-only data; its size and lifetime are yours ([Pipe Lifecycle Functions](#pipe-lifecycle-functions)) |
@@ -251,18 +246,12 @@ typedef struct dt_iop_filmicrgb_data_t
 } dt_iop_filmicrgb_data_t;
 ```
 
-**The data flow:**
+`commit_params()` receives the selected settings for one instance.
+
 ```
-Database ──load──→ self->params ──UI widgets──→ self->params
-                                                    │
-                                                    │   the pipe's defaults sync
-                                                    │   passes default_params
-                                                    ▼   here instead
-                                            commit_params(p)
-                                                    │
-                                                    ▼
-                                              piece->data  ──→ process()
-                                          (params_t or data_t)
+Active history + defaults ──restore──┐
+                                     ├── dev->edits ── commit_params(p) ── piece->data
+self->params ───────────────publish──┘
 ```
 
 When a `data_t` is used, allocating and freeing it is usually yours to do in `init_pipe()` and `cleanup_pipe()`. See [Pipe Lifecycle Functions](#pipe-lifecycle-functions) below for when the defaults are enough.
@@ -322,7 +311,7 @@ void process(dt_iop_module_t *self,
 ```
 
 **Important:**
-- **Never use GTK API directly in `process()`** — see [GUI_Threading.md](GUI_Threading.md) for the correct approach
+- Publish [readouts and measurements](GUI_Threading.md#the-framework-service-for-per-pixel-readouts) with the frame. Keep GTK and live widget state out of `process()` and `process_cl()`.
 - **`commit_params()` has no thread affinity either** — `gui_data` it shares with widget callbacks needs the GUI critical section, and only when a GUI exists; see [`commit_params()`](#commit_params---transform-parameters-into-processing-data)
 - Use `piece->data` for parameters, not `self->params`
 - Use `DT_OMP_FOR()` for parallelization
@@ -376,14 +365,32 @@ copy_pixel_nontemporal(out, in);        // bypass cache (sequential writes only)
 dt_omploop_sfence();                    // memory fence after nontemporal writes
 ```
 
+### Image descriptors
+
+Read upstream metadata from `piece->dsc_in`. If the operation changes it,
+implement `output_format()`, starting with `default_output_format()`.
+The callback receives a copy of the upstream descriptor and the
+operation's planned regions. The result in `piece->plan.format` applies
+to all tiles and devices. The pixel kernels must leave it unchanged.
+See [format propagation](pixelpipe_architecture.md#resolved-inputs-and-observations).
+
 ### Buffer Allocation
+
+If a CPU `process()` callback cannot produce its output, set
+`piece->process_failed` and return after releasing any owned buffers.
+The pipe tests this before blending and publishing the result. The
+next attempt starts with a fresh status. The OpenCL callback returns
+its error code directly.
 
 ```c
 float *temp = NULL;
 if(!dt_iop_alloc_image_buffers(module, roi_in, roi_out,
                                 4 | DT_IMGSZ_OUTPUT | DT_IMGSZ_CLEARBUF,
-                                &temp, NULL))
-  return;  // allocation failed — trouble message already set
+                                &temp, 0, NULL))
+{
+  piece->process_failed = TRUE;
+  return;
+}
 // ... use temp ...
 dt_free_align(temp);
 ```
@@ -398,7 +405,11 @@ dt_iop_set_module_trouble_message(module, NULL, NULL, NULL);  // clear
 
 ### Pipeline Refresh Functions
 
-Trigger reprocessing from GUI callbacks:
+For a module-specific display, request focus and call
+`dt_iop_request_operation_display(self, mode)`. Zero restores ordinary
+processing. The CPU and OpenCL paths read `piece->plan.display`.
+
+For other changes, trigger reprocessing from GUI callbacks.
 
 ```c
 dt_iop_refresh_center(module);   // invalidate full pipe, redraw center view
@@ -513,22 +524,22 @@ Widgets created with the `_from_params` helpers take their default value (the on
 
 Some modules use `reload_defaults()` to write shared state, such as `dev->chroma`, that other modules depend on. This happens whether or not the module is enabled or has a history entry.
 
-Example: `temperature.c` always computes the camera's as-shot white balance coefficients and its D65 reference coefficients, and writes them into `dev->chroma.as_shot[]` and `dev->chroma.wb.D65coeffs[]`. `channelmixerrgb.c` reads `D65coeffs` for chromatic adaptation, from `dev->chroma` in its own `reload_defaults()` and from the per-pipe copy `pipe->wb` in `commit_params()` and `process()`. White balance allows only one instance, which is always present when defaults are loaded, so its `reload_defaults()` runs on every image load. Color calibration therefore has this reference even when the white balance module is disabled or absent from the history.
+For example, `temperature.c` stores the image id and camera coefficients in `dev->chroma`. It resolves the applied white balance into `pipe->wb` at commit time. Color calibration reads the latter during processing. White balance allows only one instance, which is always present when defaults are loaded, so its `reload_defaults()` runs on every image load. Color calibration therefore has this reference even when the white balance module is disabled or absent from the history.
 
 [How white balance and color calibration share state](iop/wb_and_colorcalibration/README.md) lists which module writes and reads each field of `dev->chroma` and `pipe->wb`, and explains why the reverse-order default load is safe.
 
 #### Where `default_params` is consumed
 
-**Initial image load.** Inside `dt_dev_read_history_ext()`, `_dt_dev_load_pipeline_defaults()` calls `reload_defaults()` for every instance already in `dev->iop` (in reverse pipe order) and copies each `default_params` into `params`. The function then adds the workflow default modules and any auto-presets, and builds `dev->history` from the database rows. It does not copy the history into `module->params`: in darkroom, the caller does that afterwards with `dt_dev_pop_history_items()`, which resets every module to `default_params`, replays the history and calls `gui_update()`. After that, a module with a history row has the saved params from that row, and a module without one has its image-specific defaults. This is the same for the first open of an image and for an edited one; the only difference is whether the database has rows for that module.
+**Initial image load.** `_dt_dev_load_pipeline_defaults()` refreshes the defaults of
+instances already in `dev->iop` in reverse pipe order. After loading the history and masks,
+`dt_dev_read_history_ext()` restores `dev->edits` at the saved cursor. This gives a headless
+pipe the committed settings even before any caller updates `module->params`.
 
 An extra instance that exists only in the history (`multi_priority > 0`) is created while the history is read, with `init()` but without `reload_defaults()`. Entering darkroom calls `reload_defaults()` for it later; switching to another image in darkroom does not. So do not rely on `reload_defaults()` having run for such an instance. See [Module_Lifecycle.md](Module_Lifecycle.md#after-loading-replay-into-the-modules).
 
-**Undo / redo / history-panel navigation.** These use `dt_dev_pop_history_items_ext()`, which does two passes:
-
-1. Resets all modules: `module->params = module->default_params`, so modules absent from the replayed range start from their image-specific default.
-2. Replays history entries: `module->params = hist->params` for each entry up to the target position.
-
-So `default_params` is consumed in two ways: as the starting point for modules with no (or not-yet-replayed) history, and as the value the per-module reset button restores.
+**History navigation.** `dt_dev_pop_history_items_ext()` restores the document at the
+selected cursor, then copies each instance's edit or defaults into its editable settings.
+The per-module reset button also restores the defaults.
 
 For the full sequence (load order, the `dev->chroma` side effects, and the reverse-iteration hazard), see [Module_Lifecycle.md](Module_Lifecycle.md).
 
@@ -597,17 +608,24 @@ Aligned allocation for the `data_t` is worth it when `process()` reads it with S
 
 ### `commit_params()` - Transform Parameters into Processing Data
 
-Called by the framework whenever parameters are synced to the pixelpipe. Its job is to translate the incoming parameters into processing-ready `piece->data`. Work from the `params` argument, not from `self->params`: they are the same in the normal case, but the pipe's defaults sync passes `default_params` instead (`src/develop/pixelpipe_hb.c`).
+Translate the incoming `params` into processing-ready `piece->data`. A full synchronization
+calls `commit_params()` once per instance in processing order, including disabled instances.
+A single-instance update can leave downstream pieces in place. Resolve inputs that can
+change independently of this instance when planning or processing the request.
 
-**Threading note:** `commit_params()` has no thread affinity. For your darkroom instance it usually runs on a pixelpipe worker thread, but it also runs on the GTK main thread when an image switch rebuilds the screen pipes' nodes. Any `gui_data` it shares with widget callbacks therefore needs the GUI critical section, i.e. the module's `gui_lock`.
+**Threading note:** `commit_params()` has no thread affinity. For your darkroom instance it usually runs on a pixelpipe worker thread, but headless callers can also run it directly. Any `gui_data` it shares with widget callbacks therefore needs the GUI critical section, i.e. the module's `gui_lock`.
 
 Enter that section only when `gui_data` is non-NULL: `gui_data` is `NULL` on export and `gui_lock` is only initialized when a GUI exists, so the non-GUI branch must compute what processing needs on its own. The in-tree idiom writes `self->dev->gui_attached && g`. The `dev` dereference is safe here, since a module always has a `dev` by the time a pipe commits it, but `g` is the half that does the work — and even `g` is not quite proof that `gui_lock` was initialized; see [GUI_Threading.md](GUI_Threading.md#using-gui_data-from-commit_params).
 
-**Caching note:** After this function returns, `dt_iop_commit_params()` hashes the operation name, the instance, `module->params`, and the blend parameters and mask group if blending is on (`src/develop/imageop.c`). Read that list literally in both directions: it is `module->params`, *not* the `params` argument your callback was just handed — on the defaults sync those are different objects — and it never includes `piece->data`, the output you just produced. The hash is also the wrapper's work, not the callback's, so a `commit_params()` reached another way does not update it; `basecurve` calls its own directly from `init_pipe()`. If that `piece->hash` changes, the cache for this module and all subsequent ones is invalidated.
+**Caching.** `dt_iop_commit_params()` hashes the `params` argument it
+passed to the callback. This distinction matters for defaults, pending
+widget edits and export. The planner also hashes the piece's declared resolved
+inputs. Keep these stable through the attempt. Internal scratch and
+allocation addresses in `piece->data` have no place in a key.
 
-`piece->hash` is only part of the cache key: a lookup also folds in the image id, the color profiles, the hashes of the preceding pieces and — when it supplies a ROI, which is the normal case — the pipe type, the detail-mask flag, the ROI, the Scharr state and the color picker's sample (`dt_dev_pixelpipe_cache_hash()`, `src/develop/pixelpipe_cache.c`; the full list is in [pixelpipe_architecture.md](pixelpipe_architecture.md#hash-based-caching)). So pipe type, scale and color profiles do not need to be in `params` — a normal lookup has them already.
-
-There is no hook for adding to that key. The wrapper builds `piece->hash` after your callback returns and assigns it unconditionally, and `src/iop/iop_api.h` declares nothing else for the purpose. So keep the output a deterministic function of what the key represents, and give any other input either a place in the key or an explicit invalidation path. The three routes are to put a serializable value in `module->params`, to use a pipe field the framework already hashes, or to invalidate explicitly; which inputs the key leaves out, and which route suits which, are set out in [pixelpipe_architecture.md — What the Cache Key Does Not Cover](pixelpipe_architecture.md#what-the-cache-key-does-not-cover).
+The pipe supplies profile identities, output headroom, upstream results,
+pipe type, detail state and sampling geometry. See [pixelpipe caching](pixelpipe_architecture.md#hash-based-caching)
+for the split between operation and region keys and the exposure example.
 
 **Simple case** — no transformation needed, default `memcpy` suffices. Don't implement this function.
 
@@ -721,7 +739,7 @@ Image Open:  [simplified]
   init() → reload_defaults() → gui_init() → reload_defaults()
                                             [defaults are recomputed
                                              once the widgets exist]
-       → [history params loaded] → gui_update()
+       → [copy edit or defaults to self->params] → gui_update()
   instances created from the history skip the first reload_defaults()
 
 Pixelpipe Creation (per pipe):
@@ -734,15 +752,16 @@ Params Change:
 
 User Edits Widget:
   [auto-callback] → gui_changed() [if implemented]
+       → [record document edit and history item]
        → commit_params(p)  [transforms its p argument → piece->data]
        → process()         [reads piece->data]
 
 Image Switch:  [the base instance is kept; extra instances are destroyed,
                 then rebuilt from the new image's history]
-  reload_defaults() → change_image() [if implemented] → [history params loaded]
+  reload_defaults() → change_image() [if implemented] → [restore editable settings]
        → gui_update()  [see Params Change]
-  instances created from the history: init() → gui_init() → [history params
-       loaded] → gui_update(), with no reload_defaults()
+  [instances created from history skip reload_defaults()]
+  init() → gui_init() → [restore editable settings] → gui_update()
 
 Darkroom Exit:
   cleanup_pipe() [per pipe] → gui_cleanup() → cleanup()

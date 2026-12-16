@@ -97,11 +97,6 @@ typedef struct dt_iop_temperature_gui_data_t
   dt_gui_collapsible_section_t cs;
 } dt_iop_temperature_gui_data_t;
 
-typedef struct dt_iop_temperature_data_t
-{
-  float coeffs[4];
-} dt_iop_temperature_data_t;
-
 typedef struct dt_iop_temperature_global_data_t
 {
   int kernel_whitebalance_4f;
@@ -542,16 +537,17 @@ static inline void scaled_copy_4wide(float *const outp,
     outp[c] = inp[c] * coeffs[c];
 }
 
-static inline void _update_pipe_dsc(dt_dev_pixelpipe_iop_t *piece)
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
 {
-  const dt_iop_temperature_data_t *const d = piece->data;
-
-  piece->pipe->dsc.temperature.enabled = piece->enabled;
+  default_output_format(self, pipe, piece, dsc);
+  dsc->temperature.enabled = piece->enabled;
   for_four_channels(k)
   {
-    piece->pipe->dsc.temperature.coeffs[k] = d->coeffs[k];
-    piece->pipe->dsc.processed_maximum[k] =
-      d->coeffs[k] * piece->pipe->dsc.processed_maximum[k];
+    dsc->temperature.coeffs[k] = pipe->wb.coeffs[k];
+    dsc->processed_maximum[k] *= pipe->wb.coeffs[k];
   }
 }
 
@@ -627,11 +623,10 @@ void process(dt_iop_module_t *self,
 {
   const uint32_t filters = piece->filters;
   const uint8_t(*const xtrans)[6] = piece->xtrans;
-  const dt_iop_temperature_data_t *const d = piece->data;
 
   const float *const in = (const float *const)ivoid;
   float *const out = (float *const)ovoid;
-  const float *const d_coeffs = d->coeffs;
+  const float *const d_coeffs = piece->pipe->wb.coeffs;
   const int width = roi_out->width;
   const int height = roi_out->height;
 
@@ -723,8 +718,6 @@ void process(dt_iop_module_t *self,
       }
     }
   }
-
-  _update_pipe_dsc(piece);
 }
 
 #ifdef HAVE_OPENCL
@@ -735,7 +728,6 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_temperature_data_t *d = piece->data;
   const dt_iop_temperature_global_data_t *gd = self->global_data;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
 
@@ -755,16 +747,13 @@ int process_cl(dt_iop_module_t *self,
     if(dev_xtrans == NULL) goto error;
   }
 
-  dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->coeffs);
+  dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(pipe->wb.coeffs), pipe->wb.coeffs);
   if(dev_coeffs == NULL) goto error;
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, roi_in->width, roi_in->height,
                                          CLARG(dev_in), CLARG(dev_out),
                                          CLARG(roi_in->width), CLARG(roi_in->height),
                                          CLARG(dev_coeffs), CLARG(filters), CLARG(dev_xtrans));
-  if(err != CL_SUCCESS) goto error;
-
-  _update_pipe_dsc(piece);
 
 error:
   dt_opencl_release_mem_object(dev_coeffs);
@@ -779,9 +768,8 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_temperature_params_t *const p = p1;
-  dt_iop_temperature_data_t *const d = piece->data;
 
-  dt_dev_chroma_t *const chr = &self->dev->chroma;
+  const dt_dev_chroma_t *const chr = &self->dev->chroma;
 
   const gboolean true_monochrome = self->hide_enable_button;
 
@@ -794,25 +782,10 @@ void commit_params(dt_iop_module_t *self,
   // as_shot and D65coeffs are the values read from dev->chroma here: only
   // reload_defaults() writes them, on the GTK thread at image load
   _wb_from_params(p, piece->enabled, true_monochrome,
-                  chr->as_shot, chr->wb.D65coeffs, &pipe->wb);
-
-  // process() applies the multipliers that later modules are told about; they
-  // are 1.0 only for a disabled piece, which doesn't process
-  for_four_channels(k)
-    d->coeffs[k] = pipe->wb.coeffs[k];
-
-  // color calibration's reload_defaults() still reads the shared copy
-  for_four_channels(k)
-    chr->wb.coeffs[k] = pipe->wb.coeffs[k];
-  chr->wb.late_correction = pipe->wb.late_correction;
-
-  // Always publish the module handle for channelmixerrgb _set_trouble_messages,
-  // regardless of the enabled state. This lets color calibration warn about a disabled
-  // white balance module while it is still doing chromatic adaptation.
-  chr->temperature = self;
+                  chr->as_shot, chr->D65coeffs, &pipe->wb);
 
   // 4Bayer images not implemented in OpenCL yet
-  if(self->dev->image_storage.flags & DT_IMAGE_4BAYER)
+  if(pipe->image.flags & DT_IMAGE_4BAYER)
     piece->process_cl_ready = FALSE;
 }
 
@@ -820,14 +793,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_temperature_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
+  // white balance has one instance and the pipe owns its resolved coefficients
   piece->data = NULL;
 }
 
@@ -1031,9 +997,9 @@ static void _color_rgb_sliders(dt_iop_module_t *self)
     //real (ish)
     //we consider daylight wb to be "reference white"
     const double white[3] = {
-      1.0 / chr->wb.D65coeffs[0],
-      1.0 / chr->wb.D65coeffs[1],
-      1.0 / chr->wb.D65coeffs[2],
+      1.0 / chr->D65coeffs[0],
+      1.0 / chr->D65coeffs[1],
+      1.0 / chr->D65coeffs[2],
     };
 
     const float rchanmul = dt_bauhaus_slider_get(g->scale_r);
@@ -1046,8 +1012,8 @@ static void _color_rgb_sliders(dt_iop_module_t *self)
     dt_bauhaus_slider_set_stop
       (g->scale_r, 0.0, white[0]*0.0, white[1]*gchanmul, white[2]*bchanmul);
     dt_bauhaus_slider_set_stop
-      (g->scale_r, chr->wb.D65coeffs[0]/rchanmulmax,
-       white[0]*chr->wb.D65coeffs[0], white[1]*gchanmul, white[2]*bchanmul);
+      (g->scale_r, chr->D65coeffs[0]/rchanmulmax,
+       white[0]*chr->D65coeffs[0], white[1]*gchanmul, white[2]*bchanmul);
     dt_bauhaus_slider_set_stop
       (g->scale_r, 1.0, white[0]*1.0,
        white[1]*(gchanmul/gchanmulmax), white[2]*(bchanmul/bchanmulmax));
@@ -1055,8 +1021,8 @@ static void _color_rgb_sliders(dt_iop_module_t *self)
     dt_bauhaus_slider_set_stop
       (g->scale_g, 0.0, white[0]*rchanmul, white[1]*0.0, white[2]*bchanmul);
     dt_bauhaus_slider_set_stop
-      (g->scale_g, chr->wb.D65coeffs[1]/bchanmulmax,
-       white[0]*rchanmul, white[1]*chr->wb.D65coeffs[1], white[2]*bchanmul);
+      (g->scale_g, chr->D65coeffs[1]/bchanmulmax,
+       white[0]*rchanmul, white[1]*chr->D65coeffs[1], white[2]*bchanmul);
     dt_bauhaus_slider_set_stop
       (g->scale_g, 1.0, white[0]*(rchanmul/rchanmulmax),
        white[1]*1.0, white[2]*(bchanmul/bchanmulmax));
@@ -1064,8 +1030,8 @@ static void _color_rgb_sliders(dt_iop_module_t *self)
     dt_bauhaus_slider_set_stop
       (g->scale_b, 0.0, white[0]*rchanmul, white[1]*gchanmul, white[2]*0.0);
     dt_bauhaus_slider_set_stop
-      (g->scale_b, chr->wb.D65coeffs[2]/bchanmulmax,
-       white[0]*rchanmul, white[1]*gchanmul, white[2]*chr->wb.D65coeffs[2]);
+      (g->scale_b, chr->D65coeffs[2]/bchanmulmax,
+       white[0]*rchanmul, white[1]*gchanmul, white[2]*chr->D65coeffs[2]);
     dt_bauhaus_slider_set_stop
       (g->scale_b, 1.0, white[0]*(rchanmul/rchanmulmax),
        white[1]*(gchanmul/gchanmulmax), white[2]*1.0);
@@ -1101,9 +1067,9 @@ static void _color_temptint_sliders(dt_iop_module_t *self)
   const dt_dev_chroma_t *chr = &self->dev->chroma;
   //we consider daylight wb to be "reference white"
   const double dayligh_white[3] = {
-    1.0 / chr->wb.D65coeffs[0],
-    1.0 / chr->wb.D65coeffs[1],
-    1.0 / chr->wb.D65coeffs[2],
+    1.0 / chr->D65coeffs[0],
+    1.0 / chr->D65coeffs[1],
+    1.0 / chr->D65coeffs[2],
   };
 
   double cur_coeffs[4] = {0.0};
@@ -1360,13 +1326,13 @@ void gui_update(dt_iop_module_t *self)
 
   // the pipe already processes legacy params in this mode (_wb_from_params());
   // stored here, it labels them, and the next history item saves it
-  p->preset = _params_mode(p, chr->as_shot, chr->wb.D65coeffs);
+  p->preset = _params_mode(p, chr->as_shot, chr->D65coeffs);
 
   // "as shot" and "camera reference" show the image's own multipliers, which
   // processing applies (_own_coeffs()), and a slider edit starts from them.
   // Only self->params changes: the history keeps the stored multipliers until
   // the next history item, which renders the same
-  const double *const own = _own_coeffs(p->preset, chr->as_shot, chr->wb.D65coeffs);
+  const double *const own = _own_coeffs(p->preset, chr->as_shot, chr->D65coeffs);
   if(own)
     _temp_params_from_array(p, own);
 
@@ -1474,7 +1440,7 @@ void gui_update(dt_iop_module_t *self)
     "used preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(p->preset),
-    chr->wb.D65coeffs[0], chr->wb.D65coeffs[1], chr->wb.D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
+    chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
 
   dt_gui_update_collapsible_section(&g->cs);
 
@@ -1637,8 +1603,7 @@ void reload_defaults(dt_iop_module_t *self)
 
   if(!dt_is_scene_referred())
   {
-    // can't use dev->chroma.adaptation: this runs before history replay, and
-    // it is never set without a GUI
+    // the editable instances have not been restored from history yet
     another_cat_defined =
       dt_history_check_module_exists(self->dev->image_storage.id,
                                      "channelmixerrgb", TRUE);
@@ -1689,11 +1654,12 @@ void reload_defaults(dt_iop_module_t *self)
     as_shot[1] = 1.0;
   }
 
-  dt_dev_chroma_t *chr = &self->dev->chroma;
+  dt_dev_chroma_t *const chr = &self->dev->chroma;
+  chr->imgid = self->dev->image_storage.id;
   for_four_channels(k)
   {
     chr->as_shot[k] = as_shot[k];
-    chr->wb.D65coeffs[k] = daylights[k];
+    chr->D65coeffs[k] = daylights[k];
   }
 
   dt_print(DT_DEBUG_PARAMS,
@@ -1882,7 +1848,7 @@ static void _btn_toggled(GtkGestureSingle *gesture,
     "toggled preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(preset),
-    chr->wb.D65coeffs[0], chr->wb.D65coeffs[1], chr->wb.D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
+    chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
 }
 
 static void _preset_tune_callback(GtkWidget *widget, dt_iop_module_t *self)
@@ -1916,7 +1882,7 @@ static void _preset_tune_callback(GtkWidget *widget, dt_iop_module_t *self)
       return;
     case DT_IOP_TEMP_AS_SHOT: // as shot wb
     case DT_IOP_TEMP_D65:     // camera reference d65
-      _temp_params_from_array(p, _own_coeffs(pos, chr->as_shot, chr->wb.D65coeffs));
+      _temp_params_from_array(p, _own_coeffs(pos, chr->as_shot, chr->D65coeffs));
       break;
     case DT_IOP_TEMP_SPOT: // from image area wb, expose callback will set p->rgbg2.
       if(!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->colorpicker)))
@@ -2169,7 +2135,7 @@ static void _gui_wb_proxy(const dt_iop_module_t *self, dt_dev_wb_t *wb)
   const dt_dev_chroma_t *chr = &self->dev->chroma;
 
   _wb_from_params(p, self->enabled, self->hide_enable_button,
-                  chr->as_shot, chr->wb.D65coeffs, wb);
+                  chr->as_shot, chr->D65coeffs, wb);
 }
 
 // channelmixerrgb doesn't report changes: every change of its params runs the

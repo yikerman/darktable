@@ -356,13 +356,6 @@
     <longdescription>darktable re-checks the performance benchmarks of your system in case your setup has changed, which is indicated by a change versus the stored checksum in this config variable; darktable de-activates OpenCL if the GPU benchmark lies below the one of the CPU; initial value is the empty string; set to OFF if you want to deactivate any automatic checks and prefer to do all configurations manually.</longdescription>
   </dtconfig>
   <dtconfig>
-    <name>pixelpipe_synchronization_timeout</name>
-    <type>int</type>
-    <default>200</default>
-    <shortdescription>timeout period of pixelpipe synchronization</shortdescription>
-    <longdescription>time period (in units of 5ms) after which synchronization of preview and full pixelpipe is assumed to have failed. set to zero to omit pixelpipe synchronization. defaults to 200.</longdescription>
-  </dtconfig>
-  <dtconfig>
     <name>libraw_extensions</name>
     <type>string</type>
     <default></default>

@@ -21,13 +21,14 @@
 #include "common/debug.h"
 #include "common/film.h"
 #include "common/image.h"
+#include "develop/develop.h"
 
 #include <glib/gstdio.h>
 
 static const char *_images[] = { "mire1.cr2", "hlrecovery.arw", "bayer4.crw", NULL };
 static gchar *_tmpdir = NULL;
 
-int dt_test_catalog_setup(void **state)
+int dt_test_catalog_init(const gboolean opencl)
 {
   _tmpdir = g_dir_make_tmp("dt-catalog-test-XXXXXX", NULL);
   if(!_tmpdir) return -1;
@@ -40,10 +41,12 @@ int dt_test_catalog_setup(void **state)
                    "--cachedir", _tmpdir,
                    "--datadir", DT_TEST_DATADIR,
                    "--moduledir", DT_TEST_MODULEDIR,
-                   "--disable-opencl",
+                   "--conf", "opencl=TRUE",
+                   "--conf", "opencl_device_priority=+*/+*/+*/*/*",
                    "--conf", "write_sidecar_files=never",
+                   opencl ? NULL : "--disable-opencl",
                    NULL };
-  const int argc = sizeof(argv) / sizeof(argv[0]) - 1;
+  const int argc = g_strv_length(argv);
   if(dt_init(argc, argv, FALSE, FALSE, NULL)) return -1;
 
   dt_film_t film;
@@ -60,6 +63,19 @@ int dt_test_catalog_setup(void **state)
     if(!dt_is_valid_imgid(imgid)) return -1;
   }
   return 0;
+}
+
+void dt_test_catalog_create_nodes(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
+{
+  dt_dev_clear_document(dev);
+  for(GList *n = dev->iop; n; n = n->next)
+    dt_dev_publish_edit(dev, n->data);
+  dt_dev_pixelpipe_create_nodes(pipe, dev);
+}
+
+int dt_test_catalog_setup(void **state)
+{
+  return dt_test_catalog_init(FALSE);
 }
 
 static void _rm_rf(const char *path)

@@ -82,12 +82,9 @@ Callback:
 ```c
 static void show_mask_callback(GtkWidget *widget, dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE()
-
-  dt_iop_mymodule_gui_data_t *g = self->gui_data;
-  g->mask_display = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
-
-  dt_iop_refresh_center(self);  // Redraw center view
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_request_focus(self);
+  dt_iop_request_operation_display(self, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget)));
 }
 ```
 

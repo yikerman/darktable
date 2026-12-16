@@ -1627,8 +1627,7 @@ static int _ellipse_get_source_area(dt_iop_module_t *module,
     return 0;
 
   // and we transform them with all distorted modules
-  if(!dt_dev_distort_transform_plus(darktable.develop, piece->pipe,
-                                    module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, points, point_count))
   {
     dt_free_align(points);
@@ -1670,7 +1669,7 @@ static int _ellipse_get_area(const dt_iop_module_t *const module,
     return 0;
 
   // and we transform them with all distorted modules
-  if(!dt_dev_distort_transform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, points, point_count))
   {
     dt_free_align(points);
@@ -1722,7 +1721,7 @@ static int _ellipse_get_mask(const dt_iop_module_t *const module,
            form->name, dt_get_lap_time(&start2));
 
   // we back transform all this points
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL,
                                         points, (size_t)w * h))
   {
@@ -1861,7 +1860,7 @@ static int _ellipse_get_mask_roi(const dt_iop_module_t *const module,
            form->name, dt_get_lap_time(&start2));
 
   // we transform the outline from input image coordinates to current position in pixelpipe
-  if(!dt_dev_distort_transform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, ell,
                                     ellpts))
   {
@@ -1938,7 +1937,7 @@ static int _ellipse_get_mask_roi(const dt_iop_module_t *const module,
            form->name, dt_get_lap_time(&start2));
 
   // we back transform all these points to the input image coordinates
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL, points,
                                         (size_t)bbw * bbh))
   {

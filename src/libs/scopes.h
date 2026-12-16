@@ -19,7 +19,6 @@
 #pragma once
 
 #include "bauhaus/bauhaus.h"
-// FIXME: if we don't use histogram ROI this include can move to scopes/histogram.c
 #include "common/histogram.h"
 #include "common/iop_profile.h"
 #include "gui/gtk.h"
@@ -53,6 +52,48 @@ typedef enum dt_scopes_rgb_t
 
 typedef gboolean scopes_channels_t[DT_SCOPES_RGB_N];
 
+struct dt_scope_result_t;
+typedef void (*dt_scope_reduce_t)(struct dt_scope_result_t *result, const float *input,
+                                  const dt_histogram_roi_t *roi,
+                                  const dt_iop_order_iccprofile_info_t *profile);
+
+// a split view requests both reductions. Parade and waveform share one
+typedef struct dt_scope_request_t
+{
+  void (*measure)(const struct dt_scope_request_t *request, struct dt_scope_result_t *result,
+                  const float *input, const dt_histogram_roi_t *roi,
+                  const dt_iop_order_iccprofile_info_t *from,
+                  const dt_iop_order_iccprofile_info_t *to);
+  dt_scope_reduce_t histogram, waveform, vectorscope;
+  int orient, max_bins;
+  int vectorscope_type, vectorscope_scale;
+  GBytes *background;
+  const dt_iop_order_iccprofile_info_t *transfer;
+} dt_scope_request_t;
+
+typedef struct dt_scope_result_t
+{
+  dt_scope_request_t request;
+  dt_imgid_t imgid;
+  int hdr_active;
+  float peak;
+  const char *scale_name;
+  uint32_t *histogram;
+  uint32_t histogram_max;
+  uint8_t *waveform_img[3];
+  int waveform_bins;
+  uint8_t *vectorscope_graph;
+} dt_scope_result_t;
+
+static inline void dt_scope_result_clear(dt_scope_result_t *result)
+{
+  dt_free_align(result->histogram);
+  for(int c = 0; c < 3; c++) dt_free_align(result->waveform_img[c]);
+  dt_free_align(result->vectorscope_graph);
+  g_clear_pointer(&result->request.background, g_bytes_unref);
+  *result = (dt_scope_result_t){ 0 };
+}
+
 struct dt_scopes_t;
 struct dt_scopes_mode_t;
 
@@ -62,13 +103,7 @@ typedef struct dt_scopes_functions_t
 {
   // name (untranslated) of the current view
   const char* (*name)(const struct dt_scopes_mode_t *const self);
-  void (*process)(struct dt_scopes_mode_t *const self,
-                  const float *const input,
-                  // FIXME: should ROI by dt_histogram_roi_t or another type?
-                  dt_histogram_roi_t *const roi,
-                  const dt_iop_order_iccprofile_info_t *vs_prof);
-  // FIXME: do want a proper clear function or just tag as not up to date?
-  void (*clear)(struct dt_scopes_mode_t *const self);
+  void (*capture)(const struct dt_scopes_mode_t *self, dt_scope_request_t *request);
   void (*draw_bkgd)(const struct dt_scopes_mode_t *const self,
                     cairo_t *cr,
                     const int width,
@@ -126,7 +161,6 @@ typedef struct dt_scopes_mode_t
   GtkWidget *button_activate;                   // GtkDarktableToggleButton to activate
   GtkWidget *options_box;                       // GtkBox with option buttons
   gulong toggle_signal_handler;
-  int update_counter;
   // point back to parent
   // FIXME: is this healthy?
   struct dt_scopes_t *scopes;
@@ -138,12 +172,9 @@ typedef struct dt_scopes_t
   dt_scopes_mode_t *cur_mode;                   // scope currently displayed
   // FIXME: should this be a GList which is appended with scopes on module init?
   dt_scopes_mode_t modes[DT_SCOPES_MODE_N];     // all available modes
-  int update_counter;                           // most recent pixelpipe vs mode data
   dt_scopes_highlight_t highlight;              // depends on mouse position
   scopes_channels_t channels;                   // display state chosen by RGB buttons
-  int hdr_active;                               // HDR transfer of the data shown, DT_HDR_*
-  float peak;                                   // target peak of the data shown, in nits
-  const char *scale_name;                       // profile the data is measured against
+  dt_scope_result_t result;
   gboolean dragging;                            // to block motion handling during drag
   gdouble last_offset_x, last_offset_y;         // for drag handling
   // UI elements
@@ -155,8 +186,6 @@ typedef struct dt_scopes_t
   GtkWidget *button_box_rgb;                    // GtkBox -- RGB channels buttons
   GtkWidget *channel_buttons[DT_SCOPES_RGB_N];  // Array of GtkToggleButton -- RGB channels
   GtkWidget *scope_draw;                        // GtkDrawingArea -- scope & resize
-  // for access to data during process/draw
-  dt_pthread_mutex_t lock;
 } dt_scopes_t;
 
 /** the scope-specific function tables */

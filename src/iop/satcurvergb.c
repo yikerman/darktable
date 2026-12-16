@@ -20,8 +20,7 @@
 #include "bauhaus/bauhaus.h"
 #include "common/chromatic_adaptation.h"
 #include "common/color_picker.h"
-#include "common/darktable_ucs_22_helpers.h"
-#include "common/dtpthread.h"
+#include "common/gamut_mapping.h"
 #include "common/gdk_event_utils.h"
 #include "common/guided_filter.h"
 #include "common/imagebuf.h"
@@ -29,6 +28,7 @@
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/openmp_maths.h"
+#include "develop/preview_data.h"
 #include "develop/tiling.h"
 #include "dtgtk/button.h"
 #include "dtgtk/drawingarea.h"
@@ -105,9 +105,7 @@ typedef struct dt_iop_satcurve_data_t
 {
   dt_iop_satcurve_formula_t formula;
   dt_iop_satcurve_channel_data_t channel[DT_IOP_SATCURVE_CHANNELS];
-  float *gamut_lut;
-  gboolean lut_inited;
-  const struct dt_iop_order_iccprofile_info_t *work_profile;
+  float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
 
   gboolean use_guided_filter;
   float gf_radius;
@@ -146,16 +144,14 @@ typedef struct dt_iop_satcurve_gui_data_t
   int selected;
   gboolean dragging;
 
-  float histogram[DT_IOP_SATCURVE_HIST_RES];
-  float histogram_max;
-  dt_pthread_mutex_t histogram_lock;
+  dt_preview_data_t histogram;
 
+  dt_hash_t gamut_hash;
+  float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
   gboolean picker_valid;
   float picked_s;
   float picked_s_min;
   float picked_s_max;
-
-  gboolean mask_display;
 } dt_iop_satcurve_gui_data_t;
 
 typedef struct dt_iop_satcurve_global_data_t
@@ -447,41 +443,22 @@ static inline float protection_weight(const float s_raw,
   return neutral_w * noise_w;
 }
 
-// Apply log1p compression to the histogram bins to compress the dynamic
-// range for better visual representation in the GUI. Shared tail for both
-// the CPU path (_update_sat_histogram) and the GPU path (process_cl).
-static void _commit_sat_histogram(dt_iop_module_t *self, const int *const bins)
+static gboolean _record_sat_histogram(dt_dev_pixelpipe_iop_t *piece, const int *const bins)
 {
-  dt_iop_satcurve_gui_data_t *g = self->gui_data;
-  if(!g)
-    return;
-
-  float local_hist[DT_IOP_SATCURVE_HIST_RES];
-  float max_val = 0.f;
+  float *const counts = dt_alloc_align_float(DT_IOP_SATCURVE_HIST_RES);
+  if(!counts) return FALSE;
   for(int i = 0; i < DT_IOP_SATCURVE_HIST_RES; i++)
-  {
-    local_hist[i] = log1pf((float)bins[i]);
-    max_val = MAX(max_val, local_hist[i]);
-  }
-
-  dt_pthread_mutex_lock(&g->histogram_lock);
-  memcpy(g->histogram, local_hist, sizeof(local_hist));
-  g->histogram_max = MAX(max_val, 1e-6f);
-  dt_pthread_mutex_unlock(&g->histogram_lock);
-
-  dt_control_queue_redraw_widget(GTK_WIDGET(g->area));
+    counts[i] = bins[i];
+  dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
+  return TRUE;
 }
 
-static void _update_sat_histogram(dt_iop_module_t *self,
-                                  const dt_iop_satcurve_data_t *d,
-                                  const dt_colormatrix_t inputmatrix_trans,
-                                  const float *const restrict in,
-                                  const size_t npixels)
+static gboolean _sat_histogram(dt_dev_pixelpipe_iop_t *piece,
+                               const dt_colormatrix_t inputmatrix_trans,
+                               const float *const restrict in,
+                               const size_t npixels)
 {
-  dt_iop_satcurve_gui_data_t *g = self->gui_data;
-  if(!g)
-    return;
-
+  const dt_iop_satcurve_data_t *const d = piece->data;
   int local_hist[DT_IOP_SATCURVE_HIST_RES] = {0};
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
@@ -494,7 +471,7 @@ static void _update_sat_histogram(dt_iop_module_t *self,
     local_hist[bin]++;
   }
 
-  _commit_sat_histogram(self, local_hist);
+  return _record_sat_histogram(piece, local_hist);
 }
 
 static inline void apply_sat_and_brilliance_ucs(const dt_iop_satcurve_data_t *d,
@@ -767,9 +744,8 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
              const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
   dt_iop_satcurve_data_t *d = piece->data;
-  dt_iop_satcurve_gui_data_t *g = self->gui_data;
 
-  const dt_iop_order_iccprofile_info_t *work_profile = dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *work_profile = piece->plan.profile;
   if(!work_profile || piece->colors != 4)
   {
     dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
@@ -791,18 +767,13 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   const size_t npixels = (size_t)roi_out->width * roi_out->height;
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
-  if(self->dev->gui_attached && piece->pipe == self->dev->preview_pipe)
-    _update_sat_histogram(self, d, inputmatrix_trans, in, npixels);
-
-  // Display a grayscale preview of the normalized saturation mask.
-  gboolean mask_display = FALSE;
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe) && g)
+  if(piece->plan.readout && !_sat_histogram(piece, inputmatrix_trans, in, npixels))
   {
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    dt_iop_gui_leave_critical_section(self);
+    piece->process_failed = TRUE;
+    return;
   }
-  if(mask_display)
+
+  if(piece->plan.display)
   {
     float *const restrict mask = dt_alloc_align_float(npixels);
     if(mask)
@@ -834,6 +805,8 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 
       return;
     }
+    piece->process_failed = TRUE;
+    return;
   }
 
   const gboolean neutral_sat = channel_is_neutral(&d->channel[DT_IOP_SATCURVE_CHANNEL_SATURATION]);
@@ -1058,15 +1031,13 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
   dt_iop_satcurve_data_t *d = piece->data;
-  dt_iop_satcurve_gui_data_t *g = self->gui_data;
   const dt_iop_satcurve_global_data_t *gd = self->global_data;
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
   if(piece->colors != 4)
     return err;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-      dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL)
     return err;
 
@@ -1077,14 +1048,6 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   // not const anymore: may be downgraded to FALSE below if the guided-filter
   // scratch buffers fail to allocate, mirroring the CPU fallback in process()
   gboolean gf_active = guided_filter_active(d);
-
-  gboolean want_mask = FALSE;
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe) && g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    want_mask = g->mask_display;
-    dt_iop_gui_leave_critical_section(self);
-  }
 
   cl_mem input_matrix_cl = NULL;
   cl_mem output_matrix_cl = NULL;
@@ -1104,7 +1067,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
 
   input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  gamut_lut_cl = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_lut);
+  gamut_lut_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_lut), (void *)d->gamut_lut);
 
   if(input_matrix_cl == NULL || gamut_lut_cl == NULL)
   {
@@ -1114,38 +1077,34 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
-  // Histogram update: runs independently of want_mask/neutral, mirroring
-  // _update_sat_histogram() on the CPU path, which also runs before every
-  // early return.
-  const gboolean want_histogram =
-      self->dev->gui_attached && piece->pipe == self->dev->preview_pipe;
-  if(want_histogram)
+  if(piece->plan.readout)
   {
-    int hist_bins_host[DT_IOP_SATCURVE_HIST_RES] = {0};
-    const size_t hist_bins_size = sizeof(int) * DT_IOP_SATCURVE_HIST_RES;
-
-    hist_bins_cl = dt_opencl_alloc_device_buffer(devid, hist_bins_size);
-    if(hist_bins_cl && dt_opencl_write_buffer_to_device(devid, hist_bins_host, hist_bins_cl, 0,
-                                                         hist_bins_size, TRUE) == CL_SUCCESS)
+    int bins[DT_IOP_SATCURVE_HIST_RES] = { 0 };
+    hist_bins_cl = dt_opencl_alloc_device_buffer(devid, sizeof(bins));
+    if(!hist_bins_cl)
     {
-      const cl_int hist_err = dt_opencl_enqueue_kernel_2d_args(
-          devid, gd->kernel_satcurve_histogram, width, height,
-          CLARG(dev_in), CLARG(width), CLARG(height),
-          CLARG(input_matrix_cl), CLARG(gamut_lut_cl),
-          CLARG(d->formula), CLARG(L_white),
-          CLARG(hist_bins_cl));
-
-      if(hist_err == CL_SUCCESS && dt_opencl_read_buffer_from_device(devid, hist_bins_host, hist_bins_cl, 0,
-                                                                      hist_bins_size, TRUE) == CL_SUCCESS)
-        _commit_sat_histogram(self, hist_bins_host);
+      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      goto error;
     }
-
-    dt_opencl_release_mem_object(hist_bins_cl);
-    hist_bins_cl = NULL;
+    err = dt_opencl_write_buffer_to_device(devid, bins, hist_bins_cl, 0, sizeof(bins), TRUE);
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_enqueue_kernel_2d_args(
+        devid, gd->kernel_satcurve_histogram, width, height,
+        CLARG(dev_in), CLARG(width), CLARG(height),
+        CLARG(input_matrix_cl), CLARG(gamut_lut_cl),
+        CLARG(d->formula), CLARG(L_white), CLARG(hist_bins_cl));
+    if(err != CL_SUCCESS) goto error;
+    err = dt_opencl_read_buffer_from_device(devid, bins, hist_bins_cl, 0, sizeof(bins), TRUE);
+    if(err != CL_SUCCESS) goto error;
+    if(!_record_sat_histogram(piece, bins))
+    {
+      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      goto error;
+    }
   }
 
   // Mask preview mode mirrors CPU final coordinate.
-  if(want_mask)
+  if(piece->plan.display)
   {
     if(gf_active)
     {
@@ -1288,6 +1247,7 @@ void cleanup_global(dt_iop_module_so_t *self)
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
   dt_iop_satcurve_data_t *d = dt_calloc_align_type(dt_iop_satcurve_data_t, 1);
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
@@ -1298,9 +1258,6 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
     d->channel[ch].curve_num_nodes = 0;
   }
 
-  d->gamut_lut = dt_alloc_align_float(LUT_ELEM);
-  d->lut_inited = FALSE;
-  d->work_profile = NULL;
   piece->data = d;
 }
 
@@ -1317,21 +1274,16 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
     dt_free_align(d->channel[ch].lut);
   }
 
-  dt_free_align(d->gamut_lut);
   dt_free_align(d);
   piece->data = NULL;
 }
 
-static void build_jzazbz_gamut_lut(dt_iop_satcurve_data_t *d,
-                                   const dt_iop_order_iccprofile_info_t *work_profile)
+static void _build_jzazbz(dt_colormatrix_t inputmatrix, float *lut)
 {
-  dt_colormatrix_t inputmatrix = {{0.0f}};
-  dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-
   dt_colormatrix_t inputmatrix_trans;
   dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
 
-  float *sampler = dt_calloc_align_float(LUT_ELEM);
+  float sampler[LUT_ELEM] DT_ALIGNED_ARRAY = { 0.f };
 
   DT_OMP_FOR(reduction(max : sampler[:LUT_ELEM]) collapse(3))
   for(int r = 0; r < DT_IOP_SATCURVE_GAMUT_STEPS; r++)
@@ -1354,29 +1306,18 @@ static void build_jzazbz_gamut_lut(dt_iop_satcurve_data_t *d,
         sampler[index] = MAX(sampler[index], sat);
       }
 
-  for(size_t i = 2; i < LUT_ELEM - 2; i++)
-    d->gamut_lut[i] = (sampler[i - 2] + sampler[i - 1] + sampler[i] + sampler[i + 1] + sampler[i + 2]) / 5.f;
-  d->gamut_lut[0] = (sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2]) / 5.f;
-  d->gamut_lut[1] = (sampler[LUT_ELEM - 1] + sampler[0] + sampler[1] + sampler[2] + sampler[3]) / 5.f;
-  d->gamut_lut[LUT_ELEM - 2] = (sampler[LUT_ELEM - 4] + sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0]) / 5.f;
-  d->gamut_lut[LUT_ELEM - 1] = (sampler[LUT_ELEM - 3] + sampler[LUT_ELEM - 2] + sampler[LUT_ELEM - 1] + sampler[0] + sampler[1]) / 5.f;
-
-  dt_free_align(sampler);
+  dt_gamut_smooth(sampler, lut);
 }
 
-static void build_gamut_lut(dt_iop_satcurve_data_t *d,
-                            const dt_iop_order_iccprofile_info_t *work_profile)
+static dt_gamut_builder_t _gamut_builder(const dt_iop_satcurve_formula_t formula)
 {
-  if(d->formula == DT_IOP_SATCURVE_DTUCS)
-  {
-    dt_colormatrix_t inputmatrix = {{0.0f}};
-    dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-    dt_UCS_22_build_gamut_LUT(inputmatrix, d->gamut_lut);
-  }
-  else
-  {
-    build_jzazbz_gamut_lut(d, work_profile);
-  }
+  return formula == DT_IOP_SATCURVE_DTUCS ? dt_UCS_22_build_gamut_LUT : _build_jzazbz;
+}
+
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_satcurve_data_t *const d = piece->data;
+  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, _gamut_builder(d->formula), d->gamut_lut);
 }
 
 // Synchronizes a dt_draw_curve_t (identified by its curve/curve_type/
@@ -1427,11 +1368,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_satcurve_data_t *d = piece->data;
   const dt_iop_satcurve_params_t *p = (const dt_iop_satcurve_params_t *)p1;
 
-  if(d->formula != p->formula)
-  {
-    d->formula = p->formula;
-    d->lut_inited = FALSE;
-  }
+  piece->resolve = _resolve_gamut;
+  d->formula = p->formula;
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
     sync_channel_curve(&d->channel[ch], &p->channel[ch]);
@@ -1443,15 +1381,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->gf_protect_to = p->gf_protect_to;
   d->noise_protection = p->noise_protection;
 
-  const dt_iop_order_iccprofile_info_t *work_profile =
-      dt_ioppr_get_pipe_current_profile_info(self, piece->pipe);
-
-  if(work_profile && (!d->lut_inited || work_profile != d->work_profile))
-  {
-    build_gamut_lut(d, work_profile);
-    d->work_profile = work_profile;
-    d->lut_inited = TRUE;
-  }
 #ifdef HAVE_OPENCL
   // As the OpenCL code uses atomic_inc() we must not use OpenCL in that case
   piece->process_cl_ready = piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid);
@@ -1520,11 +1449,20 @@ static void _get_graph_geometry(const GtkAllocation *a, float *x0, float *y0, fl
   *h = MAX(1, a->height - 2 * DT_IOP_SATCURVE_INSET - DT_IOP_SATCURVE_GRADIENT_GAP - DT_IOP_SATCURVE_GRADIENT_SIZE);
 }
 
-static void _draw_sat_histogram(cairo_t *cr, dt_iop_satcurve_gui_data_t *g, const int w, const int h)
+static void _histogram_changed(dt_iop_module_t *self)
 {
-  dt_pthread_mutex_lock(&g->histogram_lock);
+  const dt_iop_satcurve_gui_data_t *const g = self->gui_data;
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
+}
 
-  const float hist_max = g->histogram_max;
+static void _draw_sat_histogram(cairo_t *cr, const dt_iop_satcurve_gui_data_t *g, const int w, const int h)
+{
+  if(!g->histogram.buf) return;
+  const float *const counts = g->histogram.buf;
+  float maximum = 0.f;
+  for(int i = 0; i < DT_IOP_SATCURVE_HIST_RES; i++)
+    maximum = MAX(maximum, counts[i]);
+  const float hist_max = log1pf(maximum);
   cairo_save(cr);
   cairo_set_source_rgba(cr, .8, .8, .8, .30);
   cairo_move_to(cr, 0, h);
@@ -1532,7 +1470,7 @@ static void _draw_sat_histogram(cairo_t *cr, dt_iop_satcurve_gui_data_t *g, cons
   for(int i = 0; i < DT_IOP_SATCURVE_HIST_RES; i++)
   {
     const float x = w * i / (float)(DT_IOP_SATCURVE_HIST_RES - 1);
-    const float y = h * (1.f - g->histogram[i] / hist_max);
+    const float y = h * (1.f - log1pf(counts[i]) / hist_max);
     cairo_line_to(cr, x, y);
   }
 
@@ -1541,7 +1479,6 @@ static void _draw_sat_histogram(cairo_t *cr, dt_iop_satcurve_gui_data_t *g, cons
   cairo_fill(cr);
   cairo_restore(cr);
 
-  dt_pthread_mutex_unlock(&g->histogram_lock);
 }
 
 static void _draw_sat_picker(cairo_t *cr, dt_iop_module_t *self, const int w, const int h)
@@ -1878,34 +1815,6 @@ static void area_motion_notify(GtkEventControllerMotion *controller, gdouble x, 
   }
 }
 
-static const float *_get_gamut_lut_for_picker(dt_iop_module_t *self)
-{
-  static float unity_gamut_lut[LUT_ELEM];
-  static gboolean unity_inited = FALSE;
-
-  if(!unity_inited)
-  {
-    for(int i = 0; i < LUT_ELEM; i++)
-      unity_gamut_lut[i] = 1.f;
-    unity_inited = TRUE;
-  }
-
-  for(GList *nodes = self->dev->full.pipe ? self->dev->full.pipe->nodes : NULL;
-       nodes;
-       nodes = g_list_next(nodes))
-  {
-    dt_dev_pixelpipe_iop_t *piece = nodes->data;
-    if(piece->module == self && piece->data)
-    {
-      const dt_iop_satcurve_data_t *d = piece->data;
-      if(d->lut_inited && d->gamut_lut)
-        return d->gamut_lut;
-    }
-  }
-
-  return unity_gamut_lut;
-}
-
 void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpipe_t *pipe)
 {
   dt_iop_satcurve_gui_data_t *g = self->gui_data;
@@ -1922,7 +1831,6 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpi
   dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
   dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
 
-  const float *const gamut_lut = _get_gamut_lut_for_picker(self);
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
   const dt_aligned_pixel_t mean_rgb = {self->picked_color[0], self->picked_color[1], self->picked_color[2], 0.f};
@@ -1930,6 +1838,8 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpi
   const dt_aligned_pixel_t max_rgb = {self->picked_color_max[0], self->picked_color_max[1], self->picked_color_max[2], 0.f};
 
   const dt_iop_satcurve_formula_t formula = ((const dt_iop_satcurve_params_t *)self->params)->formula;
+  dt_gamut_resolve(&g->gamut_hash, work_profile, _gamut_builder(formula), g->gamut_lut);
+  const float *const gamut_lut = g->gamut_lut;
 
   g->picked_s = pixel_s_in_norm(formula, mean_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
   g->picked_s_min = pixel_s_in_norm(formula, min_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
@@ -1945,28 +1855,22 @@ static void show_saturation_mask_callback(GtkToggleButton *button, dt_iop_module
 {
   DT_GUARD_GUI_UPDATE();
 
-  dt_iop_satcurve_gui_data_t *g = self->gui_data;
-  if(!g)
-    return;
-
   dt_iop_request_focus(self);
 
   if(self->request_mask_display)
   {
     dt_control_log(_("cannot display saturation masks while the blending mask is displayed"));
+    DT_ENTER_GUI_UPDATE();
     gtk_toggle_button_set_active(button, FALSE);
-    g->mask_display = FALSE;
+    DT_LEAVE_GUI_UPDATE();
+    dt_iop_request_operation_display(self, FALSE);
     return;
   }
 
-  g->mask_display = gtk_toggle_button_get_active(button);
-  if(g->mask_display && !self->enabled)
-  {
-    self->enabled = TRUE;
+  const gboolean display = gtk_toggle_button_get_active(button);
+  if(display && !self->enabled)
     dt_dev_add_history_item(darktable.develop, self, TRUE);
-  }
-
-  dt_iop_refresh_center(self);
+  dt_iop_request_operation_display(self, display);
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
@@ -1977,11 +1881,12 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
     dt_iop_color_picker_reset(self, FALSE);
 
     // Reset the mask preview when leaving the module.
-    if(g && g->mask_display)
+    if(self->request_operation_display)
     {
-      g->mask_display = FALSE;
-      if(g->show_saturation_mask)
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_saturation_mask), FALSE);
+      dt_iop_request_operation_display(self, FALSE);
+      DT_ENTER_GUI_UPDATE();
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_saturation_mask), FALSE);
+      DT_LEAVE_GUI_UPDATE();
     }
   }
 }
@@ -2082,7 +1987,7 @@ void gui_cleanup(dt_iop_module_t *self)
     if(g->channel[ch].curve)
       dt_draw_curve_destroy(g->channel[ch].curve);
 
-  dt_pthread_mutex_destroy(&g->histogram_lock);
+  dt_preview_data_free(&g->histogram);
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -2093,7 +1998,6 @@ void gui_init(dt_iop_module_t *self)
   g->selected = -1;
   g->dragging = FALSE;
   g->active_channel = DT_IOP_SATCURVE_CHANNEL_SATURATION;
-  g->mask_display = FALSE;
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
   {
@@ -2107,9 +2011,8 @@ void gui_init(dt_iop_module_t *self)
                               p->channel[ch].curve[i].y);
   }
 
-  memset(g->histogram, 0, sizeof(g->histogram));
-  g->histogram_max = 1e-6f;
-  dt_pthread_mutex_init(&g->histogram_lock);
+  dt_preview_data_alloc(&g->histogram, self);
+  g->histogram.changed = _histogram_changed;
 
   g->picker_valid = FALSE;
   g->picked_s = g->picked_s_min = g->picked_s_max = 0.f;

@@ -113,7 +113,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_WRITE_PIPECACHE_IN;
+  return IOP_FLAGS_ALLOW_TILING | IOP_FLAGS_ONE_INSTANCE;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -726,10 +726,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
 
   if(!_to_output(d, out, in, npixels, _warns(d, piece->pipe) ? &fits : NULL))
   {
-    // an export without a transform (commit_params() leaves colorout out
-    // of a presented pipe instead): stopping the pipe leaves it no output,
-    // and the export fails
-    dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_PIECE);
+    piece->process_failed = TRUE;
     return;
   }
   if(fits)
@@ -1120,6 +1117,7 @@ static void _publish_output(dt_iop_module_t *self,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   const dt_iop_colorout_params_t *p = (const dt_iop_colorout_params_t *)p1;
   dt_iop_colorout_data_t *d = piece->data;
 

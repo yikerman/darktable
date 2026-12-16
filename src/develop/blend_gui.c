@@ -915,11 +915,11 @@ static void _raster_sources_collect(dt_iop_module_t *module, GPtrArray *usable, 
       past = TRUE;
       continue;
     }
-    if(!iop->raster_mask.source.masks) continue;
+    if(!iop->raster_mask_names) continue;
 
     GHashTableIter masks_iter;
     gpointer key, value;
-    g_hash_table_iter_init(&masks_iter, iop->raster_mask.source.masks);
+    g_hash_table_iter_init(&masks_iter, iop->raster_mask_names);
     while(g_hash_table_iter_next(&masks_iter, &key, &value))
     {
       // the name the source advertises the mask under (module display name,
@@ -2517,9 +2517,7 @@ void dt_iop_gui_blend_mask_enable(dt_iop_module_t *module)
   // on rebuilds the list, which would destroy the row and the editor that
   // callback still holds. So the rebuild is suppressed and queued for the
   // idle, and only when the mask goes on, or every edit would tear down the
-  // slider being dragged. Read under history_mutex: the pipe's history replay
-  // resets blend_params, mask off, before replaying
-  // (dt_dev_pixelpipe_synch_all), and an edit then would read the mask as off
+  // slider being dragged
   dt_pthread_mutex_lock(&darktable.develop->history_mutex);
   const gboolean was_on = module->blend_params->mask_mode
                           & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI | DEVELOP_MASK_RASTER);
@@ -3853,10 +3851,6 @@ static gboolean _module_has_drawn_shapes(const dt_iop_module_t *module)
 dt_masks_form_t *dt_masks_gui_module_mask_group(dt_iop_module_t *module)
 {
   if(!module || !module->blend_params) return NULL;
-  // under history_mutex: every history item committed from the panel makes a
-  // pipe thread reset blend_params to defaults before replaying it
-  // (dt_dev_pixelpipe_synch_all), and a read in between finds no mask id, so
-  // that a slider drag sees its mask as gone
   dt_pthread_mutex_lock(&darktable.develop->history_mutex);
   dt_masks_form_t *grp =
     dt_masks_get_from_id(darktable.develop,
@@ -8365,17 +8359,13 @@ void dt_iop_gui_blend_masks_hover_form(dt_iop_module_t *module, const dt_mask_id
   _row_hover_wash(bd, target);
 }
 
-// redraw the center view for a change to what module shows or blends
-// (request_mask_display, suppress_mask). Blending reads both as it runs
-// (blend.c), so no history replay is needed, unlike dt_iop_refresh_center:
-// it re-commits every module, which on every focus change is costly. Cache
-// keys cover neither setting, so the module's output and what follows go
+// the overlay and suppression are part of the view, independent of edits
 static void _refresh_mask_display(const dt_iop_module_t *module)
 {
   DT_GUARD_GUI_UPDATE();
   dt_develop_t *dev = module->dev;
   if(!dev || !dev->gui_attached) return;
-  dt_dev_pixelpipe_cache_invalidate_later(dev->full.pipe, module->iop_order, "mask display: ");
+  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
   dt_dev_invalidate(dev);
   dt_control_queue_redraw_center();
 }
@@ -14393,10 +14383,7 @@ static GtkWidget *_make_param_swatch(dt_iop_module_t *module, const dt_mask_id_t
 
 // the swatch follows what the sliders hold, so it is repainted whenever they
 // are refreshed, and its lower strip shows with the second range. The element's
-// invert is read here and kept, not looked up when drawing: the history replay
-// that an edit sets off resets the module's blend params for a moment (the mask
-// group is then not found), and a draw landing in that window showed the
-// swatch not inverted until the next one
+// invert state belongs to the same snapshot as the displayed ranges
 static void _param_swatch_refresh(const dt_masks_param_row_editor_t *ed)
 {
   if(!ed->swatch) return;
@@ -17813,9 +17800,6 @@ void dt_masks_gui_build_list(dt_iop_module_t *module)
   else
     g_hash_table_remove_all(bd->masks_row_map);
 
-  // dt_dev_pixelpipe_synch_all() resets module->blend_params and replays the
-  // history under dev->history_mutex, so a read without it can see the mask
-  // mid-reset, as empty
   dt_pthread_mutex_lock(&darktable.develop->history_mutex);
   dt_masks_form_t *grp = dt_masks_gui_module_mask_group(module);
   const gboolean flexi = !(module->blend_params->mask_mode & DEVELOP_MASK_RASTER);
@@ -18243,13 +18227,6 @@ static void _rebuild_param_channel_buttons(dt_iop_module_t *module)
   _mask_display_buttons_sync(module);
 }
 
-// add a raster mask element referencing the given upstream source module + mask
-// id. Raster elements are first-class: several can coexist in a module's group,
-// each referencing a different source -- exactly like shapes and parametric
-// channels. The source->this-module
-// dependency is wired at commit time by _reconcile_raster_form_users
-// (imageop.c), which registers every raster FORM's source (and survives edit
-// reload), so nothing here touches the single legacy blend_params raster sink.
 static void _add_raster_mask(dt_iop_module_t *self,
                              dt_iop_module_t *src,
                              const dt_mask_id_t id)
@@ -18263,11 +18240,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
     _blendop_mask_enable(self);
   dt_iop_request_focus(self);
 
-  // if the source is not already storing a raster mask for anyone, it must be
-  // reprocessed so it starts storing one (its cache is otherwise valid and would
-  // not recompute); the commit-time reconciliation registers us as a user first.
-  const gboolean reprocess = !dt_iop_is_raster_mask_used(src, id);
-
   dt_masks_form_t *form = dt_masks_create(DT_MASKS_RASTER);
   dt_masks_point_raster_t *p = calloc(1, sizeof(dt_masks_point_raster_t));
   dt_strlcpy_to_fixed(p->source, src->op, sizeof(p->source));
@@ -18278,8 +18250,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
   dt_print(DT_DEBUG_MASKS, "[masks] add raster form to '%s' from '%s' id=%d", self->op,
            src->op, id);
 
-  // registers the form + adds it to the module's group (records masks history,
-  // which reprocesses -> commits -> reconciles the raster source registration)
   dt_masks_gui_form_save_creation(darktable.develop, self, form, NULL);
 
   // named by its type alone, the element shows its source's current name (see
@@ -18289,9 +18259,6 @@ static void _add_raster_mask(dt_iop_module_t *self,
   dt_dev_add_masks_history_item(darktable.develop, self, TRUE);
 
   dt_masks_gui_build_list(self);
-  // full reprocess so the (possibly newly-used) source recomputes and stores its
-  // mask, and so this module's commit re-runs the source reconciliation
-  if(reprocess) dt_dev_reprocess_all(self->dev);
 }
 
 // ---- shortcut actions on "whatever is currently selected in the panel" -----

@@ -38,8 +38,6 @@ static const gchar *dt_hist_scale_names[DT_HIST_SCALE_N] =
 
 typedef struct dt_scopes_hist_t
 {
-  uint32_t *histogram;
-  uint32_t histogram_max;
   dt_hist_scale_t scale;
   GtkWidget *scale_button;        // GtkButton -- linear or logarithmic histogram
 } dt_scopes_hist_t;
@@ -50,37 +48,21 @@ const char* _hist_name(const dt_scopes_mode_t *const self)
   return N_("histogram");
 }
 
-static void _hist_process(dt_scopes_mode_t *const self,
-                          const float *const input,
-                          dt_histogram_roi_t *const roi,
+static void _hist_process(dt_scope_result_t *result, const float *input,
+                          const dt_histogram_roi_t *roi,
                           const dt_iop_order_iccprofile_info_t *vs_prof)
 {
-  dt_scopes_hist_t *const d = self->data;
-  dt_dev_histogram_collection_params_t histogram_params = { 0 };
-  const dt_iop_colorspace_type_t cst = IOP_CS_RGB;
-  dt_dev_histogram_stats_t histogram_stats =
-    { .bins_count = HISTOGRAM_BINS,
-      .ch = 4,
-      .pixels = 0,
-      .buf_size = sizeof(uint32_t) * 4 * HISTOGRAM_BINS };
-  uint32_t histogram_max[4] = { 0 };
+  dt_dev_histogram_collection_params_t params = { .roi = roi, .bins_count = HISTOGRAM_BINS };
+  dt_dev_histogram_stats_t stats = { .ch = 4 };
+  uint32_t maximum[4] = { 0 };
+  dt_histogram_helper(&params, &stats, IOP_CS_RGB, IOP_CS_NONE,
+                      input, &result->histogram, maximum, FALSE, NULL);
+  result->histogram_max = MAX(MAX(maximum[0], maximum[1]), maximum[2]);
+}
 
-  d->histogram_max = 0;
-  memset(d->histogram, 0, sizeof(uint32_t) * 4 * HISTOGRAM_BINS);
-
-  histogram_params.roi = roi;
-  histogram_params.bins_count = HISTOGRAM_BINS;
-
-  // FIXME: for point sample, calculate whole graph and the point
-  // sample values, draw these on top of the graph
-
-  // FIXME: set up "custom" histogram worker which can do colorspace
-  // conversion on fly -- in cases that we need to do that -- may need
-  // to add from colorspace to dt_dev_histogram_collection_params_t
-  dt_histogram_helper(&histogram_params, &histogram_stats, cst, IOP_CS_NONE,
-                      input, &d->histogram, histogram_max, FALSE, NULL);
-  d->histogram_max = MAX(MAX(histogram_max[0], histogram_max[1]), histogram_max[2]);
-  self->update_counter = self->scopes->update_counter;
+static void _hist_capture(const dt_scopes_mode_t *self, dt_scope_request_t *request)
+{
+  request->histogram = _hist_process;
 }
 
 static void _hist_draw_grid(const dt_scopes_mode_t *const self,
@@ -90,7 +72,7 @@ static void _hist_draw_grid(const dt_scopes_mode_t *const self,
 {
   // FIXME: now that vectorscope grid represents log scale, should
   // histogram grid do the same?
-  if(self->scopes->hdr_active)
+  if(self->scopes->result.hdr_active)
     lib_histogram_draw_hdr_grid(cr, width, height, FALSE, self->scopes);
   else
     dt_draw_grid(cr, 4, 0, 0, width, height);
@@ -133,12 +115,12 @@ static void _hist_draw(const dt_scopes_mode_t *const self,
 {
   const dt_scopes_hist_t *const d = self->data;
 
-  // FIXME: need this if we have a working update counter?
-  if(!d->histogram_max) return;
+  const dt_scope_result_t *const result = &self->scopes->result;
+  if(!result->histogram_max) return;
 
   const float hist_max = d->scale == DT_HIST_SCALE_LINEAR
-    ? d->histogram_max
-    : logf(1.0 + d->histogram_max);
+    ? result->histogram_max
+    : logf(1.0 + result->histogram_max);
   // The alpha of each histogram channel is 1, hence the primaries and
   // overlaid secondaries and neutral colors should be about the same
   // brightness. The combined group is then drawn with an alpha, which
@@ -156,19 +138,13 @@ static void _hist_draw(const dt_scopes_mode_t *const self,
       // eliminate, then can directly set button colors in CSS and
       // simplify things
       set_color(cr, darktable.bauhaus->graph_colors[k]);
-      dt_draw_histogram_8(cr, d->histogram, 4, k,
+      dt_draw_histogram_8(cr, result->histogram, 4, k,
                           d->scale == DT_HIST_SCALE_LINEAR);
     }
   cairo_pop_group_to_source(cr);
   cairo_set_operator(cr, CAIRO_OPERATOR_ADD);
   cairo_paint_with_alpha(cr, 0.5);
   cairo_restore(cr);
-}
-
-static void _hist_clear(dt_scopes_mode_t *const self)
-{
-  dt_scopes_hist_t *d = self->data;
-  d->histogram_max = 0;
 }
 
 static void _hist_mode_enter(dt_scopes_mode_t *const self)
@@ -196,9 +172,6 @@ static void _hist_gui_init(dt_scopes_mode_t *const self,
     if(g_strcmp0(str, dt_hist_scale_names[i]) == 0)
       d->scale = i;
   darktable.lib->proxy.histogram.is_linear = d->scale == DT_HIST_SCALE_LINEAR;
-
-  d->histogram = dt_calloc_align_type(uint32_t, 4 * HISTOGRAM_BINS);
-  d->histogram_max = 0;
 }
 
 static void _hist_update_buttons(const dt_scopes_mode_t *const self)
@@ -256,9 +229,6 @@ static void _hist_add_options(dt_scopes_mode_t *const self,
 
 static void _hist_gui_cleanup(dt_scopes_mode_t *const self)
 {
-  dt_scopes_hist_t *d = self->data;
-  dt_free_align(d->histogram);
-
   dt_free_align(self->data);
   self->data = NULL;
 }
@@ -266,8 +236,7 @@ static void _hist_gui_cleanup(dt_scopes_mode_t *const self)
 // The function table for histogram mode. This must be public, i.e. no "static" keyword.
 const dt_scopes_functions_t dt_scopes_functions_histogram = {
   .name = _hist_name,
-  .process = _hist_process,
-  .clear = _hist_clear,
+  .capture = _hist_capture,
   .draw_bkgd = lib_histogram_draw_bkgd,
   .draw_grid = _hist_draw_grid,
   .draw_highlight = _hist_draw_highlight,
