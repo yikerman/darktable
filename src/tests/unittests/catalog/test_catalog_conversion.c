@@ -304,6 +304,51 @@ static void _sensor_crop(void **state)
   assert_float_equal(left, _deflicker_gain(pipe, crop), 0.f);
 }
 
+static void _capture_estimate(void **state)
+{
+  enum { side = 64 };
+  static float mosaic[side * side] DT_ALIGNED_ARRAY;
+  for(int i = 0; i < side * side; i++) mosaic[i] = .15f + (i % 11) * .01f;
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  exposure->enabled = levels->enabled = FALSE;
+  dt_iop_module_t *const demosaic = _add("demosaic", 10);
+  demosaic->default_enabled = TRUE;
+  dev.image_storage.width = dev.image_storage.p_width = side;
+  dev.image_storage.height = dev.image_storage.p_height = side;
+  dev.image_storage.exif_iso = 600;
+  dev.image_storage.raw_white_point = 4096;
+  dev.image_storage.flags = DT_IMAGE_RAW;
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW, .filters = 0x94949494u,
+    .processed_maximum = { 1.f, 1.f, 1.f, 1.f }
+  };
+  dt_dev_pixelpipe_set_input(pipe, &dev, mosaic, side, side, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, demosaic);
+  *(gboolean *)demosaic->get_p(demosaic->params, "cs_enabled") = TRUE;
+  float *const radius = demosaic->get_p(demosaic->params, "cs_radius");
+  *radius = 0.f;
+  dt_iop_commit_params(demosaic, demosaic->params, demosaic->blend_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, side, side, &pipe->processed_width, &pipe->processed_height);
+  // a small sensor uses the default radius. Estimation must not rewrite its input
+  dev.gui_attached = TRUE;
+  for(int i = 0; i < 2; i++)
+  {
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, side, side, 1.f, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    float settings[2];
+    assert_true(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
+    assert_float_equal(settings[0], .5f, 0.f);
+    assert_float_equal(settings[1], .4f, 1e-6f);
+    assert_float_equal(*radius, 0.f, 0.f);
+    dt_dev_invalidate(&dev);
+    assert_false(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
+  }
+  dev.gui_attached = FALSE;
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
@@ -315,7 +360,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_whole_levels),
     cmocka_unit_test(_retry),
     cmocka_unit_test(_plan_lifetime),
-    cmocka_unit_test(_sensor_crop)
+    cmocka_unit_test(_sensor_crop),
+    cmocka_unit_test(_capture_estimate)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);

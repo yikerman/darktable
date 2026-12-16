@@ -767,7 +767,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   const size_t npixels = (size_t)roi_out->width * roi_out->height;
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
-  if(piece->plan.preview_data && !_sat_histogram(piece, inputmatrix_trans, in, npixels))
+  if(piece->plan.readout && !_sat_histogram(piece, inputmatrix_trans, in, npixels))
   {
     piece->process_failed = TRUE;
     return;
@@ -1077,7 +1077,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 
   const float L_white = Y_to_dt_UCS_L_star(1.f);
 
-  if(piece->plan.preview_data)
+  if(piece->plan.readout)
   {
     int bins[DT_IOP_SATCURVE_HIST_RES] = { 0 };
     hist_bins_cl = dt_opencl_alloc_device_buffer(devid, sizeof(bins));
@@ -1247,7 +1247,7 @@ void cleanup_global(dt_iop_module_so_t *self)
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->provides_preview = TRUE;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
   dt_iop_satcurve_data_t *d = dt_calloc_align_type(dt_iop_satcurve_data_t, 1);
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)

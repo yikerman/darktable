@@ -711,6 +711,8 @@ int process_cl(dt_iop_module_t *self,
       CLARG(filters), CLARG(dev_xtrans));
   }
   if(err != CL_SUCCESS) goto finish;
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
 
   float *mask = NULL;
   if(announce)
@@ -1013,6 +1015,8 @@ void process(dt_iop_module_t *self,
   }
 
   if(piece->process_failed) return;
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
   float *mask = announce ? _provide_raster_mask(roi_in, roi_out, ovoid, clipper, piece) : NULL;
   if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else      dt_iop_piece_clear_raster(piece, NULL);
@@ -1039,6 +1043,7 @@ void commit_params(dt_iop_module_t *self,
     d->mode = DT_IOP_HIGHLIGHTS_CLIP;
 
   const gboolean opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
+  piece->readout_source = opposed && !linear ? DT_DEV_READOUT_FULL_IMAGE : DT_DEV_READOUT_NONE;
   piece->region = opposed && linear ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
   if(opposed || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
     piece->process_tiling_ready = FALSE;
@@ -1048,26 +1053,15 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
   dt_iop_highlights_gui_data_t *const g = self->gui_data;
   dt_develop_t *const dev = self->dev;
-  if(!g->check_clipping || !self->enabled || !dt_image_is_raw(&dev->image_storage)) return;
-
-  // the signal can arrive after a canceled attempt or a switch to another RAW
-  dt_dev_pixelpipe_t *const pipe = dev->full.pipe;
-  if(dt_pthread_mutex_trylock(&pipe->mutex)) return;
-  const dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(dev, pipe, self);
-  const dt_iop_highlights_data_t *const data = piece ? piece->data : NULL;
-  const gboolean ready = dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_VALID && pipe->plan_complete
-    && pipe->output_imgid == dev->image_storage.id && piece && piece->plan.active
-    && data->params.mode == DT_IOP_HIGHLIGHTS_OPPOSED && _opposed_ready(piece);
-  const gboolean disable = ready && !data->clipped;
-  dt_pthread_mutex_unlock(&pipe->mutex);
-  if(!ready) return;
+  gboolean clipped;
+  if(!g->check_clipping || !self->enabled
+     || !dt_dev_pixelpipe_read_result(self, &clipped, sizeof(clipped))) return;
 
   g->check_clipping = FALSE;
-  if(!disable || dt_image_altered(dev->image_storage.id)) return;
+  if(clipped || dt_image_altered(dev->image_storage.id)) return;
   DT_TRY_GUI_UPDATE();
-  dt_dev_pixelpipe_stop_and_lock_all(dev);
   self->enabled = FALSE;
-  dt_dev_pixelpipe_unlock_all(dev);
+  dt_iop_gui_set_enable_button(self);
   DT_LEAVE_GUI_UPDATE();
   dt_dev_add_history_item(dev, self, FALSE);
 }

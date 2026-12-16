@@ -163,12 +163,7 @@ typedef struct dt_iop_denoiseprofile_gui_data_t
   float draw_max_xs[DT_IOP_DENOISE_PROFILE_RES], draw_max_ys[DT_IOP_DENOISE_PROFILE_RES];
   GtkWidget *wb_adaptive_anscombe;
   GtkLabel *label_var;
-  float variance_R;
-  GtkLabel *label_var_R;
-  float variance_G;
-  GtkLabel *label_var_G;
-  float variance_B;
-  GtkLabel *label_var_B;
+  GtkLabel *variance[3];
   // backward compatibility options
   GtkWidget *fix_anscombe_and_nlmeans_norm;
   GtkWidget *use_new_vst;
@@ -1214,7 +1209,7 @@ static inline void backtransform_Y0U0V0(float *const buf,
 // =====================================================================================
 
 // called by: process_wavelets, nlmeans_precondition,
-//     nlmeans_precondition_cl, process_variance, process_wavelets_cl
+//     nlmeans_precondition_cl, _measure_variance, process_wavelets_cl
 static void compute_wb_factors(dt_aligned_pixel_t wb,
                                const dt_iop_denoiseprofile_data_t *const d,
                                const dt_dev_pixelpipe_iop_t *const piece,
@@ -1828,136 +1823,44 @@ static void process_nlmeans(dt_iop_module_t *self,
   nlmeans_backtransform(d,ovoid,roi_in,scale,compensate_p,wb,aa,bb,p);
 }
 
-static void sum_rec(const size_t npixels,
-                    const float *in,
-                    float *out)
-{
-  if(npixels <= 3)
-  {
-    for_each_channel(c,aligned(out))
-    {
-      out[c] = 0.0;
-    }
-    for(size_t i = 0; i < npixels; i++)
-    {
-      for_each_channel(c,aligned(in,out))
-      {
-        out[c] += in[i * 4 + c];
-      }
-    }
-    return;
-  }
-
-  const size_t npixels_first_half = npixels >> 1;
-  const size_t npixels_second_half = npixels - npixels_first_half;
-  sum_rec(npixels_first_half, in, out);
-  sum_rec(npixels_second_half, in + 4U * npixels_first_half, out + 4U * npixels_first_half);
-  for_each_channel(c,aligned(out))
-  {
-    out[c] += out[4U * npixels_first_half + c];
-  }
-}
-
-/* this gives (npixels-1)*V[X] */
-static void variance_rec(const size_t npixels,
-                         const float *in,
-                         float *out, const
-                         dt_aligned_pixel_t mean)
-{
-  if(npixels <= 3)
-  {
-    for_each_channel(c,aligned(out))
-    {
-      out[c] = 0.0;
-    }
-    for(size_t i = 0; i < npixels; i++)
-    {
-      for_each_channel(c,aligned(in,out))
-      {
-        const float diff = in[i * 4 + c] - mean[c];
-        out[c] += diff * diff;
-      }
-    }
-    return;
-  }
-
-  const size_t npixels_first_half = npixels >> 1;
-  const size_t npixels_second_half = npixels - npixels_first_half;
-  variance_rec(npixels_first_half, in, out, mean);
-  variance_rec(npixels_second_half, in + 4U * npixels_first_half,
-               out + 4U * npixels_first_half, mean);
-  for_each_channel(c,aligned(out))
-  {
-    out[c] += out[4U * npixels_first_half + c];
-  }
-}
-
-static void process_variance(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             const void *const ivoid,
-                             void *const ovoid,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
+static void _measure_variance(dt_dev_pixelpipe_iop_t *piece, const float *input,
+                              float *scratch, const dt_iop_roi_t *roi)
 {
   const dt_iop_denoiseprofile_data_t *const d = piece->data;
-  dt_iop_denoiseprofile_gui_data_t *g = (dt_iop_denoiseprofile_gui_data_t*)self->gui_data;
-
-  const int width = roi_in->width, height = roi_in->height;
-  size_t npixels = (size_t)width * height;
-
-  dt_iop_image_copy_by_size(ovoid, ivoid, width, height, 4);
-  if(dt_pipe_is_preview(piece->pipe) || (g == NULL))
+  const size_t npixels = (size_t)roi->width * roi->height;
+  dt_aligned_pixel_t wb;
+  const dt_aligned_pixel_t weights = { 1.f, 1.f, 1.f, 1.f };
+  compute_wb_factors(wb, d, piece, weights);
+  dt_aligned_pixel_t p = { 0 };
+  for_three_channels(c)
   {
-    return;
+    p[c] = MAX(d->shadows - 0.1 * logf(wb[c]), 0.0f);
+    wb[c] *= d->strength;
   }
-
-  float *restrict in;
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 4 | DT_IMGSZ_INPUT, &in, 0))
-    return;
-
-  dt_aligned_pixel_t wb;  // the "unused" fourth element enables vectorization
-  const dt_aligned_pixel_t wb_weights = { 1.0f, 1.0f, 1.0f, 0.0f };
-  compute_wb_factors(wb,d,piece,wb_weights);
-
-  // adaptive p depending on white balance
-  const dt_aligned_pixel_t p = { MAX(d->shadows - 0.1 * logf(wb[0]), 0.0f),
-                                 MAX(d->shadows - 0.1 * logf(wb[1]), 0.0f),
-                                 MAX(d->shadows - 0.1 * logf(wb[2]), 0.0f),
-                                 0.0f };
-
-  // update the coeffs with strength
-  for_each_channel(i) wb[i] *= d->strength;
 
   const float compensate_p =
     DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-  precondition_v2((float *)ivoid, (float *)ovoid, roi_in->width, roi_in->height,
-                  d->noise.a * compensate_p, p, d->noise.b, wb);
+  precondition_v2(input, scratch, roi->width, roi->height, d->noise.a * compensate_p, p, d->noise.b, wb);
 
-  float *out = (float *)ovoid;
-  // we use out as a temporary buffer here
-  // compute mean
-  sum_rec(npixels, in, out);
-  dt_aligned_pixel_t mean; // the "unused" fourth array element enables vectorization
-  for_each_channel(c,aligned(out))
-  {
-    mean[c] = out[c] / npixels;
-  }
-  variance_rec(npixels, in, out, mean);
-  dt_aligned_pixel_t var; // the "unused" fourth array element enables vectorization
-  for_each_channel(c,aligned(out))
-  {
-    var[c] = out[c] / (npixels - 1);
-  }
+  // center the samples before squaring to preserve small variations on a bright patch
+  double mean[3] = { 0 };
+  DT_OMP_FOR(reduction(+ : mean[0:3]))
+  for(size_t i = 0; i < npixels; i++)
+    for_three_channels(c) mean[c] += scratch[4 * i + c];
+  for_three_channels(c) mean[c] /= npixels;
 
-  if(g && self->dev->gui_attached)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    g->variance_R = var[0];
-    g->variance_G = var[1];
-    g->variance_B = var[2];
-    dt_iop_gui_leave_critical_section(self);
-  }
-  dt_iop_image_copy_by_size(ovoid, ivoid, width, height, 4);
+  double sum[3] = { 0 };
+  DT_OMP_FOR(reduction(+ : sum[0:3]))
+  for(size_t i = 0; i < npixels; i++)
+    for_three_channels(c)
+    {
+      const double diff = scratch[4 * i + c] - mean[c];
+      sum[c] += diff * diff;
+    }
+
+  float variance[3];
+  for_three_channels(c) variance[c] = sum[c] / (npixels - 1);
+  dt_dev_pixelpipe_record_result(piece, variance, sizeof(variance));
 }
 
 #if defined(HAVE_OPENCL) && !USE_NEW_IMPL_CL
@@ -2609,9 +2512,10 @@ int process_cl(dt_iop_module_t *self,
   }
   else
   {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_denoiseprofile] compute variance not yet supported by opencl code");
-    return DT_OPENCL_PROCESS_CL;
+    if(piece->plan.readout) return DT_OPENCL_PROCESS_CL;
+    const size_t region[2] = { roi_out->width, roi_out->height };
+    return dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN,
+                                        region);
   }
 }
 #endif // HAVE_OPENCL
@@ -2633,7 +2537,10 @@ void process(dt_iop_module_t *self,
     process_wavelets(self, piece, ivoid, ovoid, roi_in, roi_out,
                      eaw_dn_decompose, eaw_synthesize);
   else
-    process_variance(self, piece, ivoid, ovoid, roi_in, roi_out);
+  {
+    if(piece->plan.readout) _measure_variance(piece, ivoid, ovoid, roi_in);
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+  }
 }
 
 static inline unsigned infer_radius_from_profile(const float a)
@@ -2953,6 +2860,7 @@ void commit_params(dt_iop_module_t *self,
   d->strength = p->strength;
   d->overshooting = p->overshooting;
   d->mode = p->mode;
+  piece->readout_source = d->mode == MODE_VARIANCE ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
   d->wavelet_color_mode = p->wavelet_color_mode;
 
   const gboolean automatic = p->a[0] == -1.f;
@@ -3225,45 +3133,19 @@ static void dt_iop_denoiseprofile_get_params(dt_iop_denoiseprofile_params_t *p,
   }
 }
 
-static gboolean denoiseprofile_draw_variance(GtkWidget *widget,
-                                             cairo_t *crf,
-                                             dt_iop_module_t *self)
+static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  DT_GUARD_GUI_UPDATE(FALSE);
-  dt_iop_denoiseprofile_gui_data_t *g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  const float variance_R = g->variance_R;
-  const float variance_B = g->variance_B;
-  const float variance_G = g->variance_G;
-  dt_iop_gui_leave_critical_section(self);
-
-
-  if(!dt_isnan(variance_R))
+  const dt_iop_denoiseprofile_params_t *const p = self->params;
+  if(p->mode != MODE_VARIANCE) return;
+  const dt_iop_denoiseprofile_gui_data_t *const g = self->gui_data;
+  float variance[3];
+  const gboolean valid = dt_dev_pixelpipe_read_result(self, variance, sizeof(variance));
+  for(int c = 0; c < 3; c++)
   {
-    gchar *str = g_strdup_printf("%.2f", variance_R);
-    DT_ENTER_GUI_UPDATE();
-    gtk_label_set_text(g->label_var_R, str);
-    DT_LEAVE_GUI_UPDATE();
-    g_free(str);
+    char text[64] = "";
+    if(valid && dt_isfinite(variance[c])) g_snprintf(text, sizeof(text), "%.2f", variance[c]);
+    gtk_label_set_text(g->variance[c], text);
   }
-  if(!dt_isnan(variance_G))
-  {
-    gchar *str = g_strdup_printf("%.2f", variance_G);
-    DT_ENTER_GUI_UPDATE();
-    gtk_label_set_text(g->label_var_G, str);
-    DT_LEAVE_GUI_UPDATE();
-    g_free(str);
-  }
-  if(!dt_isnan(variance_B))
-  {
-    gchar *str = g_strdup_printf("%.2f", variance_B);
-    DT_ENTER_GUI_UPDATE();
-    gtk_label_set_text(g->label_var_B, str);
-    DT_LEAVE_GUI_UPDATE();
-    g_free(str);
-  }
-  return FALSE;
 }
 
 static gboolean denoiseprofile_draw(GtkWidget *widget,
@@ -3708,26 +3590,25 @@ void gui_init(dt_iop_module_t *self)
                                              "uniform image if you want to\n"
                                              "estimate the noise variance.")));
 
-  g->label_var_R = GTK_LABEL(dt_ui_label_new("")); // This gets filled in by process
-  gtk_widget_set_tooltip_text(GTK_WIDGET(g->label_var_R),
+  g->variance[0] = GTK_LABEL(dt_ui_label_new(""));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(g->variance[0]),
                               _("variance computed on the red channel"));
 
-  g->label_var_G = GTK_LABEL(dt_ui_label_new("")); // This gets filled in by process
-  gtk_widget_set_tooltip_text(GTK_WIDGET(g->label_var_G),
+  g->variance[1] = GTK_LABEL(dt_ui_label_new(""));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(g->variance[1]),
                               _("variance computed on the green channel"));
 
 
-  g->label_var_B = GTK_LABEL(dt_ui_label_new("")); // This gets filled in by process
-  gtk_widget_set_tooltip_text(GTK_WIDGET(g->label_var_B),
+  g->variance[2] = GTK_LABEL(dt_ui_label_new(""));
+  gtk_widget_set_tooltip_text(GTK_WIDGET(g->variance[2]),
                               _("variance computed on the blue channel"));
 
   g->box_variance = dt_gui_vbox(g->label_var,
-                                dt_gui_hbox(dt_ui_label_new(_("variance red: ")), g->label_var_R),
-                                dt_gui_hbox(dt_ui_label_new(_("variance green: ")), g->label_var_G),
-                                dt_gui_hbox(dt_ui_label_new(_("variance blue: ")), g->label_var_B));
+                                dt_gui_hbox(dt_ui_label_new(_("variance red: ")), g->variance[0]),
+                                dt_gui_hbox(dt_ui_label_new(_("variance green: ")), g->variance[1]),
+                                dt_gui_hbox(dt_ui_label_new(_("variance blue: ")), g->variance[2]));
 
-  g_signal_connect(G_OBJECT(g->box_variance), "draw",
-                   G_CALLBACK(denoiseprofile_draw_variance), self);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _ui_pipe_done);
 
   // start building top level widget
 

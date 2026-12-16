@@ -368,6 +368,8 @@ static void _coverage(void **state)
 static void _deflicker(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
+  dt_preview_data_t correction;
+  dt_preview_data_alloc(&correction, &module);
   pipe->image.flags = DT_IMAGE_RAW;
   pipe->image.buf_dsc.channels = 1;
   pipe->image.buf_dsc.datatype = TYPE_UINT16;
@@ -385,24 +387,40 @@ static void _deflicker(void **state)
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_false(piece.linear.valid);
   assert_float_equal(piece.linear.scale, 4.f, 1e-6f);
-  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-  pipe->status = DT_DEV_PIXELPIPE_RUNNING;
-  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
-  pipe->status = DT_DEV_PIXELPIPE_VALID;
-  // the readout exists even when a downstream hit skips process()
-  assert_float_equal(_preview_correction(&module), 2.f, 1e-6f);
+  assert_non_null(piece.plan.info);
+  assert_null(_preview_correction(&module));
+  assert_float_equal(_exposure_proxy_get_effective_exposure(&module), 0.f, 0.f);
+
+  // an accepted plan can supply the result even if a cache hit skips process()
+  dt_preview_data_apply(&correction, &(dt_dev_readout_t){ .value = piece.plan.info });
+  assert_float_equal(_exposure_proxy_get_effective_exposure(&module), 2.f, 1e-6f);
   params.deflicker_percentile = 75.f;
-  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  assert_null(_preview_correction(&module));
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   dt_dev_pixelpipe_cache_finish(pipe, FALSE);
-  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  assert_null(_preview_correction(&module));
+  // a discarded plan cannot replace or free the previously accepted value
+  params.deflicker_percentile = 50.f;
+  assert_float_equal(_exposure_proxy_get_effective_exposure(&module), 2.f, 1e-6f);
+  params.deflicker_percentile = 75.f;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-  assert_float_equal(_preview_correction(&module), 0.f, 1e-6f);
+  dt_preview_data_apply(&correction, &(dt_dev_readout_t){ .value = piece.plan.info });
+  assert_non_null(_preview_correction(&module));
+  assert_float_equal(_preview_correction(&module)->ev, 0.f, 1e-6f);
   assert_float_equal(piece.linear.scale, 1.f, 1e-6f);
-  pipe->image.id++;
-  assert_true(_preview_correction(&module) == EXPOSURE_CORRECTION_UNDEFINED);
+  dev.image_storage.id++;
+  assert_null(_preview_correction(&module));
+  dt_preview_data_invalidate(&correction);
+  assert_null(correction.value);
+  dt_preview_data_free(&correction);
+  assert_null(module.preview_data);
+  assert_float_equal(_exposure_proxy_get_effective_exposure(&module), 0.f, 0.f);
+  params.mode = EXPOSURE_MODE_MANUAL;
+  commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_null(piece.plan.info);
+  assert_float_equal(_exposure_proxy_get_effective_exposure(&module), params.exposure, 0.f);
 }
 
 int main(int argc, char *argv[])

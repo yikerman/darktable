@@ -98,7 +98,7 @@ typedef struct dt_iop_rasterfile_data_t
 {
   dt_rasterfile_source_t source;
   dt_rasterfile_mask_t mask;
-  gboolean visual, requested;
+  gboolean requested;
 } dt_iop_rasterfile_data_t;
 
 typedef struct dt_rasterfile_cache_t
@@ -651,10 +651,13 @@ static void _vectorize_button_clicked(GtkWidget *widget,
 static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
-  d->visual = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
+  piece->plan.display = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
+#ifdef HAVE_OPENCL
+  piece->process_cl_ready = piece->module->process_cl && !piece->plan.display;
+#endif
   d->requested = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
   g_clear_pointer(&d->mask.pixels, g_bytes_unref);
-  d->mask = d->visual || d->requested
+  d->mask = piece->plan.display || d->requested
     ? _acquire_mask(piece->module->data, &d->source, piece->pipe->image.id)
     : (dt_rasterfile_mask_t){ 0 };
 }
@@ -694,9 +697,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_rasterfile_data_t *const d = piece->data;
 
   const int devid = pipe->devid;
-  cl_int err = DT_OPENCL_PROCESS_CL;
-
-  if(d->visual) return err;
+  cl_int err;
 
   if(roi_out->scale != roi_in->scale && ch == 4)
     err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
@@ -766,7 +767,7 @@ void process(dt_iop_module_t *self,
   const dt_iop_rasterfile_data_t *const d = piece->data;
   float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
 
-  if(d->visual)
+  if(piece->plan.display)
   {
     pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
     if(ch == 1)

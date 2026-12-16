@@ -153,7 +153,6 @@ typedef struct dt_iop_contrastntexture_gui_data_t
 {
   // Preview widgets and data for the GUI
   // Read-only graph of the total gain per detail size
-  dt_iop_contrastntexture_details_display_t details_display;
   GtkWidget *gain_graph;
   dt_gui_collapsible_section_t graph_section;
 
@@ -332,6 +331,19 @@ static inline float band_weight(const dt_iop_contrastntexture_details_display_t 
   return weight * weight;
 }
 
+static inline float _level_gain(const float gains[DT_LC_MASK_LAST],
+                                const dt_iop_contrastntexture_details_display_t display,
+                                const int level, const float max_level)
+{
+  // preview the selected band at full strength, or just the lowpass without detail
+  if(display != DT_LC_MASK_OFF) return band_weight(display, level, max_level);
+
+  float gain = 0.0f;
+  for(int band = 0; band < DT_LC_MASK_LAST; band++)
+    gain += gains[band] * band_weight(band, level, max_level);
+  return gain;
+}
+
 // The pyramid level where the detail size == MINIMUM_SIZE for a full resolution image, i.e. where the
 // "fine" band reaches 100%. It is independent of the preview scale, so the band weights match
 // between the preview and the full pipe.
@@ -447,7 +459,6 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_out)
 {
   const dt_iop_contrastntexture_data_t *const d = piece->data;
-  dt_iop_contrastntexture_gui_data_t *const g = self->gui_data;
 
   // Validate input format
   if(!dt_iop_have_required_input_format(4, self, piece->colors,
@@ -461,10 +472,9 @@ void process(dt_iop_module_t *self,
   float *restrict log_luminance_highpass = dt_alloc_align_float(npixels);
   float *restrict log_luminance_lowpass = dt_alloc_align_float(npixels);
   float *restrict corrections = dt_alloc_align_float(npixels);
-    if(!log_luminance_lowpass ||
-      !log_luminance_highpass ||
-     !corrections)
+  if(!log_luminance_lowpass || !log_luminance_highpass || !corrections)
   {
+    piece->process_failed = TRUE;
     dt_control_log(_("contrast and texture failed to allocate memory, check your RAM settings"));
     dt_free_align(log_luminance_highpass);
     dt_free_align(log_luminance_lowpass);
@@ -472,50 +482,9 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  // The actual gain per pyramid level is computed here in process() instead of
-  // in commit params as it is affected by the display mask option.
-  float gain_per_pyramid_level[MAX_ITERATIONS] = { 0.0f };
-
-  // Display output
-  dt_iop_contrastntexture_details_display_t details_display = DT_LC_MASK_OFF;
-  gboolean display_mask = FALSE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    details_display = g->details_display;
-    display_mask = g->details_display != DT_LC_MASK_OFF
-                   && dt_pipe_is_full(piece->pipe);
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  if(display_mask)
-  {
+  const dt_iop_contrastntexture_details_display_t display = piece->plan.display - 1;
+  if(display != DT_LC_MASK_OFF)
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    // Preview the displayed band alone, at full strength, across all pyramid levels
-    // (the lowpass preview does not use band weights, the final log_luminance_lowpass suffices)
-    if(details_display != DT_LC_MASK_LAST)
-    {
-      for(int pyramid_level = 0; pyramid_level <= d->max_used_pyramid_level; pyramid_level++)
-      {
-        gain_per_pyramid_level[pyramid_level]
-          = band_weight(details_display, pyramid_level, d->max_pyramid_level);
-      }
-    }
-  }
-  else
-  {
-    // Smoothly interpolate the 3 sliders (coarse/medium/fine) across all pyramid
-    // levels using squared cosine/sine crossfade weights, so neighboring levels blend
-    // instead of jumping discretely between the 3 gains.
-    for(int pyramid_level = 0; pyramid_level <= d->max_used_pyramid_level; pyramid_level++)
-    {
-      for(int band = 0; band < DT_LC_MASK_LAST; band++)
-      {
-        gain_per_pyramid_level[pyramid_level]
-          += d->gain_details[band] * band_weight(band, pyramid_level, d->max_pyramid_level);
-      }
-    }
-  }
 
   const float max_noise_bias = d->noise_bias[d->max_used_pyramid_level];
   compute_luminance(in, log_luminance_lowpass, roi_in, max_noise_bias);
@@ -526,7 +495,7 @@ void process(dt_iop_module_t *self,
     memcpy(log_luminance_highpass, log_luminance_lowpass, npixels * sizeof(float));
     compute_mask(log_luminance_lowpass, roi_in, d, pyramid_level);
 
-    const float level_gain = gain_per_pyramid_level[pyramid_level];
+    const float level_gain = _level_gain(d->gain_details, display, pyramid_level, d->max_pyramid_level);
     const float noise_power = d->noise_bias[pyramid_level] * d->noise_bias[pyramid_level];
     const float bias_diff = pyramid_level > 0
                             ? d->noise_bias[pyramid_level] - d->noise_bias[pyramid_level - 1]
@@ -552,9 +521,9 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  if(display_mask)
+  if(display != DT_LC_MASK_OFF)
   {
-    if(details_display == DT_LC_MASK_LAST)
+    if(display == DT_LC_MASK_LAST)
       display_lowpass_mask(log_luminance_lowpass, out, roi_in, d);
     else
       display_local_mask(corrections, out, roi_in);
@@ -726,7 +695,6 @@ int process_cl(dt_iop_module_t *self,
 {
   const dt_iop_contrastntexture_data_t *const d = piece->data;
   const dt_iop_contrastntexture_global_data_t *const gd = self->global_data;
-  dt_iop_contrastntexture_gui_data_t *const g = self->gui_data;
 
   if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;
 
@@ -735,33 +703,9 @@ int process_cl(dt_iop_module_t *self,
   const int height = roi_in->height;
   const size_t bsize = (size_t)width * height * sizeof(float);
 
-  // the gains per pyramid level and the mask display, as in process()
-  float gain_per_pyramid_level[MAX_ITERATIONS] = { 0.0f };
-  dt_iop_contrastntexture_details_display_t details_display = DT_LC_MASK_OFF;
-  gboolean display_mask = FALSE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    details_display = g->details_display;
-    display_mask = g->details_display != DT_LC_MASK_OFF;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  if(display_mask)
-  {
+  const dt_iop_contrastntexture_details_display_t display = piece->plan.display - 1;
+  if(display != DT_LC_MASK_OFF)
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(details_display != DT_LC_MASK_LAST)
-      for(int pyramid_level = 0; pyramid_level <= d->max_used_pyramid_level; pyramid_level++)
-        gain_per_pyramid_level[pyramid_level]
-          = band_weight(details_display, pyramid_level, d->max_pyramid_level);
-  }
-  else
-  {
-    for(int pyramid_level = 0; pyramid_level <= d->max_used_pyramid_level; pyramid_level++)
-      for(int band = 0; band < DT_LC_MASK_LAST; band++)
-        gain_per_pyramid_level[pyramid_level]
-          += d->gain_details[band] * band_weight(band, pyramid_level, d->max_pyramid_level);
-  }
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
   cl_mem dev_lowpass = dt_opencl_alloc_device_buffer(devid, bsize);
@@ -781,7 +725,7 @@ int process_cl(dt_iop_module_t *self,
                                              d->midtones_pivot);
     if(err != CL_SUCCESS) goto error;
 
-    const float gain = gain_per_pyramid_level[pyramid_level];
+    const float gain = _level_gain(d->gain_details, display, pyramid_level, d->max_pyramid_level);
     const float noise_bias = d->noise_bias[pyramid_level];
     const float next_bias_step = pyramid_level > 0
                                  ? d->noise_bias[pyramid_level] - d->noise_bias[pyramid_level - 1]
@@ -796,13 +740,13 @@ int process_cl(dt_iop_module_t *self,
     if(err != CL_SUCCESS) goto error;
   }
 
-  if(display_mask && details_display == DT_LC_MASK_LAST)
+  if(display == DT_LC_MASK_LAST)
   {
     const float pivot_offset = d->noise_bias[0] + MIDDLE_GREY;
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_display_lowpass, width, height,
             CLARG(dev_out), CLARG(dev_lowpass), CLARG(width), CLARG(height), CLARG(pivot_offset));
   }
-  else if(display_mask)
+  else if(display != DT_LC_MASK_OFF)
   {
     err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_display_details, width, height,
             CLARG(dev_out), CLARG(dev_corrections), CLARG(width), CLARG(height));
@@ -851,71 +795,38 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
+static void _set_display(dt_iop_module_t *self, const dt_iop_contrastntexture_details_display_t display)
+{
+  const dt_iop_contrastntexture_gui_data_t *const g = self->gui_data;
+  dt_iop_request_operation_display(self, display + 1);
+  for(int i = 0; i < DT_LC_MASK_LAST; i++)
+    dt_bauhaus_widget_set_quad_active(g->gain_details[i], display == i);
+  dt_bauhaus_widget_set_quad_active(g->base_detail_level, display == DT_LC_MASK_LAST);
+  gtk_widget_queue_draw(g->gain_graph);
+}
+
 static void show_details_callback(GtkWidget *togglebutton, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
-  // early return if blend module is already displaying a mask
   if(self->request_mask_display)
   {
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(togglebutton), FALSE);
+    _set_display(self, DT_LC_MASK_OFF);
     return;
   }
 
+  const gboolean active = dt_bauhaus_widget_get_quad_active(togglebutton);
   dt_iop_request_focus(self);
-  // Activate the module if it wasn't
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
-
-  dt_iop_contrastntexture_gui_data_t *g = self->gui_data;
-
-  const gboolean toggle_is_active = dt_bauhaus_widget_get_quad_active(GTK_WIDGET(togglebutton));
-
-  dt_iop_gui_enter_critical_section(self);
-  g->details_display = DT_LC_MASK_OFF;
-  if(toggle_is_active)
-  {
-    if(togglebutton == g->base_detail_level)
-    {
-      g->details_display = DT_LC_MASK_LAST;
-    }
-    else
-    {
-      for(int i = 0; i < DT_LC_MASK_LAST; i++)
-      {
-        if(togglebutton == g->gain_details[i])
-        {
-          g->details_display = i;
-          break;
-        }
-      }
-    }
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  for(int i = 0; i < DT_LC_MASK_LAST; i++)
-  {
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->gain_details[i]), g->details_display == i);
-  }
-  dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->base_detail_level), g->details_display == DT_LC_MASK_LAST);
-  gtk_widget_queue_draw(g->gain_graph);
-  dt_iop_refresh_center(self);
+  const dt_iop_contrastntexture_gui_data_t *const g = self->gui_data;
+  int band = DT_LC_MASK_COARSE;
+  while(band < DT_LC_MASK_LAST && togglebutton != g->gain_details[band]) band++;
+  _set_display(self, active ? band : DT_LC_MASK_OFF);
 }
 
 void gui_focus(dt_iop_module_t *self, const gboolean in)
 {
-  DT_GUARD_GUI_UPDATE();
-  if(!in)
-  {
-    dt_iop_contrastntexture_gui_data_t *g = self->gui_data;
-    const gboolean was_mask = g->details_display != DT_LC_MASK_OFF;
-    g->details_display = DT_LC_MASK_OFF;
-    for(int i = 0; i < DT_LC_MASK_LAST; i++)
-      dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->gain_details[i]), FALSE);
-    dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->base_detail_level), FALSE);
-    gtk_widget_queue_draw(g->gain_graph);
-    if(was_mask)
-      dt_iop_refresh_center(self);
-  }
+  if(!in) _set_display(self, DT_LC_MASK_OFF);
 }
 
 static void draw_label(cairo_t *cr,
@@ -946,7 +857,7 @@ static gboolean gain_graph_draw(GtkWidget *widget,
                                 dt_iop_module_t *self)
 {
   const dt_iop_contrastntexture_params_t *p = self->params;
-  const dt_iop_contrastntexture_gui_data_t *g = self->gui_data;
+  const dt_iop_contrastntexture_details_display_t display = self->request_operation_display - 1;
 
   const float max_image_size = gui_max_image_size(self);
 
@@ -980,7 +891,7 @@ static gboolean gain_graph_draw(GtkWidget *widget,
   }
 
   // Determine whether a single band is being previewed, which affects the y-axis range and the total gain calculation.
-  const gboolean band_preview = g->details_display != DT_LC_MASK_OFF && g->details_display != DT_LC_MASK_LAST;
+  const gboolean band_preview = display != DT_LC_MASK_OFF && display != DT_LC_MASK_LAST;
 
   // The band weights sum to 1 at every level, so the total gain is a weighted average of the band gains
   // and never leaves their range. The y-range can therefore be set up front. A previewed band is
@@ -1007,19 +918,8 @@ static gboolean gain_graph_draw(GtkWidget *widget,
   const int level_count = CLAMP((int)floorf(x_max - p->base_detail_level) + 1, 1, MAX_ITERATIONS);
   float total_gain_per_level[MAX_ITERATIONS];
   for(int pyramid_level = 0; pyramid_level < level_count; pyramid_level++)
-  {
-    float total_gain = 0.0f;
-    if(band_preview)
-      total_gain = band_weight(g->details_display, pyramid_level, max_pyramid_level);
-    else
-    {
-      for(int band = 0; band < DT_LC_MASK_LAST; band++)
-      {
-        total_gain += band_gains[band] * band_weight(band, pyramid_level, max_pyramid_level);
-      }
-    }
-    total_gain_per_level[pyramid_level] = total_gain;
-  }
+    total_gain_per_level[pyramid_level] = _level_gain(band_gains, band_preview ? display : DT_LC_MASK_OFF,
+                                                       pyramid_level, max_pyramid_level);
 
   cairo_translate(cr, margin_left, margin_top);
   set_color(cr, darktable.bauhaus->graph_bg);
@@ -1042,7 +942,7 @@ static gboolean gain_graph_draw(GtkWidget *widget,
   cairo_save(cr);
   cairo_rectangle(cr, 0, 0, width, height);
   cairo_clip(cr);
-  const gboolean lowpass_preview = g->details_display == DT_LC_MASK_LAST;
+  const gboolean lowpass_preview = display == DT_LC_MASK_LAST;
   const double dashes[] = { DT_PIXEL_APPLY_DPI(5), DT_PIXEL_APPLY_DPI(5) };
   cairo_set_dash(cr, dashes, 2, 0);
   set_color(cr, darktable.bauhaus->graph_overlay);
@@ -1127,15 +1027,12 @@ void gui_update(dt_iop_module_t *self)
   const float hard_max = fmaxf(max_pyramid_level_for(gui_max_image_size(self), 2.0f), hard_min);
   dt_bauhaus_slider_set_hard_max(g->base_detail_level, hard_max);
 
-  gui_changed(self, NULL, NULL);
+  _set_display(self, DT_LC_MASK_OFF);
 }
 
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_contrastntexture_gui_data_t *g = IOP_GUI_ALLOC(contrastntexture);
-  dt_iop_gui_enter_critical_section(self);
-  g->details_display = DT_LC_MASK_OFF;
-  dt_iop_gui_leave_critical_section(self);
 
   // Main container
   self->widget = dt_gui_vbox();

@@ -89,9 +89,8 @@ selected EV + black  -> offset and scale
 ```
 
 The raw histogram belongs to the image's piece. A percentile edit reuses
-it. The effective EV is also the preview observation. The GTK thread
-reads that value on preview completion, after checking image, settings
-and plan. The exposure kernels only transform pixels. The output format
+it. The effective EV is also the preview observation. The label and proxy
+read the accepted result for the matching image and settings. The exposure kernels only transform pixels. The output format
 propagates the maximum from the upstream descriptor. Tiling and device
 retry therefore cannot multiply the maximum repeatedly.
 
@@ -205,6 +204,20 @@ The [catalog test](../src/tests/unittests/catalog/test_catalog_watermark.c)
 changes metadata or removes a file between planning and processing.
 The current attempt retains its original input. The next plan sees the
 change.
+
+## Overlays and film simulation
+
+An overlay resolves its source image to one frame in a private develop
+context. Its dimensions and the composited input pixels enter the key.
+The frame remains available through retries. Reimporting a missing file
+can change its catalog id. Only GTK can relink the edit after the full
+view accepts the new result. The [overlay tests](../src/tests/unittests/catalog/test_catalog_overlay.c)
+cover replacement and cycles in saved histories.
+
+Spektrafilm resolves its simulation against the bound working profile
+and data pack. The preview publishes the resulting status independently
+of whether the operation ran. An unavailable pack leaves the image
+unchanged and a later request can try again.
 
 ## Conversion and retry
 
@@ -342,6 +355,12 @@ immutable allocation. Changing the image or disabling the producer
 clears its readout. A cursor sample uses the bound operation order and
 input region. See [preview data](GUI_Threading.md#the-framework-service-for-per-pixel-readouts).
 
+A button can request a single [measurement](GUI_Threading.md#one-shot-measurements)
+on an operation's input or unblended output. Its result can propose an
+edit. If applying that edit changes a later operation's input, its
+measurement waits for a new frame. The document only records accepted
+edits.
+
 Automatic levels can read a histogram while processing. The GUI reads
 its own completed copy. A module picker samples the input and output
 using the same selection and requested color space. GTK checks the
@@ -403,10 +422,10 @@ failure. CPU blending propagates failures through the same status as
 processing. Some shape callbacks still return the same result for an
 empty shape and a failed allocation.
 
-Some operations still consult live editor state or publish statistics
-through their GUI. Rejecting an attempt cannot roll back those writes.
-A frozen plan covers inputs captured during binding and resolution.
-It cannot make an undeclared dependency inside a callback repeatable.
+The legacy callbacks still receive a module pointer. They can reach
+global registries, logging and trouble reporting. The execution contract
+covers declared inputs and results. A rejected frame cannot retract a
+diagnostic already sent by a callback.
 
 Extending reuse to neighborhood operations requires explicit valid
 coverage after accounting for halos and border conditions.

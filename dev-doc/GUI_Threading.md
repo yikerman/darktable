@@ -14,55 +14,17 @@ See also:
 
 ## The Problem
 
-`process()` is not a GTK callback and has no guaranteed thread affinity. GTK is not thread-safe. You **cannot** call GTK functions directly from `process()`.
+A widget can change while several workers render an earlier edit. A
+worker can retry an operation, skip it on a cache hit or abandon the
+frame. Writing a widget's state from that operation would let execution
+order decide what the user sees.
 
-The same split applies to data: `gui_data` is not owned by the GTK thread alone. Three
-directions need care:
-
-- the pipe writing values for the GUI to display,
-- the GUI writing values the pipe will read,
-- and [multiple pipes using the same GUI instance](#whole-image-analysis-on-a-pipe).
-
-The rules, in short:
-
-- [Know which thread you are on](#which-thread-am-i-on). `commit_params()` and
-  `process()` are pipe callbacks, not GUI ones.
-- [Take the GUI critical section](#using-gui_data-from-commit_params) for every field
-  more than one thread touches — and only when a GUI exists.
-- [Hold it as long as the value must stay valid](#hold-the-lock-as-long-as-the-value-must-stay-valid) —
-  not just for the load.
-- Never call GTK from a pipe worker thread. Hand the update to the main loop
-  ([Pattern A](#pattern-a-critical-section--g_idle_add)), and
-  [cancel it before the module or the image goes away](#the-callback-must-not-outlive-the-module-or-the-image).
-- [Check whether the framework has already done it](#the-framework-service-for-per-pixel-readouts)
-  before hand-rolling buffer, hash and lock plumbing for a cursor readout.
-
-The sections, in order:
-
-**Where your code runs**
-- [Which Thread Am I On?](#which-thread-am-i-on)
-  - [Thread-Safe Redraw Helpers](#thread-safe-redraw-helpers)
-
-**Locking rules**
-- [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params)
-- [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback)
-- [Publishing `gui_data` Through a Proxy](#publishing-gui_data-through-a-proxy)
-- [Whole-image analysis on a pipe](#whole-image-analysis-on-a-pipe)
-- [The Lock Is Recursive](#the-lock-is-recursive)
-  - [`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock)
-- [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid)
-
-**What the framework already does**
-- [The Framework Service for Per-Pixel Readouts](#the-framework-service-for-per-pixel-readouts)
-
-**Sending updates to the GUI**
-- [Guards Before Sending GUI Updates](#guards-before-sending-gui-updates)
-- [Pattern A: Critical Section + `g_idle_add`](#pattern-a-critical-section--g_idle_add)
-- [Pattern B: Message Passing](#pattern-b-message-passing)
-- [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image)
-
-**Reference**
-- [Common Mistakes](#common-mistakes)
+- Build the piece from the [committed parameters](#using-gui_data-from-commit_params).
+- Return measurements with the [accepted frame](#the-framework-service-for-per-pixel-readouts).
+  Use a [one-shot request](#one-shot-measurements) for an action such as auto levels.
+- Let the GTK thread update widgets and publish any resulting edit.
+- For fields still shared at binding, take the [GUI lock last](#gui_lock-is-the-innermost-lock).
+  Release it before recording an edit, mapping a point or requesting a render.
 
 ## Which Thread Am I On?
 
@@ -121,12 +83,9 @@ void process(...)
 }
 ```
 
-A mutex of your own does not rescue that. Holding one across `_rebuild_cache()`
-serializes your pipe worker threads against each other, which is worth doing for the
-cache; the GTK main loop never takes that mutex and is not ordered by it, so the two
-widget calls are exactly as unsynchronized as they were. Only getting them onto the main
-loop fixes them — [Pattern A](#pattern-a-critical-section--g_idle_add), or one of the
-thread-safe redraw helpers below.
+A lock cannot give a worker GTK thread affinity or make a canceled
+render valid. Use an [accepted readout](#the-framework-service-for-per-pixel-readouts)
+and update the widget in the GTK callback.
 
 ### Thread-Safe Redraw Helpers
 
@@ -235,62 +194,21 @@ Treat that as the lifecycle, not as an invariant you can lean on.
 > here only so that "`gui_data != NULL` means the lock is ready" is read as what normally
 > happens rather than as something the framework promises.
 
-**`g` is the test that holds; `self->dev->gui_attached` is the in-tree idiom.** Write
-both, as the examples in this document do: it is what the tree writes, at about forty
-places under `src/iop`, and it records the intent. But read only `g` as a test.
-
-`gui_attached` adds nothing to `g` in current code. It is fixed while the `dt_develop_t`
-is being built and never toggled afterwards. Most non-GUI contexts pass FALSE straight
-to `dt_dev_init()` — export, thumbnailing, style application, mask objects. Exactly one
-passes TRUE and overwrites it: the throw-away develop context `dt_dev_image()` renders
-into, which clears the field before it loads a single module (`src/develop/develop.c`).
-`darktable.develop` is given TRUE before darktable decides whether to start a GUI at all
-(`src/common/darktable.c`) — so it is TRUE under `darktable-cli` too, and on its own it
-is not even a test for "a GUI exists".
-
-Dereferencing `self->dev` to reach it is safe here, because a module only ever reaches
-a pipe through the published document and so always has a `dev` by the time `commit_params()` or
-`process()` runs. That is not true everywhere — one instance in the tree has
-`gui_data` without a `dev`; see
-[Publishing `gui_data` Through a Proxy](#publishing-gui_data-through-a-proxy).
+Check the instance's `gui_data` before using the lock. The global
+develop context can have `gui_attached` set under `darktable-cli`.
+Conversely, the [startup instance](#publishing-gui_data-through-a-proxy)
+can have `gui_data` with no develop context.
 
 ## Writing `gui_data` from a Widget Callback
 
-This is allowed and common. The question is only whether you need the lock:
+A field owned by GTK, such as the currently dragged node or a gradient
+used only for drawing, needs no lock. A field also used by
+`commit_params()` needs the same lock on both sides. For example, the
+capture sharpening reset in [demosaic](../src/iop/demosaic.c) records a
+request under `gui_lock` and releases it before requesting a new bind.
 
-- **Field touched by the GTK thread only** — no lock. Mouse position, which node is
-  selected, a cached gradient used solely for drawing the widget.
-- **Field also read or written by `commit_params()` or `process()`** — take the lock.
-  Typically these are cached results and their validity flags.
-
-```c
-static void _slider_callback(GtkWidget *slider, dt_iop_module_t *self)
-{
-  dt_iop_mymodule_params_t *p = self->params;
-  dt_iop_mymodule_gui_data_t *g = self->gui_data;
-
-  p->xyz = dt_bauhaus_slider_get(slider);
-
-  // g->cached_xyz is also written by commit_params() on a pipe worker thread
-  dt_iop_gui_enter_critical_section(self);
-  if(g->cached_xyz != p->xyz) g->cache_valid = FALSE;
-  g->cached_xyz = p->xyz;
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-```
-
-If you are unsure whether a field crosses threads, search for every read and write of
-it and check which callback each one sits in, using the table above.
-
-**Asking for a reprocess is not synchronization.** A widget callback that writes a
-field and then calls `dt_dev_reprocess_center()`, `dt_dev_reprocess_all()` or
-`dt_dev_add_history_item()` still needs the lock. Those calls set `pipe->changed`,
-invalidate buffers and queue a redraw; none of them waits for a running pipe or issues
-a barrier, so a pipe already inside `process()` is not ordered against your write at
-all — it may see the old value, the new one, or change its mind mid-frame if the
-compiler re-loads the field.
+A reprocess request or history entry invalidates subsequent work.
+It cannot synchronize a write with a running worker.
 
 ## Publishing `gui_data` Through a Proxy
 
@@ -315,67 +233,16 @@ different:
   `gui_data` at all. Nothing is shared, so nothing needs locking, provided the accessor
   runs on the GTK thread, which owns `params`. The thread contract on
   `dt_dev_proxy_exposure_t` requires that of every caller (`src/develop/develop.h`).
-- **Deflicker mode** uses the raw histogram owned by the pipe piece.
-  Planning resolves the correction before looking up pixels. On
-  `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`, the GTK thread tries the preview
-  pipe's job and execution locks, checks completion, image and parameters,
-  and copies the scalar. It releases both locks before updating the label.
-  The label and proxy now read the same GTK-owned correction. A cache hit
-  can supply the correction without scheduling a worker-to-GTK idle callback.
+- **Deflicker mode** resolves a correction from a raw histogram before
+  pixel lookup. The label and proxy read the same accepted preview
+  value, which includes the image id and settings used to compute it.
 
-For other modules that share a scalar in `gui_data` with the worker, take
-the GUI lock around the read as well as the write.
-
-```c
-static float _mymodule_proxy_get_value(dt_iop_module_t *self)
-{
-  dt_iop_mymodule_gui_data_t *g = self->gui_data;
-  if(!g) return 0.0f;
-
-  dt_iop_gui_enter_critical_section(self);
-  const float v = g->computed_value;
-  dt_iop_gui_leave_critical_section(self);
-  return v;
-}
-```
-
-The example tests `g` and stops there, and stopping there is the point. A proxy accessor
-takes whatever instance its caller hands it, and `self->dev` is not guaranteed: on the
-throw-away instance darktable builds at startup so that widgets can register their
-accelerators, `gui_data` is allocated and `dev` is NULL (see
-[GUI.md](GUI.md#gui_init-overview)).
-
-Reordering the guard does **not** help, and it is worth being explicit about why,
-because the opposite is easy to assume. On that instance `gui_data` is allocated, so `g`
-is non-NULL: `if(!g || !self->dev->gui_attached)` gets straight past `!g` and
-dereferences the NULL `dev`, exactly as `if(self->dev->gui_attached && g)` would.
-Short-circuit evaluation only protects the operand it skips, and here it skips neither.
-What protects you is not reaching for `self->dev` at all — as the example above does —
-or testing it on its own if you need something from it:
-
-```c
-  if(!g || !self->dev) return 0.0f;
-```
-
-Inside `process()` and `commit_params()` none of this arises, for the reason given in
-[Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params): a module
-reaches a pipe through the published document, so it always has a `dev` there and either order
-is safe. That is why the `commit_params()` example earlier in this document can write
-`self->dev->gui_attached && g` without qualification.
-
-That startup instance is also why the `dev->proxy` function pointers outlive every live
-instance. It is torn down again straight away, and `exposure`'s `gui_cleanup()` clears
-`proxy.exposure.module`, but nothing clears the function pointers it registered
-(`src/iop/exposure.c`) — so a non-NULL accessor pointer does not mean there is an
-instance behind it. In tree the callers carry that check:
-`dt_dev_exposure_get_effective_exposure()` resolves a live, enabled instance itself and
-passes that one. `dt_dev_cat_is_active()`, the only caller of color calibration's
-`proxy.cat_is_active`, passes only the `channelmixerrgb` instances it finds in `dev->iop`
-(`src/develop/develop.c`).
-
-The producing side — usually `commit_params()` or `process()` — must take the same lock.
-Publishing a raw pointer into `gui_data` through a proxy is worse still: the reader then
-has no lock to take at all, and no way to know the GUI is being torn down.
+A proxy function can outlive its module. The [startup accelerator
+probe](GUI.md#gui_init-overview) calls `gui_init()` on a temporary
+instance with no `dev`. Its `gui_cleanup()` clears the module pointer
+but leaves the function pointers in the proxy. Resolve a live instance
+before calling the accessor, as `dt_dev_exposure_get_effective_exposure()`
+does in [develop.c](../src/develop/develop.c).
 
 ## Whole-image analysis on a pipe
 
@@ -507,175 +374,63 @@ releasing can pair a new size with an old allocation.
 
 ## The Framework Service for Per-Pixel Readouts
 
-The [preview data service](../src/develop/preview_data.h) hands an
-immutable value from a preview operation to GTK. Tone equalizer uses it
-for luminance, color equalizer for hue, saturation and brightness, and
-saturation curve for a one-dimensional distribution.
+Each module can publish a readout with the frame. Its origin determines
+when it is available and whether the operation has to run.
 
-1. Register a `dt_preview_data_t` with `dt_preview_data_alloc()` in
-   `gui_init()` and release it with `dt_preview_data_free()` in
-   `gui_cleanup()`. The optional `changed` callback runs on GTK when
-   a value arrives or is invalidated.
-2. Set `piece->provides_preview` in `init_pipe()`. On either backend,
-   transfer an aligned float buffer to `dt_preview_data_record()` when
-   `piece->plan.preview_data` is true. A failed render discards its data.
-   The worker must never reuse the transferred allocation as scratch.
-3. Read the accepted data on GTK. `dt_preview_data_position()` maps a
-   normalized canvas position to a pixel on the producer's input grid.
-   It can fail if the coordinates are outside the plane or a worker owns
-   the transforms. `dt_preview_data_get()` reads one component by index.
+| Value | Producer | Example |
+| --- | --- | --- |
+| Known when planning | Assign an owned `GBytes` to `piece->plan.info` in `resolve()` for the intended pipe | Deflicker correction, wavelet scales, film simulation status |
+| Preview input | Set `piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT` | Perspective correction |
+| Preview plane or histogram | Set `DT_DEV_READOUT_PREVIEW` and transfer an aligned float buffer with `dt_preview_data_record()` | Tone equalizer luminance, zone pairs |
+| Full view measurement | Set `DT_DEV_READOUT_FULL` and copy the value with `dt_dev_pixelpipe_record_result()` | Hot pixel count |
+| Measurement requiring the normal image | Set `DT_DEV_READOUT_FULL_IMAGE` and record as above | First-open clipping decision |
 
-The plane, its dimensions and its origin travel together. A callback
-waiting for new data should check `dt_preview_data_is_fresh()`.
-Invalidation releases GTK's reference. The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
-exercise cancellation, replacement, disabled producers and a transform
-after the producer.
+For computed readouts, check `piece->plan.readout` on both backends.
+A transferred buffer is immutable. A missing result on a cache hit
+requires execution from its producer. A planning result survives a
+retry without executing the kernel again.
+
+Register a [preview consumer](../src/develop/preview_data.h) with
+`dt_preview_data_alloc()` in `gui_init()` and release it with
+`dt_preview_data_free()` in `gui_cleanup()`. Its optional `changed`
+callback runs on GTK for a new value and on invalidation. Check
+`dt_preview_data_is_fresh()` when an action needs the latest preview.
+`dt_preview_data_position()` maps a normalized canvas position into
+the producer's input grid. It can fail when a worker owns the
+transforms or the point falls outside the plane.
+
+For the full view, call `dt_dev_pixelpipe_read_result()` from GTK.
+It copies the requested value while holding the publication lock.
+It fails if the result is absent, superseded or belongs to another image.
+
+## One-shot measurements
+
+Use `dt_preview_request_measurement()` when a button needs the input
+or unblended output of an operation. The request and current parameters
+are copied. Include all inputs such as the selected chart or initial
+cluster centers. Any pointers in these bytes must remain valid across
+asynchronous execution. The worker receives borrowed pixels and returns
+an owned `GBytes`. A null result indicates processing failure. A
+measurement can instead return an empty value to signal a valid frame
+with no usable answer, as color calibration does for an empty chart.
+
+The GTK callback receives the answer once, while the request, image
+and settings match. A new click supersedes the old one. Cancel with
+`dt_preview_cancel_measurement()` when a control outside the parameters
+changes the question. Applying an answer may invalidate the frame.
+Remaining requests then wait for the next preview.
+
+For whole-image and rectangular slider adjustments,
+`dt_preview_request_adjustment()` maps the selection and gives the
+worker a private copy of the parameters. Only a changed proposal
+records an edit. See [the preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
+for selection geometry, pre-blend output and cancellation.
 
 ## Guards Before Sending GUI Updates
 
-The guard block below belongs before you schedule a GUI update from `process()`. It has
-three lines, but only two of them are tests, and only the first is unconditional.
-
-```c
-dt_iop_mymodule_gui_data_t *g = self->gui_data;
-
-if(g != NULL                          // GUI exists (not export) — the test that holds
-   && self->dev->gui_attached         // the in-tree idiom, not a second test
-   && dt_pipe_is_full(piece->pipe))   // the pipe this value belongs to
-{
-  // Schedule GUI update...
-}
-```
-
-The pipe test is the one to think about rather than copy. `dt_pipe_is_full()` is right
-when the value only means something for the full-resolution render, and it keeps the two
-preview pipes from queueing an update apiece. When the value is produced elsewhere, test
-for that pipe instead. Where the result is available on a completed piece,
-the GUI can also pull it on the corresponding pipe-finished signal, as
-exposure does for deflicker.
-
-The middle line is the in-tree idiom, not a working guard — see
-[Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params).
-
-Reading `g` once is enough for the length of the run: on the four darkroom teardown
-paths the framework holds the screen-pipe mutexes across module GUI teardown, so a
-non-NULL `g` cannot be freed while your `process()` or `commit_params()` is executing.
-What the guard does not cover is work you hand to the main loop, and the scope of that
-teardown guarantee — both are in
-[The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image).
-
-## Pattern A: Critical Section + `g_idle_add`
-
-Store computed values in `gui_data` under mutex, then schedule a GTK-thread callback.
-This is the pattern to reach for first; Pattern B below is for the payload that cannot
-live in `gui_data`.
-
-`g` is `self->gui_data`, tested as in
-[Guards Before Sending GUI Updates](#guards-before-sending-gui-updates) — that guard
-block is required context for both patterns.
-
-```c
-// In process():
-if(g != NULL && self->dev->gui_attached      // see "Guards Before Sending GUI Updates"
-   && dt_pipe_is_full(piece->pipe))          // — and pick the pipe test to match
-{                                            //   where your value is produced
-  dt_iop_gui_enter_critical_section(self);
-  g->computed_exposure = exposure;
-  dt_iop_gui_leave_critical_section(self);
-  g_idle_add(_show_computed, self);
-}
-
-// Callback (GTK main thread):
-static gboolean _show_computed(gpointer user_data)
-{
-  dt_iop_module_t *self = user_data;
-  dt_iop_mymodule_gui_data_t *g = self->gui_data;
-  // fallback check only — see "The Callback Must Not Outlive the Module or the Image"
-  if(!g) return G_SOURCE_REMOVE;
-
-  dt_iop_gui_enter_critical_section(self);
-  float val = g->computed_exposure;
-  dt_iop_gui_leave_critical_section(self);
-
-  gchar *str = g_strdup_printf(_("%.2f EV"), val);
-  gtk_label_set_text(g->label, str);
-  g_free(str);
-
-  return G_SOURCE_REMOVE;  // Run once, then remove
-}
-
-// In gui_cleanup(): drop callbacks still queued for this module
-while(g_idle_remove_by_data(self)) ;
-// And in change_image(): an image switch keeps the base instance and its gui_data,
-// so a source queued for the old image would otherwise run against the new one
-```
-
-## Pattern B: Message Passing
-
-Allocate a message struct that the callback owns and frees. The payload never lives in
-`gui_data`, so no critical section is needed for it — but cancelling the callback is
-harder, and the bookkeeping that fixes it is more than the critical section this pattern
-set out to avoid. **Prefer Pattern A unless the payload genuinely cannot live in
-`gui_data`**; the reasoning is at the end of
-[The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image).
-
-The snippet below shows the dispatch and the callback only. It is **not** complete: the
-source-id bookkeeping that makes it cancellable is described in that section, and has to
-be added.
-
-```c
-typedef struct
-{
-  dt_iop_module_t *self;
-  float values[3];
-} mymodule_gui_msg_t;
-
-// Callback (GTK main thread):
-static gboolean _update_gui(gpointer data)
-{
-  mymodule_gui_msg_t *msg = data;
-  dt_iop_mymodule_gui_data_t *g = msg->self->gui_data;
-  // fallback check only — see "The Callback Must Not Outlive the Module or the Image"
-  if(!g)
-  {
-    g_free(msg);
-    return G_SOURCE_REMOVE;
-  }
-
-  memcpy(g->display_values, msg->values, sizeof(g->display_values));
-  gtk_widget_queue_draw(g->area);   // reach the widget through g, not through msg->self
-
-  g_free(msg);  // Callback owns the message
-  return G_SOURCE_REMOVE;
-}
-
-// At end of process():
-if(g != NULL && self->dev->gui_attached      // see "Guards Before Sending GUI Updates"
-   && dt_pipe_is_full(piece->pipe))
-{
-  mymodule_gui_msg_t *msg = g_malloc(sizeof(*msg));
-  msg->self = self;
-  memcpy(msg->values, local_values, sizeof(msg->values));
-  // keyed on msg, so it cannot be cancelled by data — see the next section
-  g_idle_add(_update_gui, msg);
-}
-```
-
-Two details in that callback are not decoration. The NULL check earns more here than it
-does in Pattern A: a source keyed on the message cannot be cancelled with
-`g_idle_remove_by_data()`, so until you add the source-id bookkeeping described in the
-next section it is the only thing standing between a deleted instance — the one teardown
-shape that keeps the module struct and frees only its GUI — and a NULL dereference. On
-the shapes that free the struct as well it is already too late, which is the whole of
-why it is a fallback check and not a guard.
-
-And every field the callback touches is reached through `g`, so that one check covers
-the whole body — including the widget. Taking the widget from `msg->self->widget`
-instead would leave a dereference the check does not guard:
-`dt_iop_gui_cleanup_module()` destroys that widget and sets the field to NULL, right
-beside where it frees `gui_data`, with the in-source note that it does so because
-asynchronous work can still be carrying the module (`src/develop/imageop.c`). Keep your
-widget pointers in `gui_data` and the guard stays honest.
+Use the frame services above for processing results. They handle
+superseded frames, device retries and signal ordering. A worker posting
+an idle callback has no way to know which frame GTK will accept.
 
 ## The Callback Must Not Outlive the Module or the Image
 
@@ -695,133 +450,12 @@ probe tears its throw-away instance down with no pipe lock held at all
 [GUI.md](GUI.md#gui_init-overview)). So take the mutexes as a constraint on what
 `gui_cleanup()` may do, never as a guarantee it can lean on.
 
-That closes the window against pipe worker threads. It does not close the one you open
-yourself by handing work to the main loop.
+The framework cancels one-shot measurements when tearing down the
+module GUI or switching images. It also invalidates registered preview
+values on an image switch. A base instance can survive the switch,
+so clear any other image-specific state in `change_image()`.
 
-`g_idle_add()` hands the main loop a raw `dt_iop_module_t *`. What teardown does to
-that pointer depends on the path, and there are three shapes:
-
-- **Leaving the darkroom** — for every module that has a GUI: `gui_cleanup()` runs,
-  `gui_lock` is destroyed, `gui_data` is freed, and then the module itself is freed.
-  (Hidden modules never get a GUI, so all three teardown shapes skip them.)
-- **Deleting an instance, or undo/redo of an add or delete** — the same GUI teardown
-  runs, but the module struct survives: it is parked in `dev->alliop` for pipes that
-  may still reference it, and freed when the darkroom is left or the image is switched.
-- **Switching image** — this one splits (`src/views/darkroom.c`). Each module's *base*
-  instance — the one with the lowest `multi_priority` — is **kept**: no `gui_cleanup()`,
-  `gui_lock` and `gui_data` stay alive, and the instance is re-used for the new image
-  after `dt_iop_reload_defaults()` and, if it implements one, `change_image()`. Its
-  extra instances are torn down like a darkroom exit — `gui_cleanup()`, then the struct
-  is freed — and the ones the new image's history needs are rebuilt with a fresh
-  `gui_init()`.
-
-In the first two shapes your source is still sitting in the main loop and fires against
-freed GUI state. In the third, for a base instance, nothing is freed and nothing
-cancels the source: it fires on a live module and writes a value computed from the
-*previous* image into the new image's widgets.
-
-The `if(!self->gui_data) return G_SOURCE_REMOVE;` at the top of both pattern callbacks
-does not cover all three; what it does on each is worked through
-[below](#what-the-gui_data-check-actually-does). Cancel the source instead.
-
-Cancel in `gui_cleanup()`. If the source data is `self`, that is one line:
-
-```c
-void gui_cleanup(dt_iop_module_t *self)
-{
-  ...
-  // g_idle_remove_by_data() drops one source per call, so drain
-  while(g_idle_remove_by_data(self)) ;
-}
-```
-
-`gui_cleanup()` is not the only cancellation point, because it does not run on every
-transition that invalidates your payload. A base instance survives an image switch, so
-a source queued while the old image was loaded fires against the new one. Drain in
-`change_image()` too — that is the callback the framework gives a retained instance for
-exactly this kind of reset, and it runs while the three screen-pipe mutexes are still
-held, so no pipe worker thread can queue a source behind the drain. The modules that
-implement `change_image()` use it to clear GUI state; they are listed in
-[IOP_Module_API.md](IOP_Module_API.md#change_image---reset-gui-state-for-the-new-image):
-
-```c
-void change_image(dt_iop_module_t *self)
-{
-  while(g_idle_remove_by_data(self)) ;
-  ...   // reset the rest of gui_data for the new image
-}
-```
-
-If the queued value can simply be recomputed, cancelling is the whole fix: the new
-image's first pipe run queues a fresh update.
-
-The loop is easy to drop, because a single call looks like it cancels. This would be
-wrong:
-
-```c
-void gui_cleanup(dt_iop_module_t *self)
-{
-  ...
-  g_idle_remove_by_data(self);   // removes ONE source, and returns whether it did
-}
-```
-
-`process()` can queue a source on every qualifying run, so several can be outstanding
-when the GUI is torn down, and one call is not guaranteed to remove them all.
-`src/bauhaus/bauhaus.c` drains in a `while` loop and is the model for that line.
-
-**Why the loop is not a detail.** Every one of these transitions holds the screen-pipe
-mutexes before it touches a module GUI, so nothing can queue a fresh source once
-`gui_cleanup()` — or `change_image()` — has started. Draining there is therefore
-sufficient, as long as it actually drains.
-
-If the source data is a heap message (Pattern B), `g_idle_remove_by_data()` cannot find
-it — the source is keyed on the message, not on the module. You then have to track the
-source ids yourself: keep the id in `gui_data`, and queue with `g_idle_add_full()`
-passing `g_free` as the `GDestroyNotify`. Drop the `g_free(msg)` from the callback if
-you do — the notification runs after a normal dispatch as well as on cancellation, so
-keeping both frees the message twice. A second update also has to supersede the first
-rather than overwrite its id unremoved. That bookkeeping is why Pattern B's opening
-preference for Pattern A applies.
-
-### What the `gui_data` Check Actually Does
-
-`dt_iop_gui_cleanup_module()` sets `module->gui_data` to NULL after freeing it, and
-teardown and idle dispatch both run on the GTK main thread, so they cannot interleave.
-That is enough to make `if(!self->gui_data) return G_SOURCE_REMOVE;` meaningful on one
-of the three shapes and not on the other two:
-
-- For a **deleted instance** it is a real guard. The module struct is still there,
-  parked in `dev->alliop`, and `gui_data` has been cleared, so the check sees NULL and
-  returns; without it the callback dereferences NULL and the process stops there.
-- On **darkroom exit**, and for an **extra instance on an image switch**, the struct
-  itself is freed right after its GUI, so reading `self->gui_data` *is* the
-  use-after-free. The check comes too late whatever it returns — and what it returns is
-  undefined: the freed bytes may still hold the NULL that cleanup wrote, or anything the
-  allocator has since put there.
-- For a **base instance on an image switch** the check is blind rather than late.
-  Nothing is freed, `gui_data` is still allocated, so the test passes and the callback
-  runs to completion against the wrong image.
-
-Where the check does work it has to come first, ahead of
-`dt_iop_gui_enter_critical_section()`, which would otherwise lock a destroyed mutex.
-Treat it as a fallback check, never as a substitute for cancelling: only the drain covers
-all three shapes.
-
-## Common Mistakes
-
-Each row is one WRONG line and the section that explains it.
-
-| Mistake | WRONG | Explained in |
-| --- | --- | --- |
-| GTK call from `process()`, directly or through a helper | `gtk_label_set_text(g->label, "value");` | [Which Thread Am I On?](#which-thread-am-i-on) |
-| Assuming `commit_params()` runs on the GTK thread | `void commit_params(...) { gtk_widget_queue_draw(g->area); }` | [Which Thread Am I On?](#which-thread-am-i-on) |
-| No critical section when the pipe writes `gui_data` — queueing the GUI read for later does not synchronize the write | `g->computed_value = result;` in `process()`, then `g_idle_add(_update_gui, self);` | [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params) |
-| Entering the critical section without checking that the GUI exists | `dt_iop_gui_enter_critical_section(self);` in `commit_params()`, unguarded | [Using `gui_data` from `commit_params()`](#using-gui_data-from-commit_params) |
-| No critical section in a widget callback either, when the pipe reads the field | `g->cache_valid = FALSE;` in a slider callback | [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback) |
-| Treating a reprocess request as a barrier | `dt_dev_reprocess_center(self->dev, self->iop_order);` after writing a shared field | [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback) |
-| Holding `gui_lock` across a call that takes `history_mutex` or a pipe's `busy_mutex` | `g->exposure = _value_at_cursor(self);` between enter and leave, where the helper backtransforms the cursor | [`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock) |
-| Locking the pointer load and not the pointee | `my_cache_t *c = g->cache;` under the lock, `use_cache(c);` after it | [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid) |
-| No pipe test at all, so every pipe queues its own update | `if(g != NULL) g_idle_add(...);` | [Guards Before Sending GUI Updates](#guards-before-sending-gui-updates) |
-| Forgetting to free the Pattern B message — or freeing it twice | `return G_SOURCE_REMOVE;` with no `g_free(data)`, or one alongside a `g_free` `GDestroyNotify` | [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image) |
-| Queued callback with no cancellation | `g_idle_add(_update_gui, self);` with no drain in `gui_cleanup()` or `change_image()` | [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image) |
+For GTK timers unrelated to rendering, retain the source id and remove
+the source before its owner goes away. Checking `self->gui_data` inside
+a delayed callback cannot establish the lifetime of `self` or the
+identity of the current image.

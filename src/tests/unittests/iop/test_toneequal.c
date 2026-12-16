@@ -75,24 +75,24 @@ static void test_luminance_outputs(void **state)
   const float in[8] DT_ALIGNED_ARRAY = { .125f, .25f, .125f, .75f, 1.f, .5f, 0.f, .5f };
   float plain[8] DT_ALIGNED_ARRAY, out[8] DT_ALIGNED_ARRAY;
   process(&module, &piece, in, plain, &roi, &roi);
-  assert_null(piece.preview);
+  assert_null(piece.readout);
 
   // the observed plane is the boosted value before display normalization
-  piece.plan.preview_data = TRUE;
+  piece.plan.readout = TRUE;
   process(&module, &piece, in, out, &roi, &roi);
   assert_memory_equal(plain, out, sizeof(out));
-  assert_non_null(piece.preview);
-  const float *const mask = g_bytes_get_data(piece.preview->pixels, NULL);
+  assert_non_null(piece.readout);
+  const float *const mask = g_bytes_get_data(piece.readout->value, NULL);
   assert_float_equal(mask[0], .5f, 0.f);
   assert_float_equal(mask[1], 2.f, 0.f);
-  g_clear_pointer(&piece.preview, dt_preview_plane_free);
+  g_clear_pointer(&piece.readout, dt_dev_readout_free);
 
   pipe.type = DT_DEV_PIXELPIPE_FULL;
   module.request_operation_display = FALSE;
-  piece.plan.preview_data = FALSE;
+  piece.plan.readout = FALSE;
   piece.plan.display = TRUE;
   process(&module, &piece, in, out, &roi, &roi);
-  assert_null(piece.preview);
+  assert_null(piece.readout);
   assert_int_equal(pipe.mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
   for(int c = 0; c < 3; c++)
   {

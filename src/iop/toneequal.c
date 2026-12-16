@@ -953,7 +953,7 @@ void process(dt_iop_module_t *self,
   else
     apply_toneequalizer(ivoid, luminance, ovoid, roi_in, roi_out, d);
 
-  if(piece->plan.preview_data)
+  if(piece->plan.readout)
     dt_preview_data_record(piece, luminance, width, height, 1);
   else
     dt_free_align(luminance);
@@ -1392,7 +1392,7 @@ int process_cl(dt_iop_module_t *self,
             CLARG(gauss_denom));
   }
 
-  if(err == CL_SUCCESS && piece->plan.preview_data)
+  if(err == CL_SUCCESS && piece->plan.readout)
   {
     float *const luminance = dt_alloc_align_float(num_elem);
     if(!luminance)
@@ -1894,7 +1894,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_toneequalizer_data_t);
-  piece->provides_preview = TRUE;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
 }
 
 

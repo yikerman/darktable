@@ -429,7 +429,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
     if(piece->iop_order >= order)
     {
       piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
-      g_clear_pointer(&piece->preview, dt_preview_plane_free);
+      g_clear_pointer(&piece->readout, dt_dev_readout_free);
     }
   }
   pipe->bcache_hash = DT_INVALID_HASH;

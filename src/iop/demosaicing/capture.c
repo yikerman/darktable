@@ -823,6 +823,7 @@ static inline float _capture_noise(const dt_image_t *img)
 
 static void _capture_sharpen(dt_iop_module_t *self,
                              dt_dev_pixelpipe_iop_t *const piece,
+                             const dt_capture_settings_t capture,
                              const float *const in,
                              float *out,
                              const int width,
@@ -838,14 +839,6 @@ static void _capture_sharpen(dt_iop_module_t *self,
   const size_t pixels = (size_t)width * height;
   const dt_iop_demosaic_data_t *d = piece->data;
   const dt_iop_demosaic_global_data_t *gd = self->global_data;
-
-  if(dt_pipe_is_thumb(pipe))
-  {
-    const gboolean hqthumb = _get_thumb_quality(pipe->final_width, pipe->final_height);
-    if(!hqthumb) return;
-  }
-
-  if(!d->cs_enabled && !show_variance_mask && !show_sigma_mask) return;
 
   const dt_iop_buffer_dsc_t *dsc = &piece->dsc_in;
   const gboolean wbon = dsc->temperature.enabled;
@@ -867,7 +860,7 @@ static void _capture_sharpen(dt_iop_module_t *self,
   _prepare_blend(in, out, filters, xtrans, blendmask, tmp1, icoeffs, width, height);
   _dilate_blend(blendmask, tmp2, width, height);
   // modify clipmask in tmp2 according to Y variance, also write L to luminance
-  _modify_blend(tmp2, tmp1, luminance, d->cs_thrs, width, height);
+  _modify_blend(tmp2, tmp1, luminance, capture.threshold, width, height);
 
   dt_gaussian_fast_blur(tmp2, blendmask, width, height, 2.0f, 0.0f, 1.0f, 1);
 
@@ -894,7 +887,7 @@ static void _capture_sharpen(dt_iop_module_t *self,
     goto finalize;
   }
 
-  gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
+  gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, capture.radius, d->cs_boost, d->cs_center);
   if(!gauss_idx) goto finalize;
 
   if(show_sigma_mask)
@@ -928,6 +921,7 @@ static void _capture_sharpen(dt_iop_module_t *self,
   finalize:
   if(error)
   {
+    piece->process_failed = TRUE;
     dt_print_pipe(DT_DEBUG_PIPE, "capture sharpen failed", pipe, self, DT_DEVICE_CPU, NULL, NULL,
       "unable to allocate memory");
     dt_control_log(_("capture sharpen failed: can't allocate buffer"));
@@ -942,13 +936,14 @@ static void _capture_sharpen(dt_iop_module_t *self,
 
 #if HAVE_OPENCL
 
-static float _capture_radius_cl(dt_iop_module_t *self,
+static int _capture_radius_cl(dt_iop_module_t *self,
                                 dt_dev_pixelpipe_iop_t *const piece,
                                 const cl_mem dev_in,
                                 const cl_mem dev_xtrans,
                                 const dt_iop_roi_t *const roi,
                                 const uint8_t (*const xtrans)[6],
-                                const uint32_t filters)
+                                const uint32_t filters,
+                                float *const radius)
 {
   const dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_demosaic_global_data_t *gd = self->global_data;
@@ -957,7 +952,10 @@ static float _capture_radius_cl(dt_iop_module_t *self,
 
   int dx, dy, owidth, oheight;
   if(!_auto_radius_area(img, roi, &dx, &dy, &owidth, &oheight))
-    return 0.5f;
+  {
+    *radius = 0.5f;
+    return CL_SUCCESS;
+  }
 
   dt_aligned_pixel_t coeff;
   _auto_radius_coeffs(&piece->dsc_in, coeff);
@@ -973,7 +971,6 @@ static float _capture_radius_cl(dt_iop_module_t *self,
 
   float *partial = NULL;
   cl_mem dev_partial = NULL;
-  float radius = 0.5f;
 
   dt_opencl_local_buffer_t locopt
     = (dt_opencl_local_buffer_t){ .xoffset = 0, .xfactor = 1, .yoffset = 0, .yfactor = 1,
@@ -1012,9 +1009,8 @@ static float _capture_radius_cl(dt_iop_module_t *self,
   for(int k = 0; k < groups; k++)
     maxRatio = MAX(maxRatio, partial[k]);
 
-  radius = sqrtf(1.0f / logf(maxRatio));
-  if(is_xtrans) radius += 0.2f;
-  radius = CLAMP(radius, 0.0f, 1.5f);
+  const float estimate = sqrtf(1.0f / logf(maxRatio)) + (is_xtrans ? 0.2f : 0.f);
+  *radius = CLAMP(estimate, 0.0f, 1.5f);
 
   finish:
 
@@ -1026,11 +1022,12 @@ static float _capture_radius_cl(dt_iop_module_t *self,
 
   dt_free_align(partial);
   dt_opencl_release_mem_object(dev_partial);
-  return radius;
+  return err;
 }
 
 static int _capture_sharpen_cl(dt_iop_module_t *self,
                                dt_dev_pixelpipe_iop_t *const piece,
+                               const dt_capture_settings_t capture,
                                const cl_mem dev_in,
                                cl_mem dev_out,
                                cl_mem dev_xtrans,
@@ -1051,14 +1048,6 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
 
   const dt_iop_demosaic_data_t *const d = piece->data;
   dt_iop_demosaic_global_data_t *const gd = self->global_data;
-
-  if(dt_pipe_is_thumb(pipe))
-  {
-    const gboolean hqthumb = _get_thumb_quality(pipe->final_width, pipe->final_height);
-    if(!hqthumb) return CL_SUCCESS;
-  }
-
-  if(!d->cs_enabled && !showmask) return CL_SUCCESS;
 
   const dt_iop_buffer_dsc_t *dsc = &piece->dsc_in;
   const gboolean wbon = dsc->temperature.enabled;
@@ -1091,7 +1080,7 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
           CLARG(blendmask), CLARG(tmp2), CLARG(width), CLARG(height));
   if(err != CL_SUCCESS) goto finish;
 
-  const float threshold = 0.6f * sqrf(d->cs_thrs);
+  const float threshold = 0.6f * sqrf(capture.threshold);
   const float offset = -2.5f + 100.0f * threshold;
   const float cv_min = expf((offset - logf(99.0f)) / 200.0f) - 1.0f;
   const float cv_min2 = cv_min > 0.0f ? cv_min * cv_min : -1.0f;
@@ -1114,7 +1103,7 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
     goto finish;
   }
 
-  unsigned char *f_gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
+  unsigned char *f_gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, capture.radius, d->cs_boost, d->cs_center);
   if(f_gauss_idx)
   {
     gcoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * (UCHAR_MAX+1) * CAPTURE_KERNEL_ALIGN, gd->gauss_coeffs);

@@ -30,6 +30,7 @@
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
+#include "develop/preview_data.h"
 #include "dtgtk/drawingarea.h"
 #include "dtgtk/gradientslider.h"
 #include "dtgtk/togglebutton.h"
@@ -54,10 +55,9 @@ typedef struct dt_iop_zonesystem_params_t
   float zone[MAX_ZONE_SYSTEM_SIZE + 1]; // $DEFAULT: -1.0
 } dt_iop_zonesystem_params_t;
 
-/** and pixelpipe data is just the same */
 typedef struct dt_iop_zonesystem_data_t
 {
-  dt_iop_zonesystem_params_t params;
+  int size;
   float rzscale;
   float zonemap_offset[MAX_ZONE_SYSTEM_SIZE];
   float zonemap_scale[MAX_ZONE_SYSTEM_SIZE];
@@ -71,9 +71,7 @@ typedef struct dt_iop_zonesystem_global_data_t
 
 typedef struct dt_iop_zonesystem_gui_data_t
 {
-  guchar *in_preview_buffer;
-  guchar *out_preview_buffer;
-  int preview_width, preview_height;
+  dt_preview_data_t pd;
   GtkWidget *preview;
   GtkWidget *zones;
   float press_x, press_y, mouse_x, mouse_y;
@@ -133,7 +131,7 @@ static inline int _zonesystem_size(const int size)
 }
 
 /* calculate a zonemap with scale values for each zone based on controlpoints from param */
-static inline void _iop_zonesystem_calculate_zonemap(dt_iop_zonesystem_params_t *p, float *zonemap)
+static inline void _iop_zonesystem_calculate_zonemap(const dt_iop_zonesystem_params_t *p, float *zonemap)
 {
   int steps = 0;
   int pk = 0;
@@ -160,100 +158,36 @@ static inline void _iop_zonesystem_calculate_zonemap(dt_iop_zonesystem_params_t 
   }
 }
 
-static void process_common_setup(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                                 const void *const ivoid, void *const ovoid, const dt_iop_roi_t *const roi_in,
-                                 const dt_iop_roi_t *const roi_out)
+static void _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *const in,
+                          const float *const out, const dt_iop_roi_t *roi)
 {
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  if(self->dev->gui_attached && dt_pipe_is_preview(piece->pipe))
+  const dt_iop_zonesystem_data_t *const d = piece->data;
+  const size_t count = (size_t)roi->width * roi->height;
+  const float max[] = { 100.f, 100.f }, min[] = { 0.f, 0.f };
+  const float sigma = 2.5f * (8.f * roi->scale / piece->iscale);
+  dt_gaussian_t *const gauss = dt_gaussian_init(roi->width, roi->height, 2, max, min, sigma,
+                                                 DT_IOP_GAUSSIAN_ZERO);
+  float *const zones = dt_alloc_align_float(2 * count);
+  if(!gauss || !zones)
   {
-    dt_iop_zonesystem_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    if(g->in_preview_buffer == NULL || g->out_preview_buffer == NULL || g->preview_width != width
-       || g->preview_height != height)
-    {
-      g_free(g->in_preview_buffer);
-      g_free(g->out_preview_buffer);
-      g->in_preview_buffer = g_malloc_n((size_t)width * height, sizeof(guchar));
-      g->out_preview_buffer = g_malloc_n((size_t)width * height, sizeof(guchar));
-      g->preview_width = width;
-      g->preview_height = height;
-    }
-    dt_iop_gui_leave_critical_section(self);
+    dt_gaussian_free(gauss);
+    dt_free_align(zones);
+    piece->process_failed = TRUE;
+    return;
   }
-}
 
-static void process_common_cleanup(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                                   const void *const ivoid, void *const ovoid,
-                                   const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_zonesystem_data_t *d = piece->data;
-  dt_iop_zonesystem_gui_data_t *g = self->gui_data;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const size_t ch = piece->colors;
-  const int size = d->params.size;
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) dt_iop_alpha_copy(ivoid, ovoid, width, height);
-
-  /* if gui and have buffer lets gaussblur and fill buffer with zone indexes */
-  if(self->dev->gui_attached
-     && dt_pipe_is_preview(piece->pipe)
-     && g && g->in_preview_buffer
-     && g->out_preview_buffer)
+  DT_OMP_FOR()
+  for(size_t k = 0; k < count; k++)
   {
-    float Lmax[] = { 100.0f };
-    float Lmin[] = { 0.0f };
-
-    /* setup gaussian kernel */
-    const int radius = 8;
-    const float sigma = 2.5 * (radius * roi_in->scale / piece->iscale);
-
-    dt_gaussian_t *gauss = dt_gaussian_init(width, height, 1, Lmax, Lmin, sigma, DT_IOP_GAUSSIAN_ZERO);
-
-    float *tmp = g_try_malloc_n((size_t)width * height, sizeof(float));
-
-    if(gauss && tmp)
-    {
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-        tmp[k] = ((float *)ivoid)[ch * k];
-
-      dt_gaussian_blur(gauss, tmp, tmp);
-
-      /* create zonemap preview for input */
-      dt_iop_gui_enter_critical_section(self);
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-      {
-        g->in_preview_buffer[k] = CLAMPS(tmp[k] * (size - 1) / 100.0f, 0, size - 2);
-      }
-      dt_iop_gui_leave_critical_section(self);
-
-
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-        tmp[k] = ((float *)ovoid)[ch * k];
-
-      dt_gaussian_blur(gauss, tmp, tmp);
-
-
-      /* create zonemap preview for output */
-      dt_iop_gui_enter_critical_section(self);
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-      {
-        g->out_preview_buffer[k] = CLAMPS(tmp[k] * (size - 1) / 100.0f, 0, size - 2);
-      }
-      dt_iop_gui_leave_critical_section(self);
-    }
-
-    g_free(tmp);
-    if(gauss) dt_gaussian_free(gauss);
+    zones[2*k] = in[4*k];
+    zones[2*k+1] = out[4*k];
   }
+  dt_gaussian_blur(gauss, zones, zones);
+  dt_gaussian_free(gauss);
+  DT_OMP_FOR()
+  for(size_t k = 0; k < 2 * count; k++)
+    zones[k] = floorf(CLAMPS(zones[k] * (d->size - 1) / 100.0f, 0, d->size - 2));
+  dt_preview_data_record(piece, zones, roi->width, roi->height, 2);
 }
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
@@ -264,9 +198,8 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     return;
 
   const dt_iop_zonesystem_data_t *const d = (const dt_iop_zonesystem_data_t *const)piece->data;
-  process_common_setup(self, piece, ivoid, ovoid, roi_in, roi_out);
 
-  const int size = d->params.size;
+  const int size = d->size;
 
   const float *const restrict in = (const float *const)ivoid;
   float *const restrict out = (float *const)ovoid;
@@ -284,7 +217,9 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
     }
   }
 
-  process_common_cleanup(self, piece, ivoid, ovoid, roi_in, roi_out);
+  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
+    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
+  if(piece->plan.readout) _record_zones(piece, in, out, roi_in);
 }
 
 #ifdef HAVE_OPENCL
@@ -300,23 +235,10 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   const int width = roi_in->width;
   const int height = roi_in->height;
 
-  /* calculate zonemap */
-  const int size = data->params.size;
-  float zonemap[MAX_ZONE_SYSTEM_SIZE] = { -1 };
-  float zonemap_offset[ROUNDUP(MAX_ZONE_SYSTEM_SIZE, 16)] = { -1 };
-  float zonemap_scale[ROUNDUP(MAX_ZONE_SYSTEM_SIZE, 16)] = { -1 };
-
-  _iop_zonesystem_calculate_zonemap(&(data->params), zonemap);
-
-  /* precompute scale and offset */
-  for(int k = 0; k < size - 1; k++) zonemap_scale[k] = (zonemap[k + 1] - zonemap[k]) * (size - 1);
-  for(int k = 0; k < size - 1; k++) zonemap_offset[k] = 100.0f * ((k + 1) * zonemap[k] - k * zonemap[k + 1]);
-
-  dev_zmo = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * ROUNDUP(MAX_ZONE_SYSTEM_SIZE, 16),
-                                                   zonemap_offset);
+  const int size = data->size;
+  dev_zmo = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->zonemap_offset), data->zonemap_offset);
   if(dev_zmo == NULL) goto error;
-  dev_zms = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * ROUNDUP(MAX_ZONE_SYSTEM_SIZE, 16),
-                                                   zonemap_scale);
+  dev_zms = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->zonemap_scale), data->zonemap_scale);
   if(dev_zms == NULL) goto error;
 
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_zonesystem, width, height,
@@ -351,19 +273,13 @@ void cleanup_global(dt_iop_module_so_t *self)
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_zonesystem_params_t *p = (dt_iop_zonesystem_params_t *)p1;
-
-  dt_iop_zonesystem_data_t *d = piece->data;
-
-  d->params = *p;
-  d->params.size = _zonesystem_size(p->size);
-  d->rzscale = (d->params.size - 1) / 100.0f;
-
-  /* calculate zonemap */
-  float zonemap[MAX_ZONE_SYSTEM_SIZE] = { -1 };
-  _iop_zonesystem_calculate_zonemap(&(d->params), zonemap);
-
-  const int size = d->params.size;
+  dt_iop_zonesystem_params_t p = *(const dt_iop_zonesystem_params_t *)p1;
+  dt_iop_zonesystem_data_t *const d = piece->data;
+  const int size = _zonesystem_size(p.size);
+  p.size = d->size = size;
+  d->rzscale = (size - 1) / 100.0f;
+  float zonemap[MAX_ZONE_SYSTEM_SIZE];
+  _iop_zonesystem_calculate_zonemap(&p, zonemap);
 
   // precompute scale and offset
   for(int k = 0; k < size - 1; k++) d->zonemap_scale[k] = (zonemap[k + 1] - zonemap[k]) * (size - 1);
@@ -374,6 +290,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_zonesystem_data_t));
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -391,8 +308,12 @@ void gui_update(dt_iop_module_t *self)
   gtk_widget_queue_draw(GTK_WIDGET(g->zones));
 }
 
-static void _iop_zonesystem_redraw_preview_callback(gpointer instance,
-                                                    dt_iop_module_t *self);
+static void _redraw_preview(dt_iop_module_t *self)
+{
+  dt_iop_zonesystem_gui_data_t *const g = self->gui_data;
+  gtk_widget_queue_draw(g->preview);
+}
+
 static gboolean dt_iop_zonesystem_preview_draw(GtkWidget *widget, cairo_t *crf,
                                                dt_iop_module_t *self);
 static gboolean dt_iop_zonesystem_bar_draw(GtkWidget *widget, cairo_t *crf,
@@ -435,10 +356,10 @@ static void size_allocate_callback(GtkWidget *widget, GtkAllocation *allocation,
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_zonesystem_gui_data_t *g = IOP_GUI_ALLOC(zonesystem);
-  g->in_preview_buffer = g->out_preview_buffer = NULL;
+  dt_preview_data_alloc(&g->pd, self);
+  g->pd.changed = _redraw_preview;
   g->is_dragging = FALSE;
   g->hilite_zone = FALSE;
-  g->preview_width = g->preview_height = 0;
   g->mouse_over_output_zones = FALSE;
 
   g->preview = dtgtk_drawing_area_new_with_height(0);
@@ -467,9 +388,6 @@ void gui_init(dt_iop_module_t *self)
 
   self->widget = dt_gui_vbox(g->preview, g->zones);
 
-  /* add signal handler for preview pipe finish to redraw the preview */
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _iop_zonesystem_redraw_preview_callback);
-
   g->image = NULL;
   g->image_buffer = NULL;
   g->image_width = 0;
@@ -479,8 +397,7 @@ void gui_init(dt_iop_module_t *self)
 void gui_cleanup(dt_iop_module_t *self)
 {
   dt_iop_zonesystem_gui_data_t *g = self->gui_data;
-  g_free(g->in_preview_buffer);
-  g_free(g->out_preview_buffer);
+  dt_preview_data_free(&g->pd);
   if(g->image) cairo_surface_destroy(g->image);
   free(g->image_buffer);
 }
@@ -729,26 +646,19 @@ static gboolean dt_iop_zonesystem_preview_draw(GtkWidget *widget, cairo_t *crf, 
   height -= 2 * inset;
   cairo_translate(cr, inset, inset);
 
-  dt_iop_gui_enter_critical_section(self);
-  if(g->in_preview_buffer && g->out_preview_buffer && self->enabled)
+  if(g->pd.buf && self->enabled)
   {
-    /* calculate the zonemap */
-    float zonemap[MAX_ZONE_SYSTEM_SIZE] = { -1 };
-    _iop_zonesystem_calculate_zonemap(p, zonemap);
-
-    /* let's generate a pixbuf from pixel zone buffer */
-    guchar *image = g_malloc_n((size_t)4 * g->preview_width * g->preview_height, sizeof(guchar));
-    guchar *buffer = g->mouse_over_output_zones ? g->out_preview_buffer : g->in_preview_buffer;
-    for(int k = 0; k < g->preview_width * g->preview_height; k++)
+    const int wd = g->pd.width, ht = g->pd.height;
+    guchar *const image = g_malloc_n((size_t)wd * ht, 4);
+    const float *const buffer = g->pd.buf + g->mouse_over_output_zones;
+    for(size_t k = 0; k < (size_t)wd * ht; k++)
     {
-      int zone = 255 * CLIP(((1.0 / (p->size - 1)) * buffer[k]));
-      image[4 * k + 2] = (g->hilite_zone && buffer[k] == g->zone_under_mouse) ? 255 : zone;
-      image[4 * k + 1] = (g->hilite_zone && buffer[k] == g->zone_under_mouse) ? 255 : zone;
-      image[4 * k + 0] = (g->hilite_zone && buffer[k] == g->zone_under_mouse) ? 0 : zone;
+      const int zone = 255 * CLIP(((1.0 / (p->size - 1)) * buffer[2*k]));
+      const gboolean highlight = g->hilite_zone && buffer[2*k] == g->zone_under_mouse;
+      image[4*k+2] = highlight ? 255 : zone;
+      image[4*k+1] = highlight ? 255 : zone;
+      image[4*k] = highlight ? 0 : zone;
     }
-    dt_iop_gui_leave_critical_section(self);
-
-    const int wd = g->preview_width, ht = g->preview_height;
     const float scale = fminf(width / (float)wd, height / (float)ht);
     const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, wd);
     cairo_surface_t *surface = cairo_image_surface_create_for_data(image, CAIRO_FORMAT_RGB24, wd, ht, stride);
@@ -771,7 +681,6 @@ static gboolean dt_iop_zonesystem_preview_draw(GtkWidget *widget, cairo_t *crf, 
   }
   else
   {
-    dt_iop_gui_leave_critical_section(self);
     // draw a big, subdued dt logo
     if(g->image)
     {
@@ -800,13 +709,6 @@ static gboolean dt_iop_zonesystem_preview_draw(GtkWidget *widget, cairo_t *crf, 
   cairo_surface_destroy(cst);
 
   return TRUE;
-}
-
-static void _iop_zonesystem_redraw_preview_callback(gpointer instance, dt_iop_module_t *self)
-{
-  dt_iop_zonesystem_gui_data_t *g = self->gui_data;
-
-  dt_control_queue_redraw_widget(g->preview);
 }
 
 // clang-format off

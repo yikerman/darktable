@@ -76,7 +76,7 @@ which leaves `g` non-NULL in exactly two places:
   instances, so `process()` and `commit_params()` see the same non-NULL `g` on all three.
 - **A throw-away instance built at startup** to register the module's shortcuts
   (`_init_module_so()` in `src/develop/imageop.c`). Its `dev` is NULL, so `g != NULL` does
-  not by itself mean "darkroom"; see [GUI_Threading.md](GUI_Threading.md#guards-before-sending-gui-updates).
+  not by itself mean "darkroom"; see [GUI_Threading.md](GUI_Threading.md#publishing-gui_data-through-a-proxy).
 
 Everywhere else `self->gui_data` is NULL: export, thumbnailing, style application,
 snapshots and the pinned second-window preview each build their own `dt_develop_t` with
@@ -311,7 +311,7 @@ void process(dt_iop_module_t *self,
 ```
 
 **Important:**
-- **Never use GTK API directly in `process()`** — see [GUI_Threading.md](GUI_Threading.md) for the correct approach
+- Publish [readouts and measurements](GUI_Threading.md#the-framework-service-for-per-pixel-readouts) with the frame. Keep GTK and live widget state out of `process()` and `process_cl()`.
 - **`commit_params()` has no thread affinity either** — `gui_data` it shares with widget callbacks needs the GUI critical section, and only when a GUI exists; see [`commit_params()`](#commit_params---transform-parameters-into-processing-data)
 - Use `piece->data` for parameters, not `self->params`
 - Use `DT_OMP_FOR()` for parallelization
