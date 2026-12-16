@@ -532,136 +532,44 @@ static void path_delete(dt_iop_liquify_params_t *p,
  *
  */
 
-typedef struct
+static void _distort_paths(dt_iop_liquify_params_t *p, const dt_dev_pixelpipe_t *pipe,
+                           const int order, const float scale, const gboolean overlay)
 {
-  dt_develop_t *develop;
-  dt_dev_pixelpipe_t *pipe;
-  float from_scale;
-  float to_scale;
-  int transf_direction;
-} distort_params_t;
-
-static void _distort_paths_locked(const dt_iop_module_t *self,
-                                  const distort_params_t *params,
-                                  const dt_iop_liquify_params_t *p)
-{
-  int len = 0;
-
-  // count nodes
-
+  float complex *points[5 * MAX_NODES];
+  int count = 0;
   for(int k = 0; k < MAX_NODES; k++)
   {
-    const dt_liquify_path_data_t *data = (dt_liquify_path_data_t *) &p->nodes[k];
-    if(data->header.type == DT_LIQUIFY_PATH_INVALIDATED)
-      break;
-
+    dt_liquify_path_data_t *const data = &p->nodes[k];
+    if(data->header.type == DT_LIQUIFY_PATH_INVALIDATED) break;
     switch(data->header.type)
     {
-    case DT_LIQUIFY_PATH_CURVE_TO_V1:
-      len += 2;
-      // fall thru
-    case DT_LIQUIFY_PATH_MOVE_TO_V1:
-    case DT_LIQUIFY_PATH_LINE_TO_V1:
-      len += 3;
-      break;
-    default:
-      break;
+      case DT_LIQUIFY_PATH_CURVE_TO_V1:
+        points[count++] = &data->node.ctrl1;
+        points[count++] = &data->node.ctrl2;
+        // fall through
+      case DT_LIQUIFY_PATH_MOVE_TO_V1:
+      case DT_LIQUIFY_PATH_LINE_TO_V1:
+        points[count++] = &data->warp.point;
+        points[count++] = &data->warp.strength;
+        points[count++] = &data->warp.radius;
+        break;
+      default:
+        break;
     }
   }
+  if(!count) return;
 
-  // create buffer with all points
-
-  float *buffer = malloc(sizeof(float) * 2 * len);
-  float *b = buffer;
-
-  for(int k = 0; k < MAX_NODES; k++)
+  float xy[2 * G_N_ELEMENTS(points)] DT_ALIGNED_ARRAY;
+  for(int k = 0; k < count; k++)
   {
-    const dt_liquify_path_data_t *data = (dt_liquify_path_data_t *) &p->nodes[k];
-    if(data->header.type == DT_LIQUIFY_PATH_INVALIDATED)
-      break;
-
-    switch(data->header.type)
-    {
-    case DT_LIQUIFY_PATH_CURVE_TO_V1:
-      *b++ = crealf(data->node.ctrl1) / params->from_scale;
-      *b++ = cimagf(data->node.ctrl1) / params->from_scale;
-      *b++ = crealf(data->node.ctrl2) / params->from_scale;
-      *b++ = cimagf(data->node.ctrl2) / params->from_scale;
-      // fall thru
-    case DT_LIQUIFY_PATH_MOVE_TO_V1:
-    case DT_LIQUIFY_PATH_LINE_TO_V1:
-      *b++ = crealf(data->warp.point) / params->from_scale;
-      *b++ = cimagf(data->warp.point) / params->from_scale;
-      *b++ = crealf(data->warp.strength) / params->from_scale;
-      *b++ = cimagf(data->warp.strength) / params->from_scale;
-      *b++ = crealf(data->warp.radius) / params->from_scale;
-      *b++ = cimagf(data->warp.radius) / params->from_scale;
-      break;
-    default:
-      break;
-    }
+    xy[2*k] = crealf(*points[k]) / pipe->iscale;
+    xy[2*k+1] = cimagf(*points[k]) / pipe->iscale;
   }
-
-  if(params->transf_direction == DT_DEV_TRANSFORM_DIR_ALL)
-  {
-    dt_dev_distort_transform_plus(params->develop, params->pipe, self->iop_order,
-                                    DT_DEV_TRANSFORM_DIR_BACK_EXCL, buffer, len);
-    dt_dev_distort_transform_plus(params->develop, params->pipe, self->iop_order,
-                                    DT_DEV_TRANSFORM_DIR_FORW_EXCL, buffer, len);
-  }
-  else
-    dt_dev_distort_transform_plus(params->develop, params->pipe, self->iop_order,
-                                    params->transf_direction, buffer, len);
-
-  // record back the transformed points
-
-  b = buffer;
-
-  for(int k = 0; k < MAX_NODES; k++)
-  {
-    dt_liquify_path_data_t *data = (dt_liquify_path_data_t *) &p->nodes[k];
-    if(data->header.type == DT_LIQUIFY_PATH_INVALIDATED)
-      break;
-
-    switch(data->header.type)
-    {
-       case DT_LIQUIFY_PATH_CURVE_TO_V1:
-         data->node.ctrl1 = (b[0] + b[1] * I) * params->to_scale;
-         b += 2;
-         data->node.ctrl2 = (b[0] + b[1] * I) * params->to_scale;
-         b += 2;
-         // fall thru
-       case DT_LIQUIFY_PATH_MOVE_TO_V1:
-       case DT_LIQUIFY_PATH_LINE_TO_V1:
-         data->warp.point = (b[0] + b[1] * I) * params->to_scale;
-         b += 2;
-         data->warp.strength = (b[0] + b[1] * I) * params->to_scale;
-         b += 2;
-         data->warp.radius = (b[0] + b[1] * I) * params->to_scale;
-         b += 2;
-         break;
-       default:
-         break;
-    }
-  }
-
-  free(buffer);
-}
-
-static void distort_paths_raw_to_piece(const dt_iop_module_t *self,
-                                       dt_dev_pixelpipe_t *pipe,
-                                       const float roi_in_scale,
-                                       dt_iop_liquify_params_t *p)
-{
-  const distort_params_t params = { self->dev,
-                                    pipe,
-                                    pipe->iscale,
-                                    roi_in_scale,
-                                    DT_DEV_TRANSFORM_DIR_BACK_EXCL };
-
-  dt_pthread_mutex_lock(&self->dev->history_mutex);
-  _distort_paths_locked(self, &params, p);
-  dt_pthread_mutex_unlock(&self->dev->history_mutex);
+  dt_dev_pixelpipe_transform(pipe, FALSE, order, DT_DEV_TRANSFORM_DIR_BACK_EXCL, xy, count);
+  if(overlay)
+    dt_dev_pixelpipe_transform(pipe, FALSE, order, DT_DEV_TRANSFORM_DIR_FORW_EXCL, xy, count);
+  for(int k = 0; k < count; k++)
+    *points[k] = (xy[2*k] + xy[2*k+1] * I) * scale;
 }
 
 // op-engine code
@@ -1175,8 +1083,7 @@ static float complex *create_global_distortion_map(const cairo_rectangle_int_t *
   return map;
 }
 
-static void _build_global_distortion_map(const dt_iop_module_t *self,
-                                         const dt_dev_pixelpipe_iop_t *piece,
+static void _build_global_distortion_map(const dt_dev_pixelpipe_iop_t *piece,
                                          const float scale,
                                          const dt_iop_roi_t *roi,
                                          cairo_rectangle_int_t *map_extent,
@@ -1187,7 +1094,7 @@ static void _build_global_distortion_map(const dt_iop_module_t *self,
   dt_iop_liquify_params_t copy_params;
   memcpy(&copy_params, piece->data, sizeof(dt_iop_liquify_params_t));
 
-  distort_paths_raw_to_piece(self, piece->pipe, scale, &copy_params);
+  _distort_paths(&copy_params, piece->pipe, piece->iop_order, scale, FALSE);
 
   GList *interpolated = interpolate_paths(&copy_params);
   GSList *interpolated_in_roi = _get_map_extent(roi, interpolated, map_extent);
@@ -1211,7 +1118,7 @@ void modify_roi_in(dt_iop_module_t *self,
   *roi_in = *roi_out;
 
   cairo_rectangle_int_t extent;
-  _build_global_distortion_map(self, piece, roi_in->scale,
+  _build_global_distortion_map(piece, roi_in->scale,
                                roi_out, &extent, FALSE, NULL);
   const cairo_rectangle_int_t pipe_rect =
     {
@@ -1285,7 +1192,7 @@ static gboolean _distort_xtransform(const dt_iop_module_t *self,
                             .height = extent.height };
 
     float complex *map = NULL;
-    _build_global_distortion_map(self, piece, scale, &roi_in,
+    _build_global_distortion_map(piece, scale, &roi_in,
                                  &extent, inverted, &map);
 
     if(map == NULL) return FALSE;
@@ -1371,7 +1278,7 @@ void distort_mask(dt_iop_module_t *self,
   // 2. build the distortion map
   cairo_rectangle_int_t map_extent;
   float complex *map = NULL;
-  _build_global_distortion_map(self, piece, roi_in->scale,
+  _build_global_distortion_map(piece, roi_in->scale,
                                roi_out, &map_extent, FALSE, &map);
   if(map == NULL)
     return;
@@ -1404,7 +1311,7 @@ void process(dt_iop_module_t *self,
   // 2. build the distortion map
   cairo_rectangle_int_t map_extent;
   float complex *map = NULL;
-  _build_global_distortion_map(self, piece, roi_in->scale,
+  _build_global_distortion_map(piece, roi_in->scale,
                                roi_out, &map_extent, FALSE, &map);
   if(map == NULL)
     return;
@@ -1568,7 +1475,7 @@ int process_cl(dt_iop_module_t *self,
   // 2. build the distortion map
   cairo_rectangle_int_t map_extent;
   float complex *map = NULL;
-  _build_global_distortion_map(self, piece, roi_in->scale,
+  _build_global_distortion_map(piece, roi_in->scale,
                                roi_out, &map_extent, FALSE, &map);
 
   if(map == NULL)
@@ -2716,7 +2623,6 @@ void gui_post_expose(dt_iop_module_t *self,
   if(!g)
     return;
 
-  const float iscale = develop->preview_pipe->iscale;
   const float scale = MAX(bb_width, bb_height);
   if(bb_width < 1.0 || bb_height < 1.0)
     return;
@@ -2732,11 +2638,9 @@ void gui_post_expose(dt_iop_module_t *self,
   // check whether we need to draw an overlay with the warps
   if(_layers_showing(g))
   {
-    // distort all points
-    const distort_params_t d_params = { develop, develop->preview_pipe,
-                                        iscale, 1.0 / scale,
-                                        DT_DEV_TRANSFORM_DIR_ALL };
-    _distort_paths_locked(self, &d_params, &copy_params);
+    dt_pthread_mutex_lock(&develop->history_mutex);
+    _distort_paths(&copy_params, develop->preview_pipe, self->iop_order, 1.0f / scale, TRUE);
+    dt_pthread_mutex_unlock(&develop->history_mutex);
 
     cairo_scale(cr, scale, scale);
 

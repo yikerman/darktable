@@ -86,14 +86,26 @@ typedef struct dt_iop_retouch_form_data_t
   int distort_mode; // module v1 => 1, otherwise 2. mode 1 as issues if there's distortion before this module
 } dt_iop_retouch_form_data_t;
 
+enum
+{
+  RT_DISPLAY_SCALE = 1 << 0,
+  RT_DISPLAY_MASK = 1 << 1,
+  RT_SUPPRESS = 1 << 2,
+  RT_AUTO_LEVELS = 1 << 3
+};
+
+typedef struct dt_iop_retouch_result_t
+{
+  int first_scale_visible;
+  int scales;
+  int auto_scale;
+  float levels[3];
+} dt_iop_retouch_result_t;
+
 typedef struct retouch_user_data_t
 {
-  dt_iop_module_t *self;
   dt_dev_pixelpipe_iop_t *piece;
   dt_iop_roi_t roi;
-  int display_scale;
-  gboolean mask_display;
-  gboolean suppress_mask;
 } retouch_user_data_t;
 
 typedef struct dt_iop_retouch_params_t
@@ -120,13 +132,7 @@ typedef struct dt_iop_retouch_params_t
 typedef struct dt_iop_retouch_gui_data_t
 {
   int copied_scale; // scale to be copied to another scale
-  gboolean mask_display; // should we expose masks?
-  gboolean suppress_mask;    // do not process masks
-  gboolean display_wavelet_scale; // display current wavelet scale
-  int displayed_wavelet_scale; // was display wavelet scale already used?
-  int preview_auto_levels;   // should we calculate levels automatically?
-  float preview_levels[3];   // values for the levels
-  int first_scale_visible;   // 1st scale visible at current zoom level
+  gboolean levels_initialized;
 
   GtkLabel *label_form;                                                   // display number of forms
   GtkLabel *label_form_selected;                                          // display number of forms selected
@@ -477,7 +483,7 @@ static void rt_show_hide_controls(const dt_iop_module_t *self)
       break;
   }
 
-  if(g->display_wavelet_scale)
+  if(self->request_operation_display & RT_DISPLAY_SCALE)
     gtk_widget_show(GTK_WIDGET(g->vbox_preview_scale));
   else
     gtk_widget_hide(GTK_WIDGET(g->vbox_preview_scale));
@@ -631,7 +637,7 @@ static gboolean rt_allow_create_form(const dt_iop_module_t *self)
 }
 
 static void rt_reset_form_creation(GtkWidget *widget,
-                                   const dt_iop_module_t *self)
+                                   dt_iop_module_t *self)
 {
   const dt_iop_retouch_gui_data_t *g = self->gui_data;
 
@@ -656,6 +662,7 @@ static void rt_reset_form_creation(GtkWidget *widget,
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_brush), FALSE);
 
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
+  dt_iop_request_operation_display(self, self->request_operation_display & ~(RT_DISPLAY_MASK | RT_SUPPRESS));
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), FALSE);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), FALSE);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->colorpicker), FALSE);
@@ -944,28 +951,8 @@ static int rt_masks_get_transform_to_destination(dt_iop_module_t *self,
   return res;
 }
 
-static void rt_clamp_minmax(float levels_old[3], float levels_new[3])
+static void _clamp_levels(float levels_new[3])
 {
-  // left or right has changed
-  if((levels_old[0] != levels_new[0]
-      || levels_old[2] != levels_new[2])
-     && levels_old[1] == levels_new[1])
-  {
-    // if old left and right are the same just use the new values
-    if(levels_old[2] != levels_old[0])
-    {
-      // set the new value but keep the middle proportional
-      const float left = MAX(levels_new[0], RETOUCH_PREVIEW_LVL_MIN);
-      const float right = MIN(levels_new[2], RETOUCH_PREVIEW_LVL_MAX);
-
-      const float percentage =
-        (levels_old[1] - levels_old[0]) / (levels_old[2] - levels_old[0]);
-      levels_new[1] = left + (right - left) * percentage;
-      levels_new[0] = left;
-      levels_new[2] = right;
-    }
-  }
-
   // if all zero make it gray
   if(levels_new[0] == 0.f && levels_new[1] == 0.f && levels_new[2] == 0.f)
   {
@@ -1152,6 +1139,24 @@ static void rt_update_wd_bar_labels(const dt_iop_retouch_params_t *p,
   gtk_label_set_text(g->lbl_merge_from_scale, text);
 }
 
+static gboolean _neutral_levels(const float levels[3])
+{
+  return levels[0] == RETOUCH_PREVIEW_LVL_MIN && levels[1] == 0.f
+    && levels[2] == RETOUCH_PREVIEW_LVL_MAX;
+}
+
+static void _request_scale(dt_iop_module_t *self, int display)
+{
+  const dt_iop_retouch_params_t *const p = self->params;
+  const dt_iop_retouch_gui_data_t *const g = self->gui_data;
+  // only a displayed detail layer can supply the initial preview levels
+  if(!(display & RT_DISPLAY_SCALE) || p->curr_scale <= 0 || p->curr_scale > p->num_scales)
+    display &= ~RT_AUTO_LEVELS;
+  else if(!g->levels_initialized && _neutral_levels(p->preview_levels))
+    display |= RT_AUTO_LEVELS;
+  dt_iop_request_operation_display(self, display);
+}
+
 static void rt_num_scales_update(const int _num_scales,
                                  dt_iop_module_t *self)
 {
@@ -1168,6 +1173,8 @@ static void rt_num_scales_update(const int _num_scales,
 
   if(p->num_scales < p->merge_from_scale)
     p->merge_from_scale = p->num_scales;
+
+  _request_scale(self, self->request_operation_display & ~RT_AUTO_LEVELS);
 
   rt_update_wd_bar_labels(p, g);
 
@@ -1190,22 +1197,7 @@ static void rt_curr_scale_update(const int _curr_scale, dt_iop_module_t *self)
 
   rt_show_forms_for_current_scale(self);
 
-  // compute auto levels only the first time display wavelet scale is used,
-  // only if levels values are the default
-  // and a detail scale is displayed
-  dt_iop_gui_enter_critical_section(self);
-  if(g->displayed_wavelet_scale == 0
-     && p->preview_levels[0] == RETOUCH_PREVIEW_LVL_MIN
-     && p->preview_levels[1] == 0.f
-     && p->preview_levels[2] == RETOUCH_PREVIEW_LVL_MAX
-     && g->preview_auto_levels == 0
-     && p->curr_scale > 0 && p->curr_scale <= p->num_scales)
-  {
-    g->preview_auto_levels = 1;
-    g->displayed_wavelet_scale = 1;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
+  _request_scale(self, self->request_operation_display & ~RT_AUTO_LEVELS);
   rt_update_wd_bar_labels(p, g);
 
   dt_dev_add_history_item(darktable.develop, self, TRUE);
@@ -1393,9 +1385,10 @@ static gboolean rt_wdbar_draw(GtkWidget *widget,
   GdkRGBA color;
 
   float middle;
-  const int first_scale_visible = (g->first_scale_visible > 0)
-    ? g->first_scale_visible
-    : RETOUCH_MAX_SCALES;
+  dt_iop_retouch_result_t result;
+  const int first_scale_visible =
+    dt_dev_pixelpipe_read_result(self, &result, sizeof(result)) && result.first_scale_visible > 0
+      ? result.first_scale_visible : RETOUCH_MAX_SCALES + 1;
 
   GtkAllocation allocation;
   gtk_widget_get_allocation(widget, &allocation);
@@ -1567,6 +1560,7 @@ static void rt_gslider_changed(GtkDarktableGradientSlider *gslider,
   if(DT_IN_GUI_UPDATE())
     return;
 
+  dt_iop_request_operation_display(self, self->request_operation_display & ~RT_AUTO_LEVELS);
   dtgtk_gradient_slider_multivalue_get_values(gslider, dlevels);
 
   for(int i = 0; i < 3; i++)
@@ -1650,97 +1644,74 @@ static void rt_copypaste_scale_callback(GtkGestureSingle *gesture,
   if(scale_copied) dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-static void rt_display_wavelet_scale_callback(GtkGestureSingle *gesture,
-                                              int n_press,
-                                              double x,
-                                              double y,
-                                              dt_iop_module_t *self)
+static void _display_callback(GtkGestureSingle *gesture,
+                              int n_press,
+                              double x,
+                              double y,
+                              dt_iop_module_t *self)
 {
-  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
-
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-
-  dt_iop_retouch_params_t *p = self->params;
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-
-  // if blend module is displaying mask do not display wavelet scales
-  if((self->request_mask_display != DT_DEV_PIXELPIPE_DISPLAY_NONE)
-     && !g->mask_display)
+  DT_GUARD_GUI_UPDATE();
+  const dt_iop_retouch_gui_data_t *const g = self->gui_data;
+  GtkWidget *const widget = dt_gui_get_widget(gesture);
+  const int flag = widget == g->bt_display_wavelet_scale ? RT_DISPLAY_SCALE
+                 : widget == g->bt_showmask ? RT_DISPLAY_MASK : RT_SUPPRESS;
+  const int display = self->request_operation_display ^ flag;
+  if(self->request_mask_display && flag != RT_SUPPRESS && (display & flag)
+     && !(self->request_operation_display & RT_DISPLAY_MASK))
   {
-    dt_control_log(_("cannot display scales when the blending mask is displayed"));
-
-    DT_ENTER_GUI_UPDATE();
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), FALSE);
-    DT_LEAVE_GUI_UPDATE();
+    dt_control_log("%s", flag == RT_DISPLAY_SCALE
+      ? _("cannot display scales when the blending mask is displayed")
+      : _("cannot display masks when the blending mask is displayed"));
     return;
   }
 
-  if(self->off)
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
+  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
   dt_iop_request_focus(self);
-
-  g->display_wavelet_scale = !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
-
-  rt_show_hide_controls(self);
-
-  // compute auto levels only the first time display wavelet scale is used,
-  // only if levels values are the default
-  // and a detail scale is displayed
-  dt_iop_gui_enter_critical_section(self);
-  if(g->displayed_wavelet_scale == 0
-     && p->preview_levels[0] == RETOUCH_PREVIEW_LVL_MIN
-     && p->preview_levels[1] == 0.f
-     && p->preview_levels[2] == RETOUCH_PREVIEW_LVL_MAX
-     && g->preview_auto_levels == 0
-     && p->curr_scale > 0 && p->curr_scale <= p->num_scales)
+  if(flag == RT_DISPLAY_SCALE)
   {
-    g->preview_auto_levels = 1;
-    g->displayed_wavelet_scale = 1;
+    _request_scale(self, display);
+    rt_show_hide_controls(self);
   }
-  dt_iop_gui_leave_critical_section(self);
+  else
+    dt_iop_request_operation_display(self, display);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), (display & flag) != 0);
+}
 
-  dt_dev_reprocess_center(self->dev, self->iop_order);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), g->display_wavelet_scale);
+static void _update_levels_slider(dt_iop_module_t *self)
+{
+  const dt_iop_retouch_params_t *const p = self->params;
+  dt_iop_retouch_gui_data_t *const g = self->gui_data;
+  double levels[3] = { p->preview_levels[0], p->preview_levels[1], p->preview_levels[2] };
+  dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, levels);
 }
 
 static void rt_develop_ui_pipe_finished_callback(gpointer instance,
                                                  dt_iop_module_t *self)
 {
-  dt_iop_retouch_params_t *p = self->params;
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-
-  // FIXME: this doesn't seems the right place to update params and GUI ...
-  // update auto levels
-  dt_iop_gui_enter_critical_section(self);
-  if(g->preview_auto_levels == 2)
+  dt_iop_retouch_gui_data_t *const g = self->gui_data;
+  dt_iop_retouch_params_t *const p = self->params;
+  dt_iop_retouch_result_t result;
+  const int display = self->request_operation_display;
+  if(self->enabled && dt_dev_pixelpipe_read_result(self, &result, sizeof(result)))
   {
-    g->preview_auto_levels = -1;
+    if(dt_iop_has_focus(self) && p->num_scales > result.scales)
+      dt_control_log(_("max scale is %i for this image size"), result.scales);
 
-    dt_iop_gui_leave_critical_section(self);
-
-    for(int i = 0; i < 3; i++)
-      p->preview_levels[i] = g->preview_levels[i];
-
-    dt_dev_add_history_item(darktable.develop, self, TRUE);
-
-    dt_iop_gui_enter_critical_section(self);
-
-    // update the gradient slider
-    double dlevels[3];
-    for(int i = 0; i < 3; i++)
-      dlevels[i] = p->preview_levels[i];
-
-    DT_ENTER_GUI_UPDATE();
-    dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, dlevels);
-    DT_LEAVE_GUI_UPDATE();
-
-    g->preview_auto_levels = 0;
+    if(display & RT_AUTO_LEVELS)
+    {
+      dt_iop_request_operation_display(self, display & ~RT_AUTO_LEVELS);
+      if(result.auto_scale > 0 && result.auto_scale == p->curr_scale)
+      {
+        g->levels_initialized = TRUE;
+        memcpy(p->preview_levels, result.levels, sizeof(p->preview_levels));
+        DT_ENTER_GUI_UPDATE();
+        _update_levels_slider(self);
+        DT_LEAVE_GUI_UPDATE();
+        dt_dev_add_history_item(self->dev, self, TRUE);
+      }
+    }
   }
-  dt_iop_gui_leave_critical_section(self);
-
-  // just in case zoom level has changed
-  gtk_widget_queue_draw(GTK_WIDGET(g->wd_bar));
+  gtk_widget_queue_draw(g->wd_bar);
 }
 
 static void rt_auto_levels_callback(GtkGestureSingle *gesture,
@@ -1749,21 +1720,10 @@ static void rt_auto_levels_callback(GtkGestureSingle *gesture,
                                     double y,
                                     dt_iop_module_t *self)
 {
-  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
-
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-
-  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
+  DT_GUARD_GUI_UPDATE();
+  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), TRUE);
   dt_iop_request_focus(self);
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->preview_auto_levels == 0)
-  {
-    g->preview_auto_levels = 1;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_iop_refresh_center(self);
+  _request_scale(self, self->request_operation_display | RT_AUTO_LEVELS);
 }
 
 static void rt_mask_opacity_callback(GtkWidget *slider,
@@ -2035,60 +1995,6 @@ static void rt_select_algorithm_callback(GtkGestureSingle *gesture,
   }
 }
 
-static void rt_showmask_callback(GtkGestureSingle *gesture,
-                                 int n_press,
-                                 double x,
-                                 double y,
-                                 dt_iop_module_t *self)
-{
-  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
-
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-
-  // if blend module is displaying mask do not display it here
-  if((self->request_mask_display != DT_DEV_PIXELPIPE_DISPLAY_NONE)
-     && !g->mask_display)
-  {
-    dt_control_log(_("cannot display masks when the blending mask is displayed"));
-
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), FALSE);
-    return;
-  }
-
-  g->mask_display = !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
-
-  if(self->off)
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
-  dt_iop_request_focus(self);
-
-  dt_iop_refresh_center(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), g->mask_display);
-}
-
-static void rt_suppress_callback(GtkGestureSingle *gesture,
-                                 int n_press,
-                                 double x,
-                                 double y,
-                                 dt_iop_module_t *self)
-{
-  if(dt_atomic_get_int(&darktable.gui->reset) != 0) return;
-
-  GtkWidget *widget = dt_gui_get_widget(gesture);
-
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-  g->suppress_mask = !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(widget));
-
-  if(self->off) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(self->off), 1);
-  dt_iop_request_focus(self);
-
-  dt_iop_refresh_center(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(widget), g->suppress_mask);
-}
-
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
   dt_iop_retouch_params_t *p = self->params;
@@ -2128,9 +2034,7 @@ void masks_selection_changed(dt_iop_module_t *self, const int form_selected_id)
   dt_iop_retouch_gui_data_t *g = self->gui_data;
   if(!g) return;
 
-  dt_iop_gui_enter_critical_section(self);
   rt_shape_selection_changed(self);
-  dt_iop_gui_leave_critical_section(self);
 }
 
 void init(dt_iop_module_t *self)
@@ -2193,6 +2097,7 @@ void cleanup_global(dt_iop_module_so_t *self)
 
 void gui_focus(dt_iop_module_t *self, const gboolean in)
 {
+  if(!in) dt_iop_request_operation_display(self, self->request_operation_display & ~RT_AUTO_LEVELS);
   if(self->enabled
      && !darktable.develop->full.pipe->loading)
   {
@@ -2238,12 +2143,6 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
 
       dt_masks_set_edit_mode(self, DT_MASKS_EDIT_OFF);
     }
-
-    // if we are switching between display modes we have to reprocess the main image
-    if(g->display_wavelet_scale
-       || g->mask_display
-       || g->suppress_mask)
-      dt_iop_refresh_center(self);
   }
 }
 
@@ -2253,7 +2152,7 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_retouch_params_t *p = self->params;
+  const dt_iop_retouch_data_t *const p = piece->data;
   const float require = 2.0f;
   const float require_cl = 1.0f  // in_retouch
      + ((p->num_scales > 0) ? 4.0f : 2.0f); // dwt_wavelet_decompose_cl
@@ -2278,6 +2177,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = malloc(sizeof(dt_iop_retouch_data_t));
+  piece->readout_source = DT_DEV_READOUT_FULL;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -2345,8 +2245,9 @@ void gui_update(dt_iop_module_t *self)
                                rt_shape_is_being_added(self, DT_MASKS_BRUSH));
 
   // update masks related buttons
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), g->mask_display);
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), g->suppress_mask);
+  const int display = self->request_operation_display;
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_showmask), (display & RT_DISPLAY_MASK) != 0);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_suppress), (display & RT_SUPPRESS) != 0);
 
   // update the rest of the fields
   gtk_widget_queue_draw(GTK_WIDGET(g->wd_bar));
@@ -2359,7 +2260,7 @@ void gui_update(dt_iop_module_t *self)
   rt_display_selected_fill_color(g, p);
 
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_display_wavelet_scale),
-                               g->display_wavelet_scale);
+                               (display & RT_DISPLAY_SCALE) != 0);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_copy_scale),
                                g->copied_scale >= 0);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_paste_scale),
@@ -2387,11 +2288,7 @@ void gui_update(dt_iop_module_t *self)
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->bt_edit_masks), FALSE);
   }
 
-  // update the gradient slider
-  double dlevels[3];
-  for(int i = 0; i < 3; i++)
-    dlevels[i] = p->preview_levels[i];
-  dtgtk_gradient_slider_multivalue_set_values(g->preview_levels_gslider, dlevels);
+  _update_levels_slider(self);
 }
 
 void change_image(dt_iop_module_t *self)
@@ -2400,17 +2297,8 @@ void change_image(dt_iop_module_t *self)
   if(g)
   {
     g->copied_scale = -1;
-    g->mask_display = FALSE;
-    g->suppress_mask = FALSE;
-    g->display_wavelet_scale = FALSE;
-    g->displayed_wavelet_scale = 0;
-    g->first_scale_visible = RETOUCH_MAX_SCALES + 1;
-
-    g->preview_auto_levels = 0;
-    g->preview_levels[0] = RETOUCH_PREVIEW_LVL_MIN;
-    g->preview_levels[1] = 0.f;
-    g->preview_levels[2] = RETOUCH_PREVIEW_LVL_MAX;
-
+    dt_iop_request_operation_display(self, 0);
+    g->levels_initialized = FALSE;
     g->is_dragging = 0;
     g->wdbar_mouse_x = g->wdbar_mouse_y = -1;
     g->curr_scale = -1;
@@ -2545,13 +2433,13 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *scale_end = dt_gui_hbox();
   g->bt_showmask = dt_iop_togglebutton_new
     (self, N_("editing"), N_("display masks"), NULL,
-     G_CALLBACK(rt_showmask_callback), TRUE, 0, 0,
+     G_CALLBACK(_display_callback), TRUE, 0, 0,
      dtgtk_cairo_paint_showmask, scale_end);
   dt_gui_add_class(g->bt_showmask, "dt_transparent_background");
 
   g->bt_suppress = dt_iop_togglebutton_new
     (self, N_("editing"), N_("temporarily switch off shapes"), NULL,
-     G_CALLBACK(rt_suppress_callback), TRUE, 0, 0,
+     G_CALLBACK(_display_callback), TRUE, 0, 0,
      dtgtk_cairo_paint_eye_toggle, scale_end);
   dt_gui_add_class(g->bt_suppress, "dt_transparent_background");
 
@@ -2571,7 +2459,7 @@ void gui_init(dt_iop_module_t *self)
   GtkWidget *scale_start = dt_gui_hbox();
   g->bt_display_wavelet_scale = dt_iop_togglebutton_new
     (self, N_("editing"), N_("display wavelet scale"), NULL,
-     G_CALLBACK(rt_display_wavelet_scale_callback), TRUE, 0, 0,
+     G_CALLBACK(_display_callback), TRUE, 0, 0,
      dtgtk_cairo_paint_display_wavelet_scale, scale_start);
   dt_gui_add_class(g->bt_display_wavelet_scale, "dt_transparent_background");
 
@@ -2687,12 +2575,12 @@ void gui_init(dt_iop_module_t *self)
      dt_ui_section_label_new(C_("section", "shapes")),
      hbox_shape_sel, g->vbox_blur, g->vbox_fill, g->sl_mask_opacity);
 
-  /* add signal handler for preview pipe finish to redraw the preview */
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, rt_develop_ui_pipe_finished_callback);
 }
 
 void gui_reset(dt_iop_module_t *self)
 {
+  dt_iop_request_operation_display(self, self->request_operation_display & ~RT_AUTO_LEVELS);
   // hide the previous masks
   dt_masks_reset_form_gui();
   // set the algo to the default one
@@ -3091,24 +2979,17 @@ static void image_lab2rgb(float *img_src,
   }
 }
 
-static void rt_process_stats(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             float *const img_src,
-                             const int width,
-                             const int height,
-                             const int ch,
-                             float levels[3])
+static void _measure_levels(const dt_dev_pixelpipe_iop_t *piece, const float *img_src,
+                            const size_t npixels, float levels[3])
 {
-  const size_t size = (size_t)width * height * ch;
   float l_max = -FLT_MAX;
   float l_min = FLT_MAX;
   float l_sum = 0.f;
-  int count = 0;
   const dt_iop_order_iccprofile_info_t *const work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
 
-  DT_OMP_FOR(reduction(+ : count, l_sum) reduction(max : l_max) reduction(min : l_min))
-  for(int i = 0; i < size; i += ch)
+  DT_OMP_FOR(reduction(+ : l_sum) reduction(max : l_max) reduction(min : l_min))
+  for(size_t i = 0; i < 4 * npixels; i += 4)
   {
     dt_aligned_pixel_t Lab = { 0 };
 
@@ -3128,32 +3009,43 @@ static void rt_process_stats(dt_iop_module_t *self,
     l_max = MAX(l_max, Lab[0]);
     l_min = MIN(l_min, Lab[0]);
     l_sum += Lab[0];
-    count++;
   }
 
   levels[0] = l_min / 100.f;
   levels[2] = l_max / 100.f;
-  levels[1] = (l_sum / (float)count) / 100.f;
+  levels[1] = (l_sum / (float)npixels) / 100.f;
+  _clamp_levels(levels);
 }
 
-static void rt_adjust_levels(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             float *img_src,
-                             const int width,
-                             const int height,
-                             const int ch,
-                             const float levels[3])
+static gboolean _needs_levels(const dt_dev_pixelpipe_iop_t *piece, dt_iop_retouch_result_t *result,
+                              const int layer, const int scales)
 {
-  const int size = width * height * ch;
+  result->scales = scales;
+  if(layer <= 0 || layer > scales) return FALSE;
+  const dt_iop_retouch_data_t *const p = piece->data;
+  // a small image may clamp the requested detail layer to a different one
+  if((piece->plan.display & RT_AUTO_LEVELS) && layer == p->curr_scale)
+    result->auto_scale = layer;
+  return result->auto_scale || !_neutral_levels(p->preview_levels);
+}
+
+static void _preview_levels(const dt_dev_pixelpipe_iop_t *piece, float *img_src,
+                            const size_t npixels, dt_iop_retouch_result_t *result)
+{
+  const dt_iop_retouch_data_t *const p = piece->data;
+  const float *levels = p->preview_levels;
+  if(result->auto_scale)
+  {
+    _measure_levels(piece, img_src, npixels, result->levels);
+    levels = result->levels;
+  }
+  if(_neutral_levels(levels)) return;
+
   const dt_iop_order_iccprofile_info_t *const work_profile =
     dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
   const float left = levels[0];
   const float middle = levels[1];
   const float right = levels[2];
-
-  if(left == RETOUCH_PREVIEW_LVL_MIN && middle == 0.f
-     && right == RETOUCH_PREVIEW_LVL_MAX) return;
 
   const float delta = (right - left) / 2.0f;
   const float mid = left + delta;
@@ -3161,8 +3053,9 @@ static void rt_adjust_levels(dt_iop_module_t *self,
   const float in_inv_gamma = powf(10, tmp);
 
   DT_OMP_FOR()
-  for(int i = 0; i < size; i += ch)
+  for(size_t i = 0; i < 4 * npixels; i += 4)
   {
+    const float alpha = img_src[i+3];
     if(work_profile)
     {
       dt_ioppr_rgb_matrix_to_lab(img_src + i, img_src + i,
@@ -3180,20 +3073,8 @@ static void rt_adjust_levels(dt_iop_module_t *self,
       dt_XYZ_to_Lab(XYZ, img_src + i);
     }
 
-    for(int c = 0; c < 1; c++)
-    {
-      const float L_in = img_src[i + c] / 100.0f;
-
-      if(L_in <= left)
-      {
-        img_src[i + c] = 0.f;
-      }
-      else
-      {
-        const float percentage = (L_in - left) / (right - left);
-        img_src[i + c] = 100.0f * powf(percentage, in_inv_gamma);
-      }
-    }
+    const float L = img_src[i] / 100.f;
+    img_src[i] = L <= left ? 0.f : 100.f * powf((L - left) / (right - left), in_inv_gamma);
 
     if(work_profile)
     {
@@ -3202,7 +3083,7 @@ static void rt_adjust_levels(dt_iop_module_t *self,
                                  work_profile->lut_out,
                                  work_profile->unbounded_coeffs_out,
                                  work_profile->lutsize,
-                                 work_profile->nonlinearlut);;
+                                 work_profile->nonlinearlut);
     }
     else
     {
@@ -3211,6 +3092,7 @@ static void rt_adjust_levels(dt_iop_module_t *self,
       dt_Lab_to_XYZ(img_src + i, XYZ);
       dt_XYZ_to_linearRGB(XYZ, img_src + i);
     }
+    img_src[i+3] = alpha;
   }
 }
 
@@ -3691,12 +3573,29 @@ cleanup:
   dt_free_align(img_dest);
 }
 
+static gboolean _display_layer(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return (piece->plan.display & (RT_DISPLAY_SCALE | RT_DISPLAY_MASK)) != 0;
+}
+
+static void _finish_retouch(dt_dev_pixelpipe_iop_t *piece, const dt_iop_retouch_result_t *result)
+{
+  if(_display_layer(piece))
+  {
+    piece->pipe->mask_display = piece->plan.display & RT_DISPLAY_MASK
+      ? DT_DEV_PIXELPIPE_DISPLAY_MASK : DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    piece->pipe->bypass_blendif = TRUE;
+  }
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, result, sizeof(*result));
+}
+
 static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int scale1)
 {
   int scale = scale1;
   retouch_user_data_t *usr_d = wt_p->user_data;
-  dt_iop_module_t *self = usr_d->self;
-  dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
+  dt_dev_pixelpipe_iop_t *const piece = usr_d->piece;
+  dt_iop_module_t *const self = piece->module;
 
   // if preview a single scale, just process that scale and original image
   // unless merge is activated
@@ -3711,7 +3610,7 @@ static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int s
   dt_develop_blend_params_t *bp = piece->blendop_data;
   dt_iop_retouch_params_t *p = piece->data;
   dt_iop_roi_t *roi_layer = &usr_d->roi;
-  const gboolean mask_display = usr_d->mask_display && (scale == usr_d->display_scale);
+  const gboolean mask_display = _display_layer(piece) && scale == p->curr_scale;
 
   // when the requested scales is grather than max scales the residual
   // image index will be different from the one defined by the user,
@@ -3725,7 +3624,7 @@ static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int s
   }
 
   // iterate through all forms
-  if(!usr_d->suppress_mask)
+  if(!(piece->plan.display & RT_SUPPRESS))
   {
     const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
     if(grp && (grp->type & DT_MASKS_GROUP))
@@ -3902,131 +3801,45 @@ void process(dt_iop_module_t *self,
                                         ivoid, ovoid, roi_in, roi_out))
     return;
 
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
+  const dt_iop_retouch_data_t *const p = piece->data;
+  retouch_user_data_t usr_data = { .piece = piece, .roi = *roi_in };
+  const int layer = piece->plan.display & RT_DISPLAY_SCALE ? p->curr_scale : 0;
+  const size_t npixels = (size_t)roi_in->width * roi_in->height;
 
-  float *in_retouch = NULL;
-
-  dt_iop_roi_t roi_retouch = *roi_in;
-  dt_iop_roi_t *roi_rt = &roi_retouch;
-
-  retouch_user_data_t usr_data = { 0 };
-  dwt_params_t *dwt_p = NULL;
-
-  const gboolean display_wavelet_scale = g && dt_pipe_has_focus(piece) ? g->display_wavelet_scale : FALSE;
-
-  // we will do all the clone, heal, etc on the input image,
-  // this way the source for one algorithm can be the destination from a previous one
-  in_retouch = dt_alloc_align_float((size_t)4 * roi_rt->width * roi_rt->height);
-  if(in_retouch == NULL)
+  // each repair can use the output of the preceding one as its source
+  float *const work = dt_alloc_align_float(4 * npixels);
+  if(!work)
   {
-    dt_print(DT_DEBUG_ALWAYS,"[retouch] out of memory");
-    goto cleanup;
+    piece->process_failed = TRUE;
+    return;
   }
-  dt_iop_image_copy_by_size(in_retouch, ivoid, roi_rt->width, roi_rt->height, 4);
-
-  // user data passed from the decompose routine to the one that process each scale
-  usr_data.self = self;
-  usr_data.piece = piece;
-  usr_data.roi = *roi_rt;
-  usr_data.mask_display = FALSE;
-  usr_data.suppress_mask = (g
-                            && g->suppress_mask
-                            && dt_pipe_has_focus(piece)
-                            && (piece->pipe == self->dev->full.pipe));
-  usr_data.display_scale = p->curr_scale;
-
-  // init the decompose routine
-  dwt_p = dt_dwt_init(in_retouch, roi_rt->width, roi_rt->height, 4, p->num_scales,
-                      (!display_wavelet_scale
-                       || !dt_pipe_is_full(piece->pipe))
-                      ? 0
-                      : p->curr_scale,
-                      p->merge_from_scale, &usr_data,
-                      roi_in->scale / piece->iscale);
-  if(dwt_p == NULL) goto cleanup;
-
-  // check if this module should expose mask.
-  if(dt_pipe_is_full(piece->pipe) && g
-     && (g->mask_display || display_wavelet_scale)
-     && dt_pipe_has_focus(piece) && (piece->pipe == self->dev->full.pipe))
+  dt_iop_image_copy(work, ivoid, 4 * npixels);
+  dwt_params_t *const dwt = dt_dwt_init(work, roi_in->width, roi_in->height, 4, p->num_scales,
+                                        layer, p->merge_from_scale, &usr_data,
+                                        roi_in->scale / piece->iscale);
+  if(!dwt)
   {
-    for(size_t j = 0; j < (size_t)roi_rt->width * roi_rt->height * 4; j += 4)
-      in_retouch[j + 3] = 0.f;
-
-    piece->pipe->mask_display =
-      g->mask_display ? DT_DEV_PIXELPIPE_DISPLAY_MASK : DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    piece->pipe->bypass_blendif = TRUE;
-    usr_data.mask_display = TRUE;
+    dt_free_align(work);
+    piece->process_failed = TRUE;
+    return;
   }
 
-  if(dt_pipe_is_full(piece->pipe))
-  {
-    // check if the image support this number of scales
-    if(dt_pipe_has_focus(piece))
-    {
-      const int max_scales = dwt_get_max_scale(dwt_p);
-      if(dwt_p->scales > max_scales)
-      {
-        dt_control_log(_("max scale is %i for this image size"), max_scales);
-      }
-    }
-    // get first scale visible at this zoom level
-    if(g) g->first_scale_visible = dt_dwt_first_scale_visible(dwt_p);
-  }
+  if(_display_layer(piece))
+    for(size_t j = 0; j < npixels; j++)
+      work[4*j + 3] = 0.f;
 
-  // decompose it
-  dwt_decompose(dwt_p, rt_process_forms);
+  dt_iop_retouch_result_t result = { .first_scale_visible = dt_dwt_first_scale_visible(dwt) };
+  dwt_decompose(dwt, rt_process_forms);
+  if(_needs_levels(piece, &result, dwt->return_layer, dwt->scales))
+    _preview_levels(piece, work, npixels, &result);
 
-  dt_aligned_pixel_t levels = { p->preview_levels[0],
-                                p->preview_levels[1],
-                                p->preview_levels[2] };
+  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !_display_layer(piece))
+    dt_iop_alpha_copy(ivoid, work, roi_in->width, roi_in->height);
 
-  // process auto levels
-  if(g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->preview_auto_levels == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->preview_auto_levels = -1;
-
-      dt_iop_gui_leave_critical_section(self);
-
-      levels[0] = levels[1] = levels[2] = 0;
-      rt_process_stats(self, piece, in_retouch,
-                       roi_rt->width, roi_rt->height, 4, levels);
-      rt_clamp_minmax(levels, levels);
-
-      for(int i = 0; i < 3; i++) g->preview_levels[i] = levels[i];
-
-      dt_iop_gui_enter_critical_section(self);
-      g->preview_auto_levels = 2;
-    }
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  // if user wants to preview a detail scale adjust levels
-  if(dwt_p->return_layer > 0
-     && dwt_p->return_layer < dwt_p->scales + 1)
-  {
-    rt_adjust_levels(self, piece, in_retouch,
-                     roi_rt->width, roi_rt->height, 4, levels);
-  }
-
-  // copy alpha channel if needed
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-     && g
-     && !g->mask_display)
-  {
-    dt_iop_alpha_copy(ivoid, in_retouch, roi_rt->width, roi_rt->height);
-  }
-
-  // return final image
-  rt_copy_in_to_out(in_retouch, roi_rt, ovoid, roi_out, 4, 0, 0, 0.0f, 0.0f, 0.0f);
-
-cleanup:
-  dt_free_align(in_retouch);
-  dt_dwt_free(dwt_p);
+  rt_copy_in_to_out(work, roi_in, ovoid, roi_out, 4, 0, 0, 0.f, 0.f, 0.f);
+  _finish_retouch(piece, &result);
+  dt_free_align(work);
+  dt_dwt_free(dwt);
 }
 
 void distort_mask(dt_iop_module_t *self,
@@ -4041,76 +3854,20 @@ void distort_mask(dt_iop_module_t *self,
 
 #ifdef HAVE_OPENCL
 
-cl_int rt_process_stats_cl(dt_iop_module_t *self,
-                           dt_dev_pixelpipe_iop_t *piece,
-                           const int devid,
-                           cl_mem dev_img,
-                           const int width,
-                           const int height,
-                           float levels[3])
+static cl_int _preview_levels_cl(dt_dev_pixelpipe_iop_t *piece, cl_mem image, const size_t npixels,
+                                 dt_iop_retouch_result_t *result)
 {
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-
-  const int ch = 4;
-
-  float *src_buffer = dt_alloc_align_float((size_t)ch * width * height);
-  if(src_buffer == NULL)
+  const int devid = piece->pipe->devid;
+  const size_t bytes = 4 * npixels * sizeof(float);
+  float *const work = dt_alloc_align_float(4 * npixels);
+  if(!work) return DT_OPENCL_SYSMEM_ALLOCATION;
+  cl_int err = dt_opencl_read_buffer_from_device(devid, work, image, 0, bytes, TRUE);
+  if(err == CL_SUCCESS)
   {
-    dt_print(DT_DEBUG_ALWAYS, "[retouch] error allocating memory for healing (OpenCL)");
-    goto cleanup;
+    _preview_levels(piece, work, npixels, result);
+    err = dt_opencl_write_buffer_to_device(devid, work, image, 0, bytes, TRUE);
   }
-
-  err = dt_opencl_read_buffer_from_device(devid,
-                                          (void *)src_buffer, dev_img, 0,
-                                          (size_t)width * height * ch * sizeof(float), TRUE);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  // just call the CPU version for now
-  rt_process_stats(self, piece, src_buffer, width, height, ch, levels);
-
-  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0,
-                                         sizeof(float) * ch * width * height, TRUE);
-cleanup:
-  dt_free_align(src_buffer);
-
-  return err;
-}
-
-cl_int rt_adjust_levels_cl(dt_iop_module_t *self,
-                           dt_dev_pixelpipe_iop_t *piece,
-                           const int devid,
-                           cl_mem dev_img,
-                           const int width,
-                           const int height,
-                           const float levels[3])
-{
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-
-  const int ch = 4;
-
-  float *src_buffer = dt_alloc_align_float((size_t)ch * width * height);
-  if(src_buffer == NULL)
-  {
-    dt_print(DT_DEBUG_ALWAYS,
-             "[retouch] error allocating memory for healing (OpenCL)");
-    goto cleanup;
-  }
-
-  err = dt_opencl_read_buffer_from_device(devid, (void *)src_buffer, dev_img, 0,
-                                          (size_t)width * height * ch * sizeof(float), TRUE);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  // just call the CPU version for now
-  rt_adjust_levels(self, piece, src_buffer, width, height, ch, levels);
-
-  err = dt_opencl_write_buffer_to_device(devid, src_buffer, dev_img, 0,
-                                         sizeof(float) * ch * width * height, TRUE);
-
-cleanup:
-  dt_free_align(src_buffer);
-
+  dt_free_align(work);
   return err;
 }
 
@@ -4488,8 +4245,8 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer,
 
   int scale = scale1;
   retouch_user_data_t *usr_d = wt_p->user_data;
-  dt_iop_module_t *self = usr_d->self;
-  dt_dev_pixelpipe_iop_t *piece = usr_d->piece;
+  dt_dev_pixelpipe_iop_t *const piece = usr_d->piece;
+  dt_iop_module_t *const self = piece->module;
 
   // if preview a single scale, just process that scale and original image
   // unless merge is activated
@@ -4506,7 +4263,7 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer,
   dt_iop_retouch_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
   dt_iop_roi_t *roi_layer = &usr_d->roi;
-  const gboolean mask_display = usr_d->mask_display && (scale == usr_d->display_scale);
+  const gboolean mask_display = _display_layer(piece) && scale == p->curr_scale;
 
   // when the requested scales is grather than max scales the residual
   // image index will be different from the one defined by the user,
@@ -4520,7 +4277,7 @@ static cl_int rt_process_forms_cl(cl_mem dev_layer,
   }
 
   // iterate through all forms
-  if(!usr_d->suppress_mask)
+  if(!(piece->plan.display & RT_SUPPRESS))
   {
     dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
     if(grp && (grp->type & DT_MASKS_GROUP))
@@ -4719,158 +4476,57 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_iop_retouch_global_data_t *gd = self->global_data;
-  dt_iop_retouch_gui_data_t *g = self->gui_data;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  const dt_iop_retouch_data_t *const p = piece->data;
+  const dt_iop_retouch_global_data_t *const gd = self->global_data;
   const int devid = piece->pipe->devid;
+  retouch_user_data_t usr_data = { .piece = piece, .roi = *roi_in };
+  const int layer = piece->plan.display & RT_DISPLAY_SCALE ? p->curr_scale : 0;
+  const size_t npixels = (size_t)roi_in->width * roi_in->height;
+  const size_t region[2] = { roi_in->width, roi_in->height };
 
-  dt_iop_roi_t roi_retouch = *roi_in;
-  dt_iop_roi_t *roi_rt = &roi_retouch;
-
-  retouch_user_data_t usr_data = { 0 };
-  dwt_params_cl_t *dwt_p = NULL;
-
-  const gboolean display_wavelet_scale = g && dt_pipe_has_focus(piece) ? g->display_wavelet_scale : FALSE;
-
-  // we will do all the clone, heal, etc on the input image, this way
-  // the source for one algorithm can be the destination from a
-  // previous one
-  const cl_mem in_retouch = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * roi_rt->width * roi_rt->height);
-  if(in_retouch == NULL)
-    goto cleanup;
-
-  // copy input image to the new buffer
+  const cl_mem work = dt_opencl_alloc_device_buffer(devid, 4 * npixels * sizeof(float));
+  if(!work) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  dwt_params_cl_t *const dwt = dt_dwt_init_cl(devid, work, roi_in->width, roi_in->height, p->num_scales,
+                                               layer, p->merge_from_scale, &usr_data,
+                                               roi_in->scale / piece->iscale);
+  if(!dwt)
   {
-    const size_t region[2] = { roi_rt->width, roi_rt->height };
-    err = dt_opencl_enqueue_copy_image_to_buffer(devid, dev_in, in_retouch, CLIMG_ORIGIN, region, 0);
-    if(err != CL_SUCCESS) goto cleanup;
+    dt_opencl_release_mem_object(work);
+    return CL_MEM_OBJECT_ALLOCATION_FAILURE;
   }
 
-  // user data passed from the decompose routine to the one that process each scale
-  usr_data.self = self;
-  usr_data.piece = piece;
-  usr_data.roi = *roi_rt;
-  usr_data.mask_display = FALSE;
-  usr_data.suppress_mask = (g
-                            && g->suppress_mask
-                            && dt_pipe_has_focus(piece)
-                            && (piece->pipe == self->dev->full.pipe));
-  usr_data.display_scale = p->curr_scale;
-
-  // init the decompose routine
-  dwt_p = dt_dwt_init_cl(devid, in_retouch, roi_rt->width, roi_rt->height, p->num_scales,
-                         (!display_wavelet_scale || !dt_pipe_is_full(piece->pipe))
-                         ? 0 : p->curr_scale,
-                         p->merge_from_scale,
-                         &usr_data,
-                         roi_in->scale / piece->iscale);
-  if(dwt_p == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  // check if this module should expose mask.
-  if(dt_pipe_is_full(piece->pipe)
-     && g && g->mask_display
-     && dt_pipe_has_focus(piece)
-     && (piece->pipe == self->dev->full.pipe))
-  {
-    const int kernel = gd->kernel_retouch_clear_alpha;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel,
-                                           roi_rt->width, roi_rt->height,
-                                           CLARG(in_retouch),
-                                           CLARG((roi_rt->width)),
-                                           CLARG((roi_rt->height)));
-    if(err != CL_SUCCESS) goto cleanup;
-
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-    piece->pipe->bypass_blendif = TRUE;
-    usr_data.mask_display = TRUE;
-  }
-
-  if(dt_pipe_is_full(piece->pipe))
-  {
-    // check if the image support this number of scales
-    if(dt_pipe_has_focus(piece))
-    {
-      const int max_scales = dwt_get_max_scale_cl(dwt_p);
-      if(dwt_p->scales > max_scales)
-      {
-        dt_control_log(_("max scale is %i for this image size"), max_scales);
-      }
-    }
-    // get first scale visible at this zoom level
-    if(g) g->first_scale_visible = dt_dwt_first_scale_visible_cl(dwt_p);
-  }
-
-  // decompose it
-  err = dwt_decompose_cl(dwt_p, rt_process_forms_cl);
+  cl_int err = dt_opencl_enqueue_copy_image_to_buffer(devid, dev_in, work, CLIMG_ORIGIN, region, 0);
   if(err != CL_SUCCESS) goto cleanup;
-
-  dt_aligned_pixel_t levels = { p->preview_levels[0],
-                                p->preview_levels[1],
-                                p->preview_levels[2] };
-
-  // process auto levels
-  if(g && dt_pipe_is_full(piece->pipe))
+  if(_display_layer(piece))
   {
-    dt_iop_gui_enter_critical_section(self);
-    if(g->preview_auto_levels == 1 && !DT_IN_GUI_UPDATE())
-    {
-      g->preview_auto_levels = -1;
-
-      dt_iop_gui_leave_critical_section(self);
-
-      levels[0] = levels[1] = levels[2] = 0;
-      err = rt_process_stats_cl(self, piece, devid, in_retouch,
-                                roi_rt->width, roi_rt->height, levels);
-      if(err != CL_SUCCESS) goto cleanup;
-
-      rt_clamp_minmax(levels, levels);
-
-      for(int i = 0; i < 3; i++) g->preview_levels[i] = levels[i];
-
-      dt_iop_gui_enter_critical_section(self);
-      g->preview_auto_levels = 2;
-    }
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  // if user wants to preview a detail scale adjust levels
-  if(dwt_p->return_layer > 0
-     && dwt_p->return_layer < dwt_p->scales + 1)
-  {
-    err = rt_adjust_levels_cl(self, piece, devid, in_retouch,
-                              roi_rt->width, roi_rt->height, levels);
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_retouch_clear_alpha, roi_in->width, roi_in->height,
+                                           CLARG(work), CLARG(roi_in->width), CLARG(roi_in->height));
     if(err != CL_SUCCESS) goto cleanup;
   }
 
-  // copy alpha channel if needed
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-     && g
-     && !g->mask_display)
+  dt_iop_retouch_result_t result = { .first_scale_visible = dt_dwt_first_scale_visible_cl(dwt) };
+  err = dwt_decompose_cl(dwt, rt_process_forms_cl);
+  if(err != CL_SUCCESS) goto cleanup;
+  if(_needs_levels(piece, &result, dwt->return_layer, dwt->scales))
   {
-    const int kernel = gd->kernel_retouch_copy_alpha;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, roi_rt->width, roi_rt->height,
-                                           CLARG(dev_in),
-                                           CLARG(in_retouch),
-                                           CLARG((roi_rt->width)),
-                                           CLARG((roi_rt->height)));
+    err = _preview_levels_cl(piece, work, npixels, &result);
     if(err != CL_SUCCESS) goto cleanup;
   }
 
-  // return final image
-  err = rt_copy_in_to_out_cl(devid, in_retouch, roi_in, dev_out, roi_out, 0, 0, 0.0f, 0.0f, 0.0f,
+  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !_display_layer(piece))
+  {
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_retouch_copy_alpha, roi_in->width, roi_in->height,
+                                           CLARG(dev_in), CLARG(work), CLARG(roi_in->width), CLARG(roi_in->height));
+    if(err != CL_SUCCESS) goto cleanup;
+  }
+
+  err = rt_copy_in_to_out_cl(devid, work, roi_in, dev_out, roi_out, 0, 0, 0.f, 0.f, 0.f,
                              gd->kernel_retouch_copy_buffer_to_image);
+  if(err == CL_SUCCESS) _finish_retouch(piece, &result);
 
 cleanup:
-  if(dwt_p) dt_dwt_free_cl(dwt_p);
-
-  dt_opencl_release_mem_object(in_retouch);
-
+  dt_dwt_free_cl(dwt);
+  dt_opencl_release_mem_object(work);
   return err;
 }
 #endif

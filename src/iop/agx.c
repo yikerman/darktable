@@ -1794,8 +1794,7 @@ void init(dt_iop_module_t *self)
   dt_iop_default_init(self);
 }
 
-// colorout may commit after AgX. Resolve its profile and peak after
-// history replay so the key and both processing paths share the values
+// colorout commits after AgX. resolve the curve once its profile and peak are known
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_agx_data_t *const d = piece->data;
@@ -1803,6 +1802,8 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
                                            d->primaries_params.base_primaries);
   d->resolved.headroom = d->params.target_white_from_output ? piece->pipe->output_headroom : 1.f;
   d->tone_mapping_params = _pipe_tone_mapping_params(&d->params, d->resolved.headroom);
+  if(dt_pipe_is_full(piece->pipe))
+    piece->plan.info = g_bytes_new(&piece->pipe->output_headroom, sizeof(float));
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -2605,19 +2606,10 @@ static void _notebook_page_changed(GtkNotebook *notebook,
 static void _ui_pipe_finished(gpointer instance,
                               dt_iop_module_t *self)
 {
-  dt_iop_agx_gui_data_t *g = self->gui_data;
-  dt_dev_pixelpipe_t *pipe = self->dev->full.pipe;
-  if(!g || !pipe) return;
-
-  // read on every finished run, cache hits included, since AgX's
-  // process() does not run then. colorout sets the headroom while
-  // synching under busy_mutex; a pipe that is busy again will signal
-  // once more, and a blocking lock could deadlock against process()
-  if(dt_pthread_mutex_trylock(&pipe->busy_mutex)) return;
-  const float headroom = pipe->output_headroom;
-  dt_pthread_mutex_unlock(&pipe->busy_mutex);
-
-  if(headroom == g->output_headroom) return;
+  dt_iop_agx_gui_data_t *const g = self->gui_data;
+  float headroom;
+  if(!dt_dev_pixelpipe_read_result(self, &headroom, sizeof(headroom)) || headroom == g->output_headroom)
+    return;
 
   g->output_headroom = headroom;
   _update_curve_warnings(self);

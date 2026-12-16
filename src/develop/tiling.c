@@ -803,6 +803,7 @@ fallback:
   dt_print(DT_DEBUG_TILING,
            "[default_process_tiling_ptp] [%s] fall back to standard processing for module '%s%s'",
            dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+  dt_dev_prepare_piece_cfa(piece, roi_in);
   self->process(self, piece, ivoid, ovoid, roi_in, roi_out);
   return;
 }
@@ -1116,6 +1117,7 @@ fallback:
   dt_print(DT_DEBUG_TILING,
            "[default_process_tiling_roi] [%s] fall back to standard processing for module '%s%s'",
            dt_dev_pixelpipe_type_to_str(piece->pipe->type), self->op, dt_iop_get_instance_id(self));
+  dt_dev_prepare_piece_cfa(piece, roi_in);
   self->process(self, piece, ivoid, ovoid, roi_in, roi_out);
   return;
 }

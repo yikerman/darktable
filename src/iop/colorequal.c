@@ -1108,7 +1108,7 @@ void process(dt_iop_module_t *self,
     }
   }
 
-  if(piece->plan.preview_data && !_record_hsb(piece, out, width, height))
+  if(piece->plan.readout && !_record_hsb(piece, out, width, height))
     piece->process_failed = TRUE;
 
   if(d->use_filter && !run_fast)
@@ -1611,7 +1611,7 @@ int process_cl(dt_iop_module_t *self,
                 CLARG(width),  CLARG(height));
   if(err != CL_SUCCESS) goto error;
 
-  if(piece->plan.preview_data)
+  if(piece->plan.readout)
   {
     float *const hsb = dt_alloc_align_float(4 * (size_t)width * height);
     if(!hsb)
@@ -1758,7 +1758,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_colorequal_data_t);
-  piece->provides_preview = TRUE;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
   piece->resolve = _resolve_gamut;
 }
 

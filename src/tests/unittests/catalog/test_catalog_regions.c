@@ -38,7 +38,15 @@ static dt_develop_t *saved;
 static dt_iop_module_t *exposure;
 static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
 static int runs, formats;
-static gboolean gpu;
+static gboolean gpu, interrupt;
+
+static void _report(dt_dev_pixelpipe_iop_t *piece)
+{
+  runs++;
+  if(piece->plan.readout)
+    dt_dev_pixelpipe_record_result(piece, &piece->linear.scale, sizeof(piece->linear.scale));
+  if(interrupt) dt_pipe_request(piece->pipe);
+}
 
 static void _format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
                     dt_dev_pixelpipe_iop_t *piece, dt_iop_buffer_dsc_t *format)
@@ -52,16 +60,17 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const void *input, void *output,
                      const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  runs++;
   self->process_plain(self, piece, input, output, in, out);
+  _report(piece);
 }
 
 #ifdef HAVE_OPENCL
 static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                        cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  runs++;
-  return self->so->process_cl(self, piece, input, output, in, out);
+  const int err = self->so->process_cl(self, piece, input, output, in, out);
+  if(err == CL_SUCCESS) _report(piece);
+  return err;
 }
 #endif
 
@@ -286,6 +295,47 @@ static void _source_format(void **state)
   assert_float_equal(pipe->dsc.temperature.coeffs[0], 2.f, 0.f);
 }
 
+static void _accepted_result(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dev.gui_attached = TRUE;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  float scale;
+  assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+
+  const int before = runs;
+  piece->readout_source = DT_DEV_READOUT_FULL;
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+  assert_float_equal(scale, 2.f, 0.f);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+  assert_true(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+
+  // the next operation emits a value, then its frame is superseded
+  const uint32_t frame = dt_frame_id(pipe->frame);
+  interrupt = TRUE;
+  _commit(pipe, 2.f, FALSE);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f, DT_DEVICE_NONE);
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  interrupt = FALSE;
+  assert_true(aborted);
+  assert_int_equal(dt_frame_id(pipe->frame), frame);
+  assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+  assert_float_equal(scale, 4.f, 0.f);
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
+  dev.gui_attached = FALSE;
+}
+
 static void _retained_inputs(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -346,6 +396,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_incompatible),
     cmocka_unit_test(_source_grid),
     cmocka_unit_test(_source_format),
+    cmocka_unit_test(_accepted_result),
     cmocka_unit_test(_retained_inputs)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

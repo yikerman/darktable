@@ -50,6 +50,7 @@ static dt_colorpicker_sample_t replacement = { .id = 2, .point = { .5f, .5f } };
 static dt_histogram_roi_t measured;
 static int publications, runs;
 static int received;
+static dt_preview_data_t pd;
 
 static void _measure(const dt_scope_request_t *request, dt_scope_result_t *result,
                      const float *input, const dt_histogram_roi_t *roi,
@@ -78,7 +79,7 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   runs++;
   self->process_plain(self, piece, input, output, roi_in, roi_out);
-  if(piece->plan.preview_data)
+  if(piece->plan.readout && piece->readout_source == DT_DEV_READOUT_PREVIEW)
   {
     const size_t count = (size_t)roi_in->width * roi_in->height;
     float *const plane = dt_alloc_align_float(count);
@@ -119,6 +120,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 8, 8, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->output.device.type = DT_COLORSPACE_LIN_REC2020;
   pipe->output.device.profile = pipe->work_profile_info->profile;
@@ -131,6 +133,7 @@ static int _setup(void **state)
 
 static int _teardown(void **state)
 {
+  if(pd.module) dt_preview_data_free(&pd);
   darktable.lib = saved_lib;
   darktable.develop = saved_dev;
   dt_dev_cleanup(&dev);
@@ -197,6 +200,150 @@ static void _received(dt_iop_module_t *module)
   if(module->preview_data->buf) received++;
 }
 
+static void _adjust(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+                    int *box, int channel, dt_iop_params_t *params)
+{
+  const int expected[4] = { 2, 3, 5, 6 };
+  const int whole[4] = { 0, 0, 7, 7 };
+  assert_memory_equal(box, channel ? expected : whole, sizeof(expected));
+  const int k = box[1] * piece->processed_roi_in.width + box[0];
+  *(float *)exposure->get_p(params, "exposure") = input[4*k+channel];
+}
+
+static void _adjustment(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  float *const ev = exposure->get_p(exposure->params, "exposure");
+  const float original = *ev;
+  const float corners[] = { 5.f, 6.f, 2.f, 3.f };
+  dt_preview_request_adjustment(exposure, corners, 2, _adjust);
+  _attempt(pipe, .25f, TRUE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(*ev, original, 0.f);
+  assert_non_null(exposure->preview_measurement);
+
+  pixels[4*(3*8+2)+2] = .375f;
+  _render(pipe, FALSE);
+  assert_float_equal(*ev, original, 0.f);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(*ev, .375f, 0.f);
+  assert_null(exposure->preview_measurement);
+
+  // a newer selection and an uncommitted slider edit both supersede the proposal
+  dt_preview_request_adjustment(exposure, NULL, 0, _adjust);
+  _attempt(pipe, .5f, FALSE);
+  dt_preview_request_adjustment(exposure, corners, 2, _adjust);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(*ev, .375f, 0.f);
+  _render(pipe, FALSE);
+  *ev = 2.f;
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(*ev, 2.f, 0.f);
+  assert_null(exposure->preview_measurement);
+  *ev = original;
+}
+
+static int selected[4];
+static int selections;
+
+static void _select(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+                    int *box, int channel, dt_iop_params_t *params)
+{
+  selections++;
+  memcpy(selected, box, sizeof(selected));
+}
+
+static gboolean _rotate(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                        float *points, const size_t count)
+{
+  for(size_t k = 0; k < count; k++)
+  {
+    const float x = points[2*k], y = points[2*k+1];
+    points[2*k] = 4.f + x - y;
+    points[2*k+1] = (x + y) / 2.f;
+  }
+  return TRUE;
+}
+
+static void _selection(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const display = pipe->nodes->next->data;
+  display->iop_order = 20;
+  display->module->distort_backtransform = _rotate;
+  // the selected diagonal becomes vertical, the four corners still span seven columns
+  const float box[] = { 2.f, 2.f, 5.f, 5.f };
+  dt_preview_request_adjustment(exposure, box, 0, _select);
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  display->module->distort_backtransform = display->module->so->distort_backtransform;
+  display->iop_order = display->module->iop_order;
+  const int expected[] = { 1, 2, 7, 5 };
+  assert_memory_equal(selected, expected, sizeof(expected));
+
+  const float outside[] = { 9.f, 9.f, 12.f, 12.f };
+  dt_preview_request_adjustment(exposure, outside, 0, _select);
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(selections, 1);
+  assert_null(exposure->preview_measurement);
+}
+
+static float values[2];
+static int applied;
+
+static GBytes *_measure_pixel(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+                             const dt_iop_params_t *params, const void *request)
+{
+  return g_bytes_new(input, sizeof(float));
+}
+
+static void _apply_pixel(dt_iop_module_t *module, const void *request, GBytes *answer)
+{
+  const int index = *(const int *)request;
+  values[index] = *(const float *)g_bytes_get_data(answer, NULL);
+  applied++;
+  if(index == 0) dt_dev_invalidate_preview(module->dev);
+}
+
+static void _measurements(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_module_t *const display = g_list_last(dev.iop)->data;
+  dt_develop_blend_params_t blend;
+  dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_SCENE);
+  blend.mask_mode = DEVELOP_MASK_ENABLED;
+  blend.opacity = 0.f;
+  float *const ev = exposure->get_p(exposure->params, "exposure");
+  *ev = 1.f;
+  dt_iop_commit_params(exposure, exposure->params, &blend, pipe, piece);
+  _attempt(pipe, .125f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+
+  int slot = 0;
+  dt_preview_request_measurement(exposure, TRUE, &slot, sizeof(slot), _measure_pixel, _apply_pixel);
+  slot = 1;
+  dt_preview_request_measurement(display, FALSE, &slot, sizeof(slot), _measure_pixel, _apply_pixel);
+  _render(pipe, FALSE);
+  assert_int_equal(applied, 0);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .125f, 1e-6f);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  *ev = 0.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  // the first answer used the unblended output. Its application superseded this frame
+  assert_float_equal(values[0], .25f, 1e-6f);
+  assert_int_equal(applied, 1);
+  assert_non_null(display->preview_measurement);
+  _attempt(pipe, .375f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(values[1], .375f, 1e-6f);
+  assert_int_equal(applied, 2);
+  assert_null(display->preview_measurement);
+}
+
 static void _preview_plane(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -204,10 +351,9 @@ static void _preview_plane(void **state)
   _attempt(pipe, .25f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   const int before = runs;
-  dt_preview_data_t pd;
   dt_preview_data_alloc(&pd, exposure);
   pd.changed = _received;
-  piece->provides_preview = TRUE;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
 
   // a new readout needs its producer even if the frame is cached
   _render(pipe, FALSE);
@@ -247,8 +393,32 @@ static void _preview_plane(void **state)
   float sample_value;
   assert_false(dt_preview_data_get(&pd, 0, 0, 0, &sample_value));
   piece->enabled = TRUE;
-  piece->provides_preview = FALSE;
+  piece->readout_source = DT_DEV_READOUT_NONE;
   dt_preview_data_free(&pd);
+}
+
+static void _input_plane(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_data_alloc(&pd, exposure);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  *(float *)exposure->get_p(exposure->params, "exposure") = 1.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+  _attempt(pipe, .125f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(pd.components, 4);
+  assert_int_equal(pd.frame_width, 8);
+  assert_int_equal(pd.frame_height, 8);
+  assert_float_equal(pd.buf[0], .125f, 0.f);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+  pixels[0] = .75f;
+  assert_float_equal(pd.buf[0], .125f, 0.f);
+  dt_preview_data_free(&pd);
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  *(float *)exposure->get_p(exposure->params, "exposure") = 0.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 }
 
 static void _fail_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -332,9 +502,8 @@ static void _bound_coordinates(void **state)
   dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const flip = pipe->nodes->next->data;
   dt_iop_module_t *const display = flip->module;
-  dt_preview_data_t pd;
   dt_preview_data_alloc(&pd, exposure);
-  producer->provides_preview = TRUE;
+  producer->readout_source = DT_DEV_READOUT_PREVIEW;
   producer->iop_order = 10;
   flip->iop_order = 20;
   display->distort_transform = display->distort_backtransform = _flip;
@@ -360,7 +529,7 @@ static void _bound_coordinates(void **state)
   assert_float_equal(pd.buf[y * pd.width + x], .625f, 0.f);
   assert_false(dt_preview_data_position(&pd, 1.f, .5f, &x, &y));
   dt_preview_data_free(&pd);
-  producer->provides_preview = FALSE;
+  producer->readout_source = DT_DEV_READOUT_NONE;
   producer->iop_order = exposure->iop_order = 0;
   flip->iop_order = display->iop_order;
   display->distort_transform = display->so->distort_transform;
@@ -657,6 +826,10 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
+    cmocka_unit_test(_input_plane),
+    cmocka_unit_test(_adjustment),
+    cmocka_unit_test(_selection),
+    cmocka_unit_test(_measurements),
     cmocka_unit_test(_failed_analysis),
     cmocka_unit_test(_refresh_histogram),
     cmocka_unit_test(_without_gamma),

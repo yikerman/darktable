@@ -24,7 +24,9 @@
 
 #include "catalog_fixture.h"
 #include "develop/blend.h"
+#include "develop/frame.h"
 #include "develop/imageop_math.h"
+#include "develop/preview_data.h"
 #include "common/iop_profile.h"
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
@@ -85,13 +87,20 @@ static int _teardown(void **state)
   return 0;
 }
 
+static dt_iop_module_t *_add(const char *op, const int order)
+{
+  dt_iop_module_t *const m = calloc(1, sizeof(*m));
+  assert_false(dt_iop_load_module_by_so(m, dt_iop_get_module_so(op), &dev));
+  memcpy(m->params, m->default_params, m->params_size);
+  m->enabled = TRUE;
+  m->iop_order = order;
+  dev.iop = g_list_append(dev.iop, m);
+  return m;
+}
+
 static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
 {
-  module = calloc(1, sizeof(*module));
-  assert_false(dt_iop_load_module_by_so(module, dt_iop_get_module_so(op), &dev));
-  module->enabled = TRUE;
-  module->iop_order = 100;
-  dev.iop = g_list_append(NULL, module);
+  module = _add(op, 100);
 #ifdef HAVE_OPENCL
   if(gpu) module->process_cl = _process_cl;
 #endif
@@ -177,6 +186,124 @@ static void _denoise_modes(void **state)
     if(mode == 0) memcpy(reference, result, sizeof(reference));
     else assert_memory_not_equal(reference, result, sizeof(reference));
   }
+}
+
+static const float *_full_frame(dt_dev_pixelpipe_t *pipe, const int width, const int height,
+                                const float scale)
+{
+  dev.gui_attached = TRUE;
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale, DT_DEVICE_NONE);
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  dev.gui_attached = FALSE;
+  assert_false(failed);
+  return dt_frame_pixels(pipe->frame);
+}
+
+static void _variance(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  _load(pipe, "denoiseprofile");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_params_t *const params = module->default_params;
+  *(int *)module->get_p(params, "mode") = 2;
+  *(float *)module->get_p(params, "strength") = 1.f;
+  *(float *)module->get_p(params, "shadows") = 0.f;
+  *(gboolean *)module->get_p(params, "fix_anscombe_and_nlmeans_norm") = TRUE;
+  // with zero shadows and a * 0.05 = 1 the variance transform is the identity
+  float *const a = module->get_p(params, "a");
+  float *const b = module->get_p(params, "b");
+  a[0] = a[1] = 20.f;
+  b[1] = 0.f;
+  const float patch[] = { 1, 3, 4, 1,  2, 3, 3, 1,  3, 3, 1, 1,  4, 3, 8, 1 };
+  memcpy(pixels, patch, sizeof(patch));
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 2, 2, 1.f);
+  dt_iop_commit_params(module, params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 2, 2, &pipe->processed_width, &pipe->processed_height);
+  const float *const frame = _full_frame(pipe, 2, 2, 1.f);
+  float variance[3];
+  assert_true(dt_dev_pixelpipe_read_result(module, variance, sizeof(variance)));
+  assert_float_equal(variance[0], 5.f / 3.f, 1e-5f);
+  assert_float_equal(variance[1], 0.f, 1e-5f);
+  assert_float_equal(variance[2], 26.f / 3.f, 1e-5f);
+  assert_memory_equal(frame, patch, sizeof(patch));
+}
+
+static void _hot_pixels(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dev.image_storage.flags = DT_IMAGE_S_RAW | DT_IMAGE_MONOCHROME;
+  _load(pipe, "hotpixels");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  const size_t center = 4 * (W * (H/2) + W/2);
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = .01f;
+  for_four_channels(c) pixels[center+c] = .8f;
+
+  uint32_t count;
+  const float *const frame = _full_frame(pipe, W, H, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
+  assert_int_equal(count, 1);
+  assert_float_equal(frame[center], .01f, 0.f);
+  assert_float_equal(pixels[center], .8f, 0.f);
+  _full_frame(pipe, W/4, H/4, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
+  assert_int_equal(count, 0);
+}
+
+static void _zone_pair(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "zonesystem");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_params_t *const params = module->default_params;
+  *(int *)module->get_p(params, "size") = 5;
+  float *const zones = module->get_p(params, "zone");
+  zones[1] = .5f;
+  dt_iop_commit_params(module, params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  memset(pixels, 0, sizeof(pixels));
+  for(int k = 0; k < W * H; k++) pixels[4*k] = 20.f;
+
+  // doubling the first interval maps L=20 to L=40, crossing one zone
+  const float *const result = _render(pipe, 0, 0, W, H);
+  assert_float_equal(result[0], 40.f, 1e-5f);
+  assert_null(piece->readout);
+  assert_int_equal(piece->readout_source, DT_DEV_READOUT_PREVIEW);
+  piece->plan.readout = TRUE;
+  module->process(module, piece, pixels, reference, &piece->processed_roi_in, &piece->processed_roi_out);
+  assert_non_null(piece->readout);
+  assert_int_equal(piece->readout->components, 2);
+  const float *const pair = g_bytes_get_data(piece->readout->value, NULL);
+  for(int k = 0; k < W * H; k++)
+  {
+    assert_float_equal(reference[4*k], result[4*k], 1e-5f);
+    assert_float_equal(pair[2*k], 0.f, 0.f);
+    assert_float_equal(pair[2*k+1], 1.f, 0.f);
+  }
+}
+
+static void _wavelet_scales(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  _load(pipe, "atrous");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  memset(pixels, 0, sizeof(pixels));
+
+  _full_frame(pipe, W, H, 1.f);
+  assert_non_null(piece->plan.info);
+  assert_true(piece->resolved_size > 0);
+  g_autofree void *full = g_malloc(piece->resolved_size);
+  g_autofree void *half = g_malloc(piece->resolved_size);
+  assert_true(dt_dev_pixelpipe_read_result(module, full, piece->resolved_size));
+  assert_memory_equal(full, piece->resolved, piece->resolved_size);
+  _full_frame(pipe, W/2, H/2, .5f);
+  assert_true(dt_dev_pixelpipe_read_result(module, half, piece->resolved_size));
+  assert_memory_equal(half, piece->resolved, piece->resolved_size);
+  assert_memory_not_equal(full, half, piece->resolved_size);
 }
 
 static void _drago(void **state)
@@ -356,6 +483,62 @@ static void _bayer_highlights(void **state)
   assert_false(pipe->plan_complete);
 }
 
+static void _clipping_decision(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dev.image_storage.flags = DT_IMAGE_RAW;
+  dev.image_storage.width = dev.image_storage.p_width = W;
+  dev.image_storage.height = dev.image_storage.p_height = H;
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW, .filters = 0x94949494u,
+    .processed_maximum = { 1.f, 1.f, 1.f, 1.f }
+  };
+  dt_iop_module_t *const raster = _add("rasterfile", 50);
+  module = _add("highlights", 100);
+  dt_iop_module_t *const demosaic = _add("demosaic", 200);
+  demosaic->default_enabled = TRUE;
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, W, H, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_synch_all(pipe, &dev);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  for(int k = 0; k < W * H; k++) pixels[k] = .5f;
+  pixels[W * H / 2] = .9f;
+  gboolean clipped;
+  for(int k = 0; k < 2; k++)
+  {
+    _full_frame(pipe, W, H, 1.f);
+    assert_true(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+    assert_false(clipped);
+  }
+  assert_true(pipe->cache.hits > 0);
+
+  // masks after, at and before the producer all suppress its clipping decision
+  pipe->view = (dt_dev_pixelpipe_view_t){ .display_owner = demosaic, .operation_display = 1 };
+  _full_frame(pipe, W, H, 1.f);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_MASK);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  pipe->view = (dt_dev_pixelpipe_view_t){ .display_owner = module, .operation_display = 4 };
+  _full_frame(pipe, W, H, 1.f);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  pipe->view = (dt_dev_pixelpipe_view_t){ .focus = raster };
+  // the whole image skips highlights, a window needs its pass-through crop
+  for(int width = W; width >= W/2; width /= 2)
+  {
+    _full_frame(pipe, width, H, 1.f);
+    assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
+    assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  }
+
+  pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->next->data;
+  *(float *)module->get_p(module->params, "clip") = .8f;
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  _full_frame(pipe, W, H, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  assert_true(clipped);
+}
+
 static void _linear_highlights(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -383,6 +566,7 @@ static void _linear_highlights(void **state)
   pipe->store_all_raster_masks = TRUE;
   _render(pipe, 0, 0, W, H);
   const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  assert_int_equal(piece->readout_source, DT_DEV_READOUT_NONE);
   const float *const mask = g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
   assert_non_null(mask);
   assert_float_equal(mask[12 * W + 12], .057802f, 1e-5f);
@@ -451,8 +635,13 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_denoise_modes, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_variance, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),

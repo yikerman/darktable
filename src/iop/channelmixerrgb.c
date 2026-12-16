@@ -53,6 +53,7 @@
 #include "develop/imageop_math.h"
 #include "develop/openmp_maths.h"
 #include "develop/pixelpipe_hb.h"
+#include "develop/preview_data.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "control/control.h"
@@ -155,35 +156,24 @@ typedef struct dt_iop_channelmixer_rgb_gui_data_t
   GtkWidget *scale_grey_R, *scale_grey_G, *scale_grey_B;
   GtkWidget *normalize_R, *normalize_G, *normalize_B, *normalize_sat, *normalize_light, *normalize_grey;
   GtkWidget *color_picker;
-  float colorchecker_xy[2];
-  float ai_wb_XYZ[4];
 
   point_t box[4];           // the current coordinates, possibly non rectangle, of the bounding box for the color checker
-  point_t ideal_box[4];     // the desired coordinates of the perfect rectangle bounding box for the color checker
-  point_t center_box;       // the barycenter of both boxes
   gboolean active_node[4];  // true if the cursor is close to a node (node = corner of the bounding box)
   gboolean is_cursor_close; // do we have the cursor close to a node ?
   gboolean drag_drop;       // are we currently dragging and dropping a node ?
   point_t click_start;      // the coordinates where the drag and drop started
   point_t click_end;        // the coordinates where the drag and drop started
-  dt_color_checker_t *checker;
+  const dt_color_checker_t *checker;
   dt_solving_strategy_t optimization;
   float safety_margin;
 
   float homography[9];          // the perspective correction matrix
-  float inverse_homography[9];  // The inverse perspective correction matrix
-  gboolean run_profile;         // order a profiling at next pipeline recompute
-  gboolean run_validation;      // order a profile validation at next pipeline recompute
-  gboolean profile_ready;       // notify that a profile is ready to be applied
   gboolean checker_ready;       // notify that a checker bounding box is ready to be used
-  dt_colormatrix_t mix;
+  GBytes *profile;
+  GBytes *report;
 
   gboolean is_profiling_started;
   GtkWidget *checkers_list, *optimize, *safety, *label_delta_E, *button_profile, *button_validate, *button_commit;
-
-  float *delta_E_in;
-
-  gchar *delta_E_label_text;
 
   dt_gui_collapsible_section_t cs;
   dt_gui_collapsible_section_t csspot;
@@ -626,7 +616,7 @@ static const char *_area_mapping_section_text(const dt_iop_channelmixer_rgb_gui_
   return _area_mapping_active(g) ? _("area color mapping (active)") : _("area color mapping");
 }
 
-static gboolean _get_d65_correction_ratios(const dt_iop_module_t *self,
+static gboolean _get_d65_correction_ratios(const dt_image_t *img,
                                            const dt_dev_wb_t *wb,
                                            dt_aligned_pixel_t out_correction_ratios)
 {
@@ -634,7 +624,7 @@ static gboolean _get_d65_correction_ratios(const dt_iop_module_t *self,
   for_four_channels(k)
     out_correction_ratios[k] = 1.0f;
 
-  if(!dt_image_is_matrix_correction_supported(&self->dev->image_storage))
+  if(!dt_image_is_matrix_correction_supported(img))
     return TRUE;
 
   // If we use D65 there are unchanged corrections
@@ -678,12 +668,10 @@ static gboolean _illuminant_xy_from_unprepared_wb(const dt_image_t *img,
 
 // returns FALSE if the lookup failed; x and y are then D50, so callers never
 // keep an illuminant from an earlier white balance setting
-static gboolean _illuminant_xy_from_wb_or_D50(const dt_iop_module_t *self,
+static gboolean _illuminant_xy_from_wb_or_D50(const dt_image_t *img,
                                               const dt_dev_wb_t *wb,
                                               float *x, float *y)
 {
-  const dt_image_t *img = &(self->dev->image_storage);
-
   // tests the mode: _dev_is_D65_chroma() would also accept unprepared multipliers
   // that happen to equal the reference, a jump in color from their neighbors
   const gboolean found = wb->late_correction || wb->camera_reference
@@ -698,20 +686,20 @@ static gboolean _illuminant_xy_from_wb_or_D50(const dt_iop_module_t *self,
   return FALSE;
 }
 
-static void _get_corrected_illuminant_xy(const dt_iop_module_t *self,
+static void _get_corrected_illuminant_xy(const dt_image_t *img,
                                          const dt_dev_wb_t *wb,
                                          const dt_iop_channelmixer_rgb_params_t *p,
                                          float *x, float *y)
 {
   if(p->illuminant == DT_ILLUMINANT_FROM_WB)
   {
-    _illuminant_xy_from_wb_or_D50(self, wb, x, y);
+    _illuminant_xy_from_wb_or_D50(img, wb, x, y);
     return;
   }
 
   dt_aligned_pixel_t correction_ratios;
-  _get_d65_correction_ratios(self, wb, correction_ratios);
-  illuminant_to_xy(p->illuminant, &(self->dev->image_storage), correction_ratios,
+  _get_d65_correction_ratios(img, wb, correction_ratios);
+  illuminant_to_xy(p->illuminant, img, correction_ratios,
                    x, y, p->temperature, p->illum_fluo,
                    p->illum_led);
 }
@@ -1331,14 +1319,25 @@ static void _check_if_close_to_daylight(const float x,
   if(adaptation) *adaptation = DT_ADAPTATION_CAT16;
 }
 
-static inline void _compute_patches_delta_E(const float *const restrict patches,
-                                            const dt_color_checker_t *const checker,
-                                            float *const restrict delta_E,
-                                            float *const restrict avg_delta_E,
-                                            float *const restrict max_delta_E)
-{
-  // Compute the delta E
+static const point_t _ideal_box[4] = { { 0.f, 0.f }, { 1.f, 0.f }, { 1.f, 1.f }, { 0.f, 1.f } };
 
+typedef struct dt_checker_request_t
+{
+  const dt_color_checker_t *checker;
+  dt_solving_strategy_t optimization;
+  float safety_margin;
+  gboolean validate;
+} dt_checker_request_t;
+
+typedef struct dt_patch_error_t
+{
+  float avg, max;
+} dt_patch_error_t;
+
+static dt_patch_error_t _compute_patches_delta_E(const float *const restrict patches,
+                                                 const dt_color_checker_t *const checker,
+                                                 float *const restrict delta_E)
+{
   float dE = 0.f;
   float max_dE = 0.f;
 
@@ -1443,8 +1442,7 @@ static inline void _compute_patches_delta_E(const float *const restrict patches,
     if(DE > max_dE) max_dE = DE;
   }
 
-  *avg_delta_E = dE;
-  *max_delta_E = max_dE;
+  return (dt_patch_error_t){ dE, max_dE };
 }
 
 #define GET_WEIGHT                                                \
@@ -1475,6 +1473,16 @@ typedef struct {
   dt_normalization_status_t normalization;
 } extraction_result_t;
 
+typedef struct dt_checker_result_t
+{
+  dt_colormatrix_t mix;
+  dt_adaptation_t adaptation;
+  float xy[2];
+  extraction_result_t normalization;
+  dt_patch_error_t input, wb, output;
+  float delta_E[];
+} dt_checker_result_t;
+
 // the enabled exposure instances upstream of piece in its pipe: how many there are, and
 // the record of the single instance when there is exactly one. -1 (unknown) as soon as
 // one of them is masked or blended, it is in automatic (deflicker) mode, or several are enabled
@@ -1486,11 +1494,9 @@ static int _upstream_exposure(const dt_dev_pixelpipe_iop_t *piece,
                               dt_dev_pixelpipe_linear_t *record)
 {
   int n = 0;
-  for(GList *nodes = piece->pipe->nodes; nodes; nodes = g_list_next(nodes))
+  for(const dt_dev_pixelpipe_iop_t *node = piece->plan.previous; node; node = node->plan.previous)
   {
-    const dt_dev_pixelpipe_iop_t *node = nodes->data;
-    if(node == piece) break; // everything before piece is upstream in this pipe
-    if(!node->enabled || !dt_iop_module_is(node->module, "exposure")) continue;
+    if(!dt_iop_module_is(node->module, "exposure")) continue;
     const dt_develop_blend_params_t *bp = node->blendop_data;
     if(!node->linear.valid || (bp && bp->mask_mode != DEVELOP_MASK_DISABLED)) return -1;
     if(n > 0) return -1;
@@ -1515,29 +1521,33 @@ static gchar *_normalization_text(const extraction_result_t *r)
                     "or is in automatic mode"));
 }
 
-static const extraction_result_t _extract_patches(const float *const restrict in,
-                                                  const dt_iop_roi_t *const roi_in,
-                                                  dt_iop_channelmixer_rgb_gui_data_t *g,
-                                                  const dt_colormatrix_t RGB_to_XYZ,
-                                                  const dt_colormatrix_t XYZ_to_CAM,
-                                                  float *const restrict patches,
-                                                  const gboolean normalize_exposure,
-                                                  const dt_dev_pixelpipe_iop_t *piece)
+static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
+                                const dt_iop_channelmixer_rgb_params_t *params,
+                                const dt_checker_request_t *request, float *const restrict patches)
 {
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-  const float radius_x =
-    g->checker->radius * hypotf(1.f, g->checker->ratio) * g->safety_margin;
-  const float radius_y = radius_x / g->checker->ratio;
+  const dt_iop_roi_t *roi = request->validate ? &piece->processed_roi_out : &piece->processed_roi_in;
+  dt_pickerbox_t points DT_ALIGNED_ARRAY;
+  dt_preview_map_box(piece, request->validate, params->checker_box, points);
+  point_t box[4];
+  for(size_t k = 0; k < 4; k++)
+    box[k] = (point_t){ points[2*k], points[2*k+1] };
 
-  if(g->delta_E_in == NULL)
-    g->delta_E_in = dt_alloc_align_float(g->checker->patches);
+  float homography[9], inverse_homography[9];
+  if(!get_homography(_ideal_box, box, homography)
+     || !get_homography(box, _ideal_box, inverse_homography))
+    return FALSE;
+
+  const dt_color_checker_t *const checker = request->checker;
+  const size_t width = roi->width;
+  const size_t height = roi->height;
+  const float radius_x = checker->radius * hypotf(1.f, checker->ratio) * request->safety_margin;
+  const float radius_y = radius_x / checker->ratio;
 
   /* Get the average color over each patch */
-  for(size_t k = 0; k < g->checker->patches; k++)
+  for(size_t k = 0; k < checker->patches; k++)
   {
     // center of the patch in the ideal reference
-    const point_t center = { g->checker->values[k].x, g->checker->values[k].y };
+    const point_t center = { checker->values[k].x, checker->values[k].y };
 
     // corners of the patch in the ideal reference
     const point_t corners[4] = { {center.x - radius_x, center.y - radius_y},
@@ -1545,26 +1555,18 @@ static const extraction_result_t _extract_patches(const float *const restrict in
                                  {center.x + radius_x, center.y + radius_y},
                                  {center.x - radius_x, center.y + radius_y} };
 
-    // apply patch coordinates transform depending on perspective
-    point_t new_corners[4];
-    // find the bounding box of the patch at the same time
-    size_t x_min = width - 1;
-    size_t x_max = 0;
-    size_t y_min = height - 1;
-    size_t y_max = 0;
+    size_t x_min = width, x_max = 0;
+    size_t y_min = height, y_max = 0;
     for(size_t c = 0; c < 4; c++)
     {
-      new_corners[c] = apply_homography(corners[c], g->homography);
-      x_min = fminf(new_corners[c].x, x_min);
-      x_max = fmaxf(new_corners[c].x, x_max);
-      y_min = fminf(new_corners[c].y, y_min);
-      y_max = fmaxf(new_corners[c].y, y_max);
+      const point_t p = apply_homography(corners[c], homography);
+      const float x = CLAMP(p.x, 0.f, width);
+      const float y = CLAMP(p.y, 0.f, height);
+      x_min = MIN((size_t)x, x_min);
+      x_max = MAX((size_t)ceilf(x), x_max);
+      y_min = MIN((size_t)y, y_min);
+      y_max = MAX((size_t)ceilf(y), y_max);
     }
-
-    x_min = CLAMP((size_t)floorf(x_min), 0, width - 1);
-    x_max = CLAMP((size_t)ceilf(x_max), 0, width - 1);
-    y_min = CLAMP((size_t)floorf(y_min), 0, height - 1);
-    y_max = CLAMP((size_t)ceilf(y_max), 0, height - 1);
 
     // Get the average color on the patch
     patches[k * 4] = patches[k * 4 + 1] = patches[k * 4 + 2] = patches[k * 4 + 3] = 0.f;
@@ -1576,7 +1578,7 @@ static const extraction_result_t _extract_patches(const float *const restrict in
       {
         // Check if this pixel lies inside the sampling area and sample if it does
         point_t current_point = { i + 0.5f, j + 0.5f };
-        current_point = apply_homography(current_point, g->inverse_homography);
+        current_point = apply_homography(current_point, inverse_homography);
         current_point.x -= center.x;
         current_point.y -= center.y;
 
@@ -1584,35 +1586,38 @@ static const extraction_result_t _extract_patches(const float *const restrict in
            current_point.y < radius_y && current_point.y > -radius_y)
         {
           for_three_channels(c)
-          {
             patches[k * 4 + c] += in[(j * width + i) * 4 + c];
-
-            // Debug : inpaint a black square in the preview to ensure the coordanites of
-            // overlay drawings and actual pixel processing match
-            // out[(j * width + i) * 4 + c] = 0.f;
-          }
           num_elem++;
         }
       }
 
+    if(!num_elem) return FALSE;
     for_three_channels(c)
       patches[k * 4 + c] /= (float)num_elem;
 
     // Convert to XYZ
     dt_aligned_pixel_t XYZ = { 0 };
-    dot_product(patches + k * 4, RGB_to_XYZ, XYZ);
+    dot_product(patches + k * 4, piece->plan.profile->matrix_in, XYZ);
     for(size_t c = 0; c < 3; c++) patches[k * 4 + c] = XYZ[c];
   }
 
+  return TRUE;
+}
+
+static extraction_result_t _normalize_patches(const dt_dev_pixelpipe_iop_t *piece,
+                                              const dt_color_checker_t *checker,
+                                              float *const restrict patches,
+                                              const gboolean normalize_exposure)
+{
   // find reference white patch
   dt_aligned_pixel_t XYZ_white_ref;
-  dt_Lab_to_XYZ(g->checker->values[g->checker->white].Lab, XYZ_white_ref);
+  dt_Lab_to_XYZ(checker->values[checker->white].Lab, XYZ_white_ref);
   const float white_ref_norm = euclidean_norm(XYZ_white_ref);
 
   // find test white patch
   dt_aligned_pixel_t XYZ_white_test;
   for_three_channels(c)
-    XYZ_white_test[c] = patches[g->checker->white * 4 + c];
+    XYZ_white_test[c] = patches[checker->white * 4 + c];
   const float white_test_norm = euclidean_norm(XYZ_white_test);
 
   /* match global exposure */
@@ -1626,12 +1631,12 @@ static const extraction_result_t _extract_patches(const float *const restrict in
   // This compensate for lighting fall-off and unevenness
   if(normalize_exposure)
   {
-    for(size_t k = 0; k < g->checker->patches; k++)
+    for(size_t k = 0; k < checker->patches; k++)
     {
       float *const sample = patches + k * 4;
 
       dt_aligned_pixel_t XYZ_ref;
-      dt_Lab_to_XYZ(g->checker->values[k].Lab, XYZ_ref);
+      dt_Lab_to_XYZ(checker->values[k].Lab, XYZ_ref);
 
       const float sample_norm = euclidean_norm(sample);
       const float ref_norm = euclidean_norm(XYZ_ref);
@@ -1662,22 +1667,23 @@ static const extraction_result_t _extract_patches(const float *const restrict in
     upstream_scale = record.scale;
   }
 
-  if(XYZ_to_CAM)
+  const dt_iop_order_iccprofile_info_t *input = dt_ioppr_get_pipe_input_profile_info(piece->pipe);
+  if(input)
   {
     float mean_ref = 0.f;
     float mean_test = 0.f;
 
-    for(size_t k = 0; k < g->checker->patches; k++)
+    for(size_t k = 0; k < checker->patches; k++)
     {
       dt_aligned_pixel_t XYZ_ref, RGB_ref;
       dt_aligned_pixel_t XYZ_test, RGB_test;
 
       for_three_channels(c)
         XYZ_test[c] = patches[k * 4 + c];
-      dt_Lab_to_XYZ(g->checker->values[k].Lab, XYZ_ref);
+      dt_Lab_to_XYZ(checker->values[k].Lab, XYZ_ref);
 
-      dot_product(XYZ_test, XYZ_to_CAM, RGB_test);
-      dot_product(XYZ_ref, XYZ_to_CAM, RGB_ref);
+      dot_product(XYZ_test, input->matrix_out, RGB_test);
+      dot_product(XYZ_ref, input->matrix_out, RGB_ref);
 
       // Undo exposure module settings
       for_three_channels(c)
@@ -1692,22 +1698,22 @@ static const extraction_result_t _extract_patches(const float *const restrict in
         mean_ref += RGB_ref[c];
       }
     }
-    mean_test /= 3.f * g->checker->patches;
-    mean_ref /= 3.f * g->checker->patches;
+    mean_test /= 3.f * checker->patches;
+    mean_ref /= 3.f * checker->patches;
 
     float variance = 0.f;
     float covariance = 0.f;
 
-    for(size_t k = 0; k < g->checker->patches; k++)
+    for(size_t k = 0; k < checker->patches; k++)
     {
       dt_aligned_pixel_t XYZ_ref, RGB_ref;
       dt_aligned_pixel_t XYZ_test, RGB_test;
 
       for_three_channels(c) XYZ_test[c] = patches[k * 4 + c];
-      dt_Lab_to_XYZ(g->checker->values[k].Lab, XYZ_ref);
+      dt_Lab_to_XYZ(checker->values[k].Lab, XYZ_ref);
 
-      dot_product(XYZ_test, XYZ_to_CAM, RGB_test);
-      dot_product(XYZ_ref, XYZ_to_CAM, RGB_ref);
+      dot_product(XYZ_test, input->matrix_out, RGB_test);
+      dot_product(XYZ_ref, input->matrix_out, RGB_ref);
 
       // Undo exposure module settings
       for_three_channels(c)
@@ -1721,8 +1727,8 @@ static const extraction_result_t _extract_patches(const float *const restrict in
         covariance += (RGB_ref[c] - mean_ref) * (RGB_test[c] - mean_ref);
       }
     }
-    variance /= 3.f * g->checker->patches;
-    covariance /= 3.f * g->checker->patches;
+    variance /= 3.f * checker->patches;
+    covariance /= 3.f * checker->patches;
 
     // Here, we solve the least-squares problem RGB_ref = exposure * RGB_test + offset
     // using :
@@ -1772,40 +1778,23 @@ static const extraction_result_t _extract_patches(const float *const restrict in
   return result;
 }
 
-static void _extract_color_checker(const float *const restrict in,
-                                   float *const restrict out,
-                                   const dt_iop_roi_t *const roi_in,
-                                   dt_iop_channelmixer_rgb_gui_data_t *g,
-                                   const dt_colormatrix_t RGB_to_XYZ,
-                                   const dt_colormatrix_t XYZ_to_RGB,
-                                   const dt_colormatrix_t XYZ_to_CAM,
-                                   const dt_adaptation_t kind,
-                                   const dt_dev_pixelpipe_iop_t *piece)
+static gboolean _fit_checker(const dt_checker_request_t *request, const dt_adaptation_t kind,
+                             float *const restrict patches, dt_checker_result_t *result)
 {
-  float *const restrict patches = dt_alloc_align_float(g->checker->patches * 4);
-
-  dt_simd_memcpy(in, out, (size_t)roi_in->width * roi_in->height * 4);
-
-  extraction_result_t extraction_result =
-    _extract_patches(out, roi_in, g, RGB_to_XYZ, XYZ_to_CAM,
-                     patches, TRUE, piece);
-
-  // Compute the delta E
-  float pre_wb_delta_E = 0.f;
-  float pre_wb_max_delta_E = 0.f;
-  _compute_patches_delta_E(patches, g->checker, g->delta_E_in,
-                          &pre_wb_delta_E, &pre_wb_max_delta_E);
+  const dt_color_checker_t *const checker = request->checker;
+  result->adaptation = kind;
+  result->input = _compute_patches_delta_E(patches, checker, result->delta_E);
 
   /* find the scene illuminant */
 
   // find reference grey patch
   dt_aligned_pixel_t XYZ_grey_ref = { 0.0f };
-  dt_Lab_to_XYZ(g->checker->values[g->checker->middle_grey].Lab, XYZ_grey_ref);
+  dt_Lab_to_XYZ(checker->values[checker->middle_grey].Lab, XYZ_grey_ref);
 
   // find test grey patch
   dt_aligned_pixel_t XYZ_grey_test = { 0.0f };
   for(size_t c = 0; c < 3; c++)
-    XYZ_grey_test[c] = patches[g->checker->middle_grey * 4 + c];
+    XYZ_grey_test[c] = patches[checker->middle_grey * 4 + c];
 
   // compute reference illuminant
   dt_aligned_pixel_t D50_XYZ;
@@ -1837,9 +1826,8 @@ static void _extract_color_checker(const float *const restrict in,
   dt_vector_div1(illuminant_XYZ, illuminant_XYZ, Y_illu);
   dt_D50_XYZ_to_xyY(illuminant_XYZ, illuminant_xyY);
 
-  // save the illuminant in GUI struct for commit
-  g->colorchecker_xy[0] = illuminant_xyY[0];
-  g->colorchecker_xy[1] = illuminant_xyY[1];
+  result->xy[0] = illuminant_xyY[0];
+  result->xy[1] = illuminant_xyY[1];
 
   // and recompute back the LMS to be sure we use the parameters that
   // will be computed later
@@ -1848,7 +1836,7 @@ static void _extract_color_checker(const float *const restrict in,
   const float p = powf(0.818155f / illuminant[2], 0.0834f);
 
   /* White-balance the patches */
-  for(size_t k = 0; k < g->checker->patches; k++)
+  for(size_t k = 0; k < checker->patches; k++)
   {
     // keep in synch with _loop_switch() from process()
     float *const sample = patches + k * 4;
@@ -1896,105 +1884,77 @@ static void _extract_color_checker(const float *const restrict in,
     upscale_vector(sample, Y);
   }
 
-  // Compute the delta E
-  float post_wb_delta_E = 0.f;
-  float post_wb_max_delta_E = 0.f;
-  _compute_patches_delta_E(patches, g->checker, g->delta_E_in,
-                          &post_wb_delta_E, &post_wb_max_delta_E);
+  result->wb = _compute_patches_delta_E(patches, checker, result->delta_E);
 
   /* Compute the matrix of mix */
-  double *const restrict Y = dt_alloc_align_double(g->checker->patches * 3);
-  double *const restrict A = dt_alloc_align_double(g->checker->patches * 3 * 9);
+  double *const restrict Y = dt_alloc_align_double(checker->patches * 3);
+  double *const restrict A = dt_calloc_align_type(double, checker->patches * 3 * 9);
+  if(!Y || !A)
+  {
+    dt_free_align(Y);
+    dt_free_align(A);
+    return FALSE;
+  }
 
-  for(size_t k = 0; k < g->checker->patches; k++)
+  for(size_t k = 0; k < checker->patches; k++)
   {
     float *const sample = patches + k * 4;
     dt_aligned_pixel_t LMS_test;
     convert_any_XYZ_to_LMS(sample, LMS_test, kind);
 
-    float *const reference = g->checker->values[k].Lab;
+    const float *const reference = checker->values[k].Lab;
     dt_aligned_pixel_t XYZ_ref, LMS_ref;
     dt_Lab_to_XYZ(reference, XYZ_ref);
     convert_any_XYZ_to_LMS(XYZ_ref, LMS_ref, kind);
 
     // get the optimization weights
     float w = 1.f;
-    if(g->optimization == DT_SOLVE_OPTIMIZE_NONE)
-      w = sqrtf(1.f / (float)g->checker->patches);
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_HIGH_SAT)
+    if(request->optimization == DT_SOLVE_OPTIMIZE_NONE)
+      w = sqrtf(1.f / (float)checker->patches);
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_HIGH_SAT)
       w = sqrtf(hypotf(reference[1] / 128.f, reference[2] / 128.f));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_LOW_SAT)
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_LOW_SAT)
       w = sqrtf(1.f - hypotf(reference[1] / 128.f, reference[2] / 128.f));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_SKIN)
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_SKIN)
     {
       // average skin hue angle is 1.0 rad, hue range is [0.75 ; 1.25]
       const float ref_hue = 1.f;
       GET_WEIGHT;
     }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_FOLIAGE)
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_FOLIAGE)
     {
       // average foliage hue angle is 2.23 rad, hue range is [1.94 ; 2.44]
       const float ref_hue = 2.23f;
       GET_WEIGHT;
     }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_SKY)
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_SKY)
     {
       // average sky/water hue angle is -1.93 rad, hue range is [-1.64 ; -2.41]
       const float ref_hue = -1.93f;
       GET_WEIGHT;
     }
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_AVG_DELTA_E)
-      w = sqrtf(sqrtf(1.f / g->delta_E_in[k]));
-    else if(g->optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
-      w = sqrtf(sqrtf(g->delta_E_in[k]));
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_AVG_DELTA_E)
+      w = sqrtf(sqrtf(1.f / result->delta_E[k]));
+    else if(request->optimization == DT_SOLVE_OPTIMIZE_MAX_DELTA_E)
+      w = sqrtf(sqrtf(result->delta_E[k]));
 
-    // fill 3 rows of the y column vector
-    for(size_t c = 0; c < 3; c++) Y[k * 3 + c] = w * LMS_ref[c];
-
-    // fill line one of the A matrix
-    A[k * 3 * 9 + 0] = w * LMS_test[0];
-    A[k * 3 * 9 + 1] = w * LMS_test[1];
-    A[k * 3 * 9 + 2] = w * LMS_test[2];
-    A[k * 3 * 9 + 3] = 0.f;
-    A[k * 3 * 9 + 4] = 0.f;
-    A[k * 3 * 9 + 5] = 0.f;
-    A[k * 3 * 9 + 6] = 0.f;
-    A[k * 3 * 9 + 7] = 0.f;
-    A[k * 3 * 9 + 8] = 0.f;
-
-    // fill line two of the A matrix
-    A[k * 3 * 9 + 9 + 0] = 0.f;
-    A[k * 3 * 9 + 9 + 1] = 0.f;
-    A[k * 3 * 9 + 9 + 2] = 0.f;
-    A[k * 3 * 9 + 9 + 3] = w * LMS_test[0];
-    A[k * 3 * 9 + 9 + 4] = w * LMS_test[1];
-    A[k * 3 * 9 + 9 + 5] = w * LMS_test[2];
-    A[k * 3 * 9 + 9 + 6] = 0.f;
-    A[k * 3 * 9 + 9 + 7] = 0.f;
-    A[k * 3 * 9 + 9 + 8] = 0.f;
-
-    // fill line three of the A matrix
-    A[k * 3 * 9 + 18 + 0] = 0.f;
-    A[k * 3 * 9 + 18 + 1] = 0.f;
-    A[k * 3 * 9 + 18 + 2] = 0.f;
-    A[k * 3 * 9 + 18 + 3] = 0.f;
-    A[k * 3 * 9 + 18 + 4] = 0.f;
-    A[k * 3 * 9 + 18 + 5] = 0.f;
-    A[k * 3 * 9 + 18 + 6] = w * LMS_test[0];
-    A[k * 3 * 9 + 18 + 7] = w * LMS_test[1];
-    A[k * 3 * 9 + 18 + 8] = w * LMS_test[2];
+    for(size_t c = 0; c < 3; c++)
+    {
+      const size_t row = k * 3 + c;
+      Y[row] = w * LMS_ref[c];
+      for(size_t i = 0; i < 3; i++)
+        A[row * 9 + c * 3 + i] = w * LMS_test[i];
+    }
   }
 
-  pseudo_solve_gaussian(A, Y, g->checker->patches * 3, 9, TRUE);
-
-  // repack the matrix
-  repack_double3x3_to_3xSSE(Y, g->mix);
-
+  const gboolean solved = pseudo_solve_gaussian(A, Y, checker->patches * 3, 9, TRUE);
+  if(solved) repack_double3x3_to_3xSSE(Y, result->mix);
   dt_free_align(Y);
   dt_free_align(A);
+  if(!solved) return FALSE;
 
   // apply the matrix mix
-  for(size_t k = 0; k < g->checker->patches; k++)
+  for(size_t k = 0; k < checker->patches; k++)
   {
     float *const sample = patches + k * 4;
     dt_aligned_pixel_t LMS_test;
@@ -2004,114 +1964,113 @@ static void _extract_color_checker(const float *const restrict in,
     for(size_t c = 0; c < 3; c++) temp[c] = sample[c];
 
     convert_any_XYZ_to_LMS(temp, LMS_test, kind);
-      dot_product(LMS_test, g->mix, temp);
+    dot_product(LMS_test, result->mix, temp);
     convert_any_LMS_to_XYZ(temp, sample, kind);
   }
 
-  // Compute the delta E
-  float post_mix_delta_E = 0.f;
-  float post_mix_max_delta_E = 0.f;
-  _compute_patches_delta_E(patches, g->checker, g->delta_E_in,
-                          &post_mix_delta_E, &post_mix_max_delta_E);
-
-  // get the temperature
-  float temperature;
-  dt_illuminant_t test_illuminant;
-  float x = illuminant_xyY[0];
-  float y = illuminant_xyY[1];
-  _check_if_close_to_daylight(x, y, &temperature, &test_illuminant, NULL);
-  gchar *string;
-
-  if(test_illuminant == DT_ILLUMINANT_D)
-    string = _("(daylight)");
-  else if(test_illuminant == DT_ILLUMINANT_BB)
-    string = _("(black body)");
-  else
-    string = _("(invalid)");
-
-  gchar *diagnostic;
-  if(post_mix_delta_E <= 1.2f)
-    diagnostic = _("very good");
-  else if(post_mix_delta_E <= 2.3f)
-    diagnostic = _("good");
-  else if(post_mix_delta_E <= 3.4f)
-    diagnostic = _("passable");
-  else
-    diagnostic = _("bad");
-
-  g->profile_ready = TRUE;
-
-  gchar *normalization = _normalization_text(&extraction_result);
-
-  // Update GUI label
-  g_free(g->delta_E_label_text);
-  g->delta_E_label_text
-      = g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
-                          "input ΔE: \tavg. %.2f ; \tmax. %.2f\n"
-                          "WB ΔE: \tavg. %.2f; \tmax. %.2f\n"
-                          "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
-                          "<b>Profile data</b>\n"
-                          "illuminant:  \t%.0f K \t%s\n"
-                          "matrix in adaptation space:\n"
-                          "<tt>%+.4f \t%+.4f \t%+.4f\n"
-                          "%+.4f \t%+.4f \t%+.4f\n"
-                          "%+.4f \t%+.4f \t%+.4f</tt>\n\n"
-                          "<b>Normalization values</b>\n%s"
-                          ),
-                        diagnostic, pre_wb_delta_E, pre_wb_max_delta_E,
-                        post_wb_delta_E, post_wb_max_delta_E,
-                        post_mix_delta_E, post_mix_max_delta_E,
-                        temperature, string,
-                        g->mix[0][0], g->mix[0][1], g->mix[0][2],
-                        g->mix[1][0], g->mix[1][1], g->mix[1][2],
-                        g->mix[2][0], g->mix[2][1], g->mix[2][2],
-                        normalization);
-  g_free(normalization);
-
-  dt_free_align(patches);
+  return TRUE;
 }
 
-static void _validate_color_checker(const float *const restrict in,
-                                    const dt_iop_roi_t *const roi_in,
-                                    dt_iop_channelmixer_rgb_gui_data_t *g,
-                                    const dt_colormatrix_t RGB_to_XYZ,
-                                    const dt_colormatrix_t XYZ_to_RGB,
-                                    const dt_colormatrix_t XYZ_to_CAM,
-                                    const dt_dev_pixelpipe_iop_t *piece)
+static GBytes *_measure_checker(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+                                const dt_iop_params_t *params, const void *request)
 {
-  float *const restrict patches = dt_alloc_align_float(4 * g->checker->patches);
-  const extraction_result_t extraction_result =
-    _extract_patches(in, roi_in, g, RGB_to_XYZ, XYZ_to_CAM, patches, FALSE, piece);
+  const dt_checker_request_t *const q = request;
+  const dt_iop_channelmixer_rbg_data_t *const d = piece->data;
+  const size_t size = sizeof(dt_checker_result_t) + q->checker->patches * sizeof(float);
+  dt_checker_result_t *const result = dt_calloc_aligned(size);
+  float *const patches = dt_alloc_align_float(4 * q->checker->patches);
+  if(!result || !patches)
+  {
+    dt_free_align(result);
+    dt_free_align(patches);
+    return NULL;
+  }
 
-  // Compute the delta E
-  float pre_wb_delta_E = 0.f;
-  float pre_wb_max_delta_E = 0.f;
-  _compute_patches_delta_E(patches, g->checker, g->delta_E_in,
-                          &pre_wb_delta_E, &pre_wb_max_delta_E);
+  gboolean valid = piece->colors == 4 && _sample_checker(piece, pixels, params, q, patches);
+  if(valid)
+  {
+    result->normalization = _normalize_patches(piece, q->checker, patches, !q->validate);
+    if(!q->validate) valid = _fit_checker(q, d->adaptation, patches, result);
+  }
+  if(valid) result->output = _compute_patches_delta_E(patches, q->checker, result->delta_E);
+  dt_free_align(patches);
 
-  gchar *diagnostic;
-  if(pre_wb_delta_E <= 1.2f)
+  // an invalid chart is still a valid preview frame
+  if(!valid)
+  {
+    dt_free_align(result);
+    return g_bytes_new(NULL, 0);
+  }
+  return g_bytes_new_with_free_func(result, size, dt_free_align_ptr, result);
+}
+
+static gchar *_checker_report_text(const dt_checker_result_t *r, const gboolean validate)
+{
+  const gchar *diagnostic;
+  if(r->output.avg <= 1.2f)
     diagnostic = _("very good");
-  else if(pre_wb_delta_E <= 2.3f)
+  else if(r->output.avg <= 2.3f)
     diagnostic = _("good");
-  else if(pre_wb_delta_E <= 3.4f)
+  else if(r->output.avg <= 3.4f)
     diagnostic = _("passable");
   else
     diagnostic = _("bad");
 
-  gchar *normalization = _normalization_text(&extraction_result);
-
-  // Update GUI label
-  g_free(g->delta_E_label_text);
-  g->delta_E_label_text =
-    g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
-                      "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
-                      "<b>Normalization values</b>\n%s"),
-                    diagnostic, pre_wb_delta_E, pre_wb_max_delta_E,
-                    normalization);
+  gchar *const normalization = _normalization_text(&r->normalization);
+  gchar *text;
+  if(validate)
+    text = g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
+                             "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
+                             "<b>Normalization values</b>\n%s"),
+                           diagnostic, r->output.avg, r->output.max, normalization);
+  else
+  {
+    float temperature;
+    dt_illuminant_t illuminant;
+    _check_if_close_to_daylight(r->xy[0], r->xy[1], &temperature, &illuminant, NULL);
+    const gchar *const source = illuminant == DT_ILLUMINANT_D ? _("(daylight)")
+                                : illuminant == DT_ILLUMINANT_BB ? _("(black body)") : _("(invalid)");
+    text = g_strdup_printf(_("\n<b>Profile quality report: %s</b>\n"
+                             "input ΔE: \tavg. %.2f ; \tmax. %.2f\n"
+                             "WB ΔE: \tavg. %.2f; \tmax. %.2f\n"
+                             "output ΔE: \tavg. %.2f; \tmax. %.2f\n\n"
+                             "<b>Profile data</b>\n"
+                             "illuminant:  \t%.0f K \t%s\n"
+                             "matrix in adaptation space:\n"
+                             "<tt>%+.4f \t%+.4f \t%+.4f\n"
+                             "%+.4f \t%+.4f \t%+.4f\n"
+                             "%+.4f \t%+.4f \t%+.4f</tt>\n\n"
+                             "<b>Normalization values</b>\n%s"),
+                           diagnostic, r->input.avg, r->input.max,
+                           r->wb.avg, r->wb.max, r->output.avg, r->output.max,
+                           temperature, source,
+                           r->mix[0][0], r->mix[0][1], r->mix[0][2],
+                           r->mix[1][0], r->mix[1][1], r->mix[1][2],
+                           r->mix[2][0], r->mix[2][1], r->mix[2][2],
+                           normalization);
+  }
   g_free(normalization);
+  return text;
+}
 
-  dt_free_align(patches);
+static void _apply_checker(dt_iop_module_t *self, const void *request, GBytes *result)
+{
+  const dt_checker_request_t *const q = request;
+  dt_iop_channelmixer_rgb_gui_data_t *const g = self->gui_data;
+  g_clear_pointer(&g->report, g_bytes_unref);
+  if(!q->validate) g_clear_pointer(&g->profile, g_bytes_unref);
+  if(g_bytes_get_size(result))
+  {
+    const dt_checker_result_t *const r = g_bytes_get_data(result, NULL);
+    g->report = g_bytes_ref(result);
+    if(!q->validate) g->profile = g_bytes_ref(result);
+    gchar *const text = _checker_report_text(r, q->validate);
+    gtk_label_set_markup(GTK_LABEL(g->label_delta_E), text);
+    g_free(text);
+  }
+  else
+    gtk_label_set_text(GTK_LABEL(g->label_delta_E), "");
+  dt_control_queue_redraw_center();
 }
 
 static gboolean _applies_cat(const dt_iop_module_t *self)
@@ -2311,8 +2270,7 @@ static void _set_trouble_messages(dt_iop_module_t *self)
 // caller's variable. pipe->wb can change without a new commit_params()
 // (only temperature is recommitted when its history item changes), so a
 // result kept in the piece data would make later runs depend on earlier ones.
-static void _get_pipe_illuminant(const dt_iop_module_t *self,
-                                 const dt_dev_pixelpipe_t *pipe,
+static void _get_pipe_illuminant(const dt_dev_pixelpipe_t *pipe,
                                  const dt_iop_channelmixer_rbg_data_t *d,
                                  dt_aligned_pixel_t illuminant)
 {
@@ -2331,13 +2289,13 @@ static void _get_pipe_illuminant(const dt_iop_module_t *self,
     // change here, so we can't update the defaults.  So we need to
     // re-run the detection at runtime…
     dt_aligned_pixel_t correction_ratios;
-    _get_d65_correction_ratios(self, &pipe->wb, correction_ratios);
-    from_pipe_wb = find_illuminant_xy_from_as_shot_coeffs(&(self->dev->image_storage),
+    _get_d65_correction_ratios(&pipe->image, &pipe->wb, correction_ratios);
+    from_pipe_wb = find_illuminant_xy_from_as_shot_coeffs(&pipe->image,
                                                           correction_ratios, &x, &y);
   }
   else if(d->illuminant_type == DT_ILLUMINANT_FROM_WB)
   {
-    _illuminant_xy_from_wb_or_D50(self, &pipe->wb, &x, &y);
+    _illuminant_xy_from_wb_or_D50(&pipe->image, &pipe->wb, &x, &y);
     from_pipe_wb = TRUE;
   }
 
@@ -2368,9 +2326,6 @@ void process(dt_iop_module_t *self,
   dt_iop_channelmixer_rbg_data_t *data = piece->data;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  const dt_iop_order_iccprofile_info_t *const input_profile =
-    dt_ioppr_get_pipe_input_profile_info(pipe);
-  dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
 
   if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
                                         self, piece->colors,
@@ -2378,71 +2333,29 @@ void process(dt_iop_module_t *self,
     return; // image has been copied through to output and module's
             // trouble flag has been updated
 
-  dt_colormatrix_t RGB_to_XYZ;
-  dt_colormatrix_t XYZ_to_RGB;
-  dt_colormatrix_t XYZ_to_CAM;
-
-  // repack the matrices as flat AVX2-compliant matrice
-  if(work_profile)
-  {
-    // work profile can't be fetched in commit_params since it is not yet initialised
-    memcpy(RGB_to_XYZ, work_profile->matrix_in, sizeof(RGB_to_XYZ));
-    memcpy(XYZ_to_RGB, work_profile->matrix_out, sizeof(XYZ_to_RGB));
-    memcpy(XYZ_to_CAM, input_profile->matrix_out, sizeof(XYZ_to_CAM));
-  }
-
   assert(piece->colors == 4);
   const size_t ch = 4;
 
   const float *const restrict in = (const float *const restrict)ivoid;
   float *const restrict out = (float *const restrict)ovoid;
 
-  // auto-detect WB upon request
-  if(self->dev->gui_attached && g)
+#ifdef AI_ACTIVATED
+  if(piece->readout_source == DT_DEV_READOUT_FULL)
   {
-#ifdef AI_ACTIVATED
-    gboolean exit = FALSE;
-#endif
-    if(g->run_profile && dt_pipe_is_preview(pipe))
+    if(piece->plan.readout)
     {
-      dt_iop_gui_enter_critical_section(self);
-      _extract_color_checker(in, out, roi_in, g, RGB_to_XYZ,
-                             XYZ_to_RGB, XYZ_to_CAM, data->adaptation, piece);
-      g->run_profile = FALSE;
-      dt_iop_gui_leave_critical_section(self);
+      dt_aligned_pixel_t xy = { 0.f };
+      _auto_detect_WB(in, out, data->illuminant_type, roi_in->width, roi_in->height,
+                      ch, work_profile->matrix_in, xy);
+      dt_dev_pixelpipe_record_result(piece, xy, sizeof(xy));
     }
-
-#ifdef AI_ACTIVATED
-    if(data->illuminant_type == DT_ILLUMINANT_DETECT_EDGES
-       || data->illuminant_type == DT_ILLUMINANT_DETECT_SURFACES)
-    {
-      if(dt_pipe_is_full(pipe))
-      {
-        // detection on full image only
-        dt_iop_gui_enter_critical_section(self);
-        // compute "AI" white balance.  We can use our output buffer
-        // as scratch space since we will be overwriting it afterwards
-        // anyway
-        _auto_detect_WB(in, out, data->illuminant_type, roi_in->width, roi_in->height,
-                        ch, RGB_to_XYZ, g->ai_wb_XYZ);
-        dt_dev_pixelpipe_cache_invalidate_later(pipe, self->iop_order, "AI RGB: ");
-        dt_iop_gui_leave_critical_section(self);
-      }
-
-      // passthrough pixels
-      dt_iop_image_copy_by_size(out, in, roi_in->width, roi_in->height, ch);
-
-      dt_control_log(_("auto-detection of white balance completed"));
-
-      exit = TRUE;
-    }
-
-    if(exit) return;
-#endif
+    dt_iop_image_copy_by_size(out, in, roi_in->width, roi_in->height, ch);
+    return;
   }
+#endif
 
   dt_aligned_pixel_t illuminant;
-  _get_pipe_illuminant(self, pipe, data, illuminant);
+  _get_pipe_illuminant(pipe, data, illuminant);
 
   // force loop unswitching in a controlled way
   switch(data->adaptation)
@@ -2450,7 +2363,7 @@ void process(dt_iop_module_t *self,
     case DT_ADAPTATION_FULL_BRADFORD:
     {
       _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
+                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
                    illuminant, data->saturation, data->lightness, data->grey,
                    data->p, data->gamut, data->clip, data->apply_grey,
                    DT_ADAPTATION_FULL_BRADFORD, data->version);
@@ -2459,7 +2372,7 @@ void process(dt_iop_module_t *self,
     case DT_ADAPTATION_LINEAR_BRADFORD:
     {
       _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
+                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
                    illuminant, data->saturation, data->lightness, data->grey,
                    data->p, data->gamut, data->clip, data->apply_grey,
                    DT_ADAPTATION_LINEAR_BRADFORD, data->version);
@@ -2468,7 +2381,7 @@ void process(dt_iop_module_t *self,
     case DT_ADAPTATION_CAT16:
     {
       _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
+                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
                    illuminant, data->saturation, data->lightness, data->grey,
                    data->p, data->gamut, data->clip, data->apply_grey,
                    DT_ADAPTATION_CAT16, data->version);
@@ -2477,7 +2390,7 @@ void process(dt_iop_module_t *self,
     case DT_ADAPTATION_XYZ:
     {
       _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
+                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
                    illuminant, data->saturation, data->lightness, data->grey,
                    data->p, data->gamut, data->clip, data->apply_grey,
                    DT_ADAPTATION_XYZ, data->version);
@@ -2486,7 +2399,7 @@ void process(dt_iop_module_t *self,
     case DT_ADAPTATION_RGB:
     {
       _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   XYZ_to_RGB, RGB_to_XYZ, data->MIX,
+                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
                    illuminant, data->saturation, data->lightness, data->grey,
                    data->p, data->gamut, data->clip, data->apply_grey,
                    DT_ADAPTATION_RGB, data->version);
@@ -2498,14 +2411,6 @@ void process(dt_iop_module_t *self,
       break;
     }
   }
-
-  // run dE validation at output
-  if(self->dev->gui_attached && g)
-    if(g->run_validation && dt_pipe_is_preview(pipe))
-    {
-      _validate_color_checker(out, roi_out, g, RGB_to_XYZ, XYZ_to_RGB, XYZ_to_CAM, piece);
-      g->run_validation = FALSE;
-    }
 }
 
 #if HAVE_OPENCL
@@ -2523,7 +2428,7 @@ int process_cl(dt_iop_module_t *self,
   const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
 
   dt_aligned_pixel_t illuminant;
-  _get_pipe_illuminant(self, pipe, d, illuminant);
+  _get_pipe_illuminant(pipe, d, illuminant);
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
 
@@ -2652,8 +2557,7 @@ static inline void _update_bounding_box(dt_iop_channelmixer_rgb_gui_data_t *g,
   }
 
   // update the homography
-  get_homography(g->ideal_box, g->box, g->homography);
-  get_homography(g->box, g->ideal_box, g->inverse_homography);
+  get_homography(_ideal_box, g->box, g->homography);
 }
 
 // returns TRUE when the stored box changed
@@ -2748,19 +2652,16 @@ static inline void _init_bounding_box(const dt_iop_channelmixer_rgb_params_t *p,
     g->checker_ready = TRUE;
   }
 
-  g->center_box.x = 0.5f;
-  g->center_box.y = 0.5f;
-
-  g->ideal_box[0].x = 0.f;
-  g->ideal_box[0].y = 0.f;
-  g->ideal_box[1].x = 1.f;
-  g->ideal_box[1].y = 0.f;
-  g->ideal_box[2].x = 1.f;
-  g->ideal_box[2].y = 1.f;
-  g->ideal_box[3].x = 0.f;
-  g->ideal_box[3].y = 1.f;
-
   _update_bounding_box(g, 0.f, 0.f);
+}
+
+static void _clear_checker(dt_iop_module_t *self)
+{
+  dt_iop_channelmixer_rgb_gui_data_t *const g = self->gui_data;
+  dt_preview_cancel_measurement(self);
+  if(g->report) gtk_label_set_text(GTK_LABEL(g->label_delta_E), "");
+  g_clear_pointer(&g->report, g_bytes_unref);
+  g_clear_pointer(&g->profile, g_bytes_unref);
 }
 
 int mouse_moved(dt_iop_module_t *self,
@@ -2784,7 +2685,6 @@ int mouse_moved(dt_iop_module_t *self,
   // this ensure smooth updates
   if(g->drag_drop)
   {
-    dt_iop_gui_enter_critical_section(self);
     g->click_end.x = pzx * wd;
     g->click_end.y = pzy * ht;
 
@@ -2793,14 +2693,12 @@ int mouse_moved(dt_iop_module_t *self,
 
     g->click_start.x = pzx * wd;
     g->click_start.y = pzy * ht;
-    dt_iop_gui_leave_critical_section(self);
 
     dt_control_queue_redraw_center();
     return 1;
   }
 
   // Find out if we are close to a node
-  dt_iop_gui_enter_critical_section(self);
   g->is_cursor_close = FALSE;
 
   for(size_t k = 0; k < 4; k++)
@@ -2813,7 +2711,6 @@ int mouse_moved(dt_iop_module_t *self,
     else
       g->active_node[k] = FALSE;
   }
-  dt_iop_gui_leave_critical_section(self);
 
   // if cursor is close from a node, remove the system pointer arrow
   // to prevent hiding the spot behind it
@@ -2853,11 +2750,9 @@ int button_pressed(dt_iop_module_t *self,
   // double click : reset the perspective correction
   if(type == GDK_DOUBLE_BUTTON_PRESS)
   {
-    dt_iop_gui_enter_critical_section(self);
     g->checker_ready = FALSE;
-    g->profile_ready = FALSE;
+    _clear_checker(self);
     _init_bounding_box(NULL, g, wd, ht);
-    dt_iop_gui_leave_critical_section(self);
 
     dt_control_queue_redraw_center();
     return 1;
@@ -2869,11 +2764,10 @@ int button_pressed(dt_iop_module_t *self,
   // cursor is not on a node, abort
   if(!g->is_cursor_close) return 0;
 
-  dt_iop_gui_enter_critical_section(self);
+  _clear_checker(self);
   g->drag_drop = TRUE;
   g->click_start.x = pzx * wd;
   g->click_start.y = pzy * ht;
-  dt_iop_gui_leave_critical_section(self);
 
   dt_control_queue_redraw_center();
 
@@ -2898,13 +2792,11 @@ int button_released(dt_iop_module_t *self,
   float wd, ht;
   if(!dt_dev_get_preview_size(self->dev, &wd, &ht)) return 0;
 
-  dt_iop_gui_enter_critical_section(self);
   g->drag_drop = FALSE;
   g->click_end.x = pzx * wd;
   g->click_end.y = pzy * ht;
   _update_bounding_box(g, g->click_end.x - g->click_start.x,
                        g->click_end.y - g->click_start.y);
-  dt_iop_gui_leave_critical_section(self);
 
   dt_control_queue_redraw_center();
 
@@ -3007,6 +2899,7 @@ void gui_post_expose(dt_iop_module_t *self,
   cairo_stroke(cr);
   */
 
+  const dt_checker_result_t *const report = g->report ? g_bytes_get_data(g->report, NULL) : NULL;
   const float radius_x =
     g->checker->radius * hypotf(1.f, g->checker->ratio) * g->safety_margin;
   const float radius_y = radius_x / g->checker->ratio;
@@ -3039,16 +2932,16 @@ void gui_post_expose(dt_iop_module_t *self,
     cairo_line_to(cr, new_corners[3].x, new_corners[3].y);
     cairo_line_to(cr, new_corners[0].x, new_corners[0].y);
 
-    if(g->delta_E_in)
+    if(report)
     {
       // draw delta E feedback
-      if(g->delta_E_in[k] > 2.3f)
+      if(report->delta_E[k] > 2.3f)
       {
         // one diagonal if delta E > 3
         cairo_move_to(cr, new_corners[0].x, new_corners[0].y);
         cairo_line_to(cr, new_corners[2].x, new_corners[2].y);
       }
-      if(g->delta_E_in[k] > 4.6f)
+      if(report->delta_E[k] > 4.6f)
       {
         // the other diagonal if delta E > 6
         cairo_move_to(cr, new_corners[1].x, new_corners[1].y);
@@ -3085,9 +2978,9 @@ static void _optimize_changed_callback(GtkWidget *widget, dt_iop_module_t *self)
   const int i = dt_bauhaus_combobox_get(widget);
   dt_conf_set_int("darkroom/modules/channelmixerrgb/optimization", i);
 
-  dt_iop_gui_enter_critical_section(self);
+  _clear_checker(self);
   g->optimization = i;
-  dt_iop_gui_leave_critical_section(self);
+  dt_control_queue_redraw_center();
 }
 
 static void _checker_changed_callback(GtkWidget *widget, dt_iop_module_t *self)
@@ -3097,15 +2990,13 @@ static void _checker_changed_callback(GtkWidget *widget, dt_iop_module_t *self)
 
   const int i = dt_bauhaus_combobox_get(widget);
   dt_conf_set_int("darkroom/modules/channelmixerrgb/colorchecker", i);
+  _clear_checker(self);
   g->checker = dt_get_color_checker(i);
 
   float wd, ht;
   if(!dt_dev_get_preview_size(self->dev, &wd, &ht)) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  g->profile_ready = FALSE;
   _init_bounding_box(self->params, g, wd, ht);
-  dt_iop_gui_leave_critical_section(self);
 
   dt_control_queue_redraw_center();
 }
@@ -3115,9 +3006,8 @@ static void _safety_changed_callback(GtkWidget *widget, dt_iop_module_t *self)
   DT_GUARD_GUI_UPDATE();
   dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
 
-  dt_iop_gui_enter_critical_section(self);
+  _clear_checker(self);
   g->safety_margin = dt_bauhaus_slider_get(widget);
-  dt_iop_gui_leave_critical_section(self);
 
   dt_conf_set_float("darkroom/modules/channelmixerrgb/safety", g->safety_margin);
   dt_control_queue_redraw_center();
@@ -3135,11 +3025,10 @@ static void _start_profiling_callback(GtkWidget *togglebutton, dt_iop_module_t *
 
   dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
   g->is_profiling_started = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g->cs.toggle));
+  if(!g->is_profiling_started) dt_preview_cancel_measurement(self);
 
   // init bounding box
-  dt_iop_gui_enter_critical_section(self);
   _init_bounding_box(self->params, g, wd, ht);
-  dt_iop_gui_leave_critical_section(self);
 
   dt_control_queue_redraw_center();
 }
@@ -3147,48 +3036,25 @@ static void _start_profiling_callback(GtkWidget *togglebutton, dt_iop_module_t *
 // keep the box with the edit so that reopening the image or pasting its
 // history restores it. saving only here, not on every drag, spares a
 // pipe recompute per drag since the box does not change the output
-static void _save_bounding_box(dt_iop_module_t *self)
+static void _run_checker_callback(GtkWidget *widget, dt_iop_module_t *self)
 {
-  dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-
+  DT_GUARD_GUI_UPDATE();
+  const dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
   float wd, ht;
   if(!g->checker_ready || !dt_dev_get_preview_size(self->dev, &wd, &ht)) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean changed = _store_bounding_box(self->params, g, wd, ht);
-  dt_iop_gui_leave_critical_section(self);
+  if(_store_bounding_box(self->params, g, wd, ht))
+    dt_dev_add_history_item(self->dev, self, TRUE);
 
-  if(changed) dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-static void _run_profile_callback(GtkWidget *widget,
-                                 dt_iop_module_t *self)
-{
-  DT_GUARD_GUI_UPDATE();
-  dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-
-  _save_bounding_box(self);
-
-  dt_iop_gui_enter_critical_section(self);
-  g->run_profile = TRUE;
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_preview(self->dev, self->iop_order);
-}
-
-static void _run_validation_callback(GtkWidget *widget,
-                                    dt_iop_module_t *self)
-{
-  DT_GUARD_GUI_UPDATE();
-  dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
-
-  _save_bounding_box(self);
-
-  dt_iop_gui_enter_critical_section(self);
-  g->run_validation = TRUE;
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_preview(self->dev, self->iop_order);
+  const dt_checker_request_t request = {
+    .checker = g->checker,
+    .optimization = g->optimization,
+    .safety_margin = g->safety_margin,
+    .validate = widget == g->button_validate
+  };
+  if(!request.validate) _clear_checker(self);
+  dt_preview_request_measurement(self, request.validate, &request, sizeof(request),
+                                 _measure_checker, _apply_checker);
 }
 
 static void _commit_profile_callback(GtkWidget *widget,
@@ -3198,28 +3064,21 @@ static void _commit_profile_callback(GtkWidget *widget,
   const dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
   dt_iop_channelmixer_rgb_params_t *p = self->params;
 
-  if(!g->profile_ready) return;
-
-  dt_iop_gui_enter_critical_section(self);
-
-  p->x = g->colorchecker_xy[0];
-  p->y = g->colorchecker_xy[1];
+  if(!g->profile) return;
+  dt_preview_cancel_measurement(self);
+  const dt_checker_result_t *const profile = g_bytes_get_data(g->profile, NULL);
+  p->adaptation = profile->adaptation;
+  p->x = profile->xy[0];
+  p->y = profile->xy[1];
   p->illuminant = DT_ILLUMINANT_CUSTOM;
   _check_if_close_to_daylight(p->x, p->y, &p->temperature, NULL, NULL);
 
-  p->red[0] = g->mix[0][0];
-  p->red[1] = g->mix[0][1];
-  p->red[2] = g->mix[0][2];
-
-  p->green[0] = g->mix[1][0];
-  p->green[1] = g->mix[1][1];
-  p->green[2] = g->mix[1][2];
-
-  p->blue[0] = g->mix[2][0];
-  p->blue[1] = g->mix[2][1];
-  p->blue[2] = g->mix[2][2];
-
-  dt_iop_gui_leave_critical_section(self);
+  for_three_channels(c)
+  {
+    p->red[c] = profile->mix[0][c];
+    p->green[c] = profile->mix[1][c];
+    p->blue[c] = profile->mix[2][c];
+  }
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_combobox_set(g->illuminant, p->illuminant);
@@ -3262,10 +3121,11 @@ static void _develop_ui_pipe_finished_callback(gpointer instance, dt_iop_module_
      && p->illuminant != DT_ILLUMINANT_DETECT_SURFACES)
     return;
 
-  dt_iop_gui_enter_critical_section(self);
-  p->x = g->ai_wb_XYZ[0];
-  p->y = g->ai_wb_XYZ[1];
-  dt_iop_gui_leave_critical_section(self);
+  dt_aligned_pixel_t xy;
+  if(!dt_dev_pixelpipe_read_result(self, xy, sizeof(xy))) return;
+  p->x = xy[0];
+  p->y = xy[1];
+  dt_control_log(_("auto-detection of white balance completed"));
 
   _check_if_close_to_daylight(p->x, p->y,
                               &p->temperature, &p->illuminant, &p->adaptation);
@@ -3300,7 +3160,6 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
   if(!g) return;
 
   dt_iop_gui_enter_critical_section(self);
-  gtk_label_set_markup(GTK_LABEL(g->label_delta_E), g->delta_E_label_text);
 
   dt_iop_channelmixer_rgb_params_t *p = self->params;
   if(p->illuminant == DT_ILLUMINANT_FROM_WB)
@@ -3311,7 +3170,7 @@ static void _preview_pipe_finished_callback(gpointer instance, dt_iop_module_t *
     dt_dev_wb_t wb;
     dt_dev_get_gui_wb(self->dev, &wb);
 
-    _illuminant_xy_from_wb_or_D50(self, &wb, &x, &y);
+    _illuminant_xy_from_wb_or_D50(&self->dev->image_storage, &wb, &x, &y);
 
     DT_ENTER_GUI_UPDATE();
     _update_approx_cct(self);
@@ -3346,7 +3205,6 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_channelmixer_rgb_params_t *p = (dt_iop_channelmixer_rgb_params_t *)p1;
   dt_iop_channelmixer_rbg_data_t *d = piece->data;
-  dt_iop_channelmixer_rgb_gui_data_t *g = self->gui_data;
 
   d->version = p->version;
 
@@ -3408,7 +3266,7 @@ void commit_params(dt_iop_module_t *self,
   // the camera illuminant keeps the saved p->x/p->y here: it is the fallback
   // for when _get_pipe_illuminant() fails to look it up from pipe->wb
   if(p->illuminant != DT_ILLUMINANT_CAMERA)
-    _get_corrected_illuminant_xy(self, &pipe->wb, p, &x, &y);
+    _get_corrected_illuminant_xy(&pipe->image, &pipe->wb, p, &x, &y);
 
   // if illuminant is from camera or user WB coefficients, x and y are set on-the-fly,
   // so we need to set adaptation too
@@ -3424,15 +3282,9 @@ void commit_params(dt_iop_module_t *self,
   convert_any_XYZ_to_LMS(XYZ, d->illuminant, d->adaptation);
   d->illuminant[3] = 0.f;
 
-  const gboolean preview = dt_pipe_is_preview(piece->pipe);
-  const gboolean run_profile = preview && g && g->run_profile;
-  const gboolean run_validation = preview && g && g->run_validation;
-
   const char *ill_desc = dt_introspection_get_enum_name(get_f("illuminant"), d->illuminant_type);
   dt_print(DT_DEBUG_PARAMS,
-    "[commit color calibration]%s%s  temp=%i  xy=%.4f %.4f - XYZ=%.4f %.4f %.4f - LMS=%.4f %.4f %.4f  %s",
-     run_profile ? " [profile]" : "",
-     run_validation ? " [validation]" : "",
+    "[commit color calibration]  temp=%i  xy=%.4f %.4f - XYZ=%.4f %.4f %.4f - LMS=%.4f %.4f %.4f  %s",
      (int)p->temperature, x, y, XYZ[0], XYZ[1], XYZ[2],
      d->illuminant[0], d->illuminant[1], d->illuminant[2],
      ill_desc ? ill_desc : "DT_ILLUMINANT_UNDEFINED");
@@ -3443,21 +3295,13 @@ void commit_params(dt_iop_module_t *self,
   // params
   d->p = powf(0.818155f / d->illuminant[2], 0.0834f);
 
-  // Disable OpenCL path if we are in any kind of diagnose mode (only CPU has this)
-  if(self->dev->gui_attached && g)
-  {
-    if(run_profile || run_validation
 #ifdef AI_ACTIVATED
-        || // delta E validation
-        ( (d->illuminant_type == DT_ILLUMINANT_DETECT_EDGES ||
-           d->illuminant_type == DT_ILLUMINANT_DETECT_SURFACES ) && // WB extraction mode
-           dt_pipe_is_full(piece->pipe))
+  const gboolean detect = self->dev->gui_attached
+    && (d->illuminant_type == DT_ILLUMINANT_DETECT_EDGES
+        || d->illuminant_type == DT_ILLUMINANT_DETECT_SURFACES);
+  piece->readout_source = detect ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
+  if(detect) piece->process_cl_ready = FALSE;
 #endif
-      )
-    {
-      piece->process_cl_ready = FALSE;
-    }
-  }
 }
 
 static void _update_illuminants(const dt_iop_module_t *self)
@@ -3848,7 +3692,7 @@ static gboolean _illuminant_color_draw(GtkWidget *widget,
   dt_dev_wb_t wb;
   dt_dev_get_gui_wb(self->dev, &wb);
 
-  _get_corrected_illuminant_xy(self, &wb, p, &x, &y);
+  _get_corrected_illuminant_xy(&self->dev->image_storage, &wb, p, &x, &y);
   illuminant_xy_to_RGB(x, y, RGB);
   cairo_set_source_rgb(cr, RGB[0], RGB[1], RGB[2]);
   cairo_rectangle(cr, INNER_PADDING, margin, width, height);
@@ -3952,7 +3796,7 @@ static void _update_approx_cct(const dt_iop_module_t *self)
   dt_dev_wb_t wb;
   dt_dev_get_gui_wb(self->dev, &wb);
 
-  _get_corrected_illuminant_xy(self, &wb, p, &x, &y);
+  _get_corrected_illuminant_xy(&self->dev->image_storage, &wb, p, &x, &y);
 
   dt_illuminant_t test_illuminant;
   float t = 5000.f;
@@ -4107,7 +3951,7 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_toggle_set(g->normalize_light, p->normalize_light);
   dt_bauhaus_toggle_set(g->normalize_grey, p->normalize_grey);
 
-  dt_iop_gui_enter_critical_section(self);
+  _clear_checker(self);
 
   // an older darktablerc can point past the end of the list. Without the
   // clamp, the combobox would show its last entry but dt_get_color_checker()
@@ -4123,8 +3967,6 @@ void gui_update(dt_iop_module_t *self)
 
   g->safety_margin = dt_conf_get_float("darkroom/modules/channelmixerrgb/safety");
   dt_bauhaus_slider_set(g->safety, g->safety_margin);
-
-  dt_iop_gui_leave_critical_section(self);
 
   // always disable profiling mode by default
   g->is_profiling_started = FALSE;
@@ -4200,7 +4042,7 @@ void reload_defaults(dt_iop_module_t *self)
     dt_dev_wb_t wb;
     dt_dev_get_gui_wb(self->dev, &wb);
     dt_aligned_pixel_t correction_ratios;
-    if(!_get_d65_correction_ratios(self, &wb, correction_ratios))
+    if(!_get_d65_correction_ratios(img, &wb, correction_ratios))
     {
       if(find_illuminant_xy_from_as_shot_coeffs(img, correction_ratios, &(d->x), &(d->y)))
         d->illuminant = DT_ILLUMINANT_CAMERA;
@@ -4235,11 +4077,7 @@ void reload_defaults(dt_iop_module_t *self)
     g->last_daylight_temperature = d->temperature;
     g->last_bb_temperature = d->temperature;
 
-    if(g->delta_E_label_text)
-    {
-      g_free(g->delta_E_label_text);
-      g->delta_E_label_text = NULL;
-    }
+    _clear_checker(self);
 
     const gboolean has_color_matrix = dt_image_is_matrix_correction_supported(img) && !dt_image_is_monochrome(img);
     _add_or_remove_illuminant(self, DT_ILLUMINANT_CAMERA, has_color_matrix);
@@ -4295,6 +4133,7 @@ void gui_changed(dt_iop_module_t *self,
   dt_dev_wb_t wb;
   dt_dev_get_gui_wb(self->dev, &wb);
 
+  if(w == g->illuminant || w == g->adaptation) _clear_checker(self);
   if(w == g->illuminant)
   {
     if(previous)
@@ -4310,7 +4149,7 @@ void gui_changed(dt_iop_module_t *self,
         // chromaticity are inited with the preset content when
         // illuminant is changed.
         dt_aligned_pixel_t correction_ratios;
-        _get_d65_correction_ratios(self, &wb, correction_ratios);
+        _get_d65_correction_ratios(&self->dev->image_storage, &wb, correction_ratios);
         find_illuminant_xy_from_as_shot_coeffs(&(self->dev->image_storage), correction_ratios,
                                          &(p->x), &(p->y));
         _check_if_close_to_daylight(p->x, p->y, &(p->temperature), NULL, &(p->adaptation));
@@ -4321,7 +4160,7 @@ void gui_changed(dt_iop_module_t *self,
         // (x, y) were computed at runtime from the WB module's coefficients
         // and p->x, p->y may hold stale values. Recompute them now so
         // the new illuminant mode starts from the correct chromaticity.
-        _illuminant_xy_from_wb_or_D50(self, &wb, &(p->x), &(p->y));
+        _illuminant_xy_from_wb_or_D50(&self->dev->image_storage, &wb, &(p->x), &(p->y));
         _check_if_close_to_daylight(p->x, p->y, &(p->temperature), NULL, &(p->adaptation));
       }
     }
@@ -4336,7 +4175,7 @@ void gui_changed(dt_iop_module_t *self,
     {
       // Get camera WB and update illuminant
       dt_aligned_pixel_t correction_ratios;
-      _get_d65_correction_ratios(self, &wb, correction_ratios);
+      _get_d65_correction_ratios(&self->dev->image_storage, &wb, correction_ratios);
       const gboolean found = find_illuminant_xy_from_as_shot_coeffs(&(self->dev->image_storage),
                                                          correction_ratios, &(p->x), &(p->y));
       _check_if_close_to_daylight(p->x, p->y, &(p->temperature), NULL, &(p->adaptation));
@@ -4346,7 +4185,7 @@ void gui_changed(dt_iop_module_t *self,
     }
     else if(p->illuminant == DT_ILLUMINANT_FROM_WB)
     {
-      const gboolean found = _illuminant_xy_from_wb_or_D50(self, &wb, &(p->x), &(p->y));
+      const gboolean found = _illuminant_xy_from_wb_or_D50(&self->dev->image_storage, &wb, &(p->x), &(p->y));
       _check_if_close_to_daylight(p->x, p->y, &(p->temperature), NULL, &(p->adaptation));
 
       if(found)
@@ -4554,7 +4393,7 @@ static void _auto_set_illuminant(dt_iop_module_t *self,
     dt_dev_wb_t wb;
     dt_dev_get_gui_wb(self->dev, &wb);
 
-    _get_corrected_illuminant_xy(self, &wb, p, &x, &y);
+    _get_corrected_illuminant_xy(&self->dev->image_storage, &wb, p, &x, &y);
 
     dt_adaptation_t adaptation = p->adaptation;
 
@@ -4779,14 +4618,7 @@ void gui_init(dt_iop_module_t *self)
   g->is_cursor_close = FALSE;
   g->drag_drop = FALSE;
   g->is_profiling_started = FALSE;
-  g->run_profile = FALSE;
-  g->run_validation = FALSE;
-  g->profile_ready = FALSE;
   g->checker_ready = FALSE;
-  g->delta_E_in = NULL;
-  g->delta_E_label_text = NULL;
-
-  g->ai_wb_XYZ[0] = NAN;
 
 #ifdef AI_ACTIVATED
    DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _develop_ui_pipe_finished_callback);
@@ -5082,7 +4914,7 @@ void gui_init(dt_iop_module_t *self)
         .action_section = N_("calibrate"),
         .action_label = N_("recompute"),
         .action_def = &dt_action_def_button,
-        .clicked_cb = G_CALLBACK(_run_profile_callback),
+        .clicked_cb = G_CALLBACK(_run_checker_callback),
         .clicked_data = (gpointer)self,
       });
 
@@ -5093,7 +4925,7 @@ void gui_init(dt_iop_module_t *self)
         .action_section = N_("calibrate"),
         .action_label = N_("validate"),
         .action_def = &dt_action_def_button,
-        .clicked_cb = G_CALLBACK(_run_validation_callback),
+        .clicked_cb = G_CALLBACK(_run_checker_callback),
         .clicked_data = (gpointer)self,
       });
 
@@ -5117,13 +4949,8 @@ void gui_cleanup(dt_iop_module_t *self)
   dt_conf_set_int("plugins/darkroom/channelmixerrgb/gui_page",
                   gtk_notebook_get_current_page (g->notebook));
 
-  if(g->delta_E_in)
-  {
-    dt_free_align(g->delta_E_in);
-    g->delta_E_in = NULL;
-  }
-
-  g_free(g->delta_E_label_text);
+  g_clear_pointer(&g->report, g_bytes_unref);
+  g_clear_pointer(&g->profile, g_bytes_unref);
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

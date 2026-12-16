@@ -102,40 +102,21 @@ typedef struct dt_iop_overlay_params_t
   int64_t dummy2;
 } dt_iop_overlay_params_t;
 
+typedef struct dt_iop_overlay_source_t
+{
+  dt_hash_t content;
+  int width, height;
+} dt_iop_overlay_source_t;
+
 typedef struct dt_iop_overlay_data_t
 {
-  float opacity;
-  float scale;
-  float xoffset;
-  float yoffset;
-  int alignment;
-  float rotate;
-  dt_iop_overlay_base_scale_t scale_base;
-  dt_iop_overlay_svg_scale_t scale_svg;
-  dt_iop_overlay_img_scale_t scale_img;
-  dt_imgid_t imgid;
-  char filename[1024];
-  dt_iop_overlay_compositing_t compositing;
+  dt_iop_overlay_params_t params;
+  dt_iop_overlay_source_t source;
+  dt_frame_t *frame;
 } dt_iop_overlay_data_t;
-
-#define MAX_OVERLAY 50
 
 typedef struct dt_iop_overlay_global_data_t
 {
-  // Cached overlay buffer, one slot per instance (index = multi_priority).
-  // The stored format depends on the instance's compositing mode:
-  //  - HQ: 4-channel float in the pipe's scene-referred linear working RGB
-  //    (colorout filtered out, gamma terminal but passing the float through),
-  //    so compositing stays high-precision and colour-matched to the host pipe.
-  //  - LEGACY: 8-bit Cairo ARGB32 (the original behaviour), kept for backward
-  //    compatibility with edits made before the float path existed.
-  // cache_legacy[] records which format the slot currently holds, so a mode
-  // change invalidates and re-renders it.
-  void *cache[MAX_OVERLAY];
-  size_t cwidth[MAX_OVERLAY];
-  size_t cheight[MAX_OVERLAY];
-  gboolean cache_legacy[MAX_OVERLAY];
-  dt_pthread_mutex_t overlay_threadsafe;
   int kernel_overlay_blend;        // float RGBA blend (HQ)
   int kernel_overlay_blend_legacy; // 8-bit Cairo ARGB blend (legacy)
 } dt_iop_overlay_global_data_t;
@@ -152,19 +133,6 @@ typedef struct dt_iop_overlay_gui_data_t
   GtkWidget *imgid;
   gboolean drop_inside;
 } dt_iop_overlay_gui_data_t;
-
-/* Notes about the implementation.
-
-   The creation of the overlay image use a standard pipe run. This is
-   not fast so a cache is used.
-
-   - The cached overlay buffers are stored into the global data.
-     One slot is allocated for each instance (index is the multi_priority)
-     and holds buffer address and dimensions.
-
-   - To make the internal cache working safely we use a mutex encapsulating cache
-     buffer changes making process() re-entry safe for concurrent pixelpipe runs.
- */
 
 const char *name()
 {
@@ -203,51 +171,29 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-static GList *_get_disabled_modules(const dt_iop_module_t *self,
+// stop the nested pipe at this piece's position, before colorout, so
+// the overlay stays in working RGB. a self-overlay must also omit itself
+static GList *_get_disabled_modules(const dt_dev_pixelpipe_iop_t *piece,
                                     const dt_imgid_t imgid)
 {
-  const dt_develop_t *dev = self->dev;
-  const int multi_priority = self->multi_priority;
-
-  /* we want a list of all modules that are after the current
-     overlay module iop-order to ensure they are not processed via dt_dev_image().
-     There are some exceptions:
-       - gamma and finalscale are required
-       - crop and &ashift make sense
-     colorout is *not* an exception: keeping it filtered out (as it always was)
-     means the overlay is rendered in the pipe's scene-referred linear working
-     RGB. dt_dev_image() returns it as float, so the overlay reaches process()
-     as linear float instead of a posterized 8-bit linear buffer, matching the
-     host pipe at this module's position.
-     The list order does not matter
-  */
-
-  const dt_iop_module_t *self_module = dt_iop_get_module_by_op_priority
-    (dev->iop, "overlay", multi_priority);
-  const gboolean is_current = dt_dev_is_current_image(dev, imgid);
-
+  const gboolean is_current = piece->pipe->image.id == imgid;
   GList *result = NULL;
   gboolean after = FALSE;
 
-  for(GList *l = dev->iop; l; l = g_list_next(l))
+  for(const GList *l = piece->pipe->nodes; l; l = l->next)
   {
-    dt_iop_module_t *mod = l->data;
+    const dt_dev_pixelpipe_iop_t *const node = l->data;
+    dt_iop_module_t *const mod = node->module;
     if((after
-          && !dt_iop_module_is_gamma(mod)
-          && !dt_iop_module_is_finalscale(mod)
-          && !dt_iop_module_is(mod, "crop")
-          && !dt_iop_module_is(mod, "ashift"))
-    || (is_current
-         && ( dt_iop_module_is(mod, "overlay")
-           || dt_iop_module_is(mod, "enlargecanvas"))))
-    {
+        && !dt_iop_module_is_gamma(mod)
+        && !dt_iop_module_is_finalscale(mod)
+        && !dt_iop_module_is(mod, "crop")
+        && !dt_iop_module_is(mod, "ashift"))
+       || (is_current
+           && (dt_iop_module_is(mod, "overlay") || dt_iop_module_is(mod, "enlargecanvas"))))
       result = g_list_prepend(result, mod->op);
-    }
 
-    // look for ourself, disable all modules after this point
-    if(dt_iop_module_is(mod, self_module->op)
-         && mod->multi_priority == multi_priority)
-      after = TRUE;
+    if(node == piece) after = TRUE;
   }
 
   if(darktable.unmuted & (DT_DEBUG_PARAMS | DT_DEBUG_PIPE))
@@ -260,21 +206,12 @@ static GList *_get_disabled_modules(const dt_iop_module_t *self,
       g_strlcat(buf, " ", PATH_MAX);
     }
     dt_print_pipe(DT_DEBUG_PARAMS | DT_DEBUG_PIPE, "module_filter_out",
-          NULL, self, DT_DEVICE_NONE, NULL, NULL,
+          piece->pipe, piece->module, DT_DEVICE_NONE, NULL, NULL,
           "%s", buf);
     g_free(buf);
   }
 
   return result;
-}
-
-static void _clear_cache_entry(const dt_iop_module_t *self, const int index)
-{
-  dt_iop_overlay_global_data_t *gd = self->global_data;
-  if(!gd) return;
-
-  dt_free_align(gd->cache[index]);
-  gd->cache[index] = NULL;
 }
 
 static void _module_remove_callback(gpointer instance,
@@ -288,128 +225,73 @@ static void _module_remove_callback(gpointer instance,
     dt_overlay_remove(self->dev->image_storage.id, p->imgid);
 }
 
-static void _setup_overlay(dt_iop_module_t *self,
-                           const dt_dev_pixelpipe_iop_t *piece,
-                           const gboolean legacy,
-                           void **pbuf,
-                           size_t *pwidth,
-                           size_t *pheight)
+static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  dt_iop_overlay_params_t *p = self->params;
-  const dt_iop_overlay_gui_data_t *g = self->gui_data;
-  const dt_iop_overlay_data_t *data = piece->data;
+  dt_iop_overlay_data_t *const d = piece->data;
+  const dt_iop_overlay_params_t *const p = &d->params;
+  dt_frame_unref(d->frame);
+  d->frame = NULL;
+  d->source = (dt_iop_overlay_source_t){ 0 };
 
-  dt_imgid_t imgid = data->imgid;
+  // reimporting a removed image gives it a new id
+  dt_imgid_t imgid = p->imgid;
+  if(dt_is_valid_imgid(imgid) && !dt_image_exists(imgid))
+    imgid = dt_image_get_id_full_path(p->filename);
+  if(dt_pipe_is_full(piece->pipe))
+    piece->plan.info = g_bytes_new(&imgid, sizeof(imgid));
+  if(!dt_is_valid_imgid(imgid)) return;
 
-  if(!p || !dt_is_valid_imgid(imgid))
-    return;
+  // dropped images are checked for cycles, imported histories need not be.
+  // nested pipes run synchronously on this thread
+  static GPrivate ancestors = G_PRIVATE_INIT(NULL);
+  const dt_image_t *const parent = &piece->pipe->image;
+  GSList path = { GINT_TO_POINTER(parent->id), g_private_get(&ancestors) };
+  if(g_slist_find(path.next, GINT_TO_POINTER(imgid))) return;
 
-  dt_develop_t *dev = self->dev;
+  const gboolean legacy = p->compositing == DT_OVERLAY_COMPOSITE_LEGACY;
+  const dt_display_output_t sink =
+    { .image = { .type = DT_COLORSPACE_NONE, .headroom = 1.0f },
+      .device = { .type = DT_COLORSPACE_NONE },
+      .format = legacy ? DT_FRAME_RGB24 : DT_FRAME_FLOAT };
 
-  gboolean image_exists = dt_image_exists(imgid);
-
-  // The overlay image could have been removed from collection and
-  // imported again. Check if we can find
-  if(!image_exists)
+  // scale-dependent modules must see the same size at every host zoom.
+  // only the float path turns the storage box to match the source orientation
+  int width = parent->width;
+  int height = parent->height;
+  if(!legacy && width != height)
   {
-    const dt_imgid_t new_imgid = dt_image_get_id_full_path(data->filename);
-    if(dt_is_valid_imgid(new_imgid))
+    int ow = 0, oh = 0;
+    dt_image_get_final_size(imgid, &ow, &oh);
+    if(ow > 0 && oh > 0 && ow != oh && (oh > ow) != (height > width))
     {
-      image_exists = TRUE;
-      p->imgid = new_imgid;
-      imgid = new_imgid;
-      dt_dev_add_history_item(dev, self, TRUE);
-      if(g)
-        gtk_widget_queue_draw(GTK_WIDGET(g->area));
-    }
-    else if(g)
-    {
-      const gchar *tooltip = g_strdup_printf
-        (_("overlay image missing from database\n\n"
-           "'%s'" ), data->filename);
-      gtk_widget_set_tooltip_text(GTK_WIDGET(g->area), tooltip);
+      width = parent->height;
+      height = parent->width;
     }
   }
 
-  if(image_exists)
+  g_private_set(&ancestors, &path);
+  d->frame = dt_dev_image(imgid, width, height, TRUE, -1, -1,
+                          _get_disabled_modules(piece, imgid), piece->pipe->devid, TRUE, &sink);
+  g_private_set(&ancestors, path.next);
+
+  if(!d->frame) return;
+  const dt_frame_geometry_t *const geometry = dt_frame_geometry(d->frame);
+  const size_t samples = (size_t)4 * geometry->width * geometry->height;
+  if(legacy)
   {
-    if(g)
-      gtk_widget_set_tooltip_text(GTK_WIDGET(g->area), "");
-
-    GList *disabled_modules = _get_disabled_modules(self, imgid);
-
-    // colorout is filtered out by _get_disabled_modules(), and the sink has
-    // no display encoding, so the overlay arrives in the pipe's working
-    // RGB: as float for HQ, packed for LEGACY into the 8-bit rendition the
-    // Cairo compositing path expects
-    const dt_display_output_t sink =
-      { .image = { .type = DT_COLORSPACE_NONE, .headroom = 1.0f },
-        .device = { .type = DT_COLORSPACE_NONE },
-        .format = legacy ? DT_FRAME_RGB24 : DT_FRAME_FLOAT };
-
-    // Render at the parent image's storage resolution. The result is
-    // scale-stable and cached across host-pipe zoom changes; the float
-    // resampler in _get_overlay_rgba_f() handles any final downscaling at
-    // composite time. Rendering at a smaller,
-    // zoom-dependent target would change the output of scale-dependent
-    // modules in the overlay's pipeline (sharpen, denoise, local contrast,
-    // lens correction, ...) and break preview/export consistency.
-    // the float path turns that box to match the overlay image's own
-    // orientation (portrait or landscape): on an image rotated by 90 degrees
-    // a portrait overlay would otherwise come out at two thirds of its size,
-    // softer, and up to a pixel narrower than the frame, while a landscape
-    // overlay keeps the landscape box. legacy keeps the box it always had
-    size_t width  = dev->image_storage.width;
-    size_t height = dev->image_storage.height;
-    if(!legacy && width != height)
+    cairo_surface_t *const packed = dt_frame_surface(d->frame, NULL);
+    if(!packed)
     {
-      int ow = 0, oh = 0;
-      dt_image_get_final_size(imgid, &ow, &oh);
-      if(ow > 0 && oh > 0 && ow != oh && (oh > ow) != (height > width))
-      {
-        width  = dev->image_storage.height;
-        height = dev->image_storage.width;
-      }
+      dt_frame_unref(d->frame);
+      d->frame = NULL;
+      return;
     }
-
-    dt_frame_t *frame = dt_dev_image(imgid,
-                                     width,
-                                     height,
-                                     TRUE,
-                                     -1,
-                                     -1,
-                                     disabled_modules,
-                                     piece->pipe->devid,
-                                     TRUE,
-                                     &sink);
-
-    size_t bw = 0, bh = 0;
-    void *new_buf = NULL;
-    if(frame)
-    {
-      bw = dt_frame_geometry(frame)->width;
-      bh = dt_frame_geometry(frame)->height;
-      // cairo's RGB24 rows hold 4 bytes a pixel, unpadded
-      cairo_surface_t *packed = legacy ? dt_frame_surface(frame, NULL) : NULL;
-      const void *pixels = legacy ? (packed ? cairo_image_surface_get_data(packed) : NULL)
-                                  : (const void *)dt_frame_pixels(frame);
-      const size_t size = 4 * bw * bh * (legacy ? sizeof(uint8_t) : sizeof(float));
-      if(pixels && (new_buf = dt_alloc_aligned(size)))
-        memcpy(new_buf, pixels, size);
-      dt_frame_unref(frame);
-    }
-
-    void *old_buf = *pbuf;
-
-    *pwidth = bw;
-    *pheight = bh;
-    *pbuf = new_buf;
-    dt_free_align(old_buf);
+    d->source.content = dt_hash(DT_INITHASH, cairo_image_surface_get_data(packed), samples);
   }
   else
-  {
-    dt_control_log(_("image %d does not exist"), imgid);
-  }
+    d->source.content = dt_hash(DT_INITHASH, dt_frame_pixels(d->frame), samples * sizeof(float));
+  d->source.width = geometry->width;
+  d->source.height = geometry->height;
 }
 
 // Placement geometry shared by the HQ (float) and legacy (Cairo) compositors.
@@ -422,22 +304,13 @@ typedef struct _overlay_geometry_t
   float cX, cY; // rotation centre, in output (device) pixels
 } _overlay_geometry_t;
 
-static _overlay_geometry_t _overlay_compute_geometry(const dt_iop_overlay_data_t *data,
-                                                     const dt_dev_pixelpipe_iop_t *piece,
+static _overlay_geometry_t _overlay_compute_geometry(const dt_dev_pixelpipe_iop_t *piece,
                                                      const dt_iop_roi_t *const roi_out,
-                                                     const size_t bw,
-                                                     const size_t bh,
                                                      const float angle)
 {
-  // overlay source dimensions (named 'dimension' so the placement math below
-  // stays verbatim from the original implementation)
-  struct
-  {
-    int width;
-    int height;
-  } dimension;
-  dimension.width = (int)bw ? (int)bw : 1;
-  dimension.height = (int)bh ? (int)bh : 1;
+  const dt_iop_overlay_data_t *const d = piece->data;
+  const dt_iop_overlay_params_t *const data = &d->params;
+  const dt_iop_overlay_source_t dimension = d->source;
 
   const float iw     = piece->buf_in.width;
   const float ih     = piece->buf_in.height;
@@ -661,71 +534,19 @@ static void _picture_shift(const dt_dev_pixelpipe_iop_t *piece,
   }
 }
 
-/* Composite the overlay into a straight-alpha float RGBA buffer at roi_out
- * dimensions, in the host pipe's scene-referred linear working RGB.
- *
- * The cached overlay (*pbuf) is rendered once at parent-image storage
- * resolution and reused across zoom levels. Placement / scale / rotation are
- * applied here with a two-stage float resampler: anti-aliased minification
- * (dt_interpolation_resample) followed by per-pixel bicubic sampling of the
- * rotated placement. This is the high-precision counterpart to the 8-bit Cairo
- * path (_get_overlay_argb), which posterizes smooth gradients because the
- * overlay is quantized to a linear 8-bit buffer before compositing; that path
- * is kept selectable (DT_OVERLAY_COMPOSITE_LEGACY) for backward compatibility.
- *
- * Locking: overlay_threadsafe is held for the whole resample so the cached
- * buffer stays stable while it is read.
- *
- * Returns a dt_alloc_align_float'd buffer of 4 * roi_out->width *
- * roi_out->height floats (R, G, B, coverage per pixel) that the caller must
- * dt_free_align(), or NULL on failure.
- */
-static float *_get_overlay_rgba_f(dt_iop_module_t *self,
-                                  dt_dev_pixelpipe_iop_t *piece,
+// the float path prefilters minification, then samples the rotated placement
+// with bicubic interpolation. the fourth channel carries coverage
+static float *_get_overlay_rgba_f(const dt_dev_pixelpipe_iop_t *piece,
                                   const dt_iop_roi_t *const roi_in,
                                   const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_overlay_data_t *data = piece->data;
-  dt_iop_overlay_global_data_t *gd = self->global_data;
-  const int index = self->multi_priority;
-  const float angle = deg2radf(-data->rotate);
+  const dt_iop_overlay_data_t *const d = piece->data;
+  if(!d->frame) return NULL;
+  const float angle = deg2radf(-d->params.rotate);
+  const size_t bw = d->source.width;
+  const size_t bh = d->source.height;
 
-  // ── Acquire / refresh the overlay buffer ─────────────────────────────────
-  dt_pthread_mutex_lock(&gd->overlay_threadsafe);
-
-  const gboolean use_cache = (self->dev->image_storage.id == darktable.develop->image_storage.id);
-
-  void *cbuf = NULL;
-  size_t cwidth = 0;
-  size_t cheight = 0;
-  void **pbuf = use_cache ? &gd->cache[index] : &cbuf;
-  size_t *pwidth = use_cache ? &gd->cwidth[index] : &cwidth;
-  size_t *pheight = use_cache ? &gd->cheight[index] : &cheight;
-
-  if(!dt_is_valid_imgid(data->imgid))
-    _clear_cache_entry(self, index);
-
-  // drop a cached buffer left over from the other compositing mode
-  if(use_cache && gd->cache[index] && gd->cache_legacy[index])
-    _clear_cache_entry(self, index);
-
-  if(!*pbuf)
-  {
-    _setup_overlay(self, piece, FALSE /* legacy */, pbuf, pwidth, pheight);
-    if(use_cache)
-      gd->cache_legacy[index] = FALSE;
-  }
-
-  if(!*pbuf)
-  {
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
-    return NULL;
-  }
-
-  const size_t bw = *pwidth;
-  const size_t bh = *pheight;
-
-  const _overlay_geometry_t geo = _overlay_compute_geometry(data, piece, roi_out, bw, bh, angle);
+  const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi_out, angle);
   const float scale = geo.scale;
   const float tx = geo.tx;
   const float ty = geo.ty;
@@ -736,7 +557,7 @@ static float *_get_overlay_rgba_f(dt_iop_module_t *self,
   // Stage 1: anti-aliased minification of the source down to roughly its
   // displayed footprint, so the per-pixel sampling below runs near 1:1 and does
   // not alias on heavy downscales (storage resolution → preview).
-  const float *src = *pbuf;
+  const float *src = dt_frame_pixels(d->frame);
   size_t sw = bw;
   size_t sh = bh;
   float *mip = NULL;
@@ -750,7 +571,7 @@ static float *_get_overlay_rgba_f(dt_iop_module_t *self,
       const dt_iop_roi_t rin = { 0, 0, (int)bw, (int)bh, 1.0f };
       const dt_iop_roi_t rout = { 0, 0, mw, mh, (float)mw / (float)bw };
       const dt_interpolation_t *down = dt_interpolation_new(DT_INTERPOLATION_LANCZOS3);
-      dt_interpolation_resample(down, mip, &rout, *pbuf, &rin);
+      dt_interpolation_resample(down, mip, &rout, src, &rin);
       src = mip;
       sw = mw;
       sh = mh;
@@ -761,10 +582,7 @@ static float *_get_overlay_rgba_f(dt_iop_module_t *self,
   // need a source at least that wide: a smaller one is not drawn
   if(sw < 3 || sh < 3)
   {
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
     dt_free_align(mip);
-    if(!use_cache)
-      dt_free_align(cbuf);
     return NULL;
   }
 
@@ -774,10 +592,7 @@ static float *_get_overlay_rgba_f(dt_iop_module_t *self,
   if(!canvas)
   {
     dt_print(DT_DEBUG_ALWAYS, "[overlay] out of memory %d*%d", ow, oh);
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
     dt_free_align(mip);
-    if(!use_cache)
-      dt_free_align(cbuf);
     return NULL;
   }
 
@@ -838,71 +653,22 @@ static float *_get_overlay_rgba_f(dt_iop_module_t *self,
       o[3] = cov;
     }
 
-  dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
-
   dt_free_align(mip);
-  // Scratch overlay was local to this call; free it now that the resample is done.
-  if(!use_cache) dt_free_align(cbuf);
-
   return canvas;
 }
 
-/* Legacy (8-bit) compositor: the original behaviour, kept so edits made before
- * the float path existed render identically. The overlay is rendered to an
- * 8-bit Cairo ARGB32 surface (display-encoded sRGB, BGRA), scaled/rotated by
- * Cairo, and returned as a Cairo ARGB32 buffer (row pitch = *out_stride bytes)
- * that the caller must g_free(), or NULL on failure. Placement geometry is the
- * same _overlay_compute_geometry() used by the float path.
- */
-static guint8 *_get_overlay_argb(dt_iop_module_t *self,
-                                 dt_dev_pixelpipe_iop_t *piece,
+static guint8 *_get_overlay_argb(const dt_dev_pixelpipe_iop_t *piece,
                                  const dt_iop_roi_t *const roi_in,
                                  const dt_iop_roi_t *const roi_out,
                                  int *out_stride)
 {
-  dt_iop_overlay_data_t *data = piece->data;
-  dt_iop_overlay_global_data_t *gd = self->global_data;
-  const int index = self->multi_priority;
-  const float angle = deg2radf(-data->rotate);
-
-  // ── Acquire / refresh the overlay buffer ─────────────────────────────────
-  dt_pthread_mutex_lock(&gd->overlay_threadsafe);
-
-  const gboolean use_cache = (self->dev->image_storage.id == darktable.develop->image_storage.id);
-
-  void *cbuf = NULL;
-  size_t cwidth = 0;
-  size_t cheight = 0;
-  void **pbuf = use_cache ? &gd->cache[index] : &cbuf;
-  size_t *pwidth = use_cache ? &gd->cwidth[index] : &cwidth;
-  size_t *pheight = use_cache ? &gd->cheight[index] : &cheight;
-
-  if(!dt_is_valid_imgid(data->imgid))
-    _clear_cache_entry(self, index);
-
-  // drop a cached buffer left over from the HQ float mode
-  if(use_cache && gd->cache[index] && !gd->cache_legacy[index])
-    _clear_cache_entry(self, index);
-
-  if(!*pbuf)
-  {
-    _setup_overlay(self, piece, TRUE /* legacy */, pbuf, pwidth, pheight);
-    if(use_cache)
-      gd->cache_legacy[index] = TRUE;
-  }
-
-  if(!*pbuf)
-  {
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
-    return NULL;
-  }
-
-  // ── Allocate the Cairo output canvas ─────────────────────────────────────
+  const dt_iop_overlay_data_t *const d = piece->data;
+  if(!d->frame) return NULL;
+  const float angle = deg2radf(-d->params.rotate);
   const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, roi_out->width);
   if(stride < 0)
   {
     dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo stride error");
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
     return NULL;
   }
 
@@ -910,7 +676,6 @@ static guint8 *_get_overlay_argb(dt_iop_module_t *self,
   if(!image)
   {
     dt_print(DT_DEBUG_ALWAYS, "[overlay] out of memory %d*%d", roi_out->height, stride);
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
     return NULL;
   }
 
@@ -924,41 +689,12 @@ static guint8 *_get_overlay_argb(dt_iop_module_t *self,
              cairo_status_to_string(cairo_surface_status(surface)));
     cairo_surface_destroy(surface);
     g_free(image);
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
     return NULL;
   }
 
-  // ── Cairo rendering ───────────────────────────────────────────────────────
-  // plugin_threadsafe guards Cairo/rsvg.  Ordering: overlay_threadsafe first,
-  // then plugin_threadsafe — consistent everywhere, no deadlock risk.
+  const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi_out, angle);
+  cairo_surface_t *const packed = dt_frame_surface(d->frame, NULL);
   dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-
-  const size_t bw = *pwidth;
-  const size_t bh = *pheight;
-
-  // Wrap *pbuf directly — no memcpy of the (potentially large) buffer.
-  cairo_surface_t *surface_two =
-    cairo_image_surface_create_for_data
-      (*pbuf, CAIRO_FORMAT_RGB24, bw, bh,
-       cairo_format_stride_for_width(CAIRO_FORMAT_RGB24, bw));
-
-  if(cairo_surface_status(surface_two) != CAIRO_STATUS_SUCCESS)
-  {
-    dt_print(DT_DEBUG_ALWAYS,
-             "[overlay] cairo overlay surface error: %s",
-             cairo_status_to_string(cairo_surface_status(surface_two)));
-    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-    dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
-    cairo_surface_destroy(surface_two);
-    cairo_surface_destroy(surface);
-    if(!use_cache)
-      dt_free_align(cbuf);
-    g_free(image);
-    return NULL;
-  }
-
-  const _overlay_geometry_t geo = _overlay_compute_geometry(data, piece, roi_out, bw, bh, angle);
-
   cairo_t *cr = cairo_create(surface);
 
   cairo_translate(cr, -roi_in->x, -roi_in->y);
@@ -969,22 +705,12 @@ static guint8 *_get_overlay_argb(dt_iop_module_t *self,
   cairo_translate(cr, -geo.cX, -geo.cY);
 
   cairo_scale(cr, geo.scale, geo.scale);
-  cairo_surface_flush(surface_two);
-  cairo_set_source_surface(cr, surface_two, 0.0, 0.0);
+  cairo_set_source_surface(cr, packed, 0.0, 0.0);
   cairo_paint(cr);
-
-  // cairo_paint() is synchronous for CPU surfaces: *pbuf is no longer read.
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-  dt_pthread_mutex_unlock(&gd->overlay_threadsafe);
-
   cairo_destroy(cr);
+  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
   cairo_surface_flush(surface);
   cairo_surface_destroy(surface);
-  cairo_surface_destroy(surface_two); // drops reference to *pbuf, not ownership
-
-  // Scratch overlay was local to this call; free it now that Cairo is done.
-  if(!use_cache)
-    dt_free_align(cbuf);
 
   *out_stride = stride;
   return image;
@@ -1001,13 +727,13 @@ void process(dt_iop_module_t *self,
   const int ch = piece->colors;
   const float *const in  = (const float *)ivoid;
   float *const       out = (float *)ovoid;
-  const float opacity = data->opacity / 100.0f;
+  const float opacity = data->params.opacity / 100.0f;
 
-  if(data->compositing == DT_OVERLAY_COMPOSITE_LEGACY)
+  if(data->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
   {
     // legacy 8-bit Cairo ARGB32 overlay (display-encoded sRGB, BGRA byte order)
     int stride = 0;
-    guint8 *image = _get_overlay_argb(self, piece, roi_in, roi_out, &stride);
+    guint8 *image = _get_overlay_argb(piece, roi_in, roi_out, &stride);
 
     if(!image)
     {
@@ -1037,7 +763,7 @@ void process(dt_iop_module_t *self,
   }
 
   // HQ: straight-alpha float RGBA overlay (R,G,B linear working RGB, A=coverage)
-  float *const image = _get_overlay_rgba_f(self, piece, roi_in, roi_out);
+  float *const image = _get_overlay_rgba_f(piece, roi_in, roi_out);
 
   if(!image)
   {
@@ -1076,13 +802,13 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   const int devid  = piece->pipe->devid;
   const int width  = roi_out->width;
   const int height = roi_out->height;
-  const float opacity = data->opacity / 100.0f;
+  const float opacity = data->params.opacity / 100.0f;
 
-  if(data->compositing == DT_OVERLAY_COMPOSITE_LEGACY)
+  if(data->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
   {
     // legacy 8-bit Cairo ARGB32 overlay, blended by the legacy kernel (stride)
     int stride = 0;
-    guint8 *limage = _get_overlay_argb(self, piece, roi_in, roi_out, &stride);
+    guint8 *limage = _get_overlay_argb(piece, roi_in, roi_out, &stride);
 
     if(!limage)
       return dt_opencl_enqueue_copy_image(
@@ -1117,7 +843,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   }
 
   // HQ: straight-alpha float RGBA overlay (R,G,B linear working RGB, A=coverage)
-  float *image = _get_overlay_rgba_f(self, piece, roi_in, roi_out);
+  float *image = _get_overlay_rgba_f(piece, roi_in, roi_out);
 
   if(!image)
   {
@@ -1319,37 +1045,32 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_overlay_params_t *p = (dt_iop_overlay_params_t *)p1;
-  dt_iop_overlay_data_t *d = piece->data;
-
-  d->opacity    = p->opacity;
-  d->scale      = p->scale;
-  d->rotate     = p->rotate;
-  d->xoffset    = p->xoffset;
-  d->yoffset    = p->yoffset;
-  d->alignment  = p->alignment;
-  d->scale_base = p->scale_base;
-  d->scale_img  = p->scale_img;
-  d->scale_svg  = p->scale_svg;
-  d->imgid      = p->imgid;
-  d->compositing = p->compositing;
+  dt_iop_overlay_data_t *const d = piece->data;
+  dt_frame_unref(d->frame);
+  d->frame = NULL;
+  d->params = *(const dt_iop_overlay_params_t *)p1;
   // stored params need not terminate the file name
-  dt_strlcpy_fixed_to_fixed(d->filename, sizeof(d->filename),
-                            p->filename, sizeof(p->filename));
+  d->params.filename[sizeof(d->params.filename) - 1] = '\0';
 }
 
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_overlay_data_t));
+  dt_iop_overlay_data_t *const d = calloc(1, sizeof(*d));
+  piece->data = d;
+  piece->resolve = _resolve_overlay;
+  piece->resolved = &d->source;
+  piece->resolved_size = sizeof(d->source);
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_iop_overlay_data_t *const d = piece->data;
+  dt_frame_unref(d->frame);
+  free(d);
   piece->data = NULL;
 }
 
@@ -1386,7 +1107,7 @@ void reload_defaults(dt_iop_module_t *self)
 {
   dt_iop_overlay_params_t *p = self->params;
 
-  if(dt_is_valid_imgid(p->imgid))
+  if(self->dev->gui_attached && dt_is_valid_imgid(p->imgid))
     dt_overlay_remove(self->dev->image_storage.id, p->imgid);
 
   p->imgid = NO_IMGID;
@@ -1433,16 +1154,9 @@ void init_global(dt_iop_module_so_t *self)
 {
   dt_iop_overlay_global_data_t *gd = calloc(1, sizeof(dt_iop_overlay_global_data_t));
 
-  dt_pthread_recursive_mutex_init(&gd->overlay_threadsafe);
-
-#ifdef HAVE_OPENCL
   const int program = 41; // overlay.cl
   gd->kernel_overlay_blend = dt_opencl_create_kernel(program, "overlay_blend");
   gd->kernel_overlay_blend_legacy = dt_opencl_create_kernel(program, "overlay_blend_legacy");
-#else
-  gd->kernel_overlay_blend = -1;
-  gd->kernel_overlay_blend_legacy = -1;
-#endif
 
   self->data = gd;
 }
@@ -1451,34 +1165,62 @@ void cleanup_global(dt_iop_module_so_t *self)
 {
   dt_iop_overlay_global_data_t *gd = self->data;
 
-  for(int k=0; k<MAX_OVERLAY; k++)
-    dt_free_align(gd->cache[k]);
-
-  dt_pthread_mutex_destroy(&gd->overlay_threadsafe);
-
-#ifdef HAVE_OPENCL
   dt_opencl_free_kernel(gd->kernel_overlay_blend);
   dt_opencl_free_kernel(gd->kernel_overlay_blend_legacy);
-#endif
 
   free(gd);
   self->data = NULL;
 }
 
-static void _signal_image_changed(gpointer instance, dt_iop_module_t *self)
+static gboolean _set_overlay(dt_iop_module_t *self, const dt_imgid_t imgid)
 {
-  if(!self) return;
+  const dt_iop_overlay_gui_data_t *const g = self->gui_data;
+  dt_iop_overlay_params_t *const p = self->params;
+  const dt_imgid_t target = self->dev->image_storage.id;
+  if(dt_overlay_used_by(imgid, target))
+  {
+    dt_control_log
+      (_("cannot use image %d as an overlay"
+         " as it is using the current image as an overlay, directly or indirectly"), imgid);
+    return FALSE;
+  }
 
-  for(int k=0; k<MAX_OVERLAY; k++)
-    _clear_cache_entry(self, k);
+  if(dt_is_valid_imgid(p->imgid))
+    dt_overlay_remove(target, p->imgid);
+  p->imgid = imgid;
+  dt_overlay_record(target, imgid);
+
+  // the entire params buffer contributes to the hash
+  memset(p->filename, 0, sizeof(p->filename));
+  dt_image_full_path(imgid, p->filename, sizeof(p->filename), NULL);
+  dt_dev_add_history_item(self->dev, self, TRUE);
+  dt_control_queue_redraw_center();
+  gtk_widget_queue_draw(GTK_WIDGET(g->area));
+  return TRUE;
 }
 
-static void _signal_module_moved(gpointer instance, dt_iop_module_t *self)
+static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  if(!self) return;
+  const dt_iop_overlay_gui_data_t *const g = self->gui_data;
+  dt_iop_overlay_params_t *const p = self->params;
+  dt_imgid_t imgid;
+  if(!g || !self->enabled || DT_IN_GUI_UPDATE()
+     || !dt_dev_pixelpipe_read_result(self, &imgid, sizeof(imgid)))
+    return;
 
-  _clear_cache_entry(self, self->multi_priority);
-  dt_dev_reprocess_all(self->dev);
+  if(dt_is_valid_imgid(p->imgid) && !dt_is_valid_imgid(imgid))
+  {
+    gchar *const tooltip = g_strdup_printf(_("overlay image missing from database\n\n'%s'"), p->filename);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(g->area), tooltip);
+    g_free(tooltip);
+    dt_control_log(_("image %d does not exist"), p->imgid);
+    return;
+  }
+  gtk_widget_set_tooltip_text(GTK_WIDGET(g->area), NULL);
+
+  if(dt_is_valid_imgid(p->imgid) && dt_is_valid_imgid(imgid) && imgid != p->imgid
+     && dt_image_get_id_full_path(p->filename) == imgid)
+    _set_overlay(self, imgid);
 }
 
 static void _drag_and_drop_received(GtkWidget *widget,
@@ -1490,57 +1232,12 @@ static void _drag_and_drop_received(GtkWidget *widget,
                                     const guint time,
                                     dt_iop_module_t *self)
 {
-  const dt_iop_overlay_gui_data_t *g = self->gui_data;
-  dt_iop_overlay_params_t *p = self->params;
-
   gboolean success = FALSE;
-  if(selection_data != NULL && target_type == DND_TARGET_IMGID)
+  if(selection_data && target_type == DND_TARGET_IMGID
+     && gtk_selection_data_get_length(selection_data) >= (int)sizeof(dt_imgid_t))
   {
-    const int imgs_nb = gtk_selection_data_get_length(selection_data) / sizeof(dt_imgid_t);
-    if(imgs_nb)
-    {
-      const int index  = self->multi_priority;
-      const dt_imgid_t *imgs = (dt_imgid_t *)gtk_selection_data_get_data(selection_data);
-
-      const dt_imgid_t imgid_intended_overlay = imgs[0];
-      const dt_imgid_t imgid_target_image = self->dev->image_storage.id;
-
-      // check for cross-references, that is this imgid_intended_overlay should not be using
-      // the current image as overlay.
-
-      if(dt_overlay_used_by(imgid_intended_overlay, imgid_target_image))
-      {
-        dt_control_log
-          (_("cannot use image %d as an overlay"
-             " as it is using the current image as an overlay, directly or indirectly"),
-           imgid_intended_overlay);
-      }
-      else
-      {
-        // remove previous overlay if valid
-        if(dt_is_valid_imgid(p->imgid))
-          dt_overlay_remove(imgid_target_image, p->imgid);
-
-        // and record the new one
-        p->imgid         = imgid_intended_overlay;
-        _clear_cache_entry(self, index);
-
-        dt_overlay_record(imgid_target_image, imgid_intended_overlay);
-
-        // zero-fill so trailing bytes of any previous image path do not bleed
-        // into piece->hash (params are hashed by full buffer length)
-        memset(p->filename, 0, sizeof(p->filename));
-        dt_image_full_path(imgid_intended_overlay, p->filename, sizeof(p->filename), NULL);
-
-        dt_dev_add_history_item(darktable.develop, self, TRUE);
-
-        dt_control_queue_redraw_center();
-
-        gtk_widget_queue_draw(GTK_WIDGET(g->area));
-
-        success = TRUE;
-      }
-    }
+    const dt_imgid_t *const imgs = (const dt_imgid_t *)gtk_selection_data_get_data(selection_data);
+    success = _set_overlay(self, imgs[0]);
   }
   gtk_drag_finish(context, success, FALSE, time);
 }
@@ -1672,8 +1369,7 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_tooltip_text(g->rotate, _("the rotation of the overlay"));
 
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_MODULE_REMOVE, _module_remove_callback);
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_IMAGE_CHANGED, _signal_image_changed);
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_MODULE_MOVED, _signal_module_moved);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _ui_pipe_done);
 }
 
 // clang-format off

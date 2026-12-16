@@ -27,6 +27,7 @@
 #include "common/opencl.h"
 #include "control/conf.h"
 #include "develop/blend.h"
+#include "develop/masks.h"
 #include "develop/pixelpipe.h"
 #include "develop/preview_data.h"
 #include "libs/lib.h"
@@ -367,16 +368,16 @@ static void _saturation_histogram(void **state)
   dt_iop_commit_params(curve, curve->default_params, curve->default_blendop_params, pipe, piece);
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   _run_operation(piece, reference);
-  assert_null(piece->preview);
+  assert_null(piece->readout);
 
   float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
-  piece->plan.preview_data = TRUE;
+  piece->plan.readout = TRUE;
   _run_operation(piece, out);
   assert_memory_equal(out, reference, sizeof(out));
-  assert_non_null(piece->preview);
-  const float *const bins = g_bytes_get_data(piece->preview->pixels, NULL);
+  assert_non_null(piece->readout);
+  const float *const bins = g_bytes_get_data(piece->readout->value, NULL);
   float total = 0.f;
-  for(size_t k = 0; k < piece->preview->width; k++) total += bins[k];
+  for(size_t k = 0; k < piece->readout->width; k++) total += bins[k];
   assert_float_equal(total, 64.f, 0.f);
 }
 
@@ -457,6 +458,79 @@ static void _operation_display(void **state)
   dt_dev_pixelpipe_cleanup_nodes(pipe);
 }
 
+static void _run_retouch(dt_dev_pixelpipe_iop_t *piece, const int display, float *out)
+{
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  pipe->view = (dt_dev_pixelpipe_view_t){ .display_owner = piece->module, .operation_display = display };
+  pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  pipe->bypass_blendif = FALSE;
+  dev.gui_attached = TRUE;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  dev.gui_attached = FALSE;
+  assert_true(piece->plan.readout);
+  g_clear_pointer(&piece->readout, dt_dev_readout_free);
+  _run_operation(piece, out);
+  assert_non_null(piece->readout);
+}
+
+static void _retouch_preview(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_iop_module_t *const retouch = _add("retouch", 145);
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  _create_disabled_nodes(pipe);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, retouch);
+  piece->enabled = TRUE;
+  dt_masks_form_t *const form = dt_masks_create(DT_MASKS_CIRCLE | DT_MASKS_NON_CLONE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .5f, .5f }, .radius = .35f, .border = .02f };
+  form->points = g_list_append(NULL, point);
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  pipe->forms = g_list_append(pipe->forms, form);
+  pipe->forms = g_list_append(pipe->forms, group);
+  dt_masks_group_add_form(group, form)->opacity = .5f;
+  dt_develop_blend_params_t blend = *retouch->default_blendop_params;
+  blend.mask_id = group->formid;
+  dt_iop_params_t *const params = retouch->default_params;
+  *(int *)retouch->get_p(params, "num_scales") = 3;
+  *(int *)retouch->get_p(params, "curr_scale") = 1;
+  *(int *)retouch->get_p(params, "rt_forms[0].formid") = form->formid;
+  *(int *)retouch->get_p(params, "rt_forms[0].scale") = 1;
+  *(int *)retouch->get_p(params, "rt_forms[0].algorithm") = 4; // fill
+  dt_iop_commit_params(retouch, params, &blend, pipe, piece);
+
+  // a selected scale alone must not measure levels on the reconstructed image
+  enum { scale = 1, mask = 2, auto_levels = 8 };
+  _run_retouch(piece, 0, reference);
+  GBytes *const plain = g_bytes_ref(piece->readout->value);
+  assert_float_equal(reference[0], input[0], 1e-6f);
+
+  // quick access can combine a scale and a half-opacity shape without blend focus
+  _run_retouch(piece, scale, reference);
+  assert_true(pipe->bypass_blendif);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
+  assert_true(g_bytes_equal(plain, piece->readout->value));
+  float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
+  _run_retouch(piece, scale | mask | auto_levels, out);
+  assert_true(pipe->bypass_blendif);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_MASK);
+  assert_false(g_bytes_equal(plain, piece->readout->value));
+  assert_true(fabsf(out[0] - reference[0]) > .01f);
+  assert_float_equal(out[4 * (4 * 8 + 4) + 3], .5f, 1e-6f);
+
+  // 8x8 supports two scales. A request for the third must not measure the second
+  *(int *)retouch->get_p(params, "curr_scale") = 3;
+  dt_iop_commit_params(retouch, params, &blend, pipe, piece);
+  _run_retouch(piece, scale | auto_levels, out);
+  assert_true(g_bytes_equal(plain, piece->readout->value));
+  g_bytes_unref(plain);
+  pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
+  pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  pipe->bypass_blendif = FALSE;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+}
+
 static void _raw_clipping(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -520,6 +594,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_mask_profile),
     cmocka_unit_test(_saturation_histogram),
     cmocka_unit_test(_operation_display),
+    cmocka_unit_test(_retouch_preview),
     cmocka_unit_test(_gamut_profile),
     cmocka_unit_test(_sigmoid_inputs),
     cmocka_unit_test(_raw_clipping)

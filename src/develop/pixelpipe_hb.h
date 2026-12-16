@@ -95,6 +95,8 @@ typedef struct dt_dev_pixelpipe_view_t
   gboolean fast, late_scaling;
   dt_dev_pixelpipe_display_mask_t display;
   int operation_display;
+  float mask_mix;
+  gboolean false_color;
   double dpi_factor;
   gboolean suppress;
 } dt_dev_pixelpipe_view_t;
@@ -114,7 +116,8 @@ typedef struct dt_dev_pixelpipe_plan_t
   const struct dt_iop_order_iccprofile_info_t *profile;
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
-  gboolean picker, preview_histogram, preview_data;
+  gboolean picker, preview_histogram, readout;
+  GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
   dt_hash_t geometry; // distortion chain through this output
   void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
@@ -132,6 +135,15 @@ typedef struct dt_dev_pixelpipe_reuse_t
   gboolean rebuild; // a pixel hit would skip a required output
   dt_hash_t grid; // compatible coverage or DT_INVALID_HASH for exact lookup only
 } dt_dev_pixelpipe_reuse_t;
+
+typedef enum dt_dev_readout_source_t
+{
+  DT_DEV_READOUT_NONE,
+  DT_DEV_READOUT_PREVIEW_INPUT,
+  DT_DEV_READOUT_PREVIEW,
+  DT_DEV_READOUT_FULL,
+  DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
+} dt_dev_readout_source_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
 {
@@ -152,8 +164,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
-  gboolean provides_preview;
-  struct dt_preview_plane_t *preview;
+  dt_dev_readout_source_t readout_source;
+  struct dt_dev_readout_t *readout;
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
   int iwidth, iheight;            // width and height of input buffer
@@ -451,6 +463,10 @@ static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
 }
 
 gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
+
+// small, module-specific values delivered with the accepted full frame
+void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *data, size_t size);
+gboolean dt_dev_pixelpipe_read_result(const struct dt_iop_module_t *module, void *data, size_t size);
 
 void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);

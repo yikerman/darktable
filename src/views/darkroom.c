@@ -1680,6 +1680,7 @@ static gboolean _dev_load_requested_image(gpointer user_data)
         dt_iop_show_hide_header_buttons(module, NULL, FALSE, FALSE);
         module->expanded = _darkroom_iop_expanded(module->op);
         dt_iop_gui_update_expanded(module);
+        dt_preview_cancel_measurement(module);
         if(module->preview_data) dt_preview_data_invalidate(module->preview_data);
         if(module->change_image) module->change_image(module);
         dt_iop_gui_update_header(module);
@@ -4025,6 +4026,9 @@ void enter(dt_view_t *self)
   darktable.darkroom_active_imgid_rowid = 0;
   _refresh_active_image_rowid(dev->image_storage.id);
 
+  // install the accepted preview values before any IOP handles preview-finished
+  dt_iop_color_picker_init();
+
   /*
    * add IOP modules to plugin list
    */
@@ -4115,7 +4119,6 @@ void enter(dt_view_t *self)
 
   // connect to preference change for callback for button hiding and constrain_zoom
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PREFERENCES_CHANGE, _preference_changed);
-  dt_iop_color_picker_init();
 
   dt_image_check_camera_missing_sample(&dev->image_storage);
 

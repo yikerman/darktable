@@ -24,9 +24,10 @@
 #include "common/colorspaces.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/chromatic_adaptation.h"
-#include "common/darktable_ucs_22_helpers.h"
+#include "common/gamut_mapping.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/preview_data.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "iop/iop_api.h"
@@ -89,13 +90,13 @@ typedef struct dt_iop_colorharmonizer_data_t
   float nodes[COLORHARMONIZER_MAX_NODES]; // UCS hue [0,1) of each harmony node
   int   num_nodes;
   float gamut_LUT[LUT_ELEM];              // working gamut boundary, M² by UCS hue
-  const dt_iop_order_iccprofile_info_t *gamut_profile; // profile gamut_LUT was built for
+  const dt_iop_order_iccprofile_info_t *work_profile;
 } dt_iop_colorharmonizer_data_t;
 
 typedef struct dt_iop_colorharmonizer_gui_data_t
 {
   GtkWidget *rule, *anchor_hue, *pull_strength, *neutral_protection, *pull_width, *smoothing;
-  GtkWidget *set_from_vectorscope, *sync_to_vectorscope, *auto_detect;
+  GtkWidget *set_from_vectorscope, *sync_to_vectorscope;
   GtkWidget *num_custom_nodes_slider;                    // node count (custom mode only)
   GtkWidget *swatches_area;                              // horizontal swatches row (non-custom mode)
   GtkWidget *node_swatch[COLORHARMONIZER_MAX_NODES];     // swatches inside swatches_area
@@ -105,9 +106,6 @@ typedef struct dt_iop_colorharmonizer_gui_data_t
   GtkWidget *sat_row[COLORHARMONIZER_MAX_NODES];         // saturation rows
   GtkWidget *sat_slider[COLORHARMONIZER_MAX_NODES];      // per-node saturation sliders (chroma gradient)
   dt_gui_collapsible_section_t sat_section;              // collapsible "Saturation" section
-  float      hue_histogram[COLORHARMONIZER_HUE_BINS];
-  gboolean   histogram_valid;
-  gboolean   auto_detect_pending;
 } dt_iop_colorharmonizer_gui_data_t;
 
 typedef struct dt_iop_colorharmonizer_global_data_t
@@ -121,8 +119,6 @@ static float _ucs_to_ryb_fast(const float ucs);
 static float _ryb_to_ucs_fast(const float yrb);
 static void _sync_custom_sliders(const dt_iop_colorharmonizer_params_t *p,
                                  dt_iop_colorharmonizer_gui_data_t *g);
-static void _set_auto_detect_button_state(dt_iop_module_t *self, const gboolean sensitive);
-static gboolean _auto_detect_button_enable_idle(gpointer user_data);
 
 const char *name()
 {
@@ -299,65 +295,11 @@ void commit_params(dt_iop_module_t *self,
                     d->nodes, &d->num_nodes);
 }
 
-// built here rather than in commit_params(), which does not run again when
-// only the working profile changes
-static void _update_gamut_LUT(dt_iop_colorharmonizer_data_t *d,
-                              const dt_iop_order_iccprofile_info_t *const work_profile)
+static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  if(d->gamut_profile == work_profile) return;
-  dt_colormatrix_t input_matrix;
-  dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_UCS_22_build_gamut_LUT(input_matrix, d->gamut_LUT);
-  d->gamut_profile = work_profile;
-}
-
-static void _update_histogram(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              const float *ivoid,
-                              const dt_iop_roi_t *roi_in)
-{
-  if(!self->gui_data || !dt_pipe_is_preview(piece->pipe))
-    return;
-
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  if(!work_profile) return;
-
-  const int ch = piece->colors;
-  const float L_white = Y_to_dt_UCS_L_star(1.0f);
-  float local_histo[COLORHARMONIZER_HUE_BINS] = { 0.0f };
-
-  for(int j = 0; j < roi_in->height; j++)
-  {
-    const float *src = ((const float *)ivoid) + (size_t)ch * roi_in->width * j;
-    for(int i = 0; i < roi_in->width; i++, src += ch)
-    {
-      dt_aligned_pixel_t px_rgb = { fmaxf(src[0], 0.0f), fmaxf(src[1], 0.0f),
-                                    fmaxf(src[2], 0.0f), 0.0f };
-      dt_aligned_pixel_t px_JCH;
-      dt_ioppr_rgb_matrix_to_dt_UCS_JCH(px_rgb, px_JCH, work_profile->matrix_in_transposed, L_white);
-
-      const float chroma = px_JCH[1];
-      if(chroma > 0.01f)
-      {
-        const float hue = (px_JCH[2] + M_PI_F) / DT_2PI_F;
-        const int bin = (int)(hue * COLORHARMONIZER_HUE_BINS) % COLORHARMONIZER_HUE_BINS;
-        local_histo[bin] += chroma;
-      }
-    }
-  }
-
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean was_invalid = !g->histogram_valid;
-  memcpy(g->hue_histogram, local_histo, sizeof(local_histo));
-  g->histogram_valid = TRUE;
-  const gboolean pending = g->auto_detect_pending;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(was_invalid || pending)
-  {
-    g_idle_add(_auto_detect_button_enable_idle, self);
-  }
+  dt_iop_colorharmonizer_data_t *const d = piece->data;
+  d->work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  dt_gamut_resolve(&piece->analysis_hash, d->work_profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
 }
 
 void process(dt_iop_module_t *self,
@@ -367,7 +309,7 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_colorharmonizer_data_t   *d = piece->data;
+  const dt_iop_colorharmonizer_data_t *const d = piece->data;
   const dt_iop_colorharmonizer_params_t *p = &d->params;
   const size_t ch = piece->colors;
 
@@ -377,9 +319,12 @@ void process(dt_iop_module_t *self,
   const float *const nodes = d->nodes;
   const int num_nodes = d->num_nodes;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  if(!work_profile) return;
-  _update_gamut_LUT(d, work_profile);
+  const dt_iop_order_iccprofile_info_t *const work_profile = d->work_profile;
+  if(!work_profile)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
 
   const float L_white = Y_to_dt_UCS_L_star(1.0f);
 
@@ -446,6 +391,7 @@ void process(dt_iop_module_t *self,
     {
       dt_free_align(jch_cache);
       dt_free_align(corrections);
+      piece->process_failed = TRUE;
       return;
     }
 
@@ -523,9 +469,6 @@ void process(dt_iop_module_t *self,
     dt_free_align(jch_cache);
     dt_free_align(corrections);
   }
-
-  // Build a chroma-weighted hue histogram from the input for auto-detection.
-  _update_histogram(self, piece, ivoid, roi_in);
 }
 
 void init(dt_iop_module_t *self)
@@ -552,6 +495,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_colorharmonizer_data_t));
+  piece->resolve = _resolve_gamut;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -641,7 +585,7 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_colorharmonizer_data_t   *const d  = piece->data;
+  const dt_iop_colorharmonizer_data_t *const d = piece->data;
   const dt_iop_colorharmonizer_params_t *const p  = &d->params;
   const dt_iop_colorharmonizer_global_data_t *const gd = self->global_data;
 
@@ -654,9 +598,8 @@ int process_cl(dt_iop_module_t *self,
   const int width  = roi_out->width;
   const int height = roi_out->height;
 
-  const dt_iop_order_iccprofile_info_t *const work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work_profile = d->work_profile;
   if(!work_profile) return err;
-  _update_gamut_LUT(d, work_profile);
 
   dt_colormatrix_t input_matrix, output_matrix;
   dt_colormatrix_mul(input_matrix,  XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
@@ -674,7 +617,7 @@ int process_cl(dt_iop_module_t *self,
   cl_mem output_matrix_cl   = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
   cl_mem nodes_cl           = dt_opencl_copy_host_to_device_constant(devid, COLORHARMONIZER_MAX_NODES * sizeof(float), nodes);
   cl_mem node_saturation_cl = dt_opencl_copy_host_to_device_constant(devid, COLORHARMONIZER_MAX_NODES * sizeof(float), node_saturation);
-  cl_mem gamut_LUT_cl       = dt_opencl_copy_host_to_device_constant(devid, LUT_ELEM * sizeof(float), d->gamut_LUT);
+  cl_mem gamut_LUT_cl       = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
 
   // Correction map buffer (float2 per pixel: hue_delta, sat_delta).
   const size_t f2sz = (size_t)width * height * 2 * sizeof(float);
@@ -723,19 +666,6 @@ int process_cl(dt_iop_module_t *self,
     CLARG(p->pull_strength), CLARG(p->neutral_protection),
     CLARG(gamut_LUT_cl),
     CLARG(L_white));
-
-  if(err == CL_SUCCESS && self->gui_data && dt_pipe_is_preview(piece->pipe))
-  {
-    float *host_in = dt_alloc_align_float((size_t)width * height * 4);
-    if(host_in)
-    {
-      if(dt_opencl_copy_image_to_host(devid, host_in, dev_in, width, height, 4 * sizeof(float)) == CL_SUCCESS)
-      {
-        _update_histogram(self, piece, host_in, roi_in);
-      }
-      dt_free_align(host_in);
-    }
-  }
 
 error:
   dt_opencl_release_mem_object(input_matrix_cl);
@@ -1221,12 +1151,6 @@ void gui_update(dt_iop_module_t *self)
   dt_gui_update_collapsible_section(&g->sat_section);
   gui_changed(self, NULL, NULL);
   dt_iop_color_picker_reset(self, TRUE);
-
-  dt_iop_gui_enter_critical_section(self);
-  const gboolean pending = g->auto_detect_pending;
-  dt_iop_gui_leave_critical_section(self);
-
-  _set_auto_detect_button_state(self, !pending);
 }
 
 // Convert a picked pixel color (pipeline RGB) to a normalized darktable UCS hue [0, 1).
@@ -1343,18 +1267,37 @@ static float _score_harmony(const float *histo,
   return (total > 1e-6f) ? (covered / total) : 0.0f;
 }
 
-// Analyse a chroma-weighted hue histogram and return the harmony rule and
-// anchor hue that best explain the existing color distribution (i.e. the
-// combination that already covers the most chromatic energy).
-static void _auto_detect_harmony(const float *histo,
-                                 const int num_bins,
-                                 dt_iop_colorharmonizer_rule_t *best_rule,
-                                 float *best_anchor)
+typedef struct dt_iop_colorharmonizer_harmony_t
 {
-  // Smooth the histogram with three passes of a circular box filter to
-  // suppress noise from individual pixels before scoring.
-  float smooth[COLORHARMONIZER_HUE_BINS];
-  memcpy(smooth, histo, num_bins * sizeof(float));
+  dt_iop_colorharmonizer_rule_t rule;
+  float anchor_hue;
+} dt_iop_colorharmonizer_harmony_t;
+
+static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+                                const dt_iop_params_t *params, const void *request)
+{
+  const dt_iop_colorharmonizer_data_t *const d = piece->data;
+  if(!d->work_profile || piece->colors != 4) return NULL;
+
+  float histogram[COLORHARMONIZER_HUE_BINS] = { 0.f };
+  const float L_white = Y_to_dt_UCS_L_star(1.0f);
+  const size_t count = (size_t)piece->processed_roi_in.width * piece->processed_roi_in.height;
+  for(size_t k = 0; k < count; k++)
+  {
+    const float *const src = input + 4 * k;
+    const dt_aligned_pixel_t rgb = { fmaxf(src[0], 0.f), fmaxf(src[1], 0.f), fmaxf(src[2], 0.f), 0.f };
+    dt_aligned_pixel_t jch;
+    dt_ioppr_rgb_matrix_to_dt_UCS_JCH(rgb, jch, d->work_profile->matrix_in_transposed, L_white);
+    if(jch[1] > 0.01f)
+    {
+      const float hue = (jch[2] + M_PI_F) / DT_2PI_F;
+      const int bin = (int)(hue * COLORHARMONIZER_HUE_BINS) % COLORHARMONIZER_HUE_BINS;
+      histogram[bin] += jch[1];
+    }
+  }
+
+  // suppress noise from individual pixels before scoring
+  const int num_bins = COLORHARMONIZER_HUE_BINS;
   for(int pass = 0; pass < 3; pass++)
   {
     float tmp[COLORHARMONIZER_HUE_BINS];
@@ -1362,47 +1305,38 @@ static void _auto_detect_harmony(const float *histo,
     {
       const int prev = (b - 1 + num_bins) % num_bins;
       const int next = (b + 1) % num_bins;
-      tmp[b] = (smooth[prev] + smooth[b] + smooth[next]) * DT_ONE_THIRD;
+      tmp[b] = (histogram[prev] + histogram[b] + histogram[next]) * DT_ONE_THIRD;
     }
-    memcpy(smooth, tmp, num_bins * sizeof(float));
+    memcpy(histogram, tmp, sizeof(histogram));
   }
 
-  float best_score = -1.0f;
-  *best_rule   = DT_COLORHARMONIZER_COMPLEMENTARY;
-  *best_anchor = 0.0f;
-
-  // Only test predefined (non-custom) rules
-  const int num_rules = DT_COLORHARMONIZER_SQUARE + 1;
-  const int num_steps = 360; // 1° resolution — 9 × 360 = 3240 combinations, still fast
-
-  for(int r = 0; r < num_rules; r++)
+  float best_score = -1.f;
+  dt_iop_colorharmonizer_harmony_t best = { DT_COLORHARMONIZER_COMPLEMENTARY, 0.f };
+  for(int r = 0; r <= DT_COLORHARMONIZER_SQUARE; r++)
   {
-    for(int a = 0; a < num_steps; a++)
+    const dt_iop_colorharmonizer_rule_t rule = (dt_iop_colorharmonizer_rule_t)r;
+    for(int a = 0; a < 360; a++)
     {
-      const float anchor = (float)a / (float)num_steps;
-      const float score  = _score_harmony(smooth, num_bins,
-                                          (dt_iop_colorharmonizer_rule_t)r, anchor);
+      const float anchor = a / 360.f;
+      const float score = _score_harmony(histogram, num_bins, rule, anchor);
       if(score > best_score)
       {
-        best_score   = score;
-        *best_rule   = (dt_iop_colorharmonizer_rule_t)r;
-        *best_anchor = anchor;
+        best_score = score;
+        best.rule = rule;
+        best.anchor_hue = anchor;
       }
     }
   }
+  return g_bytes_new(&best, sizeof(best));
 }
 
-static void _apply_auto_detect_harmony(dt_iop_module_t *self, const float *histo)
+static void _apply_harmony(dt_iop_module_t *self, const void *request, GBytes *result)
 {
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  dt_iop_colorharmonizer_params_t   *p = self->params;
-
-  dt_iop_colorharmonizer_rule_t best_rule;
-  float best_anchor;
-  _auto_detect_harmony(histo, COLORHARMONIZER_HUE_BINS, &best_rule, &best_anchor);
-
-  p->rule       = best_rule;
-  p->anchor_hue = best_anchor;
+  const dt_iop_colorharmonizer_harmony_t *const best = g_bytes_get_data(result, NULL);
+  const dt_iop_colorharmonizer_gui_data_t *const g = self->gui_data;
+  dt_iop_colorharmonizer_params_t *const p = self->params;
+  p->rule = best->rule;
+  p->anchor_hue = best->anchor_hue;
 
   DT_ENTER_GUI_UPDATE();
   dt_bauhaus_combobox_set(g->rule, p->rule);
@@ -1411,95 +1345,13 @@ static void _apply_auto_detect_harmony(dt_iop_module_t *self, const float *histo
 
   gui_changed(self, NULL, NULL);
   dt_dev_add_history_item(self->dev, self, TRUE);
-
-  if(g->sync_to_vectorscope
-     && dt_bauhaus_toggle_get(g->sync_to_vectorscope))
-    _push_to_vectorscope(self);
-}
-
-static void _set_auto_detect_button_state(dt_iop_module_t *self, const gboolean sensitive)
-{
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  if(!g || !g->auto_detect) return;
-  gtk_widget_set_sensitive(g->auto_detect, sensitive);
-  if(sensitive)
-  {
-    gtk_widget_set_tooltip_text(g->auto_detect,
-      _("analyze the image's hue distribution and automatically suggest the harmony rule\n"
-        "and anchor hue that best match its existing color palette.\n"
-        "\n"
-        "the detection scores every rule and anchor combination against a chroma-weighted\n"
-        "histogram of the preview image, then selects the combination that already covers\n"
-        "the most chromatic energy — i.e. requires the least correction.\n"
-        "\n"
-        "the result replaces the current rule and anchor hue. use pull strength to control\n"
-        "how strongly the remaining off-palette colors are pulled toward the detected palette."));
-  }
-  else
-  {
-    gtk_widget_set_tooltip_text(g->auto_detect,
-      _("analyzing the image's hue distribution..."));
-  }
-}
-
-static gboolean _auto_detect_button_enable_idle(gpointer user_data)
-{
-  dt_iop_module_t *self = user_data;
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  if(!g) return G_SOURCE_REMOVE;
-
-  float histo[COLORHARMONIZER_HUE_BINS];
-  gboolean run_detection = FALSE;
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->auto_detect_pending && g->histogram_valid)
-  {
-    g->auto_detect_pending = FALSE;
-    memcpy(histo, g->hue_histogram, sizeof(histo));
-    run_detection = TRUE;
-  }
-  dt_iop_gui_leave_critical_section(self);
-
-  if(run_detection)
-  {
-    _apply_auto_detect_harmony(self, histo);
-  }
-
-  _set_auto_detect_button_state(self, TRUE);
-
-  return G_SOURCE_REMOVE;
 }
 
 static void _auto_detect_callback(GtkButton *button, dt_iop_module_t *self)
 {
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  if(!g) return;
-
-  float histo[COLORHARMONIZER_HUE_BINS];
-  gboolean valid = FALSE;
-
-  dt_iop_gui_enter_critical_section(self);
-  if(g->auto_detect_pending)
-  {
-    dt_iop_gui_leave_critical_section(self);
-    return;
-  }
-  valid = g->histogram_valid;
-  if(valid)
-    memcpy(histo, g->hue_histogram, sizeof(histo));
-  else
-    g->auto_detect_pending = TRUE;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(valid)
-  {
-    _apply_auto_detect_harmony(self, histo);
-  }
-  else
-  {
-    _set_auto_detect_button_state(self, FALSE);
-    dt_dev_add_history_item(self->dev, self, TRUE);
-  }
+  DT_GUARD_GUI_UPDATE();
+  if(!self->enabled) dt_dev_add_history_item(self->dev, self, TRUE);
+  dt_preview_request_measurement(self, FALSE, NULL, 0, _measure_harmony, _apply_harmony);
 }
 
 static void _set_from_vectorscope_callback(GtkButton *button, dt_iop_module_t *self)
@@ -1537,13 +1389,21 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_hexpand(g->rule, TRUE);
   self->widget = main_box;
 
-  g->auto_detect = dtgtk_button_new_full(dtgtk_cairo_paint_camera, CPF_NONE, NULL,
+  GtkWidget *const auto_detect = dtgtk_button_new_full(dtgtk_cairo_paint_camera, CPF_NONE, NULL,
       &(dtgtk_button_config_t){
+        .tooltip = _("analyze the image's hue distribution and automatically suggest the harmony rule\n"
+          "and anchor hue that best match its existing color palette.\n"
+          "\n"
+          "the detection scores every rule and anchor combination against a chroma-weighted\n"
+          "histogram of the preview image, then selects the combination that already covers\n"
+          "the most chromatic energy — i.e. requires the least correction.\n"
+          "\n"
+          "the result replaces the current rule and anchor hue. use pull strength to control\n"
+          "how strongly the remaining off-palette colors are pulled toward the detected palette."),
         .clicked_cb = G_CALLBACK(_auto_detect_callback),
         .clicked_data = self,
       });
-  _set_auto_detect_button_state(self, TRUE);
-  dt_gui_box_add(rule_row, g->auto_detect);
+  dt_gui_box_add(rule_row, auto_detect);
 
   gtk_widget_set_tooltip_text(g->rule,
     _("harmony rule that defines which hues are considered 'in harmony'.\n"
@@ -1673,9 +1533,6 @@ void gui_init(dt_iop_module_t *self)
   gtk_widget_set_sensitive(g->set_from_vectorscope,
       !dt_bauhaus_toggle_get(g->sync_to_vectorscope));
 
-  g->histogram_valid = FALSE;
-  g->auto_detect_pending = FALSE;
-
   g->pull_strength = dt_bauhaus_slider_from_params(self, "pull_strength");
   gtk_widget_set_tooltip_text(g->pull_strength,
     _("how strongly off-harmony hues are pulled toward the nearest harmony node.\n"
@@ -1784,34 +1641,9 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
   }
 }
 
-void change_image(dt_iop_module_t *self)
-{
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  if(g)
-  {
-    while(g_idle_remove_by_data(self)) ;
-
-    dt_iop_gui_enter_critical_section(self);
-    g->histogram_valid = FALSE;
-    g->auto_detect_pending = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-
-    _set_auto_detect_button_state(self, TRUE);
-  }
-}
-
 void gui_cleanup(dt_iop_module_t *self)
 {
-  while(g_idle_remove_by_data(self)) ;
-  dt_iop_colorharmonizer_gui_data_t *g = self->gui_data;
-  if(g)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    g->auto_detect_pending = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-    dt_lib_histogram_set_harmony_callback(darktable.lib, NULL, NULL);
-  }
-  dt_iop_default_cleanup(self);
+  dt_lib_histogram_set_harmony_callback(darktable.lib, NULL, NULL);
 }
 
 // clang-format off

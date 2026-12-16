@@ -417,17 +417,16 @@ void dt_dev_cleanup(dt_develop_t *dev)
   g_list_free_full(dev->forms, (void (*)(void *))dt_masks_free_form);
   g_list_free_full(dev->allforms, (void (*)(void *))dt_masks_free_form);
 
-  dt_conf_set_int("darkroom/ui/rawoverexposed/mode",
-                  dev->rawoverexposed.mode);
-  dt_conf_set_int("darkroom/ui/rawoverexposed/colorscheme",
-                  dev->rawoverexposed.colorscheme);
-  dt_conf_set_float("darkroom/ui/rawoverexposed/threshold",
-                    dev->rawoverexposed.threshold);
-
-  dt_conf_set_int("darkroom/ui/overexposed/mode", dev->overexposed.mode);
-  dt_conf_set_int("darkroom/ui/overexposed/colorscheme", dev->overexposed.colorscheme);
-  dt_conf_set_float("darkroom/ui/overexposed/lower", dev->overexposed.lower);
-  dt_conf_set_float("darkroom/ui/overexposed/upper", dev->overexposed.upper);
+  if(dev->gui_attached)
+  {
+    dt_conf_set_int("darkroom/ui/rawoverexposed/mode", dev->rawoverexposed.mode);
+    dt_conf_set_int("darkroom/ui/rawoverexposed/colorscheme", dev->rawoverexposed.colorscheme);
+    dt_conf_set_float("darkroom/ui/rawoverexposed/threshold", dev->rawoverexposed.threshold);
+    dt_conf_set_int("darkroom/ui/overexposed/mode", dev->overexposed.mode);
+    dt_conf_set_int("darkroom/ui/overexposed/colorscheme", dev->overexposed.colorscheme);
+    dt_conf_set_float("darkroom/ui/overexposed/lower", dev->overexposed.lower);
+    dt_conf_set_float("darkroom/ui/overexposed/upper", dev->overexposed.upper);
+  }
 
   g_list_free(dev->module_filter_out);
 }
@@ -448,6 +447,11 @@ static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
 void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
+  if(dev->gui_attached && pipe == dev->full.pipe)
+  {
+    view.mask_mix = CLIP(dt_conf_get_float("darkroom/ui/develop_mask_mix"));
+    view.false_color = dt_conf_is_equal("channel_display", "false color");
+  }
   dt_iop_module_t *const module = dev->gui_module;
   if(dev->gui_attached && module)
   {
@@ -3699,7 +3703,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
     // here would make _dev_pixelpipe_early_exit() abort this run (and
     // loop forever while pipe->loading is set if distort round-trip
     // error exceeds moved_threshold)
-    if(port == &dev->full)
+    if(dev->gui_attached && port == &dev->full)
       dt_control_navigation_redraw();
     return;
   }
@@ -4314,40 +4318,41 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
                          const dt_display_output_t *output)
 {
   dt_develop_t dev;
-  dt_dev_init(&dev, TRUE);
-  dev.gui_attached = FALSE;
-  dt_dev_pixelpipe_t *pipe = dev.full.pipe;
-
-  pipe->type |= DT_DEV_PIXELPIPE_IMAGE | (finalscale ? DT_DEV_PIXELPIPE_IMAGE_FINAL : DT_DEV_PIXELPIPE_NONE);
-  pipe->output = *output;
-  // load image and set history_end
-
+  dt_dev_init(&dev, FALSE);
   dev.snapshot_id = snapshot_id;
-
   dt_dev_load_image(&dev, imgid);
-
   if(history_end != -1 && snapshot_id == -1)
     dt_dev_pop_history_items_ext(&dev, history_end);
 
-  dt_pthread_mutex_lock(&darktable.develop->history_mutex);
-  dev.full = darktable.develop->full;
-  pipe->requested_view.late_scaling = darktable.develop->late_scaling.enabled;
-  dt_pthread_mutex_unlock(&darktable.develop->history_mutex);
-  dev.full.dev = &dev;
-  dev.full.pipe = pipe;
+  dev.module_filter_out = module_filter_out;
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe = malloc(sizeof(*pipe));
+  if(!pipe || !dt_dev_pixelpipe_init(pipe))
+  {
+    dt_dev_cleanup(&dev);
+    return NULL;
+  }
+  pipe->type |= DT_DEV_PIXELPIPE_IMAGE | (finalscale ? DT_DEV_PIXELPIPE_IMAGE_FINAL : DT_DEV_PIXELPIPE_NONE);
+  pipe->output = *output;
+  pipe->loading = TRUE;
 
   if(fit)
   {
-    dev.full.zoom      = DT_ZOOM_FIT;
-    dev.full.width     = width;
-    dev.full.height    = height;
-    dev.full.ppd       = 1.0;
+    dev.full.width = width;
+    dev.full.height = height;
+    dev.full.ppd = 1.0;
     dev.full.color_assessment = FALSE;
   }
-
-  // process the pipe
-
-  dev.module_filter_out = module_filter_out;
+  else
+  {
+    // snapshots and duplicates share the current darkroom framing
+    dt_pthread_mutex_lock(&darktable.develop->history_mutex);
+    dev.full = darktable.develop->full;
+    pipe->requested_view.late_scaling = darktable.develop->late_scaling.enabled;
+    dt_pthread_mutex_unlock(&darktable.develop->history_mutex);
+    dev.full.dev = &dev;
+    dev.full.pipe = pipe;
+    dev.full.widget = NULL;
+  }
 
   dt_dev_process_image_job(&dev, &dev.full, pipe, -1, devid);
 

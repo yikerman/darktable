@@ -19,6 +19,7 @@
 #include "common/gdk_event_utils.h"
 
 #include "develop/imageop.h"
+#include "develop/preview_data.h"
 #include "bauhaus/bauhaus.h"
 #include "common/collection.h"
 #include "common/debug.h"
@@ -405,6 +406,7 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
   module->request_mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   module->request_operation_display = 0;
   module->preview_data = NULL;
+  module->preview_measurement = NULL;
   module->suppress_mask = FALSE;
   module->enabled = module->default_enabled = FALSE; // all modules disabled by default.
   g_strlcpy(module->op, so->op, sizeof(module->op));
@@ -2057,6 +2059,7 @@ void dt_iop_cleanup_module(dt_iop_module_t *module)
   free(module->histogram);
   module->histogram = NULL;
   g_clear_pointer(&module->raster_mask_names, g_hash_table_destroy);
+  dt_preview_cancel_measurement(module);
 }
 
 void dt_iop_unload_modules_so()
@@ -2393,6 +2396,7 @@ void dt_iop_gui_cleanup_module(dt_iop_module_t *module)
   g_slist_free_full(module->widget_list, g_free);
   module->widget_list = NULL;
   DT_CONTROL_SIGNAL_DISCONNECT_ALL(module, module->so->op);
+  dt_preview_cancel_measurement(module);
   if(module->gui_cleanup) module->gui_cleanup(module);
   // before the destroy below: while hosted, the masks panel is parented in its
   // host, not in this module's expander, and would outlive it

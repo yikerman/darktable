@@ -31,6 +31,7 @@
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/pixelpipe.h"
+#include "develop/preview_data.h"
 #include "dtgtk/paint.h"
 #include "dtgtk/resetlabel.h"
 #include "gui/accelerators.h"
@@ -84,7 +85,7 @@ typedef struct dt_iop_exposure_gui_data_t
   GtkLabel *deflicker_used_EC;
   GtkWidget *compensate_exposure_bias;
   GtkWidget *compensate_hilite_preserv;
-  float deflicker_computed_exposure;
+  dt_preview_data_t correction;
 
   GtkWidget *spot_mode;
   GtkWidget *lightness_spot;
@@ -97,10 +98,16 @@ typedef struct dt_iop_exposure_gui_data_t
 
 } dt_iop_exposure_gui_data_t;
 
+typedef struct dt_iop_exposure_correction_t
+{
+  dt_imgid_t imgid;
+  dt_iop_exposure_params_t params;
+  float ev;
+} dt_iop_exposure_correction_t;
+
 typedef struct dt_iop_exposure_data_t
 {
   dt_iop_exposure_params_t params;
-  float effective_ev;
   dt_imgid_t deflicker_imgid;
   dt_histogram_roi_t deflicker_roi;
   uint32_t *deflicker_histogram;
@@ -111,8 +118,6 @@ typedef struct dt_iop_exposure_global_data_t
 {
   int kernel_exposure;
 } dt_iop_exposure_global_data_t;
-
-#define EXPOSURE_CORRECTION_UNDEFINED (-FLT_MAX)
 
 const char *name()
 {
@@ -468,13 +473,20 @@ static void _resolve_deflicker(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffe
   dt_iop_exposure_data_t *const d = piece->data;
   _deflicker_prepare_histogram(piece->pipe, d);
 
-  d->effective_ev = d->deflicker_histogram
+  const float ev = d->deflicker_histogram
     ? _compute_deflicker_correction(&d->params, input, d->deflicker_histogram,
                                     &d->deflicker_histogram_stats)
     : d->params.exposure + piece->linear.compensation;
   if(piece->pipe->nocache)
     g_clear_pointer(&d->deflicker_histogram, dt_free_align_ptr);
-  _black_and_scale(d->effective_ev, d->params.black, &piece->linear.offset, &piece->linear.scale);
+  _black_and_scale(ev, d->params.black, &piece->linear.offset, &piece->linear.scale);
+  if(dt_pipe_is_preview(piece->pipe))
+  {
+    const dt_iop_exposure_correction_t correction = {
+      .imgid = piece->pipe->image.id, .params = d->params, .ev = ev
+    };
+    piece->plan.info = g_bytes_new(&correction, sizeof(correction));
+  }
 }
 
 void output_format(dt_iop_module_t *self,
@@ -608,10 +620,22 @@ void cleanup_pipe(dt_iop_module_t *self,
   piece->data = NULL;
 }
 
-static void _clear_correction(dt_iop_exposure_gui_data_t *g)
+static const dt_iop_exposure_correction_t *_preview_correction(const dt_iop_module_t *self)
 {
-  gtk_label_set_text(g->deflicker_used_EC, "");
-  g->deflicker_computed_exposure = EXPOSURE_CORRECTION_UNDEFINED;
+  const dt_preview_data_t *const pd = self->preview_data;
+  if(!pd || !pd->value) return NULL;
+  const dt_iop_exposure_correction_t *const correction = g_bytes_get_data(pd->value, NULL);
+  return correction->imgid == self->dev->image_storage.id
+    && !memcmp(&correction->params, self->params, sizeof(correction->params)) ? correction : NULL;
+}
+
+static void _update_correction(dt_iop_module_t *self)
+{
+  const dt_iop_exposure_gui_data_t *const g = self->gui_data;
+  const dt_iop_exposure_correction_t *const correction = _preview_correction(self);
+  gchar *const text = correction ? g_strdup_printf(_("%.2f EV"), correction->ev) : NULL;
+  gtk_label_set_text(g->deflicker_used_EC, text ? text : "");
+  g_free(text);
 }
 
 static void _autoexp_disable(dt_iop_module_t *self)
@@ -668,7 +692,7 @@ void gui_update(dt_iop_module_t *self)
 
   dt_iop_gui_leave_critical_section(self);
 
-  _clear_correction(g);
+  dt_preview_data_invalidate(&g->correction);
 
   switch(p->mode)
   {
@@ -746,26 +770,14 @@ static void _exposure_set_black(dt_iop_module_t *self,
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-// The exposure that is actually applied, for other modules to read through
-// dev->proxy.exposure. Derived from the parameters on the caller's thread: a value cached
-// by the pipe would be one commit behind whenever the caller asks right after a change.
-// Reading params this way is only safe on the GTK thread, which owns them - see the
-// thread contract on dt_dev_proxy_exposure_t in develop.h.
+// manual changes are visible immediately on GTK. Deflicker needs the raw histogram
 static float _exposure_proxy_get_effective_exposure(dt_iop_module_t *self)
 {
   const dt_iop_exposure_params_t *const p = self->params;
-
   if(p->mode == EXPOSURE_MODE_DEFLICKER)
   {
-    // deflicker computes its correction from the raw histogram inside the pipe, so the
-    // value it caches is the only source; it stays undefined until the preview pipe has
-    // run once, and there is no GUI to cache it in outside the darkroom
-    const dt_iop_exposure_gui_data_t *const g = self->gui_data;
-    if(!g) return 0.f;
-
-    const float computed = g->deflicker_computed_exposure;
-
-    return computed == EXPOSURE_CORRECTION_UNDEFINED ? 0.f : computed;
+    const dt_iop_exposure_correction_t *const correction = _preview_correction(self);
+    return correction ? correction->ev : 0.f;
   }
 
   return _total_adjustment_ev(self, p);
@@ -922,8 +934,7 @@ void gui_changed(dt_iop_module_t *self,
   dt_iop_exposure_gui_data_t *g = self->gui_data;
   dt_iop_exposure_params_t *p = self->params;
 
-  if(w == g->mode || w == g->deflicker_percentile || w == g->deflicker_target_level)
-    _clear_correction(g);
+  dt_preview_data_invalidate(&g->correction);
 
   if(w == g->mode)
   {
@@ -976,48 +987,6 @@ void gui_changed(dt_iop_module_t *self,
   }
 }
 
-
-// the signal can arrive after another edit or an image switch
-static float _preview_correction(const dt_iop_module_t *self)
-{
-  const dt_develop_t *const dev = self->dev;
-  dt_dev_pixelpipe_t *const pipe = dev->preview_pipe;
-  const dt_iop_exposure_params_t *const p = self->params;
-  float ev = EXPOSURE_CORRECTION_UNDEFINED;
-
-  // the job owns the image and status, the execution lock owns the pieces
-  if(dt_pthread_mutex_trylock(&pipe->mutex)) return ev;
-  if(dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_VALID
-     && pipe->changed == DT_DEV_PIPE_UNCHANGED && pipe->image.id == dev->image_storage.id
-     && !dt_pthread_mutex_trylock(&pipe->busy_mutex))
-  {
-    for(const GList *it = pipe->nodes; it; it = it->next)
-    {
-      const dt_dev_pixelpipe_iop_t *const piece = it->data;
-      if(piece->module != self) continue;
-      const dt_iop_exposure_data_t *const d = piece->data;
-      if(pipe->plan_complete && piece->plan.active && piece->resolve && !memcmp(&d->params, p, sizeof(*p)))
-        ev = d->effective_ev;
-      break;
-    }
-    dt_pthread_mutex_unlock(&pipe->busy_mutex);
-  }
-  dt_pthread_mutex_unlock(&pipe->mutex);
-  return ev;
-}
-
-static void _preview_finished(gpointer instance, dt_iop_module_t *self)
-{
-  dt_iop_exposure_gui_data_t *const g = self->gui_data;
-  const dt_iop_exposure_params_t *const p = self->params;
-  if(p->mode != EXPOSURE_MODE_DEFLICKER) return;
-  const float ev = _preview_correction(self);
-  if(ev == EXPOSURE_CORRECTION_UNDEFINED) return;
-  g->deflicker_computed_exposure = ev;
-  gchar *str = g_strdup_printf(_("%.2f EV"), ev);
-  gtk_label_set_text(g->deflicker_used_EC, str);
-  g_free(str);
-}
 
 static gboolean _target_color_draw(GtkWidget *widget,
                                    cairo_t *crf,
@@ -1212,13 +1181,10 @@ void gui_init(dt_iop_module_t *self)
      _("where to place the exposure level for processed pics, EV below overexposure."));
 
   g->deflicker_used_EC = GTK_LABEL(dt_ui_label_new(""));
-  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED, _preview_finished);
+  dt_preview_data_alloc(&g->correction, self);
+  g->correction.changed = _update_correction;
   gtk_widget_set_tooltip_text(GTK_WIDGET(g->deflicker_used_EC),
                               _("what exposure correction has actually been used"));
-
-  dt_iop_gui_enter_critical_section(self);
-  g->deflicker_computed_exposure = EXPOSURE_CORRECTION_UNDEFINED;
-  dt_iop_gui_leave_critical_section(self);
 
   dt_gui_box_add(vbox_deflicker, dt_gui_hbox(dt_ui_label_new(_("computed EC: ")),
                                              g->deflicker_used_EC));
@@ -1315,6 +1281,8 @@ void gui_init(dt_iop_module_t *self)
 
 void gui_cleanup(dt_iop_module_t *self)
 {
+  dt_iop_exposure_gui_data_t *const g = self->gui_data;
+  dt_preview_data_free(&g->correction);
   if(darktable.develop->proxy.exposure.module == self)
     darktable.develop->proxy.exposure.module = NULL;
 }

@@ -200,9 +200,6 @@ typedef struct dt_iop_demosaic_gui_data_t
   GtkWidget *cs_enabled;
   dt_gui_collapsible_section_t capture;
   gboolean autotune_request;
-  gboolean autotune_result;
-  float new_radius;
-  float new_thrs;
 } dt_iop_demosaic_gui_data_t;
 
 typedef struct dt_iop_demosaic_global_data_t
@@ -287,6 +284,12 @@ typedef struct dt_iop_demosaic_global_data_t
   float *gauss_coeffs;
 } dt_iop_demosaic_global_data_t;
 
+typedef struct dt_capture_settings_t
+{
+  float radius;
+  float threshold;
+} dt_capture_settings_t;
+
 typedef struct dt_iop_demosaic_data_t
 {
   dt_iop_demosaic_greeneq_t green_eq;
@@ -296,8 +299,13 @@ typedef struct dt_iop_demosaic_data_t
   float median_thrs;
   double CAM_to_RGB[3][4];
   float dual_thrs;
-  float cs_radius;
-  float cs_thrs;
+  struct
+  {
+    gboolean fullscale;
+    gboolean sharpen;
+    gboolean automatic;
+    dt_capture_settings_t capture;
+  } run;
   float cs_boost;
   int cs_iter;
   float cs_center;
@@ -313,21 +321,6 @@ static gboolean _get_thumb_quality(const int width, const int height)
   const dt_mipmap_size_t min_s = dt_mipmap_cache_get_min_mip_from_pref(min);
 
   return (level >= min_s);
-}
-
-// can we avoid full demosaicing and use a fast interpolator instead?
-static gboolean _demosaic_full(const dt_dev_pixelpipe_t *const pipe,
-                               const dt_image_t *const img)
-{
-  if((img->flags & DT_IMAGE_4BAYER)   // half_size_f doesn't support 4bayer images
-      || dt_image_is_mono_sraw(img)
-      || pipe->want_detail_mask)
-    return TRUE;
-
-  if(dt_pipe_is_thumb(pipe))
-    return _get_thumb_quality(pipe->final_width, pipe->final_height);
-
-  return TRUE;
 }
 
 // Implemented in demosaicing/amaze.cc
@@ -822,6 +815,20 @@ static int _apply_gain_map_cl(dt_iop_module_t *self,
 }
 #endif
 
+static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_iop_demosaic_data_t *const d = piece->data;
+  const gboolean hq = !dt_pipe_is_thumb(pipe) || _get_thumb_quality(pipe->final_width, pipe->final_height);
+  const gboolean four = pipe->image.flags & DT_IMAGE_4BAYER;
+  const int method = d->demosaicing_method & ~DT_DEMOSAIC_DUAL;
+  d->run.fullscale = hq || four || dt_image_is_mono_sraw(&pipe->image) || pipe->detail_source == piece;
+  d->run.sharpen = d->cs_enabled && hq && !four && !dt_pipe_is_fast(pipe) && !dt_pipe_is_preview(pipe)
+    && piece->plan.display != DT_DEMOSAIC_DISPLAY_DUAL
+    && method != DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME && method != DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR;
+  piece->readout_source = d->run.sharpen && d->run.automatic ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
+}
+
 static dt_iop_demosaic_display_t _display_mask(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
@@ -842,14 +849,11 @@ void process(dt_iop_module_t *self,
   const dt_image_t *const img = &pipe->image;
 
   const gboolean run_fast = dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
 
   const uint8_t(*const xtrans)[6] = piece->xtrans;
-  dt_iop_demosaic_data_t *d = piece->data;
-  dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  const dt_iop_demosaic_data_t *const d = piece->data;
   const uint32_t filters = piece->filters;
 
-  const gboolean fullscale = _demosaic_full(pipe, img);
   const gboolean is_xtrans = filters == 9u;
   const gboolean is_4bayer = img->flags & DT_IMAGE_4BAYER;
   const gboolean is_bayer = !is_4bayer && !is_xtrans && filters != 0;
@@ -870,7 +874,7 @@ void process(dt_iop_module_t *self,
   const gboolean show_sigma = display == DT_DEMOSAIC_DISPLAY_RADIUS;
 
   float *in = (float *)i;
-  if(!fullscale)
+  if(!d->run.fullscale)
   {
     dt_print_pipe(DT_DEBUG_PIPE, "demosaic approx zoom", pipe, self, DT_DEVICE_CPU, roi_in, roi_out);
     if(method == DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME || method == DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR)
@@ -893,65 +897,18 @@ void process(dt_iop_module_t *self,
   const gboolean no_masking = dt_pipe_no_mask_display(pipe);
   const gboolean dual = (demosaicing_method & DT_DEMOSAIC_DUAL) && !run_fast && !show_sigma && !show_capture && !demosaic_mask;
   const gboolean direct = roi_out->width == width && roi_out->height == height && feqf(roi_in->scale, roi_out->scale, 1e-8f);
-  const gboolean passthru = method == DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME
-                         || method == DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR;
-  const gboolean do_capture = !passthru &&  !is_4bayer && !show_dual && !run_fast && d->cs_enabled;
+  const gboolean do_capture = d->run.sharpen;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
   const float procmax = dt_iop_get_processed_maximum(piece);
   const float procmin = dt_iop_get_processed_minimum(piece);
   const float exif_iso = img->exif_iso;
 
-  if(do_capture)
+  dt_capture_settings_t capture = d->run.capture;
+  if(do_capture && d->run.automatic)
   {
-    /** This is a design compromise. Why is this required here and in OpenCL code?
-        We want to support user presets that enforce tuning the capture sharpen parameters
-        for radius and noise threshold while being auto-applied while importing the
-        image or if we apply that preset being in darkroom.
-
-        A preset enforces auto-calculation of capture parameters if the found capture radius
-        is zero (a capture radius of zero while capture is enabled isn't a valid use case).
-
-        The test for an un-altered image is based on database information and if the user
-        changes any module parameter in the first seconds on a fresh history, those changes
-        might not yet be written to the database.
-
-        So there is one minor UI problem coming with this approach.
-        If we manually set the capture radius to zero in that timespan it will be re-autotuned.
-
-        After that timespan we can freely choose any radius without re-calculation either
-        if we intend to do so for some reason or if we are preparing for a user preset that
-        wants auto-calculation
-    */
-    gboolean autotune = d->cs_enabled && d->cs_radius == 0.0f && !dt_image_altered(img->id);
-    if(g)
-    {
-      dt_iop_gui_enter_critical_section(self);
-      if(autotune && fullpipe)
-        g->autotune_request = TRUE;
-      autotune = fullpipe && g->autotune_request;
-      dt_iop_gui_leave_critical_section(self);
-    }
-
-    if(autotune)
-    {
-      const float cs_thrs = _capture_noise(img);
-      const float cs_radius = _calc_auto_radius(in, img, roi_in, filters, xtrans, &piece->dsc_in);
-      d->cs_radius = cs_radius;
-      d->cs_thrs = cs_thrs;
-
-      if(g)
-      {
-        dt_iop_gui_enter_critical_section(self);
-        g->autotune_result = TRUE;
-        g->new_radius = cs_radius;
-        g->new_thrs = cs_thrs;
-        dt_iop_gui_leave_critical_section(self);
-      }
-
-      dt_print_pipe(DT_DEBUG_PIPE, "autotuned capture",
-        pipe, self, pipe->devid, NULL, NULL, "threshold=%.2f radius=%.2f", cs_thrs, cs_radius);
-    }
+    capture.radius = _calc_auto_radius(in, img, roi_in, filters, xtrans, &piece->dsc_in);
+    if(piece->plan.readout) dt_dev_pixelpipe_record_result(piece, &capture, sizeof(capture));
   }
 
   int overlap = 0;
@@ -988,6 +945,7 @@ void process(dt_iop_module_t *self,
   {
     dt_print(DT_DEBUG_ALWAYS, "can't create output buffer for demosaic");
     dt_control_log(_("can't allocate demosaic buffer"));
+    piece->process_failed = TRUE;
     return;
   }
 
@@ -1035,6 +993,7 @@ void process(dt_iop_module_t *self,
     if(!direct) dt_free_align(out);
     dt_print(DT_DEBUG_PIPE, "can't create output buffer for demosaic");
     dt_control_log(_("can't allocate demosaic buffer"));
+    piece->process_failed = TRUE;
     return;
   }
 
@@ -1097,7 +1056,8 @@ void process(dt_iop_module_t *self,
       }
 
       if(do_capture)
-        _capture_sharpen(self, piece, t_in, t_out, width, t_rows, roi_in->x, roi_in->y + first_in, show_capture, show_sigma, xtrans, filters);
+        _capture_sharpen(self, piece, capture, t_in, t_out, width, t_rows,
+                          roi_in->x, roi_in->y + first_in, show_capture, show_sigma, xtrans, filters);
 
       if(dual)
         dual_demosaic(piece, t_out, t_in, width, t_rows, filters, xtrans, show_dual, d->dual_thrs);
@@ -1141,19 +1101,16 @@ int process_cl(dt_iop_module_t *self,
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
   const dt_image_t *const img = &pipe->image;
   const gboolean run_fast = dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
   const gboolean true_monochrome = dt_image_is_mono_sraw(img);
 
   uint8_t(*const xtrans)[6] = piece->xtrans;
   cl_mem dev_xtrans = NULL;
 
   const uint32_t filters = piece->filters;
-  const gboolean fullscale = _demosaic_full(pipe, img);
   const gboolean is_xtrans = filters == 9u;
   const gboolean is_bayer = !is_xtrans && filters != 0 && !true_monochrome;
 
-  dt_iop_demosaic_data_t *d = piece->data;
-  dt_iop_demosaic_gui_data_t *g = self->gui_data;
+  const dt_iop_demosaic_data_t *const d = piece->data;
   const dt_iop_demosaic_global_data_t *gd = self->global_data;
 
   const int demosaicing_method = d->demosaicing_method;
@@ -1187,7 +1144,7 @@ int process_cl(dt_iop_module_t *self,
     if(!dev_xtrans) return err;
   }
 
-  if(!fullscale)
+  if(!d->run.fullscale)
   {
     dt_print_pipe(DT_DEBUG_PIPE, "demosaic approx zoom", pipe, self, devid, roi_in, roi_out);
 
@@ -1243,40 +1200,19 @@ int process_cl(dt_iop_module_t *self,
   const gboolean dual = want_dual && !run_fast && !show_sigma && !show_capture && !demosaic_mask;
   const gboolean passthru = method == DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME
                          || method == DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR;
-  const gboolean do_capture = !passthru && !run_fast && !show_dual && d->cs_enabled;
+  const gboolean do_capture = d->run.sharpen;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
-  if(do_capture)
+  dt_capture_settings_t capture = d->run.capture;
+  if(do_capture && d->run.automatic)
   {
-    gboolean autotune = d->cs_enabled && d->cs_radius == 0.0f && !dt_image_altered(img->id);
-    if(g)
+    err = _capture_radius_cl(self, piece, dev_in, dev_xtrans, roi_in, xtrans, filters, &capture.radius);
+    if(err != CL_SUCCESS)
     {
-      dt_iop_gui_enter_critical_section(self);
-      if(autotune && fullpipe)
-        g->autotune_request = TRUE;
-      autotune = fullpipe && g->autotune_request;
-      dt_iop_gui_leave_critical_section(self);
+      dt_opencl_release_mem_object(dev_xtrans);
+      return err;
     }
-
-    if(autotune)
-    {
-      const float cs_thrs = _capture_noise(img);
-      const float cs_radius = _capture_radius_cl(self, piece, dev_in, dev_xtrans, roi_in, xtrans, filters);
-      d->cs_radius = cs_radius;
-      d->cs_thrs = cs_thrs;
-
-      if(g)
-      {
-        dt_iop_gui_enter_critical_section(self);
-        g->autotune_result = TRUE;
-        g->new_radius = cs_radius;
-        g->new_thrs = cs_thrs;
-        dt_iop_gui_leave_critical_section(self);
-      }
-
-      dt_print_pipe(DT_DEBUG_PIPE, "autotuned capture",
-        pipe, self, devid, roi_in, NULL, "threshold=%.2f radius=%.2f", cs_thrs, cs_radius);
-    }
+    if(piece->plan.readout) dt_dev_pixelpipe_record_result(piece, &capture, sizeof(capture));
   }
 
   gboolean tiling = FALSE;
@@ -1400,7 +1336,8 @@ int process_cl(dt_iop_module_t *self,
 
       if(do_capture)
       {
-        err = _capture_sharpen_cl(self, piece, t_in, t_high, dev_xtrans, iwidth, t_rows, roi_in->x, roi_in->y + first_in, show_capture, show_sigma, xtrans, filters);
+        err = _capture_sharpen_cl(self, piece, capture, t_in, t_high, dev_xtrans, iwidth, t_rows,
+                                  roi_in->x, roi_in->y + first_in, show_capture, show_sigma, xtrans, filters);
         if(err != CL_SUCCESS) goto finish;
       }
 
@@ -1714,8 +1651,16 @@ void commit_params(dt_iop_module_t *self,
   d->dual_thrs = p->dual_thrs;
   d->lmmse_refine = p->lmmse_refine;
   dt_iop_demosaic_method_t use_method = p->demosaicing_method;
-  d->cs_radius = p->cs_radius;
-  d->cs_thrs = p->cs_thrs;
+  // a zero-radius preset on an unedited image requests automatic capture
+  gboolean requested = FALSE;
+  if(dt_pipe_is_full(pipe) && self->gui_data)
+  {
+    dt_iop_gui_enter_critical_section(self);
+    requested = ((dt_iop_demosaic_gui_data_t *)self->gui_data)->autotune_request;
+    dt_iop_gui_leave_critical_section(self);
+  }
+  d->run.automatic = p->cs_enabled && (requested || (p->cs_radius == 0.f && !dt_image_altered(img->id)));
+  d->run.capture = (dt_capture_settings_t){ p->cs_radius, d->run.automatic ? _capture_noise(img) : p->cs_thrs };
   d->cs_boost = p->cs_boost;
   d->cs_center = p->cs_center;
   d->cs_enabled = p->cs_enabled;
@@ -1793,7 +1738,11 @@ void commit_params(dt_iop_module_t *self,
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_demosaic_data_t));
+  dt_iop_demosaic_data_t *const d = calloc(1, sizeof(*d));
+  piece->data = d;
+  piece->resolve = _resolve_demosaic;
+  piece->resolved = &d->run;
+  piece->resolved_size = sizeof(d->run);
   piece->detail_roi = &piece->processed_roi_in;
 }
 
@@ -1829,9 +1778,7 @@ void reload_defaults(dt_iop_module_t *self)
   if(g)
   {
     dt_iop_gui_enter_critical_section(self);
-    g->autotune_result = FALSE;
-    g->new_radius = 0.0f;
-    g->new_thrs = 0.0f;
+    g->autotune_request = FALSE;
     dt_iop_gui_leave_critical_section(self);
   }
 }
@@ -1849,6 +1796,13 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
   dt_iop_demosaic_gui_data_t *g = self->gui_data;
   dt_iop_demosaic_params_t *p = self->params;
+
+  if(w == g->cs_radius || w == g->cs_thrs || w == g->cs_enabled)
+  {
+    dt_iop_gui_enter_critical_section(self);
+    g->autotune_request = FALSE;
+    dt_iop_gui_leave_critical_section(self);
+  }
 
   const dt_image_t *oimg = &self->dev->image_storage;
   const gboolean true_monochrome = dt_image_is_mono_sraw(oimg);
@@ -1957,9 +1911,6 @@ void gui_update(dt_iop_module_t *self)
 {
   gui_changed(self, NULL, NULL);
   gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->default_enabled ? "raw" : "non_raw");
-  dt_iop_demosaic_gui_data_t *g = self->gui_data;
-  g->new_radius = 0.0f;
-  g->new_thrs = 0.0f;
 }
 
 static void _display_callback(GtkWidget *quad, dt_iop_module_t *self)
@@ -1984,60 +1935,29 @@ static void _cs_radius_callback(GtkWidget *quad, dt_iop_module_t *self)
 
 static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  dt_iop_demosaic_gui_data_t *g = self->gui_data;
-  if(!g) return;
+  dt_capture_settings_t capture;
+  if(!dt_dev_pixelpipe_read_result(self, &capture, sizeof(capture))) return;
+  dt_iop_demosaic_gui_data_t *const g = self->gui_data;
+  dt_iop_demosaic_params_t *const p = self->params;
+  if(!p->cs_enabled || (!g->autotune_request && p->cs_radius != 0.f)) return;
 
-  dt_iop_gui_enter_critical_section(self);
-  if(!g->autotune_result)
-  {
-    dt_iop_gui_leave_critical_section(self);
-    return;
-  }
-  const gboolean result = g->autotune_request;
-  const float new_radius = g->new_radius;
-  const float new_thrs = g->new_thrs;
-  g->autotune_result = FALSE;
-  g->autotune_request = FALSE;
-  g->new_radius = g->new_thrs = 0.0f;
-  dt_iop_gui_leave_critical_section(self);
-
-  if(!result) return;
-
-  dt_iop_demosaic_params_t *p = self->params;
-
-  dt_develop_t *dev = self->dev;
   DT_TRY_GUI_UPDATE();
-
-  dt_bauhaus_slider_set_val(g->cs_radius, new_radius);
-  dt_bauhaus_slider_set_val(g->cs_thrs, new_thrs);
-
-  dt_dev_pixelpipe_stop_and_lock_all(dev);
-  p->cs_radius = new_radius;
-  p->cs_thrs = new_thrs;
-  dt_dev_pixelpipe_unlock_all(dev);
-
+  dt_iop_gui_enter_critical_section(self);
+  g->autotune_request = FALSE;
+  dt_iop_gui_leave_critical_section(self);
+  p->cs_radius = capture.radius;
+  p->cs_thrs = capture.threshold;
+  dt_bauhaus_slider_set_val(g->cs_radius, p->cs_radius);
+  dt_bauhaus_slider_set_val(g->cs_thrs, p->cs_thrs);
   DT_LEAVE_GUI_UPDATE();
-
-  dt_dev_add_history_item(darktable.develop, self, TRUE);
+  dt_dev_add_history_item(self->dev, self, TRUE);
 }
 
 static void _preset_applied_callback(gpointer instance, dt_iop_module_t *self)
 {
-  if(!(dt_view_get_current() == DT_VIEW_DARKROOM))
-    return;
-
-  dt_iop_demosaic_gui_data_t *g = self->gui_data;
-  if(!g) return;
-
-  const dt_iop_demosaic_params_t *p = self->params;
-  const gboolean tune = self->enabled && p->cs_enabled && p->cs_radius == 0.0f;
-  if(tune)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    g->autotune_request = TRUE;
-    dt_iop_gui_leave_critical_section(self);
-    dt_dev_reprocess_center(self->dev, self->iop_order);
-  }
+  const dt_iop_demosaic_params_t *const p = self->params;
+  if(dt_view_get_current() == DT_VIEW_DARKROOM && self->enabled && p->cs_enabled && p->cs_radius == 0.f)
+    _cs_radius_callback(NULL, self);
 }
 
 void gui_focus(dt_iop_module_t *self, const gboolean in)
@@ -2143,9 +2063,6 @@ void gui_init(dt_iop_module_t *self)
   gtk_stack_add_named(GTK_STACK(self->widget), label_non_raw, "non_raw");
   gtk_stack_add_named(GTK_STACK(self->widget), box_raw, "raw");
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _ui_pipe_done);
-  g->new_radius = 0.0f;
-  g->new_thrs = 0.0f;
-
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_PRESET_APPLIED, _preset_applied_callback);
 }
 
