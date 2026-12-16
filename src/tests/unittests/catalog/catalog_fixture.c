@@ -28,6 +28,28 @@
 static const char *_images[] = { "mire1.cr2", "hlrecovery.arw", "bayer4.crw", NULL };
 static gchar *_tmpdir = NULL;
 
+#ifdef HAVE_OPENCL
+// the legacy executor tests need a real device operation with a known
+// gain. Equal white balance coefficients multiply all three color channels
+static int _gain_kernel = -1;
+int dt_test_gain_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                    cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  g_assert(piece->linear.offset == 0.f);
+  const int devid = piece->pipe->devid;
+  const float gain = piece->linear.scale;
+  dt_aligned_pixel_t rgb = { gain, gain, gain, 1.f };
+  const cl_mem coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(rgb), rgb);
+  if(!coeffs) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+  const cl_mem xtrans = NULL;
+  const int err = dt_opencl_enqueue_kernel_2d_args(devid, _gain_kernel, in->width, in->height,
+    CLARG(input), CLARG(output), CLARG(in->width), CLARG(in->height),
+    CLARG(coeffs), CLARGINT(0), CLARG(xtrans));
+  dt_opencl_release_mem_object(coeffs);
+  return err;
+}
+#endif
+
 int dt_test_catalog_init(const gboolean opencl)
 {
   _tmpdir = g_dir_make_tmp("dt-catalog-test-XXXXXX", NULL);
@@ -48,6 +70,9 @@ int dt_test_catalog_init(const gboolean opencl)
                    NULL };
   const int argc = g_strv_length(argv);
   if(dt_init(argc, argv, FALSE, FALSE, NULL)) return -1;
+#ifdef HAVE_OPENCL
+  if(opencl) _gain_kernel = dt_opencl_create_kernel(2, "whitebalance_4f");
+#endif
 
   dt_film_t film;
   dt_film_init(&film);
@@ -101,6 +126,9 @@ static void _rm_rf(const char *path)
 
 int dt_test_catalog_teardown(void **state)
 {
+#ifdef HAVE_OPENCL
+  dt_opencl_free_kernel(_gain_kernel);
+#endif
   dt_cleanup();
   if(_tmpdir)
   {

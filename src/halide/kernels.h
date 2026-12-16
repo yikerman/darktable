@@ -1,0 +1,37 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "halide/runtime.h"
+#include "halide/dt_halide_generated.h"
+
+struct halide_device_interface_t;
+
+struct dt_halide_backend_t
+{
+  const char *name;
+  const struct halide_device_interface_t *(*device)(void);
+#define DT_KERNEL_FIELD(op, target) __typeof__(&dt_hl_##op##_##target) op;
+  DT_HALIDE_KERNELS(DT_KERNEL_FIELD, cpu)
+#undef DT_KERNEL_FIELD
+};
+
+struct dt_halide_call_t
+{
+  const dt_halide_backend_t *backend;
+  struct halide_buffer_t *input, *output;
+};
+
+// scalar arguments keep small transposed matrices out of device allocations
+#define DT_HALIDE_MATRIX(m) (m)[0][0], (m)[0][1], (m)[0][2], (m)[1][0], (m)[1][1], (m)[1][2], \
+                            (m)[2][0], (m)[2][1], (m)[2][2]
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

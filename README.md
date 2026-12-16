@@ -180,7 +180,9 @@ Compatible compilers/toolchains:
 * XCode: 15.2 and later
 
 Required dependencies (minimum version):
-* CMake 3.18
+* CMake 3.28
+* [Halide 22](https://halide-lang.org/) with its CMake package and generators
+  *(build time only, see [AOT kernels](dev-doc/pixelpipe_architecture.md#halide-kernels))*
 * GTK 3.24.15
 * GLib 2.56
 * SQLite 3.26

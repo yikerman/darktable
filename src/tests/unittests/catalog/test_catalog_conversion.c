@@ -74,7 +74,7 @@ static int _lose_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                         cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
 {
   attempts++;
-  piece->pipe->opencl_error = TRUE;
+  piece->pipe->device_error = TRUE;
   piece->process_failed = TRUE;
   return CL_SUCCESS;
 }
@@ -91,6 +91,9 @@ static int _setup(void **state)
     .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
   };
   exposure = _add("exposure", 100);
+#ifdef HAVE_OPENCL
+  if(gpu) exposure->process_cl = dt_test_gain_cl;
+#endif
   levels = _add("levels", 200);
   for(int i = 0; i < 8 * 8 * 4; i++) original[i] = (i % 31 + 1) / 32.f;
   dt_dev_pixelpipe_t *const pipe = &pipe_data;

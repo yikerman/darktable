@@ -1,0 +1,286 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    darktable is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    darktable is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with darktable.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <cmocka.h>
+
+#include "catalog_fixture.h"
+#include "common/iop_profile.h"
+#include "common/math.h"
+#include "develop/blend.h"
+#include "develop/pixelpipe.h"
+#include "halide/kernels.h"
+#include <HalideRuntime.h>
+
+#ifdef _WIN32
+#include "win/main_wrapper.h"
+#endif
+
+enum { W = 41, H = 23 };
+static float input[4 * W * H] DT_ALIGNED_ARRAY;
+static float reference[4 * W * H] DT_ALIGNED_ARRAY;
+static dt_develop_t dev;
+static dt_dev_pixelpipe_t pipe_data;
+static const dt_halide_backend_t *backend;
+static int calls, device_calls;
+static gboolean fail_device;
+static uint64_t exposure_device;
+static int (*exposure_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
+static int (*tone_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
+
+static int _trace_exposure(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const int err = exposure_kernel(piece, call);
+  exposure_device = call->output->device;
+  return err;
+}
+
+static int _trace_tone(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_develop_blend_params_t *const blend = piece->plan.previous->blendop_data;
+  calls++;
+  if(dt_halide_on_device(call->backend))
+  {
+    device_calls++;
+    if(blend->mask_mode == DEVELOP_MASK_DISABLED)
+    {
+      // no host copy of exposure exists between consecutive GPU kernels
+      assert_null(call->input->host);
+      assert_true(call->input->device);
+      assert_int_equal(call->input->device, exposure_device);
+      assert_true(call->input->flags & halide_buffer_flag_device_dirty);
+    }
+    else
+    {
+      // a host blend replaces the unblended device image
+      assert_non_null(call->input->host);
+      assert_false(call->input->device);
+    }
+    if(fail_device) return -1;
+  }
+  return tone_kernel(piece, call);
+}
+
+static dt_iop_module_t *_add(const char *op, const int order)
+{
+  dt_iop_module_t *const m = calloc(1, sizeof(*m));
+  assert_false(dt_iop_load_module_by_so(m, dt_iop_get_module_so(op), &dev));
+  dt_iop_load_default_params(m);
+  m->enabled = TRUE;
+  m->iop_order = order;
+  dev.iop = g_list_append(dev.iop, m);
+  return m;
+}
+
+static const float *_render(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t r)
+{
+  const int gpu = dt_halide_on_device(pipe->halide);
+  calls = device_calls = 0;
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_int_equal(device_calls, gpu);
+  assert_int_equal(calls, 1 + (gpu && fail_device));
+  return pipe->backbuf;
+}
+
+static void _compare(dt_dev_pixelpipe_t *pipe, dt_iop_module_t *exposure, dt_iop_module_t *sigmoid)
+{
+  const dt_iop_roi_t windows[] = {
+    { 0, 0, W, H, 1.f }, { 5, 3, 33, 17, 1.f }, { W - 1, H - 1, 1, 1, 1.f }
+  };
+  dt_dev_publish_edit(&dev, exposure);
+  dt_dev_publish_edit(&dev, sigmoid);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  pipe->halide = dt_halide_backend("cpu");
+  memcpy(reference, _render(pipe, windows[0]), sizeof(reference));
+  const float maximum = pipe->backbuf_dsc.processed_maximum[0];
+  pipe->halide = backend;
+  for(size_t k = 0; k < G_N_ELEMENTS(windows); k++)
+  {
+    const dt_iop_roi_t r = windows[k];
+    const float *const out = _render(pipe, r);
+    assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
+    for(int y = 0; y < r.height; y++)
+      for(int x = 0; x < r.width; x++)
+      {
+        const int src = 4 * ((r.y + y) * W + r.x + x);
+        const int dst = 4 * (y * r.width + x);
+        for_four_channels(c)
+        {
+          const float error = fabsf(out[dst + c] - reference[src + c]);
+          if(!dt_isfinite(error) || error > (c == 3 ? 0.f : 2e-5f))
+            fail_msg("pixel (%d,%d) channel %zu got %.9g, expected %.9g",
+                     r.x + x, r.y + y, c, out[dst + c], reference[src + c]);
+        }
+        const float alpha = exposure->blend_params->mask_mode == DEVELOP_MASK_DISABLED
+          ? (input[src + 3] - .125f) * 8.f : CLIP((input[src] - .125f) * 4.f);
+        assert_float_equal(out[dst + 3], alpha, 0.f);
+      }
+  }
+}
+
+static int _setup(void **state)
+{
+  *state = darktable.develop;
+  dt_dev_init(&dev, TRUE);
+  dev.gui_attached = FALSE;
+  darktable.develop = &dev;
+  dev.image_storage.id = dt_test_catalog_image("mire1.cr2");
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
+  };
+  // the Cartesian product includes tied channels, black, mixed signs and HDR
+  const float levels[] = { -.5f, 0.f, .125f, .12500001f, .15f, .25f, .5f, 1.f, 32.f };
+  const int n = G_N_ELEMENTS(levels);
+  for(int i = 0; i < W * H; i++)
+  {
+    input[4*i] = levels[i % n];
+    input[4*i+1] = levels[i / n % n];
+    input[4*i+2] = levels[i / (n*n) % n];
+    input[4*i+3] = (i % 31) / 32.f;
+  }
+
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  assert_true(dt_dev_pixelpipe_init_export(pipe, W, H, IMAGEIO_FLOAT, FALSE));
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "",
+                                      INTENT_RELATIVE_COLORIMETRIC);
+  pipe->input_profile_info = pipe->work_profile_info;
+  return 0;
+}
+
+static int _teardown(void **state)
+{
+  dt_dev_pixelpipe_cleanup(&pipe_data);
+  dt_dev_cleanup(&dev);
+  darktable.develop = *state;
+  return 0;
+}
+
+// a fixed x/(1+x) curve isolates the pixel math from the host's numerical
+// slope estimate. The resulting values are independent of compiler contraction
+static void _fixed_curve(void **state)
+{
+  float pixels[] DT_ALIGNED_ARRAY = { 1.f, 2.f, 5.f, .75f, 0.f, 1.f, 3.f, .25f };
+  float result[8] DT_ALIGNED_ARRAY;
+  halide_dimension_t dims[] = { { 0, 2, 4, 0 }, { 0, 1, 8, 0 }, { 0, 4, 1, 0 } };
+  halide_buffer_t in = { .type = { .code = halide_type_float, .bits = 32 },
+                         .dim = dims, .dimensions = 3, .host = (uint8_t *)pixels,
+                         .flags = halide_buffer_flag_host_dirty };
+  halide_buffer_t out = { .type = in.type, .dim = dims, .dimensions = 3, .host = (uint8_t *)result };
+  const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
+  const dt_colormatrix_t rotate = { { 0, 0, 1 }, { 1 }, { 0, 1 } };
+
+  // (2,5,1) maps to (2/3,5/6,1/2). With full hue preservation the
+  // middle channel is 1/4 of the way across a triplet of total energy 71/36
+  assert_int_equal(backend->sigmoid_channels(
+    &in, 1.f, 1.f, 0.f, 1.f, 1.f, 1.f,
+    DT_HALIDE_MATRIX(rotate), DT_HALIDE_MATRIX(identity), DT_HALIDE_MATRIX(identity), &out), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &out), 0);
+  assert_float_equal(result[0], 17.f / 28.f, 2e-5f);
+  assert_float_equal(result[1], 5.f / 6.f, 2e-5f);
+  assert_float_equal(result[2], 67.f / 126.f, 2e-5f);
+  assert_float_equal(result[3], .75f, 0.f);
+
+  // (0,1,3) has mapped mean 4/7. At full chroma the largest channel
+  // reaches white, up to the epsilon used at the gamut boundary
+  assert_int_equal(backend->sigmoid_ratio(&in, 1.f, 1.f, 0.f, 1.f, 1.f, 0.f, &out), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &out), 0);
+  assert_float_equal(result[4], 8.f / 35.f, 2e-5f);
+  assert_float_equal(result[5], 17.f / 35.f, 2e-5f);
+  assert_float_equal(result[6], 1.f, 2e-5f);
+  assert_float_equal(result[7], .25f, 0.f);
+  halide_device_free(NULL, &in);
+  halide_device_free(NULL, &out);
+}
+
+static void _chain(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_iop_module_t *const exposure = _add("exposure", 100);
+  dt_iop_module_t *const sigmoid = _add("sigmoid", 200);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const gain = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  exposure_kernel = gain->process_halide;
+  tone_kernel = tone->process_halide;
+  gain->process_halide = _trace_exposure;
+  tone->process_halide = _trace_tone;
+  *(float *)exposure->get_p(exposure->params, "exposure") = 2.f;
+  *(float *)exposure->get_p(exposure->params, "black") = .125f;
+  _compare(pipe, exposure, sigmoid);
+
+  *(int *)sigmoid->get_p(sigmoid->params, "base_primaries") = 2; // Display P3
+  *(float *)sigmoid->get_p(sigmoid->params, "red_inset") = .12f;
+  *(float *)sigmoid->get_p(sigmoid->params, "blue_rotation") = -.08f;
+  *(float *)sigmoid->get_p(sigmoid->params, "purity") = .4f;
+  *(float *)sigmoid->get_p(sigmoid->params, "hue_preservation") = 62.f;
+  *(float *)sigmoid->get_p(sigmoid->params, "contrast_skewness") = .2f;
+  *(float *)sigmoid->get_p(sigmoid->params, "display_white_target") = 200.f;
+  _compare(pipe, exposure, sigmoid);
+
+  *(int *)sigmoid->get_p(sigmoid->params, "color_processing") = 1; // RGB ratio
+  _compare(pipe, exposure, sigmoid);
+
+  if(dt_halide_on_device(backend))
+  {
+    fail_device = TRUE;
+    const dt_iop_roi_t entire = { 0, 0, W, H, 1.f };
+    assert_memory_equal(_render(pipe, entire), reference, sizeof(reference));
+    assert_false(dt_halide_on_device(pipe->halide));
+    fail_device = FALSE;
+  }
+
+  dt_develop_blend_params_t *const blend = exposure->blend_params;
+  dt_develop_blend_init_blend_parameters(blend, DEVELOP_BLEND_CS_RGB_DISPLAY);
+  blend->mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL;
+  blend->blendif = 1u << DEVELOP_BLENDIF_RED_in;
+  blend->blendif_parameters[4 * DEVELOP_BLENDIF_RED_in] = .125f;
+  blend->blendif_parameters[4 * DEVELOP_BLENDIF_RED_in + 1] = .375f;
+  _compare(pipe, exposure, sigmoid);
+}
+
+int main(int argc, char *argv[])
+{
+  if(dt_test_catalog_init(FALSE)) return 1;
+  backend = dt_halide_backend(argc > 1 ? argv[1] : "cpu");
+  int rc = 77;
+  if(!backend) goto cleanup;
+  if(dt_halide_on_device(backend))
+  {
+    halide_dimension_t dim = { 0, 4, 1, 0 };
+    halide_buffer_t probe = { .type = { .code = halide_type_float, .bits = 32 }, .dim = &dim, .dimensions = 1 };
+    if(halide_device_malloc(NULL, &probe, backend->device())) goto cleanup;
+    halide_device_free(NULL, &probe);
+  }
+  const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_fixed_curve),
+    cmocka_unit_test_setup_teardown(_chain, _setup, _teardown)
+  };
+  rc = cmocka_run_group_tests(tests, NULL, NULL);
+cleanup:
+  dt_test_catalog_teardown(NULL);
+  return rc;
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

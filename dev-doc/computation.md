@@ -68,7 +68,7 @@ A device failure can require a new attempt. Keep the plan, including
 any resolved file contents and measurement selections. Discard the
 failed attempt's work and bind storage for the new device.
 
-Exact pixel keys distinguish the CPU from each OpenCL device. For
+Exact pixel keys include the selected Halide target and legacy OpenCL device. For
 example, background OpenCL initialization can finish after a CPU preview.
 The next preview must compute the GPU result before it can reuse it.
 Releasing the device leaves the completed frame's identity intact. A
@@ -233,7 +233,17 @@ the device can feed the next kernel directly. Host consumers, selected
 retained results and the final output can request a readback. A tiled
 device kernel can return its assembled output on the host.
 
-When the only input is on the device, its first conversion retains the
+Consecutive [Halide kernels](pixelpipe_architecture.md#halide-kernels)
+can pass a device-only result directly to the next invocation. Its device
+allocation belongs to the image until its last consumer. A host measurement
+can read a copy. A host blend produces a new value, so the next kernel
+uploads the blended pixels. A failed device attempt drops the unpublished
+results and retries the same plan on the CPU. The
+[Halide tests](../src/tests/unittests/catalog/test_catalog_halide.c)
+exercise the CPU by default. Pass `opencl`, `cuda` or `vulkan` to the test
+executable to check a GPU, including residency, blending and retry.
+
+In the legacy OpenCL executor, the first conversion of a device-only input retains the
 original device image until the operation and its blend succeed. A CPU
 retry reads the original and restores the output descriptor and mask
 display state from before the failed call. If the original cannot be

@@ -70,7 +70,7 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                        cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  const int err = self->so->process_cl(self, piece, input, output, in, out);
+  const int err = dt_test_gain_cl(self, piece, input, output, in, out);
   if(err == CL_SUCCESS) _report(piece);
   return err;
 }

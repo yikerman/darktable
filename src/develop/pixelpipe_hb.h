@@ -26,6 +26,7 @@
 #include "develop/imageop.h"
 #include "develop/pixelpipe_cache.h"
 #include "imageio/imageio_common.h"
+#include "halide/runtime.h"
 
 G_BEGIN_DECLS
 
@@ -141,6 +142,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_dev_region_policy_t region;
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
+  int (*process_halide)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   const void *resolved;
   size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
@@ -291,6 +293,7 @@ typedef struct dt_dev_pixelpipe_t
   gboolean loading;
   gboolean input_changed;
   int plan_device; // persists after the executor releases the OpenCL device
+  const dt_halide_backend_t *halide;
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
@@ -316,8 +319,7 @@ typedef struct dt_dev_pixelpipe_t
   dt_atomic_int shutdown;
   // opencl enabled for this pixelpipe?
   gboolean opencl_enabled;
-  // opencl error detected?
-  gboolean opencl_error;
+  gboolean device_error; // retry this plan on the host
   // running in a tiling context?
   gboolean tiling;
   dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex

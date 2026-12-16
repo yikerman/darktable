@@ -143,7 +143,7 @@ Exposure demonstrates the distinction. Manual compensation is resolved at
 commit. Automatic exposure uses the piece's raw histogram, keyed by
 image and sensor crop, and the raw levels from the preceding format.
 Both paths yield a linear
-transform. The same coefficients feed the CPU, OpenCL and descriptor
+transform. The same coefficients feed every Halide target and the descriptor
 calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
 even when a cache hit skips exposure's pixel processing.
@@ -242,11 +242,32 @@ How the two relate depends on what the module does:
 The [tiler](computation.md#geometry-and-tiling) uses this same mapping
 for CPU and OpenCL execution.
 
-## Threading and OpenCL
+## Halide kernels
 
-The pixelpipe is designed to be threaded.
--   **CPU**: Modules use OpenMP (`DT_OMP_FOR`) within their `process()` function to parallelize loops.
--   **GPU**: If OpenCL is available and enabled, the pipe looks for `process_cl()` callbacks. The pipe handles data transfer to/from the GPU.
+The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
+to compile exposure and both sigmoid methods ahead of time. Set
+`CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
+The generated functions share one runtime in libdarktable.
+
+The default target is CPU. Set `DT_HALIDE` to `cpu`, `opencl`, `cuda` or
+`vulkan` before starting darktable. These experimental GPU targets use
+Halide buffers. The legacy `USE_OPENCL` option controls the separate
+OpenCL image path for unmigrated modules. When testing a Halide GPU target,
+unmigrated operations run on the host.
+
+Keep the generator for each module in [src/halide](../src/halide).
+Register each operation there in [CMakeLists.txt](../src/halide/CMakeLists.txt).
+The build derives the target table from the generated C signatures. The
+[module callback](IOP_Module_API.md#halide-processing) chooses the operation
+and supplies the resolved parameters. Keep profile selection, fitting,
+pixel interpretation and readouts in the plan.
+
+The first kernels use interleaved float RGBA. Buffer coordinates begin at
+the planned region's origin. The host pointer addresses that first sample.
+The strides in elements for x, y and channel are 4, 4 times the window
+width and 1. Exposure applies its linear transform to all four channels.
+Sigmoid copies the fourth channel. The schedule must support a single
+sample and partial vectors and blocks at either edge.
 
 ## Pipeline Ordering Asymmetry
 

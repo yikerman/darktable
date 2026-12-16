@@ -51,7 +51,8 @@ static int gpu_runs;
 static int _count_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                    cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
 {
-  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
+  const int err = self == exposure ? dt_test_gain_cl(self, piece, in, out, roi_in, roi_out)
+    : self->so->process_cl(self, piece, in, out, roi_in, roi_out);
   if(err == CL_SUCCESS) gpu_runs++;
   return err;
 }
@@ -302,6 +303,14 @@ static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
   if(gpu)
   {
     dt_dev_pixelpipe_t *const pipe = piece->pipe;
+    if(piece->process_halide)
+    {
+      const dt_halide_backend_t *const saved_backend = pipe->halide;
+      pipe->halide = dt_halide_backend("opencl");
+      assert_int_equal(dt_halide_run(piece, NULL, input, out, NULL), 0);
+      pipe->halide = saved_backend;
+      return;
+    }
     pipe->devid = dt_opencl_lock_device(pipe->type);
     assert_true(pipe->devid > DT_DEVICE_CPU);
     cl_mem src = dt_opencl_copy_host_to_image(pipe->devid, input, 8, 8, 4 * sizeof(float));
@@ -332,6 +341,7 @@ static void _sigmoid_inputs(void **state)
   *(int *)sigmoid->get_p(sigmoid->default_params, "base_primaries") = 1; // Rec2020
   *(gboolean *)sigmoid->get_p(sigmoid->default_params, "white_target_from_output") = TRUE;
   dt_iop_commit_params(sigmoid, sigmoid->default_params, sigmoid->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->output_headroom = 2.f;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);

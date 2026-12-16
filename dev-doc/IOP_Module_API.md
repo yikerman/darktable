@@ -224,13 +224,14 @@ A common source of confusion is the relationship between the parameter struct (`
 **Concrete examples from the codebase:**
 
 ```c
-// exposure.c: data_t embeds params_t and adds precomputed fields
+// exposure keeps the raw histogram across percentile changes
 typedef struct dt_iop_exposure_data_t
 {
-  dt_iop_exposure_params_t params;  // raw user params
-  gboolean deflicker;               // computed: is deflicker mode active?
-  float black;                      // computed: adjusted black point
-  float scale;                      // computed: exposure multiplier
+  dt_iop_exposure_params_t params;
+  dt_imgid_t deflicker_imgid;
+  dt_histogram_roi_t deflicker_roi;
+  uint32_t *deflicker_histogram;
+  dt_dev_histogram_stats_t deflicker_histogram_stats;
 } dt_iop_exposure_data_t;
 
 // filmicrgb.c: data_t is entirely different from params_t
@@ -678,9 +679,18 @@ int legacy_params(dt_iop_module_t *self,
 
 ---
 
-## OpenCL Processing (Optional)
+## Halide processing
 
-If the module can use the GPU, implement `process_cl()` wrapped in `#ifdef HAVE_OPENCL`. OpenCL kernels are loaded in `init_global()` and accessed via `self->global_data`. The pipeline falls back to CPU `process()` on failure. See existing modules (e.g., `exposure.c`, `sharpen.c`) for complete examples.
+See [Halide kernels](pixelpipe_architecture.md#halide-kernels) for the build and
+execution contract. Set `piece->process_halide` in `init_pipe()`. The callback binds
+the resolved values and returns the generated function's status. The required
+`process()` entry calls `dt_halide_process_cpu()` with the actual input and
+output regions, including when the host tiler supplies a smaller window.
+See [exposure](../src/iop/exposure.c) for a single kernel and
+[sigmoid](../src/iop/sigmoid.c) for a choice between two kernels.
+
+Unmigrated modules can still implement `process_cl()` under `HAVE_OPENCL`.
+See [sharpen](../src/iop/sharpen.c) for that interface.
 
 ---
 

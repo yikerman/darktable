@@ -260,6 +260,8 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
                                            const uint32_t delay)
 {
   pipe->devid = DT_DEVICE_CPU;
+  pipe->halide = dt_halide_backend(g_getenv("DT_HALIDE"));
+  if(!pipe->halide) pipe->halide = dt_halide_backend(NULL);
   pipe->loading = FALSE;
   pipe->input_changed = FALSE;
   pipe->changed = DT_DEV_PIPE_UNCHANGED;
@@ -279,7 +281,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->detail_source = NULL;
 
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  pipe->opencl_error = FALSE;
+  pipe->device_error = FALSE;
   pipe->tiling = FALSE;
   pipe->requested_view = pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
   pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
@@ -758,14 +760,34 @@ static int _copy_image_to_host_err(const int devid,
 }
 #endif
 
-// host storage is borrowed. A non-null device handle belongs to this
-// value until the next operation consumes it or the attempt ends
+// host storage is borrowed. An image can own one device allocation,
+// either a legacy OpenCL image or a Halide buffer
 typedef struct dt_pipe_pixels_t
 {
   void *host;
   void *device;
+  dt_halide_buffer_t *halide;
   dt_iop_buffer_dsc_t format;
 } dt_pipe_pixels_t;
+
+static void _release_device(dt_pipe_pixels_t *image)
+{
+  dt_opencl_release_mem_object(image->device);
+  dt_halide_free(image->halide);
+}
+
+static gboolean _download(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *image,
+                          const dt_iop_roi_t *roi, void *pixels)
+{
+#ifdef HAVE_OPENCL
+  if(image->device)
+    return _copy_image_to_host_err(pipe->devid, pixels, image->device, roi->width, roi->height,
+                                   dt_iop_buffer_dsc_to_bpp(&image->format), "readback") == CL_SUCCESS;
+#endif
+  if(!dt_halide_download(image->halide, pixels)) return TRUE;
+  pipe->device_error = TRUE;
+  return FALSE;
+}
 
 // a denoised sample can depend on pixels outside the selection. Host
 // observers see the same image whether it came from a kernel or a slot
@@ -779,14 +801,11 @@ static void *_host_pixels(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
   if(!pixels) return NULL;
   if(image->host)
     memcpy(pixels, image->host, bytes);
-#ifdef HAVE_OPENCL
-  else if(_copy_image_to_host_err(piece->pipe->devid, pixels, image->device, roi->width,
-                                   roi->height, bpp, "measurement") != CL_SUCCESS)
+  else if(!_download(piece->pipe, image, roi, pixels))
   {
     dt_free_align(pixels);
     return NULL;
   }
-#endif
   return pixels;
 }
 
@@ -1882,6 +1901,7 @@ static dt_hash_t _region_hash(const dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
 {
   if(!roi) return hash;
   hash = dt_hash(hash, &pipe->plan_device, sizeof(pipe->plan_device));
+  hash = dt_hash(hash, &pipe->halide, sizeof(pipe->halide));
   hash = dt_hash(hash, &pipe->type, sizeof(pipe->type));
   hash = dt_hash(hash, &pipe->want_detail_mask, sizeof(pipe->want_detail_mask));
   hash = dt_hash(hash, &pipe->view.late_scaling, sizeof(pipe->view.late_scaling));
@@ -2129,6 +2149,7 @@ typedef enum dt_pipe_kernel_t
 {
   DT_PIPE_CPU,
   DT_PIPE_CPU_TILED,
+  DT_PIPE_HALIDE_GPU,
   DT_PIPE_CL,
   DT_PIPE_CL_TILED,
   DT_PIPE_CL_HOST_TILES
@@ -2177,11 +2198,14 @@ static gboolean _fits_image(const dt_opencl_device_t *device, const dt_iop_roi_t
   return roi->width <= device->max_image_width && roi->height <= device->max_image_height
       && bpp * roi->width * roi->height <= device->used_available;
 }
+#endif
 
-static dt_pipe_kernel_t _device_kernel(const dt_dev_pixelpipe_iop_t *piece,
-                                       const dt_pipe_pixels_t *input, const dt_develop_tiling_t *t)
+static dt_pipe_kernel_t _select_kernel(const dt_dev_pixelpipe_iop_t *piece,
+                                      const dt_pipe_pixels_t *input, const dt_develop_tiling_t *t)
 {
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if(piece->process_halide && dt_halide_on_device(pipe->halide)) return DT_PIPE_HALIDE_GPU;
+#ifdef HAVE_OPENCL
   const dt_iop_module_t *const module = piece->module;
   if(!_opencl_pipe_isok(pipe) || !module->process_cl || !piece->process_cl_ready
      || (dt_pipe_is_preview(pipe) && (module->flags() & IOP_FLAGS_PREVIEW_NON_OPENCL))
@@ -2214,6 +2238,9 @@ static dt_pipe_kernel_t _device_kernel(const dt_dev_pixelpipe_iop_t *piece,
      && !(module->flags() & (IOP_FLAGS_WRITE_RASTER | IOP_FLAGS_WRITE_DETAILS | IOP_FLAGS_TILING_FULL_ROI)))
     return DT_PIPE_CL_TILED;
   return DT_PIPE_CL_HOST_TILES;
+#else
+  return _host_kernel(piece, t);
+#endif
 }
 
 static gboolean _readback(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *producer,
@@ -2223,13 +2250,10 @@ static gboolean _readback(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t
   dt_iop_buffer_dsc_t *const pending = _reserve_host(pipe, producer, roi, image);
   if(!pending) return FALSE;
   *pending = image->format;
-  if(_copy_image_to_host_err(pipe->devid, image->host, image->device, roi->width, roi->height,
-                             dt_iop_buffer_dsc_to_bpp(&image->format), "readback") == CL_SUCCESS)
-    return TRUE;
-  pipe->opencl_error = TRUE;
+  if(_download(pipe, image, roi, image->host)) return TRUE;
+  pipe->device_error = TRUE;
   return FALSE;
 }
-#endif
 
 static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *source,
                                   dt_pipe_pixels_t *input, dt_pipe_pixels_t *output,
@@ -2327,6 +2351,15 @@ static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_
   const dt_iop_roi_t *const out = &piece->processed_roi_out;
   const size_t in_bpp = dt_iop_buffer_dsc_to_bpp(&piece->dsc_in);
   const size_t bpp = piece->plan.bpp;
+  if(kernel == DT_PIPE_HALIDE_GPU)
+  {
+    dt_print_pipe(DT_DEBUG_PIPE, "process Halide", pipe, module, DT_DEVICE_NONE, in, out,
+                  "%s, %s -> %s", dt_halide_name(pipe->halide), input->halide ? "device" : "host",
+                  output->host ? "host" : "device");
+    const int err = dt_halide_run(piece, input->halide, input->host, output->host, &output->halide);
+    if(err) pipe->device_error = TRUE;
+    return !err;
+  }
   const gboolean benchmark = darktable.bench_module && _is_debug_pipe(pipe)
     && dt_str_commasubstring(darktable.bench_module, module->op);
   const gboolean dump = darktable.dump_pfm_pipe && _is_debug_pipe(pipe);
@@ -2461,19 +2494,27 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
   dt_get_perf_times(&start);
   int histogram;
   dt_iop_buffer_dsc_t *pending = NULL;
+  dt_pipe_kernel_t kernel = _select_kernel(piece, input, &tiling);
+  const gboolean halide_gpu = kernel == DT_PIPE_HALIDE_GPU;
 #ifdef HAVE_OPENCL
-  dt_pipe_kernel_t kernel = _device_kernel(piece, input, &tiling);
   const dt_dev_pixelpipe_display_mask_t display = pipe->mask_display;
   const gboolean empty = pipe->mask_display_empty;
   const gboolean bypass = pipe->bypass_blendif;
-#else
-  const dt_pipe_kernel_t kernel = _host_kernel(piece, &tiling);
 #endif
-  gboolean host;
+  const gboolean blend = piece->plan.blend_cst != IOP_CS_NONE;
+  if(input->halide)
+  {
+    const gboolean convert = input->format.cst != piece->plan.input_cst;
+    if((!halide_gpu || convert || blend)
+       && !_readback(pipe, piece->plan.previous, &piece->processed_roi_in, input)) return FALSE;
+    // the uploaded input must describe the converted pixels
+    if(convert) g_clear_pointer(&input->halide, dt_halide_free);
+  }
+  gboolean cpu;
   for(;;)
   {
-    host = kernel == DT_PIPE_CPU || kernel == DT_PIPE_CPU_TILED;
-    if(host || kernel == DT_PIPE_CL_HOST_TILES)
+    cpu = kernel == DT_PIPE_CPU || kernel == DT_PIPE_CPU_TILED;
+    if(cpu || kernel == DT_PIPE_CL_HOST_TILES || (halide_gpu && blend))
     {
 #ifdef HAVE_OPENCL
       if(input->device)
@@ -2487,14 +2528,14 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
       if(!pending) return FALSE;
     }
     const gboolean success = _evaluate(piece, kernel, &tiling, input, output, obs, &histogram);
-    if(host)
+    if(cpu || halide_gpu)
     {
       if(!success) return FALSE;
       break;
     }
 #ifdef HAVE_OPENCL
     if(success && dt_opencl_finish_sync_pipe(pipe->devid, pipe->type)) break;
-    if(pipe->opencl_error || !dt_pipe_processing(pipe)) return FALSE;
+    if(pipe->device_error || !dt_pipe_processing(pipe)) return FALSE;
     dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_PIPE, "process failure", pipe, module, pipe->devid,
                   &piece->processed_roi_in, &piece->processed_roi_out, "retry on CPU");
     dt_opencl_release_mem_object(output->device);
@@ -2515,7 +2556,8 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
 
   dt_show_times_f(&start, "[dev_pixelpipe]", "[%s] processed `%s%s' on %s%s%s%s",
     dt_dev_pixelpipe_type_to_str(pipe->type), module->op, dt_iop_get_instance_id(module),
-    host ? "CPU" : "GPU", kernel == DT_PIPE_CPU || kernel == DT_PIPE_CL ? "" : " with tiling",
+    halide_gpu ? dt_halide_name(pipe->halide) : cpu ? "CPU" : "GPU",
+    kernel == DT_PIPE_CPU || kernel == DT_PIPE_CL || halide_gpu ? "" : " with tiling",
     histogram == DT_DEVICE_NONE ? "" : histogram == DT_DEVICE_CPU
       ? ", collected histogram on CPU" : ", collected histogram on GPU",
     !_piece_wants_blending(piece) ? "" : output->device ? ", blended on GPU" : ", blended on CPU");
@@ -2536,22 +2578,11 @@ static void _report_range(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
       && (image->format.datatype == TYPE_FLOAT)
       && (bpp == sizeof(float) || bpp == 4*sizeof(float)))
   {
-    gboolean valid_output = TRUE;
-    float *analyse = (float *)image->host;
+    float *const analyse = _host_pixels(piece, image, roi_out, FALSE);
     const int ch = image->format.channels;
-
-#ifdef HAVE_OPENCL
-    if(image->device != NULL)
-    {
-      analyse = dt_alloc_align_float((size_t)roi_out->width * roi_out->height * ch);
-      valid_output = analyse && _copy_image_to_host_err(pipe->devid, analyse, image->device, roi_out->width, roi_out->height, bpp, "NaN analysis")
-        == CL_SUCCESS;
-      if(!valid_output)
-        dt_print_pipe(DT_DEBUG_ALWAYS, "invalid NaN analysis", pipe, module, pipe->devid, &roi_in, roi_out);
-    }
-#endif
-
-    if(valid_output)
+    if(!analyse)
+      dt_print_pipe(DT_DEBUG_ALWAYS, "invalid NaN analysis", pipe, module, pipe->devid, &roi_in, roi_out);
+    else
     {
       const int m = ch - 1;
 
@@ -2668,16 +2699,14 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   dt_pipe_pixels_t input = *image;
   *image = (dt_pipe_pixels_t){ .format = piece->plan.format };
   const gboolean success = _dispatch(piece, &input, image, readout->observations);
-  dt_opencl_release_mem_object(input.device);
+  _release_device(&input);
   if(!success) return FALSE;
 
   if(dt_pipe_mask_display(pipe) && image->host)
     dt_dev_pixelpipe_invalidate_cacheline(pipe, image->host, "pipe mask display");
-#ifdef HAVE_OPENCL
-  if(image->device && pipe->cache.retain && pipe->cache.retain == _image_key(piece)
+  if(!image->host && pipe->cache.retain && pipe->cache.retain == _image_key(piece)
      && !pipe->nocache && dt_pipe_no_mask_display(pipe)
      && !_readback(pipe, piece, roi_out, image)) return FALSE;
-#endif
 
   if(g_hash_table_size(piece->raster_masks))
   {
@@ -2737,10 +2766,7 @@ static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
     if(!_execute_step(p, image, readout)) return FALSE;
   }
 
-#ifdef HAVE_OPENCL
-  if(image->device) return _readback(pipe, last, roi, image);
-#endif
-  return TRUE;
+  return _readback(pipe, last, roi, image);
 }
 
 // what the pipe's output values mean, from the nodes this run processes.
@@ -2924,17 +2950,17 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   pipe->mask_display_empty = FALSE;
   pipe->bypass_blendif = FALSE;
-  pipe->opencl_error = FALSE;
+  pipe->device_error = FALSE;
 
   dt_pipe_pixels_t image = { 0 };
   dt_preview_readout_t readout = { .observations = _begin_observations(measurements) };
   const gboolean success = _execute(pipe, dev, last, roi, &readout, &image);
-  dt_opencl_release_mem_object(image.device);
+  _release_device(&image);
   if(pipe->devid > DT_DEVICE_CPU && dt_opencl_events_flush(pipe->devid, TRUE) != CL_SUCCESS)
-    pipe->opencl_error = TRUE;
+    pipe->device_error = TRUE;
 
   const dt_hash_t key = last ? last->plan.output : pipe->source_key;
-  const gboolean complete = success && !pipe->opencl_error && dt_pipe_processing(pipe)
+  const gboolean complete = success && !pipe->device_error && dt_pipe_processing(pipe)
     && _publish_output(pipe, dev, roi, pts, _region_hash(pipe, key, roi), &image, &readout);
   _finish_auxiliary(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
@@ -2950,7 +2976,7 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   if(dt_atomic_get_int(&pipe->shutdown) != DT_DEV_PIXELPIPE_STOP_NODES)
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_PROCESSING);
   pipe->runs++;
-  pipe->opencl_enabled = dt_opencl_running();
+  pipe->opencl_enabled = !dt_halide_on_device(pipe->halide) && dt_opencl_running();
   const gboolean claimed = devid > DT_DEVICE_CPU;
   pipe->devid = pipe->opencl_enabled
     ? (claimed ? devid : dt_opencl_lock_device(pipe->type)) : DT_DEVICE_CPU;
@@ -2983,11 +3009,19 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
 
   gboolean complete = _attempt(pipe, dev, roi, pts, last, measurements);
   if(pipe->devid > DT_DEVICE_CPU && !claimed) dt_opencl_unlock_device(pipe->devid);
-  if(pipe->opencl_error && dt_pipe_processing(pipe))
+  if(pipe->device_error && dt_pipe_processing(pipe))
   {
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_OPENCL, "pipe restarting on CPU",
-                  pipe, NULL, pipe->devid, NULL, roi, "ID=%i", pipe->image.id);
-    _device_failure();
+    if(dt_halide_on_device(pipe->halide))
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[halide] %s failed, retrying on CPU", dt_halide_name(pipe->halide));
+      pipe->halide = dt_halide_backend(NULL);
+    }
+    else
+    {
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_OPENCL, "pipe restarting on CPU",
+                    pipe, NULL, pipe->devid, NULL, roi, "ID=%i", pipe->image.id);
+      _device_failure();
+    }
     pipe->opencl_enabled = FALSE;
     pipe->devid = DT_DEVICE_CPU;
     dt_dev_pixelpipe_cache_flush(pipe);
