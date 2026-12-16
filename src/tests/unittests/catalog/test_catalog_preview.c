@@ -109,7 +109,7 @@ static int _setup(void **state)
   dev.gui_attached = TRUE;
   dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 8, 8, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->output.device.type = DT_COLORSPACE_LIN_REC2020;
   pipe->output.device.profile = pipe->work_profile_info->profile;
@@ -458,7 +458,7 @@ static void _cached_input(void **state)
   suffix->enabled = TRUE;
   suffix->multi_priority = 2;
   dev.iop = g_list_insert_before(dev.iop, g_list_last(dev.iop), suffix);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const second = pipe->nodes->next->data;
   dt_iop_commit_params(suffix, suffix->default_params, suffix->default_blendop_params,

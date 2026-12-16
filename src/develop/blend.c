@@ -381,11 +381,7 @@ void dt_masks_refine_bypass_commit(const dt_iop_module_t *const module,
   dt_iop_gui_blend_data_t *const bd = module ? module->blend_data : NULL;
   if(!bd) return;
 
-  // read the params being committed, which the caller copied into the piece,
-  // never module->blend_params: dt_dev_pixelpipe_synch_all commits the
-  // defaults before replaying history, and dt_iop_commit_blend_params writes
-  // module->blend_params after this runs. During a replay they hold the
-  // defaults, without FLEXI and with no mask_id, so the snapshot would be empty
+  // the widgets may already describe a later edit
   const dt_develop_blend_params_t *const bp = piece->blendop_data;
   if(!bp || !(bp->mask_mode & DEVELOP_MASK_FLEXI)) return;
 
@@ -399,14 +395,14 @@ void dt_masks_refine_bypass_commit(const dt_iop_module_t *const module,
     // look up the keys this mask can use rather than copying the table, which
     // holds what the user bypassed in any mask
     dt_masks_form_t *const grp =
-      dt_masks_get_from_id(darktable.develop, dt_develop_blend_mask_group_id(module, bp));
+      dt_masks_get_from_id_ext(piece->pipe->forms, dt_develop_blend_mask_group_id(module, bp));
     if(g_hash_table_lookup(set, GUINT_TO_POINTER(DT_MASKS_REFINE_KEY_GLOBAL)))
     {
       const guint32 gk = DT_MASKS_REFINE_KEY_GLOBAL;
       g_array_append_val(found, gk);
     }
     _refine_bypass_collect_t c = { set, found };
-    dt_masks_group_walk(darktable.develop->forms, grp, _refine_bypass_collect, &c);
+    dt_masks_group_walk(piece->pipe->forms, grp, _refine_bypass_collect, &c);
   }
   dt_pthread_mutex_unlock(&bd->lock);
 
@@ -592,8 +588,6 @@ static inline int _required_w(const float radius, const float scale, const int m
    and signal but also on the chose weight and eps.
 */
 
-// feather_version comes from the piece: the module's blend params are rewritten
-// with the defaults while another pipe replays history
 static float _get_guide_weight(const dt_dev_pixelpipe_iop_t *piece)
 {
   const uint32_t fmode = ((const dt_develop_blend_params_t *)piece->blendop_data)->feather_version;

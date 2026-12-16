@@ -1168,9 +1168,9 @@ dt_masks_pixel_render_t *dt_masks_pixel_render_init(const dt_imgid_t imgid,
 
   // the database's history_end may lag behind the darkroom's
   // in-memory state (crop/rotate not flushed yet), override
-  // so synch_all applies all current edits
+  // so the document includes all available edits
   if(history_end > 0 && history_end > r->dev.history_end)
-    r->dev.history_end = history_end;
+    dt_dev_pop_history_items_ext(&r->dev, history_end);
 
   dt_mipmap_cache_get(&r->buf, imgid, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
 

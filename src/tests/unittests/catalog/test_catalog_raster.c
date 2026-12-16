@@ -63,7 +63,7 @@ static void _mask_file(dt_iop_module_t *module, const char *name, const float le
 static void _init_pipe(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_set_input(pipe, &dev, input, 16, 8, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   // the fixture has no colorin, so scene RGB blending uses the input profile
   pipe->input_profile_info = pipe->work_profile_info;
@@ -107,6 +107,7 @@ static int _teardown(void **state)
 static void _commit(dt_dev_pixelpipe_t *pipe, const float offset, const float ev,
                     const int instance, const dt_mask_id_t group)
 {
+  dt_dev_pixelpipe_change(pipe, &dev);
   *(float *)crop->get_p(crop->default_params, "cx") = offset;
   *(float *)crop->get_p(crop->default_params, "cw") = offset + .5f;
   *(float *)crop->get_p(crop->default_params, "ch") = 1.f;
@@ -180,7 +181,7 @@ static void _sequence(dt_dev_pixelpipe_t *pipe, const dt_mask_id_t group)
   dt_dev_pixelpipe_cache_flush(pipe);
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   assert_int_equal(pipe->mask_cache_size, 0);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   _commit(pipe, 0.f, 2.f, 0, group);
   assert_null(_process(pipe));
   assert_memory_equal(warm, dt_frame_pixels(pipe->frame), sizeof(warm));
@@ -228,6 +229,10 @@ static void _flexi(void **state)
   const dt_hash_t operation = sink->plan.operation;
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
   link->opacity = .25f;
+  // rendering the bound document still sees the old shape
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
+  dt_dev_pixelpipe_change(pipe, &dev);
   assert_null(_process(pipe));
   const dt_hash_t edited = sink->plan.output;
   assert_int_not_equal(edited, original);
@@ -237,6 +242,7 @@ static void _flexi(void **state)
   assert_null(_process(pipe));
   assert_int_equal(sink->plan.output, edited);
   link->opacity = 1.f;
+  dt_dev_pixelpipe_change(pipe, &dev);
   assert_null(_process(pipe));
   assert_int_equal(sink->plan.output, original);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
@@ -297,6 +303,7 @@ static void _capture_view(dt_dev_pixelpipe_t *pipe)
   dev.gui_attached = TRUE;
   dt_dev_pixelpipe_capture_view(&dev, pipe);
   dev.gui_attached = FALSE;
+  dt_dev_pixelpipe_change(pipe, &dev);
 }
 
 static void _mask_view(void **state)
@@ -304,7 +311,6 @@ static void _mask_view(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   dev.gui_module = exposure;
   _capture_view(pipe);
-  dt_dev_pixelpipe_change(pipe, &dev);
   for(GList *it = pipe->nodes; it; it = it->next)
     ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = TRUE;
   _commit(pipe, .5f, 1.f, 0, NO_MASKID);
@@ -340,7 +346,6 @@ static void _mask_view(void **state)
   _check(pipe, 0, .75f, 2.f);
   dev.gui_module = NULL;
   _capture_view(pipe);
-  dt_dev_pixelpipe_change(pipe, &dev);
   for(GList *it = pipe->nodes; it; it = it->next)
     ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = TRUE;
 }
@@ -427,6 +432,27 @@ static void _instances(void **state)
   _mask_file(source, "mask.pfm", .25f, .75f);
 }
 
+static void _bound_order(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+  const int order = crop->iop_order;
+  // the editor retires the crop and renumbers the source while this
+  // request still uses the previous operation order and mask reference
+  crop->iop_order = INT_MAX;
+  source->multi_priority = 2;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  int width, height;
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 16, 8, &width, &height);
+  gpointer failed = _process(pipe);
+  crop->iop_order = order;
+  source->multi_priority = 0;
+  assert_null(failed);
+  assert_int_equal(width, 8);
+  assert_int_equal(height, 8);
+  _check(pipe, 0, .75f, 2.f);
+}
+
 static void _two_pipes(void **state)
 {
   dt_dev_pixelpipe_t *const a = *state;
@@ -478,12 +504,8 @@ static void _export(void **state)
   if(own_b) dt_free_align(b);
 }
 
-static void _analysis_window(void **state)
+static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
 {
-  dt_dev_pixelpipe_t *const pipe = *state;
-  dt_dev_pixelpipe_cleanup_nodes(pipe);
-  _add("globaltonemap");
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .25f, 1.f, 0, NO_MASKID);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
@@ -499,6 +521,31 @@ static void _analysis_window(void **state)
   if(own) dt_free_align(mask);
 }
 
+static void _analysis_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  _add("globaltonemap");
+  dt_test_catalog_create_nodes(pipe, &dev);
+  _check_window_mask(pipe);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 8, 0, 8));
+  pipe->store_all_raster_masks = FALSE;
+  _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
+  __typeof__(source->process) const process = source->process;
+  source->process = _drop_mask;
+  gpointer failed = _process(pipe);
+  source->process = process;
+  assert_null(failed);
+
+  // Drago's peak must describe the recovered input on the very next frame
+  assert_null(_process(pipe));
+  const float recovered = dt_frame_pixels(pipe->frame)[0];
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_null(_process(pipe));
+  assert_float_equal(recovered, dt_frame_pixels(pipe->frame)[0], 1e-6f);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -510,6 +557,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_eviction),
     cmocka_unit_test(_retry),
     cmocka_unit_test(_instances),
+    cmocka_unit_test(_bound_order),
     cmocka_unit_test(_two_pipes),
     cmocka_unit_test(_mask_view),
     cmocka_unit_test(_uncached),

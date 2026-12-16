@@ -23,7 +23,8 @@ change flags, `synch_all` and `synch_top`, the reverse-order default load), see
 | Value | Owner | Lifetime |
 |---|---|---|
 | Camera reference and as-shot coefficients | `dev->chroma` | Current image |
-| Editable settings | White balance instance in `dev->iop` | Current edit |
+| Editable settings | White balance instance in `dev->iop` | Current widget values |
+| Committed settings | `dev->edits`, including defaults | Current document |
 | Effective coefficients and correction mode | `pipe->wb` | Current commit in that pipe |
 | Applied coefficients and enabled flag | Buffer descriptor | Lifetime of the pixels |
 
@@ -188,33 +189,18 @@ returns neutral values.
 
 ---
 
-## Commit order changes the stored illuminant, not the rendered one
+## How a white balance edit reaches color calibration
 
-`synch_all` commits in two passes:
+`synch_all` commits each instance once in processing order. In the usual order,
+`temperature.commit_params()` writes `pipe->wb` before color calibration commits,
+even when white balance was the last operation edited.
 
-1. The defaults of every piece, in **pipe order**.
-2. The active history items, in **history order** (`_dev_pixelpipe_synch()`).
-
-During the history pass, `temperature.commit_params()` writes `pipe->wb`.
-`channelmixerrgb.commit_params()` reads `pipe->wb` to build its chromatic
-adaptation matrix. History order is not pipe order. If the history ends in `[..., color
-calibration, white balance]`, color calibration commits before white balance's last commit. It
-reads the `pipe->wb` left by white balance's previous commit on the same pipe.
-
-`synch_top` re-commits only the top history item. If the user edits white balance while it is
-the top item, `_dev_add_history_item_ext()` (`develop.c`) sets `DT_DEV_PIPE_TOP_CHANGED`, and
-only white balance re-commits. Color calibration's `piece->data` keeps the illuminant that its
-last commit or its last processing run computed.
-
-In both cases, processing replaces that illuminant. Only two illuminants depend on white
-balance, `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` (`_get_corrected_illuminant_xy()` in
-`channelmixerrgb.c`). `channelmixerrgb.process()` and `process_cl()` look up both again from
-`pipe->wb` into a local variable (`_get_pipe_illuminant()`), and leave `piece->data` as it is.
-Processing starts only after all of the pipe's commits are done, so the lookup sees white
-balance's final `pipe->wb`. The one exception is a failed `DT_ILLUMINANT_CAMERA` lookup, which
-uses the illuminant from `piece->data`. [A failed as-shot lookup keeps
-the saved illuminant](#a-failed-as-shot-lookup-keeps-the-saved-illuminant) explains why that is
-safe.
+`synch_top` can update white balance alone. This changes `pipe->wb` while
+color calibration's `piece->data` still holds its previous commit. For this
+reason, both `process()` and `process_cl()` call `_get_pipe_illuminant()`
+in `channelmixerrgb.c`. It computes `DT_ILLUMINANT_CAMERA` and
+`DT_ILLUMINANT_FROM_WB` from the current `pipe->wb` in a local variable,
+leaving `piece->data` untouched.
 
 ### A failed lookup from white balance gives D50
 
@@ -245,28 +231,17 @@ The fallback does not use the saved `p->x` and `p->y`. In this mode nothing keep
 date. They hold the values from when the user selected the illuminant, or whatever a preset or
 a pasted history stored.
 
-Commit order still changes the illuminant that `commit_params()` stores. Take a history whose
-last two entries are color calibration in `DT_ILLUMINANT_FROM_WB` mode and white balance with a
-zero red coefficient:
-
-- If color calibration commits first, its lookup uses the valid coefficients of white
-  balance's previous commit, and it stores that illuminant.
-- If white balance commits first, color calibration's lookup fails, and it stores D50.
-
-Processing fails the same lookup in both cases and replaces the stored illuminant with D50, so
-the two renders are the same. After `synch_top`, processing replaces the illuminant from before
-the user's white balance edit in the same way. The stored illuminant has no other effect.
-`commit_params()` also derives `d->p` from it, but only Bradford adaptation uses `d->p`, and
-`commit_params()` always selects CAT16 for this illuminant.
+For example, setting the red coefficient to zero gives D50 after both a full
+commit and a single-instance update. The latter can leave the old illuminant
+and its derived `d->p` in the color calibration piece. Only Bradford adaptation
+uses `d->p`, and this illuminant always selects CAT16.
 
 ### A failed as-shot lookup keeps the saved illuminant
 
-A failed `DT_ILLUMINANT_CAMERA` lookup does not depend on commit order. The lookup scales the
-image's own as-shot coefficients by ratios that are positive in the three channels the lookup
-checks (`_get_d65_correction_ratios()`). So it fails only because of the image, for example
-when the image has no camera matrix. It then fails at commit time too, and the illuminant
-comes from `p->x` and `p->y` in every order. A D50 fallback for this illuminant would change
-how existing edits render.
+For `DT_ILLUMINANT_CAMERA`, `commit_params()` stores the illuminant derived from
+the saved `p->x` and `p->y`. Processing uses it if the as-shot lookup fails,
+for example when the image has no camera matrix. A D50 fallback for this
+illuminant would change how existing edits render.
 
 ---
 
@@ -284,25 +259,12 @@ whether the as-shot lookup succeeds with identity ratios.
 
 ---
 
-## Keep the first commit of each image a `synch_all`
+## First commit on a new image
 
-`synch_top` re-commits only the top history item. It needs an earlier full commit to have
-written `pipe->wb`. Two facts make this hold today:
-
-- The first commit on every pipe is a `synch_all`. In the darkroom, `dt_dev_read_history_ext()`
-  calls `dt_dev_pipe_synch_all()` at load, and `dt_dev_pixelpipe_change()` skips `synch_top`
-  when the `SYNCH` flag is set (`... && !sync_all`). Export calls
-  `dt_dev_pixelpipe_synch_all()` directly.
-- The first pass of `synch_all` commits every piece in pipe order. White balance therefore
-  writes `pipe->wb` before any later module commits or processes.
-
-`pipe->wb` is neutral only when the pipe is created (`dt_dev_wb_set_neutral()` in
-`_dev_pixelpipe_init_cached()`). The darkroom keeps its pipes when it switches images. Until
-white balance's first commit, `pipe->wb` still holds the previous image's values, and the first
-`synch_all` overwrites them before anything reads them.
-
-Do not add a path that runs `synch_top` before the first `synch_all` of an image. Such a path
-would let later modules read the previous image's `pipe->wb`.
+New pieces have revision zero. Every published instance, including one
+using its defaults, has a nonzero revision. The first bind therefore
+commits white balance before color calibration in the usual processing
+order. Subsequent edits can update white balance independently.
 
 ---
 
@@ -312,7 +274,7 @@ would let later modules read the previous image's `pipe->wb`.
 - Keep module defaults independent of the direction of the defaults walk.
   Initialize shared camera references before the reverse walk and bind them
   to the image that supplied them.
-- Derive adaptation from the edit. A worker can be processing an older history.
+- Derive adaptation from the edit. A worker can be processing an older document.
 
 ---
 

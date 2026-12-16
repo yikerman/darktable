@@ -78,7 +78,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
   assert_true(dt_dev_pixelpipe_init_export(pipe, 8, 8, IMAGEIO_FLOAT, FALSE));
   dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   *state = pipe;
   return 0;
@@ -245,7 +245,7 @@ static void _sensor_crop(void **state)
   pipe->image.flags = DT_IMAGE_RAW;
   pipe->image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 1, .datatype = TYPE_UINT16,
     .cst = IOP_CS_RAW, .rawprepare.raw_white_point = 16383 };
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   *(int *)exposure->get_p(exposure->default_params, "mode") = 1;
   *(float *)exposure->get_p(exposure->default_params, "deflicker_percentile") = 50.f;
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params,

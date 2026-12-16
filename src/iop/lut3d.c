@@ -1459,14 +1459,19 @@ static void _show_hide_controls(dt_iop_module_t *self)
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_lut3d_params_t *p = (dt_iop_lut3d_params_t *)p1;
+  const dt_iop_lut3d_params_t *const p = p1;
   dt_iop_lut3d_data_t *d = piece->data;
 
   // stored params need not terminate the path and LUT name
-  p->filepath[sizeof(p->filepath) - 1] = '\0';
-  p->lutname[sizeof(p->lutname) - 1] = '\0';
+  const size_t path_end = sizeof(p->filepath) - 1;
+  const size_t name_end = sizeof(p->lutname) - 1;
+  const gboolean changed = strncmp(p->filepath, d->params.filepath, path_end)
+                           || strncmp(p->lutname, d->params.lutname, name_end);
+  memcpy(&d->params, p, sizeof(d->params));
+  d->params.filepath[path_end] = '\0';
+  d->params.lutname[name_end] = '\0';
 
-  if(strcmp(p->filepath, d->params.filepath) != 0 || strcmp(p->lutname, d->params.lutname) != 0 )
+  if(changed)
   { // new clut file
     if(d->clut)
     { // reset current clut if any
@@ -1474,9 +1479,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
       d->clut = NULL;
       d->level = 0;
     }
-    d->level = _calculate_clut(p, &d->clut);
+    d->level = _calculate_clut(&d->params, &d->clut);
   }
-  memcpy(&d->params, p, sizeof(dt_iop_lut3d_params_t));
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

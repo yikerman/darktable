@@ -129,7 +129,9 @@ typedef struct dt_dev_pixelpipe_iop_t
   struct dt_dev_pixelpipe_t *pipe; // the pipe this piece belongs to
   void *data;                      // to be used by the module to store stuff per pipe piece
   void *blendop_data;              // to be used by the module to store blendop per pipe piece
-  gboolean enabled; // used to disable parts of the pipe for export, independent on module itself.
+  uint64_t edit_revision;
+  int iop_order, multi_priority; // the editor can reorder or renumber the next request
+  gboolean enabled, filtered;
 
   dt_dev_histogram_domain_t histogram_domain;
   dt_iop_colorspace_type_t histogram_cst;
@@ -200,7 +202,7 @@ typedef struct dt_dev_pixelpipe_iop_t
 typedef enum dt_dev_pixelpipe_change_t
 {
   DT_DEV_PIPE_UNCHANGED   = 0,      // no event
-  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // only params of top element changed
+  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // one or more new edits
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
@@ -407,16 +409,14 @@ typedef struct dt_dev_pixelpipe_t
   dt_image_t image;
   // an export's override of the image's target (dt_color_target_override())
   dt_color_target_t icc;
-  // snapshot of modules
-  GList *iop;
-  // snapshot of modules iop_order
-  GList *iop_order_list;
-  // snapshot of mask list
-  GList *forms;
+  int colorout_order;
+  const dt_dev_pixelpipe_iop_t *edit; // last edit when the request was bound
+  GList *forms; // owned by this pipe until the next synchronization
   // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
   gboolean store_all_raster_masks;
   // module blending cache
   float *bcache_data;
+  dt_iop_buffer_dsc_t bcache_dsc;
   dt_hash_t bcache_hash;
   size_t bcache_size;
 
@@ -446,6 +446,11 @@ void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
 
 void dt_dev_pixelpipe_capture_view(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
+
+static inline gboolean dt_dev_pixelpipe_piece_active(const dt_dev_pixelpipe_iop_t *piece)
+{
+  return piece->enabled && !piece->filtered && piece->iop_order != INT_MAX;
+}
 
 static inline gboolean dt_pipe_has_focus(const dt_dev_pixelpipe_iop_t *piece)
 {
@@ -584,17 +589,15 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
 // destroys all allocated data.
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe);
 
-// wrapper for cleanup_nodes, create_nodes, synch_all and synch_top,
-// decides upon changed event which one to take on. also locks
-// dev->history_mutex.
+// bind the document and view before deriving geometry
 void dt_dev_pixelpipe_change(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
 // cleanup all nodes except clean input/output
 void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe);
-// sync with develop_t history stack from scratch (new node added, have to pop old ones)
+// one piece per instance in processing order
 void dt_dev_pixelpipe_create_nodes(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
-// sync with develop_t history stack by just copying the top item params (same op, new params on top)
+// commit the current document in processing order
 void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
-// adjust output node according to history stack (history pop event)
+// bring the pipe up to date with all edits since it last ran
 void dt_dev_pixelpipe_synch_top(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
 // force a rebuild of the pipe, needed when a module order is changed for example
 void dt_dev_pixelpipe_rebuild(struct dt_develop_t *dev);

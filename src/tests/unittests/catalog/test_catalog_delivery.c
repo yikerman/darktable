@@ -86,7 +86,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
   assert_true(dt_dev_pixelpipe_init_export(pipe, 8, 8, IMAGEIO_FLOAT, FALSE));
   dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params,
                        pipe, dt_dev_distort_get_iop_pipe(&dev, pipe, exposure));
@@ -240,7 +240,7 @@ static void _mask_profile(void **state)
 
 static void _create_disabled_nodes(dt_dev_pixelpipe_t *pipe)
 {
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   for(GList *it = pipe->nodes; it; it = it->next)
     ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
 }

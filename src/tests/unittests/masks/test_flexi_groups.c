@@ -797,7 +797,10 @@ static void _bypass(const guint32 key)
 
 static void _commit(void)
 {
+  static dt_dev_pixelpipe_t pipe;
   if(!_piece) _piece = calloc(1, sizeof(dt_dev_pixelpipe_iop_t));
+  pipe.forms = flexi_dev.forms;
+  _piece->pipe = &pipe;
   _piece->blendop_data = &flexi_bp;
   dt_masks_refine_bypass_commit(&flexi_module, _piece);
 }

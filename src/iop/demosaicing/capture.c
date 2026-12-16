@@ -103,7 +103,7 @@ static inline unsigned char _sigma_to_index(const float sigma)
 }
 
 // provide an index map so the convolution kernels can easily get the correct coeffs
-static unsigned char *_cs_precalc_gauss_idx(dt_iop_module_t *self,
+static unsigned char *_cs_precalc_gauss_idx(const dt_image_t *img,
                                             const int width,
                                             const int height,
                                             const int dx,
@@ -112,7 +112,6 @@ static unsigned char *_cs_precalc_gauss_idx(dt_iop_module_t *self,
                                             const float boost,
                                             const float centre)
 {
-  const dt_image_t *img = &self->dev->image_storage;
   const int rwidth = img->p_width / 2;
   const int rheight = img->p_height / 2;
   const float mdim = MIN(rwidth, rheight);
@@ -829,7 +828,7 @@ static float _capture_radius(dt_iop_module_t *self,
 {
   const dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
-  const dt_image_t *img = &self->dev->image_storage;
+  const dt_image_t *img = &pipe->image;
   return _calc_auto_radius(in, img, roi, filters, xtrans, dsc);
 }
 
@@ -912,7 +911,7 @@ static void _capture_sharpen(dt_iop_module_t *self,
     goto finalize;
   }
 
-  gauss_idx = _cs_precalc_gauss_idx(self, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
+  gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
   if(!gauss_idx) goto finalize;
 
   if(show_sigma_mask)
@@ -970,7 +969,7 @@ static float _capture_radius_cl(dt_iop_module_t *self,
 {
   const dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_demosaic_global_data_t *gd = self->global_data;
-  const dt_image_t *img = &self->dev->image_storage;
+  const dt_image_t *img = &pipe->image;
   const int devid = pipe->devid;
 
   int dx, dy, owidth, oheight;
@@ -1132,7 +1131,7 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
     goto finish;
   }
 
-  unsigned char *f_gauss_idx = _cs_precalc_gauss_idx(self, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
+  unsigned char *f_gauss_idx = _cs_precalc_gauss_idx(&piece->pipe->image, width, height, dx, dy, d->cs_radius, d->cs_boost, d->cs_center);
   if(f_gauss_idx)
   {
     gcoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * (UCHAR_MAX+1) * CAPTURE_KERNEL_ALIGN, gd->gauss_coeffs);

@@ -22,6 +22,10 @@ add_cmocka_test(test_computation
                 SOURCES test_computation.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
+add_cmocka_test(test_toneequal
+                SOURCES test_toneequal.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
 add_cmocka_test(test_rasterfile
                 SOURCES test_rasterfile.c
                 LINK_LIBRARIES lib_darktable cmocka)
@@ -46,6 +50,7 @@ if(WIN32)
     _copy_required_library(test_colorin_rgb lib_darktable)
     _copy_required_library(test_rawdenoise lib_darktable)
     _copy_required_library(test_computation lib_darktable)
+    _copy_required_library(test_toneequal lib_darktable)
     _copy_required_library(test_rasterfile lib_darktable)
     _copy_required_library(test_output_readouts lib_darktable)
 endif(WIN32)

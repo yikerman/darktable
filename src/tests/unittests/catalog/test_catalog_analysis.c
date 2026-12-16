@@ -99,7 +99,7 @@ static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
     .channels = 4, .datatype = TYPE_FLOAT, .cst = module->default_colorspace(module, pipe, NULL)
   };
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, W, H, 1.f);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->input_profile_info = pipe->work_profile_info;
 }
@@ -204,7 +204,7 @@ static void _downstream_crop(void **state)
   crop->enabled = TRUE;
   crop->iop_order = 200;
   dev.iop = g_list_append(dev.iop, crop);
-  dt_dev_pixelpipe_create_nodes(pipe, &dev);
+  dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   for(int i = 0; i < W * H; i++)
@@ -388,16 +388,19 @@ static void _clone_source(void **state)
   dt_develop_blend_params_t blend = *module->default_blendop_params;
   blend.mask_id = group->formid;
   blend.mask_mode = DEVELOP_MASK_DISABLED;
-  *(int *)module->get_p(module->default_params, "clone_algo") = 1;
-  *(int *)module->get_p(module->default_params, "clone_id") = form->formid;
+  memcpy(module->params, module->default_params, module->params_size);
+  *(int *)module->get_p(module->params, "clone_algo") = 1;
+  *(int *)module->get_p(module->params, "clone_id") = form->formid;
+  *module->blend_params = blend;
+  dt_dev_publish_edit(&dev, module);
+  dt_dev_pixelpipe_change(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
-  dt_iop_commit_params(module, module->default_params, &blend, pipe, piece);
-  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
   const int center = 4 * (H/2 * W + W*3/4);
   const float before = _render(pipe, 0, 0, W, H)[center];
   const dt_hash_t op = piece->plan.operation;
   const dt_hash_t key = piece->plan.output;
   form->source[0] = .375f;
+  dt_dev_pixelpipe_change(pipe, &dev);
   const float after = _render(pipe, 0, 0, W, H)[center];
   assert_int_not_equal(piece->plan.output, key);
   assert_int_not_equal(piece->plan.operation, op);

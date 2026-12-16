@@ -199,7 +199,7 @@ static void test_changed_reference(void **state)
   _bench_init();
   _make_flexi_sink(1);
   assert_false(_requested(RASTER_ID));
-  B.source.multi_priority = 1;
+  B.source_piece.multi_priority = 1;
   assert_true(_requested(RASTER_ID));
   _drop_flexi_element();
   assert_false(_requested(RASTER_ID));
@@ -214,6 +214,9 @@ static void test_renumber(void **state)
 {
   _bench_init();
   _make_classic_sink();
+  dt_develop_blend_params_t committed = B.sink_bp;
+  dt_dev_module_edit_t edit = { .blend_params = &committed };
+  B.dev.edits = g_list_append(NULL, &edit);
   dt_develop_blend_params_t old = B.sink_bp;
   dt_develop_blend_params_t other = B.sink_bp;
   other.raster_mask_instance = 2;
@@ -227,6 +230,8 @@ static void test_renumber(void **state)
   dt_iop_update_multi_priority(&added, 1);
   assert_int_equal(old.raster_mask_instance, 0);
   dt_iop_update_multi_priority(&B.source, 3);
+  B.source_piece.multi_priority = B.source.multi_priority;
+  assert_int_equal(committed.raster_mask_instance, 3);
   assert_int_equal(old.raster_mask_instance, 3);
   assert_int_equal(other.raster_mask_instance, 2);
   assert_true(_requested(RASTER_ID));
@@ -234,6 +239,7 @@ static void test_renumber(void **state)
   assert_true(_requested(RASTER_ID));
   g_list_free_full(a.forms, (GDestroyNotify)dt_masks_free_form);
   g_list_free(B.dev.history);
+  g_list_free(B.dev.edits);
   _bench_cleanup();
 }
 
@@ -267,8 +273,10 @@ static void test_render_uses_the_forms_snapshot(void **state)
   assert_true(_requested(RASTER_ID));
   assert_false(_requested(RASTER_ID + 1));
   B.source.multi_priority++;
+  assert_true(_requested(RASTER_ID));
+  B.source_piece.multi_priority++;
   assert_false(_requested(RASTER_ID));
-  B.source.multi_priority--;
+  B.source_piece.multi_priority--;
   B.pipe.nodes = g_list_reverse(B.pipe.nodes);
   assert_false(_requested(RASTER_ID));
   g_list_free_full(B.pipe.forms, (GDestroyNotify)dt_masks_free_form);

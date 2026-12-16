@@ -629,8 +629,7 @@ static void _picture_shift(const dt_dev_pixelpipe_iop_t *piece,
     // past finalscale the pipe runs at another scale than flip did
     if(found && p->enabled && dt_iop_module_is_finalscale(p->module)) return;
     // the same pieces as _dev_distort_transform_locked() in develop.c
-    if(!p->enabled || !p->data || !p->module->distort_transform
-       || dt_iop_module_is_skipped(piece->pipe, p->module))
+    if(!dt_dev_pixelpipe_piece_active(p) || !p->data || !p->module->distort_transform)
       continue;
 
     if(found)

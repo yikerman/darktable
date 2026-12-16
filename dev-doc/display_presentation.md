@@ -204,10 +204,9 @@ for an earlier serial.
   pipe, the final working profile;
 - type `DT_COLORSPACE_NONE` when no profile describes the values.
 
-The pipe resolves the encoding at the start of every run, after
-synchronization, because a history replay can commit colorin after
-colorout (`_resolve_output_encoding()` in `pixelpipe_hb.c`). The scopes
-and picker consume `view_encoding`, which normally equals
+At the start of every run, `_resolve_output_encoding()` in `pixelpipe_hb.c`
+checks whether colorout remains enabled after synchronization and export
+filtering. The scopes and picker consume `view_encoding`, which normally equals
 `output_encoding`. A device proof changes the view to linear Rec.2020.
 The native device values remain separate, so K is never read as alpha.
 `output_profile_info` is the matrix stand-in for code that needs matrices.
@@ -253,7 +252,7 @@ the pipe. Never query the last history row in a format writer. It may be
 a redo step, and it cannot account for a style applied only on export.
 
 `dt_imageio_plan_export()` checks the format capabilities and precision
-after replaying the selected history and any style, before rendering pixels.
+after applying any style to the selected document, before rendering pixels.
 The export panel checks explicit choices. Inherited targets require
 resolution per image. An export proof uses the same planner with the
 format flags and sample levels captured on the GUI thread. An incompatible

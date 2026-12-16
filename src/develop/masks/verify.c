@@ -746,6 +746,8 @@ static const char *_attach_raster_source(replay_t *r,
 
   r->source_piece.pipe = &r->pipe;
   r->source_piece.module = &r->source_module;
+  r->source_piece.iop_order = r->source_module.iop_order;
+  r->source_piece.multi_priority = r->source_module.multi_priority;
   r->source_piece.enabled = TRUE;
   r->source_piece.plan.active = TRUE;
   r->source_piece.blendop_data = r->source_module.blend_params;
@@ -881,6 +883,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   r->dev.iop_order_list = darktable.iop_order_list;
   r->module.iop_order =
     dt_ioppr_get_iop_order(r->dev.iop_order_list, r->module.op, r->module.multi_priority);
+  r->piece.iop_order = r->module.iop_order;
 
   dt_ioppr_set_pipe_work_profile_info(&r->dev, &r->pipe,
                                       DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);

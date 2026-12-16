@@ -2836,9 +2836,7 @@ gboolean dt_masks_events_mouse_moved(dt_iop_module_t *module,
     gui->posy = pzy * ht;
   }
 
-  // form->points can be mutated below (dragging a node); pixelpipe worker
-  // threads deep-copy dev->forms concurrently in dt_dev_pixelpipe_process, so
-  // this must be serialized against that read (see history_mutex there).
+  // _bind_document() copies form->points under the same lock
   _events_lock(darktable.develop);
 
   // initialized although only read when gui is set: gcc 12 cannot tell the
@@ -2879,8 +2877,6 @@ gboolean dt_masks_events_button_released(dt_iop_module_t *module,
   gboolean ret = FALSE;
   if(form->functions)
   {
-    // serialized against the pixelpipe's dt_masks_dup_forms_deep read of
-    // dev->forms/form->points, see history_mutex use in dt_dev_pixelpipe_process.
     _events_lock(dev);
     ret = form->functions->button_released(module, pzx, pzy, which, state, form, 0, gui, 0);
     form->functions->mouse_moved(module, pzx, pzy, 0, which, zoom_scale, form, 0, gui, 0);
@@ -2935,8 +2931,6 @@ gboolean dt_masks_events_button_pressed(dt_iop_module_t *module,
 
   if(form->functions)
   {
-    // serialized against the pixelpipe's dt_masks_dup_forms_deep read of
-    // dev->forms/form->points, see history_mutex use in dt_dev_pixelpipe_process.
     _events_lock(darktable.develop);
     const gboolean ret = form->functions->button_pressed(
                            module, pzx, pzy, pressure, which, type, state, form, 0, gui, 0) ||
@@ -2978,8 +2972,6 @@ gboolean dt_masks_events_mouse_scrolled(dt_iop_module_t *module,
 
   if(form->functions)
   {
-    // serialized against the pixelpipe's dt_masks_dup_forms_deep read of
-    // dev->forms/form->points, see history_mutex use in dt_dev_pixelpipe_process.
     _events_lock(darktable.develop);
     ret = (form->functions->mouse_scrolled(module, pzx, pzy,
                                           incr ? 1 : 0,
@@ -3335,9 +3327,7 @@ static inline gboolean _masks_is_restricted_mode(void)
 // a locked mask cannot be edited, and the canvas only edits in edit mode. An
 // off mask has nothing on the canvas either: its panel stays live, but only as
 // a preview of what switching it on would give. Retouch and spots edit their
-// own forms with the blend mask off. Read under history_mutex (recursive): a
-// pipe's history replay commits the defaults, mask off and unlocked, before
-// replaying (dt_dev_pixelpipe_synch_all)
+// own forms with the blend mask off
 static gboolean _edit_mode_refused(const dt_iop_module_t *module)
 {
   dt_pthread_mutex_lock(&darktable.develop->history_mutex);

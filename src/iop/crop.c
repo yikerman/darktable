@@ -647,7 +647,7 @@ void commit_params(dt_iop_module_t *self,
     d->aspect = 0.0f;           // freehand
     if(rn == 0 && abs(rd) == 1) // original image ratio
     {
-      const float pratio = dt_image_get_sensor_ratio(&self->dev->image_storage);
+      const float pratio = dt_image_get_sensor_ratio(&pipe->image);
       d->aspect = rd > 0 ? pratio : -pratio;
     }
     else if(rn == 0) { }

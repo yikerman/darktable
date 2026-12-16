@@ -50,10 +50,9 @@ void default_input_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_de
 
   if(dt_image_is_raw(&pipe->image)) dsc->channels = 1;
 
-  if(dt_ioppr_get_iop_order(pipe->iop_order_list, self->op, self->multi_priority)
-     > dt_ioppr_get_iop_order(pipe->iop_order_list, "rawprepare", 0)) return;
-
-  if(piece->pipe->dsc.filters)
+  // rawprepare is first in every valid order (common/iop_order.c).
+  // only its input can still be an integer mosaic
+  if(dt_iop_module_is(self, "rawprepare") && pipe->image.buf_dsc.filters)
     dsc->datatype = TYPE_UINT16;
 }
 
@@ -67,12 +66,6 @@ void default_output_format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_d
   if(dsc->cst != IOP_CS_RAW) return;
 
   if(dt_image_is_raw(&pipe->image)) dsc->channels = 1;
-
-  if(dt_ioppr_get_iop_order(pipe->iop_order_list, self->op, self->multi_priority)
-     >= dt_ioppr_get_iop_order(pipe->iop_order_list, "rawprepare", 0)) return;
-
-  if(piece->pipe->dsc.filters)
-    dsc->datatype = TYPE_UINT16;
 }
 
 dt_iop_colorspace_type_t default_input_colorspace(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,

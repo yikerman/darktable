@@ -398,7 +398,7 @@ dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
   line->grid = piece ? piece->plan.grid : DT_INVALID_HASH;
   if(piece) line->roi = piece->processed_roi_out;
   line->pending = TRUE;
-  line->ioporder = piece ? piece->module->iop_order : 0;
+  line->ioporder = piece ? piece->iop_order : 0;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "pipe cache get",
                 pipe, piece ? piece->module : NULL, DT_DEVICE_NONE, NULL, NULL,
                 "line %d at %p, hash=%" PRIx64, index, line->data, line->hash);
@@ -426,7 +426,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const piece = n->data;
-    if(piece->module->iop_order >= order)
+    if(piece->iop_order >= order)
       piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
   }
   pipe->bcache_hash = DT_INVALID_HASH;

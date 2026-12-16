@@ -134,6 +134,26 @@ static void test_filepath_parent_components(void **state)
   assert_false(_filepath_is_safe("sub\\..\\..\\film.gmz"));
 }
 
+static void test_commit_preserves_stored_names(void **state)
+{
+  dt_iop_lut3d_params_t params = { 0 };
+  memset(params.filepath, 'x', sizeof(params.filepath));
+  memcpy(params.filepath, "../", 3); // reject before accessing the file system
+  memset(params.lutname, 'y', sizeof(params.lutname));
+  dt_iop_lut3d_data_t data = { 0 };
+  dt_dev_pixelpipe_iop_t piece = { .data = &data };
+
+  commit_params(NULL, &params, NULL, &piece);
+  const size_t path_end = sizeof(params.filepath) - 1;
+  const size_t name_end = sizeof(params.lutname) - 1;
+  assert_int_equal(params.filepath[path_end], 'x');
+  assert_int_equal(params.lutname[name_end], 'y');
+  assert_memory_equal(data.params.filepath, params.filepath, path_end);
+  assert_memory_equal(data.params.lutname, params.lutname, name_end);
+  assert_int_equal(data.params.filepath[path_end], '\0');
+  assert_int_equal(data.params.lutname[name_end], '\0');
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -143,6 +163,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_gmic_arg_rejects_command_syntax),
 #endif
     cmocka_unit_test(test_filepath_parent_components),
+    cmocka_unit_test(test_commit_preserves_stored_names),
   };
 
   return cmocka_run_group_tests(tests, NULL, NULL);
