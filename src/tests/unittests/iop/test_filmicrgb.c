@@ -86,6 +86,29 @@ static void test_default_group(void **state)
   assert_int_equal(default_group(), IOP_GROUP_TONE | IOP_GROUP_TECHNICAL);
 }
 
+static void test_mask_without_reconstruction(void **state)
+{
+  darktable.num_openmp_threads = 1;
+  dt_iop_module_t module = { 0 };
+  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL };
+  dt_iop_filmicrgb_data_t data = { .normalize = 1.f, .reconstruct_feather = 1.f };
+  dt_dev_pixelpipe_iop_t piece = {
+    .module = &module, .pipe = &pipe, .data = &data, .colors = 4, .iscale = 1.f, .plan.display = TRUE
+  };
+  const dt_iop_roi_t roi = { 0, 0, 2, 1, 1.f };
+  const float in[8] DT_ALIGNED_ARRAY = { 0.f, 0.f, 0.f, 1.f, 1.f, 0.f, 0.f, 1.f };
+  float out[8] DT_ALIGNED_ARRAY;
+  process(&module, &piece, in, out, &roi, &roi);
+  assert_false(piece.process_failed);
+  for(int c = 0; c < 3; c++)
+  {
+    assert_float_equal(out[c], 1.f / 3.f, E);
+    assert_float_equal(out[4 + c], .5f, E);
+  }
+  assert_float_equal(out[3], 1.f, E);
+  assert_float_equal(out[7], 1.f, E);
+}
+
 static void test_clamp_simd(void **state)
 {
   for(float x = -0.5f; x <= 1.5f; x += 0.1f)
@@ -525,6 +548,7 @@ int main(int argc, char* argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_name),
     cmocka_unit_test(test_default_group),
+    cmocka_unit_test(test_mask_without_reconstruction),
     cmocka_unit_test(test_clamp_simd),
     cmocka_unit_test(test_pixel_rgb_norm_power),
     cmocka_unit_test(test_get_pixel_norm),

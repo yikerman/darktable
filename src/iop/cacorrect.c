@@ -1738,7 +1738,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   dt_iop_cacorrect_params_t *p = (dt_iop_cacorrect_params_t *)params;
   dt_iop_cacorrect_data_t *d =  piece->data;
 
-  if(!dt_image_is_bayerRGB(&self->dev->image_storage)) piece->enabled = FALSE;
+  if(!dt_image_is_bayerRGB(&pipe->image)) piece->enabled = FALSE;
 
   d->iterations = p->iterations;
   d->avoidshift = p->avoidshift;

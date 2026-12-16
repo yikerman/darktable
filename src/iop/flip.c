@@ -441,10 +441,10 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_flip_params_t *p = (dt_iop_flip_params_t *)p1;
   dt_iop_flip_data_t *d = piece->data;
 
-  if(p->orientation == ORIENTATION_NULL)
-    d->orientation = dt_image_orientation(&self->dev->image_storage);
-  else
-    d->orientation = p->orientation;
+  const gboolean automatic = p->orientation == ORIENTATION_NULL;
+  d->orientation = automatic ? dt_image_orientation(&pipe->image) : p->orientation;
+  piece->resolved = &d->orientation;
+  piece->resolved_size = automatic ? sizeof(d->orientation) : 0;
 
   if(d->orientation == ORIENTATION_NONE)
     piece->enabled = FALSE;

@@ -189,8 +189,9 @@ typedef struct dt_iop_sigmoid_data_t
   float inset[3];
   float rotation[3];
   float purity;
-  dt_iop_sigmoid_base_primaries_t base_primaries;
-  // to rebuild the curve for the output headroom, only known at process time
+  const dt_iop_order_iccprofile_info_t *fixed_base;
+  dt_colormatrix_t pipe_to_base, base_to_rendering, rendering_to_pipe;
+  float reference_white;
   gboolean white_target_from_output;
   float middle_grey_contrast;
   float contrast_skewness;
@@ -320,7 +321,6 @@ void init_presets(dt_iop_module_so_t *self)
                              &p, sizeof(p), TRUE, DEVELOP_BLEND_CS_RGB_SCENE);
 }
 
-// Declared here as it is used in the commit params function
 DT_OMP_DECLARE_SIMD(uniform(magnitude, paper_exp, film_fog, film_power, paper_power))
 static inline float _generalized_loglogistic_sigmoid(const float value,
                                                      const float magnitude,
@@ -399,6 +399,20 @@ static void _compute_curve(dt_iop_sigmoid_data_t *d, const float white_target)
       = powf(d->film_fog + MIDDLE_GREY, d->film_power) * white_grey_relation;
 }
 
+static dt_colorspaces_color_profile_type_t _get_base_profile_type(const dt_iop_sigmoid_base_primaries_t base_primaries)
+{
+  if(base_primaries == DT_SIGMOID_SRGB)
+    return DT_COLORSPACE_SRGB;
+
+  if(base_primaries == DT_SIGMOID_DISPLAY_P3)
+    return DT_COLORSPACE_DISPLAY_P3;
+
+  if(base_primaries == DT_SIGMOID_ADOBE_RGB)
+    return DT_COLORSPACE_ADOBERGB;
+
+  return DT_COLORSPACE_LIN_REC2020;
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -412,9 +426,9 @@ void commit_params(dt_iop_module_t *self,
   d->contrast_skewness = p->contrast_skewness;
   d->black_target = 0.01f * p->display_black_target;
   d->white_target_from_output = p->white_target_from_output;
-  piece->resolved = &pipe->output_headroom;
-  piece->resolved_size = d->white_target_from_output ? sizeof(pipe->output_headroom) : 0;
-  _compute_curve(d, 0.01f * p->display_white_target);
+  d->reference_white = 0.01f * p->display_white_target;
+  piece->resolved = &d->white_target;
+  piece->resolved_size = d->white_target_from_output ? sizeof(d->white_target) : 0;
 
   d->color_processing = p->color_processing;
   d->hue_preservation = fminf(fmaxf(0.01f * p->hue_preservation, 0.0f), 1.0f);
@@ -426,23 +440,11 @@ void commit_params(dt_iop_module_t *self,
   d->rotation[0] = p->red_rotation;
   d->rotation[1] = p->green_rotation;
   d->rotation[2] = p->blue_rotation;
-  d->base_primaries = p->base_primaries;
-}
-
-// when following the output, target white is scaled by the output's headroom,
-// so SDR output is unchanged
-static const dt_iop_sigmoid_data_t *_pipe_data(const dt_dev_pixelpipe_iop_t *piece,
-                                               dt_iop_sigmoid_data_t *pipe_d)
-{
-  const dt_iop_sigmoid_data_t *d = piece->data;
-  const float headroom = piece->pipe->output_headroom;
-  if(!d->white_target_from_output || headroom <= 1.0f) return d;
-
-  // capped at the slider's 1600% (3248 nits): the fit overflows for
-  // extreme contrast, skew and target black at the highest PQ peaks
-  *pipe_d = *d;
-  _compute_curve(pipe_d, fminf(d->white_target * headroom, 16.0f));
-  return pipe_d;
+  d->fixed_base = d->color_processing == DT_SIGMOID_METHOD_PER_CHANNEL
+                  && p->base_primaries != DT_SIGMOID_WORK_PROFILE
+    ? dt_ioppr_add_profile_info_to_list(self->dev, _get_base_profile_type(p->base_primaries),
+                                        "", DT_INTENT_RELATIVE_COLORIMETRIC)
+    : NULL;
 }
 
 static void _calculate_adjusted_primaries(const dt_iop_sigmoid_data_t *const module_data,
@@ -521,28 +523,19 @@ static void _calculate_adjusted_primaries(const dt_iop_sigmoid_data_t *const mod
   dt_colormatrix_mul(rendering_to_pipe, rendering_to_base, base_to_pipe);
 }
 
-static dt_colorspaces_color_profile_type_t _get_base_profile_type(const dt_iop_sigmoid_base_primaries_t base_primaries)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  if(base_primaries == DT_SIGMOID_SRGB)
-    return DT_COLORSPACE_SRGB;
+  dt_iop_sigmoid_data_t *const d = piece->data;
+  const float headroom = d->white_target_from_output ? piece->pipe->output_headroom : 1.f;
+  // the curve fit can overflow beyond the slider's 1600% at high PQ peaks
+  _compute_curve(d, headroom > 1.f ? fminf(d->reference_white * headroom, 16.f) : d->reference_white);
 
-  if(base_primaries == DT_SIGMOID_DISPLAY_P3)
-    return DT_COLORSPACE_DISPLAY_P3;
-
-  if(base_primaries == DT_SIGMOID_ADOBE_RGB)
-    return DT_COLORSPACE_ADOBERGB;
-
-  return DT_COLORSPACE_LIN_REC2020;
-}
-
-static const dt_iop_order_iccprofile_info_t * _get_base_profile(dt_develop_t *dev,
-                                                                const dt_iop_order_iccprofile_info_t *pipe_work_profile,
-                                                                const dt_iop_sigmoid_base_primaries_t base_primaries)
-{
-  if(base_primaries == DT_SIGMOID_WORK_PROFILE)
-    return pipe_work_profile;
-
-  return dt_ioppr_add_profile_info_to_list(dev, _get_base_profile_type(base_primaries), "", DT_INTENT_RELATIVE_COLORIMETRIC);
+  if(d->color_processing == DT_SIGMOID_METHOD_PER_CHANNEL)
+  {
+    const dt_iop_order_iccprofile_info_t *const work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+    _calculate_adjusted_primaries(d, work, d->fixed_base ? d->fixed_base : work,
+                                  d->pipe_to_base, d->base_to_rendering, d->rendering_to_pipe);
+  }
 }
 
 DT_OMP_DECLARE_SIMD()
@@ -753,14 +746,10 @@ static inline void _preserve_hue_and_energy(const dt_aligned_pixel_t pix_in,
   }
 }
 
-void process_loglogistic_per_channel(dt_develop_t *dev,
-                                     const dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_iop_sigmoid_data_t *d,
-                                     const void *const ivoid, void *const ovoid,
-                                     const dt_iop_roi_t *const roi_in,
-                                     const dt_iop_roi_t *const roi_out)
+static void _process_loglogistic_per_channel(const dt_iop_sigmoid_data_t *d,
+                                             const void *const ivoid, void *const ovoid,
+                                             const dt_iop_roi_t *const roi_in)
 {
-
   const float *const in = (const float *)ivoid;
   float *const out = (float *)ovoid;
   const size_t npixels = (size_t)roi_in->width * roi_in->height;
@@ -772,11 +761,6 @@ void process_loglogistic_per_channel(dt_develop_t *dev,
   const float skew_power = d->paper_power;
   const float hue_preservation = d->hue_preservation;
 
-  const dt_iop_order_iccprofile_info_t *pipe_work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *base_profile = _get_base_profile(dev, pipe_work_profile, d->base_primaries);
-  dt_colormatrix_t pipe_to_base, base_to_rendering, rendering_to_pipe;
-  _calculate_adjusted_primaries(d, pipe_work_profile, base_profile, pipe_to_base, base_to_rendering, rendering_to_pipe);
-
   DT_OMP_FOR()
   for(size_t k = 0; k < 4 * npixels; k += 4)
   {
@@ -786,13 +770,13 @@ void process_loglogistic_per_channel(dt_develop_t *dev,
     dt_aligned_pixel_t per_channel;
 
     // Convert to "base primaries"
-    dt_apply_transposed_color_matrix(pix_in, pipe_to_base, pix_in_base);
+    dt_apply_transposed_color_matrix(pix_in, d->pipe_to_base, pix_in_base);
 
     // Force negative values to zero
     _desaturate_negative_values(pix_in_base, pix_in_strict_positive);
 
     dt_aligned_pixel_t rendering_RGB;
-    dt_apply_transposed_color_matrix(pix_in_strict_positive, base_to_rendering, rendering_RGB);
+    dt_apply_transposed_color_matrix(pix_in_strict_positive, d->base_to_rendering, rendering_RGB);
 
     for_each_channel(c, aligned(rendering_RGB, per_channel))
     {
@@ -806,7 +790,7 @@ void process_loglogistic_per_channel(dt_develop_t *dev,
     _pixel_channel_order(rendering_RGB, &pixel_value_order);
     _preserve_hue_and_energy(rendering_RGB, per_channel, per_channel_hue_corrected, pixel_value_order,
                              hue_preservation);
-    dt_apply_transposed_color_matrix(per_channel_hue_corrected, rendering_to_pipe, pix_out);
+    dt_apply_transposed_color_matrix(per_channel_hue_corrected, d->rendering_to_pipe, pix_out);
 
     // Copy over the alpha channel
     pix_out[3] = pix_in[3];
@@ -821,13 +805,10 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  // this is called for preview and full pipe separately, each with its own pixelpipe piece.
-  dt_iop_sigmoid_data_t pipe_d;
-  const dt_iop_sigmoid_data_t *d = _pipe_data(piece, &pipe_d);
-
+  const dt_iop_sigmoid_data_t *const d = piece->data;
   if(d->color_processing == DT_SIGMOID_METHOD_PER_CHANNEL)
   {
-    process_loglogistic_per_channel(self->dev, piece, d, ivoid, ovoid, roi_in, roi_out);
+    _process_loglogistic_per_channel(d, ivoid, ovoid, roi_in);
   }
   else // DT_SIGMOID_METHOD_RGB_RATIO
   {
@@ -843,8 +824,7 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_sigmoid_data_t pipe_d;
-  const dt_iop_sigmoid_data_t *const d = _pipe_data(piece, &pipe_d);
+  const dt_iop_sigmoid_data_t *const d = piece->data;
   const dt_iop_sigmoid_global_data_t *const gd = self->global_data;
 
   cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -852,14 +832,16 @@ int process_cl(dt_iop_module_t *self,
   const int width = roi_in->width;
   const int height = roi_in->height;
 
-  const dt_iop_order_iccprofile_info_t *pipe_work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const dt_iop_order_iccprofile_info_t *base_profile = _get_base_profile(self->dev, pipe_work_profile, d->base_primaries);
-  dt_colormatrix_t pipe_to_base_transposed, base_to_rendering_transposed,
-      rendering_to_pipe_transposed, pipe_to_base, base_to_rendering, rendering_to_pipe;
-  _calculate_adjusted_primaries(d, pipe_work_profile, base_profile, pipe_to_base_transposed, base_to_rendering_transposed, rendering_to_pipe_transposed);
-  transpose_3xSSE(pipe_to_base_transposed, pipe_to_base);
-  transpose_3xSSE(base_to_rendering_transposed, base_to_rendering);
-  transpose_3xSSE(rendering_to_pipe_transposed, rendering_to_pipe);
+  if(d->color_processing != DT_SIGMOID_METHOD_PER_CHANNEL)
+    return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_sigmoid_loglogistic_rgb_ratio, width, height,
+                                            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
+                                            CLARG(d->white_target), CLARG(d->black_target), CLARG(d->paper_exposure),
+                                            CLARG(d->film_fog), CLARG(d->film_power), CLARG(d->paper_power));
+
+  dt_colormatrix_t pipe_to_base, base_to_rendering, rendering_to_pipe;
+  transpose_3xSSE(d->pipe_to_base, pipe_to_base);
+  transpose_3xSSE(d->base_to_rendering, base_to_rendering);
+  transpose_3xSSE(d->rendering_to_pipe, rendering_to_pipe);
   const cl_mem dev_pipe_to_base
       = dt_opencl_copy_host_to_device_constant(devid, sizeof(pipe_to_base), pipe_to_base);
   const cl_mem dev_base_to_rendering
@@ -869,20 +851,11 @@ int process_cl(dt_iop_module_t *self,
   if(dev_pipe_to_base == NULL || dev_base_to_rendering == NULL || dev_rendering_to_pipe == NULL)
     goto cleanup;
 
-  if(d->color_processing == DT_SIGMOID_METHOD_PER_CHANNEL)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(
-        devid, gd->kernel_sigmoid_loglogistic_per_channel, width, height, CLARG(dev_in), CLARG(dev_out),
-        CLARG(width), CLARG(height), CLARG(d->white_target), CLARG(d->paper_exposure), CLARG(d->film_fog), CLARG(d->film_power),
-        CLARG(d->paper_power), CLARG(d->hue_preservation), CLARG(dev_pipe_to_base), CLARG(dev_base_to_rendering), CLARG(dev_rendering_to_pipe));
-  }
-  else
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_sigmoid_loglogistic_rgb_ratio, width, height,
-                                           CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-                                           CLARG(d->white_target), CLARG(d->black_target), CLARG(d->paper_exposure),
-                                           CLARG(d->film_fog), CLARG(d->film_power), CLARG(d->paper_power));
-  }
+  err = dt_opencl_enqueue_kernel_2d_args(
+    devid, gd->kernel_sigmoid_loglogistic_per_channel, width, height, CLARG(dev_in), CLARG(dev_out),
+    CLARG(width), CLARG(height), CLARG(d->white_target), CLARG(d->paper_exposure), CLARG(d->film_fog),
+    CLARG(d->film_power), CLARG(d->paper_power), CLARG(d->hue_preservation), CLARG(dev_pipe_to_base),
+    CLARG(dev_base_to_rendering), CLARG(dev_rendering_to_pipe));
 
 cleanup:
   dt_opencl_release_mem_object(dev_pipe_to_base);
@@ -913,7 +886,14 @@ void cleanup_global(dt_iop_module_so_t *self)
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_sigmoid_data_t));
+  piece->data = dt_calloc1_align_type(dt_iop_sigmoid_data_t);
+  piece->resolve = _resolve;
+}
+
+void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_free_align(piece->data);
+  piece->data = NULL;
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)

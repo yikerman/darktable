@@ -80,7 +80,7 @@ typedef struct dt_opposed_input_t
 static dt_opposed_input_t _opposed_input(const dt_dev_pixelpipe_iop_t *piece,
                                           const dt_iop_roi_t *roi, const float clip)
 {
-  const dt_iop_buffer_dsc_t *const dsc = &piece->pipe->dsc;
+  const dt_iop_buffer_dsc_t *const dsc = &piece->dsc_in;
   const dt_dev_wb_t *const wb = &piece->pipe->wb;
   dt_opposed_input_t input = { .mw = MAX(1, roi->width / 3), .mh = MAX(1, roi->height / 3) };
   for_three_channels(c)

@@ -203,10 +203,10 @@ static void _retain_inputs(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *fir
   for(size_t i = 0; i < G_N_ELEMENTS(candidates) && cache->working > DT_PIPECACHE_MIN; i++)
   {
     dt_dev_pixelpipe_iop_t *const p = candidates[i];
-    if(!p || p->plan.slot) continue;
+    if(!p || p->reuse.slot) continue;
     const size_t size = _planned_bytes(p);
     if(size > left) continue;
-    p->plan.slot = --cache->working;
+    p->reuse.slot = --cache->working;
     left -= size;
   }
 
@@ -233,7 +233,7 @@ static int _next_slot(dt_dev_pixelpipe_cache_t *cache)
 static int _output_slot(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  const int slot = piece ? piece->plan.slot : 0;
+  const int slot = piece ? piece->reuse.slot : 0;
   // after a change of focus, a cache hit can be in the new writer's slot
   if(slot && slot != cache->lastline && !pipe->mask_display && !pipe->nocache)
     return slot;
@@ -245,8 +245,8 @@ static int _output_slot(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *
 static gboolean _retain_on_host(const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
                                 const void *input)
 {
-  if(!piece || !piece->plan.slot || pipe->nocache || pipe->mask_display) return FALSE;
-  const dt_dev_pixelpipe_cacheline_t *const line = &pipe->cache.lines[piece->plan.slot];
+  if(!piece || !piece->reuse.slot || pipe->nocache || pipe->mask_display) return FALSE;
+  const dt_dev_pixelpipe_cacheline_t *const line = &pipe->cache.lines[piece->reuse.slot];
   return line->data == input && line->hash != DT_INVALID_HASH;
 }
 #endif
@@ -304,7 +304,7 @@ static gboolean _cover(dt_dev_pixelpipe_cache_t *cache, const dt_dev_pixelpipe_i
     rows = r->height - y;
     for(int x = 0; x < r->width; )
     {
-      dt_dev_pixelpipe_cacheline_t *const line = _span(cache, piece->plan.grid, r->x + x, r->y + y);
+      dt_dev_pixelpipe_cacheline_t *const line = _span(cache, piece->reuse.grid, r->x + x, r->y + y);
       if(!line) goto miss;
       if(!spans)
       {
@@ -368,7 +368,7 @@ gboolean dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixe
     cache->lastline = hit;
   else
   {
-    if(!piece || !piece->plan.grid || hash == DT_INVALID_HASH || pipe->nocache
+    if(!piece || !piece->reuse.grid || hash == DT_INVALID_HASH || pipe->nocache
        || pipe->mask_display || cache->entries <= DT_PIPECACHE_MIN)
       return FALSE;
 
@@ -395,7 +395,7 @@ dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
   line->dsc = pipe->dsc;
   *data = line->data;
   line->hash = pipe->mask_display || pipe->nocache ? DT_INVALID_HASH : hash;
-  line->grid = piece ? piece->plan.grid : DT_INVALID_HASH;
+  line->grid = piece ? piece->reuse.grid : DT_INVALID_HASH;
   if(piece) line->roi = piece->processed_roi_out;
   line->pending = TRUE;
   line->ioporder = piece ? piece->iop_order : 0;
@@ -427,7 +427,10 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   {
     dt_dev_pixelpipe_iop_t *const piece = n->data;
     if(piece->iop_order >= order)
+    {
       piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
+      g_clear_pointer(&piece->preview, dt_preview_plane_free);
+    }
   }
   pipe->bcache_hash = DT_INVALID_HASH;
   if(invalidated)

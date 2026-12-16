@@ -37,21 +37,22 @@ static dt_develop_t dev;
 static dt_develop_t *saved;
 static dt_iop_module_t *exposure;
 static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
-static int runs;
+static int runs, formats;
 static gboolean gpu;
 
-// this update is visible only after execution, never from output_format()
-static void _record_run(dt_dev_pixelpipe_iop_t *piece)
+static void _format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
+                    dt_dev_pixelpipe_iop_t *piece, dt_iop_buffer_dsc_t *format)
 {
-  runs++;
-  piece->pipe->dsc.processed_maximum[1] += 0.25f;
+  formats++;
+  self->so->output_format(self, pipe, piece, format);
+  format->processed_maximum[1] += 0.25f;
 }
 
 static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const void *input, void *output,
                      const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  _record_run(piece);
+  runs++;
   self->process_plain(self, piece, input, output, in, out);
 }
 
@@ -59,7 +60,7 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                        cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  _record_run(piece);
+  runs++;
   return self->so->process_cl(self, piece, input, output, in, out);
 }
 #endif
@@ -93,6 +94,7 @@ static int _setup(void **state)
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
   exposure->process = _process;
+  exposure->output_format = _format;
 #ifdef HAVE_OPENCL
   exposure->process_cl = _process_cl;
 #endif
@@ -120,7 +122,9 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y,
                             const int w, const int h, const float scale)
 {
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  const int before = formats;
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale, DT_DEVICE_NONE));
+  assert_int_equal(formats, before + 1);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_int_equal(pipe->plan_device >= 0, gpu);
   return dt_frame_pixels(pipe->frame);
@@ -307,8 +311,8 @@ static void _retained_inputs(void **state)
   _commit(pipe, 1.f, FALSE);
 
   _render(pipe, 0, 0, 8, 8, 1.f);
-  assert_true(whole->plan.slot > 0);
-  assert_int_equal(crop->plan.slot, 0);
+  assert_true(whole->reuse.slot > 0);
+  assert_int_equal(crop->reuse.slot, 0);
   const int before = runs;
   float expected[8 * 8 * 4];
   memcpy(expected, _render(pipe, 8, 4, 8, 8, 1.f), sizeof(expected));
@@ -318,8 +322,8 @@ static void _retained_inputs(void **state)
   dt_dev_pixelpipe_cache_flush(pipe);
   pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));
   assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
-  assert_int_equal(whole->plan.slot, 0);
-  assert_true(crop->plan.slot > 0);
+  assert_int_equal(whole->reuse.slot, 0);
+  assert_true(crop->reuse.slot > 0);
   assert_true(pipe->cache.allmem <= dt_get_available_mem() / pipe->cache.mem_fraction);
   *(float *)edit->get_p(edit->default_params, "exposure") = 1.f;
   dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);

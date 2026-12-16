@@ -189,6 +189,8 @@ typedef struct dt_iop_module_t
   /** set to 1 if you want the mask to be transferred into alpha
    * channel during next eval. gui mode only. */
   dt_dev_pixelpipe_display_mask_t request_mask_display;
+  int request_operation_display; // module-specific visualization selected on GTK
+  struct dt_preview_data_t *preview_data;
   /** set to 1 if you want the blendif mask to be suppressed in the
    * module in focus. gui mode only. */
   gboolean suppress_mask;
@@ -509,6 +511,7 @@ void dt_iop_connect_accels_all();
  * windows, rerunning the pixelpipe from */
 /** the given module */
 void dt_iop_refresh_center(const dt_iop_module_t *module);
+void dt_iop_request_operation_display(dt_iop_module_t *module, int mode);
 void dt_iop_refresh_preview(const dt_iop_module_t *module);
 void dt_iop_refresh_preview2(const dt_iop_module_t *module);
 void dt_iop_refresh_all(const dt_iop_module_t *module);

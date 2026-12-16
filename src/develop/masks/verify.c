@@ -508,6 +508,7 @@ float *dt_masks_verify_render_mask(replay_t *r, float **image)
   dt_develop_blend_params_t committed = *r->module.blend_params;
   dt_iop_commit_blend_params(&r->module, &committed);
 
+  r->piece.process_failed = FALSE;
   dt_develop_blend_process(&r->module, &r->piece, r->probe, r->out,
                            &r->roi, &r->roi);
 
@@ -558,6 +559,7 @@ static float *_render_mask_cl(replay_t *r, float **image)
   dt_develop_blend_params_t committed = *r->module.blend_params;
   dt_iop_commit_blend_params(&r->module, &committed);
 
+  r->piece.process_failed = FALSE;
   if(!dt_develop_blend_process_cl(&r->module, &r->piece, dev_in, dev_out,
                                   &r->roi, &r->roi))
     goto done;

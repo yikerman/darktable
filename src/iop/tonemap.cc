@@ -181,9 +181,18 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
       out[3] = in[3];
     }
   }
-  // also process the clipping point, as good as we can without knowing
-  // the local environment (i.e. assuming detail == 0)
-  float *pmax = piece->pipe->dsc.processed_maximum;
+}
+
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  const auto *const data = static_cast<const dt_iop_tonemapping_data_t *>(piece->data);
+  const float contr = 1. / data->contrast;
+  // the clipping point assumes zero local detail
+  float *const pmax = dsc->processed_maximum;
   float L = 0.2126 * pmax[0] + 0.7152 * pmax[1] + 0.0722 * pmax[2];
   if(L <= 0.0) L = 1e-6;
   L = logf(L);

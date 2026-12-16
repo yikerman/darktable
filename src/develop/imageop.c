@@ -403,6 +403,8 @@ gboolean dt_iop_load_module_by_so(dt_iop_module_t *module,
   module->histogram_max[0] = module->histogram_max[1] =
     module->histogram_max[2] = module->histogram_max[3] = 0;
   module->request_mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  module->request_operation_display = 0;
+  module->preview_data = NULL;
   module->suppress_mask = FALSE;
   module->enabled = module->default_enabled = FALSE; // all modules disabled by default.
   g_strlcpy(module->op, so->op, sizeof(module->op));
@@ -4304,6 +4306,15 @@ const char *dt_iop_get_instance_id(const dt_iop_module_t *module)
 {
   const char *ids[] = { "", ".1", ".2", ".3", ".4", ".5", ".6", ".x" };
   return ids[MIN(module->multi_priority, 7)];
+}
+
+void dt_iop_request_operation_display(dt_iop_module_t *module, const int mode)
+{
+  if(module->request_operation_display == mode) return;
+  module->request_operation_display = mode;
+  dt_dev_pixelpipe_capture_view(module->dev, module->dev->full.pipe);
+  dt_dev_invalidate(module->dev);
+  dt_control_queue_redraw_center();
 }
 
 void dt_iop_refresh_center(const dt_iop_module_t *module)

@@ -42,7 +42,7 @@ dt_iop_order_iccprofile_info_t *test_set_input_profile_info
 
 static dt_colorspaces_t registry;
 static dt_develop_t dev;
-static dt_iop_module_t module = { .op = "colorin", .dev = &dev };
+static dt_iop_module_t module = { .op = "colorin", .dev = &dev, .output_colorspace = output_colorspace };
 static int device = DT_DEVICE_CPU;
 
 static const dt_aligned_pixel_t pixels[] = {
@@ -163,6 +163,13 @@ static dt_iop_colorin_params_t params(void)
   };
 }
 
+static void _plan_format(dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->dsc_in = piece->pipe->dsc;
+  piece->plan.format = piece->dsc_in;
+  output_format(&module, piece->pipe, piece, &piece->plan.format);
+}
+
 static void init_piece(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
                         dt_iop_colorin_params_t *p)
 {
@@ -176,6 +183,7 @@ static void init_piece(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
   *piece = (dt_dev_pixelpipe_iop_t) { .pipe = pipe, .module = &module, .colors = 4 };
   init_pipe(&module, pipe, piece);
   commit_params(&module, (dt_iop_params_t *)p, pipe, piece);
+  _plan_format(piece);
 }
 
 static void assert_pixels(const float *actual, const float *expected, const float tolerance)
@@ -332,6 +340,11 @@ static void test_white_balance_and_blue_mapping(void **state)
   pipe.wb.coeffs[1] = 0.5f;
   pipe.wb.D65coeffs[0] = 2.4f;
   pipe.wb.D65coeffs[1] = 0.4f;
+  _plan_format(&piece);
+  const float maximum[] = { 1.2f, 0.8f, 1.f, 1.f };
+  assert_memory_equal(piece.plan.format.processed_maximum, maximum, sizeof(maximum));
+  assert_float_equal(piece.plan.format.temperature.coeffs[0], 2.4f, 0.f);
+  assert_float_equal(piece.plan.format.temperature.coeffs[1], 0.4f, 0.f);
   dt_aligned_pixel_t actual[6], expected[6];
   process(&module, &piece, pixels, actual, &roi, &roi);
   for(int k = 0; k < 6; k++)
@@ -348,6 +361,8 @@ static void test_white_balance_and_blue_mapping(void **state)
   assert_pixels((float *)actual, (float *)pixels, 2e-5f);
   process(&module, &piece, pixels, actual, &roi, &roi);
   assert_pixels((float *)actual, (float *)expected, 2e-5f);
+  assert_memory_equal(piece.plan.format.processed_maximum, maximum, sizeof(maximum));
+  assert_memory_equal(&pipe.dsc, &piece.dsc_in, sizeof(pipe.dsc));
   cleanup_pipe(&module, &other_pipe, &other_piece);
   p.blue_mapping = TRUE;
   commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
@@ -431,9 +446,10 @@ static void test_opencl(void **state)
           pipe.wb.D65coeffs[0] = 1.2f;
           pipe.wb.D65coeffs[1] = 0.8f;
         }
+        _plan_format(&piece);
         dt_aligned_pixel_t cpu[6], gpu[6];
         process(&module, &piece, pixels, cpu, &roi, &roi);
-        for_four_channels(c) pipe.dsc.processed_maximum[c] = 1.0f;
+        assert_memory_equal(&pipe.dsc, &piece.dsc_in, sizeof(pipe.dsc));
         // upload from a writable copy: on Apple's OpenCL a blocking write from
         // the binary's const data crashes the next call through a nearby stub
         dt_aligned_pixel_t upload[6];
@@ -443,6 +459,7 @@ static void test_opencl(void **state)
         assert_non_null(src);
         assert_non_null(dst);
         assert_int_equal(process_cl(&module, &piece, src, dst, &roi, &roi), CL_SUCCESS);
+        assert_memory_equal(&pipe.dsc, &piece.dsc_in, sizeof(pipe.dsc));
         assert_int_equal(dt_opencl_copy_image_to_host(device, gpu, dst, 3, 2, 4 * sizeof(float)), CL_SUCCESS);
         assert_pixels((float *)gpu, (float *)cpu, 8e-4f);
         for(int k = 0; k < 6; k++) assert_float_equal(gpu[k][3], pixels[k][3], 0.0f);

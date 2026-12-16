@@ -26,6 +26,7 @@
 #include "develop/blend.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
+#include "develop/preview_data.h"
 #include "gui/color_picker_proxy.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
@@ -48,6 +49,7 @@ static dt_colorpicker_sample_t live = { .id = 1, .point = { .5f, .5f } };
 static dt_colorpicker_sample_t replacement = { .id = 2, .point = { .5f, .5f } };
 static dt_histogram_roi_t measured;
 static int publications, runs;
+static int received;
 
 static void _measure(const dt_scope_request_t *request, dt_scope_result_t *result,
                      const float *input, const dt_histogram_roi_t *roi,
@@ -76,6 +78,13 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   runs++;
   self->process_plain(self, piece, input, output, roi_in, roi_out);
+  if(piece->plan.preview_data)
+  {
+    const size_t count = (size_t)roi_in->width * roi_in->height;
+    float *const plane = dt_alloc_align_float(count);
+    for(size_t k = 0; k < count; k++) plane[k] = ((const float *)input)[4*k];
+    dt_preview_data_record(piece, plane, roi_in->width, roi_in->height, 1);
+  }
   if(interrupt) dt_dev_invalidate_preview(self->dev);
   if(lib.proxy.colorpicker.live_samples)
     lib.proxy.colorpicker.live_samples->data = &replacement;
@@ -182,6 +191,66 @@ static void _superseded(void **state)
   assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
 }
 
+static void _received(dt_iop_module_t *module)
+{
+  assert_ptr_equal(module, exposure);
+  if(module->preview_data->buf) received++;
+}
+
+static void _preview_plane(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  _attempt(pipe, .25f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const int before = runs;
+  dt_preview_data_t pd;
+  dt_preview_data_alloc(&pd, exposure);
+  pd.changed = _received;
+  piece->provides_preview = TRUE;
+
+  // a new readout needs its producer even if the frame is cached
+  _render(pipe, FALSE);
+  assert_int_equal(runs, before + 1);
+  assert_null(pd.buf);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_true(dt_preview_data_is_fresh(&pd));
+  assert_int_equal(received, 1);
+  assert_int_equal(pd.width, 8);
+  assert_int_equal(pd.height, 8);
+  assert_float_equal(pd.buf[63], .25f, 0.f);
+
+  // an unclaimed frame can be replaced by one using the same plane
+  dt_preview_data_invalidate(&pd);
+  _render(pipe, FALSE);
+  _render(pipe, FALSE);
+  assert_int_equal(runs, before + 1);
+  assert_null(pd.buf);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(received, 2);
+  assert_non_null(pd.buf);
+
+  _attempt(pipe, .5f, TRUE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(received, 2);
+  assert_float_equal(pd.buf[63], .25f, 0.f);
+  assert_false(dt_preview_data_is_fresh(&pd));
+  _attempt(pipe, .75f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(pd.buf[63], .75f, 0.f);
+  assert_int_equal(received, 3);
+
+  piece->enabled = FALSE;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_null(pd.buf);
+  float sample_value;
+  assert_false(dt_preview_data_get(&pd, 0, 0, 0, &sample_value));
+  piece->enabled = TRUE;
+  piece->provides_preview = FALSE;
+  dt_preview_data_free(&pd);
+}
+
 static void _fail_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                           const void *input, void *output,
                           const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
@@ -241,6 +310,79 @@ static void _arm_picker(void)
   lib.proxy.colorpicker.picker_proxy = &picker;
   exposure->request_color_pick = DT_REQUEST_COLORPICK_MODULE;
   exposure->picked_color[0] = -1.f;
+}
+
+static gboolean _flip(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                      float *points, const size_t count)
+{
+  for(size_t k = 0; k < count; k++) points[2*k] = 7.f - points[2*k];
+  return TRUE;
+}
+
+static void _offset(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                    const dt_iop_roi_t *out, dt_iop_roi_t *in)
+{
+  *in = *out;
+  in->x++;
+}
+
+static void _bound_coordinates(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const flip = pipe->nodes->next->data;
+  dt_iop_module_t *const display = flip->module;
+  dt_preview_data_t pd;
+  dt_preview_data_alloc(&pd, exposure);
+  producer->provides_preview = TRUE;
+  producer->iop_order = 10;
+  flip->iop_order = 20;
+  display->distort_transform = display->distort_backtransform = _flip;
+  display->modify_roi_in = _offset;
+  for(int k = 0; k < 64; k++)
+    for_four_channels(c) pixels[4*k+c] = (k % 8) * .125f;
+  _arm_picker();
+  sample.point[0] = .25f;
+
+  // the editor has moved exposure past the flip since the preview bound
+  exposure->iop_order = 30;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
+  assert_float_equal(exposure->picked_output_color[0], .25f, 1e-6f);
+
+  // canvas x=2 maps to image x=5, column 4 of the plane starting at x=1
+  size_t x, y;
+  assert_true(dt_preview_data_position(&pd, .25f, .5f, &x, &y));
+  assert_int_equal(x, 4);
+  assert_int_equal(y, 4);
+  assert_float_equal(pd.buf[y * pd.width + x], .625f, 0.f);
+  assert_false(dt_preview_data_position(&pd, 1.f, .5f, &x, &y));
+  dt_preview_data_free(&pd);
+  producer->provides_preview = FALSE;
+  producer->iop_order = exposure->iop_order = 0;
+  flip->iop_order = display->iop_order;
+  display->distort_transform = display->so->distort_transform;
+  display->distort_backtransform = display->so->distort_backtransform;
+  display->modify_roi_in = display->so->modify_roi_in;
+}
+
+static void _without_gamma(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const gamma = g_list_last(pipe->nodes)->data;
+  for(int enabled = 1; enabled >= 0; enabled--)
+  {
+    gamma->enabled = enabled;
+    dt_dev_pixelpipe_capture_observations(&dev);
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_process_no_gamma(pipe, &dev, 0, 0, 8, 8, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_false(gamma->plan.active);
+    assert_int_equal(gamma->enabled, enabled);
+  }
+  gamma->enabled = TRUE;
 }
 
 static void _picker(void **state)
@@ -514,8 +656,11 @@ int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
+    cmocka_unit_test(_preview_plane),
     cmocka_unit_test(_failed_analysis),
     cmocka_unit_test(_refresh_histogram),
+    cmocka_unit_test(_without_gamma),
+    cmocka_unit_test(_bound_coordinates),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_requests),
     cmocka_unit_test(_samples),

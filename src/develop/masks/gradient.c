@@ -1042,7 +1042,7 @@ static int _gradient_get_area(const dt_iop_module_t *const module,
   float points[8] = { 0.0f, 0.0f, wd, 0.0f, wd, ht, 0.0f, ht };
 
   // and we transform them with all distorted modules
-  if(!dt_dev_distort_transform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 4))
     return 0;
 
@@ -1123,8 +1123,7 @@ static int _gradient_get_mask(const dt_iop_module_t *const module,
            dt_get_lap_time(&start2));
 
   // we backtransform all these points
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe,
-                                        module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL,
                                         points, (size_t)gw * gh))
   {
@@ -1276,8 +1275,7 @@ static int _gradient_get_mask_roi(const dt_iop_module_t *const module,
            dt_get_lap_time(&start2));
 
   // we backtransform all these points
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe,
-                                        module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL, points,
                                         (size_t)gw * gh))
   {

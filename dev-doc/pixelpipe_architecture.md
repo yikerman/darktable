@@ -39,7 +39,9 @@ Key members:
 - `data`: Pointer to this piece's processing data — either a plain copy of the module's `params_t`, or a module-defined `data_t` produced by `commit_params()` (see [IOP_Module_API.md](IOP_Module_API.md#params_t-vs-data_t--the-two-parameter-structs)).
 - `iop_order` and `multi_priority` capture position and instance number at node creation.
 - `dt_dev_pixelpipe_piece_active()` requires an enabled, unfiltered piece with a position other than `INT_MAX`.
-- `roi_in`, `roi_out`: Regions of Interest (see below).
+- `processed_roi_in` and `processed_roi_out` are the planned input and output regions.
+- `dsc_in` describes the upstream image. `plan.format` describes the unblended result.
+- `reuse` holds the storage decisions for one attempt.
 - `blendop_data`: Pointer to the blending parameters for this instance.
 - `histogram`: Histogram data for this module.
 - `process_cl_ready`: (boolean) Flag indicating if OpenCL processing is ready/possible.
@@ -58,14 +60,15 @@ Key members:
     `dt_dev_pixelpipe_synch_top()` commits all instances that have changed since
     this pipe last ran. A revision identifies a publication within this dev.
     Pixel reuse depends on the actual inputs.
-4.  **Processing**: `dt_dev_pixelpipe_process()` is the main driver.
-    -   It determines the "Region of Interest" (ROI) starting from the requested output (screen area or export size).
-    -   **Back-propagation**: It iterates *backwards* from the last module to the first. It calls `modify_roi_in()` on each module to ask: "If I need this output area, what input area do you need?".
-        -   Calculates distorts, lens corrections, crops, etc.
-    -   **Forward-processing**: It iterates *forwards* from the first module.
-        -   Checks the cache (`pixelpipe_cache`). If a hash matches, it reuses the buffer.
-        -   If not cached, it calls `process()` (or `process_cl` for OpenCL).
-        -   Stores the result in the cache if appropriate.
+4.  **Plan the request.** `dt_dev_pixelpipe_render()` selects the active chain.
+    `modify_roi_in()` propagates the requested area backward. Each operation
+    then resolves its additional inputs and declares its output format.
+5.  **Execute.** `_prepare_reuse()` checks for missing measurements and masks.
+    `_execute()` finds the latest usable result, then evaluates the remaining
+    steps in processing order. Each step receives the actual pixels and
+    descriptor of its predecessor.
+6.  **Publish.** A frame becomes visible with its readouts after the
+    completion check. A device retry repeats execution with the same plan.
 
 ### Input color profile output
 
@@ -85,13 +88,12 @@ Lab modules downstream continue to use the pipeline's normal conversions.
 ### Hash-based Caching
 
 A render attempt starts after synchronization, export filters and output
-resolution. Under `busy_mutex`, `dt_dev_pixelpipe_plan()` walks the pieces in
+resolution. Under `busy_mutex`, `_plan_request()` walks the pieces in
 processing order. Each active piece points back to the previous active piece
 of **this pipe**. The renderer follows those links backwards to request input
 regions before looking up any pixels. This keeps the coordinate mapping
 for [raster consumers](computation.md#raster-dependencies) current even
-when the image comes from the cache. A CPU restart
-after a device error builds a fresh plan from the same pieces, forms and view.
+when the image comes from the cache.
 
 The active pieces determine which raster outputs and detail masks are needed.
 Every plan recomputes this demand, so disabling an operation or removing its
@@ -122,7 +124,7 @@ itself. A change to a blend mask alone can reuse the operation.
 when `include` is true and the input prefix otherwise. A NULL ROI returns
 that prefix directly. Inpaint opposed also needs its sensor region. A
 pixel lookup adds the device selected for the attempt, pipe type,
-detail request, exact ROI including scale, and Scharr hash. Each lookup takes
+scaling policy, detail request and exact ROI including scale. Each lookup takes
 constant time with respect to the number of preceding operations. The canvas also supports [regional coverage](computation.md#regional-coverage)
 when the operation declares a compatible sampling contract.
 
@@ -133,12 +135,11 @@ inputs that the operation consumes. The piece owns the storage. Use fully
 initialized values, including any padding. Keep pointers to scratch buffers
 out of this span. For values depending on earlier pieces, `resolve` runs
 once per active piece before its output format and keys are determined.
-The descriptor available at this point contains source and format information
-such as rawprepare levels. Values computed while processing pixels only
-become available on the forward return through the pipe. A cache hit
-restores the descriptor stored with the pixels into `pipe->dsc`. The
-next operation takes its input snapshot from that descriptor. A cache
-miss follows the same rule and stores the result after processing.
+The descriptor includes the upstream white balance, crop phase, levels
+and processed maxima. The operation declares its own metadata once via
+`output_format()`. The pixel callbacks can therefore run any number of
+times without accumulating metadata changes. A color conversion for
+blending changes the color space of the result supplied downstream.
 
 Exposure demonstrates the distinction. Manual compensation is resolved at
 commit. Automatic exposure uses the piece's raw histogram, keyed by

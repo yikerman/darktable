@@ -1227,7 +1227,7 @@ static void _get_selected_area(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *pi
     box_cood[2] *= piece->pipe->iwidth;
     box_cood[3] *= piece->pipe->iheight;
 
-    dt_dev_distort_transform_plus(self->dev, piece->pipe, self->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL,
+    dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order, DT_DEV_TRANSFORM_DIR_BACK_INCL,
                                   box_cood, 2);
 
     box_cood[0] *= roi_in->scale;

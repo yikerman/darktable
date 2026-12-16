@@ -104,6 +104,7 @@ static gboolean _requested(const dt_mask_id_t id)
 {
   B.source_piece.pipe = B.sink_piece.pipe = &B.pipe;
   B.source.output_format = B.sink.output_format = default_output_format;
+  B.source.input_colorspace = B.sink.input_colorspace = _rgb;
   B.source.output_colorspace = B.sink.output_colorspace = _rgb;
   dt_dev_pixelpipe_plan(&B.pipe, &B.dev, NULL);
   return dt_iop_is_raster_mask_stored(&B.source_piece, id);

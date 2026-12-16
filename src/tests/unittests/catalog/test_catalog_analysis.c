@@ -144,6 +144,41 @@ static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
     assert_float_equal(point[c], reference[4 * (y * W + x) + c], tolerance);
 }
 
+static void _denoise_modes(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "denoiseprofile");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  float *const a = module->get_p(module->default_params, "a");
+  float *const b = module->get_p(module->default_params, "b");
+  for_three_channels(c)
+  {
+    a[c] = .001f;
+    b[c] = .0001f;
+  }
+  for(int i = 0; i < W * H; i++)
+  {
+    const float luminance = .4f + .008f * ((i * 13) % 7);
+    for_three_channels(c) pixels[4*i+c] = luminance;
+    pixels[4*i+3] = 1.f;
+  }
+
+  // both denoising modes must alter the input, only variance passes it through
+  for(int mode = 0; mode <= 1; mode++)
+  {
+    *(int *)module->get_p(module->default_params, "mode") = mode;
+    dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
+    dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+    const float *const result = _render(pipe, 0, 0, W, H);
+    float difference = 0.f;
+    for(int i = 0; i < W * H; i++)
+      difference += fabsf(result[4*i] - pixels[4*i]);
+    assert_true(difference > 1.f);
+    if(mode == 0) memcpy(reference, result, sizeof(reference));
+    else assert_memory_not_equal(reference, result, sizeof(reference));
+  }
+}
+
 static void _drago(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -417,6 +452,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_denoise_modes, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),

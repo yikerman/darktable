@@ -58,7 +58,7 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 static inline gboolean _gui_fullpipe(dt_dev_pixelpipe_iop_t *piece)
 {
   return (dt_pipe_is_canvas(piece->pipe) || dt_pipe_is_image(piece->pipe))
-     && darktable.develop->late_scaling.enabled;
+     && piece->pipe->view.late_scaling;
 }
 
 static float _tiling_factor(const dt_iop_roi_t *const roi_in,

@@ -1002,8 +1002,7 @@ static int _circle_get_source_area(dt_iop_module_t *module,
     return 0;
 
   // and transform them with all distorted modules
-  if(!dt_dev_distort_transform_plus(darktable.develop, piece->pipe,
-                                    module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, points, num_points))
   {
     dt_free_align(points);
@@ -1037,7 +1036,7 @@ static int _circle_get_area(const dt_iop_module_t *const restrict module,
     return 0;
 
   // and transform them with all distorted modules
-  if(!dt_dev_distort_transform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, points, num_points))
   {
     dt_free_align(points);
@@ -1094,7 +1093,7 @@ static int _circle_get_mask(const dt_iop_module_t *const restrict module,
            "[masks %s] circle draw took %0.04f sec", form->name, dt_get_lap_time(&start2));
 
   // we back transform all this points
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL,
                                         points, (size_t)w * h))
   {
@@ -1226,7 +1225,7 @@ static int _circle_get_mask_roi(const dt_iop_module_t *const restrict module,
   }
 
   // we transform the outer circle from input image coordinates to current point in pixelpipe
-  if(!dt_dev_distort_transform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                     DT_DEV_TRANSFORM_DIR_BACK_INCL, circ,
                                     circpts))
   {
@@ -1302,7 +1301,7 @@ static int _circle_get_mask_roi(const dt_iop_module_t *const restrict module,
            "[masks %s] circle grid took %0.04f sec", form->name, dt_get_lap_time(&start2));
 
   // we back transform all these points to the input image coordinates
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe, module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL, points,
                                         (size_t)bbw * bbh))
   {

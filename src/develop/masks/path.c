@@ -1433,8 +1433,7 @@ static int _path_find_self_intersection(dt_masks_dynbuf_t *inter,
 
 /** get all points of the path and the border */
 /** this take care of gaps and self-intersection and iop distortions */
-static int _path_get_pts_border(dt_develop_t *dev,
-                                dt_masks_form_t *form,
+static int _path_get_pts_border(dt_masks_form_t *form,
                                 const int iop_order,
                                 const int transf_direction,
                                 dt_dev_pixelpipe_t *pipe,
@@ -1790,14 +1789,14 @@ static int _path_get_pts_border(dt_develop_t *dev,
   {
     // we transform with all distortion that happen *before* the module
     // so we have now the TARGET points in module input reference
-    if(dt_dev_distort_transform_plus(dev, pipe, iop_order,
+    if(dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                      DT_DEV_TRANSFORM_DIR_BACK_EXCL,
                                      *points, *points_count))
     {
       // now we move all the points by the shift
       // so we have now the SOURCE points in module input reference
       float pts[2] = { form->source[0] * wd, form->source[1] * ht };
-      if(!dt_dev_distort_transform_plus(dev, pipe, iop_order,
+      if(!dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_EXCL, pts, 1))
         goto fail;
 
@@ -1846,7 +1845,7 @@ static int _path_get_pts_border(dt_develop_t *dev,
 
       // we apply the rest of the distortions (those after the module)
       // so we have now the SOURCE points in final image reference
-      if(!dt_dev_distort_transform_plus(dev, pipe, iop_order,
+      if(!dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                         DT_DEV_TRANSFORM_DIR_FORW_INCL, *points,
                                         *points_count))
         goto fail;
@@ -1864,11 +1863,11 @@ static int _path_get_pts_border(dt_develop_t *dev,
     return 1;
   }
   // Note: the if(source) branch above always returns, so this is not really an else-if.
-  if(dt_dev_distort_transform_plus(dev, pipe, iop_order, transf_direction,
+  if(dt_dev_pixelpipe_transform(pipe, FALSE, iop_order, transf_direction,
                                         *points, *points_count))
   {
     if(!border
-       || dt_dev_distort_transform_plus(dev, pipe, iop_order,
+       || dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                         transf_direction, *border, *border_count))
     {
       dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
@@ -2096,9 +2095,12 @@ static int _path_get_points_border(dt_develop_t *dev,
 {
   if(source && !module) return 0;
   const int ioporder = (module) ? module->iop_order : 0;
-  return _path_get_pts_border(dev, form, ioporder,
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  const int result = _path_get_pts_border(form, ioporder,
                               DT_DEV_TRANSFORM_DIR_ALL, dev->preview_pipe, points,
                               points_count, border, border_count, source);
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+  return result;
 }
 
 static GList *_copy_points(const GList *points)
@@ -4960,7 +4962,7 @@ static int _get_area(const dt_iop_module_t *const module,
   float *points = NULL, *border = NULL;
   int points_count = 0, border_count = 0;
 
-  if(!_path_get_pts_border(module->dev, form, module->iop_order,
+  if(!_path_get_pts_border(form, piece->iop_order,
                            DT_DEV_TRANSFORM_DIR_BACK_INCL, piece->pipe,
                            &points, &points_count,
                            &border, &border_count, get_source))
@@ -5048,7 +5050,7 @@ static int _path_get_mask(const dt_iop_module_t *const module,
   // we get buffers for all points
   float *points = NULL, *border = NULL;
   int points_count, border_count;
-  if(!_path_get_pts_border(module->dev, form, module->iop_order,
+  if(!_path_get_pts_border(form, piece->iop_order,
                            DT_DEV_TRANSFORM_DIR_BACK_INCL, piece->pipe,
                            &points, &points_count,
                            &border, &border_count, FALSE))
@@ -5492,7 +5494,7 @@ static int _path_get_mask_roi(const dt_iop_module_t *const module,
   // we get buffers for all points
   float *points = NULL, *border = NULL;
   int points_count = 0, border_count = 0;
-  if(!_path_get_pts_border(module->dev, form, module->iop_order,
+  if(!_path_get_pts_border(form, piece->iop_order,
                            DT_DEV_TRANSFORM_DIR_BACK_INCL, piece->pipe,
                            &points, &points_count,
                            &border, &border_count, FALSE) || (points_count <= 2))

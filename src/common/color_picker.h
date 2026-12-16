@@ -40,7 +40,7 @@ void dt_color_picker_transform_box(dt_develop_t *dev,
                                    const float *in,
                                    float *out,
                                    gboolean scale);
-gboolean dt_color_picker_box(dt_iop_module_t *module,
+gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
                              const dt_iop_roi_t *roi,
                              const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,

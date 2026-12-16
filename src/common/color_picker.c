@@ -403,7 +403,7 @@ void dt_color_picker_transform_box(dt_develop_t *dev,
 }
 
 // calculate box in current module's coordinates for the color picker
-gboolean dt_color_picker_box(dt_iop_module_t *module,
+gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
                              const dt_iop_roi_t *roi,
                              const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,
@@ -413,9 +413,8 @@ gboolean dt_color_picker_box(dt_iop_module_t *module,
      && !sample->pick_output)
     return TRUE;
 
-  dt_develop_t *const dev = module->dev;
-  const float wd = dev->preview_pipe->iwidth;
-  const float ht = dev->preview_pipe->iheight;
+  const float wd = piece->pipe->iwidth;
+  const float ht = piece->pipe->iheight;
 
   const int width = roi->width;
   const int height = roi->height;
@@ -433,12 +432,12 @@ gboolean dt_color_picker_box(dt_iop_module_t *module,
     fbox[i + 1] = ht * sample->coordinates[isbox ? i + 1 : 1];
   }
 
-  const gboolean expanded = module->flags() & IOP_FLAGS_EXPAND_ROI_IN;
+  const gboolean expanded = piece->module->flags() & IOP_FLAGS_EXPAND_ROI_IN;
   const gboolean input = picker_source == PIXELPIPE_PICKER_INPUT;
-  dt_dev_distort_transform_plus(dev, dev->preview_pipe,
-                                module->iop_order - (expanded && input ? 1 : 0),
-                                input ? DT_DEV_TRANSFORM_DIR_BACK_INCL : DT_DEV_TRANSFORM_DIR_BACK_EXCL,
-                                fbox, 4);
+  dt_dev_pixelpipe_transform(piece->pipe, FALSE,
+                             piece->iop_order - (expanded && input ? 1 : 0),
+                             input ? DT_DEV_TRANSFORM_DIR_BACK_INCL : DT_DEV_TRANSFORM_DIR_BACK_EXCL,
+                             fbox, 4);
 
   _sort_coordinates(fbox);
   box[0] = 0.5f * (fbox[0] + fbox[2]) - roi->x;

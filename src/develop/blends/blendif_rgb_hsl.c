@@ -299,6 +299,7 @@ void dt_develop_blendif_rgb_hsl_make_mask(dt_dev_pixelpipe_iop_t *piece,
     float *const restrict temp_mask = dt_alloc_align_float(buffsize);
     if(!temp_mask)
     {
+      piece->process_failed = TRUE;
       return;
     }
 

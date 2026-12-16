@@ -351,6 +351,124 @@ static void _sensor_crop(void **state)
   assert_int_equal(pipe_data.image.p_width, original - 6);
 }
 
+static void _bound_image(void **state)
+{
+  dt_iop_module_t *const flip = dt_iop_get_module_by_op_priority(dev.iop, "flip", 0);
+  dt_iop_module_t *const ca = dt_iop_get_module_by_op_priority(dev.iop, "cacorrect", 0);
+  dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_iop_t *const rotation = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, flip);
+  dt_dev_pixelpipe_iop_t *const correction = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, ca);
+
+  // a later source change in the editor must not affect a bound image
+  pipe_data.image.orientation = ORIENTATION_ROTATE_CCW_90_DEG;
+  assert_true(dt_image_is_bayerRGB(&pipe_data.image));
+  dev.image_storage.orientation = ORIENTATION_NONE;
+  dev.image_storage.buf_dsc.filters = 9;
+  *(dt_image_orientation_t *)flip->get_p(flip->params, "orientation") = ORIENTATION_NULL;
+  rotation->enabled = correction->enabled = TRUE;
+  dt_iop_commit_params(flip, flip->params, flip->blend_params, &pipe_data, rotation);
+  dt_iop_commit_params(ca, ca->params, ca->blend_params, &pipe_data, correction);
+
+  const dt_iop_roi_t in = { .width = 24, .height = 32, .scale = 1.f };
+  dt_iop_roi_t out;
+  flip->modify_roi_out(flip, rotation, &out, &in);
+  assert_true(rotation->enabled);
+  assert_int_equal(out.width, in.height);
+  assert_int_equal(out.height, in.width);
+  assert_true(correction->enabled);
+
+  // both rotations have the same dimensions and the same autodetect parameter
+  for(GList *n = pipe_data.nodes; n; n = n->next)
+    ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = n->data == rotation;
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  const dt_hash_t key = rotation->plan.output;
+  pipe_data.image.orientation = ORIENTATION_ROTATE_CW_90_DEG;
+  dt_iop_commit_params(flip, flip->params, flip->blend_params, &pipe_data, rotation);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  assert_int_not_equal(rotation->plan.output, key);
+}
+
+static dt_hash_t _noise_key(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_module_t *const module = piece->module;
+  dt_iop_commit_params(module, module->params, module->blend_params, &pipe_data, piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  return piece->plan.output;
+}
+
+static void _noise_inputs(void **state)
+{
+  dt_iop_module_t *const noise = dt_iop_get_module_by_op_priority(dev.iop, "denoiseprofile", 0);
+  dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, noise);
+  for(GList *n = pipe_data.nodes; n; n = n->next)
+    ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = n->data == piece;
+  float *const a = noise->get_p(noise->params, "a");
+  a[0] = -1.f;
+  dt_image_t *const image = &pipe_data.image;
+  image->camera_maker[0] = '\0'; // select the embedded profile
+  image->has_dng_noise_profile = TRUE;
+  image->dng_noise_a[1] = .0002f;
+  image->dng_noise_b[1] = .0001f;
+  const dt_hash_t key = _noise_key(piece);
+  image->dng_noise_a[0] = .0004f;
+  assert_int_equal(_noise_key(piece), key);
+  image->dng_noise_a[1] = .0004f;
+  assert_int_not_equal(_noise_key(piece), key);
+  image->dng_noise_a[1] = .0002f;
+  image->dng_noise_b[1] = .0003f;
+  assert_int_not_equal(_noise_key(piece), key);
+  a[0] = .0001f;
+  const dt_hash_t manual = _noise_key(piece);
+  image->dng_noise_b[1] = .0001f;
+  assert_int_equal(_noise_key(piece), manual);
+}
+
+static void _legacy_acquire(void **state)
+{
+  dt_iop_module_t *const transfer = dt_iop_get_module_by_op_priority(dev.iop, "colortransfer", 0);
+  pipe_data.type = DT_DEV_PIXELPIPE_PREVIEW;
+  dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, transfer);
+  piece->enabled = TRUE;
+  int *const flag = transfer->get_p(transfer->params, "flag");
+  *flag = 0; // a saved acquire request from the retired UI
+  dt_iop_commit_params(transfer, transfer->params, transfer->blend_params, &pipe_data, piece);
+  const dt_iop_roi_t roi = { .width = 2, .height = 2, .scale = 1.f };
+  const float in[16] DT_ALIGNED_ARRAY = { 19.f, 2.f, 3.f, 1.f };
+  float out[16] DT_ALIGNED_ARRAY;
+  transfer->process(transfer, piece, in, out, &roi, &roi);
+  assert_false(piece->process_failed);
+  assert_memory_equal(out, in, sizeof(in));
+  assert_int_equal(*flag, 0);
+}
+
+static void _scaling_policy(void **state)
+{
+  dt_iop_module_t *const early = dt_iop_get_module_by_op_priority(dev.iop, "demosaicscale", 0);
+  dt_iop_module_t *const late = dt_iop_get_module_by_op_priority(dev.iop, "finalscale", 0);
+  pipe_data.type = DT_DEV_PIXELPIPE_FULL;
+  dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_iop_t *const before = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, early);
+  dt_dev_pixelpipe_iop_t *const after = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, late);
+  after->buf_in = (dt_iop_roi_t){ .width = 80, .height = 60, .scale = 1.f };
+  const dt_iop_roi_t out = { .x = 4, .y = 8, .width = 20, .height = 16, .scale = .5f };
+  for(int hq = 0; hq <= 1; hq++)
+  {
+    pipe_data.view.late_scaling = hq;
+    dev.late_scaling.enabled = !hq;
+    before->enabled = TRUE;
+    dt_iop_commit_params(early, early->params, early->blend_params, &pipe_data, before);
+    dt_iop_commit_params(late, late->params, late->blend_params, &pipe_data, after);
+    assert_int_equal(before->enabled, !hq);
+    assert_int_equal(after->enabled, hq);
+    dt_iop_roi_t in;
+    late->modify_roi_in(late, after, &out, &in);
+    assert_int_equal(in.width, hq ? 80 : 40);
+    assert_int_equal(in.height, hq ? 60 : 32);
+  }
+}
+
 static void _branch_from_defaults(void **state)
 {
   dt_iop_module_t *const raw = dt_iop_get_module_by_op_priority(dev.iop, "rawprepare", 0);
@@ -416,6 +534,10 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_auto_init, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_topology, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sensor_crop, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_bound_image, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_noise_inputs, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_legacy_acquire, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_scaling_policy, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_branch_from_defaults, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_headless, _setup, _teardown)
   };

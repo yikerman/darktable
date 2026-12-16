@@ -665,6 +665,11 @@ gchar *dt_history_item_get_name(const struct dt_iop_module_t *module);
 /*
  * distort functions
  */
+// the caller owns the bound pipe or holds history_mutex across the walk
+gboolean dt_dev_pixelpipe_transform(const struct dt_dev_pixelpipe_t *pipe, gboolean back,
+                                    int iop_order, dt_dev_transform_direction_t direction,
+                                    float *points, size_t points_count);
+
 /** apply all transforms to the specified points (in preview pipe space) */
 gboolean dt_dev_distort_transform
   (dt_develop_t *dev,
