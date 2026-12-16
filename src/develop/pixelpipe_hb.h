@@ -31,30 +31,6 @@ G_BEGIN_DECLS
 
 #define DT_PIPECACHE_MIN 2
 
-/** cached distorted mask at a geometric module's output boundary.
- *  used to avoid re-distorting masks from scratch when multiple
- *  downstream modules request the same mask type. */
-typedef struct dt_dev_distorted_mask_cache_t
-{
-  float *data;      // the cached distorted mask at this piece's output
-  size_t size;      // allocated size of data, accounted in pipe->mask_cache_size
-  dt_iop_roi_t roi; // the roi this mask corresponds to (piece->processed_roi_out)
-  dt_hash_t hash;     // hash of pipe/geometry state for invalidation
-  dt_hash_t src_hash; // hash of source data (e.g. threshold) for invalidation
-} dt_dev_distorted_mask_cache_t;
-
-/** make sure a mask cacheline can hold num_floats, reallocating as required,
- *  and account the memory in pipe->mask_cache_size. Returns FALSE if we can't
- *  or don't want to cache (low memory), having released any data it held.
- *  Every mask cacheline must be filled through this and released through
- *  dt_dev_pixelpipe_clear_mask_cache(), or its memory escapes the pipe's cache
- *  budget and the low-memory opt-out. */
-gboolean dt_dev_pixelpipe_prepare_mask_cache(struct dt_dev_pixelpipe_iop_t *piece,
-                                             dt_dev_distorted_mask_cache_t *c,
-                                             const size_t num_floats);
-void dt_dev_pixelpipe_clear_mask_cache(struct dt_dev_pixelpipe_t *pipe,
-                                       dt_dev_distorted_mask_cache_t *c);
-
 /** the pipe's snapshot of the refinements previewed as off. The set itself
  *  (dt_iop_gui_blend_data_t.masks_refine_bypassed) changes on the GTK thread,
  *  where the renderer must not read it, so dt_masks_refine_bypass_commit()
@@ -109,7 +85,7 @@ typedef struct dt_dev_blend_view_t
 
 typedef struct dt_dev_pixelpipe_plan_t
 {
-  struct dt_dev_pixelpipe_iop_t *previous;
+  struct dt_dev_pixelpipe_iop_t *previous, *next;
   gboolean active;
   dt_dev_blend_view_t blend_view;
   int display;
@@ -119,7 +95,6 @@ typedef struct dt_dev_pixelpipe_plan_t
   gboolean picker, preview_histogram, readout;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
-  dt_hash_t geometry; // distortion chain through this output
   void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
                        const float *, float *, const dt_iop_roi_t *, const dt_iop_roi_t *);
   dt_iop_colorspace_type_t input_cst, blend_cst;
@@ -197,13 +172,6 @@ typedef struct dt_dev_pixelpipe_iop_t
   size_t raster_bytes;
 
   const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
-  dt_dev_distorted_mask_cache_t raster_mask_cache;
-  // the output of dt_masks_group_render_roi, before the whole-mask refinement
-  // and inversion (key: see _render_drawn_mask_cached in blend.c). src_hash is
-  // pipe->scharr.hash, for element details thresholds. Not filled when the
-  // group's parametric members or feathering read the module's pixels
-  dt_dev_distorted_mask_cache_t drawn_mask_cache;
-
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
@@ -321,9 +289,6 @@ typedef struct dt_dev_pixelpipe_t
   // dimensions of processed buffer
   int processed_width, processed_height;
 
-  // current image descriptor for the legacy callbacks
-  dt_iop_buffer_dsc_t dsc;
-
   // white balance of this render, committed by temperature
   dt_dev_wb_t wb;
 
@@ -385,6 +350,7 @@ typedef struct dt_dev_pixelpipe_t
   struct dt_dev_measurements_t *measurements; // latest request from GTK
   struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;
+  dt_iop_buffer_dsc_t backbuf_dsc;
   int backbuf_width, backbuf_height;
   dt_hash_t backbuf_hash;
   dt_pthread_mutex_t mutex, backbuf_mutex, busy_mutex;
@@ -445,7 +411,7 @@ typedef struct dt_dev_pixelpipe_t
   // reusable ping-pong buffers for mask distortion walks
   float *mask_distort_buf[2];
   size_t mask_distort_buf_size[2];
-  // source planes and all per-piece mask caches
+  // bytes held by raster producers
   size_t mask_cache_size;
   gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
@@ -664,9 +630,6 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
-dt_hash_t dt_dev_pixelpipe_raster_hash(const dt_dev_pixelpipe_iop_t *source,
-                                       const dt_dev_pixelpipe_iop_t *target, dt_mask_id_t id);
-
 // borrowed until the next mask lookup on this pipe
 const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                      dt_dev_pixelpipe_iop_t *target);
@@ -700,8 +663,7 @@ void dt_print_pipe_ext(const char *title,
   __attribute__((format(printf, 7, 8)));
 
 // borrowed until the next mask lookup, like a raster plane
-const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece,
-                                        const float *src, dt_hash_t key);
+const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);
 
 dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,

@@ -248,6 +248,35 @@ static void _flexi(void **state)
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
 }
 
+static void _drawn_crop(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_masks_form_t *const circle = dt_masks_create(DT_MASKS_CIRCLE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .25f, .5f }, .radius = .25f, .border = .05f };
+  circle->points = g_list_append(NULL, point);
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  dev.forms = g_list_append(dev.forms, circle);
+  dev.forms = g_list_append(dev.forms, group);
+  group->points = g_list_append(NULL, dt_masks_marker_new(dev.forms, group, 0));
+  dt_masks_group_add_form(group, circle)->opacity = 1.f;
+
+  // the circle covers the center of the left crop and lies outside the right crop
+  const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
+  _commit(pipe, .5f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  const float warm = dt_frame_pixels(pipe->frame)[center];
+
+  pipe->changed |= DT_DEV_PIPE_REMOVE;
+  _commit(pipe, .5f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
+  assert_float_equal(warm, dt_frame_pixels(pipe->frame)[center], 1e-6f);
+}
+
 static void _pan(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -602,6 +631,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_isolated_commit),
     cmocka_unit_test(_classic),
     cmocka_unit_test(_flexi),
+    cmocka_unit_test(_drawn_crop),
     cmocka_unit_test(_pan),
     cmocka_unit_test(_cancel),
     cmocka_unit_test(_eviction),

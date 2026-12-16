@@ -241,16 +241,6 @@ static int _output_slot(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *
   return k == cache->lastline ? _next_slot(cache) : k;
 }
 
-#ifdef HAVE_OPENCL
-static gboolean _retain_on_host(const dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
-                                const void *input)
-{
-  if(!piece || !piece->reuse.slot || pipe->nocache || pipe->mask_display) return FALSE;
-  const dt_dev_pixelpipe_cacheline_t *const line = &pipe->cache.lines[piece->reuse.slot];
-  return line->data == input && line->hash != DT_INVALID_HASH;
-}
-#endif
-
 static gboolean _resize(dt_dev_pixelpipe_cache_t *cache, dt_dev_pixelpipe_cacheline_t *line,
                         const size_t size)
 {
@@ -358,8 +348,8 @@ miss:
   return FALSE;
 }
 
-gboolean dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_hash_t hash, const size_t size, void **data)
+void *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                                  const dt_hash_t hash, const size_t size, dt_iop_buffer_dsc_t *format)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   cache->tests++;
@@ -370,17 +360,16 @@ gboolean dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_dev_pixe
   {
     if(!piece || !piece->reuse.grid || hash == DT_INVALID_HASH || pipe->nocache
        || pipe->mask_display || cache->entries <= DT_PIPECACHE_MIN)
-      return FALSE;
+      return NULL;
 
-    if(!_cover(cache, piece, size)) return FALSE;
+    if(!_cover(cache, piece, size)) return NULL;
     dt_print_pipe(DT_DEBUG_PIPE, "covered region", pipe, piece->module, DT_DEVICE_NONE,
                   NULL, &piece->processed_roi_out);
   }
 
   cache->hits++;
-  *data = cache->lines[cache->lastline].data;
-  pipe->dsc = cache->lines[cache->lastline].dsc;
-  return TRUE;
+  *format = cache->lines[cache->lastline].dsc;
+  return cache->lines[cache->lastline].data;
 }
 
 dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
@@ -392,7 +381,6 @@ dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
   cache->lastline = index;
   dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[index];
   if(!_resize(cache, line, size)) return NULL;
-  line->dsc = pipe->dsc;
   *data = line->data;
   line->hash = pipe->mask_display || pipe->nocache ? DT_INVALID_HASH : hash;
   line->grid = piece ? piece->reuse.grid : DT_INVALID_HASH;
@@ -428,7 +416,8 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
     dt_dev_pixelpipe_iop_t *const piece = n->data;
     if(piece->iop_order >= order)
     {
-      piece->histogram_hash = piece->analysis_hash = DT_INVALID_HASH;
+      piece->histogram_hash = piece->analysis_hash = piece->raster_hash = DT_INVALID_HASH;
+      if(piece == pipe->detail_source) pipe->scharr.hash = DT_INVALID_HASH;
       g_clear_pointer(&piece->readout, dt_dev_readout_free);
     }
   }

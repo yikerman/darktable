@@ -56,10 +56,10 @@ void dt_dev_pixelpipe_cache_begin(struct dt_dev_pixelpipe_t *pipe);
 /** seal the new cache lines only after processing and device synchronization */
 void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
 
-/** restore pixels and pipe descriptor together, stitching compatible regions when possible */
-gboolean dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe,
-                                     const struct dt_dev_pixelpipe_iop_t *piece,
-                                     dt_hash_t hash, size_t size, void **data);
+/** borrow pixels and their format, stitching compatible regions when possible */
+void *dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe,
+                                  const struct dt_dev_pixelpipe_iop_t *piece,
+                                  dt_hash_t hash, size_t size, struct dt_iop_buffer_dsc_t *format);
 
 /** return the descriptor of a pending write, or NULL on allocation failure */
 struct dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(

@@ -257,11 +257,9 @@ static inline float _detail_mask_threshold(const float level,
 static gboolean _apply_detail_mask(dt_dev_pixelpipe_iop_t *piece,
                                     const dt_iop_roi_t *roi,
                                     const float *detail,
-                                    const float level,
                                     float *mask)
 {
-  const dt_hash_t hash = dt_hash(piece->pipe->scharr.hash, &level, sizeof(level));
-  const float *const warped = dt_dev_distort_detail_mask(piece, detail, hash);
+  const float *const warped = dt_dev_distort_detail_mask(piece, detail);
   if(!warped) return FALSE;
 
   const size_t count = (size_t)roi->width * roi->height;
@@ -282,7 +280,7 @@ static void _refine_with_detail_mask(dt_dev_pixelpipe_iop_t *piece,
   const gboolean detail = level > 0.f;
   const float threshold = _detail_mask_threshold(level, detail);
   float *const lum = dt_masks_calc_detail_mask(piece, threshold, detail);
-  if(!lum || !_apply_detail_mask(piece, roi, lum, level, mask))
+  if(!lum || !_apply_detail_mask(piece, roi, lum, mask))
   {
     piece->process_failed = TRUE;
     dt_control_log(_("detail mask blending error"));
@@ -438,16 +436,6 @@ static gboolean _needs_guide(const dt_masks_point_group_t *pt,
          && piece->colors >= 3;
 }
 
-// ... and a parametric form evaluates blendif against the pixels
-static gboolean _reads_pixels(const dt_masks_point_group_t *pt,
-                              const dt_masks_form_t *form,
-                              const dt_masks_form_t *owner,
-                              void *data)
-{
-  return _needs_guide(pt, form, owner, data)
-         || (form && (form->type & DT_MASKS_PARAMETRIC));
-}
-
 static gboolean _is_parametric(const dt_masks_point_group_t *pt,
                                const dt_masks_form_t *form,
                                const dt_masks_form_t *owner,
@@ -455,52 +443,6 @@ static gboolean _is_parametric(const dt_masks_point_group_t *pt,
 {
   return form && (form->type & DT_MASKS_PARAMETRIC);
 }
-
-// does rendering this group read the module's input and output images? A
-// parametric member evaluates its channels against them, and the guided-filter
-// feathering of a member or group uses them as guide
-static gboolean _group_reads_pixels(const dt_masks_form_t *const form,
-                                    const dt_dev_pixelpipe_iop_t *const piece)
-{
-  return dt_masks_group_walk(piece->pipe->forms, form, _reads_pixels, (void *)piece);
-}
-
-typedef struct _raster_sources_hash_t
-{
-  dt_hash_t hash;
-  dt_dev_pixelpipe_iop_t *piece;
-} _raster_sources_hash_t;
-
-static gboolean _raster_source_hash(const dt_masks_point_group_t *pt,
-                                    const dt_masks_form_t *form,
-                                    const dt_masks_form_t *owner,
-                                    void *data)
-{
-  _raster_sources_hash_t *const h = data;
-  if(!form || !(form->type & DT_MASKS_RASTER) || !form->points) return FALSE;
-  const dt_masks_point_raster_t *const p = form->points->data;
-  // a missing source hashes as such, so its (dis)appearance moves the key
-  const dt_dev_pixelpipe_iop_t *const src =
-    dt_dev_pixelpipe_raster_source(h->piece, p->source, p->instance);
-  const dt_hash_t source_hash = src
-    ? dt_dev_pixelpipe_raster_hash(src, h->piece, p->id)
-    : DT_INVALID_HASH;
-  h->hash = dt_hash(h->hash, &source_hash, sizeof(source_hash));
-  return FALSE;
-}
-
-// what the raster members of a group read: each source's mask as the pipe made
-// it, so the pipe's hash up to that source. The group's own hash only holds
-// the reference, and would not change when the source's mask does
-static dt_hash_t _group_raster_sources_hash(const dt_hash_t hash,
-                                            const dt_masks_form_t *const form,
-                                            dt_dev_pixelpipe_iop_t *const piece)
-{
-  _raster_sources_hash_t h = { hash, piece };
-  dt_masks_group_walk(piece->pipe->forms, form, _raster_source_hash, &h);
-  return h.hash;
-}
-
 
 /* May the blend render `mask_id`'s group as this module's blend mask?
 
@@ -804,112 +746,6 @@ static const char *_develop_blend_colorspace_to_str(const dt_develop_blend_color
   }
 }
 
-// Rasterize the module's drawn mask group into `mask`, reusing a previously
-// rasterized result when nothing it depends on changed. This spares the (often
-// expensive) group rasterization when the module reprocesses with an unchanged
-// mask -- e.g. while the mask overlay is shown (pipe cache disabled downstream
-// of focus) or when a non-mask slider on a masked module moves.
-//
-// Only safe when the group reads no pixels: guided-filter feathering and
-// parametric-as-form members depend on the module in/out pixels, which have no
-// cheap stable hash here. Per-shape details refinement depends on the scharr
-// buffer, tracked via src_hash. Global post-ops, invert and global opacity are
-// applied by the callers *after* this point, so they need not be in the key.
-//
-// Shared by the CPU and OpenCL blend paths: a group that reads no pixels
-// renders on the host in both, so a cached buffer is valid for either, and
-// going through one function is what keeps the two from drifting apart. The
-// caller must have set the piece's blend_refine_* context already.
-// *pixels_missing as for dt_masks_group_render_roi
-static gboolean _render_drawn_mask_cached(dt_iop_module_t *self,
-                                          dt_dev_pixelpipe_iop_t *piece,
-                                          dt_masks_form_t *form,
-                                          const dt_iop_roi_t *const roi_in,
-                                          const dt_iop_roi_t *const roi_out,
-                                          const int devid,
-                                          float *const mask,
-                                          gboolean *pixels_missing)
-{
-  *pixels_missing = FALSE;
-  const dt_develop_blend_params_t *const d = piece->blendop_data;
-  const int owidth = roi_out->width;
-  const int oheight = roi_out->height;
-
-  dt_dev_distorted_mask_cache_t *const mc = &piece->drawn_mask_cache;
-  const gboolean cacheable = !piece->pipe->nocache && !_group_reads_pixels(form, piece);
-  const dt_hash_t msrc = piece->pipe->scharr.hash;
-  dt_hash_t mkey = DT_INVALID_HASH;
-  if(cacheable)
-  {
-    // hash against the pipe's own form list, not darktable.develop's. The
-    // rendered mask is built from piece->pipe->forms (see the lookup above), so
-    // that is what the key has to describe. Resolving members through the
-    // global instead is silently lossy wherever the two differ -- a headless
-    // run (no develop at all), a second-window pinned dev, an export of an
-    // image other than the one open in the darkroom: an unresolvable member
-    // contributes NOTHING to the hash, which then collapses to the group's own
-    // type/formid/version/source and stops changing when the mask does.
-    mkey = dt_masks_group_hash_ext(DT_INITHASH, form, piece->pipe->forms);
-    const dt_hash_t bph = dt_masks_refine_bypass_hash(&piece->refine_bypass);
-    mkey = dt_hash(mkey, &bph, sizeof(dt_hash_t));
-    mkey = dt_hash(mkey, roi_out, sizeof(dt_iop_roi_t));
-    // mask_mode picks the fold, flexi or classic, for the same form: a cache
-    // key must cover everything the result depends on
-    mkey = dt_hash(mkey, &d->mask_mode, sizeof(d->mask_mode));
-    mkey = _group_raster_sources_hash(mkey, form, piece);
-    // the hash covers the forms, not whether each one rendered: it need not,
-    // as a group with a member that did not render fails whole and is not
-    // stored below (_group_get_mask_roi)
-  }
-
-  if(cacheable && mc->data && mkey != DT_INVALID_HASH
-     && mc->hash == mkey && mc->src_hash == msrc
-     && mc->roi.width == owidth && mc->roi.height == oheight)
-  {
-    memcpy(mask, mc->data, sizeof(float) * (size_t)owidth * oheight);
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "drawn mask cache hit",
-                  piece->pipe, self, devid, roi_in, roi_out);
-    return TRUE;
-  }
-
-  // a miss names its reason: a hit alone cannot tell a mask that is not
-  // cacheable from one whose key keeps changing
-  const char *why = !cacheable                       ? "reads pixels"
-                    : !mc->data                      ? "empty"
-                    : mc->hash != mkey               ? "mask changed"
-                    : mc->src_hash != msrc           ? "details source changed"
-                                                     : "size changed";
-  const double start = dt_get_debug_wtime();
-  const gboolean form_ok =
-    dt_masks_group_render_roi(self, piece, form, roi_out, mask, pixels_missing);
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "drawn mask cache miss",
-                piece->pipe, self, devid, roi_in, roi_out, "%s, rendered in %.3fs", why,
-                dt_get_debug_wtime() - start);
-  if(cacheable && form_ok && !piece->process_failed)
-  {
-    // through the pipe's own allocator, so this buffer is counted in
-    // pipe->mask_cache_size and honours the low-memory opt-out the detail and
-    // raster caches already obey: it survives synch_all, so unlike them it is
-    // held for as long as the mask is unchanged
-    if(dt_dev_pixelpipe_prepare_mask_cache(piece, mc, (size_t)owidth * oheight))
-    {
-      memcpy(mc->data, mask, sizeof(float) * (size_t)owidth * oheight);
-      mc->roi = *roi_out;
-      mc->hash = mkey;
-      mc->src_hash = msrc;
-    }
-    else
-      mc->hash = DT_INVALID_HASH;
-  }
-  else if(mc->data)
-  {
-    // the group needs the images now: drop the entry cached without them
-    dt_dev_pixelpipe_clear_mask_cache(piece->pipe, mc);
-  }
-
-  return form_ok;
-}
-
 static void _publish_mask_display(dt_dev_pixelpipe_iop_t *piece, const gboolean uniform_fallback)
 {
   const dt_dev_blend_view_t *const view = &piece->plan.blend_view;
@@ -958,8 +794,8 @@ static _drawn_mask_t _drawn_mask(dt_iop_module_t *self,
   _drawn_mask_t result = { .fill = -1.f };
   if(form && (form->points || !flexi))
   {
-    gboolean pixels_missing;
-    ok = _render_drawn_mask_cached(self, piece, form, roi_in, roi_out, devid, mask, &pixels_missing);
+    gboolean pixels_missing = FALSE;
+    ok = dt_masks_group_render_roi(self, piece, form, roi_out, mask, &pixels_missing);
     if(piece->process_failed) return result;
     if(!ok && (pixels_missing || !flexi))
     {
@@ -1182,7 +1018,7 @@ static int _refine_with_detail_mask_cl(dt_iop_module_t *self,
   err = dt_opencl_read_buffer_from_device(devid, lum, out, 0, sizeof(float) * iwidth * iheight, TRUE);
   if(err != CL_SUCCESS) goto error;
 
-  if(!_apply_detail_mask(piece, roi_out, lum, level, mask)) err = DT_OPENCL_PROCESS_CL;
+  if(!_apply_detail_mask(piece, roi_out, lum, mask)) err = DT_OPENCL_PROCESS_CL;
 
 error:
   if(err != CL_SUCCESS)

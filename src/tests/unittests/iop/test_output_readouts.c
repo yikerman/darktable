@@ -120,7 +120,7 @@ static void _pq_saturation(void **state)
     commit_params(&module, NULL, &pipe, &piece);
     assert_true(piece.enabled);
     dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_BLACKWHITE;
-    piece.resolve(&piece, &pipe.dsc);
+    piece.resolve(&piece, &piece.dsc_in);
     process(&module, &piece, pixels, out, &roi, &roi);
     assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
     assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][0],
@@ -137,7 +137,7 @@ static void _pq_saturation(void **state)
   dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_REDBLUE;
   commit_params(&module, NULL, &pipe, &piece);
   dev.overexposed.upper = 5.f;
-  piece.resolve(&piece, &pipe.dsc);
+  piece.resolve(&piece, &piece.dsc_in);
   process(&module, &piece, pixels, out, &roi, &roi);
   assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
   assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][1],

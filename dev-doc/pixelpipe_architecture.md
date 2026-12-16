@@ -65,10 +65,11 @@ Key members:
     then resolves its additional inputs and declares its output format.
 5.  **Execute.** `_prepare_reuse()` checks for missing measurements and masks.
     `_execute()` finds the latest usable result, then evaluates the remaining
-    steps in processing order. Each step receives the actual pixels and
-    descriptor of its predecessor.
+    steps in processing order. Each image carries its descriptor and
+    the available host and device storage.
 6.  **Publish.** A frame becomes visible with its readouts after the
-    completion check. A device retry repeats execution with the same plan.
+    completion check. `backbuf_dsc` describes the accepted output. A
+    device retry repeats execution with the same plan.
 
 ### Input color profile output
 
@@ -89,9 +90,9 @@ Lab modules downstream continue to use the pipeline's normal conversions.
 
 A render attempt starts after synchronization, export filters and output
 resolution. Under `busy_mutex`, `_plan_request()` walks the pieces in
-processing order. Each active piece points back to the previous active piece
-of **this pipe**. The renderer follows those links backwards to request input
-regions before looking up any pixels. This keeps the coordinate mapping
+processing order. Each active piece links to its neighbors in this pipe.
+The renderer follows those links backwards to request input regions
+before looking up any pixels. This keeps the coordinate mapping
 for [raster consumers](computation.md#raster-dependencies) current even
 when the image comes from the cache.
 

@@ -23,6 +23,7 @@
 
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
+#include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
@@ -91,9 +92,17 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     lib.proxy.colorpicker.live_samples->data = &replacement;
 }
 
+#ifdef HAVE_OPENCL
+static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                       cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  runs++;
+  return self->so->process_cl(self, piece, input, output, in, out);
+}
+#endif
+
 static int _setup(void **state)
 {
-  if(dt_test_catalog_setup(state)) return -1;
   saved_dev = darktable.develop;
   saved_lib = darktable.lib;
   dt_dev_init(&dev, TRUE);
@@ -103,6 +112,9 @@ static int _setup(void **state)
   exposure->enabled = TRUE;
   exposure->expanded = TRUE;
   exposure->process = _process;
+#ifdef HAVE_OPENCL
+  exposure->process_cl = _process_cl;
+#endif
   dev.iop = g_list_append(NULL, exposure);
   dt_iop_module_t *const display = calloc(1, sizeof(*display));
   assert_false(dt_iop_load_module_by_so(display, dt_iop_get_module_so("gamma"), &dev));
@@ -137,7 +149,7 @@ static int _teardown(void **state)
   darktable.lib = saved_lib;
   darktable.develop = saved_dev;
   dt_dev_cleanup(&dev);
-  return dt_test_catalog_teardown(state);
+  return 0;
 }
 
 static void _render(dt_dev_pixelpipe_t *pipe, const gboolean cancel)
@@ -719,10 +731,47 @@ static void _uncached_preview(void **state)
   assert_memory_equal(bins, exposure->histogram, sizeof(bins));
 }
 
+static void _denoised_picker(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _arm_picker();
+  sample.size = DT_LIB_COLORPICKER_SIZE_POINT;
+  sample.denoise = TRUE;
+  sample.pick_output = TRUE;
+  memset(pixels, 0, sizeof(pixels));
+  pixels[4 * (4 * 8 + 4)] = 1.f;
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params,
+                       pipe, pipe->nodes->data);
+
+  // a single selected pixel still needs the neighbors of the B-spline filter
+  const float expected = (6.f / 16.f) * (6.f / 16.f);
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
+  assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
+#ifdef HAVE_OPENCL
+  if(dt_opencl_running())
+  {
+    assert_true(pipe->plan_device >= 0);
+    struct dt_color_picker_cl_global_t *const picker_cl = darktable.opencl->color_picker;
+    darktable.opencl->color_picker = NULL;
+    dt_dev_pixelpipe_cache_flush(pipe);
+    _render(pipe, FALSE);
+    darktable.opencl->color_picker = picker_cl;
+    dt_dev_pixelpipe_apply_observations(&dev);
+    assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
+    assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
+  }
+#endif
+  sample.denoise = FALSE;
+}
+
 static void _warm_picker(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   _arm_picker();
+  sample.denoise = FALSE;
   sample.size = DT_LIB_COLORPICKER_SIZE_POINT;
   sample.pick_output = TRUE;
   lib.proxy.colorpicker.restrict_histogram = FALSE;
@@ -784,8 +833,11 @@ static void _cached_input(void **state)
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, second);
   dev.gui_attached = TRUE;
   lib.proxy.colorpicker.picker_proxy = NULL;
+  // only an explicitly retained input crosses back from a device chain
+  pipe->edit = second;
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
+  assert_true(first->reuse.slot > 0);
 
   // ask for a histogram and input sample after the image was cached
   const int before = runs;
@@ -823,6 +875,8 @@ static void _cached_input(void **state)
 
 int main(int argc, char *argv[])
 {
+  const gboolean gpu = argc > 1 && !strcmp(argv[1], "--opencl");
+  if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
@@ -838,11 +892,17 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_requests),
     cmocka_unit_test(_samples),
     cmocka_unit_test(_restriction),
-    cmocka_unit_test(_uncached_preview),
+    cmocka_unit_test(_uncached_preview)
+  };
+  const struct CMUnitTest pickers[] = {
+    cmocka_unit_test(_denoised_picker),
     cmocka_unit_test(_warm_picker),
     cmocka_unit_test(_cached_input)
   };
-  return cmocka_run_group_tests(tests, _setup, _teardown);
+  int rc = gpu ? 0 : cmocka_run_group_tests(tests, _setup, _teardown);
+  if(!rc) rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(pickers, _setup, _teardown);
+  dt_test_catalog_teardown(NULL);
+  return rc;
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

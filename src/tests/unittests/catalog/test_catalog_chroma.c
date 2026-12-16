@@ -126,7 +126,7 @@ static void _white_balance(void **state)
     assert_false(piece.process_failed);
     assert_memory_equal(output, expected, sizeof(expected));
     assert_memory_equal(piece.plan.format.processed_maximum, expected, sizeof(expected));
-    assert_false(pipe.dsc.temperature.enabled);
+    assert_false(piece.dsc_in.temperature.enabled);
   }
 }
 

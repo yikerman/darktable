@@ -177,22 +177,22 @@ static void _undo(void **state)
   dt_dev_pixelpipe_cache_flush(pipe);
   _commit(pipe, 1.f, FALSE);
   _render(pipe, 0, 0, 32, 16, 1.f);
-  const float maximum = pipe->dsc.processed_maximum[0];
-  const float measured = pipe->dsc.processed_maximum[1];
+  const float maximum = pipe->backbuf_dsc.processed_maximum[0];
+  const float measured = pipe->backbuf_dsc.processed_maximum[1];
   assert_true(measured > maximum);
   _commit(pipe, 2.f, FALSE);
   _render(pipe, 0, 0, 32, 16, 1.f);
-  assert_true(pipe->dsc.processed_maximum[0] > maximum);
+  assert_true(pipe->backbuf_dsc.processed_maximum[0] > maximum);
 
   _commit(pipe, 1.f, FALSE);
   const int before = runs;
   _render(pipe, 8, 4, 16, 8, 1.f);
   assert_int_equal(runs, before);
-  assert_float_equal(pipe->dsc.processed_maximum[0], maximum, 0.f);
-  assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
+  assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
+  assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], measured, 0.f);
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_int_equal(runs, before);
-  assert_float_equal(pipe->dsc.processed_maximum[1], measured, 0.f);
+  assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], measured, 0.f);
 }
 
 static void _blend_descriptor(void **state)
@@ -205,7 +205,7 @@ static void _blend_descriptor(void **state)
   const int before = runs;
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_int_equal(runs, before + 1);
-  const float maximum = pipe->dsc.processed_maximum[1];
+  const float maximum = pipe->backbuf_dsc.processed_maximum[1];
 
   // only the blend changes. The unblended result includes its descriptor
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -214,7 +214,7 @@ static void _blend_descriptor(void **state)
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, piece);
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_int_equal(runs, before + 1);
-  assert_float_equal(pipe->dsc.processed_maximum[1], maximum, 0.f);
+  assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], maximum, 0.f);
   pipe->requested_view.focus = NULL;
   dt_dev_pixelpipe_change(pipe, &dev);
   assert_null(pipe->bcache_data);
@@ -291,8 +291,8 @@ static void _source_format(void **state)
   dev.image_storage.buf_dsc.temperature.coeffs[0] = 2.f;
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
   _render(pipe, 0, 0, 32, 16, 1.f);
-  assert_true(pipe->dsc.temperature.enabled);
-  assert_float_equal(pipe->dsc.temperature.coeffs[0], 2.f, 0.f);
+  assert_true(pipe->backbuf_dsc.temperature.enabled);
+  assert_float_equal(pipe->backbuf_dsc.temperature.coeffs[0], 2.f, 0.f);
 }
 
 static void _accepted_result(void **state)
@@ -317,6 +317,7 @@ static void _accepted_result(void **state)
 
   // the next operation emits a value, then its frame is superseded
   const uint32_t frame = dt_frame_id(pipe->frame);
+  const dt_iop_buffer_dsc_t format = pipe->backbuf_dsc;
   interrupt = TRUE;
   _commit(pipe, 2.f, FALSE);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
@@ -325,6 +326,7 @@ static void _accepted_result(void **state)
   interrupt = FALSE;
   assert_true(aborted);
   assert_int_equal(dt_frame_id(pipe->frame), frame);
+  assert_memory_equal(&pipe->backbuf_dsc, &format, sizeof(format));
   assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
 
   _render(pipe, 0, 0, 32, 16, 1.f);

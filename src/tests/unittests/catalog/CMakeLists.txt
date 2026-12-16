@@ -38,7 +38,7 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
                     satcurvergb colorequal retouch)
   if(USE_OPENCL)
     foreach(suite IN ITEMS test_catalog_conversion test_catalog_regions test_catalog_analysis test_catalog_delivery
-                           test_catalog_overlay)
+                           test_catalog_overlay test_catalog_preview)
       add_test(NAME ${suite}_opencl COMMAND ${suite} --opencl)
       set_tests_properties(${suite}_opencl PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()

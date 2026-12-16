@@ -66,7 +66,7 @@ static int _fail_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                  cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
 {
   attempts++;
-  piece->pipe->dsc.processed_maximum[0] = 42.f;
+  piece->process_failed = TRUE;
   return DT_OPENCL_PROCESS_CL;
 }
 
@@ -134,6 +134,50 @@ static void _source(void **state)
   memcpy(reference, pipe->backbuf, sizeof(reference));
   _run(pipe, FALSE, FALSE);
   assert_memory_equal(reference, pipe->backbuf, sizeof(reference));
+}
+
+static void _source_windows(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const second = pipe->nodes->next->data;
+  first->enabled = second->enabled = FALSE;
+  memcpy(input, original, sizeof(input));
+  // a crop extending past the top left keeps the origin of the requested window
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  const float *const frame = pipe->backbuf;
+  for(int y = 0; y < 3; y++)
+    for(int x = 0; x < 3; x++)
+      for_four_channels(c)
+        assert_float_equal(frame[4*(3*y+x)+c], x && y ? input[4*(8*(y-1)+x-1)+c] : 0.f, 0.f);
+
+  // scaling a window must sample the same grid as the complete image
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 5, 5, .65f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  memcpy(reference, pipe->backbuf, 5 * 5 * 4 * sizeof(float));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 2, 1, 3, 2, .65f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  for(int y = 0; y < 2; y++)
+    assert_memory_equal((const float *)pipe->backbuf + 4 * 3 * y,
+                        reference + 4 * (5 * (y + 1) + 2), 4 * 3 * sizeof(float));
+
+  first->enabled = TRUE;
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, first);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 1, 1, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_float_equal(((const float *)pipe->backbuf)[0], input[4*(8*2+3)], 1e-6f);
+
+  for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = .25f;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 0));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 4, .5f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_float_equal(((const float *)pipe->backbuf)[0], .25f, 1e-5f);
+  // scaled input and operation can share the device. Only the sink needs a host slot
+  assert_int_equal(pipe->cache.allmem, (gpu ? 1 : 2) * 4 * 4 * 4 * sizeof(float));
+  second->enabled = TRUE;
 }
 
 static void _near_black(void **state)
@@ -218,7 +262,7 @@ static void _retry(void **state)
   memcpy(input, original, sizeof(input));
   _run(pipe, TRUE, FALSE);
   memcpy(reference, pipe->backbuf, sizeof(reference));
-  const float maximum = pipe->dsc.processed_maximum[0];
+  const float maximum = pipe->backbuf_dsc.processed_maximum[0];
 #ifdef HAVE_OPENCL
   if(gpu)
   {
@@ -227,7 +271,7 @@ static void _retry(void **state)
     levels->process_cl = NULL;
     _run(pipe, TRUE, TRUE);
     assert_int_equal(attempts, 1);
-    assert_float_equal(pipe->dsc.processed_maximum[0], maximum, 0.f);
+    assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
     assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
     exposure->process_cl = convert;
     levels->process_cl = _fail_device;
@@ -235,7 +279,7 @@ static void _retry(void **state)
 #endif
   _run(pipe, TRUE, gpu);
   assert_int_equal(attempts, gpu ? 2 : 0);
-  assert_float_equal(pipe->dsc.processed_maximum[0], maximum, 0.f);
+  assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
   assert_memory_equal(input, original, sizeof(input));
   assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
 }
@@ -355,6 +399,7 @@ int main(int argc, char *argv[])
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_source),
+    cmocka_unit_test(_source_windows),
     cmocka_unit_test(_near_black),
     cmocka_unit_test(_constant),
     cmocka_unit_test(_whole_levels),

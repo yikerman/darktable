@@ -754,6 +754,7 @@ static const char *_attach_raster_source(replay_t *r,
   r->source_piece.plan.active = TRUE;
   r->source_piece.blendop_data = r->source_module.blend_params;
   r->piece.plan.previous = &r->source_piece;
+  r->source_piece.plan.next = &r->piece;
   r->source_piece.colors = 4;
   r->source_piece.iscale = 1.0f;
   r->source_piece.processed_roi_in = r->roi;
@@ -806,13 +807,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
 
   r->dev.forms = forms;
 
-  /* darktable.develop must be this dev while the replay renders:
-     dt_masks_group_hash() resolves members through it, and hashes a member's
-     state, opacity and refinement only when it finds the member's form.
-     Headless it is NULL, so the hash would not follow the mask, blend.c's
-     drawn-mask cache would serve the first render's mask to every later one,
-     and a check comparing two renders would pass on nothing. Restored on
-     cleanup */
+  // shape editing callbacks resolve the active forms through darktable.develop
   r->saved_develop = darktable.develop;
   darktable.develop = &r->dev;
 

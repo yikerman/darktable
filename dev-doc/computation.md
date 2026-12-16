@@ -136,11 +136,13 @@ producer result and grid. A different edit can have the same dimensions.
 
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.
-Each distortion adds its operation prefix and input and output regions.
-A flexi group's cache uses the same source and geometry key as a classic
-blend. Consumers borrow coverage until the next lookup. The export
-adapter copies transformed masks so a subsequent lookup cannot overwrite
-an earlier OpenEXR channel.
+Classic and flexi blends transform a plane through the active chain
+using two alternating scratch buffers. They render drawn shapes against
+the current mapping. Moving a crop can leave the form and destination
+rectangle unchanged while moving the shape in that rectangle.
+Consumers borrow coverage until the next lookup. The export adapter
+copies transformed masks so a subsequent lookup cannot overwrite an
+earlier OpenEXR channel.
 
 A missing plane forces execution from its producer. The prefix stays
 reusable. If the producer returns pixels without a requested plane, the
@@ -155,10 +157,10 @@ A module that produces its own raster runs on the full requested region
 until the tiler can assemble mask tiles. Masks produced by blending
 already cover the assembled output.
 
-The pipe counts source and intermediate masks against its memory budget.
+The pipe counts source planes and scratch buffers against its memory budget.
 Under pressure it drops reusable raster storage after processing. Preview
 hover and export still need their source planes. Failed attempts discard
-raster planes and distortion entries before releasing the pipe.
+raster planes before releasing the pipe.
 
 The [raster tests](../src/tests/unittests/catalog/test_catalog_raster.c)
 exercise crop undo, panning, eviction, an interrupted attempt, missing
@@ -221,11 +223,13 @@ unchanged and a later request can try again.
 
 ## Conversion and retry
 
-The source image and a cache hit are borrowed. A host conversion writes
-into temporary storage. A second conversion for blending can reuse that
-storage. A tiled device kernel can return its assembled output on the host.
-A device-resident kernel passes its output directly to the next device
-consumer. Failure to allocate a temporary stops the affected path.
+Each image travels with its format. Its pixels can be available on the
+host, on the device or on both. The source image and a cache hit are
+borrowed. A host conversion writes into temporary storage. A second
+conversion for blending can reuse that storage. Scaling the source on
+the device can feed the next kernel directly. Host consumers, selected
+retained results and the final output can request a readback. A tiled
+device kernel can return its assembled output on the host.
 
 When the only input is on the device, its first conversion retains the
 original device image until the operation and its blend succeed. A CPU
@@ -258,9 +262,8 @@ when requested, its unblended output.
 
 The remaining slots rotate as working storage. Completed host pixels
 in those slots can answer a later request until another operation
-needs the space. A writer always skips its live input. A GPU result
-needs an extra readback for reuse only if the planner reserved its
-slot. A device-only intermediate leaves its host slot invalid.
+needs the space. A writer always skips its live input. A device-only
+intermediate needs no host slot.
 
 The screen pipe checks its byte budget between attempts and after
 publication. The accepted frame already owns its pixels. Even the last
@@ -332,7 +335,9 @@ the output, an unblended result supplies it directly. Blending makes the
 cached image unsuitable for a pre-blend tap. In that case the operation
 runs again or supplies its pre-blend buffer with its output descriptor.
 An evicted value forces evaluation from the earliest missing producer.
-Image keys stay independent of sample coordinates.
+Image keys stay independent of sample coordinates. A denoised point
+depends on surrounding pixels. If the device cannot perform the
+reduction, the host picker receives the same image and selection.
 
 ## Render completion
 
