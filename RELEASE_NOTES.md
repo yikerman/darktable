@@ -1618,6 +1618,10 @@ changes (where available).
 
 ### Mandatory
 
+- Building darktable now requires CMake 3.28 or later and Halide 22
+  or later to compile the exposure and sigmoid kernels ahead of time.
+  The generated runtime is included in darktable.
+
 - libarchive, previously only needed for AI model downloads, is now
   required for the `.dtdata` sidecar
 
