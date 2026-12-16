@@ -33,7 +33,9 @@ includes disabled instances and resolved defaults. `dt_dev_publish_edit()`
 publishes working settings. Recording an undo step is a separate operation.
 Loading an image or selecting a history position restores this same
 representation. Pinning the open image copies the document without copying
-its history.
+its history. The editor resolves first-open behavior when loading the
+document. Saving the original cannot change how a pinned view interprets
+a zero-radius capture sharpening preset.
 
 At binding, each pipe takes its own view and copy of the shared forms.
 A shape change can be visible during a drag before the editor records an

@@ -119,6 +119,37 @@ static void _publication(void **state)
   dt_dev_pixelpipe_cleanup(&other);
 }
 
+static void _saved_history(void **state)
+{
+  dt_iop_module_t *const demosaic = dt_iop_get_module_by_op_priority(dev.iop, "demosaic", 0);
+  demosaic->enabled = TRUE;
+  *(gboolean *)demosaic->get_p(demosaic->params, "cs_enabled") = TRUE;
+  *(float *)demosaic->get_p(demosaic->params, "cs_radius") = 0.f;
+  dt_dev_publish_edit(&dev, demosaic);
+  _sync();
+  const dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, demosaic);
+  const dt_hash_t operation = piece->plan.operation;
+  assert_int_not_equal(operation, DT_INVALID_HASH);
+
+  // another editor can save the same image while this document stays pinned
+  const dt_imgid_t id = dev.image_storage.id;
+  const gboolean altered = dt_image_altered(id);
+  dt_history_hash_values_t original;
+  dt_history_hash_read(id, &original);
+  dt_history_hash_values_t other = { .basic = g_malloc0(1), .basic_len = 1,
+                                     .current = g_malloc0(1), .current_len = 1 };
+  other.current[0] = !altered;
+  dt_history_hash_write(id, &other);
+  assert_int_not_equal(dt_image_altered(id), altered);
+  dt_dev_pixelpipe_synch_top(&pipe_data, &dev);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  const dt_hash_t incremental = piece->plan.operation;
+  _sync();
+  dt_history_hash_write(id, &original);
+  assert_int_equal(incremental, operation);
+  assert_int_equal(piece->plan.operation, operation);
+}
+
 static void _defaults(void **state)
 {
   dt_dev_pop_history_items_ext(&dev, 0);
@@ -556,6 +587,7 @@ static void _headless(void **state)
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_saved_history, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_defaults, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_details, _setup, _teardown),

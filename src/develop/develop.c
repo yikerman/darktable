@@ -693,6 +693,7 @@ static void _pin_image(dt_develop_t *dev)
   pinned_dev->iop_order_version  = dev->iop_order_version;
   pinned_dev->iop_order_list     = dt_ioppr_iop_order_copy_deep(dev->iop_order_list);
   pinned_dev->chroma = dev->chroma;
+  pinned_dev->altered_at_load = dev->altered_at_load;
   pinned_dev->image_storage.p_width = dev->image_storage.p_width;
   pinned_dev->image_storage.p_height = dev->image_storage.p_height;
   dt_pthread_mutex_unlock(&darktable.dev_threadsafe);
@@ -1904,6 +1905,7 @@ void dt_dev_clear_document(dt_develop_t *dev)
   g_list_free_full(dev->edits, _free_edit);
   dev->edits = NULL;
   dev->last_edit = NULL;
+  dev->altered_at_load = FALSE;
   g_list_free_full(dev->history, dt_dev_free_history_item);
   dev->history = NULL;
   dev->history_end = 0;
@@ -2963,6 +2965,8 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   // after the read, which replaces dev->forms: this converts groups already in
   // the database
   dt_masks_normalize_flexi_groups(dev);
+  const dt_history_hash_t hash_status = dt_history_hash_get_status(imgid);
+  dev->altered_at_load = (hash_status & DT_HISTORY_HASH_CURRENT) != 0;
   _restore_edits(dev);
 
   if(dev->gui_attached && !no_image)
@@ -2986,7 +2990,6 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   dt_history_hash_t flags = DT_HISTORY_HASH_CURRENT;
   if(first_run)
   {
-    const dt_history_hash_t hash_status = dt_history_hash_get_status(imgid);
     // if altered doesn't mask it
     if(!(hash_status & DT_HISTORY_HASH_CURRENT))
     {
@@ -3005,7 +3008,6 @@ void dt_dev_read_history_ext(dt_develop_t *dev,
   }
   else if(legacy_params)
   {
-    const dt_history_hash_t hash_status = dt_history_hash_get_status(imgid);
     if(hash_status & (DT_HISTORY_HASH_BASIC | DT_HISTORY_HASH_AUTO))
     {
       // if image not altered keep the current status

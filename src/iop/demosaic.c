@@ -1659,7 +1659,7 @@ void commit_params(dt_iop_module_t *self,
     requested = ((dt_iop_demosaic_gui_data_t *)self->gui_data)->autotune_request;
     dt_iop_gui_leave_critical_section(self);
   }
-  d->run.automatic = p->cs_enabled && (requested || (p->cs_radius == 0.f && !dt_image_altered(img->id)));
+  d->run.automatic = p->cs_enabled && (requested || (p->cs_radius == 0.f && !self->dev->altered_at_load));
   d->run.capture = (dt_capture_settings_t){ p->cs_radius, d->run.automatic ? _capture_noise(img) : p->cs_thrs };
   d->cs_boost = p->cs_boost;
   d->cs_center = p->cs_center;

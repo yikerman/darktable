@@ -236,6 +236,7 @@ typedef struct dt_develop_t
   // published document in processing order, under history_mutex. The
   // editor can be rearranging iop while the worker binds this list
   GList *edits; // dt_dev_module_edit_t
+  gboolean altered_at_load; // first-open defaults stay fixed across saves and pinned copies
   uint64_t revision;
   struct dt_iop_module_t *last_edit;
 

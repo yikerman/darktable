@@ -1058,7 +1058,7 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
      || !dt_dev_pixelpipe_read_result(self, &clipped, sizeof(clipped))) return;
 
   g->check_clipping = FALSE;
-  if(clipped || dt_image_altered(dev->image_storage.id)) return;
+  if(clipped || dev->altered_at_load) return;
   DT_TRY_GUI_UPDATE();
   self->enabled = FALSE;
   dt_iop_gui_set_enable_button(self);
