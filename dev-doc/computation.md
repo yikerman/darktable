@@ -284,6 +284,12 @@ even while the visible rectangle stays the same. The domain therefore
 enters the operation's key and every dependent result. Mask propagation
 uses the same window. Independent tiles cannot supply this domain.
 
+Filmic RGB uses this contract for highlight reconstruction. The decision
+to reconstruct depends on how many pixels clip, and the texture depends
+on noise coordinates and successive wavelet passes. Repeating these
+calculations on independent rectangles changes the image. Tone mapping
+alone is pointwise.
+
 Inpaint opposed uses a fixed sensor domain. The clipping mask covers
 every photosite, including partial cells along the right and bottom
 edges. The rendering piece owns the chroma estimate and clipping

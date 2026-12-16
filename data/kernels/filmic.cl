@@ -793,8 +793,8 @@ static inline float4 filmic_split_v2_v3(const float4 i,
 }
 
 kernel void
-filmicrgb_split (read_only image2d_t in, write_only image2d_t out,
-                 const int width, const int height,
+filmicrgb_split (read_only image2d_t in, read_only image2d_t source, write_only image2d_t out,
+                 const int width, const int height, const int2 origin,
                  const float dynamic_range, const float black_exposure, const float grey_value,
                  constant const dt_colorspaces_iccprofile_info_cl_t *const profile_info,
                  read_only image2d_t lut, const int use_work_profile,
@@ -813,7 +813,7 @@ filmicrgb_split (read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  const float4 i = readpixel(in, x, y);
+  const float4 i = readpixel(in, x + origin.x, y + origin.y);
   float4 o;
 
   const dt_iop_filmicrgb_curve_type_t type[2] = { type_1, type_2 };
@@ -856,7 +856,7 @@ filmicrgb_split (read_only image2d_t in, write_only image2d_t out,
   }
 
   // Copy alpha layer and save
-  o.w = i.w;
+  o.w = readpixel(source, x + origin.x, y + origin.y).w;
   write_imagef(out, (int2)(x, y), o);
 }
 
@@ -956,8 +956,8 @@ static inline float4 filmic_chroma_v2_v3(const float4 i,
 
 
 kernel void
-filmicrgb_chroma (read_only image2d_t in, write_only image2d_t out,
-                 const int width, const int height,
+filmicrgb_chroma (read_only image2d_t in, read_only image2d_t source, write_only image2d_t out,
+                 const int width, const int height, const int2 origin,
                  const float dynamic_range, const float black_exposure, const float grey_value,
                  constant const dt_colorspaces_iccprofile_info_cl_t *const profile_info,
                  read_only image2d_t lut, const int use_work_profile,
@@ -978,7 +978,7 @@ filmicrgb_chroma (read_only image2d_t in, write_only image2d_t out,
 
   if(x >= width || y >= height) return;
 
-  const float4 i = readpixel(in, x, y);
+  const float4 i = readpixel(in, x + origin.x, y + origin.y);
   float4 o;
 
   const dt_iop_filmicrgb_curve_type_t type[2] = { type_1, type_2 };
@@ -1027,7 +1027,7 @@ filmicrgb_chroma (read_only image2d_t in, write_only image2d_t out,
     }
   }
 
-  o.w = i.w;
+  o.w = readpixel(source, x + origin.x, y + origin.y).w;
   write_imagef(out, (int2)(x, y), o);
 }
 
@@ -1061,14 +1061,14 @@ filmic_mask_clipped_pixels(read_only image2d_t in,
 
 kernel void
 filmic_show_mask(read_only image2d_t in, write_only image2d_t out,
-                 const int width, const int height)
+                 const int width, const int height, const int2 origin)
 {
   const unsigned int x = get_global_id(0);
   const unsigned int y = get_global_id(1);
 
   if(x >= width || y >= height) return;
 
-  const float i = readsingle(in, x, y);
+  const float i = readsingle(in, x + origin.x, y + origin.y);
   write_imagef(out, (int2)(x, y), (float4){i, i, i, 1.0f});
 }
 

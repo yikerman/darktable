@@ -356,6 +356,22 @@ static void _wavelet_scales(void **state)
   assert_memory_not_equal(full, half, piece->resolved_size);
 }
 
+static void _filmic(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "filmicrgb");
+  for(int i = 0; i < W * H; i++)
+  {
+    const gboolean clipped = i % W >= 32 && i % W < 80;
+    pixels[4*i] = clipped ? 3.f : .5f;
+    pixels[4*i+1] = clipped ? 2.f : .2f;
+    pixels[4*i+2] = .75f;
+    pixels[4*i+3] = 1.f;
+  }
+  *(gboolean *)module->get_p(module->default_params, "enable_highlight_reconstruction") = TRUE;
+  _compare(pipe, 1e-5f);
+}
+
 static void _drago(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -694,6 +710,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
