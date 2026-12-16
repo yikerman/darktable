@@ -1470,7 +1470,7 @@ void dt_masks_calculate_source_pos_value(const dt_masks_form_gui_t *gui,
                                          const int adding);
 
 /** detail mask support */
-float *dt_masks_calc_scharr_mask(struct dt_dev_pixelpipe_t *pipe,
+float *dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format,
                                  float *src,
                                  const int width,
                                  const int height,

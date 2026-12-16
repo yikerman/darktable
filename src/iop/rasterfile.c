@@ -690,7 +690,7 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_out)
 {
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const ssize_t ch = pipe->dsc.filters ? 1 : 4;
+  const ssize_t ch = piece->dsc_in.channels;
   const dt_iop_rasterfile_data_t *const d = piece->data;
 
   const int devid = pipe->devid;
@@ -753,8 +753,7 @@ void process(dt_iop_module_t *self,
   const float *const in = (float *)ivoid;
   float *const out = (float *)ovoid;
   dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const uint32_t filters = pipe->dsc.filters;
-  const ssize_t ch = filters ? 1 : 4;
+  const ssize_t ch = piece->dsc_in.channels;
 
   if(roi_out->scale != roi_in->scale && ch == 4)
   {

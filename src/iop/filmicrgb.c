@@ -259,7 +259,6 @@ typedef struct dt_iop_filmicrgb_gui_data_t
   GtkNotebook *notebook;
   GtkDrawingArea *area;
   struct dt_iop_filmic_rgb_spline_t spline DT_ALIGNED_ARRAY;
-  gint show_mask;
   dt_iop_filmic_rgb_gui_mode_t gui_mode; // graph display mode
   gint gui_show_labels;
   gint gui_hover;
@@ -2018,9 +2017,7 @@ static inline void display_mask(const float *const restrict mask,
   DT_OMP_FOR()
   for(size_t k = 0; k < height * width; k++)
   {
-    dt_aligned_pixel_t pix;
-    for_each_channel(c,aligned(out))
-      pix[c] = mask[k];
+    const dt_aligned_pixel_t pix = { mask[k], mask[k], mask[k], 1.f };
     copy_pixel_nontemporal(out + 4*k, pix);
   }
   dt_omploop_sfence();	// ensure that nontemporal writes complete before we attempt to read output
@@ -2112,38 +2109,31 @@ void process(dt_iop_module_t *self,
 
   const float *restrict in = (float *)ivoid;
   float *const restrict out = (float *)ovoid;
-  float *const restrict mask = dt_alloc_align_float((size_t)roi_out->width * roi_out->height);
+  const gboolean need_mask = piece->plan.display || data->enable_highlight_reconstruction;
+  float *const restrict mask = need_mask ? dt_alloc_align_float((size_t)roi_out->width * roi_out->height) : NULL;
+  if(need_mask && !mask)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
 
   // used to adjuste noise level depending on size. Don't amplify noise if magnified > 100%
   const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
 
   // build a mask of clipped pixels
-  const gboolean recover_highlights = data->enable_highlight_reconstruction
+  const gboolean recover_highlights = need_mask
     && mask_clipped_pixels(in, mask, data->normalize, data->reconstruct_feather, roi_out->width, roi_out->height);
 
-  // display mask and exit
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe) && mask)
+  if(piece->plan.display)
   {
-    const dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    dt_iop_gui_leave_critical_section(self);
-    if(show_mask)
-    {
-      display_mask(mask, out, roi_out->width, roi_out->height);
-      dt_free_align(mask);
-      return;
-    }
+    display_mask(mask, out, roi_out->width, roi_out->height);
+    dt_free_align(mask);
+    return;
   }
 
-  const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
-  // allocate reconstruction buffer, but only if we actually want to use it
-  float *const restrict reconstructed
-    = run_fast ? NULL : dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
-
-  // if fast mode is not in use and we we able to allocate buffer
-  if(!run_fast && recover_highlights && mask && reconstructed)
+  float *const restrict reconstructed = recover_highlights && !dt_pipe_is_fast(piece->pipe)
+    ? dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4) : NULL;
+  if(reconstructed)
   {
     // init the blown areas with noise to create particles
     float *const restrict inpainted =  dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
@@ -2468,20 +2458,11 @@ int process_cl(dt_iop_module_t *self,
   dt_opencl_release_mem_object(clipped);
   clipped = NULL;
 
-  // display mask and exit
-  if(self->dev->gui_attached && dt_pipe_is_full(piece->pipe))
+  if(piece->plan.display)
   {
-    const dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    dt_iop_gui_leave_critical_section(self);
-
-    if(show_mask)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_show_mask, width, height,
-        CLARG(mask), CLARG(dev_out), CLARG(width), CLARG(height));
-      goto error;
-    }
+    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic_show_mask, width, height,
+      CLARG(mask), CLARG(dev_out), CLARG(width), CLARG(height));
+    goto error;
   }
 
   const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
@@ -2740,16 +2721,11 @@ static void show_mask_callback(GtkGestureSingle *gesture,
                                 double y,
                                 dt_iop_module_t *self)
 {
-  DT_TRY_GUI_UPDATE();
+  DT_GUARD_GUI_UPDATE();
+  dt_iop_request_focus(self);
   dt_iop_filmicrgb_gui_data_t *g = self->gui_data;
-  dt_iop_gui_enter_critical_section(self);
-  g->show_mask = !(g->show_mask);
-  const gboolean show_mask = g->show_mask;
-  dt_iop_gui_leave_critical_section(self);
-
-  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), show_mask);
-  DT_LEAVE_GUI_UPDATE();
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_operation_display(self, !self->request_operation_display);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), self->request_operation_display);
 }
 
 #define ORDER_4 5
@@ -3140,14 +3116,8 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
 
   if(!in)
   {
-    // lost focus - hide the mask
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean show_mask = g->show_mask;
-    g->show_mask = FALSE;
-    dt_iop_gui_leave_critical_section(self);
-
+    dt_iop_request_operation_display(self, FALSE);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), FALSE);
-    if(show_mask) dt_dev_reprocess_center(self->dev, self->iop_order);
   }
 }
 
@@ -3169,7 +3139,8 @@ void gui_update(dt_iop_module_t *self)
 
   dt_iop_color_picker_reset(self, TRUE);
 
-  g->show_mask = FALSE;
+  dt_iop_request_operation_display(self, FALSE);
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g->show_highlight_mask), FALSE);
   g->gui_mode = dt_conf_get_int("plugins/darkroom/filmicrgb/graph_view");
   g->gui_show_labels = dt_conf_get_int("plugins/darkroom/filmicrgb/graph_show_labels");
   g->gui_hover = FALSE;
@@ -4350,7 +4321,6 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_filmicrgb_gui_data_t *g = IOP_GUI_ALLOC(filmicrgb);
 
-  g->show_mask = FALSE;
   g->gui_mode = DT_FILMIC_GUI_LOOK;
   g->gui_show_labels = TRUE;
   g->gui_hover = FALSE;

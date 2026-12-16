@@ -25,8 +25,12 @@
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
 #include "common/opencl.h"
+#include "control/conf.h"
 #include "develop/blend.h"
 #include "develop/pixelpipe.h"
+#include "develop/preview_data.h"
+#include "libs/lib.h"
+#include "libs/modulegroups.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -36,6 +40,7 @@ static dt_develop_t dev;
 static dt_develop_t *saved;
 static dt_dev_pixelpipe_t pipe_data;
 static dt_iop_module_t *colorin, *exposure, *agx, *colorout;
+static dt_iop_module_t *balance, *curve;
 static float input[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static float reference[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static gboolean gpu;
@@ -75,6 +80,9 @@ static int _setup(void **state)
   colorin->enabled = FALSE;
   exposure = _add("exposure", 50);
   agx = _add("agx", 100);
+  balance = _add("colorbalancergb", 110);
+  curve = _add("satcurvergb", 130);
+  balance->enabled = curve->enabled = FALSE;
   colorout = _add("colorout", 200);
 #ifdef HAVE_OPENCL
   if(gpu) agx->process_cl = _count_cl;
@@ -249,9 +257,7 @@ static void _gamut_profile(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
-  dt_iop_module_t *const balance = _add("colorbalancergb", 110);
   dt_iop_module_t *const equalizer = _add("colorequal", 120);
-  dt_iop_module_t *const curve = _add("satcurvergb", 130);
   *(float *)balance->get_p(balance->default_params, "saturation_global") = .6f;
   *(float *)equalizer->get_p(equalizer->default_params, "sat_red") = 2.f;
   *(gboolean *)equalizer->get_p(equalizer->default_params, "use_filter") = FALSE;
@@ -285,6 +291,170 @@ static void _gamut_profile(void **state)
       assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
     piece->enabled = FALSE;
   }
+}
+
+static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
+{
+  dt_iop_module_t *const module = piece->module;
+  const dt_iop_roi_t roi = { .width = 8, .height = 8, .scale = 1.f };
+#ifdef HAVE_OPENCL
+  if(gpu)
+  {
+    dt_dev_pixelpipe_t *const pipe = piece->pipe;
+    pipe->devid = dt_opencl_lock_device(pipe->type);
+    assert_true(pipe->devid > DT_DEVICE_CPU);
+    cl_mem src = dt_opencl_copy_host_to_image(pipe->devid, input, 8, 8, 4 * sizeof(float));
+    cl_mem dst = dt_opencl_alloc_device(pipe->devid, 8, 8, 4 * sizeof(float));
+    assert_non_null(src);
+    assert_non_null(dst);
+    assert_int_equal(module->process_cl(module, piece, src, dst, &roi, &roi), CL_SUCCESS);
+    assert_int_equal(dt_opencl_copy_image_to_host(pipe->devid, out, dst, 8, 8, 4 * sizeof(float)), CL_SUCCESS);
+    dt_opencl_release_mem_object(src);
+    dt_opencl_release_mem_object(dst);
+    dt_opencl_unlock_device(pipe->devid);
+    pipe->devid = DT_DEVICE_NONE;
+    return;
+  }
+#endif
+  module->process(module, piece, input, out, &roi, &roi);
+  assert_false(piece->process_failed);
+}
+
+static void _sigmoid_inputs(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_iop_module_t *const sigmoid = _add("sigmoid", 150);
+  _create_disabled_nodes(pipe);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, sigmoid);
+  piece->enabled = TRUE;
+  *(int *)sigmoid->get_p(sigmoid->default_params, "base_primaries") = 1; // Rec2020
+  *(gboolean *)sigmoid->get_p(sigmoid->default_params, "white_target_from_output") = TRUE;
+  dt_iop_commit_params(sigmoid, sigmoid->default_params, sigmoid->default_blendop_params, pipe, piece);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  pipe->output_headroom = 2.f;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t key = piece->plan.output;
+  _run_operation(piece, reference);
+
+  // another tile of the same plan must use the same curve and primaries
+  float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
+  pipe->output_headroom = 4.f;
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC709, "", INTENT_RELATIVE_COLORIMETRIC);
+  _run_operation(piece, out);
+  assert_memory_equal(out, reference, sizeof(out));
+
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, key);
+  _run_operation(piece, out);
+  assert_memory_not_equal(out, reference, sizeof(out));
+  pipe->output_headroom = 2.f;
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_equal(piece->plan.output, key);
+  _run_operation(piece, out);
+  assert_memory_equal(out, reference, sizeof(out));
+}
+
+static void _saturation_histogram(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  _create_disabled_nodes(pipe);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, curve);
+  piece->enabled = TRUE;
+  dt_iop_commit_params(curve, curve->default_params, curve->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  _run_operation(piece, reference);
+  assert_null(piece->preview);
+
+  float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
+  piece->plan.preview_data = TRUE;
+  _run_operation(piece, out);
+  assert_memory_equal(out, reference, sizeof(out));
+  assert_non_null(piece->preview);
+  const float *const bins = g_bytes_get_data(piece->preview->pixels, NULL);
+  float total = 0.f;
+  for(size_t k = 0; k < piece->preview->width; k++) total += bins[k];
+  assert_float_equal(total, 64.f, 0.f);
+}
+
+static uint32_t _quick_access(dt_lib_module_t *panel)
+{
+  return DT_MODULEGROUP_BASICS;
+}
+
+static void _operation_display(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_iop_module_t *const zones = _add("colorzones", 140);
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  _create_disabled_nodes(pipe);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_dev_pixelpipe_iop_t *const rgb = dt_dev_distort_get_iop_pipe(&dev, pipe, balance);
+  rgb->enabled = TRUE;
+  dt_iop_commit_params(balance, balance->default_params, balance->default_blendop_params, pipe, rgb);
+  pipe->view = (dt_dev_pixelpipe_view_t){ .focus = balance, .display_owner = balance, .dpi_factor = 1.0 };
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t plain = rgb->plan.output;
+
+  // only an active overlay depends on the checkerboard's size in pixels
+  const char *const size = "plugins/darkroom/colorbalancergb/checker/size";
+  dt_conf_set_int(size, 2);
+  dt_conf_set_float("plugins/darkroom/colorbalancergb/checker1/red", 1.f);
+  dt_conf_set_float("plugins/darkroom/colorbalancergb/checker2/red", 0.f);
+  pipe->view.operation_display = 3;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t small = rgb->plan.operation;
+  dt_conf_set_int(size, 4);
+  _run_operation(rgb, reference);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t large = rgb->plan.operation;
+  assert_int_not_equal(small, large);
+  float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
+  _run_operation(rgb, out);
+  assert_memory_not_equal(reference, out, sizeof(out));
+  dt_conf_set_int(size, 2);
+  pipe->view.dpi_factor = 2.0;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_equal(rgb->plan.operation, large);
+
+  // switching tabs while a mask is visible changes the requested curve
+  dt_dev_pixelpipe_iop_t *const lab = dt_dev_distort_get_iop_pipe(&dev, pipe, zones);
+  lab->enabled = TRUE;
+  dt_iop_commit_params(zones, zones->default_params, zones->default_blendop_params, pipe, lab);
+  // quick access can select an operation's display without blend focus
+  dt_lib_module_t panel = { 0 };
+  dev.proxy.modulegroups.module = &panel;
+  dev.proxy.modulegroups.get_activated = _quick_access;
+  dev.gui_attached = TRUE;
+  dev.gui_module = zones;
+  zones->request_operation_display = 3;
+  dt_dev_pixelpipe_capture_view(&dev, pipe);
+  zones->request_operation_display = 0;
+  dev.gui_module = NULL;
+  dev.gui_attached = FALSE;
+  dev.proxy.modulegroups.module = NULL;
+  dev.proxy.modulegroups.get_activated = NULL;
+  pipe->view = pipe->requested_view;
+  assert_null(pipe->view.focus);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_equal(lab->plan.display, 3);
+  assert_int_equal(rgb->plan.display, 0);
+  assert_int_equal(rgb->plan.output, plain);
+  const dt_hash_t hue = lab->plan.operation;
+  assert_false(lab->process_cl_ready);
+  pipe->view.operation_display = 1;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(lab->plan.operation, hue);
+  pipe->view.operation_display = 0;
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+#ifdef HAVE_OPENCL
+  assert_int_equal(lab->process_cl_ready, zones->process_cl != NULL);
+#endif
+  pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
 }
 
 static void _raw_clipping(void **state)
@@ -324,19 +494,8 @@ static void _raw_clipping(void **state)
 #ifdef HAVE_OPENCL
   if(gpu)
   {
-    pipe->devid = dt_opencl_lock_device(pipe->type);
-    assert_true(pipe->devid > DT_DEVICE_CPU);
     float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
-    cl_mem src = dt_opencl_copy_host_to_image(pipe->devid, input, 8, 8, 4 * sizeof(float));
-    cl_mem dst = dt_opencl_alloc_device(pipe->devid, 8, 8, 4 * sizeof(float));
-    assert_non_null(src);
-    assert_non_null(dst);
-    assert_int_equal(marker->process_cl(marker, piece, src, dst, &roi, &roi), CL_SUCCESS);
-    assert_int_equal(dt_opencl_copy_image_to_host(pipe->devid, out, dst, 8, 8, 4 * sizeof(float)), CL_SUCCESS);
-    dt_opencl_release_mem_object(src);
-    dt_opencl_release_mem_object(dst);
-    dt_opencl_unlock_device(pipe->devid);
-    pipe->devid = DT_DEVICE_NONE;
+    _run_operation(piece, out);
     assert_memory_equal(out, reference, sizeof(out));
   }
 #endif
@@ -359,7 +518,10 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_override),
     cmocka_unit_test(_headroom),
     cmocka_unit_test(_mask_profile),
+    cmocka_unit_test(_saturation_histogram),
+    cmocka_unit_test(_operation_display),
     cmocka_unit_test(_gamut_profile),
+    cmocka_unit_test(_sigmoid_inputs),
     cmocka_unit_test(_raw_clipping)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

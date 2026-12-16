@@ -80,7 +80,7 @@ static int _setup(void **state)
   g_strlcpy(live.file, "a.pfm", sizeof(live.file));
   module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &live, .params_size = sizeof(live),
                              .data = &cache, .distort_mask = distort_mask,
-                             .output_format = default_output_format, .output_colorspace = default_colorspace };
+                             .output_format = default_output_format, .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
   _init_render(&preview, DT_DEV_PIXELPIPE_PREVIEW);
   _init_render(&export_render, DT_DEV_PIXELPIPE_EXPORT);
   return 0;

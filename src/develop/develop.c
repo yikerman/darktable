@@ -447,7 +447,7 @@ static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
 
 void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
 {
-  dt_dev_pixelpipe_view_t view = { 0 };
+  dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
   dt_iop_module_t *const module = dev->gui_module;
   if(dev->gui_attached && module)
   {
@@ -455,6 +455,12 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
     {
       view.filter = module->operation_tags_filter();
       view.filter_order = module->iop_order;
+    }
+    if(pipe == dev->full.pipe && module->request_operation_display)
+    {
+      view.display_owner = module;
+      view.operation_display = module->request_operation_display;
+      view.dpi_factor = dev->full.dpi_factor;
     }
     if(dt_iop_has_focus(module))
     {
@@ -471,7 +477,8 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   // overlay on the same module only changes the render request
   dt_pthread_mutex_lock(&dev->history_mutex);
   if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter
-     || pipe->requested_view.filter_order != view.filter_order)
+     || pipe->requested_view.filter_order != view.filter_order
+     || pipe->requested_view.late_scaling != view.late_scaling)
     pipe->changed |= DT_DEV_PIPE_SYNCH;
   pipe->requested_view = view;
   dt_pthread_mutex_unlock(&dev->history_mutex);
@@ -590,6 +597,7 @@ static dt_develop_t *_alloc_pinned_dev(dt_develop_t *main_dev)
   if(!pinned_dev) return NULL;
 
   dt_dev_init(pinned_dev, FALSE);
+  pinned_dev->late_scaling.enabled = main_dev->late_scaling.enabled;
 
   pinned_dev->preview2.width            = main_dev->preview2.width;
   pinned_dev->preview2.height           = main_dev->preview2.height;
@@ -811,14 +819,6 @@ void dt_dev_pixelpipe_unlock_all(dt_develop_t *dev)
   dt_pthread_mutex_unlock(&dev->preview2.pipe->mutex);
   dt_pthread_mutex_unlock(&dev->preview_pipe->mutex);
 }
-
-static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
-                                              dt_dev_pixelpipe_t *pipe,
-                                              const gboolean back,
-                                              const double iop_order,
-                                              const dt_dev_transform_direction_t transf_direction,
-                                              float *points,
-                                              const size_t points_count);
 
 static void _dev_clamp_zoom_occlusion(const dt_develop_t *dev,
                                       dt_dev_viewport_t *port,
@@ -1372,7 +1372,7 @@ void dt_dev_set_occlusion(dt_dev_viewport_t *port,
       const int procw = port->pipe->processed_width;
       const int proch = port->pipe->processed_height;
       float pts[2] = { port->zoom_x, port->zoom_y };
-      _dev_distort_transform_locked(dev, port->pipe, FALSE, 0.0f,
+      dt_dev_pixelpipe_transform(port->pipe, FALSE, 0,
                                     DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
       float zoom_x = pts[0] / (float)procw - 0.5f;
       float zoom_y = pts[1] / (float)proch - 0.5f;
@@ -3248,14 +3248,9 @@ static char *_transform_type(const dt_dev_transform_direction_t transf_direction
   }
 }
 
-// running with the history locked
-static gboolean _dev_distort_transform_locked(dt_develop_t *dev,
-                                              dt_dev_pixelpipe_t *pipe,
-                                              const gboolean back,
-                                              const double iop_order,
-                                              const dt_dev_transform_direction_t transf_direction,
-                                              float *points,
-                                              const size_t points_count)
+gboolean dt_dev_pixelpipe_transform(const dt_dev_pixelpipe_t *pipe, const gboolean back,
+                                    const int iop_order, const dt_dev_transform_direction_t transf_direction,
+                                    float *points, const size_t points_count)
 {
   const gboolean log = (darktable.unmuted & (DT_DEBUG_CONTROL|DT_DEBUG_VERBOSE)) == (DT_DEBUG_CONTROL|DT_DEBUG_VERBOSE);
 
@@ -3514,7 +3509,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   dt_pthread_mutex_lock(&dev->history_mutex);
 
   float pts[2] = { port->zoom_x, port->zoom_y };
-  _dev_distort_transform_locked(dev, port->pipe, FALSE, 0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
+  dt_dev_pixelpipe_transform(port->pipe, FALSE, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
 
   const float old_pts0 = pts[0];
   const float old_pts1 = pts[1];
@@ -3683,7 +3678,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
     || (zoom == DT_ZOOM_MOVE && (x || y));
   if(has_moved)
   {
-    _dev_distort_transform_locked(dev, port->pipe, TRUE, 0.0f, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
+    dt_dev_pixelpipe_transform(port->pipe, TRUE, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
     port->zoom_x = pts[0];
     port->zoom_y = pts[1];
   }
@@ -4204,8 +4199,8 @@ gboolean dt_dev_distort_transform_plus(dt_develop_t *dev,
                                        const size_t points_count)
 {
   dt_pthread_mutex_lock(&dev->history_mutex);
-  const gboolean success = _dev_distort_transform_locked(dev, pipe, FALSE, iop_order,
-                                                         transf_direction, points, points_count);
+  const gboolean success = dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
+                                                       transf_direction, points, points_count);
   dt_pthread_mutex_unlock(&dev->history_mutex);
   return success;
 }
@@ -4219,8 +4214,8 @@ gboolean dt_dev_distort_backtransform_plus(dt_develop_t *dev,
                                            const size_t points_count)
 {
   dt_pthread_mutex_lock(&dev->history_mutex);
-  const gboolean success = _dev_distort_transform_locked(dev, pipe, TRUE, iop_order,
-                                                         transf_direction, points, points_count);
+  const gboolean success = dt_dev_pixelpipe_transform(pipe, TRUE, iop_order,
+                                                       transf_direction, points, points_count);
   dt_pthread_mutex_unlock(&dev->history_mutex);
   return success;
 }
@@ -4334,7 +4329,10 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
   if(history_end != -1 && snapshot_id == -1)
     dt_dev_pop_history_items_ext(&dev, history_end);
 
+  dt_pthread_mutex_lock(&darktable.develop->history_mutex);
   dev.full = darktable.develop->full;
+  pipe->requested_view.late_scaling = darktable.develop->late_scaling.enabled;
+  dt_pthread_mutex_unlock(&darktable.develop->history_mutex);
   dev.full.dev = &dev;
   dev.full.pipe = pipe;
 

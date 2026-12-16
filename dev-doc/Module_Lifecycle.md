@@ -351,10 +351,10 @@ How pixels actually flow once the pipes are marked dirty:
 - The job calls `dt_dev_pixelpipe_change()` before calculating the viewport.
   The pipe's pieces supply the order and enabled state for dimensions,
   coordinate transforms and rendering.
-- `dt_dev_pixelpipe_plan()` links the active pieces, determines mask demand and
-  computes the [output keys](#pixelpipe-cache). After region propagation,
-  `_dev_pixelpipe_process_rec()` works back from the requested output and
-  processes missing results in pipe order.
+- `_plan_request()` links the active pieces and determines mask demand,
+  regions, formats and [output keys](#pixelpipe-cache). Each attempt checks
+  which results are already available. `_execute()` evaluates the missing
+  operations in pipe order.
 - The pipe accepts the frame and pending observations together. On
   `DT_SIGNAL_DEVELOP_PREVIEW_PIPE_FINISHED`, GTK takes the current
   preview's module observations once. See [render completion](computation.md#render-completion).
@@ -407,8 +407,8 @@ section above.
 | `dt_dev_pixelpipe_change` | Binds the document and computes dimensions |
 | `dt_dev_pixelpipe_synch_top` | Commits every instance that changed since this pipe last ran |
 | `dt_dev_pixelpipe_synch_all` | Commits each instance once in pipe order |
-| `dt_dev_pixelpipe_plan` | Resolves active pieces, mask dependencies and output keys |
-| `_dev_pixelpipe_process_rec` | Recursive per-module processing |
+| `_plan_request` | Resolves active pieces, dependencies, regions and output formats |
+| `_execute` | Evaluates a plan from the latest usable input |
 
 **Other**
 

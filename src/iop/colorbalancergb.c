@@ -107,10 +107,10 @@ typedef struct dt_iop_colorbalancergb_params_t
 
 typedef enum dt_iop_colorbalancergb_mask_data_t
 {
-  MASK_SHADOWS = 0,
-  MASK_MIDTONES = 1,
-  MASK_HIGHLIGHTS = 2,
-  MASK_NONE
+  MASK_NONE = 0,
+  MASK_SHADOWS,
+  MASK_MIDTONES,
+  MASK_HIGHLIGHTS
 } dt_iop_colorbalancergb_mask_data_t;
 
 
@@ -129,8 +129,6 @@ typedef struct dt_iop_colorbalancergb_gui_data_t
   GtkDrawingArea *area;
   GtkNotebook *notebook;
   GtkWidget *checker_color_1_picker, *checker_color_2_picker, *checker_size;
-  gboolean mask_display;
-  dt_iop_colorbalancergb_mask_data_t mask_type;
   const dt_iop_order_iccprofile_info_t *sliders_output_profile;
 } dt_iop_colorbalancergb_gui_data_t;
 
@@ -150,9 +148,12 @@ typedef struct dt_iop_colorbalancergb_data_t
   float white_fulcrum, grey_fulcrum;
   float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
   float max_chroma;
-  dt_aligned_pixel_t checker_color_1, checker_color_2;
   dt_iop_colorbalancrgb_saturation_t saturation_formula;
-  size_t checker_size;
+  struct
+  {
+    dt_aligned_pixel_t color_1, color_2;
+    int size;
+  } checker;
 } dt_iop_colorbalancergb_data_t;
 
 typedef struct dt_iop_colorbalance_global_data_t
@@ -581,7 +582,6 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_out)
 {
   dt_iop_colorbalancergb_data_t *d = piece->data;
-  dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
   const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
   if(work_profile == NULL) return; // no point
 
@@ -637,18 +637,9 @@ void process(dt_iop_module_t *self,
   const float *const restrict saturation = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->saturation);
   const float *const restrict brilliance = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->brilliance);
 
-  gboolean mask_display = FALSE;
-  dt_iop_colorbalancergb_mask_data_t mask_type = MASK_NONE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    mask_type = g->mask_type;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  // pixel size of the checker background
-  const size_t checker_1 = mask_display ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
+  const gboolean mask_display = piece->plan.display != MASK_NONE;
+  const int mask_type = piece->plan.display - MASK_SHADOWS;
+  const size_t checker_1 = d->checker.size;
   const size_t checker_2 = 2 * checker_1;
 
   const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
@@ -916,16 +907,16 @@ void process(dt_iop_module_t *self,
       if(i % checker_1 < i % checker_2)
       {
         if(j % checker_1 < j % checker_2)
-          copy_pixel(color, d->checker_color_2);
+          copy_pixel(color, d->checker.color_2);
         else
-          copy_pixel(color, d->checker_color_1);
+          copy_pixel(color, d->checker.color_1);
       }
       else
       {
         if(j % checker_1 < j % checker_2)
-          copy_pixel(color, d->checker_color_1);
+          copy_pixel(color, d->checker.color_1);
         else
-          copy_pixel(color, d->checker_color_2);
+          copy_pixel(color, d->checker.color_2);
       }
 
       float opacity = opacities[mask_type];
@@ -955,7 +946,6 @@ int process_cl(dt_iop_module_t *self,
 {
   const dt_iop_colorbalancergb_data_t *const d = piece->data;
   const dt_iop_colorbalancergb_global_data_t *const gd = self->global_data;
-  const dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
 
   cl_int err = DT_OPENCL_DEFAULT_ERROR;
 
@@ -1026,18 +1016,9 @@ int process_cl(dt_iop_module_t *self,
   output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
   gamut_LUT_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
 
-  // Size of the checker
-  gboolean mask_display = FALSE;
-  dt_iop_colorbalancergb_mask_data_t mask_type = MASK_NONE;
-  if(self->dev->gui_attached && g && dt_pipe_is_full(piece->pipe))
-  {
-    dt_iop_gui_enter_critical_section(self);
-    mask_display = g->mask_display;
-    mask_type = g->mask_type;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
-  const int checker_1 = mask_display ? DT_PIXEL_APPLY_DPI(d->checker_size) : 0;
+  const gboolean mask_display = piece->plan.display != MASK_NONE;
+  const int mask_type = piece->plan.display - MASK_SHADOWS;
+  const int checker_1 = d->checker.size;
   const int checker_2 = 2 * checker_1;
 
   const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
@@ -1060,7 +1041,7 @@ int process_cl(dt_iop_module_t *self,
     CLARG(d->global), CLARG(d->shadows), CLARG(d->highlights), CLARG(d->midtones), CLARG(d->white_fulcrum),
     CLARG(d->midtones_Y), CLARG(d->grey_fulcrum), CLARG(d->contrast), CLARG(d->brilliance_global),
     CLARG(d->brilliance), CLARG(d->saturation_global), CLARG(d->saturation), CLARG(mask_display), CLARG(mask_type),
-    CLARG(checker_1), CLARG(checker_2), CLARG(d->checker_color_1), CLARG(d->checker_color_2), CLARG(L_white),
+    CLARG(checker_1), CLARG(checker_2), CLARG(d->checker.color_1), CLARG(d->checker.color_2), CLARG(L_white),
     CLARG(d->saturation_formula), CLARG(hue_rotation_matrix_cl));
 
 error:
@@ -1096,18 +1077,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 {
   dt_iop_colorbalancergb_data_t *d = piece->data;
   const dt_iop_colorbalancergb_params_t *p = (dt_iop_colorbalancergb_params_t *)p1;
-
-  d->checker_color_1[0] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/red"), 0.f, 1.f);
-  d->checker_color_1[1] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/green"), 0.f, 1.f);
-  d->checker_color_1[2] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/blue"), 0.f, 1.f);
-  d->checker_color_1[3] = 1.f;
-
-  d->checker_color_2[0] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/red"), 0.f, 1.f);
-  d->checker_color_2[1] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/green"), 0.f, 1.f);
-  d->checker_color_2[2] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/blue"), 0.f, 1.f);
-  d->checker_color_2[3] = 1.f;
-
-  d->checker_size = MAX(dt_conf_get_int("plugins/darkroom/colorbalancergb/checker/size"), 2);
 
   d->vibrance = p->vibrance;
   d->contrast = 1.0f + p->contrast; // that limits the user param range to [-1, 1], but it seems enough
@@ -1212,18 +1181,33 @@ static void _build_jzazbz(dt_colormatrix_t input_matrix, float *lut)
   dt_gamut_smooth(sampler, lut);
 }
 
-static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_colorbalancergb_data_t *const d = piece->data;
   const dt_gamut_builder_t build = d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
     ? _build_jzazbz : dt_UCS_22_build_gamut_LUT;
   dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, build, d->gamut_LUT);
+
+  piece->resolved = &d->checker;
+  piece->resolved_size = piece->plan.display ? sizeof(d->checker) : 0;
+  if(!piece->plan.display) return;
+
+  d->checker.color_1[0] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/red"), 0.f, 1.f);
+  d->checker.color_1[1] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/green"), 0.f, 1.f);
+  d->checker.color_1[2] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker1/blue"), 0.f, 1.f);
+  d->checker.color_1[3] = 1.f;
+  d->checker.color_2[0] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/red"), 0.f, 1.f);
+  d->checker.color_2[1] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/green"), 0.f, 1.f);
+  d->checker.color_2[2] = CLAMP(dt_conf_get_float("plugins/darkroom/colorbalancergb/checker2/blue"), 0.f, 1.f);
+  d->checker.color_2[3] = 1.f;
+  const int size = MAX(dt_conf_get_int("plugins/darkroom/colorbalancergb/checker/size"), 2);
+  d->checker.size = MAX((int)(size * piece->pipe->view.dpi_factor), 1);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_colorbalancergb_data_t);
-  piece->resolve = _resolve_gamut;
+  piece->resolve = _resolve;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -1386,14 +1370,10 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
   if(!in)
   {
     dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
-    const gboolean was_mask = g->mask_display;
-    g->mask_display = FALSE;
-    g->mask_type = MASK_NONE;
+    dt_iop_request_operation_display(self, MASK_NONE);
     dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), FALSE);
     dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), FALSE);
     dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->highlights_weight), FALSE);
-    if(was_mask)
-      dt_iop_refresh_center(self);
   }
 }
 
@@ -1406,35 +1386,20 @@ static void mask_callback(GtkWidget *togglebutton, dt_iop_module_t *self)
 
   dt_iop_colorbalancergb_gui_data_t *g = self->gui_data;
 
-  // if blend module is displaying mask do not display it here
-
-  const gboolean mask_display = self->request_mask_display
-                        ? FALSE
-                        : dt_bauhaus_widget_get_quad_active(GTK_WIDGET(togglebutton));
-
+  dt_iop_colorbalancergb_mask_data_t mask_type = MASK_NONE;
   if(self->request_mask_display)
     dt_control_log(_("cannot display masks when the blending mask is displayed"));
-
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_display = mask_display;
-  if(g->mask_display)
+  else if(dt_bauhaus_widget_get_quad_active(togglebutton))
   {
-    if(togglebutton == g->shadows_weight) g->mask_type = MASK_SHADOWS;
-    if(togglebutton == g->mask_grey_fulcrum) g->mask_type = MASK_MIDTONES;
-    if(togglebutton == g->highlights_weight) g->mask_type = MASK_HIGHLIGHTS;
+    if(togglebutton == g->shadows_weight) mask_type = MASK_SHADOWS;
+    else if(togglebutton == g->mask_grey_fulcrum) mask_type = MASK_MIDTONES;
+    else mask_type = MASK_HIGHLIGHTS;
   }
-  else
-  {
-    g->mask_type = MASK_NONE;
-  }
-  const dt_iop_colorbalancergb_mask_data_t mask_type = g->mask_type;
-  dt_iop_gui_leave_critical_section(self);
+  dt_iop_request_operation_display(self, mask_type);
 
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), mask_type == MASK_SHADOWS);
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), mask_type == MASK_MIDTONES);
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->highlights_weight), mask_type == MASK_HIGHLIGHTS);
-
-  dt_iop_refresh_center(self);
 }
 
 
@@ -1735,10 +1700,7 @@ void gui_update(dt_iop_module_t *self)
   gui_changed(self, NULL, NULL);
   dt_iop_color_picker_reset(self, TRUE);
 
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_display = FALSE;
-  g->mask_type = MASK_NONE;
-  dt_iop_gui_leave_critical_section(self);
+  dt_iop_request_operation_display(self, MASK_NONE);
 
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->shadows_weight), FALSE);
   dt_bauhaus_widget_set_quad_active(GTK_WIDGET(g->mask_grey_fulcrum), FALSE);
@@ -1772,9 +1734,6 @@ void gui_reset(dt_iop_module_t *self)
 void gui_init(dt_iop_module_t *self)
 {
   dt_iop_colorbalancergb_gui_data_t *g = IOP_GUI_ALLOC(colorbalancergb);
-  dt_iop_gui_enter_critical_section(self);
-  g->mask_display = FALSE;
-  dt_iop_gui_leave_critical_section(self);
 
   dt_iop_module_t *sect = NULL;
 

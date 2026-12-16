@@ -1138,24 +1138,12 @@ static void _filter_export(dt_dev_pixelpipe_t *pipe, const char *filter)
 
 static gboolean _render_rendition(dt_imageio_rendition_context_t *r)
 {
-  dt_dev_pixelpipe_iop_t *finalscale = NULL;
-  if(!r->hq)
-  {
-    // low-quality downsampling happens after demosaic
-    for(GList *n = g_list_last(r->pipe->nodes); n; n = n->prev)
-    {
-      dt_dev_pixelpipe_iop_t *piece = n->data;
-      if(piece->enabled && dt_iop_module_is_finalscale(piece->module))
-      {
-        finalscale = piece;
-        piece->enabled = FALSE;
-        break;
-      }
-    }
-  }
-  const gboolean failed = dt_dev_pixelpipe_process_no_gamma(r->pipe, r->dev, 0, 0,
-                                                           r->width, r->height, r->scale);
-  if(finalscale) finalscale->enabled = TRUE;
+  const dt_dev_render_request_t request = {
+    .roi = { 0, 0, r->width, r->height, r->scale },
+    .omit_gamma = TRUE,
+    .omit_finalscale = !r->hq // low-quality downsampling happens after demosaic
+  };
+  const gboolean failed = dt_dev_pixelpipe_render(r->pipe, r->dev, &request, DT_DEVICE_NONE);
   return failed || !r->pipe->backbuf;
 }
 

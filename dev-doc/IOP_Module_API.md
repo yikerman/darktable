@@ -365,6 +365,15 @@ copy_pixel_nontemporal(out, in);        // bypass cache (sequential writes only)
 dt_omploop_sfence();                    // memory fence after nontemporal writes
 ```
 
+### Image descriptors
+
+Read upstream metadata from `piece->dsc_in`. If the operation changes it,
+implement `output_format()`, starting with `default_output_format()`.
+The callback receives a copy of the upstream descriptor and the
+operation's planned regions. The result in `piece->plan.format` applies
+to all tiles and devices. The pixel kernels must leave it unchanged.
+See [format propagation](pixelpipe_architecture.md#resolved-inputs-and-observations).
+
 ### Buffer Allocation
 
 If a CPU `process()` callback cannot produce its output, set
@@ -396,7 +405,11 @@ dt_iop_set_module_trouble_message(module, NULL, NULL, NULL);  // clear
 
 ### Pipeline Refresh Functions
 
-Trigger reprocessing from GUI callbacks:
+For a module-specific display, request focus and call
+`dt_iop_request_operation_display(self, mode)`. Zero restores ordinary
+processing. The CPU and OpenCL paths read `piece->plan.display`.
+
+For other changes, trigger reprocessing from GUI callbacks.
 
 ```c
 dt_iop_refresh_center(module);   // invalidate full pipe, redraw center view

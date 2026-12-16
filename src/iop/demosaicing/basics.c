@@ -427,8 +427,7 @@ static int green_equilibration_cl(const dt_iop_module_t *self,
 
   if(d->green_eq == DT_IOP_GREEN_EQ_LOCAL || d->green_eq == DT_IOP_GREEN_EQ_BOTH)
   {
-    const dt_image_t *img = &self->dev->image_storage;
-    const float threshold = 0.0001f * img->exif_iso;
+    const float threshold = 0.0001f * piece->pipe->image.exif_iso;
 
     dt_opencl_local_buffer_t locopt
       = (dt_opencl_local_buffer_t){ .xoffset = 2*2, .xfactor = 1, .yoffset = 2*2, .yfactor = 1,

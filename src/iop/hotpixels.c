@@ -52,7 +52,6 @@ typedef struct dt_iop_hotpixels_gui_data_t
 
 typedef struct dt_iop_hotpixels_data_t
 {
-  uint32_t filters;
   float threshold;
   float multiplier;
   gboolean permissive;
@@ -346,7 +345,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   {
     fixed = _process_monochrome(data, ivoid, ovoid, roi_out, planes);
   }
-  else if(piece->pipe->dsc.filters == 9u)
+  else if(piece->filters == 9u)
   {
     fixed = _process_xtrans(data, ivoid, ovoid, roi_out, piece->xtrans);
   }
@@ -380,7 +379,7 @@ int process_cl(dt_iop_module_t *self,
   // monochrome raw comes as 4 channels: both stay on the CPU
   if(data->markfixed || data->pure_monochrome) return DT_OPENCL_PROCESS_CL;
 
-  const gboolean xtrans = !data->monochrome && piece->pipe->dsc.filters == 9u;
+  const gboolean xtrans = !data->monochrome && piece->filters == 9u;
   const int mode = data->monochrome ? 1 : xtrans ? 2 : 0;
 
   // the four nearest like-colored sensels for each cell of the X-Trans
@@ -476,7 +475,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   dt_iop_hotpixels_params_t *p = (dt_iop_hotpixels_params_t *)params;
   dt_iop_hotpixels_data_t *d = piece->data;
-  d->filters = piece->pipe->dsc.filters;
   d->multiplier = p->strength / 2.0;
   d->threshold = p->threshold;
   d->permissive = p->permissive;

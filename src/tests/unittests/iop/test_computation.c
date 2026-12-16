@@ -49,7 +49,7 @@ static int _setup(void **state)
   pipe->type = DT_DEV_PIXELPIPE_PREVIEW;
   params = (dt_iop_exposure_params_t){ .exposure = 1.f };
   module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &params,
-                              .output_format = output_format, .output_colorspace = default_colorspace };
+                              .output_format = output_format, .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
   piece = (dt_dev_pixelpipe_iop_t){ .module = &module, .pipe = pipe, .enabled = TRUE,
                                     .colors = 4, .hash = 42, .params_hash = 41 };
   init_pipe(&module, pipe, &piece);
@@ -133,7 +133,7 @@ static void _observations(void **state)
   dt_iop_module_so_t gamma = { .op = "gamma" };
   dt_iop_module_t sink = { .dev = &dev, .so = &gamma, .operation_tags = _tags,
                            .output_format = default_output_format,
-                           .output_colorspace = default_colorspace };
+                           .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
   dt_dev_pixelpipe_iop_t end = { .module = &sink, .pipe = pipe, .enabled = TRUE, .hash = 50 };
   dt_dev_pixelpipe_iop_t skipped = { .module = &module, .pipe = pipe };
   pipe->nodes = g_list_append(pipe->nodes, &skipped);
@@ -244,7 +244,7 @@ static void _working_buffers(void **state)
   pipe->cache.working = 2;
 
   void *first, *second, *result;
-  piece.plan.grid = 42;
+  piece.reuse.grid = 42;
   piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, 4, 4, 1.f };
   assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 1, size, &first));
   piece.processed_roi_out.x = 4;
@@ -267,7 +267,7 @@ static void _working_buffers(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 2, size));
 
   // a change of focus can select the slot holding the current input
-  piece.plan.slot = 3;
+  piece.reuse.slot = 3;
   assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 5, size / 4, &first));
   ((float *)first)[0] = .5f;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
@@ -338,7 +338,7 @@ static void _coverage(void **state)
   pipe->dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   void *data;
   const size_t size = 4 * 4 * 4 * sizeof(float);
-  piece.plan.grid = 42;
+  piece.reuse.grid = 42;
   piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, 4, 4, 1.f };
   assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 1, size, &data));
   memset(data, 0, size);
@@ -346,9 +346,9 @@ static void _coverage(void **state)
   piece.processed_roi_out = small;
   assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-  piece.plan.grid++;
+  piece.reuse.grid++;
   assert_false(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
-  piece.plan.grid--;
+  piece.reuse.grid--;
   assert_true(dt_dev_pixelpipe_cache_read(pipe, &piece, 2, size / 4, &data));
   assert_int_equal(pipe->dsc.cst, IOP_CS_RGB);
 

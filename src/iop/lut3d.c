@@ -107,6 +107,7 @@ const char invalid_filepath_prefix[] = "INVALID >> ";
 typedef struct dt_iop_lut3d_data_t
 {
   dt_iop_lut3d_params_t params;
+  const dt_iop_order_iccprofile_info_t *profile;
   float *clut;  // cube lut pointer
   uint16_t level; // cube_size
 } dt_iop_lut3d_data_t;
@@ -1018,25 +1019,17 @@ static uint16_t _calculate_clut_3dl(const char *const filepath, float **clut)
 int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
                const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_lut3d_data_t *d = piece->data;
-  dt_iop_lut3d_global_data_t *gd = self->global_data;
+  const dt_iop_lut3d_data_t *const d = piece->data;
+  const dt_iop_lut3d_global_data_t *const gd = self->global_data;
   cl_int err = CL_SUCCESS;
-  const float *const clut = (float *)d->clut;
+  const float *const clut = d->clut;
   const int level = d->level;
   const int kernel = (d->params.interpolation == DT_IOP_TETRAHEDRAL) ? gd->kernel_lut3d_tetrahedral
     : (d->params.interpolation == DT_IOP_TRILINEAR) ? gd->kernel_lut3d_trilinear
     : gd->kernel_lut3d_pyramid;
-  const int colorspace
-    = (d->params.colorspace == DT_IOP_SRGB) ? DT_COLORSPACE_SRGB
-    : (d->params.colorspace == DT_IOP_REC709) ? DT_COLORSPACE_REC709
-    : (d->params.colorspace == DT_IOP_ARGB) ? DT_COLORSPACE_ADOBERGB
-    : (d->params.colorspace == DT_IOP_LIN_PROPHOTO) ? DT_COLORSPACE_PROPHOTO_RGB
-    : (d->params.colorspace == DT_IOP_LIN_REC709) ? DT_COLORSPACE_LIN_REC709
-    : DT_COLORSPACE_LIN_REC2020;
-  const dt_iop_order_iccprofile_info_t *const lut_profile
-    = dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL);
+  const dt_iop_order_iccprofile_info_t *const lut_profile = d->profile;
   const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-  gboolean transform = (work_profile != NULL && lut_profile != NULL) ? TRUE : FALSE;
+  const gboolean transform = work_profile && lut_profile;
   cl_mem clut_cl = NULL;
   cl_mem scratch = NULL;
   const int devid = piece->pipe->devid;
@@ -1067,16 +1060,15 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
 
       if(!dt_ioppr_transform_image_colorspace_rgb_cl(devid, dev_in, scratch, width, height,
         work_profile, lut_profile, "work profile to LUT profile"))
-        transform = FALSE;
+      {
+        err = DT_OPENCL_PROCESS_CL;
+        goto cleanup;
+      }
     }
 
-    if(transform)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-              CLARG(scratch), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(clut_cl), CLARG(level));
-    else
-      err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-              CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(clut_cl), CLARG(level));
-
+    const cl_mem input = transform ? scratch : dev_in;
+    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
+            CLARG(input), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(clut_cl), CLARG(level));
     if(err != CL_SUCCESS) goto cleanup;
 
     if(transform)
@@ -1130,53 +1122,37 @@ void tiling_callback(dt_iop_module_t *self,
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ibuf, void *const obuf,
              const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_lut3d_data_t *d = piece->data;
+  const dt_iop_lut3d_data_t *const d = piece->data;
   const int width = roi_in->width;
   const int height = roi_in->height;
   const int ch = piece->colors;
-  const float *const clut = (float *)d->clut;
+  const float *const clut = d->clut;
   const uint16_t level = d->level;
   const int interpolation = d->params.interpolation;
-  const int colorspace
-    = (d->params.colorspace == DT_IOP_SRGB) ? DT_COLORSPACE_SRGB
-    : (d->params.colorspace == DT_IOP_REC709) ? DT_COLORSPACE_REC709
-    : (d->params.colorspace == DT_IOP_ARGB) ? DT_COLORSPACE_ADOBERGB
-    : (d->params.colorspace == DT_IOP_LIN_PROPHOTO) ? DT_COLORSPACE_PROPHOTO_RGB
-    : (d->params.colorspace == DT_IOP_LIN_REC709) ? DT_COLORSPACE_LIN_REC709
-    : DT_COLORSPACE_LIN_REC2020;
-  const dt_iop_order_iccprofile_info_t *const lut_profile
-    = dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL);
+  const dt_iop_order_iccprofile_info_t *const lut_profile = d->profile;
   const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-  const gboolean transform = (work_profile != NULL && lut_profile != NULL) ? TRUE : FALSE;
-  if(clut)
-  {
-    if(transform)
-    {
-      dt_ioppr_transform_image_colorspace_rgb(ibuf, obuf, width, height,
-        work_profile, lut_profile, "work profile to LUT profile");
-      if(interpolation == DT_IOP_TETRAHEDRAL)
-        _correct_pixel_tetrahedral(obuf, obuf, (size_t)width * height, clut, level);
-      else if(interpolation == DT_IOP_TRILINEAR)
-        _correct_pixel_trilinear(obuf, obuf, (size_t)width * height, clut, level);
-      else
-        _correct_pixel_pyramid(obuf, obuf, (size_t)width * height, clut, level);
-      dt_ioppr_transform_image_colorspace_rgb(obuf, obuf, width, height,
-        lut_profile, work_profile, "LUT profile to work profile");
-    }
-    else
-    {
-      if(interpolation == DT_IOP_TETRAHEDRAL)
-        _correct_pixel_tetrahedral(ibuf, obuf, (size_t)width * height, clut, level);
-      else if(interpolation == DT_IOP_TRILINEAR)
-        _correct_pixel_trilinear(ibuf, obuf, (size_t)width * height, clut, level);
-      else
-        _correct_pixel_pyramid(ibuf, obuf, (size_t)width * height, clut, level);
-    }
-  }
-  else  // no clut
+  const gboolean transform = work_profile && lut_profile;
+  if(!clut)
   {
     dt_iop_image_copy_by_size(obuf, ibuf, width, height, ch);
+    return;
   }
+
+  if(transform)
+    dt_ioppr_transform_image_colorspace_rgb(ibuf, obuf, width, height,
+      work_profile, lut_profile, "work profile to LUT profile");
+
+  const float *const input = transform ? obuf : ibuf;
+  if(interpolation == DT_IOP_TETRAHEDRAL)
+    _correct_pixel_tetrahedral(input, obuf, (size_t)width * height, clut, level);
+  else if(interpolation == DT_IOP_TRILINEAR)
+    _correct_pixel_trilinear(input, obuf, (size_t)width * height, clut, level);
+  else
+    _correct_pixel_pyramid(input, obuf, (size_t)width * height, clut, level);
+
+  if(transform)
+    dt_ioppr_transform_image_colorspace_rgb(obuf, obuf, width, height,
+      lut_profile, work_profile, "LUT profile to work profile");
 }
 
 void filepath_set_unix_separator(char *filepath)
@@ -1481,16 +1457,22 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     }
     d->level = _calculate_clut(&d->params, &d->clut);
   }
+
+  const dt_colorspaces_color_profile_type_t colorspace
+    = (p->colorspace == DT_IOP_SRGB) ? DT_COLORSPACE_SRGB
+    : (p->colorspace == DT_IOP_REC709) ? DT_COLORSPACE_REC709
+    : (p->colorspace == DT_IOP_ARGB) ? DT_COLORSPACE_ADOBERGB
+    : (p->colorspace == DT_IOP_LIN_PROPHOTO) ? DT_COLORSPACE_PROPHOTO_RGB
+    : (p->colorspace == DT_IOP_LIN_REC709) ? DT_COLORSPACE_LIN_REC709
+    : DT_COLORSPACE_LIN_REC2020;
+  d->profile = d->clut && d->level
+    ? dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL)
+    : NULL;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_lut3d_data_t));
-  dt_iop_lut3d_data_t *d = piece->data;
-  memcpy(&d->params, self->default_params, sizeof(dt_iop_lut3d_params_t));
-  d->clut = NULL;
-  d->level = 0;
-  d->params.filepath[0] = '\0';
+  piece->data = calloc(1, sizeof(dt_iop_lut3d_data_t));
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

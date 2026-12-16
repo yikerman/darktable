@@ -128,14 +128,12 @@ typedef struct dt_iop_highlights_gui_data_t
   GtkWidget *combine;
   GtkWidget *recovery;
   GtkWidget *strength;
-  dt_highlights_mask_t hlr_mask_mode;
   gboolean check_clipping;
 } dt_iop_highlights_gui_data_t;
 
 typedef struct dt_iop_highlights_data_t
 {
   dt_iop_highlights_params_t params;
-  dt_highlights_mask_t mask;
   dt_aligned_pixel_t chroma;
   gboolean clipped;
 } dt_iop_highlights_data_t;
@@ -198,6 +196,25 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   // This module might possible work in RAW or RGB (e.g. for TIFF files) color space
   // depending on the input but will not change it.
   return (pipe && !dt_image_is_raw(&pipe->image)) ? IOP_CS_RGB : IOP_CS_RAW;
+}
+
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
+{
+  default_output_format(self, pipe, piece, dsc);
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_mode_t mode = data->params.mode;
+  if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED) return;
+
+  // opposed, segmentation and guided laplacians preserve scene-referred levels
+  if(mode == DT_IOP_HIGHLIGHTS_CLIP
+     || (dsc->filters && (mode == DT_IOP_HIGHLIGHTS_LCH || mode == DT_IOP_HIGHLIGHTS_INPAINT)))
+  {
+    const float level = dsc->filters ? max3f(dsc->processed_maximum) : min3f(dsc->processed_maximum);
+    for_three_channels(c) dsc->processed_maximum[c] = fmaxf(1.f, level);
+  }
 }
 
 int legacy_params(dt_iop_module_t *self,
@@ -405,7 +422,7 @@ void tiling_callback(dt_iop_module_t *self,
 {
   const dt_iop_highlights_data_t *const data = piece->data;
   const dt_iop_highlights_params_t *const d = &data->params;
-  const uint32_t filters = piece->pipe->dsc.filters;
+  const uint32_t filters = piece->dsc_in.filters;
 
   const gboolean is_bayer = filters && (filters != 9u);
   const gboolean is_xtrans = filters && (filters == 9u);
@@ -490,9 +507,9 @@ static float *_provide_raster_mask(const dt_iop_roi_t *const roi_in,
   }
 
   const uint32_t filters = piece->filters;
-  const float clips[4] = { clip * piece->pipe->dsc.processed_maximum[0],
-                           clip * piece->pipe->dsc.processed_maximum[1],
-                           clip * piece->pipe->dsc.processed_maximum[2], clip };
+  // a mosaic retains the per-photosite thresholds for its clipping mask
+  const float *const levels = filters ? piece->dsc_in.processed_maximum : piece->plan.format.processed_maximum;
+  const float clips[4] = { clip * levels[0], clip * levels[1], clip * levels[2], clip };
 
   if(filters == 0)  // sraw
   {
@@ -572,12 +589,12 @@ int process_cl(dt_iop_module_t *self,
   cl_mem dev_xtrans = NULL;
   cl_mem dev_tmp = NULL;
 
-  if(data->mask != DT_HIGHLIGHTS_MASK_OFF)
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
   {
     pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(data->mask == DT_HIGHLIGHTS_MASK_CLIPPED)
+    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
     {
-      const float *c = pipe->dsc.temperature.coeffs;
+      const float *c = piece->dsc_in.temperature.coeffs;
       float clips[4] = { clipper * (c[RED]   <= 0.0f ? 1.0f : c[RED]),
                          clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]),
                          clipper * (c[BLUE]  <= 0.0f ? 1.0f : c[BLUE]),
@@ -664,16 +681,16 @@ int process_cl(dt_iop_module_t *self,
   }
   else if(dmode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
   {
-    const dt_aligned_pixel_t clips = { clipper * pipe->dsc.processed_maximum[0],
-                                       clipper * pipe->dsc.processed_maximum[1],
-                                       clipper * pipe->dsc.processed_maximum[2], 1.0f };
+    const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
+                                       clipper * piece->dsc_in.processed_maximum[1],
+                                       clipper * piece->dsc_in.processed_maximum[2], 1.0f };
     err = process_laplacian_bayer_cl(self, piece, dev_in, dev_out, roi_in, roi_out, clips);
   }
   else // (dmode == DT_IOP_HIGHLIGHTS_CLIP)
   {
     dt_aligned_pixel_t clips = { clipper, clipper, clipper, clipper};
     const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &pipe->dsc))
+    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
     {
       clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
       clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
@@ -710,15 +727,6 @@ int process_cl(dt_iop_module_t *self,
   if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else      dt_iop_piece_clear_raster(piece, NULL);
 
-  // update processed maximum
-  if((err == CL_SUCCESS) && (d->mode != DT_IOP_HIGHLIGHTS_LAPLACIAN) && (d->mode != DT_IOP_HIGHLIGHTS_OPPOSED))
-  {
-    // The guided laplacian and opposed are the modes that keeps signal scene-referred and don't clip highlights to 1
-    // For the other modes, we need to notify the pipeline that white point has changed
-    const float m = dt_iop_get_processed_maximum(piece);
-    for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-  }
-
   finish:
   if(err != CL_SUCCESS) dt_iop_piece_clear_raster(piece, NULL);
 
@@ -754,7 +762,7 @@ static void process_clip(dt_iop_module_t *self,
     dt_aligned_pixel_t clips = { clip, clip, clip, clip};
     dt_dev_pixelpipe_t *pipe = piece->pipe;
     const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &pipe->dsc))
+    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
     {
       clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
       clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
@@ -794,7 +802,7 @@ static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
   float *const out = (float *const)ovoid;
 
   const float mclip = d->clip * highlights_clip_magics[d->mode];
-  const float *cf = piece->pipe->dsc.temperature.coeffs;
+  const float *cf = piece->dsc_in.temperature.coeffs;
   const float clips[4] = { mclip * (cf[RED]   <= 0.0f ? 1.0f : cf[RED]),
                            mclip * (cf[GREEN] <= 0.0f ? 1.0f : cf[GREEN]),
                            mclip * (cf[BLUE]  <= 0.0f ? 1.0f : cf[BLUE]),
@@ -876,10 +884,10 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  if(data->mask != DT_HIGHLIGHTS_MASK_OFF)
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
   {
     pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(data->mask == DT_HIGHLIGHTS_MASK_CLIPPED)
+    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
     {
       if(scaled)
       {
@@ -900,11 +908,7 @@ void process(dt_iop_module_t *self,
   if(filters == 0)
   {
     if(dmode == DT_IOP_HIGHLIGHTS_CLIP)
-    {
       process_clip(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
-      const float m = dt_iop_get_processed_minimum(piece);
-      for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-    }
     else
     {
       _process_linear_opposed(piece, ivoid, scaled ? out : ovoid, roi_in, scaled ? roi_in : roi_out, clipper);
@@ -928,9 +932,9 @@ void process(dt_iop_module_t *self,
   {
     case DT_IOP_HIGHLIGHTS_INPAINT: // a1ex's (magiclantern) idea of color inpainting:
     {
-      const float clips[4] = { clipper * pipe->dsc.processed_maximum[0],
-                               clipper * pipe->dsc.processed_maximum[1],
-                               clipper * pipe->dsc.processed_maximum[2], 1.0f };
+      const float clips[4] = { clipper * piece->dsc_in.processed_maximum[0],
+                               clipper * piece->dsc_in.processed_maximum[1],
+                               clipper * piece->dsc_in.processed_maximum[2], 1.0f };
 
       if(filters == 9u)
       {
@@ -981,7 +985,7 @@ void process(dt_iop_module_t *self,
     {
       float *tmp = _process_opposed(piece, ivoid, ovoid, roi_in, roi_out, TRUE, clipper);
       if(tmp)
-        _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, d, data->mask, tmp);
+        _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, d, piece->plan.display, tmp);
       dt_free_align(tmp);
       break;
     }
@@ -994,9 +998,9 @@ void process(dt_iop_module_t *self,
 
     case DT_IOP_HIGHLIGHTS_LAPLACIAN:
     {
-      const dt_aligned_pixel_t clips = { clipper * pipe->dsc.processed_maximum[0],
-                                         clipper * pipe->dsc.processed_maximum[1],
-                                         clipper * pipe->dsc.processed_maximum[2], clipper };
+      const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
+                                         clipper * piece->dsc_in.processed_maximum[1],
+                                         clipper * piece->dsc_in.processed_maximum[2], clipper };
       process_laplacian_bayer(self, piece, ivoid, ovoid, roi_in, roi_out, clips);
       break;
     }
@@ -1012,15 +1016,6 @@ void process(dt_iop_module_t *self,
   float *mask = announce ? _provide_raster_mask(roi_in, roi_out, ovoid, clipper, piece) : NULL;
   if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
   else      dt_iop_piece_clear_raster(piece, NULL);
-
-  // update processed maximum
-  if((dmode != DT_IOP_HIGHLIGHTS_LAPLACIAN) && (dmode != DT_IOP_HIGHLIGHTS_SEGMENTS) && (dmode != DT_IOP_HIGHLIGHTS_OPPOSED))
-  {
-    // The guided laplacian, inpaint opposed and segmentation modes keep signal scene-referred and don't clip highlights to 1
-    // For the other modes, we need to notify the pipeline that white point has changed
-    const float m = dt_iop_get_processed_maximum(piece);
-    for_three_channels(k) pipe->dsc.processed_maximum[k] = m;
-  }
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -1043,19 +1038,8 @@ void commit_params(dt_iop_module_t *self,
   if(!rawprep || is_4bayer || (unsigned)d->mode > DT_IOP_HIGHLIGHTS_OPPOSED)
     d->mode = DT_IOP_HIGHLIGHTS_CLIP;
 
-  data->mask = DT_HIGHLIGHTS_MASK_OFF;
-  if(dt_pipe_is_full(pipe) && self->dev->gui_attached && self->gui_data)
-  {
-    const dt_iop_highlights_gui_data_t *const g = self->gui_data;
-    dt_iop_gui_enter_critical_section(self);
-    data->mask = g->hlr_mask_mode;
-    dt_iop_gui_leave_critical_section(self);
-  }
-
   const gboolean opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
   piece->region = opposed && linear ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
-  piece->process_cl_ready = d->mode != DT_IOP_HIGHLIGHTS_INPAINT && d->mode != DT_IOP_HIGHLIGHTS_SEGMENTS
-    && !(linear && data->mask == DT_HIGHLIGHTS_MASK_CLIPPED);
   if(opposed || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
     piece->process_tiling_ready = FALSE;
 }
@@ -1142,12 +1126,23 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
+#ifdef HAVE_OPENCL
+static void _resolve_display(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_mode_t mode = data->params.mode;
+  piece->process_cl_ready = piece->module->process_cl
+    && mode != DT_IOP_HIGHLIGHTS_INPAINT && mode != DT_IOP_HIGHLIGHTS_SEGMENTS
+    && (input->filters || piece->plan.display != DT_HIGHLIGHTS_MASK_CLIPPED);
+}
+#endif
+
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_highlights_data_t *const data = dt_calloc1_align_type(dt_iop_highlights_data_t);
-  piece->data = data;
-  piece->resolved = &data->mask;
-  piece->resolved_size = sizeof(data->mask);
+  piece->data = dt_calloc1_align_type(dt_iop_highlights_data_t);
+#ifdef HAVE_OPENCL
+  piece->resolve = _resolve_display;
+#endif
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -1156,18 +1151,14 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
   piece->data = NULL;
 }
 
-static void _set_quads(dt_iop_highlights_gui_data_t *g, GtkWidget *w)
+static void _set_display(dt_iop_module_t *self, const dt_highlights_mask_t display)
 {
-  g->hlr_mask_mode = w && dt_bauhaus_widget_get_quad_active(w)
-                   ? w == g->clip     ? DT_HIGHLIGHTS_MASK_CLIPPED
-                   : w == g->combine  ? DT_HIGHLIGHTS_MASK_COMBINE
-                   : w == g->strength ? DT_HIGHLIGHTS_MASK_STRENGTH
-                   : DT_HIGHLIGHTS_MASK_CANDIDATING
-                   : DT_HIGHLIGHTS_MASK_OFF;
-  if(w != g->clip       ) dt_bauhaus_widget_set_quad_active(g->clip,        FALSE);
-  if(w != g->candidating) dt_bauhaus_widget_set_quad_active(g->candidating, FALSE);
-  if(w != g->combine    ) dt_bauhaus_widget_set_quad_active(g->combine,     FALSE);
-  if(w != g->strength   ) dt_bauhaus_widget_set_quad_active(g->strength,    FALSE);
+  const dt_iop_highlights_gui_data_t *const g = self->gui_data;
+  dt_iop_request_operation_display(self, display);
+  dt_bauhaus_widget_set_quad_active(g->clip, display == DT_HIGHLIGHTS_MASK_CLIPPED);
+  dt_bauhaus_widget_set_quad_active(g->candidating, display == DT_HIGHLIGHTS_MASK_CANDIDATING);
+  dt_bauhaus_widget_set_quad_active(g->combine, display == DT_HIGHLIGHTS_MASK_COMBINE);
+  dt_bauhaus_widget_set_quad_active(g->strength, display == DT_HIGHLIGHTS_MASK_STRENGTH);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -1217,29 +1208,19 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   gtk_widget_set_visible(g->strength, use_recovery);
   dt_bauhaus_widget_set_quad_visibility(g->strength, use_recovery);
 
-  // The special case for strength button active needs further care here
-  if((use_segmentation && (p->recovery == DT_RECOVERY_MODE_OFF)) && (g->hlr_mask_mode == DT_HIGHLIGHTS_MASK_STRENGTH))
-  {
-    dt_bauhaus_widget_set_quad_active(g->strength, FALSE);
-    g->hlr_mask_mode = DT_HIGHLIGHTS_MASK_OFF;
-  }
-
-  if(w == g->mode)
-  {
-    _set_quads(g, NULL);
-  }
+  if(w == g->mode || (!use_recovery && self->request_operation_display == DT_HIGHLIGHTS_MASK_STRENGTH))
+    _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 }
 
 void gui_update(dt_iop_module_t *self)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
   const dt_image_t *img = &self->dev->image_storage;
   const gboolean monochrome = dt_image_is_monochrome(img);
   // enable this per default if raw or sraw if not real monochrome
   self->default_enabled = dt_image_is_rawprepare_supported(img) && !monochrome;
   self->hide_enable_button = monochrome;
   gtk_stack_set_visible_child_name(GTK_STACK(self->widget), !monochrome ? "default" : "notapplicable");
-  _set_quads(g, NULL);
+  _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 
   gui_changed(self, NULL, NULL);
 }
@@ -1295,10 +1276,8 @@ void reload_defaults(dt_iop_module_t *self)
                                                                    : DT_IOP_HIGHLIGHTS_LAPLACIAN);
     }
 
-    dt_iop_gui_enter_critical_section(self);
     g->check_clipping = TRUE;
-    _set_quads(g, NULL);
-    dt_iop_gui_leave_critical_section(self);
+    _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
   }
   d->clip = MIN(d->clip, img->linear_response_limit);
   d->mode = rawprep && !is_4bayer ? DT_IOP_HIGHLIGHTS_OPPOSED : DT_IOP_HIGHLIGHTS_CLIP;
@@ -1307,27 +1286,18 @@ void reload_defaults(dt_iop_module_t *self)
 static void _quad_callback(GtkWidget *quad, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-
-  dt_iop_gui_enter_critical_section(self);
-  _set_quads(g, quad);
-  dt_iop_gui_leave_critical_section(self);
-
-  dt_dev_reprocess_center(self->dev, self->iop_order);
+  dt_iop_request_focus(self);
+  const dt_iop_highlights_gui_data_t *const g = self->gui_data;
+  _set_display(self, !dt_bauhaus_widget_get_quad_active(quad) ? DT_HIGHLIGHTS_MASK_OFF
+                     : quad == g->clip ? DT_HIGHLIGHTS_MASK_CLIPPED
+                     : quad == g->combine ? DT_HIGHLIGHTS_MASK_COMBINE
+                     : quad == g->strength ? DT_HIGHLIGHTS_MASK_STRENGTH
+                     : DT_HIGHLIGHTS_MASK_CANDIDATING);
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)
 {
-  dt_iop_highlights_gui_data_t *g = self->gui_data;
-  if(!in)
-  {
-    dt_iop_gui_enter_critical_section(self);
-    const gboolean was_visualize = (g->hlr_mask_mode != DT_HIGHLIGHTS_MASK_OFF);
-    _set_quads(g, NULL);
-    dt_iop_gui_leave_critical_section(self);
-
-    if(was_visualize) dt_dev_reprocess_center(self->dev, self->iop_order);
-  }
+  if(!in) _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
 }
 
 void gui_init(dt_iop_module_t *self)

@@ -48,14 +48,24 @@ exercise both paths, including publication without a history change.
 
 ## Execution
 
-The existing pipe serializes its own synchronization and execution.
-Under that ownership, an attempt resolves a linked chain of active
-pieces. It records the identities of the input, operation before blending
-and result at each step. There is no shared positional cursor on the IOP
-instance. Another pipe can choose a different chain. Late device failure
-discards unpublished work and replans from the synchronized pieces.
+A request selects a window, scale, delivery and measurements. Each pipe
+owns its bound pieces through planning and all attempts. The planner
+links active operations, propagates regions backward, then computes
+formats and identities forward. A disabled or omitted operation passes
+its input through. An export can omit gamma or final scaling without
+changing the bound settings.
 
-The plan captures its selected device for the lifetime of the result.
+For each active operation the input, the unblended result and the
+blended result can have different consumers. The executor searches
+backward for the latest usable input and evaluates the remaining
+operations in order. Host and device execution share the same order
+of conversions, measurements, processing and blending. An attempt
+owns its working buffers and unpublished results.
+
+A device failure can require a new attempt. Keep the plan, including
+any resolved file contents and measurement selections. Discard the
+failed attempt's work and bind storage for the new device.
+
 Regional cache keys distinguish the CPU from each OpenCL device. For
 example, background OpenCL initialization can finish after a CPU preview.
 The next preview must compute the GPU result before it can reuse it.
@@ -64,7 +74,7 @@ query without a region still describes the same edit across devices.
 This distinction covers whole attempts. A CPU operation inside an OpenCL
 attempt still belongs to that attempt.
 
-The first operation using resolved inputs is exposure.
+Exposure illustrates the split between resolving settings and applying them.
 
 ```text
 raw samples + sensor crop  -> histogram
@@ -99,8 +109,9 @@ change which adaptation a new instance saves in history.
 
 ## Raster dependencies
 
-GTK captures the focused instance, active module group, operation tag
-filter and mask controls before dispatch. The worker uses the resulting
+GTK captures the focused instance, operation tag filter, scaling policy
+and mask controls before dispatch. A module can request its own display
+from Quick Access even when it lacks blend focus. The worker uses the resulting
 view for geometry, processing and blending. A suppression request changes
 the blend result while leaving the pre-blend operation reusable. A visible
 overlay also needs the blend step's empty-mask decision. CPU and OpenCL
@@ -119,7 +130,12 @@ active chain before any pixel hit can stop execution. This matters when
 undoing a crop. A hit can supply the right image while the next blend
 still needs the coordinate mapping from an earlier source to that crop.
 
-A producer holds one region of mask planes, indexed by output id.
+Detail and raster planes use the same distortion path. Demosaic produces
+detail on its input grid, before resampling. Rawprepare produces it on
+its output grid, after cropping. Reusing the plane requires the same
+producer result and grid. A different edit can have the same dimensions.
+
+A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.
 Each distortion adds its operation prefix and input and output regions.
 A flexi group's cache uses the same source and geometry key as a classic
@@ -194,8 +210,9 @@ change.
 
 The source image and a cache hit are borrowed. A host conversion writes
 into temporary storage. A second conversion for blending can reuse that
-storage. CPU and tiled OpenCL processing share the same host picker taps,
-blend and release. Failure to allocate the temporary stops the attempt.
+storage. A tiled device kernel can return its assembled output on the host.
+A device-resident kernel passes its output directly to the next device
+consumer. Failure to allocate a temporary stops the affected path.
 
 When the only input is on the device, its first conversion retains the
 original device image until the operation and its blend succeed. A CPU
@@ -319,6 +336,12 @@ frame drops any unclaimed observations with it. A queued preview-finished
 signal tells GTK to take the latest results once. The signal carries
 no pointers to working histograms or picker statistics.
 
+Preview planes and one-dimensional reductions also travel with the
+accepted frame. The producer, a pending frame and GTK may share an
+immutable allocation. Changing the image or disabling the producer
+clears its readout. A cursor sample uses the bound operation order and
+input region. See [preview data](GUI_Threading.md#the-framework-service-for-per-pixel-readouts).
+
 Automatic levels can read a histogram while processing. The GUI reads
 its own completed copy. A module picker samples the input and output
 using the same selection and requested color space. GTK checks the
@@ -375,15 +398,15 @@ and [cache tests](../src/tests/unittests/iop/test_computation.c).
 
 ## What remains
 
-The pipe can discard an attempt only when it learns that work failed or
-was canceled. The [CPU blend](../src/develop/blend.c) returns no status.
-If mask allocation or refinement silently stops, the pipe can still
-accept and reuse the resulting pixels.
+The executor can reject an attempt only when a producer reports a
+failure. CPU blending propagates failures through the same status as
+processing. Some shape callbacks still return the same result for an
+empty shape and a failed allocation.
 
-Some operations still consume live state, mutate descriptors or share
-statistics through their GUI. Discarding pending writes leaves any
-side effects inside the module intact. A device retry keeps the bound
-pieces, forms and view, but planning can read external resources again.
+Some operations still consult live editor state or publish statistics
+through their GUI. Rejecting an attempt cannot roll back those writes.
+A frozen plan covers inputs captured during binding and resolution.
+It cannot make an undeclared dependency inside a callback repeatable.
 
 Extending reuse to neighborhood operations requires explicit valid
 coverage after accounting for halos and border conditions.

@@ -878,8 +878,7 @@ static int rt_masks_point_calc_delta(dt_iop_module_t *self,
     points[3] = source[1] * piece->pipe->iheight;
   }
 
-  const int res = dt_dev_distort_transform_plus(self->dev, piece->pipe,
-                                                self->iop_order,
+  const int res = dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
                                                 DT_DEV_TRANSFORM_DIR_BACK_INCL,
                                                 points, 2);
   if(!res) return res;

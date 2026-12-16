@@ -37,11 +37,7 @@
  * by erik reinhard, michael ashikhmin, bruce gooch, and peter shirley, 2001.
  * chosen because it officially cites the playboy.
  *
- * workflow:
- * - open the target image, press acquire button
- * - right click store as preset
- * - open image you want to transfer the color to
- * - right click and apply the preset
+ * only saved APPLY settings have a pixel effect, the acquisition controls are gone
  */
 
 DT_MODULE_INTROSPECTION(1, dt_iop_colortransfer_params_t)
@@ -83,17 +79,6 @@ typedef struct dt_iop_colortransfer_gui_data_t
   GtkWidget *area;
   cmsHTRANSFORM xform;
 } dt_iop_colortransfer_gui_data_t;
-
-typedef struct dt_iop_colortransfer_data_t
-{
-  // same as params. (need duplicate because database table preset contains params_t)
-  dt_iop_colortransfer_flag_t flag;
-  float hist[HISTN];
-  float2 mean[MAXN];
-  float2 var[MAXN];
-  int n;
-} dt_iop_colortransfer_data_t;
-
 
 const char *name()
 {
@@ -140,27 +125,7 @@ static void capture_histogram(const float *col, const dt_iop_roi_t *roi, int *hi
   // for(int i=0;i<100;i++) printf("#[%d] %d \n", i, hist[(int)CLAMP(HISTN*i/100.0, 0, HISTN-1)]);
 }
 
-static void invert_histogram(const int *hist, float *inv_hist)
-{
-// invert non-normalised accumulated hist
-  int last = 31;
-  for(int i = 0; i <= last; i++) inv_hist[i] = 100.0 * i / (float)HISTN;
-  for(int i = last + 1; i < HISTN; i++)
-    for(int k = last; k < HISTN; k++)
-      if(hist[k] >= i)
-      {
-        last = k;
-        inv_hist[i] = 100.0 * k / (float)HISTN;
-        break;
-      }
-
-  // printf("inv histogram debug:\n");
-  // for(int i=0;i<100;i++) printf("%d => %f\n", i, inv_hist[hist[(int)CLAMP(HISTN*i/100.0, 0, HISTN-1)]]);
-  // for(int i=0;i<100;i++) printf("[%d] %f => %f\n", i, hist[(int)CLAMP(HISTN*i/100.0, 0,
-  // HISTN-1)]/(float)HISTN, inv_hist[(int)CLAMP(HISTN*i/100.0, 0, HISTN-1)]);
-}
-
-static void get_cluster_mapping(const int n, float2 *mi, float2 *mo, int *mapio)
+static void get_cluster_mapping(const int n, const float2 *mi, const float2 *mo, int *mapio)
 {
   for(int ki = 0; ki < n; ki++)
   {
@@ -293,33 +258,12 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
   // FIXME: this returns nan!!
-  dt_iop_colortransfer_data_t *data = piece->data;
-  float *in = (float *)ivoid;
+  const dt_iop_colortransfer_params_t *const data = piece->data;
+  const float *const in = ivoid;
   float *out = (float *)ovoid;
   const int ch = piece->colors;
 
-  if(data->flag == ACQUIRE)
-  {
-    if(dt_pipe_is_preview(piece->pipe))
-    {
-      // only get stuff from the preview pipe, rest stays untouched.
-      int hist[HISTN];
-      // get histogram of L
-      capture_histogram(in, roi_in, hist);
-      // invert histogram of L
-      invert_histogram(hist, data->hist);
-
-      // get n clusters
-      kmeans(in, roi_in, data->n, data->mean, data->var);
-
-      // notify gui that commit_params should let stuff flow back!
-      data->flag = ACQUIRED;
-      dt_iop_colortransfer_params_t *p = self->params;
-      p->flag = ACQUIRE2;
-    }
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, ch);
-  }
-  else if(data->flag == APPLY)
+  if(data->flag == APPLY)
   {
     // apply histogram of L and clustering of (a,b)
     int hist[HISTN];
@@ -380,19 +324,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   {
     dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, ch);
   }
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_colortransfer_data_t));
-  dt_iop_colortransfer_data_t *d = piece->data;
-  d->flag = NEUTRAL;
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)

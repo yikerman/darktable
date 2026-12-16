@@ -716,8 +716,7 @@ static inline int _brush_cyclic_cursor(const int n, const int nb)
 
 /** get all points of the brush and the border */
 /** this takes care of gaps and iop distortions */
-static int _brush_get_pts_border(dt_develop_t *dev,
-                                 dt_masks_form_t *form,
+static int _brush_get_pts_border(dt_masks_form_t *form,
                                  const double iop_order,
                                  const int transf_direction,
                                  dt_dev_pixelpipe_t *pipe,
@@ -1069,14 +1068,14 @@ static int _brush_get_pts_border(dt_develop_t *dev,
   {
     // we transform with all distortion that happen *before* the module
     // so we have now the TARGET points in module input reference
-    if(dt_dev_distort_transform_plus(dev, pipe, iop_order,
+    if(dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                      DT_DEV_TRANSFORM_DIR_BACK_EXCL,
                                      *points, *points_count))
     {
       // now we move all the points by the shift
       // so we have now the SOURCE points in module input reference
       float pts[2] = { form->source[0] * wd, form->source[1] * ht };
-      if(!dt_dev_distort_transform_plus(dev, pipe, iop_order,
+      if(!dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_EXCL,
                                         pts, 1))
         goto fail;
@@ -1125,7 +1124,7 @@ static int _brush_get_pts_border(dt_develop_t *dev,
 
       // we apply the rest of the distortions (those after the module)
       // so we have now the SOURCE points in final image reference
-      if(!dt_dev_distort_transform_plus(dev, pipe, iop_order,
+      if(!dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                         DT_DEV_TRANSFORM_DIR_FORW_INCL,
                                         *points, *points_count))
         goto fail;
@@ -1137,10 +1136,10 @@ static int _brush_get_pts_border(dt_develop_t *dev,
 
     return 1;
   }
-  if(dt_dev_distort_transform_plus(dev, pipe, iop_order,
+  if(dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                    transf_direction, *points, *points_count))
   {
-    if(!border || dt_dev_distort_transform_plus(dev, pipe, iop_order,
+    if(!border || dt_dev_pixelpipe_transform(pipe, FALSE, iop_order,
                                                 transf_direction, *border, *border_count))
     {
       dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
@@ -1314,9 +1313,12 @@ static int _brush_get_points_border(dt_develop_t *dev,
 {
   if(source && !module) return 0;
   const double ioporder = (module) ? module->iop_order : 0.0f;
-  return _brush_get_pts_border(dev, form, ioporder,
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  const int result = _brush_get_pts_border(form, ioporder,
                                DT_DEV_TRANSFORM_DIR_ALL, dev->preview_pipe, points,
                                points_count, border, border_count, NULL, NULL, source);
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+  return result;
 }
 
 /** find relative position within a brush segment that is closest to
@@ -3039,7 +3041,7 @@ static int _get_area(const dt_iop_module_t *const module,
   // we get buffers for all points
   float *points = NULL, *border = NULL;
   int points_count, border_count;
-  if(!_brush_get_pts_border(module->dev, form, module->iop_order,
+  if(!_brush_get_pts_border(form, piece->iop_order,
                             DT_DEV_TRANSFORM_DIR_BACK_INCL,
                             piece->pipe, &points, &points_count,
                             &border, &border_count, NULL, NULL, get_source))
@@ -3149,7 +3151,7 @@ static int _brush_get_mask(const dt_iop_module_t *const module,
   // we get buffers for all points
   float *points = NULL, *border = NULL, *payload = NULL;
   int points_count, border_count, payload_count;
-  if(!_brush_get_pts_border(module->dev, form, module->iop_order,
+  if(!_brush_get_pts_border(form, piece->iop_order,
                             DT_DEV_TRANSFORM_DIR_BACK_INCL,
                             piece->pipe,&points, &points_count,
                             &border, &border_count, &payload, &payload_count, 0))
@@ -3229,7 +3231,7 @@ static int _brush_get_mask_roi(const dt_iop_module_t *const module,
 
   int points_count, border_count, payload_count;
 
-  if(!_brush_get_pts_border(module->dev, form, module->iop_order,
+  if(!_brush_get_pts_border(form, piece->iop_order,
                             DT_DEV_TRANSFORM_DIR_BACK_INCL,
                             piece->pipe,&points, &points_count,
                             &border, &border_count, &payload, &payload_count, 0))

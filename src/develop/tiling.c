@@ -590,9 +590,7 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
   void *input = NULL;
   void *output = NULL;
 
-  dt_iop_buffer_dsc_t dsc;
-  self->output_format(self, piece->pipe, piece, &dsc);
-  const int out_bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+  const int out_bpp = piece->plan.bpp;
 
   const int ipitch = roi_in->width * in_bpp;
   const int opitch = roi_out->width * out_bpp;
@@ -721,11 +719,6 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
     goto error;
   }
 
-  /* store processed_maximum to be re-used and aggregated */
-  dt_aligned_pixel_t processed_maximum_saved;
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f };
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
-
   piece->pipe->tiling = TRUE;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
                         "  *tiled* ptp", piece->pipe, piece->module, DT_DEVICE_CPU, roi_in, roi_out,
@@ -765,25 +758,10 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
       for(size_t j = 0; j < ht; j++)
         memcpy((char *)input + j * wd * in_bpp, (char *)ivoid + ioffs + j * ipitch, (size_t)wd * in_bpp);
 
-      /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi);
 
       /* call process() of module */
       self->process(self, piece, input, output, &iroi, &oroi);
-
-      /* aggregate resulting processed_maximum */
-      /* TODO: check if there really can be differences between tiles and take
-               appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
-      {
-        if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print(DT_DEBUG_TILING,
-                   "[default_process_tiling_ptp] [%s] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k,
-                   self->op, dt_iop_get_instance_id(self));
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
 
       /* correct origin and region of tile for overlap.
          make sure that we only copy back the "good" part. */
@@ -807,9 +785,6 @@ static void _default_process_tiling_ptp(dt_iop_module_t *self,
                (char *)output + ((j + origin[1]) * wd + origin[0]) * out_bpp, (size_t)region[0] * out_bpp);
     }
   }
-
-  /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
   dt_free_align(input);
   dt_free_align(output);
@@ -847,9 +822,7 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
   void *input = NULL;
   void *output = NULL;
 
-  dt_iop_buffer_dsc_t dsc;
-  self->output_format(self, piece->pipe, piece, &dsc);
-  const int out_bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+  const int out_bpp = piece->plan.bpp;
 
   const int ipitch = roi_in->width * in_bpp;
   const int opitch = roi_out->width * out_bpp;
@@ -989,11 +962,6 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
                         "%dx%d tiles, size=%dx%d",
                         tiles_x, tiles_y, tile_wd, tile_ht);
 
-  /* store processed_maximum to be re-used and aggregated */
-  dt_aligned_pixel_t processed_maximum_saved;
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f };
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
-
   /* iterate over tiles */
   for(size_t tx = 0; tx < tiles_x; tx++)
     for(size_t ty = 0; ty < tiles_y; ty++)
@@ -1112,24 +1080,10 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
         memcpy((char *)input + j * iroi_full.width * in_bpp, (char *)ivoid + ioffs + j * ipitch,
                (size_t)iroi_full.width * in_bpp);
 
-      /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi_full);
 
       /* call process() of module */
       self->process(self, piece, input, output, &iroi_full, &oroi_full);
-
-      /* aggregate resulting processed_maximum */
-      /* TODO: check if there really can be differences between tiles and take
-               appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
-      {
-        if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print(DT_DEBUG_TILING,
-                   "[default_process_tiling_roi] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   (int)k, self->op, dt_iop_get_instance_id(self));
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
 
       /* copy "good" part of tile to output buffer */
       const int origin_x = oroi_good.x - oroi_full.x;
@@ -1144,9 +1098,6 @@ static void _default_process_tiling_roi(dt_iop_module_t *self,
       dt_free_align(output);
       input = output = NULL;
     }
-
-  /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
   dt_free_align(input);
   dt_free_align(output);
@@ -1208,9 +1159,7 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
   size_t cltile_w = 0;
   size_t cltile_h = 0;
 
-  dt_iop_buffer_dsc_t dsc;
-  self->output_format(self, piece->pipe, piece, &dsc);
-  const int out_bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+  const int out_bpp = piece->plan.bpp;
 
   const int devid = piece->pipe->devid;
   const int ipitch = roi_in->width * in_bpp;
@@ -1302,11 +1251,6 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
     return DT_OPENCL_PROCESS_CL;
   }
 
-  /* store processed_maximum to be re-used and aggregated */
-  dt_aligned_pixel_t processed_maximum_saved;
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f };
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
-
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_TILING,
                         "  *tiled* ptp", piece->pipe, piece->module, devid, roi_in, roi_out,
                         "%dx%d tiles, size=%dx%d, overlap=%d",
@@ -1361,25 +1305,11 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
       err = dt_opencl_write_host_to_image_raw(devid, (char *)ivoid + ioffs, input, origin, region, ipitch, TRUE);
       if(err != CL_SUCCESS) goto error;
 
-      /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
       dt_dev_prepare_piece_cfa(piece, &iroi);
       /* call process_cl of module */
       err = self->process_cl(self, piece, input, output, &iroi, &oroi);
       if(err != CL_SUCCESS)
         goto error;
-
-      /* aggregate resulting processed_maximum */
-      /* TODO: check if there really can be differences between tiles and take
-               appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
-      {
-        if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print(DT_DEBUG_TILING,
-                   "[default_process_tiling_cl_ptp] [%s] processed_maximum[%d] differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k, self->op, dt_iop_get_instance_id(self));
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
 
       /* correct origin and region of tile for overlap.
          makes sure that we only copy back the "good" part. */
@@ -1406,17 +1336,12 @@ static int _default_process_tiling_cl_ptp(dt_iop_module_t *self,
     }
   }
 
-  /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
-
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
   return CL_SUCCESS;
 
 error:
-  /* copy back stored processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
@@ -1447,9 +1372,7 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
   size_t cltile_iw = 0;
   size_t cltile_ih = 0;
 
-  dt_iop_buffer_dsc_t dsc;
-  self->output_format(self, piece->pipe, piece, &dsc);
-  const int out_bpp = dt_iop_buffer_dsc_to_bpp(&dsc);
+  const int out_bpp = piece->plan.bpp;
 
   const int devid = piece->pipe->devid;
   const int ipitch = roi_in->width * in_bpp;
@@ -1562,10 +1485,6 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
                         "  *tiled* roi", piece->pipe, piece->module, devid, roi_in, roi_out,
                         "%dx%d tiles, size=%dx%d",
                         tiles_x, tiles_y, tile_wd, tile_ht);
-  /* store processed_maximum to be re-used and aggregated */
-  dt_aligned_pixel_t processed_maximum_saved;
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f, 1.0f, 1.0f, 1.0f };
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
 
   /* iterate over tiles */
   piece->pipe->tiling = TRUE;
@@ -1705,27 +1624,11 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
                                                  ipitch, TRUE);
       if(err != CL_SUCCESS) goto error;
 
-      /* take original processed_maximum as starting point */
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
-
       dt_dev_prepare_piece_cfa(piece, &iroi_full);
       /* call process_cl of module */
       err = self->process_cl(self, piece, input, output, &iroi_full, &oroi_full);
       if(err != CL_SUCCESS)
         goto error;
-
-      /* aggregate resulting processed_maximum */
-      /* TODO: check if there really can be differences between tiles and take
-               appropriate action (calculate minimum, maximum, average, ...?) */
-      for_four_channels(k)
-      {
-        if(tx + ty > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print(DT_DEBUG_TILING,
-                   "[default_process_tiling_cl_roi] [%s] processed_maximum[%d] "
-                   "differs between tiles in module '%s%s'",
-                   dt_dev_pixelpipe_type_to_str(piece->pipe->type), (int)k, self->op, dt_iop_get_instance_id(self));
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
 
       /* blocking direct memory transfer: good part of opencl/device tile -> host output image */
       err = dt_opencl_read_host_from_image_raw(devid, (char *)ovoid + ooffs, output, oorigin, oregion,
@@ -1736,16 +1639,12 @@ static int _default_process_tiling_cl_roi(dt_iop_module_t *self,
       dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
     }
   }
-  /* copy back final processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
   return CL_SUCCESS;
 
 error:
-  /* copy back stored processed_maximum */
-  for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
   dt_opencl_release_mem_object(input);
   dt_opencl_release_mem_object(output);
   piece->pipe->tiling = FALSE;
@@ -1817,10 +1716,6 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
     goto finish;
   }
 
-  dt_aligned_pixel_t processed_maximum_saved;
-  for_four_channels(k) processed_maximum_saved[k] = piece->pipe->dsc.processed_maximum[k];
-  dt_aligned_pixel_t processed_maximum_new = { 1.0f, 1.0f, 1.0f, 1.0f };
-
   int group = 0;
   for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
   {
@@ -1840,7 +1735,6 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
       /* roi_in and roi_out for process_cl on subbuffer */
       const dt_iop_roi_t troi = { roi->x, roi->y + first_in, width, t_rows, roi->scale };
       dt_dev_prepare_piece_cfa(piece, &troi);
-      for_four_channels(k) piece->pipe->dsc.processed_maximum[k] = processed_maximum_saved[k];
 
       dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_TILING | DT_DEBUG_VERBOSE,
         "    tile", pipe, module, devid, &troi, NULL,
@@ -1854,15 +1748,6 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
       err = module->process_cl(module, piece, t_in, t_out, &troi, &troi);
       if(err != CL_SUCCESS) goto finish;
 
-      for_four_channels(k)
-      {
-        if(tile_nr > 0 && fabs(processed_maximum_new[k] - piece->pipe->dsc.processed_maximum[k]) > 1.0e-6f)
-          dt_print_pipe(DT_DEBUG_OPENCL | DT_DEBUG_TILING,
-            "changed procmax", pipe, module, devid, NULL, NULL,
-            "tile=%d channel=%d procmax=%.3f", tile_nr, (int)k, piece->pipe->dsc.processed_maximum[k]);
-        processed_maximum_new[k] = piece->pipe->dsc.processed_maximum[k];
-      }
-
       const size_t tsrc[2]   = { 0, first_out };
       const size_t odest[2]  = { 0, group };
       const size_t oarea[2]  = { width, out_height };
@@ -1871,8 +1756,6 @@ int process_tiling_cl_fast(dt_dev_pixelpipe_iop_t *piece,
     }
     group = last_out;
   }
-  for_four_channels(k)
-    pipe->dsc.processed_maximum[k] = processed_maximum_new[k];
 
 finish:
   dt_opencl_release_mem_object(t_in);

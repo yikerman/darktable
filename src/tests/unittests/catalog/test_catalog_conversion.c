@@ -41,6 +41,15 @@ static float original[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static float reference[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static gboolean gpu;
 static int attempts;
+static int resolutions;
+
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *format)
+{
+  resolutions++;
+  assert_int_equal(piece->processed_roi_in.width, 8);
+  assert_int_equal(piece->processed_roi_in.height, 8);
+  assert_int_equal(format->cst, IOP_CS_RGB);
+}
 
 static dt_iop_module_t *_add(const char *op, const int order)
 {
@@ -59,6 +68,15 @@ static int _fail_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   attempts++;
   piece->pipe->dsc.processed_maximum[0] = 42.f;
   return DT_OPENCL_PROCESS_CL;
+}
+
+static int _lose_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                        cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  attempts++;
+  piece->pipe->opencl_error = TRUE;
+  piece->process_failed = TRUE;
+  return CL_SUCCESS;
 }
 #endif
 
@@ -222,6 +240,32 @@ static void _retry(void **state)
   assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
 }
 
+static void _plan_lifetime(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->next->data;
+  memcpy(input, original, sizeof(input));
+  _run(pipe, TRUE, FALSE);
+  memcpy(reference, pipe->backbuf, sizeof(reference));
+  piece->resolve = _resolve;
+  attempts = resolutions = 0;
+#ifdef HAVE_OPENCL
+  levels->process_cl = _lose_device;
+#endif
+  _run(pipe, TRUE, gpu);
+  assert_int_equal(attempts, gpu);
+  assert_int_equal(resolutions, 1);
+  assert_int_equal(pipe->plan_device, DT_DEVICE_CPU);
+  assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
+  assert_memory_equal(input, original, sizeof(input));
+#ifdef HAVE_OPENCL
+  levels->process_cl = levels->so->process_cl;
+#endif
+  _run(pipe, TRUE, FALSE);
+  assert_int_equal(resolutions, 2);
+  piece->resolve = NULL;
+}
+
 static float _deflicker_gain(dt_dev_pixelpipe_t *pipe, const int crop_right)
 {
   pipe->image.crop_right = crop_right;
@@ -270,6 +314,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_constant),
     cmocka_unit_test(_whole_levels),
     cmocka_unit_test(_retry),
+    cmocka_unit_test(_plan_lifetime),
     cmocka_unit_test(_sensor_crop)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

@@ -47,6 +47,7 @@
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/masks.h"
+#include "develop/preview_data.h"
 #include "dtgtk/button.h"
 #include "dtgtk/stylemenu.h"
 #include "dtgtk/thumbtable.h"
@@ -1677,6 +1678,7 @@ static gboolean _dev_load_requested_image(gpointer user_data)
         dt_iop_show_hide_header_buttons(module, NULL, FALSE, FALSE);
         module->expanded = _darkroom_iop_expanded(module->op);
         dt_iop_gui_update_expanded(module);
+        if(module->preview_data) dt_preview_data_invalidate(module->preview_data);
         if(module->change_image) module->change_image(module);
         dt_iop_gui_update_header(module);
       }
@@ -2174,26 +2176,24 @@ static void _latescaling_quickbutton_clicked(GtkWidget *w,
   dt_develop_t *dev = (dt_develop_t *)user_data;
   if(!dev->gui_attached) return;
 
-  dev->late_scaling.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
-  dt_conf_set_bool("darkroom/ui/late_scaling/enabled", dev->late_scaling.enabled);
-
-  // we just toggled off and had one of HQ pipelines running
-  if(!dev->late_scaling.enabled)
+  const gboolean enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w));
+  dt_conf_set_bool("darkroom/ui/late_scaling/enabled", enabled);
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  dev->late_scaling.enabled = enabled;
+  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
+  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+  dt_pipe_request(dev->full.pipe);
+  dt_pipe_request(dev->preview2.pipe);
+  dt_develop_t *const pinned = dev->preview2_pinned_dev;
+  if(pinned)
   {
-    dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
-    if(dev->second_wnd)
-      dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_HQ);
-
-    // do it the hard way for safety
-    dt_dev_pixelpipe_rebuild(dev);
+    pinned->late_scaling.enabled = enabled;
+    dt_dev_pixelpipe_capture_view(pinned, pinned->preview2.pipe);
+    dt_pipe_request(pinned->preview2.pipe);
+    gtk_widget_queue_draw(pinned->preview2.widget);
   }
-  else
-  {
-    if(dev->second_wnd)
-      dt_dev_reprocess_all(dev);
-    else
-      dt_dev_reprocess_center(dev, 0);
-  }
+  dt_control_queue_redraw_center();
 }
 
 /* overlay color */

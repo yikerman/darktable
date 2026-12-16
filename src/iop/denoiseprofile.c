@@ -184,7 +184,10 @@ typedef struct dt_iop_denoiseprofile_data_t
   float scattering;                  // spread the search zone without changing number of patches
   float central_pixel_weight;        // increase central pixel's weight in patch comparison
   float overshooting;                // adjusts the way parameters are autoset
-  float a[3], b[3];                  // fit for poissonian-gaussian noise per color channel.
+  struct
+  {
+    float a, b;
+  } noise; // every channel uses the green fit scaled by its white balance
   dt_iop_denoiseprofile_mode_t mode; // switch between nlmeans and wavelets
   dt_draw_curve_t *curve[DT_DENOISE_PROFILE_NONE];
   dt_iop_denoiseprofile_channel_t channel;
@@ -215,12 +218,12 @@ typedef struct dt_iop_denoiseprofile_global_data_t
   int kernel_denoiseprofile_reduce_second;
 } dt_iop_denoiseprofile_global_data_t;
 
-static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t *self,
-                                                                GList *profiles,
-                                                                char *name,
-                                                                const size_t namelen,
-                                                                gboolean *autodetected,
-                                                                const gboolean compensate_hilite_pres);
+static dt_noiseprofile_t _get_auto_profile(const dt_image_t *img,
+                                           GList *profiles,
+                                           char *name,
+                                           const size_t namelen,
+                                           gboolean *autodetected,
+                                           const gboolean compensate_hilite_pres);
 
 static void debug_dump_PFM(const dt_dev_pixelpipe_iop_t *const piece,
                            const char *const namespec,
@@ -410,7 +413,7 @@ int legacy_params_to11(dt_iop_module_t *self,
       // used or not
       return 0;
     }
-    dt_noiseprofile_t interpolated = dt_iop_denoiseprofile_get_auto_profile(self, NULL, NULL, 0, NULL, FALSE);
+    dt_noiseprofile_t interpolated = _get_auto_profile(&self->dev->image_storage, NULL, NULL, 0, NULL, FALSE);
     // if the profile in old_version is an autodetected one (this
     // would mean a+b params match the interpolated one, AND the
     // profile is actually the first selected one - however we can
@@ -857,7 +860,7 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_denoiseprofile_params_t *d = piece->data;
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
 
   tiling->align = 1;
   tiling->overhead = 0;
@@ -1217,7 +1220,8 @@ static void compute_wb_factors(dt_aligned_pixel_t wb,
                                const dt_dev_pixelpipe_iop_t *const piece,
                                const dt_aligned_pixel_t weights)
 {
-  const float wb_mean = mean3f(piece->pipe->dsc.temperature.coeffs);
+  const float *const coeffs = piece->dsc_in.temperature.coeffs;
+  const float wb_mean = mean3f(coeffs);
   // we init wb by the mean of the coeffs, which corresponds to the mean
   // amplification that is done in addition to the "ISO" related amplification
   wb[0] = wb[1] = wb[2] = wb[3] = wb_mean;
@@ -1226,7 +1230,7 @@ static void compute_wb_factors(dt_aligned_pixel_t wb,
   {
     if(wb_mean != 0.0f && d->wb_adaptive_anscombe)
     {
-      for(int i = 0; i < 3; i++) wb[i] = piece->pipe->dsc.temperature.coeffs[i];
+      for(int i = 0; i < 3; i++) wb[i] = coeffs[i];
     }
     else if(wb_mean == 0.0f)
     {
@@ -1241,7 +1245,7 @@ static void compute_wb_factors(dt_aligned_pixel_t wb,
   else
   {
     for_each_channel(i)
-      wb[i] = weights[i] * piece->pipe->dsc.processed_maximum[i];
+      wb[i] = weights[i] * piece->dsc_in.processed_maximum[i];
   }
   return;
 }
@@ -1529,8 +1533,8 @@ static void process_wavelets(dt_iop_module_t *self,
 
   // only use green channel + wb for now: (the "unused" fourth element
   // enables vectorization)
-  const dt_aligned_pixel_t aa = { d->a[1] * wb[0], d->a[1] * wb[1], d->a[1] * wb[2], 0.0f };
-  const dt_aligned_pixel_t bb = { d->b[1] * wb[0], d->b[1] * wb[1], d->b[1] * wb[2], 0.0f };
+  const dt_aligned_pixel_t aa = { d->noise.a * wb[0], d->noise.a * wb[1], d->noise.a * wb[2], 0.0f };
+  const dt_aligned_pixel_t bb = { d->noise.b * wb[0], d->noise.b * wb[1], d->noise.b * wb[2], 0.0f };
 
   if(!d->use_new_vst)
   {
@@ -1538,13 +1542,13 @@ static void process_wavelets(dt_iop_module_t *self,
   }
   else if(d->wavelet_color_mode == MODE_RGB)
   {
-    precondition_v2(in, precond, width, height, d->a[1] * compensate_p, p, d->b[1], wb);
+    precondition_v2(in, precond, width, height, d->noise.a * compensate_p, p, d->noise.b, wb);
   }
   else
   {
     precondition_Y0U0V0(in, precond, width, height,
-                        d->a[1] * compensate_p,
-                        p, d->b[1],
+                        d->noise.a * compensate_p,
+                        p, d->noise.b,
                         toY0U0V0_trans);
   }
 
@@ -1588,13 +1592,13 @@ static void process_wavelets(dt_iop_module_t *self,
   }
   else if(d->wavelet_color_mode == MODE_RGB)
   {
-    backtransform_v2(out, width, height, d->a[1] * compensate_p,
-                     p, d->b[1], d->bias - 0.5 * logf(in_scale), wb);
+    backtransform_v2(out, width, height, d->noise.a * compensate_p,
+                     p, d->noise.b, d->bias - 0.5 * logf(in_scale), wb);
   }
   else
   {
-    backtransform_Y0U0V0(out, width, height, d->a[1] * compensate_p,
-                         p, d->b[1], d->bias - 0.5 * logf(in_scale), wb, toRGB_trans);
+    backtransform_Y0U0V0(out, width, height, d->noise.a * compensate_p,
+                         p, d->noise.b, d->bias - 0.5 * logf(in_scale), wb, toRGB_trans);
   }
 
   dt_free_align(buf);
@@ -1647,7 +1651,7 @@ static float nlmeans_scattering(int *nbhood,
     K = MIN(3, K);
     scattering = (maxk - K) * 6.0 / (K * K * K + 7.0 * K * sqrt(K));
   }
-  else if(dt_pipe_is_canvas(piece->pipe) && !darktable.develop->late_scaling.enabled)
+  else if(dt_pipe_is_canvas(piece->pipe) && !piece->pipe->view.late_scaling)
   {
     // faster but slightly more inaccurate
     K = MAX(MIN(4, K), K * scale);
@@ -1684,8 +1688,8 @@ static float nlmeans_precondition(const dt_iop_denoiseprofile_data_t *const d,
   {
     wb[i] *= d->strength * scale;
     // only use green channel + wb for now:
-    aa[i] = d->a[1] * wb[i];
-    bb[i] = d->b[1] * wb[i];
+    aa[i] = d->noise.a * wb[i];
+    bb[i] = d->noise.b * wb[i];
   }
   const float compensate_p =
     DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
@@ -1696,7 +1700,7 @@ static float nlmeans_precondition(const dt_iop_denoiseprofile_data_t *const d,
   else
   {
     precondition_v2((float *)ivoid, in, roi_in->width, roi_in->height,
-                    d->a[1] * compensate_p, p, d->b[1], wb);
+                    d->noise.a * compensate_p, p, d->noise.b, wb);
   }
   return compensate_p;
 }
@@ -1727,8 +1731,8 @@ static float nlmeans_precondition_cl(const dt_iop_denoiseprofile_data_t *const d
   {
     wb[i] *= d->strength * scale;
     // only use green channel + wb for now:
-    aa[i] = d->a[1] * wb[i];
-    bb[i] = d->b[1] * wb[i];
+    aa[i] = d->noise.a * wb[i];
+    bb[i] = d->noise.b * wb[i];
   }
   aa[3] = 1.0f;
   bb[3] = 1.0f;
@@ -1738,8 +1742,8 @@ static float nlmeans_precondition_cl(const dt_iop_denoiseprofile_data_t *const d
   {
     for_each_channel(c,aligned(aa,bb))
     {
-      aa[c] = d->a[1] * compensate_p;
-      bb[c] = d->b[1];
+      aa[c] = d->noise.a * compensate_p;
+      bb[c] = d->noise.b;
     }
   }
   return compensate_p;
@@ -1764,7 +1768,7 @@ static void nlmeans_backtransform(const dt_iop_denoiseprofile_data_t *const d,
   else
   {
     backtransform_v2((float *)ovoid, roi_in->width, roi_in->height,
-                     d->a[1] * compensate_p, p, d->b[1],
+                     d->noise.a * compensate_p, p, d->noise.b,
                      d->bias - 0.5 * logf(scale), wb);
   }
   return;
@@ -1927,7 +1931,7 @@ static void process_variance(dt_iop_module_t *self,
   const float compensate_p =
     DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
   precondition_v2((float *)ivoid, (float *)ovoid, roi_in->width, roi_in->height,
-                  d->a[1] * compensate_p, p, d->b[1], wb);
+                  d->noise.a * compensate_p, p, d->noise.b, wb);
 
   float *out = (float *)ovoid;
   // we use out as a temporary buffer here
@@ -2347,8 +2351,8 @@ static int process_wavelets_cl(dt_iop_module_t *self,
   // update the coeffs with strength and scale
   for_each_channel(i) wb[i] *= d->strength * compensate_strength * scale;
 
-  dt_aligned_pixel_t aa = { d->a[1] * wb[0], d->a[1] * wb[1], d->a[1] * wb[2], 1.0f };
-  dt_aligned_pixel_t bb = { d->b[1] * wb[0], d->b[1] * wb[1], d->b[1] * wb[2], 1.0f };
+  dt_aligned_pixel_t aa = { d->noise.a * wb[0], d->noise.a * wb[1], d->noise.a * wb[2], 1.0f };
+  dt_aligned_pixel_t bb = { d->noise.b * wb[0], d->noise.b * wb[1], d->noise.b * wb[2], 1.0f };
 
   const dt_aligned_pixel_t sigma2 = { (bb[0] / aa[0]) * (bb[0] / aa[0]),
                                       (bb[1] / aa[1]) * (bb[1] / aa[1]),
@@ -2361,8 +2365,8 @@ static int process_wavelets_cl(dt_iop_module_t *self,
   {
     for_each_channel(c)
     {
-      aa[c] = d->a[1] * compensate_p;
-      bb[c] = d->b[1];
+      aa[c] = d->noise.a * compensate_p;
+      bb[c] = d->noise.b;
     }
   }
 
@@ -2593,7 +2597,7 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_denoiseprofile_params_t *d = piece->data;
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
 
   if(d->mode == MODE_NLMEANS || d->mode == MODE_NLMEANS_AUTO)
   {
@@ -2619,7 +2623,7 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_denoiseprofile_params_t *d = piece->data;
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
 
   if(d->mode == MODE_NLMEANS
      || d->mode == MODE_NLMEANS_AUTO)
@@ -2667,7 +2671,7 @@ void init(dt_iop_module_t *self)
   }
 }
 
-static int _get_iso_highlight_preservation_shift(dt_image_t *img)
+static int _get_iso_highlight_preservation_shift(const dt_image_t *img)
 {
   const float hilight_pres = img->exif_highlight_preservation;
   // Only compensate whole EV steps, as non-whole steps are (based on
@@ -2708,8 +2712,8 @@ void reload_defaults(dt_iop_module_t *self)
   GList *profiles = dt_noiseprofile_get_matching(&self->dev->image_storage);
   char name[512];
   gboolean autodetected = FALSE;
-  dt_noiseprofile_t interpolated = dt_iop_denoiseprofile_get_auto_profile
-      (self, profiles, name, sizeof(name), &autodetected, d->compensate_hilite_pres);
+  dt_noiseprofile_t interpolated = _get_auto_profile(&self->dev->image_storage, profiles, name,
+                                                    sizeof(name), &autodetected, d->compensate_hilite_pres);
   if(autodetected)
   {
     // signal later autodetection in commit_params.
@@ -2829,17 +2833,17 @@ void cleanup_global(dt_iop_module_so_t *self)
   self->data = NULL;
 }
 
-static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t *self,
-                                                                GList *profiles,
-                                                                char *name,
-                                                                const size_t namelen,
-                                                                gboolean *autodetected,
-                                                                const gboolean compensate_hilite_pres)
+static dt_noiseprofile_t _get_auto_profile(const dt_image_t *img,
+                                           GList *profiles,
+                                           char *name,
+                                           const size_t namelen,
+                                           gboolean *autodetected,
+                                           const gboolean compensate_hilite_pres)
 {
   gboolean profiles_allocated = FALSE;
   if(profiles == NULL)
   {
-    profiles = dt_noiseprofile_get_matching(&self->dev->image_storage);
+    profiles = dt_noiseprofile_get_matching(img);
     profiles_allocated = TRUE;
   }
   dt_noiseprofile_t interpolated = dt_noiseprofile_generic; // default to generic poissonian
@@ -2853,12 +2857,12 @@ static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t 
     g_strlcpy(name, _(interpolated.name), namelen);
   }
 
-  const int exif_iso = self->dev->image_storage.exif_iso;
+  const int exif_iso = img->exif_iso;
   int iso = exif_iso;
   int shift = 0;
   if(compensate_hilite_pres)
   {
-    shift = _get_iso_highlight_preservation_shift(&self->dev->image_storage);
+    shift = _get_iso_highlight_preservation_shift(img);
     iso >>= shift;
   }
   dt_noiseprofile_t *last = NULL;
@@ -2913,7 +2917,6 @@ static dt_noiseprofile_t dt_iop_denoiseprofile_get_auto_profile(dt_iop_module_t 
   }
 
   // without a measured profile for this ISO use the one the DNG carries
-  const dt_image_t *img = &self->dev->image_storage;
   if(!found && img->has_dng_noise_profile)
   {
     interpolated.iso = exif_iso;
@@ -2949,35 +2952,32 @@ void commit_params(dt_iop_module_t *self,
   d->central_pixel_weight = p->central_pixel_weight;
   d->strength = p->strength;
   d->overshooting = p->overshooting;
-  for(int i = 0; i < 3; i++)
-  {
-    d->a[i] = p->a[i];
-    d->b[i] = p->b[i];
-  }
   d->mode = p->mode;
   d->wavelet_color_mode = p->wavelet_color_mode;
 
-  // compare if a[0] in params is set to "magic value" -1.0 for autodetection
-  if(p->a[0] == -1.0)
+  const gboolean automatic = p->a[0] == -1.f;
+  if(automatic)
   {
-    // autodetect matching profile again, the same way as detecting their names,
-    // because we are not allowed to access gui_data here ..
-    dt_noiseprofile_t interpolated =
-        dt_iop_denoiseprofile_get_auto_profile(self, NULL, NULL, 0, NULL, p->compensate_hilite_pres);
-    for(int k = 0; k < 3; k++)
-    {
-      d->a[k] = interpolated.a[k];
-      d->b[k] = interpolated.b[k];
-    }
+    const dt_noiseprofile_t profile = _get_auto_profile(&pipe->image, NULL, NULL, 0, NULL,
+                                                        p->compensate_hilite_pres);
+    d->noise.a = profile.a[1];
+    d->noise.b = profile.b[1];
   }
+  else
+  {
+    d->noise.a = p->a[1];
+    d->noise.b = p->b[1];
+  }
+  piece->resolved = &d->noise;
+  piece->resolved_size = automatic ? sizeof(d->noise) : 0;
 
   if((p->mode == MODE_NLMEANS_AUTO) || (p->mode == MODE_WAVELETS_AUTO))
   {
     const float gain = p->overshooting;
-    d->radius = infer_radius_from_profile(d->a[1] * gain);
-    d->scattering = infer_scattering_from_profile(d->a[1] * gain);
-    d->shadows = infer_shadows_from_profile(d->a[1] * gain);
-    d->bias = infer_bias_from_profile(d->a[1] * gain);
+    d->radius = infer_radius_from_profile(d->noise.a * gain);
+    d->scattering = infer_scattering_from_profile(d->noise.a * gain);
+    d->shadows = infer_shadows_from_profile(d->noise.a * gain);
+    d->bias = infer_bias_from_profile(d->noise.a * gain);
   }
   else
   {
@@ -3116,8 +3116,8 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
       dt_bauhaus_combobox_set(g->profile, 0);
 
       char name[512];
-      dt_noiseprofile_t interpolated = dt_iop_denoiseprofile_get_auto_profile(self, NULL, name, sizeof(name), NULL,
-                                                                              p->compensate_hilite_pres);
+      dt_noiseprofile_t interpolated = _get_auto_profile(&self->dev->image_storage, NULL, name,
+                                                        sizeof(name), NULL, p->compensate_hilite_pres);
       dt_bauhaus_combobox_set_entry_label(g->profile, 0, name);
       a = interpolated.a[1];
     }

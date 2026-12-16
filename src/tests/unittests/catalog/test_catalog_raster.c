@@ -364,10 +364,10 @@ static void _eviction(void **state)
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, pipe->backbuf_hash, 8 * 8 * 4 * sizeof(float)));
   assert_null(_process(pipe));
-  assert_true(src->plan.rebuild);
+  assert_true(src->reuse.rebuild);
   _check(pipe, 0, .75f, 2.f);
   assert_null(_process(pipe));
-  assert_false(src->plan.rebuild);
+  assert_false(src->reuse.rebuild);
   _check(pipe, 0, .75f, 2.f);
 
   // a zero budget can drop both results once the frame owns its pixels
@@ -546,6 +546,56 @@ static void _analysis_window(void **state)
   assert_float_equal(recovered, dt_frame_pixels(pipe->frame)[0], 1e-6f);
 }
 
+static float _render_detail(dt_dev_pixelpipe_t *pipe, dt_iop_module_t *raw,
+                            const uint16_t white, const float ev)
+{
+  *(uint16_t *)raw->get_p(raw->params, "raw_white_point") = white;
+  *(float *)exposure->get_p(exposure->params, "exposure") = ev;
+  dt_dev_publish_edit(&dev, exposure);
+  dt_dev_publish_edit(&dev, raw);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_null(_process(pipe));
+  return dt_frame_pixels(pipe->frame)[0];
+}
+
+static void _detail_undo(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
+  pipe->store_all_raster_masks = FALSE;
+  for(GList *n = dev.iop; n; n = n->next)
+    ((dt_iop_module_t *)n->data)->enabled = n->data == exposure;
+  dev.image_storage.flags = DT_IMAGE_S_RAW;
+  dev.image_storage.width = dev.image_storage.height = 8;
+  dt_iop_module_t *const raw = _add("rawprepare");
+  raw->iop_order = 10;
+  raw->default_enabled = TRUE;
+  dt_develop_blend_init_blend_parameters(exposure->blend_params, DEVELOP_BLEND_CS_RGB_SCENE);
+  exposure->blend_params->mask_mode = DEVELOP_MASK_ENABLED;
+  exposure->blend_params->details = .8f;
+  // the ramp crosses the detail threshold when the raw white point changes
+  for(int k = 0; k < 8 * 8; k++)
+  {
+    const float x = .2f + .018f * (k % 8);
+    for_three_channels(c) input[4*k+c] = x * x;
+  }
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  // start both edits with a populated detail plane on the same grid
+  _render_detail(pipe, raw, 32768, 1.f);
+  const float a = _render_detail(pipe, raw, UINT16_MAX, 1.f);
+  const float b = _render_detail(pipe, raw, 16384, 1.f);
+  assert_true(b > 4.f * a);
+
+  // changing exposure after undo needs the detail plane matching the restored pixels
+  const float warm = _render_detail(pipe, raw, UINT16_MAX, 2.f);
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_null(_process(pipe));
+  assert_float_equal(warm, dt_frame_pixels(pipe->frame)[0], 1e-6f);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
@@ -562,7 +612,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_mask_view),
     cmocka_unit_test(_uncached),
     cmocka_unit_test(_export),
-    cmocka_unit_test(_analysis_window)
+    cmocka_unit_test(_analysis_window),
+    cmocka_unit_test(_detail_undo)
   };
   return cmocka_run_group_tests(tests, _setup, _teardown);
 }

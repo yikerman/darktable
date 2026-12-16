@@ -537,15 +537,17 @@ static inline void scaled_copy_4wide(float *const outp,
     outp[c] = inp[c] * coeffs[c];
 }
 
-static inline void _update_pipe_dsc(dt_dev_pixelpipe_iop_t *piece)
+void output_format(dt_iop_module_t *self,
+                   dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece,
+                   dt_iop_buffer_dsc_t *dsc)
 {
-  const float *const coeffs = piece->pipe->wb.coeffs;
-  piece->pipe->dsc.temperature.enabled = piece->enabled;
+  default_output_format(self, pipe, piece, dsc);
+  dsc->temperature.enabled = piece->enabled;
   for_four_channels(k)
   {
-    piece->pipe->dsc.temperature.coeffs[k] = coeffs[k];
-    piece->pipe->dsc.processed_maximum[k] =
-      coeffs[k] * piece->pipe->dsc.processed_maximum[k];
+    dsc->temperature.coeffs[k] = pipe->wb.coeffs[k];
+    dsc->processed_maximum[k] *= pipe->wb.coeffs[k];
   }
 }
 
@@ -716,8 +718,6 @@ void process(dt_iop_module_t *self,
       }
     }
   }
-
-  _update_pipe_dsc(piece);
 }
 
 #ifdef HAVE_OPENCL
@@ -754,9 +754,6 @@ int process_cl(dt_iop_module_t *self,
                                          CLARG(dev_in), CLARG(dev_out),
                                          CLARG(roi_in->width), CLARG(roi_in->height),
                                          CLARG(dev_coeffs), CLARG(filters), CLARG(dev_xtrans));
-  if(err != CL_SUCCESS) goto error;
-
-  _update_pipe_dsc(piece);
 
 error:
   dt_opencl_release_mem_object(dev_coeffs);
@@ -788,7 +785,7 @@ void commit_params(dt_iop_module_t *self,
                   chr->as_shot, chr->D65coeffs, &pipe->wb);
 
   // 4Bayer images not implemented in OpenCL yet
-  if(self->dev->image_storage.flags & DT_IMAGE_4BAYER)
+  if(pipe->image.flags & DT_IMAGE_4BAYER)
     piece->process_cl_ready = FALSE;
 }
 

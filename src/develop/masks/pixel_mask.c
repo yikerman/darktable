@@ -628,8 +628,7 @@ int dt_masks_pixel_get_mask_roi(const dt_iop_module_t *const module,
       points[index * 2 + 1] = (grid * j + py) * iscale;
     }
 
-  if(!dt_dev_distort_backtransform_plus(module->dev, piece->pipe,
-                                        module->iop_order,
+  if(!dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
                                         DT_DEV_TRANSFORM_DIR_BACK_INCL, points,
                                         (size_t)gw * gh))
   {

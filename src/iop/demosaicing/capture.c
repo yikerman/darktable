@@ -41,7 +41,7 @@
 #define CAPTURE_CFACLIP 0.9f
 #define CAPTURE_SMALL 0.66f
 
-static float _get_variance_threshold(const dt_iop_module_t *self)
+static float _get_variance_threshold(const dt_image_t *img)
 {
   /*
     The original threshold default of 0.4 is good for 12bit raws having a fair amout of sensor noise.
@@ -57,9 +57,6 @@ static float _get_variance_threshold(const dt_iop_module_t *self)
 */
 
   float threshold = 0.4f;
-  const dt_image_t *img = self->dev ? &self->dev->image_storage : NULL;
-  if(!img) return threshold;
-
   // > 12bit sensors always provide more room
   if(img->raw_white_point > 4096) threshold -= 0.08f;
 
@@ -819,23 +816,9 @@ static void _modify_blend(float *blend,
   }
 }
 
-static float _capture_radius(dt_iop_module_t *self,
-                            dt_dev_pixelpipe_iop_t *const piece,
-                            float *const in,
-                            const dt_iop_roi_t *const roi,
-                            const uint8_t (*const xtrans)[6],
-                            const uint32_t filters)
+static inline float _capture_noise(const dt_image_t *img)
 {
-  const dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
-  const dt_image_t *img = &pipe->image;
-  return _calc_auto_radius(in, img, roi, filters, xtrans, dsc);
-}
-
-static inline float _capture_noise(dt_iop_module_t *self,
-                           dt_dev_pixelpipe_iop_t *const piece)
-{
-  return 0.01f * (int)(100.0f * _get_variance_threshold(self));
+  return 0.01f * (int)(100.0f * _get_variance_threshold(img));
 }
 
 static void _capture_sharpen(dt_iop_module_t *self,
@@ -864,7 +847,7 @@ static void _capture_sharpen(dt_iop_module_t *self,
 
   if(!d->cs_enabled && !show_variance_mask && !show_sigma_mask) return;
 
-  const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
+  const dt_iop_buffer_dsc_t *dsc = &piece->dsc_in;
   const gboolean wbon = dsc->temperature.enabled;
   const dt_aligned_pixel_t icoeffs = { wbon ? CAPTURE_CFACLIP * dsc->temperature.coeffs[0] : CAPTURE_CFACLIP,
                                        wbon ? CAPTURE_CFACLIP * dsc->temperature.coeffs[1] : CAPTURE_CFACLIP,
@@ -977,7 +960,7 @@ static float _capture_radius_cl(dt_iop_module_t *self,
     return 0.5f;
 
   dt_aligned_pixel_t coeff;
-  _auto_radius_coeffs(&pipe->dsc, coeff);
+  _auto_radius_coeffs(&piece->dsc_in, coeff);
 
   const gboolean is_xtrans = filters == 9u;
   int startx = 0;
@@ -1077,7 +1060,7 @@ static int _capture_sharpen_cl(dt_iop_module_t *self,
 
   if(!d->cs_enabled && !showmask) return CL_SUCCESS;
 
-  const dt_iop_buffer_dsc_t *dsc = &pipe->dsc;
+  const dt_iop_buffer_dsc_t *dsc = &piece->dsc_in;
   const gboolean wbon = dsc->temperature.enabled;
   dt_aligned_pixel_t icoeffs = { wbon ? CAPTURE_CFACLIP * dsc->temperature.coeffs[0] : CAPTURE_CFACLIP,
                                  wbon ? CAPTURE_CFACLIP * dsc->temperature.coeffs[1] : CAPTURE_CFACLIP,

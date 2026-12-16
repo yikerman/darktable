@@ -99,13 +99,14 @@ typedef struct dt_iop_buffer_dsc_t
 // this buffer. pipe->wb is set by temperature's commit_params(), but raw
 // restore (_run_demosaic_pipe()) and export filters
 // (dt_imageio_export_with_flags()) disable temperature after that commit,
-// so only dsc->temperature.enabled, set by its process(), tells that this
-// buffer was white balanced
+// so only the input descriptor tells whether this buffer was white balanced
 static inline gboolean dt_dev_wb_late_correction(const dt_dev_wb_t *wb,
                                                  const dt_iop_buffer_dsc_t *dsc)
 {
   return dsc->temperature.enabled && wb->late_correction;
 }
+
+G_BEGIN_DECLS
 
 size_t dt_iop_buffer_dsc_to_bpp(const struct dt_iop_buffer_dsc_t *dsc);
 
@@ -119,6 +120,7 @@ dt_iop_colorspace_type_t default_input_colorspace(struct dt_iop_module_t *self, 
 dt_iop_colorspace_type_t default_output_colorspace(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece);
 dt_iop_colorspace_type_t default_blend_colorspace(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_t *pipe, struct dt_dev_pixelpipe_iop_t *piece);
 
+G_END_DECLS
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

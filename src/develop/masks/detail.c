@@ -110,7 +110,7 @@
 #include "common/math.h"
 #include "develop/masks.h"
 
-float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
+float *dt_masks_calc_scharr_mask(const dt_iop_buffer_dsc_t *format,
                                  float *const restrict src,
                                  const int width,
                                  const int height,
@@ -128,9 +128,9 @@ float *dt_masks_calc_scharr_mask(dt_dev_pixelpipe_t *pipe,
   }
 
   dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
-  if(pipe->dsc.temperature.enabled && rawmode)
+  if(format->temperature.enabled && rawmode)
     for(int i=0; i < 3; i++)
-      wb[i] /= pipe->dsc.temperature.coeffs[i];
+      wb[i] /= format->temperature.coeffs[i];
 
   DT_OMP_FOR_SIMD(aligned(tmp : 64))
   for(size_t idx =0; idx < msize; idx++)

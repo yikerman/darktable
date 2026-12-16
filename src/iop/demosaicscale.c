@@ -156,7 +156,7 @@ void commit_params(dt_iop_module_t *self,
       FIXME: probably works also for preview2 pipe and while running
       any pipe via dt_dev_image() like slideshow, snapshots and duplicates.
   */
-  if(dt_pipe_is_full(pipe) && darktable.develop->late_scaling.enabled)
+  if(dt_pipe_is_full(pipe) && pipe->view.late_scaling)
     piece->enabled = FALSE;
 }
 

@@ -399,26 +399,9 @@ are for the GUI to consume after a frame is accepted.
 ## The Lock Is Recursive
 
 `dt_iop_gui_init()` initializes `gui_lock` with `PTHREAD_MUTEX_RECURSIVE`. The same thread
-may take it again through `dt_iop_gui_enter_critical_section()` or a helper; another
-thread must wait until every acquisition has been released. For example, invalidating a
-preview buffer's hash can be part of the same section as a module's validity flag:
-
-```c
-dt_iop_gui_enter_critical_section(self);
-g->luminance_valid = FALSE;
-dt_preview_data_invalidate(&g->pd);
-dt_iop_gui_leave_critical_section(self);
-```
-
-The recursive mutex prevents self-deadlock on this second acquisition. A leave releases
-the lock for other threads only after the last matching enter. A helper that leaves the
-section before it waits or takes another mutex therefore does not release the lock when
-you call it inside your own section: it still runs with `gui_lock` held.
-
-So recursion does not make it safe to wait for another thread while holding the lock, or
-to take another mutex in the wrong order.
-Keep sections short: while you hold the lock, other threads can neither publish nor read
-shared state.
+may take it again through `dt_iop_gui_enter_critical_section()`. Other
+threads have to wait for every matching leave. A helper that drops its
+own acquisition before waiting can still be holding the caller's lock.
 
 ### `gui_lock` Is the Innermost Lock
 
@@ -483,17 +466,8 @@ lock held, which
 [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid)
 rules out.
 
-`toneequal`'s `scrolled()` had the WRONG form until `890c7f5fdc`
-(darktable-org/darktable#22133, found by reading the code rather than from a reported
-freeze). That commit moved the whole helper out of the section, so it is not an example
-of the RIGHT form: the buffer read in `scrolled()` still happens with no lock held, and
-darktable-org/darktable#22068, still open, tracks it.
-
-The framework keeps to the same order where it cannot avoid nesting:
-`dt_preview_data_is_fresh()` already holds `gui_lock` when it needs the preview pipe's
-`busy_mutex`, so it only *tries* to take it and treats a busy pipe as "not fresh"
-(`src/develop/preview_data.c`). That reverse nesting is safe only
-because a trylock cannot block: turning it into a plain lock brings the inversion back.
+For per-pixel readouts the [preview data service](#the-framework-service-for-per-pixel-readouts)
+handles both ownership and coordinate mapping.
 
 ## Hold the Lock as Long as the Value Must Stay Valid
 
@@ -531,141 +505,31 @@ The same trap catches tuples. If a buffer and its dimensions are written togethe
 the lock, read them together under the lock too. Reading the dimensions again after
 releasing can pair a new size with an old allocation.
 
-That rule covers a buffer being *replaced*. It does not cover one being **refilled in
-place** while the flag beside it still says the old contents are good. Clear the flag
-inside a critical section before the fill starts, and commit the new contents' hash and
-the flag inside another one once the data is there; between the two the reader sees "not
-valid" and stays away:
-
-```c
-  dt_iop_gui_enter_critical_section(self);
-  g->buffer_valid = FALSE;              // reader now knows to stay away
-  dt_iop_gui_leave_critical_section(self);
-
-  _fill_buffer(g->buffer, ...);         // long, and deliberately outside the lock
-
-  dt_iop_gui_enter_critical_section(self);
-  g->hash = new_hash;                   // hash and flag committed together
-  g->buffer_valid = TRUE;
-  dt_iop_gui_leave_critical_section(self);
-```
-
-Without the first section there is a window in which a valid-flagged buffer holds half
-of one image and half of another — a different failure from the size mismatch above, and
-one that no amount of locking around the *read* will catch.
-
-`src/iop/toneequal.c` is worth reading for the producer half of this, with one
-difference. It clears the flag and fills outside the lock as above, but it commits the
-hash and raises the flag in two separate critical sections rather than one. That is
-still safe, and only because of the order: a reader that lands in the gap sees a fresh
-hash with the flag still down and waits, never the reverse. Committing both in one
-section, as shown here, is the version that does not need that argument made for it.
-
-The flag only pays off if the reader honors it for as long as it uses the buffer.
-Testing it under the lock, releasing, and *then* reading puts you back in the first
-trap in this section: the writer can clear the flag and start refilling in between. Test
-and use inside one critical section, or copy out what you need while you hold it.
-
 ## The Framework Service for Per-Pixel Readouts
 
-Everything above is the hand-rolled version. For the most common instance of it — a
-per-pixel value produced on the preview pipe and read on the GTK thread under the mouse
-cursor — the framework already has it: `src/develop/preview_data.h`. Its file comment
-says what it is for, and names the modules that used to duplicate it.
+The [preview data service](../src/develop/preview_data.h) hands an
+immutable value from a preview operation to GTK. Tone equalizer uses it
+for luminance, color equalizer for hue, saturation and brightness, and
+saturation curve for a one-dimensional distribution.
 
-The service owns the buffer, the hash and the locking:
+1. Register a `dt_preview_data_t` with `dt_preview_data_alloc()` in
+   `gui_init()` and release it with `dt_preview_data_free()` in
+   `gui_cleanup()`. The optional `changed` callback runs on GTK when
+   a value arrives or is invalidated.
+2. Set `piece->provides_preview` in `init_pipe()`. On either backend,
+   transfer an aligned float buffer to `dt_preview_data_record()` when
+   `piece->plan.preview_data` is true. A failed render discards its data.
+   The worker must never reuse the transferred allocation as scratch.
+3. Read the accepted data on GTK. `dt_preview_data_position()` maps a
+   normalized canvas position to a pixel on the producer's input grid.
+   It can fail if the coordinates are outside the plane or a worker owns
+   the transforms. `dt_preview_data_get()` reads one component by index.
 
-- `dt_preview_data_alloc()` in `gui_init()` and `dt_preview_data_free()` in
-  `gui_cleanup()` are the bookends. These are the two entry points that do not take the
-  lock — `_free()` leans on the same teardown guarantee `gui_cleanup()` does, scoped as
-  in
-  [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image).
-- `dt_preview_data_store()` is the write side: it sizes the buffer, fills it through a
-  callback of yours and commits the hash.
-- `dt_preview_data_resize()` and `dt_preview_data_set_hash()` are the two-step form of
-  that, for a fill too expensive to hold the lock across.
-- `dt_preview_data_get()` reads one component of one pixel, from the GTK thread, while
-  the pipe may be writing.
-- `dt_preview_data_is_fresh()` compares the stored hash against the module's piece in
-  the current preview pipe and answers yes or no. It also answers no, without comparing,
-  whenever it cannot take the preview pipe's `busy_mutex`, which the pipe holds for a
-  whole run and while its nodes are synchronized or rebuilt. A no therefore does not
-  tell stale data from a busy pipe, and the data may well be current: of the pipe's
-  pieces, only yours and those before it enter the hash (its other inputs are listed in
-  [Hash-based Caching](pixelpipe_architecture.md#hash-based-caching)), so editing a later
-  module usually re-runs the preview pipe without changing the hash. If you request a reprocess
-  on a no, as `colorequal` does, request it once and not again until a yes, which is what
-  its `reprocess_pending` flag is for. `dt_preview_data_get_hash()` does not compare
-  anything — it hands back the stored hash so you can do the comparison yourself.
-  `dt_preview_data_invalidate()` marks the data stale without dropping the buffer.
-
-The other seven take your module's `gui_lock` internally for the fields they own, so for
-the service's own buffer and hash you do not have to take it yourself. What is awkward to
-build by hand is the guarantee the header attaches to `dt_preview_data_store()`: resize,
-fill and hash commit happen inside a *single* critical section, so the GUI can never
-observe a resized but not-yet-filled buffer.
-
-The two-step form gives up that single-section guarantee, and hands you the piece you
-need to replace it: if `dt_preview_data_resize()` has to resize, it calls a callback of
-yours while still holding the lock, so you can drop your own validity flag atomically
-with the resize — the refill-in-place discipline from
-[Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid),
-with the framework opening the critical section for you. In `src/iop/toneequal.c` that
-callback is four lines long and clears one flag.
-
-The internal locking spares you taking `gui_lock` for an isolated service call. The
-[recursive lock](#the-lock-is-recursive) also lets you call these functions from inside
-your own section, or enter a section from a fill or resize callback. The lock does not
-protect the data from your own thread, though. A fill or resize callback must not call
-`dt_preview_data_store()` or `dt_preview_data_resize()` for the same buffer: if the nested
-call changes the size, it replaces the buffer while the outer call is still using it. A
-fill then writes into freed memory, and `dt_preview_data_resize()` returns a buffer of a
-size other than the one its caller requested. A
-`dt_preview_data_get()` from a fill callback reads a partially filled buffer. Calling
-`dt_preview_data_is_fresh()` inside your section cannot deadlock: it only tries to take
-the preview pipe's `busy_mutex` (see the [trylock rule](#gui_lock-is-the-innermost-lock)).
-
-An outer section is useful when a read depends on your own validity flag: the end of
-[Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid)
-has the reader test the flag and use the buffer inside one critical section. You may call
-`dt_preview_data_get()` there, or read `pd.buf`, `pd.width` and `pd.height` directly, as
-`toneequal`'s `update_histogram()` does. Direct reads are safe because
-`dt_preview_data_store()` and `dt_preview_data_resize()` replace those fields only while
-holding the same lock (`src/develop/preview_data.c`). The outer section keeps the flag
-and buffer coherent; the accessor's own short section would not do that on its own.
-
-With `dt_preview_data_store()` there is no flag to consult, since the fill happens inside
-the lock, but the accessor on its own is still enough only for one component at a buffer
-pixel you already have. Mapping the cursor to that pixel needs `pd.width` and
-`pd.height`, and reading several components of one pixel needs them all from the same
-fill. Hold one outer section across the dimension reads and all component reads; nested
-accessor calls are safe there. Direct indexing as
-`pd.buf[(y * pd.width + x) * pd.components + c]` is also possible inside that section,
-as `colorequal`'s `mouse_moved()` does for a single component. Without the outer section,
-`dt_preview_data_get()` re-checks its coordinates against the current size, avoiding an
-out-of-range read, but dimensions read earlier can refer to a different fill.
-
-Nor does the accessor tell you whether the value is current. It does not look at the
-hash, and when `dt_preview_data_store()` fails to allocate a new size it keeps the old
-buffer and only invalidates the hash. `dt_preview_data_is_fresh()` answers that question
-for the stored data at the moment it runs, and only when it answers yes: a no may just
-mean the preview pipe was busy. Without an outer section, `dt_preview_data_store()` can
-replace buffer and hash between your read and the check, so a TRUE does not vouch for a
-value read before or after it. Inside one outer section, a `dt_preview_data_get()`
-followed by a TRUE from `dt_preview_data_is_fresh()` does vouch for that value, because
-`dt_preview_data_store()` cannot run in between. `colorequal` uses it as a gate, deciding whether to show
-its cursor and whether to request a reprocess, and reads the buffer again on the next
-mouse move. If a value must be tied to its hash, read `pd.hash` in the same section as
-the value: `dt_preview_data_store()` commits the two together.
-
-`toneequal` and `colorequal` use the service. What stays yours is what the header says
-is module-specific: computing the value, drawing it, and mapping the cursor position to
-a buffer pixel — that last one depends on which geometry modules sit after yours in the
-pipe, so the service cannot do it for you.
-
-This replaces the buffer, hash and lock bookkeeping for that one case. It does not
-replace `gui_lock` for your module's other shared fields, and it is not a general
-`gui_data` mutex — everything else in this document still applies to them.
+The plane, its dimensions and its origin travel together. A callback
+waiting for new data should check `dt_preview_data_is_fresh()`.
+Invalidation releases GTK's reference. The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)
+exercise cancellation, replacement, disabled producers and a transform
+after the producer.
 
 ## Guards Before Sending GUI Updates
 
@@ -958,7 +822,6 @@ Each row is one WRONG line and the section that explains it.
 | Treating a reprocess request as a barrier | `dt_dev_reprocess_center(self->dev, self->iop_order);` after writing a shared field | [Writing `gui_data` from a Widget Callback](#writing-gui_data-from-a-widget-callback) |
 | Holding `gui_lock` across a call that takes `history_mutex` or a pipe's `busy_mutex` | `g->exposure = _value_at_cursor(self);` between enter and leave, where the helper backtransforms the cursor | [`gui_lock` Is the Innermost Lock](#gui_lock-is-the-innermost-lock) |
 | Locking the pointer load and not the pointee | `my_cache_t *c = g->cache;` under the lock, `use_cache(c);` after it | [Hold the Lock as Long as the Value Must Stay Valid](#hold-the-lock-as-long-as-the-value-must-stay-valid) |
-| Storing into or resizing the same preview buffer from its fill or resize callback | `dt_preview_data_resize(&g->pd, ...);` inside the callback handed to `dt_preview_data_store()` | [The Framework Service for Per-Pixel Readouts](#the-framework-service-for-per-pixel-readouts) |
 | No pipe test at all, so every pipe queues its own update | `if(g != NULL) g_idle_add(...);` | [Guards Before Sending GUI Updates](#guards-before-sending-gui-updates) |
 | Forgetting to free the Pattern B message — or freeing it twice | `return G_SOURCE_REMOVE;` with no `g_free(data)`, or one alongside a `g_free` `GDestroyNotify` | [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image) |
 | Queued callback with no cancellation | `g_idle_add(_update_gui, self);` with no drain in `gui_cleanup()` or `change_image()` | [The Callback Must Not Outlive the Module or the Image](#the-callback-must-not-outlive-the-module-or-the-image) |

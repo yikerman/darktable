@@ -95,11 +95,123 @@ static void _eligibility(void **state)
   assert_int_not_equal(_default(), DT_ADAPTATION_RGB);
 }
 
+static void _plan_format(dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->plan.format = piece->dsc_in;
+  piece->module->output_format(piece->module, piece->pipe, piece, &piece->plan.format);
+}
+
+static void _white_balance(void **state)
+{
+  dt_iop_module_t *const wb = dt_iop_get_module_by_op_priority(dev.iop, "temperature", 0);
+  assert_non_null(wb);
+  dt_dev_pixelpipe_t pipe = { .wb.coeffs = { 2.f, 0.5f, 4.f, 1.f } };
+  dt_dev_pixelpipe_iop_t piece = {
+    .module = wb, .pipe = &pipe, .enabled = TRUE, .colors = 4,
+    .dsc_in = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB,
+                .processed_maximum = { 4.f, 8.f, 1.f, 1.f } }
+  };
+  const dt_iop_roi_t roi = { .width = 2, .height = 2, .scale = 1.f };
+  const float input[16] DT_ALIGNED_ARRAY = { 4.f, 8.f, 1.f, 1.f };
+  const float expected[4] = { 8.f, 4.f, 4.f, 1.f };
+  float output[16] DT_ALIGNED_ARRAY;
+
+  _plan_format(&piece);
+  assert_true(piece.plan.format.temperature.enabled);
+  assert_memory_equal(piece.plan.format.temperature.coeffs, pipe.wb.coeffs, sizeof(expected));
+  assert_memory_equal(piece.plan.format.processed_maximum, expected, sizeof(expected));
+  for(int i = 0; i < 2; i++)
+  {
+    wb->process(wb, &piece, input, output, &roi, &roi);
+    assert_false(piece.process_failed);
+    assert_memory_equal(output, expected, sizeof(expected));
+    assert_memory_equal(piece.plan.format.processed_maximum, expected, sizeof(expected));
+    assert_false(pipe.dsc.temperature.enabled);
+  }
+}
+
+static void _sensor_phase(void **state)
+{
+  dt_iop_module_t *const raw = dt_iop_get_module_by_op_priority(dev.iop, "rawprepare", 0);
+  assert_non_null(raw);
+  dt_dev_pixelpipe_t pipe = { .image.flags = DT_IMAGE_RAW };
+  dt_dev_pixelpipe_iop_t piece = {
+    .module = raw, .pipe = &pipe, .enabled = TRUE, .iscale = 1.f,
+    .processed_roi_in = { .scale = 0.5f },
+    .dsc_in = { .channels = 1, .datatype = TYPE_UINT16, .cst = IOP_CS_RAW,
+                .filters = 0x94949494 }
+  };
+  *(int *)raw->get_p(raw->params, "left") = 6;
+  *(int *)raw->get_p(raw->params, "top") = 4;
+  raw->init_pipe(raw, &pipe, &piece);
+  pipe.image.buf_dsc = piece.dsc_in;
+  raw->commit_params(raw, raw->params, &pipe, &piece);
+  _plan_format(&piece);
+  // cropping three columns and two rows at this scale turns RGGB into GRBG
+  assert_int_equal(piece.plan.format.filters, 0x61616161);
+  assert_int_equal(piece.plan.format.datatype, TYPE_FLOAT);
+  for_four_channels(c) assert_float_equal(piece.plan.format.processed_maximum[c], 1.f, 0.f);
+
+  piece.dsc_in.filters = 9;
+  piece.dsc_in.xtrans[2][3] = 2;
+  piece.dsc_in.xtrans[1][2] = 1;
+  pipe.image.buf_dsc = piece.dsc_in;
+  _plan_format(&piece);
+  assert_int_equal(piece.plan.format.filters, 9);
+  assert_int_equal(piece.plan.format.xtrans[0][0], 2);
+  assert_int_equal(piece.plan.format.xtrans[5][5], 1);
+  raw->cleanup_pipe(raw, &pipe, &piece);
+}
+
+static void _check_levels(const gboolean mosaic)
+{
+  dt_iop_module_t *const highlights = dt_iop_get_module_by_op_priority(dev.iop, "highlights", 0);
+  dt_iop_module_t *const invert = dt_iop_get_module_by_op_priority(dev.iop, "invert", 0);
+  assert_non_null(highlights);
+  assert_non_null(invert);
+  dt_dev_pixelpipe_t pipe = { .image.flags = mosaic ? DT_IMAGE_RAW : DT_IMAGE_S_RAW };
+  dt_dev_pixelpipe_iop_t piece = {
+    .module = highlights, .pipe = &pipe, .enabled = TRUE,
+    .dsc_in = { .channels = mosaic ? 1 : 4, .datatype = TYPE_FLOAT,
+                .cst = mosaic ? IOP_CS_RAW : IOP_CS_RGB, .filters = mosaic ? 0x94949494 : 0,
+                .processed_maximum = { 2.f, 4.f, 3.f, 1.f } }
+  };
+  pipe.image.buf_dsc = piece.dsc_in;
+  highlights->init_pipe(highlights, &pipe, &piece);
+  *(int *)highlights->get_p(highlights->params, "mode") = 0; // clip
+  highlights->commit_params(highlights, highlights->params, &pipe, &piece);
+  _plan_format(&piece);
+  for_three_channels(c) assert_float_equal(piece.plan.format.processed_maximum[c], mosaic ? 4.f : 2.f, 0.f);
+  *(int *)highlights->get_p(highlights->params, "mode") = 5; // opposed
+  highlights->commit_params(highlights, highlights->params, &pipe, &piece);
+  _plan_format(&piece);
+  assert_memory_equal(piece.plan.format.processed_maximum, piece.dsc_in.processed_maximum,
+                      sizeof(piece.dsc_in.processed_maximum));
+  highlights->cleanup_pipe(highlights, &pipe, &piece);
+
+  piece.module = invert;
+  invert->init_pipe(invert, &pipe, &piece);
+  invert->commit_params(invert, invert->params, &pipe, &piece);
+  _plan_format(&piece);
+  for_four_channels(c)
+    assert_float_equal(piece.plan.format.processed_maximum[c], mosaic ? 1.f : piece.dsc_in.processed_maximum[c], 0.f);
+  invert->cleanup_pipe(invert, &pipe, &piece);
+}
+
+static void _clip_levels(void **state)
+{
+  _check_levels(TRUE);
+  _check_levels(FALSE);
+}
+
 int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_rebuild),
-    cmocka_unit_test(_eligibility)
+    cmocka_unit_test(_eligibility),
+    cmocka_unit_test(_white_balance),
+    cmocka_unit_test(_sensor_phase),
+    cmocka_unit_test(_clip_levels)
   };
   return cmocka_run_group_tests(tests, _setup, _teardown);
 }
