@@ -783,8 +783,9 @@ static void _warm_picker(void **state)
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
-  const int before = runs;
   const dt_hash_t hash = pipe->backbuf_hash;
+  float frame[8 * 8 * 4];
+  memcpy(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
   uint32_t bins[4 * 256];
   memcpy(bins, exposure->histogram, sizeof(bins));
   memset(exposure->histogram, 0, sizeof(bins));
@@ -796,7 +797,7 @@ static void _warm_picker(void **state)
   assert_float_equal(exposure->picked_color[0], .75f, 1e-6f);
   assert_float_equal(exposure->picked_output_color[0], .75f, 1e-6f);
   assert_memory_equal(bins, exposure->histogram, sizeof(bins));
-  assert_int_equal(runs, before);
+  assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
 }
 
 static void _cached_input(void **state)
@@ -837,17 +838,18 @@ static void _cached_input(void **state)
   pipe->edit = second;
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  assert_true(first->reuse.slot > 0);
+  const dt_hash_t key = dt_dev_pixelpipe_piece_hash(first, &first->processed_roi_out, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(pixels)));
 
   // ask for a histogram and input sample after the image was cached
-  const int before = runs;
+  const uint64_t hits = pipe->cache.hits;
   second->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   _arm_picker();
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
   assert_int_equal(exposure->histogram_stats.pixels, 64);
-  assert_int_equal(runs, before);
+  assert_true(pipe->cache.hits > hits);
 
   // the cached blended result is .25, the requested pre-blend value is .5
   sample.pick_output = TRUE;
@@ -856,12 +858,10 @@ static void _cached_input(void **state)
   assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
 
-  // without blending both sides of the middle instance remain available
-  // even after more picker moves than there are working buffers
+  // repeated sampling must preserve the retained input
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, second);
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  const int after = runs;
   for(int i = 0; i < 8; i++)
   {
     sample.point[0] = (i + .5f) / 8.f;
@@ -869,7 +869,7 @@ static void _cached_input(void **state)
     dt_dev_pixelpipe_apply_observations(&dev);
     assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
     assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
-    assert_int_equal(runs, after);
+    assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(pixels)));
   }
 }
 

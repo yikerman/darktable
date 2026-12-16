@@ -91,7 +91,7 @@ static int _setup(void **state)
 
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 20, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   _init_pipe(pipe);
   *state = pipe;
   return 0;
@@ -169,8 +169,10 @@ static void _sequence(dt_dev_pixelpipe_t *pipe, const dt_mask_id_t group)
   assert_null(_process(pipe));
   _check(pipe, 0, .75f, 2.f);
 
-  const uint64_t hits = pipe->cache.hits;
   _commit(pipe, 0.f, 2.f, 0, group);
+  assert_null(_process(pipe));
+  _check(pipe, 0, .25f, 4.f);
+  const uint64_t hits = pipe->cache.hits;
   assert_null(_process(pipe));
   assert_true(pipe->cache.hits > hits);
   assert_int_equal(((dt_dev_pixelpipe_iop_t *)pipe->nodes->next->data)->processed_roi_out.x, 0);
@@ -393,10 +395,11 @@ static void _eviction(void **state)
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, pipe->backbuf_hash, 8 * 8 * 4 * sizeof(float)));
   assert_null(_process(pipe));
-  assert_true(src->reuse.rebuild);
+  assert_int_equal(src->raster_bytes, 16 * 8 * sizeof(float));
+  const uint64_t hits = pipe->cache.hits;
   _check(pipe, 0, .75f, 2.f);
   assert_null(_process(pipe));
-  assert_false(src->reuse.rebuild);
+  assert_true(pipe->cache.hits > hits);
   _check(pipe, 0, .75f, 2.f);
 
   // a zero budget can drop both results once the frame owns its pixels
@@ -558,7 +561,7 @@ static void _analysis_window(void **state)
   dt_test_catalog_create_nodes(pipe, &dev);
   _check_window_mask(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 8, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   pipe->store_all_raster_masks = FALSE;
   _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
   __typeof__(source->process) const process = source->process;
@@ -592,7 +595,7 @@ static void _detail_undo(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   pipe->store_all_raster_masks = FALSE;
   for(GList *n = dev.iop; n; n = n->next)
     ((dt_iop_module_t *)n->data)->enabled = n->data == exposure;

@@ -600,7 +600,6 @@ static void _resolve_watermark(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffe
     g_free(path);
   }
 
-  // both the operation and blend caches must identify the bytes we render
   piece->resolved = d->document;
   piece->resolved_size = length;
 }

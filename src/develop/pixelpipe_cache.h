@@ -24,8 +24,7 @@ struct dt_dev_pixelpipe_t;
 struct dt_iop_buffer_dsc_t;
 struct dt_dev_pixelpipe_iop_t;
 
-// the first slots rotate as working buffers. A plan may reserve the
-// remaining slots for inputs it expects to need across attempts
+// two working buffers and an optional input to the current edit
 typedef struct dt_dev_pixelpipe_cache_t
 {
   int32_t entries;
@@ -33,7 +32,7 @@ typedef struct dt_dev_pixelpipe_cache_t
   size_t max_allmem;
   size_t mem_fraction;
   struct dt_dev_pixelpipe_cacheline_t *lines;
-  int32_t working, cursor;
+  dt_hash_t retain;
   int32_t lastline;
   gint invalidate_from; // earliest pending order, exchanged atomically with the worker
   // profiling
@@ -56,19 +55,14 @@ void dt_dev_pixelpipe_cache_begin(struct dt_dev_pixelpipe_t *pipe);
 /** seal the new cache lines only after processing and device synchronization */
 void dt_dev_pixelpipe_cache_finish(struct dt_dev_pixelpipe_t *pipe, const gboolean success);
 
-/** borrow pixels and their format, stitching compatible regions when possible */
-void *dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe,
-                                  const struct dt_dev_pixelpipe_iop_t *piece,
-                                  dt_hash_t hash, size_t size, struct dt_iop_buffer_dsc_t *format);
+/** borrow the exact result and its format until the next write */
+void *dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
+                                  size_t size, struct dt_iop_buffer_dsc_t *format);
 
 /** return the descriptor of a pending write, or NULL on allocation failure */
 struct dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
     struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece,
     dt_hash_t hash, size_t size, void **data);
-
-/** borrow a published image until the next cache allocation */
-void *dt_dev_pixelpipe_cache_peek(const struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
-                                 size_t size, struct dt_iop_buffer_dsc_t *format);
 
 /** test availability of a cache line without destroying another, if it is not found. */
 gboolean dt_dev_pixelpipe_cache_available(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size);

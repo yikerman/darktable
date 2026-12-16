@@ -344,89 +344,6 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-gboolean distort_transform(dt_iop_module_t *self,
-                           dt_dev_pixelpipe_iop_t *piece,
-                           float *const restrict points,
-                           size_t points_count)
-{
-  dt_iop_borders_data_t *d = piece->data;
-
-  const int border_tot_width = (piece->buf_out.width - piece->buf_in.width);
-  const int border_tot_height = (piece->buf_out.height - piece->buf_in.height);
-  const int border_size_t = border_tot_height * d->pos_v;
-  const int border_size_l = border_tot_width * d->pos_h;
-
-  // nothing to be done if parameters are set to neutral values (no top/left border)
-  if(border_size_l == 0 && border_size_t == 0) return TRUE;
-
-  float *const pts = DT_IS_ALIGNED(points);
-
-  DT_OMP_FOR(if(points_count > 100))
-  for(size_t i = 0; i < points_count * 2; i += 2)
-  {
-    pts[i] += border_size_l;
-    pts[i + 1] += border_size_t;
-  }
-
-  return TRUE;
-}
-
-gboolean distort_backtransform(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               float *const restrict points,
-                               size_t points_count)
-{
-  dt_iop_borders_data_t *d = piece->data;
-
-  const int border_tot_width = (piece->buf_out.width - piece->buf_in.width);
-  const int border_tot_height = (piece->buf_out.height - piece->buf_in.height);
-  const int border_size_t = border_tot_height * d->pos_v;
-  const int border_size_l = border_tot_width * d->pos_h;
-
-  // nothing to be done if parameters are set to neutral values (no top/left border)
-  if(border_size_l == 0 && border_size_t == 0) return TRUE;
-
-  float *const pts = DT_IS_ALIGNED(points);
-  DT_OMP_FOR(if(points_count > 100))
-  for(size_t i = 0; i < points_count * 2; i += 2)
-  {
-    pts[i] -= border_size_l;
-    pts[i + 1] -= border_size_t;
-  }
-
-  return TRUE;
-}
-
-void distort_mask(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_iop_t *piece,
-                  const float *const in,
-                  float *const out,
-                  const dt_iop_roi_t *const roi_in,
-                  const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_borders_data_t *d = piece->data;
-
-  dt_iop_border_positions_t binfo;
-
-  dt_iop_setup_binfo(piece, roi_in, roi_out, d->pos_v, d->pos_h,
-                     d->color, d->frame_color, d->frame_size, d->frame_offset, &binfo);
-
-  const int border_in_x = binfo.border_in_x;
-  const int border_in_y = binfo.border_in_y;
-
-  // fill the image with 0 so that the added border isn't part of the mask
-  dt_iop_image_fill(out, 0.0f, roi_out->width, roi_out->height, 1);
-
-  // blit image inside border and fill the output with previous processed out
-  DT_OMP_FOR()
-  for(int j = 0; j < roi_in->height; j++)
-  {
-    float *outb = out + (size_t)(j + border_in_y) * roi_out->width + border_in_x;
-    const float *inb = in + (size_t)j * roi_in->width;
-    memcpy(outb, inb, sizeof(float) * roi_in->width);
-  }
-}
-
 void modify_roi_out(dt_iop_module_t *self,
                     dt_dev_pixelpipe_iop_t *piece,
                     dt_iop_roi_t *roi_out,
@@ -532,40 +449,50 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->height = CLAMP(roi_out->height, 1, 3 * max_dim);
 }
 
+static dt_iop_border_positions_t _layout(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
+{
+  const dt_iop_borders_data_t *const d = piece->data;
+  return dt_iop_border_layout(piece, out, d->pos_h, d->pos_v, d->color, d->frame_color,
+                              d->frame_size, d->frame_offset);
+}
+
 void modify_roi_in(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
-  dt_iop_borders_data_t *d = piece->data;
-  *roi_in = *roi_out;
+  *roi_in = _layout(piece, roi_out).input;
+}
 
-  const float bw = (piece->buf_out.width - piece->buf_in.width) * roi_out->scale;
-  const float bh = (piece->buf_out.height - piece->buf_in.height) * roi_out->scale;
+gboolean distort_transform(dt_iop_module_t *self,
+                           dt_dev_pixelpipe_iop_t *piece,
+                           float *const restrict points,
+                           size_t points_count)
+{
+  const dt_iop_border_positions_t binfo = _layout(piece, &piece->buf_out);
+  dt_iop_border_transform(&binfo, FALSE, points, points_count);
+  return TRUE;
+}
 
-  // don't request outside image (no px for borders)
-  roi_in->x = MAX(roundf(roi_out->x - bw * d->pos_h), 0);
-  roi_in->y = MAX(roundf(roi_out->y - bh * d->pos_v), 0);
+gboolean distort_backtransform(dt_iop_module_t *self,
+                               dt_dev_pixelpipe_iop_t *piece,
+                               float *const restrict points,
+                               size_t points_count)
+{
+  const dt_iop_border_positions_t binfo = _layout(piece, &piece->buf_out);
+  dt_iop_border_transform(&binfo, TRUE, points, points_count);
+  return TRUE;
+}
 
-  // subtract upper left border from dimensions
-  roi_in->width -= MAX(roundf(bw * d->pos_h - roi_out->x), 0);
-  roi_in->height -= MAX(roundf(bh * d->pos_v - roi_out->y), 0);
-
-  // subtract lower right border from dimensions
-  const float p_inw = (float)piece->buf_in.width * roi_out->scale;
-  const float p_inh = (float)piece->buf_in.height * roi_out->scale;
-
-  roi_in->width  -= MAX(roundf((float)(roi_in->x + roi_in->width) - p_inw), 0);
-  roi_in->height -= MAX(roundf((float)(roi_in->y + roi_in->height) - p_inh), 0);
-
-  // sanity check: don't request nothing or outside roi
-  roi_in->width = MIN(p_inw, MAX(1, roi_in->width));
-  roi_in->height = MIN(p_inh, MAX(1, roi_in->height));
-
-  // FIXME: clamping to 1 leads to a one-pixel visual glitch if the
-  // right/bottom border completely fills the viewport, but
-  // changing it to 0 breaks all of the tiling_callback functions with
-  // a division by zero.
+void distort_mask(dt_iop_module_t *self,
+                  dt_dev_pixelpipe_iop_t *piece,
+                  const float *const in,
+                  float *const out,
+                  const dt_iop_roi_t *const roi_in,
+                  const dt_iop_roi_t *const roi_out)
+{
+  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
+  dt_iop_copy_mask_with_border(out, in, roi_in->width, &binfo);
 }
 
 void process(dt_iop_module_t *self,
@@ -575,14 +502,8 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_borders_data_t *const d = piece->data;
-
-  dt_iop_border_positions_t binfo;
-
-  dt_iop_setup_binfo(piece, roi_in, roi_out, d->pos_v, d->pos_h,
-                     d->color, d->frame_color, d->frame_size, d->frame_offset, &binfo);
-
-  dt_iop_copy_image_with_border((float*)ovoid, (const float*)ivoid, &binfo);
+  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
+  dt_iop_copy_image_with_border(ovoid, ivoid, roi_in->width, &binfo);
 }
 
 #ifdef HAVE_OPENCL
@@ -592,64 +513,12 @@ int process_cl(dt_iop_module_t *self,
                const dt_iop_roi_t *const roi_in,
                const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_borders_data_t *d = piece->data;
-  dt_iop_borders_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  dt_iop_border_positions_t binfo;
-
-  dt_iop_setup_binfo(piece, roi_in, roi_out, d->pos_v, d->pos_h,
-                     d->color, d->frame_color, d->frame_size, d->frame_offset, &binfo);
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  // ----- Filling border
-  const float col[4] = { d->color[0], d->color[1], d->color[2], 1.0f };
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_borders_fill, width, height,
-                            CLARG(dev_out), CLARGINT(0), CLARGINT(0),
-                            CLARG(width), CLARG(height), CLARG(col));
-  if(err != CL_SUCCESS) goto error;
-
-  if(binfo.frame_size != 0)
-  {
-    const float col_frame[4] = { d->frame_color[0],
-                                 d->frame_color[1],
-                                 d->frame_color[2], 1.0f };
-
-    const int roi_frame_in_width   = binfo.frame_br_in_x - binfo.frame_tl_in_x;
-    const int roi_frame_in_height  = binfo.frame_br_in_y - binfo.frame_tl_in_y;
-    const int roi_frame_out_width  = binfo.frame_br_out_x - binfo.frame_tl_out_x;
-    const int roi_frame_out_height = binfo.frame_br_out_y - binfo.frame_tl_out_y;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_borders_fill, width, height,
-                              CLARG(dev_out),
-                              CLARG(binfo.frame_tl_out_x), CLARG(binfo.frame_tl_out_y),
-                              CLARG(roi_frame_out_width), CLARG(roi_frame_out_height),
-                              CLARG(col_frame));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_borders_fill, width, height,
-                              CLARG(dev_out),
-                              CLARG(binfo.frame_tl_in_x), CLARG(binfo.frame_tl_in_y),
-                              CLARG(roi_frame_in_width), CLARG(roi_frame_in_height),
-                              CLARG(col));
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  const size_t oorigin[2] = { binfo.border_in_x, binfo.border_in_y };
-  const size_t region[2]  = { roi_in->width, roi_in->height };
-
-  // copy original input from dev_in -> dev_out as starting point
-  err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, oorigin, region);
-
-error:
-  return err;
+  const dt_iop_borders_global_data_t *const gd = self->global_data;
+  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
+  return dt_iop_copy_image_with_border_cl(piece->pipe->devid, gd->kernel_borders_fill,
+                                           dev_in, dev_out, &binfo);
 }
 #endif
-
 
 void init_global(dt_iop_module_so_t *self)
 {
@@ -675,6 +544,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   dt_iop_borders_params_t *p = (dt_iop_borders_params_t *)p1;
   dt_iop_borders_data_t *d = piece->data;
   memcpy(d, p, sizeof(dt_iop_borders_params_t));

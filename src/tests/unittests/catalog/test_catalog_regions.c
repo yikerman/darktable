@@ -28,6 +28,7 @@
 #include "develop/blend.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
+#include "develop/tiling.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -38,7 +39,7 @@ static dt_develop_t *saved;
 static dt_iop_module_t *exposure;
 static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
 static int runs, formats;
-static gboolean gpu, interrupt;
+static gboolean gpu, interrupt, cancel;
 
 static void _report(dt_dev_pixelpipe_iop_t *piece)
 {
@@ -46,6 +47,7 @@ static void _report(dt_dev_pixelpipe_iop_t *piece)
   if(piece->plan.readout)
     dt_dev_pixelpipe_record_result(piece, &piece->linear.scale, sizeof(piece->linear.scale));
   if(interrupt) dt_pipe_request(piece->pipe);
+  if(cancel) dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_DATA);
 }
 
 static void _format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
@@ -111,7 +113,7 @@ static int _setup(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (float)(i % 509) / 2048.f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 16, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
@@ -139,36 +141,23 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y,
   return dt_frame_pixels(pipe->frame);
 }
 
-static void _window(dt_dev_pixelpipe_t *pipe)
-{
-  const int before = runs;
-  float warm[16 * 8 * 4];
-  memcpy(warm, _render(pipe, 8, 4, 16, 8, 1.f), sizeof(warm));
-  const int calls = runs - before;
-  dt_dev_pixelpipe_cache_flush(pipe);
-  const float *const fresh = _render(pipe, 8, 4, 16, 8, 1.f);
-  assert_memory_equal(warm, fresh, sizeof(warm));
-  assert_int_equal(calls, 0);
-}
-
-static void _contained(void **state)
+static void _windows(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cache_flush(pipe);
   _commit(pipe, 1.f, FALSE);
-  _render(pipe, 0, 0, 32, 16, 1.f);
-  _window(pipe);
-}
-
-static void _assembled(void **state)
-{
-  dt_dev_pixelpipe_t *const pipe = *state;
-  dt_dev_pixelpipe_cache_flush(pipe);
-  _commit(pipe, 1.f, FALSE);
-  _render(pipe, 0, 0, 16, 16, 1.f);
-  _render(pipe, 16, 0, 16, 8, 1.f);
-  _render(pipe, 16, 8, 16, 8, 1.f);
-  _window(pipe);
+  float full[32 * 16 * 4];
+  memcpy(full, _render(pipe, 0, 0, 32, 16, 1.f), sizeof(full));
+  const dt_iop_roi_t windows[] = { { 0, 0, 16, 16, 1.f }, { 16, 0, 16, 8, 1.f },
+                                  { 16, 8, 16, 8, 1.f }, { 8, 4, 16, 8, 1.f } };
+  for(int k = 0; k < G_N_ELEMENTS(windows); k++)
+  {
+    const dt_iop_roi_t *const r = &windows[k];
+    const float *const result = _render(pipe, r->x, r->y, r->width, r->height, r->scale);
+    for(int y = 0; y < r->height; y++)
+      assert_memory_equal(result + 4 * y * r->width, full + 4 * ((y + r->y) * 32 + r->x),
+                          4 * r->width * sizeof(float));
+  }
 }
 
 static void _undo(void **state)
@@ -185,11 +174,11 @@ static void _undo(void **state)
   assert_true(pipe->backbuf_dsc.processed_maximum[0] > maximum);
 
   _commit(pipe, 1.f, FALSE);
-  const int before = runs;
   _render(pipe, 8, 4, 16, 8, 1.f);
-  assert_int_equal(runs, before);
   assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
   assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], measured, 0.f);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  const int before = runs;
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_int_equal(runs, before);
   assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], measured, 0.f);
@@ -202,23 +191,44 @@ static void _blend_descriptor(void **state)
   pipe->requested_view.focus = exposure;
   dt_dev_pixelpipe_change(pipe, &dev);
   _commit(pipe, 1.f, TRUE);
-  const int before = runs;
-  _render(pipe, 0, 0, 32, 16, 1.f);
-  assert_int_equal(runs, before + 1);
+  const float half = _render(pipe, 0, 0, 32, 16, 1.f)[400];
   const float maximum = pipe->backbuf_dsc.processed_maximum[1];
-
-  // only the blend changes. The unblended result includes its descriptor
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const dt_hash_t operation = piece->plan.operation;
+  const dt_hash_t output = piece->plan.output;
   dt_develop_blend_params_t blend = *(dt_develop_blend_params_t *)piece->blendop_data;
   blend.opacity = 75.f;
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, piece);
-  _render(pipe, 0, 0, 32, 16, 1.f);
-  assert_int_equal(runs, before + 1);
+  const float more = _render(pipe, 0, 0, 32, 16, 1.f)[400];
+  assert_int_equal(piece->plan.operation, operation);
+  assert_int_not_equal(piece->plan.output, output);
+  assert_float_equal(half, 1.5f * pixels[400], 1e-6f);
+  assert_float_equal(more, 1.75f * pixels[400], 1e-6f);
   assert_float_equal(pipe->backbuf_dsc.processed_maximum[1], maximum, 0.f);
   pipe->requested_view.focus = NULL;
   dt_dev_pixelpipe_change(pipe, &dev);
-  assert_null(pipe->bcache_data);
-  assert_int_equal(pipe->bcache_size, 0);
+}
+
+static void _cancellation(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _commit(pipe, 1.f, FALSE);
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  const uint32_t frame = dt_frame_id(pipe->frame);
+  _commit(pipe, 2.f, FALSE);
+  pipe->view.fast = TRUE;
+  cancel = TRUE;
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f, DT_DEVICE_NONE);
+  cancel = FALSE;
+  assert_true(aborted);
+  assert_int_equal(dt_atomic_get_int(&pipe->shutdown), DT_DEV_PIXELPIPE_STOP_DATA);
+  assert_int_equal(dt_frame_id(pipe->frame), frame);
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  const int before = runs;
+  _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_int_equal(runs, before + 1);
+  pipe->view.fast = FALSE;
 }
 
 static void _refresh(void **state)
@@ -342,8 +352,6 @@ static void _retained_inputs(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
-  dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
   dt_iop_module_t *const window = calloc(1, sizeof(*window));
   dt_iop_module_t *const edit = calloc(1, sizeof(*edit));
   assert_false(dt_iop_load_module_by_so(window, dt_iop_get_module_so("demosaicscale"), &dev));
@@ -354,7 +362,6 @@ static void _retained_inputs(void **state)
   dev.iop = g_list_append(dev.iop, edit);
   pipe->image.flags = DT_IMAGE_RAW;
   dt_test_catalog_create_nodes(pipe, &dev);
-  const dt_dev_pixelpipe_iop_t *const whole = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const crop = pipe->nodes->next->data;
   dt_dev_pixelpipe_iop_t *const target = pipe->nodes->next->next->data;
   pipe->edit = target;
@@ -362,20 +369,13 @@ static void _retained_inputs(void **state)
   dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
   _commit(pipe, 1.f, FALSE);
 
-  _render(pipe, 0, 0, 8, 8, 1.f);
-  assert_true(whole->reuse.slot > 0);
-  assert_int_equal(crop->reuse.slot, 0);
-  const int before = runs;
   float expected[8 * 8 * 4];
   memcpy(expected, _render(pipe, 8, 4, 8, 8, 1.f), sizeof(expected));
-  assert_int_equal(runs, before);
-
-  // the window fits but the full input would exhaust the budget
   dt_dev_pixelpipe_cache_flush(pipe);
   pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));
   assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
-  assert_int_equal(whole->reuse.slot, 0);
-  assert_true(crop->reuse.slot > 0);
+  const dt_hash_t key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(expected)));
   assert_true(pipe->cache.allmem <= dt_get_available_mem() / pipe->cache.mem_fraction);
   *(float *)edit->get_p(edit->default_params, "exposure") = 1.f;
   dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
@@ -385,13 +385,114 @@ static void _retained_inputs(void **state)
   assert_float_equal(brighter[0], 2.f * expected[0], 1e-5f);
 }
 
+// make the same small tile fit on machines with different memory budgets
+static void _tile_limits(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                         const dt_iop_roi_t *in, const dt_iop_roi_t *out, dt_develop_tiling_t *t)
+{
+  const double buffer = fmax(dt_get_singlebuffer_mem(), dt_get_available_pipe_mem(piece->pipe));
+  *t = (dt_develop_tiling_t){ .factor = 3.f, .maxbuf = buffer / (256 * sizeof(float)),
+                              .align = 2, .overlap = 1 };
+#ifdef HAVE_OPENCL
+  t->factor_cl = 3.f;
+  t->maxbuf_cl = dt_opencl_get_device_available(piece->pipe->devid) / (3.f * 128 * 4 * sizeof(float));
+#endif
+}
+
+#ifdef HAVE_OPENCL
+static void _resident_tiles(void **state)
+{
+  if(!gpu) return;
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _commit(pipe, 1.f, FALSE);
+  float full[29 * 13 * 4];
+  memcpy(full, _render(pipe, 1, 2, 29, 13, 1.f), sizeof(full));
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const gboolean fast = darktable.opencl->fast_tiling;
+  darktable.opencl->fast_tiling = TRUE;
+  exposure->tiling_callback = _tile_limits;
+  const int before = runs;
+  const float *const tiled = _render(pipe, 1, 2, 29, 13, 1.f);
+  exposure->tiling_callback = exposure->so->tiling_callback;
+  darktable.opencl->fast_tiling = fast;
+  assert_true(runs - before > 1);
+  assert_memory_equal(tiled, full, sizeof(full));
+}
+#endif
+
+static void _transpose(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                       const dt_iop_roi_t *out, dt_iop_roi_t *in)
+{
+  *in = (dt_iop_roi_t){ out->y, out->x, out->height, out->width, out->scale };
+}
+
+static void _transpose_tile(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                            const void *input, void *output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  runs++;
+  assert_true(piece->pipe->tiling);
+  assert_int_equal((out->x - piece->processed_roi_out.x) % 2, 0);
+  assert_int_equal((out->y - piece->processed_roi_out.y) % 2, 0);
+  assert_int_equal(piece->xtrans[0][0], 6 * (in->y % 6) + in->x % 6);
+  if(interrupt)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
+
+  // clamping on a tile boundary would give a seam without the overlap
+  const uint16_t *const src = input;
+  float *const dst = output;
+  for(int y = 0; y < out->height; y++)
+    for(int x = 0; x < out->width; x++)
+      dst[y * out->width + x] = src[x * in->width + y]
+        + src[MIN(x + 1, in->height - 1) * in->width + MIN(y + 1, in->width - 1)];
+}
+
+static void _tiled_window(void **state)
+{
+  enum { width = 31, height = 17 };
+  dt_iop_module_t module = { .so = exposure->so, .flags = exposure->flags, .tiling_callback = _tile_limits,
+                             .modify_roi_in = _transpose, .process = _transpose_tile };
+  dt_dev_pixelpipe_iop_t piece = { .pipe = *state, .module = &module, .dsc_in.filters = 9,
+    .plan.input_cst = IOP_CS_RAW, .plan.bpp = sizeof(float),
+    .processed_roi_in = { 5, 3, height, width, 1.f }, .processed_roi_out = { 3, 5, width, height, 1.f } };
+  uint16_t input[width * height] DT_ALIGNED_ARRAY;
+  float output[width * height] DT_ALIGNED_ARRAY;
+  for(int k = 0; k < width * height; k++) input[k] = k;
+  for(int y = 0; y < 6; y++)
+    for(int x = 0; x < 6; x++)
+      piece.dsc_in.xtrans[y][x] = 6 * y + x;
+
+  runs = 0;
+  default_process_tiling(&module, &piece, input, output, &piece.processed_roi_in,
+                         &piece.processed_roi_out, sizeof(*input));
+  assert_true(runs > 1);
+  assert_false(piece.pipe->tiling);
+  assert_int_equal(piece.xtrans[0][0], 6 * 3 + 5);
+  for(int y = 0; y < height; y++)
+    for(int x = 0; x < width; x++)
+      assert_float_equal(output[y * width + x], x * height + y
+        + MIN(x + 1, width - 1) * height + MIN(y + 1, height - 1), 0.f);
+
+  runs = 0;
+  interrupt = TRUE;
+  for(int k = 0; k < width * height; k++) output[k] = -1.f;
+  default_process_tiling(&module, &piece, input, output, &piece.processed_roi_in,
+                         &piece.processed_roi_out, sizeof(*input));
+  interrupt = FALSE;
+  assert_true(piece.process_failed);
+  assert_false(piece.pipe->tiling);
+  assert_int_equal(runs, 1);
+  for(int k = 0; k < width * height; k++) assert_float_equal(output[k], -1.f, 0.f);
+}
+
 int main(int argc, char *argv[])
 {
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
-    cmocka_unit_test(_contained),
-    cmocka_unit_test(_assembled),
+    cmocka_unit_test(_windows),
+    cmocka_unit_test(_cancellation),
     cmocka_unit_test(_undo),
     cmocka_unit_test(_blend_descriptor),
     cmocka_unit_test(_refresh),
@@ -399,7 +500,11 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_source_grid),
     cmocka_unit_test(_source_format),
     cmocka_unit_test(_accepted_result),
-    cmocka_unit_test(_retained_inputs)
+#ifdef HAVE_OPENCL
+    cmocka_unit_test(_resident_tiles),
+#endif
+    cmocka_unit_test(_retained_inputs),
+    cmocka_unit_test(_tiled_window)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);

@@ -66,7 +66,7 @@ A device failure can require a new attempt. Keep the plan, including
 any resolved file contents and measurement selections. Discard the
 failed attempt's work and bind storage for the new device.
 
-Regional cache keys distinguish the CPU from each OpenCL device. For
+Exact pixel keys distinguish the CPU from each OpenCL device. For
 example, background OpenCL initialization can finish after a CPU preview.
 The next preview must compute the GPU result before it can reuse it.
 Releasing the device leaves the completed frame's identity intact. A
@@ -112,7 +112,7 @@ GTK captures the focused instance, operation tag filter, scaling policy
 and mask controls before dispatch. A module can request its own display
 from Quick Access even when it lacks blend focus. The worker uses the resulting
 view for geometry, processing and blending. A suppression request changes
-the blend result while leaving the pre-blend operation reusable. A visible
+the blend result while preserving the identity of the operation. A visible
 overlay also needs the blend step's empty-mask decision. CPU and OpenCL
 publish that decision through the same helper.
 
@@ -249,35 +249,27 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
-Each screen pipe has four image slots when reuse is enabled. At most two
-are reserved. The first candidate is the input to the current edit.
-The second is the input to the last operation that requests a fixed
-image domain while the viewport moves. The active chain determines
-both positions. A disabled edit can still use its predecessor when
-the user toggles it back on. Candidates that coincide use one slot.
-When an edit immediately follows an unscaled window, prefer the fixed
-image if it fits. A spare slot can keep an already materialized canvas
-result for undo. A preview picker takes priority for its input and,
-when requested, its unblended output.
-
-The remaining slots rotate as working storage. Completed host pixels
-in those slots can answer a later request until another operation
-needs the space. A writer always skips its live input. A device-only
+A screen pipe with reuse enabled has one extra slot for the input
+to the current edit. A module picker selects that edit while sampling.
+The working slots can also supply an exact result until they are reused.
+A writer always skips the live input, even if focus moved. A device-only
 intermediate needs no host slot.
 
-The screen pipe checks its byte budget between attempts and after
-publication. The accepted frame already owns its pixels. Even the last
-input and the focused module's pre-blend storage can be released at
-that point. A render can need more working memory than the amount
-allowed to remain between renders. An export borrows its final buffer
-until the encoder has consumed it.
+The executor finds the earliest producer of a missing result, such as
+a mask plane, histogram or picker sample. Only earlier operations can
+be skipped. Without a missing result the search starts at the end of
+the chain. Every hit supplies pixels and their descriptor for the
+exact requested region. An empty cache executes the same sequence
+from the source.
 
-The planner first looks for a retained histogram or the pixels needed
-for the requested measurement. The histogram key includes the input
-prefix, region, input and histogram color spaces, bin count and middle
-gray compensation. Each piece owns its histogram. Display histograms
-cover the preview, while automatic levels consumes a separate working
-histogram. GTK sees only display results.
+Each piece owns its histogram. Its key covers the input prefix, region,
+input and histogram color spaces, bin count and middle gray compensation.
+Automatic levels consumes a separate working histogram. GTK sees only
+display results.
+
+The accepted frame owns its pixels. A screen pipe can release all its
+working storage after publication to stay within its byte budget.
+An export borrows its final buffer until the encoder has consumed it.
 
 ## Whole-image analysis
 
@@ -330,23 +322,23 @@ stretch and uses the neutral curve.
 
 ## Module picking
 
-The module picker can read a retained input. If the picker also needs
-the output, an unblended result supplies it directly. Blending makes the
-cached image unsuitable for a pre-blend tap. In that case the operation
-runs again or supplies its pre-blend buffer with its output descriptor.
-An evicted value forces evaluation from the earliest missing producer.
-Image keys stay independent of sample coordinates. A denoised point
-depends on surrounding pixels. If the device cannot perform the
-reduction, the host picker receives the same image and selection.
+A module picker requests a sample at the operation's input and
+optionally its unblended output. Both come from the ordinary execution
+path, even when the input was retained. The image key stays independent
+of sample coordinates. A denoised point depends on surrounding pixels.
+If the device cannot perform the reduction, the host picker receives
+the same image and selection.
 
 ## Render completion
 
 Each screen pipe has one worker at a time under its job mutex. A
 request marks just the affected pipe dirty. A worker can exchange
 `RUNNING` for `VALID` only if no newer request has marked it dirty.
-This check happens at the frame swap, after device completion and
-frame construction. A superseded attempt drops its pending cache writes
-and observations. The preceding frame stays available during the retry.
+The check happens at the frame swap after device completion and
+frame construction. Cancellation ends the attempt regardless of which
+operation is running. The worker discards pending writes and observations.
+The preceding frame stays available. Only a device error can trigger a
+CPU retry of the same plan.
 
 The frame itself identifies an accepted result. Its pending
 observations occupy the same slot under `backbuf_mutex`. Replacing a
@@ -394,31 +386,31 @@ interrupt both pixel processing and measurement, replace a sample
 during processing and change selections before delivery. They also
 check the measured rectangle and the image key.
 
-## Regional coverage
+## Geometry and tiling
 
-[Issue 15450](https://github.com/darktable-org/darktable/issues/15450)
-describes panning and shrinking a viewport. A cache line stores the
-descriptor, rectangular coverage and grid identity with its pixels.
-Exact lookup is available to every operation. A second lookup can
-assemble the requested rectangle from published regions on one grid.
+A window identifies a rectangle on a sampling grid. Changing the
+storage origin must preserve sample locations. Resampling computes
+taps in image coordinates before translating them into buffer indices.
+Borders and enlarged canvas use the same image placement for pixels,
+shapes and coordinates.
 
-The initial contract covers four-float canvas pixels at unit scale.
-The source defines a grid. A pointwise operation propagates it with
-a fixed translation. An operation taking a window of a fixed input
-can establish a new grid from that exact input region. This allows
-a full demosaic to feed smaller viewports without assuming that
-demosaicing independent rectangles gives the same border pixels.
-Blending, detail masks, scaling and undeclared operations stop grid
-propagation. A later fixed-input boundary can start a new grid.
+The tiler partitions the output into disjoint rectangles. It adds
+overlap for neighborhood operations, maps the padded rectangle back
+through `modify_roi_in()` and checks the resulting input and output
+against the device limits. If either is too large it splits the
+interior and repeats. Only the interior is copied to the destination.
+CPU buffers, host-backed OpenCL tiles and device-resident OpenCL tiles
+share this calculation. A piece that requires a whole-image statistic
+runs on its declared domain.
 
-The cache covers each horizontal band with consecutive spans. All
-contributors must have matching descriptors and cover the entire
-request. Assembly needs a working slot outside the set of contributors.
-A gap or a lack of spare storage leaves the request to normal processing.
-The resulting contiguous
-buffer has the requested origin and stride. No partially filled line
-is published. See the [viewport tests](../src/tests/unittests/catalog/test_catalog_regions.c)
-and [cache tests](../src/tests/unittests/iop/test_computation.c).
+The [region tests](../src/tests/unittests/catalog/test_catalog_regions.c)
+check a transposed sensor window with an offset color filter array,
+overlap, a format change and a failed tile. The
+[document tests](../src/tests/unittests/catalog/test_catalog_document.c)
+compare resampled windows with their locations in the full output.
+Cross-region cache assembly, as discussed in
+[issue 15450](https://github.com/darktable-org/darktable/issues/15450),
+is outside this storage model.
 
 ## What remains
 
@@ -432,9 +424,6 @@ global registries, logging and trouble reporting. The execution contract
 covers declared inputs and results. A rejected frame cannot retract a
 diagnostic already sent by a callback.
 
-Extending reuse to neighborhood operations requires explicit valid
-coverage after accounting for halos and border conditions.
-
 ## Extending the planner
 
 A later backend can select precompiled implementations for contiguous
@@ -445,7 +434,7 @@ The unfused plan remains the reference for each schedule. A failed attempt
 must restart from an intact value with no device-only dependency on the
 failed context.
 
-Before extending coverage, compare cold and warm renders, cancelled and
+When changing execution, compare cold and warm renders, canceled and
 retried work, and each device against the same edit. Check intermediate
 values and readouts as well as exported pixels. Record transfer volume,
 peak memory and interaction latency separately from export throughput.

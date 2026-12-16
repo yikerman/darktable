@@ -469,6 +469,38 @@ static void _scaling_policy(void **state)
   }
 }
 
+static void _scaled_tile(void **state)
+{
+  dt_iop_module_t *const scale = dt_iop_get_module_by_op_priority(dev.iop, "finalscale", 0);
+  pipe_data.type = DT_DEV_PIXELPIPE_EXPORT;
+  dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, scale);
+  piece->buf_in = (dt_iop_roi_t){ .width = 48, .height = 128, .scale = 1.f };
+  float input[48 * 128 * 4] DT_ALIGNED_ARRAY;
+  float whole[16 * 48 * 4] DT_ALIGNED_ARRAY;
+  float tile[16 * 24 * 4] DT_ALIGNED_ARRAY;
+  for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = (k * 37 % 503) / 503.f;
+
+  const float scales[] = { .43f, 1.f, 1.3f };
+  for(size_t i = 0; i < G_N_ELEMENTS(scales); i++)
+  {
+    const dt_iop_roi_t out = { 7, 5, 16, 48, scales[i] };
+    dt_iop_roi_t in;
+    piece->processed_roi_out = out;
+    scale->modify_roi_in(scale, piece, &out, &in);
+    piece->processed_roi_in = in;
+    scale->process(scale, piece, input, whole, &in, &out);
+
+    // the bottom half has all its filter support even without the first 13 input rows
+    const dt_iop_roi_t rows = { in.x, in.y + 13, in.width, in.height - 13, in.scale };
+    const dt_iop_roi_t bottom = { out.x, out.y + 24, out.width, 24, out.scale };
+    pipe_data.tiling = TRUE;
+    scale->process(scale, piece, input + 13 * in.width * 4, tile, &rows, &bottom);
+    pipe_data.tiling = FALSE;
+    assert_memory_equal(tile, whole + 24 * out.width * 4, sizeof(tile));
+  }
+}
+
 static void _branch_from_defaults(void **state)
 {
   dt_iop_module_t *const raw = dt_iop_get_module_by_op_priority(dev.iop, "rawprepare", 0);
@@ -538,6 +570,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_noise_inputs, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_legacy_acquire, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_scaling_policy, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_scaled_tile, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_branch_from_defaults, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_headless, _setup, _teardown)
   };

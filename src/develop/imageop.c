@@ -2329,14 +2329,6 @@ void dt_iop_commit_params(dt_iop_module_t *module,
   // data's lock: the renderer reads only this copy
   dt_masks_refine_bypass_commit(module, piece);
 
-  /* We have to take blending parameters into account for the hash if
-      a) there is some blending active detected via the mask_mode or
-      b) we have a blending module in focus so we have valid cachelines
-  */
-  const gboolean is_blending =
-    piece->enabled && module->flags() & IOP_FLAGS_SUPPORTS_BLENDING &&
-    (blendop_params->mask_mode != DEVELOP_MASK_DISABLED || dt_pipe_has_focus(piece));
-
 #ifdef HAVE_OPENCL
   // assume process_cl is ready, commit_params can overwrite this.
   if(module->process_cl)
@@ -2365,28 +2357,14 @@ void dt_iop_commit_params(dt_iop_module_t *module,
 
   module->commit_params(module, params, pipe, piece);
 
-  dt_hash_t phash = DT_INVALID_HASH;
   pipe->plan_complete = FALSE;
-  piece->params_hash = DT_INVALID_HASH;
-  // 2. compute the hash only if piece is enabled
+  piece->hash = DT_INVALID_HASH;
   if(piece->enabled)
   {
-    phash = dt_hash(DT_INITHASH, &module->so->op, strlen(module->so->op));
-    phash = dt_hash(phash, &module->instance, sizeof(int32_t));
-    phash = dt_hash(phash, params, module->params_size);
-    piece->params_hash = phash;
-
-    if(is_blending)
-    {
-      phash = dt_hash(phash, blendop_params, sizeof(dt_develop_blend_params_t));
-
-      // previewing a refinement as off changes the render but no parameter, so
-      // it enters the hash, from the snapshot above, not from blend_data
-      const dt_hash_t bph = dt_masks_refine_bypass_hash(&piece->refine_bypass);
-      phash = dt_hash(phash, &bph, sizeof(dt_hash_t));
-    }
+    dt_hash_t hash = dt_hash(DT_INITHASH, module->so->op, strlen(module->so->op));
+    hash = dt_hash(hash, &module->instance, sizeof(module->instance));
+    piece->hash = dt_hash(hash, params, module->params_size);
   }
-  piece->hash = phash;
 }
 
 void dt_iop_gui_cleanup_module(dt_iop_module_t *module)

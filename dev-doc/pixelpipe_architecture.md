@@ -41,7 +41,6 @@ Key members:
 - `dt_dev_pixelpipe_piece_active()` requires an enabled, unfiltered piece with a position other than `INT_MAX`.
 - `processed_roi_in` and `processed_roi_out` are the planned input and output regions.
 - `dsc_in` describes the upstream image. `plan.format` describes the unblended result.
-- `reuse` holds the storage decisions for one attempt.
 - `blendop_data`: Pointer to the blending parameters for this instance.
 - `histogram`: Histogram data for this module.
 - `process_cl_ready`: (boolean) Flag indicating if OpenCL processing is ready/possible.
@@ -63,7 +62,7 @@ Key members:
 4.  **Plan the request.** `dt_dev_pixelpipe_render()` selects the active chain.
     `modify_roi_in()` propagates the requested area backward. Each operation
     then resolves its additional inputs and declares its output format.
-5.  **Execute.** `_prepare_reuse()` checks for missing measurements and masks.
+5.  **Execute.** `_first_required()` checks for missing measurements and masks.
     `_execute()` finds the latest usable result, then evaluates the remaining
     steps in processing order. Each image carries its descriptor and
     the available host and device storage.
@@ -100,9 +99,10 @@ The active pieces determine which raster outputs and detail masks are needed.
 Every plan recomputes this demand, so disabling an operation or removing its
 last detail threshold releases the requirement even on a single-instance update.
 
-The plan records a pair of hashes for each piece. The
-input hash identifies the preceding result. The output hash includes this
-piece. A skipped piece passes its input through unchanged. The
+Each active piece records three ordered prefixes. `plan.input` identifies
+the preceding result. `plan.operation` adds this operation's inputs.
+`plan.output` adds blending when enabled. A skipped piece passes its
+input through unchanged. The
 [analysis domain](computation.md#whole-image-analysis) becomes part of
 the prefix at the first operation that consumes it. The source hash
 includes the image id, input dimensions, source scale and normalized
@@ -114,20 +114,17 @@ Output-dependent operations include the values they actually use.
 At colorout the key also includes the output profile, encoding, proof
 request and device encoding used for UI tones.
 
-`dt_iop_commit_params()` records the operation, instance and parameter bytes
-it actually committed in `piece->params_hash`. The fast blend cache needs
-this identity before blending. The committed `piece->hash` also covers blend
-settings and the refinement bypass. Planning hashes the form tree from
-the same snapshot used for rendering. A clone source affects the operation
-itself. A change to a blend mask alone can reuse the operation.
+`dt_iop_commit_params()` records the operation, instance and committed
+parameter bytes in `piece->hash`. Planning hashes the form tree from the
+same snapshot used for rendering. A clone source affects the operation
+itself. A blend mask and the refinement bypass affect its blended result.
 
 `dt_dev_pixelpipe_piece_hash(piece, roi, include)` selects the output prefix
 when `include` is true and the input prefix otherwise. A NULL ROI returns
 that prefix directly. Inpaint opposed also needs its sensor region. A
 pixel lookup adds the device selected for the attempt, pipe type,
 scaling policy, detail request and exact ROI including scale. Each lookup takes
-constant time with respect to the number of preceding operations. The canvas also supports [regional coverage](computation.md#regional-coverage)
-when the operation declares a compatible sampling contract.
+constant time with respect to the number of preceding operations.
 
 ### Resolved inputs and observations
 
@@ -151,12 +148,10 @@ calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
 even when a cache hit skips exposure's pixel processing.
 
-Module pickers and preview histograms can [read retained
-values](computation.md#reading-retained-values) before execution. Only
-a missing measurement forces the pipe to evaluate its producer. A
-picker that requests the operation's output needs its value before
-blending. Sampling coordinates belong to the observation. The
-[frame handoff](computation.md#render-completion) determines whether
+A missing observation requires its producer to run. A module picker
+can [reuse its input](computation.md#reading-retained-values) and
+samples the operation's output before blending. Sampling coordinates
+belong to the observation. The [frame handoff](computation.md#render-completion) determines whether
 those results reach the GUI.
 
 ### What the Cache Key Does Not Cover
@@ -202,18 +197,14 @@ Choose the dependency's owner according to its lifetime.
   cached results for unchanged inputs.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
-Each canvas rotates working buffers and can reserve up to two inputs
-selected by the active plan. An input's position determines whether it
-is worth copying from a device. Its key determines whether it can be
-read. See [reading retained values](computation.md#reading-retained-values).
+Two working buffers rotate through the image chain. Screen pipes can
+retain the current edit's input in a third slot. A read requires an exact
+key and byte count. See [reading retained values](computation.md#reading-retained-values).
 
-A newly reserved line is pending. Both lookup paths ignore pending
-lines. After processing, final readback and the device event check,
-`dt_dev_pixelpipe_cache_finish()` makes the surviving writes reusable.
-Invalidation during processing takes precedence. A failed attempt drops
-its pending keys and the fast blend result. Previously completed entries
-that survived eviction and invalidation remain valid. OpenCL restart still
-flushes the cache.
+A newly reserved line stays private until processing, device synchronization
+and publication succeed. `dt_dev_pixelpipe_cache_finish()` discards pending
+keys on failure. Previously completed entries remain valid until eviction
+or invalidation.
 
 The plan and preview data become eligible for reading after successful
 completion. See [the computation RFC](computation.md) for the limits of
@@ -232,7 +223,7 @@ Only the worker may invalidate a range immediately with
 `dt_dev_pixelpipe_cache_flush()`.
 
 Debugging flags:
--   Running darktable with `-d pipe` shows cache hits/misses.
+-   Running darktable with `-d pipe` shows the operations that ran.
 -   `-d memory` shows cache memory usage.
 
 ## Regions of Interest (ROI)
@@ -247,6 +238,9 @@ How the two relate depends on what the module does:
 -   **Point operations** (exposure, curves): `roi_in == roi_out`.
 -   **Geometric operations** (lens correction, rotate): `roi_in` is a transformed version of `roi_out`.
 -   **Neighborhood operations** (blur, sharpen): `roi_in` is slightly larger than `roi_out` (padding).
+
+The [tiler](computation.md#geometry-and-tiling) uses this same mapping
+for CPU and OpenCL execution.
 
 ## Threading and OpenCL
 

@@ -100,16 +100,8 @@ typedef struct dt_dev_pixelpipe_plan_t
   dt_iop_colorspace_type_t input_cst, blend_cst;
   dt_iop_buffer_dsc_t format; // result before blending
   size_t bpp;
-  dt_hash_t input, output; // region-independent prefixes
-  dt_hash_t operation; // before blending
+  dt_hash_t input, operation, output; // ordered prefixes before processing, after processing and after blending
 } dt_dev_pixelpipe_plan_t;
-
-typedef struct dt_dev_pixelpipe_reuse_t
-{
-  int slot; // zero uses the rotating working buffers
-  gboolean rebuild; // a pixel hit would skip a required output
-  dt_hash_t grid; // compatible coverage or DT_INVALID_HASH for exact lookup only
-} dt_dev_pixelpipe_reuse_t;
 
 typedef enum dt_dev_readout_source_t
 {
@@ -144,10 +136,8 @@ typedef struct dt_dev_pixelpipe_iop_t
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
   int iwidth, iheight;            // width and height of input buffer
-  dt_hash_t params_hash;          // committed parameters before blending
-  dt_hash_t hash;                 // includes committed blend settings and refinement bypass
+  dt_hash_t hash;                 // committed operation parameters
   dt_dev_pixelpipe_plan_t plan;
-  dt_dev_pixelpipe_reuse_t reuse;
   dt_dev_region_policy_t region;
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
@@ -209,56 +199,14 @@ typedef enum dt_dev_pixelpipe_status_t
   DT_DEV_PIXELPIPE_INVALID = 3  // pixelpipe has finished; invalid result
 } dt_dev_pixelpipe_status_t;
 
-/* dt_dev_pixelpipe_stopper_t is used for shutdown in dt_dev_pixelpipe_t.
-    By design we can write atomically on a pipe->shutdown to request an early exit
-    of the pixepipe process _execute().
-
-    When setting pipe->shutdown we should use dt_dev_pixelpipe_set_shutdown(),
-    it uses dt_atomic_CAS_int so having only one shutdown request per pipe run.
-    The "expected" state is DT_DEV_PIXELPIPE_PROCESSING, in other states the
-    set_shutdown() request is ignored.
-    As we never have valid output data we always invalidate output cacheline.
-
-    A summary about how these shutdown modes are supposed to work:
-
-    DT_DEV_PIXELPIPE_STOP_NO
-    Set whenever we initialize or clean up the pipe, means "pipe is idle"
-
-    DT_DEV_PIXELPIPE_PROCESSING
-    Set whenever a pipe is started making this different from idling mode STOP_NO.
-    Please note there is a very small timelap after the pipe thread has started.
-
-    DT_DEV_PIXELPIPE_STOP_NODES
-    Set if the pipe should stop as the pipe nodes are changed.
-
-    DT_DEV_PIXELPIPE_STOP_HQ
-    Used to switch between darkroom HQ modes.
-
-    DT_DEV_PIXELPIPE_STOP_ZOOM
-    A request to restart with different darkroom position or scale.
-    We might get back to last zoom setting pretty soon so we keep cachlines
-    as we do for above shutdown modes.
-
-    DT_DEV_PIXELPIPE_STOP_DATA
-    A request to restart with different module parameters,
-    writing back input cl_mem to host for a faster restart if possible.
-
-    DT_DEV_PIXELPIPE_STOP_PIECE
-    A module has stopped within the piece process() variants.
-    As we missed processing the correct output and all following modules
-    will give different results accordingly we clear cachelines for following
-    modules (possibly writing back input cl_mem to host for a faster restart).
-*/
-
+// the first cancellation request ends the attempt and records its reason
 typedef enum dt_dev_pixelpipe_stopper_t
 {
   DT_DEV_PIXELPIPE_STOP_NO = 0,
   DT_DEV_PIXELPIPE_PROCESSING,
   DT_DEV_PIXELPIPE_STOP_NODES,
-  DT_DEV_PIXELPIPE_STOP_HQ,
   DT_DEV_PIXELPIPE_STOP_ZOOM,
   DT_DEV_PIXELPIPE_STOP_DATA,
-  DT_DEV_PIXELPIPE_STOP_PIECE,
 } dt_dev_pixelpipe_stopper_t;
 
 typedef struct dt_dev_detail_mask_t
@@ -365,14 +313,6 @@ typedef struct dt_dev_pixelpipe_t
   gboolean nocache;
 
   dt_imgid_t output_imgid;
-  /* Testing for shutting down and a running pixelpipe
-     can be used in various ways defined in dt_dev_pixelpipe_stopper_t, in all cases the
-       running pipe is stopped asap
-     If we don't use one of the enum values this is interpreted as the iop_order of the module
-     that has set this in case of an error condition or other reasons that request a re-run of the pipe.
-     In those cases we assume cachelines after this module and the input of the stopper module
-     are not valid cachelines any more so the pixelpipe takes care of this.
-  */
   dt_atomic_int shutdown;
   // opencl enabled for this pixelpipe?
   gboolean opencl_enabled;
@@ -398,15 +338,10 @@ typedef struct dt_dev_pixelpipe_t
   dt_image_t image;
   // an export's override of the image's target (dt_color_target_override())
   dt_color_target_t icc;
-  int colorout_order;
   const dt_dev_pixelpipe_iop_t *edit; // last edit when the request was bound
   GList *forms; // owned by this pipe until the next synchronization
   // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
   gboolean store_all_raster_masks;
-  // module blending cache
-  float *bcache_data;
-  dt_hash_t bcache_hash;
-  size_t bcache_size;
 
   // reusable ping-pong buffers for mask distortion walks
   float *mask_distort_buf[2];

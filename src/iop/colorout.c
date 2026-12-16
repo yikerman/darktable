@@ -780,10 +780,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
 
   if(!_to_output(d, out, in, npixels, gamutcheck ? &marked : NULL))
   {
-    // an export without a transform (commit_params() leaves colorout out
-    // of a presented pipe instead): stopping the pipe leaves it no output,
-    // and the export fails
-    dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_PIECE);
+    piece->process_failed = TRUE;
     return;
   }
   if(marked)

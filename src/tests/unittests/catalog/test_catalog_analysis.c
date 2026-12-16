@@ -128,6 +128,56 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y, 
   return _render_scaled(pipe, x, y, w, h, 1.f);
 }
 
+static void _border_windows(dt_dev_pixelpipe_t *pipe)
+{
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  const int w = pipe->processed_width, h = pipe->processed_height;
+  assert_int_equal(w, W + 15);
+  assert_int_equal(h, H + 15);
+  for(int i = 0; i < W * H * 4; i++) pixels[i] = (i % 509) / 512.f;
+  g_autofree float *whole = g_malloc_n(w * h, 4 * sizeof(float));
+  memcpy(whole, _render(pipe, 0, 0, w, h), w * h * 4 * sizeof(float));
+
+  float origin[2] DT_ALIGNED_ARRAY = { 0.f, 0.f };
+  module->distort_transform(module, piece, origin, 1);
+  assert_float_equal(origin[0], 8.f, 0.f);
+  assert_float_equal(origin[1], 8.f, 0.f);
+  assert_memory_equal(whole + 4 * (8 * w + 8), pixels, 4 * sizeof(float));
+
+  // interior, frame line, border alone and the last image pixel
+  const dt_iop_roi_t windows[] = {
+    { 19, 11, 13, 7, 1.f }, { 0, 0, 5, 5, 1.f }, { w-4, h-4, 4, 4, 1.f }, { W+7, H+7, 1, 1, 1.f }
+  };
+  for(size_t k = 0; k < G_N_ELEMENTS(windows); k++)
+  {
+    const dt_iop_roi_t r = windows[k];
+    const float *const out = _render(pipe, r.x, r.y, r.width, r.height);
+    for(int y = 0; y < r.height; y++)
+      assert_memory_equal(out + 4 * y * r.width, whole + 4 * ((y + r.y) * w + r.x),
+                          4 * r.width * sizeof(float));
+  }
+}
+
+static void _framing(void **state)
+{
+  _load(*state, "borders");
+  *(float *)module->get_p(module->params, "size") = 15.f / (W + 15);
+  *(float *)module->get_p(module->params, "frame_size") = .3f;
+  _border_windows(*state);
+}
+
+static void _enlarge(void **state)
+{
+  _load(*state, "enlargecanvas");
+  *(float *)module->get_p(module->params, "percent_left") = 810.f / W;
+  *(float *)module->get_p(module->params, "percent_right") = 710.f / W;
+  *(float *)module->get_p(module->params, "percent_top") = 810.f / H;
+  *(float *)module->get_p(module->params, "percent_bottom") = 710.f / H;
+  _border_windows(*state);
+}
+
 static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
 {
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, pipe->nodes->data);
@@ -332,7 +382,7 @@ static void _peak_lifetime(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 8, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   for(int i = 0; i < W * H; i++)
   {
@@ -360,7 +410,7 @@ static void _downstream_crop(void **state)
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 12, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   dt_iop_module_t *const crop = calloc(1, sizeof(*crop));
   assert_false(dt_iop_load_module_by_so(crop, dt_iop_get_module_so("crop"), &dev));
   crop->enabled = TRUE;
@@ -589,7 +639,7 @@ static void _clone_source(void **state)
   dev.image_storage.height = H;
   _load(pipe, "spots");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, 4, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   for(int y = 0; y < H; y++)
     for(int x = 0; x < W; x++)
       for_four_channels(c) pixels[4 * (y * W + x) + c] = (float)x / W;
@@ -633,6 +683,8 @@ int main(int argc, char *argv[])
   gpu = argc > 1 && !strcmp(argv[1], "--opencl");
   if(dt_test_catalog_init(gpu)) return 1;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test_setup_teardown(_framing, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_enlarge, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),

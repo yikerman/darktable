@@ -27,19 +27,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/** Border extrapolation modes */
-enum border_mode
-{
-  BORDER_REPLICATE, // aaaa|abcdefg|gggg
-  BORDER_WRAP,      // defg|abcdefg|abcd
-  BORDER_MIRROR,    // edcb|abcdefg|fedc
-  BORDER_CLAMP      // ....|abcdefg|....
-};
-
-/* Supporting them all might be overkill, let the compiler trim all
- * unnecessary modes in clip for resampling codepath*/
-#define RESAMPLING_BORDER_MODE BORDER_REPLICATE
-
 // Defines the maximum kernel half length
 // !! Make sure to sync this with the filter array !!
 #define MAX_HALF_FILTER_WIDTH 3
@@ -60,93 +47,6 @@ static void _show_2_times(const dt_times_t *start,
              "[%s] plan %.3f secs (%.3f CPU) resample %.3f secs (%.3f CPU)",
              prefix, mid->clock - start->clock, mid->user - start->user,
              end.clock - mid->clock, end.user - mid->user);
-  }
-}
-
-/* --------------------------------------------------------------------------
- * Generic helpers
- * ------------------------------------------------------------------------*/
-
-/** Clip into specified range
- * @param idx index to filter
- * @param length length of line
- */
-static inline ssize_t _clip(ssize_t i,
-                            const ssize_t min,
-                            const ssize_t max,
-                            enum border_mode mode)
-{
-  switch(mode)
-  {
-    case BORDER_REPLICATE:
-      if(i < min)
-      {
-        i = min;
-      }
-      else if(i > max)
-      {
-        i = max;
-      }
-      break;
-    case BORDER_MIRROR:
-      if(i < min)
-      {
-        // i == min - 1  -->  min + 1
-        // i == min - 2  -->  min + 2, etc.
-        // but as min == 0 in all current cases, this really optimizes to i = -i
-        i = min + (min - i);
-      }
-      else if(i > max)
-      {
-        // i == max + 1  -->  max - 1
-        // i == max + 2  -->  max - 2, etc.
-        i = max - (i - max);
-      }
-      break;
-    case BORDER_WRAP:
-      if(i < min)
-      {
-        i = 1 + max - (min - i);
-      }
-      else if(i > max)
-      {
-        i = min + (i - max) - 1;
-      }
-      break;
-    case BORDER_CLAMP:
-      if(i < min || i > max)
-      {
-        /* Should not be used as is, we prevent -1 usage, filtering the taps
-         * we clip the sample indexes for. So understand this function is
-         * specific to its caller. */
-        i = -1;
-      }
-      break;
-  }
-
-  return i;
-}
-
-static inline void _prepare_tap_boundaries(int *tap_first,
-                                           int *tap_last,
-                                           const enum border_mode mode,
-                                           const int filterwidth,
-                                           const int t,
-                                           const int max)
-{
-  /* Check lower bound pixel index and skip as many pixels as necessary to
-   * fall into range */
-  *tap_first = 0;
-  if(mode == BORDER_CLAMP && t < 0)
-  {
-    *tap_first = -t;
-  }
-
-  // Same for upper bound pixel
-  *tap_last = filterwidth;
-  if(mode == BORDER_CLAMP && t + filterwidth >= max)
-  {
-    *tap_last = max - t;
   }
 }
 
@@ -483,7 +383,7 @@ static inline void _compute_downsampling_kernel(const dt_interpolation_t *itor,
 
 /* --------------------------------------------------------------------------
   Sample interpolation function (see usage in iop/lens.c and mask distortions)
-  using INTERPOLATION_BORDER_MODE = BORDER_MIRROR
+  using mirrored borders
   ---------------------------------------------------------------------------
 */
 
@@ -575,7 +475,7 @@ float dt_interpolation_compute_sample(const dt_interpolation_t *itor,
 
 /* --------------------------------------------------------------------------
  * Pixel interpolation function (see usage in ashift.c)
-  using INTERPOLATION_BORDER_MODE = BORDER_MIRROR
+  using mirrored borders
   ---------------------------------------------------------------------------
 */
 
@@ -796,7 +696,8 @@ const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type)
 static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
                                          const int in,
                                          const int out,
-                                         const float shift,
+                                         const int in_origin,
+                                         const int out_origin,
                                          const float scale,
                                          int **plength,
                                          float **pkernel,
@@ -855,111 +756,35 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
   blob = (char *)blob + scratchreq;
   int *meta = metareq ? (int *)blob : NULL;
 
-  /* setting this as a const should help the compilers trim all unnecessary
-   * codepaths */
-  const enum border_mode bordermode = RESAMPLING_BORDER_MODE;
-
-  /* Upscale and downscale differ in subtle points, getting rid of code
-   * duplication might have been tricky and i prefer keeping the code
-   * as straight as possible */
-  if(scale > 1.f)
+  int offset = 0;
+  for(int x = 0; x < out; x++)
   {
-    int kidx = 0;
-    int iidx = 0;
-    int lidx = 0;
-    int midx = 0;
-    for(int x = 0; x < out; x++)
+    if(meta)
     {
-      if(meta)
-      {
-        meta[midx++] = lidx;
-        meta[midx++] = kidx;
-        meta[midx++] = iidx;
-      }
-
-      // Projected position in input samples
-      const float fx = (shift + (float)x) / scale;
-
-      // Compute the filter kernel at that position
-      int first;
-      _compute_upsampling_kernel(itor, scratchpad, &first, fx);
-
-      /* Check lower and higher bound pixel index and skip as many pixels as
-       * necessary to fall into range */
-      int tap_first;
-      int tap_last;
-      _prepare_tap_boundaries(&tap_first, &tap_last, bordermode, 2 * itor->width, first, in);
-
-      // Track number of taps that will be used
-      lengths[lidx++] = tap_last - tap_first;
-
-      // Precompute the inverse of the norm
-      float norm = 0.f;
-      for(int tap = tap_first; tap < tap_last; tap++)
-      {
-        norm += scratchpad[tap];
-      }
-      norm = 1.f / norm;
-
-      /* Unlike single pixel or single sample code, here it's interesting to
-       * precompute the normalized filter kernel as this will avoid dividing
-       * by the norm for all processed samples/pixels
-       * NB: use the same loop to put in place the index list */
-      first += tap_first;
-      for(int tap = tap_first; tap < tap_last; tap++)
-      {
-        kernel[kidx++] = scratchpad[tap] * norm;
-        index[iidx++] = _clip(first++, 0, in - 1, bordermode);
-      }
+      meta[3 * x] = x;
+      meta[3 * x + 1] = meta[3 * x + 2] = offset;
     }
-  }
-  else
-  {
-    int kidx = 0;
-    int iidx = 0;
-    int lidx = 0;
-    int midx = 0;
-    for(int x = 0; x < out; x++)
+
+    // a fractional tile shift can change both the weights and the tap count
+    const float position = out_origin + x;
+    int first;
+    int taps = 2 * itor->width;
+    if(scale > 1.f)
+      _compute_upsampling_kernel(itor, scratchpad, &first, position / scale);
+    else
+      _compute_downsampling_kernel(itor, &taps, &first, scratchpad, NULL, scale, position);
+
+    lengths[x] = taps;
+
+    float norm = 0.f;
+    for(int tap = 0; tap < taps; tap++)
+      norm += scratchpad[tap];
+    norm = 1.f / norm;
+    for(int tap = 0; tap < taps; tap++)
     {
-      if(meta)
-      {
-        meta[midx++] = lidx;
-        meta[midx++] = kidx;
-        meta[midx++] = iidx;
-      }
-
-      // Compute downsampling kernel centered on output position
-      int taps;
-      int first;
-      _compute_downsampling_kernel(itor, &taps, &first, scratchpad, NULL, scale, shift + (float)x);
-
-      /* Check lower and higher bound pixel index and skip as many pixels as
-       * necessary to fall into range */
-      int tap_first;
-      int tap_last;
-      _prepare_tap_boundaries(&tap_first, &tap_last, bordermode, taps, first, in);
-
-      // Track number of taps that will be used
-      lengths[lidx++] = tap_last - tap_first;
-
-      // Precompute the inverse of the norm
-      float norm = 0.f;
-      for(int tap = tap_first; tap < tap_last; tap++)
-      {
-        norm += scratchpad[tap];
-      }
-      norm = 1.f / norm;
-
-      /* Unlike single pixel or single sample code, here it's interesting to
-       * precompute the normalized filter kernel as this will avoid dividing
-       * by the norm for all processed samples/pixels
-       * NB: use the same loop to put in place the index list */
-      first += tap_first;
-      for(int tap = tap_first; tap < tap_last; tap++)
-      {
-        kernel[kidx++] = scratchpad[tap] * norm;
-        index[iidx++] = _clip(first++, 0, in - 1, bordermode);
-      }
+      kernel[offset] = scratchpad[tap] * norm;
+      index[offset] = CLAMP(first + tap - in_origin, 0, in - 1);
+      offset++;
     }
   }
 
@@ -987,15 +812,11 @@ static uint32_t _roundToNextPowerOfTwo(uint32_t x)
   return x;
 }
 
-// xshift and yshift are the position of the first output pixel in the
-// output image, the input buffer starts at input position 0
-static void _resample(const dt_interpolation_t *itor,
-                      float *out,
-                      const dt_iop_roi_t *const roi_out,
-                      const float *const in,
-                      const dt_iop_roi_t *const roi_in,
-                      const float xshift,
-                      const float yshift)
+void dt_interpolation_resample_tile(const dt_interpolation_t *itor,
+                                    float *out,
+                                    const dt_iop_roi_t *const roi_out,
+                                    const float *const in,
+                                    const dt_iop_roi_t *const roi_in)
 {
   if(out == NULL)
   {
@@ -1015,10 +836,12 @@ static void _resample(const dt_interpolation_t *itor,
   const size_t in_stride_floats = roi_in->width * 4;
   const size_t out_stride_floats = roi_out->width * 4;
 
-  const int dx = MAX(0, roi_out->x);
-  const int dy = MAX(0, roi_out->y);
-  const gboolean wd_fit = roi_in->width >= (roi_out->width - dx);
-  const gboolean ht_fit = roi_in->height >= (roi_out->height - dy);
+  const int x = MAX(0, roi_out->x);
+  const int y = MAX(0, roi_out->y);
+  const int dx = x - roi_in->x;
+  const int dy = y - roi_in->y;
+  const gboolean wd_fit = roi_in->width - dx >= roi_out->width;
+  const gboolean ht_fit = roi_in->height - dy >= roi_out->height;
   const gboolean copymode = roi_out->scale == 1.0f;
 
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
@@ -1059,11 +882,11 @@ static void _resample(const dt_interpolation_t *itor,
   // Generic non 1:1 case... much more complicated :D
 
   // Prepare resampling plans once and for all
-  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, xshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, roi_in->x, x, roi_out->scale,
                               &hlength, &hkernel, &hindex, NULL))
     goto exit;
 
-  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, yshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, roi_in->y, y, roi_out->scale,
                               &vlength, &vkernel, &vindex, &vmeta))
     goto exit;
 
@@ -1179,7 +1002,9 @@ void dt_interpolation_resample(const dt_interpolation_t *itor,
                                const float *const in,
                                const dt_iop_roi_t *const roi_in)
 {
-  _resample(itor, out, roi_out, in, roi_in, MAX(0, roi_out->x), MAX(0, roi_out->y));
+  dt_iop_roi_t iroi = *roi_in;
+  iroi.x = iroi.y = 0;
+  dt_interpolation_resample_tile(itor, out, roi_out, in, &iroi);
 }
 
 /** Applies resampling (re-scaling) on a specific region-of-interest
@@ -1196,27 +1021,7 @@ void dt_interpolation_resample_roi(const dt_interpolation_t *itor,
   dt_iop_roi_t oroi = *roi_out;
   oroi.x = oroi.y = 0;
 
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  dt_interpolation_resample(itor, out, &oroi, in, &iroi);
-}
-
-void dt_interpolation_resample_tile(const dt_interpolation_t *itor,
-                                    float *out,
-                                    const dt_iop_roi_t *const roi_out,
-                                    const float *const in,
-                                    const dt_iop_roi_t *const roi_in)
-{
-  dt_iop_roi_t oroi = *roi_out;
-  oroi.x = oroi.y = 0;
-
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  _resample(itor, out, &oroi, in, &iroi,
-            roi_out->x - roi_in->x * roi_out->scale,
-            roi_out->y - roi_in->y * roi_out->scale);
+  dt_interpolation_resample(itor, out, &oroi, in, roi_in);
 }
 
 #ifdef HAVE_OPENCL
@@ -1239,15 +1044,12 @@ void dt_interpolation_free_cl_global(dt_interpolation_cl_global_t *g)
   free(g);
 }
 
-// as _resample()
-static int _resample_cl(const dt_interpolation_t *itor,
-                        const int devid,
-                        cl_mem dev_out,
-                        const dt_iop_roi_t *const roi_out,
-                        cl_mem dev_in,
-                        const dt_iop_roi_t *const roi_in,
-                        const float xshift,
-                        const float yshift)
+int dt_interpolation_resample_tile_cl(const dt_interpolation_t *itor,
+                                      const int devid,
+                                      cl_mem dev_out,
+                                      const dt_iop_roi_t *const roi_out,
+                                      cl_mem dev_in,
+                                      const dt_iop_roi_t *const roi_in)
 {
   int *hindex = NULL;
   int *hlength = NULL;
@@ -1269,12 +1071,14 @@ static int _resample_cl(const dt_interpolation_t *itor,
   cl_mem dev_vkernel = NULL;
   cl_mem dev_vmeta = NULL;
 
-  const int dx = MAX(0, roi_out->x);
-  const int dy = MAX(0, roi_out->y);
+  const int x = MAX(0, roi_out->x);
+  const int y = MAX(0, roi_out->y);
+  const int dx = x - roi_in->x;
+  const int dy = y - roi_in->y;
   const int width = roi_out->width;
   const int height = roi_out->height;
-  const gboolean wd_fit = roi_in->width >= (width - dx);
-  const gboolean ht_fit = roi_in->height >= (height - dy);
+  const gboolean wd_fit = roi_in->width - dx >= width;
+  const gboolean ht_fit = roi_in->height - dy >= height;
   const gboolean copymode = roi_out->scale == 1.0f;
 
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
@@ -1314,11 +1118,11 @@ static int _resample_cl(const dt_interpolation_t *itor,
   // Generic non 1:1 case... much more complicated :D
 
   // Prepare resampling plans once and for all
-  if(_prepare_resampling_plan(itor, roi_in->width, width, xshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->width, width, roi_in->x, x, roi_out->scale,
                               &hlength, &hkernel, &hindex, &hmeta))
     goto error;
 
-  if(_prepare_resampling_plan(itor, roi_in->height, height, yshift, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->height, height, roi_in->y, y, roi_out->scale,
                               &vlength, &vkernel, &vindex, &vmeta))
     goto error;
 
@@ -1439,8 +1243,9 @@ int dt_interpolation_resample_cl(const dt_interpolation_t *itor,
                                  cl_mem dev_in,
                                  const dt_iop_roi_t *const roi_in)
 {
-  return _resample_cl(itor, devid, dev_out, roi_out, dev_in, roi_in,
-                      MAX(0, roi_out->x), MAX(0, roi_out->y));
+  dt_iop_roi_t iroi = *roi_in;
+  iroi.x = iroi.y = 0;
+  return dt_interpolation_resample_tile_cl(itor, devid, dev_out, roi_out, dev_in, &iroi);
 }
 
 /** Applies resampling (re-scaling) on a specific region-of-interest
@@ -1458,28 +1263,7 @@ int dt_interpolation_resample_roi_cl(const dt_interpolation_t *itor,
   dt_iop_roi_t oroi = *roi_out;
   oroi.x = oroi.y = 0;
 
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  return dt_interpolation_resample_cl(itor, devid, dev_out, &oroi, dev_in, &iroi);
-}
-
-int dt_interpolation_resample_tile_cl(const dt_interpolation_t *itor,
-                                      const int devid,
-                                      cl_mem dev_out,
-                                      const dt_iop_roi_t *const roi_out,
-                                      cl_mem dev_in,
-                                      const dt_iop_roi_t *const roi_in)
-{
-  dt_iop_roi_t oroi = *roi_out;
-  oroi.x = oroi.y = 0;
-
-  dt_iop_roi_t iroi = *roi_in;
-  iroi.x = iroi.y = 0;
-
-  return _resample_cl(itor, devid, dev_out, &oroi, dev_in, &iroi,
-                      roi_out->x - roi_in->x * roi_out->scale,
-                      roi_out->y - roi_in->y * roi_out->scale);
+  return dt_interpolation_resample_cl(itor, devid, dev_out, &oroi, dev_in, roi_in);
 }
 #endif
 
@@ -1545,14 +1329,14 @@ void dt_interpolation_resample_mask(const dt_interpolation_t *itor,
   // Generic non 1:1 case... much more complicated :D
   gboolean error = FALSE;
   // Prepare resampling plans once and for all
-  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, dx, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, 0, dx, roi_out->scale,
                               &hlength, &hkernel, &hindex, NULL))
   {
     error = TRUE;
     goto exit;
   }
 
-  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, dy, roi_out->scale,
+  if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, 0, dy, roi_out->scale,
                               &vlength, &vkernel, &vindex, &vmeta))
   {
     error = TRUE;
