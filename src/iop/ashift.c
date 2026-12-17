@@ -3276,9 +3276,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   _inverse_homography(piece, scale, inverse, &cx, &cy);
 
   const dt_interpolation_t *const filter = piece->pipe->warp_filter;
-  const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
-  return call->backend->ashift(call->input, DT_HALIDE_MATRIX(inverse), cx, cy, scale,
-                               filter->width, lanczos, call->output);
+  return dt_interpolation_projective_halide(filter, call, inverse, cx, cy, scale);
 }
 
 // gather information about "near"-ness in g->points_idx

@@ -63,33 +63,6 @@ static inline float4 _interpolation_pixel4(read_only image2d_t in,
   return pixel * dtcl_recip(normh * normv);
 }
 
-// rotate pixels: one output pixel at the back transformed position
-kernel void
-rotatepixels(read_only image2d_t in,
-             write_only image2d_t out,
-             const int width,
-             const int height,
-             const int in_width,
-             const int in_height,
-             const int2 roi_out,
-             const int2 roi_in,
-             const float4 m,
-             const float2 center,
-             const int itype,
-             const int iwidth)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-  if(x >= width || y >= height) return;
-
-  const float pix = roi_out.x + x;
-  const float piy = roi_out.y + y;
-  const float px = pix * m.x + piy * m.y + center.x - roi_in.x;
-  const float py = pix * m.z + piy * m.w + center.y - roi_in.y;
-
-  write_imagef(out, (int2)(x, y), _interpolation_pixel4(in, px, py, in_width, in_height, itype, iwidth));
-}
-
 // scale pixels: one output pixel at ((x, y) + shift) * scale - offset of the
 // input, see _sampling_grid() in src/iop/scalepixels.c
 kernel void

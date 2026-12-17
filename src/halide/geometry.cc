@@ -6,6 +6,7 @@
 */
 
 #include "geometry.h"
+#include "warp.h"
 
 namespace
 {
@@ -77,6 +78,29 @@ public:
   }
 };
 
+class Projective : public Generator<Projective>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<float[9]> inverse{ "inverse" };
+  Input<float> cx{ "cx" }, cy{ "cy" }, scale{ "scale" };
+  Input<int> width{ "width" }, lanczos{ "lanczos" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const Expr u = (x + cx) / scale, v = (y + cy) / scale;
+    const auto row = [&](int i) {
+      return fma(inverse[3*i + 1], v, inverse[3*i] * u) + inverse[3*i + 2];
+    };
+    const Expr sx = row(0) / row(2) * scale, sy = row(1) / row(2) * scale;
+    const Expr value = dt::warp(input, sx, sy, c, width, lanczos != 0);
+    output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
+    dt::schedule_warp(get_target(), input, output, x, y, c, width, lanczos != 0);
+  }
+};
+
 class Resample : public Generator<Resample>
 {
 public:
@@ -113,6 +137,7 @@ public:
 HALIDE_REGISTER_GENERATOR(Reorient, dt_reorient)
 HALIDE_REGISTER_GENERATOR(Borders, dt_borders)
 HALIDE_REGISTER_GENERATOR(CopyWindow, dt_copy_window)
+HALIDE_REGISTER_GENERATOR(Projective, dt_projective)
 HALIDE_REGISTER_GENERATOR(Resample, dt_resample)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

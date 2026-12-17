@@ -108,6 +108,9 @@ void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor, const floa
  */
 const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type);
 
+int dt_interpolation_projective_halide(const dt_interpolation_t *filter, const dt_halide_call_t *call,
+                                       const float inverse[3][3], float cx, float cy, float scale);
+
 // the grids fix the sampling origins and output scale, even for a tile of a larger image
 int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_halide_call_t *call,
                                      const dt_iop_roi_t *input_grid, const dt_iop_roi_t *output_grid);

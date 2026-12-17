@@ -795,6 +795,14 @@ static void _free_axis(dt_resample_axis_t *axis)
   dt_free_align(axis->storage);
 }
 
+int dt_interpolation_projective_halide(const dt_interpolation_t *filter, const dt_halide_call_t *call,
+                                       const float inverse[3][3], float cx, float cy, float scale)
+{
+  const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
+  return call->backend->projective(call->input, DT_HALIDE_MATRIX(inverse), cx, cy, scale,
+                                    filter->width, lanczos, call->output);
+}
+
 int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_halide_call_t *call,
                                      const dt_iop_roi_t *input_grid, const dt_iop_roi_t *output_grid)
 {
