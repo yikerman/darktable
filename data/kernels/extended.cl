@@ -237,25 +237,6 @@ velvia (read_only image2d_t in, write_only image2d_t out, const int width, const
 
 
 __kernel void
-colorcontrast (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-               const float4 scale, const float4 offset, const int unbound)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-
-  pixel.xyz = (pixel * scale + offset).xyz;
-  pixel.y = unbound ? pixel.y : clamp(pixel.y, -128.0f, 128.0f);
-  pixel.z = unbound ? pixel.z : clamp(pixel.z, -128.0f, 128.0f);
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-__kernel void
 vibrance (read_only image2d_t in, write_only image2d_t out, const int width, const int height, const float amount)
 {
   const int x = get_global_id(0);
