@@ -275,6 +275,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const piece = n->data;
+    if(!order) _discard_drawn(piece);
     if(piece->iop_order >= order)
     {
       piece->histogram_hash = piece->analysis_hash = piece->raster_hash = DT_INVALID_HASH;

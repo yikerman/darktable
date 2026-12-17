@@ -133,6 +133,14 @@ detail on its input grid, before resampling. Rawprepare produces it on
 its output grid, after cropping. Reusing the plane requires the same
 producer result and grid. A different edit can have the same dimensions.
 
+Drawn shapes are independent of pixel values. A blend can retain one
+plane for the same forms, geometry and output grid. A purely drawn
+group supplies its combined coverage. A mixed group can supply its
+first drawing before refinement. The [ordered fold](masks_data_model.md#operators)
+stays on the host while both operands are there. A device operand
+brings the fold onto the device. Feathering still uses the current
+guide image.
+
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.
 Classic and flexi blends transform a plane through the active chain

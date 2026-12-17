@@ -98,6 +98,9 @@ typedef struct dt_dev_pixelpipe_plan_t
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
   gboolean picker, preview_histogram, readout;
+  gboolean mask_uses_pixels;
+  dt_mask_id_t drawn_id;
+  dt_hash_t drawn_key;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
   void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
@@ -168,6 +171,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   GHashTable *raster_masks; // output id -> float plane for one producer region
   dt_hash_t raster_hash;
   size_t raster_bytes;
+  dt_halide_buffer_t *drawn;
+  dt_hash_t drawn_key;
 
   const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
   // the module's input and output images, lent to the group renderer for its

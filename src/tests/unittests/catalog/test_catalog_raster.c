@@ -228,6 +228,7 @@ static void _flexi(void **state)
   assert_null(_process(pipe));
   const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
   const dt_hash_t original = sink->plan.output;
+  assert_null(sink->drawn);
   const dt_hash_t operation = sink->plan.operation;
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
   link->opacity = .25f;
@@ -265,6 +266,24 @@ static void _drawn_crop(void **state)
 
   // the circle covers the center of the left crop and lies outside the right crop
   const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  assert_non_null(sink->drawn);
+  dt_halide_buffer_t *const original = dt_halide_ref(sink->drawn);
+  _commit(pipe, 0.f, 2.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_ptr_equal(sink->drawn, original);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .5f, 1e-6f);
+
+  point->center[0] = .75f;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_ptr_not_equal(sink->drawn, original);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
+  dt_halide_free(original);
+  point->center[0] = .25f;
   _commit(pipe, 0.f, 1.f, 0, group->formid);
   assert_null(_process(pipe));
   assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);

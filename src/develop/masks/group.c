@@ -662,7 +662,7 @@ static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_p
                                          gboolean *missing, const int depth)
 {
   if(form->type & DT_MASKS_GROUP)
-    return _group_plane(module, piece, form, roi, missing, depth + 1);
+    return _group_plane(module, piece, form, roi, missing, depth);
 
   const dt_halide_call_t *const images = piece->blend_images;
   const gboolean parametric = images && (form->type & DT_MASKS_PARAMETRIC);
@@ -694,9 +694,25 @@ static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_p
   return NULL;
 }
 
+static dt_halide_buffer_t *_render_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                         dt_masks_form_t *form, const dt_iop_roi_t *roi,
+                                         gboolean *missing, const int depth)
+{
+  const gboolean keep = piece->plan.drawn_key && piece->plan.drawn_id == form->formid && !piece->pipe->nocache;
+  if(keep && piece->drawn) return dt_halide_ref(piece->drawn);
+  dt_halide_buffer_t *const mask = _member_plane(module, piece, form, roi, missing, depth);
+  if(mask && keep)
+  {
+    piece->drawn = dt_halide_ref(mask);
+    piece->drawn_key = piece->plan.drawn_key;
+    piece->pipe->mask_cache_size += sizeof(float) * roi->width * roi->height;
+  }
+  return mask;
+}
+
 // consume the member and replace the accumulator. A flexi group starts
 // with its first member. Classic operators always start from an empty mask
-static int _fold(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,
+static int _fold(const dt_halide_backend_t *target, const dt_iop_roi_t *roi,
                  dt_halide_buffer_t **acc, dt_halide_buffer_t *member,
                  const dt_masks_combine_t op, const float opacity, const gboolean invert)
 {
@@ -706,6 +722,9 @@ static int _fold(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,
     *acc = member;
     return 0;
   }
+  // a sequence of host-drawn members crosses to the device as a single plane
+  const dt_halide_backend_t *const backend = member->buffer.device || (*acc && (*acc)->buffer.device)
+    ? target : dt_halide_backend(NULL);
   dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, roi, 1);
   int err = halide_error_code_out_of_memory;
   if(next)
@@ -718,10 +737,40 @@ static int _fold(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,
         : backend->blend_opacity(&member->buffer, opacity, invert, &next->buffer);
     else
       err = backend->mask_combine(&(*acc)->buffer, &member->buffer, op, opacity, invert, &next->buffer);
+    if(!err && next->storage) next->buffer.flags = halide_buffer_flag_host_dirty;
   }
   dt_halide_free(*acc);
   dt_halide_free(member);
   *acc = next;
+  return err;
+}
+
+// outside a drawn stamp the member is zero. For these operators that leaves
+// the accumulator unchanged, so only its intersection with the stamp is needed
+static gboolean _zero_is_identity(const dt_masks_combine_t op)
+{
+  return op == DT_MASKS_COMBINE_MAXIMUM || op == DT_MASKS_COMBINE_SCREEN || op == DT_MASKS_COMBINE_SUM
+    || op == DT_MASKS_COMBINE_DIFFERENCE || op == DT_MASKS_COMBINE_EXCLUSION;
+}
+
+static int _fold_stamp(dt_halide_buffer_t *acc, dt_halide_buffer_t *stamp, const dt_iop_roi_t *roi,
+                       const dt_masks_extent_t *e, const dt_masks_combine_t op, const float opacity)
+{
+  const dt_iop_roi_t area = { roi->x + e->x0, roi->y + e->y0, e->x1 - e->x0, e->y1 - e->y0, roi->scale };
+  if(!area.width || !area.height) return 0;
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  dt_halide_buffer_t *const result = dt_halide_alloc_channels(cpu, &area, 1);
+  if(!result) return halide_error_code_out_of_memory;
+  int err = cpu->mask_combine(&acc->buffer, &stamp->buffer, op, opacity, FALSE, &result->buffer);
+  if(!err)
+  {
+    dt_halide_buffer_t window;
+    dt_halide_bind_channels(&window, &area, acc->storage + (size_t)e->y0 * roi->width + e->x0, 1);
+    window.shape[1].stride = roi->width;
+    err = cpu->copy_window(&result->buffer, 0, 0, &window.buffer);
+    acc->buffer.flags = halide_buffer_flag_host_dirty;
+  }
+  dt_halide_free(result);
   return err;
 }
 
@@ -741,6 +790,7 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
   const int flags = head ? head->state & DT_MASKS_STATE_FLEXI_OP : 0;
   const dt_masks_combine_t combine = flags ? _operator(flags) : DT_MASKS_COMBINE_MAXIMUM;
   dt_halide_buffer_t *acc = NULL;
+  dt_halide_buffer_t *stamp = NULL;
   gboolean active = FALSE;
   for(GList *l = head ? group->points->next : group->points; l; l = l->next)
   {
@@ -748,7 +798,29 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
     if(m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
     dt_masks_form_t *const sel = dt_masks_get_from_id_ext(piece->pipe->forms, m->formid);
     if(!sel) continue;
-    dt_halide_buffer_t *member = _member_plane(module, piece, sel, roi, missing, depth);
+    const gboolean refine = flexi
+      ? m->refinement.enabled == DT_MASKS_REFINE_ELEMENT
+        && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_element(m->formid))
+      : m->refinement.enabled != 0;
+    const dt_masks_combine_t op = head ? (acc ? combine : DT_MASKS_COMBINE_REPLACE)
+                                       : _operator(m->state & DT_MASKS_STATE_OP_COMBINE);
+    if(acc && acc->storage && acc->refs == 1 && !acc->buffer.device && _zero_is_identity(op)
+       && piece->plan.drawn_id != sel->formid
+       && !refine && !(m->state & DT_MASKS_STATE_INVERSE)
+       && (sel->type & (DT_MASKS_BRUSH | DT_MASKS_PATH | DT_MASKS_CIRCLE | DT_MASKS_ELLIPSE)))
+    {
+      if(!stamp) stamp = dt_halide_alloc_channels(dt_halide_backend(NULL), roi, 1);
+      dt_masks_extent_t extent = { 0, 0, roi->width, roi->height };
+      if(stamp && !dt_masks_get_mask_roi(module, piece, sel, roi, stamp->storage, &extent)) continue;
+      if(!stamp || _fold_stamp(acc, stamp, roi, &extent, op, m->opacity))
+      {
+        piece->process_failed = TRUE;
+        goto discard;
+      }
+      active = TRUE;
+      continue;
+    }
+    dt_halide_buffer_t *member = _render_plane(module, piece, sel, roi, missing, depth + 1);
     if(piece->process_failed || *missing)
     {
       dt_halide_free(member);
@@ -756,10 +828,6 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
     }
     if(!member) continue;
 
-    const gboolean refine = flexi
-      ? m->refinement.enabled == DT_MASKS_REFINE_ELEMENT
-        && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_element(m->formid))
-      : m->refinement.enabled != 0;
     if(refine && dt_develop_blend_refine_form_mask(piece, &member, roi, &m->refinement))
     {
       dt_halide_free(member);
@@ -770,8 +838,6 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
     // an unresolved raster stays empty, including when its row requests inversion
     const gboolean inverted = (m->state & DT_MASKS_STATE_INVERSE)
                               && !dt_masks_raster_is_unresolved(module, piece, sel);
-    const dt_masks_combine_t op = head ? (acc ? combine : DT_MASKS_COMBINE_REPLACE)
-                                       : _operator(m->state & DT_MASKS_STATE_OP_COMBINE);
     if(_fold(backend, roi, &acc, member, op, m->opacity, inverted))
     {
       piece->process_failed = TRUE;
@@ -800,9 +866,11 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
       goto discard;
     }
   }
+  dt_halide_free(stamp);
   return acc;
 
 discard:
+  dt_halide_free(stamp);
   dt_halide_free(acc);
   return NULL;
 }
@@ -812,7 +880,7 @@ dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pi
                                               gboolean *pixels_missing)
 {
   *pixels_missing = FALSE;
-  return _group_plane(module, piece, form, roi, pixels_missing, 0);
+  return _render_plane(module, piece, form, roi, pixels_missing, 0);
 }
 
 static GSList *_group_setup_mouse_actions(const dt_masks_form_t *const form)

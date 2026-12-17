@@ -61,6 +61,15 @@ static inline gboolean _is_debug_pipe(dt_dev_pixelpipe_t *pipe)
 
 static void _free_distort_bufs(dt_dev_pixelpipe_t *pipe);
 
+static void _discard_drawn(dt_dev_pixelpipe_iop_t *piece)
+{
+  if(!piece->drawn) return;
+  const halide_dimension_t *const shape = piece->drawn->shape;
+  piece->pipe->mask_cache_size -= sizeof(float) * shape[0].extent * shape[1].extent;
+  g_clear_pointer(&piece->drawn, dt_halide_free);
+  piece->drawn_key = DT_INVALID_HASH;
+}
+
 static void _discard_rasters(dt_dev_pixelpipe_iop_t *piece)
 {
   piece->pipe->mask_cache_size -= piece->raster_bytes;
@@ -489,6 +498,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
     piece->histogram = NULL;
     _clear_plan(&piece->plan);
     g_clear_pointer(&piece->readout, dt_dev_readout_free);
+    _discard_drawn(piece);
     _discard_rasters(piece);
     g_hash_table_destroy(piece->raster_masks);
     piece->raster_masks = NULL;
@@ -1334,6 +1344,12 @@ static gboolean _request_mask_inputs(const dt_masks_point_group_t *pt,
                                      const dt_masks_form_t *owner, void *sink)
 {
   dt_dev_pixelpipe_iop_t *const piece = sink;
+  const int dependent = DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_PIXEL_FORMS;
+  if(pt->refinement.enabled || (form && (form->type & dependent)))
+    piece->plan.mask_uses_pixels = TRUE;
+  if(!piece->plan.drawn_id && form && !(form->type & (dependent | DT_MASKS_GROUP))
+     && !(pt->state & (DT_MASKS_STATE_DISABLE | DT_MASKS_STATE_HIDDEN)))
+    piece->plan.drawn_id = form->formid;
   if(pt->refinement.enabled && !feqf(pt->refinement.details, 0.f, 1e-6))
     piece->pipe->want_detail_mask = TRUE;
   if(form && (form->type & DT_MASKS_RASTER) && form->points)
@@ -1415,7 +1431,7 @@ static dt_hash_t _hash_shapes(dt_hash_t hash, GList *forms, const dt_mask_id_t i
   return group ? dt_masks_group_hash_ext(hash, group, forms) : hash;
 }
 
-static dt_hash_t _blend_key(const dt_dev_pixelpipe_iop_t *piece)
+static dt_hash_t _blend_key(dt_dev_pixelpipe_iop_t *piece, const dt_hash_t geometry)
 {
   const dt_develop_blend_params_t *const bp = piece->blendop_data;
   const dt_dev_blend_view_t *const view = &piece->plan.blend_view;
@@ -1423,7 +1439,23 @@ static dt_hash_t _blend_key(const dt_dev_pixelpipe_iop_t *piece)
   dt_hash_t hash = dt_hash(piece->plan.operation, bp, sizeof(*bp));
   hash = dt_hash(hash, &bypass, sizeof(bypass));
   if(bp->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI))
-    hash = _hash_shapes(hash, piece->pipe->forms, dt_develop_blend_mask_group_id(piece->module, bp));
+  {
+    const dt_mask_id_t group = dt_develop_blend_mask_group_id(piece->module, bp);
+    const dt_hash_t shapes = _hash_shapes(DT_INITHASH, piece->pipe->forms, group);
+    hash = dt_hash(hash, &shapes, sizeof(shapes));
+    // retain one independent plane per blend. In a mixed group that is
+    // the first drawing before any image-dependent refinement
+    if(!piece->plan.mask_uses_pixels) piece->plan.drawn_id = group;
+    const dt_mask_id_t id = piece->plan.drawn_id;
+    if(id)
+    {
+      const gboolean flexi = (bp->mask_mode & DEVELOP_MASK_FLEXI) != 0;
+      const dt_hash_t drawing = id == group ? shapes : _hash_shapes(DT_INITHASH, piece->pipe->forms, id);
+      dt_hash_t key = dt_hash(geometry, &drawing, sizeof(drawing));
+      key = dt_hash(key, &flexi, sizeof(flexi));
+      piece->plan.drawn_key = dt_hash(key, &piece->processed_roi_out, sizeof(piece->processed_roi_out));
+    }
+  }
   return dt_hash(hash, view, sizeof(*view));
 }
 
@@ -1483,7 +1515,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
     }
     if(bp->mask_mode & DEVELOP_MASK_RASTER)
       _request_raster(piece, bp->raster_mask_source, bp->raster_mask_instance, bp->raster_mask_id);
-    if(bp->mask_mode & DEVELOP_MASK_FLEXI)
+    if(bp->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI))
     {
       const dt_mask_id_t group = dt_develop_blend_mask_group_id(piece->module, bp);
       dt_masks_group_walk(pipe->forms, dt_masks_get_from_id_ext(pipe->forms, group),
@@ -1498,6 +1530,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   // export filter omits a conversion
   const dt_iop_order_iccprofile_info_t *profile = pipe->input_profile_info;
   const dt_iop_order_iccprofile_info_t *work_profile = NULL;
+  dt_hash_t geometry = pipe->source_key;
   for(GList *it = pipe->nodes; it; it = it->next)
   {
     dt_dev_pixelpipe_iop_t *const piece = it->data;
@@ -1558,7 +1591,15 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
       }
 
       plan->operation = hash;
-      if(plan->blend_cst != IOP_CS_NONE) hash = _blend_key(piece);
+      // drawn shapes follow the same inclusive point transforms as the rasterizer
+      if(module->distort_transform || module->distort_backtransform)
+      {
+        geometry = dt_hash(geometry, &piece->hash, sizeof(piece->hash));
+        geometry = dt_hash(geometry, piece->resolved, piece->resolved_size);
+        geometry = dt_hash(geometry, &piece->buf_in, sizeof(piece->buf_in));
+        geometry = dt_hash(geometry, &piece->buf_out, sizeof(piece->buf_out));
+      }
+      if(plan->blend_cst != IOP_CS_NONE) hash = _blend_key(piece, geometry);
       plan->picker = dt_pipe_is_preview(pipe) && module == picker;
       plan->readout = dev->gui_attached
         && ((dt_pipe_is_full(pipe) && (piece->readout_source == DT_DEV_READOUT_FULL
@@ -1690,6 +1731,7 @@ static dt_dev_pixelpipe_iop_t *_first_required(dt_dev_pixelpipe_t *pipe, dt_dev_
       && dt_dev_pixelpipe_writes_raster(p);
     const dt_hash_t key = dt_dev_pixelpipe_piece_hash(p, &p->processed_roi_out, TRUE);
     if(p->raster_bytes && (!raster || p->raster_hash != key)) _discard_rasters(p);
+    if(p->drawn && (pipe->nocache || p->drawn_key != p->plan.drawn_key)) _discard_drawn(p);
     if(p->readout && (!p->plan.readout || pipe->nocache || p->readout->hash != key))
       g_clear_pointer(&p->readout, dt_dev_readout_free);
 
@@ -1728,6 +1770,7 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
       g_clear_pointer(&p->readout, dt_dev_readout_free);
     }
     if(discard || missing_input) p->analysis_hash = DT_INVALID_HASH;
+    _discard_drawn(p);
     if(_missing_raster(p)) missing_input = TRUE;
     if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
       _discard_rasters(p);

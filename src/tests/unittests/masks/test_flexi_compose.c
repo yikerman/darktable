@@ -533,6 +533,44 @@ static void test_refinement_scope(void **state)
   flexi_teardown();
 }
 
+static int _stamp(const dt_iop_module_t *module, const dt_dev_pixelpipe_iop_t *piece,
+                  dt_masks_form_t *form, const dt_iop_roi_t *roi, float *mask, dt_masks_extent_t *extent)
+{
+  if(extent) *extent = (dt_masks_extent_t){ 2, 1, 4, 3 };
+  for(int y = 1; y < 3; y++)
+    for(int x = 2; x < 4; x++) mask[roi->width * y + x] = .5f;
+  return 1;
+}
+
+static void test_drawn_extent(void **state)
+{
+  const dt_iop_roi_t roi = { 11, 7, 9, 5, .5f };
+  const dt_masks_functions_t ramp = { .get_mask_roi = _ramp }, stamp = { .get_mask_roi = _stamp };
+  const char *const layouts[] = { "o{1,2@0.5}", "m{1,2}", "u{1,2~}" };
+  for(size_t i = 0; i < G_N_ELEMENTS(layouts); i++)
+  {
+    dt_masks_form_t *const group = flexi_build(layouts[i]);
+    dt_masks_get_from_id_ext(flexi_dev.forms, 1)->functions = &ramp;
+    dt_masks_get_from_id_ext(flexi_dev.forms, 2)->functions = &stamp;
+    dt_dev_pixelpipe_t pipe = { .nocache = TRUE, .forms = flexi_dev.forms };
+    dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .blendop_data = &flexi_bp };
+    gboolean missing = FALSE;
+    dt_halide_buffer_t *const mask = dt_masks_group_render_roi(&flexi_module, &piece, group, &roi, &missing);
+    assert_non_null(mask);
+    assert_false(missing);
+    for(int y = 0; y < roi.height; y++)
+      for(int x = 0; x < roi.width; x++)
+      {
+        const float a = x / 8.f;
+        const float b = x >= 2 && x < 4 && y >= 1 && y < 3 ? .5f : 0.f;
+        const float expected = i == 0 ? a + .5f * b * (1.f - a) : i == 1 ? a * b : fmaxf(a, 1.f - b);
+        assert_float_equal(mask->storage[y * roi.width + x], expected, 1e-6f);
+      }
+    dt_halide_free(mask);
+    flexi_teardown();
+  }
+}
+
 static void test_blend_requires_complete_mask(void **state)
 {
   const dt_iop_roi_t roi = { 0, 0, 16, 16, 1.f };
@@ -580,6 +618,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_refinement_scope),
+    cmocka_unit_test(test_drawn_extent),
     cmocka_unit_test(test_blend_requires_complete_mask),
     cmocka_unit_test(test_maximum_is_max),
     cmocka_unit_test(test_minimum_is_min),
