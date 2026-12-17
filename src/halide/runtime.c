@@ -82,17 +82,27 @@ void dt_halide_bind(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, void *ho
   dt_halide_bind_channels(image, roi, host, 4);
 }
 
+void dt_halide_bind_image(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, void *host,
+                          const dt_iop_buffer_dsc_t *format)
+{
+  dt_halide_bind_channels(image, roi, host, format->channels);
+  if(format->datatype == TYPE_UINT16)
+    image->buffer.type = (struct halide_type_t){ .code = halide_type_uint, .bits = 16 };
+}
+
 void dt_halide_free(dt_halide_buffer_t *image)
 {
   if(!image) return;
   halide_device_free(NULL, &image->buffer);
+  dt_free_align(image->storage);
   g_free(image);
 }
 
-dt_halide_buffer_t *dt_halide_wrap(const dt_iop_roi_t *roi, void *host)
+dt_halide_buffer_t *dt_halide_wrap(const dt_iop_roi_t *roi, void *host,
+                                   const dt_iop_buffer_dsc_t *format)
 {
   dt_halide_buffer_t *const image = g_new(dt_halide_buffer_t, 1);
-  dt_halide_bind(image, roi, host);
+  dt_halide_bind_image(image, roi, host, format);
   image->buffer.flags = halide_buffer_flag_host_dirty;
   return image;
 }
@@ -109,17 +119,29 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length)
   return table;
 }
 
-dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi)
+dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
+                                             const dt_iop_roi_t *roi, const int channels)
 {
   dt_halide_buffer_t *const image = g_new(dt_halide_buffer_t, 1);
-  dt_halide_bind(image, roi, NULL);
+  dt_halide_bind_channels(image, roi, NULL, channels);
   // a buffer without host or device storage is a bounds query in the AOT ABI
-  if(halide_device_malloc(NULL, &image->buffer, backend->device()))
+  if(dt_halide_on_device(backend))
   {
-    g_free(image);
-    return NULL;
+    if(!halide_device_malloc(NULL, &image->buffer, backend->device())) return image;
   }
-  return image;
+  else
+  {
+    image->storage = dt_alloc_align_float((size_t)roi->width * roi->height * channels);
+    image->buffer.host = (uint8_t *)image->storage;
+    if(image->storage) return image;
+  }
+  g_free(image);
+  return NULL;
+}
+
+dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi)
+{
+  return dt_halide_alloc_channels(backend, roi, 4);
 }
 
 int dt_halide_download(const dt_halide_buffer_t *image, void *host)

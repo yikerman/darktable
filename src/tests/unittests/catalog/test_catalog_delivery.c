@@ -315,7 +315,7 @@ static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
     if(piece->process_halide)
     {
       const dt_halide_backend_t *const backend = dt_halide_backend("opencl");
-      dt_halide_buffer_t *const src = dt_halide_wrap(&roi, input);
+      dt_halide_buffer_t *const src = dt_halide_wrap(&roi, input, &piece->dsc_in);
       dt_halide_buffer_t *const dst = dt_halide_alloc(backend, &roi);
       assert_non_null(dst);
       const dt_halide_call_t call = { backend, &src->buffer, &dst->buffer };

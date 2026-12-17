@@ -780,14 +780,14 @@ static void _release_device(dt_pipe_pixels_t *image)
 
 static halide_buffer_t *_halide_input(dt_pipe_pixels_t *image, const dt_iop_roi_t *roi)
 {
-  if(!image->halide) image->halide = dt_halide_wrap(roi, image->host);
+  if(!image->halide) image->halide = dt_halide_wrap(roi, image->host, &image->format);
   return &image->halide->buffer;
 }
 
 static gboolean _halide_output(dt_dev_pixelpipe_t *pipe, dt_pipe_pixels_t *image,
                                const dt_iop_roi_t *roi)
 {
-  image->halide = dt_halide_alloc(pipe->halide, roi);
+  image->halide = dt_halide_alloc_channels(pipe->halide, roi, image->format.channels);
   if(!image->halide) pipe->device_error = TRUE;
   return image->halide != NULL;
 }
@@ -1346,7 +1346,7 @@ static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
         && piece != piece->pipe->detail_source;
 }
 
-gboolean dt_dev_piece_shutdown(dt_dev_pixelpipe_iop_t *piece, const gboolean test)
+gboolean dt_dev_piece_shutdown(const dt_dev_pixelpipe_iop_t *piece, const gboolean test)
 {
   return test && dt_atomic_get_int(&piece->pipe->shutdown) > DT_DEV_PIXELPIPE_PROCESSING;
 }

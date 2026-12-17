@@ -239,7 +239,8 @@ static void _zero_endpoint(void **state)
   float *const samples = dt_calloc_align_float(65536);
   samples[32768] = .5f;
   dt_halide_buffer_t *const table = dt_halide_table(samples, 65536);
-  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels);
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels, &rgba);
   dt_halide_buffer_t dst;
   dt_halide_bind(&dst, &roi, result);
   assert_int_equal(backend->rgbcurve_linked(&src->buffer, &table->buffer,
@@ -291,6 +292,36 @@ static void _lut3d(void **state)
     for(int i = 3; i < 16; i += 4) assert_float_equal(result[i], pixels[i], 0.f);
   }
   halide_device_free(NULL, &cube);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
+static void _sample_storage(void **state)
+{
+  const dt_iop_roi_t roi = { 13, 7, 3, 2, 1.f };
+  const dt_iop_buffer_dsc_t raw = { .channels = 1, .datatype = TYPE_UINT16 };
+  uint16_t mosaic[6] = { 0, 1, 2, 3, 4, UINT16_MAX };
+  dt_halide_buffer_t *const image = dt_halide_wrap(&roi, mosaic, &raw);
+  assert_int_equal(image->buffer.type.bits, 16);
+  assert_int_equal(image->buffer.type.code, halide_type_uint);
+  assert_int_equal(image->shape[1].stride, 3);
+  assert_int_equal(image->shape[2].extent, 1);
+  dt_halide_free(image);
+  assert_int_equal(mosaic[5], UINT16_MAX);
+
+  float pixels[6] = { 0.f, 1.f, 2.f, 3.f, 4.f, 5.f }, result[6];
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, &roi, pixels, 1);
+  dt_halide_bind_channels(&dst, &roi, result, 1);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const scratch = dt_halide_alloc_channels(backend, &roi, 1);
+  assert_non_null(scratch);
+  assert_int_equal(backend->reorient(&src.buffer, 0, roi.width - 1, 0, -1, 1, &scratch->buffer), 0);
+  if(dt_halide_on_device(backend)) assert_null(scratch->buffer.host);
+  assert_int_equal(backend->reorient(&scratch->buffer, 0, roi.width - 1, 0, -1, 1, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_memory_equal(pixels, result, sizeof(pixels));
+  dt_halide_free(scratch);
   halide_device_free(NULL, &src.buffer);
   halide_device_free(NULL, &dst.buffer);
 }
@@ -536,6 +567,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
+    cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),

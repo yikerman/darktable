@@ -281,10 +281,17 @@ table from the generated C signatures. The
 and supplies the resolved parameters. Keep profile selection, fitting,
 pixel interpretation and readouts in the plan.
 
-The pointwise kernels use interleaved float RGBA. Buffer coordinates begin at
+Image kernels use interleaved float RGBA or a single plane on a mosaic
+or mask grid. The input descriptor also permits a 16-bit unsigned mosaic
+before raw preparation. The same descriptor binds a host tile and a
+device input. For several passes, allocate temporary float planes with
+`dt_halide_alloc_channels()` on the selected target and release them with
+`dt_halide_free()`. A borrowed input never owns its host pixels.
+
+Buffer coordinates begin at
 the planned region's origin. The host pointer addresses that first sample.
-The strides in elements for x, y and channel are 4, 4 times the window
-width and 1. Exposure applies its linear transform to all four channels.
+For C channels the strides in elements for x, y and channel are C, C times
+the window width and 1. Exposure applies its linear transform to all four channels.
 Colorin writes zero in the fourth channel for matrix conversion to Lab and
 preserves it for RGB. Standalone color conversion, color calibration and
 sigmoid preserve the fourth channel. The schedule must support a single

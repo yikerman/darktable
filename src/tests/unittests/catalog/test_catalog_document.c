@@ -504,6 +504,7 @@ static void _scaled_tile(void **state)
 {
   dt_iop_module_t *const scale = dt_iop_get_module_by_op_priority(dev.iop, "finalscale", 0);
   pipe_data.type = DT_DEV_PIXELPIPE_EXPORT;
+  pipe_data.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
   dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, scale);
   piece->buf_in = (dt_iop_roi_t){ .width = 48, .height = 128, .scale = 1.f };
