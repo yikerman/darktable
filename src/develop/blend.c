@@ -754,10 +754,9 @@ static int _blend_coverage(dt_dev_pixelpipe_iop_t *piece,
   }
   else if((polar || gray) && profile.nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile.lut_in), profile.lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, &profile, TRUE);
     err = backend->blend_mask_rgb_trc(MASK_ARGS, RGB_ARGS,
                                       DT_HALIDE_TRC(trc, profile.unbounded_coeffs_in), mask);
-    dt_halide_trc_free(trc);
   }
   else
     err = backend->blend_mask_rgb(MASK_ARGS, RGB_ARGS, mask);
@@ -800,7 +799,7 @@ static int _blend_channel(dt_dev_pixelpipe_iop_t *piece,
   const gboolean polar = d->blend_cst == DEVELOP_BLEND_CS_RGB_SCENE && channel >= DEVELOP_BLENDIF_Jz_in;
   const gboolean nonlinear = profile && profile->nonlinearlut && (lab || polar || channel == DEVELOP_BLENDIF_GRAY_in);
   dt_halide_trc_t trc = { 0 };
-  if(nonlinear) trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  if(nonlinear) trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
   int err;
 #define CHANNEL_ARGS input, source, mask, channel, keep_alpha, scale, offset
 #define TRC_ARGS DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in)
@@ -819,7 +818,6 @@ static int _blend_channel(dt_dev_pixelpipe_iop_t *piece,
   }
 #undef TRC_ARGS
 #undef CHANNEL_ARGS
-  if(nonlinear) dt_halide_trc_free(trc);
   return err;
 }
 

@@ -45,8 +45,7 @@ gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
                              const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,
                              int *box);
-struct halide_buffer_t;
-int dt_color_picker_collect(const dt_halide_backend_t *backend, struct halide_buffer_t *input,
+int dt_color_picker_collect(dt_halide_call_t call,
                             const struct dt_iop_buffer_dsc_t *dsc, const int *box, const gboolean denoise,
                             lib_colorpicker_stats pick, const enum dt_iop_colorspace_type_t cst,
                             const dt_iop_order_iccprofile_info_t *profile);

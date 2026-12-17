@@ -105,6 +105,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   dt_iop_colorspace_type_t input_cst, blend_cst;
   dt_iop_buffer_dsc_t format; // result before blending
   size_t bpp;
+  dt_hash_t geometry; // coordinate transforms upstream of this operation
   dt_hash_t input, operation, output; // ordered prefixes before processing, after processing and after blending
 } dt_dev_pixelpipe_plan_t;
 
@@ -331,6 +332,7 @@ typedef struct dt_dev_pixelpipe_t
   gboolean loading;
   gboolean input_changed;
   const dt_halide_backend_t *halide;
+  GSList *profile_tables; // borrowed from the develop's immutable profile list
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either

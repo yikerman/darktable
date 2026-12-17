@@ -492,13 +492,13 @@ static void _picker(void **state)
   assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
   lib_colorpicker_stats pick;
   const int corner[] = { 0, 0, 1, 1 };
-  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, corner, TRUE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &image->buffer }, &rgba, corner, TRUE,
                                            pick, IOP_CS_LAB, NULL), 0);
   // the repeated corner contributes 11/16 in each pass, its right neighbor 4/16 in x
   assert_float_equal(pick[DT_PICK_MEAN][1], -121.f / 256.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MEAN][0], 44.f / 256.f, 1e-6f);
   const int colors[] = { 1, 0, 3, 1 };
-  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, colors, FALSE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &image->buffer }, &rgba, colors, FALSE,
                                            pick, IOP_CS_HSL, NULL), 0);
   assert_float_equal(pick[DT_PICK_MEAN][0], 1.f / 3.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MIN][1], 1.f, 1e-6f);
@@ -512,7 +512,7 @@ static void _picker(void **state)
   float raw[] = { 1.f, 2.f, 3.f, 4.f, 5.f, 6.f };
   dt_halide_buffer_t *const plane = dt_halide_wrap(&roi, raw, &mosaic);
   const int whole[] = { 0, 0, 3, 2 };
-  assert_int_equal(dt_color_picker_collect(backend, &plane->buffer, &mosaic, whole, FALSE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &plane->buffer }, &mosaic, whole, FALSE,
                                            pick, IOP_CS_RAW, NULL), 0);
   assert_float_equal(pick[DT_PICK_MEAN][0], 5.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MEAN][1], 4.f, 1e-6f);
@@ -532,7 +532,7 @@ static void _histogram(void **state)
   assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
   dt_dev_histogram_stats_t stats = { 0 };
   uint32_t *bins = NULL, maximum[4];
-  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 16384, &stats, IOP_CS_LAB,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &image->buffer }, 16384, &stats, IOP_CS_LAB,
                                         IOP_CS_NONE, &bins, maximum, NULL), 0);
   assert_int_equal(stats.pixels, 4);
   assert_int_equal(bins[0], 2);
@@ -542,7 +542,7 @@ static void _histogram(void **state)
   const uint32_t expected[] = { 1, 2, 2, 0 };
   assert_memory_equal(maximum, expected, sizeof(expected));
 
-  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 256, &stats, IOP_CS_LAB,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &image->buffer }, 256, &stats, IOP_CS_LAB,
                                         IOP_CS_LCH, &bins, maximum, NULL), 0);
   assert_int_equal(bins[4 * 255 + 2], 1);
   if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
@@ -552,7 +552,7 @@ static void _histogram(void **state)
   uint16_t raw[] = { 3, 1, 1, 0 };
   const dt_iop_buffer_dsc_t mono = { .channels = 1, .datatype = TYPE_UINT16 };
   dt_halide_buffer_t *const mosaic = dt_halide_wrap(&roi, raw, &mono);
-  assert_int_equal(dt_histogram_collect(backend, &mosaic->buffer, 4, &stats, IOP_CS_RAW,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &mosaic->buffer }, 4, &stats, IOP_CS_RAW,
                                         IOP_CS_NONE, &bins, maximum, NULL), 0);
   const uint32_t counts[] = { 1, 2, 0, 1 };
   assert_memory_equal(bins, counts, sizeof(counts));
@@ -638,6 +638,20 @@ static void _detail_plane(void **state)
     assert_float_equal(gradient[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
   dt_halide_free(image);
   dt_halide_free(src);
+}
+
+static void _curve_bindings(void **state)
+{
+  GSList *tables = NULL;
+  const float red[] = { 0.f, .25f, 1.f }, green[] = { 0.f, .25f, 1.f }, blue[] = { -1.f, 0.f, 0.f };
+  const dt_halide_trc_t a = dt_halide_bind_trc(&tables, red, green, blue, 3);
+  const dt_halide_trc_t b = dt_halide_bind_trc(&tables, red, green, blue, 3);
+  assert_ptr_equal(a.lut[0], a.lut[1]);
+  assert_int_equal(a.lut[2]->shape[0].extent, 2);
+  for(int i = 0; i < 3; ++i) assert_ptr_equal(a.lut[i], b.lut[i]);
+  assert_int_equal(g_slist_length(tables), 2);
+  dt_halide_clear_tables(&tables);
+  assert_null(tables);
 }
 
 static void _coefficients(void **state)
@@ -1256,6 +1270,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_histogram),
     cmocka_unit_test(_color_measurements),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
+    cmocka_unit_test(_curve_bindings),
     cmocka_unit_test(_coefficients),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),

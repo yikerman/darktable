@@ -601,7 +601,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   halide_buffer_t *const table = &d->lut->buffer;
   const gboolean nonlinear = d->preserve_colors == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut;
   dt_halide_trc_t trc = { 0 };
-  if(nonlinear) trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  if(nonlinear) trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
 
   const int levels = d->exposure_fusion ? _levels(piece) : 0;
   // even a single-level blend measures contrast against a reduced image
@@ -684,7 +684,6 @@ cleanup:
     dt_halide_free(sum[0][k]);
     dt_halide_free(sum[1][k]);
   }
-  if(nonlinear) dt_halide_trc_free(trc);
   return err;
 }
 

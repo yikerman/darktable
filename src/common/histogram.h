@@ -48,8 +48,7 @@ void dt_histogram_helper(dt_dev_histogram_collection_params_t *histogram_params,
                          const gboolean compensate_middle_grey,
                          const dt_iop_order_iccprofile_info_t *const profile_info);
 
-struct halide_buffer_t;
-int dt_histogram_collect(const dt_halide_backend_t *backend, struct halide_buffer_t *input,
+int dt_histogram_collect(dt_halide_call_t call,
                          const uint32_t bins_count, dt_dev_histogram_stats_t *stats,
                          const dt_iop_colorspace_type_t cst, const dt_iop_colorspace_type_t cst_to,
                          uint32_t **histogram, uint32_t *maximum,

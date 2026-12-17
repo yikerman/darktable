@@ -203,10 +203,12 @@ static int _measure(const dt_halide_call_t *call, const dt_iop_roi_t *area,
   const float (*matrix)[4] = profile ? profile->matrix_in_transposed : _identity;
   if(!profile || !profile->nonlinearlut)
     return backend->picker_jz(WINDOW, DT_HALIDE_MATRIX(matrix), rows);
-  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  GSList *local = NULL;
+  const dt_halide_trc_t trc = dt_halide_profile_trc(call->profile_tables ? call->profile_tables : &local,
+                                                    profile, TRUE);
   const int err = backend->picker_jz_trc(WINDOW, DT_HALIDE_MATRIX(matrix),
                                          DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), rows);
-  dt_halide_trc_free(trc);
+  dt_halide_clear_tables(&local);
   return err;
 #undef WINDOW
 }
@@ -227,11 +229,13 @@ static int _icc_pick(halide_buffer_t *image, const dt_iop_roi_t *area,
   return dt_halide_backend(NULL)->picker_jz_lab(image, area->x, area->width, rows);
 }
 
-int dt_color_picker_collect(const dt_halide_backend_t *backend, halide_buffer_t *input,
+int dt_color_picker_collect(dt_halide_call_t call,
                             const dt_iop_buffer_dsc_t *dsc, const int *box, const gboolean denoise,
                             lib_colorpicker_stats pick, const dt_iop_colorspace_type_t cst,
                             const dt_iop_order_iccprofile_info_t *profile)
 {
+  const dt_halide_backend_t *const backend = call.backend;
+  halide_buffer_t *const input = call.input;
   const dt_iop_roi_t area = { .x = input->dim[0].min + box[0], .y = input->dim[1].min + box[1],
                               .width = box[2] - box[0], .height = box[3] - box[1] };
   dt_picker_row_t *const stats = dt_alloc_aligned(sizeof(*stats) * area.height);
@@ -254,7 +258,8 @@ int dt_color_picker_collect(const dt_halide_backend_t *backend, halide_buffer_t 
   }
   if(!err)
   {
-    const dt_halide_call_t call = { backend, window ? &window->buffer : input, &rows };
+    if(window) call.input = &window->buffer;
+    call.output = &rows;
     err = icc ? _icc_pick(call.input, &area, profile, &rows) : _measure(&call, &area, dsc, cst, profile);
   }
   err = dt_halide_readback(err, &rows);
@@ -284,7 +289,7 @@ gboolean dt_color_picker_values(const dt_iop_buffer_dsc_t *dsc, const float *pix
 {
   dt_halide_buffer_t image;
   dt_halide_bind(&image, roi, (void *)pixels);
-  return !dt_color_picker_collect(dt_halide_backend(NULL), &image.buffer, dsc, box, denoise, pick,
+  return !dt_color_picker_collect((dt_halide_call_t){ dt_halide_backend(NULL), &image.buffer }, dsc, box, denoise, pick,
                                    IOP_CS_NONE, NULL);
 }
 
@@ -335,12 +340,13 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
       err = cpu->hdr_to_hdr(&rgb.buffer, DT_HALIDE_MATRIX(_identity), hdr, DT_HDR_NONE, &linear->buffer);
     else
     {
-      const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(scope_profile->lut_in), scope_profile->lutsize);
+      GSList *local = NULL;
+      const dt_halide_trc_t trc = dt_halide_profile_trc(&local, scope_profile, TRUE);
       err = cpu->trc_to_hdr(&rgb.buffer, DT_HALIDE_MATRIX(_identity),
                             DT_HALIDE_TRC(trc, scope_profile->unbounded_coeffs_in), DT_HDR_NONE, &linear->buffer);
-      dt_halide_trc_free(trc);
+      dt_halide_clear_tables(&local);
     }
-    if(!err) err = dt_color_picker_collect(cpu, &linear->buffer, dsc, crop, denoise, sample->light,
+    if(!err) err = dt_color_picker_collect((dt_halide_call_t){ cpu, &linear->buffer }, dsc, crop, denoise, sample->light,
                                             IOP_CS_NONE, NULL);
     if(!err) err = cpu->rgb_to_lab(&linear->buffer, DT_HALIDE_MATRIX(scope_profile->matrix_in_transposed),
                                     &rgb.buffer);

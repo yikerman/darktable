@@ -994,7 +994,7 @@ static int _tone_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
   const gboolean nonlinear = need_luma && work && work->nonlinearlut;
   dt_halide_trc_t trc;
   if(nonlinear)
-    trc = dt_halide_trc(DT_HALIDE_RGB(work->lut_in), work->lutsize);
+    trc = dt_halide_profile_trc(&piece->pipe->profile_tables, work, TRUE);
 
 #define FILMIC_CURVE input, d->grey_source, d->black_source, d->dynamic_range, d->output_power, \
                      s->latitude_min, s->latitude_max, s->type[0] == DT_FILMIC_CURVE_RATIONAL, \
@@ -1031,7 +1031,6 @@ static int _tone_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
 #undef FILMIC_DISPLAY
   }
 #undef FILMIC_CURVE
-  if(nonlinear) dt_halide_trc_free(trc);
   return err;
 }
 

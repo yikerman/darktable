@@ -125,11 +125,12 @@ static void _adjustment_box(void **state)
 
   const float curve[] = { 0.f, .25f, 1.f }, identity[] = { -1.f, 0.f, 0.f };
   const float coeff[3][3] = { { 1.f, 1.f, 1.f }, { 1.f, 1.f, 1.f }, { 1.f, 1.f, 1.f } };
-  const dt_halide_trc_t trc = dt_halide_trc(identity, curve, identity, 3);
+  GSList *tables = NULL;
+  const dt_halide_trc_t trc = dt_halide_bind_trc(&tables, identity, curve, identity, 3);
   err = backend->rgblevels_measure_trc(&image->buffer, 1, 1, 2, 2, 0.f, 1.f, 0.f,
                                        DT_HALIDE_TRC(trc, coeff), &range);
   assert_int_equal(dt_halide_readback(err, &range), 0);
-  dt_halide_trc_free(trc);
+  dt_halide_clear_tables(&tables);
   assert_float_equal(extrema[0], .125f, 1e-6f);
   assert_float_equal(extrema[1], .625f, 1e-6f);
   if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
@@ -213,6 +214,7 @@ static void _srgb_luminance(void **state)
                         3 * sizeof(float));
     assert_float_equal(out[i+1][3], pixels[i+1][3], 0.f);
   }
+  dt_halide_clear_tables(&pipe.profile_tables);
   cleanup_pipe(&module, &pipe, &piece);
   dev.gui_attached = FALSE;
 }
@@ -267,6 +269,7 @@ static void _pq_saturation(void **state)
   assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
   assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][1],
                       sizeof(out[1]));
+  dt_halide_clear_tables(&pipe.profile_tables);
   cleanup_pipe(&module, &pipe, &piece);
   dev.gui_attached = FALSE;
 }

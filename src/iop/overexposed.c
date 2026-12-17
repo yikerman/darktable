@@ -98,10 +98,9 @@ static int _mark(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *ca
     return call->backend->overexposed_scope(CLIPPING_ARGS, signal, call->output);
   if(!transfer && scope->nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(scope->lut_in), scope->lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, scope, TRUE);
     const int err = call->backend->overexposed_trc(
       CLIPPING_ARGS, DT_HALIDE_TRC(trc, scope->unbounded_coeffs_in), call->output);
-    dt_halide_trc_free(trc);
     return err;
   }
   return call->backend->overexposed(CLIPPING_ARGS, transfer, call->output);

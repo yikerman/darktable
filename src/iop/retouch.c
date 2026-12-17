@@ -2673,7 +2673,8 @@ cleanup:
   return error;
 }
 
-static int _convert(const dt_iop_order_iccprofile_info_t *profile, const dt_halide_backend_t *backend,
+static int _convert(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_order_iccprofile_info_t *profile,
+                    const dt_halide_backend_t *backend,
                     halide_buffer_t *input, halide_buffer_t *output, const gboolean to_lab,
                     const gboolean preview)
 {
@@ -2682,7 +2683,7 @@ static int _convert(const dt_iop_order_iccprofile_info_t *profile, const dt_hali
                   : backend->lab_to_rgb(input, DT_HALIDE_MATRIX(xyz_to_srgb_transposed), output);
 
   // preview levels use the stored curves even when the working space has an HDR transfer
-  const dt_halide_call_t call = { backend, input, output };
+  const dt_halide_call_t call = { backend, input, output, .profile_tables = &piece->pipe->profile_tables };
   return preview ? dt_halide_lab_curves(&call, profile, to_lab) : dt_halide_lab(&call, profile, to_lab);
 }
 
@@ -2694,7 +2695,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
   if(!d->result.auto_scale && _neutral_levels(levels)) return 0;
 
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  int err = _convert(profile, backend, layer, lab, TRUE, TRUE);
+  int err = _convert(piece, profile, backend, layer, lab, TRUE, TRUE);
   if(err) return err;
 
   if(d->result.auto_scale)
@@ -2713,7 +2714,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
   const float delta = (levels[2] - levels[0]) * .5f;
   const float gamma = powf(10.f, (levels[1] - (levels[0] + delta)) / delta);
   err = backend->retouch_levels(lab, levels[0], levels[2], gamma, adjusted);
-  if(!err) err = _convert(profile, backend, adjusted, layer, FALSE, TRUE);
+  if(!err) err = _convert(piece, profile, backend, adjusted, layer, FALSE, TRUE);
   return err;
 }
 
@@ -2731,13 +2732,13 @@ static int _blur(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
   dt_bilateral_t grid;
   dt_bilateral_grid_size(&grid, roi->width, roi->height, 100.f, sigma, 100.f);
-  int err = _convert(profile, backend, layer, patch, TRUE, FALSE);
+  int err = _convert(piece, profile, backend, layer, patch, TRUE, FALSE);
   // the fixed sRGB matrix fallback clears alpha, the working-profile transform preserves it
   if(!err)
     err = backend->bilateral_grid(patch, grid.size_x, grid.size_y, grid.size_z,
                                      grid.sigma_s, grid.sigma_s_inv, grid.sigma_r_inv,
                                      .04f * grid.sigma_r, !profile, scratch);
-  if(!err) err = _convert(profile, backend, scratch, patch, FALSE, FALSE);
+  if(!err) err = _convert(piece, profile, backend, scratch, patch, FALSE, FALSE);
   return err;
 }
 

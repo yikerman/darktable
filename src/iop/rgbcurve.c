@@ -1673,12 +1673,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return call->backend->rgbcurve_linked(call->input, table, DT_HALIDE_RGB(fit), call->output);
   if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
-                                              profile->lut_in[2], profile->lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
     const int err = call->backend->rgbcurve_trc(
       call->input, table, DT_HALIDE_RGB(fit), DT_HALIDE_RGB(weights),
       DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
-    dt_halide_trc_free(trc);
     return err;
   }
   return call->backend->rgbcurve_norm(call->input, table, DT_HALIDE_RGB(fit),

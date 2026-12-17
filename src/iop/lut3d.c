@@ -108,8 +108,7 @@ typedef struct dt_iop_lut3d_data_t
 {
   dt_iop_lut3d_params_t params;
   const dt_iop_order_iccprofile_info_t *profile;
-  float *clut;  // cube lut pointer
-  uint16_t level; // cube_size
+  dt_halide_buffer_t *cube;
   dt_colormatrix_t to_lut, to_work;
   gboolean trc;
 } dt_iop_lut3d_data_t;
@@ -767,41 +766,26 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_lut3d_data_t *const d = piece->data;
-  if(!d->clut) return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
+  if(!d->cube) return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
 
-  // loaders pack RGB triples with red advancing first in the cube
-  const int n = d->level;
-  halide_dimension_t shape[] = { { 0, 3, 1, 0 }, { 0, n, 3, 0 }, { 0, n, 3 * n, 0 },
-                                 { 0, n, 3 * n * n, 0 } };
-  halide_buffer_t cube = { .host = (uint8_t *)d->clut, .type = { .code = halide_type_float, .bits = 32 },
-                           .dimensions = 4, .dim = shape, .flags = halide_buffer_flag_host_dirty };
-  int err;
-  if(d->trc)
-  {
-    const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
-    const dt_iop_order_iccprofile_info_t *const lut = d->profile;
-    const dt_halide_trc_t work_in = dt_halide_trc(DT_HALIDE_RGB(work->lut_in), work->lutsize);
-    const dt_halide_trc_t lut_out = dt_halide_trc(DT_HALIDE_RGB(lut->lut_out), lut->lutsize);
-    const dt_halide_trc_t lut_in = dt_halide_trc(DT_HALIDE_RGB(lut->lut_in), lut->lutsize);
-    const dt_halide_trc_t work_out = dt_halide_trc(DT_HALIDE_RGB(work->lut_out), work->lutsize);
-    err = call->backend->lut3d_trc(call->input, &cube, d->params.interpolation,
-                                    DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
-                                    DT_HALIDE_TRC(work_in, work->unbounded_coeffs_in),
-                                    DT_HALIDE_TRC(lut_out, lut->unbounded_coeffs_out),
-                                    DT_HALIDE_TRC(lut_in, lut->unbounded_coeffs_in),
-                                    DT_HALIDE_TRC(work_out, work->unbounded_coeffs_out),
-                                    call->output);
-    dt_halide_trc_free(work_out);
-    dt_halide_trc_free(lut_in);
-    dt_halide_trc_free(lut_out);
-    dt_halide_trc_free(work_in);
-  }
-  else
-    err = call->backend->lut3d(call->input, &cube, d->params.interpolation,
-                                DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
-                                call->output);
-  halide_device_free(NULL, &cube);
-  return err;
+  if(!d->trc)
+    return call->backend->lut3d(call->input, &d->cube->buffer, d->params.interpolation,
+                                 DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
+                                 call->output);
+
+  GSList **const tables = &piece->pipe->profile_tables;
+  const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
+  const dt_iop_order_iccprofile_info_t *const lut = d->profile;
+  const dt_halide_trc_t work_in = dt_halide_profile_trc(tables, work, TRUE);
+  const dt_halide_trc_t lut_out = dt_halide_profile_trc(tables, lut, FALSE);
+  const dt_halide_trc_t lut_in = dt_halide_profile_trc(tables, lut, TRUE);
+  const dt_halide_trc_t work_out = dt_halide_profile_trc(tables, work, FALSE);
+  return call->backend->lut3d_trc(call->input, &d->cube->buffer, d->params.interpolation,
+                                   DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
+                                   DT_HALIDE_TRC(work_in, work->unbounded_coeffs_in),
+                                   DT_HALIDE_TRC(lut_out, lut->unbounded_coeffs_out),
+                                   DT_HALIDE_TRC(lut_in, lut->unbounded_coeffs_in),
+                                   DT_HALIDE_TRC(work_out, work->unbounded_coeffs_out), call->output);
 }
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -1100,14 +1084,17 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->params.lutname[name_end] = '\0';
 
   if(changed)
-  { // new clut file
-    if(d->clut)
-    { // reset current clut if any
-      dt_free_align(d->clut);
-      d->clut = NULL;
-      d->level = 0;
+  {
+    g_clear_pointer(&d->cube, dt_halide_free);
+    float *clut = NULL;
+    const int n = _calculate_clut(&d->params, &clut);
+    if(n)
+    {
+      d->cube = dt_halide_volume(clut, n, n, n);
+      d->cube->storage = clut;
     }
-    d->level = _calculate_clut(&d->params, &d->clut);
+    else
+      dt_free_align(clut);
   }
 
   const dt_colorspaces_color_profile_type_t colorspace
@@ -1117,24 +1104,28 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     : (p->colorspace == DT_IOP_LIN_PROPHOTO) ? DT_COLORSPACE_PROPHOTO_RGB
     : (p->colorspace == DT_IOP_LIN_REC709) ? DT_COLORSPACE_LIN_REC709
     : DT_COLORSPACE_LIN_REC2020;
-  d->profile = d->clut && d->level
+  d->profile = d->cube
     ? dt_ioppr_add_profile_info_to_list(self->dev, colorspace, "", INTENT_PERCEPTUAL)
     : NULL;
+}
+
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_lut3d_data_t *const d = piece->data;
+  dt_halide_release_device(d->cube);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_lut3d_data_t);
   piece->resolve = _resolve;
+  piece->release_device = _release_device;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_lut3d_data_t *const d = piece->data;
-  if(d->clut)
-    dt_free_align(d->clut);
-  d->clut = NULL;
-  d->level = 0;
+  dt_halide_free(d->cube);
   dt_free_align(piece->data);
   piece->data = NULL;
 }

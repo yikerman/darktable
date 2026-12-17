@@ -40,10 +40,12 @@ static int _count(const dt_halide_call_t *call, const dt_iop_colorspace_type_t c
   if(!dt_halide_has_trc(profile->lut_in))
     return backend->histogram_grey(input, DT_HALIDE_MATRIX(profile->matrix_in_transposed), bins);
 
-  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  GSList *local = NULL;
+  const dt_halide_trc_t trc = dt_halide_profile_trc(call->profile_tables ? call->profile_tables : &local,
+                                                    profile, TRUE);
   const int err = backend->histogram_grey_trc(input, DT_HALIDE_MATRIX(profile->matrix_in_transposed),
                                                DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), bins);
-  dt_halide_trc_free(trc);
+  dt_halide_clear_tables(&local);
   return err;
 }
 
@@ -69,7 +71,7 @@ static void _histogram_max(const dt_dev_histogram_stats_t *stats,
     maximum[ch] = m[ch];
 }
 
-int dt_histogram_collect(const dt_halide_backend_t *backend, struct halide_buffer_t *input,
+int dt_histogram_collect(dt_halide_call_t call,
                          const uint32_t bins_count, dt_dev_histogram_stats_t *stats,
                          const dt_iop_colorspace_type_t cst, const dt_iop_colorspace_type_t cst_to,
                          uint32_t **histogram, uint32_t *maximum,
@@ -91,20 +93,20 @@ int dt_histogram_collect(const dt_halide_backend_t *backend, struct halide_buffe
   halide_dimension_t shape[] = { { 0, stride, 1, 0 }, { 0, bins_count, stride, 0 } };
   halide_buffer_t bins = { .host = (uint8_t *)*histogram, .type = { .code = halide_type_uint, .bits = 32 },
                            .dimensions = 2, .dim = shape };
-  const dt_halide_call_t call = { backend, input, &bins };
+  call.output = &bins;
   int err = _count(&call, cst, cst_to, compensation);
   err = dt_halide_readback(err, &bins);
   if(err) return err;
 
   stats->ch = cst == IOP_CS_RAW ? 1 : 3;
   stats->bins_count = bins_count;
-  stats->pixels = input->dim[0].extent * input->dim[1].extent;
+  stats->pixels = call.input->dim[0].extent * call.input->dim[1].extent;
   if(maximum) _histogram_max(stats, cst, cst_to, *histogram, maximum);
 
   dt_print(DT_DEBUG_PERF,
            "histogram calculation on %s %u bins %d -> %d"
            " compensate %d %u channels %u pixels took %.3f secs (%.3f CPU)",
-           dt_halide_name(backend), bins_count, cst, cst_to, compensation != NULL,
+           dt_halide_name(call.backend), bins_count, cst, cst_to, compensation != NULL,
            stats->ch, stats->pixels, dt_get_lap_time(&start_time.clock), dt_get_lap_utime(&start_time.user));
   return 0;
 }
@@ -130,7 +132,7 @@ void dt_histogram_helper(dt_dev_histogram_collection_params_t *histogram_params,
   dt_halide_bind_image(&image, &area, (uint8_t *)pixel + offset, &format);
   image.shape[1].stride = roi->width * format.channels;
 
-  if(dt_histogram_collect(dt_halide_backend(NULL), &image.buffer, histogram_params->bins_count,
+  if(dt_histogram_collect((dt_halide_call_t){ dt_halide_backend(NULL), &image.buffer }, histogram_params->bins_count,
                           histogram_stats, cst, cst_to, histogram, histogram_max,
                           compensate_middle_grey ? profile_info : NULL))
     g_clear_pointer(histogram, dt_free_align_ptr);

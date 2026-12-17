@@ -837,7 +837,7 @@ done:
 
   // preserve the linear path for profiles with a mix of linear and nonlinear channels
   if(d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f)
-    for(int k = 0; k < 3; k++) d->shaper.lut[k] = dt_iop_bind_table(piece, d->lut[k], LUT_SAMPLES);
+    d->shaper = dt_halide_bind_trc(&piece->tables, DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
 
   if(gamutcheck && dt_is_valid_colormatrix(d->cmatrix[0][0]) && !d->hdr_transfer)
     for(int c = 0; c < 3; c++) d->gamut_scale[c] = _encoding_scale(d, c);

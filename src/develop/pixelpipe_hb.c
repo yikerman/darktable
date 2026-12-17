@@ -302,6 +302,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->layers = NULL;
   pipe->work_profile_info = NULL;
   pipe->input_profile_info = NULL;
+  pipe->profile_tables = NULL;
   pipe->output_profile_info = NULL;
   pipe->export_profile_info = NULL;
   pipe->output_headroom = 1.0f;
@@ -491,6 +492,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
   // [[does the above still apply?]]
   dt_pthread_mutex_lock(&pipe->busy_mutex); // block until the pipe has shut down
 
+  dt_halide_clear_tables(&pipe->profile_tables);
   // destroy all nodes
   for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
   {
@@ -808,6 +810,12 @@ static dt_hash_t _histogram_key(dt_dev_pixelpipe_iop_t *piece)
   return dt_hash(key, &piece->histogram_middle_grey, sizeof(piece->histogram_middle_grey));
 }
 
+static dt_halide_call_t _reader(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *image)
+{
+  return (dt_halide_call_t){ dt_dev_pixelpipe_reader(pipe, image->pixels), &image->pixels->buffer,
+                             .profile_tables = &pipe->profile_tables };
+}
+
 static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *image,
                                    gboolean *collected)
 {
@@ -816,15 +824,14 @@ static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_
   if(key != DT_INVALID_HASH && piece->histogram_hash == key && !piece->pipe->nocache) return TRUE;
   piece->histogram_hash = DT_INVALID_HASH;
 
-  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image->pixels);
-  const int err = dt_histogram_collect(backend, &image->pixels->buffer,
-                                       piece->histogram_bins, &piece->histogram_stats,
+  const dt_halide_call_t reader = _reader(piece->pipe, image);
+  const int err = dt_histogram_collect(reader, piece->histogram_bins, &piece->histogram_stats,
                                        piece->plan.input_cst, piece->histogram_cst,
                                        &piece->histogram, piece->histogram_max,
                                        piece->histogram_middle_grey ? piece->pipe->work_profile_info : NULL);
   if(err)
   {
-    if(dt_halide_on_device(backend)) piece->pipe->device_error = TRUE;
+    if(dt_halide_on_device(reader.backend)) piece->pipe->device_error = TRUE;
     return FALSE;
   }
   piece->histogram_hash = key;
@@ -1212,10 +1219,10 @@ static gboolean _pick(const dt_dev_observations_t *obs, const dt_dev_pixelpipe_i
                 dt_iop_colorspace_to_name(obs->request->cst), sample->denoise ? "denoised " : "",
                 box[0], box[1], box[2], box[3]);
 
-  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image->pixels);
-  const int err = dt_color_picker_collect(backend, &image->pixels->buffer, &image->format,
+  const dt_halide_call_t reader = _reader(piece->pipe, image);
+  const int err = dt_color_picker_collect(reader, &image->format,
                                           box, sample->denoise, result, obs->request->cst, profile);
-  if(err && dt_halide_on_device(backend)) piece->pipe->device_error = TRUE;
+  if(err && dt_halide_on_device(reader.backend)) piece->pipe->device_error = TRUE;
   return !err;
 }
 
@@ -1577,6 +1584,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
     dt_iop_module_t *const module = piece->module;
     dt_dev_pixelpipe_plan_t *const plan = &piece->plan;
     plan->input = hash;
+    plan->geometry = geometry;
     const gboolean colorout = dt_iop_module_is(module, "colorout");
     if(dt_iop_module_is(module, "colorin"))
       profile = work_profile = pipe->work_profile_info;
@@ -1702,7 +1710,8 @@ static gboolean _convert(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
   }
   if(device)
   {
-    const dt_halide_call_t call = { backend, &image->pixels->buffer, &converted->buffer };
+    const dt_halide_call_t call = { backend, &image->pixels->buffer, &converted->buffer,
+                                    .profile_tables = &pipe->profile_tables };
     dt_print_pipe(DT_DEBUG_PIPE, "convert Halide", pipe, piece->module, roi, roi,
                   "%s, %s -> %s", dt_halide_name(backend), dt_iop_colorspace_to_name(*space),
                   dt_iop_colorspace_to_name(target));
@@ -1826,6 +1835,7 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   // suffix computed with a missing input has no valid analysis key
   gboolean missing_input = FALSE;
   if(discard || pipe->nocache) dt_dev_clear_scharr_mask(pipe);
+  if(pipe->device_error || pipe->nocache) dt_halide_clear_tables(&pipe->profile_tables);
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;

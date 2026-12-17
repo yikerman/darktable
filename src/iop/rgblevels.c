@@ -974,11 +974,10 @@ static int _auto_levels(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t 
                                          channel, linked ? 3 : 1, &result);
   else if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
     status = backend->rgblevels_measure_trc(&image->buffer, box[0], box[1], box[2], box[3],
                                              DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in),
                                              &result);
-    dt_halide_trc_free(trc);
   }
   else
     status = backend->rgblevels_measure_norm(&image->buffer, box[0], box[1], box[2], box[3],
@@ -1006,12 +1005,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float *const weights = dt_halide_luma_weights(profile);
   if(d->norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
-                                              profile->lut_in[2], profile->lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
     const int err = call->backend->rgblevels_trc(
       call->input, d->black[0], d->range[0], d->gamma[0], DT_HALIDE_RGB(weights),
       DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
-    dt_halide_trc_free(trc);
     return err;
   }
   return call->backend->rgblevels_norm(call->input, d->black[0], d->range[0], d->gamma[0],
