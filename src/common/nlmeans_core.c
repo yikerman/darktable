@@ -24,6 +24,7 @@
 #include "develop/tiling.h"
 #include "iop/iop_api.h"
 #include "common/nlmeans_core.h"
+#include "halide/kernels.h"
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -552,14 +553,35 @@ static inline int _mirror(int i, const int max)
   return i > max ? period - i : i;
 }
 
-// the widest border any patch of any search offset can reach outside the image
-int nlmeans_border(const dt_nlmeans_param_t *const params)
+int nlmeans_border(const dt_nlmeans_param_t *params)
 {
-  int num_patches;
-  int max_shift;
-  struct patch_t *patches = define_patches(params, 0, &num_patches, &max_shift);
-  dt_free_align(patches);
-  return max_shift + params->patch_radius;
+  // the shift increases along both axes and decimation keeps the corner
+  const int r = params->search_radius;
+  return scatter(params->scale, params->scattering, r, r) + params->patch_radius;
+}
+
+int dt_nlmeans_halide(const dt_halide_call_t *call, const dt_nlmeans_param_t *params)
+{
+  const int r = params->search_radius;
+  const int count = (2 * r + 1) * (2 * r + 1);
+  float *const offsets = dt_alloc_align_float(2 * count);
+  if(!offsets) return halide_error_code_out_of_memory;
+  int n = 0;
+  for(int y = -r; y <= r; y++)
+    for(int x = -r; x <= r; x++)
+    {
+      if(params->decimate && ((x + y) & 1)) continue;
+      offsets[n++] = scatter(params->scale, params->scattering, x, y);
+      offsets[n++] = scatter(params->scale, params->scattering, y, x);
+    }
+
+  dt_halide_buffer_t *const shifts = dt_halide_table(offsets, n);
+  const int err = call->backend->nlmeans(call->input, &shifts->buffer, params->patch_radius,
+                                         params->norm[0], params->norm[1], params->luma, params->chroma,
+                                         params->sharpness, params->center_weight, call->output);
+  dt_halide_free(shifts);
+  dt_free_align(offsets);
+  return err;
 }
 
 void nlmeans_denoise(

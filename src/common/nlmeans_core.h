@@ -18,6 +18,7 @@
 */
 
 #include "iop/iop_api.h"
+#include "halide/runtime.h"
 
 struct dt_nlmeans_param_t
 {
@@ -38,6 +39,8 @@ struct dt_nlmeans_param_t
   int kernel_accu;	// CL: add to output pixel (runs for each patch)
 };
 typedef struct dt_nlmeans_param_t dt_nlmeans_param_t;
+
+int dt_nlmeans_halide(const dt_halide_call_t *call, const dt_nlmeans_param_t *params);
 
 void nlmeans_denoise(const float *const inbuf, float *const outbuf,
                      const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out,
