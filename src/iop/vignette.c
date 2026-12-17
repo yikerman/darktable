@@ -23,8 +23,6 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/math.h"
-#include "common/opencl.h"
-#include "common/tea.h"
 #include "control/control.h"
 #include "develop/blend.h"
 #include "develop/develop.h"
@@ -34,6 +32,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(4, dt_iop_vignette_params_t)
@@ -85,26 +84,6 @@ typedef struct dt_iop_vignette_gui_data_t
   GtkWidget *dithering;
   int grab;
 } dt_iop_vignette_gui_data_t;
-
-typedef struct dt_iop_vignette_data_t
-{
-  float scale;
-  float falloff_scale;
-  float brightness;
-  float saturation;
-  dt_iop_vector_2d_t center; // Center of vignette
-  gboolean autoratio;
-  float whratio;
-  float shape;
-  int dithering;
-  gboolean unbound;
-} dt_iop_vignette_data_t;
-
-typedef struct dt_iop_vignette_global_data_t
-{
-  int kernel_vignette;
-} dt_iop_vignette_global_data_t;
-
 
 const char *name()
 {
@@ -697,282 +676,36 @@ int button_released(dt_iop_module_t *self,
   return 0;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const dt_iop_vignette_data_t *data = piece->data;
-  const dt_iop_roi_t *buf_in = &piece->buf_in;
-  const gboolean unbound = data->unbound;
-
-  /* Center coordinates of buf_in, these should not consider buf_in->{x,y}! */
-  const dt_iop_vector_2d_t buf_center = { buf_in->width * .5f, buf_in->height * .5f };
-  /* Center coordinates of vignette center */
-  const dt_iop_vector_2d_t vignette_center =
-    { buf_center.x + data->center.x * buf_in->width / 2.0,
-      buf_center.y + data->center.y * buf_in->height / 2.0 };
-  /* Coordinates of vignette_center in terms of roi_in */
-  const dt_iop_vector_2d_t roi_center
-      = { vignette_center.x * roi_in->scale - roi_in->x,
-          vignette_center.y * roi_in->scale - roi_in->y };
-  float xscale;
-  float yscale;
-
-  /* w/h ratio follows piece dimensions */
-  if(data->autoratio)
+  const dt_iop_vignette_params_t *const p = piece->data;
+  const float width = piece->buf_in.width * piece->processed_roi_out.scale;
+  const float height = piece->buf_in.height * piece->processed_roi_out.scale;
+  float xscale, yscale;
+  if(p->autoratio)
   {
-    xscale = 2.0f / (buf_in->width * roi_out->scale);
-    yscale = 2.0f / (buf_in->height * roi_out->scale);
+    xscale = 2.f / width;
+    yscale = 2.f / height;
   }
-  else /* specified w/h ratio, scale proportional to longest side */
+  else
   {
-    const float basis = 2.0f / (MAX(buf_in->height, buf_in->width) * roi_out->scale);
-    // w/h ratio from 0-1 use as-is
-    if(data->whratio <= 1.0f)
-    {
-      yscale = basis;
-      xscale = yscale / data->whratio;
-    }
-    // w/h ratio from 1-2 interpret as 1-inf
-    // that is, the h/w ratio + 1
-    else
-    {
-      xscale = basis;
-      yscale = xscale / (2.0f - data->whratio);
-    }
-  }
-  const float dscale = data->scale / 100.0f;
-  // A minimum falloff is used, based on the image size, to smooth out aliasing artifacts
-  const float min_falloff = 100.0 / MIN(buf_in->width, buf_in->height);
-  const float fscale = MAX(data->falloff_scale, min_falloff) / 100.0f;
-  const float shape = MAX(data->shape, 0.001f);
-  const float exp1 = 2.0f / shape;
-  const float exp2 = shape / 2.0f;
-  // Pre-scale the center offset
-  const dt_iop_vector_2d_t roi_center_scaled = { roi_center.x * xscale,
-                                                 roi_center.y * yscale };
-
-  float dither = 0.0f;
-
-  switch(data->dithering)
-  {
-    case DITHER_8BIT:
-      dither = 1.0f / 256;
-      break;
-    case DITHER_16BIT:
-      dither = 1.0f / 65536;
-      break;
-    case DITHER_OFF:
-    default:
-      dither = 0.0f;
+    // ratios above one encode height over width as 2 - ratio
+    const float basis = 2.f / MAX(width, height);
+    xscale = basis / MIN(p->whratio, 1.f);
+    yscale = basis / MIN(2.f - p->whratio, 1.f);
   }
 
-  unsigned int *const tea_states = alloc_tea_states(dt_get_num_threads());
-  const float brightness = data->brightness;
-  const float saturation = data->saturation;
-
-  DT_OMP_FOR()
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    const size_t k = (size_t)4 * roi_out->width * j;
-    const float *in = (const float *)ivoid + k;
-    float *out = (float *)ovoid + k;
-    unsigned int *tea_state = get_tea_state(tea_states,dt_get_thread_num());
-    tea_state[0] = j * roi_out->height;
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      // current pixel coord translated to local coord
-      const dt_iop_vector_2d_t pv
-          = { fabsf(i * xscale - roi_center_scaled.x), fabsf(j * yscale - roi_center_scaled.y) };
-
-      // Calculate the pixel weight in vignette. Length from center to pv:
-      const float cplen = powf(powf(pv.x, exp1) + powf(pv.y, exp1), exp2);
-      float weight = 0.f;
-      float dith = 0.0f;
-
-      // pixel is outside the inner vignette circle, lets calculate weight of vignette
-      if(cplen >= dscale)
-      {
-        weight = ((cplen - dscale) / fscale);
-        if(weight >= 1.0f)
-          weight = 1.0f;
-        else if(weight <= 0.0f)
-          weight = 0.0f;
-        else
-        {
-          weight = 0.5f - cosf(M_PI_F * weight) / 2.0f;
-          // only bother computing the random number if dithering is enabled
-          if(dither != 0.0f)
-          {
-            encrypt_tea(tea_state);
-            dith = dither * tpdf(tea_state[0]);
-          }
-        }
-      }
-
-      // Let's apply weighted effect on brightness and desaturation
-      dt_aligned_pixel_t col;
-      copy_pixel(col, in + 4*i);
-      if(weight > 0.0f)
-      {
-        // Then apply falloff vignette
-        if(brightness < 0.0f)
-        {
-          const float falloff = (1.0f + (weight * brightness));
-          for_each_channel(c)
-            col[c] = col[c] * falloff + dith;
-        }
-        else
-        {
-          const float falloff = (weight * brightness);
-          for_each_channel(c)
-            col[c] = col[c] + falloff + dith;
-        }
-        for_each_channel(c)
-          col[c] = unbound ? col[c] : CLIP(col[c]);
-
-        // apply saturation
-        const float mv = mean3f(col);
-        const float wss = weight * saturation;
-        for_each_channel(c)
-        {
-          col[c] = col[c] - ((mv - col[c]) * wss);
-          col[c] = unbound ? col[c] : CLIP(col[c]);
-        }
-      }
-      copy_pixel_nontemporal(out + 4*i, col) ;
-    }
-  }
-
-  free_tea_states(tea_states);
+  const float cx = (1.f + p->center.x) * .5f * width * xscale;
+  const float cy = (1.f + p->center.y) * .5f * height * yscale;
+  const float min_falloff = 100.f / MIN(piece->buf_in.width, piece->buf_in.height);
+  const float falloff = MAX(p->falloff_scale, min_falloff) * .01f;
+  const float shape = MAX(p->shape, .001f);
+  const float dither = p->dithering == DITHER_8BIT ? 1.f / 256.f
+                     : p->dithering == DITHER_16BIT ? 1.f / 65536.f : 0.f;
+  return call->backend->vignette(
+    call->input, xscale, yscale, cx, cy, 2.f / shape, shape * .5f, p->scale * .01f,
+    falloff, p->brightness, p->saturation, dither, p->unbound, call->output);
 }
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_vignette_data_t *data = piece->data;
-  dt_iop_vignette_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const dt_iop_roi_t *buf_in = &piece->buf_in;
-
-  /* Center coordinates of buf_in, these should not consider buf_in->{x,y}! */
-  const dt_iop_vector_2d_t buf_center = { buf_in->width * .5f, buf_in->height * .5f };
-  /* Center coordinates of vignette center */
-  const dt_iop_vector_2d_t vignette_center =
-    { buf_center.x + data->center.x * buf_in->width / 2.0,
-      buf_center.y + data->center.y * buf_in->height / 2.0 };
-  /* Coordinates of vignette_center in terms of roi_in */
-  const dt_iop_vector_2d_t roi_center =
-    { vignette_center.x * roi_in->scale - roi_in->x,
-      vignette_center.y * roi_in->scale - roi_in->y };
-  float xscale;
-  float yscale;
-
-  /* w/h ratio follows piece dimensions */
-  if(data->autoratio)
-  {
-    xscale = 2.0 / (buf_in->width * roi_out->scale);
-    yscale = 2.0 / (buf_in->height * roi_out->scale);
-  }
-  else /* specified w/h ratio, scale proportional to longest side */
-  {
-    const float basis = 2.0 / (MAX(buf_in->height, buf_in->width) * roi_out->scale);
-    // w/h ratio from 0-1 use as-is
-    if(data->whratio <= 1.0)
-    {
-      yscale = basis;
-      xscale = yscale / data->whratio;
-    }
-    // w/h ratio from 1-2 interpret as 1-inf
-    // that is, the h/w ratio + 1
-    else
-    {
-      xscale = basis;
-      yscale = xscale / (2.0 - data->whratio);
-    }
-  }
-  const float dscale = data->scale / 100.0;
-  // A minimum falloff is used, based on the image size, to smooth out aliasing artifacts
-  const float min_falloff = 100.0 / MIN(buf_in->width, buf_in->height);
-  const float fscale = MAX(data->falloff_scale, min_falloff) / 100.0;
-  const float shape = MAX(data->shape, 0.001);
-  const float exp1 = 2.0 / shape;
-  const float exp2 = shape / 2.0;
-  // Pre-scale the center offset
-  const dt_iop_vector_2d_t roi_center_scaled = { roi_center.x * xscale,
-                                                 roi_center.y * yscale };
-
-  float dither = 0.0f;
-
-  switch(data->dithering)
-  {
-    case DITHER_8BIT:
-      dither = 1.0f / 256;
-      break;
-    case DITHER_16BIT:
-      dither = 1.0f / 65536;
-      break;
-    case DITHER_OFF:
-    default:
-      dither = 0.0f;
-  }
-
-  float scale[2] = { xscale, yscale };
-  float roi_center_scaled_f[2] = { roi_center_scaled.x, roi_center_scaled.y };
-  float expt[2] = { exp1, exp2 };
-  const float brightness = data->brightness;
-  const float saturation = data->saturation;
-  const int unbound = data->unbound;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_vignette, width, height,
-                                          CLARG(dev_in), CLARG(dev_out),
-                                          CLARG(width), CLARG(height),
-                                          CLARG(scale),
-                                          CLARG(roi_center_scaled_f),
-                                          CLARG(expt),
-                                          CLARG(dscale), CLARG(fscale),
-                                          CLARG(brightness),
-                                          CLARG(saturation),
-                                          CLARG(dither),
-    CLARG(unbound));
-}
-#endif
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl from programs.conf
-  dt_iop_vignette_global_data_t *gd = malloc(sizeof(dt_iop_vignette_global_data_t));
-  self->data = gd;
-  gd->kernel_vignette = dt_opencl_create_kernel(program, "vignette");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_vignette_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_vignette);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
@@ -987,18 +720,8 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_vignette_params_t *p = (dt_iop_vignette_params_t *)p1;
-  dt_iop_vignette_data_t *d = piece->data;
-  d->scale = p->scale;
-  d->falloff_scale = p->falloff_scale;
-  d->brightness = p->brightness;
-  d->saturation = p->saturation;
-  d->center = p->center;
-  d->autoratio = p->autoratio;
-  d->whratio = p->whratio;
-  d->shape = p->shape;
-  d->dithering = p->dithering;
-  d->unbound = p->unbound;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  *(dt_iop_vignette_params_t *)piece->data = *(const dt_iop_vignette_params_t *)p1;
 }
 
 void init_presets(dt_iop_module_so_t *self)
@@ -1020,21 +743,6 @@ void init_presets(dt_iop_module_so_t *self)
                              self->version(), &p, sizeof(p), TRUE,
                              DEVELOP_BLEND_CS_RGB_DISPLAY);
   dt_database_release_transaction(darktable.db);
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_vignette_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)

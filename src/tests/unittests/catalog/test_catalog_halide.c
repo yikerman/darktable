@@ -225,6 +225,34 @@ static void _fixed_curve(void **state)
   halide_device_free(NULL, &out);
 }
 
+static void _vignette_dither(void **state)
+{
+  // a flat image with only dither enabled exposes the seed at each position
+  const dt_iop_roi_t frames[] = { { 0, 0, W, H, 1.f }, { 8, 5, 19, 13, 1.f } };
+  float pixels[4 * W * H] DT_ALIGNED_ARRAY;
+  float result[4 * W * H] DT_ALIGNED_ARRAY;
+  for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++) pixels[k] = .5f;
+  for(int i = 0; i < 2; i++)
+  {
+    const dt_iop_roi_t *const r = &frames[i];
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind(&src, r, pixels);
+    dt_halide_bind(&dst, r, i ? result : reference);
+    src.buffer.flags = halide_buffer_flag_host_dirty;
+    assert_int_equal(backend->vignette(&src.buffer, .02f, .02f, .4f, .3f, 2.f, .5f,
+                                       0.f, 1.f, 0.f, 0.f, 1.f / 256.f, 0, &dst.buffer), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    halide_device_free(NULL, &src.buffer);
+    halide_device_free(NULL, &dst.buffer);
+  }
+  const dt_iop_roi_t r = frames[1];
+  assert_memory_not_equal(result, pixels, 4 * r.width * sizeof(float));
+  for(int y = 0; y < r.height; y++)
+    for(int x = 0; x < r.width; x++)
+      assert_float_equal(result[4 * (y * r.width + x)],
+                         reference[4 * ((r.y + y) * W + r.x + x)], 1e-6f);
+}
+
 static void _chain(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -323,6 +351,7 @@ int main(int argc, char *argv[])
   }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
+    cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };

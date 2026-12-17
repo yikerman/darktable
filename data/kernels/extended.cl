@@ -74,58 +74,6 @@ dither_random(read_only image2d_t in, write_only image2d_t out, const int width,
 }
 
 
-__kernel void
-vignette (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-          const float2 scale, const float2 roi_center_scaled, const float2 expt,
-          const float dscale, const float fscale, const float brightness, const float saturation,
-          const float dither, const int unbound)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  unsigned int tea_state[2] = { mad24(y, width, x), 0 };
-  encrypt_tea(tea_state);
-
-  const float2 pv = fabs((float2)(x,y) * scale - roi_center_scaled);
-
-  const float cplen = dtcl_pow(dtcl_pow(pv.x, expt.x) + dtcl_pow(pv.y, expt.x), expt.y);
-
-  float weight = 0.0f;
-  float dith = 0.0f;
-
-  if(cplen >= dscale)
-  {
-    weight = ((cplen - dscale) / fscale);
-
-    dith = (weight <= 1.0f && weight >= 0.0f) ? dither * tpdf(tea_state[0]) : 0.0f;
-
-    weight = weight >= 1.0f ? 1.0f : (weight <= 0.0f ? 0.0f : 0.5f - cos(M_PI_F * weight) * 0.5f);
-  }
-
-  float4 pixel = readpixel(in, x, y);
-
-  if(weight > 0.0f)
-  {
-    const float falloff = brightness < 0.0f ? 1.0f + (weight * brightness) : weight * brightness;
-
-    pixel.xyz = (brightness < 0.0f ? pixel * falloff + dith : pixel + falloff + dith).xyz;
-
-    pixel.xyz = unbound ? pixel.xyz : clip4(pixel).xyz;
-
-    const float mv = mean3(pixel);
-    const float wss = weight * saturation;
-
-    pixel.xyz = (pixel - (mv - pixel)* wss).xyz,
-
-    pixel.xyz = unbound ? pixel.xyz : clip4(pixel).xyz;
-  }
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
 /* kernels to get the maximum value of an image */
 kernel void
 pixelmax_first (read_only image2d_t in, const int width, const int height, global float *accu, local float *buffer)
