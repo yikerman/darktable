@@ -91,11 +91,7 @@ public:
   {
     Var x, y, c;
     const Expr u = (x + cx) / scale, v = (y + cy) / scale;
-    const auto row = [&](int i) {
-      return fma(inverse[3*i + 1], v, inverse[3*i] * u) + inverse[3*i + 2];
-    };
-    const Expr sx = row(0) / row(2) * scale, sy = row(1) / row(2) * scale;
-    const Expr value = dt::warp(input, sx, sy, c, width, lanczos != 0);
+    const Expr value = dt::warp_projective(input, inverse, u, v, c, width, lanczos != 0, scale, 0.f, 0.f);
     output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
     dt::schedule_warp(get_target(), input, output, x, y, c, width, lanczos != 0);
   }

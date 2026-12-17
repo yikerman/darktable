@@ -538,6 +538,36 @@ static void _orient_windows(void **state)
     }
 }
 
+static void _projective_edges(void **state)
+{
+  const dt_iop_roi_t in = { 0, 0, 2, 1, 1.f }, out = { 0, 0, 3, 1, 1.f };
+  dt_halide_buffer_t src, dst;
+  float pixels[] = { .5f, .5f }, result[3];
+  dt_halide_bind_channels(&src, &in, pixels, 1);
+  dt_halide_bind_channels(&dst, &out, result, 1);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+
+  // x = 2 / (1 + t) rounds to 2 for all three samples, but only t > 0 is inside
+  const float perspective[3][3] = { { 0, 0, 2 }, { 0, 1, 0 }, { 0x1p-26f, 0, 1 } };
+  assert_int_equal(backend->projective(&src.buffer, DT_HALIDE_MATRIX(perspective),
+                                       -1.f, 0.f, 1.f, 1, 0, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_float_equal(result[0], 0.f, 0.f);
+  assert_float_equal(result[1], 0.f, 0.f);
+  assert_float_equal(result[2], .5f, 0.f);
+
+  // x = (2 + t) - 3 is inside for t >= 0, including the lower boundary
+  const float keystone[3][3] = { { 0x1p-26f, 0, 2 }, { 0, 1, 0 }, { 0, 0, 1 } };
+  assert_int_equal(backend->clipping(&src.buffer, DT_HALIDE_MATRIX(keystone),
+                                     -1.f, 0.f, 0.f, 0.f, -3.f, 0.f, 1, 0, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_float_equal(result[0], 0.f, 0.f);
+  assert_float_equal(result[1], .5f, 0.f);
+  assert_float_equal(result[2], .5f, 0.f);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
 static void _vignette_dither(void **state)
 {
   // a flat image with only dither enabled exposes the seed at each position
@@ -907,6 +937,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
+    cmocka_unit_test(_projective_edges),
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),

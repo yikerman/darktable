@@ -46,14 +46,14 @@ inline Halide::Expr warp_index(Halide::Expr i, Halide::Expr extent)
 // beyond a border can still sample the image
 template<typename Image>
 Halide::Expr warp(const Image &input, Halide::Expr x, Halide::Expr y, Halide::Expr c,
-                  Halide::Expr width, Halide::Expr lanczos)
+                  Halide::Expr width, Halide::Expr lanczos, Halide::Expr inside = {})
 {
   using namespace Halide;
   const Expr x0 = input.dim(0).min(), y0 = input.dim(1).min();
   const Expr w = input.dim(0).extent(), h = input.dim(1).extent();
   x -= x0;
   y -= y0;
-  const Expr inside = x >= -1.f && x < w && y >= -1.f && y < h;
+  if(!inside.defined()) inside = x >= -1.f && x < w && y >= -1.f && y < h;
   const Expr ix = cast<int>(floor(select(inside, x, 0.f))) - width + 1;
   const Expr iy = cast<int>(floor(select(inside, y, 0.f))) - width + 1;
 
@@ -77,6 +77,33 @@ Halide::Expr warp(const Image &input, Halide::Expr x, Halide::Expr y, Halide::Ex
     value += select(j < 2 * width, row * wy, 0.f);
   }
   return select(inside, value / select(lanczos, norm_x * norm_y, 1.f), 0.f);
+}
+
+template<typename Image, typename Matrix>
+Halide::Expr warp_projective(const Image &input, const Matrix &inverse, Halide::Expr x, Halide::Expr y,
+                             Halide::Expr c, Halide::Expr width, Halide::Expr lanczos,
+                             Halide::Expr scale, Halide::Expr dx, Halide::Expr dy)
+{
+  using namespace Halide;
+  const auto row = [&](int i) {
+    return fma(inverse[3*i + 1], y, inverse[3*i] * x) + inverse[3*i + 2];
+  };
+  const Expr z = row(2);
+  const auto inside = [&](int i, Expr offset) {
+    // combine the rows before projection. Rounding the quotient first can
+    // move an interior sample onto the excluded upper edge
+    const auto distance = [&](Expr edge) {
+      const auto coefficient = [&](int j) {
+        return fma(offset - edge, inverse[6 + j], inverse[3*i + j] * scale);
+      };
+      return strict_float(fma(coefficient(1), y, coefficient(0) * x) + coefficient(2));
+    };
+    const Expr lo = distance(input.dim(i).min() - 1);
+    const Expr hi = distance(input.dim(i).max() + 1);
+    return select(z > 0.f, lo >= 0.f && hi < 0.f, z < 0.f && lo <= 0.f && hi > 0.f);
+  };
+  return warp(input, row(0) / z * scale + dx, row(1) / z * scale + dy, c, width, lanczos,
+              inside(0, dx) && inside(1, dy));
 }
 
 template<typename Input, typename Output>

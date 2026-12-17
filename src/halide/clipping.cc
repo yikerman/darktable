@@ -28,11 +28,7 @@ public:
     const Expr u = x + cx;
     const Expr v = (y + cy) / (1.f + u * kh);
     const Expr w = u / (1.f + v * kv);
-    const auto row = [&](int i) {
-      return inverse[3*i] * w + inverse[3*i + 1] * v + inverse[3*i + 2];
-    };
-    const Expr sx = row(0) / row(2) + dx, sy = row(1) / row(2) + dy;
-    const Expr value = dt::warp(input, sx, sy, c, width, lanczos != 0);
+    const Expr value = dt::warp_projective(input, inverse, w, v, c, width, lanczos != 0, 1.f, dx, dy);
     output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
     dt::schedule_warp(get_target(), input, output, x, y, c, width, lanczos != 0);
   }
