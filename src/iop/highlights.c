@@ -124,7 +124,6 @@ typedef struct dt_iop_highlights_gui_data_t
   GtkWidget *combine;
   GtkWidget *recovery;
   GtkWidget *strength;
-  gboolean check_clipping;
 } dt_iop_highlights_gui_data_t;
 
 typedef struct dt_highlights_input_t
@@ -781,13 +780,12 @@ void commit_params(dt_iop_module_t *self,
 
 static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 {
-  dt_iop_highlights_gui_data_t *const g = self->gui_data;
   dt_develop_t *const dev = self->dev;
   gboolean clipped;
-  if(!g->check_clipping || !self->enabled
+  if(!self->request_first_open || !self->enabled
      || !dt_dev_pixelpipe_read_result(self, &clipped, sizeof(clipped))) return;
 
-  g->check_clipping = FALSE;
+  self->request_first_open = FALSE;
   if(clipped || dev->altered_at_load) return;
   DT_TRY_GUI_UPDATE();
   self->enabled = FALSE;
@@ -938,7 +936,7 @@ void reload_defaults(dt_iop_module_t *self)
                                                                    : DT_IOP_HIGHLIGHTS_LAPLACIAN);
     }
 
-    g->check_clipping = TRUE;
+    self->request_first_open = TRUE;
     _set_display(self, DT_HIGHLIGHTS_MASK_OFF);
   }
   d->clip = MIN(d->clip, img->linear_response_limit);
@@ -966,7 +964,7 @@ void gui_init(dt_iop_module_t *self)
 {
   dt_iop_highlights_gui_data_t *g = IOP_GUI_ALLOC(highlights);
   GtkWidget *box_raw = self->widget = dt_gui_vbox();
-  g->check_clipping = TRUE;
+  self->request_first_open = TRUE;
   g->mode = dt_bauhaus_combobox_from_params(self, "mode");
   gtk_widget_set_tooltip_text(g->mode, _("highlight reconstruction method"));
 

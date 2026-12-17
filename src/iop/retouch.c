@@ -2767,8 +2767,11 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
     }
     err = backend->retouch_heal(&diff[current]->buffer, mask, weight, &diff[1 - current]->buffer, &residual);
     current = 1 - current;
-    if(!err) err = halide_copy_to_host(NULL, &residual);
-    if(!err && error < threshold) break;
+    if(!err && i + 1 < d->params.max_heal_iter)
+    {
+      err = halide_copy_to_host(NULL, &residual);
+      if(!err && error < threshold) break;
+    }
   }
   if(!err) err = backend->retouch_combine(source, &diff[current]->buffer, 1.f, patch);
 

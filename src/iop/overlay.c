@@ -234,7 +234,7 @@ static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_
     imgid = dt_image_get_id_full_path(p->filename);
   if(dt_pipe_is_full(piece->pipe))
     piece->plan.info = g_bytes_new(&imgid, sizeof(imgid));
-  if(!dt_is_valid_imgid(imgid)) return;
+  if(!dt_is_valid_imgid(imgid) || p->opacity == 0.f) return;
 
   // dropped images are checked for cycles, imported histories need not be.
   // nested pipes run synchronously on this thread
@@ -568,7 +568,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_overlay_data_t *const d = piece->data;
   const float opacity = d->params.opacity / 100.f;
-  if(!d->frame || opacity == 0.f)
+  if(!d->frame)
     return call->backend->copy_window(call->input, 0, 0, call->output);
 
   const dt_iop_roi_t *const roi = &piece->processed_roi_out;

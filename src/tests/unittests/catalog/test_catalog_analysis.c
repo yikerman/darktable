@@ -882,6 +882,11 @@ static void _clipping_decision(void **state)
   for(int k = 0; k < W * H; k++) pixels[k] = .5f;
   pixels[W * H / 2] = .9f;
   gboolean clipped;
+  module->request_first_open = TRUE;
+  dev.altered_at_load = TRUE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  dev.altered_at_load = FALSE;
   for(int k = 0; k < 2; k++)
   {
     _full_frame(pipe, W, H, 1.f);
@@ -915,6 +920,11 @@ static void _clipping_decision(void **state)
   _full_frame(pipe, W, H, 1.f);
   assert_true(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
   assert_true(clipped);
+
+  module->request_first_open = FALSE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  assert_null(piece->readout);
 }
 
 static void _linear_highlights(void **state)

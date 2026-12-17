@@ -155,6 +155,12 @@ static void _attempt(dt_dev_pixelpipe_t *pipe, const float value, const gboolean
   _render(pipe, cancel);
 }
 
+static int _unexpected_display(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  fail_msg("a superseded request reached the display kernel");
+  return -1;
+}
+
 static void _superseded(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -168,7 +174,10 @@ static void _superseded(void **state)
   uint32_t bins[4 * 256];
   memcpy(bins, exposure->histogram, sizeof(bins));
 
+  dt_dev_pixelpipe_iop_t *const gamma = g_list_last(pipe->nodes)->data;
+  gamma->process_halide = _unexpected_display;
   _attempt(pipe, .75f, TRUE);
+  gamma->process_halide = gamma->module->process_halide;
   assert_int_equal(dt_frame_id(pipe->frame), frame);
   assert_false(pipe->plan_complete);
   dt_dev_pixelpipe_apply_observations(&dev);

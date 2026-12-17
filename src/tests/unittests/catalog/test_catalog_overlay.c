@@ -146,6 +146,25 @@ static void _check(const int mode)
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.output, original.output);
 
+  // an invisible overlay has no pixel dependency on its source
+  float *const opacity = module.get_p(module.params, "opacity");
+  const float visible = *opacity;
+  *opacity = 0.f;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  const dt_hash_t invisible = piece.plan.output;
+  _source(path, 64, 32, .5f, .5f);
+  dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  assert_int_equal(piece.plan.output, invisible);
+  _render(out);
+  assert_memory_equal(out, input, sizeof(out));
+  *opacity = visible;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  _source(path, 64, 32, 1.f, 0.f);
+  dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+
   // same id and dimensions, different pixels. only a new plan sees the change
   _source(path, 64, 32, 0.f, 1.f);
   dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);

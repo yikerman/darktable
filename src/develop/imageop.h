@@ -179,6 +179,7 @@ typedef struct dt_iop_module_t
   int request_operation_display; // module-specific visualization selected on GTK
   struct dt_preview_data_t *preview_data;
   dt_dev_pixelpipe_type_t readout_pipe; // panel demand, captured on GTK
+  gboolean request_first_open; // outstanding decision for an unedited image
   GBytes *preview_measurement; // pending one-shot calculation on GTK
   /** set to 1 if you want the blendif mask to be suppressed in the
    * module in focus. gui mode only. */
