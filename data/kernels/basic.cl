@@ -19,7 +19,6 @@
 #include "colorspace.h"
 #include "color_conversion.h"
 #include "common.h"
-#include "rgb_norms.h"
 #include "lut3d.h"
 
 #include "diffuse.cl"
@@ -1256,33 +1255,6 @@ diffuse_color(read_only image2d_t HF,
 }
 
 float
-lookup_unbounded_twosided(read_only image2d_t lut, const float x, constant float *a)
-{
-  // in case the tone curve is marked as linear, return the fast
-  // path to linear unbounded (does not clip x at 1)
-  if(a[0] >= 0.0f)
-  {
-    const float ar = dtcl_recip(a[0]);
-    const float al = 1.0f - dtcl_recip(a[3]);
-    if(x < ar && x >= al)
-    {
-      // lut lookup
-      const int xi = clamp((int)(x * 0x10000ul), 0, 0xffff);
-      const int2 p = (int2)((xi & 0xff), (xi >> 8));
-      return Areadsingle(lut, p.x, p.y);
-    }
-    else
-    {
-      // two-sided extrapolation (with inverted x-axis for left side)
-      const float xx = (x >= ar) ? x : 1.0f - x;
-      constant float *aa = (x >= ar) ? a : a + 3;
-      return aa[1] * dtcl_pow(xx*aa[0], aa[2]);
-    }
-  }
-  else return x;
-}
-
-float
 lerp_lookup_unbounded0(read_only image2d_t lut, const float x, global const float *a)
 {
   // in case the tone curve is marked as linear, return the fast
@@ -1304,92 +1276,6 @@ lerp_lookup_unbounded0(read_only image2d_t lut, const float x, global const floa
   }
   else return x;
 }
-
-/* kernel for the tonecurve plugin. */
-kernel void
-tonecurve (read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-           read_only image2d_t table_L, read_only image2d_t table_a, read_only image2d_t table_b,
-           const int autoscale_ab, const int unbound_ab, constant float *coeffs_L, constant float *coeffs_ab,
-           const float low_approximation, const int preserve_colors,
-           constant dt_colorspaces_iccprofile_info_cl_t *profile_info, read_only image2d_t lut)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-  const float L_in = fp32_div(pixel.x, 100.0f);
-  // use lut or extrapolation:
-  const float L = lookup_unbounded_last_node(table_L, L_in, coeffs_L);
-
-  if (autoscale_ab == 0)
-  {
-    const float a_in = fp32_div(pixel.y + 128.0f, 256.0f);
-    const float b_in = fp32_div(pixel.z + 128.0f, 256.0f);
-
-    if (unbound_ab == 0)
-    {
-      pixel.y = lookup(table_a, a_in);
-      pixel.z = lookup(table_b, b_in);
-    }
-    else
-    {
-      // use lut or two-sided extrapolation
-      pixel.y = lookup_unbounded_twosided(table_a, a_in, coeffs_ab);
-      pixel.z = lookup_unbounded_twosided(table_b, b_in, coeffs_ab + 6);
-    }
-    pixel.x = L;
-  }
-  else if(autoscale_ab == 1)
-  {
-    if(L_in > 0.01f)
-    {
-      pixel.y *= fp32_div(L, pixel.x);
-      pixel.z *= fp32_div(L, pixel.x);
-    }
-    else
-    {
-      pixel.y *= low_approximation;
-      pixel.z *= low_approximation;
-    }
-    pixel.x = L;
-  }
-  else if(autoscale_ab == 2)
-  {
-    float4 xyz = Lab_to_XYZ(pixel);
-    xyz.x = lookup_unbounded_last_node(table_L, xyz.x, coeffs_L);
-    xyz.y = lookup_unbounded_last_node(table_L, xyz.y, coeffs_L);
-    xyz.z = lookup_unbounded_last_node(table_L, xyz.z, coeffs_L);
-    pixel.xyz = XYZ_to_Lab(xyz).xyz;
-  }
-  else if(autoscale_ab == 3)
-  {
-    float4 rgb = Lab_to_prophotorgb(pixel);
-
-    if (preserve_colors == DT_RGB_NORM_NONE)
-    {
-      rgb.x = lookup_unbounded_last_node(table_L, rgb.x, coeffs_L);
-      rgb.y = lookup_unbounded_last_node(table_L, rgb.y, coeffs_L);
-      rgb.z = lookup_unbounded_last_node(table_L, rgb.z, coeffs_L);
-    }
-    else
-    {
-      float ratio = 1.f;
-      float lum = dt_rgb_norm(rgb, preserve_colors, 1, profile_info, lut);
-      if(lum > 0.f)
-      {
-        const float curve_lum = lookup_unbounded_last_node(table_L, lum, coeffs_L);
-        ratio = fp32_div(curve_lum, lum);
-      }
-      rgb.xyz *= ratio;
-    }
-    pixel.xyz = prophotorgb_to_Lab(rgb).xyz;
-  }
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
 
 void
 mul_mat_vec_2(const float4 m, const float2 *p, float2 *o)
