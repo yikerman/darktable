@@ -101,13 +101,20 @@ public:
   }
 };
 
-class Resample : public Generator<Resample>
+template<bool Gamma>
+class Resample : public Generator<Resample<Gamma>>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" };
-  Input<Buffer<int32_t, 2>> x_index{ "x_index" }, y_index{ "y_index" };
-  Input<Buffer<float, 2>> x_weight{ "x_weight" }, y_weight{ "y_weight" };
-  Output<Buffer<float, 3>> output{ "output" };
+  GeneratorInput<Buffer<float, 3>> input{ "input" };
+  GeneratorInput<Buffer<int32_t, 2>> x_index{ "x_index" }, y_index{ "y_index" };
+  GeneratorInput<Buffer<float, 2>> x_weight{ "x_weight" }, y_weight{ "y_weight" };
+  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+
+  static Expr _power(Expr sample, float exponent)
+  {
+    const Expr value = select(is_nan(sample), -1e6f, max(sample, -1e6f));
+    return select(value < 0.f, -1.f, 1.f) * pow(abs(value), exponent);
+  }
 
   void generate()
   {
@@ -115,21 +122,32 @@ public:
     RDom i(0, x_weight.dim(0).extent()), j(0, y_weight.dim(0).extent());
     const Expr sx = input.dim(0).min() + clamp(x_index(i, x), 0, input.dim(0).extent() - 1);
     const Expr sy = input.dim(1).min() + clamp(y_index(j, y), 0, input.dim(1).extent() - 1);
-    Func rows;
-    rows(x, y, c) = sum(input(sx, y, c) * x_weight(i, x));
+    Func source, rows;
+    const Expr sample = input(x, y, c);
+    source(x, y, c) = Gamma ? _power(sample, 2.4f) : sample;
+    rows(x, y, c) = sum(source(sx, y, c) * x_weight(i, x));
     const Expr value = sum(rows(x, sy, c) * y_weight(j, y));
-    // negative filter lobes can overshoot. Only mask coverage is bounded
-    output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
+    if constexpr(Gamma)
+      output(x, y, c) = _power(value, 1.f / 2.4f);
+    else
+      // negative filter lobes can overshoot. Only mask coverage is bounded
+      output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
 
     rows.compute_root().reorder(c, x, y);
-    if(get_target().has_gpu_feature())
+    if(this->get_target().has_gpu_feature())
     {
       Var xi, yi;
+      if constexpr(Gamma)
+        source.compute_root().reorder(c, x, y).gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
       rows.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
     }
     else
+    {
+      if constexpr(Gamma)
+        source.compute_at(rows, y).reorder(c, x, y);
       rows.parallel(y);
-    dt::schedule_geometry(get_target(), input, output, x, y, c);
+    }
+    dt::schedule_geometry(this->get_target(), input, output, x, y, c);
   }
 };
 }
@@ -138,7 +156,8 @@ HALIDE_REGISTER_GENERATOR(Reorient, dt_reorient)
 HALIDE_REGISTER_GENERATOR(Borders, dt_borders)
 HALIDE_REGISTER_GENERATOR(CopyWindow, dt_copy_window)
 HALIDE_REGISTER_GENERATOR(Projective, dt_projective)
-HALIDE_REGISTER_GENERATOR(Resample, dt_resample)
+HALIDE_REGISTER_GENERATOR(Resample<false>, dt_resample)
+HALIDE_REGISTER_GENERATOR(Resample<true>, dt_resample_gamma)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

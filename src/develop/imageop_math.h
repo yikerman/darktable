@@ -17,9 +17,6 @@
 */
 
 #pragma once
-#ifdef HAVE_OPENCL
-#include <CL/cl.h>           // for cl_mem
-#endif
 
 #include "common/image.h"    // for dt_image_t, dt_image_orientation_t
 #include "develop/imageop.h" // for dt_iop_roi_t
@@ -36,10 +33,6 @@ struct dt_interpolation_t;
 void dt_iop_clip_and_zoom(const struct dt_interpolation_t *itor, float *out, const float *const in,
                           const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
                           const gboolean gamma);
-#ifdef HAVE_OPENCL
-int dt_iop_clip_and_zoom_roi_cl(const struct dt_interpolation_t *itor, int devid, cl_mem dev_out, cl_mem dev_in,
-                                const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in);
-#endif
 
 void dt_iop_clip_and_zoom_mosaic_half_size_f(float *const out, const float *const in,
                                              const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,

@@ -20,98 +20,6 @@
 #include "color_conversion.h"
 #include "common.h"
 
-/* kernel for the interpolation resample helper */
-kernel void
-interpolation_resample (read_only image2d_t in,
-                        write_only image2d_t out,
-                        const int width,
-                        const int height,
-                        const global int *hmeta,
-                        const global int *vmeta,
-                        const global int *hlength,
-                        const global int *vlength,
-                        const global int *hindex,
-                        const global int *vindex,
-                        const global float *hkernel,
-                        const global float *vkernel,
-                        const int htaps,
-                        const int vtaps,
-                        local float *lkernel,
-                        local int *lindex,
-                        local float4 *buffer)
-{
-  const int x = get_global_id(0);
-  const int yi = get_global_id(1);
-  const int ylsz = get_local_size(1);
-  const int xlid = get_local_id(0);
-  const int ylid = get_local_id(1);
-  const int y = yi / vtaps;
-  const int iy = yi % vtaps;
-
-  // Initialize resampling indices
-  const int xm = min(x, width - 1);
-  const int ym = min(y, height - 1);
-  const int hlidx = hmeta[xm*3];   // H(orizontal) L(ength) I(n)d(e)x
-  const int hkidx = hmeta[xm*3+1]; // H(orizontal) K(ernel) I(n)d(e)x
-  const int hiidx = hmeta[xm*3+2]; // H(orizontal) I(ndex) I(n)d(e)x
-  const int vlidx = vmeta[ym*3];   // V(ertical) L(ength) I(n)d(e)x
-  const int vkidx = vmeta[ym*3+1]; // V(ertical) K(ernel) I(n)d(e)x
-  const int viidx = vmeta[ym*3+2]; // V(ertical) I(ndex) I(n)d(e)x
-
-  const int hl = hlength[hlidx];   // H(orizontal) L(ength)
-  const int vl = vlength[vlidx];   // V(ertical) L(ength)
-
-  // generate local copy of horizontal index field and kernel
-  for(int n = 0; n <= htaps/ylsz; n++)
-  {
-    int k = mad24(n, ylsz, ylid);
-    if(k >= hl) continue;
-    lindex[k] = hindex[hiidx+k];
-    lkernel[k] = hkernel[hkidx+k];
-  }
-
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  // horizontal convolution kernel; store intermediate result in local buffer
-  if(x < width && y < height)
-  {
-    const int yvalid = iy < vl;
-
-    const int yy = yvalid ? vindex[viidx+iy] : -1;
-
-    float4 vpixel = (float4)0.0f;
-
-    for (int ix = 0; ix < hl && yvalid; ix++)
-    {
-      const int xx = lindex[ix];
-      float4 hpixel = readpixel(in, xx, yy);
-      vpixel += hpixel * lkernel[ix];
-    }
-
-    buffer[ylid] = yvalid ? vpixel * vkernel[vkidx+iy] : (float4)0.0f;
-  }
-  else
-    buffer[ylid] = (float4)0.0f;
-
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  // recursively reduce local buffer (vertical convolution kernel)
-  for(int offset = vtaps / 2; offset > 0; offset >>= 1)
-  {
-    if (iy < offset)
-    {
-      buffer[ylid] += buffer[ylid + offset];
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-
-  // store final result
-  if (iy == 0 && x < width && y < height)
-  {
-    write_ipixel(out, (int2)(x, y), buffer[ylid]);
-  }
-}
-
 /* the statistics of dt_color_picker_helper() in src/common/color_picker.c,
    reduced on the device. Each work item reduces one tile of the box and
    writes 16 floats: the sums, minima, maxima and pixel counts of the four
@@ -262,35 +170,6 @@ color_picker_stats_mosaic(read_only image2d_t in,
   const dt_picker_stats_t s = { vload4(0, sum), vload4(0, low), vload4(0, high), vload4(0, count) };
   _picker_stats_store(&s, stats, ty * tiles_x + tx);
 }
-
-/* kernel for the interpolation copy helper */
-kernel void
-interpolation_copy(read_only image2d_t dev_in,
-                   write_only image2d_t dev_out,
-                   const int owidth,
-                   const int oheight,
-                   const int iwidth,
-                   const int iheight,
-                   const int dx,
-                   const int dy)
-{
-  const int ocol = get_global_id(0);
-  const int orow = get_global_id(1);
-
-  if(ocol >= owidth || orow >= oheight) return;
-
-  float4 pix = (float4)0.0f;
-
-  const int irow = orow + dy;
-  const int icol = ocol + dx;
-
-  if(irow < iheight && irow >= 0 && icol < iwidth && icol >= 0)
-  {
-    pix = Areadpixel(dev_in, icol, irow);
-  }
-  write_imagef(dev_out, (int2)(ocol, orow), pix);
-}
-
 
 // the module histograms of dt_histogram_helper() in src/common/histogram.c,
 // counted on the device so that only the bins are read back. bins holds 4

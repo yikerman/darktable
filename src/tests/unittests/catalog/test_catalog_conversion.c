@@ -27,6 +27,7 @@
 #include "common/mipmap_cache.h"
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
+#include "halide/runtime.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -165,6 +166,13 @@ static void _source_windows(void **state)
     assert_memory_equal((const float *)pipe->backbuf + 4 * 3 * y,
                         reference + 4 * (5 * (y + 1) + 2), 4 * 3 * sizeof(float));
 
+  // padding a scaled window past the top left keeps the same sampling grid
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, .65f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  for(int y = 0; y < 2; y++)
+    assert_memory_equal((const float *)pipe->backbuf + 4 * (3 * (y + 1) + 1),
+                        reference + 4 * 5 * y, 4 * 2 * sizeof(float));
+
   first->enabled = TRUE;
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, first);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
@@ -179,7 +187,8 @@ static void _source_windows(void **state)
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_float_equal(((const float *)pipe->backbuf)[0], .25f, 1e-5f);
   // scaled input and operation can share the device. Only the sink needs a host slot
-  assert_int_equal(pipe->cache.allmem, (gpu ? 1 : 2) * 4 * 4 * 4 * sizeof(float));
+  const int slots = dt_halide_on_device(pipe->halide) ? 1 : 2;
+  assert_int_equal(pipe->cache.allmem, slots * 4 * 4 * 4 * sizeof(float));
   second->enabled = TRUE;
 }
 

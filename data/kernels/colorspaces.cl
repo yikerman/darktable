@@ -65,22 +65,3 @@ colorspaces_transform_rgb_matrix_to_lab(read_only image2d_t in,
 
   write_imagef(out, (int2)(x, y), pixel);
 }
-
-kernel void
-colorspaces_transform_gamma(read_only image2d_t in,
-                            write_only image2d_t out,
-                            const int width,
-                            const int height,
-                            const float gamma)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-  // sanitize and fix NaN as we do for CPU
-  pixel = select(fmax(pixel, -1e6f), (float4)(0.0f), isnan(pixel));
-  pixel = copysign(dtcl_pow(fabs(pixel), gamma), pixel);
-  write_imagef(out, (int2)(x, y), pixel);
-}

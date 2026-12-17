@@ -42,8 +42,8 @@ inline Halide::Expr warp_index(Halide::Expr i, Halide::Expr extent)
   return clamp(min(j, 2 * edge - j), 0, edge);
 }
 
-// positions are in the image grid. As in dt_interpolation_compute_sample,
-// only positions in the first pixel beyond a border can still sample the image
+// positions are in the image grid. Only positions in the first pixel
+// beyond a border can still sample the image
 template<typename Image>
 Halide::Expr warp(const Image &input, Halide::Expr x, Halide::Expr y, Halide::Expr c,
                   Halide::Expr width, Halide::Expr lanczos)

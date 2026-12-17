@@ -69,8 +69,7 @@ const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
    resolution raw sensor coordinates of output pixel (0,0), including whatever
    crop rawprepare applied, and step is how many raw pixels one output pixel
    spans. Deriving these from roi_out alone is wrong in demosaic: the resample
-   that produces its output ignores roi shifts (see the comment on
-   dt_interpolation_resample_roi), so the buffer origin is roi_in's, which differs
+   that produces its output starts at roi_in's origin, which differs
    from roi_out->x / roi_out->scale by the integer truncation in
    demosaic's modify_roi_in. */
 int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,

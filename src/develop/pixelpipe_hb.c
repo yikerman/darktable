@@ -2091,48 +2091,6 @@ static dt_iop_buffer_dsc_t *_reserve_host(dt_dev_pixelpipe_t *pipe, const dt_dev
   return dt_dev_pixelpipe_cache_reserve(pipe, producer, key, size, &image->host);
 }
 
-#ifdef HAVE_OPENCL
-static cl_mem _scale_source_cl(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *in,
-                                const dt_iop_roi_t *out, const gboolean gamma)
-{
-  const int devid = pipe->devid;
-  if(!_opencl_pipe_isok(pipe) || out->width >= in->width || out->height >= in->height)
-    return NULL;
-  const size_t bpp = 4 * sizeof(float);
-  const size_t needed = bpp * in->width * in->height * (gamma ? 3 : 2)
-                        + bpp * out->width * out->height * (gamma ? 2 : 1);
-  if(needed >= dt_opencl_get_device_available(devid)) return NULL;
-
-  cl_mem src = dt_opencl_copy_host_to_image(devid, pipe->input, in->width, in->height, bpp);
-  cl_mem dst = dt_opencl_alloc_device(devid, out->width, out->height, bpp);
-  cl_mem from = gamma ? dt_opencl_alloc_device(devid, in->width, in->height, bpp) : src;
-  cl_mem to = gamma ? dt_opencl_alloc_device(devid, out->width, out->height, bpp) : dst;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  if(src && dst && from && to)
-  {
-    err = CL_SUCCESS;
-    if(gamma)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->colorspaces->kernel_colorspaces_gamma,
-            in->width, in->height, CLARG(src), CLARG(from), CLARG(in->width), CLARG(in->height), CLARGFLOAT(2.4f));
-    if(err == CL_SUCCESS)
-      err = dt_interpolation_resample_cl(pipe->scale_filter, devid, to, out, from, in);
-    if(err == CL_SUCCESS && gamma)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->colorspaces->kernel_colorspaces_gamma,
-            out->width, out->height, CLARG(to), CLARG(dst), CLARG(out->width), CLARG(out->height),
-            CLARGFLOAT(1.f / 2.4f));
-  }
-  if(gamma)
-  {
-    dt_opencl_release_mem_object(from);
-    dt_opencl_release_mem_object(to);
-  }
-  dt_opencl_release_mem_object(src);
-  if(err == CL_SUCCESS) return dst;
-  dt_opencl_release_mem_object(dst);
-  return NULL;
-}
-#endif
-
 // the source can also contain single-channel integer samples
 static void _copy_source(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
                          const size_t bpp, uint8_t *const out)
@@ -2166,25 +2124,38 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi, 
   image->host = dt_dev_pixelpipe_cache_read(pipe, key, bpp * roi->width * roi->height, &image->format);
   if(image->host) return TRUE;
 
-  const dt_iop_roi_t in = { 0, 0, pipe->iwidth, pipe->iheight, 1.f };
-  const gboolean gamma = pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
-  if(roi->scale != 1.f)
+  const gboolean scaled = roi->scale != 1.f;
+  if(scaled && (image->format.datatype != TYPE_FLOAT || image->format.channels != 4)) return FALSE;
+
+  const gboolean gpu = scaled && dt_halide_on_device(pipe->halide);
+  dt_halide_buffer_t dst;
+  if(gpu)
   {
-    if(bpp != 4 * sizeof(float) || !dt_check_aligned(pipe->input)) return FALSE;
-#ifdef HAVE_OPENCL
-    image->device = _scale_source_cl(pipe, &in, roi, gamma);
-    if(image->device) return TRUE;
-#endif
+    if(!_halide_output(pipe, image, roi)) return FALSE;
+  }
+  else
+  {
+    dt_iop_buffer_dsc_t *const pending = _reserve_host(pipe, NULL, roi, image);
+    if(!pending) return FALSE;
+    *pending = image->format;
+    if(!scaled)
+    {
+      _copy_source(pipe, roi, bpp, image->host);
+      return TRUE;
+    }
+    dt_halide_bind(&dst, roi, image->host);
   }
 
-  dt_iop_buffer_dsc_t *const pending = _reserve_host(pipe, NULL, roi, image);
-  if(!pending) return FALSE;
-  *pending = image->format;
-  if(roi->scale == 1.f)
-    _copy_source(pipe, roi, bpp, image->host);
-  else
-    dt_iop_clip_and_zoom(pipe->scale_filter, image->host, pipe->input, roi, &in, gamma);
-  return TRUE;
+  const dt_iop_roi_t in = { 0, 0, pipe->iwidth, pipe->iheight, 1.f };
+  const gboolean gamma = pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
+  dt_halide_buffer_t *const src = dt_halide_wrap(&in, pipe->input, &image->format);
+  const dt_halide_call_t call = { pipe->halide, &src->buffer, gpu ? &image->halide->buffer : &dst.buffer };
+  dt_print_pipe(DT_DEBUG_PIPE, "scale source", pipe, NULL, DT_DEVICE_NONE, &in, roi,
+                "%s, %s%s", dt_halide_name(call.backend), pipe->scale_filter->name, gamma ? ", gamma" : "");
+  const int err = dt_interpolation_resample_source(pipe->scale_filter, &call, roi->scale, gamma);
+  dt_halide_free(src);
+  if(err && gpu) pipe->device_error = TRUE;
+  return !err;
 }
 
 typedef enum dt_pipe_kernel_t

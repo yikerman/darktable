@@ -27,7 +27,6 @@
 #include "common/gaussian.h"
 #include "common/guided_filter.h"
 #include "common/histogram.h"
-#include "common/interpolation.h"
 #include "common/opencl_drivers_blacklist.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -1662,7 +1661,6 @@ finally:
     cl->blendop = dt_develop_blend_init_cl_global();
     cl->bilateral = dt_bilateral_init_cl_global();
     cl->gaussian = dt_gaussian_init_cl_global();
-    cl->interpolation = dt_interpolation_init_cl_global();
     cl->color_picker = dt_color_picker_init_cl_global();
     cl->colorspaces = dt_colorspaces_init_cl_global();
     cl->guided_filter = dt_guided_filter_init_cl_global();
@@ -1714,7 +1712,6 @@ void dt_opencl_cleanup(dt_opencl_t *cl)
     dt_develop_blend_free_cl_global(cl->blendop);
     dt_bilateral_free_cl_global(cl->bilateral);
     dt_gaussian_free_cl_global(cl->gaussian);
-    dt_interpolation_free_cl_global(cl->interpolation);
     dt_color_picker_free_cl_global(cl->color_picker);
     dt_colorspaces_free_cl_global(cl->colorspaces);
     dt_guided_filter_free_cl_global(cl->guided_filter);

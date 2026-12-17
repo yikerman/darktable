@@ -1206,8 +1206,6 @@ dt_colorspaces_cl_global_t *dt_colorspaces_init_cl_global()
     dt_opencl_create_kernel(program, "colorspaces_transform_lab_to_rgb_matrix");
   g->kernel_colorspaces_transform_rgb_matrix_to_lab =
     dt_opencl_create_kernel(program, "colorspaces_transform_rgb_matrix_to_lab");
-  g->kernel_colorspaces_gamma =
-    dt_opencl_create_kernel(program, "colorspaces_transform_gamma");
   return g;
 }
 
@@ -1218,7 +1216,6 @@ void dt_colorspaces_free_cl_global(dt_colorspaces_cl_global_t *g)
   // destroy kernels
   dt_opencl_free_kernel(g->kernel_colorspaces_transform_lab_to_rgb_matrix);
   dt_opencl_free_kernel(g->kernel_colorspaces_transform_rgb_matrix_to_lab);
-  dt_opencl_free_kernel(g->kernel_colorspaces_gamma);
 
   free(g);
 }

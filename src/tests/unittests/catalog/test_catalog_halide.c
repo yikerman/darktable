@@ -24,6 +24,7 @@
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
+#include "control/conf.h"
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
@@ -56,7 +57,7 @@ static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
 
 static int _trace_producer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(piece->plan.previous && dt_halide_on_device(call->backend))
+  if((piece->plan.previous || piece->processed_roi_in.scale != 1.f) && dt_halide_on_device(call->backend))
   {
     assert_null(call->input->host);
     assert_true(call->input->device);
@@ -483,6 +484,38 @@ static void _vignette_dither(void **state)
                          reference[4 * ((r.y + y) * W + r.x + x)], 1e-6f);
 }
 
+static void _scaled_source(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  darktable.compute_backend = backend;
+  dt_iop_module_t *const exposure = _add("exposure", 100);
+  *(float *)exposure->get_p(exposure->params, "exposure") = 0.f;
+  *(float *)exposure->get_p(exposure->params, "black") = 0.f;
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const gain = pipe->nodes->data;
+  gain->process_halide = _trace_producer;
+
+  // half-scale bilinear gives column 2 half the weight at output column 1
+  const dt_aligned_pixel_t stripe = { -.25f, 0.f, 2.f, .75f };
+  memset(input, 0, sizeof(input));
+  for(int y = 0; y < H; y++) copy_pixel(input + 4 * (y * W + 2), stripe);
+  const char *const pref = "plugins/lighttable/export/pixel_interpolator";
+  g_autofree char *original = dt_conf_get_string(pref);
+  dt_conf_set_string(pref, "bilinear");
+  for(int gamma = 0; gamma < 2; gamma++)
+  {
+    pipe->image.colorspace = gamma ? DT_IMAGE_COLORSPACE_SRGB : DT_IMAGE_COLORSPACE_NONE;
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 1, 1, 1, 1, .5f, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+    const float factor = gamma ? powf(.5f, 1.f / 2.4f) : .5f;
+    for_four_channels(c)
+      assert_float_equal(((float *)pipe->backbuf)[c], stripe[c] * factor, 1e-5f);
+  }
+  dt_conf_set_string(pref, original);
+}
+
 static void _chain(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -799,6 +832,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),
+    cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),

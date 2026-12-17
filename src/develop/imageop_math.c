@@ -17,10 +17,10 @@
 */
 
 #include "common/darktable.h"        // for darktable, darktable_t, dt_code...
-#include "common/interpolation.h"    // for dt_interpolation_new, dt_interp...
-#include "common/math.h"             // for dt_vector_powf
+#include "common/interpolation.h"
 #include "develop/imageop.h"         // for dt_iop_roi_t
 #include "develop/imageop_math.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_common.h"          // for FILTERS_ARE_4BAYER
 
 #include <assert.h> // for assert
@@ -145,79 +145,19 @@ void dt_iop_clip_and_zoom_8(const uint8_t *i,
   }
 }
 
-/* apply clip and zoom on parts of a supplied full image, roi_in and roi_out define which part to work on.
-    gamma correction around scaling supported.
-    We don't do full RGB->linear and transformation but only use a gamma as that is fully sufficient
-    for scaling.
-*/
 void dt_iop_clip_and_zoom(const dt_interpolation_t *itor, float *out,
                           const float *const in,
                           const dt_iop_roi_t *const roi_out,
                           const dt_iop_roi_t *const roi_in,
                           const gboolean gamma)
 {
-  float *linear = gamma ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4) : NULL;
-  if(!linear)
-    return dt_interpolation_resample(itor, out, roi_out, in, roi_in);
-
-  DT_OMP_SIMD(aligned(in, linear : 16))
-  for(size_t k = 0; k < (size_t)roi_in->width * roi_in->height*4; k += 4)
-    for_each_channel(c)
-    {
-      const float value = fmaxf(in[k+c], -1e6f);
-      linear[k+c] = copysignf(powf(fabsf(value), 2.4f), value);
-    }
-
-  dt_interpolation_resample(itor, out, roi_out, linear, roi_in);
-  dt_free_align(linear);
-
-  DT_OMP_SIMD(aligned(out : 16))
-  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height * 4; k += 4)
-    for_each_channel(c)
-    {
-      const float value = fmaxf(out[k+c], -1e6f);
-      out[k+c] = copysignf(powf(fabsf(value), 1.0f / 2.4f), value);
-    }
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, roi_in, (void *)in);
+  dt_halide_bind(&dst, roi_out, out);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  if(dt_interpolation_resample_source(itor, &call, roi_out->scale, gamma))
+    dt_print_pipe(DT_DEBUG_ALWAYS, "source scaling failed", NULL, NULL, DT_DEVICE_CPU, roi_in, roi_out);
 }
-
-#ifdef HAVE_OPENCL
-int dt_iop_clip_and_zoom_roi_cl(const dt_interpolation_t *itor, int devid,
-                                cl_mem dev_out,
-                                cl_mem dev_in,
-                                const dt_iop_roi_t *const roi_out,
-                                const dt_iop_roi_t *const roi_in)
-{
-  cl_int err = dt_interpolation_resample_roi_cl(itor, devid, dev_out, roi_out, dev_in, roi_in);
-  if(err == CL_INVALID_WORK_GROUP_SIZE)
-  {
-    // We ran into a "vertical number of taps exceeds the vertical workgroupsize" problem
-    // Instead of redoing the whole thing later we do an internal fallback to cpu here
-    float *in = dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4);
-    float *out = dt_alloc_align_float((size_t)roi_out->width * roi_out->height * 4);
-    if(out && in)
-    {
-      err = dt_opencl_copy_image_to_host(devid, in, dev_in, roi_in->width, roi_in->height, 4 * sizeof(float));
-      if(err == CL_SUCCESS)
-      {
-        dt_interpolation_resample_roi(itor, out, roi_out, in, roi_in);
-        err = dt_opencl_write_host_to_image(devid, out, dev_out, roi_out->width, roi_out->height, 4 * sizeof(float));
-      }
-
-    }
-    if(err == CL_SUCCESS)
-      dt_print_pipe(DT_DEBUG_OPENCL, "clip and zoom roi", NULL, NULL, devid, roi_in, roi_out,
-          "did fast cpu fallback");
-    else
-      dt_print_pipe(DT_DEBUG_OPENCL, "clip and zoom roi", NULL, NULL, devid, roi_in, roi_out,
-          "fast cpu fallback failing: %s", cl_errstr(err));
-
-    dt_free_align(in);
-    dt_free_align(out);
-  }
-  return err;
-}
-
-#endif
 
 void dt_iop_clip_and_zoom_mosaic_half_size(uint16_t *const out,
                                            const uint16_t *const in,
