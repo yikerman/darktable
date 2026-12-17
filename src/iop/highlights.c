@@ -23,11 +23,8 @@
 #include <string.h>
 
 #include "bauhaus/bauhaus.h"
-#include "common/box_filters.h"
 #include "common/bspline.h"
-#include "common/gaussian.h"
 #include "halide/kernels.h"
-#include "common/imagebuf.h"
 #include "common/distance_transform.h"
 #include "common/interpolation.h"
 #include "control/control.h"
@@ -345,6 +342,9 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
+#define SENSOR_ARGS(p) (p)->filters, (p)->xtrans[0], (p)->xtrans[1], (p)->xtrans[2]
+#define RGB_ARGS(v) (v)[0], (v)[1], (v)[2]
+
 #include "hlreconstruct/segmentation.c"
 #include "hlreconstruct/segbased.c"
 
@@ -445,10 +445,9 @@ void tiling_callback(dt_iop_module_t *self,
   }
   else if(d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
   {
-    // even if the algorithm can't tile we want to calculate memory for pixelpipe checks and a possible warning
-    const int segments = roi_out->width * roi_out->height / 4000; // segments per mpix
-    tiling->overhead = segments * 5 * 5 * sizeof(int); // segmentation stuff
-    tiling->factor += 1.f;
+    // the full opposed sensor, five work planes, four labels and up to four filter planes
+    tiling->factor += 1.f + 13.f / 9.f;
+    tiling->overhead = 4 * _segment_slots(piece->pipe) * (4 * sizeof(int) + 2 * sizeof(float));
   }
   else if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED)
     tiling->factor += roi_out->scale == roi_in->scale ? .5f : 1.5f;
@@ -457,9 +456,6 @@ void tiling_callback(dt_iop_module_t *self,
   tiling->factor_cl = tiling->factor;
   tiling->maxbuf_cl = tiling->maxbuf;
 }
-
-#define SENSOR_ARGS(p) (p)->filters, (p)->xtrans[0], (p)->xtrans[1], (p)->xtrans[2]
-#define RGB_ARGS(v) (v)[0], (v)[1], (v)[2]
 
 static int _opposed(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
@@ -691,7 +687,6 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  const dt_iop_highlights_data_t *const d = piece->data;
   const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
   dt_halide_buffer_t src, dst;
   dt_halide_bind_channels(&src, roi_in, (void *)ivoid, 1);
@@ -705,7 +700,7 @@ void process(dt_iop_module_t *self,
   if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
     piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
 
-  // flood fill consumes the reconstructed sensor before cropping and may leave it unchanged
+  // segmentation consumes the whole opposed sensor and the flood fill needs host labels
   dt_halide_buffer_t *const sensor = dt_halide_alloc_channels(cpu, roi_in, 1);
   if(!sensor)
   {
@@ -713,12 +708,11 @@ void process(dt_iop_module_t *self,
     return;
   }
   const dt_halide_call_t reconstruct = { cpu, &src.buffer, &sensor->buffer };
-  piece->process_failed = _opposed(piece, &reconstruct)
-                          || cpu->copy_window(&sensor->buffer, 0, 0, &dst.buffer);
-  if(!piece->process_failed)
-    _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, &d->params, piece->plan.display, sensor->storage);
+  int err = _opposed(piece, &reconstruct);
+  if(!err) err = _process_segmentation(piece, &call, &sensor->buffer);
   dt_halide_free(sensor);
-  if(!piece->process_failed) piece->process_failed = _raster(piece, &call) != 0;
+  if(!err) err = _raster(piece, &call);
+  piece->process_failed = err != 0;
 }
 
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)

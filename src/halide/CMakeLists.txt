@@ -101,6 +101,8 @@ dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_ana
                   highlights_opposed highlights_opposed_linear highlights_lch highlights_lch_xtrans highlights_inpaint)
 dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bilinear highlights_guide
                   highlights_heat highlights_remosaic)
+dt_halide_kernels(highlights_segments.cc highlights_planes highlights_combine highlights_luminance
+                  highlights_initial highlights_smooth highlights_blur highlights_render highlights_display)
 dt_halide_kernels(temperature.cc temperature)
 dt_halide_kernels(lens.cc lens_manual lens_metadata_vignette lens_metadata_warp lensfun_vignette lensfun_warp)
 dt_halide_kernels(blend.cc blend_scene blend_display blend_lab blend_raw)

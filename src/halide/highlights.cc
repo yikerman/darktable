@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "cfa.h"
+#include "highlights.h"
 #include "pointwise.h"
 
 #include <cmath>
@@ -99,18 +99,7 @@ public:
     const Func src = BoundaryConditions::constant_exterior(coverage, 0.f,
       { { input.dim(0).min(), input.dim(0).extent() }, { input.dim(1).min(), input.dim(1).extent() } });
 
-    // same circular support as the 9x9 mask filter in common/gaussian.c:90
-    Expr sum = 0.f;
-    float norm = 0.f;
-    for(int j = -4; j <= 4; j++)
-      for(int i = -4; i <= 4; i++)
-        if(const int r2 = i*i + j*j; r2 <= 20)
-        {
-          const float weight = std::exp(-.5f * r2);
-          sum += weight * src(x + i, y + j);
-          norm += weight;
-        }
-    output(x, y, c) = clamp(sum / norm, 0.f, 1.f);
+    output(x, y, c) = clamp(dt::highlight_blur(src, x, y, 1.f), 0.f, 1.f);
     _layout(input, select(linear, 4, 1));
     _layout(output, 1);
     _schedule(get_target(), coverage.compute_root(), x, y);
@@ -127,39 +116,15 @@ struct Opposed
   template<bool linear>
   Expr reference(Expr x, Expr y, Expr color) const
   {
-    Expr means[3] = { 0.f, 0.f, 0.f };
+    std::array<Expr, 3> means;
     if constexpr(linear)
     {
       for(int c = 0; c < 3; ++c)
-        means[c] = max(0.f, input(x, y, c));
+        means[c] = pow(max(0.f, input(x, y, c)), 1.f / 3.f);
     }
     else
-    {
-      const Func src = BoundaryConditions::repeat_edge(input);
-      Expr count[3] = { 0, 0, 0 };
-      // the original opponent estimate excludes the last sensor row and column
-      for(int j = -1; j <= 1; j++)
-        for(int i = -1; i <= 1; i++)
-        {
-          const Expr u = x + i, v = y + j;
-          const Expr valid = u >= input.dim(0).min() && u < input.dim(0).max()
-                          && v >= input.dim(1).min() && v < input.dim(1).max();
-          const Expr channel = sensor.color(u, v);
-          const Expr value = max(0.f, src(u, v, 0));
-          for(int c = 0; c < 3; ++c)
-          {
-            const Expr take = valid && channel == c;
-            means[c] += select(take, value, 0.f);
-            count[c] += cast<int>(take);
-          }
-        }
-      for(int c = 0; c < 3; ++c)
-        means[c] = correction[c] * means[c] / max(count[c], 1);
-    }
-    for(Expr &v : means)
-      v = pow(v, 1.f / 3.f);
-    const Expr other = mux(color, { means[1] + means[2], means[0] + means[2], means[0] + means[1] });
-    const Expr avg = .5f * other;
+      means = dt::highlight_means<false>(input, sensor, correction, x - 1, y - 1);
+    const Expr avg = dt::opponent_mean(means, color);
     return avg * avg * avg;
   }
 };
