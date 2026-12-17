@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include <cmocka.h>
 
+#include "control/conf.h"
 #include "iop/exposure.c"
 #include "libs/lib.h"
 
@@ -75,7 +76,8 @@ static void _retry(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  const dt_iop_buffer_dsc_t input = { .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
+  const dt_iop_buffer_dsc_t input = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB,
+                                      .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
   piece.dsc_in = piece.plan.format = input;
   output_format(&module, pipe, &piece, &piece.plan.format);
   const float in[4] DT_ALIGNED_ARRAY = { -.5f, .25f, 1.5f, 1.f };
@@ -411,7 +413,19 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_exact_region, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
   };
-  return cmocka_run_group_tests(tests, NULL, NULL);
+  dt_conf_t config = { 0 };
+  darktable.conf = &config;
+  dt_pthread_mutex_init(&config.mutex);
+  config.table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  config.override_entries = g_hash_table_new(g_str_hash, g_str_equal);
+  dt_conf_set_string("plugins/lighttable/export/pixel_interpolator", "lanczos3");
+  dt_conf_set_string("plugins/lighttable/export/pixel_interpolator_warp", "bicubic");
+  const int rc = cmocka_run_group_tests(tests, NULL, NULL);
+  g_hash_table_destroy(config.table);
+  g_hash_table_destroy(config.override_entries);
+  dt_pthread_mutex_destroy(&config.mutex);
+  darktable.conf = NULL;
+  return rc;
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
