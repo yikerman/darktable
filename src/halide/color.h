@@ -71,6 +71,25 @@ inline RGB hsl_to_rgb(Halide::Expr h, Halide::Expr s, Halide::Expr l)
   const Halide::Expr high = Halide::select(l < .5f, l * (1.f + s), l + s - l * s);
   return hue_to_rgb(h, 2.f * l - high, high);
 }
+
+inline Halide::Expr hue(const RGB &v, Halide::Expr high, Halide::Expr delta)
+{
+  using namespace Halide;
+  const Expr sector = select(high == v[0], (v[1] - v[2]) / delta,
+                             high == v[1], 2.f + (v[2] - v[0]) / delta,
+                             4.f + (v[0] - v[1]) / delta);
+  const Expr h = sector / 6.f;
+  return select(delta == 0.f, 0.f, h < 0.f, h + 1.f, h);
+}
+
+inline RGB rgb_to_hsl(const RGB &v)
+{
+  using namespace Halide;
+  const Expr high = max(v[0], v[1], v[2]), low = min(v[0], v[1], v[2]);
+  const Expr delta = high - low, l = (high + low) * .5f;
+  const Expr span = select(l < .5f, high + low, 2.f - high - low);
+  return { hue(v, high, delta), delta / max(span, 0x1p-16f), l };
+}
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
