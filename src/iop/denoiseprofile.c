@@ -18,13 +18,10 @@
 #include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
-#include "common/eaw.h"
 #include "common/exif.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
 #include "common/nlmeans_core.h"
 #include "common/noiseprofiles.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
@@ -35,24 +32,12 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
 #include <math.h>
 #include <stdlib.h>
-
-//#define VECTORIZE_POWF
-
-// which version of the non-local means code should be used?  0=old
-// (this file), 1=new (src/common/nlmeans_core.c)
-// new mode seems to have a perf penalty of 30% without quality improvements as observed in astrophoto denoise
-#define USE_NEW_IMPL_CL 0
-
-#define REDUCESIZE 64
-// number of intermediate buffers used by OpenCL code path.  Needs to
-//   match value in src/common/nlmeans_core.c to correctly compute
-//   tiling
-#define NUM_BUCKETS 4
 
 #define DT_IOP_DENOISE_PROFILE_INSET DT_PIXEL_APPLY_DPI(5)
 #define DT_IOP_DENOISE_PROFILE_RES 64
@@ -193,47 +178,12 @@ typedef struct dt_iop_denoiseprofile_data_t
   dt_iop_denoiseprofile_wavelet_mode_t wavelet_color_mode; // switch between RGB and Y0U0V0 modes.
 } dt_iop_denoiseprofile_data_t;
 
-typedef struct dt_iop_denoiseprofile_global_data_t
-{
-  int kernel_denoiseprofile_precondition;
-  int kernel_denoiseprofile_precondition_v2;
-  int kernel_denoiseprofile_precondition_Y0U0V0;
-  int kernel_denoiseprofile_dist;
-  int kernel_denoiseprofile_horiz;
-  int kernel_denoiseprofile_vert;
-  int kernel_denoiseprofile_accu;
-  int kernel_denoiseprofile_finish;
-  int kernel_denoiseprofile_finish_v2;
-  int kernel_denoiseprofile_backtransform;
-  int kernel_denoiseprofile_backtransform_v2;
-  int kernel_denoiseprofile_backtransform_Y0U0V0;
-  int kernel_denoiseprofile_decompose;
-  int kernel_denoiseprofile_synthesize;
-  int kernel_denoiseprofile_reduce_first;
-  int kernel_denoiseprofile_reduce_second;
-} dt_iop_denoiseprofile_global_data_t;
-
 static dt_noiseprofile_t _get_auto_profile(const dt_image_t *img,
                                            GList *profiles,
                                            char *name,
                                            const size_t namelen,
                                            gboolean *autodetected,
                                            const gboolean compensate_hilite_pres);
-
-static void debug_dump_PFM(const dt_dev_pixelpipe_iop_t *const piece,
-                           const char *const namespec,
-                           const float* const restrict buf,
-                           const int width,
-                           const int height,
-                           const int scale)
-{
-  if(!darktable.dump_pfm_module) return;
-  if(!dt_pipe_is_full(piece->pipe)) return;
-
-  char name[256];
-  snprintf(name, sizeof(name), namespec, scale);
-  dt_dump_pfm(name, buf, width, height,  4 * sizeof(float), "denoiseprofile");
-}
 
 /* old legacy_params routine used up to v11
    this is now called into the legacy_params supporting incremental
@@ -843,373 +793,6 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-typedef union floatint_t
-{
-  float f;
-  uint32_t i;
-} floatint_t;
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  const dt_iop_denoiseprofile_data_t *const d = piece->data;
-
-  tiling->align = 1;
-  tiling->overhead = 0;
-  if(d->mode == MODE_NLMEANS || d->mode == MODE_NLMEANS_AUTO)
-  {
-    // pixel filter size:
-    const int P = ceilf(d->radius * fminf(fminf(roi_in->scale, 2.0f)
-                                          / fmaxf(piece->iscale, 1.0f), 1.0f));
-    const int K = ceilf(d->nbhood * fminf(fminf(roi_in->scale, 2.0f)
-                                          / fmaxf(piece->iscale, 1.0f), 1.0f)); // nbhood
-    const int K_scattered = ceilf(d->scattering
-                                  * (K * K * K + 7.0 * K * sqrt(K)) / 6.0) + K;
-
-    tiling->factor = 4.0f + 0.25f; // in + out + tmp + mirror-extended in and out
-    // in + out + (2 + NUM_BUCKETS * 0.25) tmp:
-    tiling->factor_cl = 4.0f + 0.25f * NUM_BUCKETS;
-    tiling->maxbuf = 1.0f;
-    tiling->overlap = P + K_scattered;
-  }
-  else
-  {
-    const int max_max_scale = DT_IOP_DENOISE_PROFILE_BANDS; // hard limit
-    int max_scale = 0;
-    const float scale = fminf(roi_in->scale / piece->iscale, 1.0f);
-    // largest desired filter on input buffer (20% of input dim)
-    const float supp0
-        = fminf(2 * (2u << (max_max_scale - 1)) + 1,
-              fmaxf(piece->buf_in.height * piece->iscale,
-                    piece->buf_in.width * piece->iscale) * 0.2f);
-    const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-
-    for(; max_scale < max_max_scale; max_scale++)
-    {
-      // actual filter support on scaled buffer
-      const float supp = 2 * (2u << max_scale) + 1;
-      // approximates this filter size on unscaled input image:
-      const float supp_in = supp * (1.0f / scale);
-      const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
-      // i_in = max_scale .. .. .. 0
-      const float t = 1.0f - (i_in + .5f) / i0;
-      if(t < 0.0f) break;
-    }
-
-    const int max_filter_radius = (1u << max_scale); // 2 * 2^max_scale
-
-    tiling->factor = 5.0f; // in + out + precond + tmp + reducebuffer
-    tiling->factor_cl = 3.5f + max_scale; // in + out + tmp + reducebuffer + scale buffers
-    tiling->maxbuf = 1.0f;
-    tiling->maxbuf_cl = 1.0f;
-    tiling->overlap = max_filter_radius;
-  }
-}
-
-static inline void precondition(const float *const in,
-                                float *const buf,
-                                const int wd,
-                                const int ht,
-                                const dt_aligned_pixel_t a,
-                                const dt_aligned_pixel_t b)
-{
-  const dt_aligned_pixel_t sigma2_plus_3_8
-      = { (b[0] / a[0]) * (b[0] / a[0]) + 3.f / 8.f,
-          (b[1] / a[1]) * (b[1] / a[1]) + 3.f / 8.f,
-          (b[2] / a[2]) * (b[2] / a[2]) + 3.f / 8.f,
-          0.0f };
-  const size_t npixels = (size_t)wd * ht;
-
-  DT_OMP_FOR()
-  for(size_t j = 0; j < 4U * npixels; j += 4)
-  {
-    for_each_channel(c,aligned(in,buf,a,sigma2_plus_3_8))
-    {
-      const float d = fmaxf(0.0f, in[j+c] / a[c] + sigma2_plus_3_8[c]);
-      buf[j+c] = 2.0f * sqrtf(d);
-    }
-  }
-}
-
-static inline void backtransform(float *const buf,
-                                 const int wd,
-                                 const int ht,
-                                 const dt_aligned_pixel_t a,
-                                 const dt_aligned_pixel_t b)
-{
-  const dt_aligned_pixel_t sigma2_plus_1_8
-      = { (b[0] / a[0]) * (b[0] / a[0]) + 1.f / 8.f,
-          (b[1] / a[1]) * (b[1] / a[1]) + 1.f / 8.f,
-          (b[2] / a[2]) * (b[2] / a[2]) + 1.f / 8.f,
-          0.0f };
-  const size_t npixels = (size_t)wd * ht;
-  const float sqrt_3_2 = sqrtf(3.0f / 2.0f);
-
-  DT_OMP_FOR()
-  for(size_t j = 0; j < 4U * npixels; j += 4)
-  {
-    for_each_channel(c,aligned(buf,sigma2_plus_1_8))
-    {
-      const float x = buf[j+c], x2 = x * x;
-      // closed form approximation to unbiased inverse (input range
-      // was 0..200 for fit, not 0..1)
-      buf[j+c] = (x < 0.5f)
-        ? 0.0f
-        : a[c] * (1.f / 4.f * x2 + 1.f / 4.f * sqrt_3_2 / x - 11.f / 8.f / x2
-                  + 5.f / 8.f * sqrt_3_2 / (x * x2) - sigma2_plus_1_8[c]);
-      // asymptotic form:
-      // buf[j+c] = fmaxf(0.0f, 1./4.*x*x - 1./8. - sigma2[c]);
-      // buf[j+c] *= a[c];
-    }
-  }
-}
-
-// the "v2" variance stabilizing transform is an extension of the generalized
-// anscombe transform.
-// In the generalized anscombe transform, the profiles gives a and b such as:
-// V(X) = a * E[X] + b
-// In this new transform, we have an additional parameter, p, such as:
-// V(X) = a * (E[X] + b) ^ p
-// When p == 1, we get back the equation of generalized anscombe transform.
-// Now, let's see how we derive the precondition.
-// The goal of a VST f is to make variance constant: V(f(X)) = constant
-// Using a Taylor expansion, we have:
-// V(f(X)) ~= V(f(E[X])+f'(X)(X-E[X]))
-//          = V(f'(X)(X-E[X]))
-//          = f'(X)^2 * V(X-E[X])
-//          = f'(X)^2 * V(X)
-// So the condition V(f(X)) = constant gives us the following condition:
-// V(X) = constant / f'(X)^2
-// Usually, we take constant = 1
-// If we have V(X) = a * (E[X] + b) ^ p
-// then: f'(X) = 1 / sqrt(a) * (E[X] + b) ^ (-p / 2)
-// then: f(x) = 1 / (sqrt(a) * (1 - p / 2)) * (x + b) ^ (1 - p / 2)
-//            = 2 * (x + b) ^ (1 - p / 2) / (sqrt(a) * (2 - p))
-// is a suitable function.
-// This is the function we use here.
-static inline void precondition_v2(const float *const in,
-                                   float *const buf,
-                                   const int wd,
-                                   const int ht,
-                                   const float a,
-                                   const dt_aligned_pixel_t p,
-                                   const float b,
-                                   const dt_aligned_pixel_t wb)
-{
-  const size_t npixels = (size_t)wd * ht;
-  const dt_aligned_pixel_t expon = { -p[0] / 2 + 1, -p[1] / 2 + 1, -p[2] / 2 + 1, 1.0f };
-  const dt_aligned_pixel_t denom = { (-p[0] + 2) * sqrtf(a), (-p[1] + 2) * sqrtf(a),
-                                     (-p[2] + 2) * sqrtf(a), 1.0f };
-
-  DT_OMP_FOR()
-  for(size_t j = 0; j < 4U * npixels; j += 4)
-  {
-    dt_aligned_pixel_t scaled;
-    for_each_channel(c,aligned(in,wb))
-      scaled[c] = MAX(in[j+c] / wb[c] + b, 0.0f);
-    dt_aligned_pixel_t precond;
-#ifdef VECTORIZE_POWF
-    dt_vector_powf(scaled, expon, precond);
-#else
-    for_each_channel(c,aligned(scaled,expon))
-      precond[c] = powf(scaled[c], expon[c]);
-#endif
-    for_each_channel(c,aligned(denom))
-      precond[c] = 2.0f * precond[c] / denom[c];
-    copy_pixel_nontemporal(buf + j, precond);
-  }
-  dt_omploop_sfence(); // ensure that nontemporal writes complete before we read the output
-}
-
-// this backtransform aims at being a low bias backtransform
-// you can see that it is not equal to f-1
-// this is because E[X] != f-1(E[f(X)])
-// so let's try to find a better backtransform than f-1:
-// we want to find E[X] knowing E[f(X)]
-// let's apply Taylor expansion to E[f(X)] to see if we can get something better:
-// E[f(X)] ~= E[f(E[X]) + f'(E[X])(X-E[X])]
-//          = E[f(E[X]) + f'(E[X]) * X - f'(E[X]) * E[X]]
-//          = f(E[X]) + f'(E[X]) * E[X] - f'(E[X]) * E[X]
-//          = f(E[X])
-// so first order Taylor expansion is not useful.
-// going to the second order:
-// E[f(X)] ~= E[f(E[X]) + f'(E[X])(X-E[X]) + f"(E[X])/2 * (X-E[X])^2]
-//          = f(E[X]) + f"(E[X])/2 * E[(X-E[X])^2]
-//          = f(E[X]) + f"(E[X])/2 * V(X)
-// and we know that V(X) = constant / f'(X)^2
-// the constant here is not 1, due to problems in noise profiling tool
-// so in fact constant depends on the image (and is approximately in [10;15])
-// so:
-// E[f(X)] ~= f(E[X]) + f"(E[X])/2 * constant / f'(E[X])^2
-// we have:
-// f(x) = 2 * (x + b) ^ (1 - p / 2) / (sqrt(a) * (2 - p))
-// f'(x) = 1 / sqrt(a) * (x + b) ^ (-p / 2)
-// 1/f'(x)^2 = a * (x + b) ^ p
-// f"(x) = 1 / sqrt(a) * (-p / 2) * (x + b) ^ (- p / 2 - 1)
-// let's replace f, f', and f" by their analytical expressions in our equation:
-// let x = E[X]
-// E[f(X)] ~= 2 * (x + b) ^ (1 - p / 2) / (sqrt(a) * (2 - p))
-//            + constant / 2 * (1 / sqrt(a) * (-p / 2) * (x + b) ^ (- p / 2 - 1)) * (a * (x + b) ^ p)
-//          = 2 * (x + b) ^ (1 - p / 2) / (sqrt(a) * (2 - p))
-//            + constant / 2 * 1 / sqrt(a) * (-p / 2) * a * (x + b) ^ (p / 2 - 1)
-//          = 2 * (x + b) ^ (1 - p / 2) / (sqrt(a) * (2 - p))
-//            - constant / 4 * sqrt(a) * p * (x + b) ^ (p / 2 - 1)
-// let z = (x + b) ^ (1 - p / 2)
-// E[f(X)] ~= 2 / (sqrt(a) * (2 - p)) * z
-//            - constant / 4 * sqrt(a) * p * z^(-1)
-// let y = E[f(X)]
-// y ~= 2 / (sqrt(a) * (2 - p)) * z - constant / 4 * sqrt(a) * p * z^(-1)
-// y * z = 2 / (sqrt(a) * (2 - p)) * z^2 - constant / 4 * sqrt(a) * p
-// 0 = 2 / (sqrt(a) * (2 - p)) * z^2 - y * z - constant / 4 * sqrt(a) * p
-// let's solve this equation:
-// delta = y ^ 2 - 4 * 2 / (sqrt(a) * (2 - p)) * (- constant / 4 * sqrt(a))
-//       = y ^ 2 + 2 * p * constant / (2 - p)
-// delta >= 0
-// the 2 solutions are:
-// z0 = (y - sqrt(delta)) / (2 * 2 / (sqrt(a) * (2 - p)))
-// z1 = (y + sqrt(delta)) / (2 * 2 / (sqrt(a) * (2 - p)))
-// as delta > y^2, sqrt(delta) > y, so z0 is negative
-// so z1 is the only possible solution.
-// Then, to find E[X], we only have to do:
-// z = (x + b) ^ (1 - p / 2) <=> x = z ^ (1 / (1 - p / 2)) - b
-//
-// What we see here is that a bias compensation term is in delta:
-// the term: 2 * p * constant / (2 - p)
-// But we are not sure at all what the value of the constant is
-// That's why we introduce a user-controled bias parameter to be able to
-// control the bias:
-// we replace the 2 * p * constant / (2 - p) part of delta by user
-// defined bias controller.
-static inline void backtransform_v2(float *const buf,
-                                    const int wd,
-                                    const int ht,
-                                    const float a,
-                                    const dt_aligned_pixel_t p,
-                                    const float b,
-                                    const float bias,
-                                    const dt_aligned_pixel_t wb)
-{
-  const size_t npixels = (size_t)wd * ht;
-  const dt_aligned_pixel_t expon = { 1.0f / (1.0f - p[0] / 2.0f),
-                                     1.0f / (1.0f - p[1] / 2.0f),
-                                     1.0f / (1.0f - p[2] / 2.0f),
-                                     1.0f };
-
-  const dt_aligned_pixel_t denom = { 4.0f / (sqrtf(a) * (2.0f - p[0])),
-                                     4.0f / (sqrtf(a) * (2.0f - p[1])),
-                                     4.0f / (sqrtf(a) * (2.0f - p[2])),
-                                     1.0f };
-  DT_OMP_FOR()
-  for(size_t j = 0; j < 4U * npixels; j += 4)
-  {
-    dt_aligned_pixel_t z1;
-    for_each_channel(c,aligned(buf,wb))
-    {
-      const float x = MAX(buf[j+c], 0.0f);
-      const float delta = x * x + bias;
-      z1[c] = (x + sqrtf(MAX(delta, 0.0f))) / denom[c];
-    }
-    dt_aligned_pixel_t back;
-#ifdef VECTORIZE_POWF
-    dt_vector_powf(z1, expon, back);
-#else
-    for_each_channel(c)
-      back[c] = powf(z1[c], expon[c]);
-#endif
-    for_each_channel(c,aligned(buf))
-      buf[j+c] = wb[c] * (back[c] - b);
-  }
-}
-
-static inline void precondition_Y0U0V0(const float *const in,
-                                       float *const buf,
-                                       const int wd,
-                                       const int ht,
-                                       const float a,
-                                       const dt_aligned_pixel_t p,
-                                       const float b,
-                                       const dt_colormatrix_t toY0U0V0_trans)
-{
-  const dt_aligned_pixel_t expon = { -p[0] / 2 + 1, -p[1] / 2 + 1, -p[2] / 2 + 1, 1.0f };
-  const dt_aligned_pixel_t scale = { 2.0f / ((-p[0] + 2) * sqrtf(a)),
-                                     2.0f / ((-p[1] + 2) * sqrtf(a)),
-                                     2.0f / ((-p[2] + 2) * sqrtf(a)),
-                                     1.0f };
-  DT_OMP_FOR()
-  for(size_t j = 0; j < (size_t)4 * ht * wd; j += 4)
-  {
-    dt_aligned_pixel_t tmp; // "unused" fourth element enables vectorization
-#ifdef VECTORIZE_POWF
-    dt_aligned_pixel_t clamped;
-    for_each_channel(c,aligned(in))
-      clamped[c] = MAX(in[j+c] + b, 0.0f);
-    dt_vector_powf(clamped, expon, tmp);
-    for_each_channel(c,aligned(scale))
-      tmp[c] *= scale[c];
-#else
-    for_each_channel(c,aligned(in))
-      tmp[c] = powf(MAX(in[j+c] + b, 0.0f), expon[c]) * scale[c];
-#endif
-    dt_aligned_pixel_t yuv;
-    dt_apply_transposed_color_matrix(tmp, toY0U0V0_trans, yuv);
-    copy_pixel_nontemporal(buf + j, yuv);
-  }
-  dt_omploop_sfence(); // ensure that nontemporal writes complete before we read the output
-}
-
-static inline void backtransform_Y0U0V0(float *const buf,
-                                        const int wd,
-                                        const int ht,
-                                        const float a,
-                                        const dt_aligned_pixel_t p,
-                                        const float b,
-                                        const float bias,
-                                        const dt_aligned_pixel_t wb,
-                                        const dt_colormatrix_t toRGB_trans)
-{
-  const dt_aligned_pixel_t bias_wb = { bias * wb[0], bias * wb[1], bias * wb[2], 0.0f };
-
-  const dt_aligned_pixel_t expon = {  1.0f / (1.0f - p[0] / 2.0f),
-                                      1.0f / (1.0f - p[1] / 2.0f),
-                                      1.0f / (1.0f - p[2] / 2.0f),
-                                      1.0f };
-
-  const dt_aligned_pixel_t scale = { (sqrtf(a) * (2.0f - p[0])) / 4.0f,
-                                     (sqrtf(a) * (2.0f - p[1])) / 4.0f,
-                                     (sqrtf(a) * (2.0f - p[2])) / 4.0f,
-                                     1.0f };
-  DT_OMP_FOR()
-  for(size_t j = 0; j < (size_t)4 * ht * wd; j += 4)
-  {
-    dt_aligned_pixel_t rgb = { 0.0f }; // "unused" fourth element enables vectorization
-    dt_apply_transposed_color_matrix(buf + j, toRGB_trans, rgb);
-    dt_aligned_pixel_t z1;
-    for_each_channel(c,aligned(buf))
-    {
-      const float x = MAX(rgb[c], 0.0f);
-      const float delta = x * x + bias_wb[c];
-      z1[c] = (x + sqrtf(MAX(delta, 0.0f))) * scale[c];
-    }
-#ifdef VECTORIZE_POWF
-    dt_vector_powf(z1, expon, z1);
-#else
-    for_each_channel(c,aligned(expon))
-      z1[c] = powf(z1[c], expon[c]);
-#endif
-    for_each_channel(c,aligned(buf))
-      buf[j+c] = z1[c] - b;
-  }
-}
-
-// =====================================================================================
-// begin common functions
-// =====================================================================================
-
-// called by: process_wavelets, nlmeans_precondition,
-//     nlmeans_precondition_cl, _measure_variance, process_wavelets_cl
 static void compute_wb_factors(dt_aligned_pixel_t wb,
                                const dt_iop_denoiseprofile_data_t *const d,
                                const dt_dev_pixelpipe_iop_t *const piece,
@@ -1244,8 +827,6 @@ static void compute_wb_factors(dt_aligned_pixel_t wb,
   }
   return;
 }
-
-// =====================================================================================
 
 static gboolean invert_matrix(const dt_colormatrix_t in,
                               dt_colormatrix_t out)
@@ -1342,275 +923,6 @@ static void set_up_conversion_matrices(dt_colormatrix_t toY0U0V0,
   }
 }
 
-static void variance_stabilizing_xform(dt_aligned_pixel_t thrs,
-                                       const int scale,
-                                       const int max_scale,
-                                       const size_t npixels,
-                                       const float *const sum_y2,
-                                       const dt_iop_denoiseprofile_data_t *const d)
-{
-  // variance stabilizing transform maps sigma to unity.
-  const float sigma = 1.0f;
-  // it is then transformed by wavelet scales via the 5 tap a-trous filter:
-  const float varf = sqrtf(2.0f + 2.0f * 4.0f * 4.0f + 6.0f * 6.0f) / 16.0f; // about 0.5
-  const float sigma_band = powf(varf, scale) * sigma;
-  // determine thrs as bayesshrink
-  const float sb2 = sigma_band * sigma_band;
-
-  const dt_aligned_pixel_t var_y =
-    { sum_y2[0] / (npixels - 1.0f),
-      sum_y2[1] / (npixels - 1.0f),
-      sum_y2[2] / (npixels - 1.0f),
-      0.0f };
-
-  const dt_aligned_pixel_t std_x =
-    { sqrtf(MAX(1e-6f, var_y[0] - sb2)),
-      sqrtf(MAX(1e-6f, var_y[1] - sb2)),
-      sqrtf(MAX(1e-6f, var_y[2] - sb2)),
-      1.0f };
-
-  // add 8.0 here because it seemed a little weak
-  dt_aligned_pixel_t adjt = { 8.0f, 8.0f, 8.0f, 0.0f };
-
-  const int offset_scale = DT_IOP_DENOISE_PROFILE_BANDS - max_scale;
-  const int band_index = DT_IOP_DENOISE_PROFILE_BANDS - (scale + offset_scale + 1);
-
-  if(d->wavelet_color_mode == MODE_RGB)
-  {
-    // current scale number is scale+offset_scale
-    // for instance, largest scale is DT_IOP_DENOISE_PROFILE_BANDS
-    // max_scale only indicates the number of scales to process at THIS
-    // zoom level, it does NOT corresponds to the the maximum number of scales.
-    // in other words, max_scale is the maximum number of VISIBLE scales.
-    // That is why we have this "scale+offset_scale"
-    float band_force_exp_2
-      = d->force[DT_DENOISE_PROFILE_ALL][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    for_each_channel(ch)
-    {
-      adjt[ch] *= band_force_exp_2;
-    }
-    band_force_exp_2 = d->force[DT_DENOISE_PROFILE_R][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    adjt[0] *= band_force_exp_2;
-    band_force_exp_2 = d->force[DT_DENOISE_PROFILE_G][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    adjt[1] *= band_force_exp_2;
-    band_force_exp_2 = d->force[DT_DENOISE_PROFILE_B][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    adjt[2] *= band_force_exp_2;
-  }
-  else
-  {
-    float band_force_exp_2 = d->force[DT_DENOISE_PROFILE_Y0][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    adjt[0] *= band_force_exp_2;
-    band_force_exp_2 = d->force[DT_DENOISE_PROFILE_U0V0][band_index];
-    band_force_exp_2 *= band_force_exp_2;
-    band_force_exp_2 *= 4;
-    adjt[1] *= band_force_exp_2;
-    adjt[2] *= band_force_exp_2;
-  }
-  for_each_channel(c)
-    thrs[c] = adjt[c] * sb2 / std_x[c];
-}
-
-static void process_wavelets(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             const void *const ivoid,
-                             void *const ovoid,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out,
-                             const eaw_dn_decompose_t decompose,
-                             const eaw_synthesize_t synthesize)
-{
-  // this is called for preview and full pipe separately, each with
-  // its own pixelpipe piece.  get our data struct:
-  const dt_iop_denoiseprofile_data_t *const d = piece->data;
-
-#define MAX_MAX_SCALE DT_IOP_DENOISE_PROFILE_BANDS // hard limit
-
-  int max_scale = 0;
-  const float in_scale = fminf(roi_in->scale / piece->iscale, 1.0f);
-  // largest desired filter on input buffer (20% of input dim)
-  const float supp0 = MIN(2 * (2u << (MAX_MAX_SCALE - 1)) + 1,
-                          MAX(piece->buf_in.height * piece->iscale,
-                              piece->buf_in.width * piece->iscale) * 0.2f);
-  const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-
-  for(; max_scale < MAX_MAX_SCALE; max_scale++)
-  {
-    // actual filter support on scaled buffer
-    const float supp = 2 * (2u << max_scale) + 1;
-    // approximates this filter size on unscaled input image:
-    const float supp_in = supp * (1.0f / in_scale);
-    const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
-    // i_in = max_scale .. .. .. 0
-    const float t = 1.0f - (i_in + .5f) / i0;
-    if(t < 0.0f) break;
-  }
-
-  const int max_mult = 1u << (max_scale - 1);
-  const int width = roi_in->width, height = roi_in->height;
-  const size_t npixels = (size_t)width*height;
-  const float *const restrict in = (const float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-
-  // corner case of extremely small image. this is not really likely
-  // to happen but would lead to out of bounds memory access
-  if(width < 2 * max_mult || height < 2 * max_mult)
-  {
-    memcpy(out, in, sizeof(float) * 4 * npixels);
-    return;
-  }
-
-  float *buf = NULL;
-  float *restrict precond = NULL;
-  float *restrict tmp = NULL;
-
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 4, &precond, 4, &tmp, 4, &buf, 0, NULL))
-  {
-    dt_iop_copy_image_roi(out, in, piece->colors, roi_in, roi_out);
-    return;
-  }
-
-  dt_aligned_pixel_t wb;  // the "unused" fourth element enables vectorization
-  const dt_aligned_pixel_t wb_weights = { 2.0f, 1.0f, 2.0f, 0.0f };
-  compute_wb_factors(wb,d,piece,wb_weights);
-
-  // adaptive p depending on white balance (the "unused" fourth
-  // element enables vectorization
-  const dt_aligned_pixel_t p = { MAX(d->shadows + 0.1 * logf(in_scale / wb[0]), 0.0f),
-                                 MAX(d->shadows + 0.1 * logf(in_scale / wb[1]), 0.0f),
-                                 MAX(d->shadows + 0.1 * logf(in_scale / wb[2]), 0.0f),
-                                 0.0f };
-
-  const float compensate_p =
-    DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-
-  // conversion to Y0U0V0 space as defined in Secrets of image denoising cuisine
-  dt_colormatrix_t toY0U0V0 = { { 1.0f/3.0f, 1.0f/3.0f, 1.0f/3.0f, 0.0f },
-                                {  0.5f,      0.0f,    -0.5f,      0.0f },
-                                {  0.25f,    -0.5f,     0.25f,     0.0f },
-                                {  0.0f,      0.0f,     0.0f,      0.0f } };
-
-  // "unused" fourth element enables vectorization:
-  dt_colormatrix_t toRGB = { { 0.0f, 0.0f, 0.0f, 0.0f },
-                             { 0.0f, 0.0f, 0.0f, 0.0f },
-                             { 0.0f, 0.0f, 0.0f, 0.0f },
-                             { 0.0f, 0.0f, 0.0f, 0.0f }};
-  set_up_conversion_matrices(toY0U0V0, toRGB, wb);
-
-  // more strength in Y0U0V0 in order to get a similar smoothing as in other modes
-  // otherwise, result was much less denoised in Y0U0V0 mode.
-  const float compensate_strength = (d->wavelet_color_mode == MODE_RGB) ? 1.0f : 2.5f;
-  // update the coeffs with strength and scale
-  for(size_t k = 0; k < 3; k++)
-    for_each_channel(c)
-    {
-      toY0U0V0[k][c] /= (d->strength * compensate_strength * in_scale);
-      toRGB[k][c] *= (d->strength * compensate_strength * in_scale);
-    }
-  // make transposed copies of the conversion matrices for more efficient
-  // vectorized multiplication
-  dt_colormatrix_t toY0U0V0_trans;
-  dt_colormatrix_transpose(toY0U0V0_trans,toY0U0V0);
-  dt_colormatrix_t toRGB_trans;
-  dt_colormatrix_transpose(toRGB_trans,toRGB);
-
-  for_each_channel(i)
-    wb[i] *= d->strength * compensate_strength * in_scale;
-
-  // only use green channel + wb for now: (the "unused" fourth element
-  // enables vectorization)
-  const dt_aligned_pixel_t aa = { d->noise.a * wb[0], d->noise.a * wb[1], d->noise.a * wb[2], 0.0f };
-  const dt_aligned_pixel_t bb = { d->noise.b * wb[0], d->noise.b * wb[1], d->noise.b * wb[2], 0.0f };
-
-  if(!d->use_new_vst)
-  {
-    precondition(in, precond, width, height, aa, bb);
-  }
-  else if(d->wavelet_color_mode == MODE_RGB)
-  {
-    precondition_v2(in, precond, width, height, d->noise.a * compensate_p, p, d->noise.b, wb);
-  }
-  else
-  {
-    precondition_Y0U0V0(in, precond, width, height,
-                        d->noise.a * compensate_p,
-                        p, d->noise.b,
-                        toY0U0V0_trans);
-  }
-
-  debug_dump_PFM(piece, "transformed", precond, width, height, 0);
-
-  float *restrict buf1 = precond;
-  float *restrict buf2 = tmp;
-
-  // clear the output buffer, which will be accumulating all of the detail scales
-  dt_iop_image_fill(out, 0.0f, width, height, 4);
-
-  for(int scale = 0; scale < max_scale; scale++)
-  {
-    const float sigma = 1.0f;
-    const float varf = sqrtf(2.0f + 2.0f * 4.0f * 4.0f + 6.0f * 6.0f) / 16.0f; // about 0.5
-    const float sigma_band = powf(varf, scale) * sigma;
-    dt_aligned_pixel_t sum_y2;
-    decompose(buf2, buf1, buf, sum_y2,
-              scale, 1.0f / (sigma_band * sigma_band), width, height);
-    debug_dump_PFM(piece, "coarse_%d", buf2, width, height, scale);
-    debug_dump_PFM(piece, "detail_%d", buf, width, height, scale);
-
-    const dt_aligned_pixel_t boost = { 1.0f, 1.0f, 1.0f, 1.0f };
-    dt_aligned_pixel_t thrs;
-    variance_stabilizing_xform(thrs, scale, max_scale, npixels, sum_y2, d);
-    synthesize(out, out, buf, thrs, boost, width, height);
-
-    float *buf3 = buf2;
-    buf2 = buf1;
-    buf1 = buf3;
-  }
-
-  // add in the final residue
-  DT_OMP_SIMD(aligned(buf1, out : 64))
-  for(size_t k = 0; k < 4U * npixels; k++)
-    out[k] += buf1[k];
-
-  if(!d->use_new_vst)
-  {
-    backtransform(out, width, height, aa, bb);
-  }
-  else if(d->wavelet_color_mode == MODE_RGB)
-  {
-    backtransform_v2(out, width, height, d->noise.a * compensate_p,
-                     p, d->noise.b, d->bias - 0.5 * logf(in_scale), wb);
-  }
-  else
-  {
-    backtransform_Y0U0V0(out, width, height, d->noise.a * compensate_p,
-                         p, d->noise.b, d->bias - 0.5 * logf(in_scale), wb, toRGB_trans);
-  }
-
-  dt_free_align(buf);
-  dt_free_align(tmp);
-  dt_free_align(precond);
-
-#undef MAX_MAX_SCALE
-}
-
-#if defined(HAVE_OPENCL) && !USE_NEW_IMPL_CL
-static int sign(int a)
-{
-  return (a > 0) - (a < 0);
-}
-#endif
-
-// called by: process_nlmeans_cpu, process_nlmeans_cl
 static float nlmeans_norm(const int P,
                           const dt_iop_denoiseprofile_data_t *const d)
 {
@@ -1629,8 +941,7 @@ static float nlmeans_norm(const int P,
 }
 
 // adjust the user-specified scattering factor and search radius to
-// account for the type of pixelpipe called by: process_nlmeans_cpu,
-// process_nlmeans_cl
+// account for the type of pixelpipe
 static float nlmeans_scattering(int *nbhood,
                                 const dt_iop_denoiseprofile_data_t *const d,
                                 const dt_dev_pixelpipe_iop_t *const piece,
@@ -1656,891 +967,250 @@ static float nlmeans_scattering(int *nbhood,
   return scattering;
 }
 
-// called by process_nlmeans_cpu
-// must keep synchronized with nlmeans_precondition_cl below
-static float nlmeans_precondition(const dt_iop_denoiseprofile_data_t *const d,
-                                  const dt_dev_pixelpipe_iop_t *const piece,
-                                  dt_aligned_pixel_t wb,
-                                  const void *const ivoid,
-                                  const dt_iop_roi_t *const roi_in,
-                                  float scale, float *in,
-                                  dt_aligned_pixel_t aa,
-                                  dt_aligned_pixel_t bb,
-                                  dt_aligned_pixel_t p)
+static gboolean _wavelets(const dt_iop_denoiseprofile_data_t *d)
 {
-  // the "unused" fourth array element enables vectorization
-  const dt_aligned_pixel_t wb_weights = { 1.0f, 1.0f, 1.0f, 0.0f };
-  compute_wb_factors(wb,d,piece,wb_weights);
-
-  // adaptive p depending on white balance
-  p[0] = MAX(d->shadows + 0.1f * logf(scale / wb[0]), 0.0f);
-  p[1] = MAX(d->shadows + 0.1f * logf(scale / wb[1]), 0.0f);
-  p[2] = MAX(d->shadows + 0.1f * logf(scale / wb[2]), 0.0f);
-  p[3] = 0.0f;
-
-  // update the coeffs with strength and scale
-  for_each_channel(i,aligned(wb,aa,bb))
-  {
-    wb[i] *= d->strength * scale;
-    // only use green channel + wb for now:
-    aa[i] = d->noise.a * wb[i];
-    bb[i] = d->noise.b * wb[i];
-  }
-  const float compensate_p =
-    DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-  if(!d->use_new_vst)
-  {
-    precondition((float *)ivoid, in, roi_in->width, roi_in->height, aa, bb);
-  }
-  else
-  {
-    precondition_v2((float *)ivoid, in, roi_in->width, roi_in->height,
-                    d->noise.a * compensate_p, p, d->noise.b, wb);
-  }
-  return compensate_p;
+  return d->mode == MODE_WAVELETS || d->mode == MODE_WAVELETS_AUTO;
 }
 
-#ifdef HAVE_OPENCL
-// called by process_nlmeans_cl
-// must keep synchronized with nlmeans_precondition above
-static float nlmeans_precondition_cl(const dt_iop_denoiseprofile_data_t *const d,
-                                     const dt_dev_pixelpipe_iop_t *const piece,
-                                     dt_aligned_pixel_t wb,
-                                     float scale, dt_aligned_pixel_t aa,
-                                     dt_aligned_pixel_t bb,
-                                     dt_aligned_pixel_t p)
+static float _nlmeans_scale(const dt_dev_pixelpipe_iop_t *piece, const float scale)
 {
-  // the "unused" fourth element enables vectorization
-  const dt_aligned_pixel_t wb_weights = { 1.0f, 1.0f, 1.0f, 0.0f };
-  compute_wb_factors(wb,d,piece,wb_weights);
-  wb[3] = 0.0;
-
-  // adaptive p depending on white balance
-  p[0] = MAX(d->shadows + 0.1f * logf(scale / wb[0]), 0.0f);
-  p[1] = MAX(d->shadows + 0.1f * logf(scale / wb[1]), 0.0f);
-  p[2] = MAX(d->shadows + 0.1f * logf(scale / wb[2]), 0.0f);
-  p[3] = 1.0f;
-
-  // update the coeffs with strength and scale
-  for_each_channel(i,aligned(wb,aa,bb))
-  {
-    wb[i] *= d->strength * scale;
-    // only use green channel + wb for now:
-    aa[i] = d->noise.a * wb[i];
-    bb[i] = d->noise.b * wb[i];
-  }
-  aa[3] = 1.0f;
-  bb[3] = 1.0f;
-  const float compensate_p =
-    DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-  if(d->use_new_vst)
-  {
-    for_each_channel(c,aligned(aa,bb))
-    {
-      aa[c] = d->noise.a * compensate_p;
-      bb[c] = d->noise.b;
-    }
-  }
-  return compensate_p;
-}
-#endif /* HAVE_OPENCL */
-
-// called by process_nlmeans_cpu
-static void nlmeans_backtransform(const dt_iop_denoiseprofile_data_t *const d,
-                                  float *ovoid,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const float scale,
-                                  const float compensate_p,
-                                  const dt_aligned_pixel_t wb,
-                                  const dt_aligned_pixel_t aa,
-                                  const dt_aligned_pixel_t bb,
-                                  const dt_aligned_pixel_t p)
-{
-  if(!d->use_new_vst)
-  {
-    backtransform((float *)ovoid, roi_in->width, roi_in->height, aa, bb);
-  }
-  else
-  {
-    backtransform_v2((float *)ovoid, roi_in->width, roi_in->height,
-                     d->noise.a * compensate_p, p, d->noise.b,
-                     d->bias - 0.5 * logf(scale), wb);
-  }
-  return;
+  return fminf(fminf(scale, 2.f) / fmaxf(piece->iscale, 1.f), 1.f);
 }
 
-static void process_nlmeans(dt_iop_module_t *self,
-                            dt_dev_pixelpipe_iop_t *piece,
-                            const void *const ivoid,
-                            void *const ovoid,
-                            const dt_iop_roi_t *const roi_in,
-                            const dt_iop_roi_t *const roi_out)
-{
-  // this is called for preview and full pipe separately, each with
-  // its own pixelpipe piece.  get our data struct:
-  const dt_iop_denoiseprofile_data_t *const d = piece->data;
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        piece->module, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
-
-  float *restrict in;
-  if(!dt_iop_alloc_image_buffers(piece->module, roi_in, roi_out,
-                                 4 | DT_IMGSZ_INPUT, &in, 0))
-    return;
-
-  // adjust to zoom size:
-  const float scale = fminf(fminf(roi_in->scale, 2.0f) / fmaxf(piece->iscale, 1.0f), 1.0f);
-  const int P = ceilf(d->radius * scale); // pixel filter size
-  int K = d->nbhood; // nbhood
-  const float scattering = nlmeans_scattering(&K,d,piece,scale);
-  const float norm = nlmeans_norm(P,d);
-  const float central_pixel_weight = d->central_pixel_weight * scale;
-
-  // P == 0 : this will degenerate to a (fast) bilateral filter.
-
-  dt_aligned_pixel_t wb; // the "unused" fourth array element enables vectorization
-  dt_aligned_pixel_t p;
-  dt_aligned_pixel_t aa, bb;
-  const float compensate_p =
-    nlmeans_precondition(d, piece, wb, ivoid, roi_in, scale, in, aa, bb, p);
-
-  const dt_aligned_pixel_t norm2 = { 1.0f, 1.0f, 1.0f, 1.0f };
-  const dt_nlmeans_param_t params = { .scattering = scattering,
-                                      .scale = scale,
-                                      .luma = 1.0,    //no blending
-                                      .chroma = 1.0,
-                                      .center_weight = central_pixel_weight,
-                                      .sharpness = norm,
-                                      .patch_radius = P,
-                                      .search_radius = K,
-                                      .decimate = 0,
-                                      .norm = norm2 };
-  nlmeans_denoise(in, ovoid, roi_in, roi_out, &params);
-
-  dt_free_align(in);
-  nlmeans_backtransform(d,ovoid,roi_in,scale,compensate_p,wb,aa,bb,p);
-}
-
-static void _measure_variance(dt_dev_pixelpipe_iop_t *piece, const float *input,
-                              float *scratch, const dt_iop_roi_t *roi)
+static dt_nlmeans_param_t _nlmeans_params(const dt_dev_pixelpipe_iop_t *piece, const float scale)
 {
   const dt_iop_denoiseprofile_data_t *const d = piece->data;
-  const size_t npixels = (size_t)roi->width * roi->height;
-  dt_aligned_pixel_t wb;
-  const dt_aligned_pixel_t weights = { 1.f, 1.f, 1.f, 1.f };
-  compute_wb_factors(wb, d, piece, weights);
-  dt_aligned_pixel_t p = { 0 };
-  for_three_channels(c)
-  {
-    p[c] = MAX(d->shadows - 0.1 * logf(wb[c]), 0.0f);
-    wb[c] *= d->strength;
-  }
-
-  const float compensate_p =
-    DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-  precondition_v2(input, scratch, roi->width, roi->height, d->noise.a * compensate_p, p, d->noise.b, wb);
-
-  // center the samples before squaring to preserve small variations on a bright patch
-  double mean[3] = { 0 };
-  DT_OMP_FOR(reduction(+ : mean[0:3]))
-  for(size_t i = 0; i < npixels; i++)
-    for_three_channels(c) mean[c] += scratch[4 * i + c];
-  for_three_channels(c) mean[c] /= npixels;
-
-  double sum[3] = { 0 };
-  DT_OMP_FOR(reduction(+ : sum[0:3]))
-  for(size_t i = 0; i < npixels; i++)
-    for_three_channels(c)
-    {
-      const double diff = scratch[4 * i + c] - mean[c];
-      sum[c] += diff * diff;
-    }
-
-  float variance[3];
-  for_three_channels(c) variance[c] = sum[c] / (npixels - 1);
-  dt_dev_pixelpipe_record_result(piece, variance, sizeof(variance));
+  const int patch = ceilf(d->radius * scale);
+  int search = d->nbhood;
+  const float scattering = nlmeans_scattering(&search, d, piece, scale);
+  static const float norm[] = { 1.f, 1.f };
+  return (dt_nlmeans_param_t){
+    .scattering = scattering, .scale = scale, .luma = 1.f, .chroma = 1.f,
+    .center_weight = d->central_pixel_weight * scale, .sharpness = nlmeans_norm(patch, d),
+    .patch_radius = patch, .search_radius = search, .norm = norm
+  };
 }
 
-#if defined(HAVE_OPENCL) && !USE_NEW_IMPL_CL
-static int bucket_next(unsigned int *state, unsigned int max)
-{
-  const unsigned int current = *state;
-  const unsigned int next = (current >= max - 1 ? 0 : current + 1);
-
-  *state = next;
-
-  return next;
-}
-#endif
-
-#if defined(HAVE_OPENCL)
-static int process_nlmeans_cl(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              cl_mem dev_in,
-                              cl_mem dev_out,
-                              const dt_iop_roi_t *const roi_in,
-                              const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_denoiseprofile_data_t *d = piece->data;
-  const dt_iop_denoiseprofile_global_data_t *gd = self->global_data;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int devid = piece->pipe->devid;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const float scale = fminf(fminf(roi_in->scale, 2.0f) / fmaxf(piece->iscale, 1.0f), 1.0f);
-  const int P = ceilf(d->radius * scale); // pixel filter size
-  int K = d->nbhood; // nbhood
-  const float scattering = nlmeans_scattering(&K,d,piece,scale);
-  const float norm = nlmeans_norm(P,d);
-  const float central_pixel_weight = d->central_pixel_weight * scale;
-
-  dt_aligned_pixel_t wb;
-  dt_aligned_pixel_t p;
-  dt_aligned_pixel_t aa;
-  dt_aligned_pixel_t bb;
-
-  nlmeans_precondition_cl(d,piece,wb,scale,aa,bb,p);
-
-  cl_mem dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  cl_mem dev_U2 = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * width * height);
-  if(!dev_tmp || !dev_U2) goto final;
-
-  const dt_aligned_pixel_t sigma2 = { (bb[0] / aa[0]) * (bb[0] / aa[0]),
-                                      (bb[1] / aa[1]) * (bb[1] / aa[1]),
-                                      (bb[2] / aa[2]) * (bb[2] / aa[2]),
-                                      0.0f };
-
-  if(!d->use_new_vst)
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_precondition, width, height,
-            CLARG(dev_in), CLARG(dev_tmp),
-            CLARG(width), CLARG(height), CLARG(aa), CLARG(sigma2));
-  else
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_precondition_v2, width, height,
-            CLARG(dev_in), CLARG(dev_tmp),
-            CLARG(width), CLARG(height), CLARG(aa), CLARG(p), CLARG(bb), CLARG(wb));
-  if(err != CL_SUCCESS) goto final;
-
-#if USE_NEW_IMPL_CL
-
-  const dt_aligned_pixel_t norm2 = { 1.0f, 1.0f, 1.0f, 1.0f };
-  const dt_nlmeans_param_t params =
-      {
-        .scattering = scattering,
-        .scale = scale,
-        .luma = 1.0f,
-        .chroma = 1.0f,
-        .center_weight = central_pixel_weight,
-        .sharpness = norm,
-        .patch_radius = P,
-        .search_radius = K,
-        .decimate = 0,
-        .norm = norm2,
-        .pipetype = piece->pipe->type,
-        .kernel_dist = gd->kernel_denoiseprofile_dist,
-        .kernel_horiz = gd->kernel_denoiseprofile_horiz,
-        .kernel_vert = gd->kernel_denoiseprofile_vert,
-        .kernel_accu = gd->kernel_denoiseprofile_accu
-      };
-  err = nlmeans_denoiseprofile_cl(&params, devid, dev_tmp, dev_U2, roi_in);
-  if(err != CL_SUCCESS) goto final;
-
-#else // old&current code
-
-  // the patch distances are computed over the image extended by mirroring, as on the CPU
-  const dt_nlmeans_param_t border_params = { .scattering = scattering,
-                                             .scale = scale,
-                                             .patch_radius = P,
-                                             .search_radius = K };
-  const int border = nlmeans_border(&border_params);
-  const int pwidth = width + 2 * border;
-  const int pheight = height + 2 * border;
-
-  cl_mem buckets[NUM_BUCKETS] = { NULL };
-
-  unsigned int state = 0;
-  for(int k = 0; k < NUM_BUCKETS; k++)
-  {
-    buckets[k] = dt_opencl_alloc_device_buffer(devid, sizeof(float) * pwidth * pheight);
-    if(buckets[k] == NULL) goto error;
-  }
-
-  int hblocksize;
-  dt_opencl_local_buffer_t hlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 2 * P,
-                                  .xfactor = 1,
-                                  .yoffset = 0,
-                                  .yfactor = 1,
-                                  .cellsize = sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1u << 16,
-                                  .sizey = 1 };
-
-  if(dt_opencl_local_buffer_opt(devid, gd->kernel_denoiseprofile_horiz, &hlocopt) == CL_SUCCESS)
-    hblocksize = hlocopt.sizex;
-  else
-    hblocksize = 1;
-
-  int vblocksize;
-  dt_opencl_local_buffer_t vlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 1,
-                                  .xfactor = 1,
-                                  .yoffset = 2 * P,
-                                  .yfactor = 1,
-                                  .cellsize = sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1,
-                                  .sizey = 1u << 16 };
-
-  if(dt_opencl_local_buffer_opt(devid, gd->kernel_denoiseprofile_vert, &vlocopt) == CL_SUCCESS)
-    vblocksize = vlocopt.sizey;
-  else
-    vblocksize = 1;
-
-  err = dt_opencl_fill_buffer(devid, dev_U2, (size_t)width * height, 4, 0.0f);
-  if(err != CL_SUCCESS) goto error;
-
-  const size_t bwidth = ROUNDUP(pwidth, hblocksize);
-  const size_t bheight = ROUNDUP(pheight, vblocksize);
-  size_t sizesl[2];
-  size_t local[2];
-
-  // each pass also adds the mirrored offset -q, so the row kj_index = 0
-  // stops at ki_index = 0: its right half is the mirror of its left half
-  for(int kj_index = -K; kj_index <= 0; kj_index++)
-  {
-    for(int ki_index = -K; ki_index <= (kj_index < 0 ? K : 0); ki_index++)
-    {
-      // This formula is made for:
-      // - ensuring that j = kj_index and i = ki_index when d->scattering is 0
-      // - ensuring that no patch can appear twice (provided that d->scattering is
-      //   in 0,1 range)
-      // - avoiding grid artifacts by trying to take patches on various lines and columns
-      const int abs_kj = abs(kj_index);
-      const int abs_ki = abs(ki_index);
-      const int j = scale * ((abs_kj * abs_kj * abs_kj
-                              + 7.0 * abs_kj * sqrt(abs_ki)) * sign(kj_index)
-                             * scattering / 6.0 + kj_index);
-      const int i = scale * ((abs_ki * abs_ki * abs_ki
-                              + 7.0 * abs_ki * sqrt(abs_kj)) * sign(ki_index)
-                             * scattering / 6.0 + ki_index);
-      int q[2] = { i, j };
-
-      cl_mem dev_U4 = buckets[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_dist, pwidth, pheight,
-                CLARG(dev_tmp), CLARG(dev_U4), CLARG(width), CLARG(height), CLARG(q), CLARG(border));
-      if(err != CL_SUCCESS) goto error;
-
-      sizesl[0] = bwidth;
-      sizesl[1] = ROUNDUPDHT(pheight, devid);
-      local[0] = hblocksize;
-      local[1] = 1;
-      cl_mem dev_U4_t = buckets[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_horiz, sizesl, local,
-                CLARG(dev_U4), CLARG(dev_U4_t),
-                CLARG(pwidth), CLARG(pheight), CLARG(q), CLARG(P),
-                CLLOCAL(sizeof(float) * (hblocksize + 2 * P)));
-      if(err != CL_SUCCESS) goto error;
-
-      sizesl[0] = ROUNDUPDWD(pwidth, devid);
-      sizesl[1] = bheight;
-      local[0] = 1;
-      local[1] = vblocksize;
-      cl_mem dev_U4_tt = buckets[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_vert, sizesl, local,
-              CLARG(dev_U4_t), CLARG(dev_U4_tt),
-              CLARG(pwidth), CLARG(pheight),
-              CLARG(q), CLARG(P), CLARG(norm),
-              CLLOCAL(sizeof(float) * (vblocksize + 2 * P)),
-              CLARG(central_pixel_weight), CLARG(dev_U4));
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_accu, width, height,
-                          CLARG(dev_tmp), CLARG(dev_U2), CLARG(dev_U4_tt),
-                          CLARG(width), CLARG(height), CLARG(q), CLARG(border), CLARGINT(1));
-      if(err != CL_SUCCESS) goto error;
-      dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
-    }
-  }
-
- error:
-  for(int k = 0; k < NUM_BUCKETS; k++)
-    dt_opencl_release_mem_object(buckets[k]);
-
-#endif /* shared finalize USE_NEW_IMPL_CL */
-
-  if(err == CL_SUCCESS)
-  {
-    if(!d->use_new_vst)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_finish, width, height,
-                              CLARG(dev_in), CLARG(dev_U2),
-                              CLARG(dev_out), CLARG(width), CLARG(height),
-                              CLARG(aa), CLARG(sigma2));
-    }
-    else
-    {
-      const float bias = d->bias - 0.5 * logf(scale);
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_finish_v2, width, height,
-                              CLARG(dev_in), CLARG(dev_U2),
-                              CLARG(dev_out), CLARG(width), CLARG(height),
-                              CLARG(aa), CLARG(p), CLARG(bb), CLARG(bias), CLARG(wb));
-    }
-  }
-
-final:
-  dt_opencl_release_mem_object(dev_U2);
-  dt_opencl_release_mem_object(dev_tmp);
-  return err;
-}
-
-
-static int process_wavelets_cl(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               cl_mem dev_in,
-                               cl_mem dev_out,
-                               const dt_iop_roi_t *const roi_in,
-                               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_denoiseprofile_data_t *d = piece->data;
-  const dt_iop_denoiseprofile_global_data_t *gd = self->global_data;
-
-  const int max_max_scale = DT_IOP_DENOISE_PROFILE_BANDS; // hard limit
-  int max_scale = 0;
-  const float scale = fminf(roi_in->scale / piece->iscale, 1.0f);
-  // largest desired filter on input buffer (20% of input dim)
-  const float supp0
-      = MIN(2 * (2u << (max_max_scale - 1)) + 1,
-            MAX(piece->buf_in.height * piece->iscale,
-                piece->buf_in.width * piece->iscale) * 0.2f);
-  const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-  for(; max_scale < max_max_scale; max_scale++)
-  {
-    // actual filter support on scaled buffer
-    const float supp = 2 * (2u << max_scale) + 1;
-    // approximates this filter size on unscaled input image:
-    const float supp_in = supp * (1.0f / scale);
-    const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
-    // i_in = max_scale .. .. .. 0
-    const float t = 1.0f - (i_in + .5f) / i0;
-    if(t < 0.0f) break;
-  }
-
-  const int devid = piece->pipe->devid;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const size_t npixels = (size_t)width * height;
-
-  cl_mem dev_tmp = NULL;
-  cl_mem dev_buf1 = NULL;
-  cl_mem dev_buf2 = NULL;
-  cl_mem dev_m = NULL;
-  cl_mem dev_r = NULL;
-  cl_mem dev_filter = NULL;
-  cl_mem dev_Y0U0V0 = NULL;
-  cl_mem dev_RGB = NULL;
-  cl_mem *dev_detail = calloc(max_max_scale, sizeof(cl_mem));
-  float *sumsum = NULL;
-
-  // corner case of extremely small image. this is not really likely
-  // to happen but would cause issues later when we divide by
-  // (n-1). so let's be prepared
-  if(npixels < 2)
-  {
-    // copy original input from dev_in -> dev_out
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-    if(err != CL_SUCCESS) goto error;
-    free(dev_detail);
-    return CL_SUCCESS;
-  }
-
-  dt_opencl_local_buffer_t flocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 0,
-                                  .xfactor = 1,
-                                  .yoffset = 0,
-                                  .yfactor = 1,
-                                  .cellsize = 4 * sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1u << 4,
-                                  .sizey = 1u << 4 };
-
-  err = dt_opencl_local_buffer_opt(devid, gd->kernel_denoiseprofile_reduce_first, &flocopt);
-  if(err != CL_SUCCESS) goto error;
-
-  const size_t bwidth = ROUNDUP(width, flocopt.sizex);
-  const size_t bheight = ROUNDUP(height, flocopt.sizey);
-
-  const int bufsize = (bwidth / flocopt.sizex) * (bheight / flocopt.sizey);
-
-  dt_opencl_local_buffer_t slocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 0,
-                                  .xfactor = 1,
-                                  .yoffset = 0,
-                                  .yfactor = 1,
-                                  .cellsize = 4 * sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1u << 16,
-                                  .sizey = 1 };
-
-  err = dt_opencl_local_buffer_opt(devid, gd->kernel_denoiseprofile_reduce_first, &slocopt);
-  if(err != CL_SUCCESS) goto error;
-
-  const int reducesize = MIN(REDUCESIZE, ROUNDUP(bufsize, slocopt.sizex) / slocopt.sizex);
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_m = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * bufsize);
-  dev_r = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * reducesize);
-  sumsum = dt_alloc_align_float((size_t)4 * reducesize);
-  dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-
-  if(!dev_tmp || !dev_r || !dev_m || !sumsum) goto error;
-
-  const float m[] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f }; // 1/16, 4/16, 6/16, 4/16, 1/16
-  float mm[5][5];
-  for(int j = 0; j < 5; j++)
-    for(int i = 0; i < 5; i++) mm[j][i] = m[i] * m[j];
-
-  dev_filter = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 25, mm);
-  if(dev_filter == NULL) goto error;
-
-  for(int k = 0; k < max_scale; k++)
-  {
-    dev_detail[k] = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-    if(dev_detail[k] == NULL) goto error;
-  }
-
-  dt_aligned_pixel_t wb;  // the "unused" fourth element enables vectorization
-  const dt_aligned_pixel_t wb_weights = { 2.0f, 1.0f, 2.0f, 0.0f };
-  compute_wb_factors(wb,d,piece,wb_weights);
-  wb[3] = 0.0f;
-
-  // adaptive p depending on white balance
-  const dt_aligned_pixel_t p = { MAX(d->shadows + 0.1 * logf(scale / wb[0]), 0.0f),
-                                 MAX(d->shadows + 0.1 * logf(scale / wb[1]), 0.0f),
-                                 MAX(d->shadows + 0.1 * logf(scale / wb[2]), 0.0f),
-                                 1.0f};
-
-  // conversion to Y0U0V0 space as defined in Secrets of image denoising cuisine
-  dt_colormatrix_t toY0U0V0_tmp = { { 1.0f/3.0f, 1.0f/3.0f, 1.0f/3.0f },
-                                    { 0.5f,      0.0f,      -0.5f },
-                                    { 0.25f,     -0.5f,     0.25f } };
-
-  // "unused" fourth element enables vectorization:
-  dt_colormatrix_t toRGB_tmp = { { 0.0f, 0.0f, 0.0f },
-                                 { 0.0f, 0.0f, 0.0f },
-                                 { 0.0f, 0.0f, 0.0f } };
-  set_up_conversion_matrices(toY0U0V0_tmp, toRGB_tmp, wb);
-
-  // more strength in Y0U0V0 in order to get a similar smoothing as in other modes
-  // otherwise, result was much less denoised in Y0U0V0 mode.
-  const float compensate_strength = (d->wavelet_color_mode == MODE_RGB) ? 1.0f : 2.5f;
-
-  // update the coeffs with strength and scale
-  float toY0U0V0[9]; //TODO: change OpenCL kernels to use 3x4 matrices
-  float toRGB[9] ;
-  for(size_t k = 0; k < 3; k++)
-    for(size_t c = 0; c < 3; c++)
-    //(we can't use for_each_channel here because it can iterate over four elements)
-    {
-      toRGB[3*k+c] = toRGB_tmp[k][c] * d->strength * compensate_strength * scale;
-      toY0U0V0[3*k+c] = toY0U0V0_tmp[k][c] / (d->strength * compensate_strength * scale);
-    }
-
-  // update the coeffs with strength and scale
-  for_each_channel(i) wb[i] *= d->strength * compensate_strength * scale;
-
-  dt_aligned_pixel_t aa = { d->noise.a * wb[0], d->noise.a * wb[1], d->noise.a * wb[2], 1.0f };
-  dt_aligned_pixel_t bb = { d->noise.b * wb[0], d->noise.b * wb[1], d->noise.b * wb[2], 1.0f };
-
-  const dt_aligned_pixel_t sigma2 = { (bb[0] / aa[0]) * (bb[0] / aa[0]),
-                                      (bb[1] / aa[1]) * (bb[1] / aa[1]),
-                                      (bb[2] / aa[2]) * (bb[2] / aa[2]),
-                                      0.0f };
-
-  const float compensate_p =
-    DT_IOP_DENOISE_PROFILE_P_FULCRUM / powf(DT_IOP_DENOISE_PROFILE_P_FULCRUM, d->shadows);
-  if(d->use_new_vst)
-  {
-    for_each_channel(c)
-    {
-      aa[c] = d->noise.a * compensate_p;
-      bb[c] = d->noise.b;
-    }
-  }
-
-  if(!d->use_new_vst)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_precondition, width, height,
-            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(aa), CLARG(sigma2));
-  }
-  else if(d->wavelet_color_mode == MODE_RGB)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_precondition_v2, width, height,
-            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(aa), CLARG(p), CLARG(bb), CLARG(wb));
-  }
-  else
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_Y0U0V0 = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, toY0U0V0);
-    if(dev_Y0U0V0 == NULL) goto error;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_precondition_Y0U0V0, width, height,
-            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-            CLARG(aa), CLARG(p), CLARG(bb), CLARG(dev_Y0U0V0));
-    dt_opencl_release_mem_object(dev_Y0U0V0);
-  }
-  if(err != CL_SUCCESS) goto error;
-
-  dev_buf1 = dev_out;
-  dev_buf2 = dev_tmp;
-
-  /* decompose image into detail scales and coarse */
-  for(int s = 0; s < max_scale; s++)
-  {
-    const float sigma = 1.0f;
-    const float varf = sqrtf(2.0f + 2.0f * 4.0f * 4.0f + 6.0f * 6.0f) / 16.0f; // about 0.5
-    const float sigma_band = powf(varf, s) * sigma;
-    const float inv_sigma2 = 1.0f / (sigma_band * sigma_band);
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_decompose, width, height,
-            CLARG(dev_buf1), CLARG(dev_buf2),
-            CLARG(dev_detail[s]), CLARG(width), CLARG(height),
-            CLARG(s), CLARG(inv_sigma2), CLARG(dev_filter));
-    if(err != CL_SUCCESS) goto error;
-
-    // swap buffers
-    cl_mem dev_buf3 = dev_buf2;
-    dev_buf2 = dev_buf1;
-    dev_buf1 = dev_buf3;
-  }
-
-  /* now synthesize again */
-  for(int s = max_scale - 1; s >= 0; s--)
-  {
-    // variance stabilizing transform maps sigma to unity.
-    const float sigma = 1.0f;
-    // it is then transformed by wavelet scales via the 5 tap a-trous filter:
-    const float varf = sqrtf(2.0f + 2.0f * 4.0f * 4.0f + 6.0f * 6.0f) / 16.0f; // about 0.5
-    const float sigma_band = powf(varf, s) * sigma;
-
-    // determine thrs as bayesshrink
-    dt_aligned_pixel_t sum_y2 = { 0.0f };
-
-    size_t lsizes[2];
-    size_t llocal[2];
-
-    lsizes[0] = bwidth;
-    lsizes[1] = bheight;
-    llocal[0] = flocopt.sizex;
-    llocal[1] = flocopt.sizey;
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_reduce_first, lsizes, llocal,
-                              CLARG((dev_detail[s])),
-                              CLARG(width), CLARG(height),
-                              CLARG(dev_m),
-                              CLLOCAL(sizeof(float) * 4 * flocopt.sizex * flocopt.sizey));
-    if(err != CL_SUCCESS) goto error;
-
-
-    lsizes[0] = (size_t)reducesize * slocopt.sizex;
-    lsizes[1] = 1;
-    llocal[0] = slocopt.sizex;
-    llocal[1] = 1;
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_denoiseprofile_reduce_second, lsizes, llocal,
-                              CLARG(dev_m), CLARG(dev_r),
-                              CLARG(bufsize), CLLOCAL(sizeof(float) * 4 * slocopt.sizex));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_read_buffer_from_device(devid, (void *)sumsum, dev_r, 0,
-                                            sizeof(float) * 4 * reducesize, TRUE);
-    if(err != CL_SUCCESS) goto error;
-
-    for(int k = 0; k < reducesize; k++)
-    {
-      for_each_channel(c)
-      {
-        sum_y2[c] += sumsum[4 * k + c];
-      }
-    }
-
-    const float sb2 = sigma_band * sigma_band;
-    const dt_aligned_pixel_t var_y = { sum_y2[0] / (npixels - 1.0f),
-                                       sum_y2[1] / (npixels - 1.0f),
-                                       sum_y2[2] / (npixels - 1.0f),
-                                       0.0f };
-
-    const dt_aligned_pixel_t std_x = { sqrtf(MAX(1e-6f, var_y[0] - sb2)),
-                                       sqrtf(MAX(1e-6f, var_y[1] - sb2)),
-                                       sqrtf(MAX(1e-6f, var_y[2] - sb2)),
-                                       1.0f };
-    // add 8.0 here because it seemed a little weak
-    dt_aligned_pixel_t adjt = { 8.0f, 8.0f, 8.0f, 0.0f };
-
-    const int offset_scale = DT_IOP_DENOISE_PROFILE_BANDS - max_scale;
-    const int band_index = DT_IOP_DENOISE_PROFILE_BANDS - (s + offset_scale + 1);
-
-    if(d->wavelet_color_mode == MODE_RGB)
-    {
-      // current scale number is s+offset_scale
-      // for instance, largest s is DT_IOP_DENOISE_PROFILE_BANDS
-      // max_scale only indicates the number of scales to process at THIS
-      // zoom level, it does NOT corresponds to the the maximum number of scales.
-      // in other words, max_s is the maximum number of VISIBLE scales.
-      // That is why we have this "s+offset_scale"
-      float band_force_exp_2 = d->force[DT_DENOISE_PROFILE_ALL][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      for_each_channel(ch)
-      {
-        adjt[ch] *= band_force_exp_2;
-      }
-      band_force_exp_2 = d->force[DT_DENOISE_PROFILE_R][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      adjt[0] *= band_force_exp_2;
-      band_force_exp_2 = d->force[DT_DENOISE_PROFILE_G][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      adjt[1] *= band_force_exp_2;
-      band_force_exp_2 = d->force[DT_DENOISE_PROFILE_B][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      adjt[2] *= band_force_exp_2;
-    }
-    else
-    {
-      float band_force_exp_2 = d->force[DT_DENOISE_PROFILE_Y0][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      adjt[0] *= band_force_exp_2;
-      band_force_exp_2 = d->force[DT_DENOISE_PROFILE_U0V0][band_index];
-      band_force_exp_2 *= band_force_exp_2;
-      band_force_exp_2 *= 4;
-      adjt[1] *= band_force_exp_2;
-      adjt[2] *= band_force_exp_2;
-    }
-
-    const dt_aligned_pixel_t thrs = { adjt[0] * sb2 / std_x[0],
-                                      adjt[1] * sb2 / std_x[1],
-                                      adjt[2] * sb2 / std_x[2],
-                                      0.0f };
-    // dt_print(DT_DEBUG_ALWAYS, "scale %d thrs %f %f %f", s, thrs[0], thrs[1], thrs[2]);
-
-    const dt_aligned_pixel_t boost = { 1.0f, 1.0f, 1.0f, 1.0f };
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_synthesize, width, height,
-                              CLARG(dev_buf1), CLARG(dev_detail[s]),
-                              CLARG(dev_buf2), CLARG(width), CLARG(height),
-                              CLARG(thrs), CLARG(boost));
-    if(err != CL_SUCCESS) goto error;
-
-    // swap buffers
-    cl_mem dev_buf3 = dev_buf2;
-    dev_buf2 = dev_buf1;
-    dev_buf1 = dev_buf3;
-  }
-
-  // copy output of last run of synthesize kernel to dev_tmp (if not
-  // already there) note: we need to take swap of buffers into
-  // account, so current output lies in dev_buf1
-  if(dev_buf1 != dev_tmp)
-  {
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_buf1, dev_tmp, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  if(!d->use_new_vst)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_backtransform, width, height,
-            CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(aa), CLARG(sigma2));
-  }
-  else if(d->wavelet_color_mode == MODE_RGB)
-  {
-    const float bias = d->bias - 0.5 * logf(scale);
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_backtransform_v2, width, height,
-                              CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height),
-                              CLARG(aa), CLARG(p), CLARG(bb), CLARG(bias), CLARG(wb));
-  }
-  else
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_RGB = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, toRGB);
-    if(dev_RGB == NULL) goto error;
-
-    const float bias = d->bias - 0.5 * logf(scale);
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_denoiseprofile_backtransform_Y0U0V0, width, height,
-                              CLARG(dev_tmp),
-                              CLARG(dev_out), CLARG(width), CLARG(height),
-                              CLARG(aa), CLARG(p), CLARG(bb), CLARG(bias), CLARG(wb),
-                              CLARG(dev_RGB));
-  }
-  if(err == CL_SUCCESS)
-    dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
-
-error:
-  dt_opencl_release_mem_object(dev_RGB);
-  dt_opencl_release_mem_object(dev_r);
-  dt_opencl_release_mem_object(dev_m);
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_filter);
-  for(int k = 0; k < max_scale; k++)
-    dt_opencl_release_mem_object(dev_detail[k]);
-  free(dev_detail);
-  dt_free_align(sumsum);
-  return err;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
   const dt_iop_denoiseprofile_data_t *const d = piece->data;
-
+  *roi_in = *roi_out;
   if(d->mode == MODE_NLMEANS || d->mode == MODE_NLMEANS_AUTO)
   {
-    return process_nlmeans_cl(self, piece, dev_in, dev_out, roi_in, roi_out);
-  }
-  else if(d->mode == MODE_WAVELETS || d->mode == MODE_WAVELETS_AUTO)
-  {
-    return process_wavelets_cl(self, piece, dev_in, dev_out, roi_in, roi_out);
-  }
-  else
-  {
-    if(piece->plan.readout) return DT_OPENCL_PROCESS_CL;
-    const size_t region[2] = { roi_out->width, roi_out->height };
-    return dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN,
-                                        region);
+    const dt_nlmeans_param_t params = _nlmeans_params(piece, _nlmeans_scale(piece, roi_out->scale));
+    *roi_in = dt_iop_window_input(piece, roi_out, nlmeans_border(&params));
   }
 }
-#endif // HAVE_OPENCL
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
+  if(d->mode == MODE_VARIANCE)
+    tiling->factor += piece->plan.readout ? 1.f : 0.f;
+  else
+    tiling->factor += (_wavelets(d) ? 2.f : 1.f)
+                      + ((float)roi_out->width * roi_out->height) / ((float)roi_in->width * roi_in->height);
+  tiling->factor_cl = tiling->factor;
+}
+
+typedef struct dt_denoiseprofile_transform_t
+{
+  dt_colormatrix_t forward, inverse;
+  dt_aligned_pixel_t white, power, gain, bias;
+  float offset;
+  gboolean legacy;
+} dt_denoiseprofile_transform_t;
+
+static void _transform(const dt_dev_pixelpipe_iop_t *piece, const float scale,
+                       dt_denoiseprofile_transform_t *t)
 {
   const dt_iop_denoiseprofile_data_t *const d = piece->data;
+  const gboolean wavelets = _wavelets(d);
+  const gboolean yuv = wavelets && d->wavelet_color_mode == MODE_Y0U0V0;
+  const float strength = d->strength * scale * (yuv ? 2.5f : 1.f);
+  const dt_aligned_pixel_t weights = { wavelets ? 2.f : 1.f, 1.f, wavelets ? 2.f : 1.f };
+  dt_aligned_pixel_t wb;
+  compute_wb_factors(wb, d, piece, weights);
 
-  if(d->mode == MODE_NLMEANS
-     || d->mode == MODE_NLMEANS_AUTO)
-    process_nlmeans(self, piece, ivoid, ovoid, roi_in, roi_out);
-  else if(d->mode == MODE_WAVELETS
-          || d->mode == MODE_WAVELETS_AUTO)
-    process_wavelets(self, piece, ivoid, ovoid, roi_in, roi_out,
-                     eaw_dn_decompose, eaw_synthesize);
+  *t = (dt_denoiseprofile_transform_t){
+    .forward = { { 1 }, { 0, 1 }, { 0, 0, 1 } },
+    .inverse = { { 1 }, { 0, 1 }, { 0, 0, 1 } },
+    .legacy = !d->use_new_vst && d->mode != MODE_VARIANCE
+  };
+  if(t->legacy)
+  {
+    t->offset = sqf(d->noise.b / d->noise.a) + 3.f / 8.f;
+    for_three_channels(c)
+    {
+      t->white[c] = d->noise.a * wb[c] * strength;
+      t->power[c] = .5f;
+      t->gain[c] = 2.f;
+    }
+    return;
+  }
+
+  // for Var(X) = a (E[X] + b)^p the stabilizing derivative is 1 / sqrt(Var(X))
+  const float fulcrum = DT_IOP_DENOISE_PROFILE_P_FULCRUM;
+  const float a = d->noise.a * (fulcrum / powf(fulcrum, d->shadows));
+  const float bias = d->bias - .5f * logf(scale);
+  t->offset = d->noise.b;
+  for_three_channels(c)
+  {
+    const float p = fmaxf(d->shadows + .1f * logf(scale / wb[c]), 0.f);
+    t->power[c] = 1.f - .5f * p;
+    t->gain[c] = 1.f / (sqrtf(a) * t->power[c]);
+    t->white[c] = yuv ? 1.f : wb[c] * strength;
+    t->bias[c] = yuv ? bias * wb[c] * strength : bias;
+  }
+
+  if(yuv)
+  {
+    dt_colormatrix_t forward = { { 0 }, { .5f, 0.f, -.5f }, { .25f, -.5f, .25f } };
+    dt_colormatrix_t inverse = { { 0 } };
+    set_up_conversion_matrices(forward, inverse, wb);
+    for(int i = 0; i < 3; i++)
+      for(int j = 0; j < 3; j++)
+      {
+        t->forward[i][j] = forward[j][i] / strength;
+        t->inverse[i][j] = inverse[j][i] * strength;
+      }
+  }
+}
+
+static int _precondition(const dt_halide_call_t *call, const dt_denoiseprofile_transform_t *t,
+                         halide_buffer_t *output)
+{
+  return call->backend->denoiseprofile_vst(call->input, t->white[0], t->white[1], t->white[2],
+                                           t->power[0], t->power[1], t->power[2],
+                                           t->gain[0], t->gain[1], t->gain[2],
+                                           t->offset, DT_HALIDE_MATRIX(t->forward), output);
+}
+
+static int _measure_variance(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  dt_denoiseprofile_transform_t t;
+  _transform(piece, 1.f, &t);
+  dt_halide_buffer_t *const signal = dt_halide_alloc(call->backend, &piece->processed_roi_in);
+  if(!signal) return halide_error_code_out_of_memory;
+
+  float rgb[3];
+  halide_dimension_t dim = { 0, 3, 1, 0 };
+  halide_buffer_t variance = { .host = (uint8_t *)rgb, .type = { .code = halide_type_float, .bits = 32 },
+                               .dimensions = 1, .dim = &dim };
+  int err = _precondition(call, &t, &signal->buffer);
+  if(!err) err = call->backend->denoiseprofile_variance(&signal->buffer, &variance);
+  if(!err) err = halide_copy_to_host(NULL, &variance);
+  if(!err) dt_dev_pixelpipe_record_result(piece, rgb, sizeof(rgb));
+  halide_device_free(NULL, &variance);
+  dt_halide_free(signal);
+  return err;
+}
+
+static int _scales(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  // limit the largest filter to 20% of the input dimension
+  const float dimension = MAX(piece->buf_in.width, piece->buf_in.height) * piece->iscale;
+  const float support = fminf(2 * (1 << DT_IOP_DENOISE_PROFILE_BANDS) + 1, dimension * .2f);
+  if(support <= 3.f) return 0;
+  const float limit = dt_log2f((support - 1.f) * .5f);
+  int count = 0;
+  for(; count < DT_IOP_DENOISE_PROFILE_BANDS; count++)
+  {
+    const float size = (2 * (2 << count) + 1) / scale;
+    if(dt_log2f((size - 1.f) * .5f) - .5f > limit) break;
+  }
+  return count;
+}
+
+static int _process_wavelets(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                             const dt_iop_roi_t *roi, const int scales,
+                             halide_buffer_t *signal, halide_buffer_t *filtered)
+{
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
+  dt_halide_buffer_t *const temporary = dt_halide_alloc(call->backend, roi);
+  if(!temporary) return halide_error_code_out_of_memory;
+  halide_buffer_t *const low[] = { signal, &temporary->buffer };
+  // work backward from the final destination so the inverse transform has a separate input
+  halide_buffer_t *const images[] = { call->output, filtered };
+  halide_buffer_t *current = signal;
+  int err = 0;
+  for(int s = 0; s < scales; s++)
+  {
+    if(dt_dev_piece_shutdown(piece, TRUE))
+    {
+      err = halide_error_code_generic_error;
+      break;
+    }
+
+    const int band = scales - 1 - s;
+    const gboolean rgb = d->wavelet_color_mode == MODE_RGB;
+    const float all = rgb ? 4.f * sqf(d->force[DT_DENOISE_PROFILE_ALL][band]) : 1.f;
+    float force[3];
+    for(int c = 0; c < 3; c++)
+    {
+      const int channel = rgb ? DT_DENOISE_PROFILE_R + c
+                        : c == 0 ? DT_DENOISE_PROFILE_Y0 : DT_DENOISE_PROFILE_U0V0;
+      force[c] = 8.f * all * 4.f * sqf(d->force[channel][band]);
+    }
+
+    // the spline transforms unit variance by the squared norm of its taps
+    const float variance = powf(70.f / 256.f, s);
+    halide_buffer_t *const next = images[(scales - s) % 2];
+    err = call->backend->denoiseprofile_wavelet(low[s % 2], current, 1 << s, variance,
+                                               force[0], force[1], force[2], low[(s + 1) % 2], next);
+    if(err) break;
+    current = next;
+  }
+  dt_halide_free(temporary);
+  return err;
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_denoiseprofile_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  if(d->mode == MODE_VARIANCE) return backend->copy_window(call->input, 0, 0, call->output);
+
+  const halide_dimension_t *const in = call->input->dim;
+  const halide_dimension_t *const out = call->output->dim;
+  const float zoom = piece->processed_roi_in.scale;
+  const dt_iop_roi_t input = { in[0].min, in[1].min, in[0].extent, in[1].extent, zoom };
+  const dt_iop_roi_t output = { out[0].min, out[1].min, out[0].extent, out[1].extent, zoom };
+  const gboolean wavelets = _wavelets(d);
+  const float scale = wavelets ? fminf(zoom / piece->iscale, 1.f) : _nlmeans_scale(piece, zoom);
+  const int scales = wavelets ? _scales(piece, scale) : 0;
+  if(wavelets && (!scales || MIN(input.width, input.height) < (1 << scales)))
+    return backend->copy_window(call->input, 0, 0, call->output);
+
+  dt_denoiseprofile_transform_t t;
+  _transform(piece, scale, &t);
+  dt_halide_buffer_t *const signal = dt_halide_alloc(backend, &input);
+  dt_halide_buffer_t *const filtered = dt_halide_alloc(backend, &output);
+  int err = halide_error_code_out_of_memory;
+  if(!signal || !filtered) goto cleanup;
+  err = _precondition(call, &t, &signal->buffer);
+  if(err) goto cleanup;
+  if(wavelets)
+    err = _process_wavelets(piece, call, &input, scales, &signal->buffer, &filtered->buffer);
   else
   {
-    if(piece->plan.readout) _measure_variance(piece, ivoid, ovoid, roi_in);
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, 4);
+    const dt_nlmeans_param_t params = _nlmeans_params(piece, scale);
+    const dt_halide_call_t denoise = { backend, &signal->buffer, &filtered->buffer };
+    err = dt_nlmeans_halide(&denoise, &params);
   }
+  if(!err)
+    err = backend->denoiseprofile_inverse(&filtered->buffer, t.white[0], t.white[1], t.white[2],
+                                          t.power[0], t.power[1], t.power[2], t.gain[0], t.gain[1], t.gain[2],
+                                          t.offset, DT_HALIDE_MATRIX(t.inverse), t.bias[0], t.bias[1], t.bias[2],
+                                          t.legacy, call->output);
+cleanup:
+  dt_halide_free(signal);
+  dt_halide_free(filtered);
+  return err;
 }
 
 static inline unsigned infer_radius_from_profile(const float a)
@@ -2679,67 +1349,6 @@ void reload_defaults(dt_iop_module_t *self)
     g_list_free_full(profiles, dt_noiseprofile_free);
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 11; // denoiseprofile.cl, from programs.conf
-  dt_iop_denoiseprofile_global_data_t *gd = malloc(sizeof(dt_iop_denoiseprofile_global_data_t));
-
-  self->data = gd;
-  gd->kernel_denoiseprofile_precondition =
-    dt_opencl_create_kernel(program, "denoiseprofile_precondition");
-  gd->kernel_denoiseprofile_precondition_v2 =
-    dt_opencl_create_kernel(program, "denoiseprofile_precondition_v2");
-  gd->kernel_denoiseprofile_precondition_Y0U0V0 =
-    dt_opencl_create_kernel(program, "denoiseprofile_precondition_Y0U0V0");
-  gd->kernel_denoiseprofile_dist =
-    dt_opencl_create_kernel(program, "denoiseprofile_dist");
-  gd->kernel_denoiseprofile_horiz =
-    dt_opencl_create_kernel(program, "denoiseprofile_horiz");
-  gd->kernel_denoiseprofile_vert =
-    dt_opencl_create_kernel(program, "denoiseprofile_vert");
-  gd->kernel_denoiseprofile_accu =
-    dt_opencl_create_kernel(program, "denoiseprofile_accu");
-  gd->kernel_denoiseprofile_finish =
-    dt_opencl_create_kernel(program, "denoiseprofile_finish");
-  gd->kernel_denoiseprofile_finish_v2 =
-    dt_opencl_create_kernel(program, "denoiseprofile_finish_v2");
-  gd->kernel_denoiseprofile_backtransform =
-    dt_opencl_create_kernel(program, "denoiseprofile_backtransform");
-  gd->kernel_denoiseprofile_backtransform_v2 =
-    dt_opencl_create_kernel(program, "denoiseprofile_backtransform_v2");
-  gd->kernel_denoiseprofile_backtransform_Y0U0V0 =
-    dt_opencl_create_kernel(program, "denoiseprofile_backtransform_Y0U0V0");
-  gd->kernel_denoiseprofile_decompose =
-    dt_opencl_create_kernel(program, "denoiseprofile_decompose");
-  gd->kernel_denoiseprofile_synthesize =
-    dt_opencl_create_kernel(program, "denoiseprofile_synthesize");
-  gd->kernel_denoiseprofile_reduce_first =
-    dt_opencl_create_kernel(program, "denoiseprofile_reduce_first");
-  gd->kernel_denoiseprofile_reduce_second =
-    dt_opencl_create_kernel(program, "denoiseprofile_reduce_second");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_denoiseprofile_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_precondition);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_precondition_v2);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_dist);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_horiz);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_vert);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_accu);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_finish);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_finish_v2);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_backtransform);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_backtransform_v2);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_decompose);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_synthesize);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_reduce_first);
-  dt_opencl_free_kernel(gd->kernel_denoiseprofile_reduce_second);
-  free(self->data);
-  self->data = NULL;
-}
-
 static dt_noiseprofile_t _get_auto_profile(const dt_image_t *img,
                                            GList *profiles,
                                            char *name,
@@ -2861,6 +1470,9 @@ void commit_params(dt_iop_module_t *self,
   d->overshooting = p->overshooting;
   d->mode = p->mode;
   piece->readout_source = d->mode == MODE_VARIANCE ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
+  piece->record_readout = d->mode == MODE_VARIANCE ? _measure_variance : NULL;
+  piece->region = _wavelets(d) ? DT_DEV_REGION_WHOLE
+                : d->mode == MODE_VARIANCE ? DT_DEV_REGION_POINTWISE : DT_DEV_REGION_WINDOW;
   d->wavelet_color_mode = p->wavelet_color_mode;
 
   const gboolean automatic = p->a[0] == -1.f;

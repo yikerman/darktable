@@ -267,7 +267,7 @@ static void _denoise_modes(void **state)
   {
     const float luminance = .4f + .008f * ((i * 13) % 7);
     for_three_channels(c) pixels[4*i+c] = luminance;
-    pixels[4*i+3] = 1.f;
+    pixels[4*i+3] = .125f * (i % 7);
   }
 
   // both denoising modes must alter the input, only variance passes it through
@@ -283,6 +283,19 @@ static void _denoise_modes(void **state)
     assert_true(difference > 1.f);
     if(mode == 0) memcpy(reference, result, sizeof(reference));
     else assert_memory_not_equal(reference, result, sizeof(reference));
+
+    // a single pixel needs the full wavelet statistics or the complete patch neighborhood
+    const int x = 37, y = 23;
+    float sample[4];
+    memcpy(sample, result + 4 * (y * W + x), sizeof(sample));
+    const float *const point = _render(pipe, x, y, 1, 1);
+    for_three_channels(c) assert_float_equal(point[c], sample[c], 1e-5f);
+    assert_float_equal(point[3], pixels[4 * (y * W + x) + 3], 0.f);
+    if(mode == 1)
+    {
+      assert_int_equal(piece->processed_roi_in.width, W);
+      assert_int_equal(piece->processed_roi_in.height, H);
+    }
   }
 }
 
@@ -325,6 +338,21 @@ static void _variance(void **state)
   assert_float_equal(variance[1], 0.f, 1e-5f);
   assert_float_equal(variance[2], 26.f / 3.f, 1e-5f);
   assert_memory_equal(frame, patch, sizeof(patch));
+
+  const float *const point = _full_frame(pipe, 1, 1, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(module, variance, sizeof(variance)));
+  for_three_channels(c) assert_float_equal(variance[c], 0.f, 0.f);
+  assert_memory_equal(point, patch, 4 * sizeof(float));
+
+  // translating every sample leaves the variance unchanged
+  for(int i = 0; i < 4; i++)
+    for_three_channels(c) pixels[4*i+c] = 10000.f + .125f * patch[4*i+c];
+  dt_dev_pixelpipe_cache_request(pipe, 0);
+  _full_frame(pipe, 2, 2, 1.f);
+  assert_true(dt_dev_pixelpipe_read_result(module, variance, sizeof(variance)));
+  assert_float_equal(variance[0], 5.f / 192.f, 1e-6f);
+  assert_float_equal(variance[1], 0.f, 1e-6f);
+  assert_float_equal(variance[2], 26.f / 192.f, 1e-6f);
 }
 
 static void _hot_pixels(void **state)

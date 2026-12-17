@@ -83,6 +83,7 @@ dt_halide_kernels(dng_gain_map.cc dng_gain_map)
 dt_halide_kernels(rawprepare.cc rawprepare_u16 rawprepare_float rawprepare_linear rawprepare_gain)
 dt_halide_kernels(demosaic.cc demosaic_rcd)
 dt_halide_kernels(nlmeans.cc nlmeans)
+dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet denoiseprofile_variance)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
