@@ -146,6 +146,7 @@ typedef struct dt_iop_colorbalancergb_data_t
   float hue_angle;
   float shadows_weight, highlights_weight, midtones_weight, mask_grey_fulcrum;
   float white_fulcrum, grey_fulcrum;
+  dt_halide_buffer_t *gamut;
   float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
   dt_colormatrix_t from_pipe, to_pipe;
   dt_iop_colorbalancrgb_saturation_t saturation_formula;
@@ -571,12 +572,11 @@ static inline void opacity_masks(const float x,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorbalancergb_data_t *const d = piece->data;
-  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
   const __typeof__(call->backend->colorbalancergb_jz) kernel =
     d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
       ? call->backend->colorbalancergb_jz : call->backend->colorbalancergb_ucs;
-  const int err = kernel(
-    call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), DT_HALIDE_MATRIX(d->to_pipe),
+  return kernel(
+    call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), DT_HALIDE_MATRIX(d->to_pipe),
     d->global[0], d->global[1], d->global[2],
     d->shadows[0], d->shadows[1], d->shadows[2],
     d->midtones[0], d->midtones[1], d->midtones[2],
@@ -592,8 +592,6 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     piece->processed_roi_out.x, piece->processed_roi_out.y,
     d->checker.color_1[0], d->checker.color_1[1], d->checker.color_1[2],
     d->checker.color_2[0], d->checker.color_2[1], d->checker.color_2[2], call->output);
-  dt_halide_free(gamut);
-  return err;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -601,6 +599,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 {
   piece->region = DT_DEV_REGION_POINTWISE;
   dt_iop_colorbalancergb_data_t *d = piece->data;
+  d->gamut = dt_iop_bind_table(piece, d->gamut_LUT, LUT_ELEM);
   const dt_iop_colorbalancergb_params_t *p = (dt_iop_colorbalancergb_params_t *)p1;
 
   d->vibrance = p->vibrance;
@@ -718,7 +717,8 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
 
   const dt_gamut_builder_t build = d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
     ? _build_jzazbz : dt_UCS_22_build_gamut_LUT;
-  dt_gamut_resolve(&piece->analysis_hash, profile, build, d->gamut_LUT);
+  if(dt_gamut_resolve(&piece->analysis_hash, profile, build, d->gamut_LUT))
+    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
 
   piece->resolved = &d->checker;
   piece->resolved_size = piece->plan.display ? sizeof(d->checker) : 0;

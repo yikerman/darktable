@@ -503,9 +503,8 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
 {
   dt_iop_colorequal_data_t *const d = piece->data;
   const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
-  const dt_hash_t previous = piece->analysis_hash;
-  dt_gamut_resolve(&piece->analysis_hash, profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
-  if(previous != piece->analysis_hash) d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
+  if(dt_gamut_resolve(&piece->analysis_hash, profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT))
+    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
   dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }

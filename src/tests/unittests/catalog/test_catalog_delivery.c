@@ -270,7 +270,7 @@ static void _gamut_profile(void **state)
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     memcpy(reference, pipe->backbuf, sizeof(reference));
-    if(dt_halide_on_device(pipe->halide) && (m == equalizer || m == curve))
+    if(dt_halide_on_device(pipe->halide))
     {
       // the unfiltered equalizer does not consume the filter weights
       int resident = 0;
