@@ -95,6 +95,7 @@ static int _setup(void **state)
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
   exposure->expanded = TRUE;
+  exposure->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dev.iop = g_list_append(NULL, exposure);
   dt_iop_module_t *const display = calloc(1, sizeof(*display));
   assert_false(dt_iop_load_module_by_so(display, dt_iop_get_module_so("gamma"), &dev));
@@ -136,7 +137,7 @@ static int _teardown(void **state)
 static void _render(dt_dev_pixelpipe_t *pipe, const gboolean cancel)
 {
   interrupt = cancel;
-  dt_dev_pixelpipe_capture_observations(&dev);
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -433,6 +434,46 @@ static void _input_plane(void **state)
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 }
 
+static void _panel_demand(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_data_alloc(&pd, exposure);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  exposure->expanded = FALSE;
+  _attempt(pipe, .375f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const dt_hash_t key = pipe->backbuf_hash;
+  assert_null(pd.buf);
+  assert_null(piece->readout);
+  assert_null(exposure->histogram);
+
+  // opening the panel adds consumers without changing the photograph
+  exposure->expanded = TRUE;
+  _render(pipe, FALSE);
+  assert_null(pd.buf);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(pipe->backbuf_hash, key);
+  assert_non_null(pd.buf);
+  assert_float_equal(pd.buf[0], .375f, 1e-6f);
+  assert_non_null(exposure->histogram);
+
+  exposure->expanded = FALSE;
+  _attempt(pipe, .625f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_null(pd.buf);
+  assert_null(exposure->histogram);
+  dev.gui_module = exposure;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_non_null(pd.buf);
+  assert_float_equal(pd.buf[0], .625f, 1e-6f);
+  dev.gui_module = NULL;
+  exposure->expanded = TRUE;
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  dt_preview_data_free(&pd);
+}
+
 static int _fail_process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   return halide_error_code_generic_error;
@@ -450,7 +491,7 @@ static void _failed_analysis(void **state)
 
   dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
   producer->process_halide = _fail_process;
-  dt_dev_pixelpipe_capture_observations(&dev);
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -564,7 +605,7 @@ static void _without_gamma(void **state)
   for(int enabled = 1; enabled >= 0; enabled--)
   {
     gamma->enabled = enabled;
-    dt_dev_pixelpipe_capture_observations(&dev);
+    dt_dev_pixelpipe_capture_observations(&dev, pipe);
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
     assert_false(dt_dev_pixelpipe_process_no_gamma(pipe, &dev, 0, 0, 8, 8, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -666,7 +707,11 @@ static void _restriction(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_int_equal(publications, before);
 
-  _attempt(pipe, .25f, FALSE);
+  const int processed = runs;
+  const uint64_t hits = pipe->cache.hits;
+  _render(pipe, FALSE);
+  assert_true(pipe->cache.hits > hits);
+  assert_int_equal(runs, processed);
   assert_int_equal(pipe->backbuf_hash, hash);
   assert_int_equal(measured.crop_x, 2);
   lib.proxy.colorpicker.restrict_histogram = FALSE;
@@ -911,6 +956,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
     cmocka_unit_test(_input_plane),
+    cmocka_unit_test(_panel_demand),
     cmocka_unit_test(_adjustment),
     cmocka_unit_test(_selection),
     cmocka_unit_test(_measurements),

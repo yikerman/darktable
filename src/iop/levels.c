@@ -355,6 +355,7 @@ void init(dt_iop_module_t *self)
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_levels_gui_data_t *g = IOP_GUI_ALLOC(levels);
 
   g->modes = NULL;

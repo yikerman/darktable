@@ -423,9 +423,10 @@ The noise of a screen that nobody touches gives the hysteresis.
 
 ## Frames
 
-Gamma writes float RGBA in the screen pipe. If a device proof is active
-the final host stage transforms the composed image through the device
-before publishing the frame. Mask and channel views retain their own UI
+Gamma writes float RGBA in the screen pipe. The host applies a device
+proof to the frame's own copy before publication. A new scope or picker
+selection can reuse the original delivery pixels, including when the
+picker needs native inks. Mask and channel views retain their own UI
 colors. The pipe publishes `pipe->frame` under `backbuf_mutex`.
 Take a reference with `dt_dev_pixelpipe_frame()`.
 

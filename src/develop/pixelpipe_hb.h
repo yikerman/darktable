@@ -115,6 +115,7 @@ typedef enum dt_dev_readout_source_t
   DT_DEV_READOUT_NONE,
   DT_DEV_READOUT_PREVIEW_INPUT,
   DT_DEV_READOUT_PREVIEW,
+  DT_DEV_READOUT_FULL_PANEL,
   DT_DEV_READOUT_FULL,
   DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
 } dt_dev_readout_source_t;
@@ -385,7 +386,7 @@ gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *data, size_t size);
 gboolean dt_dev_pixelpipe_read_result(const struct dt_iop_module_t *module, void *data, size_t size);
 
-void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
+void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
 
 void dt_dev_pixelpipe_capture_view(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);

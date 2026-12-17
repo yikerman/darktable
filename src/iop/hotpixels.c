@@ -185,7 +185,7 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
   piece->resolve = _resolve;
   piece->resolved = d;
   piece->resolved_size = sizeof(*d);
-  piece->readout_source = DT_DEV_READOUT_FULL;
+  piece->readout_source = DT_DEV_READOUT_FULL_PANEL;
   piece->record_readout = _record_count;
 }
 
@@ -219,6 +219,7 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_FULL;
   dt_iop_hotpixels_gui_data_t *g = IOP_GUI_ALLOC(hotpixels);
 
   GtkWidget *box_raw = self->widget = dt_gui_vbox();

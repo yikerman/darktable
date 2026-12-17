@@ -97,14 +97,18 @@ dt_frame_t *dt_frame_new(const float *pixels,
   const int width = geometry->width, height = geometry->height;
   if(!pixels || width <= 0 || height <= 0) return NULL;
 
-  dt_frame_t *f = g_malloc0(sizeof(dt_frame_t));
-  if(!(f->pixels = dt_alloc_align_float((size_t)4 * width * height)))
-  {
-    g_free(f);
-    return NULL;
-  }
-  memcpy(f->pixels, pixels, sizeof(float) * 4 * width * height);
+  float *const copy = dt_alloc_align_float((size_t)4 * width * height);
+  if(!copy) return NULL;
+  memcpy(copy, pixels, sizeof(float) * 4 * width * height);
+  return dt_frame_take(copy, geometry, encoding, made_for, proof);
+}
 
+dt_frame_t *dt_frame_take(float *pixels, const dt_frame_geometry_t *geometry,
+                          const dt_color_encoding_t *encoding, const uint32_t made_for,
+                          const dt_frame_proof_t *proof)
+{
+  dt_frame_t *const f = g_malloc0(sizeof(dt_frame_t));
+  f->pixels = pixels;
   static dt_atomic_int id;
   f->id = (uint32_t)dt_atomic_add_int(&id, 1) + 1;
   dt_atomic_set_int(&f->refs, 1);

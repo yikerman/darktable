@@ -94,11 +94,11 @@ propagates the maximum from the upstream descriptor. Tiling and device
 retry therefore cannot multiply the maximum repeatedly.
 
 The global picker and scopes share the preview's proofed pixels, view
-encoding and scope profile. Their input stays borrowed through the device
-event check. Mask display can require a separate measurement image. A
-device proof can also supply native ink values. The attempt owns both
-temporary buffers through publication or discard. An interrupted attempt
-must release them without updating these readouts.
+encoding and scope profile. The final readback supplies the delivery
+image. Proofing operates on the frame's private copy, so a later picker
+can request native inks from the same delivery without another readback.
+Mask display can require a separate clean measurement image. The
+attempt owns these extra results through publication or discard.
 
 White balance resolves one set of coefficients per pipe. Color calibration
 [chooses the first unmasked adaptation](iop/wb_and_colorcalibration/README.md#which-instance-performs-chromatic-adaptation)
@@ -281,6 +281,11 @@ be skipped. Without a missing result the search starts at the end of
 the chain. Every hit supplies pixels and their descriptor for the
 exact requested region. An empty cache executes the same sequence
 from the source.
+
+GTK captures which panels need a readout or histogram, alongside the
+picker and one-shot queries. Opening a panel can require a new result
+without changing any image key. Automatic processing and first-open
+decisions keep their own requirements when a panel closes.
 
 Each piece owns its histogram. Its key covers the input prefix, region,
 input and histogram color spaces, bin count and middle gray compensation.

@@ -382,7 +382,8 @@ when it is available and whether the operation has to run.
 | Known when planning | Assign an owned `GBytes` to `piece->plan.info` in `resolve()` for the intended pipe | Deflicker correction, wavelet scales, film simulation status |
 | Preview input | Set `piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT` | Perspective correction |
 | Preview plane or histogram | Set `DT_DEV_READOUT_PREVIEW` and transfer an aligned float buffer with `dt_preview_data_record()` | Tone equalizer luminance, zone pairs |
-| Full view measurement | Set `DT_DEV_READOUT_FULL` and copy the value with `dt_dev_pixelpipe_record_result()` | Hot pixel count |
+| Full view panel | Set `DT_DEV_READOUT_FULL_PANEL` and copy the value with `dt_dev_pixelpipe_record_result()` | Hot pixel count |
+| Full view measurement | Set `DT_DEV_READOUT_FULL` for a result needed independently of the panel | Automatic capture sharpening radius |
 | Measurement requiring the normal image | Set `DT_DEV_READOUT_FULL_IMAGE` and record as above | First-open clipping decision |
 
 For computed readouts, check `piece->plan.readout` on both backends.
@@ -390,6 +391,9 @@ A transferred buffer is immutable. A missing result on a cache hit
 requires execution from its producer. A planning result survives a
 retry without executing the kernel again.
 
+GTK requests panel measurements on focus or when the panel is mapped.
+Set `self->readout_pipe` in `gui_init()` for a full view panel or a
+preview histogram. The preview data service sets it for its consumers.
 Register a [preview consumer](../src/develop/preview_data.h) with
 `dt_preview_data_alloc()` in `gui_init()` and release it with
 `dt_preview_data_free()` in `gui_cleanup()`. Its optional `changed`

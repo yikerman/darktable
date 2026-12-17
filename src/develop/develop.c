@@ -492,6 +492,7 @@ void dt_dev_process_image(dt_develop_t *dev)
 {
   if(!dev->gui_attached) return;
   dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
+  dt_dev_pixelpipe_capture_observations(dev, dev->full.pipe);
   if(dt_pipe_processing(dev->full.pipe))
   {
     if(_inside_pipe_ui_frame(dev->full.pipe))
@@ -508,7 +509,7 @@ void dt_dev_process_preview(dt_develop_t *dev)
 {
   if(!dev->gui_attached || dev->full.interaction) return;
   dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
-  dt_dev_pixelpipe_capture_observations(dev);
+  dt_dev_pixelpipe_capture_observations(dev, dev->preview_pipe);
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
   if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview] job queue exceeded!");
 }

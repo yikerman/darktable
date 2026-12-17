@@ -330,6 +330,7 @@ static const float *_full_frame(dt_dev_pixelpipe_t *pipe, const int width, const
                                 const float scale)
 {
   dev.gui_attached = TRUE;
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -343,6 +344,8 @@ static void _variance(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   _load(pipe, "denoiseprofile");
+  module->readout_pipe = DT_DEV_PIXELPIPE_FULL;
+  module->expanded = TRUE;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_iop_params_t *const params = module->default_params;
   *(int *)module->get_p(params, "mode") = 2;
@@ -396,6 +399,11 @@ static void _hot_pixels(void **state)
   for_four_channels(c) pixels[center+c] = .8f;
 
   uint32_t count;
+  module->readout_pipe = DT_DEV_PIXELPIPE_FULL;
+  module->expanded = FALSE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
+  module->expanded = TRUE;
   const float *const frame = _full_frame(pipe, W, H, 1.f);
   assert_true(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
   assert_int_equal(count, 1);

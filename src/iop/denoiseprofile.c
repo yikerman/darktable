@@ -1468,7 +1468,7 @@ void commit_params(dt_iop_module_t *self,
   d->strength = p->strength;
   d->overshooting = p->overshooting;
   d->mode = p->mode;
-  piece->readout_source = d->mode == MODE_VARIANCE ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
+  piece->readout_source = d->mode == MODE_VARIANCE ? DT_DEV_READOUT_FULL_PANEL : DT_DEV_READOUT_NONE;
   piece->record_readout = d->mode == MODE_VARIANCE ? _measure_variance : NULL;
   piece->region = _wavelets(d) ? DT_DEV_REGION_WHOLE
                 : d->mode == MODE_VARIANCE ? DT_DEV_REGION_POINTWISE : DT_DEV_REGION_WINDOW;
@@ -2128,6 +2128,7 @@ static void denoiseprofile_tab_switch(GtkNotebook *notebook,
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_FULL;
   dt_iop_denoiseprofile_gui_data_t *g = IOP_GUI_ALLOC(denoiseprofile);
   const dt_iop_denoiseprofile_params_t *const p = self->default_params;
 

@@ -1573,6 +1573,17 @@ void dt_iop_clear_module_trouble_message(dt_iop_module_t *const module)
   dt_iop_set_module_trouble_message(module, NULL, NULL, NULL);
 }
 
+static void _request_readout(GtkWidget *widget, dt_iop_module_t *module)
+{
+  dt_develop_t *const dev = module->dev;
+  if(!module->enabled || !dev->gui_attached || dev->gui_leaving) return;
+  if(module->readout_pipe == DT_DEV_PIXELPIPE_FULL)
+    dt_dev_invalidate(dev);
+  else
+    dt_dev_invalidate_preview(dev);
+  dt_control_queue_redraw_center();
+}
+
 void dt_iop_gui_init(dt_iop_module_t *module)
 {
   DT_ENTER_GUI_UPDATE();
@@ -1581,6 +1592,8 @@ void dt_iop_gui_init(dt_iop_module_t *module)
   dt_pthread_recursive_mutex_init(&module->gui_lock);
 
   if(module->gui_init) module->gui_init(module);
+  if(module->dev && module->readout_pipe)
+    g_signal_connect(module->widget, "map", G_CALLBACK(_request_readout), module);
   ++darktable.bauhaus->skip_accel;
   DT_LEAVE_GUI_UPDATE();
 }
@@ -2392,6 +2405,8 @@ void dt_iop_commit_params(dt_iop_module_t *module,
 void dt_iop_gui_cleanup_module(dt_iop_module_t *module)
 {
   dt_masks_forget_module(module);
+  if(module->dev && module->readout_pipe)
+    g_signal_handlers_disconnect_by_func(module->widget, _request_readout, module);
   if(darktable.develop->header_buttons_module == module)
     darktable.develop->header_buttons_module = NULL;
   g_slist_free_full(module->widget_list, g_free);
@@ -2735,6 +2750,9 @@ void dt_iop_request_focus(dt_iop_module_t *module)
 
     if(module->gui_focus)
       module->gui_focus(module, TRUE);
+    // a Quick Access control can focus a tool without mapping its panel
+    if(module->readout_pipe && !gtk_widget_get_mapped(module->widget))
+      _request_readout(module->widget, module);
 
     /* do stuff needed in the blending gui */
     dt_iop_gui_blending_gain_focus(module);

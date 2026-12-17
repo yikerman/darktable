@@ -115,6 +115,7 @@ void dt_preview_data_alloc(dt_preview_data_t *pd, dt_iop_module_t *module)
 {
   *pd = (dt_preview_data_t){ .module = module };
   module->preview_data = pd;
+  module->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
 }
 
 void dt_preview_data_free(dt_preview_data_t *pd)

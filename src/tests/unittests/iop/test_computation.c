@@ -158,7 +158,7 @@ static void _observations(void **state)
   assert_int_equal(end.plan.output, key);
   piece.histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_true(piece.plan.preview_histogram);
+  assert_false(piece.plan.preview_histogram);
   assert_false(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
   dev.gui_attached = FALSE;

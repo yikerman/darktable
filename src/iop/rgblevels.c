@@ -870,6 +870,7 @@ const dt_action_def_t _action_def_levels
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_rgblevels_gui_data_t *g = IOP_GUI_ALLOC(rgblevels);
 
   change_image(self);
