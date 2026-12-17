@@ -26,7 +26,9 @@ struct LabClamp
 
 struct Gaussian
 {
-  Halide::GeneratorInput<float[8]> coefficients{ "gaussian" };
+  Halide::GeneratorInput<float[8]> coefficients;
+
+  explicit Gaussian(const char *name = "gaussian") : coefficients(name) {}
 
   // the two recurrences traverse a column from opposite ends. Transposing
   // the result lets the second axis reuse the same scan

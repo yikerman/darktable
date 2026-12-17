@@ -31,7 +31,7 @@ inline Halide::Expr ucs_divisor(Halide::Expr d)
   return select(d >= 0.f, max(d, FLT_MIN), min(d, -FLT_MIN));
 }
 
-inline RGB xyz_to_ucs(const RGB &xyz, Halide::Expr white)
+inline RGB xyz_to_ucs_luv(const RGB &xyz)
 {
   using namespace Halide;
   const Expr X = max(xyz[0], 0.f), Y = max(xyz[1], 0.f), Z = max(xyz[2], 0.f);
@@ -47,7 +47,18 @@ inline RGB xyz_to_ucs(const RGB &xyz, Halide::Expr white)
   const Expr b =  1.86323315098672f * U + 1.971853092390862f * V;
   const Expr y_hat = pow(Y, .631651345306265f);
   const Expr L = ucs_range * y_hat / (y_hat + ucs_half);
-  return { L / white, ucs_chroma(L, a * a + b * b, white), atan2(b, a) };
+  return { L, a, b };
+}
+
+inline RGB ucs_luv_to_jch(const RGB &luv, Halide::Expr white)
+{
+  const auto &[L, a, b] = luv;
+  return { L / white, ucs_chroma(L, a * a + b * b, white), Halide::atan2(b, a) };
+}
+
+inline RGB xyz_to_ucs(const RGB &xyz, Halide::Expr white)
+{
+  return ucs_luv_to_jch(xyz_to_ucs_luv(xyz), white);
 }
 
 inline RGB ucs_to_xyz(const RGB &jch, Halide::Expr white)

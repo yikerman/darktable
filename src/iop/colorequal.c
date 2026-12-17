@@ -59,11 +59,6 @@ None;midi:CC24=iop/colorequal/brightness/magenta
 #include "common/chromatic_adaptation.h"
 #include "common/gamut_mapping.h"
 #include "common/darktable.h"
-#include "common/bilinear.h"
-#include "common/fast_guided_filter.h"
-#include "common/interpolation.h"
-#include "common/gaussian.h"
-#include "common/opencl.h"
 #include "common/color_picker.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -81,6 +76,7 @@ None;midi:CC24=iop/colorequal/brightness/magenta
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/filters.h"
 #include "iop/iop_api.h"
 #include "iop/choleski.h"
 #include "common/colorspaces_inline_conversions.h"
@@ -163,7 +159,7 @@ typedef struct dt_iop_colorequal_data_t
   float LUT_hue[LUT_ELEM] DT_ALIGNED_ARRAY;
   float LUT_brightness[LUT_ELEM] DT_ALIGNED_ARRAY;
   float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
-  float white_level;
+  float white;
   float chroma_size;
   float chroma_feathering;
   float param_size;
@@ -172,26 +168,10 @@ typedef struct dt_iop_colorequal_data_t
   float hue_shift;
   float threshold;
   float max_brightness;
+  float bright_shift;
   float satweights[2 * SATSIZE + 1] DT_ALIGNED_ARRAY;
+  dt_colormatrix_t from_pipe, to_pipe;
 } dt_iop_colorequal_data_t;
-
-typedef struct dt_iop_colorequal_global_data_t
-{
-  int ce_init_covariance;
-  int ce_finish_covariance;
-  int ce_prepare_prefilter;
-  int ce_apply_prefilter;
-  int ce_prepare_correlations;
-  int ce_finish_correlations;
-  int ce_final_guide;
-  int ce_apply_guided;
-  int ce_sample_input;
-  int ce_process_data;
-  int ce_write_output;
-  int ce_write_visual;
-  int ce_draw_weight;
-} dt_iop_colorequal_global_data_t;
-
 
 const char *name()
 {
@@ -299,53 +279,9 @@ typedef struct dt_iop_colorequal_gui_data_t
   dt_preview_data_t pd;
 } dt_iop_colorequal_gui_data_t;
 
-void init_global(dt_iop_module_so_t *self)
+static inline int _get_scaling(const float sigma)
 {
-  const int program = 37; // colorequal.cl, from programs.conf
-
-  dt_iop_colorequal_global_data_t *gd = malloc(sizeof(dt_iop_colorequal_global_data_t));
-  self->data = gd;
-
-  gd->ce_init_covariance = dt_opencl_create_kernel(program, "init_covariance");
-  gd->ce_finish_covariance = dt_opencl_create_kernel(program, "finish_covariance");
-  gd->ce_prepare_prefilter = dt_opencl_create_kernel(program, "prepare_prefilter");
-  gd->ce_apply_prefilter = dt_opencl_create_kernel(program, "apply_prefilter");
-  gd->ce_prepare_correlations = dt_opencl_create_kernel(program, "prepare_correlations");
-  gd->ce_finish_correlations = dt_opencl_create_kernel(program, "finish_correlations");
-  gd->ce_final_guide = dt_opencl_create_kernel(program, "final_guide");
-  gd->ce_apply_guided = dt_opencl_create_kernel(program, "apply_guided");
-  gd->ce_sample_input = dt_opencl_create_kernel(program, "sample_input");
-  gd->ce_process_data = dt_opencl_create_kernel(program, "process_data");
-  gd->ce_write_output = dt_opencl_create_kernel(program, "write_output");
-  gd->ce_write_visual = dt_opencl_create_kernel(program, "write_visual");
-  gd->ce_draw_weight = dt_opencl_create_kernel(program, "draw_weight");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_colorequal_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->ce_init_covariance);
-  dt_opencl_free_kernel(gd->ce_finish_covariance);
-  dt_opencl_free_kernel(gd->ce_prepare_prefilter);
-  dt_opencl_free_kernel(gd->ce_apply_prefilter);
-  dt_opencl_free_kernel(gd->ce_prepare_correlations);
-  dt_opencl_free_kernel(gd->ce_finish_correlations);
-  dt_opencl_free_kernel(gd->ce_final_guide);
-  dt_opencl_free_kernel(gd->ce_apply_guided);
-  dt_opencl_free_kernel(gd->ce_sample_input);
-  dt_opencl_free_kernel(gd->ce_process_data);
-  dt_opencl_free_kernel(gd->ce_write_output);
-  dt_opencl_free_kernel(gd->ce_write_visual);
-  dt_opencl_free_kernel(gd->ce_draw_weight);
-
-  free(self->data);
-  self->data = NULL;
-}
-
-
-static inline float _get_scaling(const float sigma)
-{
-  return MAX(1.0f, MIN(4.0f, floorf(sigma - 1.5f)));
+  return CLAMP((int)(sigma - 1.5f), 1, 4);
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -354,26 +290,22 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const dt_iop_colorequal_data_t *data = piece->data;
-
-  tiling->maxbuf = 1.0f;
-  tiling->align = 1;
-  tiling->overhead = (2 * SATSIZE + 4 * LUT_ELEM) * sizeof(float);
-  const int maxradius = MAX(data->chroma_size, data->param_size);
-  tiling->overlap = 16 + maxradius; // safe feathering
-
-  tiling->factor = 4.5f;  // in/out buffers plus mainloop incl gaussian
-  if(data->use_filter)
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_colorequal_data_t *const d = piece->data;
+  tiling->overhead = sizeof(d->satweights) + 4 * sizeof(d->gamut_LUT);
+  // the LUV guide and both axes of the saturation scan
+  tiling->factor += 2.f;
+  if(d->use_filter && !dt_pipe_is_fast(piece->pipe))
   {
-    // calculate relative size of downsampled buffers
-    const float sigma = (float)maxradius * MAX(0.5f, roi_in->scale / piece->iscale);
-    const float scaling = _get_scaling(sigma);
-    tiling->factor += scaling == 1.0f
-                      ? 3.0f
-                      : (1.0f + 4.0f / sqrf(scaling));
+    const float scale = .5f * roi_in->scale / piece->iscale;
+    const int sampling = _get_scaling(fminf(d->chroma_size, d->param_size) * scale);
+    // HSB, corrections and gradient, plus the model and its recursive scans
+    tiling->factor += 2.25f + 7.f / sqrf(sampling);
+    tiling->maxbuf = fmaxf(1.f, 1.5f / sqrf(sampling));
   }
+  tiling->factor_cl = tiling->factor;
+  tiling->maxbuf_cl = tiling->maxbuf;
 }
-
 
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
@@ -438,9 +370,6 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-// dt_gaussian_mean_blur() in common/gaussian.h replaces the former local dt_gaussian_mean_blur().
-
-
 // sRGB primary red records at 20° of hue in darktable UCS 22, so we offset the whole hue range
 // such that red is the origin hues in the GUI. This is consistent with HSV/HSL color wheels UI.
 #define ANGLE_SHIFT +20.f
@@ -462,1222 +391,78 @@ static void _init_satweights(float *const satweights, const float contrast)
   }
 }
 
-static inline float _get_satweight(const float *const satweights, const float sat)
+static int _equalize(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                     halide_buffer_t *readout)
 {
-  const float isat = (float)SATSIZE * (1.0f + CLAMP(sat, -1.0f, 1.0f-(1.0f/SATSIZE)));
-  const float base = floorf(isat);
-  const int i = base;
-  return satweights[i] + (isat - base) * (satweights[i+1] - satweights[i]);
-}
+  const dt_iop_colorequal_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim;
+  const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
+  const float scale = roi.scale / piece->iscale;
+  const gboolean guided = d->use_filter && !dt_pipe_is_fast(piece->pipe);
+  const float hue_sigma = .5f * d->chroma_size * scale;
+  const int hue_scale = _get_scaling(hue_sigma);
+  const dt_halide_gaussian_t hue = dt_halide_gaussian(fmaxf(.2f, hue_sigma / hue_scale), DT_IOP_GAUSSIAN_ZERO);
+  const dt_halide_gaussian_t sat = dt_halide_gaussian(fmaxf(.5f, scale), DT_IOP_GAUSSIAN_ZERO);
 
-DT_OMP_DECLARE_SIMD(aligned(UV))
-static float *const _init_covariance(const size_t pixels, const float *const restrict UV)
-{
-  // Init the symmetric covariance matrix of the guide (4 elements by pixel) :
-  // covar = [[ covar(U, U), covar(U, V)],
-  //          [ covar(V, U), covar(V, V)]]
-  // with covar(x, y) = avg(x * y) - avg(x) * avg(y), corr(x, y) = x * y
-  // so here, we init it with x * y, compute all the avg() at the next step
-  // and subtract avg(x) * avg(y) later
-  float *const restrict covariance = dt_alloc_align_float(pixels * 4);
-  if(!covariance)
-    return covariance;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixels; k++)
+  dt_halide_buffer_t *const guide = dt_halide_alloc(backend, &roi);
+  if(!guide) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t *const weights = dt_halide_table(d->satweights, 2 * SATSIZE + 1);
+  int err = (guided ? backend->colorequal_prefilter : backend->colorequal_input)(
+    call->input, DT_HALIDE_MATRIX(d->from_pipe), &weights->buffer, d->threshold, DT_HALIDE_GAUSSIAN(sat),
+    MAX(1, roi.width / hue_scale), MAX(1, roi.height / hue_scale), d->chroma_feathering,
+    DT_HALIDE_GAUSSIAN(hue), &guide->buffer);
+  if(!err && readout)
+    err = backend->colorequal_hsb(&guide->buffer, d->white, readout);
+  else if(!err)
   {
-    // corr(U, U)
-    covariance[4 * k + 0] = UV[2 * k + 0] * UV[2 * k + 0];
-    // corr(U, V)
-    covariance[4 * k + 1] = covariance[4 * k + 2] = UV[2 * k] * UV[2 * k + 1];
-    // corr(V, V)
-    covariance[4 * k + 3] = UV[2 * k + 1] * UV[2 * k + 1];
+    const float sigma = .5f * d->param_size * scale;
+    const int sampling = _get_scaling(sigma);
+    const float radius = fmaxf(.2f, sigma / sampling);
+    const dt_halide_gaussian_t filter = dt_halide_gaussian(radius, DT_IOP_GAUSSIAN_ZERO);
+    const dt_halide_gaussian_t brightness = dt_halide_gaussian(.1f * radius, DT_IOP_GAUSSIAN_ZERO);
+    const float gradient = 4.f * sqrtf(d->max_brightness) * sqrf(scale);
+    dt_halide_buffer_t *const h = dt_halide_table(d->LUT_hue, LUT_ELEM);
+    dt_halide_buffer_t *const s = dt_halide_table(d->LUT_saturation, LUT_ELEM);
+    dt_halide_buffer_t *const b = dt_halide_table(d->LUT_brightness, LUT_ELEM);
+    dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
+    err = (guided ? backend->colorequal_guided : backend->colorequal)(
+      call->input, &guide->buffer, d->white, &h->buffer, &s->buffer, &b->buffer, &gamut->buffer,
+      DT_HALIDE_MATRIX(d->to_pipe), SAT_EFFECT, BRIGHT_EFFECT, piece->plan.display, d->use_filter,
+      &weights->buffer, d->threshold, d->bright_shift, gradient,
+      MAX(1, roi.width / sampling), MAX(1, roi.height / sampling), d->param_feathering,
+      DT_HALIDE_GAUSSIAN(filter), DT_HALIDE_GAUSSIAN(brightness), DT_HALIDE_GAUSSIAN(sat), call->output);
+    dt_halide_free(gamut);
+    dt_halide_free(b);
+    dt_halide_free(s);
+    dt_halide_free(h);
   }
-  return covariance;
-}
-
-DT_OMP_DECLARE_SIMD(aligned(UV, covariance: 64))
-static void _finish_covariance(const size_t pixels,
-                               const float *const restrict UV,
-                               float *const restrict covariance)
-{
-  // Finish the UV covariance matrix computation by subtracting avg(x) * avg(y)
-  // to avg(x * y) already computed
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixels; k++)
-  {
-    // covar(U, U) = var(U)
-    covariance[4 * k + 0] -= UV[2 * k + 0] * UV[2 * k + 0];
-    // covar(U, V)
-    covariance[4 * k + 1] -= UV[2 * k + 0] * UV[2 * k + 1];
-    covariance[4 * k + 2] -= UV[2 * k + 0] * UV[2 * k + 1];
-    // covar(V, V) = var(V)
-    covariance[4 * k + 3] -= UV[2 * k + 1] * UV[2 * k + 1];
-  }
-}
-
-DT_OMP_DECLARE_SIMD(aligned(UV, covariance, a, b: 64))
-static void _prepare_prefilter(const size_t pixels,
-                               const float *const restrict UV,
-                               const float *const restrict covariance,
-                               float *const restrict a,
-                               float *const restrict b,
-                               const float eps)
-{
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixels; k++)
-  {
-    // Extract the 2×2 covariance matrix sigma = cov(U, V) at current pixel
-    // and add the variance threshold : sigma' = sigma + epsilon * Identity
-    const dt_aligned_pixel_t Sigma = {covariance[4 * k + 0] + eps,
-                                covariance[4 * k + 1],
-                                covariance[4 * k + 2],
-                                covariance[4 * k + 3] + eps};
-
-    // Invert the 2×2 sigma matrix algebraically
-    // see https://www.mathcentre.ac.uk/resources/uploaded/sigma-matrices7-2009-1.pdf
-    const float det = Sigma[0] * Sigma[3] - Sigma[1] * Sigma[2];
-
-    // a(chan) = dot_product(cov(chan, uv), sigma_inv)
-    if(fabsf(det) > 4.f * FLT_EPSILON)
-    {
-      const dt_aligned_pixel_t sigma_inv = { Sigma[3] / det, -Sigma[1] / det,
-                                      -Sigma[2] / det,  Sigma[0] / det };
-      // find a_1, a_2 s.t. U' = a_1 * U + a_2 * V
-      a[4 * k + 0] = (covariance[4 * k + 0] * sigma_inv[0]
-                    + covariance[4 * k + 1] * sigma_inv[1]);
-      a[4 * k + 1] = (covariance[4 * k + 0] * sigma_inv[2]
-                    + covariance[4 * k + 1] * sigma_inv[3]);
-
-      // find a_3, a_4 s.t. V' = a_3 * U + a_4 V
-      a[4 * k + 2] = (covariance[4 * k + 2] * sigma_inv[0]
-                    + covariance[4 * k + 3] * sigma_inv[1]);
-      a[4 * k + 3] = (covariance[4 * k + 2] * sigma_inv[2]
-                    + covariance[4 * k + 3] * sigma_inv[3]);
-    }
-    else
-    {
-      // determinant too close to 0: singular matrix
-      a[4 * k + 0] = a[4 * k + 1] = a[4 * k + 2] = a[4 * k + 3] = 0.f;
-    }
-
-    b[2 * k + 0] = UV[2 * k + 0]  - a[4 * k + 0] * UV[2 * k + 0]  - a[4 * k + 1] * UV[2 * k + 1];
-    b[2 * k + 1] = UV[2 * k + 1]  - a[4 * k + 2] * UV[2 * k + 0]  - a[4 * k + 3] * UV[2 * k + 1];
-  }
-}
-
-DT_OMP_DECLARE_SIMD(aligned(a, b, saturation, UV: 64))
-static void _apply_prefilter(const size_t npixels,
-                             const float *const restrict satweights,
-                             const float sat_shift,
-                             float *const restrict UV,
-                             const float *const restrict saturation,
-                             const float *const restrict a,
-                             const float *const restrict b)
-{
-  DT_OMP_FOR_SIMD()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // For each correction factor, we re-express it as a[0] * U + a[1] * V + b
-    const float uv[2] = { UV[2 * k + 0], UV[2 * k + 1] };
-    const float cv[2] = { a[4 * k + 0] * uv[0] + a[4 * k + 1] * uv[1] + b[2 * k + 0],
-                          a[4 * k + 2] * uv[0] + a[4 * k + 3] * uv[1] + b[2 * k + 1] };
-
-    // we avoid chroma blurring into achromatic areas by interpolating
-    // input UV vs corrected UV
-    const float satweight = _get_satweight(satweights, saturation[k] - sat_shift);
-    UV[2 * k + 0] = mixf(uv[0], cv[0], satweight);
-    UV[2 * k + 1] = mixf(uv[1], cv[1], satweight);
-  }
-}
-
-static void _prefilter_chromaticity(float *const restrict UV,
-                                    const float *const restrict satweights,
-                                    const float *const restrict saturation,
-                                    const int width,
-                                    const int height,
-                                    const float sigma,
-                                    const float eps,
-                                    const float sat_shift)
-{
-  // We guide the 3-channels corrections with the 2-channels
-  // chromaticity coordinates UV aka we express corrections = a * UV +
-  // b where a is a 2×2 matrix and b a constant Therefore the guided
-  // filter computation is a bit more complicated than the typical
-  // 1-channel case.  We use by-the-book 3-channels fast guided filter
-  // as in http://kaiminghe.com/eccv10/ but obviously reduced to 2.
-  // We know that it tends to oversmooth the input where its intensity
-  // is close to 0, but this is actually desirable here since
-  // chromaticity -> 0 means neutral greys and we want to discard them
-  // as much as possible from any color equalization.
-
-  // possibly downsample for speed-up
-  const size_t pixels = (size_t)width * height;
-  const float scaling = _get_scaling(sigma);
-  const float gsigma = MAX(0.2f, sigma / scaling);
-  const int ds_height = height / scaling;
-  const int ds_width = width / scaling;
-  const size_t ds_pixels = (size_t)ds_width * ds_height;
-  const gboolean resized = width != ds_width || height != ds_height;
-
-  float *ds_UV = UV;
-  if(resized)
-  {
-    ds_UV = dt_alloc_align_float(ds_pixels * 2);
-    if(!ds_UV)
-      return;	//out of memory, can't run the prefilter
-    interpolate_bilinear(UV, width, height, ds_UV, ds_width, ds_height, 2);
-  }
-
-  float *const restrict covariance = _init_covariance(ds_pixels, ds_UV);
-  if(!covariance)
-  {
-    if(ds_UV != UV) dt_free_align(ds_UV);
-    return;
-  }
-
-  // Compute the local averages of everything over the window size We
-  // use a gaussian blur as a weighted local average because it's a
-  // radial function so it will not favour vertical and horizontal
-  // edges over diagonal ones as the by-the-book box blur (unweighted
-  // local average) would.
-
-  dt_gaussian_mean_blur(ds_UV, ds_width, ds_height, 2, gsigma);
-  dt_gaussian_mean_blur(covariance, ds_width, ds_height, 4, gsigma);
-
-  _finish_covariance(ds_pixels, ds_UV, covariance);
-
-  // Compute a and b the params of the guided filters
-  float *const restrict ds_a = dt_alloc_align_float(4 * ds_pixels);
-  float *const restrict ds_b = dt_alloc_align_float(2 * ds_pixels);
-
-  if(ds_a && ds_b)
-    _prepare_prefilter(ds_pixels, ds_UV, covariance, ds_a, ds_b, eps);
-
-  dt_free_align(covariance);
-  if(ds_UV != UV) dt_free_align(ds_UV);
-  if(!ds_a || !ds_b)
-  {
-    dt_free_align(ds_a);
-    dt_free_align(ds_b);
-    return;
-  }
-
-  // Compute the averages of a and b for each filter
-  dt_gaussian_mean_blur(ds_a, ds_width, ds_height, 4, gsigma);
-  dt_gaussian_mean_blur(ds_b, ds_width, ds_height, 2, gsigma);
-
-  // Upsample a and b to real-size image
-  float *a = ds_a;
-  float *b = ds_b;
-
-  if(resized)
-  {
-    a = dt_alloc_align_float(pixels * 4);
-    b = dt_alloc_align_float(pixels * 2);
-    if(a && b)
-    {
-      interpolate_bilinear(ds_a, ds_width, ds_height, a, width, height, 4);
-      interpolate_bilinear(ds_b, ds_width, ds_height, b, width, height, 2);
-      dt_free_align(ds_a);
-      dt_free_align(ds_b);
-    }
-    else
-    {
-      dt_free_align(ds_a);
-      dt_free_align(ds_b);
-      return;
-    }
-  }
-
-  // Apply the guided filter
-  _apply_prefilter(pixels, satweights, sat_shift, UV, saturation, a, b);
-
-  dt_free_align(a);
-  dt_free_align(b);
-}
-
-static void _guide_with_chromaticity(float *const restrict UV,
-                              const float *const restrict satweights,
-                              float *const restrict corrections,
-                              const float *const restrict saturation,
-                              float *const restrict b_corrections,
-                              const float *const restrict gradients,
-                              const int width,
-                              const int height,
-                              const float sigma,
-                              const float eps,
-                              const float bright_shift,
-                              const float sat_shift)
-{
-  // We guide the 3-channels corrections with the 2-channels
-  // chromaticity coordinates UV aka we express corrections = a * UV +
-  // b where a is a 2×2 matrix and b a constant Therefore the guided
-  // filter computation is a bit more complicated than the typical
-  // 1-channel case.  We use by-the-book 3-channels fast guided filter
-  // as in http://kaiminghe.com/eccv10/ but obviously reduced to 2.
-  // We know that it tends to oversmooth the input where its intensity
-  // is close to 0, but this is actually desirable here since
-  // chromaticity -> 0 means neutral greys and we want to discard them
-  // as much as possible from any color equalization.
-
-  // Downsample for speed-up
-  const size_t pixels = (size_t)width * height;
-  const float scaling = _get_scaling(sigma);
-  const float gsigma = MAX(0.2f, sigma / scaling);
-  const int ds_height = height / scaling;
-  const int ds_width = width / scaling;
-  const size_t ds_pixels = (size_t)ds_width * ds_height;
-  const gboolean resized = width != ds_width || height != ds_height;
-
-  float *ds_UV = UV;
-  float *ds_corrections = corrections;
-  float *ds_b_corrections = b_corrections;
-  if(resized)
-  {
-    ds_UV = dt_alloc_align_float(ds_pixels * 2);
-    ds_corrections = dt_alloc_align_float(ds_pixels * 2);
-    ds_b_corrections = dt_alloc_align_float(ds_pixels);
-    if(ds_UV && ds_corrections && ds_b_corrections)
-    {
-      interpolate_bilinear(UV, width, height, ds_UV, ds_width, ds_height, 2);
-      interpolate_bilinear(corrections, width, height, ds_corrections, ds_width, ds_height, 2);
-      interpolate_bilinear(b_corrections, width, height, ds_b_corrections, ds_width, ds_height, 1);
-    }
-    else
-    {
-      dt_free_align(ds_UV);
-      dt_free_align(ds_corrections);
-      dt_free_align(ds_b_corrections);
-      return;
-    }
-  }
-
-  float *const restrict covariance = _init_covariance(ds_pixels, ds_UV);
-  // Get the correlations between corrections and UV
-  float *const restrict correlations = dt_alloc_align_float(ds_pixels * 4);
-  if(!covariance || !correlations)
-  {
-    // ran out of memory, so we won't be able to apply the guided filter.
-    // clean up and return now
-    if(resized)
-    {
-      dt_free_align(ds_UV);
-      dt_free_align(ds_corrections);
-      dt_free_align(ds_b_corrections);
-    }
-    dt_free_align(covariance);
-    dt_free_align(correlations);
-    return;
-  }
-
-  DT_OMP_FOR_SIMD(aligned(ds_UV, ds_corrections, ds_b_corrections, correlations: 64))
-  for(size_t k = 0; k < ds_pixels; k++)
-  {
-    // corr(sat, U)
-    correlations[4 * k + 0] = ds_UV[2 * k + 0] * ds_corrections[2 * k + 1];
-    // corr(sat, V)
-    correlations[4 * k + 1] = ds_UV[2 * k + 1] * ds_corrections[2 * k + 1];
-
-    // corr(bright, U)
-    correlations[4 * k + 2] = ds_UV[2 * k + 0] * ds_b_corrections[k];
-    // corr(bright, V)
-    correlations[4 * k + 3] = ds_UV[2 * k + 1] * ds_b_corrections[k];
-  }
-
-  // Compute the local averages of everything over the window size We
-  // use a gaussian blur as a weighted local average because it's a
-  // radial function so it will not favour vertical and horizontal
-  // edges over diagonal ones as the by-the-book box blur (unweighted
-  // local average) would.
-  // We use unbounded signals, so don't care for the internal value clipping
-  dt_gaussian_mean_blur(ds_UV, ds_width, ds_height, 2, gsigma);
-  dt_gaussian_mean_blur(covariance, ds_width, ds_height, 4, gsigma);
-  dt_gaussian_mean_blur(ds_corrections, ds_width, ds_height, 2, gsigma);
-  dt_gaussian_mean_blur(ds_b_corrections, ds_width, ds_height, 1, 0.1f * gsigma);
-  dt_gaussian_mean_blur(correlations, ds_width, ds_height, 4, gsigma);
-
-  _finish_covariance(ds_pixels, ds_UV, covariance);
-
-  // Finish the guide * guided correlation computation
-  DT_OMP_FOR_SIMD(aligned(ds_UV, ds_corrections, correlations: 64))
-  for(size_t k = 0; k < ds_pixels; k++)
-  {
-    correlations[4 * k + 0] -= ds_UV[2 * k + 0] * ds_corrections[2 * k + 1];
-    correlations[4 * k + 1] -= ds_UV[2 * k + 1] * ds_corrections[2 * k + 1];
-
-    correlations[4 * k + 2] -= ds_UV[2 * k + 0] * ds_b_corrections[k];
-    correlations[4 * k + 3] -= ds_UV[2 * k + 1] * ds_b_corrections[k];
-  }
-
-  // Compute a and b the params of the guided filters
-  float *const restrict ds_a = dt_alloc_align_float(4 * ds_pixels);
-  float *const restrict ds_b = dt_alloc_align_float(2 * ds_pixels);
-  if(!ds_a || !ds_b)
-  {
-    dt_free_align(ds_a);
-    dt_free_align(ds_b);
-    dt_free_align(correlations);
-    dt_free_align(covariance);
-    if(resized)
-    {
-      dt_free_align(ds_corrections);
-      dt_free_align(ds_b_corrections);
-      dt_free_align(ds_UV);
-    }
-    return;
-  }
-
-  DT_OMP_FOR_SIMD(aligned(ds_UV, covariance, correlations, ds_corrections, ds_b_corrections, ds_a, ds_b: 64))
-  for(size_t k = 0; k < ds_pixels; k++)
-  {
-    // Extract the 2×2 covariance matrix sigma = cov(U, V) at current pixel
-    // and add the covariance threshold : sigma' = sigma + epsilon * Identity
-    const dt_aligned_pixel_t Sigma
-        = { covariance[4 * k + 0] + eps,
-            covariance[4 * k + 1],
-            covariance[4 * k + 2],
-            covariance[4 * k + 3] + eps };
-
-    // Invert the 2×2 sigma matrix algebraically
-    // see https://www.mathcentre.ac.uk/resources/uploaded/sigma-matrices7-2009-1.pdf
-    const float det = Sigma[0] * Sigma[3] - Sigma[1] * Sigma[2];
-    // Note : epsilon prevents determinant == 0 so the invert exists all the time
-    if(fabsf(det) > 4.f * FLT_EPSILON)
-    {
-      const dt_aligned_pixel_t sigma_inv = { Sigma[3] / det, -Sigma[1] / det, -Sigma[2] / det, Sigma[0] / det };
-      ds_a[4 * k + 0] = (correlations[4 * k + 0] * sigma_inv[0] + correlations[4 * k + 1] * sigma_inv[1]);
-      ds_a[4 * k + 1] = (correlations[4 * k + 0] * sigma_inv[2] + correlations[4 * k + 1] * sigma_inv[3]);
-      ds_a[4 * k + 2] = (correlations[4 * k + 2] * sigma_inv[0] + correlations[4 * k + 3] * sigma_inv[1]);
-      ds_a[4 * k + 3] = (correlations[4 * k + 2] * sigma_inv[2] + correlations[4 * k + 3] * sigma_inv[3]);
-    }
-    else
-    {
-      ds_a[4 * k + 0] = ds_a[4 * k + 1] = ds_a[4 * k + 2] = ds_a[4 * k + 3] = 0.f;
-    }
-    // b = avg(chan) - dot_product(a_chan * avg(UV))
-    ds_b[2 * k + 0] = ds_corrections[2 * k + 1] - ds_a[4 * k + 0] * ds_UV[2 * k + 0]  - ds_a[4 * k + 1] * ds_UV[2 * k + 1];
-    ds_b[2 * k + 1] = ds_b_corrections[k]       - ds_a[4 * k + 2] * ds_UV[2 * k + 0]  - ds_a[4 * k + 3] * ds_UV[2 * k + 1];
-  }
-
-  if(resized)
-  {
-    dt_free_align(ds_corrections);
-    dt_free_align(ds_b_corrections);
-    dt_free_align(ds_UV);
-  }
-  dt_free_align(correlations);
-  dt_free_align(covariance);
-
-  // Compute the averages of a and b for each filter and blur
-  dt_gaussian_mean_blur(ds_a, ds_width, ds_height, 4, gsigma);
-  dt_gaussian_mean_blur(ds_b, ds_width, ds_height, 2, gsigma);
-
-  // Upsample a and b to real-size image
-  float *a = ds_a;
-  float *b = ds_b;
-  if(resized)
-  {
-    a = dt_alloc_align_float(pixels * 4);
-    b = dt_alloc_align_float(pixels * 2);
-    if(a && b)
-    {
-      interpolate_bilinear(ds_a, ds_width, ds_height, a, width, height, 4);
-      interpolate_bilinear(ds_b, ds_width, ds_height, b, width, height, 2);
-      dt_free_align(ds_a);
-      dt_free_align(ds_b);
-    }
-    else
-    {
-      dt_free_align(ds_a);
-      dt_free_align(ds_b);
-      return;
-    }
-  }
-
-  // Apply the guided filter
-  DT_OMP_FOR_SIMD(aligned(a, b, corrections, saturation, gradients, UV: 64))
-  for(size_t k = 0; k < pixels; k++)
-  {
-    // For each correction factor, we re-express it as a[0] * U + a[1] * V + b
-    const float uv[2] = { UV[2 * k + 0], UV[2 * k + 1] };
-    const float cv[2] = { a[4 * k + 0] * uv[0] + a[4 * k + 1] * uv[1] + b[2 * k + 0],
-                          a[4 * k + 2] * uv[0] + a[4 * k + 3] * uv[1] + b[2 * k + 1] };
-    corrections[2 * k + 1] = 1.0f + (cv[0] - 1.0f) * _get_satweight(satweights, saturation[k] - sat_shift);
-    const float gradient_weight = 1.0f - CLIP(gradients[k]);
-    b_corrections[k] = cv[1] * gradient_weight * _get_satweight(satweights, saturation[k] - bright_shift);
-  }
-  dt_free_align(a);
-  dt_free_align(b);
-}
-
-static void _prepare_process(const float roi_scale,
-                             const dt_iop_colorequal_data_t *d,
-
-                             // parameters to be setup
-                             float *white,
-                             float *sat_shift,
-                             float *max_brightness_shift,
-                             float *corr_max_brightness_shift,
-                             float *bright_shift,
-                             float *gradient_amp,
-                             float *hue_sigma,
-                             float *par_sigma,
-                             float *sat_sigma,
-                             float *scharr_sigma)
-{
-  *white = Y_to_dt_UCS_L_star(d->white_level);
-
-  /* We use the logistic weighting function to diminish effects in the guided filter for locations
-     with low chromacity. The logistic function is precalculated for a inflection point of zero
-     so we have to shift the input value (saturation) for both brightness and saturation corrections.
-     The default can be shifted by the threshold slider.
-     Depending on the maximum for the eight brightness sliders we increase the brightness shift, the value
-     of 0.01 has been found by a lot of testing to be safe.
-     As increased param_size leads to propagation of brightness into achromatic parts we have to correct for that too.
-  */
-  *sat_shift = d->threshold;
-  *max_brightness_shift = 0.01f * d->max_brightness;
-  *corr_max_brightness_shift = *max_brightness_shift * MIN(5.0f, sqrtf(d->param_size));
-  *bright_shift = *sat_shift + *corr_max_brightness_shift;
-
-  /* We want information about sharp transitions of saturation for halo suppression.
-     As the scharr operator is faster and more stable for scale changes we use
-       it instead of local variance.
-     We reduce chroma noise effects by using a minimum threshold and by sqaring the gradient.
-     The gradient_amp corrects a gradient of 0.5 to be 1.0 and takes care
-       of maximum changed brightness and roi_scale.
-  */
-  *gradient_amp = 4.0f * sqrtf(d->max_brightness) * sqrf(roi_scale);
-  *hue_sigma = 0.5f * d->chroma_size * roi_scale;
-  *par_sigma = 0.5f * d->param_size * roi_scale;
-  *sat_sigma = MAX(0.5f, roi_scale);
-  *scharr_sigma = MAX(0.5f, roi_scale);
-
-}
-
-static gboolean _record_hsb(dt_dev_pixelpipe_iop_t *piece, const float *const src,
-                            const int width, const int height)
-{
-  const size_t npixels = (size_t)width * height;
-  float *const buf = dt_alloc_align_float(3 * npixels);
-  if(!buf) return FALSE;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    buf[k * 3 + 0] = src[k * 4 + 0];
-    buf[k * 3 + 1] = src[k * 4 + 1];
-    buf[k * 3 + 2] = src[k * 4 + 2];
-  }
-  dt_preview_data_record(piece, buf, width, height, 3);
-  return TRUE;
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors, i, o, roi_in, roi_out))
-    return;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const size_t npixels = (size_t)width * height;
-  float *restrict UV = NULL;
-  float *restrict corrections = NULL;
-  float *restrict b_corrections = NULL;
-  float *restrict Lscharr = NULL;
-  float *restrict saturation = NULL;
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out,
-                                 2/*ch per pix*/ | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL, &UV,
-                                 2               | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL, &corrections,
-                                 1               | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL, &b_corrections,
-                                 1               | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL, &Lscharr,
-                                 1               | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL, &saturation,
-                                 0/*end of list*/))
-  {
-    // Uh oh, we didn't have enough memory!  Any buffers that had
-    // already been allocated have been freed, and the module's
-    // trouble flag has been set.  We can simply pass through the
-    // input image and return now, since there isn't anything else we
-    // need to clean up at this point.
-    dt_iop_copy_image_roi(o, i, piece->colors, roi_in, roi_out);
-    return;
-  }
-  const dt_iop_colorequal_data_t *d = piece->data;
-  const int mask_mode = piece->plan.display;
-  const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
-
-  const float *const restrict in = (float*)i;
-  float *const restrict out = (float*)o;
-
-  // STEP 0: prepare the RGB <-> XYZ D65 matrices
-  // see colorbalancergb.c process() for the details, it's exactly the same
-  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  if(work_profile == NULL) return; // no point
-
-  dt_colormatrix_t input_matrix;
-  dt_colormatrix_t output_matrix;
-  dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-  float white, sat_shift, max_brightness_shift, corr_max_brightness_shift, bright_shift, gradient_amp, hue_sigma, par_sigma, sat_sigma, scharr_sigma;
-  _prepare_process(roi_in->scale / piece->iscale, d,
-    &white, &sat_shift, &max_brightness_shift, &corr_max_brightness_shift, &bright_shift, &gradient_amp, &hue_sigma, &par_sigma, &sat_sigma, &scharr_sigma);
-
-  // STEP 1: convert image from RGB to darktable UCS LUV and calc saturation
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float *const restrict pix_in = DT_IS_ALIGNED_PIXEL(in + k * 4);
-    float *const restrict uv = UV + k * 2;
-
-    // Convert to XYZ D65
-    dt_aligned_pixel_t XYZ_D65 = { 0.0f, 0.0f, 0.0f, 0.0f };
-    dot_product(pix_in, input_matrix, XYZ_D65);
-    // Convert to dt UCS 22 UV and store UV
-    dt_aligned_pixel_t xyY = { 0.0f, 0.0f, 0.0f, 0.0f };
-    dt_D65_XYZ_to_xyY(XYZ_D65, xyY);
-
-    // calc saturation from input data
-    const float dmin = min3f(pix_in);
-    const float dmax = max3f(pix_in);
-    const float delta = dmax - dmin;
-    saturation[k] = (dmax > NORM_MIN && delta > NORM_MIN) ? delta / dmax : 0.0f;
-
-    xyY_to_dt_UCS_UV(xyY, uv);
-    Lscharr[k] = Y_to_dt_UCS_L_star(xyY[2]);
-  }
-
-  dt_gaussian_mean_blur(saturation, width, height, 1, sat_sigma);
-
-  // STEP 2 : smoothen UV to avoid discontinuities in hue
-  if(d->use_filter && !run_fast)
-    _prefilter_chromaticity(UV, d->satweights, saturation, width, height, hue_sigma, d->chroma_feathering, sat_shift);
-
-  // STEP 3 : carry-on with conversion from LUV to HSB
-  DT_OMP_FOR()
-  for(int row = 0; row < height; row++)
-  {
-    for(int col = 0; col < width; col++)
-    {
-      const size_t k = (size_t)row * width + col;
-
-      const float *const restrict pix_in = DT_IS_ALIGNED_PIXEL(in + k * 4);
-      float *const restrict pix_out = DT_IS_ALIGNED_PIXEL(out + k * 4);
-      float *const restrict corrections_out = corrections + k * 2;
-
-      const float *const restrict uv = UV + k * 2;
-
-      // Finish the conversion to dt UCS JCH then HSB
-      dt_aligned_pixel_t JCH = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_UCS_LUV_to_JCH(Lscharr[k], white, uv, JCH);
-      dt_UCS_JCH_to_HSB(JCH, pix_out);
-
-      // As tmp[k] is not used any longer as L(uminance) we re-use it for the saturation gradient
-      if(d->use_filter)
-      {
-        const int vrow = MIN(height - 2, MAX(1, row));
-        const int vcol = MIN(width - 2, MAX(1, col));
-        const size_t kk = vrow * width + vcol;
-        Lscharr[k] = gradient_amp * sqrf(MAX(0.0f, scharr_gradient(&saturation[kk], width) - 0.02f));
-      }
-
-      // Get the boosts - if chroma = 0, we have a neutral grey so set everything to 0
-      if(JCH[1] > NORM_MIN)
-      {
-        const float hue = pix_out[0];
-        const float sat = pix_out[1];
-        corrections_out[0] = lookup_gamut(d->LUT_hue, hue);
-        corrections_out[1] = lookup_gamut(d->LUT_saturation, hue);
-        b_corrections[k] = sat * (lookup_gamut(d->LUT_brightness, hue) - 1.0f);
-      }
-      else
-      {
-        corrections_out[0] = 0.0f;
-        corrections_out[1] = 1.0f;
-        b_corrections[k] = 0.0f;
-      }
-
-      // Copy alpha
-      pix_out[3] = pix_in[3];
-    }
-  }
-
-  if(piece->plan.readout && !_record_hsb(piece, out, width, height))
-    piece->process_failed = TRUE;
-
-  if(d->use_filter && !run_fast)
-  {
-    // blur the saturation gradients
-    dt_gaussian_mean_blur(Lscharr, width, height, 1, scharr_sigma);
-
-    // STEP 4: apply a guided filter on the corrections, guided with UV chromaticity, to ensure spatially-contiguous corrections.
-    // Even if the hue is not perfectly constant this will help avoiding chroma noise.
-    _guide_with_chromaticity(UV, d->satweights, corrections, saturation, b_corrections, Lscharr, width, height, par_sigma, d->param_feathering, bright_shift, sat_shift);
-  }
-
-  if(mask_mode == 0)
-  {
-    // STEP 5: apply the corrections and convert back to RGB
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-    {
-      const float *const restrict corrections_out = corrections + k * 2;
-      float *const restrict pix_out = DT_IS_ALIGNED_PIXEL(out + k * 4);
-
-      // Apply the corrections
-      pix_out[0] += corrections_out[0]; // WARNING: hue is an offset
-      // pix_out[1] (saturation) and pix_out[2] (brightness) are gains
-      pix_out[1] = MAX(0.0f, pix_out[1] * (1.0f + SAT_EFFECT * (corrections_out[1] - 1.0f)));
-      pix_out[2] = MAX(0.0f, pix_out[2] * (1.0f + BRIGHT_EFFECT * b_corrections[k]));
-
-      // Sanitize gamut
-      gamut_map_HSB(pix_out, d->gamut_LUT, white);
-
-      // Convert back to XYZ D65
-      dt_aligned_pixel_t XYZ_D65 = { 0.f };
-      dt_UCS_HSB_to_XYZ(pix_out, white, XYZ_D65);
-
-      // And back to pipe RGB through XYZ D50
-      dot_product(XYZ_D65, output_matrix, pix_out);
-    }
-  }
-  else
-  {
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    const int mode = mask_mode - 1;
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-    {
-      float *const restrict pix_out = DT_IS_ALIGNED_PIXEL(out + k * 4);
-      const float *const restrict corrections_out = corrections + k * 2;
-
-      const float val = sqrtf(pix_out[2] * white);
-      float corr = 0.0f;
-      switch(mode)
-      {
-        case BRIGHTNESS:
-          corr = BRIGHT_EFFECT * b_corrections[k];
-          break;
-        case SATURATION:
-          corr = SAT_EFFECT * (corrections_out[1] - 1.0f);
-          break;
-        case BRIGHTNESS_GRAD:
-          corr = _get_satweight(d->satweights, saturation[k] - bright_shift) - 0.5f;
-          break;
-        case SATURATION_GRAD:
-          corr = _get_satweight(d->satweights, saturation[k] - sat_shift) - 0.5f;
-          break;
-
-        default:  // HUE
-          corr = 0.2f * corrections_out[0];
-      }
-
-      const gboolean neg = corr < 0.0f;
-      corr = fabsf(corr);
-      corr = corr < 2e-3 ? 0.0f : corr;
-      pix_out[0] = MAX(0.0f, neg ? val - corr : val);
-      pix_out[1] = MAX(0.0f, val - corr);
-      pix_out[2] = MAX(0.0f, neg ? val : val - corr);
-
-      if(mode == BRIGHTNESS && Lscharr[k] > 0.1f)
-      {
-        pix_out[0] = pix_out[2] = 0.0f;
-        pix_out[1] = Lscharr[k];
-      }
-    }
-
-    if((mode == BRIGHTNESS_GRAD) || (mode == SATURATION_GRAD))
-    {
-      const float scaler = (float)width * 16.0f;
-      const float eps = 0.5f / (float)height;
-      for(int col = 0; col < 16 * width; col++)
-      {
-        const float weight = _get_satweight(d->satweights, (float)col / scaler - (mode == SATURATION_GRAD ? sat_shift : bright_shift));
-        if(weight > eps && weight < 1.0f - eps)
-        {
-          const int row = (int)((1.0f - weight) * (float)(height-1));
-          const size_t k = row * width + col / 16;
-          out[4*k] = out[4*k+2] = 0.0f;
-          out[4*k+1] = 1.0f;
-        }
-      }
-    }
-  }
-
-  dt_free_align(corrections);
-  dt_free_align(b_corrections);
-  dt_free_align(saturation);
-  dt_free_align(UV);
-  dt_free_align(Lscharr);
-}
-
-// dt_gaussian_mean_blur_cl() in common/gaussian.h replaces the former local dt_gaussian_mean_blur_cl().
-
-#if HAVE_OPENCL
-
-static cl_mem _init_covariance_cl(const int devid,
-                                  const dt_iop_colorequal_global_data_t *gd,
-                                  const cl_mem UV,
-                                  const int width,
-                                  const int height)
-{
-  cl_mem covariance = dt_opencl_alloc_device_buffer(devid, 4 * sizeof(float) * width * height);
-  if(covariance == NULL) return NULL;
-
-  const cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_init_covariance, width, height,
-                    CLARG(covariance), CLARG(UV), CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS)
-  {
-    dt_opencl_release_mem_object(covariance);
-    covariance = NULL;
-  }
-  return covariance;
-}
-
-static int _prefilter_chromaticity_cl(const int devid,
-                                      const dt_iop_colorequal_global_data_t *gd,
-                                      const cl_mem UV,
-                                      const cl_mem saturation,
-                                      const cl_mem weight,
-                                      const int width,
-                                      const int height,
-                                      const float sigma,
-                                      const float eps,
-                                      const float sat_shift)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const float scaling = _get_scaling(sigma);
-  const float gsigma = MAX(0.2f, sigma / scaling);
-  const int ds_height = height / scaling;
-  const int ds_width = width / scaling;
-  const gboolean resized = width != ds_width || height != ds_height;
-
-  const size_t bsize = (size_t) width * height * sizeof(float);
-  const size_t ds_bsize = (size_t) ds_width * ds_height * sizeof(float);
-
-  cl_mem ds_UV = UV;
-  cl_mem covariance = NULL;
-  cl_mem ds_a = NULL;
-  cl_mem ds_b = NULL;
-  cl_mem a = NULL;
-  cl_mem b = NULL;
-
-  if(resized)
-  {
-    ds_UV = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-    if(ds_UV == NULL) return err;
-
-    err = dt_interpolate_bilinear_cl(devid, UV, width, height,
-                                     ds_UV, ds_width, ds_height, 2);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  covariance = _init_covariance_cl(devid, gd, ds_UV, ds_width, ds_height);
-  if(covariance == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  err = dt_gaussian_mean_blur_cl(devid, ds_UV, ds_width, ds_height, 2, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_gaussian_mean_blur_cl(devid, covariance, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_finish_covariance, ds_width, ds_height,
-          CLARG(covariance), CLARG(ds_UV), CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  ds_a = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  ds_b = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-  if(ds_a == NULL || ds_b == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_prepare_prefilter, ds_width, ds_height,
-          CLARG(ds_UV), CLARG(covariance), CLARG(ds_a), CLARG(ds_b), CLARG(eps),
-          CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  dt_opencl_release_mem_object(covariance);
-  covariance = NULL;
-  if(resized)
-  {
-    dt_opencl_release_mem_object(ds_UV);
-    ds_UV = NULL;
-  }
-
-  err = dt_gaussian_mean_blur_cl(devid, ds_a, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_gaussian_mean_blur_cl(devid, ds_b, ds_width, ds_height, 2, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  a = ds_a;
-  b = ds_b;
-  if(resized)
-  {
-    a = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-    b = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-    if(a == NULL || b == NULL)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto error;
-    }
-
-    err = dt_interpolate_bilinear_cl(devid, ds_a, ds_width, ds_height,
-                                     a, width, height, 4);
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_interpolate_bilinear_cl(devid, ds_b, ds_width, ds_height,
-                                     b, width, height, 2);
-    if(err != CL_SUCCESS) goto error;
-
-    dt_opencl_release_mem_object(ds_a);
-    ds_a = NULL;
-    dt_opencl_release_mem_object(ds_b);
-    ds_b = NULL;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_prefilter, width, height,
-          CLARG(UV), CLARG(saturation), CLARG(a), CLARG(b), CLARG(weight),
-          CLARG(sat_shift), CLARG(width), CLARG(height));
-
-error:
-  if(resized)
-  {
-    dt_opencl_release_mem_object(a);
-    dt_opencl_release_mem_object(b);
-    dt_opencl_release_mem_object(ds_UV);
-  }
-  dt_opencl_release_mem_object(covariance);
-  dt_opencl_release_mem_object(ds_a);
-  dt_opencl_release_mem_object(ds_b);
+  dt_halide_free(weights);
+  dt_halide_free(guide);
   return err;
 }
 
-static int _guide_with_chromaticity_cl(const int devid,
-                                      const dt_iop_colorequal_global_data_t *gd,
-                                      const cl_mem UV,
-                                      const cl_mem corrections,
-                                      const cl_mem saturation,
-                                      const cl_mem b_corrections,
-                                      const cl_mem scharr,
-                                      const cl_mem weight,
-                                      const int width,
-                                      const int height,
-                                      const float sigma,
-                                      const float eps,
-                                      const float bright_shift,
-                                      const float sat_shift)
+static int _record_hsb(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const float scaling = _get_scaling(sigma);
-  const float gsigma =  MAX(0.2f, sigma / scaling);
-  const int ds_height = height / scaling;
-  const int ds_width = width / scaling;
-  const gboolean resized = width != ds_width || height != ds_height;
-
-  const size_t bsize = (size_t) width * height * sizeof(float);
-  const size_t ds_bsize = (size_t) ds_width * ds_height * sizeof(float);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem ds_UV = UV;
-  cl_mem ds_corrections = corrections;
-  cl_mem ds_b_corrections = b_corrections;
-  cl_mem covariance = NULL;
-  cl_mem correlations = NULL;
-  cl_mem ds_a = NULL;
-  cl_mem ds_b = NULL;
-  cl_mem a = NULL;
-  cl_mem b = NULL;
-
-  if(resized)
-  {
-    ds_UV = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-    ds_corrections = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-    ds_b_corrections = dt_opencl_alloc_device_buffer(devid, ds_bsize);
-    if(ds_UV == NULL || ds_corrections == NULL || ds_b_corrections == NULL) goto error;
-
-    err = dt_interpolate_bilinear_cl(devid, UV, width, height,
-                                     ds_UV, ds_width, ds_height, 2);
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_interpolate_bilinear_cl(devid, corrections, width, height,
-                                     ds_corrections, ds_width, ds_height, 2);
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_interpolate_bilinear_cl(devid, b_corrections, width, height,
-                                     ds_b_corrections, ds_width, ds_height, 1);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  covariance = _init_covariance_cl(devid, gd, ds_UV, ds_width, ds_height);
-  correlations = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  if(covariance == NULL || correlations == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_prepare_correlations, ds_width, ds_height,
-          CLARG(ds_corrections), CLARG(ds_b_corrections), CLARG(ds_UV), CLARG(correlations),
-          CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_gaussian_mean_blur_cl(devid, ds_UV, ds_width, ds_height, 2, gsigma);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, covariance, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_corrections, ds_width, ds_height, 2, gsigma);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_b_corrections, ds_width, ds_height, 1, 0.1f * gsigma);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, correlations, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  ds_a = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  ds_b = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-  if(ds_a == NULL || ds_b == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_finish_correlations, ds_width, ds_height,
-          CLARG(ds_corrections), CLARG(ds_b_corrections), CLARG(ds_UV),
-          CLARG(correlations), CLARG(covariance),
-          CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_final_guide, ds_width, ds_height,
-          CLARG(covariance), CLARG(correlations), CLARG(ds_corrections), CLARG(ds_b_corrections),
-          CLARG(ds_UV), CLARG(ds_a), CLARG(ds_b), CLARG(eps),
-          CLARG(ds_width), CLARG(ds_height));
-  if(err != CL_SUCCESS) goto error;
-
-  if(resized)
-  {
-    dt_opencl_release_mem_object(ds_UV);
-    ds_UV = NULL;
-    dt_opencl_release_mem_object(ds_corrections);
-    ds_corrections = NULL;
-    dt_opencl_release_mem_object(ds_b_corrections);
-    ds_b_corrections = NULL;
-  }
-  dt_opencl_release_mem_object(correlations);
-  correlations = NULL;
-  dt_opencl_release_mem_object(covariance);
-  covariance = NULL;
-
-  err = dt_gaussian_mean_blur_cl(devid, ds_a, ds_width, ds_height, 4, gsigma);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_gaussian_mean_blur_cl(devid, ds_b, ds_width, ds_height, 2, gsigma);
-  if(err != CL_SUCCESS) goto error;
-
-  a = ds_a;
-  b = ds_b;
-  if(resized)
-  {
-    a = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-    b = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-    if(a == NULL || b == NULL)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto error;
-    }
-
-    err = dt_interpolate_bilinear_cl(devid, ds_a, ds_width, ds_height,
-                                     a, width, height, 4);
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_interpolate_bilinear_cl(devid, ds_b, ds_width, ds_height,
-                                     b, width, height, 2);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_apply_guided, width, height,
-          CLARG(UV), CLARG(saturation), CLARG(scharr), CLARG(a), CLARG(b),
-          CLARG(corrections), CLARG(b_corrections), CLARG(weight),
-          CLARG(sat_shift), CLARG(bright_shift), CLARG(width), CLARG(height));
-
-error:
-  if(resized)
-  {
-    dt_opencl_release_mem_object(ds_UV);
-    dt_opencl_release_mem_object(ds_corrections);
-    dt_opencl_release_mem_object(ds_b_corrections);
-    dt_opencl_release_mem_object(a);
-    dt_opencl_release_mem_object(b);
-  }
-  dt_opencl_release_mem_object(correlations);
-  dt_opencl_release_mem_object(covariance);
-  dt_opencl_release_mem_object(ds_a);
-  dt_opencl_release_mem_object(ds_b);
-
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  float *const pixels = dt_alloc_align_float(3 * (size_t)roi->width * roi->height);
+  if(!pixels) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t hsb;
+  dt_halide_bind_channels(&hsb, roi, pixels, 3);
+  int err = _equalize(piece, call, &hsb.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &hsb.buffer);
+  halide_device_free(NULL, &hsb.buffer);
+  if(err) dt_free_align(pixels);
+  else dt_preview_data_record(piece, pixels, roi->width, roi->height, 3);
   return err;
 }
 
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_colorequal_data_t *d = (dt_iop_colorequal_data_t *)piece->data;
-  const dt_iop_colorequal_global_data_t *const gd = (dt_iop_colorequal_global_data_t *)self->global_data;
-
-  // Get working color profile
-  const struct dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  if(piece->colors != 4 || work_profile == NULL)
-    return DT_OPENCL_PROCESS_CL;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const size_t bsize = (size_t) width * height * sizeof(float);
-
-  const int mask_mode = piece->plan.display;
-  const int guiding = d->use_filter;
-  const gboolean run_fast = dt_pipe_is_fast(piece->pipe);
-
-  float white, sat_shift, max_brightness_shift, corr_max_brightness_shift, bright_shift, gradient_amp, hue_sigma, par_sigma, sat_sigma, scharr_sigma;
-  _prepare_process(roi_in->scale / piece->iscale, d,
-    &white, &sat_shift, &max_brightness_shift, &corr_max_brightness_shift, &bright_shift, &gradient_amp, &hue_sigma, &par_sigma, &sat_sigma, &scharr_sigma);
-
-  dt_colormatrix_t input_matrix;
-  dt_colormatrix_t output_matrix;
-  dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-  const cl_mem input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  const cl_mem output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  const cl_mem gamut_LUT =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
-  const cl_mem LUT_saturation =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_saturation), (void *)d->LUT_saturation);
-  const cl_mem LUT_hue =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_hue), (void *)d->LUT_hue);
-  const cl_mem LUT_brightness =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->LUT_brightness), (void *)d->LUT_brightness);
-  const cl_mem weight =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(d->satweights), (void *)d->satweights);
-
-  const cl_mem pixout = dt_opencl_alloc_device_buffer(devid, 4 * bsize);
-  const cl_mem UV = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-  const cl_mem corrections = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-  const cl_mem b_corrections = dt_opencl_alloc_device_buffer(devid, bsize);
-  const cl_mem Lscharr = dt_opencl_alloc_device_buffer(devid, bsize);
-  const cl_mem saturation = dt_opencl_alloc_device_buffer(devid, bsize);
-
-  if(input_matrix_cl == NULL || output_matrix_cl == NULL || gamut_LUT == NULL || LUT_saturation == NULL
-      || LUT_hue == NULL || LUT_brightness == NULL || weight == NULL
-      || pixout == NULL || UV == NULL || corrections == NULL || b_corrections == NULL
-      || Lscharr == NULL || saturation == NULL)
-    goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_sample_input, width, height,
-          CLARG(dev_in), CLARG(saturation), CLARG(Lscharr), CLARG(UV), CLARG(pixout),
-          CLARG(input_matrix_cl), CLARG(width),  CLARG(height));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_gaussian_mean_blur_cl(devid, saturation, width, height, 1, sat_sigma);
-  if(err != CL_SUCCESS) goto error;
-
-  // STEP 2 : smoothen UV to avoid discontinuities in hue
-  if(guiding && !run_fast)
-  {
-    err = _prefilter_chromaticity_cl(devid, gd, UV, saturation, weight, width, height, hue_sigma, d->chroma_feathering, sat_shift);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_process_data, width, height,
-                CLARG(UV), CLARG(Lscharr), CLARG(saturation),
-                CLARG(corrections), CLARG(b_corrections), CLARG(pixout),
-                CLARG(LUT_saturation), CLARG(LUT_hue), CLARG(LUT_brightness),
-                CLARG(white), CLARG(gradient_amp), CLARG(guiding),
-                CLARG(width),  CLARG(height));
-  if(err != CL_SUCCESS) goto error;
-
-  if(piece->plan.readout)
-  {
-    float *const hsb = dt_alloc_align_float(4 * (size_t)width * height);
-    if(!hsb)
-    {
-      err = DT_OPENCL_SYSMEM_ALLOCATION;
-      goto error;
-    }
-    err = dt_opencl_read_buffer_from_device(devid, hsb, pixout, 0, 4 * bsize, TRUE);
-    if(err == CL_SUCCESS && !_record_hsb(piece, hsb, width, height))
-      err = DT_OPENCL_SYSMEM_ALLOCATION;
-    dt_free_align(hsb);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  if(guiding && !run_fast)
-  {
-    err = dt_gaussian_mean_blur_cl(devid, Lscharr, width, height, 1, scharr_sigma);
-    if(err != CL_SUCCESS) goto error;
-
-    err = _guide_with_chromaticity_cl(devid, gd, UV, corrections, saturation, b_corrections, Lscharr, weight, width, height, par_sigma, d->param_feathering, bright_shift, sat_shift);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  if(!mask_mode)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_write_output, width, height,
-          CLARG(dev_out), CLARG(pixout),
-          CLARG(corrections), CLARG(b_corrections),
-          CLARG(output_matrix_cl), CLARG(gamut_LUT), CLARG(white),
-          CLARG(width), CLARG(height));
-  }
-  else
-  {
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    const int mode = mask_mode - 1;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->ce_write_visual, width, height,
-          CLARG(dev_out), CLARG(pixout), CLARG(corrections), CLARG(b_corrections), CLARG(saturation), CLARG(Lscharr),
-          CLARG(weight), CLARG(bright_shift), CLARG(sat_shift), CLARG(white), CLARG(mode),
-          CLARG(width), CLARG(height));
-    if(err != CL_SUCCESS) goto error;
-
-    if(mode == BRIGHTNESS_GRAD || mode == SATURATION_GRAD)
-    {
-      err = dt_opencl_enqueue_kernel_1d_args(devid, gd->ce_draw_weight, width,
-          CLARG(dev_out), CLARG(weight), CLARG(bright_shift), CLARG(sat_shift), CLARG(mode), CLARG(width), CLARG(height));
-    }
-  }
-
-error:
-  dt_opencl_release_mem_object(input_matrix_cl);
-  dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(gamut_LUT);
-  dt_opencl_release_mem_object(LUT_saturation);
-  dt_opencl_release_mem_object(LUT_hue);
-  dt_opencl_release_mem_object(LUT_brightness);
-  dt_opencl_release_mem_object(weight);
-  dt_opencl_release_mem_object(UV);
-  dt_opencl_release_mem_object(pixout);
-  dt_opencl_release_mem_object(corrections);
-  dt_opencl_release_mem_object(b_corrections);
-  dt_opencl_release_mem_object(Lscharr);
-  dt_opencl_release_mem_object(saturation);
+  const int err = _equalize(piece, call, NULL);
+  if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
 }
-
-#endif // OpenCL
 
 static inline float _get_hue_node(const int k, const float hue_shift)
 {
@@ -1750,7 +535,10 @@ static inline void _periodic_RBF_interpolate(float nodes[NODES],
 static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_colorequal_data_t *const d = piece->data;
-  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
+  dt_gamut_resolve(&piece->analysis_hash, profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+  dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
+  dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -1758,7 +546,8 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_colorequal_data_t);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->record_readout = _record_hsb;
   piece->resolve = _resolve_gamut;
 }
 
@@ -1822,7 +611,9 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_colorequal_params_t *p = (dt_iop_colorequal_params_t *)p1;
   dt_iop_colorequal_data_t *d = piece->data;
 
-  d->white_level = exp2f(p->white_level);
+  // the recursive guide needs the same endpoints for every requested window
+  piece->region = p->use_filter ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+  d->white = Y_to_dt_UCS_L_star(exp2f(p->white_level));
   d->chroma_size = p->chroma_size;
   d->chroma_feathering = powf(10.f, -5.0f);
   d->param_size = p->param_size;
@@ -1853,6 +644,8 @@ void commit_params(dt_iop_module_t *self,
   for(int c = 0; c < NODES; c++)
     d->max_brightness = fmaxf(d->max_brightness, bright_values[c]);
 
+  // larger radii spread brightness into neutral colors, so raise its threshold
+  d->bright_shift = d->threshold + .01f * d->max_brightness * fminf(5.f, sqrtf(d->param_size));
   _periodic_RBF_interpolate(bright_values,
                             M_PI_F,
                             d->LUT_brightness, d->hue_shift, TRUE);

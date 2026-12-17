@@ -7,25 +7,13 @@
 
 #include "box.h"
 #include "gaussian.h"
+#include "model_grid.h"
 #include "pointwise.h"
 #include "rgb_norms.h"
 
 namespace
 {
 using namespace Halide;
-
-template<typename Image>
-void _schedule(const Target &device_target, Image &image, Var x, Var y, Var c, int channels)
-{
-  image.compute_root().bound(c, 0, channels).reorder(c, x, y).unroll(c);
-  if(device_target.has_gpu_feature())
-  {
-    Var xi, yi;
-    image.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-  }
-  else
-    image.vectorize(x, device_target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
-}
 
 class Luminance : public Generator<Luminance>
 {
@@ -50,45 +38,9 @@ public:
 
     dt::interleaved_rgba(input);
     output.dim(2).set_bounds(0, 1).set_stride(1);
-    _schedule(get_target(), output, x, y, c, 1);
+    dt::schedule_channels(get_target(), output, x, y, c, 1);
   }
 };
-
-// the model lives on its own grid, anchored to the first sample of the full image
-struct ModelGrid
-{
-  GeneratorInput<int> width{ "width" }, height{ "height" };
-
-  struct Axis
-  {
-    Expr size;
-    int min() const { return 0; }
-    Expr extent() const { return size; }
-  };
-
-  Axis dim(int i) const { return { i == 0 ? width : height }; }
-};
-
-template<typename Source, typename Destination>
-Func _resize(Func image, const Source &src, const Destination &dst)
-{
-  Var x, y, c;
-  const auto position = [&](Var i, int axis) {
-    return (i - dst.dim(axis).min()) * (cast<float>(src.dim(axis).extent()) / dst.dim(axis).extent());
-  };
-  const Expr u = position(x, 0), v = position(y, 1);
-  const Expr xmax = src.dim(0).extent() - 1, ymax = src.dim(1).extent() - 1;
-  const Expr x0 = clamp(cast<int>(u), 0, xmax), y0 = clamp(cast<int>(v), 0, ymax);
-  const Expr x1 = min(x0 + 1, xmax), y1 = min(y0 + 1, ymax);
-  const auto sample = [&](Expr col, Expr row) {
-    return image(src.dim(0).min() + col, src.dim(1).min() + row, c);
-  };
-  const Expr top = lerp(sample(x0, y0), sample(x1, y0), u - x0);
-  const Expr bottom = lerp(sample(x0, y1), sample(x1, y1), u - x0);
-  Func result;
-  result(x, y, c) = lerp(top, bottom, v - y0);
-  return result;
-}
 
 Expr _quantize(Expr value, Expr step)
 {
@@ -107,7 +59,7 @@ class Guided : public Generator<Guided>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" }, base{ "base" };
-  ModelGrid grid;
+  dt::ModelGrid grid;
   Input<int> radius{ "radius" };
   Input<float> feathering{ "feathering" }, quantization{ "quantization" };
   Input<int> average{ "average" };
@@ -117,24 +69,24 @@ public:
   {
     Var x, y, c;
     const Target device_target = get_target();
-    const Func signal = _resize(input, input, grid);
+    const Func signal = dt::resize_grid(input, input, grid);
     const Expr s = signal(x, y, 0), g = _quantize(s, quantization);
     Func moments, model;
     moments(x, y, c) = mux(c, { g, s, g * g, g * s });
-    _schedule(device_target, moments, x, y, c, 4);
+    dt::schedule_channels(device_target, moments, x, y, c, 4);
     const Func mean = dt::box_mean(device_target, grid, moments, radius, 4, 1);
     const Expr G = mean(x, y, 0), S = mean(x, y, 1);
     const Expr variance = mean(x, y, 2) - G * G, covariance = mean(x, y, 3) - G * S;
     const Expr a = covariance / max(variance + feathering, 1e-15f);
     model(x, y, c) = select(c == 0, a, S - a * G);
-    _schedule(device_target, model, x, y, c, 2);
+    dt::schedule_channels(device_target, model, x, y, c, 2);
     const Func smooth = dt::box_mean(device_target, grid, model, radius, 2, 1);
-    const Func ab = _resize(smooth, grid, output);
-    const Func source = _resize(base, base, output);
+    const Func ab = dt::resize_grid(smooth, grid, output);
+    const Func source = dt::resize_grid(base, base, output);
     output(x, y, c) = _blend(source(x, y, 0), ab(x, y, 0), ab(x, y, 1), average);
 
     output.dim(2).set_bounds(0, 1).set_stride(1);
-    _schedule(device_target, output, x, y, c, 1);
+    dt::schedule_channels(device_target, output, x, y, c, 1);
   }
 };
 
@@ -143,7 +95,7 @@ class Eigf : public Generator<Eigf<Quantized>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
-  ModelGrid grid;
+  dt::ModelGrid grid;
   GeneratorInput<float> feathering{ "feathering" }, quantization{ "quantization" };
   GeneratorInput<int> average{ "average" };
   dt::Gaussian gaussian;
@@ -158,17 +110,17 @@ public:
     Func guide, moments, statistics;
     // EIGF quantizes the full image before reducing the guide
     guide(x, y, c) = _quantize(value, quantization);
-    const Func signal = _resize(input, input, grid);
+    const Func signal = dt::resize_grid(input, input, grid);
     const Expr s = signal(x, y, 0);
-    const Expr g = Quantized ? _resize(guide, input, grid)(x, y, 0) : s;
+    const Expr g = Quantized ? dt::resize_grid(guide, input, grid)(x, y, 0) : s;
     moments(x, y, c) = mux(c, { g, g * g, s, s * g });
-    _schedule(device_target, moments, x, y, c, channels);
+    dt::schedule_channels(device_target, moments, x, y, c, channels);
     const Func mean = gaussian.blur(device_target, grid, moments, channels);
     const Expr G = mean(x, y, 0), S = mean(x, y, channels - 2);
     // form the variance on the reduced grid before interpolating it
     statistics(x, y, c) = mux(c, { G, mean(x, y, 1) - G * G, S, mean(x, y, channels - 1) - G * S });
-    _schedule(device_target, statistics, x, y, c, channels);
-    const Func full = _resize(statistics, grid, output);
+    dt::schedule_channels(device_target, statistics, x, y, c, channels);
+    const Func full = dt::resize_grid(statistics, grid, output);
     const Expr avg = full(x, y, 0);
     const Expr norm = max(avg * value, 1e-6f);
     const Expr variance = full(x, y, 1) / norm;
@@ -182,7 +134,7 @@ public:
     output(x, y, c) = _blend(value, a, full(x, y, channels - 2) - a * avg, average);
 
     output.dim(2).set_bounds(0, 1).set_stride(1);
-    _schedule(device_target, output, x, y, c, 1);
+    dt::schedule_channels(device_target, output, x, y, c, 1);
   }
 };
 
