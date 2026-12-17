@@ -30,10 +30,8 @@
 #include "iop/iop_api.h"
 #include <math.h>
 #include <stdlib.h>
-#include "iop/Permutohedral.h"
+#include "iop/permutohedral_filter.h"
 #include <gtk/gtk.h>
-#include <HalideBuffer.h>
-#include <memory>
 
 G_BEGIN_DECLS
 
@@ -128,9 +126,7 @@ void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   const float sigma = _sigma(piece, roi_out->scale);
   const int radius = _radius(piece, sigma);
-  // each simplex extends at most one spatial sigma from its pixel.
-  // one step along each of the six axes adds at most two sigma in total
-  const int halo = radius <= MAX_DIRECT_STAMP_RADIUS ? radius : (int)ceilf(4.f * sigma);
+  const int halo = radius <= MAX_DIRECT_STAMP_RADIUS ? radius : dt::lattice_support(sigma);
   *roi_in = dt_iop_window_input(piece, roi_out, halo);
 }
 
@@ -172,75 +168,6 @@ static size_t _grid_points(const dt_iop_bilateral_params_t &p, const dt_iop_roi_
   return size >= (double)SIZE_MAX ? SIZE_MAX : (size_t)size;
 }
 
-static int _lattice(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                    const dt_iop_roi_t *in)
-{
-  using Halide::Runtime::Buffer;
-  using Table = HashTablePermutohedral<5, 4>;
-  const auto *d = (const dt_iop_bilateral_data_t *)piece->data;
-  const auto &p = d->params;
-  const float sigma = _sigma(piece, in->scale);
-  const size_t pixels = (size_t)in->width * in->height;
-  const auto indices = std::make_unique<int32_t[]>(6 * pixels);
-  const auto barycentric = std::make_unique<float[]>(6 * pixels);
-  Buffer<int32_t> vertices(indices.get(), 6, in->width, in->height);
-  Buffer<float> weights(barycentric.get(), 6, in->width, in->height);
-  vertices.set_min(0, in->x, in->y);
-  weights.set_min(0, in->x, in->y);
-  int err = call->backend->permutohedral_project(call->input, 1.f / sigma,
-                                                 1.f / p.red, 1.f / p.green, 1.f / p.blue,
-                                                 vertices.raw_buffer(), weights.raw_buffer());
-  if(err) return err;
-
-  Table table;
-  table.setSize(PermutohedralLattice<5, 4>::estimatedHashEntries(_grid_points(p, in, sigma), pixels));
-  for(size_t i = 0; i < pixels; ++i)
-  {
-    // replace the first vertex and five packed axis numbers with the
-    // indices of the six vertices reached by walking the simplex
-    int32_t *const row = indices.get() + 6 * i;
-    Table::Key key;
-    for(int j = 0; j < 5; ++j) key.setKey(j, row[j]);
-    key.setHash();
-    int order = row[5];
-    // reserve before probing. lookupOffset() otherwise inserts the first
-    // key after growth in a slot computed with the old mask (Permutohedral.h:280)
-    if(table.size() + 6 > table.maxFill()) table.grow();
-    row[0] = table.lookupOffset(key);
-    for(int k = 1; k < 6; ++k, order >>= 3)
-    {
-      key = Table::Key(key, order & 7, 1);
-      row[k] = table.lookupOffset(key);
-    }
-  }
-
-  static_assert(sizeof(Table::Value) == 4 * sizeof(float));
-  const int count = table.size();
-  const auto scratch = std::make_unique<float[]>(4 * table.size());
-  const auto adjacent = std::make_unique<int32_t[]>(2 * table.size());
-  Buffer<float> values(table.getValues()[0].value, 4, count), next(scratch.get(), 4, count);
-  Buffer<int32_t> neighbors(adjacent.get(), 2, count);
-  err = call->backend->permutohedral_splat(call->input, vertices.raw_buffer(), weights.raw_buffer(),
-                                          values.raw_buffer());
-  if(err) return err;
-  for(int axis = 0; axis < 6; ++axis)
-  {
-    DT_OMP_FOR(shared(table, adjacent))
-    for(int v = 0; v < count; ++v)
-    {
-      const auto &key = table.getKeys()[v];
-      adjacent[2 * v] = table.lookupOffset(Table::Key(key, axis, 1), false);
-      adjacent[2 * v + 1] = table.lookupOffset(Table::Key(key, axis, -1), false);
-    }
-    err = call->backend->permutohedral_blur(values.raw_buffer(), neighbors.raw_buffer(), next.raw_buffer());
-    if(err) return err;
-    std::swap(values, next);
-  }
-
-  return call->backend->permutohedral_slice(values.raw_buffer(), vertices.raw_buffer(),
-                                            weights.raw_buffer(), call->output);
-}
-
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
              const void *const ivoid, void *const ovoid,
              const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
@@ -261,10 +188,20 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_halide_buffer_t input, output;
   dt_halide_bind(&input, roi_in, (void *)ivoid);
   dt_halide_bind(&output, roi_out, ovoid);
-  const dt_halide_call_t call = { dt_halide_backend(nullptr), &input.buffer, &output.buffer };
+  const auto *cpu = dt_halide_backend(nullptr);
+  const auto &p = d->params;
+  const float sigma = _sigma(piece, roi_in->scale);
+  const size_t pixels = (size_t)roi_in->width * roi_in->height;
+  const size_t grid = _grid_points(p, roi_in, sigma);
   try
   {
-    piece->process_failed = _lattice(piece, &call, roi_in) != 0;
+    dt::Lattice<5> lattice(roi_in);
+    piece->process_failed =
+      cpu->permutohedral_project(&input.buffer, 1.f / sigma, 1.f / p.red, 1.f / p.green, 1.f / p.blue,
+                                 lattice.vertices, lattice.weights)
+      || lattice.filter(&input.buffer, cpu->permutohedral_splat, cpu->permutohedral_blur,
+                        PermutohedralLattice<5, 4>::estimatedHashEntries(grid, pixels))
+      || cpu->permutohedral_slice(lattice.values, lattice.vertices, lattice.weights, &output.buffer);
   }
   catch(const std::bad_alloc &)
   {
