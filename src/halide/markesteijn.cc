@@ -193,17 +193,7 @@ public:
     }
     const Expr result = mux(c, { total[0], total[1], total[2] }) / weight;
 
-    // VNG linear interpolation supplies the margin. At the outer edge all neighbors weigh equally
-    Expr sum = 0.f, norm = 0.f;
-    for(int j = -1; j <= 1; j++)
-      for(int i = -1; i <= 1; i++)
-      {
-        const Expr present = edge(x+i, y+j) >= 0 && color(x+i, y+j) == c;
-        const Expr w = select(!present, 0.f, edge(x, y) == 0 || (i && j), 1.f, 2.f);
-        sum += w * raw(x+i, y+j);
-        norm += w;
-      }
-    const Expr border = select(color(x, y) == c || norm == 0.f, center, sum / max(1.f, norm));
+    const Expr border = dt::vng_linear(raw, color, edge, x, y, c);
     const Expr interior = edge(x, y) >= (refine ? 17 : 12);
     output(x, y, c) = select(c == 3, 0.f, likely(interior), max(0.f, result), border);
 

@@ -19,27 +19,6 @@
 #include "common.h"
 #pragma OPENCL FP_CONTRACT OFF
 
-__kernel void write_blended_dual(__read_only image2d_t high,
-                                 __read_only image2d_t low,
-                                 __write_only image2d_t out,
-                                 const int w,
-                                 const int height,
-                                 global float *mask,
-                                 const int showmask)
-{
-  const int col = get_global_id(0);
-  const int row = get_global_id(1);
-  if((col >= w) || (row >= height)) return;
-
-  const float4 high_val = Areadpixel(high, col, row);
-  const float4 low_val = Areadpixel(low, col, row);
-  const float blender = clipf(mask[mad24(row, w, col)]);
-  float4 data = dt_mix4(low_val, high_val, blender);
-  data.w = showmask ? blender : 0.0f;
-  write_imagef(out, (int2)(col, row), data);
-}
-
-
 kernel void demosaic_box3(read_only image2d_t in,
                           write_only image2d_t out,
                           const int width,

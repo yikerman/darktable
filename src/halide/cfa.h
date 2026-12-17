@@ -32,6 +32,23 @@ struct Sensor
     return select(filters == 9, cast<int>((word >> shift) & 3), dt::bayer_color(x, y, filters));
   }
 };
+
+// the outermost row and column weight every available neighbor equally
+inline Halide::Expr vng_linear(Halide::Func raw, Halide::Func color, Halide::Func edge,
+                               Halide::Expr x, Halide::Expr y, Halide::Expr c)
+{
+  using namespace Halide;
+  Expr sum = 0.f, norm = 0.f;
+  for(int j = -1; j <= 1; j++)
+    for(int i = -1; i <= 1; i++)
+    {
+      const Expr present = edge(x+i, y+j) >= 0 && color(x+i, y+j) == c;
+      const Expr w = select(!present, 0.f, edge(x, y) == 0 || (i && j), 1.f, 2.f);
+      sum += w * raw(x+i, y+j);
+      norm += w;
+    }
+  return select(color(x, y) == c || norm == 0.f, raw(x, y), sum / max(1.f, norm));
+}
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
