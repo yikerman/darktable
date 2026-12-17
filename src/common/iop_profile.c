@@ -1206,8 +1206,6 @@ dt_colorspaces_cl_global_t *dt_colorspaces_init_cl_global()
     dt_opencl_create_kernel(program, "colorspaces_transform_lab_to_rgb_matrix");
   g->kernel_colorspaces_transform_rgb_matrix_to_lab =
     dt_opencl_create_kernel(program, "colorspaces_transform_rgb_matrix_to_lab");
-  g->kernel_colorspaces_transform_rgb_matrix_to_rgb =
-    dt_opencl_create_kernel(program, "colorspaces_transform_rgb_matrix_to_rgb");
   g->kernel_colorspaces_gamma =
     dt_opencl_create_kernel(program, "colorspaces_transform_gamma");
   return g;
@@ -1220,7 +1218,6 @@ void dt_colorspaces_free_cl_global(dt_colorspaces_cl_global_t *g)
   // destroy kernels
   dt_opencl_free_kernel(g->kernel_colorspaces_transform_lab_to_rgb_matrix);
   dt_opencl_free_kernel(g->kernel_colorspaces_transform_rgb_matrix_to_lab);
-  dt_opencl_free_kernel(g->kernel_colorspaces_transform_rgb_matrix_to_rgb);
   dt_opencl_free_kernel(g->kernel_colorspaces_gamma);
 
   free(g);
@@ -1493,169 +1490,6 @@ cleanup:
   dt_opencl_release_mem_object(dev_lut);
   if(lut_cl)
     free(lut_cl);
-
-  return (err == CL_SUCCESS);
-}
-
-gboolean dt_ioppr_transform_image_colorspace_rgb_cl
-  (const int devid,
-   cl_mem dev_img_in,
-   cl_mem dev_img_out,
-   const int width,
-   const int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info_from,
-   const dt_iop_order_iccprofile_info_t *const profile_info_to,
-   const char *message)
-{
-  cl_int err = CL_SUCCESS;
-
-  if(profile_info_from->type == DT_COLORSPACE_NONE
-     || profile_info_to->type == DT_COLORSPACE_NONE)
-  {
-    return FALSE;
-  }
-
-  const size_t region[2] = { width, height };
-
-  if(_same_content(profile_info_from, profile_info_to))
-  {
-    if(dev_img_in != dev_img_out)
-    {
-      err = dt_opencl_enqueue_copy_image(devid, dev_img_in, dev_img_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS)
-      {
-        dt_print(DT_DEBUG_OPENCL,
-                "[dt_ioppr_transform_image_colorspace_rgb_cl] error on copy image"
-                 " for color transformation");
-        return FALSE;
-      }
-    }
-
-    return TRUE;
-  }
-
-  float *src_buffer_in = NULL;
-  float *src_buffer_out = NULL;
-  const gboolean in_place = (dev_img_in == dev_img_out);
-
-  int kernel_transform = 0;
-
-  cl_mem dev_profile_info_from = NULL;
-  cl_mem dev_lut_from = NULL;
-  dt_colorspaces_iccprofile_info_cl_t profile_info_from_cl;
-  cl_float *lut_from_cl = NULL;
-
-  cl_mem dev_profile_info_to = NULL;
-  cl_mem dev_lut_to = NULL;
-  dt_colorspaces_iccprofile_info_cl_t profile_info_to_cl;
-  cl_float *lut_to_cl = NULL;
-
-  cl_mem matrix_cl = NULL;
-
-  // if we have a matrix use opencl
-  if(dt_is_valid_colormatrix(profile_info_from->matrix_in[0][0])
-     && dt_is_valid_colormatrix(profile_info_from->matrix_out[0][0])
-     && dt_is_valid_colormatrix(profile_info_to->matrix_in[0][0])
-     && dt_is_valid_colormatrix(profile_info_to->matrix_out[0][0]))
-  {
-    dt_times_t start_time = { 0 };
-    dt_get_perf_times(&start_time);
-
-    kernel_transform = darktable.opencl->colorspaces->kernel_colorspaces_transform_rgb_matrix_to_rgb;
-
-    _ioppr_get_profile_info_cl(profile_info_from, &profile_info_from_cl);
-    lut_from_cl = _ioppr_get_trc_cl(profile_info_from);
-
-    _ioppr_get_profile_info_cl(profile_info_to, &profile_info_to_cl);
-    lut_to_cl = _ioppr_get_trc_cl(profile_info_to);
-
-    dt_colormatrix_t matrix;
-    dt_colormatrix_mul(matrix, profile_info_to->matrix_out, profile_info_from->matrix_in);
-
-    dev_profile_info_from = dt_opencl_copy_host_to_device_constant(devid, sizeof(profile_info_from_cl),
-                                                 &profile_info_from_cl);
-    dev_lut_from = dt_opencl_copy_host_to_image(devid, lut_from_cl, 256, 256 * 6, sizeof(float));
-
-    dev_profile_info_to = dt_opencl_copy_host_to_device_constant(devid, sizeof(profile_info_to_cl),
-                                                 &profile_info_to_cl);
-    dev_lut_to = dt_opencl_copy_host_to_image(devid, lut_to_cl, 256, 256 * 6, sizeof(float));
-
-    float matrix3x3[9];
-    pack_3xSSE_to_3x3(matrix, matrix3x3);
-    matrix_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(matrix3x3), &matrix3x3);
-
-    if(dev_lut_to == NULL || dev_profile_info_to == NULL || dev_lut_from == NULL || dev_profile_info_from == NULL || matrix_cl == NULL)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel_transform, width, height,
-                                           CLARG(dev_img_in), CLARG(dev_img_out),
-                                           CLARG(width), CLARG(height),
-                                           CLARG(dev_profile_info_from),
-                                           CLARG(dev_lut_from),
-                                           CLARG(dev_profile_info_to),
-                                           CLARG(dev_lut_to),
-                                           CLARG(matrix_cl));
-    if(err == CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_PIPE, "dt_ioppr_transform_image_colorspace_rgb_CL%s `%s' -> `%s' [%s]",
-             in_place ? " inplace" : "",
-             dt_colorspaces_get_name(profile_info_from->type, profile_info_from->filename),
-             dt_colorspaces_get_name(profile_info_to->type, profile_info_to->filename),
-            message ? message : "");
-
-      dt_print(DT_DEBUG_PERF, "image colorspace transform_rgb_CL%s  `%s' -> `%s' took %.3f secs (%.3f GPU) [%s]",
-             in_place ? " inplace" : "",
-             dt_colorspaces_get_name(profile_info_from->type, profile_info_from->filename),
-             dt_colorspaces_get_name(profile_info_to->type, profile_info_to->filename),
-             dt_get_lap_time(&start_time.clock),
-             dt_get_lap_utime(&start_time.user),
-             message ? message : "");
-    }
-  }
-  else
-  {
-    // no matrix, call lcms2
-    src_buffer_in  = dt_alloc_align_float((size_t)4 * width * height);
-    src_buffer_out = dt_alloc_align_float((size_t)4 * width * height);
-    if(src_buffer_in == NULL || src_buffer_out == NULL)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-
-    err = dt_opencl_copy_image_to_host(devid, src_buffer_in, dev_img_in,
-                                        width, height, 4 * sizeof(float));
-    if(err != CL_SUCCESS)
-      goto cleanup;
-
-    // just call the CPU version for now
-    dt_ioppr_transform_image_colorspace_rgb(src_buffer_in, src_buffer_out,
-                                            width, height, profile_info_from,
-                                            profile_info_to, message);
-
-    err = dt_opencl_write_host_to_image(devid, src_buffer_out, dev_img_out,
-                                         width, height, 4 * sizeof(float));
-  }
-
-cleanup:
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL,
-             "[dt_ioppr_transform_image_colorspace_rgb_cl] had error: %s", cl_errstr(err));
-
-  dt_free_align(src_buffer_in);
-  dt_free_align(src_buffer_out);
-
-  dt_opencl_release_mem_object(dev_profile_info_from);
-  dt_opencl_release_mem_object(dev_lut_from);
-  dt_opencl_release_mem_object(dev_profile_info_to);
-  dt_opencl_release_mem_object(dev_lut_to);
-  dt_opencl_release_mem_object(matrix_cl);
-
-  if(lut_from_cl) free(lut_from_cl);
-  if(lut_to_cl) free(lut_to_cl);
 
   return (err == CL_SUCCESS);
 }

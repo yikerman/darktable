@@ -67,35 +67,6 @@ colorspaces_transform_rgb_matrix_to_lab(read_only image2d_t in,
 }
 
 kernel void
-colorspaces_transform_rgb_matrix_to_rgb(read_only image2d_t in,
-                                        write_only image2d_t out,
-                                        const int width,
-                                        const int height,
-                                        constant const dt_colorspaces_iccprofile_info_cl_t *const profile_info_from,
-                                        read_only image2d_t lut_from,
-                                        constant const dt_colorspaces_iccprofile_info_cl_t *const profile_info_to,
-                                        read_only image2d_t lut_to,
-                                        constant const float *const matrix)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-
-  if(profile_info_from->nonlinearlut)
-    pixel = apply_trc_in(pixel, profile_info_from, lut_from);
-
-  pixel = matrix_product(pixel, matrix);
-
-  if(profile_info_to->nonlinearlut)
-    pixel = apply_trc_out(pixel, profile_info_to, lut_to);
-
-  write_imagef(out, (int2)(x, y), pixel);
-}
-
-kernel void
 colorspaces_transform_gamma(read_only image2d_t in,
                             write_only image2d_t out,
                             const int width,

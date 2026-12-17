@@ -28,6 +28,7 @@
 #include "win/main_wrapper.h"
 #endif
 
+static const dt_halide_backend_t *backend;
 static dt_develop_t dev;
 static dt_colorspaces_t registry;
 static dt_colorspaces_color_profile_t pq = { .type = DT_COLORSPACE_PQ_REC2020 };
@@ -51,12 +52,12 @@ static int _setup(void **state)
   registry.profiles = g_list_append(registry.profiles, &pq);
   registry.profiles = g_list_append(registry.profiles, &linear);
   darktable.color_profiles = &registry;
-  darktable.num_openmp_threads = 1;
   return 0;
 }
 
 static int _teardown(void **state)
 {
+  dt_halide_cleanup();
   for(GList *l = dev.allprofile_info; l; l = l->next)
     dt_ioppr_free_profile_info(l->data);
   g_list_free(dev.allprofile_info);
@@ -93,13 +94,69 @@ static void _area_mean(void **state)
   }
 }
 
+static void _indicator(dt_dev_pixelpipe_iop_t *piece, void *pixels, void *out, const dt_iop_roi_t *roi)
+{
+  assert_non_null(piece->process_halide);
+  if(!dt_halide_on_device(backend))
+  {
+    process(piece->module, piece, pixels, out, roi, roi);
+    assert_false(piece->process_failed);
+    return;
+  }
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, roi, pixels);
+  dt_halide_bind(&dst, roi, out);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+  assert_int_equal(piece->process_halide(piece, &call), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
+static void _srgb_luminance(void **state)
+{
+  const dt_color_encoding_t encoding = { .type = srgb.type, .profile = srgb.profile };
+  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .output_encoding = encoding,
+                              .output.device = encoding, .output_headroom = 1.f,
+                              .mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK };
+  dt_iop_module_t module = { .dev = &dev };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
+  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .dsc_in = rgba, .plan.format = rgba };
+  const dt_iop_roi_t roi = { .x = 13, .y = 17, .width = 3, .height = 1, .scale = 1.f };
+  dt_aligned_pixel_t pixels[] = { { .65f, .65f, .65f, .25f }, { .9f, .9f, .9f, .5f },
+                                  { .03f, .03f, .03f, .75f } };
+  dt_aligned_pixel_t out[3];
+  dev.gui_attached = TRUE;
+  dev.overexposed.enabled = TRUE;
+  dev.overexposed.mode = DT_CLIPPING_PREVIEW_LUMINANCE;
+  dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_REDBLUE;
+  dev.overexposed.lower = -6.f;
+  dev.overexposed.upper = 50.f;
+  init_pipe(&module, &pipe, &piece);
+  commit_params(&module, NULL, &pipe, &piece);
+  piece.resolve(&piece, &piece.dsc_in);
+  _indicator(&piece, pixels, out, &roi);
+  // sRGB code .65 is below half light. Markers retain the active mask
+  assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
+  for(int i = 0; i < 2; i++)
+  {
+    assert_memory_equal(out[i+1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][i],
+                        3 * sizeof(float));
+    assert_float_equal(out[i+1][3], pixels[i+1][3], 0.f);
+  }
+  cleanup_pipe(&module, &pipe, &piece);
+  dev.gui_attached = FALSE;
+}
+
 static void _pq_saturation(void **state)
 {
   const dt_color_encoding_t encoding = { .type = pq.type, .profile = pq.profile };
   dt_dev_pixelpipe_t pipe = { .output_encoding = encoding, .output.device = encoding,
                               .output_headroom = 1000.f / DT_HDR_REFERENCE_WHITE_NITS };
   dt_iop_module_t module = { .dev = &dev };
-  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .colors = 4 };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
+  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .dsc_in = rgba, .plan.format = rgba };
   const dt_iop_roi_t roi = { .width = 2, .height = 1, .scale = 1.f };
   const float gray = 1.f / DT_HDR_REFERENCE_WHITE_NITS;
   dt_aligned_pixel_t pixels[2] DT_ALIGNED_ARRAY = { { gray, gray, gray, 1.f }, { 0.f, gray, 0.f, 1.f } };
@@ -121,7 +178,7 @@ static void _pq_saturation(void **state)
     assert_true(piece.enabled);
     dev.overexposed.colorscheme = DT_DEV_OVEREXPOSED_BLACKWHITE;
     piece.resolve(&piece, &piece.dsc_in);
-    process(&module, &piece, pixels, out, &roi, &roi);
+    _indicator(&piece, pixels, out, &roi);
     assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
     assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][0],
                         sizeof(out[1]));
@@ -138,7 +195,7 @@ static void _pq_saturation(void **state)
   commit_params(&module, NULL, &pipe, &piece);
   dev.overexposed.upper = 5.f;
   piece.resolve(&piece, &piece.dsc_in);
-  process(&module, &piece, pixels, out, &roi, &roi);
+  _indicator(&piece, pixels, out, &roi);
   assert_memory_equal(out[0], pixels[0], sizeof(out[0]));
   assert_memory_equal(out[1], dt_iop_overexposed_colors[DT_DEV_OVEREXPOSED_REDBLUE][1],
                       sizeof(out[1]));
@@ -366,9 +423,20 @@ static void _profile_identity(void **state)
 
 int main(int argc, char *argv[])
 {
+  darktable.num_openmp_threads = 1;
+  backend = dt_halide_backend(argc > 1 ? argv[1] : "cpu");
+  if(!backend) return 1;
+  if(dt_halide_on_device(backend))
+  {
+    const dt_iop_roi_t roi = { .width = 1, .height = 1, .scale = 1.f };
+    dt_halide_buffer_t *const probe = dt_halide_alloc(backend, &roi);
+    if(!probe) return 77;
+    dt_halide_free(probe);
+  }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_area_mean),
     cmocka_unit_test(_pq_saturation),
+    cmocka_unit_test(_srgb_luminance),
     cmocka_unit_test(_device_proof),
     cmocka_unit_test(_lab_simulation),
     cmocka_unit_test(_separation_proof),

@@ -41,6 +41,8 @@ add_cmocka_test(test_output_readouts
 foreach(backend IN ITEMS opencl cuda vulkan)
     add_test(NAME test_colorin_rgb_${backend} COMMAND test_colorin_rgb ${backend})
     set_tests_properties(test_colorin_rgb_${backend} PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME test_output_readouts_${backend} COMMAND test_output_readouts ${backend})
+    set_tests_properties(test_output_readouts_${backend} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
 # Windows: libs have to be copied next to the executable

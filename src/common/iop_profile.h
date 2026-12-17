@@ -236,7 +236,6 @@ typedef struct dt_colorspaces_cl_global_t
 {
   int kernel_colorspaces_transform_lab_to_rgb_matrix;
   int kernel_colorspaces_transform_rgb_matrix_to_lab;
-  int kernel_colorspaces_transform_rgb_matrix_to_rgb;
   int kernel_colorspaces_gamma;
 } dt_colorspaces_cl_global_t;
 
@@ -282,16 +281,6 @@ gboolean dt_ioppr_transform_image_colorspace_cl
    const dt_iop_colorspace_type_t cst_to,
    dt_iop_colorspace_type_t *converted_cst,
    const dt_iop_order_iccprofile_info_t *const profile_info);
-
-gboolean dt_ioppr_transform_image_colorspace_rgb_cl
-  (const int devid,
-   cl_mem dev_img_in,
-   cl_mem dev_img_out,
-   const int width,
-   const int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info_from,
-   const dt_iop_order_iccprofile_info_t *const profile_info_to,
-   const char *message);
 #endif
 
 /** the following must have the matrix_in and matrix_out generated */
