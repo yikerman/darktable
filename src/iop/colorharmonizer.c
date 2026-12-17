@@ -30,13 +30,12 @@
 #include "develop/preview_data.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include "libs/lib.h"
 #include "libs/scopes.h"
 #include "common/color_harmony.h"
 #include "common/color_ryb.h"
-#include "common/opencl.h"
-#include "common/gaussian.h"
 #include "control/conf.h"
 
 #include <gtk/gtk.h>
@@ -82,15 +81,14 @@ typedef struct dt_iop_colorharmonizer_params_t
   float smoothing;                    // $MIN: 0.0 $MAX: 2.0 $DEFAULT: 0.0 $DESCRIPTION: "smoothing"
 } dt_iop_colorharmonizer_params_t;
 
-// Pipe data: params plus harmony node positions precomputed in commit_params so
-// that process() and process_cl() don't pay the RYB↔UCS conversion cost per run.
 typedef struct dt_iop_colorharmonizer_data_t
 {
-  dt_iop_colorharmonizer_params_t params;
-  float nodes[COLORHARMONIZER_MAX_NODES]; // UCS hue [0,1) of each harmony node
-  int   num_nodes;
-  float gamut_LUT[LUT_ELEM];              // working gamut boundary, M² by UCS hue
+  float nodes[COLORHARMONIZER_MAX_NODES], saturation[COLORHARMONIZER_MAX_NODES];
+  int num_nodes;
+  float falloff, strength, cutoff, smoothing;
+  float gamut_LUT[LUT_ELEM];
   const dt_iop_order_iccprofile_info_t *work_profile;
+  dt_colormatrix_t to_xyz, from_xyz;
 } dt_iop_colorharmonizer_data_t;
 
 typedef struct dt_iop_colorharmonizer_gui_data_t
@@ -107,12 +105,6 @@ typedef struct dt_iop_colorharmonizer_gui_data_t
   GtkWidget *sat_slider[COLORHARMONIZER_MAX_NODES];      // per-node saturation sliders (chroma gradient)
   dt_gui_collapsible_section_t sat_section;              // collapsible "Saturation" section
 } dt_iop_colorharmonizer_gui_data_t;
-
-typedef struct dt_iop_colorharmonizer_global_data_t
-{
-  int kernel_colorharmonizer_map;
-  int kernel_colorharmonizer_apply;
-} dt_iop_colorharmonizer_global_data_t;
 
 static float _ucs_hue_to_ryb_hue(const float ucs_hue);
 static float _ucs_to_ryb_fast(const float ucs);
@@ -154,106 +146,6 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-// Compute a hue shift toward the nearest harmony node, scaled by Gaussian proximity.
-//
-// We use the nearest-node's angular difference (diff_winning) multiplied by
-// the peak Gaussian weight (max_w). This ensures:
-//   - A pixel already at a node gets zero shift (diff_winning = 0).
-//   - A pixel far from all nodes gets near-zero shift (max_w ≈ 0).
-//   - The correction magnitude tapers smoothly as the pixel moves away from its node.
-//
-//   Narrow zone (< 1): Gaussian drops off quickly → only hues very close to a
-//                       node are attracted; distant hues are barely shifted.
-//   Default zone (1):  Gaussian tapers to ~14 % at the midpoint between nodes.
-//   Wide zone   (> 1): Gaussian stays high across the full hue circle → broad,
-//                       global correction; all hues are pulled noticeably.
-//
-// Where two nodes are equally near (and opposite a lone node, where the two
-// ways around the circle are), the nearest node changes and the shift jumps
-// sign, tearing hue gradients apart. Every candidate within
-// COLORHARMONIZER_BOUNDARY_BAND of the nearest one is blended in, with a
-// weight falling linearly to zero at the band's edge, so the shift ramps
-// across the boundary instead. A hard switch also let the last-bit difference
-// between the CPU and OpenCL hues pick opposite nodes for the same pixel.
-// The constant must match data/kernels/colorharmonizer.cl.
-#define COLORHARMONIZER_BOUNDARY_BAND 0.01f
-
-static inline void get_weighted_hue_shift(const float px_hue,
-                                          const float *nodes,
-                                          const float *node_saturation,
-                                          const int num_nodes,
-                                          const float pull_width_factor,
-                                          float *out_hue_shift,
-                                          float *out_sat_delta)
-{
-  *out_hue_shift = 0.0f;
-  *out_sat_delta = 0.0f;
-  if(num_nodes <= 0) return;
-
-  const float sigma = pull_width_factor * 0.5f / (float)num_nodes;
-  const float inv_2sigma2 = 1.0f / (2.0f * sigma * sigma);
-
-  // each node is a candidate both ways around the hue circle: the short way,
-  // at distance d <= 0.5, and the long way, at 1 - d
-  float diff[2 * COLORHARMONIZER_MAX_NODES];
-  int n = 0;
-  float d_min = 1.0f;
-  for(int i = 0; i < num_nodes; i++)
-  {
-    float s = nodes[i] - px_hue;
-    if(s > 0.5f)       s -= 1.0f;
-    else if(s < -0.5f) s += 1.0f;
-    diff[n++] = s;
-    diff[n++] = s - copysignf(1.0f, s);
-    d_min = fminf(d_min, fabsf(s));
-  }
-
-  float sum_a = 0.0f, shift = 0.0f, sat = 0.0f;
-  for(int k = 0; k < n; k++)
-  {
-    const float d = fabsf(diff[k]);
-    const float a = 1.0f - (d - d_min) / COLORHARMONIZER_BOUNDARY_BAND;
-    if(a <= 0.0f) continue;
-    const float w = expf(-d * d * inv_2sigma2);
-    sum_a += a;
-    shift += a * diff[k] * w;
-    sat   += a * (node_saturation[k / 2] - 1.0f) * w;
-  }
-
-  // the nearest candidate always has a = 1, so sum_a >= 1
-  *out_hue_shift = shift / sum_a;
-  *out_sat_delta = sat / sum_a;
-}
-
-// Cap the shifted chroma at the working gamut boundary for the new hue. The
-// hue shift and saturation boost can push a saturated color out of the gamut,
-// and a dark one far enough that its xy lies at y ~ 0: dt_xyY_to_XYZ() divides
-// by y, so the output explodes and CPU and OpenCL disagree by the amplified
-// rounding error. A pixel already beyond the boundary keeps its relative
-// excess, so a pixel the module does not move is never changed. Hues are in
-// radians.
-static inline float _gamut_limit_chroma(const float gamut_LUT[LUT_ELEM],
-                                        const float J,
-                                        const float chroma_in,
-                                        const float hue_in,
-                                        const float chroma_out,
-                                        const float hue_out,
-                                        const float L_white)
-{
-  // boundary chroma at J for hue h is k(J) * g(h), see gamut_map_HSB()
-  const float k = 15.932993652962535f * powf(J * L_white, 0.6523997524738018f) / L_white;
-  const float g_in  = powf(fmaxf(lookup_gamut(gamut_LUT, hue_in), FLT_MIN), 0.6007557017508491f);
-  const float g_out = powf(fmaxf(lookup_gamut(gamut_LUT, hue_out), FLT_MIN), 0.6007557017508491f);
-  return fminf(chroma_out, g_out * fmaxf(k, chroma_in / g_in));
-}
-
-static inline float wrap_hue(float h)
-{
-  h = fmodf(h, 1.0f);
-  if(h < 0.0f) h += 1.0f;
-  return h;
-}
-
 // Compute harmony node positions in UCS hue space [0,1).
 // For predefined rules the geometry comes from dt_color_harmony_get_sector_angles()
 // (color_harmony.h) so that the nodes used for processing are exactly aligned
@@ -288,187 +180,46 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorharmonizer_params_t *p = p1;
-  dt_iop_colorharmonizer_data_t   *d = piece->data;
-  d->params = *p;
+  const dt_iop_colorharmonizer_params_t *const p = p1;
+  dt_iop_colorharmonizer_data_t *const d = piece->data;
+  // smoothing is recursive along both axes and needs a fixed domain
+  piece->region = p->smoothing > 0.f ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
   get_harmony_nodes(p->rule, p->anchor_hue, p->custom_hue, p->num_custom_nodes,
                     d->nodes, &d->num_nodes);
+  memcpy(d->saturation, p->node_saturation, sizeof(d->saturation));
+  const float sigma = p->pull_width * .5f / d->num_nodes;
+  d->falloff = 1.f / (2.f * sigma * sigma);
+  d->strength = p->pull_strength;
+  const float t = p->neutral_protection;
+  d->cutoff = t * t * t * .03f;
+  d->smoothing = p->smoothing * fmaxf(1.f, p->pull_width);
 }
 
 static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_colorharmonizer_data_t *const d = piece->data;
   d->work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  if(!d->work_profile) return;
+  dt_colormatrix_mul(d->to_xyz, d->work_profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
+  dt_colormatrix_mul(d->from_xyz, XYZ_D65_to_D50_CAT16_trans, d->work_profile->matrix_out_transposed);
   dt_gamut_resolve(&piece->analysis_hash, d->work_profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorharmonizer_data_t *const d = piece->data;
-  const dt_iop_colorharmonizer_params_t *p = &d->params;
-  const size_t ch = piece->colors;
+  if(!d->work_profile) return halide_error_code_generic_error;
 
-  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const float *const nodes = d->nodes;
-  const int num_nodes = d->num_nodes;
-
-  const dt_iop_order_iccprofile_info_t *const work_profile = d->work_profile;
-  if(!work_profile)
-  {
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  const float L_white = Y_to_dt_UCS_L_star(1.0f);
-
-  const float pull_strength = p->pull_strength;
-  const float pull_width    = p->pull_width;
-  const float np_t          = p->neutral_protection;
-  // cutoff is the chroma level at which neutral_protection halves the correction
-  // (chroma_weight = 0.5 when chroma == cutoff). The cubic response concentrates
-  // the protective effect toward very low-chroma values.
-  const float cutoff        = np_t * np_t * np_t * 0.03f;
-
-  if(p->smoothing <= 0.0f)
-  {
-    // Fused single pass: forward conversion → correction → inverse conversion.
-    // No intermediate buffer needed; each pixel is touched exactly once.
-    DT_OMP_FOR()
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float *in  = ((const float *)ivoid) + (size_t)ch * roi_in->width * j;
-      float       *out = ((float *)ovoid)        + (size_t)ch * roi_out->width * j;
-
-      for(int i = 0; i < roi_out->width; i++, in += ch, out += ch)
-      {
-        const dt_aligned_pixel_t px_rgb = { fmaxf(in[0], 0.0f), fmaxf(in[1], 0.0f),
-                                            fmaxf(in[2], 0.0f), 0.0f };
-        dt_aligned_pixel_t px_JCH;
-        dt_ioppr_rgb_matrix_to_dt_UCS_JCH(px_rgb, px_JCH, work_profile->matrix_in_transposed, L_white);
-
-        const float hue    = (px_JCH[2] + M_PI_F) / DT_2PI_F;
-        const float chroma = px_JCH[1];
-
-        float hue_shift, sat_delta;
-        get_weighted_hue_shift(hue, nodes, p->node_saturation, num_nodes, pull_width,
-                               &hue_shift, &sat_delta);
-
-        // Smooth hyperbolic ramp: approaches 0 for neutral colors, ~1 for saturated colors.
-        const float chroma_weight = chroma / (chroma + cutoff + 1e-5f);
-
-        px_JCH[2] = wrap_hue(hue + hue_shift * pull_strength * chroma_weight) * DT_2PI_F - M_PI_F;
-        px_JCH[1] = _gamut_limit_chroma(d->gamut_LUT, px_JCH[0], chroma, hue * DT_2PI_F - M_PI_F,
-                                        fmaxf(chroma * (1.0f + sat_delta * chroma_weight), 0.0f),
-                                        px_JCH[2], L_white);
-
-        dt_aligned_pixel_t px_xyY, px_xyz_d65, px_xyz;
-        dt_UCS_JCH_to_xyY(px_JCH, L_white, px_xyY);
-        dt_xyY_to_XYZ(px_xyY, px_xyz_d65);
-        XYZ_D65_to_D50(px_xyz_d65, px_xyz);
-
-        dt_aligned_pixel_t px_rgb_out;
-        dt_apply_transposed_color_matrix(px_xyz, work_profile->matrix_out_transposed, px_rgb_out);
-        for_each_channel(c) out[c] = px_rgb_out[c];
-        out[3] = in[3];
-      }
-    }
-  }
-  else
-  {
-    // Two-pass with JCH caching: cache the forward conversion from Pass 1
-    // so Pass 2 only performs the inverse (JCH → RGB).
-    const size_t npx = (size_t)roi_out->width * roi_out->height;
-    float *jch_cache   = dt_alloc_align_float(3 * npx);
-    float *corrections = dt_alloc_align_float(2 * npx);
-    if(!jch_cache || !corrections)
-    {
-      dt_free_align(jch_cache);
-      dt_free_align(corrections);
-      piece->process_failed = TRUE;
-      return;
-    }
-
-    // Pass 1: forward RGB → JCH (cached) + compute per-pixel corrections.
-    DT_OMP_FOR()
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float *in  = ((const float *)ivoid) + (size_t)ch * roi_in->width * j;
-      const size_t row = (size_t)j * roi_out->width;
-
-      for(int i = 0; i < roi_out->width; i++, in += ch)
-      {
-        const dt_aligned_pixel_t px_rgb = { fmaxf(in[0], 0.0f), fmaxf(in[1], 0.0f),
-                                            fmaxf(in[2], 0.0f), 0.0f };
-        dt_aligned_pixel_t px_JCH;
-        dt_ioppr_rgb_matrix_to_dt_UCS_JCH(px_rgb, px_JCH, work_profile->matrix_in_transposed, L_white);
-
-        const float hue = (px_JCH[2] + M_PI_F) / DT_2PI_F;
-
-        const size_t k = row + i;
-        jch_cache[k * 3]     = px_JCH[0];  // J
-        jch_cache[k * 3 + 1] = px_JCH[1];  // chroma
-        jch_cache[k * 3 + 2] = hue;        // normalized hue [0,1)
-
-        get_weighted_hue_shift(hue, nodes, p->node_saturation, num_nodes, pull_width,
-                               &corrections[k * 2], &corrections[k * 2 + 1]);
-      }
-    }
-
-    // Gaussian blur: smooth corrections spatially to soften zone-boundary transitions.
-    // sigma scales with the preview↔full-res ratio so the blur radius stays consistent
-    // across pipeline scales; 1.5 px is the minimum useful radius, and wider attraction
-    // zones warrant proportionally more smoothing.
-    const float sigma = p->smoothing * fmaxf(1.5f, 8.0f * roi_in->scale / piece->iscale)
-                        * fmaxf(1.0f, pull_width);
-    dt_gaussian_mean_blur(corrections, roi_out->width, roi_out->height, 2, sigma);
-
-    // Pass 2: apply blurred corrections using cached JCH (inverse only).
-    DT_OMP_FOR()
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float *in  = ((const float *)ivoid) + (size_t)ch * roi_in->width  * j;
-      float       *out = ((float *)ovoid)        + (size_t)ch * roi_out->width * j;
-      const size_t row = (size_t)j * roi_out->width;
-
-      for(int i = 0; i < roi_out->width; i++, in += ch, out += ch)
-      {
-        const size_t k     = row + i;
-        const float J      = jch_cache[k * 3];
-        const float chroma = jch_cache[k * 3 + 1];
-        const float hue    = jch_cache[k * 3 + 2];
-
-        const float chroma_weight = chroma / (chroma + cutoff + 1e-5f);
-
-        const float new_hue = wrap_hue(hue + corrections[k * 2] * pull_strength * chroma_weight)
-                              * DT_2PI_F - M_PI_F;
-        const float new_chroma =
-          _gamut_limit_chroma(d->gamut_LUT, J, chroma, hue * DT_2PI_F - M_PI_F,
-                              fmaxf(chroma * (1.0f + corrections[k * 2 + 1] * chroma_weight), 0.0f),
-                              new_hue, L_white);
-        dt_aligned_pixel_t px_JCH = { J, new_chroma, new_hue, 0.0f };
-
-        dt_aligned_pixel_t px_xyY, px_xyz_d65, px_xyz;
-        dt_UCS_JCH_to_xyY(px_JCH, L_white, px_xyY);
-        dt_xyY_to_XYZ(px_xyY, px_xyz_d65);
-        XYZ_D65_to_D50(px_xyz_d65, px_xyz);
-
-        dt_aligned_pixel_t px_rgb_out;
-        dt_apply_transposed_color_matrix(px_xyz, work_profile->matrix_out_transposed, px_rgb_out);
-        for_each_channel(c) out[c] = px_rgb_out[c];
-        out[3] = in[3];
-      }
-    }
-
-    dt_free_align(jch_cache);
-    dt_free_align(corrections);
-  }
+  const float sigma = d->smoothing * fmaxf(1.5f, 8.f * piece->processed_roi_in.scale / piece->iscale);
+  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
+  const int err = (d->smoothing > 0.f ? call->backend->colorharmonizer_smooth
+                                      : call->backend->colorharmonizer)(
+    call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->to_xyz), DT_HALIDE_MATRIX(d->from_xyz),
+    d->nodes[0], d->nodes[1], d->nodes[2], d->nodes[3],
+    d->saturation[0], d->saturation[1], d->saturation[2], d->saturation[3],
+    d->num_nodes, d->falloff, d->strength, d->cutoff, Y_to_dt_UCS_L_star(1.f), sigma, call->output);
+  dt_halide_free(gamut);
+  return err;
 }
 
 void init(dt_iop_module_t *self)
@@ -494,7 +245,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_colorharmonizer_data_t));
+  piece->data = dt_calloc1_align_type(dt_iop_colorharmonizer_data_t);
   piece->resolve = _resolve_gamut;
 }
 
@@ -502,7 +253,7 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_t *pipe,
                   dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
@@ -561,124 +312,7 @@ static void _build_hue_luts(void)
 void init_global(dt_iop_module_so_t *self)
 {
   _build_hue_luts();
-  const int program = 40; // colorharmonizer.cl in programs.conf
-  dt_iop_colorharmonizer_global_data_t *gd = malloc(sizeof(dt_iop_colorharmonizer_global_data_t));
-  self->data = gd;
-  gd->kernel_colorharmonizer_map    = dt_opencl_create_kernel(program, "colorharmonizer_map");
-  gd->kernel_colorharmonizer_apply  = dt_opencl_create_kernel(program, "colorharmonizer_apply");
 }
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorharmonizer_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorharmonizer_map);
-  dt_opencl_free_kernel(gd->kernel_colorharmonizer_apply);
-  free(self->data);
-  self->data = NULL;
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_colorharmonizer_data_t *const d = piece->data;
-  const dt_iop_colorharmonizer_params_t *const p  = &d->params;
-  const dt_iop_colorharmonizer_global_data_t *const gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  if(piece->colors != 4)
-    return err;
-
-  const int devid  = piece->pipe->devid;
-  const int width  = roi_out->width;
-  const int height = roi_out->height;
-
-  const dt_iop_order_iccprofile_info_t *const work_profile = d->work_profile;
-  if(!work_profile) return err;
-
-  dt_colormatrix_t input_matrix, output_matrix;
-  dt_colormatrix_mul(input_matrix,  XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-  float nodes[COLORHARMONIZER_MAX_NODES];
-  memcpy(nodes, d->nodes, sizeof(nodes));
-  const int num_nodes = d->num_nodes;
-  float node_saturation[COLORHARMONIZER_MAX_NODES];
-  for(int i = 0; i < COLORHARMONIZER_MAX_NODES; i++) node_saturation[i] = p->node_saturation[i];
-
-  const float L_white = Y_to_dt_UCS_L_star(1.0f);
-
-  cl_mem input_matrix_cl    = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  cl_mem output_matrix_cl   = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  cl_mem nodes_cl           = dt_opencl_copy_host_to_device_constant(devid, COLORHARMONIZER_MAX_NODES * sizeof(float), nodes);
-  cl_mem node_saturation_cl = dt_opencl_copy_host_to_device_constant(devid, COLORHARMONIZER_MAX_NODES * sizeof(float), node_saturation);
-  cl_mem gamut_LUT_cl       = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
-
-  // Correction map buffer (float2 per pixel: hue_delta, sat_delta).
-  const size_t f2sz = (size_t)width * height * 2 * sizeof(float);
-  cl_mem corrections_cl = dt_opencl_alloc_device_buffer(devid, f2sz);
-
-  // JCH cache buffer (float4 per pixel: J, chroma, hue, alpha).
-  // Written by the map kernel so the apply kernel skips the forward conversion.
-  const size_t jchsz = (size_t)width * height * 4 * sizeof(float);
-  cl_mem jch_cl = dt_opencl_alloc_device_buffer(devid, jchsz);
-
-  if(!input_matrix_cl || !output_matrix_cl || !nodes_cl || !node_saturation_cl
-     || !gamut_LUT_cl || !corrections_cl || !jch_cl)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  // Step 1: compute per-pixel correction maps + cache JCH.
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorharmonizer_map, width, height,
-    CLARG(dev_in),
-    CLARG(corrections_cl),
-    CLARG(jch_cl),
-    CLARG(width), CLARG(height),
-    CLARG(input_matrix_cl),
-    CLARG(nodes_cl), CLARG(num_nodes),
-    CLARG(p->pull_width),
-    CLARG(node_saturation_cl),
-    CLARG(L_white));
-  if(err != CL_SUCCESS) goto error;
-
-  // Step 2: Gaussian-blur corrections spatially.
-  if(p->smoothing > 0.0f)
-  {
-    const float sigma = p->smoothing * fmaxf(1.5f, 8.0f * roi_in->scale / piece->iscale)
-                        * fmaxf(1.0f, p->pull_width);
-    if((err = dt_gaussian_mean_blur_cl(devid, corrections_cl, width, height, 2, sigma)) != CL_SUCCESS) goto error;
-  }
-
-  // Step 3: apply smoothed corrections from cached JCH → output.
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorharmonizer_apply, width, height,
-    CLARG(dev_out),
-    CLARG(width), CLARG(height),
-    CLARG(output_matrix_cl),
-    CLARG(jch_cl),
-    CLARG(corrections_cl),
-    CLARG(p->pull_strength), CLARG(p->neutral_protection),
-    CLARG(gamut_LUT_cl),
-    CLARG(L_white));
-
-error:
-  dt_opencl_release_mem_object(input_matrix_cl);
-  dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(nodes_cl);
-  dt_opencl_release_mem_object(node_saturation_cl);
-  dt_opencl_release_mem_object(gamut_LUT_cl);
-  dt_opencl_release_mem_object(corrections_cl);
-  dt_opencl_release_mem_object(jch_cl);
-  return err;
-}
-#endif
-
 
 // Find the maximum sRGB-safe chroma for a UCS hue [0,1) at J = 0.65 (mid-brightness).
 // Uses 16 iterations of binary search; result fits within [0, 1] sRGB without clamping.
