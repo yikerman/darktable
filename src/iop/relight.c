@@ -16,21 +16,12 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/** Note :
- * we use finite-math-only and fast-math because we have ensured no divisions by zero
- * fp-contract=fast enables hardware-accelerated Fused Multiply-Add
- **/
-#if defined(__GNUC__)
-#pragma GCC optimize ("finite-math-only", "no-math-errno", "fast-math", "fp-contract=fast")
-#endif
-
-#include <stdlib.h>
-#include <string.h>
+#include <math.h>
 
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
 #include "develop/imageop_gui.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(1, dt_iop_relight_params_t)
@@ -64,19 +55,6 @@ typedef struct dt_iop_relight_gui_data_t
   GtkWidget *colorpicker;             // Pick median lightness
 } dt_iop_relight_gui_data_t;
 
-typedef struct dt_iop_relight_data_t
-{
-  float ev;     // The ev of relight -4 - +4 EV
-  float center; // the center light value for relight
-  float width;  // the width expressed in zones
-} dt_iop_relight_data_t;
-
-typedef struct dt_iop_relight_global_data_t
-{
-  int kernel_relight;
-} dt_iop_relight_global_data_t;
-
-
 const char *name()
 {
   return _("fill light");
@@ -104,82 +82,11 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_LAB;
 }
 
-//#define GAUSS(a, b, c, x) (a * powf(2.718281828f, (-powf((x - b), 2) / (powf(c, 2)))))
-#define GAUSS(a, b, c, x) (a * expf(-(x-b)*(x-b) / (c*c)))
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  dt_iop_relight_data_t *data = piece->data;
-
-  // Precalculate parameters for gauss function
-  const float a = 1.0f;                           // Height of top
-  const float b = -1.0f + (data->center * 2.0f);  // Center of top
-  const float c = (data->width / 10.0f) / 2.0f;   // Width
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float ev = data->ev;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float *const restrict in = ((float *)ivoid) + 4*k;
-    float *const restrict out = ((float *)ovoid) + 4*k;
-    dt_aligned_pixel_t pixel;
-    copy_pixel(pixel, in);
-    const float lightness = pixel[0] / 100.0f;
-    const float x = -1.0f + (lightness * 2.0f);
-    float gauss = GAUSS(a, b, c, x);
-    float relight = exp2f(ev * CLIP(gauss));
-    pixel[0] = 100.0f * CLIP(lightness * relight);
-    copy_pixel_nontemporal(out, pixel);
-  }
-  dt_omploop_sfence();
-}
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_relight_data_t *data = piece->data;
-  dt_iop_relight_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float center = data->center;
-  const float wings = data->width;
-  const float ev = data->ev;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_relight, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(center), CLARG(wings), CLARG(ev));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_relight_global_data_t *gd = malloc(sizeof(dt_iop_relight_global_data_t));
-  self->data = gd;
-  gd->kernel_relight = dt_opencl_create_kernel(program, "relight");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_relight_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_relight);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_relight_params_t *const d = piece->data;
+  // the original Gaussian spans width / 20 on the doubled lightness axis
+  return call->backend->relight(call->input, d->ev, d->center, 40.f / d->width, call->output);
 }
 
 static void center_callback(GtkDarktableGradientSlider *slider, dt_iop_module_t *self)
@@ -194,23 +101,9 @@ static void center_callback(GtkDarktableGradientSlider *slider, dt_iop_module_t 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_relight_params_t *p = (dt_iop_relight_params_t *)p1;
-  dt_iop_relight_data_t *d = piece->data;
-
-  d->ev = p->ev;
-  d->width = p->width;
-  d->center = p->center;
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_relight_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  dt_iop_relight_params_t *const d = piece->data;
+  *d = *(const dt_iop_relight_params_t *)p1;
 }
 
 void gui_update(dt_iop_module_t *self)
