@@ -22,7 +22,6 @@
 #include "common/color_picker.h"
 #include "common/gamut_mapping.h"
 #include "common/gdk_event_utils.h"
-#include "common/guided_filter.h"
 #include "common/math.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -279,45 +278,6 @@ static gboolean _sat_readout(dt_dev_pixelpipe_iop_t *piece, const float *input, 
   return TRUE;
 }
 
-static int _guided(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                   halide_buffer_t *gamut, halide_buffer_t *sat, halide_buffer_t *bri)
-{
-  const dt_iop_satcurve_data_t *const d = piece->data;
-  const halide_dimension_t *const dim = call->input->dim;
-  const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent, 1.f };
-  const size_t stride = dt_round_size((size_t)roi.width * roi.height, 16);
-  float *const guide = dt_alloc_align_float(6 * stride);
-  if(!guide) return -1;
-  float *const raw = guide + 4 * stride;
-  float *const filtered = raw + stride;
-  dt_halide_buffer_t rgb, mask, control;
-  dt_halide_bind(&rgb, &roi, guide);
-  dt_halide_bind_channels(&mask, &roi, raw, 1);
-  dt_halide_bind_channels(&control, &roi, filtered, 1);
-
-  // the shared guided filter consumes the guide and mask on the host
-  const float white = Y_to_dt_UCS_L_star(1.f);
-  int err = call->backend->satcurve_guide(call->input, gamut, DT_HALIDE_MATRIX(d->from_pipe),
-                                         white, TRUE, &rgb.buffer, &mask.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &rgb.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &mask.buffer);
-  if(!err)
-  {
-    guided_filter(guide, raw, filtered, roi.width, roi.height, 4, d->radius,
-                  d->feathering, 1.f, 0.f, 1.f);
-    control.buffer.flags = halide_buffer_flag_host_dirty;
-    err = call->backend->satcurvergb_guided(
-      call->input, gamut, DT_HALIDE_MATRIX(d->from_pipe), white, DT_HALIDE_MATRIX(d->to_pipe),
-      sat, bri, piece->plan.display, FALSE, &rgb.buffer, &mask.buffer, &control.buffer,
-      d->gf_protect_from, d->gf_protect_to, d->noise_protection, call->output);
-  }
-  halide_device_free(NULL, &control.buffer);
-  halide_device_free(NULL, &mask.buffer);
-  halide_device_free(NULL, &rgb.buffer);
-  dt_free_align(guide);
-  return err;
-}
-
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_satcurve_data_t *const d = piece->data;
@@ -326,7 +286,11 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_buffer_t *const bri = dt_halide_table(d->channel[1].lut, DT_IOP_SATCURVE_RES);
   int err;
   if(d->radius && (piece->plan.display || !d->neutral))
-    err = _guided(piece, call, &gamut->buffer, &sat->buffer, &bri->buffer);
+    err = call->backend->satcurvergb_guided(
+      call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
+      DT_HALIDE_MATRIX(d->to_pipe), &sat->buffer, &bri->buffer, piece->plan.display, FALSE,
+      d->radius, d->feathering, d->gf_protect_from, d->gf_protect_to, d->noise_protection,
+      call->output);
   else
   {
     const __typeof__(call->backend->satcurvergb_jz) kernel = d->formula == DT_IOP_SATCURVE_JZAZBZ
@@ -356,7 +320,8 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_satcurve_data_t *const d = piece->data;
-  if(d->radius) tiling->factor += 1.5f;
+  // the guide, moments and the largest scan can be live together
+  if(d->radius) tiling->factor += (4.f + 13.f + 6.f) / 4.f;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

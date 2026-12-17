@@ -7,6 +7,7 @@
 
 #include "curves.h"
 #include "gamut.h"
+#include "guided_filter.h"
 #include "jzazbz.h"
 #include "pointwise.h"
 #include "ucs.h"
@@ -99,36 +100,50 @@ struct UCS {};
 
 struct Guided
 {
-  GeneratorInput<Buffer<float, 3>> guide{ "guide" }, raw{ "raw" }, filtered{ "filtered" };
+  GeneratorInput<int> radius{ "radius" };
+  GeneratorInput<float> feathering{ "feathering" };
   GeneratorInput<float> protect_from{ "protect_from" }, protect_to{ "protect_to" }, noise{ "noise" };
 
-  Expr coordinate(Expr x, Expr y)
+  void evaluate(const Target &target, Source &source, const RGB &jch, Var x, Var y,
+                Expr &coordinate, Expr &damping)
   {
-    const Expr value = raw(x, y, 0);
-    const Expr weight = _smoothstep(protect_from, protect_to, value);
-    return value + weight * (filtered(x, y, 0) - value);
-  }
+    Var c;
+    Func guide, raw;
+    const Expr scale = 1.f / max(source.white, 1e-6f);
+    guide(x, y, c) = mux(c, { jch[0] * scale, jch[1] * cos(jch[2]) * scale,
+                               jch[1] * sin(jch[2]) * scale, source.ucs_coordinate(jch) });
+    raw(x, y) = guide(x, y, 3);
+    guide.compute_root().bound(c, 0, 4).reorder(c, x, y).unroll(c);
+    if(target.has_gpu_feature())
+    {
+      Var xi, yi;
+      guide.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
+    else
+      guide.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
 
-  Expr damping(Expr x, Expr y)
-  {
-    dt::interleaved_rgba(guide);
+    const Func filtered = dt::guided_filter(target, source.input, guide, raw, radius,
+                                             feathering, 1.f, 0.f, 1.f);
+    const Expr value = raw(x, y);
+    const Expr weight = _smoothstep(protect_from, protect_to, value);
+    coordinate = value + weight * (filtered(x, y) - value);
     Expr residual = 0.f, edge = 0.f;
     for(int dy = -1; dy <= 1; dy++)
       for(int dx = -1; dx <= 1; dx++)
       {
-        const Expr i = clamp(x + dx, guide.dim(0).min(), guide.dim(0).max());
-        const Expr j = clamp(y + dy, guide.dim(1).min(), guide.dim(1).max());
-        const Expr diff = raw(i, j, 0) - filtered(i, j, 0);
+        const Expr i = clamp(x + dx, source.input.dim(0).min(), source.input.dim(0).max());
+        const Expr j = clamp(y + dy, source.input.dim(1).min(), source.input.dim(1).max());
+        const Expr diff = raw(i, j) - filtered(i, j);
         residual += diff * diff;
-        for(int c = 0; c < 3; c++)
+        for(int ch = 0; ch < 3; ch++)
         {
-          const Expr d = guide(i, j, c) - guide(x, y, c);
+          const Expr d = guide(i, j, ch) - guide(x, y, ch);
           edge += d * d;
         }
       }
     const Expr confidence = _smoothstep(.0005f, .01f, residual / 9.f)
                           * (1.f - _smoothstep(.0005f, .01f, edge / 27.f));
-    return clamp(noise * confidence, 0.f, 1.f);
+    damping = clamp(noise * confidence, 0.f, 1.f);
   }
 };
 
@@ -165,10 +180,7 @@ public:
     {
       const RGB jch = dt::xyz_to_ucs(xyz, source.white);
       if constexpr(std::is_same_v<Mode, Guided>)
-      {
-        coordinate = mode.coordinate(x, y);
-        damping = mode.damping(x, y);
-      }
+        mode.evaluate(this->get_target(), source, jch, x, y, coordinate, damping);
       else
         coordinate = source.ucs_coordinate(jch);
       adjusted = _apply_ucs(source, jch, factor(sat, coordinate, damping), factor(bri, coordinate, damping));

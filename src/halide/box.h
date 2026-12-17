@@ -55,9 +55,9 @@ inline Halide::Func box_rows(const Halide::Target &target, Halide::Func src,
 
 template<typename Image>
 Halide::Func box_mean(const Halide::Target &target, const Image &image, Halide::Func src,
-                      Halide::Expr radius, const int channels)
+                      Halide::Expr radius, const int channels, const int passes = BOX_ITERATIONS)
 {
-  for(int i = 0; i < BOX_ITERATIONS; i++)
+  for(int i = 0; i < passes; i++)
   {
     src = box_rows(target, src, image.dim(0).min(), image.dim(0).extent(), radius, channels);
     src = box_rows(target, src, image.dim(1).min(), image.dim(1).extent(), radius, channels);
