@@ -207,8 +207,10 @@ Choose the dependency's owner according to its lifetime.
   cached results for unchanged inputs.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
-Two working buffers rotate through the image chain. Screen pipes can
-retain the current edit's input in a third slot. A read requires an exact
+Two working buffers rotate through host operations. Screen pipes can
+retain the current edit's input in a third slot on its processing target.
+The source upload is shared while the decoded image stays current.
+A read requires an exact
 key and byte count. See [reading retained values](computation.md#reading-retained-values).
 
 A newly reserved line stays private until processing, device synchronization

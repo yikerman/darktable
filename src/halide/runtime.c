@@ -63,6 +63,7 @@ void dt_halide_bind_channels(dt_halide_buffer_t *image, const dt_iop_roi_t *roi,
                              void *host, int channels)
 {
   *image = (dt_halide_buffer_t){
+    .refs = 1,
     .buffer = { .host = host, .type = { .code = halide_type_float, .bits = 32 },
                 .dimensions = 3, .dim = image->shape },
     .shape = { { roi->x, roi->width, channels, 0 }, { roi->y, roi->height, channels * roi->width, 0 },
@@ -83,9 +84,15 @@ void dt_halide_bind_image(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, vo
     image->buffer.type = (struct halide_type_t){ .code = halide_type_uint, .bits = 16 };
 }
 
+dt_halide_buffer_t *dt_halide_ref(dt_halide_buffer_t *image)
+{
+  image->refs++;
+  return image;
+}
+
 void dt_halide_free(dt_halide_buffer_t *image)
 {
-  if(!image) return;
+  if(!image || --image->refs) return;
   halide_device_free(NULL, &image->buffer);
   dt_free_align(image->storage);
   g_free(image);
@@ -105,6 +112,7 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length)
   // the piece owns the coefficients, the call owns any device copy
   dt_halide_buffer_t *const table = g_new(dt_halide_buffer_t, 1);
   *table = (dt_halide_buffer_t){
+    .refs = 1,
     .buffer = { .host = (uint8_t *)values, .type = { .code = halide_type_float, .bits = 32 },
                 .dimensions = 1, .dim = table->shape, .flags = halide_buffer_flag_host_dirty },
     .shape = { { 0, length, 1, 0 } }
@@ -137,9 +145,32 @@ dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const dt
   return dt_halide_alloc_channels(backend, roi, 4);
 }
 
+static size_t _image_bytes(const halide_buffer_t *b)
+{
+  return (size_t)b->dim[1].stride * b->dim[1].extent * (b->type.bits / 8);
+}
+
+void *dt_halide_host(dt_halide_buffer_t *image)
+{
+  halide_buffer_t *const b = &image->buffer;
+  if(!b->host)
+  {
+    image->storage = dt_alloc_aligned(_image_bytes(b));
+    if(!image->storage) return NULL;
+    b->host = (uint8_t *)image->storage;
+  }
+  if((b->flags & halide_buffer_flag_device_dirty) && halide_copy_to_host(NULL, b)) return NULL;
+  return b->host;
+}
+
 int dt_halide_download(const dt_halide_buffer_t *image, void *host)
 {
   halide_buffer_t view = image->buffer;
+  if(!(view.flags & halide_buffer_flag_device_dirty))
+  {
+    memcpy(host, view.host, _image_bytes(&view));
+    return 0;
+  }
   view.host = host;
   return halide_copy_to_host(NULL, &view);
 }

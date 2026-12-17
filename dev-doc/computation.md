@@ -222,12 +222,11 @@ unchanged and a later request can try again.
 
 ## Conversion and retry
 
-Each image travels with its format. Its pixels can be available on the
-host, on the device or on both. The source image and a cache hit are
-borrowed. A host conversion writes into temporary storage. A second
-conversion for blending can reuse that storage. Scaling the source on
-the device can feed the next kernel directly. Host consumers, selected
-retained results and the final output can request a readback.
+Each image travels with its format and a reference to its Halide buffer.
+The first host reader makes device samples readable. Other readers
+share that representation. A conversion replaces the consumer's
+reference, leaving a retained input intact. The final readback can
+write directly into the slot borrowed by the presenter or encoder.
 
 A blend consumes both images in its requested color space and a separate
 one-channel coverage plane. The result has its own storage. A downstream
@@ -260,6 +259,10 @@ Module-private state outside this contract is discussed [below](#what-remains).
 
 A screen pipe with reuse enabled has one extra slot for the input
 to the current edit. A module picker selects that edit while sampling.
+Retaining a result extends the lifetime of its buffer without reading
+it back. A device copy of the decoded source can also survive a job.
+The mipmap pointer is borrowed again on each request. A source refresh
+or a device failure discards the device copy.
 The working slots can also supply an exact result until they are reused.
 A writer always skips the live input, even if focus moved. A device-only
 intermediate needs no host slot.

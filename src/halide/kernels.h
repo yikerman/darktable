@@ -16,7 +16,8 @@ struct dt_halide_buffer_t
 {
   halide_buffer_t buffer;
   halide_dimension_t shape[3];
-  float *storage; // only host temporaries own their samples
+  float *storage; // owned host samples, NULL for borrowed views
+  unsigned refs; // shared only within one pipe's worker
 };
 
 struct dt_halide_backend_t

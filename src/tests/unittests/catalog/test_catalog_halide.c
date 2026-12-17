@@ -43,7 +43,7 @@ static float reference[4 * W * H] DT_ALIGNED_ARRAY;
 static dt_develop_t dev;
 static dt_dev_pixelpipe_t pipe_data;
 static const dt_halide_backend_t *backend;
-static int calls, device_calls;
+static int calls, device_calls, producer_calls;
 static gboolean fail_device;
 static uint64_t producer_device;
 
@@ -60,6 +60,7 @@ static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
 
 static int _trace_producer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
+  producer_calls++;
   if((piece->plan.previous || piece->processed_roi_in.scale != 1.f) && dt_halide_on_device(call->backend))
   {
     assert_null(call->input->host);
@@ -796,6 +797,55 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _retained_input(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
+  darktable.compute_backend = backend;
+  _add("exposure", 100);
+  dt_iop_module_t *const sigmoid = _add("sigmoid", 200);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const gain = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  gain->process_halide = _trace_producer;
+  tone->process_halide = _trace_tone;
+  pipe->edit = tone;
+  const dt_iop_roi_t roi = { 0, 0, W, H, 1.f };
+  producer_calls = 0;
+  _render(pipe, roi);
+  assert_int_equal(producer_calls, 1);
+  const uint64_t original = producer_device;
+
+  // the edit changes only the consumer. Its input must still be the producer's allocation
+  *(float *)sigmoid->get_p(sigmoid->params, "contrast_skewness") = .25f;
+  dt_iop_commit_params(sigmoid, sigmoid->params, sigmoid->blend_params, pipe, tone);
+  memcpy(reference, _render(pipe, roi), sizeof(reference));
+  assert_int_equal(producer_calls, 1);
+  assert_int_equal(producer_device, original);
+
+  // invalidate the source and compare with the same edit evaluated from scratch
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_null(pipe->cache.source);
+  assert_memory_equal(reference, _render(pipe, roi), sizeof(reference));
+  assert_int_equal(producer_calls, 2);
+  if(dt_halide_on_device(backend))
+  {
+    assert_non_null(pipe->cache.source);
+    assert_null(pipe->cache.source->buffer.host);
+    dt_dev_pixelpipe_cache_request(pipe, tone->iop_order);
+    fail_device = TRUE;
+    const float *const retry = _render(pipe, roi);
+    fail_device = FALSE;
+    assert_int_equal(producer_calls, 3);
+    assert_false(dt_halide_on_device(pipe->halide));
+    assert_null(pipe->cache.source);
+    for(size_t i = 0; i < G_N_ELEMENTS(reference); i++)
+      assert_float_equal(retry[i], reference[i], 2e-5f);
+  }
+}
+
 static void _sharpen_window(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -1079,6 +1129,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),

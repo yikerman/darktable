@@ -32,6 +32,10 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length);
 dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
                                              const struct dt_iop_roi_t *roi, int channels);
 dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi);
+// share an immutable heap buffer between consumers on the same worker
+dt_halide_buffer_t *dt_halide_ref(dt_halide_buffer_t *image);
+// borrow the host representation of a completed image, materializing it once
+void *dt_halide_host(dt_halide_buffer_t *image);
 int dt_halide_download(const dt_halide_buffer_t *image, void *host);
 void dt_halide_free(dt_halide_buffer_t *image);
 

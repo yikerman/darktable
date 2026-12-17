@@ -32,6 +32,9 @@ typedef struct dt_dev_pixelpipe_cache_t
   size_t max_allmem;
   size_t mem_fraction;
   struct dt_dev_pixelpipe_cacheline_t *lines;
+  struct dt_halide_buffer_t *source;
+  dt_hash_t source_key;
+  size_t source_bytes;
   dt_hash_t retain;
   int32_t lastline;
   gint invalidate_from; // earliest pending order, exchanged atomically with the worker
