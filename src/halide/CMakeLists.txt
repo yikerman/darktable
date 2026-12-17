@@ -109,6 +109,7 @@ dt_halide_kernels(colorequal.cc colorequal_input colorequal_prefilter colorequal
 dt_halide_kernels(rawdenoise.cc rawdenoise_bayer rawdenoise_xtrans rawdenoise_wavelet rawdenoise_scatter)
 dt_halide_kernels(ashift.cc ashift)
 dt_halide_kernels(cacorrect.cc cacorrect_analyze cacorrect_apply cacorrect_avoidshift)
+dt_halide_kernels(blurs.cc blurs_convolve blurs_gaussian)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

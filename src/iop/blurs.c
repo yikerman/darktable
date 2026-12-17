@@ -17,16 +17,15 @@
 */
 
 #include "bauhaus/bauhaus.h"
+#include "common/math.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/tiling.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/gtk.h"
+#include "halide/filters.h"
 #include "iop/iop_api.h"
 
-// #include <fftw3.h> // one day, include FFT convolution
-#include "common/gaussian.h"
-#include "common/math.h"
-#include "develop/tiling.h"
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
@@ -69,14 +68,6 @@ typedef struct dt_iop_blurs_gui_data_t
 } dt_iop_blurs_gui_data_t;
 
 
-typedef struct dt_iop_blurs_global_data_t
-{
-  int kernel_blurs_convolve;
-  int kernel_blurs_convolve_sparse;
-  int kernel_blurs_restore_alpha;
-} dt_iop_blurs_global_data_t;
-
-
 const char *name()
 {
   return _("blurs");
@@ -115,29 +106,40 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 }
 
 
-void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
 {
-  memcpy(piece->data, p1, self->params_size);
+  const dt_iop_blurs_params_t *const p = (const dt_iop_blurs_params_t *)params;
+  *(dt_iop_blurs_params_t *)piece->data = *p;
+  // the recursive Gaussian needs both endpoints of every row and column
+  piece->region = p->type == DT_BLUR_GAUSSIAN ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_WINDOW;
 }
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+static int _radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_blurs_params_t *const p = piece->data;
+  return MAX(roundf(p->radius / fmaxf(piece->iscale / scale, 1.f)), 2);
+}
+
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
+{
+  *roi_in = dt_iop_window_input(piece, roi_out, _radius(piece, roi_out->scale));
+}
+
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const dt_iop_blurs_params_t *p = piece->data;
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const int radius = MAX(roundf(p->radius / scale), 2);
-
-  // Gaussian uses IIR which handles tiling internally (no halo needed).
-  // Lens/motion need full radius overlap so the convolution neighbourhood is intact.
-  tiling->factor = 2.5f;
-  tiling->factor_cl = 3.5f;
-  tiling->maxbuf = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = (p->type == DT_BLUR_GAUSSIAN) ? 0 : radius;
-  tiling->align = 1;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_blurs_params_t *const p = piece->data;
+  if(p->type == DT_BLUR_GAUSSIAN)
+    tiling->factor += 3.f; // two directions per axis for each RGB channel
+  else
+  {
+    const int width = 2 * _radius(piece, roi_out->scale) + 1;
+    tiling->overhead = 4 * width * width * sizeof(float);
+  }
 }
 
 // B spline filter
@@ -366,503 +368,69 @@ static inline float _compute_norm(const float *const buffer, const size_t width,
 }
 
 
-static inline void _normalize(float *const buffer, const size_t width, const size_t height, const float norm)
+static int _build_taps(const dt_iop_blurs_params_t *p, const int radius,
+                       float *const restrict kernel, float *const restrict taps)
 {
-  DT_OMP_FOR_SIMD(aligned(buffer:64))
-  for(size_t i = 0; i < width * height; i++)
-  {
-    buffer[i] /= norm;
-  }
-}
-
-
-static inline void _build_pixel_kernel(float *const buffer,
-                                       const size_t width,
-                                       const size_t height,
-                                       const dt_iop_blurs_params_t *p)
-{
-  float *const restrict kernel_1 = dt_alloc_align_float(width * height);
-  if(!kernel_1)
-  {
-    dt_print(DT_DEBUG_ALWAYS,"[blurs] out of memory, skippping build_pixel_kernel");
-    return;
-  }
-
+  const int width = 2 * radius + 1;
+  // the unfiltered shape can share storage with the eventual tap list
   if(p->type == DT_BLUR_LENS)
-  {
-    _create_lens_kernel(kernel_1, width, height, p->blades, p->concavity, p->linearity, p->rotation + M_PI_F);
-
-    // anti-aliasing step
-    _blur_2D_Bspline(kernel_1, buffer, width, height);
-  }
-  else if(p->type == DT_BLUR_MOTION)
-  {
-    _init_kernel(kernel_1, width, height);
-    _create_motion_kernel(kernel_1, width, height, p->angle + M_PI_F, p->curvature, p->offset);
-
-    // anti-aliasing step
-    _blur_2D_Bspline(kernel_1, buffer, width, height);
-  }
-  else if(p->type == DT_BLUR_GAUSSIAN)
-  {
-    _create_gauss_kernel(buffer, width, height);
-  }
-
-  // normalize to respect the conservation of energy law
-  const float norm = _compute_norm(buffer, width, height);
-  _normalize(buffer, width, height, norm);
-
-  dt_free_align(kernel_1);
-}
-
-#if 0
-
-// This crashes on the FFT step - not sure why and no time to investigate opaque libs now
-// FFT convolution should be faster for large blurs because it is o(N log2(N))
-// where N is the width of the kernel
-// TODO
-
-static void process_fft(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                        const void *const restrict ivoid, void *const restrict ovoid,
-                        const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_blurs_params_t *p = piece->data;
-  const float scale = piece->iscale / roi_in->scale;
-
-  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const float *const restrict in = __builtin_assume_aligned(ivoid, 64);
-  //float *const restrict out = __builtin_assume_aligned(ovoid, 64);
-
-  // FFT needs odd buffer sizes, so fix that here
-  const int is_width_even = (roi_in->width % 2 == 0);
-  const int is_height_even = (roi_in->height % 2 == 0);
-  const size_t padded_width = roi_in->width + 1 * is_width_even;
-  const size_t padded_height = roi_in->height + 1 * is_height_even;
-
-  float *const restrict padded_in = dt_alloc_align_float(padded_width * padded_height * 4);
-  float *const restrict padded_out = dt_alloc_align_float(padded_width * padded_height * 4);
-  if(!padded_in || !padded_out)
-  {
-    dt_print(DT_DEBUG_ALWAYS,"[blurs] out of memory, skipping process_fft");
-    goto cleanup;
-  }
-
-  // Write the image in the padded buffer
-  DT_OMP_FOR_SIMD(aligned(in, padded_in:64))
-  for(size_t i = 0; i < roi_in->height; i++)
-    for(size_t j = 0; j < roi_in->width; j++)
-    {
-      const size_t index_in = (i * roi_in->width + j) * 4;
-      const size_t index_out = (i * padded_width + j) * 4;
-      for_four_channels(c, aligned(in, padded_in : 64)) padded_in[index_out + c] = in[index_in + c];
-    }
-
-  // Write the padding if needed
-  if(padded_width > roi_in->width)
-  {
-  DT_OMP_FOR_SIMD(aligned(in, padded_in:64))
-  for(size_t i = 0; i < roi_in->height; i++)
-    {
-      const size_t index_in = (i * (roi_in->width - 1)) * 4;
-      const size_t index_out = (i * (padded_width - 1)) * 4;
-      for_four_channels(c, aligned(in, padded_in : 64)) padded_in[index_out + c] = in[index_in + c];
-    }
-  }
-
-  if(padded_height > roi_in->height)
-  {
-  DT_OMP_FOR_SIMD(aligned(in, padded_in:64))
-  for(size_t j = 0; j < roi_in->width; j++)
-    {
-      const size_t index_in = ((roi_in->height - 1) * roi_in->width + j) * 4;
-      const size_t index_out = ((padded_height - 1) * padded_width + j) * 4;
-      for_four_channels(c, aligned(in, padded_in : 64)) padded_in[index_out + c] = in[index_in + c];
-    }
-  }
-
-  // Init the blur kernel
-  const size_t radius = MAX(roundf(p->radius / scale), 1);
-  const size_t kernel_width = 2 * radius + 1;
-
-  float *const restrict kernel = dt_alloc_align_float(kernel_width * kernel_width);
-  build_pixel_kernel(kernel, kernel_width, kernel_width, p);
-
-  // Convert to padded kernel - copy kernel in the center
-  float *const restrict padded_kernel = dt_alloc_align_float(padded_width * padded_height);
-  const size_t offset_i = (padded_height - 1) / 2 - (kernel_width - 1) / 2;
-  const size_t offset_j = (padded_width - 1) / 2 - (kernel_width - 1) / 2;
-  const size_t i_reach = offset_i + kernel_width;
-  const size_t j_reach = offset_j + kernel_width;
-
-  DT_OMP_FOR_SIMD(aligned(kernel, padded_kernel:64))
-  for(size_t i = 0; i < padded_width; i++)
-    for(size_t j = 0; j < padded_width; j++)
-    {
-      const size_t padded_idx = (i * padded_width) + j;
-
-      if(i >= offset_i && i < i_reach && j >= offset_j && j < j_reach)
-      {
-        const size_t i_kern = i - offset_i;
-        const size_t j_kern = j - offset_j;
-        const size_t kern_idx = i_kern * kernel_width + j_kern;
-        padded_kernel[padded_idx] = kernel[kern_idx];
-      }
-      else
-        padded_kernel[padded_idx] = 0.f;
-    }
-
-  // Init the FFT transforms
-  int threads = fftw_init_threads();
-  fftw_plan_with_nthreads(threads);
-
-  // TODO: things go well until this point
-
-  // Plan the dimensions of the FFT
-  // notice we use fftwf prefix to use the float 32 variant of fftw
-  int rank = 2;     /* 2D FFT */
-  int n[2] = { padded_width, padded_height };
-  int howmany = 4; /* 4 channels : RGBa */
-  int idist = 1;   /* channels are distanced by one float in memory */
-  int odist = 1;   /* channels are distanced by one float in memory */
-  int istride = 4; /* array is not contiguous in memory */
-  int ostride = 4; /* array is not contiguous in memory */
-  int *inembed = n;
-  int *onembed = n;
-
-  fftwf_complex *const restrict kernel_fft = fftwf_alloc_complex(padded_height * padded_height * 4);
-  fftwf_complex *const restrict image_fft = fftwf_alloc_complex(padded_height * padded_height * 4);
-
-  // FFT convert the kernel
-  fftwf_plan kernel_plan = fftwf_plan_many_dft_r2c(rank, n, howmany,
-                                 padded_kernel, inembed,
-                                 istride, idist,
-                                 kernel_fft, onembed,
-                                 ostride, odist,
-                                 FFTW_ESTIMATE);
-  fftwf_execute(kernel_plan);
-
-  // Clean FFT
-  fftwf_destroy_plan(kernel_plan);
-  fftwf_free(kernel_fft);
-  fftwf_free(image_fft);
-  fftw_cleanup_threads();
-
-  dt_free_align(kernel);
-  dt_free_align(padded_kernel);
-cleanup:
-  dt_free_align(padded_in);
-  dt_free_align(padded_out);
-}
-#endif
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const restrict ivoid,
-             void *const restrict ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_blurs_params_t *p = piece->data;
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-
-  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const float *const restrict in = DT_IS_ALIGNED(ivoid);
-  float *const restrict out = DT_IS_ALIGNED(ovoid);
-
-  const int radius = MAX(roundf(p->radius / scale), 2);
-
-  // ── Gaussian fast path: IIR separable filter, O(n) regardless of radius ──
-  if(p->type == DT_BLUR_GAUSSIAN)
-  {
-    // sigma matched to the original expf(-4*(d/radius)²) kernel shape
-    const float sigma = (float)(radius - 1) / (2.0f * sqrtf(2.0f));
-    const float range = 1.0e9f;
-    const dt_aligned_pixel_t maxv = { range, range, range, range };
-    const dt_aligned_pixel_t minv = { -range, -range, -range, -range };
-
-    dt_gaussian_t *g =
-      dt_gaussian_init(roi_in->width, roi_in->height, 4, maxv, minv, sigma, DT_IOP_GAUSSIAN_ZERO);
-    if(g)
-    {
-      dt_gaussian_blur_4c(g, in, out);
-      dt_gaussian_free(g);
-    }
-    else
-    {
-      dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
-    }
-
-    // dt_gaussian_blur_4c also blurs alpha; restore original pipeline mask
-    const size_t npix = (size_t)roi_out->width * roi_out->height;
-    DT_OMP_FOR_SIMD(aligned(in, out : 64))
-    for(size_t k = 0; k < npix; k++)
-      out[k * 4 + 3] = in[k * 4 + 3];
-  }
+    _create_lens_kernel(taps, width, width, p->blades, p->concavity, p->linearity, p->rotation + M_PI_F);
   else
   {
-
-    // ── Lens / motion: sparse spatial convolution ──
-    //
-    // With tiling_callback declaring overlap = radius, the pipeline provides
-    // roi_in with a halo of (at least) radius pixels on each side.
-    // ox/oy are the position of roi_out's origin within the roi_in buffer.
-    const int in_width = roi_in->width;
-    const int in_height = roi_in->height;
-    const int ox = roi_out->x - roi_in->x; // >= 0
-    const int oy = roi_out->y - roi_in->y; // >= 0
-
-    const size_t kernel_width = 2 * radius + 1;
-    const size_t max_entries = kernel_width * kernel_width;
-
-    float *const restrict kernel = dt_alloc_align_float(max_entries);
-    ptrdiff_t *const restrict offsets = dt_alloc_aligned(max_entries * sizeof(ptrdiff_t));
-    float *const restrict values = dt_alloc_align_float(max_entries);
-
-    if(!kernel || !offsets || !values)
-    {
-      dt_free_align(kernel);
-      dt_free_align(offsets);
-      dt_free_align(values);
-      dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
-    }
-    else
-    {
-
-      _build_pixel_kernel(kernel, kernel_width, kernel_width, p);
-
-      // Build sparse list: pixel-offset (in floats) from center, for the interior
-      // fast path where no clamping is needed.
-      int n_nonzero = 0;
-      for(int l = -radius; l <= radius; l++)
-        for(int m = -radius; m <= radius; m++)
-        {
-          const float k = kernel[(l + radius) * kernel_width + (m + radius)];
-          if(k > 1e-6f)
-          {
-            offsets[n_nonzero] = ((ptrdiff_t)l * in_width + m) * 4;
-            values[n_nonzero] = k;
-            n_nonzero++;
-          }
-        }
-
-      DT_OMP_FOR(collapse(2))
-      for(int i = 0; i < roi_out->height; i++)
-        for(int j = 0; j < roi_out->width; j++)
-        {
-          const size_t idx_out = ((size_t)i * roi_out->width + j) * 4;
-          float DT_ALIGNED_PIXEL acc[4] = { 0.f };
-
-          // Position of this output pixel inside the roi_in buffer
-          const int ci = i + oy;
-          const int cj = j + ox;
-
-          if(ci >= radius && cj >= radius && ci < in_height - radius && cj < in_width - radius)
-          {
-            // Interior: all neighbours are within roi_in — no clamping needed
-            const float *in_center = in + ((size_t)ci * in_width + cj) * 4;
-            for(int s = 0; s < n_nonzero; s++)
-            {
-              const float *p_src = in_center + offsets[s];
-              const float w = values[s];
-              acc[0] += w * p_src[0];
-              acc[1] += w * p_src[1];
-              acc[2] += w * p_src[2];
-              acc[3] += w * p_src[3];
-            }
-          }
-          else
-          {
-            // Edge: clamp neighbours to roi_in bounds
-            for(int l = -radius; l <= radius; l++)
-              for(int m = -radius; m <= radius; m++)
-              {
-                const float k = kernel[(l + radius) * kernel_width + (m + radius)];
-                if(k > 1e-6f)
-                {
-                  const int ii = CLAMP(ci + l, 0, in_height - 1);
-                  const int jj = CLAMP(cj + m, 0, in_width - 1);
-                  const float *p_src = in + ((size_t)ii * in_width + jj) * 4;
-                  acc[0] += k * p_src[0];
-                  acc[1] += k * p_src[1];
-                  acc[2] += k * p_src[2];
-                  acc[3] += k * p_src[3];
-                }
-              }
-          }
-
-          out[idx_out + 0] = acc[0];
-          out[idx_out + 1] = acc[1];
-          out[idx_out + 2] = acc[2];
-          // preserve original alpha (pipeline mask)
-          out[idx_out + 3] = in[((size_t)ci * in_width + cj) * 4 + 3];
-        }
-
-      dt_free_align(kernel);
-      dt_free_align(offsets);
-      dt_free_align(values);
-    }
+    _init_kernel(taps, width, width);
+    _create_motion_kernel(taps, width, width, p->angle + M_PI_F, p->curvature, p->offset);
   }
-}
+  _blur_2D_Bspline(taps, kernel, width, width);
 
-
-#if HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_blurs_params_t *p = piece->data;
-  const dt_iop_blurs_global_data_t *const gd = self->global_data;
-
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const int radius = MAX(roundf(p->radius / scale), 2);
-
-  // ── Gaussian fast path: IIR separable filter ──
-  if(p->type == DT_BLUR_GAUSSIAN)
+  // normalize before dropping small weights to preserve the original kernel gain
+  const float norm = _compute_norm(kernel, width, width);
+  if(norm == 0.f)
   {
-    const float sigma = (float)(radius - 1) / (2.0f * sqrtf(2.0f));
-    const float range = 1.0e9f;
-    const dt_aligned_pixel_t maxv = { range, range, range, range };
-    const dt_aligned_pixel_t minv = { -range, -range, -range, -range };
-
-    cl_mem dev_blurred = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-    dt_gaussian_cl_t *g =
-      dt_gaussian_init_cl(devid, width, height, 4, maxv, minv, sigma, DT_IOP_GAUSSIAN_ZERO);
-    if(dev_blurred && g)
-    {
-      err = dt_gaussian_blur_cl(g, dev_in, dev_blurred);
-      if(err == CL_SUCCESS)
-        err = dt_opencl_enqueue_kernel_2d_args(devid,
-                                               gd->kernel_blurs_restore_alpha,
-                                               width,
-                                               height,
-                                               CLARG(dev_in),
-                                               CLARG(dev_blurred),
-                                               CLARG(dev_out),
-                                               CLARG(width),
-                                               CLARG(height));
-    }
-    dt_gaussian_free_cl(g);
-    dt_opencl_release_mem_object(dev_blurred);
-    return err;
+    // a closed aperture gives black. Device tables need at least one tap
+    taps[0] = taps[1] = taps[2] = 0.f;
+    return 3;
   }
-
-  // ── Lens / motion: sparse convolution ──
-  const size_t kernel_width = 2 * radius + 1;
-  const size_t max_entries = kernel_width * kernel_width;
-
-  float *const restrict kernel = dt_alloc_align_float(max_entries);
-  int *const restrict offsets_x = dt_alloc_aligned(max_entries * sizeof(int));
-  int *const restrict offsets_y = dt_alloc_aligned(max_entries * sizeof(int));
-  float *const restrict values = dt_alloc_align_float(max_entries);
-
-  cl_mem dev_offsets_x = NULL;
-  cl_mem dev_offsets_y = NULL;
-  cl_mem dev_values = NULL;
-  cl_mem dev_kernel = NULL;
-
-  if(!kernel || !offsets_x || !offsets_y || !values)
-    goto cleanup_cl;
-
-  _build_pixel_kernel(kernel, kernel_width, kernel_width, p);
-
-  // Build sparse list
-  int n_nonzero = 0;
-  for(int l = -radius; l <= radius; l++)
-    for(int m = -radius; m <= radius; m++)
+  int n = 0;
+  for(int y = -radius; y <= radius; y++)
+    for(int x = -radius; x <= radius; x++)
     {
-      const float k = kernel[(l + radius) * kernel_width + (m + radius)];
-      if(k > 1e-6f)
+      const float weight = kernel[(y + radius) * width + x + radius] / norm;
+      if(weight > 1.e-6f)
       {
-        offsets_x[n_nonzero] = m;
-        offsets_y[n_nonzero] = l;
-        values[n_nonzero] = k;
-        n_nonzero++;
+        taps[n++] = x;
+        taps[n++] = y;
+        taps[n++] = weight;
       }
     }
+  return n;
+}
 
-  // Try sparse path first; fall back to dense if allocation fails
-  dev_offsets_x = dt_opencl_copy_host_to_device_constant(devid, n_nonzero * sizeof(int), offsets_x);
-  dev_offsets_y = dt_opencl_copy_host_to_device_constant(devid, n_nonzero * sizeof(int), offsets_y);
-  dev_values = dt_opencl_copy_host_to_device_constant(devid, n_nonzero * sizeof(float), values);
-
-  if(dev_offsets_x && dev_offsets_y && dev_values)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_blurs_params_t *const p = piece->data;
+  const int radius = _radius(piece, piece->processed_roi_out.scale);
+  if(p->type == DT_BLUR_GAUSSIAN)
   {
-    err = dt_opencl_enqueue_kernel_2d_args(devid,
-                                           gd->kernel_blurs_convolve_sparse,
-                                           width,
-                                           height,
-                                           CLARG(dev_in),
-                                           CLARG(dev_offsets_x),
-                                           CLARG(dev_offsets_y),
-                                           CLARG(dev_values),
-                                           CLARG(dev_out),
-                                           CLARG(width),
-                                           CLARG(height),
-                                           CLARG(n_nonzero));
-  }
-  else
-  {
-    // Dense fallback: kernel as read-only buffer (L2-cacheable on GPU)
-    dev_kernel = dt_opencl_copy_host_to_device_constant(devid, max_entries * sizeof(float), kernel);
-    if(dev_kernel)
-    {
-      const int kw = (int)kernel_width;
-      err = dt_opencl_enqueue_kernel_2d_args(devid,
-                                             gd->kernel_blurs_convolve,
-                                             width,
-                                             height,
-                                             CLARG(dev_in),
-                                             CLARG(dev_kernel),
-                                             CLARG(dev_out),
-                                             CLARG(width),
-                                             CLARG(height),
-                                             CLARG(radius),
-                                             CLARG(kw));
-    }
+    const float sigma = (radius - 1) / (2.f * sqrtf(2.f));
+    const dt_halide_gaussian_t g = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ZERO);
+    return call->backend->blurs_gaussian(call->input, DT_HALIDE_GAUSSIAN(g), call->output);
   }
 
-cleanup_cl:
+  const int width = 2 * radius + 1;
+  float *const kernel = dt_alloc_align_float(width * width);
+  float *const taps = dt_alloc_align_float(3 * width * width);
+  int err = halide_error_code_out_of_memory;
+  if(kernel && taps)
+  {
+    const int n = _build_taps(p, radius, kernel, taps);
+    dt_halide_buffer_t *const table = dt_halide_table(taps, n);
+    err = call->backend->blurs_convolve(call->input, &table->buffer, call->output);
+    dt_halide_free(table);
+  }
+  dt_free_align(taps);
   dt_free_align(kernel);
-  dt_free_align(offsets_x);
-  dt_free_align(offsets_y);
-  dt_free_align(values);
-  dt_opencl_release_mem_object(dev_offsets_x);
-  dt_opencl_release_mem_object(dev_offsets_y);
-  dt_opencl_release_mem_object(dev_values);
-  dt_opencl_release_mem_object(dev_kernel);
   return err;
 }
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 34; // blurs.cl
-  dt_iop_blurs_global_data_t *gd = malloc(sizeof(dt_iop_blurs_global_data_t));
-  self->data = gd;
-  gd->kernel_blurs_convolve = dt_opencl_create_kernel(program, "convolve");
-  gd->kernel_blurs_convolve_sparse = dt_opencl_create_kernel(program, "convolve_sparse");
-  gd->kernel_blurs_restore_alpha = dt_opencl_create_kernel(program, "restore_alpha");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_blurs_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_blurs_convolve);
-  dt_opencl_free_kernel(gd->kernel_blurs_convolve_sparse);
-  dt_opencl_free_kernel(gd->kernel_blurs_restore_alpha);
-  free(self->data);
-  self->data = NULL;
-}
-#endif
-
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
 {
