@@ -127,6 +127,8 @@ dt_halide_kernels(hazeremoval.cc haze_channels haze_analysis haze_analysis_legac
 dt_halide_kernels(overexposed.cc overexposed overexposed_trc overexposed_scope)
 dt_halide_kernels(gamma.cc gamma gamma_view)
 dt_halide_kernels(rawoverexposed.cc raw_clipping rawoverexposed)
+dt_halide_kernels(permutohedral.cc bilateral_direct permutohedral_project permutohedral_splat
+                  permutohedral_blur permutohedral_slice)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
