@@ -5,30 +5,11 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include <Halide.h>
+#include "geometry.h"
 
 namespace
 {
 using namespace Halide;
-
-template<typename Input, typename Output>
-static void _schedule(const Target &target, Input &input, Output &output, Var x, Var y, Var c)
-{
-  // raster masks and images share the same mapping
-  const Expr channels = output.dim(2).extent();
-  input.dim(0).set_stride(channels);
-  input.dim(2).set_bounds(0, channels).set_stride(1);
-  output.dim(0).set_stride(channels);
-  output.dim(2).set_min(0).set_stride(1);
-  output.reorder(c, x, y);
-  if(target.has_gpu_feature())
-  {
-    Var xi, yi;
-    output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-  }
-  else
-    output.parallel(y);
-}
 
 class Reorient : public Generator<Reorient>
 {
@@ -49,7 +30,7 @@ public:
     output(x, y, c) = input(clamp(sx, input.dim(0).min(), input.dim(0).max()),
                             clamp(sy, input.dim(1).min(), input.dim(1).max()), c);
 
-    _schedule(get_target(), input, output, x, y, c);
+    dt::schedule_geometry(get_target(), input, output, x, y, c);
   }
 };
 
@@ -76,7 +57,7 @@ public:
     const Expr sy = clamp(v, input.dim(1).min(), input.dim(1).max());
     output(x, y, c) = select(image, input(sx, sy, c), output.dim(2).extent() == 1, 0.f,
                              ring, line, border);
-    _schedule(get_target(), input, output, x, y, c);
+    dt::schedule_geometry(get_target(), input, output, x, y, c);
   }
 };
 
@@ -92,7 +73,7 @@ public:
     Var x, y, c;
     const Func source = BoundaryConditions::constant_exterior(input, 0.f);
     output(x, y, c) = source(x + dx, y + dy, c);
-    _schedule(get_target(), input, output, x, y, c);
+    dt::schedule_geometry(get_target(), input, output, x, y, c);
   }
 };
 
@@ -124,7 +105,7 @@ public:
     }
     else
       rows.parallel(y);
-    _schedule(get_target(), input, output, x, y, c);
+    dt::schedule_geometry(get_target(), input, output, x, y, c);
   }
 };
 }
