@@ -39,6 +39,7 @@ dt_halide_kernels(channelmixerrgb.cc channelmixerrgb)
 dt_halide_kernels(sigmoid.cc sigmoid_channels sigmoid_ratio)
 dt_halide_kernels(colorcontrast.cc colorcontrast)
 dt_halide_kernels(primaries.cc primaries)
+dt_halide_kernels(colorcorrection.cc colorcorrection)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

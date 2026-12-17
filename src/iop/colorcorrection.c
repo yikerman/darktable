@@ -18,7 +18,6 @@
 #include "common/gdk_event_utils.h"
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -27,6 +26,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <math.h>
@@ -56,12 +56,6 @@ typedef struct dt_iop_colorcorrection_data_t
 {
   float a_scale, a_base, b_scale, b_base, saturation;
 } dt_iop_colorcorrection_data_t;
-
-typedef struct dt_iop_colorcorrection_global_data_t
-{
-  int kernel_colorcorrection;
-} dt_iop_colorcorrection_global_data_t;
-
 
 const char *name()
 {
@@ -123,73 +117,18 @@ void init_presets(dt_iop_module_so_t *self)
                              self->version(), &p, sizeof(p), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorcorrection_data_t *const d = piece->data;
-  const float *const restrict in = (float *)DT_IS_ALIGNED(i);
-  float *const restrict out = (float *)DT_IS_ALIGNED(o);
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         in, out, roi_in, roi_out))
-    return; // image has been copied through to output and module's trouble flag has been updated
-
-  // unpack the structure so that the compiler can keep the individual elements in registers instead of dereferencing
-  // 'd' every time
-  const float saturation = d->saturation;
-  const float a_scale = d->a_scale;
-  const float a_base = d->a_base;
-  const float b_scale = d->b_scale;
-  const float b_base = d->b_base;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)4 * roi_out->width * roi_out->height; k += 4)
-  {
-    out[k] = in[k];
-    out[k+1] = saturation * (in[k+1] + in[k+0] * a_scale + a_base);
-    out[k+2] = saturation * (in[k+2] + in[k+0] * b_scale + b_base);
-    out[k+3] = in[k+3];
-  }
+  return call->backend->colorcorrection(call->input, d->a_scale, d->a_base, d->b_scale, d->b_base,
+                                        d->saturation, call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorcorrection_data_t *d = piece->data;
-  dt_iop_colorcorrection_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorcorrection, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->saturation), CLARG(d->a_scale),
-    CLARG(d->a_base), CLARG(d->b_scale), CLARG(d->b_base));
-}
-#endif
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-  dt_iop_colorcorrection_global_data_t *gd = malloc(sizeof(dt_iop_colorcorrection_global_data_t));
-  self->data = gd;
-  gd->kernel_colorcorrection = dt_opencl_create_kernel(program, "colorcorrection");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorcorrection_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorcorrection);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorcorrection_params_t *p = (dt_iop_colorcorrection_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  const dt_iop_colorcorrection_params_t *const p = (const dt_iop_colorcorrection_params_t *)p1;
   dt_iop_colorcorrection_data_t *d = piece->data;
   d->a_scale = (p->hia - p->loa) / 100.0;
   d->a_base = p->loa;
@@ -201,12 +140,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = malloc(sizeof(dt_iop_colorcorrection_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)
