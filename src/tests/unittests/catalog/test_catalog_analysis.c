@@ -30,6 +30,7 @@
 #include "common/iop_profile.h"
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
+#include "halide/kernels.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -102,7 +103,7 @@ static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
 {
   module = _add(op, 100);
 #ifdef HAVE_OPENCL
-  if(gpu) module->process_cl = _process_cl;
+  if(gpu && module->process_cl) module->process_cl = _process_cl;
 #endif
   dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
     .channels = 4, .datatype = TYPE_FLOAT, .cst = module->default_colorspace(module, pipe, NULL)
@@ -302,6 +303,13 @@ static void _hot_pixels(void **state)
   assert_int_equal(count, 0);
 }
 
+static int _trace_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const int err = piece->module->process_halide(piece, call);
+  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
+  return err;
+}
+
 static void _zone_pair(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -316,13 +324,20 @@ static void _zone_pair(void **state)
   memset(pixels, 0, sizeof(pixels));
   for(int k = 0; k < W * H; k++) pixels[4*k] = 20.f;
 
+  if(gpu)
+  {
+    pipe->halide = dt_halide_backend("opencl");
+    piece->process_halide = _trace_halide;
+  }
+
   // doubling the first interval maps L=20 to L=40, crossing one zone
   const float *const result = _render(pipe, 0, 0, W, H);
   assert_float_equal(result[0], 40.f, 1e-5f);
   assert_null(piece->readout);
   assert_int_equal(piece->readout_source, DT_DEV_READOUT_PREVIEW);
-  piece->plan.readout = TRUE;
   module->process(module, piece, pixels, reference, &piece->processed_roi_in, &piece->processed_roi_out);
+  assert_false(piece->process_failed);
+  assert_true(piece->record_readout(piece, pixels, result));
   assert_non_null(piece->readout);
   assert_int_equal(piece->readout->components, 2);
   const float *const pair = g_bytes_get_data(piece->readout->value, NULL);

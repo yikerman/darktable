@@ -2505,7 +2505,8 @@ static gboolean _observe_pixels(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
                                 const gboolean output, dt_dev_observations_t *obs)
 {
   if(!obs) return TRUE;
-  const gboolean keep = !output && piece->plan.readout && piece->readout_source == DT_DEV_READOUT_PREVIEW_INPUT;
+  const gboolean keep = !output && piece->plan.readout && !piece->record_readout
+    && piece->readout_source == DT_DEV_READOUT_PREVIEW_INPUT;
   const dt_preview_query_t *const query = _query(obs, piece->module);
   const gboolean measure = query && query->output == output;
   if(!keep && !measure) return TRUE;
@@ -2522,6 +2523,22 @@ static gboolean _observe_pixels(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
   else if(pixels != image->host)
     dt_free_align(pixels);
   return !measure || answer;
+}
+
+static gboolean _record_readout(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input,
+                                 const dt_pipe_pixels_t *output)
+{
+  if(!piece->plan.readout || !piece->record_readout) return TRUE;
+  input->host = _host_pixels(piece, input, &piece->processed_roi_in, FALSE);
+  if(!input->host) return FALSE;
+  if(piece->readout_source == DT_DEV_READOUT_PREVIEW_INPUT)
+    return piece->record_readout(piece, input->host, NULL);
+
+  float *const pixels = _host_pixels(piece, output, &piece->processed_roi_out, FALSE);
+  if(!pixels) return FALSE;
+  const gboolean success = piece->record_readout(piece, input->host, pixels);
+  if(pixels != output->host) dt_free_align(pixels);
+  return success;
 }
 
 static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t kernel,
@@ -2554,6 +2571,7 @@ static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t 
     && _run_kernel(piece, kernel, tiling, &input, output)
     && dt_pipe_processing(piece->pipe)
     && _observe_pixels(piece, output, TRUE, obs)
+    && _record_readout(piece, &input, output)
     && _finish_operation(piece, source, &input, output, obs);
   if(input.host != source->host) dt_free_align(input.host);
   if(input.device != source->device) dt_opencl_release_mem_object(input.device);

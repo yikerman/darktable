@@ -24,7 +24,6 @@
 #include "common/darktable.h"
 #include "common/gaussian.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -36,6 +35,7 @@
 #include "dtgtk/togglebutton.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <librsvg/rsvg.h>
@@ -58,16 +58,8 @@ typedef struct dt_iop_zonesystem_params_t
 typedef struct dt_iop_zonesystem_data_t
 {
   int size;
-  float rzscale;
-  float zonemap_offset[MAX_ZONE_SYSTEM_SIZE];
-  float zonemap_scale[MAX_ZONE_SYSTEM_SIZE];
+  float map[2 * (MAX_ZONE_SYSTEM_SIZE - 1)];
 } dt_iop_zonesystem_data_t;
-
-typedef struct dt_iop_zonesystem_global_data_t
-{
-  int kernel_zonesystem;
-} dt_iop_zonesystem_global_data_t;
-
 
 typedef struct dt_iop_zonesystem_gui_data_t
 {
@@ -96,7 +88,7 @@ const char *name()
 int flags()
 {
   return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_ALLOW_TILING
-         | IOP_FLAGS_PREVIEW_NON_OPENCL | IOP_FLAGS_DEPRECATED;
+         | IOP_FLAGS_DEPRECATED;
 }
 
 const char *deprecated_msg()
@@ -158,9 +150,9 @@ static inline void _iop_zonesystem_calculate_zonemap(const dt_iop_zonesystem_par
   }
 }
 
-static void _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *const in,
-                          const float *const out, const dt_iop_roi_t *roi)
+static gboolean _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *in, const float *out)
 {
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   const dt_iop_zonesystem_data_t *const d = piece->data;
   const size_t count = (size_t)roi->width * roi->height;
   const float max[] = { 100.f, 100.f }, min[] = { 0.f, 0.f };
@@ -172,8 +164,7 @@ static void _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *const in,
   {
     dt_gaussian_free(gauss);
     dt_free_align(zones);
-    piece->process_failed = TRUE;
-    return;
+    return FALSE;
   }
 
   DT_OMP_FOR()
@@ -188,87 +179,18 @@ static void _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *const in,
   for(size_t k = 0; k < 2 * count; k++)
     zones[k] = floorf(CLAMPS(zones[k] * (d->size - 1) / 100.0f, 0, d->size - 2));
   dt_preview_data_record(piece, zones, roi->width, roi->height, 2);
+  return TRUE;
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const dt_iop_zonesystem_data_t *const d = (const dt_iop_zonesystem_data_t *const)piece->data;
-
-  const int size = d->size;
-
-  const float *const restrict in = (const float *const)ivoid;
-  float *const restrict out = (float *const)ovoid;
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)4 * npixels; k += 4)
-  {
-    /* remap lightness into zonemap and apply lightness */
-    const int rz = CLAMPS(in[k] * d->rzscale, 0, size - 2); // zone index
-    const float zs = ((rz > 0) ? (d->zonemap_offset[rz] / in[k]) : 0) + d->zonemap_scale[rz];
-    for_each_channel(c,aligned(in,out))
-    {
-      out[k+c] = in[k+c] * zs;
-    }
-  }
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-  if(piece->plan.readout) _record_zones(piece, in, out, roi_in);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_zonesystem_data_t *data = piece->data;
-  dt_iop_zonesystem_global_data_t *gd = self->global_data;
-  cl_mem dev_zmo, dev_zms = NULL;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const int size = data->size;
-  dev_zmo = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->zonemap_offset), data->zonemap_offset);
-  if(dev_zmo == NULL) goto error;
-  dev_zms = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->zonemap_scale), data->zonemap_scale);
-  if(dev_zms == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_zonesystem, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(size), CLARG(dev_zmo), CLARG(dev_zms));
-
-error:
-  dt_opencl_release_mem_object(dev_zmo);
-  dt_opencl_release_mem_object(dev_zms);
+  const dt_iop_zonesystem_data_t *const d = piece->data;
+  dt_halide_buffer_t *const map = dt_halide_table(d->map, 2 * (d->size - 1));
+  const int mask = piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK;
+  const int err = call->backend->zonesystem(call->input, &map->buffer, mask, call->output);
+  dt_halide_free(map);
   return err;
 }
-#endif
-
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_zonesystem_global_data_t *gd = malloc(sizeof(dt_iop_zonesystem_global_data_t));
-  self->data = gd;
-  gd->kernel_zonesystem = dt_opencl_create_kernel(program, "zonesystem");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_zonesystem_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_zonesystem);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
@@ -277,20 +199,22 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_zonesystem_data_t *const d = piece->data;
   const int size = _zonesystem_size(p.size);
   p.size = d->size = size;
-  d->rzscale = (size - 1) / 100.0f;
+  piece->region = DT_DEV_REGION_POINTWISE;
   float zonemap[MAX_ZONE_SYSTEM_SIZE];
   _iop_zonesystem_calculate_zonemap(&p, zonemap);
 
-  // precompute scale and offset
-  for(int k = 0; k < size - 1; k++) d->zonemap_scale[k] = (zonemap[k + 1] - zonemap[k]) * (size - 1);
   for(int k = 0; k < size - 1; k++)
-    d->zonemap_offset[k] = 100.0f * ((k + 1) * zonemap[k] - k * zonemap[k + 1]);
+  {
+    d->map[2*k] = (zonemap[k + 1] - zonemap[k]) * (size - 1);
+    d->map[2*k+1] = 100.f * ((k + 1) * zonemap[k] - k * zonemap[k + 1]);
+  }
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_zonesystem_data_t));
   piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->record_readout = _record_zones;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

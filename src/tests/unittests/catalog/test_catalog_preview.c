@@ -80,13 +80,6 @@ static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   runs++;
   self->process_plain(self, piece, input, output, roi_in, roi_out);
-  if(piece->plan.readout && piece->readout_source == DT_DEV_READOUT_PREVIEW)
-  {
-    const size_t count = (size_t)roi_in->width * roi_in->height;
-    float *const plane = dt_alloc_align_float(count);
-    for(size_t k = 0; k < count; k++) plane[k] = ((const float *)input)[4*k];
-    dt_preview_data_record(piece, plane, roi_in->width, roi_in->height, 1);
-  }
   if(interrupt) dt_dev_invalidate_preview(self->dev);
   if(lib.proxy.colorpicker.live_samples)
     lib.proxy.colorpicker.live_samples->data = &replacement;
@@ -356,6 +349,17 @@ static void _measurements(void **state)
   assert_null(display->preview_measurement);
 }
 
+static gboolean _record_plane(dt_dev_pixelpipe_iop_t *piece, const float *input, const float *output)
+{
+  assert_non_null(output);
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  const size_t count = (size_t)roi->width * roi->height;
+  float *const plane = dt_alloc_align_float(count);
+  for(size_t k = 0; k < count; k++) plane[k] = input[4*k];
+  dt_preview_data_record(piece, plane, roi->width, roi->height, 1);
+  return TRUE;
+}
+
 static void _preview_plane(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -366,6 +370,7 @@ static void _preview_plane(void **state)
   dt_preview_data_alloc(&pd, exposure);
   pd.changed = _received;
   piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->record_readout = _record_plane;
 
   // a new readout needs its producer even if the frame is cached
   _render(pipe, FALSE);
@@ -406,6 +411,7 @@ static void _preview_plane(void **state)
   assert_false(dt_preview_data_get(&pd, 0, 0, 0, &sample_value));
   piece->enabled = TRUE;
   piece->readout_source = DT_DEV_READOUT_NONE;
+  piece->record_readout = NULL;
   dt_preview_data_free(&pd);
 }
 
@@ -516,6 +522,7 @@ static void _bound_coordinates(void **state)
   dt_iop_module_t *const display = flip->module;
   dt_preview_data_alloc(&pd, exposure);
   producer->readout_source = DT_DEV_READOUT_PREVIEW;
+  producer->record_readout = _record_plane;
   producer->iop_order = 10;
   flip->iop_order = 20;
   display->distort_transform = display->distort_backtransform = _flip;
@@ -542,6 +549,7 @@ static void _bound_coordinates(void **state)
   assert_false(dt_preview_data_position(&pd, 1.f, .5f, &x, &y));
   dt_preview_data_free(&pd);
   producer->readout_source = DT_DEV_READOUT_NONE;
+  producer->record_readout = NULL;
   producer->iop_order = exposure->iop_order = 0;
   flip->iop_order = display->iop_order;
   display->distort_transform = display->so->distort_transform;

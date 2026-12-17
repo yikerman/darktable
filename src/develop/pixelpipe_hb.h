@@ -134,6 +134,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
   dt_dev_readout_source_t readout_source;
+  // optional derived readout of the input alone or the unblended input and output pair
+  gboolean (*record_readout)(struct dt_dev_pixelpipe_iop_t *piece, const float *input, const float *output);
   struct dt_dev_readout_t *readout;
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
