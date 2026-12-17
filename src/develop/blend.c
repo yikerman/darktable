@@ -27,6 +27,7 @@
 #include "develop/masks.h"
 #include "develop/tiling.h"
 #include "develop/imageop_math.h"
+#include "halide/kernels.h"
 #include <math.h>
 
 typedef enum _develop_mask_post_processing
@@ -857,6 +858,31 @@ static void _finish_blend(dt_dev_pixelpipe_iop_t *piece,
     dt_iop_piece_clear_raster(piece, mask);
 }
 
+static int _blend_pixels(const dt_dev_pixelpipe_iop_t *piece,
+                         const dt_halide_backend_t *backend,
+                         halide_buffer_t *input,
+                         halide_buffer_t *processed,
+                         halide_buffer_t *mask,
+                         halide_buffer_t *output)
+{
+  const dt_develop_blend_params_t *const d = piece->blendop_data;
+  const int keep_alpha = (piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) != 0;
+  const uint32_t mode = d->blend_mode;
+  switch(d->blend_cst)
+  {
+    case DEVELOP_BLEND_CS_RGB_SCENE:
+      return backend->blend_scene(input, processed, mask, mode, exp2f(d->blend_parameter), keep_alpha, output);
+    case DEVELOP_BLEND_CS_RGB_DISPLAY:
+      return backend->blend_display(input, processed, mask, mode, keep_alpha, output);
+    case DEVELOP_BLEND_CS_LAB:
+      return backend->blend_lab(input, processed, mask, mode, keep_alpha, output);
+    case DEVELOP_BLEND_CS_RAW:
+      return backend->blend_raw(input, processed, mask, mode, output);
+    default:
+      return backend->copy_window(processed, 0, 0, output);
+  }
+}
+
 void dt_develop_blend_process(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
                               const void *const ivoid,
@@ -941,8 +967,22 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   if(!uniform) _post_process_mask(piece, mask, roi_out, &r, opacity);
   if(piece->process_failed) goto done;
 
-  // now apply blending with per-pixel opacity value as defined in mask
-  // select the blend operator
+  if(!(request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY))
+  {
+    const dt_halide_backend_t *const backend = dt_halide_backend(NULL);
+    dt_halide_buffer_t input, processed, coverage;
+    dt_halide_bind_channels(&input, roi_in, (void *)ivoid, piece->colors);
+    dt_halide_bind_channels(&processed, roi_out, ovoid, piece->colors);
+    dt_halide_bind_channels(&coverage, roi_out, mask, 1);
+    dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, roi_out, piece->colors);
+    if(!result || _blend_pixels(piece, backend, &input.buffer, &processed.buffer, &coverage.buffer, &result->buffer))
+      piece->process_failed = TRUE;
+    else
+      dt_iop_image_copy_by_size(ovoid, result->storage, owidth, oheight, piece->colors);
+    dt_halide_free(result);
+    goto done;
+  }
+
   switch(blend_csp)
   {
     case DEVELOP_BLEND_CS_LAB:
