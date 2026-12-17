@@ -389,8 +389,7 @@ static void _init_satweights(float *const satweights, const float contrast)
   }
 }
 
-static int _equalize(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                     halide_buffer_t *readout)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorequal_data_t *const d = piece->data;
   const dt_halide_backend_t *const backend = call->backend;
@@ -410,9 +409,9 @@ static int _equalize(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
     call->input, DT_HALIDE_MATRIX(d->from_pipe), &weights->buffer, d->threshold, DT_HALIDE_GAUSSIAN(sat),
     MAX(1, roi.width / hue_scale), MAX(1, roi.height / hue_scale), d->chroma_feathering,
     DT_HALIDE_GAUSSIAN(hue), &guide->buffer);
-  if(!err && readout)
-    err = backend->colorequal_hsb(&guide->buffer, d->white, readout);
-  else if(!err)
+  if(!err && call->readout)
+    err = backend->colorequal_hsb(&guide->buffer, d->white, call->readout);
+  if(!err)
   {
     const float sigma = .5f * d->param_size * scale;
     const int sampling = _get_scaling(sigma);
@@ -437,27 +436,6 @@ static int _equalize(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
   }
   dt_halide_free(weights);
   dt_halide_free(guide);
-  return err;
-}
-
-static int _record_hsb(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
-  float *const pixels = dt_alloc_align_float(3 * (size_t)roi->width * roi->height);
-  if(!pixels) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t hsb;
-  dt_halide_bind_channels(&hsb, roi, pixels, 3);
-  int err = _equalize(piece, call, &hsb.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &hsb.buffer);
-  halide_device_free(NULL, &hsb.buffer);
-  if(err) dt_free_align(pixels);
-  else dt_preview_data_record(piece, pixels, roi->width, roi->height, 3);
-  return err;
-}
-
-int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  const int err = _equalize(piece, call, NULL);
   if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
 }
@@ -544,8 +522,8 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_colorequal_data_t);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
-  piece->record_readout = _record_hsb;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->readout_channels = 3;
   piece->resolve = _resolve_gamut;
 }
 

@@ -300,6 +300,7 @@ int dt_iop_legacy_params(dt_iop_module_t *module,
 void dt_iop_init_pipe(dt_iop_module_t *module,
                       struct dt_dev_pixelpipe_t *pipe,
                       struct dt_dev_pixelpipe_iop_t *piece);
+int dt_iop_run_halide(struct dt_dev_pixelpipe_iop_t *piece, struct dt_halide_call_t call);
 void dt_iop_process_halide_cpu(dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
                                const void *input, void *output,
                                const dt_iop_roi_t *in, const dt_iop_roi_t *out);

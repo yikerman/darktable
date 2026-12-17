@@ -280,6 +280,22 @@ static void _gamut_profile(void **state)
     assert_int_equal(piece->plan.output, key);
     for(int k = 0; k < G_N_ELEMENTS(reference); k++)
       assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
+    if(m == equalizer)
+    {
+      dt_halide_buffer_t *const src = dt_halide_wrap(&piece->processed_roi_in, input, &piece->dsc_in);
+      dt_halide_buffer_t *const dst = dt_halide_alloc(pipe->halide, &piece->processed_roi_out);
+      assert_non_null(dst);
+      const dt_halide_call_t call = { pipe->halide, &src->buffer, &dst->buffer };
+      piece->plan.readout = TRUE;
+      assert_int_equal(dt_iop_run_halide(piece, call), 0);
+      assert_non_null(piece->readout);
+      assert_int_equal(piece->readout->components, 3);
+      assert_int_equal(g_bytes_get_size(piece->readout->value), 8 * 8 * 3 * sizeof(float));
+      if(dt_halide_on_device(pipe->halide)) assert_null(dst->buffer.host);
+      assert_memory_equal(dt_halide_host(dst), reference, sizeof(reference));
+      dt_halide_free(dst);
+      dt_halide_free(src);
+    }
     piece->enabled = FALSE;
   }
 }

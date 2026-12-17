@@ -2024,7 +2024,7 @@ static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const gboolean tiled,
     dt_print_pipe(DT_DEBUG_PIPE, "process Halide", pipe, module, in, out,
                   "%s, %s -> device", dt_halide_name(pipe->halide), _on_device(input) ? "device" : "host");
     const dt_halide_call_t call = { pipe->halide, &input->pixels->buffer, &output->pixels->buffer };
-    const int err = piece->process_halide(piece, &call);
+    const int err = dt_iop_run_halide(piece, call);
     if(err) pipe->device_error = TRUE;
     return !err;
   }

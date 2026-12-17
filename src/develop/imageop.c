@@ -195,11 +195,27 @@ static void default_cleanup(dt_iop_module_t *module)
   module->default_params = NULL;
 }
 
-static void _process_halide_host(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *input,
-                                 dt_halide_buffer_t *output)
+int dt_iop_run_halide(dt_dev_pixelpipe_iop_t *piece, dt_halide_call_t call)
 {
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &input->buffer, &output->buffer };
-  piece->process_failed = piece->process_halide(piece, &call) != 0;
+  const int channels = piece->readout_channels;
+  if(!piece->plan.readout || !channels) return piece->process_halide(piece, &call);
+
+  // the operation can expose a guide it already computes. The worker
+  // owns that extra result until it is attached to the pending frame
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  dt_halide_buffer_t *const plane = dt_halide_alloc_channels(call.backend, roi, channels);
+  if(!plane) return halide_error_code_out_of_memory;
+  call.readout = &plane->buffer;
+  int err = piece->process_halide(piece, &call);
+  if(!err)
+  {
+    if(dt_halide_host(plane))
+      dt_preview_data_record(piece, g_steal_pointer(&plane->storage), roi->width, roi->height, channels);
+    else
+      err = halide_error_code_copy_to_host_failed;
+  }
+  dt_halide_free(plane);
+  return err;
 }
 
 void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -209,7 +225,8 @@ void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *pi
   dt_halide_buffer_t src, dst;
   dt_halide_bind_image(&src, in, (void *)input, &piece->dsc_in);
   dt_halide_bind_channels(&dst, out, output, piece->plan.format.channels);
-  _process_halide_host(piece, &src, &dst);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = dt_iop_run_halide(piece, call) != 0;
 }
 
 void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,

@@ -381,7 +381,8 @@ when it is available and whether the operation has to run.
 | --- | --- | --- |
 | Known when planning | Assign an owned `GBytes` to `piece->plan.info` in `resolve()` for the intended pipe | Deflicker correction, wavelet scales, film simulation status |
 | Preview input | Set `piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT` | Perspective correction |
-| Preview plane or histogram | Set `DT_DEV_READOUT_PREVIEW` and transfer an aligned float buffer with `dt_preview_data_record()` | Tone equalizer luminance, zone pairs |
+| Intermediate preview plane | Set `DT_DEV_READOUT_PREVIEW` and `readout_channels`, then write to `call->readout` when supplied | Tone equalizer luminance |
+| Derived preview result | Set `record_readout` and transfer an aligned float buffer with `dt_preview_data_record()` | Zone pairs, saturation histogram |
 | Full view panel | Set `DT_DEV_READOUT_FULL_PANEL` and copy the value with `dt_dev_pixelpipe_record_result()` | Hot pixel count |
 | Full view measurement | Set `DT_DEV_READOUT_FULL` for a result needed independently of the panel | Automatic capture sharpening radius |
 | Measurement requiring the normal image | Set `DT_DEV_READOUT_FULL_IMAGE` and record as above | First-open clipping decision |

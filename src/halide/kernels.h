@@ -33,6 +33,7 @@ struct dt_halide_call_t
 {
   const dt_halide_backend_t *backend;
   struct halide_buffer_t *input, *output;
+  struct halide_buffer_t *readout; // optional observation of an intermediate on the input grid
 };
 
 static inline void dt_halide_pack_xtrans(uint32_t words[3], const uint8_t pattern[6][6])
