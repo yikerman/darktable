@@ -26,6 +26,7 @@
 #include "common/debug.h"
 #include "common/history.h"
 #include "common/image_cache.h"
+#include "common/interpolation.h"
 #include "develop/blend.h"
 #include "develop/pixelpipe.h"
 
@@ -525,6 +526,7 @@ static void _scaled_tile(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(modes); i++)
   {
     dt_conf_set_string(pref, modes[i]);
+    pipe_data.scale_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
     dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
     assert_int_not_equal(piece->plan.operation, previous);
     previous = piece->plan.operation;

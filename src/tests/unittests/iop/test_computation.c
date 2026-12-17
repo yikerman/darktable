@@ -21,7 +21,6 @@
 #include <stddef.h>
 #include <cmocka.h>
 
-#include "control/conf.h"
 #include "iop/exposure.c"
 #include "libs/lib.h"
 
@@ -413,19 +412,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_exact_region, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)
   };
-  dt_conf_t config = { 0 };
-  darktable.conf = &config;
-  dt_pthread_mutex_init(&config.mutex);
-  config.table = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-  config.override_entries = g_hash_table_new(g_str_hash, g_str_equal);
-  dt_conf_set_string("plugins/lighttable/export/pixel_interpolator", "lanczos3");
-  dt_conf_set_string("plugins/lighttable/export/pixel_interpolator_warp", "bicubic");
-  const int rc = cmocka_run_group_tests(tests, NULL, NULL);
-  g_hash_table_destroy(config.table);
-  g_hash_table_destroy(config.override_entries);
-  dt_pthread_mutex_destroy(&config.mutex);
-  darktable.conf = NULL;
-  return rc;
+  return cmocka_run_group_tests(tests, NULL, NULL);
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

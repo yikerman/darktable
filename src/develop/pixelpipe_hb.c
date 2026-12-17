@@ -1762,11 +1762,10 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   dt_dev_pixelpipe_iop_t *last = NULL;
   dt_iop_buffer_dsc_t format;
   _source_format(pipe, &format);
-  pipe->scale_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
-  pipe->warp_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   dt_hash_t hash = _source_key(pipe, &format);
-  hash = dt_hash(hash, &pipe->scale_filter->id, sizeof(pipe->scale_filter->id));
-  hash = dt_hash(hash, &pipe->warp_filter->id, sizeof(pipe->warp_filter->id));
+  // interpolation tables are immutable for the lifetime of the process
+  hash = dt_hash(hash, &pipe->scale_filter, sizeof(pipe->scale_filter));
+  hash = dt_hash(hash, &pipe->warp_filter, sizeof(pipe->warp_filter));
   hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
   hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
   pipe->source_key = hash;
@@ -3082,6 +3081,8 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   dt_dev_zoom_pos_t pts = { zx, zy, zx + 1000.f, zy, zx, zy + 1000.f };
 
   dt_pthread_mutex_lock(&pipe->busy_mutex);
+  pipe->scale_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+  pipe->warp_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   dt_dev_pixelpipe_transform(pipe, TRUE, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 3);
   _resolve_output_encoding(pipe, dev);
   if(pipe->view.fast)
