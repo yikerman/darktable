@@ -664,6 +664,26 @@ changes (where available).
 
 ## Bug Fixes
 
+- Cropping or changing lens and perspective correction no longer shifts
+  the sampling grid used by RCD and AMaZE demosaicing. Fixed isolated
+  black pixels along the edges of perspective-corrected images.
+
+- Fixed raw chromatic aberration correction near saturated highlights
+  and for shifts of one pixel or more.
+
+- Fixed abrupt changes in opacity along narrow parametric mask ramps
+  and unstable hue selection close to neutral colors. Edits using
+  these masks may look different.
+
+- Haze removal now estimates atmospheric light consistently for older
+  edits. This can change their appearance.
+
+- Fixed isolated bright specks in film grain and color casts in black
+  areas clipped by the lowpass module.
+
+- Fixed LUT 3D reusing a different embedded color table with the same
+  name.
+
 - Starting a new edit after undo now keeps the selected raw crop.
   Removing a module instance after undo also preserves unrelated edits.
 
