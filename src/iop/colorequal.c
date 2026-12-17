@@ -60,7 +60,7 @@ None;midi:CC24=iop/colorequal/brightness/magenta
 #include "common/gamut_mapping.h"
 #include "common/darktable.h"
 #include "common/bilinear.h"
-#include "common/eigf.h"
+#include "common/fast_guided_filter.h"
 #include "common/interpolation.h"
 #include "common/gaussian.h"
 #include "common/opencl.h"
