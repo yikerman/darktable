@@ -143,8 +143,7 @@ static RGB _hsv(const RGB &a, const RGB &b, Expr m, const Mode &mode)
   const Expr h = select(color, select(hue < 0.f, hue + 1.f, hue), u[0]);
   const Expr s = select(color, sqrt(x * x + y * y), u[1]);
   const Expr v_out = select(color, u[2], lerp(u[2], v[2], m));
-  // a tiny negative angle can round to one turn, which _dt_Hue_2_RGB treats as sector five
-  return dt::hsv_to_rgb({ select(h == 1.f, 5.f / 6.f, h), s, v_out });
+  return dt::hsv_to_rgb({ dt::blend_hue_sector(h), s, v_out });
 }
 
 struct Display

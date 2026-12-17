@@ -53,6 +53,12 @@ inline RGB lab_to_xyz(const RGB &lab)
   return xyz;
 }
 
+inline Halide::Expr encode_srgb(Halide::Expr value)
+{
+  using namespace Halide;
+  return select(value <= .0031308f, 12.92f * value, 1.055f * pow(value, 1.f / 2.4f) - .055f);
+}
+
 // hue in turns, with the sector interpolation used by common/colorspaces.h
 inline RGB hue_to_rgb(Halide::Expr h, Halide::Expr low, Halide::Expr high)
 {

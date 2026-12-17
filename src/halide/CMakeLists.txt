@@ -125,6 +125,7 @@ dt_halide_kernels(bilateral_grid.cc bilateral_grid)
 dt_halide_kernels(bilat.cc bilat_start bilat_reduce bilat_expand bilat_finish)
 dt_halide_kernels(hazeremoval.cc haze_channels haze_analysis haze_analysis_legacy hazeremoval)
 dt_halide_kernels(overexposed.cc overexposed overexposed_trc overexposed_scope)
+dt_halide_kernels(gamma.cc gamma gamma_view)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

@@ -302,18 +302,19 @@ static inline void dt_Lch_to_xyY(const dt_aligned_pixel_t Lch, dt_aligned_pixel_
 
 
 /** Uses D65 **/
+// transpose and pad the conversion matrix to enable vectorization
+static const dt_colormatrix_t xyz_to_rec709_d65_transposed = {
+  {  3.2404542f, -0.9692660f,  0.0556434f, 0.0f },
+  { -1.5371385f,  1.8760108f, -0.2040259f, 0.0f },
+  { -0.4985314f,  0.0415560f,  1.0572252f, 0.0f },
+};
+
 DT_OMP_DECLARE_SIMD()
 static inline void dt_XYZ_to_Rec709_D65(const dt_aligned_pixel_t XYZ, dt_aligned_pixel_t sRGB)
 {
   // linear sRGB == Rec709 with no gamma
-  // transpose and pad the conversion matrix to enable vectorization
-  static const dt_colormatrix_t xyz_to_srgb_transposed = {
-    {  3.2404542f, -0.9692660f,  0.0556434f, 0.0f },
-    { -1.5371385f,  1.8760108f, -0.2040259f, 0.0f },
-    { -0.4985314f,  0.0415560f,  1.0572252f, 0.0f },
-  };
   // XYZ -> linear sRGB
-  dt_apply_transposed_color_matrix(XYZ, xyz_to_srgb_transposed, sRGB);
+  dt_apply_transposed_color_matrix(XYZ, xyz_to_rec709_d65_transposed, sRGB);
 }
 
 DT_OMP_DECLARE_SIMD(aligned(sRGB, RGB))

@@ -23,6 +23,12 @@ inline RGB blend_hsl(const RGB &v)
   return { select(chromatic && h < 1.f, h, 0.f), select(chromatic, delta / span, 0.f), l };
 }
 
+// _dt_Hue_2_RGB assigns exactly one turn to the start of the last sector
+inline Halide::Expr blend_hue_sector(Halide::Expr h)
+{
+  return Halide::select(h == 1.f, 5.f / 6.f, h);
+}
+
 inline RGB blend_lch(const RGB &lab)
 {
   using namespace Halide;

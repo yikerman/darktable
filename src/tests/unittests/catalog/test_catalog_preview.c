@@ -75,15 +75,14 @@ static gboolean _publish(dt_lib_module_t *self, dt_scope_result_t *result)
   return TRUE;
 }
 
-static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const void *input, void *output,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   runs++;
-  self->process_plain(self, piece, input, output, roi_in, roi_out);
-  if(interrupt) dt_dev_invalidate_preview(self->dev);
+  const int err = piece->module->process_halide(piece, call);
+  if(interrupt) dt_dev_invalidate_preview(piece->module->dev);
   if(lib.proxy.colorpicker.live_samples)
     lib.proxy.colorpicker.live_samples->data = &replacement;
+  return err;
 }
 
 #ifdef HAVE_OPENCL
@@ -105,7 +104,6 @@ static int _setup(void **state)
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
   exposure->expanded = TRUE;
-  exposure->process = _process;
 #ifdef HAVE_OPENCL
   exposure->process_cl = _process_cl;
 #endif
@@ -132,6 +130,7 @@ static int _setup(void **state)
   pipe->output.device.profile = pipe->work_profile_info->profile;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   exposure->commit_params(exposure, exposure->default_params, pipe, piece);
+  piece->process_halide = _process;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   *state = pipe;
   return 0;
@@ -366,6 +365,9 @@ static void _preview_plane(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  // retaining the display input makes the same cached plane observable on either target
+  const dt_dev_pixelpipe_iop_t *const edit = pipe->edit;
+  pipe->edit = pipe->nodes->next->data;
   _attempt(pipe, .25f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   const int before = runs;
@@ -414,6 +416,7 @@ static void _preview_plane(void **state)
   piece->enabled = TRUE;
   piece->readout_source = DT_DEV_READOUT_NONE;
   piece->record_readout = NULL;
+  pipe->edit = edit;
   dt_preview_data_free(&pd);
 }
 
@@ -441,11 +444,9 @@ static void _input_plane(void **state)
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 }
 
-static void _fail_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                          const void *input, void *output,
-                          const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _fail_process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  piece->process_failed = TRUE;
+  return halide_error_code_generic_error;
 }
 
 static void _failed_analysis(void **state)
@@ -458,12 +459,13 @@ static void _failed_analysis(void **state)
   dt_dev_pixelpipe_cache_flush(pipe);
   for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++) pixels[k] = .75f;
 
-  exposure->process = _fail_process;
+  dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
+  producer->process_halide = _fail_process;
   dt_dev_pixelpipe_capture_observations(&dev);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  exposure->process = _process;
+  producer->process_halide = _process;
   assert_true(stopped);
   assert_false(pipe->plan_complete);
   assert_int_equal(dt_frame_id(pipe->frame), previous);
@@ -516,6 +518,11 @@ static void _offset(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   in->x++;
 }
 
+static int _offset_pixels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return call->backend->copy_window(call->input, 1, 0, call->output);
+}
+
 static void _bound_coordinates(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -529,6 +536,7 @@ static void _bound_coordinates(void **state)
   flip->iop_order = 20;
   display->distort_transform = display->distort_backtransform = _flip;
   display->modify_roi_in = _offset;
+  flip->process_halide = _offset_pixels;
   for(int k = 0; k < 64; k++)
     for_four_channels(c) pixels[4*k+c] = (k % 8) * .125f;
   _arm_picker();
@@ -557,6 +565,7 @@ static void _bound_coordinates(void **state)
   display->distort_transform = display->so->distort_transform;
   display->distort_backtransform = display->so->distort_backtransform;
   display->modify_roi_in = display->so->modify_roi_in;
+  flip->process_halide = display->process_halide;
 }
 
 static void _without_gamma(void **state)

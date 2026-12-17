@@ -17,11 +17,6 @@ static Expr _saturate(Expr value, Expr luma, Expr amount)
   return select(abs(amount - 1.f) > 1e-6f, luma + amount * (value - luma), value);
 }
 
-static Expr _encode_srgb(Expr value)
-{
-  return select(value <= .0031308f, 12.92f * value, 1.055f * pow(value, 1.f / 2.4f) - .055f);
-}
-
 static Expr _decode_srgb(Expr value)
 {
   return select(value <= .04045f, value / 12.92f, pow((value + .055f) / 1.055f, 2.4f));
@@ -46,7 +41,7 @@ public:
     for(int k = 0; k < 3; k++)
     {
       const Expr v = _saturate(rgb[k], xyz[1], saturation);
-      const Expr encoded = select(legacy != 0, _encode_srgb(v),
+      const Expr encoded = select(legacy != 0, dt::encode_srgb(v),
                                   lgg != 0, pow(max(v, 0.f), 1.f / 2.2f), v);
       const Expr adjusted = pow(max(encoded * slope[k] + offset[k], 0.f), power[k]);
       rgb[k] = select(legacy != 0, _decode_srgb(adjusted), adjusted);

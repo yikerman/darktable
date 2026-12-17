@@ -2247,6 +2247,9 @@ static dt_pipe_kernel_t _select_kernel(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_pipe_pixels_t *input, const dt_develop_tiling_t *t)
 {
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  // mask views use the window's device profile on either side of the display kernel
+  if(dt_iop_module_is_gamma(piece->module) && dt_pipe_mask_display(pipe))
+    return _host_kernel(piece, t);
   if(piece->process_halide && dt_halide_on_device(pipe->halide)) return DT_PIPE_HALIDE_GPU;
 #ifdef HAVE_OPENCL
   const dt_iop_module_t *const module = piece->module;
@@ -2735,8 +2738,7 @@ static gboolean _proof_output(dt_dev_pixelpipe_iop_t *piece, const float *input,
   dt_iop_module_t *const module = piece->module;
   const dt_dev_observations_t *const obs = readout->observations;
   const dt_iop_roi_t roi_in = piece->processed_roi_in;
-  // gamma is the last host stage. Keep delivery separations out of RGB
-  // modules, and measure the same device samples that produced the proof
+  // keep delivery separations out of RGB modules and measure the samples that produced the proof
   const gboolean measure = obs && !module->dev->gui_leaving;
   const gboolean pick = measure && obs->request->count;
   const size_t npixels = (size_t)roi_in.width * roi_in.height;
@@ -2818,7 +2820,8 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   if(_missing_raster(piece)) pipe->nocache = TRUE;
 
   if(darktable.unmuted & DT_DEBUG_NAN) _report_range(piece, image);
-  return !dt_iop_module_is_gamma(module) || _proof_output(piece, input.host, image->host, readout);
+  if(!dt_iop_module_is_gamma(module)) return TRUE;
+  return _readback(pipe, piece, roi_out, image) && _proof_output(piece, input.host, image->host, readout);
 }
 
 void dt_dev_pixelpipe_disable_after(dt_dev_pixelpipe_t *pipe, const char *op)
