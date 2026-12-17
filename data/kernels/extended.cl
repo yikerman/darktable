@@ -21,55 +21,6 @@
 #include "color_conversion.h"
 
 
-__kernel void
-graduatedndp (read_only image2d_t in,
-              write_only image2d_t out,
-              const int width,
-              const int height,
-              const float4 color,
-              const float density,
-              const float length_base,
-              const float length_inc_x,
-              const float length_inc_y)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-
-  float len = length_base + y*length_inc_y + x*length_inc_x;
-  float dens = dtcl_exp2(density * clipf(0.5f + len));
-  pixel = fp32_div_4(pixel, (float4)(color + ((float4)1.0f - color) * (float4)dens));
-  write_ipixel(out, (int2)(x, y), pixel);
-}
-
-
-__kernel void
-graduatedndm (read_only image2d_t in,
-              write_only image2d_t out,
-              const int width,
-              const int height,
-              const float4 color,
-              const float density,
-              const float length_base,
-              const float length_inc_x,
-              const float length_inc_y)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-
-  float len = length_base + y*length_inc_y + x*length_inc_x;
-  float dens = dtcl_exp2(-density * clipf(0.5f - len));
-  pixel = pixel * (color + ((float4)1.0f - color) * (float4)dens);
-  write_ipixel(out, (int2)(x, y), pixel);
-}
-
 typedef enum _channelmixer_operation_mode_t
 {
   OPERATION_MODE_RGB = 0,
