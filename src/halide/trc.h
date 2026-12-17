@@ -55,18 +55,13 @@ static inline gboolean dt_halide_has_trc(float *const lut[3])
   return lut[0][0] >= 0.f || lut[1][0] >= 0.f || lut[2][0] >= 0.f;
 }
 
-static inline int dt_halide_lab(const dt_halide_call_t *call,
-                                const dt_iop_order_iccprofile_info_t *profile,
-                                const gboolean to_lab)
+static inline int dt_halide_lab_curves(const dt_halide_call_t *call,
+                                       const dt_iop_order_iccprofile_info_t *profile,
+                                       const gboolean to_lab)
 {
   const dt_halide_backend_t *const backend = call->backend;
   const dt_colormatrix_t *const matrix = to_lab ? &profile->matrix_in_transposed
                                                : &profile->matrix_out_transposed;
-  const int hdr = dt_colorspaces_hdr_transfer(profile->type);
-  if(hdr)
-    return (to_lab ? backend->hdr_to_lab : backend->lab_to_hdr)(
-      call->input, DT_HALIDE_MATRIX(*matrix), hdr, call->output);
-
   float *const *const lut = to_lab ? profile->lut_in : profile->lut_out;
   if(!dt_halide_has_trc(lut))
     return (to_lab ? backend->rgb_to_lab : backend->lab_to_rgb)(
@@ -78,6 +73,17 @@ static inline int dt_halide_lab(const dt_halide_call_t *call,
     call->input, DT_HALIDE_MATRIX(*matrix), DT_HALIDE_TRC(trc, coeff), call->output);
   dt_halide_trc_free(trc);
   return err;
+}
+
+static inline int dt_halide_lab(const dt_halide_call_t *call,
+                                const dt_iop_order_iccprofile_info_t *profile,
+                                const gboolean to_lab)
+{
+  const int hdr = dt_colorspaces_hdr_transfer(profile->type);
+  if(!hdr) return dt_halide_lab_curves(call, profile, to_lab);
+  return to_lab
+    ? call->backend->hdr_to_lab(call->input, DT_HALIDE_MATRIX(profile->matrix_in_transposed), hdr, call->output)
+    : call->backend->lab_to_hdr(call->input, DT_HALIDE_MATRIX(profile->matrix_out_transposed), hdr, call->output);
 }
 
 static inline int dt_halide_rgb(const dt_halide_call_t *call,

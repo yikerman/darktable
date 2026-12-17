@@ -214,8 +214,6 @@ typedef struct dt_opencl_device_t
 
 struct dt_bilateral_cl_global_t;
 struct dt_local_laplacian_cl_global_t;
-struct dt_dwt_cl_global_t; // wavelet decompose
-struct dt_heal_cl_global_t; // healing
 struct dt_colorspaces_cl_global_t; // colorspaces transform
 struct dt_guided_filter_cl_global_t;
 
@@ -281,14 +279,8 @@ typedef struct dt_opencl_t
   // global kernels for local laplacian filter.
   struct dt_local_laplacian_cl_global_t *local_laplacian;
 
-  // global kernels for dwt filter.
-  struct dt_dwt_cl_global_t *dwt;
-
   // global kernels for the color picker statistics.
   struct dt_color_picker_cl_global_t *color_picker;
-
-  // global kernels for heal filter.
-  struct dt_heal_cl_global_t *heal;
 
   // global kernels for colorspaces filter.
   struct dt_colorspaces_cl_global_t *colorspaces;

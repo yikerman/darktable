@@ -398,6 +398,19 @@ static void _agx_inputs(void **state)
   _check_tone_inputs(dt_dev_distort_get_iop_pipe(&dev, pipe, agx));
 }
 
+static void _record_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
+{
+  assert_non_null(piece->record_readout);
+  assert_false(piece->process_failed);
+  dt_halide_buffer_t *const src = dt_halide_wrap(&piece->processed_roi_in, input, &piece->dsc_in);
+  dt_halide_buffer_t *const dst = out ? dt_halide_wrap(&piece->processed_roi_out, out, &piece->plan.format) : NULL;
+  const dt_halide_call_t call = { piece->pipe->halide, &src->buffer, dst ? &dst->buffer : NULL };
+  assert_int_equal(piece->record_readout(piece, &call), 0);
+  dt_halide_free(dst);
+  dt_halide_free(src);
+  assert_non_null(piece->readout);
+}
+
 static void _saturation_histogram(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.preview_pipe;
@@ -418,12 +431,7 @@ static void _saturation_histogram(void **state)
   assert_memory_equal(out, reference, sizeof(out));
   assert_null(piece->readout);
   assert_int_equal(piece->readout_source, DT_DEV_READOUT_PREVIEW_INPUT);
-  assert_non_null(piece->record_readout);
-  dt_halide_buffer_t *const src = dt_halide_wrap(&piece->processed_roi_in, input, &piece->dsc_in);
-  const dt_halide_call_t call = { pipe->halide, &src->buffer, NULL };
-  assert_int_equal(piece->record_readout(piece, &call), 0);
-  dt_halide_free(src);
-  assert_non_null(piece->readout);
+  _record_operation(piece, NULL);
   const float *const bins = g_bytes_get_data(piece->readout->value, NULL);
   float total = 0.f;
   for(size_t k = 0; k < piece->readout->width; k++) total += bins[k];
@@ -564,7 +572,7 @@ static void _run_retouch(dt_dev_pixelpipe_iop_t *piece, const int display, float
   assert_true(piece->plan.readout);
   g_clear_pointer(&piece->readout, dt_dev_readout_free);
   _run_operation(piece, out);
-  assert_non_null(piece->readout);
+  _record_operation(piece, out);
 }
 
 static void _retouch_preview(void **state)
@@ -593,6 +601,7 @@ static void _retouch_preview(void **state)
   *(int *)retouch->get_p(params, "rt_forms[0].scale") = 1;
   *(int *)retouch->get_p(params, "rt_forms[0].algorithm") = 4; // fill
   dt_iop_commit_params(retouch, params, &blend, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
 
   // a selected scale alone must not measure levels on the reconstructed image
   enum { scale = 1, mask = 2, auto_levels = 8 };
@@ -616,6 +625,7 @@ static void _retouch_preview(void **state)
   // 8x8 supports two scales. A request for the third must not measure the second
   *(int *)retouch->get_p(params, "curr_scale") = 3;
   dt_iop_commit_params(retouch, params, &blend, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   _run_retouch(piece, scale | auto_levels, out);
   assert_true(g_bytes_equal(plain, piece->readout->value));
   g_bytes_unref(plain);
