@@ -317,11 +317,11 @@ the current image's accepted full pipe. A canceled attempt or mask
 visualization discards that result. In two-slot mode the result stays
 readable for GTK until the next attempt, which recomputes it.
 
-Drago computes its maximum luminance on the current pipe. The peak
-depends on the input and sampling domain, so a new bias or target can
-reuse it. Both the tone curve and the optional bilateral detail pass
-address the input relative to the requested window. The GUI can be
-absent, as in the [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
+Drago reduces its full input to a peak luminance on the selected
+Halide target. The peak and optional bilateral grid belong to the
+invocation. The tone curve and detail pass produce only the requested
+window. The GUI can be absent, as in the
+[analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
 
 Haze removal keys atmospheric light and maximum distance on the input,
 dark channel radius and quantile algorithm. Both estimates survive a

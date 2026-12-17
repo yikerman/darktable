@@ -458,10 +458,11 @@ static void _peak_lifetime(void **state)
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
   const float first = _render(pipe, 32, 8, 32, 32)[0];
-  const dt_hash_t key = piece->analysis_hash;
-  assert_int_not_equal(key, DT_INVALID_HASH);
+  const dt_hash_t key = piece->plan.operation;
+  assert_int_equal(piece->processed_roi_in.width, W);
+  assert_int_equal(piece->processed_roi_in.height, H);
   assert_float_equal(_render(pipe, 48, 8, 32, 32)[0], first, 0.f);
-  assert_int_equal(piece->analysis_hash, key);
+  assert_int_equal(piece->plan.operation, key);
 
   // change only the patch outside the view and explicitly refresh the source
   for(int i = 0; i < W * H; i++) pixels[4*i] = 20.f;
@@ -483,6 +484,7 @@ static void _downstream_crop(void **state)
   dev.iop = g_list_append(dev.iop, crop);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  if(gpu) piece->process_halide = _trace_halide;
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   for(int i = 0; i < W * H; i++)
   {
