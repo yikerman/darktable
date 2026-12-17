@@ -91,7 +91,7 @@ static int _setup(void **state)
 
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   _init_pipe(pipe);
   *state = pipe;
   return 0;
@@ -535,7 +535,7 @@ static void _uncached(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 8));
   for(int i = 0; i < 3; i++)
   {
     const gboolean right = i == 1;
@@ -625,7 +625,7 @@ static void _analysis_window(void **state)
   dt_test_catalog_create_nodes(pipe, &dev);
   _check_window_mask(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   pipe->store_all_raster_masks = FALSE;
   _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
   dt_dev_pixelpipe_iop_t *const src = pipe->nodes->data;
@@ -659,7 +659,7 @@ static void _detail_undo(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   pipe->store_all_raster_masks = FALSE;
   for(GList *n = dev.iop; n; n = n->next)
     ((dt_iop_module_t *)n->data)->enabled = n->data == exposure;

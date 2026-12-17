@@ -542,7 +542,7 @@ static void _peak_lifetime(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   for(int i = 0; i < W * H; i++)
   {
@@ -570,7 +570,7 @@ static dt_iop_module_t *_after_tonemap(dt_dev_pixelpipe_t *pipe, const char *op)
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   dt_iop_module_t *const transform = _add(op, 200);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -1014,7 +1014,7 @@ static void _clone_source(void **state)
   dev.image_storage.height = H;
   _load(pipe, "spots");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   for(int y = 0; y < H; y++)
     for(int x = 0; x < W; x++)
       for_four_channels(c) pixels[4 * (y * W + x) + c] = (float)x / W;

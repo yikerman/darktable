@@ -23,8 +23,7 @@
 
 typedef struct dt_dev_pixelpipe_cacheline_t
 {
-  void *data;
-  dt_halide_buffer_t *resident;
+  dt_halide_buffer_t *pixels;
   size_t size;
   dt_iop_buffer_dsc_t dsc;
   dt_hash_t hash;
@@ -56,15 +55,13 @@ static void _release_source(dt_dev_pixelpipe_cache_t *cache)
 static void _free_cacheline(dt_dev_pixelpipe_cache_t *cache, const int k)
 {
   dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[k];
-  dt_halide_free(line->resident);
-  dt_free_align(line->data);
+  dt_halide_free(line->pixels);
   cache->allmem -= line->size;
   *line = (dt_dev_pixelpipe_cacheline_t){ 0 };
 }
 
 gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
                                      const int entries,
-                                     const size_t size,
                                      const int32_t fraction)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
@@ -74,20 +71,6 @@ gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
   cache->lines = dt_calloc_align_type(dt_dev_pixelpipe_cacheline_t, entries);
   if(!cache->lines) return FALSE;
   cache->entries = entries;
-  for(int k = 0; k < entries; k++)
-  {
-    dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[k];
-    if(!size) continue;
-    line->data = dt_alloc_aligned(size);
-    if(!line->data)
-    {
-      dt_dev_pixelpipe_cache_cleanup(pipe);
-      return FALSE;
-    }
-    line->size = size;
-    cache->allmem += size;
-  }
-  cache->max_allmem = cache->allmem;
   return TRUE;
 }
 
@@ -154,8 +137,7 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
   for(int k = 0; k < cache->entries; k++)
   {
     if(!cache->lines[k].pending) continue;
-    if(!success && cache->lines[k].resident) _free_cacheline(cache, k);
-    if(!success) cache->lines[k].hash = DT_INVALID_HASH;
+    if(!success) _free_cacheline(cache, k);
     cache->lines[k].pending = FALSE;
   }
 
@@ -188,8 +170,8 @@ static size_t _planned_bytes(const dt_dev_pixelpipe_iop_t *piece)
   return piece->plan.bpp * roi->width * roi->height;
 }
 
-static dt_dev_pixelpipe_cacheline_t *_cache_lookup(dt_dev_pixelpipe_t *pipe,
-                                                    const dt_hash_t hash, const size_t size)
+dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
+                                                const size_t size, dt_iop_buffer_dsc_t *format)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   cache->tests++;
@@ -198,59 +180,48 @@ static dt_dev_pixelpipe_cacheline_t *_cache_lookup(dt_dev_pixelpipe_t *pipe,
 
   cache->hits++;
   cache->lastline = hit;
-  return &cache->lines[hit];
+  *format = cache->lines[hit].dsc;
+  return cache->lines[hit].pixels;
 }
 
-void *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
-                                  const size_t size, dt_iop_buffer_dsc_t *format)
+static int _write_slot(const dt_dev_pixelpipe_t *pipe, const dt_hash_t key)
 {
-  dt_dev_pixelpipe_cacheline_t *const line = _cache_lookup(pipe, hash, size);
-  if(!line) return NULL;
-  *format = line->dsc;
-  return line->resident ? dt_halide_host(line->resident) : line->data;
+  const dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  const gboolean keep = key && key == cache->retain && !pipe->mask_display && !pipe->nocache;
+  return keep && cache->lastline != DT_PIPECACHE_MIN ? DT_PIPECACHE_MIN : cache->lastline == 0;
 }
 
-static dt_dev_pixelpipe_cacheline_t *_reserve_line(dt_dev_pixelpipe_t *pipe,
-                                                   const dt_dev_pixelpipe_iop_t *piece,
-                                                   const dt_hash_t hash, const size_t size,
-                                                   dt_halide_buffer_t *resident)
+static void _stage(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const dt_hash_t key,
+                   const size_t size, const dt_iop_buffer_dsc_t *format, dt_halide_buffer_t *pixels)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  // a focus change can leave our live input in the reserved slot
-  const gboolean keep = cache->retain && hash == cache->retain && !pipe->mask_display && !pipe->nocache;
-  const int index = keep && cache->lastline != DT_PIPECACHE_MIN
-    ? DT_PIPECACHE_MIN : cache->lastline == 0;
+  const int index = _write_slot(pipe, key);
+  _free_cacheline(cache, index);
+  cache->lines[index] = (dt_dev_pixelpipe_cacheline_t){
+    .pixels = pixels, .size = size, .dsc = *format,
+    .hash = pipe->mask_display || pipe->nocache ? DT_INVALID_HASH : key,
+    .ioporder = piece ? piece->iop_order : 0, .pending = TRUE
+  };
   cache->lastline = index;
-  dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[index];
-  if(resident || line->resident || size > line->size
-     || (size != line->size && cache->entries > DT_PIPECACHE_MIN))
-  {
-    _free_cacheline(cache, index);
-    if(resident)
-      line->resident = dt_halide_ref(resident);
-    else if(!(line->data = dt_alloc_aligned(size)))
-      return NULL;
-    line->size = size;
-    cache->allmem += size;
-    cache->max_allmem = MAX(cache->max_allmem, cache->allmem);
-  }
-  line->hash = pipe->mask_display || pipe->nocache ? DT_INVALID_HASH : hash;
-  line->pending = TRUE;
-  line->ioporder = piece ? piece->iop_order : 0;
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "pipe cache get",
-                pipe, piece ? piece->module : NULL, NULL, NULL,
-                "line %d at %p, hash=%" PRIx64, index, line->data, line->hash);
-  return line;
+  cache->allmem += size;
+  cache->max_allmem = MAX(cache->max_allmem, cache->allmem);
 }
 
-dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
-    dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
-    const dt_hash_t hash, const size_t size, void **data)
+dt_halide_buffer_t *dt_dev_pixelpipe_cache_reserve(
+    dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const dt_hash_t key,
+    const dt_iop_roi_t *roi, const dt_iop_buffer_dsc_t *format)
 {
-  dt_dev_pixelpipe_cacheline_t *const line = _reserve_line(pipe, piece, hash, size, NULL);
-  if(!line) return NULL;
-  *data = line->data;
-  return &line->dsc;
+  const size_t size = dt_iop_buffer_dsc_to_bpp(format) * roi->width * roi->height;
+  dt_dev_pixelpipe_cacheline_t *const slot = &pipe->cache.lines[_write_slot(pipe, key)];
+  // only the last owner can recycle a host allocation for a new value
+  float *data = slot->size == size && slot->pixels->refs == 1
+    ? g_steal_pointer(&slot->pixels->storage) : NULL;
+  if(!data) data = dt_alloc_aligned(size);
+  if(!data) return NULL;
+  dt_halide_buffer_t *const pixels = dt_halide_wrap(roi, data, format);
+  pixels->storage = data;
+  _stage(pipe, piece, key, size, format, pixels);
+  return pixels;
 }
 
 void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
@@ -264,8 +235,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   {
     if((cache->lines[k].ioporder >= order) && (cache->lines[k].hash != DT_INVALID_HASH))
     {
-      if(cache->lines[k].resident) _free_cacheline(cache, k);
-      else cache->lines[k].hash = DT_INVALID_HASH;
+      _free_cacheline(cache, k);
       invalidated++;
     }
   }
@@ -293,23 +263,6 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_cache_flush(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_cache_invalidate_later(pipe, 0, "flush: ");
-}
-
-void dt_dev_pixelpipe_invalidate_cacheline(const dt_dev_pixelpipe_t *pipe,
-                                           const void *data,
-                                           const char *info)
-{
-  const dt_dev_pixelpipe_cache_t *cache = &pipe->cache;
-  for(int k = 0; k < cache->entries; k++)
-  {
-    if(cache->lines[k].data == data && cache->lines[k].hash != DT_INVALID_HASH)
-    {
-      cache->lines[k].hash = DT_INVALID_HASH;
-      if(info)
-        dt_print_pipe(DT_DEBUG_PIPE, "invalidate cacheline", pipe, NULL, NULL, NULL,
-          "iop_order=%d '%s'", cache->lines[k].ioporder, info);
-    }
-  }
 }
 
 void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean trim)

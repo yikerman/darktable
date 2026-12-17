@@ -805,7 +805,7 @@ static void _retained_input(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
   darktable.compute_backend = backend;
   _add("exposure", 100);
   dt_iop_module_t *const sigmoid = _add("sigmoid", 200);

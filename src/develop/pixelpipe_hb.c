@@ -190,7 +190,6 @@ void dt_print_pipe_ext(const char *title,
 }
 
 static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
-                                           const size_t size,
                                            const int32_t entries,
                                            const int32_t fraction,
                                            const uint32_t delay);
@@ -201,7 +200,7 @@ gboolean dt_dev_pixelpipe_init_export(dt_dev_pixelpipe_t *pipe,
                                       const gboolean store_masks)
 {
   const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, sizeof(float) * 4 * width * height, DT_PIPECACHE_MIN, 0, 1);
+    _dev_pixelpipe_init_cached(pipe, DT_PIPECACHE_MIN, 0, 1);
   pipe->type = DT_DEV_PIXELPIPE_EXPORT;
   pipe->levels = levels;
   pipe->store_all_raster_masks = store_masks;
@@ -213,7 +212,7 @@ gboolean dt_dev_pixelpipe_init_thumbnail(dt_dev_pixelpipe_t *pipe,
                                          const int32_t height)
 {
   const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, sizeof(float) * 4 * width * height, DT_PIPECACHE_MIN, 0, 1);
+    _dev_pixelpipe_init_cached(pipe, DT_PIPECACHE_MIN, 0, 1);
   pipe->type = DT_DEV_PIXELPIPE_THUMBNAIL;
   return res;
 }
@@ -223,7 +222,7 @@ gboolean dt_dev_pixelpipe_init_dummy(dt_dev_pixelpipe_t *pipe,
                                      const int32_t height)
 {
   const gboolean res =
-    _dev_pixelpipe_init_cached(pipe, sizeof(float) * 4 * width * height, 0, 0, DT_DEV_AVERAGE_DELAY_START);
+    _dev_pixelpipe_init_cached(pipe, 0, 0, DT_DEV_AVERAGE_DELAY_START);
   pipe->type = DT_DEV_PIXELPIPE_THUMBNAIL;
   return res;
 }
@@ -232,7 +231,7 @@ static gboolean _init_screen_pipe(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpi
                                  const int fraction, const uint32_t delay)
 {
   const int entries = DT_PIPECACHE_MIN + (darktable.pipe_cache ? 1 : 0);
-  const gboolean res = _dev_pixelpipe_init_cached(pipe, 0, entries, fraction, delay);
+  const gboolean res = _dev_pixelpipe_init_cached(pipe, entries, fraction, delay);
   pipe->type = type;
   return res;
 }
@@ -253,7 +252,6 @@ gboolean dt_dev_pixelpipe_init(dt_dev_pixelpipe_t *pipe)
 }
 
 static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
-                                           const size_t size,
                                            const int32_t entries,
                                            const int32_t fraction,
                                            const uint32_t delay)
@@ -320,7 +318,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->runs = 0;
   pipe->mask_cache_size = 0;
   dt_dev_wb_set_neutral(&pipe->wb);
-  return dt_dev_pixelpipe_cache_init(pipe, entries, size, fraction);
+  return dt_dev_pixelpipe_cache_init(pipe, entries, fraction);
 }
 
 static inline size_t _dev_used_cachemem(void)
@@ -1820,40 +1818,35 @@ static inline gboolean _dev_pixelpipe_early_exit(const dt_develop_t *dev,
 }
 
 static gboolean _load_pixels(dt_dev_pixelpipe_t *pipe, const dt_hash_t key, const size_t size,
-                              const dt_iop_roi_t *roi, dt_pipe_pixels_t *image)
+                              dt_pipe_pixels_t *image)
 {
-  const dt_dev_pixelpipe_cacheline_t *const hit = _cache_lookup(pipe, key, size);
+  dt_halide_buffer_t *const hit = dt_dev_pixelpipe_cache_read(pipe, key, size, &image->format);
   if(!hit) return FALSE;
-  image->format = hit->dsc;
-  image->pixels = hit->resident ? dt_halide_ref(hit->resident) : dt_halide_wrap(roi, hit->data, &hit->dsc);
+  image->pixels = dt_halide_ref(hit);
   return TRUE;
 }
 
 static gboolean _reserve_host(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *producer,
                               const dt_iop_roi_t *roi, dt_pipe_pixels_t *image)
 {
-  const size_t size = dt_iop_buffer_dsc_to_bpp(&image->format) * roi->width * roi->height;
   const dt_hash_t key = producer ? _image_key(producer) : _region_hash(pipe, pipe->source_key, roi);
-  void *data;
-  dt_iop_buffer_dsc_t *const pending = dt_dev_pixelpipe_cache_reserve(pipe, producer, key, size, &data);
-  if(!pending) return FALSE;
-  *pending = image->format;
-  image->pixels = dt_halide_wrap(roi, data, &image->format);
+  dt_halide_buffer_t *const pixels = dt_dev_pixelpipe_cache_reserve(pipe, producer, key, roi, &image->format);
+  if(!pixels) return FALSE;
+  image->pixels = dt_halide_ref(pixels);
   return TRUE;
 }
 
 static void _store_pixels(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
                           const dt_hash_t key, const size_t size, const dt_pipe_pixels_t *image)
 {
-  const gboolean keep = key && key == pipe->cache.retain && !pipe->nocache && dt_pipe_no_mask_display(pipe);
-  if(_on_device(image))
+  if(!_on_device(image))
   {
-    if(keep) _reserve_line(pipe, piece, key, size, image->pixels)->dsc = image->format;
-    return;
+    dt_dev_pixelpipe_cacheline_t *const slot = &pipe->cache.lines[pipe->cache.lastline];
+    slot->dsc = image->format;
+    if(pipe->mask_display) slot->hash = DT_INVALID_HASH;
   }
-  dt_dev_pixelpipe_cacheline_t *const line = &pipe->cache.lines[pipe->cache.lastline];
-  line->dsc = image->format;
-  if(keep) line->resident = dt_halide_ref(image->pixels);
+  else if(key && key == pipe->cache.retain && !pipe->nocache && !pipe->mask_display)
+    _stage(pipe, piece, key, size, &image->format, dt_halide_ref(image->pixels));
 }
 
 static dt_halide_buffer_t *_source_pixels(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
@@ -1908,7 +1901,7 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi, 
   const size_t bpp = dt_iop_buffer_dsc_to_bpp(&image->format);
   const dt_hash_t key = _region_hash(pipe, pipe->source_key, roi);
   const size_t size = bpp * roi->width * roi->height;
-  if(_load_pixels(pipe, key, size, roi, image)) return TRUE;
+  if(_load_pixels(pipe, key, size, image)) return TRUE;
 
   const gboolean scaled = roi->scale != 1.f;
   if(scaled && (image->format.datatype != TYPE_FLOAT || image->format.channels != 4)) return FALSE;
@@ -1966,7 +1959,7 @@ static gboolean _needs_tiling(dt_dev_pixelpipe_iop_t *piece)
 static gboolean _readback(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *producer,
                           const dt_iop_roi_t *roi, dt_pipe_pixels_t *image)
 {
-  if(!_on_device(image)) return TRUE;
+  if(_host_readable(image)) return TRUE;
   dt_pipe_pixels_t host = { .format = image->format };
   if(!_reserve_host(pipe, producer, roi, &host)) return FALSE;
   if(dt_halide_download(image->pixels, host.pixels->buffer.host))
@@ -2321,8 +2314,6 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   dt_halide_free(input.pixels);
   if(!success) return FALSE;
 
-  if(dt_pipe_mask_display(pipe) && image->pixels->buffer.host)
-    dt_dev_pixelpipe_invalidate_cacheline(pipe, image->pixels->buffer.host, "pipe mask display");
   _store_pixels(pipe, piece, _image_key(piece), _planned_bytes(piece), image);
 
   if(g_hash_table_size(piece->raster_masks))
@@ -2372,7 +2363,7 @@ static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
   dt_dev_pixelpipe_iop_t *first = _first_required(pipe, readout->observations);
   for(dt_dev_pixelpipe_iop_t *p = first ? first->plan.previous : last; p; p = p->plan.previous)
   {
-    if(_load_pixels(pipe, _image_key(p), _planned_bytes(p), &p->processed_roi_out, image)) break;
+    if(_load_pixels(pipe, _image_key(p), _planned_bytes(p), image)) break;
     first = p;
   }
 
