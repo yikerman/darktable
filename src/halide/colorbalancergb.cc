@@ -9,42 +9,16 @@
 #include "jzazbz.h"
 #include "pointwise.h"
 #include "ucs.h"
+#include "yrg.h"
 
 namespace
 {
 using namespace Halide;
 using dt::RGB;
 
-constexpr float to_lms[] = { .95f, .05f, 0.f, .38f, .62f, 0.f, 0.f, .03f, .97f };
-constexpr float to_grading[] = { 1.08771930f, -.0877193f, 0.f,
-                                 -.66666667f, 1.66666667f, 0.f,
-                                 .02061856f, -.05154639f, 1.03092784f };
 constexpr float to_xyz[] = { 1.80794659f, .61783960f, -.12546960f,
                             -1.29971660f, .39595453f, .20478038f,
                              .34785879f, -.04104687f, 1.74274183f };
-
-static Expr _luminance(const RGB &lms)
-{
-  return .68990272f * lms[0] + .34832189f * lms[1];
-}
-
-static RGB _lms_to_yrg(RGB lms)
-{
-  const Expr Y = _luminance(lms);
-  const Expr sum = lms[0] + lms[1] + lms[2];
-  for(auto &v : lms) v = select(sum == 0.f, 0.f, v / sum);
-  const RGB rgb = dt::transform(to_grading, lms);
-  return { Y, rgb[0], rgb[1] };
-}
-
-static RGB _yrg_to_lms(const RGB &yrg)
-{
-  RGB lms = dt::transform(to_lms, { yrg[1], yrg[2], 1.f - yrg[1] - yrg[2] });
-  const Expr denom = _luminance(lms);
-  const Expr scale = select(denom == 0.f, 0.f, yrg[0] / denom);
-  for(auto &v : lms) v *= scale;
-  return lms;
-}
 
 template<typename Weights>
 static Expr _dot(const RGB &v, const Weights &weights)
@@ -101,17 +75,17 @@ public:
 
   RGB grade(const RGB &yrg, const RGB &mask)
   {
-    RGB rgb = dt::transform(to_grading, _yrg_to_lms(rotate(yrg, mask)));
+    RGB rgb = dt::transform(dt::to_grading, dt::yrg_to_lms(rotate(yrg, mask)));
     for(int i = 0; i < 3; i++)
     {
       const Expr slope = (1.f - mask[2]) * (1.f - mask[0] + mask[0] * shadows[i]) + mask[2] * highlights[i];
       const Expr v = (rgb[i] + offset[i]) * slope;
       rgb[i] = pow(abs(v) / white, midtones[i]) * select(v < 0.f, -white, white);
     }
-    RGB adjusted = _lms_to_yrg(dt::transform(to_lms, rgb));
+    RGB adjusted = dt::lms_to_yrg(dt::transform(dt::to_lms, rgb));
     const Expr Y = white * pow(max(adjusted[0] / white, 0.f), midtones_y);
     adjusted[0] = gray * pow(Y / gray, contrast);
-    return dt::transform(to_xyz, _yrg_to_lms(adjusted));
+    return dt::transform(to_xyz, dt::yrg_to_lms(adjusted));
   }
 
   RGB jz_adjust(const RGB &xyz, Expr saturation_boost, Expr brilliance_boost)
@@ -160,7 +134,7 @@ public:
     Var x, y, c;
     RGB rgb;
     for(int i = 0; i < 3; i++) rgb[i] = max(input(x, y, i), 0.f);
-    RGB yrg = _lms_to_yrg(dt::transform(from_pipe, rgb));
+    RGB yrg = dt::lms_to_yrg(dt::transform(from_pipe, rgb));
     yrg[0] = max(yrg[0], 0.f);
     const RGB mask = opacity(yrg[0]);
     const RGB graded = grade(yrg, mask);

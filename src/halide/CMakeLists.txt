@@ -78,6 +78,7 @@ dt_halide_kernels(globaltonemap.cc globaltonemap globaltonemap_detail drago drag
 dt_halide_kernels(colorout.cc colorout_linear colorout_shaper colorout_hdr)
 dt_halide_kernels(diffuse.cc diffuse_inpaint diffuse_decompose diffuse_pde)
 dt_halide_kernels(detail.cc scharr)
+dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrgb_legacy_trc filmicrgb_mask filmicrgb_clipping filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
