@@ -25,6 +25,7 @@
 #include "common/color_picker.h"
 #include "common/dng_opcode.h"
 #include "common/histogram.h"
+#include "common/interpolation.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
 #include "common/spektra_sim.h"
@@ -873,6 +874,32 @@ static void _vignette_dither(void **state)
                          reference[4 * ((r.y + y) * W + r.x + x)], 1e-6f);
 }
 
+static void _bilinear_support(void **state)
+{
+  // for this scale the rounded first tap is just below the threshold at
+  // column 511, and just above it at columns 1535 and 2047
+  const float scale = 2048.f / 3908.f;
+  const dt_interpolation_t *const filter = dt_interpolation_new(DT_INTERPOLATION_BILINEAR);
+  const int positions[] = { 511, 1535, 2047 };
+  const int first[] = { 974, 2928, 3905 };
+  for(int i = 0; i < 3; i++)
+  {
+    const dt_iop_roi_t src = { first[i], 0, 3, 1, 1.f };
+    const dt_iop_roi_t dst = { positions[i], 0, 1, 1, scale };
+    dt_aligned_pixel_t basis[3] = { { 1 }, { 0, 1 }, { 0, 0, 1 } }, result;
+    dt_halide_buffer_t image, output;
+    dt_halide_bind(&image, &src, basis);
+    dt_halide_bind(&output, &dst, result);
+    image.buffer.flags = halide_buffer_flag_host_dirty;
+    const dt_halide_call_t call = { backend, &image.buffer, &output.buffer };
+    const int err = dt_interpolation_resample_source(filter, &call, scale, FALSE);
+    assert_int_equal(dt_halide_readback(err, &output.buffer), 0);
+    halide_device_free(NULL, &image.buffer);
+    assert_float_equal(result[0] + result[1] + result[2], 1.f, 1e-5f);
+    assert_int_equal(result[2] > 0.f, i == 0);
+  }
+}
+
 static void _scaled_source(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -1404,6 +1431,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_projective_edges),
     cmocka_unit_test(_vignette_dither),
+    cmocka_unit_test(_bilinear_support),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_host_fit, _setup, _teardown),

@@ -119,9 +119,12 @@ public:
     // the phase depends on the image grid. Only edge extension uses the available window
     Var k, x;
     const Expr p = cast<float>(x - dst), up = scale > 1.f;
-    const Expr first = cast<int>(select(up, floor(p / scale) - width + 1, ceil((p - width) / scale)));
-    const Expr t = select(up, p / scale - first, first * scale - p);
-    const Expr count = select(up, pitch, cast<int>((width - t) / scale));
+    const Expr first = cast<int>(strict_float(select(up, floor(p / scale) - width + 1, ceil((p - width) / scale))));
+    // the rounded start of the filter determines its discrete support.
+    // keep it in the left half of the kernel before subtracting the center
+    const Expr start = clamp(strict_float(first * scale), p - width, p);
+    const Expr t = strict_float(select(up, p / scale - first, start - p));
+    const Expr count = select(up, pitch, cast<int>(strict_float((width - t) / scale)));
     const Expr distance = t + k * select(up, -1.f, scale);
     Func weight, norm, taps;
     weight(k, x) = select(k < count, dt::warp_weight(distance, width, lanczos != 0), 0.f);
