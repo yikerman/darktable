@@ -327,6 +327,31 @@ static void _raw_markers(void **state)
   halide_device_free(NULL, &source.buffer);
 }
 
+static void _raw_correction(void **state)
+{
+  enum { N = 25 };
+  const dt_iop_roi_t sensor = { 0, 0, N, N, 1.f }, padded = { -4, -4, N+8, N+8, 1.f };
+  const dt_iop_roi_t grid = { 0, 0, 1, 1, 1.f };
+  const uint32_t filters = 0x94949494;
+  float raw[N][N], residual[N+8][N+8], stats[12];
+  for(int y = 0; y < N; y++)
+    for(int x = 0; x < N; x++)
+      raw[y][x] = 1.f;
+  // one darker neighbor gives strictly negative green minus red, even when green rounds to 1
+  raw[20][19] = .5f;
+  dt_halide_buffer_t src, diff, sums;
+  dt_halide_bind_channels(&src, &sensor, raw, 1);
+  dt_halide_bind_channels(&diff, &padded, residual, 1);
+  dt_halide_bind_channels(&sums, &grid, stats, 12);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  assert_int_equal(backend->cacorrect_analyze(&src.buffer, filters, 1.f, &diff.buffer, &sums.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &diff.buffer), 0);
+  assert_true(residual[20+4][20+4] < 0.f);
+  halide_device_free(NULL, &sums.buffer);
+  halide_device_free(NULL, &diff.buffer);
+  halide_device_free(NULL, &src.buffer);
+}
+
 static void _raw_sites(void **state)
 {
   // a scaled crop can change the sample offset without changing black-level parity
@@ -930,6 +955,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
+    cmocka_unit_test(_raw_correction),
     cmocka_unit_test(_raw_sites),
     cmocka_unit_test(_raw_markers),
     cmocka_unit_test(_picker),

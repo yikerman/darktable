@@ -64,7 +64,7 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<uint32_t> filters{ "filters" };
   Input<float> scale{ "scale" };
-  Output<Buffer<float, 3>> green{ "green" }, statistics{ "statistics" };
+  Output<Buffer<float, 3>> residual{ "residual" }, statistics{ "statistics" };
 
   void generate()
   {
@@ -79,10 +79,11 @@ public:
                            + abs(raw(x, y) - raw(x+2*dx, y+2*dy))
                            + abs(neighbor - raw(x+3*dx, y+3*dy));
       const Expr w = 1.f / (gradient * gradient);
-      weighted += w * neighbor;
+      weighted += w * (neighbor - raw(x, y));
       weights += w;
     }
-    green(x, y, c) = select(dt::bayer_color(x, y, filters) == 1, raw(x, y), weighted / weights);
+    // the sign decides whether to blend the correction, even at saturation
+    residual(x, y, c) = select(dt::bayer_color(x, y, filters) == 1, 0.f, weighted / weights);
 
     // one Bayer column contains a single non-green color. Accumulate its
     // vertical and horizontal quadratics together before reducing across the block
@@ -90,27 +91,28 @@ public:
     const Expr row = y * block_size + 2*rows + (dt::bayer_color(x, 0, filters) & 1);
     const Expr valid = x < width && row < height;
     const Expr u = clamp(x, 0, width-1), v = clamp(row, 0, height-1);
-    const Expr delta = raw(u, v) - green(u, v, 0);
+    const Expr delta = -residual(u, v, 0);
     Func column, block;
     column(x, y) = Tuple(0.f, 0.f, 0.f, 0.f, 0.f, 0.f);
     Tuple partial = column(x, y);
     for(int dir = 0; dir < 2; ++dir)
     {
       // offsets along and across the direction of the fitted shift
-      auto g = [&](int a, int b = 0) -> Expr {
-        return green(u + (dir ? a : b), v + (dir ? b : a), 0);
+      auto diff = [&](int a, int b = 0) -> Expr {
+        return residual(u + (dir ? a : b), v + (dir ? b : a), 0);
       };
       auto rb = [&](int a, int b = 0) -> Expr {
         return raw(u + (dir ? a : b), v + (dir ? b : a));
       };
+      auto g = [&](int a, int b = 0) { return rb(a,b) + diff(a,b); };
       auto high = [&](int b) {
-        const Expr p = g(-4,b) - rb(-4,b), q = g(0,b) - rb(0,b), r = g(4,b) - rb(4,b);
+        const Expr p = diff(-4,b), q = diff(0,b), r = diff(4,b);
         return abs(abs(q-r) + abs(p-q) - abs(p-r));
       };
       auto low = [&](int a) {
-        const Expr l = .25f * (2.f*g(a) + g(a+2) + g(a-2));
+        const Expr d = .25f * (2.f*diff(a) + diff(a+2) + diff(a-2));
         const Expr r = .25f * (2.f*rb(a) + rb(a+2) + rb(a-2));
-        return std::pair{l + r, epsilon + abs(l - r)};
+        return std::pair{2.f*r + d, epsilon + abs(d)};
       };
       const auto [left, dl] = low(-2);
       const auto [right, dr] = low(2);
@@ -134,11 +136,11 @@ public:
     statistics(x, y, c) = mux(c, Tuple(block(x, y)));
 
     _plane(input);
-    _plane(green);
+    _plane(residual);
     statistics.dim(0).set_stride(12);
     statistics.dim(2).set_bounds(0, 12).set_stride(1);
     _schedule(get_target(), raw.compute_root(), x, y);
-    _schedule(get_target(), green.bound(c, 0, 1), x, y);
+    _schedule(get_target(), residual.bound(c, 0, 1), x, y);
     _schedule(get_target(), column.compute_root(), x, y);
     _schedule(get_target(), column.update().reorder(rows, x, y), x, y);
     _schedule(get_target(), statistics.bound(c, 0, 12).reorder(c, x, y).unroll(c), x, y);
@@ -149,7 +151,7 @@ public:
 class Apply : public Generator<Apply>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" }, green{ "green" }, shifts{ "shifts" };
+  Input<Buffer<float, 3>> input{ "input" }, residual{ "residual" }, shifts{ "shifts" };
   Input<uint32_t> filters{ "filters" };
   Input<float> scale{ "scale" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -165,12 +167,13 @@ public:
     const Expr sx = select(dx > 0.f, 1, -1), sy = select(dy > 0.f, 1, -1);
     const Expr tx = cast<int>(dx), ty = cast<int>(dy);
     const Expr fx = abs(dx - tx), fy = abs(dy - ty);
-    const Expr center = green(x, y, 0);
     Func raw = _mosaic(input, filters, 1.f/scale, x, y);
+    const Expr old = raw(x, y), before = residual(x, y, 0);
+    const Expr center = old + before;
     auto at = [&](Expr u, Expr v) {
       const Expr px = _mirror(u, width, v < 0 || v >= height);
       const Expr py = _mirror(v, height, u < 0 || u >= width);
-      return green(px, py, 0);
+      return raw(px, py) + residual(px, py, 0);
     };
 
     // all four optical samples use the central block's shift, including
@@ -188,7 +191,6 @@ public:
       weights += w;
     }
 
-    const Expr old = raw(x, y), before = center - old;
     const Expr linear = lerp(lerp(differences[0], differences[1], .5f*fx),
                              lerp(differences[2], differences[3], .5f*fx), .5f*fy);
     const Expr candidate = center - linear;
@@ -198,7 +200,7 @@ public:
     output(x, y, c) = select(color == 1, input(x, y, 0), scale * result);
 
     _plane(input);
-    _plane(green);
+    _plane(residual);
     _plane(output);
     dt::interleaved_rgba(shifts);
     _schedule(get_target(), raw.compute_root(), x, y);

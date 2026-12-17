@@ -380,7 +380,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const gboolean avoidshift = d->avoidshift && !dt_pipe_is_preview(piece->pipe);
   const uint32_t filters = piece->dsc_in.filters;
   const float scale = dt_iop_get_processed_maximum(piece);
-  dt_halide_buffer_t *const green = dt_halide_alloc_channels(backend, &padded, 1);
+  dt_halide_buffer_t *const residual = dt_halide_alloc_channels(backend, &padded, 1);
   dt_halide_buffer_t *raw[2] = { NULL };
   float (*stats)[4][3] = dt_alloc_aligned(blocks * sizeof(*stats));
   float (*shifts)[4] = dt_alloc_aligned(blocks * sizeof(*shifts));
@@ -388,13 +388,13 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_bind_channels(&statistics, &grid, stats, 12);
   dt_halide_bind(&field, &grid, shifts);
   int err = halide_error_code_out_of_memory;
-  if(!green || !stats || !shifts) goto cleanup;
+  if(!residual || !stats || !shifts) goto cleanup;
 
   dt_ca_fit_t fit = { .order = 4 };
   halide_buffer_t *current = call->input;
   for(int pass = 0; pass < (int)d->iterations; pass++)
   {
-    err = backend->cacorrect_analyze(current, filters, 1.f/scale, &green->buffer, &statistics.buffer);
+    err = backend->cacorrect_analyze(current, filters, 1.f/scale, &residual->buffer, &statistics.buffer);
     if(!err) err = halide_copy_to_host(NULL, &statistics.buffer);
     if(err) goto cleanup;
     if(!_fit_shifts(&fit, &sensor, &grid, stats, shifts))
@@ -416,7 +416,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
       destination = &raw[next]->buffer;
     }
     field.buffer.flags = halide_buffer_flag_host_dirty;
-    err = backend->cacorrect_apply(current, &green->buffer, &field.buffer, filters, scale, destination);
+    err = backend->cacorrect_apply(current, &residual->buffer, &field.buffer, filters, scale, destination);
     if(err) goto cleanup;
     current = destination;
   }
@@ -432,7 +432,7 @@ cleanup:
   halide_device_free(NULL, &field.buffer);
   dt_free_align(stats);
   dt_free_align(shifts);
-  dt_halide_free(green);
+  dt_halide_free(residual);
   dt_halide_free(raw[0]);
   dt_halide_free(raw[1]);
   return err;
