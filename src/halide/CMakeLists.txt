@@ -118,6 +118,7 @@ dt_halide_kernels(basecurve.cc basecurve_channels basecurve_norm basecurve_trc
 dt_halide_kernels(liquify.cc liquify_map liquify)
 dt_halide_kernels(clipping.cc clipping)
 dt_halide_kernels(cacorrectrgb.cc cacorrectrgb cacorrectrgb_refined)
+dt_halide_kernels(contrastntexture.cc contrastntexture_luminance contrastntexture_level contrastntexture)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
