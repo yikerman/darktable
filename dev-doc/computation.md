@@ -329,12 +329,12 @@ invocation. The tone curve and detail pass produce only the requested
 window. The GUI can be absent, as in the
 [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
 
-Haze removal keys atmospheric light and maximum distance on the input,
-dark channel radius and quantile algorithm. Both estimates survive a
-strength edit. The CPU reuses the two temporary planes used for the
-quantiles as transition maps. The compatibility path estimates ambient
-light on the host. A failed OpenCL analysis propagates its error to the
-normal retry path.
+Haze removal estimates atmospheric light and maximum depth from the
+whole input for each invocation. The two 95th percentiles, ambient
+average and guided filter run on the selected Halide target. Only the
+preview warning and verbose logging read the four estimates on the host.
+Legacy histories can require an order-dependent percentile calculation.
+That mode also reads the dark channel and brightness in image order.
 
 Color reconstruction builds one bilateral grid per invocation. The
 memory estimate, CPU and OpenCL use the same grid dimensions. Each

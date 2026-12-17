@@ -587,6 +587,36 @@ static void _haze(void **state)
   _compare(pipe, 1e-6f);
 }
 
+static void _haze_thresholds(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "hazeremoval");
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, pipe->nodes->data);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // erosion leaves seven or six bright columns out of 128, either side of 5%.
+  // only the first depth limit exceeds the local transmission of 14/15
+  const float expected[] = { .75f - .5f / powf(.75f, .225f), 3.f / 14.f };
+  for(int k = 0; k < 2; k++)
+  {
+    for(int i = 0; i < W * H; i++)
+    {
+      pixels[4*i] = pixels[4*i+1] = pixels[4*i+2] = i % W < 13 - k ? .75f : .25f;
+      pixels[4*i+3] = .625f;
+    }
+    dt_dev_pixelpipe_cache_request(pipe, 0);
+    const float *const point = _render(pipe, W/2, H/2, 1, 1);
+    assert_float_equal(point[0], expected[k], 1e-5f);
+    assert_float_equal(point[3], .625f, 0.f);
+  }
+
+  memset(pixels, 0, sizeof(pixels));
+  dt_dev_pixelpipe_cache_request(pipe, 0);
+  const float *const black = _render(pipe, W/2, H/2, 1, 1);
+  for_four_channels(c)
+    assert_float_equal(black[c], 0.f, 0.f);
+}
+
 static void _reconstruct(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -859,6 +889,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_haze, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_haze_thresholds, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_reconstruct, _setup, _teardown)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
