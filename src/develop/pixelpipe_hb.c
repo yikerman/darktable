@@ -2293,10 +2293,6 @@ static dt_pipe_kernel_t _select_kernel(const dt_dev_pixelpipe_iop_t *piece,
          && profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0])))
     return _host_kernel(piece, t);
 
-  // cropping an already resident host image avoids uploading the full sensor
-  if(!input->device && out->scale >= 1.f && dt_iop_module_is(module, "demosaicscale"))
-    return _host_kernel(piece, t);
-
   const dt_iop_colorspace_type_t space = piece->plan.input_cst;
   const gboolean convert = space != input->format.cst
     || (piece->plan.blend_cst != IOP_CS_NONE && space != piece->plan.blend_cst);
