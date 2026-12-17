@@ -81,15 +81,14 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<uint32_t> filters{ "filters" };
   Input<float> clip{ "clip" };
-  Input<int> origin_x{ "origin_x" }, origin_y{ "origin_y" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
     // the variance and direction scans restart in each block's halo
     Var x, y, i, j, c;
-    const Expr sx = origin_x + block * i + x - halo;
-    const Expr sy = origin_y + block * j + y - halo;
+    const Expr sx = block * i + x - halo;
+    const Expr sy = block * j + y - halo;
     const Expr left = input.dim(0).min(), top = input.dim(1).min();
     const Expr right = input.dim(0).max(), bottom = input.dim(1).max();
     const Func src = BoundaryConditions::mirror_interior(BoundaryConditions::repeat_edge(input),
@@ -327,8 +326,7 @@ public:
     };
     Func rgb;
     rgb(x, y, i, j) = Tuple(channel(0), final_green, channel(1));
-    const Expr a = x - origin_x, b = y - origin_y;
-    const auto pixel = rgb(a % block + halo, b % block + halo, a / block, b / block);
+    const auto pixel = rgb(x % block + halo, y % block + halo, x / block, y / block);
     const Expr value = mux(c, { pixel[0], pixel[1], pixel[2], 0.f });
     output(x, y, c) = select(is_nan(value), .5f, is_inf(value), clamp(value, 0.f, 1.f), value);
 

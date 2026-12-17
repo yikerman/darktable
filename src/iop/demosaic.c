@@ -178,7 +178,6 @@ typedef struct dt_iop_demosaic_data_t
   {
     gboolean fullscale;
     int method;
-    int origin_x, origin_y;
     uint32_t xtrans[3];
     int sgx, sgy;
     gboolean fdc_pure;
@@ -555,8 +554,8 @@ void modify_roi_in(dt_iop_module_t *self,
       // AMaZE's directional scans depend on the whole block and its halo
       const int block = 128;
       dt_iop_roi_t window = dt_iop_window_input(piece, roi_out, extra);
-      const int dx = (window.x - piece->plan.domain.x) % block;
-      const int dy = (window.y - piece->plan.domain.y) % block;
+      const int dx = window.x % block;
+      const int dy = window.y % block;
       window.x -= dx;
       window.y -= dy;
       window.width = dt_round_size(window.width + dx, block);
@@ -634,13 +633,12 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
     return call->backend->demosaic_ppg(call->input, filters, d->median_thrs, call->output);
   if(method == DT_IOP_DEMOSAIC_AMAZE)
     return call->backend->demosaic_amaze(call->input, filters, dt_iop_get_processed_minimum(piece),
-                                        d->run.origin_x, d->run.origin_y, call->output);
+                                        call->output);
   if(method == DT_IOP_DEMOSAIC_LMMSE)
     return call->backend->demosaic_lmmse(call->input, filters, dt_iop_get_processed_maximum(piece),
                                         d->lmmse_refine, call->output);
   if(method == DT_IOP_DEMOSAIC_RCD)
-    return call->backend->demosaic_rcd(call->input, filters, dt_iop_get_processed_maximum(piece),
-                                      d->run.origin_x, call->output);
+    return call->backend->demosaic_rcd(call->input, filters, dt_iop_get_processed_maximum(piece), call->output);
 
   const uint32_t *const xt = d->run.xtrans;
   if(_passthrough(method))
@@ -678,12 +676,8 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   d->gain_map = d->dng_gainmap && input->filters ? dt_dng_gain_map_opcode3(&pipe->image) : NULL;
   const dt_iop_roi_t *const in = &piece->processed_roi_in;
   const gboolean large_enough = _reconstruction_fits(method, in);
-  const dt_iop_roi_t *const origin = _reconstruction_window(piece, &piece->processed_roi_out)
-                                    ? &piece->plan.domain : in;
   d->run.fdc_pure = method == DT_IOP_DEMOSAIC_FDC
     && (int)pipe->image.exif_iso > dt_conf_get_int("plugins/darkroom/demosaic/fdc_xover_iso");
-  d->run.origin_x = origin->x;
-  d->run.origin_y = origin->y;
   if(input->filters == 9)
   {
     const uint8_t (*const xt)[6] = input->xtrans;

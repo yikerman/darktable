@@ -57,7 +57,6 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<uint32_t> filters{ "filters" };
   Input<float> scale{ "scale" };
-  Input<int> origin_x{ "origin_x" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
@@ -101,10 +100,10 @@ public:
     const Expr across = _weighted(cardinal(-1, 0, w), cardinal(1, 0, e));
     green(x, y) = select(is_green, cfa(x, y), lerp(vertical, across, horizontal));
 
-    // diagonal estimates pair columns from the full reconstruction origin
+    // pair columns on the sensor grid, independent of the requested window
     const auto diagonal_energy = [&](int dx) {
       const auto high = [&](int i) {
-        return _high_pass(cfa, origin_x + 2 * ((x + i * dx - origin_x) / 2) + 1, y + i, dx, 1);
+        return _high_pass(cfa, 2 * ((x + i * dx) / 2) + 1, y + i, dx, 1);
       };
       return high(-1) + high(0) + high(1);
     };

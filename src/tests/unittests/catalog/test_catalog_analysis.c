@@ -623,6 +623,44 @@ static void _reconstruct(void **state)
   assert_float_equal(reference[patch+1], 0.f, 0.f);
 }
 
+static void _sensor_grid(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  enum { width = 2 * W };
+  dev.image_storage.flags = DT_IMAGE_RAW;
+  dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW, .filters = 0x94949494u,
+    .processed_maximum = { 1.f, 1.f, 1.f, 1.f }
+  };
+  module = _add("demosaic", 100);
+  dt_iop_module_t *const crop = _add("crop", 200);
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, width, H, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  piece->process_halide = _trace_halide;
+  for(int i = 0; i < width * H; i++) pixels[i] = ((i * 2654435761u) >> 23) / 512.f;
+  const int methods[] = { 5, 1 }; // RCD pairs and AMaZE blocks on opposite sides of column 128
+  for(size_t m = 0; m < G_N_ELEMENTS(methods); m++)
+  {
+    *(int *)module->get_p(module->params, "demosaicing_method") = methods[m];
+    dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+    for(int x = 0; x <= 1; x++)
+    {
+      *(float *)crop->get_p(crop->params, "cx") = (float)x / width;
+      dt_iop_commit_params(crop, crop->params, crop->blend_params, pipe, pipe->nodes->next->data);
+      dt_dev_pixelpipe_get_dimensions(pipe, &dev, width, H, &pipe->processed_width, &pipe->processed_height);
+      // the same sensor sites and neighbors are visible through either crop
+      const float *const sample = _render(pipe, 112 - x, 32, 32, 32);
+      assert_int_equal(piece->processed_roi_out.x, 112);
+      if(!x)
+        memcpy(reference, sample, 32 * 32 * 4 * sizeof(float));
+      else
+        for(int k = 0; k < 32 * 32 * 4; k++)
+          assert_float_equal(sample[k], reference[k], 1e-4f);
+    }
+  }
+}
+
 static void _bayer_highlights(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -886,6 +924,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_source_filter, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_sensor_grid, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_linear_highlights, _setup, _teardown),
