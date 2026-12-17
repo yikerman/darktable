@@ -10,6 +10,7 @@
 #include "guided_filter.h"
 #include "jzazbz.h"
 #include "pointwise.h"
+#include "reduction.h"
 #include "ucs.h"
 
 #include <type_traits>
@@ -248,9 +249,7 @@ public:
     if(get_target().has_gpu_feature())
     {
       Var ii;
-      RVar xi, yi;
-      bins.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
-      bins.update().atomic().gpu_tile(r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      dt::schedule_histogram(get_target(), bins, i, r);
       output.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
     }
   }

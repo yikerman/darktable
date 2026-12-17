@@ -7,6 +7,7 @@
 
 #include "guided_filter.h"
 #include "pointwise.h"
+#include "reduction.h"
 
 #include <cmath>
 #include <type_traits>
@@ -105,10 +106,7 @@ Expr _percentile(const Target &target, const Image &samples, int channel, Expr t
     digit.compute_root();
     if(target.has_gpu_feature())
     {
-      Var ii;
-      RVar xi, yi;
-      bins.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
-      bins.update().atomic().gpu_tile(r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      dt::schedule_histogram(target, bins, i, r);
       digit.gpu_single_thread();
       digit.update().gpu_single_thread();
     }

@@ -11,6 +11,31 @@
 
 namespace dt
 {
+template<typename Histogram>
+void schedule_histogram(const Halide::Target &target, Histogram &bins, Halide::Var i, Halide::RDom r)
+{
+  using namespace Halide;
+  Var ii;
+  if(target.has_feature(Target::Metal))
+  {
+    // Halide cannot emit atomic updates for Metal. Give each stripe
+    // its own histogram, then reduce independently by bin
+    Var stripe, lane;
+    RVar group, row;
+    Func partial = bins.update().split(r.y, group, row, 16, TailStrategy::GuardWithIf)
+                     .rfactor(group, stripe);
+    partial.compute_root().gpu_tile(i, stripe, ii, lane, 16, 16, TailStrategy::GuardWithIf);
+    partial.update().gpu_tile(stripe, lane, 32, TailStrategy::GuardWithIf);
+    bins.update().reorder(group, i).gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+  }
+  else
+  {
+    RVar xi, yi;
+    bins.update().atomic().gpu_tile(r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+  }
+  bins.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+}
+
 // use a fixed reduction order so worker completion order cannot change a threshold
 template<typename Image>
 Halide::Func sum_channels(const Halide::Target &target, const Image &domain, Halide::Func values, int channels)

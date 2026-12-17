@@ -30,17 +30,26 @@ inline Halide::Expr tea_noise(Halide::Expr x, Halide::Expr y)
 
 using NoiseState = std::array<Halide::Expr, 4>;
 
-// splitmix32 takes a 64-bit seed in develop/noise_generator.h. Keep the
-// two halves of a * b separate so Vulkan needs only 32-bit integers
+// Metal and shader model 5 cannot widen a 32-bit product. Form its
+// high word in base 2^16, carrying the middle terms separately
+inline Halide::Expr multiply_high(Halide::Expr a, Halide::Expr b)
+{
+  using namespace Halide;
+  const Expr x = a & 65535, y = a >> 16, u = b & 65535, v = b >> 16;
+  const Expr middle = y * u + ((x * u) >> 16);
+  return y * v + (middle >> 16) + (((middle & 65535) + x * v) >> 16);
+}
+
+// splitmix32 uses a 64-bit seed in develop/noise_generator.h
 inline Halide::Expr splitmix32(Halide::Expr a, Halide::Expr b = 1)
 {
   using namespace Halide;
   a = cast<uint32_t>(a);
   b = cast<uint32_t>(b);
   const auto upper = [](Expr lo, Expr hi, Expr factor_lo, Expr factor_hi) {
-    return mul_shift_right(lo, factor_lo, 32) + hi * factor_lo + lo * factor_hi;
+    return multiply_high(lo, factor_lo) + hi * factor_lo + lo * factor_hi;
   };
-  const Expr hi = mul_shift_right(a, b, 32);
+  const Expr hi = multiply_high(a, b);
   const Expr lo = (a * b) ^ (hi >> 1);
   const Expr mix_lo = lo * Expr(0x799705f5u);
   const Expr mix_hi = upper(lo, hi, Expr(0x799705f5u), Expr(0x62a9d9edu));
