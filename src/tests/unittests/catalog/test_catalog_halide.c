@@ -100,7 +100,7 @@ static dt_iop_module_t *_add(const char *op, const int order)
 
 static const float *_render(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t r)
 {
-  const int gpu = dt_halide_on_device(pipe->halide);
+  const int gpu = dt_halide_on_device(darktable.compute_backend);
   calls = device_calls = 0;
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -117,10 +117,10 @@ static void _compare(dt_dev_pixelpipe_t *pipe, dt_iop_module_t *exposure, dt_iop
   dt_dev_publish_edit(&dev, exposure);
   dt_dev_publish_edit(&dev, sigmoid);
   dt_dev_pixelpipe_change(pipe, &dev);
-  pipe->halide = dt_halide_backend("cpu");
+  darktable.compute_backend = dt_halide_backend("cpu");
   memcpy(reference, _render(pipe, windows[0]), sizeof(reference));
   const float maximum = pipe->backbuf_dsc.processed_maximum[0];
-  pipe->halide = backend;
+  darktable.compute_backend = backend;
   for(size_t k = 0; k < G_N_ELEMENTS(windows); k++)
   {
     const dt_iop_roi_t r = windows[k];
@@ -525,6 +525,9 @@ static void _chain(void **state)
     assert_memory_equal(_render(pipe, entire), reference, sizeof(reference));
     assert_false(dt_halide_on_device(pipe->halide));
     fail_device = FALSE;
+    assert_ptr_equal(darktable.compute_backend, backend);
+    _render(pipe, entire);
+    assert_ptr_equal(pipe->halide, backend);
   }
 
   dt_develop_blend_params_t *const blend = exposure->blend_params;
@@ -546,7 +549,7 @@ static void _sharpen_window(void **state)
   dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_change(pipe, &dev);
-  pipe->halide = backend;
+  darktable.compute_backend = backend;
 
   // the same impulse touches the top of a viewport and the interior of the image
   const int x = 18, y = 9;
@@ -589,7 +592,7 @@ static void _grain_window(void **state)
   dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_change(pipe, &dev);
-  pipe->halide = backend;
+  darktable.compute_backend = backend;
 
   // the filename sets one phase for every window, including downsampled views
   for(int divisor = 1; divisor <= 2; divisor++)
@@ -639,7 +642,7 @@ static void _profile_window(void **state)
   dt_dev_pixelpipe_change(pipe, &dev);
   for(GList *it = pipe->nodes; it; it = it->next)
     ((dt_dev_pixelpipe_iop_t *)it->data)->process_halide = _trace_conversion;
-  pipe->halide = backend;
+  darktable.compute_backend = backend;
 
   const dt_colorspaces_color_profile_type_t types[] = {
     DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_SRGB, DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_HLG_REC2020
@@ -763,11 +766,11 @@ static void _color_path(void **state)
 
   const dt_iop_roi_t window = { 5, 3, 33, 17, 1.f };
   const size_t samples = (size_t)4 * window.width * window.height;
-  pipe->halide = dt_halide_backend(NULL);
+  darktable.compute_backend = dt_halide_backend(NULL);
   memcpy(reference, _render(pipe, window), samples * sizeof(float));
   assert_int_equal(profile->plan.format.cst, IOP_CS_LAB);
   assert_int_equal(calibration->plan.input_cst, IOP_CS_RGB);
-  pipe->halide = backend;
+  darktable.compute_backend = backend;
   const float *const out = _render(pipe, window);
   for(size_t k = 0; k < samples; k++)
     assert_float_equal(out[k], reference[k], 1e-3f);

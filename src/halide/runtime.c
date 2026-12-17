@@ -36,7 +36,7 @@ const dt_halide_backend_t *dt_halide_backend(const char *name)
   }
   if(!name || !*name) return &_backends[0];
   for(size_t i = 0; i < G_N_ELEMENTS(_backends); i++)
-    if(!strcmp(name, _backends[i].name)) return &_backends[i];
+    if(!g_ascii_strcasecmp(name, _backends[i].name)) return &_backends[i];
   dt_print(DT_DEBUG_ALWAYS, "[halide] unknown target '%s'", name);
   return NULL;
 }

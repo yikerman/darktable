@@ -1250,6 +1250,7 @@ int dt_init(int argc,
   darktable.bench_module = NULL;
   darktable.cldiff_stats = FALSE;
 
+  gboolean force_cpu = FALSE;
   int options = DT_OPENCL_OPTION_EXCLUDE;
   gboolean print_statistics = FALSE;
 #ifdef HAVE_OPENCL
@@ -1708,6 +1709,8 @@ int dt_init(int argc,
       }
       else if(!strcmp(argv[k], "--disable-opencl"))
       {
+        // older clients use this flag to request the CPU reference
+        force_cpu = TRUE;
 #ifdef HAVE_OPENCL
         options |= DT_OPENCL_OPTION_EXCLUDE;
 #endif
@@ -2151,6 +2154,10 @@ int dt_init(int argc,
            default_dbname ? "" : dblabel);
 
   dt_conf_init(darktable.conf, darktablerc, FALSE, config_override);
+
+  darktable.compute_backend = dt_halide_backend(force_cpu ? NULL : dt_conf_get_string_const("compute_backend"));
+  if(!darktable.compute_backend) darktable.compute_backend = dt_halide_backend(NULL);
+  dt_print(DT_DEBUG_PIPE, "[halide] processing backend %s", dt_halide_name(darktable.compute_backend));
 
   g_slist_free_full(config_override, dt_conf_string_entry_free);
 
@@ -2839,6 +2846,7 @@ void dt_cleanup()
 
   dt_frame_cleanup();
   dt_halide_cleanup();
+  darktable.compute_backend = NULL;
   dt_colorspaces_cleanup(darktable.color_profiles);
 #ifdef HAVE_AI
   dt_ai_models_cleanup();

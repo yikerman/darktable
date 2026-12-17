@@ -306,6 +306,18 @@
     <default>5</default>
     <shortdescription>waiting time between each image in slideshow</shortdescription>
   </dtconfig>
+  <dtconfig prefs="processing" section="cpugpu" restart="true">
+    <name>compute_backend</name>
+    <type>
+      <enum>
+        <option>${DT_GPU_LABEL}</option>
+        <option>CPU</option>
+      </enum>
+    </type>
+    <default>${DT_GPU_LABEL}</default>
+    <shortdescription>image processing backend</shortdescription>
+    <longdescription>use the graphics processor or CPU for image processing. if a GPU render fails, darktable retries it on the CPU</longdescription>
+  </dtconfig>
 <!-- be sure to keep the code in sync when changing this enum, see common/darktable.c void dt_get_sysresource_level() -->
   <dtconfig prefs="processing" section="cpugpu">
     <name>resourcelevel</name>

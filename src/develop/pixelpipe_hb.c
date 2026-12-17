@@ -262,8 +262,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
                                            const uint32_t delay)
 {
   pipe->devid = DT_DEVICE_CPU;
-  pipe->halide = dt_halide_backend(g_getenv("DT_HALIDE"));
-  if(!pipe->halide) pipe->halide = dt_halide_backend(NULL);
+  pipe->halide = darktable.compute_backend;
   pipe->loading = FALSE;
   pipe->input_changed = FALSE;
   pipe->changed = DT_DEV_PIPE_UNCHANGED;
@@ -3076,6 +3075,9 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   if(dt_atomic_get_int(&pipe->shutdown) != DT_DEV_PIXELPIPE_STOP_NODES)
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_PROCESSING);
   pipe->runs++;
+  // a CPU retry belongs to the failed request. Keep its target in the
+  // completed frame's identity until the next render starts
+  pipe->halide = darktable.compute_backend;
   pipe->opencl_enabled = !dt_halide_on_device(pipe->halide) && dt_opencl_running();
   const gboolean claimed = devid > DT_DEVICE_CPU;
   pipe->devid = pipe->opencl_enabled

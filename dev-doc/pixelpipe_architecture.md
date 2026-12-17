@@ -256,24 +256,26 @@ leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 ## Halide kernels
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
-to compile the [registered operations](../src/halide/CMakeLists.txt) ahead of time.
+to compile the [registered operations](../src/halide/operations.cmake) ahead of time.
 Build Halide from its development branch. The saturation histogram needs
 Vulkan atomic updates. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
 reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
-The default target is CPU. Set `DT_HALIDE` to `cpu`, `opencl`, `cuda` or
-`vulkan` before starting darktable. These experimental GPU targets use
-Halide buffers. The legacy `USE_OPENCL` option controls the separate
-OpenCL image path for unmigrated modules. When testing a Halide GPU target,
-unmigrated operations run on the host. A legacy edit can request Lab output
+Each build includes CPU and one GPU backend. The default is Vulkan on Linux,
+Direct3D 12 on Windows and Metal on macOS. The processing preference
+`compute_backend` is read once at startup. Pass `--core --conf compute_backend=CPU`
+to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
+the same plan. The next request uses the configured backend again.
+
+A legacy edit can request Lab output
 from colorin. Color calibration then consumes a separate Lab-to-RGB conversion.
 Matrix profiles, including nonlinear curves and HDR transfer functions,
 can stay on the device. Working RGB can feed color calibration directly.
 LittleCMS transforms and DNG looks still require host pixels.
 
 Keep related generators together in [src/halide](../src/halide). Register
-each family once in [CMakeLists.txt](../src/halide/CMakeLists.txt), e.g.
+each family once in [operations.cmake](../src/halide/operations.cmake), e.g.
 `dt_halide_kernels(sigmoid.cc sigmoid_channels sigmoid_ratio)`. Families
 build independently and share a runtime. The build derives the target
 table from the generated C signatures. The
