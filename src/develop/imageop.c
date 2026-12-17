@@ -1594,10 +1594,11 @@ static void _request_readout(GtkWidget *widget, dt_iop_module_t *module)
 {
   dt_develop_t *const dev = module->dev;
   if(!module->enabled || !dev->gui_attached || dev->gui_leaving) return;
-  if(module->readout_pipe == DT_DEV_PIXELPIPE_FULL)
-    dt_dev_invalidate(dev);
-  else
-    dt_dev_invalidate_preview(dev);
+  dt_dev_pixelpipe_t *const pipe = module->readout_pipe == DT_DEV_PIXELPIPE_FULL
+    ? dev->full.pipe : dev->preview_pipe;
+  // a running worker can restart before GTK handles the redraw
+  dt_dev_pixelpipe_capture_observations(dev, pipe);
+  dt_pipe_request(pipe);
   dt_control_queue_redraw_center();
 }
 
@@ -2835,13 +2836,9 @@ static void _gui_set_single_expanded(dt_iop_module_t *module, gboolean expanded)
 {
   if(!module->expander) return;
 
-  /* update expander arrow state */
-  dtgtk_expander_set_expanded(DTGTK_EXPANDER(module->expander), expanded);
-
-  /* store expanded state of module.
-   * we do that first, so update_expanded won't think it should be visible
-   * and undo our changes right away. */
+  // mapping a panel can synchronously request its readout
   module->expanded = expanded;
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(module->expander), expanded);
 
   /* show / hide plugin widget */
   if(expanded)
