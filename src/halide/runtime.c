@@ -109,7 +109,6 @@ dt_halide_buffer_t *dt_halide_wrap(const dt_iop_roi_t *roi, void *host,
 
 dt_halide_buffer_t *dt_halide_table(const float *values, int length)
 {
-  // the piece owns the coefficients, the call owns any device copy
   dt_halide_buffer_t *const table = g_new(dt_halide_buffer_t, 1);
   *table = (dt_halide_buffer_t){
     .refs = 1,

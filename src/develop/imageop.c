@@ -2374,6 +2374,13 @@ gboolean _iop_validate_params(dt_introspection_field_t *field,
   return all_ok;
 }
 
+dt_halide_buffer_t *dt_iop_bind_table(dt_dev_pixelpipe_iop_t *piece, const float *values, const int length)
+{
+  dt_halide_buffer_t *const table = dt_halide_table(values, length);
+  piece->tables = g_slist_prepend(piece->tables, table);
+  return table;
+}
+
 void dt_iop_commit_params(dt_iop_module_t *module,
                           dt_iop_params_t *params,
                           dt_develop_blend_params_t *blendop_params,
@@ -2407,6 +2414,8 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     }
   }
 
+  g_slist_free_full(piece->tables, (GDestroyNotify)dt_halide_free);
+  piece->tables = NULL;
   module->commit_params(module, params, pipe, piece);
 
   pipe->plan_complete = FALSE;

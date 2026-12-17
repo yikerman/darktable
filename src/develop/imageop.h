@@ -296,6 +296,10 @@ int dt_iop_legacy_params(dt_iop_module_t *module,
                          const int old_version,
                          void **new_params,
                          int new_version);
+/** borrow a table backed by the piece's storage until the next commit */
+struct dt_halide_buffer_t *dt_iop_bind_table(struct dt_dev_pixelpipe_iop_t *piece,
+                                             const float *values, int length);
+
 /** initialize pipe. */
 void dt_iop_init_pipe(dt_iop_module_t *module,
                       struct dt_dev_pixelpipe_t *pipe,

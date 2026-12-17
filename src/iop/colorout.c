@@ -54,7 +54,7 @@ typedef struct dt_iop_colorout_data_t
   float lut[3][LUT_SAMPLES];
   dt_colormatrix_t cmatrix;
   cmsHTRANSFORM xform;
-  gboolean shaper;
+  dt_halide_trc_t shaper;
   float unbounded_coeffs[3][3]; // for extrapolation of shaper curves
   // a presented pipe renders as an export to its target, and its output
   // clips where an integer export clips (output_clip of the pipe, which
@@ -330,16 +330,13 @@ static int _matrix_output(const dt_iop_colorout_data_t *d, const dt_halide_call_
   if(d->type == DT_COLORSPACE_LAB)
     return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
 
-  if(!d->shaper)
+  if(!d->shaper.lut[0])
     return call->backend->colorout_linear(call->input, DT_HALIDE_MATRIX(d->cmatrix),
                                           OUTPUT_ARGS(d, check), call->output);
 
-  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
-  const int err = call->backend->colorout_shaper(
-    call->input, DT_HALIDE_MATRIX(d->cmatrix), DT_HALIDE_TRC(trc, d->unbounded_coeffs),
+  return call->backend->colorout_shaper(
+    call->input, DT_HALIDE_MATRIX(d->cmatrix), DT_HALIDE_TRC(d->shaper, d->unbounded_coeffs),
     OUTPUT_ARGS(d, check), call->output);
-  dt_halide_trc_free(trc);
-  return err;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -443,8 +440,6 @@ static gboolean _matrix_path(dt_iop_colorout_data_t *d,
                                                    LUT_SAMPLES))
     return FALSE;
   dt_colormatrix_transpose(d->cmatrix, matrix);
-  // preserve the linear path for profiles with a mix of linear and nonlinear channels
-  d->shaper = d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f;
   return TRUE;
 }
 
@@ -661,16 +656,18 @@ static void _request_output(dt_iop_colorout_request_t *const req,
 // missing or unsupported, the matrix path or littlecms, and the gamut
 // check. nothing goes to the pipe, which _publish_output() tells
 static void _build_transforms(dt_iop_colorout_data_t *const d,
-                              const dt_dev_pixelpipe_t *const pipe,
+                              dt_dev_pixelpipe_iop_t *const piece,
                               const dt_iop_colorout_request_t *const req,
                               dt_iop_colorout_built_t *const b)
 {
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
   const gboolean gamutcheck = req->mode == DT_PROFILE_GAMUTCHECK;
   const dt_iop_color_intent_t intent = req->target.intent;
   const gboolean bpc = req->target.bpc;
   const gboolean force_lcms2 = req->force_lcms2;
 
   d->mode = req->mode;
+  d->shaper = (dt_halide_trc_t){ 0 };
   _delete_transforms(d);
   dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
   d->lut[0][0] = -1.0f;
@@ -832,6 +829,10 @@ done:
       d->unbounded_coeffs[k][0] = -1.0f;
   }
 
+  // preserve the linear path for profiles with a mix of linear and nonlinear channels
+  if(d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f)
+    for(int k = 0; k < 3; k++) d->shaper.lut[k] = dt_iop_bind_table(piece, d->lut[k], LUT_SAMPLES);
+
   if(gamutcheck && dt_is_valid_colormatrix(d->cmatrix[0][0]) && !d->hdr_transfer)
     for(int c = 0; c < 3; c++) d->gamut_scale[c] = _encoding_scale(d, c);
 
@@ -930,7 +931,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   request = dt_hash(request, &req.force_lcms2, sizeof(req.force_lcms2));
   pipe->colorout_request = request;
   dt_iop_colorout_built_t built;
-  _build_transforms(d, pipe, &req, &built);
+  _build_transforms(d, piece, &req, &built);
   piece->process_halide = built.built && !d->xform ? process_halide : NULL;
   _publish_output(self, piece, req.target.intent, &req, &built);
 }

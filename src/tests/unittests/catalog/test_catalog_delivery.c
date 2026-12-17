@@ -261,6 +261,8 @@ static void _gamut_profile(void **state)
   dt_iop_module_t *const modules[] = { balance, equalizer, curve };
   for(int i = 0; i < G_N_ELEMENTS(modules); i++)
   {
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
     dt_iop_module_t *const m = modules[i];
     dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, m);
     piece->enabled = TRUE;
@@ -268,6 +270,14 @@ static void _gamut_profile(void **state)
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     memcpy(reference, pipe->backbuf, sizeof(reference));
+    if(dt_halide_on_device(pipe->halide) && (m == equalizer || m == curve))
+    {
+      // the unfiltered equalizer does not consume the filter weights
+      int resident = 0;
+      for(GSList *l = piece->tables; l; l = l->next)
+        if(((dt_halide_buffer_t *)l->data)->buffer.device) resident++;
+      assert_true(resident > 0);
+    }
 
     // replay may commit colorin after this module, or change only colorin
     dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC709, "", INTENT_RELATIVE_COLORIMETRIC);
@@ -275,9 +285,14 @@ static void _gamut_profile(void **state)
     assert_memory_not_equal(pipe->backbuf, reference, sizeof(reference));
     const dt_hash_t key = piece->plan.output;
     memcpy(reference, pipe->backbuf, sizeof(reference));
+    // a fresh binding with reuse disabled must give the same updated colors
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 0));
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     assert_int_equal(piece->plan.output, key);
+    for(GSList *l = piece->tables; l; l = l->next)
+      assert_false(((dt_halide_buffer_t *)l->data)->buffer.device);
     for(int k = 0; k < G_N_ELEMENTS(reference); k++)
       assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
     if(m == equalizer)

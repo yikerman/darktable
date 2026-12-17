@@ -486,6 +486,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
   {
     dt_dev_pixelpipe_iop_t *piece = nodes->data;
     // printf("cleanup module `%s'\n", piece->module->name());
+    g_slist_free_full(piece->tables, (GDestroyNotify)dt_halide_free);
     piece->module->cleanup_pipe(piece->module, pipe, piece);
     free(piece->blendop_data);
     piece->blendop_data = NULL;
@@ -1762,6 +1763,13 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
+    if(pipe->device_error || pipe->nocache)
+      for(GSList *l = p->tables; l; l = l->next)
+      {
+        dt_halide_buffer_t *const table = l->data;
+        if(table->buffer.device) halide_device_free(NULL, &table->buffer);
+        table->buffer.flags = halide_buffer_flag_host_dirty;
+      }
     if(discard || pipe->nocache)
     {
       p->histogram_hash = DT_INVALID_HASH;

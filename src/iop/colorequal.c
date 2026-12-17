@@ -155,6 +155,7 @@ typedef enum dt_iop_colorequal_channel_t
 
 typedef struct dt_iop_colorequal_data_t
 {
+  dt_halide_buffer_t *hue, *saturation, *brightness, *weights, *gamut;
   float LUT_saturation[LUT_ELEM] DT_ALIGNED_ARRAY;
   float LUT_hue[LUT_ELEM] DT_ALIGNED_ARRAY;
   float LUT_brightness[LUT_ELEM] DT_ALIGNED_ARRAY;
@@ -404,9 +405,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 
   dt_halide_buffer_t *const guide = dt_halide_alloc(backend, &roi);
   if(!guide) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t *const weights = dt_halide_table(d->satweights, 2 * SATSIZE + 1);
   int err = (guided ? backend->colorequal_prefilter : backend->colorequal_input)(
-    call->input, DT_HALIDE_MATRIX(d->from_pipe), &weights->buffer, d->threshold, DT_HALIDE_GAUSSIAN(sat),
+    call->input, DT_HALIDE_MATRIX(d->from_pipe), &d->weights->buffer, d->threshold, DT_HALIDE_GAUSSIAN(sat),
     MAX(1, roi.width / hue_scale), MAX(1, roi.height / hue_scale), d->chroma_feathering,
     DT_HALIDE_GAUSSIAN(hue), &guide->buffer);
   if(!err && call->readout)
@@ -419,22 +419,13 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     const dt_halide_gaussian_t filter = dt_halide_gaussian(radius, DT_IOP_GAUSSIAN_ZERO);
     const dt_halide_gaussian_t brightness = dt_halide_gaussian(.1f * radius, DT_IOP_GAUSSIAN_ZERO);
     const float gradient = 4.f * sqrtf(d->max_brightness) * sqrf(scale);
-    dt_halide_buffer_t *const h = dt_halide_table(d->LUT_hue, LUT_ELEM);
-    dt_halide_buffer_t *const s = dt_halide_table(d->LUT_saturation, LUT_ELEM);
-    dt_halide_buffer_t *const b = dt_halide_table(d->LUT_brightness, LUT_ELEM);
-    dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
     err = (guided ? backend->colorequal_guided : backend->colorequal)(
-      call->input, &guide->buffer, d->white, &h->buffer, &s->buffer, &b->buffer, &gamut->buffer,
+      call->input, &guide->buffer, d->white, &d->hue->buffer, &d->saturation->buffer, &d->brightness->buffer, &d->gamut->buffer,
       DT_HALIDE_MATRIX(d->to_pipe), SAT_EFFECT, BRIGHT_EFFECT, piece->plan.display, d->use_filter,
-      &weights->buffer, d->threshold, d->bright_shift, gradient,
+      &d->weights->buffer, d->threshold, d->bright_shift, gradient,
       MAX(1, roi.width / sampling), MAX(1, roi.height / sampling), d->param_feathering,
       DT_HALIDE_GAUSSIAN(filter), DT_HALIDE_GAUSSIAN(brightness), DT_HALIDE_GAUSSIAN(sat), call->output);
-    dt_halide_free(gamut);
-    dt_halide_free(b);
-    dt_halide_free(s);
-    dt_halide_free(h);
   }
-  dt_halide_free(weights);
   dt_halide_free(guide);
   if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
@@ -512,7 +503,9 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
 {
   dt_iop_colorequal_data_t *const d = piece->data;
   const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
+  const dt_hash_t previous = piece->analysis_hash;
   dt_gamut_resolve(&piece->analysis_hash, profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+  if(previous != piece->analysis_hash) d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
   dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }
@@ -625,6 +618,11 @@ void commit_params(dt_iop_module_t *self,
   _periodic_RBF_interpolate(bright_values,
                             M_PI_F,
                             d->LUT_brightness, d->hue_shift, TRUE);
+  d->hue = dt_iop_bind_table(piece, d->LUT_hue, LUT_ELEM);
+  d->saturation = dt_iop_bind_table(piece, d->LUT_saturation, LUT_ELEM);
+  d->brightness = dt_iop_bind_table(piece, d->LUT_brightness, LUT_ELEM);
+  d->gamut = dt_iop_bind_table(piece, d->gamut_LUT, LUT_ELEM);
+  d->weights = dt_iop_bind_table(piece, d->satweights, 2 * SATSIZE + 1);
 }
 
 
