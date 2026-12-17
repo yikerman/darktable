@@ -85,7 +85,7 @@ public:
     static_assert(n % 2 == 0, "the final pass must return the result to table storage");
     for(int axis = 0; axis < n; ++axis)
     {
-      DT_OMP_FOR(shared(adjacent))
+      DT_OMP_FOR(shared(adjacent, table))
       for(int v = 0; v < count; ++v)
       {
         const auto &key = table.getKeys()[v];
