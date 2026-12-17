@@ -78,16 +78,16 @@ public:
   void generate()
   {
     Var x, y, c;
-    const Target target = this->get_target();
-    Expr lightness = curve.map(target, input, input(x, y, 0));
+    const Target device_target = this->get_target();
+    Expr lightness = curve.map(device_target, input, input(x, y, 0));
     if constexpr(std::is_same_v<Detail, dt::Bilateral>)
     {
       Func guide;
       guide(x, y) = input(x, y, 0);
-      lightness = max(0.f, lightness + grid.detail(target, input, guide, x, y));
+      lightness = max(0.f, lightness + grid.detail(device_target, input, guide, x, y));
     }
     output(x, y, c) = select(c == 0, lightness, input(x, y, c));
-    dt::schedule_rgba(target, input, output, x, y, c);
+    dt::schedule_rgba(device_target, input, output, x, y, c);
   }
 };
 

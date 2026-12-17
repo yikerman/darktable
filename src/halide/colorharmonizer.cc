@@ -56,16 +56,16 @@ public:
     map(x, y, c) = select(c == 0, shift, sat) / total;
     if constexpr(Smooth)
     {
-      const Target target = this->get_target();
+      const Target device_target = this->get_target();
       map.compute_root().bound(c, 0, 2).reorder(c, x, y).unroll(c);
-      if(target.has_gpu_feature())
+      if(device_target.has_gpu_feature())
       {
         Var xi, yi;
         map.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
       }
       else
-        map.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
-      return gaussian.blur(target, input, map, 2);
+        map.vectorize(x, device_target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+      return gaussian.blur(device_target, input, map, 2);
     }
     return map;
   }
@@ -87,8 +87,8 @@ public:
 
     // keep the relative excess for colors already outside the working gamut
     const Expr current = dt::ucs_chroma(jch[0] * white, max(dt::lookup_gamut(gamut, jch[2]), FLT_MIN), white);
-    const Expr target = dt::ucs_chroma(jch[0] * white, max(dt::lookup_gamut(gamut, angle), FLT_MIN), white);
-    const Expr limit = target * max(1.f, jch[1] / max(current, FLT_MIN));
+    const Expr shifted_limit = dt::ucs_chroma(jch[0] * white, max(dt::lookup_gamut(gamut, angle), FLT_MIN), white);
+    const Expr limit = shifted_limit * max(1.f, jch[1] / max(current, FLT_MIN));
     const dt::RGB xyz = dt::ucs_to_xyz({ jch[0], min(chroma, limit), angle }, white);
     const dt::RGB result = dt::transform(from_xyz, xyz);
     output(x, y, c) = mux(c, { result[0], result[1], result[2], input(x, y, 3) });
