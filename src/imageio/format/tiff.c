@@ -79,8 +79,6 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
 
   void *rowdata = NULL;
 
-  gboolean free_mask = FALSE;
-  float *raster_mask = NULL;
 #ifdef _WIN32
   wchar_t *wfilename = g_utf8_to_utf16(filename, -1, NULL, NULL, NULL);
 #endif
@@ -95,13 +93,7 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
     if(!profile || !cmsSaveProfileToMem(out_profile, profile, &profile_len)) goto exit;
   }
 
-  uint16_t n_pages = 1;
-  // only when masks are to be stored we check for extra pages!
-  if(export_masks && pipe)
-  {
-    for(GList *iter = pipe->nodes; iter; iter = g_list_next(iter))
-      n_pages += g_hash_table_size(((dt_dev_pixelpipe_iop_t *)iter->data)->raster_masks);
-  }
+  const uint16_t n_pages = 1 + (export_masks && pipe ? g_slist_length(pipe->layers) : 0);
 
   // Create little endian tiff image
 #ifdef _WIN32
@@ -371,203 +363,161 @@ int write_image(dt_imageio_module_data_t *d_tmp, const char *filename, const voi
       goto exit;
     }
 
-    // add masks
-    float missing_raster_mask[8 * 8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                         0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
-                                         0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0,
-                                         0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0,
-                                         0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-                                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                                         0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0,
-                                         0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-    static const size_t missing_raster_mask_w = 8, missing_raster_mask_h = 8;
     uint16_t page = 1;
-    for(GList *iter = pipe->nodes; iter; iter = g_list_next(iter))
+    const size_t w = d->global.width, h = d->global.height;
+    for(const GSList *iter = pipe->layers; iter; iter = iter->next)
     {
-      dt_dev_pixelpipe_iop_t *piece = iter->data;
+      const dt_dev_layer_t *const layer = iter->data;
+      const float *const raster_mask = layer->pixels;
+      TIFFSetField(tif, TIFFTAG_SUBFILETYPE, FILETYPE_PAGE);
+      TIFFSetField(tif, TIFFTAG_PAGENUMBER, page, n_pages);
+      TIFFSetField(tif, TIFFTAG_PAGENAME, layer->name);
 
-      GHashTableIter rm_iter;
-      gpointer key, value;
-
-      g_hash_table_iter_init(&rm_iter, piece->raster_masks);
-      while(g_hash_table_iter_next(&rm_iter, &key, &value))
+      if(d->compress == 1)
       {
-        if(free_mask) dt_free_align(raster_mask);
-        raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
-
-
-        size_t w = d->global.width, h = d->global.height;
-        if(!raster_mask)
-        {
-          // this should never happen
-          w = missing_raster_mask_w;
-          h = missing_raster_mask_h;
-          raster_mask = missing_raster_mask;
-          free_mask = FALSE;
-        }
-
-        TIFFSetField(tif, TIFFTAG_SUBFILETYPE, FILETYPE_PAGE);
-        TIFFSetField(tif, TIFFTAG_PAGENUMBER, page, n_pages);
-
-        const char *pagename = g_hash_table_lookup(piece->module->raster_mask_names, key);
-        if(pagename)
-          TIFFSetField(tif, TIFFTAG_PAGENAME, pagename);
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+        TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_NONE);
+        TIFFSetField(tif, TIFFTAG_ZIPQUALITY, (uint16_t)d->compresslevel);
+      }
+      else if(d->compress == 2)
+      {
+        TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+        if(d->bpp == 32 || (d->bpp == 16 && d->pixelformat))
+          TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
         else
-          TIFFSetField(tif, TIFFTAG_PAGENAME, piece->module->name());
+          TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+        TIFFSetField(tif, TIFFTAG_ZIPQUALITY, (uint16_t)d->compresslevel);
+      }
 
-        if(d->compress == 1)
-        {
-          TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
-          TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_NONE);
-          TIFFSetField(tif, TIFFTAG_ZIPQUALITY, (uint16_t)d->compresslevel);
-        }
-        else if(d->compress == 2)
-        {
-          TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
-          if(d->bpp == 32 || (d->bpp == 16 && d->pixelformat))
-            TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
-          else
-            TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
-          TIFFSetField(tif, TIFFTAG_ZIPQUALITY, (uint16_t)d->compresslevel);
-        }
+      TIFFSetField(tif, TIFFTAG_XRESOLUTION, (float)resolution);
+      TIFFSetField(tif, TIFFTAG_YRESOLUTION, (float)resolution);
+      TIFFSetField(tif, TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
 
-        TIFFSetField(tif, TIFFTAG_XRESOLUTION, (float)resolution);
-        TIFFSetField(tif, TIFFTAG_YRESOLUTION, (float)resolution);
-        TIFFSetField(tif, TIFFTAG_RESOLUTIONUNIT, RESUNIT_INCH);
-
-        TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w);
-        TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h);
-        TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-        TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+      TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w);
+      TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h);
+      TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+      TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
 
 #ifdef MASKS_USE_SAME_FORMAT
-        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, layers);
-        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)d->bpp);
-        TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT,
-                     d->bpp == 32 || (d->bpp == 16 && d->pixelformat) ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
-        if(layers == 3)
-          TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-        else
-          TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
-        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
-
-        if(w != d->global.width)
-        {
-          free(rowdata);
-          const size_t _rowsize = (w * layers) * d->bpp / 8;
-          rowdata = malloc(_rowsize);
-        }
-
-        if(d->bpp == 32)
-        {
-          for(int y = 0; y < h; y++)
-          {
-            const float *in = raster_mask + (size_t)y * w;
-            float *out = (float *)rowdata;
-
-            for(int x = 0; x < w; x++, out += layers)
-            {
-              for(int c = 0; c < layers; c++)
-                out[c] = in[x];
-            }
-
-            if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
-            {
-              rc = 1;
-              goto exit;
-            }
-          }
-        }
-#ifdef HAVE_IMATH
-        else if(d->bpp == 16 && d->pixelformat)
-        {
-          for(int y = 0; y < h; y++)
-          {
-            const float *in = raster_mask + (size_t)y * w;
-            uint16_t *out = (uint16_t *)rowdata;
-
-            for(int x = 0; x < w; x++, out += layers)
-            {
-              for(int c = 0; c < layers; c++)
-                out[c] = imath_float_to_half(in[x]);
-            }
-
-            if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
-            {
-              rc = 1;
-              goto exit;
-            }
-          }
-        }
-#endif
-        else if(d->bpp == 16 && !d->pixelformat)
-        {
-          for(int y = 0; y < h; y++)
-          {
-            const float *in = raster_mask + (size_t)y * w;
-            uint16_t *out = (uint16_t *)rowdata;
-
-            for(int x = 0; x < w; x++, out += layers)
-            {
-              for(int c = 0; c < layers; c++)
-                out[c] = (uint16_t)roundf(CLIP(in[x]) * 65535.0f);
-            }
-
-            if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
-            {
-              rc = 1;
-              goto exit;
-            }
-          }
-        }
-        else // 8 bpp
-        {
-          for(int y = 0; y < h; y++)
-          {
-            const float *in = raster_mask + (size_t)y * w;
-            uint8_t *out = (uint8_t *)rowdata;
-
-            for(int x = 0; x < w; x++, out += layers)
-            {
-              for(int c = 0; c < layers; c++)
-                out[c] = (uint8_t)roundf(CLIP(in[x]) * 255.0f);
-            }
-
-            if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
-            {
-              rc = 1;
-              goto exit;
-            }
-          }
-        }
-#else // MASKS_USE_SAME_FORMAT
-        TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
-        TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32);
-        TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
-        if(d->compress == 2) // override predictor set above assuming MASKS_USE_SAME_FORMAT
-            TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
+      TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, layers);
+      TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, (uint16_t)d->bpp);
+      TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT,
+                   d->bpp == 32 || (d->bpp == 16 && d->pixelformat) ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
+      if(layers == 3)
+        TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+      else
         TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
-        TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
+      TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
 
+      if(d->bpp == 32)
+      {
         for(int y = 0; y < h; y++)
         {
           const float *in = raster_mask + (size_t)y * w;
-          if(TIFFWriteScanline(tif, (void *)in, y, 0) == -1)
+          float *out = (float *)rowdata;
+
+          for(int x = 0; x < w; x++, out += layers)
+          {
+            for(int c = 0; c < layers; c++)
+              out[c] = in[x];
+          }
+
+          if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
           {
             rc = 1;
             goto exit;
           }
         }
+      }
+#ifdef HAVE_IMATH
+      else if(d->bpp == 16 && d->pixelformat)
+      {
+        for(int y = 0; y < h; y++)
+        {
+          const float *in = raster_mask + (size_t)y * w;
+          uint16_t *out = (uint16_t *)rowdata;
+
+          for(int x = 0; x < w; x++, out += layers)
+          {
+            for(int c = 0; c < layers; c++)
+              out[c] = imath_float_to_half(in[x]);
+          }
+
+          if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
+          {
+            rc = 1;
+            goto exit;
+          }
+        }
+      }
+#endif
+      else if(d->bpp == 16 && !d->pixelformat)
+      {
+        for(int y = 0; y < h; y++)
+        {
+          const float *in = raster_mask + (size_t)y * w;
+          uint16_t *out = (uint16_t *)rowdata;
+
+          for(int x = 0; x < w; x++, out += layers)
+          {
+            for(int c = 0; c < layers; c++)
+              out[c] = (uint16_t)roundf(CLIP(in[x]) * 65535.0f);
+          }
+
+          if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
+          {
+            rc = 1;
+            goto exit;
+          }
+        }
+      }
+      else // 8 bpp
+      {
+        for(int y = 0; y < h; y++)
+        {
+          const float *in = raster_mask + (size_t)y * w;
+          uint8_t *out = (uint8_t *)rowdata;
+
+          for(int x = 0; x < w; x++, out += layers)
+          {
+            for(int c = 0; c < layers; c++)
+              out[c] = (uint8_t)roundf(CLIP(in[x]) * 255.0f);
+          }
+
+          if(TIFFWriteScanline(tif, rowdata, y, 0) == -1)
+          {
+            rc = 1;
+            goto exit;
+          }
+        }
+      }
+#else // MASKS_USE_SAME_FORMAT
+      TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+      TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 32);
+      TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_IEEEFP);
+      if(d->compress == 2) // override predictor set above assuming MASKS_USE_SAME_FORMAT
+          TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_FLOATINGPOINT);
+      TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
+      TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, 0));
+
+      for(int y = 0; y < h; y++)
+      {
+        const float *in = raster_mask + (size_t)y * w;
+        if(TIFFWriteScanline(tif, (void *)in, y, 0) == -1)
+        {
+          rc = 1;
+          goto exit;
+        }
+      }
 #endif // MASKS_USE_SAME_FORMAT
 
-        page++;
+      page++;
 
-        if(page < n_pages)
-        {
-          TIFFWriteDirectory(tif);
-        }
-      } // for all raster masks
-    } // for all pipe nodes
+      if(page < n_pages)
+      {
+        TIFFWriteDirectory(tif);
+      }
+    }
 
     // success
     rc = 0;
@@ -586,8 +536,6 @@ exit:
 #ifdef _WIN32
   g_free(wfilename);
 #endif
-  if(free_mask)
-    dt_free_align(raster_mask);
 
   return rc;
 }

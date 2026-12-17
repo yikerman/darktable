@@ -312,75 +312,51 @@ icc_end:
   // add masks as additional channels
   // NB: GIMP does not support multi-part EXR files as layers yet
   //     (https://gitlab.gnome.org/GNOME/gimp/-/issues/4379)
-  std::forward_list<std::pair<gboolean, void *> > mask_bufs;
+  std::forward_list<void *> mask_bufs;
   if(export_masks && pipe)
   {
-    for(GList *iter = pipe->nodes; iter; iter = g_list_next(iter))
+    for(const GSList *iter = pipe->layers; iter; iter = iter->next)
     {
-      dt_dev_pixelpipe_iop_t *piece = (dt_dev_pixelpipe_iop_t *)iter->data;
+      const auto *const layer = static_cast<const dt_dev_layer_t *>(iter->data);
+      const std::string layername = std::string(layer->name) + ".Y";
+      header.channels().insert(layername, Imf::Channel(pixel_type, 1, 1, true));
+      float *const raster_mask = layer->pixels;
 
-      GHashTableIter rm_iter;
-      gpointer key, value;
-
-      g_hash_table_iter_init(&rm_iter, piece->raster_masks);
-      while(g_hash_table_iter_next(&rm_iter, &key, &value))
+      if(pixel_type == Imf::PixelType::FLOAT)
       {
-        const char *pagename = (char *)g_hash_table_lookup(piece->module->raster_mask_names, key);
-        std::string layername;
-        if(pagename)
-          layername = std::string(pagename);
-        else
-          layername = std::string(piece->module->name());
-        layername += ".Y";
+        stride = sizeof(float);
 
-        header.channels().insert(layername, Imf::Channel(pixel_type, 1, 1, true));
-
-        gboolean free_mask;
-        float *raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
-
-        if(!raster_mask)
+        data.insert(layername, Imf::Slice(pixel_type, (char *)raster_mask, stride, stride * exr->global.width));
+      }
+      else
+      {
+        const size_t width = exr->global.width;
+        const size_t height = exr->global.height;
+        stride = sizeof(unsigned short);
+        void *out_mask = dt_alloc_aligned(stride * width * height);
+        if(out_mask == NULL)
+        {
+          dt_print(DT_DEBUG_ALWAYS, "[exr export] error allocating mask conversion buffer");
           return 1;
-
-        if(pixel_type == Imf::PixelType::FLOAT)
-        {
-          stride = sizeof(float);
-
-          data.insert(layername, Imf::Slice(pixel_type, (char *)raster_mask, stride, stride * exr->global.width));
-
-          mask_bufs.emplace_front(free_mask, raster_mask);
         }
-        else
+
+        DT_OMP_FOR(collapse(2))
+        for(size_t y = 0; y < height; y++)
         {
-          const size_t width = exr->global.width;
-          const size_t height = exr->global.height;
-          stride = sizeof(unsigned short);
-          void *out_mask = dt_alloc_aligned(stride * width * height);
-          if(out_mask == NULL)
+          for(size_t x = 0; x < width; x++)
           {
-            dt_print(DT_DEBUG_ALWAYS, "[exr export] error allocating mask conversion buffer");
-            return 1;
+            const float *in_pixel = (const float *)raster_mask + ((y * width) + x);
+            unsigned short *out_pixel = (unsigned short *)out_mask + ((y * width) + x);
+
+            out_pixel[0] = half(in_pixel[0]).bits();
           }
-
-          DT_OMP_FOR(collapse(2))
-          for(size_t y = 0; y < height; y++)
-          {
-            for(size_t x = 0; x < width; x++)
-            {
-              const float *in_pixel = (const float *)raster_mask + ((y * width) + x);
-              unsigned short *out_pixel = (unsigned short *)out_mask + ((y * width) + x);
-
-              out_pixel[0] = half(in_pixel[0]).bits();
-            }
-          }
-
-          data.insert(layername, Imf::Slice(pixel_type, (char *)out_mask, stride, stride * exr->global.width));
-
-          mask_bufs.emplace_front(TRUE, out_mask);
-
-          if(free_mask) dt_free_align(raster_mask);
         }
-      } // for all raster masks
-    } // for all pipe nodes
+
+        data.insert(layername, Imf::Slice(pixel_type, (char *)out_mask, stride, stride * exr->global.width));
+
+        mask_bufs.emplace_front(out_mask);
+      }
+    }
   }
 
   // write out to file
@@ -391,10 +367,7 @@ icc_end:
 
   // clean up
   dt_free_align(out_image);
-  for(auto &mb : mask_bufs)
-  {
-    if(mb.first) dt_free_align(mb.second);
-  }
+  for(void *mask : mask_bufs) dt_free_align(mask);
 
   return 0;
 }

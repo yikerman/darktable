@@ -243,6 +243,12 @@ typedef struct dt_dev_detail_mask_t
   size_t size;
 } dt_dev_detail_mask_t;
 
+typedef struct dt_dev_layer_t
+{
+  char *name;
+  float *pixels; // one channel on the final image grid
+} dt_dev_layer_t;
+
 /**
  * this encapsulates the pixelpipe.
  * a develop module will need several of these:
@@ -364,6 +370,7 @@ typedef struct dt_dev_pixelpipe_t
   GList *forms; // owned by this pipe until the next synchronization
   // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
   gboolean store_all_raster_masks;
+  GSList *layers; // accepted dt_dev_layer_t values for the encoder
 
   // bytes held by raster producers and independent drawn groups
   size_t mask_cache_size;
@@ -586,9 +593,8 @@ gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
 // the caller owns one reference on the consumer's grid
 dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                            dt_dev_pixelpipe_iop_t *target);
-// export layers can outlive subsequent lookups
-float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
-                                 gboolean *free_mask);
+// request host samples inside an attempt, including a CPU operation on a device pipe
+void *dt_dev_pixelpipe_host(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *buffer);
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 

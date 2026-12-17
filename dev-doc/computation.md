@@ -147,9 +147,12 @@ Classic and flexi blends take a reference to a plane and transform it
 through the active chain on the consuming target. Each transform
 releases the preceding temporary. Moving a crop can leave the form
 and destination rectangle unchanged while moving the shape in that
-rectangle. A host reader such as a hover preview or a layer encoder
-requests samples explicitly. The encoder borrows a producer's plane
-and takes ownership of a transformed channel.
+rectangle. A hover preview requests host samples explicitly.
+
+A layered export transforms each requested mask to the delivery grid
+and makes its pixels readable before accepting the image. If a device
+transfer fails, the same retry covers the image and all its layers.
+Encoders receive names and complete channels in `pipe->layers`.
 
 A missing plane forces execution from its producer. The prefix stays
 reusable. If the producer returns pixels without a requested plane, the

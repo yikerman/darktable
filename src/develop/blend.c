@@ -261,7 +261,7 @@ static int _refine_detail(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **pl
   const dt_dev_detail_mask_t *const scharr = &piece->pipe->scharr;
   const dt_halide_backend_t *const backend = piece->blend_images ? piece->blend_images->backend
                                                                 : dt_halide_backend(NULL);
-  if(!dt_halide_on_device(backend) && !dt_halide_host(scharr->data)) return halide_error_code_generic_error;
+  if(!dt_halide_on_device(backend) && !dt_dev_pixelpipe_host(piece->pipe, scharr->data)) return halide_error_code_generic_error;
   dt_halide_buffer_t *const lum = dt_halide_alloc_channels(backend, &scharr->roi, 1);
   if(!lum) return halide_error_code_out_of_memory;
   int err = backend->detail_mask(&scharr->data->buffer, threshold, detail, &lum->buffer);

@@ -298,6 +298,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->forms = NULL;
   pipe->edit = NULL;
   pipe->store_all_raster_masks = FALSE;
+  pipe->layers = NULL;
   pipe->work_profile_info = NULL;
   pipe->input_profile_info = NULL;
   pipe->output_profile_info = NULL;
@@ -441,6 +442,14 @@ void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe,
 static void _release_measurements(struct dt_dev_measurements_t *request);
 static void _discard_observations(struct dt_dev_observations_t *obs);
 
+static void _free_layer(gpointer data)
+{
+  dt_dev_layer_t *const layer = data;
+  g_free(layer->name);
+  dt_free_align(layer->pixels);
+  g_free(layer);
+}
+
 void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_cleanup_nodes(pipe);
@@ -448,6 +457,7 @@ void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
   // so now it's safe to clean up cache:
   dt_dev_pixelpipe_cache_cleanup(pipe);
 
+  g_slist_free_full(pipe->layers, _free_layer);
   _release_measurements(pipe->measurements);
   _discard_observations(pipe->observations);
   dt_frame_unref(pipe->frame);
@@ -749,10 +759,10 @@ static gboolean _on_device(const dt_pipe_pixels_t *image)
   return image->pixels->buffer.device != 0;
 }
 
-static void *_host_pixels(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *image)
+void *dt_dev_pixelpipe_host(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *buffer)
 {
-  void *const pixels = dt_halide_host(image->pixels);
-  if(!pixels && _on_device(image)) pipe->device_error = TRUE;
+  void *const pixels = dt_halide_host(buffer);
+  if(!pixels && buffer->buffer.device) pipe->device_error = TRUE;
   return pixels;
 }
 
@@ -1192,20 +1202,20 @@ static gboolean _pick_module(dt_dev_observations_t *obs, const dt_dev_pixelpipe_
   return obs->picked;
 }
 
-// the presenter and preview measurements share the final readback until
-// publication, with separate storage only for mask display and native inks
-typedef struct dt_preview_readout_t
+// the image, layers and observations are accepted or discarded together
+typedef struct dt_pipe_outputs_t
 {
+  GSList *layers;
   dt_dev_observations_t *observations;
   const dt_dev_pixelpipe_iop_t *piece;
   dt_iop_roi_t roi;
   const float *pixels;
   float *scratch;
   float *inks;
-} dt_preview_readout_t;
+} dt_pipe_outputs_t;
 
 static void _measure_preview(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
-                             const dt_iop_buffer_dsc_t *dsc, const dt_preview_readout_t *readout)
+                             const dt_iop_buffer_dsc_t *dsc, const dt_pipe_outputs_t *readout)
 {
   dt_dev_observations_t *const obs = readout->observations;
   const dt_dev_measurements_t *const request = obs->request;
@@ -1678,7 +1688,7 @@ static gboolean _convert(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
   }
   else
   {
-    const float *const input = _host_pixels(pipe, image);
+    const float *const input = dt_dev_pixelpipe_host(pipe, image->pixels);
     if(!input)
     {
       dt_halide_free(converted);
@@ -1748,8 +1758,8 @@ static dt_dev_pixelpipe_iop_t *_first_required(dt_dev_pixelpipe_t *pipe, dt_dev_
   return first;
 }
 
-// GTK has its own copy of the histograms by now. Export layers and
-// preview hover still need their source planes after publication
+// the output layers and histograms have their own lifetime. Preview
+// hover still needs the original raster planes after publication
 static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
 {
   const size_t limit = _cache_limit(pipe);
@@ -1778,8 +1788,7 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
     if(discard || missing_input) p->analysis_hash = DT_INVALID_HASH;
     _discard_drawn(p);
     if(_missing_raster(p)) missing_input = TRUE;
-    if(discard || (!dt_pipe_is_preview(pipe) && !pipe->store_all_raster_masks))
-      _discard_rasters(p);
+    if(discard || !dt_pipe_is_preview(pipe)) _discard_rasters(p);
   }
 }
 
@@ -1989,7 +1998,7 @@ static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece,
     if(_on_device(output) && (!_blend_on_target(piece->pipe, input, blend)
                                 || !_blend_on_target(piece->pipe, output, blend)))
     {
-      if(!_host_pixels(piece->pipe, input) || !_readback(piece->pipe, piece, out, output)) return FALSE;
+      if(!dt_dev_pixelpipe_host(piece->pipe, input->pixels) || !_readback(piece->pipe, piece, out, output)) return FALSE;
     }
     const gboolean gpu = _on_device(output);
     if(!_convert(piece, input, in, blend, gpu, FALSE) || !_convert(piece, output, out, blend, gpu, TRUE))
@@ -2077,7 +2086,7 @@ static gboolean _observe_pixels(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
 
   const dt_iop_roi_t *const roi = output ? &piece->processed_roi_out : &piece->processed_roi_in;
   assert(image->format.datatype == TYPE_FLOAT);
-  float *const pixels = _host_pixels(piece->pipe, image);
+  float *const pixels = dt_dev_pixelpipe_host(piece->pipe, image->pixels);
   if(!pixels) return FALSE;
 
   GBytes *const answer = measure ? query->measure(piece, pixels, query->params, query->request) : NULL;
@@ -2154,7 +2163,7 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
   }
   else
   {
-    if(!_host_pixels(pipe, input)) return FALSE;
+    if(!dt_dev_pixelpipe_host(pipe, input->pixels)) return FALSE;
     if(!_reserve_host(pipe, piece, &piece->processed_roi_out, output)) return FALSE;
   }
 
@@ -2185,7 +2194,7 @@ static void _report_range(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
       && (image->format.datatype == TYPE_FLOAT)
       && (bpp == sizeof(float) || bpp == 4*sizeof(float)))
   {
-    float *const analyse = _host_pixels(pipe, image);
+    float *const analyse = dt_dev_pixelpipe_host(pipe, image->pixels);
     const int ch = image->format.channels;
     if(!analyse)
       dt_print_pipe(DT_DEBUG_ALWAYS, "invalid NaN analysis", pipe, module, &roi_in, roi_out);
@@ -2238,7 +2247,7 @@ static void _report_range(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
 
 // proof the frame's private copy. The cached delivery stays available to
 // another observation, including one requesting native CMYK samples
-static gboolean _proof_output(dt_dev_pixelpipe_t *pipe, float *pixels, dt_preview_readout_t *readout)
+static gboolean _proof_output(dt_dev_pixelpipe_t *pipe, float *pixels, dt_pipe_outputs_t *readout)
 {
   const dt_dev_observations_t *const obs = readout->observations;
   const dt_color_device_t *const device = &pipe->resolved_proof.device;
@@ -2264,7 +2273,7 @@ static gboolean _proof_output(dt_dev_pixelpipe_t *pipe, float *pixels, dt_previe
 }
 
 static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
-                              dt_preview_readout_t *readout)
+                              dt_pipe_outputs_t *readout)
 {
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
   const dt_iop_module_t *const module = piece->module;
@@ -2336,9 +2345,11 @@ void dt_dev_pixelpipe_disable_before(dt_dev_pixelpipe_t *pipe, const char *op)
   }
 }
 
+static gboolean _prepare_layers(dt_dev_pixelpipe_iop_t *last, GSList **layers);
+
 static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
                          dt_dev_pixelpipe_iop_t *last, const dt_iop_roi_t *roi,
-                         dt_preview_readout_t *readout, dt_pipe_pixels_t *image)
+                         dt_pipe_outputs_t *readout, dt_pipe_pixels_t *image)
 {
   if(!dt_pipe_processing(pipe) || _dev_pixelpipe_early_exit(dev, pipe)) return FALSE;
 
@@ -2362,7 +2373,8 @@ static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
     readout->piece = last;
     readout->roi = last->processed_roi_in;
   }
-  return _readback(pipe, last, roi, image);
+  return _readback(pipe, last, roi, image)
+    && (!pipe->store_all_raster_masks || _prepare_layers(last, &readout->layers));
 }
 
 // what the pipe's output values mean, from the nodes this run processes.
@@ -2415,7 +2427,7 @@ static dt_frame_t *_make_frame(dt_dev_pixelpipe_t *pipe,
                                const float *buf,
                                const dt_iop_roi_t *roi,
                                const dt_dev_zoom_pos_t pts,
-                               dt_preview_readout_t *readout)
+                               dt_pipe_outputs_t *readout)
 {
   dt_frame_geometry_t geometry = { .width = roi->width, .height = roi->height, .scale = roi->scale };
   for(int i = 0; i < 6; i++) geometry.zoom_pos[i] = pts[i] * pipe->iscale;
@@ -2463,7 +2475,7 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
                                 const dt_dev_zoom_pos_t pts,
                                 const dt_hash_t hash,
                                 const dt_pipe_pixels_t *image,
-                                dt_preview_readout_t *readout)
+                                dt_pipe_outputs_t *readout)
 {
   const gboolean screen = dt_pipe_is_screen(pipe);
   dt_frame_t *frame = NULL;
@@ -2501,6 +2513,9 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
     && (!screen || (!(pipe->changed & ~DT_DEV_PIPE_ZOOMED) && dt_pipe_accept(pipe)));
   if(accepted)
   {
+    GSList *const previous = pipe->layers;
+    pipe->layers = readout->layers;
+    readout->layers = previous;
     pipe->backbuf_hash = hash;
     pipe->backbuf_dsc = image->format;
     pipe->backbuf_width = roi->width;
@@ -2534,7 +2549,7 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   pipe->device_error = FALSE;
 
   dt_pipe_pixels_t image = { 0 };
-  dt_preview_readout_t readout = { .observations = _begin_observations(measurements) };
+  dt_pipe_outputs_t readout = { .observations = _begin_observations(measurements) };
   const gboolean success = _execute(pipe, dev, last, roi, &readout, &image);
 
   const dt_hash_t key = last ? last->plan.output : pipe->source_key;
@@ -2544,6 +2559,7 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   _finish_auxiliary(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
   _discard_observations(readout.observations);
+  g_slist_free_full(readout.layers, _free_layer);
   dt_free_align(readout.inks);
   dt_free_align(readout.scratch);
   return complete;
@@ -2726,7 +2742,7 @@ static dt_halide_buffer_t *_transform_mask(dt_dev_pixelpipe_iop_t *first,
   const dt_halide_backend_t *const backend = last->blend_images ? last->blend_images->backend
                                                                : last->pipe->halide;
   dt_halide_buffer_t *mask = dt_halide_ref(source);
-  if(!dt_halide_on_device(backend) && !dt_halide_host(mask)) goto error;
+  if(!dt_halide_on_device(backend) && !dt_dev_pixelpipe_host(last->pipe, mask)) goto error;
   for(dt_dev_pixelpipe_iop_t *p = first; p != last->plan.next; p = p->plan.next)
   {
     const dt_iop_roi_t *const roi = &p->processed_roi_out;
@@ -2748,6 +2764,7 @@ static dt_halide_buffer_t *_transform_mask(dt_dev_pixelpipe_iop_t *first,
   return mask;
 
 error:
+  if(dt_halide_on_device(backend)) last->pipe->device_error = TRUE;
   last->process_failed = TRUE;
   dt_halide_free(mask);
   return NULL;
@@ -2761,24 +2778,35 @@ dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source,
   return mask ? _transform_mask(source->plan.next, target, mask) : NULL;
 }
 
-float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
-                                 gboolean *free_mask)
+// finish device work before handing the image to a file writer. A layer
+// transform or readback failure can still retry the complete plan on CPU
+static gboolean _prepare_layers(dt_dev_pixelpipe_iop_t *last, GSList **layers)
 {
-  *free_mask = FALSE;
-  dt_dev_pixelpipe_iop_t *last = g_list_last(source->pipe->nodes)->data;
-  if(!last->plan.active) last = last->plan.previous;
-  dt_halide_buffer_t *const mask = dt_dev_get_raster_mask(source, id, last);
-  if(!mask) return NULL;
-
-  // the encoder borrows a producer's plane but owns a transformed channel
-  float *const pixels = dt_halide_host(mask);
-  if(pixels && mask != g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id)))
+  for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
   {
-    mask->storage = NULL;
-    *free_mask = TRUE;
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, p->raster_masks);
+    while(g_hash_table_iter_next(&iter, &key, &value))
+    {
+      if(!dt_pipe_processing(p->pipe)) return FALSE;
+      dt_halide_buffer_t *const mask = _transform_mask(p->plan.next, last, value);
+      if(!mask) return FALSE;
+      if(!dt_dev_pixelpipe_host(p->pipe, mask))
+      {
+        dt_halide_free(mask);
+        return FALSE;
+      }
+      const char *const name = g_hash_table_lookup(p->module->raster_mask_names, key);
+      dt_dev_layer_t *const layer = g_new(dt_dev_layer_t, 1);
+      layer->name = g_strdup(name ? name : p->module->name());
+      layer->pixels = g_steal_pointer(&mask->storage);
+      dt_halide_free(mask);
+      *layers = g_slist_prepend(*layers, layer);
+    }
+    _discard_rasters(p);
   }
-  dt_halide_free(mask);
-  return pixels;
+  return TRUE;
 }
 
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe)

@@ -553,9 +553,11 @@ static void _export(void **state)
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .5f, 1.f, 0, NO_MASKID);
   assert_null(_process(pipe));
-  gboolean own_a, own_b;
-  float *const a = dt_dev_export_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, &own_a);
-  float *const b = dt_dev_export_raster_mask(pipe->nodes->next->data, BLEND_RASTER_ID, &own_b);
+  assert_true(g_slist_length(pipe->layers) >= 2);
+  const dt_dev_layer_t *const first = pipe->layers->data;
+  const dt_dev_layer_t *const second_layer = pipe->layers->next->data;
+  const float *const a = first->pixels;
+  const float *const b = second_layer->pixels;
   assert_non_null(a);
   assert_non_null(b);
   for(int k = 0; k < 64; k++)
@@ -563,8 +565,40 @@ static void _export(void **state)
     assert_float_equal(a[k], .75f, 1e-6f);
     assert_float_equal(b[k], .5f, 1e-6f);
   }
-  if(own_a) dt_free_align(a);
-  if(own_b) dt_free_align(b);
+}
+
+static int layer_calls;
+
+static int _fail_second_layer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  if(dt_halide_on_device(call->backend) && ++layer_calls == 2)
+    return halide_error_code_device_run_failed;
+  return piece->module->process_halide(piece, call);
+}
+
+static void _layer_retry(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  pipe->store_all_raster_masks = TRUE;
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+  // without a blend consumer, only the encoder needs the two transformed layers
+  dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, sink);
+  dt_dev_pixelpipe_iop_t *const mapping = dt_dev_distort_get_iop_pipe(&dev, pipe, crop);
+  mapping->process_mask = _fail_second_layer;
+  layer_calls = 0;
+  assert_null(_process(pipe));
+  mapping->process_mask = crop->process_halide;
+  assert_int_equal(layer_calls, dt_halide_on_device(darktable.compute_backend) ? 2 : 0);
+  assert_false(dt_halide_on_device(pipe->halide));
+  assert_int_equal(g_slist_length(pipe->layers), 2);
+  const dt_dev_layer_t *const a = pipe->layers->data;
+  const dt_dev_layer_t *const b = pipe->layers->next->data;
+  for(int i = 0; i < 64; i++)
+  {
+    assert_float_equal(a->pixels[i], .75f, 1e-6f);
+    assert_float_equal(b->pixels[i], .5f, 1e-6f);
+  }
 }
 
 static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
@@ -576,12 +610,11 @@ static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const dt_dev_pixelpipe_iop_t *const last = g_list_last(pipe->nodes)->data;
   assert_int_equal(last->processed_roi_in.width, 8);
-  gboolean own;
-  float *const mask = dt_dev_export_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, &own);
+  assert_non_null(pipe->layers);
+  const float *const mask = ((dt_dev_layer_t *)pipe->layers->data)->pixels;
   assert_non_null(mask);
   for(int i = 0; i < 12; i++)
     assert_float_equal(mask[i], (i % 4 == 0 ? .25f : .75f), 1e-6f);
-  if(own) dt_free_align(mask);
 }
 
 static void _analysis_window(void **state)
@@ -678,6 +711,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_mask_view),
     cmocka_unit_test(_uncached),
     cmocka_unit_test(_export),
+    cmocka_unit_test(_layer_retry),
     cmocka_unit_test(_analysis_window),
     cmocka_unit_test(_detail_undo)
   };
