@@ -107,7 +107,7 @@ static void _white_balance(void **state)
   assert_non_null(wb);
   dt_dev_pixelpipe_t pipe = { .wb.coeffs = { 2.f, 0.5f, 4.f, 1.f } };
   dt_dev_pixelpipe_iop_t piece = {
-    .module = wb, .pipe = &pipe, .enabled = TRUE, .colors = 4,
+    .module = wb, .pipe = &pipe, .enabled = TRUE, .colors = 4, .process_halide = wb->process_halide,
     .dsc_in = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB,
                 .processed_maximum = { 4.f, 8.f, 1.f, 1.f } }
   };

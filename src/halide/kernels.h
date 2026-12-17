@@ -34,6 +34,16 @@ struct dt_halide_call_t
   struct halide_buffer_t *input, *output;
 };
 
+static inline void dt_halide_pack_xtrans(uint32_t words[3], const uint8_t pattern[6][6])
+{
+  for(int i = 0; i < 3; i++)
+  {
+    words[i] = 0;
+    for(int k = 0; k < 12; k++)
+      words[i] |= (uint32_t)pattern[2*i + k/6][k%6] << (2*k);
+  }
+}
+
 // scalar arguments keep small transposed matrices out of device allocations
 #define DT_HALIDE_MATRIX(m) (m)[0][0], (m)[0][1], (m)[0][2], (m)[1][0], (m)[1][1], (m)[1][2], \
                             (m)[2][0], (m)[2][1], (m)[2][2]

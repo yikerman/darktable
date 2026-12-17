@@ -14,20 +14,6 @@ namespace
 {
 using namespace Halide;
 
-struct Sensor
-{
-  GeneratorInput<uint32_t> filters{ "filters" };
-  GeneratorInput<uint32_t[3]> xtrans{ "xtrans" };
-
-  Expr color(Expr x, Expr y) const
-  {
-    // two rows of the 6x6 pattern fit into one scalar
-    const Expr word = mux((y % 6) / 2, { xtrans[0], xtrans[1], xtrans[2] });
-    const Expr shift = cast<uint32_t>(((y & 1) * 6 + x % 6) * 2);
-    return select(filters == 9, cast<int>((word >> shift) & 3), dt::bayer_color(x, y, filters));
-  }
-};
-
 template<typename Image>
 void _layout(Image &image, Expr channels)
 {
@@ -64,7 +50,7 @@ class Clip : public Generator<Clip>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Sensor sensor;
+  dt::Sensor sensor;
   Input<float[4]> clips{ "clips" };
   Input<int> visualize{ "visualize" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -90,7 +76,7 @@ class Raster : public Generator<Raster>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Sensor sensor;
+  dt::Sensor sensor;
   Input<float[4]> clips{ "clips" };
   Output<Buffer<float, 3>> output{ "output" };
 
@@ -135,7 +121,7 @@ public:
 struct Opposed
 {
   GeneratorInput<Buffer<float, 3>> input{ "input" };
-  Sensor sensor;
+  dt::Sensor sensor;
   GeneratorInput<float[3]> clips{ "clips" }, correction{ "correction" };
 
   template<bool linear>
@@ -318,7 +304,7 @@ class Lch : public Generator<Lch<xtrans>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
-  Sensor sensor;
+  dt::Sensor sensor;
   GeneratorInput<float> clip{ "clip" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
@@ -405,7 +391,7 @@ class Inpaint : public Generator<Inpaint>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Sensor sensor;
+  dt::Sensor sensor;
   Input<float[3]> clips{ "clips" };
   Output<Buffer<float, 3>> output{ "output" };
 

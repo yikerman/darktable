@@ -733,10 +733,7 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
     p->mode = DT_IOP_HIGHLIGHTS_OPPOSED;
   p->clip = d->params.clip * highlights_clip_magics[visualize ? d->params.mode : p->mode];
   if(!p->filters && p->mode != DT_IOP_HIGHLIGHTS_CLIP) p->mode = DT_IOP_HIGHLIGHTS_OPPOSED;
-  if(p->filters == 9)
-    for(int y = 0; y < 6; ++y)
-      for(int x = 0; x < 6; ++x)
-        p->xtrans[y/2] |= (uint32_t)input->xtrans[y][x] << (2 * (6 * (y & 1) + x));
+  if(p->filters == 9) dt_halide_pack_xtrans(p->xtrans, input->xtrans);
 
   dt_dev_wb_get_rgb_correction(wb, late, p->correction);
   for_three_channels(c)

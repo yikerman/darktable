@@ -17,6 +17,21 @@ inline Halide::Expr bayer_color(Halide::Expr x, Halide::Expr y, Halide::Expr fil
   const Halide::Expr shift = ((y & 7) * 2 + (x & 1)) * 2;
   return Halide::cast<int>((filters >> Halide::cast<uint32_t>(shift)) & 3);
 }
+
+struct Sensor
+{
+  Halide::GeneratorInput<uint32_t> filters{ "filters" };
+  Halide::GeneratorInput<uint32_t[3]> xtrans{ "xtrans" };
+
+  Halide::Expr color(Halide::Expr x, Halide::Expr y) const
+  {
+    using namespace Halide;
+    // two rows of the 6x6 pattern fit into one scalar
+    const Expr word = mux((y % 6) / 2, { xtrans[0], xtrans[1], xtrans[2] });
+    const Expr shift = cast<uint32_t>(((y & 1) * 6 + x % 6) * 2);
+    return select(filters == 9, cast<int>((word >> shift) & 3), dt::bayer_color(x, y, filters));
+  }
+};
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

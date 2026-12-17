@@ -88,6 +88,7 @@ dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_ana
                   highlights_opposed highlights_opposed_linear highlights_lch highlights_lch_xtrans highlights_inpaint)
 dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bilinear highlights_guide
                   highlights_heat highlights_remosaic)
+dt_halide_kernels(temperature.cc temperature)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
