@@ -1462,11 +1462,8 @@ void dt_masks_calculate_source_pos_value(const dt_masks_form_gui_t *gui,
                                          const int adding);
 
 /** detail mask support */
-float *dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format,
-                                 float *src,
-                                 const int width,
-                                 const int height,
-                                 const gboolean rawmode);
+int dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format, const dt_halide_call_t *call,
+                               gboolean rawmode);
 float *dt_masks_calc_detail_mask(float *gradient, const struct dt_iop_roi_t *roi,
                                  float threshold, gboolean detail);
 

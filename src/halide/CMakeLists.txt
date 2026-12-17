@@ -92,6 +92,7 @@ dt_halide_kernels(amaze.cc demosaic_amaze)
 dt_halide_kernels(lmmse.cc demosaic_lmmse)
 dt_halide_kernels(ppg.cc demosaic_ppg demosaic_passthrough)
 dt_halide_kernels(demosaic_green.cc demosaic_green_full demosaic_green_local)
+dt_halide_kernels(demosaic_post.cc demosaic_box demosaic_smooth demosaic_mix)
 dt_halide_kernels(nlmeans.cc nlmeans)
 dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet denoiseprofile_variance)
 dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_analyze highlights_analyze_linear

@@ -22,69 +22,42 @@
    and has been modified to work for darktable by Hanno Schwalm (hanno@schwalm-bremen.de).
 */
 
-static float _slider2contrast(const float slider)
+static int _dual_demosaic(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                           halide_buffer_t *raw, const dt_iop_roi_t *grid, const gboolean show_mask)
 {
-  return 0.005f * powf(slider, 1.1f);
-}
-
-static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
-                          float *const restrict high_data,
-                          float *const restrict raw_data,
-                          const dt_iop_roi_t *const band,
-                          const gboolean dual_mask,
-                          const float dual_threshold)
-{
-  const int width = band->width, height = band->height;
-  if(width < 16 || height < 16) return;
-
-  // If the threshold is zero and we don't want to see the blend mask we don't do anything
-  if(dual_threshold <= 0.0f && !dual_mask) return;
-
-  const size_t msize = (size_t)width * height;
-  const float contrastf = _slider2contrast(dual_threshold);
-
-  float *const gradient = dt_masks_calc_scharr_mask(&piece->plan.format, high_data, width, height, TRUE);
-  float *const mask = gradient ? dt_masks_calc_detail_mask(gradient, band, contrastf, TRUE) : NULL;
-  dt_free_align(gradient);
-  if(!mask)
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const float threshold = .005f * powf(d->dual_thrs, 1.1f);
+  const uint32_t *const xt = d->run.xtrans;
+  dt_halide_buffer_t *const edges = dt_halide_alloc_channels(backend, grid, 1);
+  dt_halide_buffer_t *const mask = dt_halide_alloc_channels(backend, grid, 1);
+  int err = halide_error_code_out_of_memory;
+  if(edges && mask)
   {
-    piece->process_failed = TRUE;
-    return;
+    const dt_halide_call_t gradient = { backend, call->input, &edges->buffer };
+    err = dt_masks_calc_scharr_mask(&piece->plan.format, &gradient, TRUE);
+    if(!err) err = backend->detail_mask(&edges->buffer, threshold, TRUE, &mask->buffer);
+  }
+  dt_halide_free(edges);
+
+  dt_halide_buffer_t *low = NULL;
+  if(!err && !show_mask)
+  {
+    low = dt_halide_alloc(backend, grid);
+    dt_halide_buffer_t *const tmp = dt_halide_alloc(backend, grid);
+    if(!low || !tmp) err = halide_error_code_out_of_memory;
+    if(!err) err = backend->demosaic_linear(raw, piece->dsc_in.filters, xt[0], xt[1], xt[2], &low->buffer);
+    if(!err) err = backend->demosaic_smooth(&low->buffer, &tmp->buffer);
+    if(!err) err = backend->demosaic_smooth(&tmp->buffer, &low->buffer);
+    dt_halide_free(tmp);
   }
 
-  if(dual_mask)
-  {
-    DT_OMP_FOR_SIMD(aligned(mask : 64))
-    for(size_t idx = 0; idx < msize; idx++)
-      high_data[idx * 4 + 3] = mask[idx];
-  }
-  else
-  {
-    const dt_iop_demosaic_data_t *const d = piece->data;
-    const uint32_t *const xt = d->run.xtrans;
-    const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
-    dt_halide_buffer_t src;
-    dt_halide_bind_channels(&src, band, raw_data, 1);
-    dt_halide_buffer_t *const low = dt_halide_alloc(cpu, band);
-    if(!low || cpu->demosaic_linear(&src.buffer, piece->dsc_in.filters, xt[0], xt[1], xt[2], &low->buffer))
-      piece->process_failed = TRUE;
-    else
-    {
-      float *const vng_image = low->storage;
-      color_smoothing(vng_image, width, height, DT_DEMOSAIC_SMOOTH_2);
-
-      DT_OMP_FOR_SIMD(aligned(mask, vng_image : 64))
-      for(size_t idx = 0; idx < msize; idx++)
-      {
-        const size_t oidx = idx * 4;
-        for(int c = 0; c < 3; c++)
-          high_data[oidx + c] = mixf(vng_image[oidx + c], high_data[oidx + c], mask[idx]);
-        high_data[oidx + 3] = 0.0f;
-      }
-    }
-    dt_halide_free(low);
-  }
-  dt_free_align(mask);
+  if(!err)
+    err = backend->demosaic_mix(call->input, low ? &low->buffer : call->input, &mask->buffer,
+                                show_mask, call->output);
+  dt_halide_free(low);
+  dt_halide_free(mask);
+  return err;
 }
 
 // clang-format off

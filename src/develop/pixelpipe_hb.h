@@ -581,11 +581,6 @@ void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 
 int dt_dev_write_scharr_mask_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
                                      const dt_iop_roi_t *roi, const gboolean rawmode);
-gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
-                                  float *const rgb,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const gboolean mode);
-
 void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi);
 
 /* specialized version of dt_print for pixelpipe debugging */

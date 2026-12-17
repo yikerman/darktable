@@ -11,6 +11,7 @@
 */
 
 #include "cfa.h"
+#include "median.h"
 #include "pointwise.h"
 #include "ppg.h"
 
@@ -31,27 +32,6 @@ static Expr _decode(Expr value)
 {
   const Expr v = clamp(value, 0.f, 1.f);
   return select(v <= .031746f, v / 17.f, pow((v + .044445f) / 1.044445f, 2.4f));
-}
-
-static Expr _median3(Expr a, Expr b, Expr c)
-{
-  return max(min(a, b), min(c, max(a, b)));
-}
-
-static Expr _median9(Func difference, Expr x, Expr y, int channel)
-{
-  std::array<Expr, 3> low, mid, high;
-  for(int i = 0; i < 3; i++)
-  {
-    const Expr a = difference(x - 1, y + i - 1)[channel];
-    const Expr b = difference(x, y + i - 1)[channel];
-    const Expr c = difference(x + 1, y + i - 1)[channel];
-    low[i] = min(a, min(b, c));
-    mid[i] = _median3(a, b, c);
-    high[i] = max(a, max(b, c));
-  }
-  return _median3(max(low[0], max(low[1], low[2])), _median3(mid[0], mid[1], mid[2]),
-                  min(high[0], min(high[1], high[2])));
 }
 
 struct Estimate
@@ -129,7 +109,7 @@ public:
       const Expr value = -.25f * (sample(-2) + sample(2)) + .5f * (sample(-1) + center + sample(1));
       const Expr clipped = clamp(value, 0.f, 1.f);
       const Expr highlight = center > 1.75f * (diagonal + .5f * value);
-      const Expr green = select(highlight, _median3(value, sample(-1), sample(1)), clipped);
+      const Expr green = select(highlight, dt::median3(value, sample(-1), sample(1)), clipped);
       return select(edge(x, y) < -2, 0.f, is_green, center - clipped, green - center);
     };
     diff(x, y) = Tuple(difference(1, 0), difference(0, 1));
@@ -167,7 +147,8 @@ public:
     const Expr correct = edge(x, y) >= 2 && y < input.dim(1).max() - 2;
     const auto median = [&](Func src) {
       const Expr r = src(x, y)[0], b = src(x, y)[1];
-      const Expr mr = _median9(src, x, y, 0), mb = _median9(src, x, y, 1);
+      const Expr mr = dt::median9([&](int i, int j) { return src(x+i, y+j)[0]; });
+      const Expr mb = dt::median9([&](int i, int j) { return src(x+i, y+j)[1]; });
       // at red and blue sites the new green is halfway between the old and median estimates
       const Expr shift = select(is_green, 0.f, is_red, .5f * (mr - r), .5f * (mb - b));
       Func dst;

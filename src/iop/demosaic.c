@@ -34,7 +34,6 @@
 #include "develop/masks.h"
 #include "develop/blend.h"
 #include "common/colorspaces_inline_conversions.h"
-#include "imageio/imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
@@ -75,43 +74,6 @@ typedef enum dt_iop_demosaic_method_t
   // dummy for true monochromes
   DT_IOP_DEMOSAIC_MONO = 7,                                // $DESCRIPTION: "Monochrome"
 } dt_iop_demosaic_method_t;
-
-static const char *_method_str(const int method)
-{
-  switch(method)
-  {
-    case DT_IOP_DEMOSAIC_PPG:
-      return "PPG";
-    case DT_IOP_DEMOSAIC_AMAZE:
-      return "AMAZE";
-    case DT_IOP_DEMOSAIC_VNG4:
-      return "VNG4";
-    case DT_IOP_DEMOSAIC_RCD:
-      return "RCD";
-    case DT_IOP_DEMOSAIC_LMMSE:
-      return "LMMSE";
-    case DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME:
-      return "PASSTHROUGH_MONOCHROME";
-    case DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR:
-      return "PASSTHROUGH_COLOR";
-    case DT_IOP_DEMOSAIC_VNG:
-      return "VNG";
-    case DT_IOP_DEMOSAIC_MARKESTEIJN:
-      return "MARKESTEIJN";
-    case DT_IOP_DEMOSAIC_MARKESTEIJN_3:
-      return "MARKESTEIJN_3";
-    case DT_IOP_DEMOSAIC_FDC:
-      return "FDC";
-    case DT_IOP_DEMOSAIC_PASSTHR_MONOX:
-      return "PASSTHROUGH_MONOCHROME";
-    case DT_IOP_DEMOSAIC_PASSTHR_COLORX:
-      return "PASSTHROUGH_COLOR";
-    case DT_IOP_DEMOSAIC_MONO:
-      return "DT_IOP_DEMOSAIC_MONO";
-    default:
-      return "UNKNOWN";
-  }
-}
 
 typedef enum dt_iop_demosaic_greeneq_t
 {
@@ -224,6 +186,7 @@ typedef struct dt_iop_demosaic_data_t
   struct
   {
     gboolean fullscale;
+    int method;
     int origin_x, origin_y;
     uint32_t xtrans[3];
     int sgx, sgy;
@@ -564,25 +527,11 @@ static int _reconstruction_radius(const dt_iop_demosaic_data_t *d)
   }
 }
 
-static gboolean _reconstruction_ready(const dt_dev_pixelpipe_iop_t *piece)
-{
-  const dt_iop_demosaic_data_t *const d = piece->data;
-  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
-  if(pipe->view.operation_display)
-    return FALSE;
-
-  // preview skips the optional passes, including the second demosaicer
-  return dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe)
-    || ((!d->cs_enabled || _passthrough(d->demosaicing_method))
-        && d->color_smoothing == DT_DEMOSAIC_SMOOTH_OFF
-        && (!(d->demosaicing_method & DT_DEMOSAIC_DUAL) || d->dual_thrs <= 0.f));
-}
-
 static gboolean _reconstruction_window(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   return out->scale == 1.f && !dt_pipe_is_thumb(piece->pipe)
-      && _reconstruction_fits(d->demosaicing_method, &piece->plan.domain) && _reconstruction_ready(piece);
+      && _reconstruction_fits(d->demosaicing_method, &piece->plan.domain);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -594,18 +543,21 @@ void modify_roi_in(dt_iop_module_t *self,
   {
     const dt_iop_demosaic_data_t *const d = piece->data;
     const gboolean correct = !dt_pipe_is_fast(piece->pipe) && !dt_pipe_is_preview(piece->pipe);
-    if(correct && (d->green_eq & DT_IOP_GREEN_EQ_FULL))
+    if(correct && ((d->green_eq & DT_IOP_GREEN_EQ_FULL) || d->cs_enabled))
     {
       *roi_in = piece->plan.domain;
       return;
     }
     const int radius = _reconstruction_radius(d) + (correct && d->green_eq == DT_IOP_GREEN_EQ_LOCAL ? 2 : 0);
-    const int detail = piece == piece->pipe->detail_source;
+    // dual uses one Scharr neighbor and a four-pixel blur after reconstruction
+    const int blend = correct && (d->demosaicing_method & DT_DEMOSAIC_DUAL) ? 5 : 0;
+    const int smooth = correct ? d->color_smoothing : 0;
+    const int extra = blend + MAX(smooth, piece == piece->pipe->detail_source);
     if((d->demosaicing_method & ~DT_DEMOSAIC_DUAL) == DT_IOP_DEMOSAIC_AMAZE)
     {
       // AMaZE's directional scans depend on the whole block and its halo
       const int block = 128;
-      dt_iop_roi_t window = dt_iop_window_input(piece, roi_out, detail);
+      dt_iop_roi_t window = dt_iop_window_input(piece, roi_out, extra);
       const int dx = (window.x - piece->plan.domain.x) % block;
       const int dy = (window.y - piece->plan.domain.y) % block;
       window.x -= dx;
@@ -615,7 +567,7 @@ void modify_roi_in(dt_iop_module_t *self,
       *roi_in = dt_iop_window_input(piece, &window, radius);
     }
     else
-      *roi_in = dt_iop_window_input(piece, roi_out, radius + detail);
+      *roi_in = dt_iop_window_input(piece, roi_out, radius + extra);
     return;
   }
   *roi_in = *roi_out;
@@ -627,121 +579,6 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->scale = 1.0f;
 }
 
-static gboolean _tiling_requirements(const dt_dev_pixelpipe_iop_t *const piece,
-                                     const dt_iop_roi_t *const roi_in,
-                                     const dt_iop_roi_t *const roi_out,
-                                     const gboolean dual,
-                                     const gboolean greens,
-                                     const gboolean direct,
-                                     const gboolean capture,
-                                     const dt_iop_demosaic_method_t method,
-                                     int *overlap,
-                                     int *valid_rows,
-                                     int *tile_height,
-                                     int *num_tiles)
-{
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const int64_t allmem = dt_get_available_mem();
-  const int64_t psize = sizeof(float) * width * height;
-  const int64_t opsize = sizeof(float) * roi_out->width * roi_out->height * 4;
-  // in & out buffers
-  int64_t avail = allmem - psize - opsize;
-  // for temporary output if not direct
-  if(!direct) avail -= psize * 4;
-  // green equilibration
-  if(greens) avail -= psize;
-
-  int64_t untiled_avail = avail;
-  if(dual) untiled_avail -= psize * 5;
-
-  int perpix = 4;
-  int border = 8;
-  switch(method)
-  {
-    case DT_IOP_DEMOSAIC_MARKESTEIJN_3:
-      perpix = 48;
-      border = 18;
-      break;
-    case DT_IOP_DEMOSAIC_MARKESTEIJN:
-    case DT_IOP_DEMOSAIC_FDC:
-      perpix = 25;
-      border = _reconstruction_radius(piece->data);
-      break;
-    case DT_IOP_DEMOSAIC_RCD:
-      perpix = 2;
-      border = 10;
-      break;
-    case DT_IOP_DEMOSAIC_LMMSE:
-      perpix = 2;
-      border = _reconstruction_radius(piece->data);
-      break;
-    case DT_IOP_DEMOSAIC_PPG:
-      perpix = 4;
-      border = 8;
-      break;
-    case DT_IOP_DEMOSAIC_AMAZE:
-      perpix = 2;
-      border = 128 + 16;
-      break;
-    case DT_IOP_DEMOSAIC_VNG4:
-      perpix = 4;
-      border = 6;
-      break;
-    case DT_IOP_DEMOSAIC_VNG:
-      perpix = 4;
-      border = 6;
-      break;
-    case DT_IOP_DEMOSAIC_MONO:
-      perpix = 1;
-      border = 0;
-      break;
-    case DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME:
-    case DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR:
-    case DT_IOP_DEMOSAIC_PASSTHR_MONOX:
-    case DT_IOP_DEMOSAIC_PASSTHR_COLORX:
-      perpix = 1;
-      border = 0;
-      break;
-
-    default:
-      perpix = 4;
-      border = 8;
-  }
-
-  if(capture)
-  {
-    perpix = MAX(perpix, 6);
-    border = border + 6;
-  }
-
-  const int per_row = perpix * sizeof(float) * width;
-  const int max_rows = avail / per_row / 4;
-  const int untiled_max_rows = untiled_avail / per_row;
-
-  dt_print(DT_DEBUG_PIPE | DT_DEBUG_TILING | DT_DEBUG_VERBOSE,
-            "CPU requirements: allmem=%dMB avail=%dMB untiled_avail=%dMB perpix=%d max_row=%d tile_max_row=%d",
-            (int)(allmem / DT_MEGA), (int)(untiled_avail / DT_MEGA), (int)(avail / DT_MEGA),
-            perpix, untiled_max_rows, max_rows);
-
-  if(untiled_max_rows >= height) return FALSE;
-
-  const int vsnapper = piece->filters == 9 ? 6 : 2;
-  // a band must contain at least one CFA period between its two margins
-  const int t_height = MAX(2 * border + vsnapper, vsnapper * (max_rows / vsnapper));
-  const int v_height = t_height - 2*border;
-  const int n_tiles = (height + v_height - 1) / v_height;
-
-  *overlap = border;
-  *valid_rows = v_height;
-  *tile_height = t_height;
-  *num_tiles = n_tiles;
-  return TRUE;
-}
-
-/* Apply the map to a 4-channel float buffer covering roi, in raw sensor
-   coordinates. step is how many raw pixels one buffer pixel spans. */
 static int _gain_map_halide(const dt_dev_pixelpipe_iop_t *piece,
                             const dt_dng_gain_map_t *gm,
                             const dt_halide_call_t *call,
@@ -821,52 +658,6 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
     (call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy, call->output);
 }
 
-int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  const dt_iop_demosaic_data_t *const d = piece->data;
-  const dt_iop_roi_t *const in = &piece->processed_roi_in;
-  const dt_iop_roi_t *const out = &piece->processed_roi_out;
-  const gboolean detail = piece == piece->pipe->detail_source;
-  const gboolean scaled = out->scale != 1.f;
-  // the detail producer owns the input grid, including its halo, before resampling
-  const dt_iop_roi_t *const grid = scaled || detail ? in : out;
-  const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
-  const dt_halide_backend_t *const backend = call->backend;
-  dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
-  if(resample && !full) return halide_error_code_out_of_memory;
-  halide_buffer_t *const rgb = full ? &full->buffer : call->output;
-  dt_halide_buffer_t *const uncorrected = d->gain_map ? dt_halide_alloc(backend, grid) : NULL;
-  if(d->gain_map && !uncorrected)
-  {
-    dt_halide_free(full);
-    return halide_error_code_out_of_memory;
-  }
-
-  dt_halide_buffer_t *green = NULL;
-  int err = 0;
-  if(d->green_eq && dt_pipe_no_mask_display(piece->pipe)
-     && !dt_pipe_is_fast(piece->pipe) && !dt_pipe_is_preview(piece->pipe))
-    err = _match_greens(piece, call, in, &green);
-  const dt_halide_call_t reconstruct = { backend, green ? &green->buffer : call->input,
-                                        uncorrected ? &uncorrected->buffer : rgb };
-  if(!err) err = _reconstruct(piece, &reconstruct, d->demosaicing_method & ~DT_DEMOSAIC_DUAL);
-  dt_halide_free(green);
-  if(!err && uncorrected)
-  {
-    const dt_halide_call_t gain = { backend, &uncorrected->buffer, rgb };
-    err = _gain_map_halide(piece, d->gain_map, &gain, grid);
-  }
-  dt_halide_free(uncorrected);
-
-  const dt_halide_call_t next = { backend, rgb, call->output };
-  if(!err && detail)
-    err = dt_dev_write_scharr_mask_halide(piece, &next, grid, TRUE);
-  if(!err && resample)
-    err = dt_interpolation_resample_halide(piece->pipe->scale_filter, &next, scaled ? in : out, out);
-  dt_halide_free(full);
-  return err;
-}
-
 static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
@@ -900,8 +691,9 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
           d->run.sgy = y;
         }
   }
-  piece->process_halide = d->run.fullscale && _reconstruction_ready(piece)
-    && (large_enough || _reconstruction_window(piece, &piece->processed_roi_out)) ? process_halide : NULL;
+  d->run.method = large_enough || _reconstruction_window(piece, &piece->processed_roi_out)
+                  ? method : input->filters == 9 ? DT_IOP_DEMOSAIC_VNG : DT_IOP_DEMOSAIC_VNG4;
+  piece->process_halide = d->run.fullscale && !d->run.sharpen ? piece->module->process_halide : NULL;
   piece->readout_source = d->run.sharpen && d->run.automatic ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
 }
 
@@ -914,232 +706,133 @@ static dt_iop_demosaic_display_t _display_mask(const dt_dev_pixelpipe_iop_t *pie
   return display;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *const piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static void _advance(dt_halide_call_t *call)
 {
-  dt_dev_pixelpipe_t *const pipe = piece->pipe;
-  if(piece->process_halide && pipe->mask_display != DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
-  {
-    dt_iop_process_halide_cpu(self, piece, i, o, roi_in, roi_out);
-    return;
-  }
-  const dt_image_t *const img = &pipe->image;
+  halide_buffer_t *const previous = call->input;
+  call->input = call->output;
+  call->output = previous;
+}
 
-  const gboolean run_fast = dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
-
-  const uint8_t(*const xtrans)[6] = piece->xtrans;
+static int _full_scale(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                       dt_dev_pixelpipe_iop_t *host)
+{
   const dt_iop_demosaic_data_t *const d = piece->data;
-  const uint32_t filters = piece->filters;
-
-  const gboolean is_xtrans = filters == 9u;
-  const gboolean is_4bayer = img->flags & DT_IMAGE_4BAYER;
-  const gboolean is_bayer = !is_4bayer && !is_xtrans && filters != 0;
-  const gboolean true_monochrome = dt_image_is_mono_sraw(img);
-
-  const int demosaicing_method = d->demosaicing_method;
-  int method = demosaicing_method & ~DT_DEMOSAIC_DUAL;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  if(!_reconstruction_fits(method, roi_in))
-    method = is_xtrans ? DT_IOP_DEMOSAIC_VNG : DT_IOP_DEMOSAIC_VNG4;
-
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  const dt_halide_backend_t *const backend = call->backend;
   const dt_iop_demosaic_display_t display = _display_mask(piece);
+  const gboolean mask = pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const gboolean fast = dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
+  const gboolean correct = !fast && dt_pipe_no_mask_display(pipe);
   const gboolean show_dual = display == DT_DEMOSAIC_DISPLAY_DUAL;
-  const gboolean show_capture = display == DT_DEMOSAIC_DISPLAY_CAPTURE;
-  const gboolean show_sigma = display == DT_DEMOSAIC_DISPLAY_RADIUS;
+  const gboolean dual = !fast && !mask && (d->demosaicing_method & DT_DEMOSAIC_DUAL)
+    && (show_dual || (!display && d->dual_thrs > 0.f)) && in->width >= 16 && in->height >= 16;
+  const int smooth = correct ? d->color_smoothing : 0;
+  const gboolean detail = piece == pipe->detail_source;
+  const gboolean scaled = out->scale != 1.f;
+  const dt_iop_roi_t *const grid = scaled || detail || dual || smooth || d->run.sharpen ? in : out;
+  const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
 
-  float *in = (float *)i;
-  if(!d->run.fullscale)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE, "demosaic approx zoom", pipe, self, DT_DEVICE_CPU, roi_in, roi_out);
-    if(_passthrough(method))
-      dt_iop_clip_and_zoom_demosaic_passthrough_monochrome_f((float *)o, in, roi_out, roi_in, roi_out->width, width);
-    else if(is_xtrans)
-      dt_iop_clip_and_zoom_demosaic_third_size_xtrans_f((float *)o, in, roi_out, roi_in, roi_out->width, width, xtrans);
-    else
-      dt_iop_clip_and_zoom_demosaic_half_size_f((float *)o, in, roi_out, roi_in, roi_out->width, width, filters);
-
-    /* this path never materialises a full scale buffer, so the GainMap is
-       applied to the approximated output instead */
-    const dt_dng_gain_map_t *gm_fast = d->gain_map;
-    if(gm_fast)
-      _apply_gain_map(piece, gm_fast, (float *)o, roi_out);
-
-    return;
-  }
-
-  const gboolean demosaic_mask = pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-  const gboolean no_masking = dt_pipe_no_mask_display(pipe);
-  const gboolean dual = (demosaicing_method & DT_DEMOSAIC_DUAL) && !run_fast && !show_sigma && !show_capture && !demosaic_mask;
-  const gboolean direct = roi_out->width == width && roi_out->height == height && feqf(roi_in->scale, roi_out->scale, 1e-8f);
-  const gboolean do_capture = d->run.sharpen;
-  const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
-
-  dt_capture_settings_t capture = d->run.capture;
-  if(do_capture && d->run.automatic)
-  {
-    capture.radius = _calc_auto_radius(in, img, roi_in, filters, xtrans, &piece->dsc_in);
-    if(piece->plan.readout) dt_dev_pixelpipe_record_result(piece, &capture, sizeof(capture));
-  }
-
-  int overlap = 0;
-  int tile_height = height;
-  int valid_rows = height;
-  int num_tiles = 1;
-  const gboolean tiling = _tiling_requirements(piece, roi_in, roi_out, dual, greens, direct, do_capture, method,
-                          &overlap, &valid_rows, &tile_height, &num_tiles);
-
-  const gboolean bad_tiling = tiling && (valid_rows < 30);
-  if(bad_tiling)
-  {
-    valid_rows = 30;
-    tile_height = valid_rows + 2* overlap;
-    num_tiles = (height + valid_rows - 1) / valid_rows;
-    dt_print(DT_DEBUG_ALWAYS, "high demosaicing memory load");
-  }
-
-  if(tiling || (darktable.unmuted & DT_DEBUG_VERBOSE))
-    dt_print(DT_DEBUG_PIPE, "CPU %s%s %s demosaic %s%s%s%s%s%s. tiles=%d tileheight=%d overlap=%d",
-      tiling ? "tiled " : "",
-      direct ? "direct" : "scaled",
-      is_xtrans ? "xtrans" : is_bayer ? "bayer" : "bayer4",
-      _method_str(method),
-      dual ? "_DUAL" : "",
-      do_capture ? " capture" : "",
-      greens ? " greens" : "",
-      no_masking ? "" : " showmask",
-      bad_tiling ? ", high memory" : "",
-      num_tiles, tile_height, overlap);
-
-  float *out = direct ? (float *)o : dt_iop_image_alloc(width, height, 4);
-  if(!out)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "can't create output buffer for demosaic");
-    dt_control_log(_("can't allocate demosaic buffer"));
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
+  // alternate the two RGB images so the last pass lands on the destination grid
+  const int passes = dual + (d->gain_map != NULL) + smooth;
+  dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
+  dt_halide_buffer_t *const spare = passes ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *green = NULL;
-  if(greens)
+  int err = halide_error_code_out_of_memory;
+  if((resample && !full) || (passes && !spare)) goto cleanup;
+
+  if(correct && d->green_eq)
   {
-    dt_halide_buffer_t sensor;
-    dt_halide_bind_channels(&sensor, roi_in, in, 1);
-    const dt_halide_call_t call = { cpu, &sensor.buffer, NULL };
-    if(_match_greens(piece, &call, roi_in, &green))
+    err = _match_greens(piece, call, in, &green);
+    if(err) goto cleanup;
+  }
+
+  halide_buffer_t *const cfa = green ? &green->buffer : call->input;
+  dt_halide_call_t rgb = { backend, full ? &full->buffer : call->output, spare ? &spare->buffer : NULL };
+  if(passes & 1) _advance(&rgb);
+  const dt_halide_call_t reconstruct = { backend, cfa, rgb.input };
+  if(mask && d->run.method != DT_IOP_DEMOSAIC_MONO)
+  {
+    const uint32_t *const xt = d->run.xtrans;
+    err = backend->demosaic_box(cfa, piece->dsc_in.filters, xt[0], xt[1], xt[2], rgb.input);
+  }
+  else
+    err = _reconstruct(piece, &reconstruct, d->run.method);
+
+  if(!err && d->run.sharpen)
+  {
+    dt_capture_settings_t capture = d->run.capture;
+    if(d->run.automatic)
     {
-      dt_halide_free(green);
-      if(!direct) dt_free_align(out);
-      piece->process_failed = TRUE;
-      return;
+      capture.radius = _calc_auto_radius((float *)call->input->host, &pipe->image, in, piece->filters,
+                                         piece->xtrans, &piece->dsc_in);
+      if(piece->plan.readout) dt_dev_pixelpipe_record_result(host, &capture, sizeof(capture));
     }
-    in = green->storage;
+    _capture_sharpen(piece->module, host, capture, (const float *)cfa->host, (float *)rgb.input->host,
+                     grid->width, grid->height, grid->x, grid->y,
+                     display == DT_DEMOSAIC_DISPLAY_CAPTURE, display == DT_DEMOSAIC_DISPLAY_RADIUS,
+                     piece->xtrans, piece->filters);
+    if(host->process_failed) err = halide_error_code_generic_error;
   }
-
-  float *t_out = tiling ? dt_iop_image_alloc(width, tile_height, 4) : out;
-  if(!t_out)
+  if(!err && dual)
   {
-    dt_halide_free(green);
-    if(!direct) dt_free_align(out);
-    dt_print(DT_DEBUG_PIPE, "can't create output buffer for demosaic");
-    dt_control_log(_("can't allocate demosaic buffer"));
-    piece->process_failed = TRUE;
-    return;
+    err = _dual_demosaic(piece, &rgb, cfa, grid, show_dual);
+    _advance(&rgb);
   }
-
-  const int ch = true_monochrome ? 4 : 1;
-
-  for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
+  if(!err && d->gain_map)
   {
-    const int group = tile_nr * valid_rows ;
-    const int last_in = MIN(height, group + valid_rows + overlap);
-    const int topline = group - overlap;
-    const int first_in = MAX(0, topline);
-    const int t_rows = tiling ? last_in - first_in : height;
-
-    const int missing = topline < 0 ? -topline : 0;
-    const int first_out = overlap - missing;
-    const int out_height = t_rows - first_out;
-
-    if(out_height > 0)
-    {
-      if(tiling)
-        dt_print(DT_DEBUG_TILING | DT_DEBUG_VERBOSE, "tile=%.3d/%.3d, group=%.5d first=%.5d last=%.5d rows=%.4d",
-               tile_nr, num_tiles, group, first_in, last_in, t_rows);
-
-      float *t_in = in + width * first_in * ch;
-      const dt_iop_roi_t band = { roi_in->x, roi_in->y + first_in, width, t_rows, 1.f };
-
-      if(demosaic_mask)
-        demosaic_box3(t_out, t_in, width, t_rows, filters, xtrans);
-      else
-      {
-        // optional host passes consume the same reconstruction on their own bands
-        dt_halide_buffer_t src, dst;
-        dt_halide_bind_channels(&src, &band, t_in, ch);
-        dt_halide_bind(&dst, &band, t_out);
-        const dt_halide_call_t call = { cpu, &src.buffer, &dst.buffer };
-        if(_reconstruct(piece, &call, method))
-        {
-          piece->process_failed = TRUE;
-          break;
-        }
-      }
-
-      if(do_capture)
-        _capture_sharpen(self, piece, capture, t_in, t_out, width, t_rows,
-                          roi_in->x, roi_in->y + first_in, show_capture, show_sigma, xtrans, filters);
-
-      if(dual)
-      {
-        dual_demosaic(piece, t_out, t_in, &band, show_dual, d->dual_thrs);
-        if(piece->process_failed) break;
-      }
-
-      if(tiling)
-        dt_iop_image_copy(out + group * width * 4, t_out + first_out * width * 4, width * 4 * out_height);
-    }
+    err = _gain_map_halide(piece, d->gain_map, &rgb, grid);
+    _advance(&rgb);
+  }
+  if(!err && detail)
+    err = dt_dev_write_scharr_mask_halide(piece, &rgb, grid, TRUE);
+  for(int pass = 0; !err && pass < smooth; pass++)
+  {
+    err = backend->demosaic_smooth(rgb.input, rgb.output);
+    _advance(&rgb);
+  }
+  if(!err && resample)
+  {
+    rgb.output = call->output;
+    err = dt_interpolation_resample_halide(pipe->scale_filter, &rgb, scaled ? in : out, out);
   }
 
-  if(tiling) dt_free_align(t_out);
+cleanup:
   dt_halide_free(green);
-  if(piece->process_failed)
+  dt_halide_free(full);
+  dt_halide_free(spare);
+  return err;
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return _full_scale(piece, call, NULL);
+}
+
+void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *i, void *o,
+             const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  if(d->run.fullscale)
   {
-    if(!direct) dt_free_align(out);
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind_image(&src, roi_in, (void *)i, &piece->dsc_in);
+    dt_halide_bind(&dst, roi_out, o);
+    const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+    piece->process_failed = _full_scale(piece, &call, piece) != 0;
     return;
   }
 
-  /* The GainMap is defined on the sensor grid, so it is applied to the full
-     scale demosaiced data before any resampling to canvas or export size, and
-     before the detail mask is derived from it. */
-  const dt_dng_gain_map_t *gm = d->gain_map;
-  if(gm)
-  {
-    _apply_gain_map(piece, gm, out, roi_in);
-    if(piece->process_failed)
-    {
-      if(!direct) dt_free_align(out);
-      return;
-    }
-  }
+  if(_passthrough(d->run.method))
+    dt_iop_clip_and_zoom_demosaic_passthrough_monochrome_f(o, i, roi_out, roi_in, roi_out->width, roi_in->width);
+  else if(piece->filters == 9)
+    dt_iop_clip_and_zoom_demosaic_third_size_xtrans_f(o, i, roi_out, roi_in, roi_out->width, roi_in->width,
+                                                    piece->xtrans);
+  else
+    dt_iop_clip_and_zoom_demosaic_half_size_f(o, i, roi_out, roi_in, roi_out->width, roi_in->width, piece->filters);
 
-  if(piece == pipe->detail_source)
-    dt_dev_write_scharr_mask(piece, out, roi_in, TRUE);
-
-  if(d->color_smoothing != DT_DEMOSAIC_SMOOTH_OFF && no_masking && !run_fast)
-    color_smoothing(out, width, height, d->color_smoothing);
-
-  if(!direct)
-  {
-    dt_interpolation_resample_roi(piece->pipe->scale_filter, o, roi_out, out, roi_in);
-    dt_free_align(out);
-  }
+  if(d->gain_map) _apply_gain_map(piece, d->gain_map, o, roi_out);
 }
 
 void init_global(dt_iop_module_so_t *self)

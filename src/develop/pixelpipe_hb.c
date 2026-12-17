@@ -3325,18 +3325,6 @@ void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe)
   memset(&pipe->scharr, 0, sizeof(dt_dev_detail_mask_t));
 }
 
-gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
-                                  float *const restrict src,
-                                  const dt_iop_roi_t *const roi,
-                                  const gboolean rawmode)
-{
-  dt_halide_buffer_t input;
-  dt_halide_bind(&input, roi, src);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &input.buffer, NULL };
-  piece->process_failed = dt_dev_write_scharr_mask_halide(piece, &call, roi, rawmode) != 0;
-  return piece->process_failed;
-}
-
 const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src)
 {
   dt_dev_pixelpipe_iop_t *const producer = piece->pipe->detail_source;
