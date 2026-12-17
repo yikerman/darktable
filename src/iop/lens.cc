@@ -195,32 +195,22 @@ typedef struct dt_iop_lens_global_data_t
   lfDatabase *db;
 } dt_iop_lens_global_data_t;
 
-// lensfun values on a grid of every step-th pixel: gwidth x gheight points,
-// stride floats to a point. A step of 0 means no grid.
+// lensfun values on a grid of every step-th pixel
 typedef struct dt_iop_lens_grid_t
 {
-  float *data;
+  dt_halide_buffer_t *samples;
   int step;
-  int stride;
-  int x0, y0; // origin in grid points
-  int gwidth;
-  int gheight;
 } dt_iop_lens_grid_t;
 
-// the grids of the last run, kept while the pipe area and the committed
-// params stay the same. They are not dropped in commit_params(): a history
-// change that adds an item recommits every module (synch_all in
-// pixelpipe_hb.c), first with its defaults, so the params hash is compared
-// at the next run instead.
 typedef struct dt_iop_lens_grid_cache_t
 {
-  dt_hash_t params_hash;
   dt_iop_roi_t roi_in;
   dt_iop_roi_t roi_out;
   float orig_w;
   float orig_h;
-  int modflags;
+  int geometry;
   dt_iop_lens_grid_t coords;
+  dt_iop_lens_grid_t tca;
   dt_iop_lens_grid_t vig;
 } dt_iop_lens_grid_cache_t;
 
@@ -258,8 +248,11 @@ typedef struct dt_iop_lens_data_t
   float vig[MAXKNOTS];
   float v_strength;
   float vigspline[VIGSPLINES];
+  dt_halide_buffer_t *spline;
+  dt_halide_buffer_t *dist_knots, *dist_factors;
+  dt_halide_buffer_t *vig_knots, *vig_factors;
   dt_iop_lens_grid_cache_t *grid_cache;
-  // the committed params, which the grids are valid for
+  dt_hash_t grid_hash;
   dt_hash_t params_hash;
 } dt_iop_lens_data_t;
 
@@ -1189,7 +1182,7 @@ static gboolean _lens_grid_build(const lfModifier *modifier,
 {
   const int stride = vig ? 4 : 6;
   const int count = vig ? 3 : 6;
-  int step = _lens_grid_step(modifier, vig, width, height);
+  int step = grid->step ? grid->step : _lens_grid_step(modifier, vig, width, height);
   for(;;)
   {
     const int x0 = floorf((float)roi->x / step);
@@ -1198,14 +1191,15 @@ static gboolean _lens_grid_build(const lfModifier *modifier,
     // code needs 16-byte row alignment
     const int gw = (((roi->x - x0 * step + roi->width - 1) / step + 3) & ~1);
     const int gh = (roi->y - y0 * step + roi->height - 1) / step + 2;
-    float *const data = dt_alloc_align_float((size_t)gw * gh * stride);
-    if(!data) return FALSE;
+    const dt_iop_roi_t area = { x0, y0, gw, gh, 1.f };
+    dt_halide_buffer_t *const samples = dt_halide_alloc_channels(dt_halide_backend(NULL), &area, stride);
+    if(!samples) return FALSE;
 
     int finite = 1;
     DT_OMP_FOR(reduction(&&: finite))
     for(int j = 0; j < gh; j++)
     {
-      float *row = data + (size_t)j * gw * stride;
+      float *row = samples->storage + (size_t)j * gw * stride;
       if(step == 1)
         _lens_grid_eval(modifier, vig, x0, y0 + j, gw, row);
       else
@@ -1219,12 +1213,13 @@ static gboolean _lens_grid_build(const lfModifier *modifier,
 
     if(finite)
     {
-      *grid = { data, step, stride, x0, y0, gw, gh };
+      samples->buffer.flags = halide_buffer_flag_host_dirty;
+      *grid = { samples, step };
       return TRUE;
     }
 
     // interpolating unmappable coordinates would contaminate whole cells
-    dt_free_align(data);
+    dt_halide_free(samples);
     step = 1;
   }
 }
@@ -1233,70 +1228,81 @@ static void _lens_grid_cache_free(dt_iop_lens_data_t *d)
 {
   dt_iop_lens_grid_cache_t *c = d->grid_cache;
   if(!c) return;
-  dt_free_align(c->coords.data);
-  dt_free_align(c->vig.data);
+  dt_halide_free(c->coords.samples);
+  dt_halide_free(c->tca.samples);
+  dt_halide_free(c->vig.samples);
   free(c);
   d->grid_cache = NULL;
 }
 
-// the per-pixel buffers of step 1 are too large to keep between runs
-static void _lens_grid_cache_release(dt_iop_lens_data_t *d)
+static void _lens_grid_release_device(dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_lens_grid_cache_t *c = d->grid_cache;
-  if(c && ((c->coords.data && c->coords.step == 1) || (c->vig.data && c->vig.step == 1)))
-    _lens_grid_cache_free(d);
+  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
+  const dt_iop_lens_grid_cache_t *const c = d->grid_cache;
+  if(!c) return;
+  dt_halide_release_device(c->coords.samples);
+  dt_halide_release_device(c->tca.samples);
+  dt_halide_release_device(c->vig.samples);
 }
 
-static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
-                                                   const lfModifier *modifier,
-                                                   const int modflags,
-                                                   const dt_iop_roi_t *const roi_in,
-                                                   const dt_iop_roi_t *const roi_out,
-                                                   const float orig_w,
-                                                   const float orig_h)
+static gboolean _lens_grids(dt_iop_lens_data_t *d,
+                            const lfModifier *modifier,
+                            const int modflags,
+                            const dt_iop_roi_t *const roi_in,
+                            const dt_iop_roi_t *const roi_out,
+                            const float orig_w,
+                            const float orig_h,
+                            const gboolean mask,
+                            dt_iop_lens_grid_t *&coords,
+                            dt_iop_lens_grid_t *&vig)
 {
+  const int geometry = modflags & (lf_warp & ~LF_MODIFY_TCA);
   dt_iop_lens_grid_cache_t *c = d->grid_cache;
-  if(c
-     && c->params_hash == d->params_hash
-     && !memcmp(&c->roi_in, roi_in, sizeof(dt_iop_roi_t))
-     && !memcmp(&c->roi_out, roi_out, sizeof(dt_iop_roi_t))
-     && c->orig_w == orig_w && c->orig_h == orig_h
-     && c->modflags == modflags)
-    return c;
-
-  _lens_grid_cache_free(d);
-
-  const double start = dt_get_debug_wtime();
-  c = (dt_iop_lens_grid_cache_t *)calloc(1, sizeof(dt_iop_lens_grid_cache_t));
-  if(!c) return NULL;
-  c->params_hash = d->params_hash;
-  c->roi_in = *roi_in;
-  c->roi_out = *roi_out;
-  c->orig_w = orig_w;
-  c->orig_h = orig_h;
-  c->modflags = modflags;
-  d->grid_cache = c;
-
-  gboolean ok = TRUE;
-  if(modflags & lf_warp)
-    ok = _lens_grid_build(modifier, FALSE, orig_w, orig_h, roi_out, &c->coords);
-  // the vignetting correction comes after the distortion in reverse
-  // mode and before it otherwise
-  if(ok && (modflags & LF_MODIFY_VIGNETTING))
-  {
-    const dt_iop_roi_t *vroi = d->inverse ? roi_out : roi_in;
-    ok = _lens_grid_build(modifier, TRUE, orig_w, orig_h, vroi, &c->vig);
-  }
-
-  if(!ok)
+  if(!c || memcmp(&c->roi_in, roi_in, sizeof(dt_iop_roi_t))
+     || memcmp(&c->roi_out, roi_out, sizeof(dt_iop_roi_t))
+     || c->orig_w != orig_w || c->orig_h != orig_h || c->geometry != geometry)
   {
     _lens_grid_cache_free(d);
-    return NULL;
+    c = (dt_iop_lens_grid_cache_t *)calloc(1, sizeof(dt_iop_lens_grid_cache_t));
+    if(!c) return FALSE;
+    c->roi_in = *roi_in;
+    c->roi_out = *roi_out;
+    c->orig_w = orig_w;
+    c->orig_h = orig_h;
+    c->geometry = geometry;
+    d->grid_cache = c;
+  }
+
+  if(modflags & lf_warp)
+  {
+    coords = modflags & LF_MODIFY_TCA ? &c->tca : &c->coords;
+    // a mask samples green only. TCA moves red and blue but can also
+    // change the adaptive spacing and Lensfun's automatic scale
+    if(mask && d->scale != 0.f && c->tca.samples && !coords->samples)
+    {
+      if(!coords->step) coords->step = _lens_grid_step(modifier, FALSE, orig_w, orig_h);
+      if(coords->step == c->tca.step) coords = &c->tca;
+    }
+  }
+  if(modflags & LF_MODIFY_VIGNETTING) vig = &c->vig;
+
+  const gboolean map = coords && !coords->samples;
+  const gboolean shade = vig && !vig->samples;
+  if(!map && !shade) return TRUE;
+  const double start = dt_get_debug_wtime();
+  // the vignetting correction comes after the distortion in reverse
+  // mode and before it otherwise
+  const dt_iop_roi_t *vroi = d->inverse ? roi_out : roi_in;
+  if((map && !_lens_grid_build(modifier, FALSE, orig_w, orig_h, roi_out, coords))
+     || (shade && !_lens_grid_build(modifier, TRUE, orig_w, orig_h, vroi, vig)))
+  {
+    _lens_grid_cache_free(d);
+    return FALSE;
   }
 
   dt_print(DT_DEBUG_PERF, "[lens] lensfun grid step %d, vignetting step %d took %.3f secs",
-           c->coords.step, c->vig.step, dt_get_debug_wtime() - start);
-  return c;
+           coords ? coords->step : 0, vig ? vig->step : 0, dt_get_debug_wtime() - start);
+  return TRUE;
 }
 
 static void _tiling_callback_lf(dt_iop_module_t *self,
@@ -2223,6 +2229,14 @@ static void _commit_params_md(dt_iop_module_t *self,
                                d->knots_vig, d->cor_rgb, d->vig);
   }
 
+  if(d->nc)
+  {
+    d->dist_knots = dt_iop_bind_table(piece, d->knots_dist, d->nc);
+    d->dist_factors = dt_iop_bind_table(piece, d->cor_rgb[0], 3 * MAXKNOTS);
+    d->vig_knots = dt_iop_bind_table(piece, d->knots_vig, d->nc);
+    d->vig_factors = dt_iop_bind_table(piece, d->vig, d->nc);
+  }
+
   d->scale_md = p->scale_md;
   if((d->scale_md < 0.1f)
      || (d->scale_md > 2.0f)) // reset image scale if unproper data
@@ -2441,23 +2455,6 @@ static gboolean _manual_vignette(const dt_dev_pixelpipe_iop_t *piece)
   return piece->plan.display || d->v_strength > 0.0f;
 }
 
-static void _bind_grid(dt_halide_buffer_t *buffer, const dt_iop_lens_grid_t *grid)
-{
-  const dt_iop_roi_t roi = { grid->x0, grid->y0, grid->gwidth, grid->gheight, 1.f };
-  dt_halide_bind_channels(buffer, &roi, grid->data, grid->stride);
-  buffer->buffer.flags = halide_buffer_flag_host_dirty;
-}
-
-static int _vignette_lf(const dt_halide_backend_t *backend, const dt_iop_lens_grid_t *grid,
-                        halide_buffer_t *input, halide_buffer_t *output)
-{
-  dt_halide_buffer_t factors;
-  _bind_grid(&factors, grid);
-  const int err = backend->lensfun_vignette(input, &factors.buffer, grid->step, output);
-  halide_device_free(NULL, &factors.buffer);
-  return err;
-}
-
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   dt_iop_lens_data_t *const d = (dt_iop_lens_data_t *)piece->data;
@@ -2477,7 +2474,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float cx = .5f * w, cy = .5f * h;
   const float radius_scale = 1.f / hypotf(cx, cy);
 
-  const dt_iop_lens_grid_cache_t *grids = NULL;
+  dt_iop_lens_grid_t *coords = NULL, *vig = NULL;
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN && d->lens && d->lens->Maker && d->crop > 0.f)
   {
     const int flags = pass ? LF_MODIFY_ALL & ~(LF_MODIFY_TCA | LF_MODIFY_VIGNETTING) : LF_MODIFY_ALL;
@@ -2485,15 +2482,15 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
     const lfModifier *const modifier = _get_modifier(&mods, w, h, d, flags, FALSE);
     dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-    grids = _lens_grids(d, modifier, mods, &roi_in, &roi_out, w, h);
+    const gboolean ok = _lens_grids(d, modifier, mods, &roi_in, &roi_out, w, h, mask, coords, vig);
     delete modifier;
-    if(!grids) return halide_error_code_out_of_memory;
+    if(!ok) return halide_error_code_out_of_memory;
   }
 
-  const gboolean warp = metadata ? piece->region == DT_DEV_REGION_WARP : grids && grids->coords.step;
-  const gboolean vignette = (metadata && !pass && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING))
-                            || (grids && grids->vig.step);
-  const gboolean reverse = grids && d->inverse;
+  const gboolean warp = metadata ? piece->region == DT_DEV_REGION_WARP : coords != NULL;
+  const gboolean vignette = vig || (metadata && !pass
+                                    && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING));
+  const gboolean reverse = vig && d->inverse;
   if(!manual && !warp && !vignette)
     return backend->copy_window(call->input, 0, 0, call->output);
 
@@ -2508,11 +2505,9 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   halide_buffer_t *src = call->input;
   if(!err && manual)
   {
-    dt_halide_buffer_t *const spline = dt_halide_table(d->vigspline, VIGSPLINES);
     halide_buffer_t *const dst = prepared ? &prepared->buffer : call->output;
-    err = backend->lens_manual(src, &spline->buffer, cx, cy, radius_scale,
+    err = backend->lens_manual(src, &d->spline->buffer, cx, cy, radius_scale,
                                2.f * d->v_strength, piece->plan.display, dst);
-    dt_halide_free(spline);
     src = dst;
   }
 
@@ -2520,16 +2515,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   {
     halide_buffer_t *const dst = tmp ? &tmp->buffer : call->output;
     if(metadata)
-    {
-      dt_halide_buffer_t *const knots = dt_halide_table(d->knots_vig, d->nc);
-      dt_halide_buffer_t *const factors = dt_halide_table(d->vig, d->nc);
-      err = backend->lens_metadata_vignette(src, &knots->buffer, &factors->buffer,
+      err = backend->lens_metadata_vignette(src, &d->vig_knots->buffer, &d->vig_factors->buffer,
                                             cx, cy, radius_scale, dst);
-      dt_halide_free(factors);
-      dt_halide_free(knots);
-    }
     else
-      err = _vignette_lf(backend, &grids->vig, src, dst);
+      err = backend->lensfun_vignette(src, &vig->samples->buffer, vig->step, dst);
     src = dst;
   }
 
@@ -2539,31 +2528,22 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
     halide_buffer_t *const dst = reverse && tmp ? &tmp->buffer : call->output;
     if(metadata)
-    {
-      dt_halide_buffer_t *const knots = dt_halide_table(d->knots_dist, d->nc);
-      dt_halide_buffer_t *const factors = dt_halide_table(d->cor_rgb[0], 3 * MAXKNOTS);
-      err = backend->lens_metadata_warp(src, &knots->buffer, &factors->buffer, cx, cy, radius_scale,
-                                        1.f / d->scale_md, pass, filter->width, lanczos, dst);
-      dt_halide_free(factors);
-      dt_halide_free(knots);
-    }
+      err = backend->lens_metadata_warp(src, &d->dist_knots->buffer, &d->dist_factors->buffer,
+                                        cx, cy, radius_scale, 1.f / d->scale_md, pass,
+                                        filter->width, lanczos, dst);
     else
-    {
-      dt_halide_buffer_t coords;
-      _bind_grid(&coords, &grids->coords);
-      err = backend->lensfun_warp(src, &coords.buffer, grids->coords.step, filter->width, lanczos,
+      err = backend->lensfun_warp(src, &coords->samples->buffer, coords->step, filter->width, lanczos,
                                   d->do_nan_checks, dst);
-      halide_device_free(NULL, &coords.buffer);
-    }
     src = dst;
   }
 
   if(!err && vignette && reverse)
-    err = _vignette_lf(backend, &grids->vig, src, call->output);
+    err = backend->lensfun_vignette(src, &vig->samples->buffer, vig->step, call->output);
 
   dt_halide_free(tmp);
   dt_halide_free(prepared);
-  _lens_grid_cache_release(d);
+  // the per-pixel buffers of step 1 are too large to keep between runs
+  if((coords && coords->step == 1) || (vig && vig->step == 1)) _lens_grid_cache_free(d);
   return err;
 }
 
@@ -2684,6 +2664,13 @@ void commit_params(dt_iop_module_t *self,
 
   d->v_strength = p.v_strength;
   _init_vignette_spline(d, &p);
+  d->spline = dt_iop_bind_table(piece, d->vigspline, VIGSPLINES);
+
+  // the manual vignette and embedded metadata do not enter the Lensfun grids
+  dt_hash_t grid_hash = dt_hash(DT_INITHASH, &p, offsetof(dt_iop_lens_params_t, cor_dist_ft));
+  grid_hash = dt_hash(grid_hash, &d->modify_flags, sizeof(d->modify_flags));
+  if(d->grid_hash != grid_hash) _lens_grid_cache_free(d);
+  d->grid_hash = grid_hash;
 
   piece->region = DT_DEV_REGION_POINTWISE;
 
@@ -2704,6 +2691,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_lens_data_t));
+  piece->release_device = _lens_grid_release_device;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
