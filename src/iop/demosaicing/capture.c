@@ -30,7 +30,7 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
                            const dt_halide_backend_t *backend,
                            halide_buffer_t *raw,
                            const dt_iop_roi_t *grid,
-                           float *radius)
+                           halide_buffer_t *radius)
 {
   const dt_image_t *const img = &piece->pipe->image;
   const dt_iop_demosaic_data_t *const d = piece->data;
@@ -43,7 +43,7 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
   const int height = MIN(grid->height - dy, .8f * h - grid->y - dy);
   if(w < 1000 || h < 1000 || (float)width / w < .2f || (float)height / h < .2f)
   {
-    *radius = .5f;
+    *(float *)radius->host = .5f;
     return 0;
   }
 
@@ -51,16 +51,8 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
   for_three_channels(c)
     wb[c] = dsc->temperature.enabled ? 1.f / MAX(1.f, dsc->temperature.coeffs[c]) : 1.f;
   const uint32_t *const xt = d->run.xtrans;
-  float ratio;
-  halide_buffer_t peak = { .host = (uint8_t *)&ratio, .type = { .code = halide_type_float, .bits = 32 } };
-  int err = backend->capture_ratio(raw, dsc->filters, xt[0], xt[1], xt[2], wb[0], wb[1], wb[2],
-                                   grid->x + dx, grid->y + dy, width, height, d->run.sgx, d->run.sgy, &peak);
-  err = dt_halide_readback(err, &peak);
-  if(err) return err;
-
-  const float correction = dsc->filters == 9 ? .2f : 0.f;
-  *radius = ratio > 1.f ? fminf(1.5f, correction + sqrtf(1.f / logf(ratio))) : 1.5f;
-  return 0;
+  return backend->capture_radius(raw, dsc->filters, xt[0], xt[1], xt[2], wb[0], wb[1], wb[2],
+                                 grid->x + dx, grid->y + dy, width, height, d->run.sgx, d->run.sgy, radius);
 }
 
 static int _record_capture(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -81,14 +73,7 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece,
   const dt_iop_buffer_dsc_t *const dsc = &piece->dsc_in;
   const dt_image_t *const img = &piece->pipe->image;
   dt_capture_settings_t capture = d->run.capture;
-  if(d->run.automatic)
-  {
-    // fitting uses the original sensor, clipping uses the corrected greens
-    const int err = _capture_radius(piece, backend, raw, grid, &capture.radius);
-    if(err) return err;
-    if(piece->plan.readout) d->capture_result = capture;
-  }
-
+  halide_buffer_t radius = { .host = (uint8_t *)&capture.radius, .type = { .code = halide_type_float, .bits = 32 } };
   dt_aligned_pixel_t white;
   for_three_channels(c)
     white[c] = dsc->filters && dsc->temperature.enabled ? .9f * dsc->temperature.coeffs[c] : .9f;
@@ -102,10 +87,22 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece,
   dt_halide_buffer_t *ratio = NULL, *estimate[2] = { NULL };
   int err = halide_error_code_out_of_memory;
   if(!luminance || !mask || !index) goto cleanup;
-  err = backend->capture_prepare(call->input, cfa, dsc->filters, xt[0], xt[1], xt[2],
-                                 white[0], white[1], white[2], offset, cutoff > 0.f ? sqrf(cutoff) : -1.f,
-                                 img->p_width / 2, img->p_height / 2, capture.radius, boost, d->cs_center,
-                                 &luminance->buffer, &mask->buffer, &index->buffer);
+  // fitting uses the original sensor, clipping uses the corrected greens
+  err = d->run.automatic ? _capture_radius(piece, backend, raw, grid, &radius) : 0;
+#define PREPARE(value) call->input, cfa, dsc->filters, xt[0], xt[1], xt[2], \
+  white[0], white[1], white[2], offset, cutoff > 0.f ? sqrf(cutoff) : -1.f, \
+  img->p_width / 2, img->p_height / 2, value, boost, d->cs_center, \
+  &luminance->buffer, &mask->buffer, &index->buffer
+  if(!err)
+    err = radius.device ? backend->capture_prepare_auto(PREPARE(&radius))
+                        : backend->capture_prepare(PREPARE(capture.radius));
+#undef PREPARE
+  if(!err && piece->plan.readout)
+  {
+    err = halide_copy_to_host(NULL, &radius);
+    if(!err) d->capture_result = capture;
+  }
+  halide_device_free(NULL, &radius);
   if(err) goto cleanup;
 
   const gboolean sigma = piece->plan.display == DT_DEMOSAIC_DISPLAY_RADIUS;

@@ -357,16 +357,13 @@ static void _sensor_crop(void **state)
   assert_float_equal(left, _deflicker_gain(pipe, crop), 0.f);
 }
 
-static void _capture_estimate(void **state)
+static void _capture_grid(dt_iop_module_t *demosaic, const int side, const float expected)
 {
-  enum { side = 64 };
-  static float mosaic[side * side] DT_ALIGNED_ARRAY;
-  for(int i = 0; i < side * side; i++) mosaic[i] = .15f + (i % 11) * .01f;
+  float *const mosaic = dt_alloc_align_float(side * side);
+  // every green diagonal has the same contrast ratio of four
+  for(int i = 0; i < side * side; i++) mosaic[i] = (i / side) % 2 ? .20f : .05f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
-  exposure->enabled = levels->enabled = FALSE;
-  dt_iop_module_t *const demosaic = _add("demosaic", 10);
-  demosaic->default_enabled = TRUE;
   dev.image_storage.width = dev.image_storage.p_width = side;
   dev.image_storage.height = dev.image_storage.p_height = side;
   dev.image_storage.exif_iso = 600;
@@ -384,7 +381,7 @@ static void _capture_estimate(void **state)
   *radius = 0.f;
   dt_iop_commit_params(demosaic, demosaic->params, demosaic->blend_params, pipe, piece);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, side, side, &pipe->processed_width, &pipe->processed_height);
-  // a small sensor uses the default radius. Estimation must not rewrite its input
+  // estimation must not rewrite its input
   dev.gui_attached = TRUE;
   for(int i = 0; i < 2; i++)
   {
@@ -394,13 +391,23 @@ static void _capture_estimate(void **state)
     assert_ptr_equal(pipe->halide, darktable.compute_backend);
     float settings[2];
     assert_true(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
-    assert_float_equal(settings[0], .5f, 0.f);
+    assert_float_equal(settings[0], expected, 1e-6f);
     assert_float_equal(settings[1], .4f, 1e-6f);
     assert_float_equal(*radius, 0.f, 0.f);
     dt_dev_invalidate(&dev);
     assert_false(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
   }
   dev.gui_attached = FALSE;
+  dt_free_align(mosaic);
+}
+
+static void _capture_estimate(void **state)
+{
+  exposure->enabled = levels->enabled = FALSE;
+  dt_iop_module_t *const demosaic = _add("demosaic", 10);
+  demosaic->default_enabled = TRUE;
+  _capture_grid(demosaic, 64, .5f);
+  _capture_grid(demosaic, 1024, sqrtf(1.f / logf(4.f)));
 }
 
 int main(int argc, char *argv[])

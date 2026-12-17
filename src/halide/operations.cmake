@@ -65,7 +65,7 @@ dt_halide_kernels(lmmse.cc demosaic_lmmse)
 dt_halide_kernels(ppg.cc demosaic_ppg demosaic_passthrough)
 dt_halide_kernels(demosaic_green.cc demosaic_green_full demosaic_green_local)
 dt_halide_kernels(demosaic_post.cc demosaic_box demosaic_smooth demosaic_mix)
-dt_halide_kernels(capture.cc capture_ratio capture_prepare capture_step capture_result)
+dt_halide_kernels(capture.cc capture_radius capture_prepare capture_prepare_auto capture_step capture_result)
 dt_halide_kernels(thumbnail.cc thumbnail_mono thumbnail_bayer thumbnail_xtrans
                   mosaic_bayer_u16 mosaic_bayer_float mosaic_xtrans_u16 mosaic_xtrans_float)
 dt_halide_kernels(nlmeans.cc nlmeans)
