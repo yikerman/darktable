@@ -18,16 +18,15 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/interpolation.h"
-#include "common/opencl.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
-#include <stdlib.h>
 
 DT_MODULE_INTROSPECTION(1, dt_iop_scalepixels_params_t)
 
@@ -42,17 +41,6 @@ typedef struct dt_iop_scalepixels_params_t
 typedef struct dt_iop_scalepixels_gui_data_t
 {
 } dt_iop_scalepixels_gui_data_t;
-
-typedef struct dt_iop_scalepixels_data_t {
-  float pixel_aspect_ratio;
-  float x_scale;
-  float y_scale;
-} dt_iop_scalepixels_data_t;
-
-typedef struct dt_iop_scalepixels_global_data_t
-{
-  int kernel_scalepixels;
-} dt_iop_scalepixels_global_data_t;
 
 const char *name()
 {
@@ -96,7 +84,7 @@ const char **description(dt_iop_module_t *self)
 
 static void _transform(const dt_dev_pixelpipe_iop_t *const piece, float *p)
 {
-  dt_iop_scalepixels_data_t *d = piece->data;
+  const dt_iop_scalepixels_params_t *d = piece->data;
 
   if(d->pixel_aspect_ratio < 1.0f)
   {
@@ -110,7 +98,7 @@ static void _transform(const dt_dev_pixelpipe_iop_t *const piece, float *p)
 
 static void _backtransform(const dt_dev_pixelpipe_iop_t *const piece, float *p)
 {
-  dt_iop_scalepixels_data_t *d = piece->data;
+  const dt_iop_scalepixels_params_t *d = piece->data;
 
   if(d->pixel_aspect_ratio < 1.0f)
   {
@@ -122,8 +110,6 @@ static void _backtransform(const dt_dev_pixelpipe_iop_t *const piece, float *p)
   }
 }
 
-// map like modify_roi_out(): d->x_scale and d->y_scale are relative
-// to the upscaled input requested by modify_roi_in()
 gboolean distort_transform(dt_iop_module_t *self,
                            dt_dev_pixelpipe_iop_t *piece,
                            float *points,
@@ -153,27 +139,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_interpolation_t *iter = piece->pipe->warp_filter;
-  const int iw = roi_in->width;
-  const int ih = roi_in->height;
-  const size_t ow = roi_out->width;
-
-  // Compute scale factors locally from the actual roi_in/roi_out to ensure
-  // consistency, rather than relying on d->x_scale/d->y_scale which may have
-  // been overwritten by modify_roi_in() with different ROI dimensions.
-  const float x_scale = (roi_in->width * 1.0f) / (roi_out->width * 1.0f);
-  const float y_scale = (roi_in->height * 1.0f) / (roi_out->height * 1.0f);
-
-  DT_OMP_FOR(collapse(2))
-  for(int row = 0; row < roi_out->height; row++)
-  {
-    for(int col = 0; col < roi_out->width; col++)
-    {
-      const float x = col * x_scale;
-      const float y = row * y_scale;
-      out[ow * row + col] = CLIP(dt_interpolation_compute_sample(iter, in, x, y, iw, ih, 1, iw));
-    }
-  }
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop_roi_t *roi_out,
@@ -199,154 +165,58 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   if(roi_out->height < 1) roi_out->height = 1;
 }
 
+// stretch the other axis upstream. Rounding the extent per tile or viewport
+// would change both the upstream scale and the sampling positions
+static dt_iop_roi_t _sampling_grid(const dt_dev_pixelpipe_iop_t *piece, float scale[2])
+{
+  const dt_iop_roi_t *const out = &piece->plan.domain;
+  float hw[2] = { out->height, out->width };
+  _transform(piece, hw);
+  const int width = hw[1], height = hw[0];
+  scale[0] = (float)width / out->width;
+  scale[1] = (float)height / out->height;
+  return (dt_iop_roi_t){ out->x * scale[0], out->y * scale[1], width, height,
+                         out->scale * MAX(scale[0], scale[1]) };
+}
+
 void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *const roi_out,
                    dt_iop_roi_t *roi_in)
 {
-  *roi_in = *roi_out;
-
-  // If possible try to get an image that's strictly larger than what we want to output
-  float hw[2] = {roi_out->height, roi_out->width};
-  _transform(piece, hw); // _transform() is used reversed here intentionally
-  roi_in->height = hw[0];
-  roi_in->width = hw[1];
-
-  dt_iop_scalepixels_data_t *d = piece->data;
-  d->x_scale = (roi_in->width * 1.0f) / (roi_out->width * 1.0f);
-  d->y_scale = (roi_in->height * 1.0f) / (roi_out->height * 1.0f);
-
-  roi_in->scale = roi_out->scale * MAX(d->x_scale, d->y_scale);
-  roi_in->x = roi_out->x * d->x_scale;
-  roi_in->y = roi_out->y * d->y_scale;
-
-  // a tile at the far edge of the whole roi gets the input up to its far
-  // edge: the rounding above can leave it one input row or column short, and
-  // the last output row or column would then mirror the border too early
-  const dt_iop_roi_t *const full_in = &piece->processed_roi_in;
-  const dt_iop_roi_t *const full_out = &piece->processed_roi_out;
-  if(piece->pipe->tiling && full_out->width > 0 && full_in->width > 0)
-  {
-    if(roi_out->x + roi_out->width >= full_out->x + full_out->width)
-      roi_in->width = MAX(roi_in->width, full_in->x + full_in->width - roi_in->x);
-    if(roi_out->y + roi_out->height >= full_out->y + full_out->height)
-      roi_in->height = MAX(roi_in->height, full_in->y + full_in->height - roi_in->y);
-  }
+  float scale[2];
+  const dt_iop_roi_t grid = _sampling_grid(piece, scale);
+  const dt_iop_roi_t window = dt_iop_roi_relative(&piece->plan.domain, roi_out);
+  const int radius = piece->pipe->scale_filter->width;
+  const int x = MAX(0, (int)floorf(window.x * scale[0]) - radius);
+  const int y = MAX(0, (int)floorf(window.y * scale[1]) - radius);
+  const int right = MIN(grid.width, (int)ceilf((window.x + window.width) * scale[0]) + radius);
+  const int bottom = MIN(grid.height, (int)ceilf((window.y + window.height) * scale[1]) + radius);
+  *roi_in = (dt_iop_roi_t){ grid.x + x, grid.y + y, right - x, bottom - y, grid.scale };
 }
 
-// output pixel (i, j) reads the input at ((i, j) + shift) * scale - offset, on
-// the grid of the whole roi: a tile's own rois have slightly different ratios,
-// which would shift each tile. Untiled, shift and offset are 0
-static void _sampling_grid(const dt_dev_pixelpipe_iop_t *const piece,
-                           const dt_iop_roi_t *const roi_in,
-                           const dt_iop_roi_t *const roi_out,
-                           float scale[2],
-                           int shift[2],
-                           float offset[2])
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const gboolean whole = piece->processed_roi_out.width > 0 && piece->processed_roi_in.width > 0;
-  const dt_iop_roi_t *const full_in = whole ? &piece->processed_roi_in : roi_in;
-  const dt_iop_roi_t *const full_out = whole ? &piece->processed_roi_out : roi_out;
-
-  scale[0] = (full_in->width * 1.0f) / (full_out->width * 1.0f);
-  scale[1] = (full_in->height * 1.0f) / (full_out->height * 1.0f);
-  shift[0] = roi_out->x - full_out->x;
-  shift[1] = roi_out->y - full_out->y;
-  offset[0] = roi_in->x - full_in->x;
-  offset[1] = roi_in->y - full_in->y;
-}
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const int ch = piece->colors;
-  const int ch_width = ch * roi_in->width;
-  const dt_interpolation_t *interpolation = piece->pipe->scale_filter;
-
-  float scale[2], offset[2];
-  int shift[2];
-  _sampling_grid(piece, roi_in, roi_out, scale, shift, offset);
-
-  DT_OMP_FOR()
-  // (slow) point-by-point transformation.
-  // TODO: optimize with scanlines and linear steps between?
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *out = ((float *)ovoid) + (size_t)4 * j * roi_out->width;
-    for(int i = 0; i < roi_out->width; i++, out += 4)
-    {
-      const float x = (i + shift[0]) * scale[0] - offset[0];
-      const float y = (j + shift[1]) * scale[1] - offset[1];
-      dt_interpolation_compute_pixel4c(interpolation, (float *)ivoid, out, x, y, roi_in->width,
-                                       roi_in->height, ch_width);
-    }
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_scalepixels_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  const dt_interpolation_t *interpolation = piece->pipe->scale_filter;
-
-  float scale[2], offset[2];
-  int shift[2];
-  _sampling_grid(piece, roi_in, roi_out, scale, shift, offset);
-  const int itype = interpolation->id;
-  const int iwidth = interpolation->width;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_scalepixels, roi_out->width, roi_out->height,
-                                          CLARG(dev_in), CLARG(dev_out),
-                                          CLARG(roi_out->width), CLARG(roi_out->height),
-                                          CLARG(roi_in->width), CLARG(roi_in->height),
-                                          CLARG(scale), CLARG(shift), CLARG(offset),
-                                          CLARG(itype), CLARG(iwidth));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_scalepixels_global_data_t *gd = malloc(sizeof(dt_iop_scalepixels_global_data_t));
-  self->data = gd;
-  gd->kernel_scalepixels = dt_opencl_create_kernel(program, "scalepixels");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_scalepixels_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_scalepixels);
-  free(self->data);
-  self->data = NULL;
+  float scale[2];
+  const dt_iop_roi_t grid = _sampling_grid(piece, scale);
+  const dt_iop_roi_t *const out = &piece->plan.domain;
+  const float inverse[3][3] = { { scale[0], 0.f, grid.x },
+                                { 0.f, scale[1], grid.y },
+                                { 0.f, 0.f, 1.f } };
+  const dt_interpolation_t *const filter = piece->pipe->scale_filter;
+  return dt_interpolation_projective_halide(filter, call, inverse, -out->x, -out->y, 1.f);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_scalepixels_params_t *p = params;
-  dt_iop_scalepixels_data_t *d = piece->data;
-
-  d->pixel_aspect_ratio = p->pixel_aspect_ratio;
-  d->x_scale = 1.0f;
-  d->y_scale = 1.0f;
+  dt_iop_scalepixels_params_t *d = piece->data;
+  *d = *p;
+  piece->region = DT_DEV_REGION_WINDOW;
+  piece->resolved = &piece->plan.domain;
+  piece->resolved_size = sizeof(piece->plan.domain);
 
   if(dt_isnan(p->pixel_aspect_ratio) || p->pixel_aspect_ratio <= 0.0f || p->pixel_aspect_ratio == 1.0f)
     piece->enabled = FALSE;
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_scalepixels_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_init(dt_iop_module_t *self)

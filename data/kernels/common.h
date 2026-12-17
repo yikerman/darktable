@@ -562,16 +562,7 @@ static inline float fmin3(const float4 o)
   return fmin(fmin(o.x, o.y), o.z);
 }
 
-static inline int clip_mirror(int i, const int max)
-{
-  if(i < 0)
-    i = -i;
-  else if(i > max)
-    i = max - (i - max);
-  return i;
-}
-
-// as clip_mirror, but folding again as often as needed for offsets wider than the image
+// fold as often as needed for offsets wider than the image
 static inline int fold_mirror(int i, const int max)
 {
   if(max <= 0) return 0;
