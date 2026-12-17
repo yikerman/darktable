@@ -20,7 +20,9 @@
 #include "color_conversion.h"
 #include "common.h"
 
-#include "diffuse.cl"
+#include "noise_generator.h"
+
+#define B_SPLINE_TO_LAPLACIAN 3.182727439285017f
 
 int
 BL(const int row, const int col)
@@ -1035,7 +1037,8 @@ guide_laplacians(read_only image2d_t HF,
     float4 variance_HF = 0.f;
     for(int k = 0; k < 9; k++)
     {
-      variance_HF += sqf(neighbour_pixel_HF[k] - means_HF);
+      const float4 difference = neighbour_pixel_HF[k] - means_HF;
+      variance_HF += difference * difference;
     }
     variance_HF *= ninth;
 
@@ -1240,8 +1243,8 @@ diffuse_color(read_only image2d_t HF,
     // renormalize ratios
     if(alpha.w > 0.f)
     {
-      const float4 out_sq = sqf(out);
-      const float norm = sqrt(sum3(out_sq));
+      const float4 out_sq = out * out;
+      const float norm = sqrt(out_sq.x + out_sq.y + out_sq.z);
       if(norm > 1e-4f) out.xyz /= norm;
     }
 

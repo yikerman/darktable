@@ -1,0 +1,77 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <Halide.h>
+#include <array>
+#include <cfloat>
+
+namespace dt
+{
+using NoiseState = std::array<Halide::Expr, 4>;
+
+// splitmix32 takes a 64-bit seed in develop/noise_generator.h. Keep the
+// two halves of a * b separate so Vulkan needs only 32-bit integers
+inline Halide::Expr splitmix32(Halide::Expr a, Halide::Expr b = 1)
+{
+  using namespace Halide;
+  a = cast<uint32_t>(a);
+  b = cast<uint32_t>(b);
+  const auto upper = [](Expr lo, Expr hi, Expr factor_lo, Expr factor_hi) {
+    return mul_shift_right(lo, factor_lo, 32) + hi * factor_lo + lo * factor_hi;
+  };
+  const Expr hi = mul_shift_right(a, b, 32);
+  const Expr lo = (a * b) ^ (hi >> 1);
+  const Expr mix_lo = lo * Expr(0x799705f5u);
+  const Expr mix_hi = upper(lo, hi, Expr(0x799705f5u), Expr(0x62a9d9edu));
+  return upper(mix_lo ^ ((mix_lo >> 28) | (mix_hi << 4)), mix_hi ^ (mix_hi >> 28),
+               Expr(0xc88c35b3u), Expr(0xcb24d0a5u));
+}
+
+inline Halide::Expr xoshiro128plus(NoiseState &state)
+{
+  using namespace Halide;
+  const Expr result = state[0] + state[3];
+  const Expr t = state[1] << 9;
+  state[2] = state[2] ^ state[0];
+  state[3] = state[3] ^ state[1];
+  state[1] = state[1] ^ state[2];
+  state[0] = state[0] ^ state[3];
+  state[2] = state[2] ^ t;
+  state[3] = (state[3] << 11) | (state[3] >> 21);
+  return cast<float>(result >> 8) * 0x1p-24f;
+}
+
+inline NoiseState noise_state(Halide::Expr i, Halide::Expr j)
+{
+  NoiseState state = { splitmix32(j + 1), splitmix32(j + 1, i + 3),
+                       splitmix32(1337), splitmix32(666) };
+  for(int k = 0; k < 4; ++k) xoshiro128plus(state);
+  return state;
+}
+
+inline Halide::Expr box_muller(Halide::Expr u1, Halide::Expr u2, Halide::Expr flip)
+{
+  using namespace Halide;
+  const Expr angle = 6.28318530717958647693f * u2;
+  return sqrt(-2.f * log(max(u1, FLT_MIN))) * select(cast<bool>(flip), cos(angle), sin(angle));
+}
+
+inline Halide::Expr gaussian_noise(Halide::Expr mu, Halide::Expr sigma, Halide::Expr flip,
+                                  NoiseState &state)
+{
+  const Halide::Expr u1 = xoshiro128plus(state);
+  const Halide::Expr u2 = xoshiro128plus(state);
+  return box_muller(u1, u2, flip) * sigma + mu;
+}
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

@@ -1,0 +1,42 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <Halide.h>
+
+namespace dt
+{
+// each pass of the a trous decomposition clips its own negative values
+inline Halide::Expr bspline5(const Halide::Func &src, Halide::Expr x, Halide::Expr y,
+                             Halide::Expr c, Halide::Expr dx, Halide::Expr dy)
+{
+  using namespace Halide;
+  const auto sample = [&](int k) { return src(x + k * dx, y + k * dy, c); };
+  const Expr blur = (1.f / 16.f) * sample(-2) + (4.f / 16.f) * sample(-1)
+                  + (6.f / 16.f) * sample(0)
+                  + (4.f / 16.f) * sample(1) + (1.f / 16.f) * sample(2);
+  return max(blur, 0.f);
+}
+
+template<typename Image>
+Halide::Func bspline(const Image &input, Halide::Expr step)
+{
+  using namespace Halide;
+  Var x, y, c;
+  const Func src = BoundaryConditions::repeat_edge(input);
+  Func vertical, blur;
+  vertical(x, y, c) = bspline5(src, x, y, c, 0, step);
+  blur(x, y, c) = bspline5(vertical, x, y, c, step, 0);
+  return blur;
+}
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on
