@@ -8,6 +8,7 @@
 #include "color.h"
 #include "denoise.h"
 #include "pointwise.h"
+#include "reduction.h"
 
 namespace
 {
@@ -72,29 +73,6 @@ public:
   }
 };
 
-// use a fixed reduction order so worker completion order cannot change a threshold
-template<typename Image>
-static Func _sum(const Target &target, const Image &domain, Func values)
-{
-  Var x, c;
-  RDom rx(domain.dim(0).min(), domain.dim(0).extent());
-  RDom ry(domain.dim(1).min(), domain.dim(1).extent());
-  Func column, total;
-  column(x, c) = sum(values(x, ry, c));
-  total(c) = sum(column(rx, c));
-  column.compute_root().bound(c, 0, 3).reorder(c, x).unroll(c);
-  total.compute_root().bound(c, 0, 3).unroll(c);
-  if(target.has_gpu_feature())
-  {
-    Var xi;
-    column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-    total.gpu_single_thread();
-  }
-  else
-    column.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(x);
-  return total;
-}
-
 class Variance : public Generator<Variance>
 {
 public:
@@ -108,10 +86,10 @@ public:
     // subtract an anchor before computing the mean to retain small variations in bright patches
     Func shifted, square;
     shifted(x, y, c) = input(x, y, c) - input(input.dim(0).min(), input.dim(1).min(), c);
-    const Func total = _sum(get_target(), input, shifted);
+    const Func total = dt::sum_channels(get_target(), input, shifted, 3);
     const Expr delta = shifted(x, y, c) - total(c) / n;
     square(x, y, c) = delta * delta;
-    const Func energy = _sum(get_target(), input, square);
+    const Func energy = dt::sum_channels(get_target(), input, square, 3);
     output(c) = energy(c) / max(1, n - 1);
 
     dt::interleaved_rgba(input);
@@ -158,7 +136,7 @@ public:
     Func detail, square;
     detail(x, y, c) = input(x, y, c) - coarse(x, y, c);
     square(x, y, c) = detail(x, y, c) * detail(x, y, c);
-    const Func energy = _sum(get_target(), input, square);
+    const Func energy = dt::sum_channels(get_target(), input, square, 3);
     const Expr n = input.dim(0).extent() * input.dim(1).extent();
     dt::RGB threshold;
     for(int k = 0; k < 3; ++k)

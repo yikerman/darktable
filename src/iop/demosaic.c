@@ -573,7 +573,7 @@ static gboolean _reconstruction_ready(const dt_dev_pixelpipe_iop_t *piece)
 
   // preview skips the optional passes, including the second demosaicer
   return dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe)
-    || ((!d->cs_enabled || _passthrough(d->demosaicing_method)) && d->green_eq == DT_IOP_GREEN_EQ_NO
+    || ((!d->cs_enabled || _passthrough(d->demosaicing_method))
         && d->color_smoothing == DT_DEMOSAIC_SMOOTH_OFF
         && (!(d->demosaicing_method & DT_DEMOSAIC_DUAL) || d->dual_thrs <= 0.f));
 }
@@ -593,7 +593,13 @@ void modify_roi_in(dt_iop_module_t *self,
   if(_reconstruction_window(piece, roi_out))
   {
     const dt_iop_demosaic_data_t *const d = piece->data;
-    const int radius = _reconstruction_radius(d);
+    const gboolean correct = !dt_pipe_is_fast(piece->pipe) && !dt_pipe_is_preview(piece->pipe);
+    if(correct && (d->green_eq & DT_IOP_GREEN_EQ_FULL))
+    {
+      *roi_in = piece->plan.domain;
+      return;
+    }
+    const int radius = _reconstruction_radius(d) + (correct && d->green_eq == DT_IOP_GREEN_EQ_LOCAL ? 2 : 0);
     const int detail = piece == piece->pipe->detail_source;
     if((d->demosaicing_method & ~DT_DEMOSAIC_DUAL) == DT_IOP_DEMOSAIC_AMAZE)
     {
@@ -836,8 +842,15 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return halide_error_code_out_of_memory;
   }
 
-  const dt_halide_call_t reconstruct = { backend, call->input, uncorrected ? &uncorrected->buffer : rgb };
-  int err = _reconstruct(piece, &reconstruct, d->demosaicing_method & ~DT_DEMOSAIC_DUAL);
+  dt_halide_buffer_t *green = NULL;
+  int err = 0;
+  if(d->green_eq && dt_pipe_no_mask_display(piece->pipe)
+     && !dt_pipe_is_fast(piece->pipe) && !dt_pipe_is_preview(piece->pipe))
+    err = _match_greens(piece, call, in, &green);
+  const dt_halide_call_t reconstruct = { backend, green ? &green->buffer : call->input,
+                                        uncorrected ? &uncorrected->buffer : rgb };
+  if(!err) err = _reconstruct(piece, &reconstruct, d->demosaicing_method & ~DT_DEMOSAIC_DUAL);
+  dt_halide_free(green);
   if(!err && uncorrected)
   {
     const dt_halide_call_t gain = { backend, &uncorrected->buffer, rgb };
@@ -1012,47 +1025,27 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  float *green_in = NULL;
+  const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
+  dt_halide_buffer_t *green = NULL;
   if(greens)
   {
-    const float threshold = 0.0001f * exif_iso;
-    green_in = dt_iop_image_alloc(width, height, 1);
-    if(green_in)
+    dt_halide_buffer_t sensor;
+    dt_halide_bind_channels(&sensor, roi_in, in, 1);
+    const dt_halide_call_t call = { cpu, &sensor.buffer, NULL };
+    if(_match_greens(piece, &call, roi_in, &green))
     {
-      in = green_in;
-      float *aux = NULL;
-      switch(d->green_eq)
-      {
-        case DT_IOP_GREEN_EQ_FULL:
-          green_equilibration_favg(in, (float *)i, width, height, filters);
-          break;
-        case DT_IOP_GREEN_EQ_LOCAL:
-          green_equilibration_lavg(in, (float *)i, width, height, filters, threshold);
-          break;
-        case DT_IOP_GREEN_EQ_BOTH:
-          aux = dt_iop_image_alloc(width, height, 1);
-          if(aux)
-          {
-            green_equilibration_favg(aux, (float *)i, width, height, filters);
-            green_equilibration_lavg(in, aux, width, height, filters, threshold);
-            dt_free_align(aux);
-          }
-          break;
-        default:
-          break;
-      }
+      dt_halide_free(green);
+      if(!direct) dt_free_align(out);
+      piece->process_failed = TRUE;
+      return;
     }
-    else
-    {
-      dt_print(DT_DEBUG_ALWAYS, "can't create green buffer for demosaic");
-      dt_control_log(_("can't equilibrate greens"));
-    }
+    in = green->storage;
   }
 
   float *t_out = tiling ? dt_iop_image_alloc(width, tile_height, 4) : out;
   if(!t_out)
   {
-    dt_free_align(green_in);
+    dt_halide_free(green);
     if(!direct) dt_free_align(out);
     dt_print(DT_DEBUG_PIPE, "can't create output buffer for demosaic");
     dt_control_log(_("can't allocate demosaic buffer"));
@@ -1061,7 +1054,6 @@ void process(dt_iop_module_t *self,
   }
 
   const int ch = true_monochrome ? 4 : 1;
-  const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
 
   for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
   {
@@ -1118,7 +1110,7 @@ void process(dt_iop_module_t *self,
   }
 
   if(tiling) dt_free_align(t_out);
-  dt_free_align(green_in);
+  dt_halide_free(green);
   if(piece->process_failed)
   {
     if(!direct) dt_free_align(out);
