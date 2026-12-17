@@ -19,17 +19,17 @@
 #include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
-#include "common/imagebuf.h"
 #include "common/interpolation.h"
-#include "common/opencl.h"
 #include "common/math.h"
 #include "common/collection.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include <assert.h>
 #include <cairo.h>
@@ -256,11 +256,6 @@ typedef struct
 {
   dt_liquify_path_data_t nodes[MAX_NODES];
 } dt_iop_liquify_params_t;
-
-typedef struct
-{
-  int warp_kernel;
-} dt_iop_liquify_global_data_t;
 
 typedef struct
 {
@@ -754,18 +749,12 @@ static float complex point_at_arc_length(const float complex points[],
   hold off;
 */
 
-static float *build_lookup_table(const int distance,
-                                 const float control1,
-                                 const float control2)
+static void _build_lookup_table(float *lookup,
+                                float complex *clookup,
+                                const int distance,
+                                const float control1,
+                                const float control2)
 {
-  float complex *clookup = dt_alloc_align_type(float complex, (distance + 2));
-  float *lookup = dt_alloc_align_float((size_t)(distance + 2));
-  if(!clookup || !lookup)
-  {
-    dt_free_align(clookup);
-    dt_free_align(lookup);
-    return NULL;
-  }
   interpolate_cubic_bezier(I, control1 + I, control2, 1.0, clookup, distance + 2);
 
   // reparameterize bezier by x and keep only y values
@@ -785,253 +774,157 @@ static float *build_lookup_table(const int distance,
     const float dx2 = x - crealf(cptr[-1]);
     *ptr++ = cimagf(cptr[0]) +(dx2 / dx1) * (cimagf(cptr[0]) - cimagf(cptr[-1]));
   }
-  *ptr++ = 0.0f;
-
-  dt_free_align(clookup);
-  return lookup;
+  *ptr = 0.0f;
 }
 
-static void compute_round_stamp_extent(cairo_rectangle_int_t *const restrict stamp_extent,
-                                        const dt_liquify_warp_t *const restrict warp)
+static GList *_stamps(const dt_dev_pixelpipe_iop_t *piece,
+                      const dt_iop_roi_t *roi,
+                      GdkRectangle *extent)
 {
+  dt_iop_liquify_params_t params = *(const dt_iop_liquify_params_t *)piece->data;
+  _distort_paths(&params, piece->pipe, piece->iop_order, roi->scale, FALSE);
 
-  const int iradius = round(cabsf(warp->radius - warp->point));
-  assert(iradius > 0);
-
-  stamp_extent->x = stamp_extent->y = -iradius;
-  stamp_extent->x += crealf(warp->point);
-  stamp_extent->y += cimagf(warp->point);
-  stamp_extent->width = stamp_extent->height = 2 * iradius + 1;
-}
-
-/*
-  Compute a round(circular) stamp.
-
-  The stamp is a vector field of warp vectors around a center point.
-
-  In a linear warp the center point gets a warp of @a strength, while
-  points on the circumference of the circle get no warp at all.
-  Between center and circumference the warp magnitude tapers off
-  following a curve (see: build_lookup_table()).
-
-  Note that when applying a linear stamp to a path, we will first rotate its
-  vectors into the direction of the path.
-
-  In a radial warp the center point and the points on the
-  circumference get no warp. Between center and circumference the
-  warp magnitude follows a curve with maximum at radius / 0.5
-
-  Our stamp is stored in a rectangular region.
-*/
-
-static void apply_round_stamp(const dt_liquify_warp_t *const restrict warp,
-                              float complex *global_map,
-                              const cairo_rectangle_int_t *const restrict global_map_extent)
-{
-  const size_t iradius = round(cabsf(warp->radius - warp->point));
-  assert(iradius > 0);
-
-  // 0.5 is factored in so the warp starts to degenerate when the
-  // strength arrow crosses the warp radius.
-  float complex strength = 0.5f * (warp->strength - warp->point);
-  strength = (warp->status & DT_LIQUIFY_STATUS_INTERPOLATED) ?
-    (strength * STAMP_RELOCATION) : strength;
-  const float abs_strength
-    = cabsf(strength) * (warp->type == DT_LIQUIFY_WARP_TYPE_RADIAL_SHRINK ? -1.0f : 1.0f);
-
-  // lookup table: map of distance from center point => warp
-  const size_t table_size = iradius * LOOKUP_OVERSAMPLE;
-  const float *const restrict lookup_table =
-    build_lookup_table(table_size, warp->control1, warp->control2);
-  if(!lookup_table)
+  const GdkRectangle window = { roi->x, roi->y, roi->width, roi->height };
+  GList *stamps = interpolate_paths(&params);
+  for(GList *i = stamps, *next; i; i = next)
   {
-    dt_free_align((void*)lookup_table);
-    dt_print(DT_DEBUG_ALWAYS,"[liquify] out of memory, round stamp skipped");
-    return;
-  }
-
-  // point into the global distortion map at the center of the circle
-  const size_t global_width = global_map_extent->width;
-  const size_t stamp_x = (size_t) round(crealf(warp->point));
-  const size_t stamp_y = (size_t) round(cimagf(warp->point));
-  float complex *const center
-    = (global_map
-       + (stamp_y - global_map_extent->y) * global_width
-       + stamp_x - global_map_extent->x);
-
-  // The expensive operation here is hypotf ().  By dividing the
-  // circle in quadrants and doing only the inside we have to calculate
-  // hypotf only for PI / 16 = 0.196 of the stamp area.
-  // We don't do octants to avoid false sharing of cache lines between threads.
-  DT_OMP_FOR(dt_omp_sharedconst(LOOKUP_OVERSAMPLE))
-  for(size_t y = 0; y <= iradius; y++)
-  {
-    const float complex y_i = y * I;
-    const float y2 = y*y;
-    for(size_t x = 0; x <= iradius; x++)
+    next = i->next;
+    const dt_liquify_warp_t *const warp = i->data;
+    const int r = lroundf(cabsf(warp->radius - warp->point));
+    const GdkRectangle stamp = { crealf(warp->point) - r, cimagf(warp->point) - r,
+                                 2 * r + 1, 2 * r + 1 };
+    if(r == 0 || !gdk_rectangle_intersect(&window, &stamp, NULL))
     {
-      // faster than hypotf(), and we know we won't have overflow or denormals
-      const float dist = sqrtf((float)x*x + y2);
-      const size_t idist = round(dist * LOOKUP_OVERSAMPLE);
-      if(idist >= table_size)
-        // idist will only grow bigger in this row
-        break;
+      free(i->data);
+      stamps = g_list_delete_link(stamps, i);
+    }
+    else if(i == stamps)
+      *extent = stamp;
+    else
+      gdk_rectangle_union(extent, &stamp, extent);
+  }
+  return stamps;
+}
 
-      // pointers into the 4 quadrants of the circle
-      // quadrant count is ccw from positive x-axis
-      float complex *const q1 = center - y * global_width + x;
-      float complex *const q2 = center - y * global_width - x;
-      float complex *const q3 = center + y * global_width - x;
-      float complex *const q4 = center + y * global_width + x;
+static float complex _strength(const dt_liquify_warp_t *warp)
+{
+  // the warp starts folding when the strength arrow reaches the radius
+  const float complex strength = .5f * (warp->strength - warp->point);
+  return (warp->status & DT_LIQUIFY_STATUS_INTERPOLATED) ? strength * STAMP_RELOCATION : strength;
+}
 
-      if(warp->type == DT_LIQUIFY_WARP_TYPE_LINEAR)
-      {
-        const float complex w_strength = -strength * lookup_table[idist];
-        *q1 += w_strength;
-        if(x!=0)
-          *q2 += w_strength;
-        if(x!=0&&y!=0)
-          *q3 += w_strength;
-        if(y!=0)
-          *q4 += w_strength;
-      }
+// a long path can contain thousands of stamps. Index only those touching each tile
+static int _render_map(const dt_halide_backend_t *backend,
+                       const GList *stamps,
+                       const dt_iop_roi_t *roi,
+                       dt_halide_buffer_t *map)
+{
+  const int side = 64;
+  const int nx = (roi->width + side - 1) / side;
+  const int ny = (roi->height + side - 1) / side;
+  const int tiles = nx * ny;
+  g_autofree int *cursor = g_try_new0(int, tiles + 1);
+  if(!cursor) return halide_error_code_out_of_memory;
+
+  g_autofree int *index = NULL;
+  g_autofree float *data = NULL;
+  g_autofree float complex *curve = NULL;
+  int size = 0, longest = 0;
+  for(int pass = 0; pass < 2; pass++)
+  {
+    size = 0;
+    for(const GList *i = stamps; i; i = i->next)
+    {
+      const dt_liquify_warp_t *const warp = i->data;
+      const int x = lroundf(crealf(warp->point)), y = lroundf(cimagf(warp->point));
+      const int r = lroundf(cabsf(warp->radius - warp->point));
+      const int length = r * LOOKUP_OVERSAMPLE;
+      const int left = MAX(0, x - r - roi->x) / side;
+      const int top = MAX(0, y - r - roi->y) / side;
+      const int right = MIN(roi->width - 1, x + r - roi->x) / side;
+      const int bottom = MIN(roi->height - 1, y + r - roi->y) / side;
+      for(int j = top; j <= bottom; j++)
+        for(int k = left; k <= right; k++)
+        {
+          const int tile = j * nx + k;
+          if(pass == 0)
+            cursor[tile + 1]++;
+          else
+            index[cursor[tile]++] = size;
+        }
+
+      if(pass == 0)
+        longest = MAX(longest, length);
       else
       {
-        // DT_LIQUIFY_WARP_TYPE_RADIAL_GROW or _SHRINK
-        // abs_strength is negative for _SHRINK
-        const float abs_lookup = abs_strength * lookup_table[idist] / iradius;
-        *q1 -= abs_lookup * (x - y_i);
-        if(x!=0)
-          *q2 += abs_lookup * (x + y_i);
-        if(x!=0&&y!=0)
-          *q3 += abs_lookup * (x - y_i);
-        if(y!=0)
-          *q4 -= abs_lookup * (x + y_i);
+        // a stamp contributes weight * (translation + radial * distance vector)
+        const float complex strength = _strength(warp);
+        const gboolean linear = warp->type == DT_LIQUIFY_WARP_TYPE_LINEAR;
+        const float radial = warp->type == DT_LIQUIFY_WARP_TYPE_RADIAL_SHRINK ? 1.f : -1.f;
+        float *const stamp = data + size;
+        stamp[0] = x;
+        stamp[1] = y;
+        stamp[2] = linear ? -crealf(strength) : 0.f;
+        stamp[3] = linear ? -cimagf(strength) : 0.f;
+        stamp[4] = linear ? 0.f : radial * cabsf(strength) / r;
+        stamp[5] = length;
+        _build_lookup_table(stamp + 6, curve, length, warp->control1, warp->control2);
       }
+      size += 6 + length + 1;
     }
-  }
-
-  dt_free_align((void*) lookup_table);
-}
-
-/*
-  Applies the global distortion map to the picture.  The distortion
-  map maps points to the position from where the new color of the
-  point should be sampled from.  The distortion map is in relative
-  device coords.
-*/
-
-static void _apply_global_distortion_map(dt_iop_module_t *self,
-                                         const dt_dev_pixelpipe_iop_t *piece,
-                                         const float *const restrict in,
-                                         float *const restrict out,
-                                         const dt_iop_roi_t *const roi_in,
-                                         const dt_iop_roi_t *const roi_out,
-                                         const float complex *const map,
-                                         const cairo_rectangle_int_t *extent)
-{
-  const int ch = piece->colors;
-  const int ch_width = ch * roi_in->width;
-  const dt_interpolation_t *const interpolation = piece->pipe->warp_filter;
-
-  const size_t min_y = MAX(roi_out->y, extent->y);
-  const size_t max_y = MIN(roi_out->y + roi_out->height, extent->y + extent->height);
-
-  DT_OMP_FOR()
-  for(size_t y = min_y; y < max_y; y++)
-  {
-    const size_t min_x = MAX(roi_out->x, extent->x);
-    const size_t max_x = MIN(roi_out->x + roi_out->width, extent->x + extent->width);
-    const float complex *row = map + (y - extent->y) * extent->width + (min_x - extent->x);
-    float* out_sample = out + ch * ((y - roi_out->y) * roi_out->width - roi_out->x);
-    for(size_t x = min_x; x < max_x; x++)
+    if(pass == 0)
     {
-      if(*row != 0) // point actually warped?
-      {
-        if(ch == 1) // handle masks
-          out_sample[x] = CLIP(dt_interpolation_compute_sample(interpolation, in,
-                                                               x + crealf(*row) - roi_in->x, y + cimagf(*row) - roi_in->y,
-                                                               roi_in->width, roi_in->height, 1, ch_width));
-        else
-          dt_interpolation_compute_pixel4c(
-            interpolation,
-            in,
-            out_sample + ch*x,
-            x + crealf(*row) - roi_in->x,
-            y + cimagf(*row) - roi_in->y,
-            roi_in->width,
-            roi_in->height,
-            ch_width);
-
-      }
-      ++row;
-    }
-  }
-}
-
-// calculate the map extent.
-
-static GSList *_get_map_extent(const dt_iop_roi_t *roi_out,
-                               const GList *interpolated,
-                               cairo_rectangle_int_t *map_extent)
-{
-  const cairo_rectangle_int_t roi_out_rect = { roi_out->x,
-                                               roi_out->y,
-                                               roi_out->width,
-                                               roi_out->height };
-  cairo_region_t *roi_out_region = cairo_region_create_rectangle(&roi_out_rect);
-  cairo_region_t *map_region = cairo_region_create();
-  GSList *in_roi = NULL;
-
-  for(const GList *i = interpolated; i; i = g_list_next(i))
-  {
-    const dt_liquify_warp_t *warp = ((dt_liquify_warp_t *) i->data);
-    cairo_rectangle_int_t r;
-    compute_round_stamp_extent(&r, warp);
-    // add extent if not entirely outside the roi
-    if(cairo_region_contains_rectangle(roi_out_region, &r) != CAIRO_REGION_OVERLAP_OUT)
-    {
-      cairo_region_union_rectangle(map_region, &r);
-      in_roi = g_slist_prepend(in_roi, i->data);
+      // adjacent offsets delimit one tile's list of stamp offsets
+      cursor[0] = tiles + 1;
+      for(int t = 1; t <= tiles; t++) cursor[t] += cursor[t - 1];
+      index = g_try_new(int, cursor[tiles]);
+      data = g_try_new0(float, size);
+      curve = g_try_new(float complex, longest + 2);
+      if(!index || !data || !curve) return halide_error_code_out_of_memory;
+      memcpy(index, cursor, (tiles + 1) * sizeof(int));
     }
   }
 
-  // return the paths and the extent of all paths
-  cairo_region_get_extents(map_region, map_extent);
-  cairo_region_destroy(map_region);
-  cairo_region_destroy(roi_out_region);
-
-  return g_slist_reverse(in_roi);
+  dt_halide_buffer_t *const table = dt_halide_table(data, size);
+  halide_dimension_t shape = { 0, index[tiles], 1, 0 };
+  halide_buffer_t bins = { .host = (uint8_t *)index, .type = { .code = halide_type_int, .bits = 32 },
+                           .dimensions = 1, .dim = &shape, .flags = halide_buffer_flag_host_dirty };
+  const int err = backend->liquify_map(&table->buffer, &bins, side, LOOKUP_OVERSAMPLE, &map->buffer);
+  halide_device_free(NULL, &bins);
+  dt_halide_free(table);
+  return err;
 }
 
-static float complex *create_global_distortion_map(const cairo_rectangle_int_t *map_extent,
-                                                   const GSList *interpolated,
-                                                   const gboolean inverted)
+static float complex *_point_map(const dt_dev_pixelpipe_iop_t *piece,
+                                 const dt_iop_roi_t *roi,
+                                 GdkRectangle *map_extent,
+                                 const gboolean inverted)
 {
-  const int mapsize = map_extent->width * map_extent->height;
-  if(mapsize == 0)
-  {
-    // there are no pixels for which we need distortion info, so
-    // return right away caller will see the NULL and bypass any
-    // further processing of the points it wants to distort
-    return NULL;
-  }
+  GList *const stamps = _stamps(piece, roi, map_extent);
+  if(!stamps) return NULL;
 
-  // allocate distortion map big enough to contain all paths
+  const dt_iop_roi_t area = { map_extent->x, map_extent->y, map_extent->width, map_extent->height, roi->scale };
+  const size_t mapsize = (size_t)area.width * area.height;
   float complex *map = dt_alloc_align_type(float complex, mapsize);
-  memset(map, 0, sizeof(float complex) * mapsize);
-
-  // build map
-  for(const GSList *i = interpolated; i; i = g_slist_next(i))
+  dt_halide_buffer_t field;
+  dt_halide_bind_channels(&field, &area, map, 2);
+  const int err = map ? _render_map(dt_halide_backend(NULL), stamps, &area, &field)
+                      : halide_error_code_out_of_memory;
+  g_list_free_full(stamps, free);
+  if(err)
   {
-    const dt_liquify_warp_t *warp = ((dt_liquify_warp_t *) i->data);
-    apply_round_stamp(warp, map, map_extent);
+    dt_free_align(map);
+    return NULL;
   }
 
   if(inverted)
   {
-    float complex * const imap = dt_alloc_align_type(float complex, mapsize);
-    memset(imap, 0, sizeof(float complex) * mapsize);
+    float complex *const imap = dt_calloc_align_type(float complex, mapsize);
+    if(!imap)
+    {
+      dt_free_align(map);
+      return NULL;
+    }
 
     // copy map into imap(inverted map).
     // imap [ n + dx(map[n]) , n + dy(map[n]) ] = -map[n]
@@ -1065,15 +958,12 @@ static float complex *create_global_distortion_map(const cairo_rectangle_int_t *
     {
       float complex *const row = imap + y * map_extent->width;
       float complex last[2] = { 0, 0 };
-      for(int x = 0; x < map_extent->width / 2 + 1; x++)
+      for(int x = 1; x <= map_extent->width / 2; x++)
       {
         float complex *cl = row + x;
         float complex *cr = row + map_extent->width - x;
-        if(x!=0)
-        {
-          if(*cl == 0) *cl = last[0];
-          if(*cr == 0) *cr = last[1];
-        }
+        if(*cl == 0) *cl = last[0];
+        if(*cr == 0) *cr = last[1];
         last[0] = *cl; last[1] = *cr;
       }
     }
@@ -1083,27 +973,11 @@ static float complex *create_global_distortion_map(const cairo_rectangle_int_t *
   return map;
 }
 
-static void _build_global_distortion_map(const dt_dev_pixelpipe_iop_t *piece,
-                                         const float scale,
-                                         const dt_iop_roi_t *roi,
-                                         cairo_rectangle_int_t *map_extent,
-                                         const gboolean inverted,
-                                         float complex **map)
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params,
+                   dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  // copy params
-  dt_iop_liquify_params_t copy_params;
-  memcpy(&copy_params, piece->data, sizeof(dt_iop_liquify_params_t));
-
-  _distort_paths(&copy_params, piece->pipe, piece->iop_order, scale, FALSE);
-
-  GList *interpolated = interpolate_paths(&copy_params);
-  GSList *interpolated_in_roi = _get_map_extent(roi, interpolated, map_extent);
-
-  if(map)
-    *map = create_global_distortion_map(map_extent, interpolated_in_roi, inverted);
-
-  g_slist_free(interpolated_in_roi);
-  g_list_free_full(interpolated, free);
+  piece->region = DT_DEV_REGION_WINDOW;
+  memcpy(piece->data, params, sizeof(dt_iop_liquify_params_t));
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -1111,46 +985,34 @@ void modify_roi_in(dt_iop_module_t *self,
                    const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
-  // Because we move pixels, and we may have to sample a pixel from
-  // outside roi_in, we need to expand roi_in to contain all our
-  // paths.  But we may ignore paths completely outside of roi_out.
-
-  *roi_in = *roi_out;
-
-  cairo_rectangle_int_t extent;
-  _build_global_distortion_map(piece, roi_in->scale,
-                               roi_out, &extent, FALSE, NULL);
-  const cairo_rectangle_int_t pipe_rect =
+  // a stamp outside the requested window cannot contribute to the map
+  GdkRectangle extent;
+  GList *const stamps = _stamps(piece, roi_out, &extent);
+  GdkRectangle window = { roi_out->x, roi_out->y, roi_out->width, roi_out->height };
+  if(stamps)
+  {
+    // overlapping stamps add. Their samples can lie outside the stamp bounds
+    float dx = 0.f, dy = 0.f;
+    for(const GList *i = stamps; i; i = i->next)
     {
-      0,
-      0,
-      lroundf(piece->buf_in.width * roi_in->scale),
-      lroundf(piece->buf_in.height * roi_in->scale)
-    };
+      const dt_liquify_warp_t *const warp = i->data;
+      const float complex strength = _strength(warp);
+      const gboolean linear = warp->type == DT_LIQUIFY_WARP_TYPE_LINEAR;
+      dx += linear ? fabsf(crealf(strength)) : cabsf(strength);
+      dy += linear ? fabsf(cimagf(strength)) : cabsf(strength);
+    }
+    const int support = piece->pipe->warp_filter->width;
+    const int rx = ceilf(dx) + support, ry = ceilf(dy) + support;
+    GdkRectangle affected;
+    gdk_rectangle_intersect(&window, &extent, &affected);
+    const GdkRectangle source = { affected.x - rx, affected.y - ry,
+                                  affected.width + 2 * rx, affected.height + 2 * ry };
+    gdk_rectangle_union(&window, &source, &window);
+  }
+  g_list_free_full(stamps, free);
 
-  cairo_rectangle_int_t roi_in_rect =
-    {
-      roi_in->x,
-      roi_in->y,
-      roi_in->width,
-      roi_in->height
-    };
-  cairo_region_t *roi_in_region = cairo_region_create_rectangle(&roi_in_rect);
-
-  // (eventually) extend roi_in
-  cairo_region_union_rectangle(roi_in_region, &extent);
-  // and clamp to pipe extent
-  cairo_region_intersect_rectangle(roi_in_region, &pipe_rect);
-
-  // write new extent to roi_in
-  cairo_region_get_extents(roi_in_region, &roi_in_rect);
-  roi_in->x = roi_in_rect.x;
-  roi_in->y = roi_in_rect.y;
-  roi_in->width  = roi_in_rect.width;
-  roi_in->height = roi_in_rect.height;
-
-  // cleanup
-  cairo_region_destroy(roi_in_region);
+  const dt_iop_roi_t required = { window.x, window.y, window.width, window.height, roi_out->scale };
+  *roi_in = dt_iop_window_input(piece, &required, 0);
 }
 
 static gboolean _distort_xtransform(const dt_iop_module_t *self,
@@ -1186,14 +1048,8 @@ static gboolean _distort_xtransform(const dt_iop_module_t *self,
     // points (currently in extent) and the warps that are in
     // (possibly partly) in this same region.
 
-    const dt_iop_roi_t roi_in = { .x = extent.x,
-                            .y = extent.y,
-                            .width = extent.width,
-                            .height = extent.height };
-
-    float complex *map = NULL;
-    _build_global_distortion_map(piece, scale, &roi_in,
-                                 &extent, inverted, &map);
+    const dt_iop_roi_t roi_in = { extent.x, extent.y, extent.width, extent.height, scale };
+    float complex *const map = _point_map(piece, &roi_in, &extent, inverted);
 
     if(map == NULL) return FALSE;
 
@@ -1272,241 +1128,32 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  // 1. copy the whole image (we'll change only a small part of it)
-  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
+}
 
-  // 2. build the distortion map
-  cairo_rectangle_int_t map_extent;
-  float complex *map = NULL;
-  _build_global_distortion_map(piece, roi_in->scale,
-                               roi_out, &map_extent, FALSE, &map);
-  if(map == NULL)
-    return;
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const halide_dimension_t *const dim = call->output->dim;
+  const dt_iop_roi_t out = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
+                             piece->processed_roi_out.scale };
+  GdkRectangle extent;
+  GList *const stamps = _stamps(piece, &out, &extent);
+  if(!stamps) return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  // 3. apply the map
-  if(map_extent.width != 0 && map_extent.height != 0)
+  const GdkRectangle window = { out.x, out.y, out.width, out.height };
+  gdk_rectangle_intersect(&window, &extent, &extent);
+  const dt_iop_roi_t area = { extent.x, extent.y, extent.width, extent.height, out.scale };
+  dt_halide_buffer_t *const map = dt_halide_alloc_channels(call->backend, &area, 2);
+  int err = map ? _render_map(call->backend, stamps, &area, map) : halide_error_code_out_of_memory;
+  g_list_free_full(stamps, free);
+  if(!err)
   {
-    const int ch = piece->colors;
-    piece->colors = 1;
-    _apply_global_distortion_map(self, piece, in, out, roi_in, roi_out, map, &map_extent);
-    piece->colors = ch;
+    const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+    const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
+    err = call->backend->liquify(call->input, &map->buffer, filter->width, lanczos, call->output);
   }
-
-  dt_free_align((void *) map);
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const in,
-             void *const out,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        in, out, roi_in, roi_out))
-    return;
-  // 1. copy the whole image (we'll change only a small part of it)
-  dt_iop_copy_image_roi(out, in, piece->colors, roi_in, roi_out);
-
-  // 2. build the distortion map
-  cairo_rectangle_int_t map_extent;
-  float complex *map = NULL;
-  _build_global_distortion_map(piece, roi_in->scale,
-                               roi_out, &map_extent, FALSE, &map);
-  if(map == NULL)
-    return;
-
-  // 3. apply the map
-  if(map_extent.width != 0 && map_extent.height != 0)
-    _apply_global_distortion_map(self, piece, in, out, roi_in, roi_out, map, &map_extent);
-
-  dt_free_align((void *)map);
-}
-
-#ifdef HAVE_OPENCL
-
-// compute lanczos kernel. See:
-// https://en.wikipedia.org/wiki/Lanczos_resampling#Lanczos_kernel
-
-static inline float lanczos(const float a, const float x)
-{
-  if(fabsf(x) >= a) return 0.0f;
-  if(fabsf(x) < FLT_EPSILON) return 1.0f;
-
-  return (a * sinf(M_PI_F * x) * sinf(M_PI_F * x / a))
-    / (M_PI_F * M_PI_F * x * x);
-}
-
-// compute bicubic kernel. See:
-// https://en.wikipedia.org/wiki/Bicubic_interpolation#Bicubic_convolution_algorithm
-
-static inline float bicubic(const float a, const float x)
-{
-  const float absx = fabsf(x);
-  if(absx <= 1) return ((a + 2) * absx - (a + 3)) * absx * absx + 1;
-  if(absx < 2) return ((a * absx - 5 * a) * absx + 8 * a) * absx - 4 * a;
-  return 0.0f;
-}
-
-typedef struct
-{
-  int size;
-  int resolution;
-} dt_liquify_kernel_descriptor_t;
-
-typedef cl_mem cl_mem_t;
-typedef cl_int cl_int_t;
-
-static cl_int_t _apply_global_distortion_map_cl(const dt_iop_module_t *self,
-                                                const dt_dev_pixelpipe_iop_t *piece,
-                                                const cl_mem_t dev_in,
-                                                const cl_mem_t dev_out,
-                                                const dt_iop_roi_t *roi_in,
-                                                const dt_iop_roi_t *roi_out,
-                                                const float complex *map,
-                                                const cairo_rectangle_int_t *map_extent)
-{
-  cl_int_t err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const dt_iop_liquify_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-
-  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
-  dt_liquify_kernel_descriptor_t kdesc = { .size = 0, .resolution = 100 };
-  float *k = NULL;
-
-  switch(interpolation->id)
-  {
-     case DT_INTERPOLATION_BILINEAR:
-       kdesc.size = 1;
-       kdesc.resolution = 1;
-       k = malloc(sizeof(float) * 2);
-       k[0] = 1.0f;
-       k[1] = 0.0f;
-       break;
-     case DT_INTERPOLATION_BICUBIC:
-       kdesc.size = 2;
-       k = malloc(sizeof(float) * ((size_t)kdesc.size * kdesc.resolution + 1));
-       for(int i = 0; i <= kdesc.size * kdesc.resolution; ++i)
-         k[i] = bicubic(-0.5f, (float) i / kdesc.resolution);
-       break;
-     case DT_INTERPOLATION_LANCZOS2:
-       kdesc.size = 2;
-       k = malloc(sizeof(float) * ((size_t)kdesc.size * kdesc.resolution + 1));
-       for(int i = 0; i <= kdesc.size * kdesc.resolution; ++i)
-         k[i] = lanczos(2, (float) i / kdesc.resolution);
-       break;
-     case DT_INTERPOLATION_LANCZOS3:
-       kdesc.size = 3;
-       k = malloc(sizeof(float) * ((size_t)kdesc.size * kdesc.resolution + 1));
-       for(int i = 0; i <= kdesc.size * kdesc.resolution; ++i)
-         k[i] = lanczos(3, (float) i / kdesc.resolution);
-       break;
-     default:
-       return DT_OPENCL_PROCESS_CL;
-  }
-
-  const cl_mem_t dev_roi_in = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(dt_iop_roi_t), (void *) roi_in);
-
-  const cl_mem_t dev_roi_out = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(dt_iop_roi_t), (void *) roi_out);
-
-  const cl_mem_t dev_map = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(float complex) * map_extent->width * map_extent->height, (void *) map);
-
-  const cl_mem_t dev_map_extent = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(cairo_rectangle_int_t), (void *) map_extent);
-
-  const cl_mem_t dev_kdesc = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(dt_liquify_kernel_descriptor_t), (void *) &kdesc);
-
-  const cl_mem_t dev_kernel = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(float) * (kdesc.size * kdesc.resolution  + 1), (void *) k);
-
-  if(dev_roi_in == NULL
-     || dev_roi_out == NULL
-     || dev_map == NULL
-     || dev_map_extent == NULL
-     || dev_kdesc == NULL
-     || dev_kernel == NULL)
-    goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->warp_kernel,
-                                         map_extent->width, map_extent->height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(dev_roi_in), CLARG(dev_roi_out),
-                                         CLARG(dev_map), CLARG(dev_map_extent),
-                                         CLARG(dev_kdesc), CLARG(dev_kernel));
-
-error:
-
-  dt_opencl_release_mem_object(dev_kernel);
-  dt_opencl_release_mem_object(dev_kdesc);
-  dt_opencl_release_mem_object(dev_map_extent);
-  dt_opencl_release_mem_object(dev_map);
-  dt_opencl_release_mem_object(dev_roi_out);
-  dt_opencl_release_mem_object(dev_roi_in);
-  if(k) free(k);
-
+  dt_halide_free(map);
   return err;
-}
-
-int process_cl(dt_iop_module_t *self,
-                dt_dev_pixelpipe_iop_t *piece,
-                const cl_mem_t dev_in,
-                const cl_mem_t dev_out,
-                const dt_iop_roi_t *roi_in,
-                const dt_iop_roi_t *roi_out)
-{
-  cl_int_t err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-  const int height = MIN(roi_in->height, roi_out->height);
-  const int width = MIN(roi_in->width, roi_out->width);
-
-  // 1. copy the whole image (we'll change only a small part of it)
-  {
-    const size_t src[2]    = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
-    const size_t extent[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, src, CLIMG_ORIGIN, extent);
-    if(err != CL_SUCCESS) return err;
-  }
-
-  // 2. build the distortion map
-  cairo_rectangle_int_t map_extent;
-  float complex *map = NULL;
-  _build_global_distortion_map(piece, roi_in->scale,
-                               roi_out, &map_extent, FALSE, &map);
-
-  if(map == NULL)
-    return CL_SUCCESS;
-
-  // 3. apply the map
-  if(map_extent.width != 0 && map_extent.height != 0)
-    err = _apply_global_distortion_map_cl(self, piece, dev_in,
-                                          dev_out, roi_in, roi_out, map, &map_extent);
-  dt_free_align((void *) map);
-  return err;
-}
-
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  // called once at startup
-  const int program = 17; // from programs.conf
-  dt_iop_liquify_global_data_t *gd =  malloc(sizeof(dt_iop_liquify_global_data_t));
-  self->data = gd;
-  gd->warp_kernel = dt_opencl_create_kernel(program, "warp_kernel");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  // called once at shutdown
-  const dt_iop_liquify_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->warp_kernel);
-  free(self->data);
-  self->data = NULL;
 }
 
 // calculate the dot product of 2 vectors.
