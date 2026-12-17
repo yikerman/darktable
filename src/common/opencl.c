@@ -20,7 +20,6 @@
 
 #include "common/opencl.h"
 #include "common/bilateralcl.h"
-#include "common/bilinear.h"
 #include "common/color_picker.h"
 #include "common/darktable.h"
 #include "common/dlopencl.h"
@@ -1075,7 +1074,6 @@ static gboolean _opencl_device_init(dt_opencl_t *cl,
                                                      "common.h",
                                                      "guided_filter.cl",
                                                      "grain.h",
-                                                     "bilinear.h",
                                                      "hdr_transfer.h" };
 
   char *includemd5[DT_OPENCL_MAX_INCLUDES] = { NULL };
@@ -1666,7 +1664,6 @@ finally:
       dt_capabilities_add("multiopencl");
     cl->blendop = dt_develop_blend_init_cl_global();
     cl->bilateral = dt_bilateral_init_cl_global();
-    cl->bilinear = dt_bilinear_init_cl_global();
     cl->gaussian = dt_gaussian_init_cl_global();
     cl->interpolation = dt_interpolation_init_cl_global();
     cl->local_laplacian = dt_local_laplacian_init_cl_global();
@@ -1720,7 +1717,6 @@ void dt_opencl_cleanup(dt_opencl_t *cl)
   {
     dt_develop_blend_free_cl_global(cl->blendop);
     dt_bilateral_free_cl_global(cl->bilateral);
-    dt_bilinear_free_cl_global(cl->bilinear);
     dt_gaussian_free_cl_global(cl->gaussian);
     dt_interpolation_free_cl_global(cl->interpolation);
     dt_color_picker_free_cl_global(cl->color_picker);

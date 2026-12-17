@@ -23,7 +23,7 @@
 #define DT_OPENCL_MAX_KERNELS 512
 #define DT_OPENCL_EVENTNAMELENGTH 64
 #define DT_OPENCL_MAX_ERRORS 5
-#define DT_OPENCL_MAX_INCLUDES 10
+#define DT_OPENCL_MAX_INCLUDES 9
 #define DT_OPENCL_VENDOR_AMD 4098
 #define DT_OPENCL_VENDOR_NVIDIA 4318
 #define DT_OPENCL_VENDOR_APPLE 16940800
@@ -263,9 +263,6 @@ typedef struct dt_opencl_t
 
   // global kernels for bilateral filtering, to be reused by a few plugins.
   struct dt_bilateral_cl_global_t *bilateral;
-
-  // global kernels for bilinear resampling of grey buffers.
-  struct dt_bilinear_cl_global_t *bilinear;
 
   // global kernels for gaussian filtering, to be reused by a few plugins.
   struct dt_gaussian_cl_global_t *gaussian;
