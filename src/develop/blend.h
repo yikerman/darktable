@@ -806,18 +806,12 @@ gboolean dt_develop_blendif_init_masking_profile(dt_dev_pixelpipe_iop_t *piece,
                                                  dt_iop_order_iccprofile_info_t *blending_profile,
                                                  const dt_develop_blend_colorspace_t cst);
 
-/** refine one element's mask (details, feathering, blur, contrast and
- * brightness) in the group renderer, before it is combined. Does nothing when
- * the refinement is off. The feathering guide comes from the piece's
- * borrowed blend images */
-void dt_develop_blend_refine_form_mask(struct dt_iop_module_t *self,
-                                       dt_dev_pixelpipe_iop_t *piece,
-                                       float *const mask,
-                                       const dt_iop_roi_t *const roi,
-                                       const dt_masks_refinement_t *const r);
-
-void dt_develop_blendif_make_mask(dt_dev_pixelpipe_iop_t *piece, const dt_develop_blend_params_t *d,
-                                  const dt_iop_roi_t *roi, float *mask);
+int dt_develop_blend_refine_form_mask(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **plane,
+                                       const dt_iop_roi_t *roi, const dt_masks_refinement_t *r);
+int dt_develop_blendif_make_mask(dt_dev_pixelpipe_iop_t *piece, const dt_develop_blend_params_t *d,
+                                 const dt_iop_roi_t *roi, dt_halide_buffer_t *mask);
+int dt_masks_parametric_plane(dt_dev_pixelpipe_iop_t *piece, const dt_masks_form_t *form,
+                              const dt_iop_roi_t *roi, dt_halide_buffer_t *mask);
 
 /** May the blend render mask_id's group as this module's blend mask?
 

@@ -36,6 +36,7 @@
 #include "flexi_fixture.h"
 #include "develop/masks/group_internal.h"
 #include "develop/pixelpipe_hb.h"
+#include "halide/kernels.h"
 
 #include <setjmp.h>
 #include <stdarg.h>
@@ -50,16 +51,16 @@
 static const float A[N] = { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f };
 static const float B[N] = { 1.0f, 0.75f, 0.5f, 0.25f, 0.0f };
 
-typedef void (*combine_fn)(float *const restrict, float *const restrict,
-                           const size_t, const float, const int);
-
-static void _apply(combine_fn fn, const float *dest_in, const float *src,
+static void _apply(dt_masks_combine_t op, const float *a, const float *b,
                    float *out, const float opacity, const int inverted)
 {
-  float s[N];
-  memcpy(out, dest_in, sizeof(float) * N);
-  memcpy(s, src, sizeof(float) * N);
-  fn(out, s, N, opacity, inverted);
+  const dt_iop_roi_t roi = { .x = 5, .y = 2, .width = N, .height = 1, .scale = 1.f };
+  dt_halide_buffer_t input, member, result;
+  dt_halide_bind_channels(&input, &roi, (void *)a, 1);
+  dt_halide_bind_channels(&member, &roi, (void *)b, 1);
+  dt_halide_bind_channels(&result, &roi, out, 1);
+  assert_int_equal(dt_halide_backend(NULL)->mask_combine(&input.buffer, &member.buffer, op,
+                                                         opacity, inverted, &result.buffer), 0);
 }
 
 static void _assert_close(const float *got, const float *want, const char *what)
@@ -76,7 +77,7 @@ static void _assert_close(const float *got, const float *want, const char *what)
 static void test_maximum_is_max(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_maximum, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, B, out, 1.0f, 0);
   const float want[N] = { 1.0f, 0.75f, 0.5f, 0.75f, 1.0f };
   _assert_close(out, want, "maximum");
 }
@@ -84,7 +85,7 @@ static void test_maximum_is_max(void **state)
 static void test_minimum_is_min(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_minimum, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MINIMUM, A, B, out, 1.0f, 0);
   const float want[N] = { 0.0f, 0.25f, 0.5f, 0.25f, 0.0f };
   _assert_close(out, want, "minimum");
 }
@@ -93,7 +94,7 @@ static void test_minimum_is_min(void **state)
 static void test_difference_subtracts(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_difference, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, A, B, out, 1.0f, 0);
   // a * (1 - b): b == 0 keeps a, b == 1 removes it
   const float want[N] = { 0.0f, 0.0625f, 0.25f, 0.5625f, 1.0f };
   _assert_close(out, want, "difference");
@@ -102,7 +103,7 @@ static void test_difference_subtracts(void **state)
 static void test_screen_is_the_probabilistic_or(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_screen, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, A, B, out, 1.0f, 0);
   float want[N];
   for(int i = 0; i < N; i++) want[i] = A[i] + B[i] - A[i] * B[i];
   _assert_close(out, want, "screen");
@@ -111,7 +112,7 @@ static void test_screen_is_the_probabilistic_or(void **state)
 static void test_product_multiplies(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_product, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_PRODUCT, A, B, out, 1.0f, 0);
   float want[N];
   for(int i = 0; i < N; i++) want[i] = A[i] * B[i];
   _assert_close(out, want, "product");
@@ -122,12 +123,12 @@ static void test_product_multiplies(void **state)
 static void test_sum_and_exclusion_stay_in_range(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_sum, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SUM, A, B, out, 1.0f, 0);
   for(int i = 0; i < N; i++)
     if(out[i] < -1e-5f || out[i] > 1.0f + 1e-5f)
       fail_msg("sum left element %d out of range: %.6f", i, out[i]);
 
-  _apply(dt_masks_combine_exclusion, A, B, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_EXCLUSION, A, B, out, 1.0f, 0);
   for(int i = 0; i < N; i++)
     if(out[i] < -1e-5f || out[i] > 1.0f + 1e-5f)
       fail_msg("exclusion left element %d out of range: %.6f", i, out[i]);
@@ -137,14 +138,14 @@ static void test_sum_and_exclusion_stay_in_range(void **state)
 // a mask outside that range is meaningless to the blend math downstream
 static void test_every_operator_keeps_the_mask_in_range(void **state)
 {
-  const struct { const char *name; combine_fn fn; } ops[] = {
-    { "maximum", dt_masks_combine_maximum },
-    { "minimum", dt_masks_combine_minimum },
-    { "difference", dt_masks_combine_difference },
-    { "sum", dt_masks_combine_sum },
-    { "exclusion", dt_masks_combine_exclusion },
-    { "product", dt_masks_combine_product },
-    { "screen", dt_masks_combine_screen },
+  const struct { const char *name; dt_masks_combine_t op; } ops[] = {
+    { "maximum", DT_MASKS_COMBINE_MAXIMUM },
+    { "minimum", DT_MASKS_COMBINE_MINIMUM },
+    { "difference", DT_MASKS_COMBINE_DIFFERENCE },
+    { "sum", DT_MASKS_COMBINE_SUM },
+    { "exclusion", DT_MASKS_COMBINE_EXCLUSION },
+    { "product", DT_MASKS_COMBINE_PRODUCT },
+    { "screen", DT_MASKS_COMBINE_SCREEN },
   };
   const float opacities[] = { 0.0f, 0.35f, 1.0f };
 
@@ -153,7 +154,7 @@ static void test_every_operator_keeps_the_mask_in_range(void **state)
       for(int inv = 0; inv < 2; inv++)
       {
         float out[N];
-        _apply(ops[o].fn, A, B, out, opacities[k], inv);
+        _apply(ops[o].op, A, B, out, opacities[k], inv);
         for(int i = 0; i < N; i++)
           if(!(out[i] >= -1e-5f && out[i] <= 1.0f + 1e-5f) || isnan(out[i]))
             fail_msg("%s (opacity %.2f, inverted %d) produced %.6f at element %d",
@@ -171,12 +172,12 @@ static void test_group_fold_operators_are_commutative(void **state)
 {
   float ab[N], ba[N];
 
-  _apply(dt_masks_combine_maximum, A, B, ab, 1.0f, 0);
-  _apply(dt_masks_combine_maximum, B, A, ba, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, B, ab, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, B, A, ba, 1.0f, 0);
   _assert_close(ab, ba, "union is not commutative");
 
-  _apply(dt_masks_combine_screen, A, B, ab, 1.0f, 0);
-  _apply(dt_masks_combine_screen, B, A, ba, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, A, B, ab, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, B, A, ba, 1.0f, 0);
   _assert_close(ab, ba, "screen is not commutative");
 }
 
@@ -187,16 +188,16 @@ static void test_group_fold_operators_are_associative(void **state)
   const float C[N] = { 0.6f, 0.1f, 0.9f, 0.4f, 0.2f };
   float ab[N], abc[N], bc[N], a_bc[N];
 
-  _apply(dt_masks_combine_maximum, A, B, ab, 1.0f, 0);
-  _apply(dt_masks_combine_maximum, ab, C, abc, 1.0f, 0);
-  _apply(dt_masks_combine_maximum, B, C, bc, 1.0f, 0);
-  _apply(dt_masks_combine_maximum, A, bc, a_bc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, B, ab, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, ab, C, abc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, B, C, bc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, bc, a_bc, 1.0f, 0);
   _assert_close(abc, a_bc, "union is not associative");
 
-  _apply(dt_masks_combine_screen, A, B, ab, 1.0f, 0);
-  _apply(dt_masks_combine_screen, ab, C, abc, 1.0f, 0);
-  _apply(dt_masks_combine_screen, B, C, bc, 1.0f, 0);
-  _apply(dt_masks_combine_screen, A, bc, a_bc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, A, B, ab, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, ab, C, abc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, B, C, bc, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, A, bc, a_bc, 1.0f, 0);
   _assert_close(abc, a_bc, "screen is not associative");
 }
 
@@ -205,8 +206,8 @@ static void test_group_fold_operators_are_associative(void **state)
 static void test_difference_is_order_dependent(void **state)
 {
   float ab[N], ba[N];
-  _apply(dt_masks_combine_difference, A, B, ab, 1.0f, 0);
-  _apply(dt_masks_combine_difference, B, A, ba, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, A, B, ab, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, B, A, ba, 1.0f, 0);
 
   gboolean same = TRUE;
   for(int i = 0; i < N; i++) if(fabsf(ab[i] - ba[i]) > 1e-5f) same = FALSE;
@@ -220,17 +221,17 @@ static void test_difference_is_order_dependent(void **state)
 
 // fold `src` into a group seeded empty, at `opacity`, by screen; then invert
 // the finished sub-mask, the way a group's invert-output does
-// (_group_get_mask_roi_flexi)
+// (_group_plane)
 static void _inverted_screen_group(const float *src, const float opacity, float *out)
 {
   const float empty[N] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
-  _apply(dt_masks_combine_screen, empty, src, out, opacity, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, empty, src, out, opacity, 0);
   for(int i = 0; i < N; i++) out[i] = 1.0f - out[i];
 }
 
 /* A hole is `product { A, inverted screen group { B } }`. The screen group's
    sub-mask is o*B, inverting it gives 1 - o*B, and multiplying that into A is
-   exactly classic's acc * (1 - o*B) (dt_masks_combine_difference).
+   exactly classic's acc * (1 - o*B) (DT_MASKS_COMBINE_DIFFERENCE).
 
    The opacity ORDER is the whole point: inside the group the hole's opacity
    applies before the invert, which is what the negative control below pins. */
@@ -241,9 +242,9 @@ static void test_a_faded_hole_is_a_product_of_an_inverted_screen_group(void **st
   for(size_t k = 0; k < sizeof(opacities) / sizeof(*opacities); k++)
   {
     float classic[N], sub[N], got[N];
-    _apply(dt_masks_combine_difference, A, B, classic, opacities[k], 0);
+    _apply(DT_MASKS_COMBINE_DIFFERENCE, A, B, classic, opacities[k], 0);
     _inverted_screen_group(B, opacities[k], sub);
-    _apply(dt_masks_combine_product, A, sub, got, 1.0f, 0);
+    _apply(DT_MASKS_COMBINE_PRODUCT, A, sub, got, 1.0f, 0);
     _assert_close(got, classic, "faded hole is not the inverted screen group");
   }
 }
@@ -256,22 +257,22 @@ static void test_a_run_of_faded_holes_folds_into_one_screen_group(void **state)
   const float o1 = 0.36f, o2 = 0.75f;
 
   float classic[N], step[N];
-  _apply(dt_masks_combine_difference, A, B, step, o1, 0);
-  _apply(dt_masks_combine_difference, step, C, classic, o2, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, A, B, step, o1, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, step, C, classic, o2, 0);
 
   const float empty[N] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
   float sub[N], sub2[N], inv[N], got[N];
-  _apply(dt_masks_combine_screen, empty, B, sub, o1, 0);
-  _apply(dt_masks_combine_screen, sub, C, sub2, o2, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, empty, B, sub, o1, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, sub, C, sub2, o2, 0);
   for(int i = 0; i < N; i++) inv[i] = 1.0f - sub2[i];
-  _apply(dt_masks_combine_product, A, inv, got, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_PRODUCT, A, inv, got, 1.0f, 0);
 
   _assert_close(got, classic, "a run of holes is not one screen group");
 }
 
 /* The negative control, and the reason the operand is wrapped in a group at
    all: an element's own invert applies its opacity AFTER inverting
-   (the `inverted` branch of dt_masks_combine_*), giving o*(1 - B) instead
+   (the inverted member in mask_combine), giving o*(1 - B) instead
    of 1 - o*B. At a fractional
    opacity those are different masks, so inverting the element directly would
    silently change every faded hole. */
@@ -279,10 +280,10 @@ static void test_inverting_the_element_is_not_the_faded_hole_form(void **state)
 {
   const float o = 0.36f;
   float classic[N], elem[N], got[N];
-  _apply(dt_masks_combine_difference, A, B, classic, o, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, A, B, classic, o, 0);
   // an element inverted in place: opacity applied to the complement
   for(int i = 0; i < N; i++) elem[i] = o * (1.0f - B[i]);
-  _apply(dt_masks_combine_product, A, elem, got, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_PRODUCT, A, elem, got, 1.0f, 0);
 
   gboolean same = TRUE;
   for(int i = 0; i < N; i++) if(fabsf(got[i] - classic[i]) > 1e-5f) same = FALSE;
@@ -293,7 +294,7 @@ static void test_inverting_the_element_is_not_the_faded_hole_form(void **state)
 
 /* Exclusion is `maximum { product { A, inverted P }, product { P, inverted A } }`.
    Classic computes MAX((1-A)*P, A*(1-P)) where both operands are positive, and
-   falls back to MAX(A, P) where either is zero (dt_masks_combine_exclusion): the two
+   falls back to MAX(A, P) where either is zero (DT_MASKS_COMBINE_EXCLUSION): the two
    agree, since with A or P zero the products reduce to the surviving operand. */
 static void test_exclusion_is_the_maximum_of_two_products(void **state)
 {
@@ -302,7 +303,7 @@ static void test_exclusion_is_the_maximum_of_two_products(void **state)
   {
     const float o = opacities[k];
     float classic[N], got[N];
-    _apply(dt_masks_combine_exclusion, A, B, classic, o, 0);
+    _apply(DT_MASKS_COMBINE_EXCLUSION, A, B, classic, o, 0);
     for(int i = 0; i < N; i++)
     {
       const float p = o * B[i];
@@ -313,7 +314,7 @@ static void test_exclusion_is_the_maximum_of_two_products(void **state)
 }
 
 // a group's finished sub-mask: inverted, then scaled by its group opacity
-// (group.c _group_get_mask_roi_flexi)
+// (group.c _group_plane)
 static void _group_output(const float *x, const float go, const int inverted, float *out)
 {
   for(int i = 0; i < N; i++) out[i] = go * (inverted ? 1.0f - x[i] : x[i]);
@@ -327,9 +328,9 @@ static void _group_output(const float *x, const float go, const int inverted, fl
    flips and the opacity moves across. */
 static void test_a_nested_reference_folds_onto_its_group(void **state)
 {
-  const combine_fn fns[] = { dt_masks_combine_maximum, dt_masks_combine_minimum,
-                             dt_masks_combine_screen, dt_masks_combine_product,
-                             dt_masks_combine_sum };
+  const dt_masks_combine_t fns[] = { DT_MASKS_COMBINE_MAXIMUM, DT_MASKS_COMBINE_MINIMUM,
+                             DT_MASKS_COMBINE_SCREEN, DT_MASKS_COMBINE_PRODUCT,
+                             DT_MASKS_COMBINE_SUM };
   const float opacities[] = { 0.36f, 0.75f, 1.0f };
   for(size_t f = 0; f < sizeof(fns) / sizeof(*fns); f++)
     for(size_t a = 0; a < sizeof(opacities) / sizeof(*opacities); a++)
@@ -355,9 +356,9 @@ static void test_an_inverted_reference_over_a_faded_group_does_not_fold(void **s
   const float o = 0.75f, go = 0.36f;
   float g[N], want[N], folded[N], got[N];
   _group_output(B, go, 0, g);
-  _apply(dt_masks_combine_maximum, A, g, want, o, 1);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, g, want, o, 1);
   _group_output(B, go * o, 1, folded);
-  _apply(dt_masks_combine_maximum, A, folded, got, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, folded, got, 1.0f, 0);
   gboolean differs = FALSE;
   for(int i = 0; i < N; i++) differs |= fabsf(got[i] - want[i]) > 1e-5f;
   assert_true(differs);
@@ -376,7 +377,7 @@ static void test_maximum_with_zero_is_identity(void **state)
 {
   const float zero[N] = { 0 };
   float out[N];
-  _apply(dt_masks_combine_maximum, A, zero, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, zero, out, 1.0f, 0);
   _assert_close(out, A, "union with an empty mask changed the accumulator");
 }
 
@@ -384,7 +385,7 @@ static void test_minimum_with_one_is_identity(void **state)
 {
   const float one[N] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
   float out[N];
-  _apply(dt_masks_combine_minimum, A, one, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MINIMUM, A, one, out, 1.0f, 0);
   _assert_close(out, A, "intersection with a full mask changed the accumulator");
 }
 
@@ -392,7 +393,7 @@ static void test_product_with_one_is_identity(void **state)
 {
   const float one[N] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
   float out[N];
-  _apply(dt_masks_combine_product, A, one, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_PRODUCT, A, one, out, 1.0f, 0);
   _assert_close(out, A, "multiply by a full mask changed the accumulator");
 }
 
@@ -400,7 +401,7 @@ static void test_screen_with_zero_is_identity(void **state)
 {
   const float zero[N] = { 0 };
   float out[N];
-  _apply(dt_masks_combine_screen, A, zero, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_SCREEN, A, zero, out, 1.0f, 0);
   _assert_close(out, A, "screen with an empty mask changed the accumulator");
 }
 
@@ -408,7 +409,7 @@ static void test_difference_with_zero_is_identity(void **state)
 {
   const float zero[N] = { 0 };
   float out[N];
-  _apply(dt_masks_combine_difference, A, zero, out, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_DIFFERENCE, A, zero, out, 1.0f, 0);
   _assert_close(out, A, "difference by an empty mask changed the accumulator");
 }
 
@@ -421,7 +422,7 @@ static void test_difference_with_zero_is_identity(void **state)
 static void test_zero_opacity_neutralizes_a_maximum_member(void **state)
 {
   float out[N];
-  _apply(dt_masks_combine_maximum, A, B, out, 0.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, B, out, 0.0f, 0);
   _assert_close(out, A, "a zero-opacity union member still changed the mask");
 }
 
@@ -433,8 +434,8 @@ static void test_invert_complements_the_incoming_mask(void **state)
   const float one[N] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
   float inverted_zero[N], plain_one[N];
 
-  _apply(dt_masks_combine_maximum, A, zero, inverted_zero, 1.0f, 1);
-  _apply(dt_masks_combine_maximum, A, one, plain_one, 1.0f, 0);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, zero, inverted_zero, 1.0f, 1);
+  _apply(DT_MASKS_COMBINE_MAXIMUM, A, one, plain_one, 1.0f, 0);
   _assert_close(inverted_zero, plain_one,
                 "inverting an empty mask did not behave like a full one");
 }
@@ -442,14 +443,14 @@ static void test_invert_complements_the_incoming_mask(void **state)
 // inverting twice is the identity, for every operator
 static void test_double_invert_is_identity(void **state)
 {
-  const struct { const char *name; combine_fn fn; } ops[] = {
-    { "maximum", dt_masks_combine_maximum },
-    { "minimum", dt_masks_combine_minimum },
-    { "difference", dt_masks_combine_difference },
-    { "sum", dt_masks_combine_sum },
-    { "exclusion", dt_masks_combine_exclusion },
-    { "product", dt_masks_combine_product },
-    { "screen", dt_masks_combine_screen },
+  const struct { const char *name; dt_masks_combine_t op; } ops[] = {
+    { "maximum", DT_MASKS_COMBINE_MAXIMUM },
+    { "minimum", DT_MASKS_COMBINE_MINIMUM },
+    { "difference", DT_MASKS_COMBINE_DIFFERENCE },
+    { "sum", DT_MASKS_COMBINE_SUM },
+    { "exclusion", DT_MASKS_COMBINE_EXCLUSION },
+    { "product", DT_MASKS_COMBINE_PRODUCT },
+    { "screen", DT_MASKS_COMBINE_SCREEN },
   };
   float b_inv[N];
   for(int i = 0; i < N; i++) b_inv[i] = 1.0f - B[i];
@@ -457,8 +458,8 @@ static void test_double_invert_is_identity(void **state)
   for(size_t o = 0; o < sizeof(ops) / sizeof(*ops); o++)
   {
     float via_flag[N], via_data[N];
-    _apply(ops[o].fn, A, B, via_flag, 1.0f, 1);      // invert flag on B
-    _apply(ops[o].fn, A, b_inv, via_data, 1.0f, 0);  // pre-inverted data
+    _apply(ops[o].op, A, B, via_flag, 1.0f, 1);      // invert flag on B
+    _apply(ops[o].op, A, b_inv, via_data, 1.0f, 0);  // pre-inverted data
     _assert_close(via_flag, via_data, ops[o].name);
   }
 }

@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "../develop/masks/group_internal.h"
 #include "gaussian.h"
 #include "guided_filter.h"
 #include "pointwise.h"
@@ -27,6 +28,35 @@ void _schedule(const Target &target, Input &input, Output &output, Var x, Var y,
   else
     output.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
 }
+
+class Combine : public Generator<Combine>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" }, member{ "member" };
+  Input<int> operation{ "operation" };
+  Input<float> opacity{ "opacity" };
+  Input<int> invert{ "invert" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const Expr a = input(x, y, c), value = member(x, y, c);
+    const Expr b = opacity * select(invert != 0, 1.f - value, value);
+    const Expr common = a > 0.f && b > 0.f;
+    output(x, y, c) = select(operation == DT_MASKS_COMBINE_MAXIMUM, max(a, b),
+                             operation == DT_MASKS_COMBINE_MINIMUM, max(0.f, min(a, b)),
+                             operation == DT_MASKS_COMBINE_DIFFERENCE, select(common, a * (1.f - b), a),
+                             operation == DT_MASKS_COMBINE_SUM, min(1.f, a + b),
+                             operation == DT_MASKS_COMBINE_EXCLUSION,
+                               select(common, max((1.f - a) * b, a * (1.f - b)), max(a, b)),
+                             operation == DT_MASKS_COMBINE_PRODUCT, a * b,
+                             operation == DT_MASKS_COMBINE_SCREEN, a + b - a * b,
+                             b);
+    member.dim(2).set_bounds(0, 1).set_stride(1);
+    _schedule(get_target(), input, output, x, y, c);
+  }
+};
 
 class Tone : public Generator<Tone>
 {
@@ -92,6 +122,7 @@ public:
 };
 }
 
+HALIDE_REGISTER_GENERATOR(Combine, dt_mask_combine)
 HALIDE_REGISTER_GENERATOR(Tone, dt_mask_tone)
 HALIDE_REGISTER_GENERATOR(Blur, dt_mask_blur)
 HALIDE_REGISTER_GENERATOR(Feather, dt_mask_feather)

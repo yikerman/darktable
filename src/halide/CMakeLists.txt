@@ -96,7 +96,7 @@ dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bili
 dt_halide_kernels(temperature.cc temperature)
 dt_halide_kernels(lens.cc lens_manual lens_metadata_vignette lens_metadata_warp lensfun_vignette lensfun_warp)
 dt_halide_kernels(blend.cc blend_scene blend_display blend_lab blend_raw)
-dt_halide_kernels(mask_refine.cc mask_tone mask_blur mask_feather)
+dt_halide_kernels(mask_refine.cc mask_combine mask_tone mask_blur mask_feather)
 dt_halide_kernels(blend_coverage.cc blend_fill blend_opacity blend_mask_lab blend_mask_rgb blend_mask_rgb_trc
                   blend_mask_icc blend_channel_lab blend_channel_lab_trc blend_channel_rgb blend_channel_rgb_trc)
 
