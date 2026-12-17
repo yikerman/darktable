@@ -918,7 +918,7 @@ static void _cached_input(void **state)
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, second);
   dev.gui_attached = TRUE;
   lib.proxy.colorpicker.picker_proxy = NULL;
-  // only an explicitly retained input crosses back from a device chain
+  // keep the edited operation's input on its processing target
   pipe->edit = second;
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
@@ -927,6 +927,10 @@ static void _cached_input(void **state)
 
   // ask for a histogram and input sample after the image was cached
   const uint64_t hits = pipe->cache.hits;
+  const int before = runs;
+  second->process_halide = _process;
+  dt_dev_pixelpipe_iop_t *const third = pipe->nodes->next->next->data;
+  third->process_halide = _process;
   second->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   _arm_picker();
   _render(pipe, FALSE);
@@ -934,6 +938,7 @@ static void _cached_input(void **state)
   assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
   assert_int_equal(exposure->histogram_stats.pixels, 64);
   assert_true(pipe->cache.hits > hits);
+  assert_int_equal(runs, before);
 
   // the cached blended result is .25, the requested pre-blend value is .5
   sample.pick_output = TRUE;
@@ -941,11 +946,13 @@ static void _cached_input(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+  assert_int_equal(runs, before + 1);
 
   // repeated sampling must preserve the retained input
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, second);
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
+  const int changed = runs;
   for(int i = 0; i < 8; i++)
   {
     sample.point[0] = (i + .5f) / 8.f;
@@ -955,6 +962,7 @@ static void _cached_input(void **state)
     assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
     assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(pixels)));
   }
+  assert_int_equal(runs, changed + 8);
 }
 
 int main(int argc, char *argv[])

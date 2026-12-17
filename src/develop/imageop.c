@@ -198,7 +198,7 @@ static void default_cleanup(dt_iop_module_t *module)
 int dt_iop_run_halide(dt_dev_pixelpipe_iop_t *piece, dt_halide_call_t call)
 {
   const int channels = piece->readout_channels;
-  if(!piece->plan.readout || !channels) return piece->process_halide(piece, &call);
+  if(!piece->plan.readout || piece->readout || !channels) return piece->process_halide(piece, &call);
 
   // the operation can expose a guide it already computes. The worker
   // owns that extra result until it is attached to the pending frame

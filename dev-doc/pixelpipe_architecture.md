@@ -69,10 +69,11 @@ Key members:
 4.  **Plan the request.** `dt_dev_pixelpipe_render()` selects the active chain.
     `modify_roi_in()` propagates the requested area backward. Each operation
     then resolves its additional inputs and declares its output format.
-5.  **Execute.** `_first_required()` checks for missing measurements and masks.
-    `_execute()` finds the latest usable result, then evaluates the remaining
-    steps in processing order. Each image carries its descriptor and
-    the available host and device storage.
+5.  **Execute.** `_required_range()` determines the missing results.
+    `_execute()` starts at the latest usable input. With a retained
+    delivery it can stop at the last observation, including an operation's
+    input or its unblended result. Each image carries its descriptor
+    and references its host and device storage.
 6.  **Publish.** A frame becomes visible with its readouts after the
     completion check. `backbuf_dsc` describes the accepted output. A
     device retry repeats execution with the same plan.
