@@ -18,17 +18,18 @@
 
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/imagebuf.h"
+#include "common/math.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
+#include "develop/tiling.h"
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
-#include "iop/equalizer_eaw.h"
 
-#include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,10 +76,14 @@ typedef struct dt_iop_equalizer_gui_data_t
   float band_max;
 } dt_iop_equalizer_gui_data_t;
 
+// zoom can create more levels than there are bands, bounded by the shorter image dimension
+#define DT_IOP_EQUALIZER_DEPTH (sizeof(int) * CHAR_BIT)
+
 typedef struct dt_iop_equalizer_data_t
 {
-  dt_draw_curve_t *curve[3];
-  int num_levels;
+  dt_draw_curve_t *curve[2];
+  int levels;
+  float gain[DT_IOP_EQUALIZER_DEPTH][2];
 } dt_iop_equalizer_data_t;
 
 
@@ -95,7 +100,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_DEPRECATED;
+  return IOP_FLAGS_DEPRECATED | IOP_FLAGS_ALLOW_TILING;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -111,99 +116,152 @@ const char *deprecated_msg()
 }
 
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+static int _levels(const dt_dev_pixelpipe_iop_t *piece)
 {
-  const int chs = piece->colors;
-  const int width = roi_in->width, height = roi_in->height;
-  const float scale = roi_in->scale;
-  dt_iop_image_copy_by_size(ovoid, ivoid, width, height, chs);
-  dt_iop_equalizer_data_t *d = piece->data;
+  const dt_iop_roi_t *const domain = &piece->plan.domain;
+  const int depth = (int)g_bit_storage(MIN(domain->width, domain->height)) - 1;
+  const float first = 1.f + dt_log2f(piece->iscale / domain->scale);
+  return CLAMP((int)(DT_IOP_EQUALIZER_MAX_LEVEL - first + .5f), 0, depth);
+}
 
-  // 1 pixel in this buffer represents 1.0/scale pixels in original image:
-  const float l1 = 1.0f + dt_log2f(piece->iscale / scale); // finest level
-  float lm = 0;
-  for(int k = MIN(width, height) * piece->iscale / scale; k; k >>= 1) lm++; // coarsest level
-  lm = MIN(DT_IOP_EQUALIZER_MAX_LEVEL, l1 + lm);
-  // level 1 => full resolution
-  int numl = 0;
-  for(int k = MIN(width, height); k; k >>= 1) numl++;
-  const int numl_cap = MIN(DT_IOP_EQUALIZER_MAX_LEVEL - l1 + 1.5, numl);
-  // printf("level range in %d %d: %f %f, cap: %d\n", 1, d->num_levels, l1, lm, numl_cap);
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
+{
+  // prediction and update each reach one neighbor on both passes
+  const int step = 1 << _levels(piece);
+  *roi_in = dt_iop_window_input(piece, roi_out, 4 * (step - 1));
+  // the even samples of every level must coincide with those of the full frame
+  const int dx = (roi_in->x - piece->plan.domain.x) % step;
+  const int dy = (roi_in->y - piece->plan.domain.y) % step;
+  roi_in->x -= dx;
+  roi_in->y -= dy;
+  roi_in->width += dx;
+  roi_in->height += dy;
+}
 
-  // TODO: fixed alloc for data piece at capped resolution?
-  float **tmp = (float **)calloc(numl_cap, sizeof(float *));
-  for(int k = 1; k < numl_cap; k++)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_equalizer_data_t *const d = piece->data;
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  const dt_iop_roi_t *const domain = &piece->plan.domain;
+  const int side = MIN(domain->width, domain->height);
+  const int full = MIN(pipe->iwidth, pipe->iheight) * pipe->iscale;
+  const int bands = MIN(DT_IOP_EQUALIZER_MAX_LEVEL, (int)g_bit_storage(full));
+  const float first = 1.f + dt_log2f(piece->iscale / domain->scale);
+  const float last = MIN(DT_IOP_EQUALIZER_MAX_LEVEL,
+                         first + g_bit_storage(side * piece->iscale / domain->scale));
+  d->levels = _levels(piece);
+  for(int k = 0; k < d->levels; k++)
   {
-    const int wd = (int)(1 + (width >> (k - 1))), ht = (int)(1 + (height >> (k - 1)));
-    tmp[k] = (float *)malloc(sizeof(float) * wd * ht);
+    const float level = (last - first) * k / d->levels + first;
+    const float band = CLAMP(1.f - level / bands, 0.f, 1.f);
+    for(int ch = 0; ch < 2; ch++)
+      d->gain[k][ch] = 2.f * dt_draw_curve_calc_value(d->curve[ch], band);
   }
+}
 
-  for(int level = 1; level < numl_cap; level++) dt_iop_equalizer_wtf(ovoid, tmp, level, width, height);
-
-  for(int l = 1; l < numl_cap; l++)
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_equalizer_data_t *const d = piece->data;
+  if(d->levels)
   {
-    float *out = (float *)ovoid;
-    const float lv = (lm - l1) * (l - 1) / (float)(numl_cap - 1) + l1; // appr level in real image.
-    const float band = CLAMP((1.0 - lv / d->num_levels), 0, 1.0);
-    for(int ch = 0; ch < 3; ch++)
+    // the two pyramids round odd dimensions up. The axis pass uses three channels
+    tiling->factor += 2.75f;
+    tiling->factor_cl = tiling->factor;
+  }
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_equalizer_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  if(!d->levels) return backend->copy_window(call->input, 0, 0, call->output);
+
+  const halide_dimension_t *const in = call->input->dim;
+  dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->plan.domain.scale };
+  dt_halide_buffer_t *bands[DT_IOP_EQUALIZER_DEPTH] = { NULL };
+  dt_halide_buffer_t *low[DT_IOP_EQUALIZER_DEPTH] = { NULL };
+  int err = 0;
+
+  // only even rows and columns feed the next level. Off this grid
+  // the forward and inverse lifting steps cancel
+  halide_buffer_t *current = call->input;
+  for(int k = 0; k < d->levels; k++)
+  {
+    if(dt_dev_piece_shutdown(piece, TRUE))
     {
-      // coefficients in range [0, 2], 1 being neutral.
-      const float coeff = 2 * dt_draw_curve_calc_value(d->curve[ch == 0 ? 0 : 1], band);
-      const int step = 1 << l;
-      for(int j = 0; j < height; j += step)
-        for(int i = step / 2; i < width; i += step) out[(size_t)chs * width * j + (size_t)chs * i + ch] *= coeff;
-      for(int j = step / 2; j < height; j += step)
-        for(int i = 0; i < width; i += step) out[(size_t)chs * width * j + (size_t)chs * i + ch] *= coeff;
-      for(int j = step / 2; j < height; j += step)
-        for(int i = step / 2; i < width; i += step)
-          out[(size_t)chs * width * j + (size_t)chs * i + ch] *= coeff * coeff;
+      err = halide_error_code_generic_error;
+      goto cleanup;
     }
+    bands[k] = dt_halide_alloc(backend, &roi);
+    if(k) low[k] = dt_halide_alloc(backend, &roi);
+    if(!bands[k] || (k && !low[k]))
+    {
+      err = halide_error_code_out_of_memory;
+      goto cleanup;
+    }
+    err = backend->equalizer_decompose(current, k ? 2 : 1, in[0].extent >> k, in[1].extent >> k,
+                                       d->gain[k][0], d->gain[k][1], &bands[k]->buffer);
+    if(err) goto cleanup;
+    current = &bands[k]->buffer;
+    roi.width = (roi.width + 1) / 2;
+    roi.height = (roi.height + 1) / 2;
   }
-  for(int level = numl_cap - 1; level > 0; level--) dt_iop_equalizer_iwtf(ovoid, tmp, level, width, height);
 
-  for(int k = 1; k < numl_cap; k++) free(tmp[k]);
-  free(tmp);
+  for(int k = d->levels - 1; k >= 0; k--)
+  {
+    halide_buffer_t *const output = k ? &low[k]->buffer : call->output;
+    err = backend->equalizer_reconstruct(&bands[k]->buffer, current, call->input,
+                                         k == d->levels - 1, output);
+    if(err) break;
+    current = output;
+  }
+
+cleanup:
+  for(int k = 0; k < d->levels; k++)
+  {
+    dt_halide_free(bands[k]);
+    dt_halide_free(low[k]);
+  }
+  return err;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  // pull in new params to pipe
-  dt_iop_equalizer_data_t *d = piece->data;
-  dt_iop_equalizer_params_t *p = (dt_iop_equalizer_params_t *)p1;
-
-  for(int ch = 0; ch < 3; ch++)
+  dt_iop_equalizer_data_t *const d = piece->data;
+  const dt_iop_equalizer_params_t *const p = p1;
+  piece->region = DT_DEV_REGION_WINDOW;
+  for(int ch = 0; ch < 2; ch++)
     for(int k = 0; k < DT_IOP_EQUALIZER_BANDS; k++)
       dt_draw_curve_set_point(d->curve[ch], k, p->equalizer_x[ch][k], p->equalizer_y[ch][k]);
-  int l = 0;
-  for(int k = (int)MIN(pipe->iwidth * pipe->iscale, pipe->iheight * pipe->iscale); k; k >>= 1) l++;
-  d->num_levels = MIN(DT_IOP_EQUALIZER_MAX_LEVEL, l);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  // create part of the pixelpipe
-  dt_iop_equalizer_data_t *d = malloc(sizeof(dt_iop_equalizer_data_t));
+  dt_iop_equalizer_data_t *const d = calloc(1, sizeof(*d));
   const dt_iop_equalizer_params_t *const default_params = self->default_params;
-  piece->data = (void *)d;
-  for(int ch = 0; ch < 3; ch++)
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &piece->plan.domain;
+  piece->resolved_size = sizeof(piece->plan.domain);
+  // the original transform uses the second curve for both chroma channels
+  for(int ch = 0; ch < 2; ch++)
   {
     d->curve[ch] = dt_draw_curve_new(0.0, 1.0, CATMULL_ROM);
     for(int k = 0; k < DT_IOP_EQUALIZER_BANDS; k++)
-      (void)dt_draw_curve_add_point(d->curve[ch], default_params->equalizer_x[ch][k],
-                                    default_params->equalizer_y[ch][k]);
+      dt_draw_curve_add_point(d->curve[ch], default_params->equalizer_x[ch][k],
+                              default_params->equalizer_y[ch][k]);
   }
-  int l = 0;
-  for(int k = (int)MIN(pipe->iwidth * pipe->iscale, pipe->iheight * pipe->iscale); k; k >>= 1) l++;
-  d->num_levels = MIN(DT_IOP_EQUALIZER_MAX_LEVEL, l);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-// clean up everything again.
-  dt_iop_equalizer_data_t *d = piece->data;
-  for(int ch = 0; ch < 3; ch++) dt_draw_curve_destroy(d->curve[ch]);
+  dt_iop_equalizer_data_t *const d = piece->data;
+  for(int ch = 0; ch < 2; ch++) dt_draw_curve_destroy(d->curve[ch]);
   free(piece->data);
   piece->data = NULL;
 }

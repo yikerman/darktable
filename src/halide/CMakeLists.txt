@@ -147,6 +147,7 @@ dt_halide_kernels(defringe.cc defringe)
 dt_halide_kernels(rasterfile.cc rasterfile_png8 rasterfile_png16 rasterfile_pfm
                   rasterfile_fit rasterfile_raw rasterfile_rgb)
 dt_halide_kernels(clahe.cc clahe)
+dt_halide_kernels(equalizer.cc equalizer_decompose equalizer_reconstruct)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
