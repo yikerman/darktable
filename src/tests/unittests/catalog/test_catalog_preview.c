@@ -363,7 +363,10 @@ static void _measurements(void **state)
 static int _record_plane(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   assert_non_null(call->output);
-  const float *const input = (const float *)call->input->host;
+  float input[G_N_ELEMENTS(pixels)] DT_ALIGNED_ARRAY;
+  const dt_halide_buffer_t view = { .buffer = *call->input };
+  const int err = dt_halide_download(&view, input);
+  if(err) return err;
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   const size_t count = (size_t)roi->width * roi->height;
   float *const plane = dt_alloc_align_float(count);

@@ -789,7 +789,7 @@ void *dt_dev_pixelpipe_host(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *buffer
 static gboolean _halide_output(dt_dev_pixelpipe_t *pipe, dt_pipe_pixels_t *image,
                                const dt_iop_roi_t *roi)
 {
-  image->pixels = dt_halide_alloc_channels(pipe->halide, roi, image->format.channels);
+  image->pixels = dt_halide_alloc_image(pipe->halide, roi, &image->format);
   if(!image->pixels) pipe->device_error = TRUE;
   return image->pixels != NULL;
 }
@@ -1900,26 +1900,8 @@ static dt_halide_buffer_t *_source_pixels(dt_dev_pixelpipe_t *pipe, const dt_iop
   return dt_halide_ref(cache->source);
 }
 
-// the source can also contain single-channel integer samples
-static void _copy_source(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
-                         const size_t bpp, uint8_t *const out)
-{
-  const int x = MAX(0, roi->x);
-  const int width = MIN(pipe->iwidth, roi->x + roi->width) - x;
-  const size_t stride = bpp * roi->width;
-  DT_OMP_FOR()
-  for(int j = 0; j < roi->height; j++)
-  {
-    const int y = roi->y + j;
-    uint8_t *const row = out + stride * j;
-    if(width < roi->width || y < 0 || y >= pipe->iheight) memset(row, 0, stride);
-    if(width > 0 && y >= 0 && y < pipe->iheight)
-      memcpy(row + bpp * (x - roi->x), (const uint8_t *)pipe->input + bpp * ((size_t)y * pipe->iwidth + x),
-             bpp * width);
-  }
-}
-
-static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi, dt_pipe_pixels_t *image)
+static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
+                             const gboolean device, dt_pipe_pixels_t *image)
 {
   _source_format(pipe, &image->format);
   if(_whole_source(pipe, roi))
@@ -1936,27 +1918,20 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi, 
   const gboolean scaled = roi->scale != 1.f;
   if(scaled && (image->format.datatype != TYPE_FLOAT || image->format.channels != 4)) return FALSE;
 
-  const gboolean gpu = scaled && dt_halide_on_device(pipe->halide);
-  if(gpu)
-  {
-    if(!_halide_output(pipe, image, roi)) return FALSE;
-  }
-  else
-  {
-    if(!_reserve_host(pipe, NULL, roi, image)) return FALSE;
-    if(!scaled)
-    {
-      _copy_source(pipe, roi, bpp, image->pixels->buffer.host);
-      _store_pixels(pipe, NULL, key, size, image);
-      return TRUE;
-    }
-  }
-
   const dt_iop_roi_t in = { 0, 0, pipe->iwidth, pipe->iheight, 1.f };
-  const gboolean gamma = pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
   dt_halide_buffer_t *const src = _source_pixels(pipe, &in, &image->format);
-  const dt_halide_call_t call = { pipe->halide, &src->buffer, &image->pixels->buffer };
-  dt_print_pipe(DT_DEBUG_PIPE, "scale source", pipe, NULL, &in, roi,
+  // use the resident sensor for each window. A single-use native crop
+  // can take its rows directly from the decoder's host buffer
+  const gboolean gpu = device && (scaled || src == pipe->cache.source);
+  if(!(gpu ? _halide_output(pipe, image, roi) : _reserve_host(pipe, NULL, roi, image)))
+  {
+    dt_halide_free(src);
+    return FALSE;
+  }
+  const gboolean gamma = scaled && pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
+  const dt_halide_call_t call = { gpu ? pipe->halide : dt_halide_backend(NULL),
+                                  &src->buffer, &image->pixels->buffer };
+  dt_print_pipe(DT_DEBUG_PIPE, "sample source", pipe, NULL, &in, roi,
                 "%s, %s%s", dt_halide_name(call.backend), pipe->scale_filter->name, gamma ? ", gamma" : "");
   const int err = dt_interpolation_resample_source(pipe->scale_filter, &call, roi->scale, gamma);
   dt_halide_free(src);
@@ -2393,8 +2368,11 @@ static gboolean _execute_range(dt_dev_pixelpipe_t *pipe, dt_pipe_range_t range,
     range.first = p;
   }
 
-  if(!image->pixels && !_read_source(pipe, range.first ? &range.first->processed_roi_in : roi, image))
-    return FALSE;
+  if(!image->pixels)
+  {
+    const gboolean device = range.first && range.first->process_halide && dt_halide_on_device(pipe->halide);
+    if(!_read_source(pipe, range.first ? &range.first->processed_roi_in : roi, device, image)) return FALSE;
+  }
   for(dt_dev_pixelpipe_iop_t *p = range.first; p; p = p->plan.next)
   {
     if(!_attempt_live(pipe)) return FALSE;

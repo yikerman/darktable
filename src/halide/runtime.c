@@ -119,11 +119,16 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length)
   return table;
 }
 
-dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
-                                             const dt_iop_roi_t *roi, const int channels)
+static size_t _image_bytes(const halide_buffer_t *b)
+{
+  return (size_t)b->dim[1].stride * b->dim[1].extent * (b->type.bits / 8);
+}
+
+dt_halide_buffer_t *dt_halide_alloc_image(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,
+                                         const dt_iop_buffer_dsc_t *format)
 {
   dt_halide_buffer_t *const image = g_new(dt_halide_buffer_t, 1);
-  dt_halide_bind_channels(image, roi, NULL, channels);
+  dt_halide_bind_image(image, roi, NULL, format);
   // a buffer without host or device storage is a bounds query in the AOT ABI
   if(dt_halide_on_device(backend))
   {
@@ -131,7 +136,7 @@ dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
   }
   else
   {
-    image->storage = dt_alloc_align_float((size_t)roi->width * roi->height * channels);
+    image->storage = dt_alloc_aligned(_image_bytes(&image->buffer));
     image->buffer.host = (uint8_t *)image->storage;
     if(image->storage) return image;
   }
@@ -139,14 +144,16 @@ dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
   return NULL;
 }
 
+dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
+                                             const dt_iop_roi_t *roi, const int channels)
+{
+  const dt_iop_buffer_dsc_t format = { .channels = channels, .datatype = TYPE_FLOAT };
+  return dt_halide_alloc_image(backend, roi, &format);
+}
+
 dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi)
 {
   return dt_halide_alloc_channels(backend, roi, 4);
-}
-
-static size_t _image_bytes(const halide_buffer_t *b)
-{
-  return (size_t)b->dim[1].stride * b->dim[1].extent * (b->type.bits / 8);
 }
 
 void *dt_halide_host(dt_halide_buffer_t *image)

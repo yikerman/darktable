@@ -31,7 +31,7 @@ dt_halide_kernels(rgblevels.cc rgblevels rgblevels_norm rgblevels_trc
 dt_halide_kernels(rgbcurve.cc rgbcurve rgbcurve_linked rgbcurve_norm rgbcurve_trc)
 dt_halide_kernels(colorchecker.cc colorchecker)
 dt_halide_kernels(colorbalance.cc colorbalance)
-dt_halide_kernels(geometry.cc reorient borders copy_window projective resample resample_gamma)
+dt_halide_kernels(geometry.cc reorient borders copy_window copy_window_u16 projective resample resample_gamma)
 dt_halide_kernels(tonecurve.cc tonecurve_channels tonecurve_lab tonecurve_xyz tonecurve_rgb)
 dt_halide_kernels(colorbalancergb.cc colorbalancergb_jz colorbalancergb_ucs)
 dt_halide_kernels(colorharmonizer.cc colorharmonizer colorharmonizer_smooth harmony_histogram)

@@ -29,6 +29,8 @@ void dt_halide_bind_image(dt_halide_buffer_t *image, const struct dt_iop_roi_t *
 dt_halide_buffer_t *dt_halide_wrap(const struct dt_iop_roi_t *roi, void *host,
                                    const struct dt_iop_buffer_dsc_t *format);
 dt_halide_buffer_t *dt_halide_table(const float *values, int length);
+dt_halide_buffer_t *dt_halide_alloc_image(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi,
+                                         const struct dt_iop_buffer_dsc_t *format);
 dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
                                              const struct dt_iop_roi_t *roi, int channels);
 dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi);

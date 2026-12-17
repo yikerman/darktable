@@ -650,6 +650,13 @@ static void _sample_storage(void **state)
   assert_int_equal(image->buffer.type.code, halide_type_uint);
   assert_int_equal(image->shape[1].stride, 3);
   assert_int_equal(image->shape[2].extent, 1);
+  const dt_iop_roi_t window = { 14, 7, 3, 3, 1.f };
+  dt_halide_buffer_t *const crop = dt_halide_alloc_image(backend, &window, &raw);
+  assert_non_null(crop);
+  assert_int_equal(backend->copy_window_u16(&image->buffer, 0, 0, &crop->buffer), 0);
+  const uint16_t samples[] = { 1, 2, 0, 4, UINT16_MAX, 0, 0, 0, 0 };
+  assert_memory_equal(dt_halide_host(crop), samples, sizeof(samples));
+  dt_halide_free(crop);
   dt_halide_free(image);
   assert_int_equal(mosaic[5], UINT16_MAX);
 
