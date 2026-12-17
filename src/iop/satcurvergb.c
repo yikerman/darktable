@@ -255,27 +255,23 @@ static inline gboolean channel_is_neutral(const dt_iop_satcurve_channel_data_t *
   return c->curve_num_nodes == 2 && fabsf(c->lut[0] - .5f) < 1e-6f && fabsf(c->lut[DT_IOP_SATCURVE_RES - 1] - .5f) < 1e-6f;
 }
 
-static gboolean _sat_readout(dt_dev_pixelpipe_iop_t *piece, const float *input, const float *output)
+static int _sat_readout(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_satcurve_data_t *const d = piece->data;
   float *const counts = dt_alloc_align_float(DT_IOP_SATCURVE_HIST_RES);
-  if(!counts) return FALSE;
-  dt_halide_buffer_t src;
-  dt_halide_bind(&src, &piece->processed_roi_in, (void *)input);
+  if(!counts) return halide_error_code_out_of_memory;
   dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_lut, LUT_ELEM);
-  dt_halide_buffer_t *const bins = dt_halide_table(counts, DT_IOP_SATCURVE_HIST_RES);
-  const int err = dt_halide_backend(NULL)->satcurve_histogram(
-    &src.buffer, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
-    d->formula == DT_IOP_SATCURVE_DTUCS, &bins->buffer);
-  dt_halide_free(bins);
+  halide_dimension_t shape = { 0, DT_IOP_SATCURVE_HIST_RES, 1, 0 };
+  halide_buffer_t bins = { .host = (uint8_t *)counts, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 1, .dim = &shape };
+  int err = call->backend->satcurve_histogram(call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe),
+                                             Y_to_dt_UCS_L_star(1.f), d->formula == DT_IOP_SATCURVE_DTUCS, &bins);
+  if(!err) err = halide_copy_to_host(NULL, &bins);
+  halide_device_free(NULL, &bins);
   dt_halide_free(gamut);
-  if(err)
-  {
-    dt_free_align(counts);
-    return FALSE;
-  }
-  dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
-  return TRUE;
+  if(err) dt_free_align(counts);
+  else dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
+  return err;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

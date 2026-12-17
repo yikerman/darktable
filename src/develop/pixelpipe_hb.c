@@ -2525,20 +2525,27 @@ static gboolean _observe_pixels(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
   return !measure || answer;
 }
 
-static gboolean _record_readout(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input,
+static gboolean _record_readout(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *input,
                                  const dt_pipe_pixels_t *output)
 {
   if(!piece->plan.readout || !piece->record_readout) return TRUE;
-  input->host = _host_pixels(piece, input, &piece->processed_roi_in, FALSE);
-  if(!input->host) return FALSE;
-  if(piece->readout_source == DT_DEV_READOUT_PREVIEW_INPUT)
-    return piece->record_readout(piece, input->host, NULL);
 
-  float *const pixels = _host_pixels(piece, output, &piece->processed_roi_out, FALSE);
-  if(!pixels) return FALSE;
-  const gboolean success = piece->record_readout(piece, input->host, pixels);
-  if(pixels != output->host) dt_free_align(pixels);
-  return success;
+  // the observation is a consumer of the same unblended values as the mask
+  const gboolean pair = piece->readout_source != DT_DEV_READOUT_PREVIEW_INPUT;
+  dt_halide_buffer_t src, dst;
+  dt_halide_call_t call;
+  if(output->halide)
+    call = (dt_halide_call_t){ piece->pipe->halide, &input->halide->buffer,
+                              pair ? &output->halide->buffer : NULL };
+  else
+  {
+    dt_halide_bind_image(&src, &piece->processed_roi_in, input->host, &input->format);
+    if(pair) dt_halide_bind_image(&dst, &piece->processed_roi_out, output->host, &output->format);
+    call = (dt_halide_call_t){ dt_halide_backend(NULL), &src.buffer, pair ? &dst.buffer : NULL };
+  }
+  const int err = piece->record_readout(piece, &call);
+  if(err && output->halide) piece->pipe->device_error = TRUE;
+  return !err;
 }
 
 static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t kernel,

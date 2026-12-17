@@ -4093,7 +4093,7 @@ gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const
                                 || g_slist_find(piece->plan.raster_ids, GINT_TO_POINTER(id)));
 }
 
-void dt_iop_piece_set_raster(dt_dev_pixelpipe_iop_t *piece,
+void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece,
                              float *mask,
                              const dt_iop_roi_t *const roi_in,
                              const dt_iop_roi_t *const roi_out)
@@ -4103,7 +4103,7 @@ void dt_iop_piece_set_raster(dt_dev_pixelpipe_iop_t *piece,
                 piece->pipe, piece->module, piece->pipe->devid, roi_in, roi_out);
 }
 
-void dt_iop_piece_clear_raster(dt_dev_pixelpipe_iop_t *piece, float *mask)
+void dt_iop_piece_clear_raster(const dt_dev_pixelpipe_iop_t *piece, float *mask)
 {
   g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
   dt_free_align(mask);

@@ -22,7 +22,6 @@
 #include <string.h>
 
 #include "common/darktable.h"
-#include "common/gaussian.h"
 #include "common/math.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -35,7 +34,7 @@
 #include "dtgtk/togglebutton.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
-#include "halide/kernels.h"
+#include "halide/filters.h"
 #include "iop/iop_api.h"
 
 #include <librsvg/rsvg.h>
@@ -150,36 +149,23 @@ static inline void _iop_zonesystem_calculate_zonemap(const dt_iop_zonesystem_par
   }
 }
 
-static gboolean _record_zones(dt_dev_pixelpipe_iop_t *piece, const float *in, const float *out)
+static int _record_zones(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   const dt_iop_zonesystem_data_t *const d = piece->data;
-  const size_t count = (size_t)roi->width * roi->height;
-  const float max[] = { 100.f, 100.f }, min[] = { 0.f, 0.f };
   const float sigma = 2.5f * (8.f * roi->scale / piece->iscale);
-  dt_gaussian_t *const gauss = dt_gaussian_init(roi->width, roi->height, 2, max, min, sigma,
-                                                 DT_IOP_GAUSSIAN_ZERO);
-  float *const zones = dt_alloc_align_float(2 * count);
-  if(!gauss || !zones)
-  {
-    dt_gaussian_free(gauss);
-    dt_free_align(zones);
-    return FALSE;
-  }
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < count; k++)
-  {
-    zones[2*k] = in[4*k];
-    zones[2*k+1] = out[4*k];
-  }
-  dt_gaussian_blur(gauss, zones, zones);
-  dt_gaussian_free(gauss);
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 2 * count; k++)
-    zones[k] = floorf(CLAMPS(zones[k] * (d->size - 1) / 100.0f, 0, d->size - 2));
-  dt_preview_data_record(piece, zones, roi->width, roi->height, 2);
-  return TRUE;
+  const dt_halide_gaussian_t gaussian = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ZERO);
+  float *const zones = dt_alloc_align_float(2 * (size_t)roi->width * roi->height);
+  if(!zones) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t pair;
+  dt_halide_bind_channels(&pair, roi, zones, 2);
+  int err = call->backend->zone_readout(call->input, call->output, d->size,
+                                         DT_HALIDE_GAUSSIAN(gaussian), &pair.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &pair.buffer);
+  halide_device_free(NULL, &pair.buffer);
+  if(err) dt_free_align(zones);
+  else dt_preview_data_record(piece, zones, roi->width, roi->height, 2);
+  return err;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

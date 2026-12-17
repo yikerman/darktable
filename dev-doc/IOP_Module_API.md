@@ -697,8 +697,13 @@ the host tiler can request a smaller window than the piece.
 See [exposure](../src/iop/exposure.c) for a single kernel and
 [sigmoid](../src/iop/sigmoid.c) for a choice between two kernels.
 
+For a derived readout, set `piece->record_readout` at binding. Its call
+borrows the input and, for a paired observation, the unblended result
+on the processing target. Return the kernel status and record only the
+requested values. [Saturation](../src/iop/satcurvergb.c) returns histogram
+bins. [Zone system](../src/iop/zonesystem.c) returns a pair of zone maps.
+
 Unmigrated modules can still implement `process_cl()` under `HAVE_OPENCL`.
-See [sharpen](../src/iop/sharpen.c) for that interface.
 
 ---
 

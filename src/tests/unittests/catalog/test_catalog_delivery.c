@@ -419,7 +419,10 @@ static void _saturation_histogram(void **state)
   assert_null(piece->readout);
   assert_int_equal(piece->readout_source, DT_DEV_READOUT_PREVIEW_INPUT);
   assert_non_null(piece->record_readout);
-  assert_true(piece->record_readout(piece, input, NULL));
+  dt_halide_buffer_t *const src = dt_halide_wrap(&piece->processed_roi_in, input, &piece->dsc_in);
+  const dt_halide_call_t call = { pipe->halide, &src->buffer, NULL };
+  assert_int_equal(piece->record_readout(piece, &call), 0);
+  dt_halide_free(src);
   assert_non_null(piece->readout);
   const float *const bins = g_bytes_get_data(piece->readout->value, NULL);
   float total = 0.f;

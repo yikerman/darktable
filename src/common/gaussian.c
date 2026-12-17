@@ -26,67 +26,6 @@
 
 #define BLOCKSIZE (1 << 6)
 
-static void _compute_gauss_params(const float sigma,
-                                  dt_gaussian_order_t order,
-                                  float *a0,
-                                  float *a1,
-                                  float *a2,
-                                  float *a3,
-                                  float *b1,
-                                  float *b2,
-                                  float *coefp,
-                                  float *coefn)
-{
-  const float alpha = 1.695f / sigma;
-  const float ema = expf(-alpha);
-  const float ema2 = expf(-2.0f * alpha);
-  *b1 = -2.0f * ema;
-  *b2 = ema2;
-  *a0 = 0.0f;
-  *a1 = 0.0f;
-  *a2 = 0.0f;
-  *a3 = 0.0f;
-  *coefp = 0.0f;
-  *coefn = 0.0f;
-
-  switch(order)
-  {
-    default:
-    case DT_IOP_GAUSSIAN_ZERO:
-    {
-      const float k = (1.0f - ema) * (1.0f - ema) / (1.0f + (2.0f * alpha * ema) - ema2);
-      *a0 = k;
-      *a1 = k * (alpha - 1.0f) * ema;
-      *a2 = k * (alpha + 1.0f) * ema;
-      *a3 = -k * ema2;
-    }
-    break;
-
-    case DT_IOP_GAUSSIAN_ONE:
-    {
-      *a0 = (1.0f - ema) * (1.0f - ema);
-      *a1 = 0.0f;
-      *a2 = -*a0;
-      *a3 = 0.0f;
-    }
-    break;
-
-    case DT_IOP_GAUSSIAN_TWO:
-    {
-      const float k = -(ema2 - 1.0f) / (2.0f * alpha * ema);
-      float kn = -2.0f * (-1.0f + (3.0f * ema) - (3.0f * ema * ema) + (ema * ema * ema));
-      kn /= ((3.0f * ema) + 1.0f + (3.0f * ema * ema) + (ema * ema * ema));
-      *a0 = kn;
-      *a1 = -kn * (1.0f + (k * alpha)) * ema;
-      *a2 = kn * (1.0f - (k * alpha)) * ema;
-      *a3 = -kn * ema2;
-    }
-  }
-
-  *coefp = (*a0 + *a1) / (1.0f + *b1 + *b2);
-  *coefn = (*a2 + *a3) / (1.0f + *b1 + *b2);
-}
-
 static void _calc_9x9_gauss_coeffs(float *coeffs, const float sigma)
 {
   float kernel[9][9];
@@ -205,7 +144,7 @@ void dt_gaussian_blur(dt_gaussian_t *g, const float *const in, float *const out)
 
   float a0, a1, a2, a3, b1, b2, coefp, coefn;
 
-  _compute_gauss_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
+  dt_gaussian_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
 
   float *temp = g->buf;
 
@@ -358,7 +297,7 @@ void dt_gaussian_blur_4c(dt_gaussian_t *g, const float *const in, float *const o
 
   float a0, a1, a2, a3, b1, b2, coefp, coefn;
 
-  _compute_gauss_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
+  dt_gaussian_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
 
   float *const temp = g->buf;
 
@@ -970,7 +909,7 @@ cl_int dt_gaussian_blur_cl(dt_gaussian_cl_t *g, cl_mem dev_in, cl_mem dev_out)
 
   // compute gaussian parameters
   float a0, a1, a2, a3, b1, b2, coefp, coefn;
-  _compute_gauss_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
+  dt_gaussian_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
 
   // copy dev_in to intermediate buffer dev_temp1
   err = dt_opencl_enqueue_copy_image_to_buffer(devid, dev_in, dev_temp1, CLIMG_ORIGIN, region, 0);
@@ -1066,7 +1005,7 @@ cl_int dt_gaussian_blur_cl_buffer(dt_gaussian_cl_t *g, cl_mem dev_in, cl_mem dev
 
   // compute gaussian parameters
   float a0, a1, a2, a3, b1, b2, coefp, coefn;
-  _compute_gauss_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
+  dt_gaussian_params(g->sigma, g->order, &a0, &a1, &a2, &a3, &b1, &b2, &coefp, &coefn);
 
   // first blur step: column by column with dev_in -> dev_temp2
   err = dt_opencl_enqueue_kernel_1d_args(devid, kernel_gaussian_column, width,

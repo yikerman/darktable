@@ -29,6 +29,7 @@
 #include "develop/pixelpipe.h"
 #include "develop/preview_data.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
 #include "libs/scopes.h"
@@ -349,15 +350,16 @@ static void _measurements(void **state)
   assert_null(display->preview_measurement);
 }
 
-static gboolean _record_plane(dt_dev_pixelpipe_iop_t *piece, const float *input, const float *output)
+static int _record_plane(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  assert_non_null(output);
+  assert_non_null(call->output);
+  const float *const input = (const float *)call->input->host;
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   const size_t count = (size_t)roi->width * roi->height;
   float *const plane = dt_alloc_align_float(count);
   for(size_t k = 0; k < count; k++) plane[k] = input[4*k];
   dt_preview_data_record(piece, plane, roi->width, roi->height, 1);
-  return TRUE;
+  return 0;
 }
 
 static void _preview_plane(void **state)

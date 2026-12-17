@@ -6,50 +6,13 @@
 */
 
 #include "gamut.h"
+#include "gaussian.h"
 #include "pointwise.h"
 #include "ucs.h"
 
 namespace
 {
 using namespace Halide;
-
-// forward and backward recurrences of the zero-order filter in common/gaussian.c
-// run down independent columns. Transposing the result lets the other axis reuse it
-static Func _blur_columns(Func src, Expr origin, Expr extent, Expr sigma, const Target &target)
-{
-  const Expr alpha = 1.695f / sigma;
-  const Expr e = exp(-alpha), e2 = exp(-2.f * alpha);
-  const Expr k = (1.f - e) * (1.f - e) / (1.f + 2.f * alpha * e - e2);
-  const Expr a0 = k, a1 = k * (alpha - 1.f) * e, a2 = k * (alpha + 1.f) * e, a3 = -k * e2;
-  const Expr b1 = -2.f * e, b2 = e2;
-  const Expr first = (a0 + a1) / (1.f + b1 + b2), last = (a2 + a3) / (1.f + b1 + b2);
-
-  Var x, y, c;
-  RDom r(0, extent);
-  const Expr end = origin + extent - 1;
-  Func scan, result;
-  scan(x, y, c) = Tuple(first * src(x, origin, c), last * src(x, end, c));
-  const Expr forward = a0 * src(x, origin + r, c) + a1 * src(x, max(origin, origin + r - 1), c);
-  const Expr backward = a2 * src(x, min(end, end - r + 1), c) + a3 * src(x, min(end, end - r + 2), c);
-  scan(x, r, c) = Tuple(forward - b1 * scan(x, r - 1, c)[0] - b2 * scan(x, r - 2, c)[0],
-                        backward - b1 * scan(x, r - 1, c)[1] - b2 * scan(x, r - 2, c)[1]);
-  result(y, x, c) = scan(x, y - origin, c)[0] + scan(x, end - y, c)[1];
-
-  scan.compute_root().bound(c, 0, 2).reorder(c, y, x).unroll(c);
-  scan.update().reorder(c, r, x).unroll(c);
-  if(target.has_gpu_feature())
-  {
-    Var xi;
-    scan.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-    scan.update().gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-  }
-  else
-  {
-    scan.parallel(x);
-    scan.update().parallel(x);
-  }
-  return result;
-}
 
 template<bool Smooth>
 class ColorHarmonizer : public Generator<ColorHarmonizer<Smooth>>
@@ -61,7 +24,8 @@ public:
   GeneratorInput<float[4]> nodes{ "nodes" }, saturation{ "saturation" };
   GeneratorInput<int> count{ "count" };
   GeneratorInput<float> falloff{ "falloff" }, strength{ "strength" }, cutoff{ "cutoff" };
-  GeneratorInput<float> white{ "white" }, sigma{ "sigma" };
+  GeneratorInput<float> white{ "white" };
+  dt::Gaussian gaussian;
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
   Func corrections(Var x, Var y, Var c, Expr hue)
@@ -101,8 +65,7 @@ public:
       }
       else
         map.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
-      Func vertical = _blur_columns(map, input.dim(1).min(), input.dim(1).extent(), sigma, target);
-      return _blur_columns(vertical, input.dim(0).min(), input.dim(0).extent(), sigma, target);
+      return gaussian.blur(target, input, map, 2);
     }
     return map;
   }
