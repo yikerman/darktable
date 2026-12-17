@@ -16,13 +16,13 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "common/colorspaces.h"
-#include "common/imagebuf.h"
 #include "common/points.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -92,7 +92,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_DEPRECATED | IOP_FLAGS_ONE_INSTANCE | IOP_FLAGS_PREVIEW_NON_OPENCL;
+  return IOP_FLAGS_DEPRECATED | IOP_FLAGS_ONE_INSTANCE;
 }
 
 const char *deprecated_msg()
@@ -107,223 +107,148 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_LAB;
 }
 
-static void capture_histogram(const float *col, const dt_iop_roi_t *roi, int *hist)
+// both legacy fits read triples across the packed RGBA input, including the fourth channel
+static void _match_histogram(const float *const input, const size_t pixels,
+                             const float *const target, float *const histogram)
 {
-  // build separate histogram
-  memset(hist, 0, sizeof(int) * HISTN);
-  for(int k = 0; k < roi->height; k++)
-    for(int i = 0; i < roi->width; i++)
-    {
-      const int bin = CLAMP(HISTN * col[3 * (k * roi->width + i) + 0] / 100.0, 0, HISTN - 1);
-      hist[bin]++;
-    }
-
-  // accumulated start distribution of G1 G2
-  for(int k = 1; k < HISTN; k++) hist[k] += hist[k - 1];
-  for(int k = 0; k < HISTN; k++)
-    hist[k] = (int)CLAMP(hist[k] * (HISTN / (float)hist[HISTN - 1]), 0, HISTN - 1);
-  // for(int i=0;i<100;i++) printf("#[%d] %d \n", i, hist[(int)CLAMP(HISTN*i/100.0, 0, HISTN-1)]);
-}
-
-static void get_cluster_mapping(const int n, const float2 *mi, const float2 *mo, int *mapio)
-{
-  for(int ki = 0; ki < n; ki++)
+  int counts[HISTN] = { 0 };
+  for(size_t i = 0; i < pixels; i++)
   {
-    // for each input cluster
-    float mdist = FLT_MAX;
-    for(int ko = 0; ko < n; ko++)
-    {
-      // find the best target cluster (the same could be used more than once)
-      const float dist = (mo[ko][0] - mi[ki][0]) * (mo[ko][0] - mi[ki][0])
-                         + (mo[ko][1] - mi[ki][1]) * (mo[ko][1] - mi[ki][1]);
-      if(dist < mdist)
-      {
-        mdist = dist;
-        mapio[ki] = ko;
-      }
-    }
+    const int bin = CLAMP(HISTN * input[3*i] / 100.0, 0, HISTN - 1);
+    counts[bin]++;
+  }
+
+  const float scale = HISTN / (float)pixels;
+  int cumulative = 0;
+  for(int i = 0; i < HISTN; i++)
+  {
+    cumulative += counts[i];
+    histogram[i] = target[MIN((int)(cumulative * scale), HISTN - 1)];
   }
 }
 
-static void get_clusters(const float *col, const int n, float2 *mean, float *weight)
+static int _nearest_cluster(const float2 ab, const float2 *const mean, const int n)
 {
-  float Mdist = 0.0f, mdist = FLT_MAX;
-  for(int k = 0; k < n; k++)
-  {
-    const float dist = (col[1] - mean[k][0]) * (col[1] - mean[k][0])
-                       + (col[2] - mean[k][1]) * (col[2] - mean[k][1]);
-    weight[k] = dist;
-    if(dist < mdist) mdist = dist;
-    if(dist > Mdist) Mdist = dist;
-  }
-  if(Mdist - mdist > 0)
-    for(int k = 0; k < n; k++) weight[k] = (weight[k] - mdist) / (Mdist - mdist);
-  float sum = 0.0f;
-  for(int k = 0; k < n; k++) sum += weight[k];
-  if(sum > 0)
-    for(int k = 0; k < n; k++) weight[k] /= sum;
-}
-
-static int get_cluster(const float *col, const int n, float2 *mean)
-{
-  float mdist = FLT_MAX;
+  float best = FLT_MAX;
   int cluster = 0;
   for(int k = 0; k < n; k++)
   {
-    const float dist = (col[1] - mean[k][0]) * (col[1] - mean[k][0])
-                       + (col[2] - mean[k][1]) * (col[2] - mean[k][1]);
-    if(dist < mdist)
+    const float a = ab[0] - mean[k][0], b = ab[1] - mean[k][1];
+    const float distance = a * a + b * b;
+    if(distance < best)
     {
-      mdist = dist;
+      best = distance;
       cluster = k;
     }
   }
   return cluster;
 }
 
-static void kmeans(const float *col, const dt_iop_roi_t *const roi, const int n, float2 *mean_out,
-                   float2 *var_out)
+static void _fit_clusters(const float *const input, const int width, const int height,
+                          const dt_iop_colortransfer_params_t *const d, float *const clusters)
 {
-  // TODO: check params here:
-  const int nit = 10;                                 // number of iterations
-  const int samples = roi->width * roi->height * 0.2; // samples: only a fraction of the buffer.
+  // replay the same sample sequence for each window and device retry
+  dt_points_t points;
+  dt_points_init(&points, 1);
+  float2 mean[MAXN], variance[MAXN] = { 0 };
+  for(int k = 0; k < d->n; k++)
+    for(int c = 0; c < 2; c++)
+      mean[k][c] = 20.f - 40.f * dt_points_get_for(&points, 0);
 
-  float2 *const mean = malloc(sizeof(float2) * n);
-  float2 *const var = malloc(sizeof(float2) * n);
-  int *const cnt = malloc(sizeof(int) * n);
-
-  // init n clusters for a, b channels at random
-  for(int k = 0; k < n; k++)
+  const size_t samples = (size_t)width * height / 5;
+  for(int pass = 0; pass < 10; pass++)
   {
-    mean_out[k][0] = 20.0f - 40.0f * dt_points_get();
-    mean_out[k][1] = 20.0f - 40.0f * dt_points_get();
-    var_out[k][0] = var_out[k][1] = 0.0f;
-    mean[k][0] = mean[k][1] = var[k][0] = var[k][1] = 0.0f;
-  }
-  for(int it = 0; it < nit; it++)
-  {
-    for(int k = 0; k < n; k++) cnt[k] = 0;
-// randomly sample col positions inside roi
-    DT_OMP_FOR()
-    for(int s = 0; s < samples; s++)
+    int count[MAXN] = { 0 };
+    float2 sum[MAXN] = { 0 }, square[MAXN] = { 0 };
+    const float *first[MAXN] = { NULL };
+    gboolean varying[MAXN][2] = { 0 };
+    for(size_t s = 0; s < samples; s++)
     {
-      const int j = dt_points_get() * roi->height;
-      const int i = dt_points_get() * roi->width;
-      // for each sample: determine cluster, update new mean, update var
-      for(int k = 0; k < n; k++)
+      const int y = dt_points_get_for(&points, 0) * height;
+      const int x = dt_points_get_for(&points, 0) * width;
+      const float *const ab = input + 3 * ((size_t)y * width + x) + 1;
+      const int k = _nearest_cluster(ab, mean, d->n);
+      if(!count[k]) first[k] = ab;
+      count[k] += d->n;
+      for(int c = 0; c < 2; c++)
       {
-        const float L = col[3 * (roi->width * j + i)];
-        const dt_aligned_pixel_t Lab = { L, col[3 * (roi->width * j + i) + 1], col[3 * (roi->width * j + i) + 2] };
-        // determine dist to mean_out
-        const int c = get_cluster(Lab, n, mean_out);
-        DT_OMP_PRAGMA(atomic)
-        cnt[c]++;
-// update mean, var
-        DT_OMP_PRAGMA(atomic)
-        var[c][0] += Lab[1] * Lab[1];
-        DT_OMP_PRAGMA(atomic)
-        var[c][1] += Lab[2] * Lab[2];
-        DT_OMP_PRAGMA(atomic)
-        mean[c][0] += Lab[1];
-        DT_OMP_PRAGMA(atomic)
-        mean[c][1] += Lab[2];
+        // repeated sums can give a constant channel a small positive variance
+        varying[k][c] |= first[k][c] != ab[c];
+        // keep the legacy accumulation order, which affects later cluster assignments
+        for(int repeat = 0; repeat < d->n; repeat++)
+        {
+          sum[k][c] += ab[c];
+          square[k][c] += ab[c] * ab[c];
+        }
       }
     }
-    // swap old/new means
-    for(int k = 0; k < n; k++)
-    {
-      if(cnt[k] == 0) continue;
-      mean_out[k][0] = mean[k][0] / cnt[k];
-      mean_out[k][1] = mean[k][1] / cnt[k];
-      var_out[k][0] = var[k][0] / cnt[k] - mean_out[k][0] * mean_out[k][0];
-      var_out[k][1] = var[k][1] / cnt[k] - mean_out[k][1] * mean_out[k][1];
-      mean[k][0] = mean[k][1] = var[k][0] = var[k][1] = 0.0f;
-    }
-    // printf("it %d  %d means:\n", it, n);
-    // for(int k=0;k<n;k++) printf("%f %f -- var %f %f\n", mean_out[k][0], mean_out[k][1], var_out[k][0],
-    // var_out[k][1]);
+    for(int k = 0; k < d->n; k++)
+      if(count[k])
+        for(int c = 0; c < 2; c++)
+        {
+          mean[k][c] = varying[k][c] ? sum[k][c] / count[k] : first[k][c];
+          variance[k][c] = varying[k][c] ? square[k][c] / count[k] - mean[k][c] * mean[k][c] : 0.f;
+        }
   }
-  free(cnt);
-  free(var);
-  free(mean);
-  for(int k = 0; k < n; k++)
+  dt_points_cleanup(&points);
+
+  for(int k = 0; k < d->n; k++)
   {
-    // we actually want the std deviation.
-    var_out[k][0] = sqrtf(var_out[k][0]);
-    var_out[k][1] = sqrtf(var_out[k][1]);
+    const int target = _nearest_cluster(mean[k], d->mean, d->n);
+    float *const cluster = clusters + 6 * k;
+    for(int c = 0; c < 2; c++)
+    {
+      cluster[c] = mean[k][c];
+      cluster[2 + c] = variance[k][c] > 0.f ? d->var[target][c] / sqrtf(variance[k][c]) : 0.f;
+      cluster[4 + c] = d->mean[target][c];
+    }
   }
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  // FIXME: this returns nan!!
-  const dt_iop_colortransfer_params_t *const data = piece->data;
-  const float *const in = ivoid;
-  float *out = (float *)ovoid;
-  const int ch = piece->colors;
+  const dt_iop_colortransfer_params_t *const d = piece->data;
+  if(d->flag != APPLY) return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  if(data->flag == APPLY)
+  halide_buffer_t view = *call->input;
+  const int width = view.dim[0].extent, height = view.dim[1].extent;
+  const size_t pixels = (size_t)width * height;
+  float *host = NULL;
+  if(!view.host || (view.flags & halide_buffer_flag_device_dirty))
   {
-    // apply histogram of L and clustering of (a,b)
-    int hist[HISTN];
-    capture_histogram(in, roi_in, hist);
-    DT_OMP_FOR()
-    for(int k = 0; k < roi_out->height; k++)
+    host = dt_alloc_align_float(4 * pixels);
+    if(!host) return halide_error_code_out_of_memory;
+    view.host = (uint8_t *)host;
+    view.flags = halide_buffer_flag_device_dirty;
+    const int err = halide_copy_to_host(NULL, &view);
+    if(err)
     {
-      size_t j = (size_t)ch * roi_out->width * k;
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        // L: match histogram
-        out[j] = data->hist[hist[(int)CLAMP(HISTN * in[j] / 100.0, 0, HISTN - 1)]];
-        out[j] = CLAMP(out[j], 0, 100);
-        j += ch;
-      }
+      dt_free_align(host);
+      return err;
     }
-
-    // cluster input buffer
-    float2 *const mean = malloc(sizeof(float2) * data->n);
-    float2 *const var = malloc(sizeof(float2) * data->n);
-
-    kmeans(in, roi_in, data->n, mean, var);
-
-    // get mapping from input clusters to target clusters
-    int *const mapio = malloc(sizeof(int) * data->n);
-
-    get_cluster_mapping(data->n, mean, data->mean, mapio);
-
-// for all pixels: find input cluster, transfer to mapped target cluster
-    DT_OMP_FOR()
-    for(int k = 0; k < roi_out->height; k++)
-    {
-      float weight[MAXN];
-      size_t j = (size_t)ch * roi_out->width * k;
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const float L = in[j];
-        const dt_aligned_pixel_t Lab = { L, in[j + 1], in[j + 2] };
-        get_clusters(in + j, data->n, mean, weight);
-        out[j + 1] = out[j + 2] = 0.0f;
-        for(int c = 0; c < data->n; c++)
-        {
-          out[j + 1] += weight[c] * ((Lab[1] - mean[c][0]) * data->var[mapio[c]][0] / var[c][0]
-                                     + data->mean[mapio[c]][0]);
-          out[j + 2] += weight[c] * ((Lab[2] - mean[c][1]) * data->var[mapio[c]][1] / var[c][1]
-                                     + data->mean[mapio[c]][1]);
-        }
-        out[j + 3] = in[j + 3];
-        j += ch;
-      }
-    }
-
-    free(mapio);
-    free(var);
-    free(mean);
   }
-  else
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, ch);
-  }
+
+  float histogram[HISTN], clusters[6 * MAXN] = { 0 };
+  _match_histogram((const float *)view.host, pixels, d->hist, histogram);
+  _fit_clusters((const float *)view.host, width, height, d, clusters);
+  dt_free_align(host);
+
+  dt_halide_buffer_t *const table = dt_halide_table(histogram, HISTN);
+  dt_halide_buffer_t *const map = dt_halide_table(clusters, 6 * MAXN);
+  const int err = call->backend->colortransfer(call->input, &table->buffer, &map->buffer,
+                                               d->n, call->output);
+  dt_halide_free(map);
+  dt_halide_free(table);
+  return err;
+}
+
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_colortransfer_params_t *const d = piece->data;
+  *d = *(const dt_iop_colortransfer_params_t *)p1;
+  d->n = CLAMP(d->n, 0, MAXN);
+  piece->region = d->flag == APPLY ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
 }
 
 void gui_update(dt_iop_module_t *self)

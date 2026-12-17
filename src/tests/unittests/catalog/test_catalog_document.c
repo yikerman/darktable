@@ -466,6 +466,8 @@ static void _legacy_acquire(void **state)
   int *const flag = transfer->get_p(transfer->params, "flag");
   *flag = 0; // a saved acquire request from the retired UI
   dt_iop_commit_params(transfer, transfer->params, transfer->blend_params, &pipe_data, piece);
+  piece->dsc_in = piece->plan.format =
+    (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_LAB };
   const dt_iop_roi_t roi = { .width = 2, .height = 2, .scale = 1.f };
   const float in[16] DT_ALIGNED_ARRAY = { 19.f, 2.f, 3.f, 1.f };
   float out[16] DT_ALIGNED_ARRAY;

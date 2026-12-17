@@ -131,6 +131,7 @@ dt_halide_kernels(permutohedral.cc bilateral_direct permutohedral_project permut
                   permutohedral_blur permutohedral_slice)
 dt_halide_kernels(dither.cc dither_random dither_quantize dither_diffuse)
 dt_halide_kernels(colormapping.cc colormapping colormapping_smooth)
+dt_halide_kernels(colortransfer.cc colortransfer)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
