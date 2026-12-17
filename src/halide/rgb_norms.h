@@ -18,24 +18,39 @@ Halide::Expr luminance(const RGB &rgb, const Weights &weights)
 }
 
 // norm ids follow dt_iop_rgb_norms_t in common/rgb_norms.h
-struct RGBNorm
+inline Halide::Expr rgb_norm(const RGB &rgb, Halide::Expr method, Halide::Expr luma)
 {
-  Halide::GeneratorInput<int> method{ "method" };
+  using namespace Halide;
+  const Expr r = rgb[0], g = rgb[1], b = rgb[2];
+  const Expr sum = r + g + b;
+  const Expr square = r * r + g * g + b * b;
+  const Expr cube = r * r * r + g * g * g + b * b * b;
+  return select(method == 1, luma,
+                method == 2, max(r, max(g, b)),
+                method == 4, sum,
+                method == 5, sqrt(square),
+                method == 6, select(square != 0.f, cube / square, 0.f),
+                sum / 3.f);
+}
+
+struct LinearLuminance
+{
   Halide::GeneratorInput<float[3]> weights{ "weights" };
 
   Halide::Expr operator()(const RGB &rgb) const
   {
-    using namespace Halide;
-    const Expr r = rgb[0], g = rgb[1], b = rgb[2];
-    const Expr sum = r + g + b;
-    const Expr square = r * r + g * g + b * b;
-    const Expr cube = r * r * r + g * g * g + b * b * b;
-    return select(method == 1, luminance(rgb, weights),
-                  method == 2, max(r, max(g, b)),
-                  method == 4, sum,
-                  method == 5, sqrt(square),
-                  method == 6, select(square != 0.f, cube / square, 0.f),
-                  sum / 3.f);
+    return luminance(rgb, weights);
+  }
+};
+
+struct RGBNorm
+{
+  Halide::GeneratorInput<int> method{ "method" };
+  LinearLuminance luma;
+
+  Halide::Expr operator()(const RGB &rgb) const
+  {
+    return rgb_norm(rgb, method, luma(rgb));
   }
 };
 
