@@ -53,7 +53,10 @@ chosen, and a pasted history, a style or a module preset can bring them to anoth
 `_own_coeffs()` (`temperature.c`) holds this rule. Three functions use it:
 
 - `_wb_from_params()`, for `pipe->wb` and for the proxy that color calibration's GUI calls.
-  Both processing paths apply `pipe->wb.coeffs[]` directly.
+  [`output_format()`](../../../src/iop/temperature.c#L522-L534) copies `pipe->wb.coeffs[]`
+  into the planned output descriptor. [`process_halide()`](../../../src/iop/temperature.c#L599-L607)
+  passes those values to the [white balance kernel](../../../src/halide/temperature.cc#L22-L27),
+  which selects the multiplier by sensor color on a mosaic or by channel otherwise.
 - `gui_update()`, which writes the own coefficients into `self->params`. The sliders then show
   what is applied, and a slider edit starts from those values. The history keeps the stored
   coefficients until the next white balance history item, which renders the same.
@@ -107,11 +110,10 @@ These functions read `pipe->wb`, all in the pipe thread:
 
 | Module | Functions | Use |
 |---|---|---|
-| color calibration | `commit_params()`, `_resolve()` | the `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` illuminants |
-| colorin | `_resolve()`, `output_format()` | the late correction to D65 |
-| highlights, clip mode | `process_clip()`, `process_cl()` | clip thresholds under late correction |
-| opposed highlight reconstruction | `_process_opposed()`, `process_opposed_cl()` | the late correction |
-| segmentation-based highlight reconstruction | `_process_segmentation()` | the late correction |
+| white balance | [`output_format()`](../../../src/iop/temperature.c#L522-L534) | applied coefficients and processed maxima |
+| color calibration | `commit_params()`, [`_resolve()`](../../../src/iop/channelmixerrgb.c#L1944-L1988) | the `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` illuminants |
+| colorin | [`_resolve()`, `output_format()`](../../../src/iop/colorin.c#L184-L206) | the late correction to D65 |
+| highlights | [`_resolve()`](../../../src/iop/highlights.c#L716-L743) | clip thresholds for mosaics under late correction and RGB correction ratios for opposed and segmentation-based reconstruction |
 
 ---
 
@@ -201,6 +203,9 @@ binding, `_resolve()` calls `_get_pipe_illuminant()` in `channelmixerrgb.c`
 to compute `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` from the current
 `pipe->wb`. The piece owns the resulting illuminant and adaptation matrices
 throughout the render, including any retry.
+[`process_halide()`](../../../src/iop/channelmixerrgb.c#L1990-L2003) passes these values
+to the [color calibration kernel](../../../src/halide/channelmixerrgb.cc#L66-L95) on
+the selected target.
 
 ### A failed lookup from white balance gives D50
 

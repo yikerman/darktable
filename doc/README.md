@@ -50,12 +50,9 @@ Other used packages (supplied in the source tree):
  - RawSpeed
  - Lua 5.2 and LuaAutoc (although the local system version can be used instead)
 
-darktable has OpenCL support for graphics cards with:
-
- - at least 1GB graphics RAM (more is better)
- - a modern AMD or nVidia chipset
- - proprietary drivers from the manufacturer loaded (currently no open opencl
-   drivers support all of the features that darktable needs)
+Image processing requires Halide 23 at build time. The default GPU backend
+is Vulkan on Linux, Direct3D 12 on Windows and Metal on macOS. CPU processing
+is available on every platform. See the [build instructions](../README.md#compile).
 
 Enjoy!
 

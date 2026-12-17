@@ -58,13 +58,36 @@ The steps to build the darktable Windows executable and make the installer are a
     git submodule update
     ```
 
+* Halide and the generators run as x64 MSVC tools on both x64 and ARM64.
+    Open an x64 Native Tools Command Prompt for Visual Studio with Git, Ninja
+    and CMake 3.28 or newer on PATH. Build the tools in the darktable checkout.
+    ```cmd
+    cmake -P .ci/build-halide.cmake build-halide
+    cmake -G Ninja -S src/halide/generators -B build-generators -DHalide_ROOT="%CD%/build-halide" -DCMAKE_BUILD_TYPE=Release
+    cmake --build build-generators
+    ```
+    Repeat the last command after editing the generators.
+
+* Back in the MSYS2 terminal, select the target for the generated kernels
+    and point CMake at the host tools.
+    ```bash
+    arch=x86
+    [[ $MSYSTEM_CARCH == aarch64 ]] && arch=arm
+    export Halide_ROOT="$(cygpath -m "$PWD/build-halide")"
+    halide=(
+        "-Ddarktable-halide_generators_DIR=$(cygpath -m "$PWD/build-generators/cmake")"
+        "-DHalide_CMAKE_TARGET=$arch-64-windows"
+        -DHalide_TARGET=cmake
+    )
+    ```
+
 * Finally build and install darktable, either the easy way by using the provided script:
     ```bash
-    ./build.sh --prefix /opt/darktable --build-type Release --build-generator Ninja --install
+    ./build.sh --prefix /opt/darktable --build-type Release --build-generator Ninja --install -- "${halide[@]}"
     ```
     or by performing the steps manually:
     ```bash
-    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/darktable -S . -B build
+    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/darktable -S . -B build "${halide[@]}"
     cmake --build build
     cmake --install build
     ```
@@ -81,7 +104,7 @@ The steps to build the darktable Windows executable and make the installer are a
 
     *NOTE: The package created will be optimized for the machine on which it has been built, but it could not run on other PCs with different hardware or different Windows version. If you want to create a "generic" package, change the first cmake command line as follows:*
     ```bash
-    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/darktable -DBINARY_PACKAGE_BUILD=ON -S . -B build
+    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/darktable -DBINARY_PACKAGE_BUILD=ON -S . -B build "${halide[@]}"
     ```
 
 If you are in a hurry you can now run darktable by executing the `darktable.exe` found in the `build/bin` folder, install in `/opt/darktable` as described earlier, or create an installer image.

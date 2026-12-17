@@ -43,7 +43,7 @@ Key members:
 - `dsc_in` describes the upstream image. `plan.format` describes the unblended result.
 - `blendop_data`: Pointer to the blending parameters for this instance.
 - `histogram`: Histogram data for this module.
-- `process_cl_ready`: (boolean) Flag indicating if OpenCL processing is ready/possible.
+- `process_halide` binds the operation for the current settings. Host-only paths leave it unset.
 - `process_tiling_ready`: (boolean) Flag indicating if tiled processing is ready/possible.
 
 ## Processing Flow
@@ -242,8 +242,7 @@ How the two relate depends on what the module does:
 -   **Geometric operations** (lens correction, rotate): `roi_in` is a transformed version of `roi_out`.
 -   **Neighborhood operations** (blur, sharpen): `roi_in` is slightly larger than `roi_out` (padding).
 
-The [tiler](computation.md#geometry-and-tiling) uses this same mapping
-for CPU and OpenCL execution.
+The [host tiler](computation.md#geometry-and-tiling) uses this mapping for each subregion.
 
 For a finite filter, use `dt_iop_window_input()` in `modify_roi_in()`
 with the support of all passes combined. The planner maps the full frame
@@ -257,8 +256,7 @@ leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
 to compile the [registered operations](../src/halide/operations.cmake) ahead of time.
-Build Halide from its development branch. The saturation histogram needs
-Vulkan atomic updates. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
+Build Halide from its development branch. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
 reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
@@ -268,8 +266,8 @@ Direct3D 12 on Windows and Metal on macOS. The processing preference
 to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
 the same plan. The next request uses the configured backend again.
 
-A legacy edit can request Lab output
-from colorin. Color calibration then consumes a separate Lab-to-RGB conversion.
+A legacy edit can request Lab output from colorin. Color calibration then
+consumes a separate Lab-to-RGB conversion.
 Matrix profiles, including nonlinear curves and HDR transfer functions,
 can stay on the device. Working RGB can feed color calibration directly.
 DNG hue/saturation maps run on the same target as the input matrix.

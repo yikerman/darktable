@@ -319,7 +319,7 @@ the supplied separation profile.
 
 To verify separation without a printer, supply a local CMYK output profile
 with perceptual and relative colorimetric tables. For perceptual-only
-profiles add `--perceptual-only`. Repeat with `--opencl` to exercise GPU
+profiles add `--perceptual-only`. On Linux, repeat with `--backend Vulkan` to exercise GPU
 processing before the CPU separation.
 
 ```sh

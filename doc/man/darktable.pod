@@ -13,10 +13,9 @@ Options:
     --conf <key>=<value>
     --configdir <user config directory>
     -d {all,cache,camctl,camsupport,control,dev,fswatch,imageio,input,
-        ioporder,lighttable,lua,masks,memory,nan,opencl,params,perf,
+        ioporder,lighttable,lua,masks,memory,nan,params,perf,pipe,
         pwstorage,print,signal,sql,undo}
     --datadir <data directory>
-    --disable-opencl
     -h, --help
     --library <library file>
     --localedir <locale directory>
@@ -59,7 +58,7 @@ there, using B<D-Bus> to communicate between the two processes.
 
 =item B<< --cachedir <cache directory> >>
 
-darktable keeps a cache of image thumbnails for fast image preview and of precompiled OpenCL binaries for fast startup.
+darktable caches thumbnails for fast image previews.
 By default the cache is located in C<$HOME/.cache/darktable/>.
 There may exist multiple thumbnail caches in parallel - one for each library file.
 
@@ -70,6 +69,10 @@ user defines in C<darktablerc> - darktable's configuration file in the
 user config directory.
 You may temporarily overwrite individual settings on the command line with this option - however, these
 settings will not be stored in C<darktablerc>.
+
+Use C<--conf compute_backend=CPU> to process images on the CPU for this session.
+By default darktable uses Vulkan on Linux, Metal on macOS and Direct3D 12 on Windows.
+A failed GPU render is retried on the CPU.
 
 =item B<< --configdir <config directory> >>
 
@@ -113,11 +116,6 @@ Enable all debugging output. In general this is not very useful.
 This option defines the directory where darktable finds its runtime data.
 The default place depends on your installation.
 Typical places are C</opt/darktable/share/darktable/> and C</usr/share/darktable/>.
-
-=item B<--disable-opencl>
-
-Prevent darktable from initializing the OpenCL subsystem.
-Use this option in case darktable crashes at startup due to a defective OpenCL implementation.
 
 =item B<-h>, B<--help>
 

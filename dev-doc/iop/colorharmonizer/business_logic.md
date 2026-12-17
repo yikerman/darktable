@@ -1,9 +1,8 @@
 # Color Harmonizer — Business Logic & Implementation Guide
 
-This document breaks down the math, design decisions, and code paths of the
-`colorharmonizer` IOP module. Each processing step is shown for both the CPU
-(`process()`) and OpenCL (`process_cl()` / `.cl` kernels) implementations, with
-rationale for the choices made.
+The `colorharmonizer` IOP resolves the palette and working profile in C.
+A [Halide generator](../../../src/halide/colorharmonizer.cc#L17-L29) defines
+the pixel arithmetic for both CPU and GPU.
 
 ---
 
@@ -17,12 +16,10 @@ rationale for the choices made.
 6. [Gaussian-Weighted Hue Shift](#6-gaussian-weighted-hue-shift)
 7. [Neutral Color Protection](#7-neutral-color-protection)
 8. [Per-Node Saturation Control](#8-per-node-saturation-control)
-9. [Processing Pipeline — CPU](#9-processing-pipeline--cpu)
-10. [Processing Pipeline — OpenCL](#10-processing-pipeline--opencl)
-11. [CPU vs OpenCL: Key Differences](#11-cpu-vs-opencl-key-differences)
-12. [Spatial Smoothing](#12-spatial-smoothing)
-13. [Auto-Detection Algorithm](#13-auto-detection-algorithm)
-14. [File & Line Reference](#14-file--line-reference)
+9. [Halide Processing](#9-halide-processing)
+10. [Spatial Smoothing](#10-spatial-smoothing)
+11. [Auto-Detection Algorithm](#11-auto-detection-algorithm)
+12. [File & Line Reference](#12-file--line-reference)
 
 ---
 
@@ -39,9 +36,6 @@ etc.). The correction is:
   nodes are barely touched.
 - **Chroma-aware**: desaturated (near-gray) pixels are protected from hue
   shifts via a tunable neutral-protection curve.
-
-The module supports both CPU (OpenMP-parallelized) and GPU (OpenCL) execution
-with identical visual results.
 
 ---
 
@@ -67,96 +61,28 @@ model:
 In this space, equal angular distances produce roughly equal perceived hue
 differences, making Gaussian weighting behave predictably.
 
-### Forward conversion chain (RGB → JCH)
+### Working RGB and JCH
 
-```
-Pipeline RGB (linear, scene-referred)
-  → XYZ (D50)           [3×3 matrix multiply via work profile]
-  → XYZ (D65)           [chromatic adaptation, CAT16]
-  → xyY                 [dt_D65_XYZ_to_xyY]
-  → dt_UCS JCH          [xyY_to_dt_UCS_JCH, requires L_white]
-```
+[`_resolve_gamut()`](../../../src/iop/colorharmonizer.c#L198-L206) combines the
+working profile matrices with CAT16 adaptation between D50 and D65. It also
+resolves the profile's UCS gamut table. [`process_halide()`](../../../src/iop/colorharmonizer.c#L208-L229)
+supplies both matrices, the table and the reference white lightness
+`Y_to_dt_UCS_L_star(1.f)` to the selected operation.
 
-**CPU** — single call wrapping the entire chain:
-```c
-// colorharmonizer.c:460
-dt_ioppr_rgb_matrix_to_dt_UCS_JCH(px_rgb, px_JCH,
-    work_profile->matrix_in_transposed, L_white);
-```
-
-**OpenCL** — equivalent steps inline in the map kernel:
-```c
-// colorharmonizer.cl:98-100
-float4 XYZ_D65 = matrix_product_float4(fmax(0.0f, pix_in), matrix_in);
-float4 xyY     = dt_D65_XYZ_to_xyY(XYZ_D65);
-float4 JCH     = xyY_to_dt_UCS_JCH(xyY, L_white);
-```
-
-**Why the difference?** The CPU helper `dt_ioppr_rgb_matrix_to_dt_UCS_JCH`
-bundles the matrix multiply and adaptation into one function using the
-transposed work-profile matrix. On the GPU, the matrix is pre-multiplied with
-`XYZ_D50_to_D65_CAT16` on the host before upload, so the kernel does a single
-matrix multiply directly to D65 XYZ — avoiding an extra per-pixel adaptation
-step on the GPU.
-
-### Inverse conversion chain (JCH → RGB)
-
-```
-dt_UCS JCH
-  → xyY                 [dt_UCS_JCH_to_xyY]
-  → XYZ (D65)           [dt_xyY_to_XYZ]
-  → XYZ (D50)           [XYZ_D65_to_D50, CPU only — GPU folds into matrix]
-  → Pipeline RGB         [3×3 matrix multiply via work profile]
-```
-
-**CPU:**
-```c
-// colorharmonizer.c:477-482
-dt_UCS_JCH_to_xyY(px_JCH, L_white, px_xyY);
-dt_xyY_to_XYZ(px_xyY, px_xyz_d65);
-XYZ_D65_to_D50(px_xyz_d65, px_xyz);
-dt_apply_transposed_color_matrix(px_xyz,
-    work_profile->matrix_out_transposed, px_rgb_out);
-```
-
-**OpenCL:**
-```c
-// colorharmonizer.cl:151-154
-float4 xyY     = dt_UCS_JCH_to_xyY(JCH, L_white);
-float4 XYZ_D65 = dt_xyY_to_XYZ(xyY);
-float4 pix_out = matrix_product_float4(XYZ_D65, matrix_out);
-```
-
-The GPU `matrix_out` is pre-multiplied as
-`work_profile->matrix_out × XYZ_D65_to_D50_CAT16` on the host, collapsing two
-steps into one matrix multiply.
-
-### `L_white` — a constant, not a per-pixel value
-
-```c
-const float L_white = Y_to_dt_UCS_L_star(1.0f);
-```
-
-This converts Y=1 (the scene-referred white luminance) to the UCS lightness
-scale. It's the same for every pixel in a given pipeline run. The CPU computes
-it once before the pixel loop; the GPU receives it as a kernel argument —
-avoiding a redundant transcendental (`powf`) per pixel.
+The [generator](../../../src/halide/colorharmonizer.cc#L73-L95) clamps negative
+input RGB values to zero and multiplies by `to_xyz` to obtain D65 XYZ.
+The [shared UCS conversions](../../../src/halide/ucs.h#L34-L81) take XYZ to
+JCH and back. After correction, `from_xyz` returns the result to working RGB.
+Alpha comes directly from the input.
 
 ### Normalized hue
 
-The module normalizes the JCH hue angle from [−π, +π] to [0, 1) for all
-internal arithmetic:
+Node positions use turns. The generator converts the UCS angle to turns for
+the correction and wraps the result before converting back to radians.
 
-```c
-const float hue = (JCH.z + M_PI_F) / (2.0f * M_PI_F);
 ```
-
-This simplifies circular-distance calculations and makes the harmony node
-positions directly comparable. The inverse (back to radians) is applied just
-before the JCH→RGB conversion:
-
-```c
-JCH.z = new_hue * 2.0f * M_PI_F - M_PI_F;
+hue   = (H + π) / (2π)
+angle = (shifted − floor(shifted)) × 2π − π
 ```
 
 ---
@@ -233,7 +159,7 @@ per-pixel. The solution is a **pair of lookup tables**.
 Built once in `init_global()` via `_build_hue_luts()`:
 
 ```c
-// colorharmonizer.c:641-656 (simplified)
+// colorharmonizer.c:299-316 (simplified)
 // Forward: UCS → RYB (720 entries = 0.5° resolution)
 for(int i = 0; i < 720; i++)
   s_ucs_to_ryb_lut[i] = _ucs_hue_to_ryb_hue(i / 720.0f);
@@ -256,7 +182,7 @@ comparisons, sub-millisecond on any modern CPU). The resulting table accuracy
 ### O(1) lookup with linear interpolation
 
 ```c
-// colorharmonizer.c:621-626
+// colorharmonizer.c:277-283
 static inline float _ucs_to_ryb_fast(float ucs) {
   const float pos = ucs * 720;
   const int   i0  = (int)pos % 720;
@@ -282,31 +208,13 @@ static inline float _hue_lerp(float a, float b, float t) {
 
 ## 5. Node Precomputation (`commit_params`)
 
-Harmony nodes are computed once per pipeline run, not per pixel:
+[`commit_params()`](../../../src/iop/colorharmonizer.c#L178-L196) stores the
+active node count, UCS hues and saturation multipliers in the piece. It also
+computes the Gaussian falloff, neutral cutoff and smoothing factor.
 
-```c
-// colorharmonizer.c:366-376
-void commit_params(...) {
-  d->params = *p;
-  get_harmony_nodes(p->rule, p->anchor_hue, p->custom_hue,
-                    p->num_custom_nodes, d->nodes, &d->num_nodes);
-}
-```
-
-`get_harmony_nodes()` for predefined rules:
-
-```c
-// colorharmonizer.c:342-365
-// 1. Convert UCS anchor hue → RYB rotation (integer degrees)
-const int rotation = (int)roundf(_ucs_to_ryb_fast(anchor_hue) * 360.0f) % 360;
-
-// 2. Query the geometry table for absolute RYB node positions
-dt_color_harmony_get_sector_angles(rule + 1, rotation, node_angles, &num_nodes);
-
-// 3. Convert each RYB node back to UCS for processing
-for(int i = 0; i < *num_nodes; i++)
-  nodes[i] = _ryb_to_ucs_fast(node_angles[i]);
-```
+For predefined rules, [`get_harmony_nodes()`](../../../src/iop/colorharmonizer.c#L153-L176)
+rounds the UCS anchor's RYB rotation to integer degrees, looks up the
+vectorscope geometry and converts each resulting RYB angle back to UCS.
 
 **Why convert twice (UCS → RYB → UCS)?** The geometry table defines angular
 relationships in RYB space (30° analogous, 180° complementary, etc.) because
@@ -320,104 +228,27 @@ lines.
 
 ## 6. Gaussian-Weighted Hue Shift
 
-This is the core algorithm — it determines how much each pixel's hue is pulled
-toward the nearest harmony node.
+For a pixel of hue `h`, [`corrections()`](../../../src/halide/colorharmonizer.cc#L31-L56)
+considers both paths around the circle to each active node. For a node at
+`nᵢ`, take the signed displacement `d = nᵢ − h` wrapped to [−0.5, 0.5).
+The other path is `d + 1` if `d < 0`, otherwise `d − 1`.
 
-### Math
+Let `m` be the shortest absolute distance over the active nodes. For each
+path `d`, the linear factor `a` blends near ties and the Gaussian controls
+how strongly that path attracts the hue.
 
-For a pixel with hue `h` and `N` harmony nodes at positions `nᵢ`:
-
-1. **Gaussian sigma** scales with the zone width parameter and inversely with
-   node count:
-
-   ```
-   σ = pull_width × 0.5 / N
-   ```
-
-   More nodes = tighter zones per node (they must share the circle).
-
-2. **For each node** `nᵢ`, compute:
-   - Circular distance: `dᵢ = min(|h − nᵢ|, 1 − |h − nᵢ|)`
-   - Gaussian weight: `wᵢ = exp(−dᵢ² / 2σ²)`
-   - Signed angular difference: `Δᵢ = nᵢ − h` (wrapped to [−0.5, +0.5])
-
-3. **Winner-take-all**: select the node with the highest weight:
-
-   ```
-   hue_shift = Δ_winner × w_winner
-   ```
-
-### Key properties
-
-| Pixel position | `Δ_winner` | `w_winner` | Shift |
-|---|---|---|---|
-| Exactly at a node | 0 | 1.0 | **0** (no change needed) |
-| Near a node | small | ~1.0 | small pull toward node |
-| Between two nodes | moderate | moderate | moderate pull |
-| Far from all nodes | large | ~0 | **~0** (too far to reach) |
-
-The product `Δ × w` naturally produces zero shift at both extremes and a smooth
-bell-shaped correction in between.
-
-### Code — CPU
-
-```c
-// colorharmonizer.c:284-326
-static inline float get_weighted_hue_shift(
-    float px_hue, const float *nodes, int num_nodes,
-    float pull_width_factor,
-    int *out_winning_idx, float *out_max_weight)
-{
-  const float sigma      = pull_width_factor * 0.5f / (float)num_nodes;
-  const float inv_2sigma2 = 1.0f / (2.0f * sigma * sigma);
-
-  float max_w = 0.0f, diff_winning = 0.0f;
-  int   winning_idx = 0;
-
-  for(int i = 0; i < num_nodes; i++)
-  {
-    float d = fabsf(px_hue - nodes[i]);
-    if(d > 0.5f) d = 1.0f - d;            // circular distance
-
-    const float w = expf(-d * d * inv_2sigma2);
-    float diff = nodes[i] - px_hue;        // signed difference
-    if(diff > 0.5f)       diff -= 1.0f;    // wrap to (-0.5, +0.5]
-    else if(diff < -0.5f) diff += 1.0f;
-
-    if(w > max_w) {
-      max_w = w;  winning_idx = i;  diff_winning = diff;
-    }
-  }
-
-  *out_winning_idx = winning_idx;
-  *out_max_weight  = max_w;
-  return diff_winning * max_w;
-}
+```
+σ         = pull_width × 0.5 / num_nodes
+a(d)      = max(1 − (|d| − m) / 0.01, 0)
+w(d)      = a(d) × exp(−d² / (2σ²))
+hue_shift = Σ(w(d) × d) / Σa(d)
 ```
 
-### Code — OpenCL
-
-```c
-// colorharmonizer.cl:35-78
-// Identical algorithm, adapted to OpenCL syntax (fabs → fabs, expf → exp,
-// output via pointer args, 'constant' address space for the node array).
-static inline float get_weighted_hue_shift(
-    const float px_hue,
-    constant const float *const nodes,
-    const int num_nodes,
-    const float zone_width_factor,
-    int *out_winning_idx,
-    float *out_max_weight)
-{
-  // ... same loop body, using exp() instead of expf() ...
-}
-```
-
-**Why winner-take-all instead of weighted average?** A weighted average of all
-nodes would pull every pixel toward the center of mass of the node set — losing
-the distinct palette identity. Winner-take-all preserves the nearest node's
-character and avoids averaging hues across the wheel (e.g. averaging red and
-cyan would produce gray, not a useful correction).
+The shortest path has `a = 1`. Paths at least 0.01 turns longer contribute
+nothing. Dividing by the sum of the linear factors preserves Gaussian
+falloff even when only one path contributes. At the midpoint between two
+isolated nodes the opposite shifts cancel. The two paths to a single node
+also cancel at its antipode, avoiding a jump in hue there.
 
 ---
 
@@ -439,7 +270,7 @@ corrected):
 
 | `neutral_protection` | `cutoff` | Effect |
 |---|---|---|
-| 0.0 | 0 | No protection — all pixels shifted equally |
+| 0.0 | 0 | Zero chroma still gives zero weight |
 | 0.5 | 0.00375 | Pastels partially protected |
 | 1.0 | 0.03 | Only vivid colors corrected |
 
@@ -452,30 +283,13 @@ the visible change in the first 20% of slider travel.
 Prevents division by zero when `chroma = 0` and `cutoff = 0` (i.e.,
 `neutral_protection = 0`). Without it, 0/0 would produce NaN.
 
-### Code — CPU
+The [generator](../../../src/halide/colorharmonizer.cc#L81-L86) applies
+neutral protection to both corrections after any spatial smoothing.
+Pull strength scales only the hue shift. Here `C` is the original chroma.
 
-```c
-// colorharmonizer.c:442-443 (before pixel loop)
-const float cutoff = np_t * np_t * np_t * 0.03f;
-
-// colorharmonizer.c:471 (inside pixel loop, fused path)
-const float chroma_weight = chroma / (chroma + cutoff + 1e-5f);
 ```
-
-### Code — OpenCL
-
-```c
-// colorharmonizer.cl:136-138
-const float t             = protect_neutral;
-const float cutoff        = t * t * t * 0.03f;
-const float chroma_weight = chroma / (chroma + cutoff + 1.0e-5f);
-```
-
-Both hue shift and saturation correction are then scaled by `chroma_weight`:
-
-```c
-new_hue    = wrap_hue(hue + hue_shift × pull_strength × chroma_weight)
-new_chroma = max(chroma × (1 + sat_delta × chroma_weight), 0)
+shifted = hue + hue_shift × pull_strength × chroma_weight
+chroma  = max(C × (1 + sat_delta × chroma_weight), 0)
 ```
 
 ---
@@ -485,280 +299,74 @@ new_chroma = max(chroma × (1 + sat_delta × chroma_weight), 0)
 Each harmony node has an independent saturation multiplier (`node_saturation[i]`,
 range 0–2, default 1.0).
 
-### Math
+The saturation correction uses the [same path weights](#6-gaussian-weighted-hue-shift)
+as the hue shift. For each path, `i` is its destination node.
 
 ```
-sat_delta = (node_saturation[winning_idx] − 1.0) × max_weight
-new_chroma = chroma × (1 + sat_delta × chroma_weight)
+sat_delta = Σ(w(d) × (node_saturation[i] − 1)) / Σa(d)
 ```
 
-- `node_saturation = 1.0` → `sat_delta = 0` → no change
-- `node_saturation = 0.5` → desaturate by up to 50%
-- `node_saturation = 1.5` → boost by up to 50%
+At a tie, opposing hue shifts can cancel while the saturation corrections
+still add. Setting every multiplier to 1 makes `sat_delta` zero everywhere.
 
-The `max_weight` factor ensures the saturation change is strongest for pixels
-close to that node and tapers off for distant pixels — same Gaussian falloff as
-the hue shift.
+The [gamut limit](../../../src/halide/colorharmonizer.cc#L88-L94) can still
+reduce chroma when the hue changes. At the original lightness, let `B(H)`
+be the working profile's chroma boundary at hue `H`.
+
+```
+limit = B(angle) × max(1, C / max(B(H), FLT_MIN))
+C_out = min(chroma, limit)
+```
+
+An in-gamut color stays within the new boundary. An input already outside
+the gamut can retain up to its original relative excess.
 
 ---
 
-## 9. Processing Pipeline — CPU
+## 9. Halide Processing
 
-`process()` at `colorharmonizer.c:417-574`.
+The [Halide build](../../pixelpipe_architecture.md#halide-kernels) compiles
+[both variants](../../../src/halide/operations.cmake#L36) ahead of time
+for the CPU and the platform GPU.
+[`process_halide()`](../../../src/iop/colorharmonizer.c#L208-L229) calls one
+variant on the selected target.
 
-### Path A: No Smoothing (`smoothing ≤ 0`) — Fused Single Pass
-
-This is the default and most interactive-responsive path.
-
-```
-For each pixel (OpenMP parallelized):
-  ┌─ Forward: RGB → JCH (1 matrix mul + nonlinear transforms)
-  │  Extract normalized hue and chroma
-  │
-  ├─ Compute: hue_shift = get_weighted_hue_shift(...)
-  │  Compute: sat_delta = (node_saturation[winner] − 1) × max_weight
-  │
-  ├─ Apply neutral protection: chroma_weight = chroma / (chroma + cutoff + ε)
-  │  Update: JCH.hue    = wrap_hue(hue + shift × strength × chroma_weight)
-  │  Update: JCH.chroma = max(chroma × (1 + sat_delta × chroma_weight), 0)
-  │
-  └─ Inverse: JCH → RGB (nonlinear transforms + 1 matrix mul)
-      Copy alpha from input
-```
-
-**Why fuse?** When smoothing is off, there is no spatial dependency between
-pixels — each pixel's correction depends only on its own hue. Fusing the
-forward conversion, correction, and inverse conversion into a single pass
-eliminates the need for intermediate buffers and halves memory traffic (read
-input once, write output once).
-
-### Path B: With Smoothing (`smoothing > 0`) — Two-Pass with JCH Cache
-
-When smoothing is enabled, the correction field must be spatially blurred before
-application. This requires two passes because blurring is a neighborhood
-operation that reads neighboring pixels' corrections.
-
-**Pass 1** — Forward conversion + correction computation:
-```
-Allocate:
-  jch_cache[3 × npx]    — stores J, chroma, normalized hue per pixel
-  corrections[2 × npx]  — stores hue_shift, sat_delta per pixel
-
-For each pixel (OpenMP):
-  Forward: RGB → JCH
-  Cache: jch_cache[k] = {J, chroma, hue}
-  Compute and cache: corrections[k] = {hue_shift, sat_delta}
-```
-
-**Spatial blur:**
-```c
-// colorharmonizer.c:533-535
-const float sigma = smoothing × max(1.5, 8.0 × scale_ratio) × max(1.0, pull_width);
-dt_gaussian_mean_blur(corrections, width, height, 2, sigma);
-```
-
-**Pass 2** — Apply blurred corrections from cache:
-```
-For each pixel (OpenMP):
-  Read cached J, chroma, hue
-  Read blurred hue_shift, sat_delta
-  Apply neutral protection and update JCH (same formulas)
-  Inverse: JCH → RGB
-```
-
-**Why cache JCH instead of re-converting from RGB?** The forward conversion
-(RGB → JCH) involves a matrix multiply, chromatic adaptation, and several
-nonlinear transforms (power functions, trig). It costs roughly 60% of the per-
-pixel budget. Re-doing it in Pass 2 would nearly double the total cost. Caching
-3 floats per pixel (J, chroma, hue) is cheap compared to the compute saved.
-
-**Why blur corrections instead of JCH directly?** Hue is circular — a Gaussian
-blur of hue values would produce nonsensical averages near the 0/1 wrap point
-(e.g., averaging 0.95 and 0.05 gives 0.50, which is completely wrong). The
-correction field (hue_shift, sat_delta) is a small signed displacement that is
-safe to average spatially.
-
----
-
-## 10. Processing Pipeline — OpenCL
-
-`process_cl()` at `colorharmonizer.c:680-786`.
-
-The OpenCL path always uses the two-kernel architecture (even when smoothing is
-off) because kernel fusion would require a third kernel variant, adding
-maintenance burden for a marginal GPU gain.
-
-### Host setup
-
-```c
-// colorharmonizer.c:703-704
-// Pre-multiply matrices to fold CAT16 adaptation into the matrix multiply:
-dt_colormatrix_mul(input_matrix,  XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-// Precompute L_white on host (constant for all pixels):
-const float L_white = Y_to_dt_UCS_L_star(1.0f);
-
-// Allocate GPU buffers:
-cl_mem corrections_cl;  // float2 per pixel: {hue_shift, sat_delta}
-cl_mem jch_cl;          // float4 per pixel: {J, chroma, hue, alpha}
-```
-
-**Why pre-multiply the matrices?** On the GPU, every instruction counts. By
-folding the D50↔D65 chromatic adaptation into the RGB↔XYZ matrix on the host,
-we save one 3×3 matrix-vector multiply per pixel in each kernel (two total).
-The host-side matrix multiply is negligible (3×3, done once).
-
-**Why cache alpha in the JCH buffer's `.w`?** The apply kernel does not have
-access to the input image texture (it was removed as an optimization — one
-fewer texture read per pixel). Alpha must travel from the map kernel to the
-apply kernel somehow, and it fits neatly in the unused 4th component of the
-float4 JCH cache.
-
-### Kernel 1: `colorharmonizer_map`
-
-```c
-// colorharmonizer.cl:81-118
-kernel void colorharmonizer_map(
-    read_only image2d_t in, global float2 *p_out,
-    global float4 *jch_out, const int width, const int height,
-    constant const float *matrix_in, constant const float *nodes,
-    const int num_nodes, const float zone_width,
-    constant const float *node_saturation, const float L_white)
-{
-  // Bounds check
-  if(x >= width || y >= height) return;
-
-  // Forward: read texel → matrix multiply → XYZ(D65) → xyY → JCH
-  const float4 pix_in  = read_imagef(in, sampleri, (int2)(x, y));
-  float4 XYZ_D65 = matrix_product_float4(fmax(0.0f, pix_in), matrix_in);
-  float4 xyY     = dt_D65_XYZ_to_xyY(XYZ_D65);
-  float4 JCH     = xyY_to_dt_UCS_JCH(xyY, L_white);
-
-  const float hue = (JCH.z + M_PI_F) / (2.0f * M_PI_F);
-
-  // Cache JCH + alpha for the apply kernel
-  jch_out[idx] = (float4)(JCH.x, JCH.y, hue, pix_in.w);
-
-  // Compute corrections
-  int winning_idx;  float max_weight;
-  float hue_shift = get_weighted_hue_shift(hue, nodes, num_nodes,
-                                            zone_width, &winning_idx, &max_weight);
-  float sd = (node_saturation[winning_idx] - 1.0f) * max_weight;
-
-  p_out[idx] = (float2)(hue_shift, sd);
-}
-```
-
-### Optional: Spatial blur (host-side)
-
-```c
-// colorharmonizer.c:748-752
-if(p->smoothing > 0.0f) {
-  const float sigma = p->smoothing * fmaxf(1.5f, 8.0f * roi_in->scale / piece->iscale)
-                      * fmaxf(1.0f, p->pull_width);
-  dt_gaussian_mean_blur_cl(devid, corrections_cl, width, height, 2, sigma);
-}
-```
-
-When smoothing is zero, the corrections buffer passes through unmodified.
-
-### Kernel 2: `colorharmonizer_apply`
-
-```c
-// colorharmonizer.cl:120-157
-kernel void colorharmonizer_apply(
-    write_only image2d_t out, const int width, const int height,
-    constant const float *matrix_out,
-    global const float4 *jch_in, global const float2 *corrections,
-    const float effect_strength, const float protect_neutral,
-    const float L_white)
-{
-  if(x >= width || y >= height) return;
-
-  // Read cached JCH and corrections
-  const float4 cached = jch_in[k];
-  const float2 corr   = corrections[k];
-
-  // Neutral protection
-  const float cutoff        = protect_neutral³ × 0.03f;
-  const float chroma_weight = cached.y / (cached.y + cutoff + 1e-5f);
-
-  // Apply corrections
-  float4 JCH;
-  JCH.x = cached.x;                                                     // J unchanged
-  JCH.y = fmax(cached.y * (1 + corr.y * chroma_weight), 0);             // saturation
-  JCH.z = wrap_hue(cached.z + corr.x * effect_strength * chroma_weight)
-          * 2π − π;                                                      // hue → radians
-
-  // Inverse: JCH → xyY → XYZ(D65) → RGB (via pre-multiplied matrix)
-  float4 xyY     = dt_UCS_JCH_to_xyY(JCH, L_white);
-  float4 XYZ_D65 = dt_xyY_to_XYZ(xyY);
-  float4 pix_out = matrix_product_float4(XYZ_D65, matrix_out);
-  pix_out.w      = cached.w;   // restore alpha from cache
-  write_imagef(out, (int2)(x, y), pix_out);
-}
-```
-
----
-
-## 11. CPU vs OpenCL: Key Differences
-
-| Aspect | CPU | OpenCL |
+| Smoothing | Operation | Input required |
 |---|---|---|
-| **smoothing=0 path** | Fused single pass (no buffers) | Always two kernels (map+apply) |
-| **Forward conversion** | `dt_ioppr_rgb_matrix_to_dt_UCS_JCH` | Inline in map kernel |
-| **Chromatic adaptation** | Separate `XYZ_D65_to_D50()` call | Folded into pre-multiplied matrix |
-| **Alpha passthrough** | Read directly from input buffer | Cached in `jch_out.w` |
-| **JCH cache layout** | 3 floats/pixel (J, C, H) | 4 floats/pixel (J, C, H, α) |
-| **Parallelism** | OpenMP threads over rows | GPU work-items per pixel |
-| **`L_white`** | Local variable | Kernel argument |
+| Off | `colorharmonizer` | One input pixel per output pixel. Halide inlines the correction map. |
+| On | `colorharmonizer_smooth` | The full frame at the requested scale. Halide computes and blurs the two-channel correction map before applying it. |
 
-**Why no fused single-pass on GPU?** Writing a third kernel
-(`colorharmonizer_fused`) for the smoothing=0 case would add code to maintain
-and test with marginal benefit — the JCH cache is a device-local buffer read,
-which on modern GPUs is nearly as fast as not caching at all. The two-kernel
-overhead (one extra kernel dispatch + one buffer allocation) is negligible
-compared to the pixel-processing time.
+Both variants use the [RGBA schedule](../../../src/halide/pointwise.h#L21-L37)
+for output. It vectorizes within rows and runs rows in parallel on CPU,
+or schedules 16 × 16 tiles on GPU.
 
 ---
 
-## 12. Spatial Smoothing
+## 10. Spatial Smoothing
 
-### Purpose
+The [smoothed variant](../../../src/halide/colorharmonizer.cc#L55-L70)
+blurs the signed hue shifts and saturation deltas to soften transitions
+across harmony zones. Blurring absolute hue would give the wrong result
+near the wrap point. For example, 0.95 and 0.05 turns average to 0.50
+arithmetically, half a turn away from their circular midpoint.
 
-Without smoothing, the correction field can have sharp transitions at the
-boundaries between adjacent harmony zones. For most images this is fine — the
-Gaussian weighting already produces smooth gradients. But in images with subtle
-hue gradients crossing a zone boundary, a slight halo or banding artifact can
-appear. Spatial smoothing softens these transitions.
+The [recursive Gaussian](../../../src/halide/gaussian.h#L33-L81) scans
+each axis in both directions. Starting a scan at a viewport edge would
+change the result. This is why [`commit_params()`](../../../src/iop/colorharmonizer.c#L185-L195)
+requests [the full input domain](../../../src/develop/pixelpipe_hb.c#L1413-L1426)
+whenever smoothing is enabled.
 
-### Sigma computation
-
-```c
-// colorharmonizer.c:533-534 (CPU) / 749-751 (CL)
-const float sigma = smoothing
-    × max(1.5, 8.0 × roi_in->scale / piece->iscale)
-    × max(1.0, pull_width);
+```
+scale = piece->processed_roi_in.scale / piece->iscale
+sigma = smoothing × max(1, pull_width) × max(1.5, 8 × scale)
 ```
 
-- `roi_in->scale / piece->iscale`: adapts to the current zoom level / pipe
-  resolution. At preview resolution the blur is tighter; at full resolution it
-  scales up.
-- `max(1.0, pull_width)`: wider attraction zones need wider smoothing to
-  prevent visible zone boundaries.
-- `max(1.5, ...)`: prevents the sigma from collapsing to sub-pixel values at
-  high zoom.
-
-### What gets blurred
-
-The **correction field** (2 channels: hue_shift and sat_delta), not the image
-itself or the JCH values. This preserves image edges and detail while smoothing
-only the color-grading transitions.
+The first two factors are fixed at commit. The callback uses the planned
+input scale to [compute the Gaussian coefficients](../../../src/iop/colorharmonizer.c#L213-L218).
 
 ---
 
-## 13. Auto-Detection Algorithm
+## 11. Auto-Detection Algorithm
 
 ### Goal
 
@@ -768,14 +376,10 @@ correction.
 
 ### Input: Chroma-weighted hue histogram
 
-Built during `_update_histogram()` (runs on the preview pipe):
-
-```c
-// For each pixel with chroma > 0.01:
-local_histo[hue_bin] += chroma;  // Weight by saturation — vivid colors matter more
-```
-
-360 bins, one per degree of UCS hue.
+The [auto-detect button](../../../src/iop/colorharmonizer.c#L990-L995) requests a
+preview measurement. On the host, [`_measure_harmony()`](../../../src/iop/colorharmonizer.c#L916-L937)
+converts the module input to UCS JCH and adds the chroma of each pixel with
+`C > 0.01` to one of 360 hue bins, one per degree.
 
 ### Scoring: `_score_harmony()`
 
@@ -797,9 +401,8 @@ for each rule in [monochromatic, ..., square]:    // 9 rules
     track best
 ```
 
-9 × 360 = 3,240 evaluations. Each evaluation iterates over 360 bins × up to 4
-nodes = ~1,440 operations. Total: ~4.7M floating-point ops — completes in
-under 1ms on a modern CPU.
+After 9 × 360 = 3,240 evaluations, [`_apply_harmony()`](../../../src/iop/colorharmonizer.c#L973-L988)
+sets the best rule and anchor and records the edit in history.
 
 ### Histogram smoothing
 
@@ -817,27 +420,17 @@ Three passes of a 3-tap box filter approximate a Gaussian with σ ≈ 1.2 bins
 
 ---
 
-## 14. File & Line Reference
+## 12. File & Line Reference
 
-| Component | File | Lines |
-|---|---|---|
-| Params struct | `src/iop/colorharmonizer.c` | 68–79 |
-| Pipe data struct | `src/iop/colorharmonizer.c` | 82–88 |
-| `get_weighted_hue_shift()` (CPU) | `src/iop/colorharmonizer.c` | 284–326 |
-| `get_weighted_hue_shift()` (CL) | `data/kernels/colorharmonizer.cl` | 35–78 |
-| `wrap_hue()` (CPU) | `src/iop/colorharmonizer.c` | 327–332 |
-| `wrap_hue()` (CL) | `data/kernels/colorharmonizer.cl` | 22–27 |
-| `get_harmony_nodes()` | `src/iop/colorharmonizer.c` | 342–365 |
-| `commit_params()` | `src/iop/colorharmonizer.c` | 366–376 |
-| `process()` — fused path | `src/iop/colorharmonizer.c` | 445–488 |
-| `process()` — two-pass path | `src/iop/colorharmonizer.c` | 490–574 |
-| `process_cl()` | `src/iop/colorharmonizer.c` | 680–786 |
-| `colorharmonizer_map` kernel | `data/kernels/colorharmonizer.cl` | 81–118 |
-| `colorharmonizer_apply` kernel | `data/kernels/colorharmonizer.cl` | 120–157 |
-| Harmony geometry table | `src/common/color_harmony.h` | 83 |
-| RYB control points | `src/common/color_ryb.h` | 37–41 |
-| LUT building | `src/iop/colorharmonizer.c` | 641–656 |
-| `_ucs_to_ryb_fast()` | `src/iop/colorharmonizer.c` | 621–626 |
-| `_ryb_to_ucs_fast()` | `src/iop/colorharmonizer.c` | 630–635 |
-| `_score_harmony()` | `src/iop/colorharmonizer.c` | 1321–1357 |
-| `_auto_detect_harmony()` | `src/iop/colorharmonizer.c` | 1359–1402 |
+| Component | Source |
+|---|---|
+| Parameters and piece data | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L71-L92) |
+| Harmony geometry table | [color_harmony.h](../../../src/common/color_harmony.h#L77-L103) |
+| RYB control points | [color_ryb.h](../../../src/common/color_ryb.h#L37-L41) |
+| Hue interpolation and lookup tables | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L266-L321) |
+| Node positions and committed settings | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L153-L196) |
+| Profile binding and kernel selection | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L198-L229) |
+| Correction map and smoothing | [colorharmonizer.cc](../../../src/halide/colorharmonizer.cc#L31-L71) |
+| Color conversion, correction and gamut limit | [colorharmonizer.cc](../../../src/halide/colorharmonizer.cc#L73-L95) |
+| Harmony score | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L873-L908) |
+| Preview measurement and application | [colorharmonizer.c](../../../src/iop/colorharmonizer.c#L916-L995) |

@@ -10,9 +10,8 @@
 
 The color harmonizer nudges hues — and optionally chroma — toward a selected color palette: a set
 of geometrically related hue angles called *harmony nodes*. The goal is to reduce chromatic discord
-in an image. Colors that are "off-palette" are gently pulled toward the nearest node; colors
-already on a node are left unchanged. A per-node saturation multiplier can additionally boost or
-reduce the colorfulness of colors near each node.
+in an image. Hues move toward nearby nodes. A per-node saturation multiplier can additionally
+boost or reduce the colorfulness of colors near each node.
 
 ---
 
@@ -40,16 +39,15 @@ linear RGB (D50)
   → XYZ D65          (CAT16 chromatic adaptation)
   → xyY              (CIE chromaticity + luminance)
   → darktable UCS JCH (hue-linear UV* plane → polar JCH)
-  [H and C modified]
+  [adjust hue and chroma, limit chroma at the new hue]
   → xyY              (inverse)
   → XYZ D65
   → XYZ D50          (inverse chromatic adaptation)
   → linear RGB (D50)
 ```
 
-`J` (lightness) is never modified. `H` (hue) is always modified proportionally to angular
-distance from the nearest node. `C` (chroma) is modified only when per-node saturation values
-differ from 1.0.
+The correction keeps `J` (lightness) fixed. A hue change can reduce `C` (chroma) even at
+100 % saturation if the new hue has a lower chroma limit in the working profile.
 
 ### Hue normalization
 
@@ -58,65 +56,42 @@ arithmetic wraps correctly at the 0/1 boundary.
 
 ### Gaussian hue attraction
 
-Each pixel is pulled toward its **nearest** harmony node. The strength of that pull is weighted
-by a Gaussian whose width is controlled by the pull width.
+When a single path to a node contributes, the hue shift is the signed distance
+to that node scaled by a Gaussian weight. Distances are measured in turns along
+the hue circle.
 
 ```
-σ = pull_width × 0.5 / N                 (N = number of nodes)
-
-w_i       = exp(−d_i² / 2σ²)             (d_i = circular distance from h to node i)
-diff_i    = nodes[i] − h  (wrapped to [−0.5, 0.5])
-
-nearest   = argmax_i(w_i)
-hue_shift = w_nearest × diff_nearest
+σ         = pull_width × 0.5 / N                  (N = number of nodes)
+diff      = node_hue − h, wrapped to [−0.5, 0.5)
+w         = exp(−diff² / 2σ²)
+hue_shift = w × diff
 ```
 
-The shift is proportional to the **angular distance from the nearest node** scaled by the
-Gaussian weight. This means:
-
-- A pixel **exactly at a node** always produces zero shift (`diff_nearest = 0`), regardless of
-  pull width. This is the key correctness invariant: node-colored pixels are never displaced.
-- A pixel **far from all nodes** receives near-zero shift because `w_nearest ≈ 0`.
-- The Gaussian `w_nearest` acts as a **proximity gate**: at wide pull widths it stays near 1
-  across the entire hue circle so all pixels are attracted; at narrow widths it falls off quickly
-  so only hues close to a node are affected.
-
-Using the nearest-node's own difference (rather than a weighted average of all nodes' differences)
-avoids an artefact where opposing nodes — e.g. in a complementary pair — partially cancel each
-other and displace pixels that are already correctly positioned on one node toward the other.
+A hue at that node needs no shift. Distant hues receive little pull at narrow widths.
+The [correction blends](business_logic.md#6-gaussian-weighted-hue-shift) the shortest
+path with any others less than 0.01 turns (3.6°) longer.
+This softens the transition between adjacent nodes and the change of direction
+opposite a single node.
 
 ### Per-node saturation
 
-Each harmony node carries an independent saturation multiplier `s_i ∈ [0, 2]`. For each pixel,
-the saturation delta is derived from the winning (nearest) node:
-
-```
-sat_delta = (s_nearest − 1) × w_nearest
-```
-
-Applied to chroma:
-
-```
-C_new = C × (1 + sat_delta × chroma_weight)
-      ≈ C × s_nearest   (at the node, where w_nearest = 1 and chroma_weight ≈ 1)
-```
-
-At the node the result is exactly the configured saturation multiplier. Away from the node the
-effect tapers to zero via the same Gaussian `w_nearest`. At `s_i = 1.0` (default) the saturation
-channel is unaffected.
+Each node carries a saturation multiplier `s ∈ [0, 2]`. For a single contributing
+path, `sat_delta = (s − 1) × w`. Near a tie, saturation uses the same blend as hue.
+With every multiplier at 1, the saturation adjustment is zero.
 
 ### The applied shift
 
 ```
 cutoff        = t³ · 0.03                         t = neutral_protection ∈ [0, 1]
-chroma_weight = C / (C + cutoff + ε)
+chroma_weight = C / (C + cutoff + 1e-5)
 
 pull    = pull_strength × chroma_weight
-new_hue = h + hue_shift × pull
-        = h + (w_nearest × diff_nearest) × pull
-
-new_C   = C × (1 + sat_delta × chroma_weight)
+new_hue = (h + hue_shift × pull) mod 1
+new_C   = clamp(C × (1 + sat_delta × chroma_weight), 0, chroma_limit)
 ```
+
+The [chroma limit](business_logic.md#8-per-node-saturation-control) allows a color already
+outside the working gamut to keep the same relative excess at the new hue.
 
 The cutoff at `t = 1` is 0.03. Vivid colors in photographic images typically have C ≥ 0.3,
 giving them a chroma weight ≥ 0.91 — almost the full effect — even at maximum neutral protection.
@@ -124,22 +99,13 @@ Only near-neutral colors (C < 0.03) are substantially shielded. The cubic expone
 slider sensitivity in the upper half of the range, where pastel and muted tones are progressively
 included in the protected zone.
 
-### Two-pass processing
+### Spatial smoothing
 
-To allow optional spatial smoothing of the correction field, processing is split into two passes:
-
-**Pass 1 — map:** For each pixel, compute `hue_delta` and `sat_delta` from the current pixel's
-hue and the harmony nodes. Store these in two per-pixel correction maps.
-
-**Blur (optional):** If spatial smoothing is enabled, both maps are Gaussian-blurred. This softens
-zone-boundary transitions visible in smooth spatial gradients (e.g. skies, skin). The blur sigma
-scales with both the smoothing slider and the pull width.
-
-**Pass 2 — apply:** For each pixel, re-read its hue and chroma from the input, look up the
-(possibly blurred) `hue_delta` and `sat_delta`, and apply the final correction.
-
-On GPU (OpenCL), the map and apply passes are separate kernels; the blur runs on the correction
-buffer between them.
+With smoothing off, the [Halide operation](business_logic.md#9-halide-processing) computes
+and applies the corrections independently at each pixel. With smoothing on, it first blurs
+the two correction channels (`hue_shift` and `sat_delta`) across the image. The original
+pixel's chroma still determines neutral protection. This softens transitions in gradients
+such as skies and skin while leaving the lightness detail intact.
 
 ---
 
@@ -220,13 +186,8 @@ desired hue directly from the image.
 ### Effect controls
 
 #### Pull strength
-Global scale on the hue pull. At 0 nothing changes. At 1 the Gaussian proximity weight is the
-only limit on how far each pixel moves. A pixel exactly on a node shifts by 0; a pixel at the
-midpoint between two nodes is shifted by the Gaussian weight at that distance multiplied by its
-angular gap to the nearest node.
-
-Note: pull strength scales the **hue** correction only. The saturation correction (per-node
-saturation multipliers) is applied independently, at full strength regardless of this slider.
+Scales the **hue** correction from zero to its full weighted value. The per-node
+saturation adjustment is independent of this slider.
 
 #### Pull width
 Scales the standard deviation σ of each node's Gaussian attraction zone. Range: 0.25–4.0.
@@ -234,20 +195,14 @@ Scales the standard deviation σ of each node's Gaussian attraction zone. Range:
 - **< 1 (narrow):** the Gaussian decays quickly with distance; only hues very close to a node
   are attracted. The rest of the hue wheel is barely touched. Useful for images already close to
   harmonic, or when precise, surgical correction of specific hues is needed.
-- **= 1 (default):** the Gaussian tapers to roughly 14 % at the midpoint between adjacent nodes —
-  clean zone separation with smooth transitions.
-- **> 1 (wide):** the Gaussian stays high across most of the hue circle; all pixels are
-  attracted noticeably regardless of how far they are from a node. Useful for strongly discordant
-  images or a painterly look.
-
-Increasing pull width never displaces pixels that are already exactly on a harmony node — their
-angular distance to the nearest node is zero, so their hue shift is always zero.
+- **= 1 (default):** the Gaussian width is half a turn divided by the node count.
+- **> 1 (wide):** extends the pull to more distant hues.
 
 #### Neutral color protection
 Shields low-chroma pixels from correction. The weight for each pixel is:
 
 ```
-chroma_weight = C / (C + t³ · 0.03)
+chroma_weight = C / (C + t³ · 0.03 + 1e-5)
 ```
 
 At C = 0 the weight is always zero regardless of the slider: fully achromatic pixels (pure
@@ -287,9 +242,8 @@ Saturation multiplier for colors near the corresponding harmony node.
 - **< 100 %:** desaturates colors near this node, proportionally to their Gaussian proximity.
 - **> 100 %:** boosts chroma near this node.
 
-The effect is weighted by the pixel's Gaussian proximity to the node (`w_nearest`) and further
-modulated by **neutral color protection** so near-achromatic pixels are spared. At the node itself
-(maximum weight) the chroma is multiplied by exactly the slider value.
+The Gaussian weight is highest at the node. Neutral color protection and the working gamut
+can reduce the effect even there.
 
 ---
 
@@ -363,13 +317,9 @@ The module supports parametric and drawn masking. Common uses:
 
 ## Technical notes
 
-- Lightness (`J`) is **never modified**. All radiometric accuracy is preserved.
-- Hue correction is zero for any pixel whose hue already matches a harmony node, regardless of
-  pull width or pull strength. This is a mathematical guarantee, not a threshold: the angular
-  distance to the nearest node is zero, so the shift is zero.
-- Chroma is modified only when at least one node has its saturation slider set away from 100 %.
-  With all nodes at 100 %, the saturation channel passes through unchanged.
-- OpenCL acceleration is supported; the GPU path is numerically equivalent to the CPU path.
+- The correction preserves lightness (`J`) and copies alpha from the input.
+- The [same Halide generator](../../../src/halide/colorharmonizer.cc#L73-L101) defines
+  the pointwise and smoothed operations for CPU and GPU.
 - Hue is undefined for fully achromatic pixels (C = 0). These pixels are unaffected by design:
   the chroma weight drives to zero regardless of other settings.
 - darktable UCS is designed for scene-referred normalized data and does not depend on absolute
