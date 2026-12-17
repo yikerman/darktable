@@ -97,6 +97,10 @@ typedef struct dt_iop_rgbcurve_data_t
 {
   dt_iop_rgbcurve_params_t params;
   float table[DT_IOP_RGBCURVE_MAX_CHANNELS][0x10000];
+  dt_halide_trc_t curves;
+  const dt_iop_order_iccprofile_info_t *curve_profile;
+  gboolean curves_ready;
+  int channels;
   float unbounded_coeffs[DT_IOP_RGBCURVE_MAX_CHANNELS][3];
 } dt_iop_rgbcurve_data_t;
 
@@ -1603,8 +1607,9 @@ static void _resolve_curves(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_d
   const dt_iop_rgbcurve_params_t *const p = &d->params;
   const dt_iop_order_iccprofile_info_t *const profile = p->compensate_middle_grey
     ? dt_ioppr_get_pipe_work_profile_info(piece->pipe) : NULL;
-  const int channels = p->curve_autoscale == DT_S_SCALE_MANUAL_RGB ? 3 : 1;
-  for(int ch = 0; ch < channels; ch++)
+  if(d->curves_ready && d->curve_profile == profile) return;
+
+  for(int ch = 0; ch < d->channels; ch++)
   {
     dt_draw_curve_t *const curve = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
     const int count = _rgbcurve_nodes(p->curve_num_nodes[ch]);
@@ -1628,7 +1633,10 @@ static void _resolve_curves(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_d
     for(int i = 0; i < 4; i++)
       y[i] = d->table[ch][CLAMP((int)(x[i] * 0x10000), 0, 0xffff)];
     dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs[ch]);
+    d->curves.lut[ch]->buffer.flags = halide_buffer_flag_host_dirty;
   }
+  d->curve_profile = profile;
+  d->curves_ready = TRUE;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -1638,6 +1646,11 @@ void commit_params(dt_iop_module_t *self,
 {
   dt_iop_rgbcurve_data_t *const d = piece->data;
   d->params = *(const dt_iop_rgbcurve_params_t *)p1;
+  d->channels = d->params.curve_autoscale == DT_S_SCALE_MANUAL_RGB ? DT_IOP_RGBCURVE_MAX_CHANNELS : 1;
+  d->curves_ready = FALSE;
+  d->curves = (dt_halide_trc_t){ 0 };
+  for(int ch = 0; ch < d->channels; ch++)
+    d->curves.lut[ch] = dt_iop_bind_table(piece, d->table[ch], G_N_ELEMENTS(d->table[ch]));
   piece->region = DT_DEV_REGION_POINTWISE;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   piece->histogram_middle_grey = d->params.compensate_middle_grey;
@@ -1648,36 +1661,28 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_rgbcurve_data_t *const d = piece->data;
   if(d->params.curve_autoscale == DT_S_SCALE_MANUAL_RGB)
-  {
-    const dt_halide_trc_t curves = dt_halide_trc(d->table[0], d->table[1], d->table[2], 65536);
-    const int err = call->backend->rgbcurve(call->input, DT_HALIDE_TRC(curves, d->unbounded_coeffs),
-                                           call->output);
-    dt_halide_trc_free(curves);
-    return err;
-  }
+    return call->backend->rgbcurve(call->input, DT_HALIDE_TRC(d->curves, d->unbounded_coeffs),
+                                   call->output);
 
   const dt_iop_rgb_norms_t norm = d->params.preserve_colors;
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
   const float *const weights = dt_halide_luma_weights(profile);
   const float *const fit = d->unbounded_coeffs[0];
-  dt_halide_buffer_t *const table = dt_halide_table(d->table[0], 65536);
-  int err;
+  halide_buffer_t *const table = &d->curves.lut[0]->buffer;
   if(norm == DT_RGB_NORM_NONE)
-    err = call->backend->rgbcurve_linked(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
-  else if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
+    return call->backend->rgbcurve_linked(call->input, table, DT_HALIDE_RGB(fit), call->output);
+  if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
     const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
                                               profile->lut_in[2], profile->lutsize);
-    err = call->backend->rgbcurve_trc(call->input, &table->buffer, DT_HALIDE_RGB(fit),
-                                      DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in),
-                                      call->output);
+    const int err = call->backend->rgbcurve_trc(
+      call->input, table, DT_HALIDE_RGB(fit), DT_HALIDE_RGB(weights),
+      DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
     dt_halide_trc_free(trc);
+    return err;
   }
-  else
-    err = call->backend->rgbcurve_norm(call->input, &table->buffer, DT_HALIDE_RGB(fit),
-                                       norm, DT_HALIDE_RGB(weights), call->output);
-  dt_halide_free(table);
-  return err;
+  return call->backend->rgbcurve_norm(call->input, table, DT_HALIDE_RGB(fit),
+                                      norm, DT_HALIDE_RGB(weights), call->output);
 }
 
 #undef DT_GUI_CURVE_EDITOR_INSET

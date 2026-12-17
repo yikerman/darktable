@@ -73,6 +73,7 @@ typedef struct dt_iop_grain_data_t
   float scale;
   float strength;
   float grain_lut[GRAIN_LUT_SIZE * GRAIN_LUT_SIZE];
+  dt_halide_buffer_t *lut;
   struct
   {
     float frequency[3], phase[3];
@@ -222,14 +223,11 @@ static void _resolve_noise(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_grain_data_t *const d = piece->data;
-  dt_halide_buffer_t *const lut = dt_halide_table(d->grain_lut, GRAIN_LUT_SIZE * GRAIN_LUT_SIZE);
   const float *const frequency = d->resolved.frequency;
   const float *const phase = d->resolved.phase;
-  const int err = call->backend->grain(call->input, &lut->buffer, frequency[0], frequency[1], frequency[2],
-                                      phase[0], phase[1], phase[2], d->strength, piece->iscale,
-                                      d->resolved.samples, call->output);
-  dt_halide_free(lut);
-  return err;
+  return call->backend->grain(call->input, &d->lut->buffer, frequency[0], frequency[1], frequency[2],
+                              phase[0], phase[1], phase[2], d->strength, piece->iscale,
+                              d->resolved.samples, call->output);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -243,6 +241,7 @@ void commit_params(dt_iop_module_t *self,
   d->scale = p->scale;
   d->strength = p->strength / 100.f * GRAIN_LIGHTNESS_STRENGTH_SCALE;
   evaluate_grain_lut(d->grain_lut, p->midtones_bias);
+  d->lut = dt_iop_bind_table(piece, d->grain_lut, G_N_ELEMENTS(d->grain_lut));
 }
 
 void init_pipe(dt_iop_module_t *self,

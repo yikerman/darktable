@@ -132,6 +132,7 @@ typedef struct dt_iop_filmic_data_t
   int preserve_color;
   float latitude_min;
   float latitude_max;
+  dt_halide_buffer_t *curve;
 } dt_iop_filmic_data_t;
 
 typedef struct dt_iop_filmic_nodes_t
@@ -385,13 +386,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_filmic_data_t *const d = piece->data;
   const float center = (d->latitude_max + d->latitude_min) * .5f;
   const float width = d->saturation * (d->latitude_max - d->latitude_min);
-  dt_halide_buffer_t *const table = dt_halide_table(d->table, 65536);
-  const int err = (d->preserve_color ? call->backend->filmic_ratio : call->backend->filmic_channels)(
-    call->input, &table->buffer, DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
+  return (d->preserve_color ? call->backend->filmic_ratio : call->backend->filmic_channels)(
+    call->input, &d->curve->buffer, DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
     DT_HALIDE_MATRIX(prophotorgb_to_xyz_transpose), d->grey_source, d->black_source, d->dynamic_range,
     d->global_saturation, d->output_power, center, width * width, call->output);
-  dt_halide_free(table);
-  return err;
 }
 
 static void sanitize_latitude(dt_iop_filmic_params_t *p, dt_iop_filmic_gui_data_t *g)
@@ -997,6 +995,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   dt_iop_filmic_nodes_t nodes;
   compute_curve_lut(p, d->table, d->table_temp, 0x10000, d, &nodes);
+  d->curve = dt_iop_bind_table(piece, d->table, G_N_ELEMENTS(d->table));
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

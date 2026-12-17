@@ -58,6 +58,7 @@ typedef struct dt_iop_zonesystem_data_t
 {
   int size;
   float map[2 * (MAX_ZONE_SYSTEM_SIZE - 1)];
+  dt_halide_buffer_t *coefficients;
 } dt_iop_zonesystem_data_t;
 
 typedef struct dt_iop_zonesystem_gui_data_t
@@ -171,11 +172,8 @@ static int _record_zones(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_zonesystem_data_t *const d = piece->data;
-  dt_halide_buffer_t *const map = dt_halide_table(d->map, 2 * (d->size - 1));
   const int mask = piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK;
-  const int err = call->backend->zonesystem(call->input, &map->buffer, mask, call->output);
-  dt_halide_free(map);
-  return err;
+  return call->backend->zonesystem(call->input, &d->coefficients->buffer, mask, call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -194,6 +192,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->map[2*k] = (zonemap[k + 1] - zonemap[k]) * (size - 1);
     d->map[2*k+1] = 100.f * ((k + 1) * zonemap[k] - k * zonemap[k + 1]);
   }
+  d->coefficients = dt_iop_bind_table(piece, d->map, 2 * (size - 1));
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
