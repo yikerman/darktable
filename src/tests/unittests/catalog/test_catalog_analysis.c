@@ -656,6 +656,36 @@ static void _downstream_crop(void **state)
   assert_float_equal(value[1], fresh, 0.f);
 }
 
+#ifdef HAVE_GMIC
+static void _embedded_lut(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "lut3d");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  memcpy(module->get_p(module->params, "filepath"), "sample.gmz", sizeof("sample.gmz"));
+  memcpy(module->get_p(module->params, "lutname"), "test", sizeof("test"));
+  *(int *)module->get_p(module->params, "nb_keypoints") = 8;
+  uint8_t *const points = module->get_p(module->params, "c_clut");
+  for(int i = 0; i < 8; i++)
+    for_three_channels(c)
+      points[8*c+i] = (i & (1 << c)) ? 255 : 0;
+
+  // identically named tables map the eight cube corners to black and white
+  memset(pixels, 0, sizeof(pixels));
+  for(int white = 0; white <= 1; white++)
+  {
+    memset(points + 24, 255 * white, 24);
+    dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+    dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 1, 1, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    const float *const out = pipe->backbuf;
+    for_three_channels(c) assert_float_equal(out[c], white, 1e-3f);
+  }
+}
+#endif
+
 static void _haze(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -1058,6 +1088,9 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_lens_grid, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_warp, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
+#ifdef HAVE_GMIC
+    cmocka_unit_test_setup_teardown(_embedded_lut, _setup, _teardown),
+#endif
     cmocka_unit_test_setup_teardown(_haze, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_haze_thresholds, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_reconstruct, _setup, _teardown)

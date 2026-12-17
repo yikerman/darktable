@@ -115,12 +115,8 @@ typedef struct dt_iop_lut3d_data_t
 } dt_iop_lut3d_data_t;
 
 #ifdef HAVE_GMIC
-void lut3d_decompress_clut(const unsigned char *const input_keypoints, const unsigned int nb_input_keypoints,
-                    const unsigned int output_resolution, float *const output_clut_data,
-                    const char *const filename);
-
-unsigned int lut3d_get_cached_clut(float *const output_clut_data, const unsigned int output_resolution,
-                    const char *const filename);
+gboolean lut3d_decompress_clut(const unsigned char *keypoints, unsigned int count,
+                               unsigned int level, float *cube);
 
 gboolean lut3d_read_gmz(int *const nb_keypoints, unsigned char *const keypoints, const char *const filename,
               int *const nb_lut, void *g, const char *const lutname, const gboolean newlutname);
@@ -226,52 +222,22 @@ int legacy_params(dt_iop_module_t *self,
 }
 
 #ifdef HAVE_GMIC
-static void _get_cache_filename(const char *const lutname,
-                                char *const cache_filename)
+static uint8_t _calculate_clut_compressed(const dt_iop_lut3d_params_t *p, float **clut)
 {
-  // the name comes from stored params and the file name is inserted into a
-  // G'MIC command: a digest cannot carry quotes or path separators
-  gchar *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA1, lutname, -1);
-  char *cache_dir = g_build_filename(g_get_user_cache_dir(), "gmic", NULL);
-  char *cache_file = g_build_filename(cache_dir, digest, NULL);
-  g_strlcpy(cache_filename, cache_file, DT_IOP_LUT3D_MAX_PATHNAME);
-  g_strlcpy(&cache_filename[strlen(cache_filename)], ".cimgz", DT_IOP_LUT3D_MAX_PATHNAME-strlen(cache_file));
-  g_free(cache_dir);
-  g_free(cache_file);
-  g_free(digest);
-}
-
-static uint8_t _calculate_clut_compressed(dt_iop_lut3d_params_t *const p,
-                                          const char *const filepath,
-                                          float **clut)
-{
-  uint8_t level = DT_IOP_LUT3D_CLUT_LEVEL;
-  float *lclut;
-  lclut = NULL;
-  char cache_filename[DT_IOP_LUT3D_MAX_PATHNAME];
-  size_t buf_size_lut;
-
-  _get_cache_filename(p->lutname, cache_filename);
-  buf_size_lut = (size_t)(level * level * level * 3);
-  lclut = dt_alloc_align_float(buf_size_lut);
-  if(!lclut)
+  const int level = DT_IOP_LUT3D_CLUT_LEVEL;
+  float *const cube = dt_alloc_align_float(3 * level * level * level);
+  if(!cube)
   {
     dt_print(DT_DEBUG_ALWAYS, "[lut3d] error allocating buffer for gmz LUT");
     dt_control_log(_("error allocating buffer for gmz LUT"));
-    level = 0;
+    return 0;
   }
-  else
+  if(!lut3d_decompress_clut((const unsigned char *)p->c_clut, p->nb_keypoints, level, cube))
   {
-    level = lut3d_get_cached_clut(lclut, level, cache_filename);
-    if(!level)
-    {  //clut not in cache
-      char *c_clut = p->c_clut;
-      level = DT_IOP_LUT3D_CLUT_LEVEL;
-      lut3d_decompress_clut((const unsigned char *const)c_clut, p->nb_keypoints,
-        level, lclut, cache_filename);
-    }
+    dt_free_align(cube);
+    return 0;
   }
-  *clut = lclut;
+  *clut = cube;
   return level;
 }
 #endif // HAVE_GMIC
@@ -919,43 +885,23 @@ static gboolean _gmic_arg_is_safe(const char *const arg)
 
 static int _calculate_clut(dt_iop_lut3d_params_t *const p, float **clut)
 {
-  uint16_t level = 0;
-  const char *filepath = p->filepath;
-  if(!_filepath_is_safe(filepath)) return level;
+  const char *const filepath = p->filepath;
+  if(!filepath[0] || !_filepath_is_safe(filepath)) return 0;
 #ifdef HAVE_GMIC
-  // the stored count bounds the read of c_clut
-  if(p->nb_keypoints < 0 || p->nb_keypoints > DT_IOP_LUT3D_MAX_KEYPOINTS) return level;
-  if(p->nb_keypoints && filepath[0])
-  {
-    // compressed in params. no need to read the file
-    level = _calculate_clut_compressed(p, filepath, clut);
-  }
-  else
-  { // read the file
-#endif  // HAVE_GMIC
-    gchar *lutfolder = dt_conf_get_string("plugins/darkroom/lut3d/def_path");
-    if(filepath[0] && lutfolder[0])
-    {
-      char *fullpath = g_build_filename(lutfolder, filepath, NULL);
-      if(g_str_has_suffix (filepath, ".png") || g_str_has_suffix (filepath, ".PNG"))
-      {
-        level = _calculate_clut_haldclut(p, fullpath, clut);
-      }
-      else if(g_str_has_suffix (filepath, ".cube") || g_str_has_suffix (filepath, ".CUBE"))
-      {
-        level = _calculate_clut_cube(fullpath, clut);
-      }
-      else if(g_str_has_suffix (filepath, ".3dl") || g_str_has_suffix (filepath, ".3DL"))
-      {
-        level = _calculate_clut_3dl(fullpath, clut);
-      }
-      g_free(fullpath);
-    }
-    g_free(lutfolder);
-#ifdef HAVE_GMIC
-  }
-#endif // HAVE_GMIC
-  return level;
+  if(p->nb_keypoints < 0 || p->nb_keypoints > DT_IOP_LUT3D_MAX_KEYPOINTS) return 0;
+  if(p->nb_keypoints) return _calculate_clut_compressed(p, clut);
+#endif
+
+  g_autofree char *folder = dt_conf_get_string("plugins/darkroom/lut3d/def_path");
+  if(!folder[0]) return 0;
+  g_autofree char *fullpath = g_build_filename(folder, filepath, NULL);
+  if(g_str_has_suffix(filepath, ".png") || g_str_has_suffix(filepath, ".PNG"))
+    return _calculate_clut_haldclut(p, fullpath, clut);
+  if(g_str_has_suffix(filepath, ".cube") || g_str_has_suffix(filepath, ".CUBE"))
+    return _calculate_clut_cube(fullpath, clut);
+  if(g_str_has_suffix(filepath, ".3dl") || g_str_has_suffix(filepath, ".3DL"))
+    return _calculate_clut_3dl(fullpath, clut);
+  return 0;
 }
 
 #ifdef HAVE_GMIC
@@ -1087,7 +1033,6 @@ static void _get_compressed_clut(dt_iop_module_t *self, gboolean newlutname)
       }
       gboolean lut_found = lut3d_read_gmz(&p->nb_keypoints, (unsigned char *const)p->c_clut, fullpath,
               &nb_lut, (void *)g, p->lutname, newlutname);
-      // to be able to fix evolution issue, keep the gmic version with the compressed lut
       if(lut_found)
       {
         if(!newlutname)
@@ -1146,8 +1091,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   // stored params need not terminate the path and LUT name
   const size_t path_end = sizeof(p->filepath) - 1;
   const size_t name_end = sizeof(p->lutname) - 1;
+  // an embedded table can change without either name changing
   const gboolean changed = strncmp(p->filepath, d->params.filepath, path_end)
-                           || strncmp(p->lutname, d->params.lutname, name_end);
+                           || p->nb_keypoints != d->params.nb_keypoints
+                           || (p->nb_keypoints && memcmp(p->c_clut, d->params.c_clut, sizeof(p->c_clut)));
   memcpy(&d->params, p, sizeof(d->params));
   d->params.filepath[path_end] = '\0';
   d->params.lutname[name_end] = '\0';

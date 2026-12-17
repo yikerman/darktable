@@ -24,12 +24,8 @@
 extern "C"
 {
   // otherwise the name will be mangled and the linker won't be able to see the function ...
-  void lut3d_decompress_clut(const unsigned char *const input_keypoints, const unsigned int nb_input_keypoints,
-                             const unsigned int output_resolution, float *const output_clut_data,
-                             const char *const filename);
-
-  unsigned int lut3d_get_cached_clut(float *const output_clut_data, const unsigned int output_resolution,
-                                     const char *const filename);
+  gboolean lut3d_decompress_clut(const unsigned char *keypoints, unsigned int count,
+                                 unsigned int level, float *cube);
 
   gboolean lut3d_read_gmz(int *const nb_keypoints, unsigned char *const keypoints, const char *const filename,
                           int *const nb_lut, void *widget, const char *const lutname, const gboolean newlutname);
@@ -39,120 +35,35 @@ extern "C"
   void _lut3d_clear_lutname_list(void *g);
 }
 
-void lut3d_decompress_clut(const unsigned char *const input_keypoints, const unsigned int nb_input_keypoints,
-                           const unsigned int output_resolution, float *const output_clut_data,
-                           const char *const filename)
+gboolean lut3d_decompress_clut(const unsigned char *const keypoints, const unsigned int count,
+                               const unsigned int level, float *const cube)
 {
-  gmic_list<float> image_list;
-  gmic_list<char> image_names;
-  gmic g_instance;
-  g_instance.verbosity = -1;
-  char gmic_cmd[512];
-  image_list.assign(1);
-  gmic_image<float> &img = image_list[0];
-  img.assign(1, nb_input_keypoints, 1, 6);
-  // set the keypoint image
-  float *ptr = img;
-  for(size_t i = 0; i < nb_input_keypoints * 6; ++i) *(ptr++) = (float)input_keypoints[i];
+  gmic_list<float> images;
+  gmic_list<char> names;
+  images.assign(1);
+  images[0].assign(1, count, 1, 6);
+  for(size_t i = 0; i < count * 6; i++) images[0][i] = keypoints[i];
 
-  // decompress the keypoints to LUT
-  // -cut 0,255 is added to mask GMIC 2.6.4 compressed clut issue.
-  std::snprintf(gmic_cmd, sizeof(gmic_cmd), "-decompress_clut %u,%u,%u -cut 0,255", output_resolution,
-                output_resolution, output_resolution);
+  gmic instance;
+  instance.verbosity = -1;
+  char command[128];
+  std::snprintf(command, sizeof(command), "-decompress_clut %u,%u,%u -cut 0,255 -div 255 -permute cxyz",
+                level, level, level);
   try
   {
-    g_instance.run(gmic_cmd, image_list, image_names);
+    instance.run(command, images, names);
   }
-  catch(gmic_exception &e) // In case something went wrong.
+  catch(gmic_exception &e)
   {
-    std::printf("[lut3d gmic] error: \"%s\"\n", e.what());
-    image_list.assign(0);
-    return;
+    std::fprintf(stderr, "[lut3d gmic] error: %s\n", e.what());
+    return FALSE;
   }
-  // save in cache if possible - compatible G'MIC
-  try
-  {
-    std::snprintf(gmic_cmd, sizeof(gmic_cmd), "-o \"%s\",uchar", filename);
-    g_instance.run(gmic_cmd, image_list, image_names);
-  }
-  catch(...)
-  {
-    std::fprintf(stderr, "[lut3d gmic] error - saving cache LUT (does the cache folder exist?)\n");
-  }
-  // format for dt
-  try
-  {
-    g_instance.run("-div 255.0 -permute cxyz", image_list, image_names); // scale to [0,1]
-  }
-  catch(gmic_exception &e) // In case something went wrong.
-  {
-    std::printf("[lut3d gmic] error: \"%s\"\n", e.what());
-    image_list.assign(0);
-    return;
-  }
-  const size_t img_size
-      = image_list[0]._width * image_list[0]._height * image_list[0]._depth * image_list[0]._spectrum;
-  std::memcpy(output_clut_data, image_list[0]._data, img_size * sizeof(float));
-  image_list.assign(0);
-}
-
-unsigned int lut3d_get_cached_clut(float *const output_clut_data, const unsigned int output_resolution,
-                                   const char *const filename)
-{
-  gmic_list<float> image_list;
-  gmic_list<char> image_names;
-  char gmic_cmd[512];
-  gmic g_instance;
-  g_instance.verbosity = -1;
-  // get the cache file
-  try
-  {
-    std::snprintf(gmic_cmd, sizeof(gmic_cmd), "-i \"%s\"", filename);
-    g_instance.run(gmic_cmd, image_list, image_names);
-  }
-  catch(...)
-  { // no cached lut
-    image_list.assign(0);
-    return 0;
-  }
-  // expected LUT size ?
-  const unsigned int output_size = 3 * output_resolution * output_resolution * output_resolution;
-  unsigned int output_res = output_resolution;
-  size_t img_size = image_list[0]._width * image_list[0]._height * image_list[0]._depth * image_list[0]._spectrum;
-  if(output_size < img_size) // downsize the cached lut
-  {
-    std::snprintf(gmic_cmd, sizeof(gmic_cmd), "-r %u,%u,%u,3,3", output_resolution, output_resolution,
-                  output_resolution);
-    try
-    {
-      g_instance.run(gmic_cmd, image_list, image_names);
-    }
-    catch(gmic_exception &e) // In case something went wrong.
-    {
-      std::printf("[lut3d gmic] error: \"%s\"\n", e.what());
-      image_list.assign(0);
-      return 0;
-    }
-    img_size = image_list[0]._width * image_list[0]._height * image_list[0]._depth * image_list[0]._spectrum;
-  }
-  else if(output_size > img_size) // reduce the expected lut size
-  {
-    output_res = image_list[0]._width;
-  }
-  // format for dt
-  try
-  {
-    g_instance.run("-div 255.0 -permute cxyz", image_list, image_names); // scale to [0,1]
-  }
-  catch(gmic_exception &e) // In case something went wrong.
-  {
-    std::printf("[lut3d gmic] error: \"%s\"\n", e.what());
-    image_list.assign(0);
-    return 0;
-  }
-  std::memcpy(output_clut_data, image_list[0]._data, img_size * sizeof(float));
-  image_list.assign(0);
-  return output_res;
+  // the Halide input is a cube of interleaved RGB triples
+  if(images._width != 1 || images[0]._width != 3 || images[0]._height != level
+     || images[0]._depth != level || images[0]._spectrum != level)
+    return FALSE;
+  std::memcpy(cube, images[0]._data, 3 * level * level * level * sizeof(float));
+  return TRUE;
 }
 
 gboolean lut3d_read_gmz(int *const nb_keypoints, unsigned char *const keypoints, const char *const filename,
