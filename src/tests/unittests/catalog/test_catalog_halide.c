@@ -225,6 +225,39 @@ static void _fixed_curve(void **state)
   halide_device_free(NULL, &out);
 }
 
+static void _orient_windows(void **state)
+{
+  const dt_iop_roi_t in = { 17, 29, 5, 3, 1.f };
+  float pixels[4 * 5 * 3] DT_ALIGNED_ARRAY;
+  float result[4 * 5 * 3] DT_ALIGNED_ARRAY;
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = i + 1;
+  for(int channels = 1; channels <= 4; channels += 3)
+    for(int flags = 0; flags < 8; flags++)
+    {
+      const int swap = flags & ORIENTATION_SWAP_XY;
+      const int mx = flags & ORIENTATION_FLIP_X, my = flags & ORIENTATION_FLIP_Y;
+      const dt_iop_roi_t out = { 3, 7, swap ? in.height : in.width, swap ? in.width : in.height, 1.f };
+      dt_halide_buffer_t src, dst;
+      dt_halide_bind_channels(&src, &in, pixels, channels);
+      dt_halide_bind_channels(&dst, &out, result, channels);
+      src.buffer.flags = halide_buffer_flag_host_dirty;
+      assert_int_equal(backend->reorient(&src.buffer, swap, mx ? in.width - 1 : 0, my ? in.height - 1 : 0,
+                                         mx ? -1 : 1, my ? -1 : 1, &dst.buffer), 0);
+      assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+      halide_device_free(NULL, &src.buffer);
+      halide_device_free(NULL, &dst.buffer);
+      for(int y = 0; y < in.height; y++)
+        for(int x = 0; x < in.width; x++)
+        {
+          const int u = mx ? in.width - x - 1 : x;
+          const int v = my ? in.height - y - 1 : y;
+          const int idx = swap ? u * out.width + v : v * out.width + u;
+          assert_memory_equal(result + channels * idx, pixels + channels * (y * in.width + x),
+                              channels * sizeof(float));
+        }
+    }
+}
+
 static void _vignette_dither(void **state)
 {
   // a flat image with only dither enabled exposes the seed at each position
@@ -351,6 +384,7 @@ int main(int argc, char *argv[])
   }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
+    cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)

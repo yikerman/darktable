@@ -58,6 +58,7 @@ dt_halide_kernels(rgblevels.cc rgblevels rgblevels_norm rgblevels_trc)
 dt_halide_kernels(rgbcurve.cc rgbcurve rgbcurve_linked rgbcurve_norm rgbcurve_trc)
 dt_halide_kernels(colorchecker.cc colorchecker)
 dt_halide_kernels(colorbalance.cc colorbalance)
+dt_halide_kernels(geometry.cc reorient)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

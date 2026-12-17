@@ -196,15 +196,27 @@ static void default_cleanup(dt_iop_module_t *module)
   module->default_params = NULL;
 }
 
+static void _process_halide_host(dt_dev_pixelpipe_iop_t *piece, const void *input, void *output,
+                                 const dt_iop_roi_t *in, const dt_iop_roi_t *out, const int channels)
+{
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, in, (void *)input, channels);
+  dt_halide_bind_channels(&dst, out, output, channels);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = piece->process_halide(piece, &call) != 0;
+}
+
 void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                                const void *input, void *output,
                                const dt_iop_roi_t *in, const dt_iop_roi_t *out)
 {
-  dt_halide_buffer_t src, dst;
-  dt_halide_bind(&src, in, (void *)input);
-  dt_halide_bind(&dst, out, output);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-  piece->process_failed = piece->process_halide(piece, &call) != 0;
+  _process_halide_host(piece, input, output, in, out, 4);
+}
+
+void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,
+                                const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  _process_halide_host(piece, input, output, in, out, 1);
 }
 
 static void default_process(dt_iop_module_t *self,

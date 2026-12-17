@@ -66,13 +66,20 @@ gboolean dt_halide_on_device(const dt_halide_backend_t *backend)
   return backend->device != NULL;
 }
 
-void dt_halide_bind(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, void *host)
+void dt_halide_bind_channels(dt_halide_buffer_t *image, const dt_iop_roi_t *roi,
+                             void *host, int channels)
 {
   *image = (dt_halide_buffer_t){
     .buffer = { .host = host, .type = { .code = halide_type_float, .bits = 32 },
                 .dimensions = 3, .dim = image->shape },
-    .shape = { { roi->x, roi->width, 4, 0 }, { roi->y, roi->height, 4 * roi->width, 0 }, { 0, 4, 1, 0 } }
+    .shape = { { roi->x, roi->width, channels, 0 }, { roi->y, roi->height, channels * roi->width, 0 },
+               { 0, channels, 1, 0 } }
   };
+}
+
+void dt_halide_bind(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, void *host)
+{
+  dt_halide_bind_channels(image, roi, host, 4);
 }
 
 void dt_halide_free(dt_halide_buffer_t *image)

@@ -2544,31 +2544,6 @@ kernel void md_lens_correction(read_only image2d_t in,
 #undef MAXKNOTS
 
 
-/* kernel for flip, see _axis() in src/iop/flip.c. the input edge is read
-   again where the mirror axis lies past it */
-__kernel void
-flip(read_only image2d_t in,
-     write_only image2d_t out,
-     const int owidth,
-     const int oheight,
-     const int iwidth,
-     const int iheight,
-     const int swap,
-     const int bx,
-     const int sx,
-     const int by,
-     const int sy)
-{
-  const int i = get_global_id(0);
-  const int j = get_global_id(1);
-
-  if(i >= owidth || j >= oheight) return;
-
-  const int x = clamp(bx + sx * (swap ? j : i), 0, iwidth - 1);
-  const int y = clamp(by + sy * (swap ? i : j), 0, iheight - 1);
-  write_imagef(out, (int2)(i, j), Areadpixel(in, x, y));
-}
-
 float
 envelope(const float L)
 {

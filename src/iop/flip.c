@@ -25,7 +25,6 @@
 
 #include "common/debug.h"
 #include "common/image.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -36,7 +35,7 @@
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
-#include "imageio/imageio_common.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(2, dt_iop_flip_params_t)
@@ -47,11 +46,6 @@ typedef struct dt_iop_flip_params_t
 } dt_iop_flip_params_t;
 
 typedef struct dt_iop_flip_params_t dt_iop_flip_data_t;
-
-typedef struct dt_iop_flip_global_data_t
-{
-  int kernel_flip;
-} dt_iop_flip_global_data_t;
 
 const char *name()
 {
@@ -260,35 +254,6 @@ static inline void _mirror(const dt_dev_pixelpipe_iop_t *const piece, float *mx,
   *my = _mirror_axis(piece->buf_in.height, scale) / scale;
 }
 
-// out(i, j) from in through the axes, ch channels per pixel (4 in the pipe, 1 for masks)
-static void _gather(float *const restrict out,
-                    const float *const restrict in,
-                    const int ch,
-                    const dt_iop_roi_t *const roi_in,
-                    const dt_iop_roi_t *const roi_out,
-                    const gboolean swap,
-                    const _flip_axis_t *const ax,
-                    const _flip_axis_t *const ay)
-{
-  const int ow = roi_out->width;
-  const int oh = roi_out->height;
-  const int iw = roi_in->width;
-  const int ih = roi_in->height;
-  DT_OMP_FOR()
-  for(int j = 0; j < oh; j++)
-    for(int i = 0; i < ow; i++)
-    {
-      const int x = CLAMP(ax->b - roi_in->x + ax->s * (swap ? j : i), 0, iw - 1);
-      const int y = CLAMP(ay->b - roi_in->y + ay->s * (swap ? i : j), 0, ih - 1);
-      if(ch == 4)
-        copy_pixel_nontemporal(out + 4 * ((size_t)j * ow + i), in + 4 * ((size_t)y * iw + x));
-      else
-        for(int c = 0; c < ch; c++)
-          out[(size_t)ch * ((size_t)j * ow + i) + c] = in[(size_t)ch * ((size_t)y * iw + x) + c];
-    }
-  if(ch == 4) dt_omploop_sfence(); // nontemporal writes must complete before the output is read
-}
-
 gboolean distort_transform(dt_iop_module_t *self,
                            dt_dev_pixelpipe_iop_t *piece,
                            float *const restrict points,
@@ -371,14 +336,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_flip_data_t *d = piece->data;
-
-  _flip_axis_t ax, ay;
-  _axis(piece, d->orientation, roi_out, TRUE, &ax);
-  _axis(piece, d->orientation, roi_out, FALSE, &ay);
-
-  _gather(out, in, 1, roi_in, roi_out,
-          (d->orientation & ORIENTATION_SWAP_XY) != 0, &ax, &ay);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -415,69 +373,17 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->height = ay.hi - ay.lo + 1;
 }
 
-// 3rd (final) pass: you get this input region (may be different from
-// what was requested above), do your best to fill the output region!
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_flip_data_t *d = piece->data;
-
+  const dt_iop_flip_data_t *const d = piece->data;
+  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
+  const dt_iop_roi_t window = { out[0].min, out[1].min, out[0].extent, out[1].extent,
+                                piece->processed_roi_out.scale };
   _flip_axis_t ax, ay;
-  _axis(piece, d->orientation, roi_out, TRUE, &ax);
-  _axis(piece, d->orientation, roi_out, FALSE, &ay);
-
-  _gather((float *)ovoid, (const float *)ivoid, piece->colors, roi_in, roi_out,
-          (d->orientation & ORIENTATION_SWAP_XY) != 0, &ax, &ay);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_flip_data_t *data = piece->data;
-  const dt_iop_flip_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  _flip_axis_t ax, ay;
-  _axis(piece, data->orientation, roi_out, TRUE, &ax);
-  _axis(piece, data->orientation, roi_out, FALSE, &ay);
-
-  const int swap = (data->orientation & ORIENTATION_SWAP_XY) != 0;
-  const int bx = ax.b - roi_in->x;
-  const int by = ay.b - roi_in->y;
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_flip,
-    roi_out->width, roi_out->height,
-    CLARG(dev_in), CLARG(dev_out),
-    CLARG(roi_out->width), CLARG(roi_out->height), CLARG(width), CLARG(height),
-    CLARG(swap), CLARG(bx), CLARG(ax.s), CLARG(by), CLARG(ay.s));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_flip_global_data_t *gd = malloc(sizeof(dt_iop_flip_global_data_t));
-  self->data = gd;
-  gd->kernel_flip = dt_opencl_create_kernel(program, "flip");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_flip_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_flip);
-  free(self->data);
-  self->data = NULL;
+  _axis(piece, d->orientation, &window, TRUE, &ax);
+  _axis(piece, d->orientation, &window, FALSE, &ay);
+  return call->backend->reorient(call->input, d->orientation & ORIENTATION_SWAP_XY,
+                                  ax.b - in[0].min, ay.b - in[1].min, ax.s, ay.s, call->output);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -488,6 +394,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_flip_params_t *p = (dt_iop_flip_params_t *)p1;
   dt_iop_flip_data_t *d = piece->data;
 
+  piece->region = DT_DEV_REGION_WINDOW;
   const gboolean automatic = p->orientation == ORIENTATION_NULL;
   d->orientation = automatic ? dt_image_orientation(&pipe->image) : p->orientation;
   piece->resolved = &d->orientation;
@@ -495,21 +402,6 @@ void commit_params(dt_iop_module_t *self,
 
   if(d->orientation == ORIENTATION_NONE)
     piece->enabled = FALSE;
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_flip_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void init_presets(dt_iop_module_so_t *self)
