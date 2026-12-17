@@ -19,6 +19,7 @@
 */
 #include "bauhaus/bauhaus.h"
 #include "common/dng_opcode.h"
+#include "common/image_cache.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
@@ -74,13 +75,8 @@ typedef struct dt_iop_rawprepare_data_t
     uint16_t raw_white_point;
   } rawprepare;
 
-  // image contains GainMaps that should be applied
-  gboolean apply_gainmaps;
-  // GainMap for each filter of RGGB Bayer pattern
-  dt_dng_gain_map_t *gainmaps[4];
-  /* DNG OpcodeList3 GainMap for linear DNGs, owned by the image cache. NULL
-     unless the image is already demosaiced, in which case demosaic handles it. */
-  const dt_dng_gain_map_t *gainmap_opcode3;
+  dt_dng_gain_t gain[4];
+  dt_hash_t gain_hash[4];
 } dt_iop_rawprepare_data_t;
 
 const char *name()
@@ -304,20 +300,14 @@ static int _gain_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
                      const int dx, const int dy)
 {
   const dt_iop_rawprepare_data_t *const d = piece->data;
-  const dt_dng_gain_map_t *const g = d->gainmaps[0];
-  const dt_iop_roi_t grid = { .width = g->map_points_h, .height = g->map_points_v };
-  dt_halide_buffer_t maps[4];
+  const dt_dng_gain_map_t *const g = d->gain[0].map;
+  halide_buffer_t *maps[4];
   for(int i = 0; i < 4; i++)
-  {
-    dt_halide_bind_channels(&maps[i], &grid, d->gainmaps[i]->map_gain, 1);
-    maps[i].buffer.flags = halide_buffer_flag_host_dirty;
-  }
-  const int err = call->backend->rawprepare_gain(
-    call->input, &maps[0].buffer, &maps[1].buffer, &maps[2].buffer, &maps[3].buffer,
+    maps[i] = &d->gain[g->row_pitch == 1 ? 0 : i].samples->buffer;
+  return call->backend->rawprepare_gain(
+    call->input, maps[0], maps[1], maps[2], maps[3],
     dx, dy, d->left, d->top, piece->buf_in.width, piece->buf_in.height, g->map_origin_h, g->map_origin_v,
     1.0 / g->map_spacing_h, 1.0 / g->map_spacing_v, call->output);
-  for(int i = 0; i < 4; i++) halide_device_free(NULL, &maps[i].buffer);
-  return err;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -330,8 +320,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const int dx = _compute_proper_crop(piece, &roi, d->left);
   const int dy = _compute_proper_crop(piece, &roi, d->top);
   const gboolean mosaic = piece->dsc_in.filters && piece->dsc_in.channels == 1;
-  const gboolean flat_field = mosaic && d->apply_gainmaps;
-  const gboolean correct = flat_field || d->gainmap_opcode3;
+  const dt_dng_gain_map_t *const map = d->gain[0].map;
+  const gboolean correct = map && (mosaic ? map->planes == 1 : map->planes == 3);
   dt_halide_buffer_t *const scratch = correct ? dt_halide_alloc_channels(backend, &roi, dim[2].extent) : NULL;
   if(correct && !scratch) return halide_error_code_out_of_memory;
 
@@ -345,10 +335,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(!err && correct)
   {
     const dt_halide_call_t gain = { backend, &scratch->buffer, call->output };
-    err = flat_field ? _gain_map(piece, &gain, dx, dy)
-                     : dt_dng_gain_map_apply_halide(d->gainmap_opcode3, &piece->pipe->image, &gain,
-                                                     (roi.x + dx) / roi.scale, (roi.y + dy) / roi.scale,
-                                                     1.f / roi.scale);
+    err = mosaic ? _gain_map(piece, &gain, dx, dy)
+                 : dt_dng_gain_map_apply_halide(&d->gain[0], &piece->pipe->image, &gain,
+                                                 (roi.x + dx) / roi.scale, (roi.y + dy) / roi.scale,
+                                                 1.f / roi.scale);
   }
   dt_halide_free(scratch);
   if(!err && piece == piece->pipe->detail_source)
@@ -395,10 +385,9 @@ static gboolean _gain_map_covers_image(const dt_dng_gain_map_t *g,
     && g->right == image->width;
 }
 
-static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **gainmaps_out)
+static gboolean _check_gain_maps(const dt_image_t *image, GList *maps, dt_dng_gain_map_t **gainmaps)
 {
-  dt_dng_gain_map_t *gainmaps[4] = {0};
-  const guint n_maps = g_list_length(image->dng_gain_maps);
+  const guint n_maps = g_list_length(maps);
 
   if(n_maps == 0)
     return FALSE;
@@ -406,7 +395,7 @@ static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **ga
   if(n_maps == 1)
   {
     // one map for every photosite is used for all four Bayer filters
-    dt_dng_gain_map_t *g = g_list_nth_data(image->dng_gain_maps, 0);
+    dt_dng_gain_map_t *g = g_list_nth_data(maps, 0);
     if(!_gain_map_covers_image(g, image, 1))
     {
       dt_print(DT_DEBUG_IMAGEIO, "[rawprepare] unsupported layout of the DNG GainMap, not applied");
@@ -418,7 +407,7 @@ static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **ga
   {
     for(int i = 0; i < 4; i++)
     {
-      dt_dng_gain_map_t *g = g_list_nth_data(image->dng_gain_maps, i);
+      dt_dng_gain_map_t *g = g_list_nth_data(maps, i);
       if(!_gain_map_covers_image(g, image, 2))
       {
         dt_print(DT_DEBUG_IMAGEIO, "[rawprepare] unsupported layout of the DNG GainMaps, not applied");
@@ -457,10 +446,25 @@ static gboolean _check_gain_maps(const dt_image_t *image, dt_dng_gain_map_t **ga
     }
   }
 
-  if(gainmaps_out)
-    memcpy(gainmaps_out, gainmaps, sizeof(gainmaps));
-
   return TRUE;
+}
+
+static gboolean _mosaic_gains(const dt_image_t *image, dt_dng_gain_t *gain)
+{
+  const dt_image_t *const cached = image ? dt_image_cache_get(image->id, 'r') : NULL;
+  dt_dng_gain_map_t *maps[4] = { 0 };
+  const gboolean valid = cached && _check_gain_maps(image, cached->dng_gain_maps, maps);
+  if(gain)
+    for(int i = 0; i < 4; i++)
+      dt_dng_bind_gain(&gain[i], valid && (!i || maps[i] != maps[0]) ? maps[i] : NULL);
+  dt_image_cache_read_release(cached);
+  return valid;
+}
+
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_rawprepare_data_t *const d = piece->data;
+  for(int i = 0; i < 4; i++) dt_halide_release_device(d->gain[i].samples);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -505,11 +509,6 @@ void commit_params(dt_iop_module_t *self,
   d->rawprepare.raw_black_level = (uint16_t)(black / 4);
   d->rawprepare.raw_white_point = raw_white_point;
 
-  if(p->flat_field == FLAT_FIELD_EMBEDDED)
-    d->apply_gainmaps = _check_gain_maps(&pipe->image, d->gainmaps);
-  else
-    d->apply_gainmaps = FALSE;
-
   if(self->dev->gui_attached && g && !white_invalid)
   {
     dt_iop_gui_enter_critical_section(self);
@@ -520,20 +519,21 @@ void commit_params(dt_iop_module_t *self,
       dt_iop_clear_module_trouble_message(self);
   }
 
-  /* OpcodeList3 is defined for demosaiced data, so for a CFA raw it belongs in
-     demosaic and not here. A linear DNG never reaches a demosaicer, and this is
-     the first module that sees it as three colour planes, so it is corrected
-     here instead. Following the OpcodeList2 maps, it is offered under the same
-     "flat field" control. */
-  d->gainmap_opcode3 = (p->flat_field == FLAT_FIELD_EMBEDDED
-                        && !pipe->image.buf_dsc.filters
-                        && piece->colors == 4)
-    ? dt_dng_gain_map_opcode3(&piece->pipe->image)
-    : NULL;
-
   if(!(dt_image_is_rawprepare_supported(&piece->pipe->image))
      || _image_is_normalized(&piece->pipe->image))
     piece->enabled = FALSE;
+
+  // linear DNGs never reach demosaic, so apply OpcodeList3 here
+  const gboolean embedded = piece->enabled && p->flat_field == FLAT_FIELD_EMBEDDED;
+  if(embedded && !pipe->image.buf_dsc.filters && piece->colors == 4)
+  {
+    dt_dng_bind_gain_opcode3(&d->gain[0], &pipe->image);
+    for(int i = 1; i < 4; i++) dt_dng_bind_gain(&d->gain[i], NULL);
+  }
+  else
+    _mosaic_gains(embedded ? &pipe->image : NULL, d->gain);
+  for(int i = 0; i < 4; i++)
+    d->gain_hash[i] = d->gain[i].map ? d->gain[i].map->hash : 0;
 
   if(white_invalid && piece->enabled)
   {
@@ -554,12 +554,18 @@ void commit_params(dt_iop_module_t *self,
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_rawprepare_data_t));
+  dt_iop_rawprepare_data_t *const d = calloc(1, sizeof(*d));
+  piece->data = d;
+  piece->resolved = d->gain_hash;
+  piece->resolved_size = sizeof(d->gain_hash);
+  piece->release_device = _release_device;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_iop_rawprepare_data_t *const d = piece->data;
+  for(int i = 0; i < 4; i++) dt_dng_bind_gain(&d->gain[i], NULL);
+  free(d);
   piece->data = NULL;
 }
 
@@ -569,7 +575,7 @@ void reload_defaults(dt_iop_module_t *self)
   const dt_image_t *const image = &(self->dev->image_storage);
 
   // if there are embedded GainMaps, they should be applied by default to avoid uneven color cast
-  const gboolean has_gainmaps = _check_gain_maps(image, NULL);
+  const gboolean has_gainmaps = _mosaic_gains(image, NULL);
 
   *d = (dt_iop_rawprepare_params_t){.left = image->crop_x,
                                     .top = image->crop_y,
@@ -625,7 +631,7 @@ void gui_update(dt_iop_module_t *self)
 
   gtk_widget_set_visible(g->black_level_separate[3], !(is_monochrome || is_sraw));
 
-  gtk_widget_set_visible(g->flat_field, _check_gain_maps(&self->dev->image_storage, NULL));
+  gtk_widget_set_visible(g->flat_field, _mosaic_gains(&self->dev->image_storage, NULL));
   dt_bauhaus_combobox_set(g->flat_field, p->flat_field);
 }
 

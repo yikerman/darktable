@@ -23,6 +23,7 @@
 
 #include "catalog_fixture.h"
 #include "common/color_picker.h"
+#include "common/dng_opcode.h"
 #include "common/histogram.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
@@ -479,6 +480,70 @@ static void _raw_sites(void **state)
   halide_device_free(NULL, &result.buffer);
   dt_halide_free(normalized);
   dt_halide_free(src);
+}
+
+static void _gain_map_views(void **state)
+{
+  // one 2x2 plane with unit spacing and a constant gain of two, in DNG byte order
+  uint32_t opcode[] = {
+    1, 9, 0, 0, 92, 0, 0, 4, 4, 0, 3, 1, 1, 2, 2,
+    0x3ff00000, 0, 0x3ff00000, 0, 0, 0, 0, 0, 1,
+    0x40000000, 0x40000000, 0x40000000, 0x40000000
+  };
+  for(size_t i = 0; i < G_N_ELEMENTS(opcode); i++) opcode[i] = GUINT32_TO_BE(opcode[i]);
+  dt_image_t image = { .width = 4, .height = 4, .p_width = 4, .p_height = 4 };
+  dt_dng_opcode_process_opcode_list_3((uint8_t *)opcode, sizeof(opcode), &image);
+  assert_non_null(image.dng_gain_maps_opcode3);
+
+  dt_dng_gain_t full = { 0 }, preview = { 0 };
+  dt_dng_bind_gain(&full, image.dng_gain_maps_opcode3->data);
+  dt_dng_bind_gain(&preview, image.dng_gain_maps_opcode3->data);
+  dt_halide_buffer_t *const samples = full.samples;
+  dt_dng_bind_gain(&full, image.dng_gain_maps_opcode3->data);
+  assert_ptr_equal(samples, full.samples);
+  assert_ptr_equal(full.map, preview.map);
+  assert_ptr_not_equal(full.samples, preview.samples);
+
+  // a replacement with the same dimensions cannot change the retained input
+  for(size_t i = G_N_ELEMENTS(opcode) - 4; i < G_N_ELEMENTS(opcode); i++)
+    opcode[i] = GUINT32_TO_BE(0x40400000);
+  dt_dng_opcode_process_opcode_list_3((uint8_t *)opcode, sizeof(opcode), &image);
+  dt_dng_bind_gain(&preview, image.dng_gain_maps_opcode3->data);
+  dt_dng_clear_gain_maps(&image);
+  assert_int_not_equal(full.map->hash, preview.map->hash);
+
+  const dt_iop_roi_t roi = { 1, 2, 1, 1, 1.f };
+  float pixel[] = { .25f, .5f, 1.f, .75f }, out[4];
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &roi, pixel);
+  dt_halide_bind(&dst, &roi, out);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+  dt_dng_gain_t *const views[] = { &full, &full, &preview, &full };
+  uint64_t device = 0;
+  for(size_t i = 0; i < G_N_ELEMENTS(views); i++)
+  {
+    assert_int_equal(dt_dng_gain_map_apply_halide(views[i], &image, &call, 1.f, 2.f, 1.f), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    for_three_channels(c) assert_float_equal(out[c], pixel[c] * (views[i] == &preview ? 3.f : 2.f), 0.f);
+    assert_float_equal(out[3], pixel[3], 0.f);
+    if(dt_halide_on_device(backend))
+    {
+      halide_buffer_t *const buffer = &views[i]->samples->buffer;
+      assert_true(buffer->device);
+      if(!i) device = buffer->device;
+      if(i == 1)
+      {
+        assert_int_equal(buffer->device, device);
+        dt_halide_release_device(full.samples);
+        assert_true(buffer->flags & halide_buffer_flag_host_dirty);
+      }
+    }
+  }
+  dt_dng_bind_gain(&full, NULL);
+  dt_dng_bind_gain(&preview, NULL);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
 }
 
 static void _picker(void **state)
@@ -1299,6 +1364,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_correction),
     cmocka_unit_test(_raw_sites),
+    cmocka_unit_test(_gain_map_views),
     cmocka_unit_test(_scene_hue),
     cmocka_unit_test(_raw_markers),
     cmocka_unit_test(_picker),

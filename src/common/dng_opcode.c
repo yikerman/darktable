@@ -21,6 +21,7 @@
 
 #include "debug.h"
 #include "dng_opcode.h"
+#include "common/image_cache.h"
 #include "common/math.h"
 #include "develop/imageop.h"
 #include "halide/kernels.h"
@@ -83,6 +84,18 @@ static uint32_t _get_long(uint8_t *ptr)
   uint32_t in;
   memcpy(&in, ptr, sizeof(in));
   return GUINT32_FROM_BE(in);
+}
+
+static void _gain_unref(gpointer data)
+{
+  dt_dng_gain_map_t *const map = data;
+  if(g_atomic_int_dec_and_test(&map->refs)) g_free(map);
+}
+
+void dt_dng_clear_gain_maps(dt_image_t *img)
+{
+  g_list_free_full(g_steal_pointer(&img->dng_gain_maps), _gain_unref);
+  g_list_free_full(g_steal_pointer(&img->dng_gain_maps_opcode3), _gain_unref);
 }
 
 /* Shared by OpcodeList2 and OpcodeList3. Returns FALSE on a malformed map, in
@@ -150,6 +163,8 @@ static gboolean _parse_and_append_gain_map(uint8_t *param,
   for(uint32_t i = 0; i < gain_count; i++)
     gm->map_gain[i] = _get_float(&param[GAIN_MAP_HEADER_SIZE + DNG_FLOAT_SIZE * i]);
 
+  gm->refs = 1;
+  gm->hash = dt_hash(DT_INITHASH, param, param_size);
   *dng_gain_maps = g_list_append(*dng_gain_maps, gm);
   dt_print(DT_DEBUG_IMAGEIO,
     "[dng_opcode] %s GainMap parsed: top=%u left=%u bottom=%u right=%u "
@@ -163,7 +178,7 @@ static gboolean _parse_and_append_gain_map(uint8_t *param,
 
 void dt_dng_opcode_process_opcode_list_2(uint8_t *buf, uint32_t buf_size, dt_image_t *img)
 {
-  g_list_free_full(img->dng_gain_maps, g_free);
+  g_list_free_full(img->dng_gain_maps, _gain_unref);
   img->dng_gain_maps = NULL;
 
   if(buf_size < OPCODE_LIST_HEADER_SIZE)
@@ -211,7 +226,7 @@ void dt_dng_opcode_process_opcode_list_2(uint8_t *buf, uint32_t buf_size, dt_ima
 
 void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t buf_size, dt_image_t *img)
 {
-  g_list_free_full(img->dng_gain_maps_opcode3, g_free);
+  g_list_free_full(img->dng_gain_maps_opcode3, _gain_unref);
   img->dng_gain_maps_opcode3 = NULL;
 
   dt_image_correction_data_t *cd = &img->exif_correction_data;
@@ -330,20 +345,18 @@ void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t buf_size, dt_ima
    Both see the data as three colour planes, which is the stage OpcodeList3 is
    defined for, so neither needs any CFA logic. */
 
-const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img)
+static dt_dng_gain_map_t *_gain_map_opcode3(const dt_image_t *img, GList *maps)
 {
-  if(g_list_length(img->dng_gain_maps_opcode3) != 1)
+  if(!maps) return NULL;
+  if(maps->next)
   {
-    // an empty list is the normal case and not worth reporting
-    if(img->dng_gain_maps_opcode3)
-      dt_print(DT_DEBUG_IMAGEIO,
-        "[dng_opcode] GainMap rejected: found %u maps, need exactly 1",
-        g_list_length(img->dng_gain_maps_opcode3));
+    dt_print(DT_DEBUG_IMAGEIO,
+      "[dng_opcode] GainMap rejected: found %u maps, need exactly 1",
+      g_list_length(maps));
     return NULL;
   }
 
-  const dt_dng_gain_map_t *g =
-    (const dt_dng_gain_map_t *)g_list_nth_data(img->dng_gain_maps_opcode3, 0);
+  dt_dng_gain_map_t *const g = maps->data;
 
   /* DNG 1.7.1 p.115 leaves MapPlanes free and says "If Planes > MapPlanes, the
      last gain map plane is used for any remaining planes being modified", so a
@@ -409,22 +422,36 @@ const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img)
   return g;
 }
 
-int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,
+void dt_dng_bind_gain(dt_dng_gain_t *input, dt_dng_gain_map_t *map)
+{
+  if(input->map == map) return;
+  g_clear_pointer(&input->samples, dt_halide_free);
+  g_clear_pointer(&input->map, _gain_unref);
+  if(!map) return;
+
+  g_atomic_int_inc(&map->refs);
+  input->map = map;
+  const dt_iop_roi_t grid = { .width = map->map_points_h, .height = map->map_points_v };
+  const dt_iop_buffer_dsc_t format = { .channels = map->map_planes, .datatype = TYPE_FLOAT };
+  input->samples = dt_halide_wrap(&grid, map->map_gain, &format);
+}
+
+void dt_dng_bind_gain_opcode3(dt_dng_gain_t *input, const dt_image_t *img)
+{
+  const dt_image_t *const cached = img ? dt_image_cache_get(img->id, 'r') : NULL;
+  dt_dng_bind_gain(input, cached ? _gain_map_opcode3(img, cached->dng_gain_maps_opcode3) : NULL);
+  dt_image_cache_read_release(cached);
+}
+
+int dt_dng_gain_map_apply_halide(const dt_dng_gain_t *gain,
                                   const dt_image_t *img,
                                   const dt_halide_call_t *call,
                                   const float x0,
                                   const float y0,
                                   const float step)
 {
-  const dt_iop_roi_t grid = { .width = gm->map_points_h, .height = gm->map_points_v };
-  dt_halide_buffer_t map;
-  dt_halide_bind_channels(&map, &grid, (float *)gm->map_gain, gm->map_planes);
-  map.buffer.flags = halide_buffer_flag_host_dirty;
-  const int err = call->backend->dng_gain_map(call->input, &map.buffer, x0, y0, step,
-                                             img->width, img->height,
-                                             gm->map_origin_h, gm->map_origin_v,
-                                             1.0 / gm->map_spacing_h, 1.0 / gm->map_spacing_v,
-                                             call->output);
-  halide_device_free(NULL, &map.buffer);
-  return err;
+  const dt_dng_gain_map_t *const gm = gain->map;
+  return call->backend->dng_gain_map(call->input, &gain->samples->buffer, x0, y0, step,
+                                     img->width, img->height, gm->map_origin_h, gm->map_origin_v,
+                                     1.0 / gm->map_spacing_h, 1.0 / gm->map_spacing_v, call->output);
 }

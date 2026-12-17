@@ -21,6 +21,7 @@
 #include "common/interpolation.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/dng_opcode.h"
 #include "common/exif.h"
 #include "common/file_location.h"
 #include "common/grealpath.h"
@@ -982,6 +983,9 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         dt_image_t DT_ALIGNED_ARRAY buffered_image;
         const dt_image_t *cimg = dt_image_cache_get(imgid, 'r');
         buffered_image = *cimg;
+        // raw loaders read fresh opcodes, including when a map has disappeared
+        buffered_image.dng_gain_maps = NULL;
+        buffered_image.dng_gain_maps_opcode3 = NULL;
         buffered_image.profile_hsm_data = NULL;
         buffered_image.profile_hsm_data_size = buffered_image.profile_hsm_hue_div = buffered_image.profile_hsm_sat_div = buffered_image.profile_hsm_val_div = buffered_image.profile_hsm_encoding = 0;
         // dt_image_t *img = dt_image_cache_write_get(cimg);
@@ -1022,6 +1026,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
             buffered_image.profile_hsm_val_div = img->profile_hsm_val_div;
             buffered_image.profile_hsm_encoding = img->profile_hsm_encoding;
           }
+          dt_dng_clear_gain_maps(img);
           *img = buffered_image;
           img->load_status = DT_IMAGEIO_OK;
           // dt_print(DT_DEBUG_ALWAYS, "[mipmap read get] initializing full buffer img %u with %u %u -> %d %d (%p)",
@@ -1031,6 +1036,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         }
         else
         {
+          dt_dng_clear_gain_maps(&buffered_image);
           g_free(buffered_image.profile_hsm_data);
           dt_print(DT_DEBUG_PIPE, "[mipmap read get] error loading ID=%d", imgid);
           //
