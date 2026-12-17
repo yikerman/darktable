@@ -313,6 +313,30 @@ static void _lut3d(void **state)
   halide_device_free(NULL, &dst.buffer);
 }
 
+static void _scene_hue(void **state)
+{
+  // D65 XYZ on opposite sides of the hue wrap, hz = 0.0000153 and 0.999974
+  float pixels[] = { .4221632481f, .347114861f, .4014578462f, 1.f,
+                     .4763135612f, .4310897589f, .4862884581f, 1.f };
+  const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
+  const dt_iop_roi_t roi = { 0, 0, 2, 1, 1.f };
+  float mask[] = { 1.f, 1.f }, result[8];
+  dt_halide_buffer_t src, plane, dst;
+  dt_halide_bind(&src, &roi, pixels);
+  dt_halide_bind_channels(&plane, &roi, mask, 1);
+  dt_halide_bind(&dst, &roi, result);
+  src.buffer.flags = plane.buffer.flags = halide_buffer_flag_host_dirty;
+  assert_int_equal(backend->blend_channel_rgb(&src.buffer, &src.buffer, &plane.buffer,
+                                             DEVELOP_BLENDIF_hz_in, TRUE, 1.f, 0.f, 0.f, 1.f, 0.f,
+                                             DT_HALIDE_MATRIX(identity), TRUE, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_float_equal(result[0], 0.f, 1e-3f);
+  assert_float_equal(result[4], 1.f, 1e-3f);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &plane.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
 static void _raw_markers(void **state)
 {
   const dt_iop_roi_t raw = { 0, 0, 2, 2, 1.f }, view = { 7, 9, 5, 1, .5f };
@@ -997,6 +1021,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_correction),
     cmocka_unit_test(_raw_sites),
+    cmocka_unit_test(_scene_hue),
     cmocka_unit_test(_raw_markers),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_histogram),

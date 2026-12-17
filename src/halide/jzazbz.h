@@ -28,17 +28,44 @@ inline RGB xyz_to_jzazbz(const RGB &xyz)
   constexpr float matrix[] = { .41478972f, -.2015100f, -.0166008f,
                                .57999900f, 1.1206490f, .2648000f,
                                .01464800f, .0531008f, .6684799f };
-  RGB lms = transform(matrix, { jz_b * xyz[0] - (jz_b - 1.f) * xyz[2],
-                                 jz_g * xyz[1] - (jz_g - 1.f) * xyz[0], xyz[2] });
-  for(auto &cone : lms)
+  const RGB adjusted = { jz_b * xyz[0] - (jz_b - 1.f) * xyz[2],
+                         jz_g * xyz[1] - (jz_g - 1.f) * xyz[0], xyz[2] };
+  const RGB lms = transform(matrix, adjusted);
+  RGB t, pq;
+  for(int i = 0; i < 3; i++)
   {
-    const Expr t = pow(max(cone * 1e-4f, 0.f), jz_n);
-    cone = pow((jz_c1 + jz_c2 * t) / (1.f + jz_c3 * t), jz_p);
+    t[i] = pow(max(lms[i] * 1e-4f, 0.f), jz_n);
+    // evaluating log(P/Q) as 2 atanh((P-Q)/(P+Q)) avoids rounding P/Q
+    // near one before raising it to jz_p. The argument stays within +/-0.09
+    const Expr v = ((jz_c1 - 1.f) + (jz_c2 - jz_c3) * t[i]) / ((jz_c1 + 1.f) + (jz_c2 + jz_c3) * t[i]);
+    const Expr w = v * v;
+    pq[i] = exp((2.f * jz_p) * v * (1.f + w * (1.f / 3.f + w * (1.f / 5.f + w / 7.f))));
   }
-  const Expr iz = .5f * (lms[0] + lms[1]);
+
+  // preserve hue near neutral by propagating the relative cone difference
+  // r = (x-y)/(x+y) through each power as tanh(a atanh(r))
+  const auto power_difference = [](Expr r, float a) {
+    const float b = a * a;
+    const Expr r2 = r * r;
+    return a * r * (1.f + ((1.f - b) / 3.f) * r2 * (1.f + ((3.f - 2.f * b) / 5.f) * r2));
+  };
+  const auto diff = [&](int i) {
+    const Expr delta = (matrix[i] - matrix[1]) * adjusted[0] + (matrix[3+i] - matrix[4]) * adjusted[1]
+                     + (matrix[6+i] - matrix[7]) * adjusted[2];
+    const Expr cones = lms[i] + lms[1];
+    // use the series only where both |r| and |a r| are below 1/16
+    const Expr close = abs(delta) < cones / 16.f;
+    const Expr rel = power_difference(select(close, delta / cones, 0.f), jz_n);
+    const Expr sum = t[i] + t[1];
+    const Expr d = (jz_c2 - jz_c1 * jz_c3) * sum * rel
+                 / (2.f * jz_c1 + (jz_c2 + jz_c1 * jz_c3) * sum + (2.f * jz_c2 * jz_c3) * t[i] * t[1]);
+    return select(close && abs(jz_p * d) < 1.f / 16.f,
+                  power_difference(d, jz_p) * (pq[i] + pq[1]), pq[i] - pq[1]);
+  };
+  const Expr dl = diff(0), ds = diff(2);
+  const Expr iz = .5f * (pq[0] + pq[1]);
   return { max((1.f + jz_d) * iz / (1.f + jz_d * iz) - jz_d0, 0.f),
-           3.524f * (lms[0] - lms[1]) + .542708f * (lms[2] - lms[1]),
-           .199076f * (lms[0] - lms[2]) + 1.096799f * (lms[1] - lms[2]) };
+           3.524f * dl + .542708f * ds, .199076f * dl - 1.295875f * ds };
 }
 
 inline RGB xyz_to_jzczhz(const RGB &xyz)
