@@ -79,7 +79,7 @@ dt_halide_kernels(globaltonemap.cc globaltonemap globaltonemap_detail drago drag
 dt_halide_kernels(colorout.cc colorout_linear colorout_shaper colorout_hdr)
 dt_halide_kernels(diffuse.cc diffuse_inpaint diffuse_decompose diffuse_pde)
 dt_halide_kernels(retouch.cc retouch_layer retouch_wavelet retouch_combine retouch_rotate
-                  retouch_mix retouch_gaussian retouch_bilateral retouch_heal
+                  retouch_mix retouch_gaussian retouch_heal
                   retouch_stamp retouch_measure retouch_levels)
 dt_halide_kernels(detail.cc scharr detail_mask)
 dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrgb_legacy_trc filmicrgb_mask filmicrgb_clipping filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet)
@@ -121,6 +121,8 @@ dt_halide_kernels(cacorrectrgb.cc cacorrectrgb cacorrectrgb_refined)
 dt_halide_kernels(contrastntexture.cc contrastntexture_luminance contrastntexture_level contrastntexture)
 dt_halide_kernels(atrous.cc atrous)
 dt_halide_kernels(colorreconstruction.cc colorreconstruct)
+dt_halide_kernels(bilateral_grid.cc bilateral_grid)
+dt_halide_kernels(bilat.cc bilat_start bilat_reduce bilat_expand bilat_finish)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

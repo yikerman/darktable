@@ -2735,7 +2735,7 @@ static int _blur(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   int err = _convert(profile, backend, layer, patch, TRUE, FALSE);
   // the fixed sRGB matrix fallback clears alpha, the working-profile transform preserves it
   if(!err)
-    err = backend->retouch_bilateral(patch, grid.size_x, grid.size_y, grid.size_z,
+    err = backend->bilateral_grid(patch, grid.size_x, grid.size_y, grid.size_z,
                                      grid.sigma_s, grid.sigma_s_inv, grid.sigma_r_inv,
                                      .04f * grid.sigma_r, !profile, scratch);
   if(!err) err = _convert(profile, backend, scratch, patch, FALSE, FALSE);

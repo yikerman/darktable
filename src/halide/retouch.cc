@@ -5,7 +5,6 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "bilateral.h"
 #include "gaussian.h"
 #include "pointwise.h"
 #include "wavelet.h"
@@ -129,26 +128,6 @@ public:
     // the stamp defines the endpoints of both recurrences
     const Func blurred = filter.blur(get_target(), output, src, 4);
     output(x, y, c) = blurred(x, y, c);
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
-  }
-};
-
-class Bilateral : public Generator<Bilateral>
-{
-public:
-  Input<Buffer<float, 3>> input{ "input" };
-  dt::Bilateral grid;
-  Input<int> clear_alpha{ "clear_alpha" };
-  Output<Buffer<float, 3>> output{ "output" };
-
-  void generate()
-  {
-    Var x, y, c;
-    Func guide;
-    guide(x, y) = input(x, y, 0);
-    const Expr detail = grid.detail(get_target(), input, guide, x, y);
-    output(x, y, c) = select(c == 0, max(guide(x, y) + detail, 0.f),
-                             c == 3 && clear_alpha != 0, 0.f, input(x, y, c));
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
@@ -309,7 +288,6 @@ HALIDE_REGISTER_GENERATOR(Combine, dt_retouch_combine)
 HALIDE_REGISTER_GENERATOR(Rotate, dt_retouch_rotate)
 HALIDE_REGISTER_GENERATOR(Mix, dt_retouch_mix)
 HALIDE_REGISTER_GENERATOR(Gaussian, dt_retouch_gaussian)
-HALIDE_REGISTER_GENERATOR(Bilateral, dt_retouch_bilateral)
 HALIDE_REGISTER_GENERATOR(Heal, dt_retouch_heal)
 HALIDE_REGISTER_GENERATOR(Stamp, dt_retouch_stamp)
 HALIDE_REGISTER_GENERATOR(Measure, dt_retouch_measure)

@@ -69,8 +69,6 @@ FILE(GLOB SOURCE_FILES
   "common/iop_order.c"
   "common/iop_profile.c"
   "common/l10n.c"
-  "common/locallaplacian.c"
-  "common/locallaplaciancl.c"
   "common/map_locations.c"
   "common/matrices.c"
   "common/metadata.c"
