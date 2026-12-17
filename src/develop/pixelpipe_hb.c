@@ -496,7 +496,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
   {
     dt_dev_pixelpipe_iop_t *piece = nodes->data;
     // printf("cleanup module `%s'\n", piece->module->name());
-    g_slist_free_full(piece->tables, (GDestroyNotify)dt_halide_free);
+    dt_halide_clear_tables(&piece->tables);
     g_clear_pointer(&piece->arguments.values, g_ptr_array_unref);
     piece->module->cleanup_pipe(piece->module, pipe, piece);
     free(piece->blendop_data);

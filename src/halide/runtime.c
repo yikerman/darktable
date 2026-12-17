@@ -119,6 +119,23 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length)
   return table;
 }
 
+dt_halide_buffer_t *dt_halide_bind_table(GSList **bindings, const float *values, int length)
+{
+  for(const GSList *l = *bindings; l; l = l->next)
+  {
+    dt_halide_buffer_t *const table = l->data;
+    if(table->buffer.host == (const uint8_t *)values && table->shape[0].extent == length) return table;
+  }
+  dt_halide_buffer_t *const table = dt_halide_table(values, length);
+  *bindings = g_slist_prepend(*bindings, table);
+  return table;
+}
+
+void dt_halide_clear_tables(GSList **bindings)
+{
+  g_slist_free_full(g_steal_pointer(bindings), (GDestroyNotify)dt_halide_free);
+}
+
 dt_halide_buffer_t *dt_halide_coefficients(const dt_halide_call_t *call, const float *values, int length)
 {
   dt_halide_arguments_t *const args = call->arguments;

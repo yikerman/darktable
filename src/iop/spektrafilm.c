@@ -540,6 +540,7 @@ typedef struct dt_iop_spektrafilm_data_t
   /* engine cache */
   sf_sim_t *sim;
   sf_sim_tables_t tables;
+  GSList *bindings;
   uint64_t sim_key;  /* hash of everything the sim build depends on */
   /* the build for sim_key got as far as a loaded pack. With sim NULL it then
      failed on a profile or in the engine, which the same key will fail on
@@ -1311,6 +1312,12 @@ static gboolean _resolve_stock(GList *entries,
 
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
 
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_spektrafilm_data_t *const d = piece->data;
+  dt_halide_clear_tables(&d->bindings);
+}
+
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
@@ -1321,11 +1328,13 @@ void init_pipe(dt_iop_module_t *self,
   piece->data = d;
   if(!d) return;
   piece->resolve = _resolve;
+  piece->release_device = _release_device;
   piece->resolved = &d->sim_key;
 }
 
 static void _clear_sim(dt_iop_spektrafilm_data_t *d)
 {
+  dt_halide_clear_tables(&d->bindings);
   g_clear_pointer(&d->sim, sf_sim_free);
   d->sim_tried = FALSE;
   d->status = (dt_iop_spektrafilm_status_t){ 0 };
@@ -1712,7 +1721,8 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
     }
     else if(d->sim && !sf_sim_export(d->sim, &d->tables))
     {
-      g_clear_pointer(&d->sim, sf_sim_free);
+      dt_halide_clear_tables(&d->bindings);
+  g_clear_pointer(&d->sim, sf_sim_free);
       g_strlcpy(d->status.error, _("out of memory"), sizeof(d->status.error));
     }
     else if(d->sim)
@@ -1777,6 +1787,8 @@ typedef struct sf_render_t
   const dt_halide_backend_t *backend;
   const dt_iop_spektrafilm_params_t *p;
   const sf_sim_tables_t *tables;
+  GSList **bindings;
+  const dt_halide_call_t *call;
   dt_iop_roi_t roi;
   float pixel_um, preview_scale;
   uint32_t salt;
@@ -1793,7 +1805,7 @@ static void _advance(sf_render_t *r)
   r->next = tmp;
 }
 
-static int _convolve(const dt_halide_backend_t *backend, halide_buffer_t *input,
+static int _convolve(const sf_render_t *r, halide_buffer_t *input,
                      halide_buffer_t *transpose, halide_buffer_t *output,
                      const float sigma[3])
 {
@@ -1812,9 +1824,9 @@ static int _convolve(const dt_halide_backend_t *backend, halide_buffer_t *input,
   for(int c = 0; c < 3; ++c)
     for(int i = -radius[c]; i <= radius[c]; ++i)
       weights[3 * (width + i) + c] = kernel[c][radius[c] + i];
-  dt_halide_buffer_t *const taps = dt_halide_table(weights, 3 * (2 * width + 1));
-  int err = backend->spektra_convolve(input, &taps->buffer, transpose);
-  if(!err) err = backend->spektra_convolve(transpose, &taps->buffer, output);
+  dt_halide_buffer_t *const taps = dt_halide_coefficients(r->call, weights, 3 * (2 * width + 1));
+  int err = r->backend->spektra_convolve(input, &taps->buffer, transpose);
+  if(!err) err = r->backend->spektra_convolve(transpose, &taps->buffer, output);
   dt_halide_free(taps);
   return err;
 }
@@ -1841,7 +1853,7 @@ static int _wide_blur(const sf_render_t *r, halide_buffer_t *input, halide_buffe
   if(low && tmp)
   {
     err = r->backend->spektra_reduce(input, block, &low->buffer);
-    if(!err) err = _convolve(r->backend, &low->buffer, &tmp->buffer, &low->buffer,
+    if(!err) err = _convolve(r, &low->buffer, &tmp->buffer, &low->buffer,
                               (const float[3]){ SF_MONO(reduced) });
     if(!err) err = r->backend->spektra_expand(&low->buffer, block, output);
   }
@@ -1891,7 +1903,7 @@ static int _blur(const sf_render_t *r, halide_buffer_t *input, halide_buffer_t *
   int err = 0;
   if(convolve)
   {
-    err = _convolve(r->backend, input, r->transpose, output, direct);
+    err = _convolve(r, input, r->transpose, output, direct);
     input = output;
   }
   for(int pass = 0; !err && pass < rounds; ++pass)
@@ -1963,11 +1975,10 @@ static int _expose(sf_render_t *r, halide_buffer_t *input)
   const dt_iop_spektrafilm_params_t *const p = r->p;
   sf_boost_plan_t boost = { 0 };
   sf_boost_build_plan(p->boost_ev, p->boost_range, p->protect_ev, &boost);
-  dt_halide_buffer_t *const tc = dt_halide_table(t->tc_lut, t->tc_n * t->tc_n * 3);
+  dt_halide_buffer_t *const tc = dt_halide_bind_table(r->bindings, t->tc_lut, t->tc_n * t->tc_n * 3);
   int err = r->backend->spektra_expose(input, &tc->buffer, t->tc_n, DT_HALIDE_MATRIX(t->m_in),
                                        t->ev_scale, boost.raw_x0, boost.xmax, boost.inv_max,
                                        boost.a, boost.scale, boost.ext, boost.slope, r->image);
-  dt_halide_free(tc);
   if(err) return err;
 
   sf_diffusion_plan_t plan;
@@ -2028,12 +2039,11 @@ static int _develop(sf_render_t *r)
   halide_buffer_t *correction = r->image;
   if(active)
   {
-    dt_halide_buffer_t *const curves = dt_halide_table(t->curves_norm, SF_NLE * 3);
+    dt_halide_buffer_t *const curves = dt_halide_bind_table(r->bindings, t->curves_norm, SF_NLE * 3);
     err = r->backend->spektra_inhibitor(r->image, &curves->buffer, t->raw_scale, t->le0, t->inv_le_step,
                                         t->couplers_donor_lm, SF_RGB(t->couplers_donor_K),
                                         SF_RGB(t->couplers_donor_Dref), t->film_positive,
                                         SF_RGB(t->film_dmax), DT_HALIDE_MATRIX(t->couplers_M), r->next);
-    dt_halide_free(curves);
     if(err) return err;
     const float w = t->coupler_tail_w;
     const float pixel = fmaxf(r->pixel_um, 1e-3f);
@@ -2053,11 +2063,10 @@ static int _develop(sf_render_t *r)
     if(err) return err;
   }
 
-  dt_halide_buffer_t *const film = dt_halide_table(active ? t->curves_before : t->curves_norm, SF_NLE * 3);
+  dt_halide_buffer_t *const film = dt_halide_bind_table(r->bindings, active ? t->curves_before : t->curves_norm, SF_NLE * 3);
   err = r->backend->spektra_develop(r->image, &film->buffer, t->raw_scale, t->le0, t->inv_le_step,
                                     t->couplers_recv_lm, SF_RGB(t->couplers_recv_Kr),
                                     SF_RGB(t->couplers_recv_cref), correction, active, r->next);
-  dt_halide_free(film);
   if(!err) _advance(r);
   return err;
 }
@@ -2091,12 +2100,11 @@ static int _grain(sf_render_t *r)
   const dt_iop_spektrafilm_params_t *const p = r->p;
   if(!p->grain_on || p->grain_amount <= 0.f) return 0;
   const float scale = r->pixel_um * r->pixel_um / (SF_GRAIN_REF_UM * SF_GRAIN_REF_UM);
-  dt_halide_buffer_t *const total = dt_halide_table(t->grain_layer_curve_total, SF_NLE * 3);
+  dt_halide_buffer_t *const total = dt_halide_bind_table(r->bindings, t->grain_layer_curve_total, SF_NLE * 3);
   int err = r->backend->spektra_position(r->image, &total->buffer, t->film_bw, r->aux);
-  dt_halide_free(total);
   if(err) return err;
 
-  dt_halide_buffer_t *const layers = dt_halide_table(t->grain_layer_curve, SF_NLE * SF_GRAIN_MAX_SUBLAYERS * 3);
+  dt_halide_buffer_t *const layers = dt_halide_bind_table(r->bindings, t->grain_layer_curve, SF_NLE * SF_GRAIN_MAX_SUBLAYERS * 3);
   halide_buffer_t *acc = r->image;
   for(int i = 0; !err && i < t->grain_n_sublayers; ++i)
   {
@@ -2117,7 +2125,6 @@ static int _grain(sf_render_t *r)
     if(!err) err = r->backend->spektra_mix(acc, r->next, SF_MONO(i > 0), SF_MONO(1.f), dst);
     acc = dst;
   }
-  dt_halide_free(layers);
   if(err) return err;
   err = r->backend->spektra_grain(r->image, acc, t->film_bw, SF_RGB(t->grain_dmin), p->grain_amount, r->next);
   if(err) return err;
@@ -2131,22 +2138,16 @@ static int _spectral(sf_render_t *r, const sf_spectral_lut_t *lut, const gboolea
 {
   const int n = r->tables->steps, m = n - 1;
   const int nodes = n * n * n * 3, cells = m * m * m * 3;
-  dt_halide_buffer_t *const values = dt_halide_table(lut->values, nodes);
-  dt_halide_buffer_t *const sx = dt_halide_table(lut->sx, nodes);
-  dt_halide_buffer_t *const sy = dt_halide_table(lut->sy, nodes);
-  dt_halide_buffer_t *const sz = dt_halide_table(lut->sz, nodes);
-  dt_halide_buffer_t *const low = dt_halide_table(lut->low, cells);
-  dt_halide_buffer_t *const high = dt_halide_table(lut->high, cells);
+  dt_halide_buffer_t *const values = dt_halide_bind_table(r->bindings, lut->values, nodes);
+  dt_halide_buffer_t *const sx = dt_halide_bind_table(r->bindings, lut->sx, nodes);
+  dt_halide_buffer_t *const sy = dt_halide_bind_table(r->bindings, lut->sy, nodes);
+  dt_halide_buffer_t *const sz = dt_halide_bind_table(r->bindings, lut->sz, nodes);
+  dt_halide_buffer_t *const low = dt_halide_bind_table(r->bindings, lut->low, cells);
+  dt_halide_buffer_t *const high = dt_halide_bind_table(r->bindings, lut->high, cells);
   const int err = r->backend->spektra_spectral(r->image, &values->buffer, &sx->buffer, &sy->buffer,
                                                &sz->buffer, &low->buffer, &high->buffer, n,
                                                SF_RGB(lut->base), SF_RGB(lut->inverse),
                                                r->tables->log10_print_exposure, print, linear, r->next);
-  dt_halide_free(values);
-  dt_halide_free(sx);
-  dt_halide_free(sy);
-  dt_halide_free(sz);
-  dt_halide_free(low);
-  dt_halide_free(high);
   if(!err) _advance(r);
   return err;
 }
@@ -2165,9 +2166,8 @@ static int _print_paper(sf_render_t *r)
   int err = _spectral(r, &t->enlarger, TRUE, diffuse);
   if(!err && diffuse) err = _diffusion(r, &plan, p->print_diffusion_scale);
   if(err) return err;
-  dt_halide_buffer_t *const curves = dt_halide_table(t->print_curves, SF_NLE * 3);
+  dt_halide_buffer_t *const curves = dt_halide_bind_table(r->bindings, t->print_curves, SF_NLE * 3);
   err = r->backend->spektra_print(r->image, &curves->buffer, t->le0, t->inv_le_step, diffuse, r->next);
-  dt_halide_free(curves);
   if(!err) _advance(r);
   return err;
 }
@@ -2195,12 +2195,11 @@ static int _scan(sf_render_t *r)
   _advance(r);
   if(t->cmax_table)
   {
-    dt_halide_buffer_t *const limit = dt_halide_table(t->cmax_table, t->cmax_nl * t->cmax_nh);
+    dt_halide_buffer_t *const limit = dt_halide_bind_table(r->bindings, t->cmax_table, t->cmax_nl * t->cmax_nh);
     err = r->backend->spektra_compress(r->image, &limit->buffer, t->cmax_nl, t->cmax_nh,
                                        DT_HALIDE_MATRIX(t->rgb_to_lms), DT_HALIDE_MATRIX(t->oklab_m2),
                                        DT_HALIDE_MATRIX(t->oklab_m2inv), DT_HALIDE_MATRIX(t->lms_to_rgb),
                                        r->next);
-    dt_halide_free(limit);
     if(err) return err;
     _advance(r);
   }
@@ -2212,7 +2211,7 @@ static int _scan(sf_render_t *r)
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_spektrafilm_data_t *const d = piece->data;
+  dt_iop_spektrafilm_data_t *const d = piece->data;
   if(!d || !d->sim) return call->backend->copy_window(call->input, 0, 0, call->output);
 
   const halide_dimension_t *const dim = call->input->dim;
@@ -2220,6 +2219,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float long_edge = fmaxf(fmaxf(piece->buf_in.width, piece->buf_in.height) * scale, 1.f);
   const uint64_t capture = (uint64_t)piece->pipe->image.exif_datetime_taken;
   sf_render_t r = { .backend = call->backend, .p = &d->p, .tables = &d->tables,
+                    .call = call, .bindings = &d->bindings,
                     .roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent, scale },
                     .pixel_um = d->p.film_format_mm * 1000.f / long_edge,
                     .preview_scale = fminf(scale, 1.f),
