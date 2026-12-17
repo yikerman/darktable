@@ -211,11 +211,12 @@ static inline dt_iop_roi_t dt_dev_piece_input_grid(const dt_dev_pixelpipe_iop_t 
 typedef enum dt_dev_pixelpipe_change_t
 {
   DT_DEV_PIPE_UNCHANGED   = 0,      // no event
-  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // one or more new edits
+  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // edits or focus changes
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
-  DT_DEV_PIPE_ZOOMED      = 1 << 3  // zoom event, preview pipe does not need changes
+  DT_DEV_PIPE_ZOOMED      = 1 << 3, // zoom event, preview pipe does not need changes
+  DT_DEV_PIPE_OUTPUT      = 1 << 4  // proof or window profile
 } dt_dev_pixelpipe_change_t;
 
 typedef enum dt_dev_pixelpipe_status_t
@@ -298,10 +299,6 @@ typedef struct dt_dev_pixelpipe_t
   dt_proof_settings_t proof;
   dt_color_delivery_t delivery;
   dt_color_proof_t resolved_proof;
-  /** what colorout was asked to render to, hashed by its commit_params():
-      the resolved target, a soft proof's included, which the params of a
-      presented pipe do not hold **/
-  dt_hash_t colorout_request;
   /** the output clips to [0, 1] where an integer export clips: when the
       file is written, after every module. colorout sets it for a
       presented RGB target, gamma applies it at the end of the pipe **/

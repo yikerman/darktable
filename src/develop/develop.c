@@ -477,13 +477,11 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
       }
     }
   }
-  // a change of focus can alter committed geometry. Toggling an
-  // overlay on the same module only changes the render request
   dt_pthread_mutex_lock(&dev->history_mutex);
   if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter
-     || pipe->requested_view.filter_order != view.filter_order
-     || pipe->requested_view.late_scaling != view.late_scaling)
-    pipe->changed |= DT_DEV_PIPE_SYNCH;
+     || pipe->requested_view.filter_order != view.filter_order)
+    pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
+  if(pipe->requested_view.late_scaling != view.late_scaling) pipe->changed |= DT_DEV_PIPE_SYNCH;
   pipe->requested_view = view;
   dt_pthread_mutex_unlock(&dev->history_mutex);
 }
@@ -969,7 +967,7 @@ restart:
       // of the window's output only the device encoding, in the UI tones,
       // reaches the pixels; otherwise the cached output gets a new rendition
       if(dt_display_output_diff(&output, &pipe->output) & DT_DISPLAY_OUTPUT_DEVICE)
-        pipe->changed |= DT_DEV_PIPE_SYNCH;
+        pipe->changed |= DT_DEV_PIPE_OUTPUT;
       pipe->output = output;
     }
   }
@@ -3078,9 +3076,14 @@ void dt_dev_reprocess_preview(dt_develop_t *dev, const int32_t iop_order)
 void dt_dev_reprocess_proof(dt_develop_t *dev)
 {
   dt_colorspaces_publish_proof(darktable.color_profiles);
-  const dt_iop_module_t *cout = dt_iop_get_module("colorout");
-  dt_dev_reprocess_center(dev, cout->iop_order);
-  dt_dev_reprocess_preview(dev, cout->iop_order);
+  if(DT_IN_GUI_UPDATE() || !dev || !dev->gui_attached) return;
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  dev->full.pipe->changed |= DT_DEV_PIPE_OUTPUT;
+  dev->preview_pipe->changed |= DT_DEV_PIPE_OUTPUT;
+  dt_pthread_mutex_unlock(&dev->history_mutex);
+  dt_dev_invalidate(dev);
+  dt_dev_invalidate_preview(dev);
+  dt_control_queue_redraw_center();
 }
 
 gboolean dt_dev_get_zoom_bounds(dt_dev_viewport_t *port,

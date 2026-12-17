@@ -247,6 +247,39 @@ static void _create_disabled_nodes(dt_dev_pixelpipe_t *pipe)
     ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
 }
 
+static void _proof_delivery(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  _create_disabled_nodes(pipe);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, colorout);
+  piece->enabled = TRUE;
+  pipe->proof = (dt_proof_settings_t){ .output = DT_COLOR_TARGET_KEEP, .simulation = DT_COLOR_TARGET_KEEP };
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t delivered = piece->plan.output;
+
+  // simulation affects the host frame. The gamut alarm for a direct RGB target changes the delivery
+  pipe->proof.mode = DT_PROFILE_SOFTPROOF;
+  pipe->proof.simulation.type = DT_COLORSPACE_SRGB;
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_non_null(pipe->resolved_proof.device.profile);
+  assert_int_equal(piece->plan.output, delivered);
+  pipe->proof.simulation = DT_COLOR_TARGET_KEEP;
+  pipe->proof.mode = DT_PROFILE_GAMUTCHECK;
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, delivered);
+  pipe->proof.mode = DT_PROFILE_SOFTPROOF;
+  pipe->proof.output.type = DT_COLORSPACE_LIN_REC2020;
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, delivered);
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+}
+
 static void _gamut_profile(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -683,6 +716,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_live_profile),
     cmocka_unit_test(_override),
     cmocka_unit_test(_headroom),
+    cmocka_unit_test(_proof_delivery),
     cmocka_unit_test(_mask_profile),
     cmocka_unit_test(_saturation_histogram),
     cmocka_unit_test(_saturation_window),

@@ -310,7 +310,6 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->window = DT_COLORSPACE_NONE;
   memset(&pipe->colorout_encoding, 0, sizeof(pipe->colorout_encoding));
   pipe->colorout_encoding.type = DT_COLORSPACE_NONE;
-  pipe->colorout_request = DT_INITHASH;
   pipe->output_clip = FALSE;
   memset(&pipe->output_encoding, 0, sizeof(pipe->output_encoding));
   pipe->output_encoding.type = DT_COLORSPACE_NONE;
@@ -637,6 +636,7 @@ static void _bind_document(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev, const gb
   }
 
   dt_pthread_mutex_lock(&pipe->busy_mutex);
+  const dt_iop_module_t *const previous_focus = pipe->view.focus;
   pipe->view = pipe->requested_view;
   pipe->edit = NULL;
   g_list_free_full(pipe->forms, (GDestroyNotify)dt_masks_free_form);
@@ -646,7 +646,8 @@ static void _bind_document(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev, const gb
                        || pipe->image.p_height != dev->image_storage.p_height;
   pipe->image.p_width = dev->image_storage.p_width;
   pipe->image.p_height = dev->image_storage.p_height;
-  if(all && (dt_pipe_is_full(pipe) || dt_pipe_is_preview(pipe)))
+  const gboolean output = pipe->changed & DT_DEV_PIPE_OUTPUT;
+  if((all || output) && (dt_pipe_is_full(pipe) || dt_pipe_is_preview(pipe)))
     pipe->proof = dt_colorspaces_proof_snapshot(darktable.color_profiles);
 
   const GList *instance = dev->edits;
@@ -656,11 +657,15 @@ static void _bind_document(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev, const gb
     dt_iop_module_t *const module = piece->module;
     const dt_dev_module_edit_t *const edit = instance->data;
     if(module == dev->last_edit) pipe->edit = piece;
-    if(!all && edit->revision == piece->edit_revision) continue;
-
-    piece->enabled = _edit_enabled(pipe, dev, edit);
     piece->filtered = pipe->view.filter && pipe->view.filter_order < edit->iop_order
                       && (pipe->view.filter & module->operation_tags());
+    // a focused geometry operation can show its uncropped input
+    const gboolean geometry = (previous_focus == module) != dt_pipe_has_focus(piece)
+                              && (module->operation_tags() & IOP_TAG_DISTORT);
+    if(!all && edit->revision == piece->edit_revision && !geometry
+       && !(output && dt_iop_module_is(module, "colorout"))) continue;
+
+    piece->enabled = _edit_enabled(pipe, dev, edit);
     // utility operations can enable themselves at commit
     dt_iop_commit_params(module, edit->params, edit->blend_params, pipe, piece);
     piece->edit_revision = edit->revision;
@@ -1612,11 +1617,6 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
       {
         hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
         hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
-        hash = dt_hash(hash, &pipe->colorout_request, sizeof(pipe->colorout_request));
-        const dt_color_encoding_t *const device = &pipe->output.device;
-        hash = dt_hash(hash, &device->type, sizeof(device->type));
-        hash = dt_hash(hash, &device->profile, sizeof(device->profile));
-        hash = dt_hash(hash, &device->intent, sizeof(device->intent));
       }
 
       plan->operation = hash;

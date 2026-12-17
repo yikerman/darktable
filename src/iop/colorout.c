@@ -49,7 +49,6 @@ DT_MODULE_INTROSPECTION(6, dt_iop_colorout_params_t)
 typedef struct dt_iop_colorout_data_t
 {
   dt_colorspaces_color_profile_type_t type;
-  dt_colorspaces_color_mode_t mode;
   int hdr_transfer;
   float lut[3][LUT_SAMPLES];
   dt_colormatrix_t cmatrix;
@@ -69,7 +68,11 @@ typedef struct dt_iop_colorout_data_t
   float gamut_black;
   // what the gamut check paints: device cyan of the window, rendered as
   // the pixels are (see _gamut_mark())
-  float gamut_mark[4];
+  struct
+  {
+    gboolean gamutcheck, clip, bpc, force_lcms2;
+    float gamut_mark[4];
+  } resolved;
   cmsContext gamut_context;
   cmsHTRANSFORM gamut_xform;
 } dt_iop_colorout_data_t;
@@ -322,7 +325,7 @@ static float _lerp_u_lut(const float *const lut, const float v)
 // the matrix proof is tested before its tone curves clip. LittleCMS instead supplies
 // its own gamut alarm for a non-matrix SDR proof
 #define OUTPUT_ARGS(d, check) (d)->hdr_transfer, (check), DT_HALIDE_RGB((d)->gamut_scale), \
-  DT_HALIDE_RGB((d)->gamut_mark), (d)->gamut_tolerance, (d)->gamut_black
+  DT_HALIDE_RGB((d)->resolved.gamut_mark), (d)->gamut_tolerance, (d)->gamut_black
 
 static int _matrix_output(const dt_iop_colorout_data_t *d, const dt_halide_call_t *call,
                           const gboolean check)
@@ -342,7 +345,7 @@ static int _matrix_output(const dt_iop_colorout_data_t *d, const dt_halide_call_
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorout_data_t *const d = piece->data;
-  return _matrix_output(d, call, d->mode == DT_PROFILE_GAMUTCHECK);
+  return _matrix_output(d, call, d->resolved.gamutcheck);
 }
 
 #define PROOF_BLOCK 256
@@ -361,7 +364,7 @@ static void _gamut_alarm(const dt_iop_colorout_data_t *d, const float *in, float
   {
     const cmsUInt16Number *const g = gamut + 3 * j;
     if(!(g[0] | g[1] | g[2]))
-      for(int c = 0; c < 3; c++) out[4 * j + c] = d->gamut_mark[c];
+      for(int c = 0; c < 3; c++) out[4 * j + c] = d->resolved.gamut_mark[c];
   }
 }
 
@@ -405,7 +408,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
   }
 
   const dt_iop_colorout_data_t *const d = piece->data;
-  piece->process_failed = !d->xform || _lcms_output(d, ivoid, ovoid, roi_out, d->mode == DT_PROFILE_GAMUTCHECK);
+  piece->process_failed = !d->xform || _lcms_output(d, ivoid, ovoid, roi_out, d->resolved.gamutcheck);
 }
 
 // littlecms takes Lab to an RGB matrix profile as the matrix path does,
@@ -548,7 +551,7 @@ static void _gamut_mark(dt_iop_colorout_data_t *d,
     const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
     if(_matrix_output(d, &call, FALSE)) return;
   }
-  for(int c = 0; c < 3; c++) d->gamut_mark[c] = mark[c];
+  for(int c = 0; c < 3; c++) d->resolved.gamut_mark[c] = mark[c];
 }
 
 // colorout filtered out: the pixels stay in the working RGB, which the run
@@ -666,7 +669,10 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
   const gboolean bpc = req->target.bpc;
   const gboolean force_lcms2 = req->force_lcms2;
 
-  d->mode = req->mode;
+  d->resolved.gamutcheck = gamutcheck;
+  d->resolved.clip = req->clip;
+  d->resolved.bpc = bpc;
+  d->resolved.force_lcms2 = force_lcms2;
   d->shaper = (dt_halide_trc_t){ 0 };
   _delete_transforms(d);
   dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
@@ -677,9 +683,9 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
   d->gamut_tolerance = 0.0f;
   d->gamut_black = 0.0f;
   // the output's own cyan where no conversion of the device's can be built
-  d->gamut_mark[0] = 0.0f;
-  d->gamut_mark[1] = d->gamut_mark[2] = 1.0f;
-  d->gamut_mark[3] = 0.0f;
+  d->resolved.gamut_mark[0] = 0.0f;
+  d->resolved.gamut_mark[1] = d->resolved.gamut_mark[2] = 1.0f;
+  d->resolved.gamut_mark[3] = 0.0f;
 
   *b = (dt_iop_colorout_built_t){ .type = req->target.type,
                                   .filename = req->target.filename };
@@ -908,28 +914,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_iop_colorout_request_t req;
   _request_output(&req, &image, pipe);
 
-  // every field of the request
-  dt_hash_t request = dt_hash(DT_INITHASH, &req.target.type, sizeof(req.target.type));
-  request = dt_hash(request, req.target.filename, strlen(req.target.filename));
-  request = dt_hash(request, &req.target.intent, sizeof(req.target.intent));
-  request = dt_hash(request, &req.target.headroom, sizeof(req.target.headroom));
-  request = dt_hash(request, &req.target.bpc, sizeof(req.target.bpc));
-  request = dt_hash(request, &req.clip, sizeof(req.clip));
-  const dt_color_proof_t *proof = &pipe->resolved_proof;
-  request = dt_hash(request, &proof->rgb_bits, sizeof(proof->rgb_bits));
-  request = dt_hash(request, &proof->gain_map, sizeof(proof->gain_map));
-  request = dt_hash(request, &proof->headroom, sizeof(proof->headroom));
-  request = dt_hash(request, &proof->paper, sizeof(proof->paper));
-  request = dt_hash(request, &proof->alarm, sizeof(proof->alarm));
-  request = dt_hash(request, &proof->direct_rgb, sizeof(proof->direct_rgb));
-  const dt_color_device_t *device = &proof->device;
-  request = dt_hash(request, &device->profile, sizeof(device->profile));
-  request = dt_hash(request, &device->intent, sizeof(device->intent));
-  request = dt_hash(request, &device->bpc, sizeof(device->bpc));
-  request = dt_hash(request, &device->bits, sizeof(device->bits));
-  request = dt_hash(request, &req.mode, sizeof(req.mode));
-  request = dt_hash(request, &req.force_lcms2, sizeof(req.force_lcms2));
-  pipe->colorout_request = request;
   dt_iop_colorout_built_t built;
   _build_transforms(d, piece, &req, &built);
   piece->process_halide = built.built && !d->xform ? process_halide : NULL;
@@ -938,7 +922,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc1_align_type(dt_iop_colorout_data_t);
+  dt_iop_colorout_data_t *const d = dt_calloc1_align_type(dt_iop_colorout_data_t);
+  piece->data = d;
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
