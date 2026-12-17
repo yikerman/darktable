@@ -48,11 +48,15 @@ static void _init_render(render_t *r, const dt_dev_pixelpipe_type_t type)
 {
   memset(r, 0, sizeof(*r));
   r->pipe.image.id = 42;
+  r->pipe.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   r->pipe.type = type;
   r->pipe.store_all_raster_masks = TRUE;
   r->piece.pipe = &r->pipe;
   r->piece.module = &module;
   r->piece.enabled = TRUE;
+  r->piece.buf_in = r->piece.buf_out = roi;
+  r->piece.process_halide = process_halide;
+  r->piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr);
   r->pipe.nodes = g_list_append(NULL, &r->piece);
   init_pipe(&module, &r->pipe, &r->piece);
 }
@@ -90,6 +94,8 @@ static int _teardown(void **state)
 {
   cleanup_pipe(&module, &preview.pipe, &preview.piece);
   cleanup_pipe(&module, &export_render.pipe, &export_render.piece);
+  g_hash_table_unref(preview.piece.raster_masks);
+  g_hash_table_unref(export_render.piece.raster_masks);
   g_list_free(preview.pipe.nodes);
   g_list_free(export_render.pipe.nodes);
   g_clear_pointer(&cache.mask.pixels, g_bytes_unref);
@@ -113,12 +119,26 @@ static dt_hash_t _plan(render_t *r, const char *filename)
   return r->piece.plan.output;
 }
 
+static const float *_render(render_t *r, const float *input, float *output)
+{
+  dt_iop_process_halide_cpu(&module, &r->piece, input, output, &r->piece.processed_roi_in,
+                            &r->piece.processed_roi_out);
+  assert_false(r->piece.process_failed);
+  return g_hash_table_lookup(r->piece.raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+}
+
+static const float *_mask(render_t *r)
+{
+  const float input[16] = { 0 };
+  float output[16];
+  return _render(r, input, output);
+}
+
 static void _expect_mask(render_t *r, const float expected)
 {
-  float *mask = _get_rasterfile_mask(&r->piece, &roi, &roi);
+  const float *const mask = _mask(r);
   assert_non_null(mask);
   for(int k = 0; k < 4; k++) assert_float_equal(mask[k], expected, 1e-6f);
-  dt_free_align(mask);
 }
 
 static void _two_pipes(void **state)
@@ -142,14 +162,12 @@ static void _channels(void **state)
   p.mode = DT_RASTERFILE_MODE_GREEN;
   commit_params(&module, (dt_iop_params_t *)&p, &export_render.pipe, &export_render.piece);
   dt_dev_pixelpipe_plan(&export_render.pipe, &dev, NULL);
-  float *red = _get_rasterfile_mask(&preview.piece, &roi, &roi);
-  float *green = _get_rasterfile_mask(&export_render.piece, &roi, &roi);
+  const float *const red = _mask(&preview);
+  const float *const green = _mask(&export_render);
   assert_non_null(red);
   assert_non_null(green);
   assert_float_equal(red[0], .25f, 1e-6f);
   assert_float_equal(green[0], .5f, 1e-6f);
-  dt_free_align(red);
-  dt_free_align(green);
 }
 
 static void _replacement(void **state)
@@ -165,11 +183,54 @@ static void _replacement(void **state)
   _expect_mask(&export_render, .25f);
   assert_int_equal(g_remove(file_a), 0);
   dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
-  assert_null(_get_rasterfile_mask(&preview.piece, &roi, &roi));
+  assert_null(_mask(&preview));
   _write_mask(file_a, .25f);
   dt_dev_pixelpipe_plan(&preview.pipe, &dev, NULL);
   assert_int_equal(preview.piece.plan.output, first);
   _expect_mask(&preview, .25f);
+}
+
+static void _window(void **state)
+{
+  const float ramp[] = { 0.f, 1.f, 0.f, 1.f };
+  dt_write_pfm(file_a, 2, 2, ramp, sizeof(float));
+  preview.piece.buf_in = (dt_iop_roi_t){ .width = 8, .height = 1, .scale = 1.f };
+  preview.piece.buf_out = (dt_iop_roi_t){ .x = 1, .width = 2, .height = 1, .scale = 1.f };
+  _plan(&preview, "a.pfm");
+  const float input[32] = { [4] = -.5f, [5] = 2.f, [6] = 1.f, [7] = .625f };
+  float output[8];
+  const float *mask = _render(&preview, input, output);
+  assert_non_null(mask);
+  assert_float_equal(mask[0], .25f, 1e-6f);
+  assert_float_equal(mask[1], .5f, 1e-6f);
+  assert_memory_equal(output, input + 4, sizeof(output));
+
+  preview.pipe.type = DT_DEV_PIXELPIPE_FULL;
+  preview.pipe.view.focus = &module;
+  preview.pipe.store_all_raster_masks = FALSE;
+  _plan(&preview, "a.pfm");
+  assert_null(_render(&preview, input, output));
+  assert_int_equal(preview.pipe.mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
+  for(int c = 0; c < 3; c++) assert_float_equal(output[c], .35f, 1e-6f);
+  assert_float_equal(output[3], .625f, 0.f);
+  assert_float_equal(output[4], .5f, 1e-6f);
+}
+
+static void _raw_display(void **state)
+{
+  preview.pipe.type = DT_DEV_PIXELPIPE_FULL;
+  preview.pipe.view.focus = &module;
+  preview.pipe.image.flags = DT_IMAGE_RAW;
+  preview.pipe.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW };
+  preview.piece.buf_in = (dt_iop_roi_t){ .width = 16, .height = 1, .scale = 1.f };
+  preview.piece.buf_out = (dt_iop_roi_t){ .x = 6, .width = 2, .height = 1, .scale = 1.f };
+  _plan(&preview, "missing.pfm");
+  const float input[16] = { .16f };
+  float output[2];
+  assert_null(_render(&preview, input, output));
+  // only one pair of radius-three taps can reach the impulse six samples away
+  assert_float_equal(output[0], .2f * .4f / 7.f, 1e-6f);
+  assert_float_equal(output[1], 0.f, 1e-6f);
 }
 
 int main(int argc, char *argv[])
@@ -178,6 +239,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_two_pipes, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_channels, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_replacement, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_raw_display, _setup, _teardown),
   };
   return cmocka_run_group_tests(tests, NULL, NULL);
 }
