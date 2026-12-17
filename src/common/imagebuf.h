@@ -122,57 +122,6 @@ void dt_iop_image_fill(float *const buf,
                        const size_t height,
                        const size_t ch);
 
-// Add a specified constant value to every element of the image buffer
-void dt_iop_image_add_const(float *const buf,
-                            const float add_value,
-                            const size_t width,
-                            const size_t height,
-                            const size_t ch);
-
-// Add the contents of another image buffer to the given buffer, element-wise
-void dt_iop_image_add_image(float *const buf,
-                            const float *const other_buf,
-                            const size_t width,
-                            const size_t height,
-                            const size_t ch);
-
-// Subtract the contents of another image buffer from the given buffer, element-wise
-void dt_iop_image_sub_image(float *const buf,
-                            const float *const other_buf,
-                            const size_t width,
-                            const size_t height,
-                            const size_t ch);
-
-// Subtract each element of the image buffer from the given constant value
-void dt_iop_image_invert(float *const buf,
-                         const float max_value,
-                         const size_t width,
-                         const size_t height,
-                         const size_t ch);
-
-// Multiply every element of the image buffer by a specified constant value
-void dt_iop_image_mul_const(float *const buf,
-                            const float mul_value,
-                            const size_t width,
-                            const size_t height,
-                            const size_t ch);
-
-// elementwise: buf = lammda*buf + (1-lambda)*other
-void dt_iop_image_linear_blend(float *const __restrict__ buf,
-                               const float lambda,
-                               const float *const __restrict__ other_buf,
-                               const size_t width,
-                               const size_t height,
-                               const size_t ch);
-
-// perform timings to determine the optimal threshold for switching to
-// parallel operations, as well as the maximal number of threads
-// before saturating the memory bus
-void dt_iop_image_copy_benchmark();
-
-// load configurable settings from darktablerc
-void dt_iop_image_copy_configure();
-
 G_END_DECLS
 
 // clang-format off
