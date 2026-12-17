@@ -1011,9 +1011,9 @@ static dt_halide_buffer_t *_repair_plane(const dt_dev_pixelpipe_iop_t *piece, co
 {
   const dt_dev_drawn_t *const d = g_hash_table_lookup(piece->drawn, GINT_TO_POINTER(-id));
   assert_non_null(d);
-  assert_non_null(d->plane);
-  if(dt_halide_on_device(piece->pipe->halide)) assert_true(d->plane->buffer.device);
-  return d->plane;
+  assert_non_null(d->value->plane);
+  if(dt_halide_on_device(piece->pipe->halide)) assert_true(d->value->plane->buffer.device);
+  return d->value->plane;
 }
 
 static void _clone_source(void **state)

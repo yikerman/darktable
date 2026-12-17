@@ -120,15 +120,21 @@ typedef enum dt_dev_readout_source_t
   DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
 } dt_dev_readout_source_t;
 
-typedef struct dt_dev_drawn_t
+typedef struct dt_dev_coverage_t
 {
   struct dt_dev_pixelpipe_t *pipe;
   dt_hash_t key;
-  const GList *resume; // first member still to fold after a saved prefix
-  gboolean prefix;
   dt_halide_buffer_t *plane;
+  gboolean shared;
   dt_iop_roi_t window;
   size_t count; // nonzero samples for healing
+} dt_dev_coverage_t;
+
+typedef struct dt_dev_drawn_t
+{
+  dt_dev_coverage_t *value;
+  const GList *resume; // first member still to fold after a saved prefix
+  gboolean prefix;
 } dt_dev_drawn_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
@@ -383,7 +389,7 @@ typedef struct dt_dev_pixelpipe_t
   dt_color_target_t icc;
   const dt_dev_pixelpipe_iop_t *edit; // last edit when the request was bound
   GList *forms; // owned by this pipe until the next synchronization
-  // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
+  GHashTable *coverage; // resolved drawing and grid -> one plane for all consumers
   gboolean store_all_raster_masks;
   GSList *layers; // accepted dt_dev_layer_t values for the encoder
 
@@ -605,7 +611,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
-void dt_dev_pixelpipe_retain_drawn(dt_dev_drawn_t *drawing, dt_halide_buffer_t *plane);
+void dt_dev_pixelpipe_retain_drawn(dt_dev_coverage_t *drawing, dt_halide_buffer_t *plane);
 // the caller owns one reference on the consumer's grid
 dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                            dt_dev_pixelpipe_iop_t *target);

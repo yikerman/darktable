@@ -284,8 +284,8 @@ static dt_halide_buffer_t *_drawn(const dt_dev_pixelpipe_iop_t *piece, const dt_
 {
   const dt_dev_drawn_t *const d = g_hash_table_lookup(piece->drawn, GINT_TO_POINTER(form->formid));
   assert_non_null(d);
-  assert_non_null(d->plane);
-  return d->plane;
+  assert_non_null(d->value->plane);
+  return d->value->plane;
 }
 
 static void _drawn_crop(void **state)
@@ -392,6 +392,60 @@ static void _mixed_drawings(void **state)
   assert_null(sink->drawn);
   assert_memory_equal(warm, dt_frame_pixels(pipe->frame), sizeof(warm));
   pipe->cache.mem_fraction = 8;
+}
+
+static void _shared_drawing(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_masks_form_t *const shape = _circle(.25f);
+  dt_masks_form_t *const mixed = _group(DT_MASKS_STATE_FLEXI_EXCLUSION);
+  dt_masks_group_add_form(mixed, shape)->opacity = 1.f;
+  dt_masks_point_group_t *const guided = dt_masks_group_add_form(mixed, _circle(1.f));
+  guided->opacity = .25f;
+  guided->refinement = (dt_masks_refinement_t){
+    .enabled = DT_MASKS_REFINE_ELEMENT, .feathering_radius = 1.f,
+    .feathering_guide = DEVELOP_MASK_GUIDE_OUT_BEFORE_BLUR
+  };
+  dt_masks_form_t *const plain = _group(0);
+  dt_masks_group_add_form(plain, shape)->opacity = 1.f;
+  dt_masks_form_t *const both = _group(DT_MASKS_STATE_FLEXI_EXCLUSION);
+  dt_masks_group_add_form(both, mixed)->opacity = 1.f;
+  dt_masks_group_add_form(both, plain)->opacity = 1.f;
+
+  // one drawing is both the initial value of a mixed group and a complete mask
+  const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, both->formid);
+  assert_null(_process(pipe));
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.25f, 1e-6f);
+  assert_ptr_equal(_drawn(sink, mixed), _drawn(sink, plain));
+  assert_int_equal(pipe->mask_cache_size, 2 * 8 * 8 * sizeof(float));
+
+  // the circle samples every fourth pixel at native scale
+  dt_halide_buffer_t *const whole = dt_halide_ref(_drawn(sink, mixed));
+  const float expected = dt_frame_pixels(pipe->frame)[center];
+  for(int x = 4; x > 0; x -= 2)
+  {
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, 0, 4, 8, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    if(x == 4)
+    {
+      assert_ptr_equal(_drawn(sink, mixed), whole);
+      assert_float_equal(dt_frame_pixels(pipe->frame)[4 * 4 * 4], expected, 1e-6f);
+    }
+    else
+      assert_ptr_not_equal(_drawn(sink, mixed), whole);
+  }
+  dt_halide_free(whole);
+
+  dt_masks_group_marker(plain)->group_opacity = .5f;
+  _commit(pipe, 0.f, 1.f, 0, both->formid);
+  assert_null(_process(pipe));
+  // exclusion of .75 and .5 gives max(.25 * .5, .75 * .5)
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.375f, 1e-6f);
+  assert_ptr_not_equal(_drawn(sink, mixed), _drawn(sink, plain));
 }
 
 static void _pan(void **state)
@@ -787,6 +841,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_flexi),
     cmocka_unit_test(_drawn_crop),
     cmocka_unit_test(_mixed_drawings),
+    cmocka_unit_test(_shared_drawing),
     cmocka_unit_test(_pan),
     cmocka_unit_test(_cancel),
     cmocka_unit_test(_eviction),

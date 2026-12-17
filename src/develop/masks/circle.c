@@ -1177,7 +1177,7 @@ static int _circle_get_mask_roi(const dt_iop_module_t *const restrict module,
   const int py = roi->y;
   const float iscale = 1.0f / roi->scale;
   // scale dependent resolution
-  const int grid = CLAMP((10.0f * roi->scale + 2.0f) / 3.0f, 1, 4);
+  const int grid = dt_masks_grid_spacing(roi->scale);
   const int gw = (w + grid - 1) / grid + 1;  // grid dimension of total roi
   const int gh = (h + grid - 1) / grid + 1;  // grid dimension of total roi
 

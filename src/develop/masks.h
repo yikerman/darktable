@@ -363,6 +363,12 @@ typedef struct dt_masks_extent_t
   int x0, y0, x1, y1;
 } dt_masks_extent_t;
 
+// the interpolated shapes sample a lattice anchored at the render window
+static inline int dt_masks_grid_spacing(const float scale)
+{
+  return CLAMP((10.f * scale + 2.f) / 3.f, 1, 4);
+}
+
 typedef struct dt_masks_functions_t
 {
   int point_struct_size;   // sizeof(struct dt_masks_point_*_t)
@@ -992,7 +998,7 @@ int dt_masks_group_render(dt_iop_module_t *module,
                           int *roi,
                           const float scale);
 /** match coverage to the bound forms. Repair windows are sized when rasterized */
-void dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece);
+void dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece, GHashTable *previous);
 /** a NULL window requests the native shape used by spots */
 dt_halide_buffer_t *dt_masks_get_repair(const dt_dev_pixelpipe_iop_t *piece, dt_mask_id_t id,
                                         const dt_iop_roi_t *window, size_t *count);

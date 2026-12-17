@@ -133,13 +133,15 @@ detail on its input grid, before resampling. Rawprepare produces it on
 its output grid, after cropping. Reusing the plane requires the same
 producer result and grid. A different edit can have the same dimensions.
 
-Drawn shapes are independent of pixel values. A blend retains the
-[ordered fold](masks_data_model.md#operators) of its initial drawings
-on the same geometry and output grid. This can be the whole group.
-After a member that needs pixels, each independent drawing or group
-supplies its own plane. Refinement consumes the original coverage and
-the current guide. Grouping later drawings together would change the
-result of exclusion.
+Drawn shapes are independent of pixel values. Blends on the same
+geometry and output grid can share coverage. A gradient can be the
+whole mask in one blend and the first member of a mixed group in
+another. A smaller window can use the same samples when their
+interpolation phase agrees. Each group remembers where to resume its
+own [ordered fold](masks_data_model.md#operators). After a member that needs pixels,
+independent drawings keep their positions. Grouping them together
+would change the result of exclusion. Refinement consumes the original
+coverage and the current guide.
 
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.

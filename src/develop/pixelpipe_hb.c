@@ -67,6 +67,7 @@ static void _discard_drawn(dt_dev_pixelpipe_iop_t *piece)
 static void _discard_all_drawn(dt_dev_pixelpipe_t *pipe)
 {
   for(GList *n = pipe->nodes; n; n = n->next) _discard_drawn(n->data);
+  g_clear_pointer(&pipe->coverage, g_hash_table_unref);
 }
 
 static void _discard_rasters(dt_dev_pixelpipe_iop_t *piece)
@@ -79,9 +80,9 @@ static void _discard_rasters(dt_dev_pixelpipe_iop_t *piece)
 
 #include "develop/pixelpipe_cache.c"
 
-void dt_dev_pixelpipe_retain_drawn(dt_dev_drawn_t *d, dt_halide_buffer_t *plane)
+void dt_dev_pixelpipe_retain_drawn(dt_dev_coverage_t *d, dt_halide_buffer_t *plane)
 {
-  if(d->plane || !plane) return;
+  if(d->plane || !plane || (d->pipe->nocache && !d->shared)) return;
   const size_t bytes = sizeof(float) * plane->shape[0].extent * plane->shape[1].extent;
   if(d->pipe->mask_cache_size + bytes > _cache_limit(d->pipe)) return;
   d->plane = dt_halide_ref(plane);
@@ -306,6 +307,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->icc.type = DT_COLORSPACE_NONE;
   pipe->icc.intent = DT_INTENT_LAST;
   pipe->forms = NULL;
+  pipe->coverage = NULL;
   pipe->edit = NULL;
   pipe->store_all_raster_masks = FALSE;
   pipe->layers = NULL;
@@ -502,6 +504,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
   dt_pthread_mutex_lock(&pipe->busy_mutex); // block until the pipe has shut down
 
   dt_halide_clear_tables(&pipe->profile_tables);
+  _discard_all_drawn(pipe);
   // destroy all nodes
   for(GList *nodes = pipe->nodes; nodes; nodes = g_list_next(nodes))
   {
@@ -516,7 +519,6 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
     piece->histogram = NULL;
     _clear_plan(&piece->plan);
     g_clear_pointer(&piece->readout, dt_dev_readout_free);
-    _discard_drawn(piece);
     _discard_rasters(piece);
     g_hash_table_destroy(piece->raster_masks);
     piece->raster_masks = NULL;
@@ -1498,7 +1500,7 @@ static dt_hash_t _blend_key(dt_dev_pixelpipe_iop_t *piece, const dt_hash_t geome
     hash = dt_hash(hash, &shapes, sizeof(shapes));
     const gboolean flexi = (bp->mask_mode & DEVELOP_MASK_FLEXI) != 0;
     const dt_hash_t key = dt_hash(geometry, &flexi, sizeof(flexi));
-    piece->plan.drawn_grid = dt_hash(key, &piece->processed_roi_out, sizeof(piece->processed_roi_out));
+    piece->plan.drawn_grid = dt_hash(key, &piece->processed_roi_out.scale, sizeof(float));
   }
   return dt_hash(hash, view, sizeof(*view));
 }
@@ -1793,7 +1795,8 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
      || pipe->scharr.hash != dt_dev_pixelpipe_piece_hash(details, details->detail_roi, TRUE)))
     dt_dev_clear_scharr_mask(pipe);
 
-  const gboolean retain_drawings = !pipe->nocache && _cache_limit(pipe) != 0;
+  GHashTable *const previous = g_steal_pointer(&pipe->coverage);
+  const gboolean drawings = _cache_limit(pipe) != 0;
   dt_pipe_range_t range = { 0 };
   for(GList *n = pipe->nodes; n; n = n->next)
   {
@@ -1812,10 +1815,9 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
     const dt_hash_t key = dt_dev_pixelpipe_piece_hash(p, &p->processed_roi_out, TRUE);
     if(p->raster_bytes && (!raster || p->raster_hash != key)) _discard_rasters(p);
     const dt_develop_blend_params_t *const bp = p->blendop_data;
-    if(retain_drawings && p->plan.active && (p->plan.drawn_grid || (bp && bp->mask_id)))
-      dt_masks_prepare_drawn(p);
-    else
-      _discard_drawn(p);
+    _discard_drawn(p);
+    if(drawings && p->plan.active && (p->plan.drawn_grid || (!pipe->nocache && bp && bp->mask_id)))
+      dt_masks_prepare_drawn(p, previous);
     if(p->readout && (!p->plan.readout || pipe->nocache || p->readout->hash != dt_dev_readout_key(p)))
       g_clear_pointer(&p->readout, dt_dev_readout_free);
 
@@ -1834,6 +1836,7 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
       || (readout && p->readout_source != DT_DEV_READOUT_PREVIEW_INPUT);
     range.stage = missing || !obs ? DT_PIPE_RESULT : output ? DT_PIPE_OPERATION : DT_PIPE_INPUT;
   }
+  if(previous) g_hash_table_unref(previous);
   return range;
 }
 
@@ -1848,6 +1851,7 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   // a two-slot render can still supply an analysis to GTK. Only the
   // suffix computed with a missing input has no valid analysis key
   gboolean missing_input = FALSE;
+  _discard_all_drawn(pipe);
   if(discard || pipe->nocache) dt_dev_clear_scharr_mask(pipe);
   if(pipe->device_error || pipe->nocache) dt_halide_clear_tables(&pipe->profile_tables);
   for(GList *n = pipe->nodes; n; n = n->next)
@@ -1865,7 +1869,6 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
       g_clear_pointer(&p->readout, dt_dev_readout_free);
     }
     if(discard || missing_input) p->analysis_hash = DT_INVALID_HASH;
-    _discard_drawn(p);
     if(_missing_raster(p)) missing_input = TRUE;
     if(discard || !dt_pipe_is_preview(pipe)) _discard_rasters(p);
   }
