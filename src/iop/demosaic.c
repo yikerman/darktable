@@ -24,7 +24,6 @@
 #include "common/image_cache.h"
 #include "common/math.h"
 #include "common/imagebuf.h"
-#include "common/gaussian.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -33,7 +32,6 @@
 #include "develop/imageop_gui.h"
 #include "develop/masks.h"
 #include "develop/blend.h"
-#include "common/colorspaces_inline_conversions.h"
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
@@ -41,10 +39,8 @@
 #include "iop/iop_api.h"
 
 #include <glib.h>
-#include <memory.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 DT_MODULE_INTROSPECTION(8, dt_iop_demosaic_params_t)
 
@@ -163,11 +159,6 @@ typedef struct dt_iop_demosaic_gui_data_t
   gboolean autotune_request;
 } dt_iop_demosaic_gui_data_t;
 
-typedef struct dt_iop_demosaic_global_data_t
-{
-  float *gauss_coeffs;
-} dt_iop_demosaic_global_data_t;
-
 typedef struct dt_capture_settings_t
 {
   float radius;
@@ -195,6 +186,7 @@ typedef struct dt_iop_demosaic_data_t
     gboolean automatic;
     dt_capture_settings_t capture;
   } run;
+  dt_capture_settings_t capture_result;
   float cs_boost;
   int cs_iter;
   float cs_center;
@@ -693,7 +685,8 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   }
   d->run.method = large_enough || _reconstruction_window(piece, &piece->processed_roi_out)
                   ? method : input->filters == 9 ? DT_IOP_DEMOSAIC_VNG : DT_IOP_DEMOSAIC_VNG4;
-  piece->process_halide = d->run.fullscale && !d->run.sharpen ? piece->module->process_halide : NULL;
+  piece->process_halide = d->run.fullscale ? piece->module->process_halide : NULL;
+  piece->record_readout = _record_capture;
   piece->readout_source = d->run.sharpen && d->run.automatic ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
 }
 
@@ -713,8 +706,7 @@ static void _advance(dt_halide_call_t *call)
   call->output = previous;
 }
 
-static int _full_scale(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                       dt_dev_pixelpipe_iop_t *host)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
@@ -735,7 +727,7 @@ static int _full_scale(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
   const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
 
   // alternate the two RGB images so the last pass lands on the destination grid
-  const int passes = dual + (d->gain_map != NULL) + smooth;
+  const int passes = d->run.sharpen + dual + (d->gain_map != NULL) + smooth;
   dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *const spare = passes ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *green = NULL;
@@ -762,18 +754,8 @@ static int _full_scale(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
 
   if(!err && d->run.sharpen)
   {
-    dt_capture_settings_t capture = d->run.capture;
-    if(d->run.automatic)
-    {
-      capture.radius = _calc_auto_radius((float *)call->input->host, &pipe->image, in, piece->filters,
-                                         piece->xtrans, &piece->dsc_in);
-      if(piece->plan.readout) dt_dev_pixelpipe_record_result(host, &capture, sizeof(capture));
-    }
-    _capture_sharpen(piece->module, host, capture, (const float *)cfa->host, (float *)rgb.input->host,
-                     grid->width, grid->height, grid->x, grid->y,
-                     display == DT_DEMOSAIC_DISPLAY_CAPTURE, display == DT_DEMOSAIC_DISPLAY_RADIUS,
-                     piece->xtrans, piece->filters);
-    if(host->process_failed) err = halide_error_code_generic_error;
+    err = _capture_sharpen(piece, &rgb, call->input, grid, cfa);
+    _advance(&rgb);
   }
   if(!err && dual)
   {
@@ -805,22 +787,13 @@ cleanup:
   return err;
 }
 
-int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  return _full_scale(piece, call, NULL);
-}
-
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *i, void *o,
              const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   if(d->run.fullscale)
   {
-    dt_halide_buffer_t src, dst;
-    dt_halide_bind_image(&src, roi_in, (void *)i, &piece->dsc_in);
-    dt_halide_bind(&dst, roi_out, o);
-    const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-    piece->process_failed = _full_scale(piece, &call, piece) != 0;
+    dt_iop_process_halide_cpu(self, piece, i, o, roi_in, roi_out);
     return;
   }
 
@@ -833,24 +806,6 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *i
     dt_iop_clip_and_zoom_demosaic_half_size_f(o, i, roi_out, roi_in, roi_out->width, roi_in->width, piece->filters);
 
   if(d->gain_map) _apply_gain_map(piece, d->gain_map, o, roi_out);
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_demosaic_global_data_t *gd = malloc(sizeof(dt_iop_demosaic_global_data_t));
-  self->data = gd;
-
-  gd->gauss_coeffs = dt_alloc_align_float(CAPTURE_KERNEL_ALIGN * (UCHAR_MAX+1));
-  for(int i = 0; i <= UCHAR_MAX; i++)
-    _calc_9x9_gauss_coeffs(&gd->gauss_coeffs[i * CAPTURE_KERNEL_ALIGN], MAX(1e-7f, (float)i * CAPTURE_GAUSS_FRACTION));
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_demosaic_global_data_t *gd = self->data;
-  dt_free_align(gd->gauss_coeffs);
-  free(self->data);
-  self->data = NULL;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -879,7 +834,8 @@ void commit_params(dt_iop_module_t *self,
     dt_iop_gui_leave_critical_section(self);
   }
   d->run.automatic = p->cs_enabled && (requested || (p->cs_radius == 0.f && !self->dev->altered_at_load));
-  d->run.capture = (dt_capture_settings_t){ p->cs_radius, d->run.automatic ? _capture_noise(img) : p->cs_thrs };
+  const float threshold = d->run.automatic ? .01f * (int)(100.f * _capture_noise(img)) : p->cs_thrs;
+  d->run.capture = (dt_capture_settings_t){ p->cs_radius, threshold };
   d->cs_boost = p->cs_boost;
   d->cs_center = p->cs_center;
   d->cs_enabled = p->cs_enabled;
@@ -972,7 +928,7 @@ void reload_defaults(dt_iop_module_t *self)
   else
     d->demosaicing_method = DT_IOP_DEMOSAIC_RCD;
 
-  d->cs_thrs = _get_variance_threshold(img);
+  d->cs_thrs = _capture_noise(img);
 
   self->hide_enable_button = TRUE;
 
