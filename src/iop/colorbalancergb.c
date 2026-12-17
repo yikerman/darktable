@@ -22,7 +22,6 @@
 #include "common/dttypes.h"
 #include "common/chromatic_adaptation.h"
 #include "common/gamut_mapping.h"
-#include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
@@ -35,6 +34,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 //#include <gtk/gtk.h>
@@ -147,7 +147,7 @@ typedef struct dt_iop_colorbalancergb_data_t
   float shadows_weight, highlights_weight, midtones_weight, mask_grey_fulcrum;
   float white_fulcrum, grey_fulcrum;
   float gamut_LUT[LUT_ELEM] DT_ALIGNED_ARRAY;
-  float max_chroma;
+  dt_colormatrix_t from_pipe, to_pipe;
   dt_iop_colorbalancrgb_saturation_t saturation_formula;
   struct
   {
@@ -155,12 +155,6 @@ typedef struct dt_iop_colorbalancergb_data_t
     int size;
   } checker;
 } dt_iop_colorbalancergb_data_t;
-
-typedef struct dt_iop_colorbalance_global_data_t
-{
-  int kernel_colorbalance_rgb;
-} dt_iop_colorbalancergb_global_data_t;
-
 
 const char *name()
 {
@@ -574,507 +568,38 @@ static inline void opacity_masks(const float x,
   }
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorbalancergb_data_t *d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  if(work_profile == NULL) return; // no point
-
-
-  // work profile can't be fetched in commit_params since it is not yet initialised
-  // work_profile->matrix_in === RGB_to_XYZ
-  // work_profile->matrix_out === XYZ_to_RGB
-
-  // Premultiply the input matrices
-
-  /* What we do here is equivalent to :
-
-    // go to CIE 1931 XYZ 2° D50
-    dot_product(RGB, RGB_to_XYZ, XYZ_D50); // matrice product
-
-    // chroma adapt D50 to D65
-    XYZ_D50_to_65(XYZ_D50, XYZ_D65);       // matrice product
-
-    // go to CIE 2006 LMS
-    XYZ_to_LMS(XYZ_D65, LMS);              // matrice product
-
-  * so we pre-multiply the 3 conversion matrices and operate only one matrix product
-  */
-  dt_colormatrix_t input_matrix = { { 0.0f } };
-  dt_colormatrix_t output_matrix = { { 0.0f } };
-
-  dt_colormatrix_mul(output_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in); // output_matrix used as temp buffer
-  dt_colormatrix_mul(input_matrix, XYZ_D65_to_LMS_2006_D65, output_matrix);
-  dt_colormatrix_t input_matrix_trans;
-  dt_colormatrix_transpose(input_matrix_trans, input_matrix);
-
-  // Premultiply the output matrix
-
-  /* What we do here is equivalent to :
-    XYZ_D65_to_50(XYZ_D65, XYZ_D50);           // matrix product
-    dot_product(XYZ_D50, XYZ_to_RGB, pix_out); // matrix product
-  */
-
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-  dt_colormatrix_t output_matrix_trans;
-  dt_colormatrix_transpose(output_matrix_trans, output_matrix);
-
-  const float *const restrict in = DT_IS_ALIGNED(((const float *const restrict)ivoid));
-  float *const restrict out = DT_IS_ALIGNED(((float *const restrict)ovoid));
-  const float *const restrict gamut_LUT = DT_IS_ALIGNED(((const float *const restrict)d->gamut_LUT));
-
-  const float *const restrict global = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->global);
-  const float *const restrict highlights = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->highlights);
-  const float *const restrict shadows = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->shadows);
-  const float *const restrict midtones = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->midtones);
-
-  const float *const restrict chroma = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->chroma);
-  const float *const restrict saturation = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->saturation);
-  const float *const restrict brilliance = DT_IS_ALIGNED_PIXEL((const float *const restrict)d->brilliance);
-
-  const gboolean mask_display = piece->plan.display != MASK_NONE;
-  const int mask_type = piece->plan.display - MASK_SHADOWS;
-  const size_t checker_1 = d->checker.size;
-  const size_t checker_2 = 2 * checker_1;
-
-  const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
-
-  const float DT_ALIGNED_ARRAY hue_rotation_matrix[2][2] = {
-    { cosf(d->hue_angle), -sinf(d->hue_angle) },
-    { sinf(d->hue_angle),  cosf(d->hue_angle) },
-  };
-
-  const size_t npixels = (size_t)roi_out->height * roi_out->width;
-  const size_t out_width = roi_out->width;
-
-  DT_OMP_FOR()
-  for(size_t k  = 0; k < 4 * npixels; k += 4)
-  {
-    // clip pipeline RGB
-    dt_aligned_pixel_t RGB;
-    copy_pixel(RGB, in + k);
-    dt_vector_clipneg(RGB);
-
-    // go to CIE 2006 LMS D65
-    dt_aligned_pixel_t LMS;
-    dt_apply_transposed_color_matrix(RGB, input_matrix_trans, LMS);
-
-    /* The previous line is equivalent to :
-      // go to CIE 1931 XYZ 2° D50
-      dot_product(RGB, RGB_to_XYZ, XYZ_D50); // matrice product
-
-      // chroma adapt D50 to D65
-      XYZ_D50_to_65(XYZ_D50, XYZ_D65); // matrice product
-
-      // go to CIE 2006 LMS
-      XYZ_to_LMS(XYZ_D65, LMS); // matrice product
-    */
-
-    // go to Filmlight Yrg
-    dt_aligned_pixel_t Yrg = { 0.f };
-    LMS_to_Yrg(LMS, Yrg);
-
-    // go to Ych
-    dt_aligned_pixel_t Ych = { 0.f };
-    Yrg_to_Ych(Yrg, Ych);
-
-    // Sanitize input : no negative luminance
-    Ych[0] = MAX(Ych[0], 0.f);
-
-    // Opacities for luma masks
-    dt_aligned_pixel_t opacities;
-    dt_aligned_pixel_t opacities_comp;
-    opacity_masks(powf(Ych[0], 0.4101205819200422f), // center middle grey in 50 %
-                  d->shadows_weight, d->highlights_weight, d->midtones_weight,
-                  d->mask_grey_fulcrum, opacities, opacities_comp);
-
-    // Hue shift - do it now because we need the gamut limit at output hue right after
-    // The hue rotation is implemented as a matrix multiplication.
-    const float cos_h = Ych[2];
-    const float sin_h = Ych[3];
-    Ych[2] = fmaf(hue_rotation_matrix[0][0], cos_h, hue_rotation_matrix[0][1] * sin_h);
-    Ych[3] = fmaf(hue_rotation_matrix[1][0], cos_h, hue_rotation_matrix[1][1] * sin_h);
-
-    // Linear chroma : distance to achromatic at constant luminance in scene-referred
-    const float chroma_boost = d->chroma_global + scalar_product(opacities, chroma);
-    const float vibrance = d->vibrance * (1.0f - powf(Ych[1], fabsf(d->vibrance)));
-    const float chroma_factor = MAX(1.f + chroma_boost + vibrance, 0.f);
-    Ych[1] *= chroma_factor;
-
-    // clip chroma at constant hue and Y if needed
-    gamut_check_Yrg(Ych);
-
-    // go to Yrg for real
-    Ych_to_Yrg(Ych, Yrg);
-
-    // Go to LMS
-    Yrg_to_LMS(Yrg, LMS);
-
-    // Go to Filmlight RGB
-    LMS_to_gradingRGB(LMS, RGB);
-
-    // Color balance
-    for_four_channels(c, aligned(RGB, global))
-    {
-      // global : offset
-      RGB[c] += global[c];
-    }
-    for_four_channels(c, aligned(RGB, opacities, opacities_comp, shadows, midtones, highlights:16))
-    {
-      //  highlights, shadows : 2 slopes with masking
-      RGB[c] *= opacities_comp[2] * (opacities_comp[0] + opacities[0] * shadows[c]) + opacities[2] * highlights[c];
-      // factorization of : (RGB[c] * (1.f - alpha) + RGB[c] * d->shadows[c] * alpha) * (1.f - beta)  + RGB[c] * d->highlights[c] * beta;
-    }
-    dt_aligned_pixel_t sign;
-    for_each_channel(c)
-      sign[c] = (RGB[c] < 0.f) ? -1.f : 1.f;
-    dt_aligned_pixel_t abs_RGB;
-    for_each_channel(c)
-      abs_RGB[c] = fabsf(RGB[c]);
-    dt_aligned_pixel_t scaled_RGB;
-    for_each_channel(c)
-      scaled_RGB[c] = abs_RGB[c] /d->white_fulcrum;
-    dt_vector_powf(scaled_RGB, midtones, RGB);
-    for_each_channel(c)
-      RGB[c] = RGB[c] * sign[c] * d->white_fulcrum;
-
-    // for the non-linear ops we need to go in Yrg again because RGB doesn't preserve color
-    gradingRGB_to_LMS(RGB, LMS);
-    LMS_to_Yrg(LMS, Yrg);
-
-    // Y midtones power (gamma)
-    Yrg[0] = powf(MAX(Yrg[0] / d->white_fulcrum, 0.f), d->midtones_Y) * d->white_fulcrum;
-
-    // Y fulcrumed contrast
-    Yrg[0] = d->grey_fulcrum * powf(Yrg[0] / d->grey_fulcrum, d->contrast);
-
-    Yrg_to_LMS(Yrg, LMS);
-    dt_aligned_pixel_t XYZ_D65 = { 0.f };
-    LMS_to_XYZ(LMS, XYZ_D65);
-
-    // Perceptual color adjustments
-    if(d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ)
-    {
-      dt_aligned_pixel_t Jab = { 0.f };
-      dt_XYZ_2_JzAzBz(XYZ_D65, Jab);
-
-      // Convert to JCh
-      float JC[2] = { Jab[0], dt_fast_hypotf(Jab[1], Jab[2]) };   // brightness/chroma vector
-      const float h = atan2f(Jab[2], Jab[1]);  // hue : (a, b) angle
-
-      // Project JC onto S, the saturation eigenvector, with orthogonal vector O.
-      // Note : O should be = (C * cosf(T) - J * sinf(T)) = 0 since S is the eigenvector,
-      // so we add the chroma projected along the orthogonal axis to get some control value
-      const float T = atan2f(JC[1], JC[0]); // angle of the eigenvector over the hue plane
-      const float sin_T = sinf(T);
-      const float cos_T = cosf(T);
-      const float DT_ALIGNED_PIXEL M_rot_dir[2][2] = { {  cos_T,  sin_T },
-                                                      { -sin_T,  cos_T } };
-      const float DT_ALIGNED_PIXEL M_rot_inv[2][2] = { {  cos_T, -sin_T },
-                                                      {  sin_T,  cos_T } };
-      float SO[2];
-
-      // brilliance & Saturation : mix of chroma and luminance
-      const float boosts[2] = { 1.f + d->brilliance_global + scalar_product(opacities, brilliance),     // move in S direction
-                                d->saturation_global + scalar_product(opacities, saturation) }; // move in O direction
-
-      SO[0] = JC[0] * M_rot_dir[0][0] + JC[1] * M_rot_dir[0][1];
-      SO[1] = SO[0] * MIN(MAX(T * boosts[1], -T), M_PI_2f - T);
-      SO[0] = MAX(SO[0] * boosts[0], 0.f);
-
-      // Project back to JCh, that is rotate back of -T angle
-      JC[0] = MAX(SO[0] * M_rot_inv[0][0] + SO[1] * M_rot_inv[0][1], 0.f);
-      JC[1] = MAX(SO[0] * M_rot_inv[1][0] + SO[1] * M_rot_inv[1][1], 0.f);
-
-      // Gamut mapping
-      const float out_max_sat_h = lookup_gamut(gamut_LUT, h);
-      // if JC[0] == 0.f, the saturation / luminance ratio is infinite - assign the largest practical value we have
-      const float sat = (JC[0] > 0.f) ? soft_clip(JC[1] / JC[0], 0.8f * out_max_sat_h, out_max_sat_h)
-                                      : out_max_sat_h;
-      const float max_C_at_sat = JC[0] * sat;
-      // if sat == 0.f, the chroma is zero - assign the original luminance because there's no need to gamut map
-      const float max_J_at_sat = (sat > 0.f) ? JC[1] / sat : JC[0];
-      JC[0] = (JC[0] + max_J_at_sat) / 2.f;
-      JC[1] = (JC[1] + max_C_at_sat) / 2.f;
-
-      // Gamut-clip in Jch at constant hue and lightness,
-      // e.g. find the max chroma available at current hue that doesn't
-      // yield negative L'M'S' values, which will need to be clipped during conversion
-      const float cos_H = cosf(h);
-      const float sin_H = sinf(h);
-
-      const float d0 = 1.6295499532821566e-11f;
-      const float dd = -0.56f;
-      float Iz = JC[0] + d0;
-      Iz /= (1.f + dd - dd * Iz);
-      Iz = MAX(Iz, 0.f);
-
-      static const dt_colormatrix_t AI_trans
-          = { {  1.0f,                 1.0f,                                1.0f, 0.0f },
-              {  0.1386050432715393f, -0.1386050432715393f, -0.0960192420263190f, 0.0f },
-              {  0.0580473161561189f, -0.0580473161561189f, -0.8118918960560390f, 0.0f } };
-
-      // Do a test conversion to L'M'S'
-      const dt_aligned_pixel_t IzAzBz = { Iz, JC[1] * cos_H, JC[1] * sin_H, 0.f };
-      dt_apply_transposed_color_matrix(IzAzBz, AI_trans, LMS);
-
-      // Clip chroma
-      float max_C = JC[1];
-      if(LMS[0] < 0.f)
-        max_C = MIN(-Iz / (AI_trans[1][0] * cos_H + AI_trans[2][0] * sin_H), max_C);
-
-      if(LMS[1] < 0.f)
-        max_C = MIN(-Iz / (AI_trans[1][1] * cos_H + AI_trans[2][1] * sin_H), max_C);
-
-      if(LMS[2] < 0.f)
-        max_C = MIN(-Iz / (AI_trans[1][2] * cos_H + AI_trans[2][2] * sin_H), max_C);
-
-      // Project back to JzAzBz for real
-      Jab[0] = JC[0];
-      Jab[1] = max_C * cos_H;
-      Jab[2] = max_C * sin_H;
-
-      dt_JzAzBz_2_XYZ(Jab, XYZ_D65);
-    }
-    else
-    {
-      dt_aligned_pixel_t xyY, JCH, HCB;
-      dt_D65_XYZ_to_xyY(XYZ_D65, xyY);
-      xyY_to_dt_UCS_JCH(xyY, L_white, JCH);
-      dt_UCS_JCH_to_HCB(JCH, HCB);
-
-      const float radius = dt_fast_hypotf(HCB[1], HCB[2]);
-      const float sin_T = (radius > 0.f) ? HCB[1] / radius : 0.f;
-      const float cos_T = (radius > 0.f) ? HCB[2] / radius : 0.f;
-      const float DT_ALIGNED_PIXEL M_rot_inv[2][2] = { { cos_T,  sin_T }, { -sin_T, cos_T } };
-      // This would be the full matrice of direct rotation if we didn't need only its last row
-      //const float DT_ALIGNED_PIXEL M_rot_dir[2][2] = { { cos_T, -sin_T }, {  sin_T, cos_T } };
-
-      const float P = MAX(FLT_MIN, HCB[1]); // as HCB[1] is at least zero we don't fiddle with sign
-      const float W = sin_T * HCB[1] + cos_T * HCB[2];
-
-      float a = MAX(1.f + d->saturation_global + scalar_product(opacities, saturation), 0.f);
-      const float b = MAX(1.f + d->brilliance_global + scalar_product(opacities, brilliance), 0.f);
-
-      const float max_a = dt_fast_hypotf(P, W) / P;
-      a = soft_clip(a, 0.5f * max_a, max_a);
-
-      const float P_prime = (a - 1.f) * P;
-      const float W_prime = sqrtf(sqf(P) * (1.f - sqf(a)) + sqf(W)) * b;
-
-      HCB[1] = MAX(M_rot_inv[0][0] * P_prime + M_rot_inv[0][1] * W_prime, 0.f);
-      HCB[2] = MAX(M_rot_inv[1][0] * P_prime + M_rot_inv[1][1] * W_prime, 0.f);
-
-      dt_UCS_HCB_to_JCH(HCB, JCH);
-
-      // Gamut mapping
-      const float max_colorfulness = lookup_gamut(gamut_LUT, JCH[2]); // WARNING : this is M²
-      const float max_chroma = (15.932993652962535f * powf(JCH[0] * L_white, 0.6523997524738018f)
-                                * powf(max_colorfulness, 0.6007557017508491f) / L_white);
-      const dt_aligned_pixel_t JCH_gamut_boundary = { JCH[0], max_chroma, JCH[2], 0.f };
-      dt_aligned_pixel_t HSB_gamut_boundary;
-      dt_UCS_JCH_to_HSB(JCH_gamut_boundary, HSB_gamut_boundary);
-
-      // Clip saturation at constant brightness
-      dt_aligned_pixel_t HSB = { HCB[0], (HCB[2] > 0.f) ? HCB[1] / HCB[2] : 0.f, HCB[2], 0.f };
-      HSB[1] = soft_clip(HSB[1], 0.8f * HSB_gamut_boundary[1], HSB_gamut_boundary[1]);
-
-      dt_UCS_HSB_to_JCH(HSB, JCH);
-      dt_UCS_JCH_to_xyY(JCH, L_white, xyY);
-      dt_xyY_to_XYZ(xyY, XYZ_D65);
-    }
-
-    // Project back to D50 pipeline RGB
-    dt_aligned_pixel_t pix_out;
-    dt_apply_transposed_color_matrix(XYZ_D65, output_matrix_trans, pix_out);
-
-    /* The previous line is equivalent to :
-      XYZ_D65_to_50(XYZ_D65, XYZ_D50);           // matrix product
-      dot_product(XYZ_D50, XYZ_to_RGB, pix_out); // matrix product
-    */
-
-    if(mask_display)
-    {
-      // draw checkerboard
-      dt_aligned_pixel_t color;
-      const size_t i = (k / 4) / out_width;
-      const size_t j = (k / 4) % out_width;
-      if(i % checker_1 < i % checker_2)
-      {
-        if(j % checker_1 < j % checker_2)
-          copy_pixel(color, d->checker.color_2);
-        else
-          copy_pixel(color, d->checker.color_1);
-      }
-      else
-      {
-        if(j % checker_1 < j % checker_2)
-          copy_pixel(color, d->checker.color_1);
-        else
-          copy_pixel(color, d->checker.color_2);
-      }
-
-      float opacity = opacities[mask_type];
-      const float opacity_comp = 1.0f - opacity;
-
-      dt_vector_clipneg(pix_out);
-      for_four_channels(c, aligned(pix_out, color:16))
-        pix_out[c] = opacity_comp * color[c] + opacity * pix_out[c];
-      pix_out[3] = 1.0f; // alpha is opaque, we need to preview it
-    }
-    else
-    {
-      dt_vector_clipneg(pix_out);
-    }
-    copy_pixel_nontemporal(out + k, pix_out);
-  }
-  dt_omploop_sfence();	// ensure all nontemporal writes complete before we use them
-}
-
-
-#if HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorbalancergb_data_t *const d = piece->data;
-  const dt_iop_colorbalancergb_global_data_t *const gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  if(piece->colors != 4)
-  {
-    dt_control_log(_("colorbalance works only on RGB input"));
-    return err;
-  }
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  // Get working color profile
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  if(work_profile == NULL) return err; // no point
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
-  cl_float *profile_lut_cl = NULL;
-
-  cl_mem input_matrix_cl = NULL;
-  cl_mem output_matrix_cl = NULL;
-  cl_mem gamut_LUT_cl = NULL;
-  cl_mem hue_rotation_matrix_cl = NULL;
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid, &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto error;
-
-  // repack the matrices as flat AVX2-compliant matrice
-  // work profile can't be fetched in commit_params since it is not yet initialised
-  // work_profile->matrix_in === RGB_to_XYZ
-  // work_profile->matrix_out === XYZ_to_RGB
-
-  // Premultiply the input matrices
-
-  /* What we do here is equivalent to :
-
-    // go to CIE 1931 XYZ 2° D50
-    dot_product(RGB, RGB_to_XYZ, XYZ_D50); // matrice product
-
-    // chroma adapt D50 to D65
-    XYZ_D50_to_65(XYZ_D50, XYZ_D65);       // matrice product
-
-    // go to CIE 2006 LMS
-    XYZ_to_LMS(XYZ_D65, LMS);              // matrice product
-
-  * so we pre-multiply the 3 conversion matrices and operate only one matrix product
-  */
-  dt_colormatrix_t input_matrix;
-  dt_colormatrix_t output_matrix;
-
-  dt_colormatrix_mul(output_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in); // output_matrix used as temp buffer
-  dt_colormatrix_mul(input_matrix, XYZ_D65_to_LMS_2006_D65, output_matrix);
-
-  // Premultiply the output matrix
-
-  /* What we do here is equivalent to :
-    XYZ_D65_to_50(XYZ_D65, XYZ_D50);           // matrix product
-    dot_product(XYZ_D50, XYZ_to_RGB, pix_out); // matrix product
-  */
-
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-  input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  gamut_LUT_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_LUT), (void *)d->gamut_LUT);
-
-  const gboolean mask_display = piece->plan.display != MASK_NONE;
-  const int mask_type = piece->plan.display - MASK_SHADOWS;
-  const int checker_1 = d->checker.size;
-  const int checker_2 = 2 * checker_1;
-
-  const float L_white = Y_to_dt_UCS_L_star(d->white_fulcrum);
-
-  float hue_rotation_matrix[4]
-    = { cosf(d->hue_angle), -sinf(d->hue_angle), sinf(d->hue_angle), cosf(d->hue_angle) };
-  hue_rotation_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 4 * sizeof(float), hue_rotation_matrix);
-
-  if(input_matrix_cl == NULL || output_matrix_cl == NULL || gamut_LUT_cl == NULL || hue_rotation_matrix_cl == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorbalance_rgb, width, height,
-    CLARG(dev_in), CLARG(dev_out),
-    CLARG(width), CLARG(height), CLARG(dev_profile_info), CLARG(input_matrix_cl), CLARG(output_matrix_cl),
-    CLARG(gamut_LUT_cl), CLARG(d->shadows_weight), CLARG(d->highlights_weight), CLARG(d->midtones_weight),
-    CLARG(d->mask_grey_fulcrum), CLARG(d->hue_angle), CLARG(d->chroma_global), CLARG(d->chroma), CLARG(d->vibrance),
-    CLARG(d->global), CLARG(d->shadows), CLARG(d->highlights), CLARG(d->midtones), CLARG(d->white_fulcrum),
-    CLARG(d->midtones_Y), CLARG(d->grey_fulcrum), CLARG(d->contrast), CLARG(d->brilliance_global),
-    CLARG(d->brilliance), CLARG(d->saturation_global), CLARG(d->saturation), CLARG(mask_display), CLARG(mask_type),
-    CLARG(checker_1), CLARG(checker_2), CLARG(d->checker.color_1), CLARG(d->checker.color_2), CLARG(L_white),
-    CLARG(d->saturation_formula), CLARG(hue_rotation_matrix_cl));
-
-error:
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-  dt_opencl_release_mem_object(input_matrix_cl);
-  dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(gamut_LUT_cl);
-  dt_opencl_release_mem_object(hue_rotation_matrix_cl);
+  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
+  const __typeof__(call->backend->colorbalancergb_jz) kernel =
+    d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
+      ? call->backend->colorbalancergb_jz : call->backend->colorbalancergb_ucs;
+  const int err = kernel(
+    call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), DT_HALIDE_MATRIX(d->to_pipe),
+    d->global[0], d->global[1], d->global[2],
+    d->shadows[0], d->shadows[1], d->shadows[2],
+    d->midtones[0], d->midtones[1], d->midtones[2],
+    d->highlights[0], d->highlights[1], d->highlights[2],
+    d->midtones_Y, d->shadows_weight, d->midtones_weight, d->highlights_weight, d->mask_grey_fulcrum,
+    d->white_fulcrum, d->grey_fulcrum, d->contrast, Y_to_dt_UCS_L_star(d->white_fulcrum),
+    cosf(d->hue_angle), sinf(d->hue_angle), d->vibrance,
+    d->chroma_global, d->saturation_global, d->brilliance_global,
+    d->chroma[0], d->chroma[1], d->chroma[2],
+    d->saturation[0], d->saturation[1], d->saturation[2],
+    d->brilliance[0], d->brilliance[1], d->brilliance[2],
+    piece->plan.display, piece->plan.display ? d->checker.size : 1,
+    piece->processed_roi_out.x, piece->processed_roi_out.y,
+    d->checker.color_1[0], d->checker.color_1[1], d->checker.color_1[2],
+    d->checker.color_2[0], d->checker.color_2[1], d->checker.color_2[2], call->output);
+  dt_halide_free(gamut);
   return err;
 }
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl in programs.conf
-  dt_iop_colorbalancergb_global_data_t *gd = malloc(sizeof(dt_iop_colorbalancergb_global_data_t));
-
-  self->data = gd;
-  gd->kernel_colorbalance_rgb = dt_opencl_create_kernel(program, "colorbalancergb");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_colorbalancergb_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorbalance_rgb);
-  free(self->data);
-  self->data = NULL;
-}
-#endif
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   dt_iop_colorbalancergb_data_t *d = piece->data;
   const dt_iop_colorbalancergb_params_t *p = (dt_iop_colorbalancergb_params_t *)p1;
 
@@ -1184,9 +709,16 @@ static void _build_jzazbz(dt_colormatrix_t input_matrix, float *lut)
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_colorbalancergb_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
+  // enter in CIE 2006 LMS and return from D65 XYZ
+  dt_colormatrix_t to_xyz;
+  dt_colormatrix_mul(to_xyz, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
+  dt_colormatrix_mul(d->from_pipe, to_xyz, XYZ_D65_to_LMS_2006_D65_trans);
+  dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
+
   const dt_gamut_builder_t build = d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
     ? _build_jzazbz : dt_UCS_22_build_gamut_LUT;
-  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, build, d->gamut_LUT);
+  dt_gamut_resolve(&piece->analysis_hash, profile, build, d->gamut_LUT);
 
   piece->resolved = &d->checker;
   piece->resolved_size = piece->plan.display ? sizeof(d->checker) : 0;
