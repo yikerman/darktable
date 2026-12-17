@@ -8,6 +8,7 @@
 #include "bilateral.h"
 #include "gaussian.h"
 #include "pointwise.h"
+#include "wavelet.h"
 
 namespace
 {
@@ -29,7 +30,6 @@ public:
   }
 };
 
-// three-tap hat transform from Marco Rossini's GIMP wavelet decomposition
 class Wavelet : public Generator<Wavelet>
 {
 public:
@@ -40,16 +40,8 @@ public:
   void generate()
   {
     Var x, y, c;
-    const auto neighbor = [&](Expr pos, int axis, int sign) {
-      const Expr lo = input.dim(axis).min(), hi = input.dim(axis).max();
-      const Expr sample = pos + sign * min(step, hi - lo);
-      return clamp(select(sample < lo, 2 * lo - sample, sample > hi, 2 * hi - sample, sample), lo, hi);
-    };
-    Func vertical;
-    vertical(x, y, c) = 2.f * input(x, y, c) + input(x, neighbor(y, 1, -1), c)
-                                               + input(x, neighbor(y, 1, 1), c);
-    low(x, y, c) = (2.f * vertical(x, y, c) + vertical(neighbor(x, 0, -1), y, c)
-                                              + vertical(neighbor(x, 0, 1), y, c)) / 16.f;
+    const Func blur = dt::wavelet_low(input, step);
+    low(x, y, c) = blur(x, y, c);
     high(x, y, c) = input(x, y, c) - low(x, y, c);
     dt::schedule_rgba(get_target(), input, low, x, y, c);
     dt::schedule_rgba(get_target(), input, high, x, y, c);
