@@ -740,6 +740,17 @@ struct dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
                                 const gboolean finalscale,
                                 const dt_display_output_t *output);
 
+typedef struct dt_dev_nested_image_t
+{
+  dt_hash_t key;
+  struct dt_halide_buffer_t *pixels;
+  const struct dt_halide_backend_t *target;
+} dt_dev_nested_image_t;
+
+// replace the previous working RGB image only after resolving the complete nested plan
+gboolean dt_dev_nested_image(dt_dev_nested_image_t *image, dt_imgid_t imgid, int width, int height,
+                             GList *module_filter_out);
+
 gboolean dt_dev_equal_chroma(const float *f, const double *d);
 void dt_dev_reset_chroma(dt_develop_t *dev);
 void dt_dev_clear_chroma_troubles(dt_develop_t *dev);

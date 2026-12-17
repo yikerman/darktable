@@ -189,9 +189,9 @@ for an earlier serial.
 - `pipe->output_encoding` says what the output values of the pipe are. See
   below.
 - `dt_dev_image()` takes the output of its sink and returns the frame its
-  pipe published. An image encoding of type `DT_COLORSPACE_NONE` asks for
-  no display encoding: the overlay filters colorout out, and its frame
-  stays in the working RGB profile.
+  pipe published. An overlay instead requests a nested image with
+  `dt_dev_nested_image()`. It filters out colorout and receives the
+  working RGB buffer directly.
 - Export, thumbnail and AI pipes have no output (`type` is
   `DT_COLORSPACE_NONE`).
 

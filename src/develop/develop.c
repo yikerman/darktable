@@ -896,6 +896,8 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
                              port ? 1.0 : buf.iscale);
 
+  if(pipe->nested) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
+
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 
   if(pipe->loading)
@@ -4312,15 +4314,17 @@ void dt_dev_undo_end_record(dt_develop_t *dev)
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE);
 }
 
-dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
-                         const size_t width,
-                         const size_t height,
-                         const gboolean fit,
-                         const int history_end,
-                         const int snapshot_id,
-                         GList *module_filter_out,
-                         const gboolean finalscale,
-                         const dt_display_output_t *output)
+static gboolean _dev_image(const dt_imgid_t imgid,
+                           const size_t width,
+                           const size_t height,
+                           const gboolean fit,
+                           const int history_end,
+                           const int snapshot_id,
+                           GList *module_filter_out,
+                           const gboolean finalscale,
+                           const dt_display_output_t *output,
+                           dt_frame_t **frame,
+                           dt_dev_nested_image_t *nested)
 {
   dt_develop_t dev;
   dt_dev_init(&dev, FALSE);
@@ -4334,8 +4338,9 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
   if(!pipe || !dt_dev_pixelpipe_init(pipe))
   {
     dt_dev_cleanup(&dev);
-    return NULL;
+    return FALSE;
   }
+  pipe->nested = nested;
   pipe->type |= DT_DEV_PIXELPIPE_IMAGE | (finalscale ? DT_DEV_PIXELPIPE_IMAGE_FINAL : DT_DEV_PIXELPIPE_NONE);
   pipe->output = *output;
   pipe->loading = TRUE;
@@ -4363,10 +4368,38 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
 
   // the frame names its profile as the registry holds it, so it outlives
   // this develop and the profile infos it frees
-  dt_frame_t *frame = pipe->frame;
-  pipe->frame = NULL;
+  if(frame) *frame = g_steal_pointer(&pipe->frame);
+  const gboolean complete = pipe->plan_complete;
   dt_dev_cleanup(&dev);
+  return complete;
+}
+
+dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
+                         const size_t width,
+                         const size_t height,
+                         const gboolean fit,
+                         const int history_end,
+                         const int snapshot_id,
+                         GList *module_filter_out,
+                         const gboolean finalscale,
+                         const dt_display_output_t *output)
+{
+  dt_frame_t *frame = NULL;
+  _dev_image(imgid, width, height, fit, history_end, snapshot_id, module_filter_out, finalscale,
+             output, &frame, NULL);
   return frame;
+}
+
+gboolean dt_dev_nested_image(dt_dev_nested_image_t *image, const dt_imgid_t imgid,
+                             const int width, const int height, GList *module_filter_out)
+{
+  const dt_display_output_t sink = {
+    .image = { .type = DT_COLORSPACE_NONE, .headroom = 1.f },
+    .device = { .type = DT_COLORSPACE_NONE },
+    .format = DT_FRAME_FLOAT
+  };
+  return _dev_image(imgid, width, height, TRUE, -1, -1, module_filter_out, TRUE,
+                    &sink, NULL, image);
 }
 
 gboolean dt_dev_equal_chroma(const float *f, const double *d)

@@ -122,8 +122,9 @@ The warp filter is bound before canvas sizing and the scaling filter before
 region planning. Both enter the source key. Geometry, image and mask sampling
 and device retry use these same filters through the end of the request.
 Output-dependent operations include the values they actually use.
-At colorout the key also includes the output profile, encoding, proof
-request and device encoding used for UI tones.
+At colorout the key includes the delivery profile and encoding, the
+effective transform and any gamut warning drawn into the image.
+Host simulation and paper viewing conditions belong to the frame.
 
 `dt_iop_commit_params()` records the operation, instance and committed
 parameter bytes in `piece->hash`. Planning hashes the form tree from the
@@ -170,11 +171,12 @@ those results reach the GUI.
 The key does not hash the pipe or the image record wholesale. It hashes selected fields, so "I can reach it through `piece->pipe` or `self->dev`" is not a reason to assume an input is covered. Three cases worth knowing:
 
 - **Image metadata other than the id.** The id identifies the image; it does not version it. Most of `dt_image_t` is capture data fixed at import, and the darkroom works from a copy of the record taken when the image was loaded (`dev->image_storage`, `src/develop/develop.c`), so that part cannot move under a running pipe. The database-backed part can, and none of it is read from that copy: on every call, `dt_variables_expand()` takes the rating from the live image-cache record and the color labels, tags and user metadata from their own tables (`src/common/variables.c`). Where each can be edited differs — the rating and the color labels from within the darkroom, the tagging panel there too when `plugins/darkroom/tagging/visible` is set, the user-metadata editor in lighttable and tethering only (`src/libs/metadata.c`).
-- **Profile contents.** Interned profile-info pointers identify profiles within a develop session.
-  The profile registry supplies an identity for the loaded content. A system display
+- **Profile contents.** Profile-info pointers identify allocations within one develop.
+  Nested images can outlive that develop, so the renderer uses the profile
+  type, filename, intent and the registry's identity for the loaded content. A system display
   profile can change under the same filename, so that lookup also uses the registry's
   `cmsHPROFILE`. Temporary allocation addresses cannot serve as profile identities.
-- **Preferences and other process-global state.** `colorout` reads `plugins/lighttable/export/force_lcms2` from the config, and on a presented pipe the soft proof's settings, the export module's color settings among them (`src/iop/colorout.c`). What it resolves from them reaches the key through `pipe->colorout_request`, below.
+- **Preferences and other process-global state.** `colorout` resolves the request for LittleCMS and the proof's delivery settings before lookup. A proof can change the delivery target or the mastering peak. A simulation that preserves delivery keeps the same pixel key.
 
 Choose the dependency's owner according to its lifetime.
 

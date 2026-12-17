@@ -1661,8 +1661,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   piece->region = d->enable_highlight_reconstruction ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
 
   // the newer gamut mapping uses the actual output profile
-  piece->resolved = &pipe->output_profile_info;
-  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->output_profile_info) : 0;
+  piece->resolved = &pipe->output_profile_key;
+  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->output_profile_key) : 0;
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)

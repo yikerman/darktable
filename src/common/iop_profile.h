@@ -54,6 +54,16 @@ typedef struct dt_iop_order_iccprofile_info_t
   float whitepoint[2];
 } dt_iop_order_iccprofile_info_t;
 
+// profile infos belong to a develop. The registry's content outlives a nested develop
+static inline dt_hash_t dt_ioppr_profile_key(const dt_iop_order_iccprofile_info_t *profile)
+{
+  if(!profile) return DT_INVALID_HASH;
+  dt_hash_t key = dt_hash(DT_INITHASH, &profile->type, sizeof(profile->type));
+  key = dt_hash(key, &profile->profile, sizeof(profile->profile));
+  key = dt_hash(key, &profile->intent, sizeof(profile->intent));
+  return dt_hash(key, profile->filename, strlen(profile->filename));
+}
+
 /** must be called before using profile_info, default lutsize = 0 */
 void dt_ioppr_init_profile_info(dt_iop_order_iccprofile_info_t *profile_info,
                                 const int lutsize);

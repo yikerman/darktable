@@ -73,9 +73,7 @@ static cairo_surface_t *_surface_new(const int width,
   return surface;
 }
 
-static cairo_surface_t *_pack(const float *const pixels,
-                              const int width,
-                              const int height)
+cairo_surface_t *dt_frame_pack(const float *const pixels, const int width, const int height)
 {
   cairo_surface_t *surface = _surface_new(width, height);
   if(!surface) return NULL;
@@ -338,7 +336,7 @@ static _rendition_t *_render(const dt_frame_t *f,
       r->pixels = values;
     else
     {
-      if(values || !convert) r->surface = _pack(values ? values : in, width, height);
+      if(values || !convert) r->surface = dt_frame_pack(values ? values : in, width, height);
       dt_free_align(values);
     }
   }

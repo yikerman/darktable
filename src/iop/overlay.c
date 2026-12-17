@@ -103,17 +103,12 @@ typedef struct dt_iop_overlay_params_t
   int64_t dummy2;
 } dt_iop_overlay_params_t;
 
-typedef struct dt_iop_overlay_source_t
-{
-  dt_hash_t content;
-  int width, height;
-} dt_iop_overlay_source_t;
-
 typedef struct dt_iop_overlay_data_t
 {
   dt_iop_overlay_params_t params;
-  dt_iop_overlay_source_t source;
-  dt_frame_t *frame;
+  dt_dev_nested_image_t layer;
+  dt_imgid_t imgid;
+  dt_iop_roi_t source;
 } dt_iop_overlay_data_t;
 
 typedef struct dt_iop_overlay_gui_data_t
@@ -220,34 +215,24 @@ static void _module_remove_callback(gpointer instance,
     dt_overlay_remove(self->dev->image_storage.id, p->imgid);
 }
 
-static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+static void _clear_layer(dt_iop_overlay_data_t *d)
 {
-  dt_iop_overlay_data_t *const d = piece->data;
-  const dt_iop_overlay_params_t *const p = &d->params;
-  dt_frame_unref(d->frame);
-  d->frame = NULL;
-  d->source = (dt_iop_overlay_source_t){ 0 };
+  dt_halide_free(d->layer.pixels);
+  d->layer = (dt_dev_nested_image_t){ 0 };
+}
 
-  // reimporting a removed image gives it a new id
-  dt_imgid_t imgid = p->imgid;
-  if(dt_is_valid_imgid(imgid) && !dt_image_exists(imgid))
-    imgid = dt_image_get_id_full_path(p->filename);
-  if(dt_pipe_is_full(piece->pipe))
-    piece->plan.info = g_bytes_new(&imgid, sizeof(imgid));
-  if(!dt_is_valid_imgid(imgid) || p->opacity == 0.f) return;
-
+static gboolean _render_layer(const dt_dev_pixelpipe_iop_t *piece, const dt_imgid_t imgid,
+                              dt_dev_nested_image_t *layer)
+{
   // dropped images are checked for cycles, imported histories need not be.
   // nested pipes run synchronously on this thread
   static GPrivate ancestors = G_PRIVATE_INIT(NULL);
   const dt_image_t *const parent = &piece->pipe->image;
   GSList path = { GINT_TO_POINTER(parent->id), g_private_get(&ancestors) };
-  if(g_slist_find(path.next, GINT_TO_POINTER(imgid))) return;
+  if(g_slist_find(path.next, GINT_TO_POINTER(imgid))) return FALSE;
 
-  const gboolean legacy = p->compositing == DT_OVERLAY_COMPOSITE_LEGACY;
-  const dt_display_output_t sink =
-    { .image = { .type = DT_COLORSPACE_NONE, .headroom = 1.0f },
-      .device = { .type = DT_COLORSPACE_NONE },
-      .format = legacy ? DT_FRAME_RGB24 : DT_FRAME_FLOAT };
+  const dt_iop_overlay_data_t *const d = piece->data;
+  const gboolean legacy = d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY;
 
   // scale-dependent modules must see the same size at every host zoom.
   // only the float path turns the storage box to match the source orientation
@@ -265,28 +250,35 @@ static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_
   }
 
   g_private_set(&ancestors, &path);
-  d->frame = dt_dev_image(imgid, width, height, TRUE, -1, -1,
-                          _get_disabled_modules(piece, imgid), TRUE, &sink);
+  const gboolean ok = dt_dev_nested_image(layer, imgid, width, height, _get_disabled_modules(piece, imgid));
   g_private_set(&ancestors, path.next);
+  return ok;
+}
 
-  if(!d->frame) return;
-  const dt_frame_geometry_t *const geometry = dt_frame_geometry(d->frame);
-  const size_t samples = (size_t)4 * geometry->width * geometry->height;
-  if(legacy)
-  {
-    cairo_surface_t *const packed = dt_frame_surface(d->frame, NULL);
-    if(!packed)
-    {
-      dt_frame_unref(d->frame);
-      d->frame = NULL;
-      return;
-    }
-    d->source.content = dt_hash(DT_INITHASH, cairo_image_surface_get_data(packed), samples);
-  }
-  else
-    d->source.content = dt_hash(DT_INITHASH, dt_frame_pixels(d->frame), samples * sizeof(float));
-  d->source.width = geometry->width;
-  d->source.height = geometry->height;
+static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_overlay_data_t *const d = piece->data;
+  const dt_iop_overlay_params_t *const p = &d->params;
+
+  // reimporting a removed image gives it a new id
+  dt_imgid_t imgid = p->imgid;
+  if(dt_is_valid_imgid(imgid) && !dt_image_exists(imgid))
+    imgid = dt_image_get_id_full_path(p->filename);
+  if(dt_pipe_is_full(piece->pipe))
+    piece->plan.info = g_bytes_new(&imgid, sizeof(imgid));
+  if(!dt_is_valid_imgid(imgid) || p->opacity == 0.f) goto unavailable;
+
+  if(piece->pipe->nocache) _clear_layer(d);
+  d->imgid = imgid;
+  d->layer.target = piece->pipe->halide;
+  if(!_render_layer(piece, imgid, &d->layer)) goto unavailable;
+  if(!d->layer.key) piece->pipe->missing_input = TRUE;
+  const halide_dimension_t *const shape = d->layer.pixels->shape;
+  d->source = (dt_iop_roi_t){ 0, 0, shape[0].extent, shape[1].extent, 1.f };
+  return;
+
+unavailable:
+  _clear_layer(d);
 }
 
 // Placement geometry shared by the HQ (float) and legacy (Cairo) compositors.
@@ -305,7 +297,7 @@ static _overlay_geometry_t _overlay_compute_geometry(const dt_dev_pixelpipe_iop_
 {
   const dt_iop_overlay_data_t *const d = piece->data;
   const dt_iop_overlay_params_t *const data = &d->params;
-  const dt_iop_overlay_source_t dimension = d->source;
+  const dt_iop_roi_t dimension = d->source;
 
   const float iw     = piece->buf_in.width;
   const float ih     = piece->buf_in.height;
@@ -529,10 +521,31 @@ static void _picture_shift(const dt_dev_pixelpipe_iop_t *piece,
   }
 }
 
+static gboolean _host_layer(const dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_overlay_data_t *const d = piece->data;
+  if(dt_halide_host(d->layer.pixels)) return TRUE;
+
+  // after device loss the source may have changed. Accept a replay only
+  // when its decode and complete nested plan still identify the same input
+  dt_dev_nested_image_t retry = { .target = dt_halide_backend(NULL) };
+  if(!d->layer.key || !_render_layer(piece, d->imgid, &retry) || retry.key != d->layer.key)
+  {
+    dt_halide_free(retry.pixels);
+    return FALSE;
+  }
+  _clear_layer(d);
+  d->layer = retry;
+  return TRUE;
+}
+
 static int _process_legacy(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
                            const _overlay_geometry_t geo, const float angle, const float opacity)
 {
   const dt_iop_overlay_data_t *const d = piece->data;
+  const float *const host = (const float *)d->layer.pixels->buffer.host;
+  cairo_surface_t *const packed = dt_frame_pack(host, d->source.width, d->source.height);
+  if(!packed) return halide_error_code_out_of_memory;
   const halide_dimension_t *const out = call->output->dim;
   cairo_surface_t *const surface =
     cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out[0].extent, out[1].extent);
@@ -541,11 +554,11 @@ static int _process_legacy(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
     dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo surface error: %s",
              cairo_status_to_string(cairo_surface_status(surface)));
     cairo_surface_destroy(surface);
+    cairo_surface_destroy(packed);
     return call->backend->copy_window(call->input, 0, 0, call->output);
   }
 
   const float scale = piece->processed_roi_out.scale;
-  cairo_surface_t *const packed = dt_frame_surface(d->frame, NULL);
   dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
   cairo_t *cr = cairo_create(surface);
   cairo_translate(cr, -out[0].min, -out[1].min);
@@ -559,6 +572,7 @@ static int _process_legacy(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
   cairo_destroy(cr);
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
 
+  cairo_surface_destroy(packed);
   const int err = dt_halide_cairo_over(call, surface, opacity);
   cairo_surface_destroy(surface);
   return err;
@@ -568,13 +582,16 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_overlay_data_t *const d = piece->data;
   const float opacity = d->params.opacity / 100.f;
-  if(!d->frame)
+  if(!d->layer.pixels)
     return call->backend->copy_window(call->input, 0, 0, call->output);
 
   const dt_iop_roi_t *const roi = &piece->processed_roi_out;
   const float angle = deg2radf(-d->params.rotate);
   const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi, angle);
-  if(d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
+  const gboolean legacy = d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY;
+  if((legacy || !dt_halide_on_device(call->backend)) && !_host_layer(piece))
+    return halide_error_code_copy_to_host_failed;
+  if(legacy)
     return _process_legacy(piece, call, geo, angle, opacity);
 
   const int w = d->source.width, h = d->source.height;
@@ -584,10 +601,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(mw < 3 || mh < 3)
     return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  const dt_iop_roi_t source = { 0, 0, w, h, 1.f };
-  dt_halide_buffer_t layer;
-  dt_halide_bind(&layer, &source, (void *)dt_frame_pixels(d->frame));
-  layer.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const layer = d->layer.pixels;
 
   int err = 0;
   dt_halide_buffer_t *mip = NULL;
@@ -597,22 +611,21 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     const dt_iop_roi_t grid = { 0, 0, mw, mh, (float)mw / w };
     mip = dt_halide_alloc(call->backend, &grid);
     if(!mip) return halide_error_code_out_of_memory;
-    const dt_halide_call_t down = { call->backend, &layer.buffer, &mip->buffer };
+    const dt_halide_call_t down = { call->backend, &layer->buffer, &mip->buffer };
     err = dt_interpolation_resample_halide(dt_interpolation_new(DT_INTERPOLATION_LANCZOS3),
-                                           &down, &source, &grid);
+                                           &down, &d->source, &grid);
   }
 
   if(!err)
   {
     float dx, dy;
     _picture_shift(piece, roi->scale, &dx, &dy);
-    err = call->backend->overlay(call->input, mip ? &mip->buffer : &layer.buffer,
+    err = call->backend->overlay(call->input, mip ? &mip->buffer : &layer->buffer,
                                  geo.tx * roi->scale + dx, geo.ty * roi->scale + dy, geo.cX, geo.cY,
                                  cosf(angle), sinf(angle), (float)mw / w / geo.scale,
                                  (float)mh / h / geo.scale, opacity, call->output);
   }
   dt_halide_free(mip);
-  halide_device_free(NULL, &layer.buffer);
   return err;
 }
 
@@ -782,8 +795,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_overlay_data_t *const d = piece->data;
-  dt_frame_unref(d->frame);
-  d->frame = NULL;
+  if(!piece->enabled) _clear_layer(d);
   d->params = *(const dt_iop_overlay_params_t *)p1;
   // stored params need not terminate the file name
   d->params.filename[sizeof(d->params.filename) - 1] = '\0';
@@ -797,8 +809,8 @@ void init_pipe(dt_iop_module_t *self,
   piece->data = d;
   piece->region = DT_DEV_REGION_POINTWISE;
   piece->resolve = _resolve_overlay;
-  piece->resolved = &d->source;
-  piece->resolved_size = sizeof(d->source);
+  piece->resolved = &d->layer.key;
+  piece->resolved_size = sizeof(d->layer.key);
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -806,7 +818,7 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_overlay_data_t *const d = piece->data;
-  dt_frame_unref(d->frame);
+  _clear_layer(d);
   free(d);
   piece->data = NULL;
 }

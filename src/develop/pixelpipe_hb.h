@@ -288,6 +288,7 @@ typedef struct dt_dev_pixelpipe_t
   struct dt_iop_order_iccprofile_info_t *input_profile_info;
   /** output profile info **/
   struct dt_iop_order_iccprofile_info_t *output_profile_info;
+  dt_hash_t output_profile_key;
   /** image primaries selected by colorout, before any delivery override */
   struct dt_iop_order_iccprofile_info_t *export_profile_info;
   /** peak luminance of the output relative to the 203 nit reference white,
@@ -334,6 +335,9 @@ typedef struct dt_dev_pixelpipe_t
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
   struct dt_frame_t *frame;
+  struct dt_dev_nested_image_t *nested;
+  uint32_t decode_id;
+  gboolean missing_input;
   struct dt_dev_measurements_t *measurements; // latest request from GTK
   struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;

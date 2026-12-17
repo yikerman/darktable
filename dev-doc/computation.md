@@ -219,9 +219,13 @@ change.
 
 ## Overlays and film simulation
 
-An overlay resolves its source image to one frame in a private develop
-context. Its dimensions and the composited input pixels enter the key.
-The frame remains available through retries. Reimporting a missing file
+An overlay resolves its source image in a private develop context.
+The nested region key covers the full-resolution decode, active
+operations, resolved resources and grid. A new decode gets a new identity even
+under the same catalog id. The float compositor reads the retained
+buffer directly. Cairo compositing and CPU retries request host
+pixels. If the device copy is lost, a CPU replay must match the same
+nested input key. Reimporting a missing file
 can change its catalog id. Only GTK can relink the edit after the full
 view accepts the new result. The [overlay tests](../src/tests/unittests/catalog/test_catalog_overlay.c)
 cover replacement and cycles in saved histories.

@@ -91,6 +91,9 @@ const dt_color_encoding_t *dt_frame_encoding(const dt_frame_t *frame);
 /** the frame's own float RGBA pixels, 4 * width values per row */
 const float *dt_frame_pixels(const dt_frame_t *frame);
 
+/** pack float RGBA in its own encoding into a new RGB24 surface */
+cairo_surface_t *dt_frame_pack(const float *pixels, int width, int height);
+
 /** the frame as an RGB24 surface in encoding, the frame's own if NULL.
  * valid while the frame is: take a reference on it to keep it longer.
  * NULL if it cannot be made. any thread */

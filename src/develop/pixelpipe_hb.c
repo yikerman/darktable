@@ -268,6 +268,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->backbuf = NULL;
   pipe->backbuf_dsc = (dt_iop_buffer_dsc_t){ 0 };
   pipe->frame = NULL;
+  pipe->nested = NULL;
   pipe->measurements = NULL;
   pipe->observations = NULL;
   pipe->output_imgid = NO_IMGID;
@@ -372,7 +373,6 @@ static dt_hash_t _source_key(const dt_dev_pixelpipe_t *pipe, const dt_iop_buffer
   hash = dt_hash(hash, &pipe->iwidth, sizeof(pipe->iwidth));
   hash = dt_hash(hash, &pipe->iheight, sizeof(pipe->iheight));
   hash = dt_hash(hash, &pipe->iscale, sizeof(pipe->iscale));
-  hash = dt_hash(hash, &pipe->image.colorspace, sizeof(pipe->image.colorspace));
   hash = dt_hash(hash, &d->channels, sizeof(d->channels));
   hash = dt_hash(hash, &d->datatype, sizeof(d->datatype));
   hash = dt_hash(hash, &d->filters, sizeof(d->filters));
@@ -1409,8 +1409,8 @@ static dt_iop_roi_t _cover(const dt_iop_roi_t *frame, const dt_iop_roi_t *window
 // finalscale can round a delivery to fewer rows than the sensor supplied.
 // map the frame and the requested window through the same geometry so a
 // neighborhood and a whole-image statistic agree on the image boundaries
-static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
-                          const dt_iop_roi_t *output)
+static const dt_iop_roi_t *_plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
+                                          const dt_iop_roi_t *output)
 {
   dt_iop_roi_t frame = { 0, 0, dt_dev_scaled_size(pipe->processed_width, output->scale),
                          dt_dev_scaled_size(pipe->processed_height, output->scale), output->scale };
@@ -1452,6 +1452,12 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
     }
     output = &p->processed_roi_in;
   }
+  return output;
+}
+
+static gboolean _source_gamma(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi)
+{
+  return roi->scale != 1.f && pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
 }
 
 // a shared shape can change independently of the module parameters
@@ -1485,6 +1491,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
                                               const dt_iop_module_t *picker, GSList *readouts)
 {
   pipe->plan_complete = FALSE;
+  pipe->missing_input = FALSE;
   pipe->want_detail_mask = FALSE;
   pipe->detail_source = NULL;
   dt_dev_pixelpipe_iop_t *last = NULL;
@@ -1494,9 +1501,13 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   // interpolation tables are immutable for the lifetime of the process
   hash = dt_hash(hash, &pipe->scale_filter, sizeof(pipe->scale_filter));
   hash = dt_hash(hash, &pipe->warp_filter, sizeof(pipe->warp_filter));
-  hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
-  hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
-  pipe->source_key = hash;
+  const dt_hash_t input = dt_ioppr_profile_key(pipe->input_profile_info);
+  const dt_hash_t work = dt_ioppr_profile_key(pipe->work_profile_info);
+  pipe->output_profile_key = dt_ioppr_profile_key(pipe->output_profile_info);
+  hash = dt_hash(hash, &input, sizeof(input));
+  hash = dt_hash(hash, &work, sizeof(work));
+  // a new decode can replace the source under the same image id and layout
+  if(pipe->nested) hash = dt_hash(hash, &pipe->decode_id, sizeof(pipe->decode_id));
 
   // source resolution can depend on downstream requests, so establish
   // the entire active chain before resolving any piece
@@ -1545,7 +1556,13 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   }
 
   if(!pipe->want_detail_mask) pipe->detail_source = NULL;
-  if(request) _plan_regions(pipe, last, &request->roi);
+  if(request)
+  {
+    const dt_iop_roi_t *const source = _plan_regions(pipe, last, &request->roi);
+    const gboolean gamma = _source_gamma(pipe, source);
+    hash = dt_hash(hash, &gamma, sizeof(gamma));
+  }
+  pipe->source_key = hash;
 
   // profile boundaries follow the committed instance order even when an
   // export filter omits a conversion
@@ -1602,7 +1619,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
 
       if(colorout)
       {
-        hash = dt_hash(hash, &pipe->output_profile_info, sizeof(pipe->output_profile_info));
+        hash = dt_hash(hash, &pipe->output_profile_key, sizeof(pipe->output_profile_key));
         hash = dt_hash(hash, &pipe->colorout_encoding, sizeof(pipe->colorout_encoding));
       }
 
@@ -1647,7 +1664,8 @@ static dt_hash_t _region_hash(const dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
                               const dt_iop_roi_t *roi)
 {
   if(!roi) return hash;
-  hash = dt_hash(hash, &pipe->halide, sizeof(pipe->halide));
+  // a nested image may be replayed on CPU. Its parent already identifies the execution target
+  if(!pipe->nested) hash = dt_hash(hash, &pipe->halide, sizeof(pipe->halide));
   hash = dt_hash(hash, &pipe->type, sizeof(pipe->type));
   hash = dt_hash(hash, &pipe->want_detail_mask, sizeof(pipe->want_detail_mask));
   hash = dt_hash(hash, &pipe->view.late_scaling, sizeof(pipe->view.late_scaling));
@@ -1921,7 +1939,7 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
     dt_halide_free(src);
     return FALSE;
   }
-  const gboolean gamma = scaled && pipe->image.colorspace != DT_IMAGE_COLORSPACE_NONE;
+  const gboolean gamma = _source_gamma(pipe, roi);
   const dt_halide_call_t call = { gpu ? pipe->halide : dt_halide_backend(NULL),
                                   &src->buffer, &image->pixels->buffer };
   dt_print_pipe(DT_DEBUG_PIPE, "sample source", pipe, NULL, &in, roi,
@@ -2329,7 +2347,7 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
 
   // a missing plane gives zero coverage for this render. A later retry
   // can supply it without changing the image key, so keep the suffix private
-  if(_missing_raster(piece)) pipe->nocache = TRUE;
+  if(_missing_raster(piece)) pipe->missing_input = pipe->nocache = TRUE;
 
   if(darktable.unmuted & DT_DEBUG_NAN) _report_range(piece, image);
   return TRUE;
@@ -2408,7 +2426,7 @@ static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
     readout->piece = last;
     readout->roi = last->processed_roi_in;
   }
-  return _attempt_live(pipe) && _readback(pipe, last, roi, image)
+  return _attempt_live(pipe) && (pipe->nested || _readback(pipe, last, roi, image))
     && (!pipe->store_all_raster_masks || _prepare_layers(last, &readout->layers));
 }
 
@@ -2586,11 +2604,19 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
 
   dt_pipe_pixels_t image = { 0 };
   dt_pipe_outputs_t readout = { .observations = _begin_observations(measurements) };
-  const gboolean success = _execute(pipe, dev, last, roi, &readout, &image);
-
-  const dt_hash_t key = last ? last->plan.output : pipe->source_key;
+  const dt_hash_t key = _region_hash(pipe, last ? last->plan.output : pipe->source_key, roi);
+  dt_dev_nested_image_t *const nested = pipe->nested;
+  if(pipe->missing_input) pipe->nocache = TRUE;
+  const gboolean reuse = nested && !pipe->missing_input && key != DT_INVALID_HASH && nested->key == key;
+  const gboolean success = reuse || _execute(pipe, dev, last, roi, &readout, &image);
   const gboolean complete = success && !pipe->device_error && _attempt_live(pipe)
-    && _publish_output(pipe, dev, roi, pts, _region_hash(pipe, key, roi), &image, &readout);
+    && (nested ? dt_pipe_accept(pipe) : _publish_output(pipe, dev, roi, pts, key, &image, &readout));
+  if(complete && nested && !reuse)
+  {
+    dt_halide_free(nested->pixels);
+    nested->pixels = g_steal_pointer(&image.pixels);
+    nested->key = pipe->missing_input ? DT_INVALID_HASH : key;
+  }
   dt_halide_free(image.pixels);
   _finish_auxiliary(pipe, complete);
   dt_dev_pixelpipe_cache_finish(pipe, complete);
@@ -2609,7 +2635,7 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   pipe->runs++;
   // a CPU retry belongs to the failed request. Keep its target in the
   // completed frame's identity until the next render starts
-  pipe->halide = darktable.compute_backend;
+  pipe->halide = pipe->nested ? pipe->nested->target : darktable.compute_backend;
   dt_dev_pixelpipe_cache_checkmem(pipe, FALSE);
 
   const dt_iop_roi_t *const roi = &request->roi;
