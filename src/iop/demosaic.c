@@ -233,15 +233,6 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_markesteijn_homo_threshold;
   int kernel_markesteijn_homo_sum;
   int kernel_markesteijn_accu;
-  int kernel_rcd_populate;
-  int kernel_rcd_write_output;
-  int kernel_rcd_step_1;
-  int kernel_rcd_step_2;
-  int kernel_rcd_step_3;
-  int kernel_rcd_step_4_0;
-  int kernel_rcd_step_4_1;
-  int kernel_rcd_step_4_2;
-  int kernel_rcd_step_4_3;
   int kernel_amaze_init;
   int kernel_amaze_grad;
   int kernel_amaze_cd;
@@ -303,6 +294,7 @@ typedef struct dt_iop_demosaic_data_t
   struct
   {
     gboolean fullscale;
+    int origin_x;
     gboolean sharpen;
     gboolean automatic;
     dt_capture_settings_t capture;
@@ -312,6 +304,7 @@ typedef struct dt_iop_demosaic_data_t
   float cs_center;
   gboolean cs_enabled;
   gboolean dng_gainmap;
+  const dt_dng_gain_map_t *gain_map;
 } dt_iop_demosaic_data_t;
 
 static gboolean _get_thumb_quality(const int width, const int height)
@@ -337,7 +330,6 @@ void amaze_demosaic(const float *const in,
 #include "iop/demosaicing/xtrans.c"
 #include "iop/demosaicing/passthrough.c"
 #include "iop/demosaicing/ppg.c"
-#include "iop/demosaicing/rcd.c"
 #include "iop/demosaicing/lmmse.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
@@ -623,11 +615,39 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->y = 0;
 }
 
+static gboolean _rcd_ready(const dt_dev_pixelpipe_iop_t *piece)
+{
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if((d->demosaicing_method & ~DT_DEMOSAIC_DUAL) != DT_IOP_DEMOSAIC_RCD
+     || pipe->view.operation_display)
+    return FALSE;
+
+  // preview skips the optional passes, including the second demosaicer
+  return dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe)
+    || (!d->cs_enabled && d->green_eq == DT_IOP_GREEN_EQ_NO
+        && d->color_smoothing == DT_DEMOSAIC_SMOOTH_OFF
+        && (!(d->demosaicing_method & DT_DEMOSAIC_DUAL) || d->dual_thrs <= 0.f));
+}
+
+static gboolean _rcd_window(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
+{
+  return out->scale == 1.f && !dt_pipe_is_thumb(piece->pipe)
+      && piece->plan.domain.width >= 16 && piece->plan.domain.height >= 16 && _rcd_ready(piece);
+}
+
 void modify_roi_in(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
+  if(_rcd_window(piece, roi_out))
+  {
+    // the last color interpolation reaches three pixels beyond the diagonal
+    // estimate (seven pixels of support). Scharr adds one more sample
+    *roi_in = dt_iop_window_input(piece, roi_out, 10 + (piece == piece->pipe->detail_source));
+    return;
+  }
   *roi_in = *roi_out;
   roi_in->x = MAX(0, roi_out->x / roi_out->scale);
   roi_in->y = MAX(0, roi_out->y / roi_out->scale);
@@ -692,7 +712,7 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       border = 12;
       break;
     case DT_IOP_DEMOSAIC_RCD:
-      perpix = gpu ? 10 : 2;
+      perpix = 2;
       border = 10;
       break;
     case DT_IOP_DEMOSAIC_LMMSE:
@@ -765,32 +785,29 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   return TRUE;
 }
 
-/* The DNG OpcodeList3 GainMap applies "just after the image has been
-   demosaiced" (DNG 1.7.1, tag 51022), which is here. Only CFA raws are handled
-   in this module; linear DNGs never reach a demosaicer and are corrected in
-   rawprepare instead, so the two paths cannot both fire on the same image. */
-static const dt_dng_gain_map_t *_gain_map(const dt_dev_pixelpipe_iop_t *piece)
-{
-  const dt_iop_demosaic_data_t *d = piece->data;
-  if(!d->dng_gainmap || piece->filters == 0) return NULL;
-  return dt_dng_gain_map_opcode3(&piece->pipe->image);
-}
-
 /* Apply the map to a 4-channel float buffer covering roi, in raw sensor
    coordinates. step is how many raw pixels one buffer pixel spans. */
-static void _apply_gain_map(dt_dev_pixelpipe_iop_t *piece,
+static int _gain_map_halide(const dt_dev_pixelpipe_iop_t *piece,
                             const dt_dng_gain_map_t *gm,
-                            float *buf,
+                            const dt_halide_call_t *call,
                             const dt_iop_roi_t *roi)
 {
   const dt_image_t *const image = &piece->pipe->image;
   const float x0 = (float)image->crop_x + roi->x / roi->scale;
   const float y0 = (float)image->crop_y + roi->y / roi->scale;
   const float step = 1.0f / roi->scale;
-  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, piece->module, DT_DEVICE_CPU, roi, NULL,
+  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, piece->module, DT_DEVICE_NONE, roi, NULL,
                 "OpcodeList3 %ux%u map, %u planes; raw origin=%.1f,%.1f step=%.3f",
                 gm->map_points_h, gm->map_points_v, gm->map_planes, x0, y0, step);
 
+  return dt_dng_gain_map_apply_halide(gm, image, call, x0, y0, step);
+}
+
+static void _apply_gain_map(dt_dev_pixelpipe_iop_t *piece,
+                            const dt_dng_gain_map_t *gm,
+                            float *buf,
+                            const dt_iop_roi_t *roi)
+{
   const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
   dt_halide_buffer_t input;
   dt_halide_bind(&input, roi, buf);
@@ -798,7 +815,7 @@ static void _apply_gain_map(dt_dev_pixelpipe_iop_t *piece,
   if(output)
   {
     const dt_halide_call_t call = { cpu, &input.buffer, &output->buffer };
-    if(!dt_dng_gain_map_apply_halide(gm, image, &call, x0, y0, step))
+    if(!_gain_map_halide(piece, gm, &call, roi))
       dt_iop_image_copy_by_size(buf, (const float *)output->buffer.host, roi->width, roi->height, 4);
     else
       piece->process_failed = TRUE;
@@ -829,6 +846,45 @@ static int _apply_gain_map_cl(dt_iop_module_t *self,
 }
 #endif
 
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  const gboolean detail = piece == piece->pipe->detail_source;
+  const gboolean scaled = out->scale != 1.f;
+  // the detail producer owns the input grid, including its halo, before resampling
+  const dt_iop_roi_t *const grid = scaled || detail ? in : out;
+  const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
+  const dt_halide_backend_t *const backend = call->backend;
+  dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
+  if(resample && !full) return halide_error_code_out_of_memory;
+  halide_buffer_t *const rgb = full ? &full->buffer : call->output;
+  dt_halide_buffer_t *const uncorrected = d->gain_map ? dt_halide_alloc(backend, grid) : NULL;
+  if(d->gain_map && !uncorrected)
+  {
+    dt_halide_free(full);
+    return halide_error_code_out_of_memory;
+  }
+
+  int err = backend->demosaic_rcd(call->input, piece->dsc_in.filters, dt_iop_get_processed_maximum(piece),
+                                  d->run.origin_x, uncorrected ? &uncorrected->buffer : rgb);
+  if(!err && uncorrected)
+  {
+    const dt_halide_call_t gain = { backend, &uncorrected->buffer, rgb };
+    err = _gain_map_halide(piece, d->gain_map, &gain, grid);
+  }
+  dt_halide_free(uncorrected);
+
+  const dt_halide_call_t next = { backend, rgb, call->output };
+  if(!err && detail)
+    err = dt_dev_write_scharr_mask_halide(piece, &next, grid, TRUE);
+  if(!err && resample)
+    err = dt_interpolation_resample_halide(piece->pipe->scale_filter, &next, scaled ? in : out, out);
+  dt_halide_free(full);
+  return err;
+}
+
 static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
@@ -840,6 +896,13 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   d->run.sharpen = d->cs_enabled && hq && !four && !dt_pipe_is_fast(pipe) && !dt_pipe_is_preview(pipe)
     && piece->plan.display != DT_DEMOSAIC_DISPLAY_DUAL
     && method != DT_IOP_DEMOSAIC_PASSTHROUGH_MONOCHROME && method != DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR;
+  // OpcodeList3 follows demosaicing on CFA raws. Linear DNGs use rawprepare
+  d->gain_map = d->dng_gainmap && input->filters ? dt_dng_gain_map_opcode3(&pipe->image) : NULL;
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const gboolean large_enough = in->width >= 16 && in->height >= 16;
+  d->run.origin_x = _rcd_window(piece, &piece->processed_roi_out) ? piece->plan.domain.x : in->x;
+  piece->process_halide = d->run.fullscale && _rcd_ready(piece)
+    && (large_enough || _rcd_window(piece, &piece->processed_roi_out)) ? process_halide : NULL;
   piece->readout_source = d->run.sharpen && d->run.automatic ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
 }
 
@@ -860,6 +923,11 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_out)
 {
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if(piece->process_halide && pipe->mask_display != DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+  {
+    dt_iop_process_halide_cpu(self, piece, i, o, roi_in, roi_out);
+    return;
+  }
   const dt_image_t *const img = &pipe->image;
 
   const gboolean run_fast = dt_pipe_is_fast(pipe) || dt_pipe_is_preview(pipe);
@@ -900,7 +968,7 @@ void process(dt_iop_module_t *self,
 
     /* this path never materialises a full scale buffer, so the GainMap is
        applied to the approximated output instead */
-    const dt_dng_gain_map_t *gm_fast = _gain_map(piece);
+    const dt_dng_gain_map_t *gm_fast = d->gain_map;
     if(gm_fast)
       _apply_gain_map(piece, gm_fast, (float *)o, roi_out);
 
@@ -1012,6 +1080,7 @@ void process(dt_iop_module_t *self,
   }
 
   const int ch = true_monochrome ? 4 : 1;
+  const dt_halide_backend_t *const cpu = method == DT_IOP_DEMOSAIC_RCD ? dt_halide_backend("cpu") : NULL;
 
   for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
   {
@@ -1060,7 +1129,18 @@ void process(dt_iop_module_t *self,
             dt_colorspaces_cygm_to_rgb(t_out, width * t_rows, d->CAM_to_RGB);
         }
         else if(method == DT_IOP_DEMOSAIC_RCD)
-          rcd_demosaic(t_out, t_in, width, t_rows, filters, procmax);
+        {
+          // optional host passes consume the same reconstruction on their own bands
+          const dt_iop_roi_t band = { roi_in->x, roi_in->y + first_in, width, t_rows, 1.f };
+          dt_halide_buffer_t src, dst;
+          dt_halide_bind_channels(&src, &band, t_in, 1);
+          dt_halide_bind(&dst, &band, t_out);
+          if(cpu->demosaic_rcd(&src.buffer, piece->dsc_in.filters, procmax, d->run.origin_x, &dst.buffer))
+          {
+            piece->process_failed = TRUE;
+            break;
+          }
+        }
         else if(method == DT_IOP_DEMOSAIC_LMMSE)
           lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
         else if(method != DT_IOP_DEMOSAIC_AMAZE)
@@ -1083,11 +1163,16 @@ void process(dt_iop_module_t *self,
 
   if(tiling) dt_free_align(t_out);
   dt_free_align(green_in);
+  if(piece->process_failed)
+  {
+    if(!direct) dt_free_align(out);
+    return;
+  }
 
   /* The GainMap is defined on the sensor grid, so it is applied to the full
      scale demosaiced data before any resampling to canvas or export size, and
      before the detail mask is derived from it. */
-  const dt_dng_gain_map_t *gm = _gain_map(piece);
+  const dt_dng_gain_map_t *gm = d->gain_map;
   if(gm)
   {
     _apply_gain_map(piece, gm, out, roi_in);
@@ -1171,7 +1256,7 @@ int process_cl(dt_iop_module_t *self,
 
     /* this path never materialises a full scale buffer, so the GainMap is
        applied to the approximated output */
-    const dt_dng_gain_map_t *gm_fast = _gain_map(piece);
+    const dt_dng_gain_map_t *gm_fast = d->gain_map;
 
     /* The GainMap kernel reads and writes one pixel per work item, but an
        image cannot be both read from and written to by the same kernel, so
@@ -1342,8 +1427,6 @@ int process_cl(dt_iop_module_t *self,
       }
       else if(passthru || method == DT_IOP_DEMOSAIC_PPG)
         err = process_default_cl(self, piece, t_in, t_high, dev_xtrans, iwidth, t_rows, method, filters);
-      else if(method == DT_IOP_DEMOSAIC_RCD)
-        err = process_rcd_cl(self, piece, t_in, t_high, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_AMAZE)
         err = process_amaze_cl(self, piece, t_in, t_high, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_LMMSE)
@@ -1411,7 +1494,7 @@ int process_cl(dt_iop_module_t *self,
      from and written to by one kernel, so the result goes to a scratch image
      and is copied back; out_image is dev_out when the pipe asked for the data
      in place, so it cannot simply be swapped for the scratch one. */
-  const dt_dng_gain_map_t *gm = _gain_map(piece);
+  const dt_dng_gain_map_t *gm = d->gain_map;
   if(gm)
   {
     cl_mem dev_scratch = dt_opencl_alloc_device(devid, iwidth, iheight, sizeof(float) * 4);
@@ -1509,15 +1592,6 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_markesteijn_accu = dt_opencl_create_kernel(markesteijn, "markesteijn_accu");
 
   const int rcd = 31; // from programs.conf
-  gd->kernel_rcd_populate = dt_opencl_create_kernel(rcd, "rcd_populate");
-  gd->kernel_rcd_write_output = dt_opencl_create_kernel(rcd, "rcd_write_output");
-  gd->kernel_rcd_step_1 = dt_opencl_create_kernel(rcd, "rcd_step_1");
-  gd->kernel_rcd_step_2 = dt_opencl_create_kernel(rcd, "rcd_step_2");
-  gd->kernel_rcd_step_3 = dt_opencl_create_kernel(rcd, "rcd_step_3");
-  gd->kernel_rcd_step_4_0 = dt_opencl_create_kernel(rcd, "rcd_step_4_0");
-  gd->kernel_rcd_step_4_1 = dt_opencl_create_kernel(rcd, "rcd_step_4_1");
-  gd->kernel_rcd_step_4_2 = dt_opencl_create_kernel(rcd, "rcd_step_4_2");
-  gd->kernel_rcd_step_4_3 = dt_opencl_create_kernel(rcd, "rcd_step_4_3");
 
   const int amaze = 51; // from programs.conf
   gd->kernel_amaze_init = dt_opencl_create_kernel(amaze, "amaze_init");
@@ -1600,15 +1674,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_markesteijn_homo_threshold);
   dt_opencl_free_kernel(gd->kernel_markesteijn_homo_sum);
   dt_opencl_free_kernel(gd->kernel_markesteijn_accu);
-  dt_opencl_free_kernel(gd->kernel_rcd_populate);
-  dt_opencl_free_kernel(gd->kernel_rcd_write_output);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_1);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_2);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_3);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_4_0);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_4_1);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_4_2);
-  dt_opencl_free_kernel(gd->kernel_rcd_step_4_3);
   dt_opencl_free_kernel(gd->kernel_amaze_init);
   dt_opencl_free_kernel(gd->kernel_amaze_grad);
   dt_opencl_free_kernel(gd->kernel_amaze_cd);
@@ -1730,10 +1795,14 @@ void commit_params(dt_iop_module_t *self,
     d->color_smoothing = DT_DEMOSAIC_SMOOTH_OFF;
 
   d->demosaicing_method = use_method;
+  piece->region = (use_method & ~DT_DEMOSAIC_DUAL) == DT_IOP_DEMOSAIC_RCD
+    ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
 
   // as some demosaicers don't have OpenCL implementations
   switch(d->demosaicing_method)
   {
+    case DT_IOP_DEMOSAIC_RCD:
+    case DT_IOP_DEMOSAIC_RCD_DUAL:
     case DT_IOP_DEMOSAIC_FDC:
       piece->process_cl_ready = FALSE;
       break;

@@ -81,6 +81,7 @@ dt_halide_kernels(detail.cc scharr)
 dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrgb_legacy_trc filmicrgb_mask filmicrgb_clipping filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet)
 dt_halide_kernels(dng_gain_map.cc dng_gain_map)
 dt_halide_kernels(rawprepare.cc rawprepare_u16 rawprepare_float rawprepare_linear rawprepare_gain)
+dt_halide_kernels(demosaic.cc demosaic_rcd)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
