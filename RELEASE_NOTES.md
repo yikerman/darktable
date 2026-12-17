@@ -141,16 +141,14 @@ changes (where available).
   data. Existing edits are left unchanged; new edits get it by
   default.
 
-- The pixelpipe processing got a load of improvements under the hood:
-  For a better darkroom user responsiveness, a running pipe can be
-  safely interrupted and will restart from cached data, this includes
-  new caches for raster and details masks.
-  As many modules got OpenCL implementations and we have improved OpenCL
-  tiling, the pixelpipe performance has been improved.
-  The internal color math and many module algorithms - both for OpenCL
-  and CPU - have been under review and got significant improvements
-  leading to far less differences between OpenCL and CPU processing
-  and generally to more precise results.
+- Image processing now uses Halide. darktable selects Vulkan on Linux,
+  Direct3D 12 on Windows and Metal on macOS by default. If a GPU render
+  fails, darktable discards the incomplete result and retries the same
+  edit on the CPU. CPU processing is available on all three platforms.
+
+- The darkroom keeps the last completed image visible when a render is
+  interrupted. The replacement image, histograms and picker readings
+  come from the same render.
 
 ## UI/UX Improvements
 
@@ -319,11 +317,11 @@ changes (where available).
   again and follows the module through copy/paste of the history
   stack and styles.
 
-- The processing tab of the preferences lists the OpenCL devices darktable
-  found. Each one can be switched off or back on, and their headroom can
-  be set, without editing darktablerc. The 'tuned GPU memory' option
-  moved into that section, and the headroom fields are grayed out while
-  it is off or only one device is in use.
+- Choose the image processing backend in preferences > processing and
+  restart darktable to apply the change. This replaces the OpenCL
+  device settings. If you previously disabled OpenCL and want to keep
+  using the CPU, select CPU here. For a single command-line export,
+  append `--core --conf compute_backend=CPU` to `darktable-cli`.
 
 - The temperature sliders of the white balance and color calibration
   modules now change by 1 mired per scroll step or key press instead
@@ -363,62 +361,10 @@ changes (where available).
 - Separated the demosaicer's crop-and-scale step into a new hidden
   module to improve cache efficiency and UI responsiveness.
 
-- Much more image processing now happens on the GPU when OpenCL is
-  enabled, and a variety of optimizations have been implemented in
-  existing OpenCL code paths:
-
-   - Multiple modules have been given an OpenCL code path, avoiding
-     moving the image back to the CPU in the middle of an otherwise
-     GPU pipeline: chromatic aberrations RGB, enlarge canvas, hot
-     pixels, grain, raw chromatic aberrations, surface blur, tone
-     equalizer, rotate pixels (straightens the sensor layout of
-     Fujifilm SuperCCD raws), and scale pixels (sets the pixel aspect
-     ratio for non-square-pixel sensors and anamorphic desqueeze).
-
-   - The raw denoise module can now run on the OpenCL device for Bayer
-     sensors.
-
-   - Highlight reconstruction's inpaint opposed method now runs on
-     OpenCL for linear raws, such as sRAW and linear DNG files.
-
-   - Lens correction with Lensfun is faster on the OpenCL path:
-     Lensfun is now asked for its corrections on a coarse grid instead
-     of for every pixel, so the CPU no longer computes and uploads
-     hundreds of megabytes on each run. The correction is also more
-     precise on x86, where it could be up to 0.3 px off, or 0.6 px
-     when distorting.
-
-   - The retouch module's heal tool now runs its solver on the OpenCL
-     device instead of copying the image back to the CPU for each
-     healed shape.
-
-   - Module color pickers now compute their statistics on the OpenCL
-     device instead of copying the picked area back to the CPU.
-
-   - Modules showing a histogram of their input (levels, rgb levels,
-     rgb curve, tone curve and color zones) now count it on the OpenCL
-     device instead of copying the image back to the CPU.
-
-   - Haze removal no longer copies the whole image back from the
-     OpenCL device to estimate the ambient light.
-
-   - The dither module's random mode can now run on the OpenCL device.
-
-   - The AMaZE demosaicer, plain and dual, and LMMSE demosaicer can
-     now run on the OpenCL device instead of sending the image back to
-     the CPU for the demosaic.
-
-   - Copying images to the OpenCL device is up to four times faster on
-     NVIDIA and macOS drivers, which speeds up every step where the
-     pipeline moves the image from the CPU to the GPU.
-
-   - Softproofing, gamut check and LUT-based ICC profiles in input and
-     output color profile can now run on the OpenCL device, LUT
-     profiles through a 3D LUT sampled from LittleCMS, instead of
-     sending the image back to the CPU. Some soft proofs and gamut
-     checks, such as a proof to a CMYK profile, still run on the CPU,
-     and the "always use LittleCMS 2" export preference still applies
-     the exact transform on the CPU.
+- Consecutive GPU operations can keep the image in graphics memory
+  through demosaicing, color conversion, masking and blending. This
+  also applies to tone equalizer, grain, surface blur, retouch healing
+  and highlight reconstruction for linear raw images.
 
 - Hovering over and dragging nodes of long drawn brush strokes and
   paths is much faster, as the mask overlay is no longer redrawn on
@@ -429,6 +375,9 @@ changes (where available).
   combines a full-size buffer just to copy in its first shape, and
   folds each shape only over the part of the image it covers.
 
+- Lens correction requests a grid of corrections from Lensfun and
+  interpolates between the samples. This reduces the amount of data
+  transferred to the GPU.
 
 ## Documentation updates
 
@@ -444,11 +393,12 @@ changes (where available).
   Both renditions use the primaries of the selected PQ or HLG output
   profile. This format requires the optional libultrahdr library.
 
+- Module histograms and color pickers can compute their statistics on
+  the GPU. Sampling a single point no longer requires copying a full
+  image back to the CPU.
+
 - Moving a module color picker can now reuse cached pixels. Module
   histograms also reuse their results when the input is unchanged.
-
-- Panning or shrinking the darkroom view at 100% can reuse pixels
-  from one or more cached regions that cover the new view.
 
 - darktable-cli uses less memory when exporting many images: it no
   longer keeps the decoded raw of every exported image in memory
@@ -458,15 +408,9 @@ changes (where available).
   cache now holds one image per worker thread plus one, instead of
   twice the number of worker threads.
 
-- On systems with several OpenCL devices, a discrete GPU is now used
-  by default ahead of an integrated one. On an Intel Mac with a Radeon
-  Pro 5500M an export used to run on the integrated GPU at about 2.5 s;
-  it now runs on the Radeon at about 0.4 s.
-
-- PoCL has its own entry in the OpenCL platform preferences and is the
-  only platform still allowed to run OpenCL on the CPU. Other CPU
-  OpenCL devices, like the one macOS provides, are no longer used:
-  macOS' one produced wrong exports.
+- Matrix-based color profiles, including profiles with tone curves,
+  can run on the GPU. Color conversions that require LittleCMS still
+  run on the CPU.
 
 - AgX and sigmoid now adapt to HDR output, so one edit exports to
   SDR, HLG and PQ alike. HLG output peaks at 1000 nits, and PQ output
@@ -632,21 +576,6 @@ changes (where available).
 - The pixelpipe dump files requested via CLI switches are now written
   in PPM or PGM format.
 
-- The OpenCL configs had a bump to v7 and were simplified for user edits.
-  For a device "XXXX" we now have 3 configs:
-    cldevice_v7_XXXX=events:on asyncmode:off device:on unifraction: 0.250
-      For events, asyncmode and device it can be on/off.
-      (enable a disabled device (marked as device:off) by editing to device:on)
-      The unifraction is a float and can be chosen by the user in the 0.02-0.5 range
-    cldevice_v7_XXXX_id0=headroom: 600
-      You can modify the headroom if "tunehead" is available
-    cldevice_v7_XXXX_nocl=
-      List of modules that will not process it's OpenCL code.
-  OpenCL fast/default kernels are cached at different locations.
-
-- The OpenCL code base has been tuned for precision at many places leading to
-  smaller differences between CPU and GPU processing.
-
 - The aspect ratio chosen on the camera is now applied as a crop when
   the raw was left uncropped, so a frame shot at 1:1 or 16:9 opens
   framed as intended while the full sensor area stays available to
@@ -764,7 +693,7 @@ changes (where available).
 - Fixed filmic RGB highlight reconstruction changing the texture of
   bright areas when panning or processing an image in tiles.
 
-- Fixed denoised color picker readings when OpenCL processing falls
+- Fixed denoised color picker readings when GPU processing falls
   back to the CPU.
 
 - Fixed module color pickers reporting values in the wrong color space
@@ -789,7 +718,7 @@ changes (where available).
   the main darkroom image finished rendering.
 
 - Fixed stale clipping indicators after changing their settings. The
-  solid color RAW clipping indicator now runs on OpenCL, and running
+  solid color RAW clipping indicator now runs on the GPU, and running
   out of memory while drawing the indicators no longer drops the
   markers or crashes the darkroom.
 
@@ -814,7 +743,7 @@ changes (where available).
 - Fixed automatic levels changing as you pan and producing invalid
   values when the black and white points coincide. The levels module
   also preserves alpha and handles near-black colors consistently on
-  CPU and OpenCL.
+  CPU and GPU.
 
 - Fixed color conversions changing the source image during export
   or leaving incorrect colors when processing retried on the CPU.
@@ -835,7 +764,7 @@ changes (where available).
   mask file now updates the mask on the next render.
 
 - Fixed previews reusing cached pixels from another processing device
-  when switching between CPU and OpenCL.
+  when switching between CPU and GPU.
 
 - Automatic exposure now shows the computed correction when darktable
   reuses a cached preview. Interrupted renders no longer publish new
@@ -868,8 +797,7 @@ changes (where available).
   LMMSE, where each tile read leftover data from the previous tile.
 
 - Upscaled exports no longer show shifted bands where they were
-  processed in tiles, and the upscale now runs on OpenCL when it fits
-  the device.
+  processed in tiles. Upscaling can also run on the GPU.
 
 - Fixed a crash in noise profile lookup due to missing thread safety.
 
@@ -938,15 +866,14 @@ changes (where available).
 
 - Color harmonizer no longer tears hue gradients apart where they cross
   the boundary between two harmony nodes. Colors there now blend smoothly
-  between the two pulls, and CPU and OpenCL processing agree on them.
+  between the two pulls.
   Edits made with earlier versions change slightly near these
   boundaries.
 
 - Color harmonizer no longer pushes saturated colors out of the working
   gamut. Dark, saturated colors moved to a new hue could turn into
-  isolated bright specks, which CPU and OpenCL processing also rendered
-  differently. Edits made with earlier versions lose a little saturation
-  where colors were pushed past the gamut boundary.
+  isolated bright specks. Edits made with earlier versions lose a
+  little saturation where colors were pushed past the gamut boundary.
 
 - Entering the darkroom no longer expands one instance of a module
   while a different instance of it holds the focus. The instance that
@@ -1279,8 +1206,7 @@ changes (where available).
   vector lanes they had not set.
 
 - Fixed the vignetting module using a linear falloff instead of
-  its smooth one on the CPU when dithering is off, so that CPU and
-  OpenCL now give the same result.
+  its smooth one on the CPU when dithering is off.
 
 - Fixed Lightroom imports of parametric tone curves, which washed out
   the highlights, of split toning, which used the wrong hues and toned
@@ -1316,7 +1242,7 @@ changes (where available).
   with OpenCL whenever an anisotropy was set: the CPU path computed the
   diffusion weights with a coarse approximation of the exponential.
   Edits using anisotropy may now look slightly different when exported
-  without OpenCL.
+  on the CPU.
 
 - Fixed tether live view reallocating preview every frame and
   refreshing the histogram and full camera config on every update.
@@ -1329,17 +1255,15 @@ changes (where available).
 - Fixed the non-local means modes of denoise (profiled) and astrophoto
   denoise giving a different result with OpenCL than on the CPU: the
   OpenCL path gave the horizontal neighbors twice their weight. Edits
-  using them may look slightly different when exported with OpenCL.
+  using them may look slightly different from earlier GPU exports.
 
 - Fixed tethered bracket capture progress using the wrong image total.
 
 - Fixed possible lock while starting after a workspace switch.
 
 - The non-local means modes of denoise (profiled) and astrophoto
-  denoise now treat the image edges the same way on the CPU and with
-  OpenCL, by mirroring the image. Before, the two gave different
-  results in a band along the edges. Edits using them may look
-  slightly different near the edges.
+  denoise now mirror the image at its edges on both CPU and GPU.
+  Edits using them may look slightly different near the edges.
 
 - Fixed PPG demosaic with an edge threshold giving different pixels
   along the image edges with OpenCL than on the CPU.
@@ -1360,14 +1284,14 @@ changes (where available).
   to the single visible value when pressing Enter.
 
 - Fixed floating-point raw files with embedded DNG gain maps coming out
-  wrong with OpenCL. The gain maps of other raw files are now also
-  applied the same way with OpenCL as on the CPU.
+  wrong with OpenCL. All supported raw files now use the same gain
+  map calculation on CPU and GPU.
 
 - Fixed the contrast equalizer with an edge sharpness set, and the
   soft clip of negadoctor, giving a different result on the CPU than
   with OpenCL: the CPU path used a coarse approximation of the
   exponential. Edits using them may now look slightly different when
-  exported without OpenCL.
+  exported on the CPU.
 
 - Fixed rotate pixels, which straightens the sensor layout of Fujifilm
   SuperCCD raws, using the scaling interpolator instead of the warp
@@ -1497,10 +1421,8 @@ changes (where available).
   The tag collection now shows the change right away, as it does when
   chosen from the collections module.
 
-- Fixed retouch's wavelet scales and residual being far too blurry on
-  the CPU when the darkroom is zoomed out without high quality
-  processing, and in downscaled exports, so they no longer differ from
-  the OpenCL output.
+- Fixed blurry wavelet scales and residuals in retouch when zooming out
+  or exporting at reduced resolution without high quality processing.
 
 - Fixed the composite module's image sitting up to a pixel off the
   picture on rotated or flipped images when the darkroom is zoomed out
