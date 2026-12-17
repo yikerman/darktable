@@ -11,6 +11,12 @@
 
 namespace dt
 {
+// round the scale before multiplying. Automatic levels uses discrete percentiles
+inline Halide::Expr lightness_bin(Halide::Expr l, Halide::Expr last)
+{
+  return Halide::strict_float(last / 100.f) * l;
+}
+
 template<typename Histogram>
 void schedule_histogram(const Halide::Target &target, Histogram &bins, Halide::Var i, Halide::RDom r)
 {
@@ -34,6 +40,23 @@ void schedule_histogram(const Halide::Target &target, Histogram &bins, Halide::V
     bins.update().atomic().gpu_tile(r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
   }
   bins.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+}
+
+template<typename Histogram>
+void schedule_histogram_1d(const Halide::Target &target, Histogram &bins, Halide::Var i, Halide::RDom r)
+{
+  using namespace Halide;
+  if(target.has_gpu_feature())
+    schedule_histogram(target, bins, i, r);
+  else
+  {
+    Var stripe;
+    RVar yo, yi;
+    Func partial = bins.update().split(r.y, yo, yi, 64, TailStrategy::GuardWithIf).rfactor(yo, stripe);
+    partial.compute_root().parallel(stripe);
+    partial.update().parallel(stripe);
+    bins.update().reorder(i, yo);
+  }
 }
 
 // use a fixed reduction order so worker completion order cannot change a threshold

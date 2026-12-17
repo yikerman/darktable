@@ -568,7 +568,6 @@ void dt_dev_pixelpipe_create_nodes(dt_dev_pixelpipe_t *pipe,
     piece->multi_priority = edit->multi_priority;
     piece->enabled = edit->enabled;
     piece->histogram_cst = IOP_CS_NONE;
-    piece->histogram_bins = 256;
     piece->colors = module->default_colorspace(module, pipe, NULL) == IOP_CS_RAW ? 1 : 4;
     piece->module = module;
     piece->pipe = pipe;
@@ -828,7 +827,7 @@ static dt_halide_call_t _reader(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t
 static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *image,
                                    gboolean *collected)
 {
-  if(!piece->plan.preview_histogram && piece->histogram_domain != DT_DEV_HISTOGRAM_PROCESS) return TRUE;
+  if(!piece->plan.preview_histogram) return TRUE;
   const dt_hash_t key = _histogram_key(piece);
   if(key != DT_INVALID_HASH && piece->histogram_hash == key && !piece->pipe->nocache) return TRUE;
   piece->histogram_hash = DT_INVALID_HASH;
@@ -1664,8 +1663,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
                                            && !pipe->view.display && !pipe->view.operation_display)))
             || (dt_pipe_is_preview(pipe) && requested
                 && (source == DT_DEV_READOUT_PREVIEW || source == DT_DEV_READOUT_PREVIEW_INPUT)));
-      plan->preview_histogram = dt_pipe_is_preview(pipe) && requested
-        && piece->histogram_domain == DT_DEV_HISTOGRAM_PREVIEW;
+      plan->preview_histogram = dt_pipe_is_preview(pipe) && requested && piece->histogram_bins;
     }
     plan->output = hash;
   }

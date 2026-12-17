@@ -2562,7 +2562,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_colorzones_data_t *const d = piece->data;
   const dt_iop_colorzones_params_t *const p = (const dt_iop_colorzones_params_t *)p1;
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   piece->histogram_cst = IOP_CS_LCH;
   d->channel = p->channel;
   d->mode = p->mode;

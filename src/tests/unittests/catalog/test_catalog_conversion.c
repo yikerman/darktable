@@ -250,7 +250,9 @@ static void _whole_levels(void **state)
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 8, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const float left = ((float *)pipe->backbuf)[0];
-  const int count = piece->histogram_stats.pixels;
+  assert_int_equal(piece->processed_roi_in.width, 8);
+  assert_int_equal(piece->processed_roi_in.height, 8);
+  assert_null(piece->histogram);
   dt_iop_commit_params(levels, levels->default_params, levels->default_blendop_params, pipe, piece);
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 0, 4, 8, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -264,7 +266,6 @@ static void _whole_levels(void **state)
   assert_float_equal(whole, 12.5f, .01f);
   assert_float_equal(left, whole, 1e-6f);
   assert_float_equal(shifted, right, 1e-6f);
-  assert_int_equal(count, 64);
   assert_float_equal(rescaled, whole, .01f);
 }
 

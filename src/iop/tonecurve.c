@@ -568,7 +568,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_tonecurve_data_t *const d = piece->data;
   const dt_iop_tonecurve_params_t *const p = (const dt_iop_tonecurve_params_t *)p1;
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   d->autoscale_ab = p->tonecurve_autoscale_ab;
   d->unbound_ab = p->tonecurve_unbound_ab;
   d->preserve_colors = p->preserve_colors;

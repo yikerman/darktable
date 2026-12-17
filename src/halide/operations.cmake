@@ -17,7 +17,7 @@ dt_halide_kernels(graduatednd.cc graduatednd)
 dt_halide_kernels(splittoning.cc splittoning)
 dt_halide_kernels(channelmixer.cc channelmixer)
 dt_halide_kernels(lowlight.cc lowlight)
-dt_halide_kernels(levels.cc levels)
+dt_halide_kernels(levels.cc levels levels_auto)
 dt_halide_kernels(histogram.cc histogram_raw histogram_rgb histogram_lab histogram_lch
                   histogram_grey histogram_grey_trc histogram_grey_hdr)
 dt_halide_kernels(picker.cc picker_blur picker_values picker_hsl picker_lch picker_mosaic

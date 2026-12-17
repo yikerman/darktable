@@ -69,13 +69,6 @@ typedef enum dt_dev_pixelpipe_type_t
   DT_DEV_PIXELPIPE_BASIC = DT_DEV_PIXELPIPE_FULL | DT_DEV_PIXELPIPE_PREVIEW
 } dt_dev_pixelpipe_type_t;
 
-typedef enum dt_dev_histogram_domain_t
-{
-  DT_DEV_HISTOGRAM_NONE,
-  DT_DEV_HISTOGRAM_PREVIEW, // whole preview, delivered to GTK
-  DT_DEV_HISTOGRAM_PROCESS  // working input to the operation itself
-} dt_dev_histogram_domain_t;
-
 // params to be used to collect histogram
 typedef struct dt_dev_histogram_collection_params_t
 {

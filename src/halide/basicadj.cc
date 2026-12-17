@@ -32,17 +32,7 @@ public:
     bins(i) = cast<uint32_t>(0);
     bins(bin) += cast<uint32_t>(1);
     bins.update().reorder(r.z, r.x, r.y).unroll(r.z);
-    if(get_target().has_gpu_feature())
-      dt::schedule_histogram(get_target(), bins, i, r);
-    else
-    {
-      Var stripe;
-      RVar yo, yi;
-      Func partial = bins.update().split(r.y, yo, yi, 64, TailStrategy::GuardWithIf).rfactor(yo, stripe);
-      partial.compute_root().parallel(stripe);
-      partial.update().parallel(stripe);
-      bins.update().reorder(i, yo);
-    }
+    dt::schedule_histogram_1d(get_target(), bins, i, r);
   }
 };
 

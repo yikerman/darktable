@@ -299,8 +299,8 @@ decisions keep their own requirements when a panel closes.
 
 Each piece owns its histogram. Its key covers the input prefix, region,
 input and histogram color spaces, bin count and middle gray compensation.
-Automatic levels consumes a separate working histogram. GTK sees only
-display results.
+Automatic levels reduces the lightness distribution on the processing
+target. Only a requested preview histogram crosses to GTK.
 
 The accepted frame owns its pixels. A screen pipe can release all its
 working storage after publication to stay within its byte budget.
@@ -355,9 +355,9 @@ pipe to copy or wait for.
 
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
-Both targets write the requested rectangle at its offset. The statistic belongs to the piece, so a full pipe no longer
-waits for a second worker to write levels into a widget's state. A new
-scale can change the distribution. A flat distribution has no range to
+Both targets compute the percentiles and apply the curve in one
+generated operation. They write the requested rectangle at its offset.
+A new scale can change the distribution. A flat distribution has no range to
 stretch and uses the neutral curve.
 
 ## Module picking
@@ -402,8 +402,7 @@ edit. If applying that edit changes a later operation's input, its
 measurement waits for a new frame. The document only records accepted
 edits.
 
-Automatic levels can read a histogram while processing. The GUI reads
-its own completed copy. A module picker samples the input and output
+A module picker samples the input and output
 using the same selection and requested color space. GTK checks the
 active picker, module, coordinates and options before delivering the
 result. Moving the selection can make the measurement obsolete without

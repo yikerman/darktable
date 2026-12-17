@@ -144,10 +144,9 @@ typedef struct dt_dev_pixelpipe_iop_t
   int iop_order, multi_priority; // the editor can reorder or renumber the next request
   gboolean enabled, filtered;
 
-  dt_dev_histogram_domain_t histogram_domain;
   dt_iop_colorspace_type_t histogram_cst;
   gboolean histogram_middle_grey;
-  uint32_t histogram_bins;
+  uint32_t histogram_bins; // zero when the panel does not use a preview histogram
   dt_hash_t histogram_hash;
   dt_hash_t analysis_hash; // identity of the module's retained input statistic
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each

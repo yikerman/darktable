@@ -156,7 +156,7 @@ static void _observations(void **state)
   dt_dev_pixelpipe_plan(pipe, &dev, &module);
   assert_true(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
-  piece.histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece.histogram_bins = 256;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_false(piece.plan.preview_histogram);
   assert_false(piece.plan.picker);

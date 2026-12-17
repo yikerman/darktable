@@ -726,7 +726,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_rgblevels_params_t *const p = (const dt_iop_rgblevels_params_t *)p1;
 
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   const gboolean linked = p->autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS;
   d->norm = linked ? p->preserve_colors : DT_RGB_NORM_NONE;
   for(int c = 0; c < 3; c++)

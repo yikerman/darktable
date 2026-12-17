@@ -120,7 +120,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   exposure->commit_params(exposure, exposure->default_params, pipe, piece);
   piece->process_halide = _process;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   *state = pipe;
   return 0;
 }
@@ -347,7 +347,7 @@ static void _measurements(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   *ev = 0.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   // the first answer used the unblended output. Its application superseded this frame
   assert_float_equal(values[0], .25f, 1e-6f);
   assert_int_equal(applied, 1);
@@ -464,7 +464,7 @@ static void _input_geometry(void **state)
   piece->readout_source = DT_DEV_READOUT_NONE;
   *(float *)exposure->get_p(exposure->params, "exposure") = 0.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
 }
 
 static void _panel_demand(void **state)
@@ -958,7 +958,7 @@ static void _cached_input(void **state)
   second->process_halide = _process;
   dt_dev_pixelpipe_iop_t *const third = pipe->nodes->next->next->data;
   third->process_halide = _process;
-  second->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  second->histogram_bins = 256;
   _arm_picker();
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);

@@ -1652,7 +1652,7 @@ void commit_params(dt_iop_module_t *self,
   for(int ch = 0; ch < d->channels; ch++)
     d->curves.lut[ch] = dt_iop_bind_table(piece, d->table[ch], G_N_ELEMENTS(d->table[ch]));
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   piece->histogram_middle_grey = d->params.compensate_middle_grey;
   piece->resolve = _resolve_curves;
 }
