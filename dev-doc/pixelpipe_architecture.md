@@ -19,6 +19,13 @@ Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single inst
 - `dev->preview2.pipe`: Second darkroom window (via `dt_dev_viewport_t preview2`).
 - Export pipes are created on the fly.
 
+During a darkroom slider drag, the widget keeps the latest position until
+the main pipe can accept another change. The viewport requests one third
+of its normal sample density along each axis. This changes the sampling
+grid independently of the module's fast mode. The overview waits until
+release, which commits any pending value and requests both views at their
+normal resolution, even when the last motion already set the final value.
+
 Key members include:
 - `nodes` is the single ordered list of pieces used for processing and geometry.
   Each piece points to its module.

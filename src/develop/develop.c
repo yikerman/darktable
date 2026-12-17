@@ -448,6 +448,7 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
   if(dev->gui_attached && pipe == dev->full.pipe)
   {
+    view.interactive = dev->full.interaction != NULL;
     view.mask_mix = CLIP(dt_conf_get_float("darkroom/ui/develop_mask_mix"));
     view.false_color = dt_conf_is_equal("channel_display", "false color");
   }
@@ -505,7 +506,7 @@ void dt_dev_process_image(dt_develop_t *dev)
 
 void dt_dev_process_preview(dt_develop_t *dev)
 {
-  if(!dev->gui_attached) return;
+  if(!dev->gui_attached || dev->full.interaction) return;
   dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
   dt_dev_pixelpipe_capture_observations(dev);
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
@@ -1044,15 +1045,17 @@ restart:
     dt_dev_zoom_t zoom;
     int closeup;
     dt_dev_get_viewport_params(port, &zoom, &closeup, &zoom_x, &zoom_y);
-    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * port->ppd;
+    // change sample density without moving the viewport or bypassing any operations
+    const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
+    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * density;
     // Make sure we always have enough data for the port's width & height
     const int cscale = 1 << closeup;
-    window_width = port->width * port->ppd * anticipate_move / cscale + 2*cscale;
-    window_height = port->height * port->ppd * anticipate_move / cscale + 2*cscale;
+    window_width = port->width * density * anticipate_move / cscale + 2*cscale;
+    window_height = port->height * density * anticipate_move / cscale + 2*cscale;
   }
 
-  const int pipe_width = scale * pipe->processed_width;
-  const int pipe_height = scale * pipe->processed_height;
+  const int pipe_width = MAX(1, (int)(scale * pipe->processed_width));
+  const int pipe_height = MAX(1, (int)(scale * pipe->processed_height));
   const int wd = MIN(window_width, pipe_width);
   const int ht = MIN(window_height, pipe_height);
   const int x = port ? CLAMP(pipe_width  * (.5 + zoom_x) - wd / 2, 0, pipe_width  - wd) : 0;

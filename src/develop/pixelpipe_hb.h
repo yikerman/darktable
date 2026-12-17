@@ -72,7 +72,7 @@ typedef struct dt_dev_pixelpipe_view_t
   const struct dt_iop_module_t *focus;
   const struct dt_iop_module_t *display_owner;
   int filter, filter_order;
-  gboolean fast, late_scaling;
+  gboolean fast, late_scaling, interactive;
   dt_dev_pixelpipe_display_mask_t display;
   int operation_display;
   float mask_mix;

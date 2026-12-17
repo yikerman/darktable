@@ -131,6 +131,7 @@ struct dt_develop_t;
 typedef struct dt_dev_viewport_t
 {
   GtkWidget *widget; // TODO (#18559): remove gtk stuff from here
+  gconstpointer interaction; // gesture owner on GTK. Workers see only the sampling request
   int32_t orig_width, orig_height;
 
   // dimensions of window

@@ -2092,7 +2092,7 @@ static void _paint_surface(cairo_t *cr,
   const gboolean use_preview_fallback =
     own_frame && (dev == darktable.develop) && preview && pp->output_imgid == dev->image_storage.id &&
     (port->pipe->output_imgid != dev->image_storage.id ||
-     fabsf(backbuf_scale / buf_scale - 1.0f) > .09f ||
+     (!port->interaction && fabsf(backbuf_scale / buf_scale - 1.0f) > .09f) ||
      floor(maxw / 2 / back_scale) - 1 > MIN(-cov_trans_x, cov_trans_x + buf_width) ||
      floor(maxh / 2 / back_scale) - 1 > MIN(-cov_trans_y, cov_trans_y + buf_height)) &&
     (port == &dev->full || port == &dev->preview2);
