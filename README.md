@@ -181,7 +181,7 @@ Compatible compilers/toolchains:
 
 Required dependencies (minimum version):
 * CMake 3.28
-* [Halide 22](https://halide-lang.org/) with its CMake package and generators
+* [Halide development branch](https://github.com/halide/Halide/tree/main) with its CMake package and generators
   *(build time only, see [AOT kernels](dev-doc/pixelpipe_architecture.md#halide-kernels))*
 * GTK 3.24.15
 * GLib 2.56

@@ -253,8 +253,10 @@ leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 ## Halide kernels
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
-to compile the [registered operations](../src/halide/CMakeLists.txt) ahead of time. Set
-`CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
+to compile the [registered operations](../src/halide/CMakeLists.txt) ahead of time.
+Build Halide from its development branch. The saturation histogram needs
+Vulkan atomic updates. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
+reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
 The default target is CPU. Set `DT_HALIDE` to `cpu`, `opencl`, `cuda` or
