@@ -105,6 +105,7 @@ dt_halide_kernels(blend_coverage.cc blend_fill blend_opacity blend_mask_lab blen
 dt_halide_kernels(toneequal.cc toneequal_mask toneequal_guided toneequal_eigf toneequal_eigf_quantized toneequal)
 dt_halide_kernels(colorequal.cc colorequal_input colorequal_prefilter colorequal_hsb colorequal colorequal_guided)
 dt_halide_kernels(rawdenoise.cc rawdenoise_bayer rawdenoise_xtrans rawdenoise_wavelet rawdenoise_scatter)
+dt_halide_kernels(ashift.cc ashift)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
