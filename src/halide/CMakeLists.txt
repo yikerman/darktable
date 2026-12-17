@@ -49,6 +49,7 @@ dt_halide_kernels(graduatednd.cc graduatednd)
 dt_halide_kernels(splittoning.cc splittoning)
 dt_halide_kernels(channelmixer.cc channelmixer)
 dt_halide_kernels(lowlight.cc lowlight)
+dt_halide_kernels(levels.cc levels)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
