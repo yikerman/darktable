@@ -52,6 +52,25 @@ inline RGB lab_to_xyz(const RGB &lab)
   }
   return xyz;
 }
+
+// hue in turns, with the sector interpolation used by common/colorspaces.h
+inline RGB hue_to_rgb(Halide::Expr h, Halide::Expr low, Halide::Expr high)
+{
+  using namespace Halide;
+  const Expr sector = h * 6.f;
+  const auto channel = [&](Expr t) {
+    return low + (high - low) * min(t, 1.f, max(4.f - t, 0.f));
+  };
+  return { channel(select(sector < 4.f, sector + 2.f, sector - 4.f)),
+           channel(sector),
+           channel(select(sector > 2.f, sector - 2.f, sector + 4.f)) };
+}
+
+inline RGB hsl_to_rgb(Halide::Expr h, Halide::Expr s, Halide::Expr l)
+{
+  const Halide::Expr high = Halide::select(l < .5f, l * (1.f + s), l + s - l * s);
+  return hue_to_rgb(h, 2.f * l - high, high);
+}
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

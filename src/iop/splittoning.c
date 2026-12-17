@@ -18,9 +18,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces.h"
-#include "common/debug.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -32,6 +30,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -58,21 +57,6 @@ typedef struct dt_iop_splittoning_gui_data_t
   GtkWidget *shadow_hue_gslider, *shadow_sat_gslider;
   GtkWidget *highlight_hue_gslider, *highlight_sat_gslider;
 } dt_iop_splittoning_gui_data_t;
-
-typedef struct dt_iop_splittoning_data_t
-{
-  float shadow_hue;
-  float shadow_saturation;
-  float highlight_hue;
-  float highlight_saturation;
-  float balance;  // center luminance of gradient}
-  float compress; // Compress range
-} dt_iop_splittoning_data_t;
-
-typedef struct dt_iop_splittoning_global_data_t
-{
-  int kernel_splittoning;
-} dt_iop_splittoning_global_data_t;
 
 const char *name()
 {
@@ -149,106 +133,13 @@ void init_presets(dt_iop_module_so_t *self)
   dt_database_release_transaction(darktable.db);
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's trouble flag has been updated
-
-  const dt_iop_splittoning_data_t *const data = piece->data;
-  const float compress = (data->compress / 110.0) / 2.0; // Don't allow 100% compression..
-
-  const float *const restrict in = DT_IS_ALIGNED((float*)ivoid);
-  float *const restrict out = DT_IS_ALIGNED((float*)ovoid);
-  const int npixels = roi_out->width * roi_out->height;
-
-  const float shadow_hue = data->shadow_hue;
-  const float shadow_saturation = data->shadow_saturation;
-  const float highlight_hue = data->highlight_hue;
-  const float highlight_saturation = data->highlight_saturation;
-  const float balance = data->balance;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4 * npixels; k += 4)
-  {
-    float h, s, l;
-    rgb2hsl(in+k, &h, &s, &l);
-    if(l < balance - compress)
-    {
-      dt_aligned_pixel_t mixrgb;
-      hsl2rgb(mixrgb, shadow_hue, shadow_saturation, l);
-
-      const float ra = CLIP((balance - compress - l) * 2.0f);
-      const float la = (1.0f - ra);
-
-      dt_aligned_pixel_t toned;
-      for_each_channel(c,aligned(in,out))
-        toned[c] = CLIP(in[k+c] * la + mixrgb[c] * ra);
-      copy_pixel_nontemporal(out + k, toned);
-    }
-    else if(l > balance + compress)
-    {
-      dt_aligned_pixel_t mixrgb;
-      hsl2rgb(mixrgb, highlight_hue, highlight_saturation, l);
-
-      const float ra = CLIP((l - (balance + compress)) * 2.0f);
-      const float la = (1.0f - ra);
-
-      dt_aligned_pixel_t toned;
-      for_each_channel(c,aligned(in,out))
-        toned[c] = CLIP(in[k+c] * la + mixrgb[c] * ra);
-      copy_pixel_nontemporal(out + k, toned);
-    }
-    else
-    {
-      copy_pixel_nontemporal(out + k, in +k);
-    }
-  }
-  dt_omploop_sfence(); // ensure that nontemporal writes flush to RAM before continuing
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_splittoning_data_t *d = piece->data;
-  dt_iop_splittoning_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const float compress = (d->compress / 110.0) / 2.0; // Don't allow 100% compression..
-  const float balance = d->balance;
-  const float shadow_hue = d->shadow_hue;
-  const float shadow_saturation = d->shadow_saturation;
-  const float highlight_hue = d->highlight_hue;
-  const float highlight_saturation = d->highlight_saturation;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_splittoning, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(compress), CLARG(balance), CLARG(shadow_hue),
-    CLARG(shadow_saturation), CLARG(highlight_hue), CLARG(highlight_saturation));
- }
-#endif
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl from programs.conf
-  dt_iop_splittoning_global_data_t *gd = malloc(sizeof(dt_iop_splittoning_global_data_t));
-  self->data = gd;
-  gd->kernel_splittoning = dt_opencl_create_kernel(program, "splittoning");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_splittoning_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_splittoning);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_splittoning_params_t *const p = piece->data;
+  const float width = p->compress / 220.f;
+  return call->backend->splittoning(call->input, p->balance - width, p->balance + width,
+                                    p->shadow_hue, p->shadow_saturation,
+                                    p->highlight_hue, p->highlight_saturation, call->output);
 }
 
 static inline void update_colorpicker_color(GtkWidget *colorpicker, float hue, float sat)
@@ -408,26 +299,8 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_splittoning_params_t *p = (dt_iop_splittoning_params_t *)p1;
-  dt_iop_splittoning_data_t *d = piece->data;
-
-  d->shadow_hue = p->shadow_hue;
-  d->highlight_hue = p->highlight_hue;
-  d->shadow_saturation = p->shadow_saturation;
-  d->highlight_saturation = p->highlight_saturation;
-  d->balance = p->balance;
-  d->compress = p->compress;
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_splittoning_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  *(dt_iop_splittoning_params_t *)piece->data = *(const dt_iop_splittoning_params_t *)p1;
 }
 
 void gui_update(dt_iop_module_t *self)
