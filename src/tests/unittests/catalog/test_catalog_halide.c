@@ -26,6 +26,7 @@
 #include "common/histogram.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
+#include "common/spektra_sim.h"
 #include "control/conf.h"
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
@@ -833,6 +834,28 @@ static void _sharpen_window(void **state)
   }
 }
 
+static void _particle_tail(void **state)
+{
+  const dt_iop_roi_t roi = { 0, 0, 1, 1, 1.f };
+  float position[3] = { 0.f }, density[3];
+  const float curves[SF_NLE * SF_GRAIN_MAX_SUBLAYERS * 3] = { 0.f };
+  dt_halide_buffer_t *const table = dt_halide_table(curves, G_N_ELEMENTS(curves));
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, &roi, position, 3);
+  dt_halide_bind_channels(&dst, &roi, density, 3);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  // the 0.999999936 quantile of Poisson(3) is 16. A rounded CDF can
+  // miss by one grain but must stop advancing before the loop limit
+  assert_int_equal(backend->spektra_particle(&src.buffer, &table->buffer, 0, 1, 0xad47e343u,
+                                            3.f, 3.f, 3.f, 6.f, 6.f, 6.f, 6.f, 6.f, 6.f,
+                                            0.f, 0.f, 0.f, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  for_three_channels(c) assert_float_equal(density[c], 16.f, 1.f);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+  dt_halide_free(table);
+}
+
 static void _grain_window(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -1057,6 +1080,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
+    cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_rgb_profiles, _setup, _teardown),

@@ -481,7 +481,8 @@ public:
     poisson(x, y, c) = Tuple(first, first, 0.f);
     const auto prev = poisson(x, y, c);
     const Expr probability = prev[0] * (lambda / k);
-    const Expr next = prev[1] + probability;
+    // the count advances only if the rounded cumulative probability increases
+    const Expr next = strict_float(prev[1] + probability);
     poisson(x, y, c) = Tuple(probability, next, prev[2] + select(u > prev[1] && next > prev[1], 1.f, 0.f));
     const Expr grains = select(lambda < 12.f, poisson(x, y, c)[2], normal);
     output(x, y, c) = grains * (maximum / max(n, 1e-9f)) * sat;
