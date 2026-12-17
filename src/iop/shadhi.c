@@ -17,7 +17,6 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/bilateral.h"
 #include "common/gaussian.h"
 #include "common/math.h"
 #include "develop/imageop.h"
@@ -328,27 +327,15 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_shadhi_data_t *const d = piece->data;
   const dt_halide_backend_t *const backend = call->backend;
-  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
+  const halide_dimension_t *const out = call->output->dim;
   const dt_iop_roi_t roi = { out[0].min, out[1].min, out[0].extent, out[1].extent,
                              piece->processed_roi_in.scale };
   const float sigma = d->radius * roi.scale / piece->iscale;
   dt_halide_buffer_t *const base = dt_halide_alloc(backend, &roi);
   if(!base) return halide_error_code_out_of_memory;
 
-  int err;
-  if(d->shadhi_algo == SHADHI_ALGO_GAUSSIAN)
-  {
-    const dt_halide_gaussian_t g = dt_halide_gaussian(sigma, d->order);
-    err = backend->gaussian_lab(call->input, DT_HALIDE_GAUSSIAN(g), d->unbound_mask, &base->buffer);
-  }
-  else
-  {
-    dt_bilateral_t grid;
-    dt_bilateral_grid_size(&grid, in[0].extent, in[1].extent, 100.f, sigma, 100.f);
-    err = backend->bilateral_grid(call->input, grid.size_x, grid.size_y, grid.size_z, grid.sigma_s,
-                                  grid.sigma_s_inv, grid.sigma_r_inv, .04f * grid.sigma_r, FALSE,
-                                  &base->buffer);
-  }
+  int err = dt_halide_lab_blur(call, sigma, d->order, d->unbound_mask,
+                               d->shadhi_algo == SHADHI_ALGO_BILATERAL, &base->buffer);
   if(!err)
     err = backend->shadhi(call->input, &base->buffer, d->highlights, d->shadows, d->whitepoint,
                           d->compress, d->highlights_ccorrect, d->shadows_ccorrect, d->flags,

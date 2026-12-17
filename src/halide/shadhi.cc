@@ -12,25 +12,6 @@ namespace
 {
 using namespace Halide;
 
-class LabGaussian : public Generator<LabGaussian>
-{
-public:
-  Input<Buffer<float, 3>> input{ "input" };
-  dt::Gaussian filter;
-  Input<int> unbound{ "unbound" };
-  Output<Buffer<float, 3>> output{ "output" };
-
-  void generate()
-  {
-    Var x, y, c;
-    Func src;
-    src(x, y, c) = input(x, y, c);
-    const Func blurred = filter.blur(get_target(), input, src, 4, dt::LabClamp{ unbound });
-    output(x, y, c) = blurred(x, y, c);
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
-  }
-};
-
 class ShadowsHighlights : public Generator<ShadowsHighlights>
 {
 public:
@@ -107,7 +88,6 @@ public:
 };
 }
 
-HALIDE_REGISTER_GENERATOR(LabGaussian, dt_gaussian_lab)
 HALIDE_REGISTER_GENERATOR(ShadowsHighlights, dt_shadhi)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

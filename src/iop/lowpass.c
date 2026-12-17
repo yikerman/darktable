@@ -17,28 +17,19 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/bilateral.h"
-#include "common/bilateralcl.h"
-#include "common/debug.h"
+#include "common/database.h"
 #include "common/gaussian.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
-#include "common/opencl.h"
-#include "control/control.h"
-#include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
-#include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/filters.h"
 #include "iop/iop_api.h"
 
-#include <gtk/gtk.h>
-#include <inttypes.h>
+#include <math.h>
 #include <stdlib.h>
-#include <string.h>
 
 
 DT_MODULE_INTROSPECTION(4, dt_iop_lowpass_params_t)
@@ -86,12 +77,6 @@ typedef struct dt_iop_lowpass_data_t
   float lunbounded_coeffs[3]; // approximation for extrapolation of brightness curve
 } dt_iop_lowpass_data_t;
 
-typedef struct dt_iop_lowpass_global_data_t
-{
-  int kernel_lowpass_mix;
-} dt_iop_lowpass_global_data_t;
-
-
 const char *name()
 {
   return _("lowpass");
@@ -108,7 +93,7 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
 }
 
 int default_group()
@@ -222,232 +207,32 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_lowpass_data_t *d = piece->data;
-  dt_iop_lowpass_global_data_t *gd = self->global_data;
+  const dt_iop_lowpass_data_t *const d = piece->data;
+  const halide_dimension_t *const out = call->output->dim;
+  const dt_iop_roi_t roi = { out[0].min, out[1].min, out[0].extent, out[1].extent,
+                             piece->processed_roi_in.scale };
+  const float sigma = d->radius * roi.scale / piece->iscale;
+  dt_halide_buffer_t *const base = dt_halide_alloc(call->backend, &roi);
+  if(!base) return halide_error_code_out_of_memory;
 
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int channels = piece->colors;
-
-  const float radius = fmax(0.1f, d->radius);
-  const float sigma = radius * roi_in->scale / piece->iscale;
-  const float saturation = d->saturation;
-  const int order = d->order;
-  const int unbound = d->unbound;
-
-  cl_mem dev_cm = NULL;
-  cl_mem dev_ccoeffs = NULL;
-  cl_mem dev_lm = NULL;
-  cl_mem dev_lcoeffs = NULL;
-  cl_mem dev_tmp = NULL;
-
-  dt_gaussian_cl_t *g = NULL;
-  dt_bilateral_cl_t *b = NULL;
-
-  float Labmax[] = { 100.0f, 128.0f, 128.0f, 1.0f };
-  float Labmin[] = { 0.0f, -128.0f, -128.0f, 0.0f };
-
-  if(unbound)
+  int err = dt_halide_lab_blur(call, sigma, d->order, d->unbound,
+                               d->lowpass_algo == LOWPASS_ALGO_BILATERAL, &base->buffer);
+  if(!err)
   {
-    for(int k = 0; k < 4; k++) Labmax[k] = FLT_MAX;
-    for(int k = 0; k < 4; k++) Labmin[k] = -FLT_MAX;
+    dt_halide_buffer_t *const contrast = dt_halide_table(d->ctable, 65536);
+    dt_halide_buffer_t *const brightness = dt_halide_table(d->ltable, 65536);
+    const float *const c = d->cunbounded_coeffs;
+    const float *const l = d->lunbounded_coeffs;
+    err = call->backend->lowpass(call->input, &base->buffer, &contrast->buffer, c[0], c[1], c[2],
+                                  &brightness->buffer, l[0], l[1], l[2], d->saturation, d->unbound,
+                                  call->output);
+    dt_halide_free(brightness);
+    dt_halide_free(contrast);
   }
-
-  if(d->lowpass_algo == LOWPASS_ALGO_GAUSSIAN)
-  {
-    g = dt_gaussian_init_cl(devid, width, height, channels, Labmax, Labmin, sigma, order);
-    if(!g) goto error;
-    err = dt_gaussian_blur_cl(g, dev_in, dev_out);
-    if(err != CL_SUCCESS) goto error;
-    dt_gaussian_free_cl(g);
-    g = NULL;
-  }
-  else
-  {
-    const float sigma_r = 100.0f; // does not depend on scale
-    const float sigma_s = sigma;
-    const float detail = -1.0f; // we want the bilateral base layer
-
-    b = dt_bilateral_init_cl(devid, width, height, sigma_s, sigma_r);
-    if(!b) goto error;
-    err = dt_bilateral_splat_cl(b, dev_in);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_bilateral_blur_cl(b);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_bilateral_slice_cl(b, dev_in, dev_out, detail);
-    if(err != CL_SUCCESS) goto error;
-    dt_bilateral_free_cl(b);
-    b = NULL; // make sure we don't clean it up twice
-  }
-
-  err = DT_OPENCL_SYSMEM_ALLOCATION;
-  dev_tmp = dt_opencl_duplicate_image(devid, dev_out);
-  if(dev_tmp == NULL) goto error;
-
-  dev_cm = dt_opencl_copy_host_to_image(devid, d->ctable, 256, 256, sizeof(float));
-  if(dev_cm == NULL) goto error;
-
-  dev_ccoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->cunbounded_coeffs);
-  if(dev_ccoeffs == NULL) goto error;
-
-  dev_lm = dt_opencl_copy_host_to_image(devid, d->ltable, 256, 256, sizeof(float));
-  if(dev_lm == NULL) goto error;
-
-  dev_lcoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->lunbounded_coeffs);
-  if(dev_lcoeffs == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_lowpass_mix, width, height,
-    CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(saturation), CLARG(dev_cm),
-    CLARG(dev_ccoeffs), CLARG(dev_lm), CLARG(dev_lcoeffs), CLARG(unbound));
-
-error:
-  if(g) dt_gaussian_free_cl(g);
-  if(b) dt_bilateral_free_cl(b);
-
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_lcoeffs);
-  dt_opencl_release_mem_object(dev_lm);
-  dt_opencl_release_mem_object(dev_ccoeffs);
-  dt_opencl_release_mem_object(dev_cm);
+  dt_halide_free(base);
   return err;
-}
-#endif
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  dt_iop_lowpass_data_t *d = piece->data;
-
-  const float radius = fmax(0.1f, d->radius);
-  const float sigma = radius * roi_in->scale / piece->iscale;
-  const float sigma_r = 100.0f; // does not depend on scale
-  const float sigma_s = sigma;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int channels = piece->colors;
-
-  const size_t basebuffer = sizeof(float) * channels * width * height;
-
-  if(d->lowpass_algo == LOWPASS_ALGO_BILATERAL)
-  {
-    // bilateral filter
-    tiling->factor = 2.0f + fmax(1.0f, (float)dt_bilateral_memory_use(width, height, sigma_s, sigma_r) / basebuffer);
-    tiling->maxbuf
-        = fmax(1.0f, (float)dt_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r) / basebuffer);
-  }
-  else
-  {
-    // gaussian blur
-    tiling->factor = 2.0f + fmax(1.0f, (float)dt_gaussian_memory_use(width, height, channels) / basebuffer);
-#ifdef HAVE_OPENCL
-    tiling->factor_cl = 2.0f + fmax(1.0f, (float)dt_gaussian_memory_use_cl(width, height, channels) / basebuffer);
-#endif
-    tiling->maxbuf = fmax(1.0f, (float)dt_gaussian_singlebuffer_size(width, height, channels) / basebuffer);
-  }
-  tiling->overhead = 0;
-  tiling->overlap = ceilf(4 * sigma);
-  tiling->align = 1;
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  dt_iop_lowpass_data_t *data = piece->data;
-  const float *const restrict in = (float *)ivoid;
-  float *const out = (float *)ovoid;
-
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-
-  const float radius = fmax(0.1f, data->radius);
-  const float sigma = radius * roi_in->scale / piece->iscale;
-  const int order = data->order;
-  const int unbound = data->unbound;
-
-  dt_aligned_pixel_t Labmax = { 100.0f, 128.0f, 128.0f, 1.0f };
-  dt_aligned_pixel_t Labmin = { 0.0f, -128.0f, -128.0f, 0.0f };
-
-  if(unbound)
-  {
-    for_four_channels(c)
-    {
-      Labmax[c] = FLT_MAX;
-      Labmin[c] = -FLT_MAX;
-    }
-  }
-
-  if(data->lowpass_algo == LOWPASS_ALGO_GAUSSIAN)
-  {
-    dt_gaussian_t *g = dt_gaussian_init(width, height, 4, Labmax, Labmin, sigma, order);
-    if(!g)
-    {
-      dt_iop_copy_image_roi(out, in, piece->colors, roi_in, roi_out);
-      return;
-    }
-    dt_gaussian_blur_4c(g, in, out);
-    dt_gaussian_free(g);
-  }
-  else
-  {
-    const float sigma_r = 100.0f; // d->sigma_r; // does not depend on scale
-    const float sigma_s = sigma;
-    const float detail = -1.0f; // we want the bilateral base layer
-
-    dt_bilateral_t *b = dt_bilateral_init(width, height, sigma_s, sigma_r);
-    if(!b)
-    {
-      dt_iop_copy_image_roi(out, in, piece->colors, roi_in, roi_out);
-      return;
-    }
-    dt_bilateral_splat(b, in);
-    dt_bilateral_blur(b);
-    dt_bilateral_slice(b, in, out, detail);
-    dt_bilateral_free(b);
-  }
-
-  const size_t npixels = width * height;
-  const float saturation = data->saturation;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4*npixels; k += 4)
-  {
-    // apply contrast and brightness curves to L channel
-    out[k + 0] = (out[k + 0] < 100.0f)
-                      ? data->ctable[CLAMP((int)(out[k + 0] / 100.0f * 0x10000ul), 0, 0xffff)]
-                      : dt_iop_eval_exp(data->cunbounded_coeffs, out[k + 0] / 100.0f);
-    out[k + 0] = (out[k + 0] < 100.0f)
-                      ? data->ltable[CLAMP((int)(out[k + 0] / 100.0f * 0x10000ul), 0, 0xffff)]
-                      : dt_iop_eval_exp(data->lunbounded_coeffs, out[k + 0] / 100.0f);
-    // the following will not clip in unbound case (see definition of Labmax/Labmin)
-    out[k + 1] = CLAMPF(out[k + 1] * saturation, Labmin[1], Labmax[1]);
-    out[k + 2] = CLAMPF(out[k + 2] * saturation, Labmin[2], Labmax[2]);
-    // copy alpha channel to output
-    out[k + 3] = in[k + 3];
-  }
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -455,21 +240,16 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_lowpass_params_t *p = (dt_iop_lowpass_params_t *)p1;
+  const dt_iop_lowpass_params_t *const p = p1;
   dt_iop_lowpass_data_t *d = piece->data;
+  piece->region = DT_DEV_REGION_WHOLE;
   d->order = p->order;
-  d->radius = p->radius;
+  d->radius = fmaxf(.1f, p->radius);
   d->contrast = p->contrast;
   d->brightness = p->brightness;
   d->saturation = p->saturation;
   d->lowpass_algo = p->lowpass_algo;
   d->unbound = p->unbound;
-
-#ifdef HAVE_OPENCL
-  if(d->lowpass_algo == LOWPASS_ALGO_BILATERAL)
-    piece->process_cl_ready = (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
-#endif
-
 
   // generate precomputed contrast curve
   if(fabs(d->contrast) <= 1.0f)
@@ -538,14 +318,6 @@ void cleanup_pipe(dt_iop_module_t *self,
   piece->data = NULL;
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 6; // gaussian.cl, from programs.conf
-  dt_iop_lowpass_global_data_t *gd = malloc(sizeof(dt_iop_lowpass_global_data_t));
-  self->data = gd;
-  gd->kernel_lowpass_mix = dt_opencl_create_kernel(program, "lowpass_mix");
-}
-
 void init_presets(dt_iop_module_so_t *self)
 {
   dt_database_start_transaction(darktable.db);
@@ -555,14 +327,6 @@ void init_presets(dt_iop_module_so_t *self)
                              sizeof(dt_iop_lowpass_params_t), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 
   dt_database_release_transaction(darktable.db);
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_lowpass_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_lowpass_mix);
-  free(self->data);
-  self->data = NULL;
 }
 
 void gui_init(dt_iop_module_t *self)
