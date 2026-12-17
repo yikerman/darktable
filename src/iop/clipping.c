@@ -29,7 +29,7 @@
 #include "gui/gtk.h"
 #include "gui/guides.h"
 #include "gui/presets.h"
-#include "halide/kernels.h"
+#include "halide/orientation.h"
 #include "iop/iop_api.h"
 
 #include <gdk/gdkkeysyms.h>
@@ -39,13 +39,6 @@
 #include <string.h>
 
 DT_MODULE_INTROSPECTION(5, dt_iop_clipping_params_t)
-
-/** flip H/V, rotate an image, then clip the buffer. */
-typedef enum dt_iop_clipping_flags_t
-{
-  FLAG_FLIP_HORIZONTAL = 1 << 0,
-  FLAG_FLIP_VERTICAL   = 1 << 1
-} dt_iop_clipping_flags_t;
 
 typedef struct dt_iop_clipping_aspect_t
 {
@@ -295,7 +288,7 @@ typedef struct dt_iop_clipping_data_t
   float cx, cy, cw, ch;     // crop window
   float cix, ciy;           // crop window on roi_out 1.0 scale
   uint32_t all_off;         // 1: v and h off, else one of them is used
-  uint32_t flags;           // flipping flags
+  dt_image_orientation_t flags;
   uint32_t flip;            // flipped output buffer so more area would fit.
 
   dt_boundingbox_t k_space; // space for the "destination" rectangle of the keystone quadrilateral
@@ -664,12 +657,12 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   }
 
   for(int k = 0; k < 4; k++) d->m[k] = rt[k];
-  if(d->flags & FLAG_FLIP_HORIZONTAL)
+  if(d->flags & ORIENTATION_FLIP_X)
   {
     d->m[0] = -rt[0];
     d->m[2] = -rt[2];
   }
-  if(d->flags & FLAG_FLIP_VERTICAL)
+  if(d->flags & ORIENTATION_FLIP_Y)
   {
     d->m[1] = -rt[1];
     d->m[3] = -rt[3];
@@ -854,10 +847,10 @@ typedef struct dt_iop_clipping_map_t
   float dx, dy;
 } dt_iop_clipping_map_t;
 
-static gboolean _integer_map(const dt_iop_clipping_data_t *d, const float scale)
+static dt_orientation_t _orientation(const dt_dev_pixelpipe_iop_t *piece, const float scale)
 {
-  // at native scale a flip permutes samples, with no filter support
-  return d->angle == 0.f && d->all_off && (!d->flags || scale == 1.f);
+  const dt_iop_clipping_data_t *const d = piece->data;
+  return dt_orientation(piece, scale, d->flags, (int)(d->cix * scale), (int)(d->ciy * scale));
 }
 
 // express both sides of the projection in the scaled grid of pixel centers
@@ -899,21 +892,15 @@ static dt_iop_clipping_map_t _inverse_map(const dt_dev_pixelpipe_iop_t *piece, c
 void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  const dt_iop_clipping_data_t *d = piece->data;
   const float scale = roi_out->scale;
-  if(_integer_map(d, scale))
+  if(piece->region != DT_DEV_REGION_WARP)
   {
-    *roi_in = *roi_out;
-    roi_in->x += (int)(d->cix * scale);
-    roi_in->y += (int)(d->ciy * scale);
-    if(d->flags & FLAG_FLIP_HORIZONTAL) roi_in->x = piece->buf_in.width - roi_in->x - roi_in->width;
-    if(d->flags & FLAG_FLIP_VERTICAL) roi_in->y = piece->buf_in.height - roi_in->y - roi_in->height;
+    *roi_in = dt_orientation_input(piece, roi_out, _orientation(piece, scale));
     return;
   }
 
-  const int width = ceilf(piece->buf_in.width * scale);
-  const int height = ceilf(piece->buf_in.height * scale);
-  *roi_in = (dt_iop_roi_t){ 0, 0, width, height, scale };
+  *roi_in = dt_dev_piece_input_grid(piece, scale);
+  const int width = roi_in->width, height = roi_in->height;
   const dt_iop_clipping_map_t map = _inverse_map(piece, scale);
   dt_boundingbox_t bounds = { roi_out->x + map.cx, roi_out->y + map.cy,
                               roi_out->x + roi_out->width - 1 + map.cx,
@@ -957,15 +944,9 @@ void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_clipping_data_t *d = piece->data;
   const float scale = piece->processed_roi_out.scale;
-  if(_integer_map(d, scale))
-  {
-    const gboolean mx = d->flags & FLAG_FLIP_HORIZONTAL, my = d->flags & FLAG_FLIP_VERTICAL;
-    const halide_dimension_t *const in = call->input->dim;
-    return call->backend->reorient(call->input, FALSE, mx ? in[0].extent - 1 : 0, my ? in[1].extent - 1 : 0,
-                                    mx ? -1 : 1, my ? -1 : 1, call->output);
-  }
+  if(piece->region != DT_DEV_REGION_WARP)
+    return dt_halide_reorient(call, _orientation(piece, scale));
 
   const dt_iop_clipping_map_t map = _inverse_map(piece, scale);
   const dt_interpolation_t *const filter = piece->pipe->warp_filter;
@@ -996,7 +977,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->angle = deg2radf(p->angle);
 
   // image flip
-  d->flags = (p->ch < 0 ? FLAG_FLIP_VERTICAL : 0) | (p->cw < 0 ? FLAG_FLIP_HORIZONTAL : 0);
+  d->flags = (p->ch < 0 ? ORIENTATION_FLIP_Y : 0) | (p->cw < 0 ? ORIENTATION_FLIP_X : 0);
   d->crop_auto = p->crop_auto;
 
   // keystones values computation
@@ -1120,7 +1101,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->k_apply = 0;
   }
 
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = d->angle == 0.f && d->all_off ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_WARP;
 
   if(dt_pipe_has_focus(piece))
   {

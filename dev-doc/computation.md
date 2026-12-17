@@ -284,10 +284,12 @@ An export borrows its final buffer until the encoder has consumed it.
 
 An operation that declares `DT_DEV_REGION_WHOLE` consumes the complete
 frame at the requested scale and writes the requested window. The
-planner maps the complete delivery through the downstream transforms
-to find this domain. A scaled export can exclude a row that is present
-in the nominal sensor extent. A downstream crop can change the domain
-even while the visible rectangle stays the same. The domain therefore
+planner maps the complete delivery back through exact placements.
+A scaled export can exclude a row present in the nominal sensor extent.
+A downstream crop can change the domain even when the visible rectangle
+stays the same. At a warp the upstream frame is the complete source
+grid. The bounding box of the filter taps depends on the interpolation
+kernel and only determines which samples the warp needs. The domain
 enters the operation's key and every dependent result. Mask propagation
 uses the same window. Independent tiles cannot supply this domain.
 
@@ -409,6 +411,11 @@ check the measured rectangle and the image key.
 A window identifies a rectangle on a sampling grid. Changing the
 storage origin must preserve sample locations. Resampling computes
 taps in image coordinates before translating them into buffer indices.
+RCD pairs and AMaZE blocks start at the origin of the prepared mosaic
+even when a downstream operation requests only part of the sensor.
+The preview carries the native input extent through the same geometry
+as its reduced buffers. Mirroring points needs the last native sample.
+An earlier stretch can round to different widths at the two scales.
 Borders and enlarged canvas use the same image placement for pixels,
 shapes and coordinates.
 

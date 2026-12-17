@@ -35,7 +35,7 @@
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
-#include "halide/kernels.h"
+#include "halide/orientation.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(2, dt_iop_flip_params_t)
@@ -159,61 +159,6 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-// flip copies pixels, so at a reduced scale it can only mirror about whole
-// pixels of the scaled buffer, while the ideal axis, the last pixel of the
-// full resolution image, is at full * scale - 1. that is either w - 1 or w
-// with w the truncated size; pick the closer one. everything below (roi,
-// process, masks, points) uses this one axis. pixels read past the image
-// edge are replicated.
-static inline int _size(const float full, const float scale)
-{
-  // The size the scaled image is guaranteed to have, so that we never request
-  // pixels beyond what the pipe can deliver. The pipe derives its sizes from
-  // floor(scale * full), the scale being n / full for a wanted size n. Such an
-  // exactly matching scale is taken as n, otherwise we use the floor of a
-  // product reduced by the float rounding error.
-  const int n = (int)roundf(full * scale);
-  if(n > 0 && fabsf((float)n / full - scale) <= scale * FLT_EPSILON)
-    return n;
-  return MAX(1, (int)(full * scale * (1.0f - 2.0f * FLT_EPSILON)));
-}
-
-static inline int _mirror_axis(const float full, const float scale)
-{
-  const int w = _size(full, scale);
-  return CLAMP((int)roundf(full * scale - 1.0f), w - 1, w);
-}
-
-// how one axis of the input is read: output pixel t along the output axis
-// that feeds it reads input pixel b + s * t, counted from position 0 of the
-// image. [lo, hi] is the input range read, clamped to the image.
-typedef struct _flip_axis_t
-{
-  int b, s, lo, hi, len, w;
-} _flip_axis_t;
-
-static void _axis(const dt_dev_pixelpipe_iop_t *const piece,
-                  const dt_image_orientation_t orientation,
-                  const dt_iop_roi_t *const roi_out,
-                  const gboolean is_x,
-                  _flip_axis_t *a)
-{
-  const gboolean swap = (orientation & ORIENTATION_SWAP_XY) != 0;
-  const gboolean mirrored =
-    (orientation & (is_x ? ORIENTATION_FLIP_X : ORIENTATION_FLIP_Y)) != 0;
-  const float full = is_x ? piece->buf_in.width : piece->buf_in.height;
-  // the output axis this input axis comes out on
-  const int o = (is_x != swap) ? roi_out->x : roi_out->y;
-  a->len = (is_x != swap) ? roi_out->width : roi_out->height;
-  a->w = _size(full, roi_out->scale);
-  a->s = mirrored ? -1 : 1;
-  a->b = mirrored ? _mirror_axis(full, roi_out->scale) - o : o;
-  const int e = a->b + a->s * (a->len - 1);
-  a->lo = CLAMP(MIN(a->b, e), 0, a->w - 1);
-  a->hi = CLAMP(MAX(a->b, e), 0, a->w - 1);
-}
-
-// the mirror axes in points, see distort_transform()
 static inline void _mirror(const dt_dev_pixelpipe_iop_t *const piece, float *mx, float *my)
 {
   // a piece outside any pipe, as the v1 mask migration in masks.c uses for
@@ -224,34 +169,16 @@ static inline void _mirror(const dt_dev_pixelpipe_iop_t *const piece, float *mx,
     *my = piece->buf_in.height;
     return;
   }
-  // the darkroom draws shapes through the preview pipe, whose input is downscaled
-  // by iscale, over the full pipe's image. mirroring there about the last pixel
-  // of the full resolution image keeps them on it. The preview size is truncated
-  // independently per dimension, so the exact full size is taken from the full
-  // pipe's piece if available, buf_in * iscale is only the fallback.
-  if(piece->iscale > 1.0f)
+  // the preview draws shapes on the full image, even before its first render
+  if(piece->iscale > 1.f)
   {
-    float fw = piece->buf_in.width * piece->iscale;
-    float fh = piece->buf_in.height * piece->iscale;
-    dt_develop_t *dev = piece->module->dev;
-    const dt_dev_pixelpipe_iop_t *fpiece
-        = dev && dev->full.pipe ? dt_dev_distort_get_iop_pipe(dev, dev->full.pipe, piece->module) : NULL;
-    // use it only if it belongs to the full pipe and agrees with the preview within
-    // a preview pixel, the full pipe might be stale or being rebuilt
-    if(fpiece && fpiece->iscale == 1.0f
-       && fabsf(fpiece->buf_in.width / piece->iscale - piece->buf_in.width) <= 1.0f
-       && fabsf(fpiece->buf_in.height / piece->iscale - piece->buf_in.height) <= 1.0f)
-    {
-      fw = fpiece->buf_in.width;
-      fh = fpiece->buf_in.height;
-    }
-    *mx = (fw - 1.0f) / piece->iscale;
-    *my = (fh - 1.0f) / piece->iscale;
+    *mx = (piece->native_in.width - 1.f) / piece->iscale;
+    *my = (piece->native_in.height - 1.f) / piece->iscale;
     return;
   }
   const float scale = piece->processed_roi_out.scale > 0.0f ? piece->processed_roi_out.scale : 1.0f;
-  *mx = _mirror_axis(piece->buf_in.width, scale) / scale;
-  *my = _mirror_axis(piece->buf_in.height, scale) / scale;
+  *mx = dt_mirror_axis(piece->buf_in.width, scale) / scale;
+  *my = dt_mirror_axis(piece->buf_in.height, scale) / scale;
 }
 
 gboolean distort_transform(dt_iop_module_t *self,
@@ -361,29 +288,15 @@ void modify_roi_in(dt_iop_module_t *self,
                    dt_iop_roi_t *roi_in)
 {
   const dt_iop_flip_data_t *d = piece->data;
-  *roi_in = *roi_out;
-
-  _flip_axis_t ax, ay;
-  _axis(piece, d->orientation, roi_out, TRUE, &ax);
-  _axis(piece, d->orientation, roi_out, FALSE, &ay);
-
-  roi_in->x = ax.lo;
-  roi_in->y = ay.lo;
-  roi_in->width = ax.hi - ax.lo + 1;
-  roi_in->height = ay.hi - ay.lo + 1;
+  const dt_orientation_t map = dt_orientation(piece, roi_out->scale, d->orientation, 0, 0);
+  *roi_in = dt_orientation_input(piece, roi_out, map);
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_flip_data_t *const d = piece->data;
-  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
-  const dt_iop_roi_t window = { out[0].min, out[1].min, out[0].extent, out[1].extent,
-                                piece->processed_roi_out.scale };
-  _flip_axis_t ax, ay;
-  _axis(piece, d->orientation, &window, TRUE, &ax);
-  _axis(piece, d->orientation, &window, FALSE, &ay);
-  return call->backend->reorient(call->input, d->orientation & ORIENTATION_SWAP_XY,
-                                  ax.b - in[0].min, ay.b - in[1].min, ax.s, ay.s, call->output);
+  const dt_orientation_t map = dt_orientation(piece, piece->processed_roi_out.scale, d->orientation, 0, 0);
+  return dt_halide_reorient(call, map);
 }
 
 void commit_params(dt_iop_module_t *self,

@@ -179,6 +179,54 @@ static void _enlarge(void **state)
   _border_windows(*state);
 }
 
+static void _mirror_axis(void **state)
+{
+  // rounding the float product down would discard the last requested column
+  assert_int_equal(dt_dev_scaled_size(41, 32.f / 41.f), 32);
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_module_t *const stretch = _add("scalepixels", 50);
+  stretch->enabled = FALSE;
+  _load(pipe, "flip");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->next->data;
+  *(dt_image_orientation_t *)module->get_p(module->params, "orientation") = ORIENTATION_FLIP_X;
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // the nearest mirror axis is 76, but only samples 0 through 75 exist
+  for(int i = 0; i < W * H; i++)
+    for_four_channels(c) pixels[4*i+c] = (float)(i % W) / W;
+  const float *const samples = _render_scaled(pipe, 0, 2, 3, 1, .6f);
+  assert_int_equal(piece->processed_roi_in.x, 74);
+  assert_int_equal(piece->processed_roi_in.width, 2);
+  assert_float_equal(samples[0], samples[4], 0.f);
+  assert_true(samples[4] > samples[8]);
+  const float mask[] = { .25f, .75f };
+  float mirrored[3];
+  module->distort_mask(module, piece, mask, mirrored, &piece->processed_roi_in, &piece->processed_roi_out);
+  assert_float_equal(mirrored[0], .75f, 0.f);
+  assert_float_equal(mirrored[1], .75f, 0.f);
+  assert_float_equal(mirrored[2], .25f, 0.f);
+
+  // preview points use the last full-resolution site even before a full render
+  dev.image_storage.width = dev.image_storage.p_width = 101;
+  dev.image_storage.height = dev.image_storage.p_height = 79;
+  dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 50, 39, 2.f);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 50, 39, &pipe->processed_width, &pipe->processed_height);
+  float point[] = { 0.f, 0.f };
+  assert_true(module->distort_transform(module, piece, point, 1));
+  assert_float_equal(point[0], 50.f, 0.f);
+
+  // the stretch rounds to 63 pixels in the preview and 127 at full resolution
+  dt_dev_pixelpipe_iop_t *const before = pipe->nodes->data;
+  before->enabled = TRUE;
+  *(float *)stretch->get_p(stretch->params, "pixel_aspect_ratio") = 1.25f;
+  dt_iop_commit_params(stretch, stretch->params, stretch->blend_params, pipe, before);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 50, 39, &pipe->processed_width, &pipe->processed_height);
+  point[0] = 0.f;
+  assert_true(module->distort_transform(module, piece, point, 1));
+  assert_float_equal(point[0], 63.f, 0.f);
+}
+
 static void _framed_crop(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -509,18 +557,13 @@ static void _peak_lifetime(void **state)
   assert_true(_render(pipe, 48, 8, 32, 32)[0] > first);
 }
 
-static void _downstream_crop(void **state)
+static dt_iop_module_t *_after_tonemap(dt_dev_pixelpipe_t *pipe, const char *op)
 {
-  dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
-  dt_iop_module_t *const crop = calloc(1, sizeof(*crop));
-  assert_false(dt_iop_load_module_by_so(crop, dt_iop_get_module_so("crop"), &dev));
-  crop->enabled = TRUE;
-  crop->iop_order = 200;
-  dev.iop = g_list_append(dev.iop, crop);
+  dt_iop_module_t *const transform = _add(op, 200);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   piece->process_halide = _trace_halide;
@@ -532,6 +575,70 @@ static void _downstream_crop(void **state)
     pixels[4*i+3] = 1.f;
   }
 
+  return transform;
+}
+
+static void _lens_grid(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.width = W;
+  dev.image_storage.height = H;
+  dev.image_storage.exif_correction_type = CORRECTION_TYPE_SONY;
+  dev.image_storage.exif_correction_data.sony.nc = 4;
+  for(int i = 0; i < 4; i++) dev.image_storage.exif_correction_data.sony.vignetting[i] = 1024;
+  _load(pipe, "lens");
+  const dt_iop_roi_t window = { 23, 11, 16, 16, 1.f };
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  *(gboolean *)module->get_p(module->params, "has_been_set") = TRUE;
+  *(int *)module->get_p(module->params, "method") = 0; // embedded metadata
+  *(int *)module->get_p(module->params, "md_version") = 1;
+  *(int *)module->get_p(module->params, "modify_flags") = 2; // vignetting
+  for(int i = 0; i < W*H*4; i++) pixels[i] = .25f;
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+  const float *const shaded = _render(pipe, window.x, window.y, window.width, window.height);
+  assert_true(shaded[0] != .25f);
+  assert_memory_equal(&piece->processed_roi_in, &window, sizeof(window));
+
+  // the same shading with explicit magnification also needs resampling
+  *(float *)module->get_p(module->params, "scale_md") = 1.5f;
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  _render(pipe, window.x, window.y, window.width, window.height);
+  assert_true(piece->processed_roi_in.x > window.x);
+}
+
+static void _downstream_warp(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_module_t *const warp = _after_tonemap(pipe, "ashift");
+  dt_dev_pixelpipe_iop_t *const analysis = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const projection = pipe->nodes->next->data;
+  *(float *)warp->get_p(warp->params, "rotation") = 1.f;
+  *(float *)warp->get_p(warp->params, "cr") = .4f;
+  dt_iop_commit_params(warp, warp->params, warp->blend_params, pipe, projection);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // changing filter support must not change the peak seen before projection
+  const char *const key = "plugins/lighttable/export/pixel_interpolator_warp";
+  g_autofree char *saved_filter = dt_conf_get_string(key);
+  dt_conf_set_string(key, "bilinear");
+  const float first = _render(pipe, 10, 10, 16, 16)[0];
+  const int width = projection->processed_roi_in.width;
+  assert_true(width < W/2);
+  assert_int_equal(analysis->processed_roi_in.width, W);
+  dt_conf_set_string(key, "lanczos3");
+  const float second = _render(pipe, 10, 10, 16, 16)[0];
+  dt_conf_set_string(key, saved_filter);
+  assert_true(projection->processed_roi_in.width > width);
+  assert_int_equal(analysis->processed_roi_in.width, W);
+  assert_float_equal(first, second, 1e-4f);
+}
+
+static void _downstream_crop(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_module_t *const crop = _after_tonemap(pipe, "crop");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   // same requested pixels, different domain for the maximum
   float value[2];
   for(int i = 0; i < 2; i++)
@@ -921,6 +1028,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(_framing, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_enlarge, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_mirror_axis, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_source_filter, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
@@ -937,6 +1045,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_peak_lifetime, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_lens_grid, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_downstream_warp, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_downstream_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_haze, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_haze_thresholds, _setup, _teardown),

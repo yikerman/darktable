@@ -27,6 +27,8 @@
 #include "develop/pixelpipe_cache.h"
 #include "imageio/imageio_common.h"
 #include "halide/runtime.h"
+#include <float.h>
+#include <math.h>
 
 G_BEGIN_DECLS
 
@@ -60,6 +62,7 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_EXACT,       // no guarantee beyond the requested rectangle
   DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
   DT_DEV_REGION_WINDOW,      // a window of a fixed input region
+  DT_DEV_REGION_WARP,        // filter support on a separate source grid
   DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
 } dt_dev_region_policy_t;
 
@@ -152,6 +155,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   int colors;                     // how many colors per pixel
   dt_iop_roi_t buf_in;            // theoretical full buffer regions of interest, as passed through modify_roi_out
   dt_iop_roi_t buf_out;
+  dt_iop_roi_t native_in;         // same input before preview rounding
   dt_iop_roi_t processed_roi_in;  // the actual roi that was used for processing the piece
   dt_iop_roi_t processed_roi_out;
   gboolean process_tiling_ready;  // set this to FALSE in commit_params to temporarily disable tiling
@@ -177,6 +181,23 @@ typedef struct dt_dev_pixelpipe_iop_t
   // see dt_dev_pixelpipe_linear_t
   dt_dev_pixelpipe_linear_t linear;
 } dt_dev_pixelpipe_iop_t;
+
+// a scale requested as n / size must yield n samples even if the product
+// rounds down. Otherwise only the whole samples are available
+static inline int dt_dev_scaled_size(const int size, const float scale)
+{
+  const int n = (int)roundf(size * scale);
+  if(n > 0 && fabsf((float)n / size - scale) <= scale * FLT_EPSILON)
+    return n;
+  return MAX(1, (int)(size * scale * (1.f - 2.f * FLT_EPSILON)));
+}
+
+static inline dt_iop_roi_t dt_dev_piece_input_grid(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_roi_t grid = { 0, 0, dt_dev_scaled_size(piece->buf_in.width, scale),
+                              dt_dev_scaled_size(piece->buf_in.height, scale), scale };
+  return grid;
+}
 
 typedef enum dt_dev_pixelpipe_change_t
 {

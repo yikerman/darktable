@@ -252,6 +252,11 @@ can round away the last sensor row. A viewport and a tile must both stop
 at the resulting edge. The kernel writes only the requested output, so
 leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 
+Use `DT_DEV_REGION_WARP` when the input is sampled through a projection
+or lens map. Bound the filter taps by `dt_dev_piece_input_grid()`.
+The upstream analysis frame stays fixed when the filter radius changes.
+An exact crop propagates its placement through the same grid instead.
+
 ## Halide kernels
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)

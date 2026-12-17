@@ -1413,8 +1413,8 @@ static dt_iop_roi_t _cover(const dt_iop_roi_t *frame, const dt_iop_roi_t *window
 static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
                           const dt_iop_roi_t *output)
 {
-  dt_iop_roi_t frame = { 0, 0, pipe->processed_width * output->scale,
-                         pipe->processed_height * output->scale, output->scale };
+  dt_iop_roi_t frame = { 0, 0, dt_dev_scaled_size(pipe->processed_width, output->scale),
+                         dt_dev_scaled_size(pipe->processed_height, output->scale), output->scale };
   for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
   {
     dt_iop_roi_t *const in = &p->processed_roi_in;
@@ -1423,6 +1423,12 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
     p->plan.domain = _cover(&frame, output);
     if(p->region == DT_DEV_REGION_WHOLE)
       frame = *in = p->plan.domain;
+    else if(p->region == DT_DEV_REGION_WARP)
+    {
+      // the bounding box of a warp's taps is not a crop of the source image
+      p->module->modify_roi_in(p->module, p, output, in);
+      frame = dt_dev_piece_input_grid(p, in->scale);
+    }
     else
     {
       const gboolean complete = !memcmp(output, &p->plan.domain, sizeof(*output));
@@ -1578,7 +1584,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
       if(plan->display) hash = dt_hash(hash, &plan->display, sizeof(plan->display));
       // a crop can change a statistic or the available support for the same visible window
-      if(request && (piece->region == DT_DEV_REGION_WHOLE || piece->region == DT_DEV_REGION_WINDOW))
+      if(request && piece->region != DT_DEV_REGION_EXACT && piece->region != DT_DEV_REGION_POINTWISE)
         hash = dt_hash(hash, &piece->processed_roi_in, sizeof(piece->processed_roi_in));
       if(request && piece == pipe->detail_source)
         hash = dt_hash(hash, piece->detail_roi, sizeof(*piece->detail_roi));
@@ -2591,6 +2597,7 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
   // rotatepixels needs the warp support to determine the size of the canvas
   pipe->warp_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   dt_iop_roi_t roi_in = (dt_iop_roi_t){ 0, 0, width_in, height_in, 1.0f };
+  dt_iop_roi_t native = { 0, 0, pipe->image.width, pipe->image.height, 1.f };
   dt_print_pipe(DT_DEBUG_PIPE,
                 "get dimensions",
                 pipe, NULL, &roi_in, NULL, "ID=%i", pipe->image.id);
@@ -2601,10 +2608,20 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
     dt_iop_module_t *const module = piece->module;
 
     piece->buf_in = roi_in;
+    piece->native_in = pipe->iscale > 1.f ? native : roi_in;
 
     // skip this module?
     if(dt_dev_pixelpipe_piece_active(piece))
     {
+      // a preview must place points on the full image without consulting
+      // another pipe. Bind the actual grid last for stateful geometry callbacks
+      if(pipe->iscale > 1.f && dt_iop_module_modifies_roi_out(module))
+      {
+        dt_dev_pixelpipe_iop_t full = *piece;
+        full.iscale = 1.f;
+        full.buf_in = native;
+        module->modify_roi_out(module, &full, &native, &full.buf_in);
+      }
       module->modify_roi_out(module, piece, &roi_out, &roi_in);
       if((darktable.unmuted & DT_DEBUG_PIPE)
           && dt_iop_module_modifies_roi_out(module))

@@ -1166,8 +1166,8 @@ void modify_roi_in(dt_iop_module_t *self,
   float cx, cy;
   _inverse_homography(piece, roi_out->scale, ihomograph, &cx, &cy);
 
-  const int width = MAX(1, (int)(roi_in->scale * piece->buf_in.width));
-  const int height = MAX(1, (int)(roi_in->scale * piece->buf_in.height));
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi_in->scale);
+  const int width = grid.width, height = grid.height;
   float xm = FLT_MAX, xM = -FLT_MAX, ym = FLT_MAX, yM = -FLT_MAX;
   float z = 0.f;
 
@@ -1186,7 +1186,7 @@ void modify_roi_in(dt_iop_module_t *self,
       // corner extrema only bound the projection if the window avoids the horizon
       if(pin[2] == 0.f || z * pin[2] < 0.f)
       {
-        *roi_in = (dt_iop_roi_t){ 0, 0, width, height, roi_out->scale };
+        *roi_in = grid;
         return;
       }
       z = pin[2];
@@ -5005,7 +5005,6 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_ashift_params_t *p = (dt_iop_ashift_params_t *)p1;
   dt_iop_ashift_data_t *d = piece->data;
 
-  piece->region = DT_DEV_REGION_WINDOW;
   d->rotation = p->rotation;
   d->lensshift_v = p->lensshift_v;
   d->lensshift_h = p->lensshift_h;
@@ -5036,6 +5035,7 @@ void commit_params(dt_iop_module_t *self,
     d->ct = p->ct;
     d->cb = p->cb;
   }
+  piece->region = _isneutral(d) ? DT_DEV_REGION_POINTWISE : DT_DEV_REGION_WARP;
 }
 
 void init_pipe(dt_iop_module_t *self,

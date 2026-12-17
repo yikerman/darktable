@@ -256,8 +256,8 @@ void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const d
 
   // the filter radius is in input samples at every zoom level
   const int radius = piece->pipe->warp_filter->width;
-  const int width = MAX(1, (int)(roi_in->scale * piece->buf_in.width));
-  const int height = MAX(1, (int)(roi_in->scale * piece->buf_in.height));
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi_in->scale);
+  const int width = grid.width, height = grid.height;
   roi_in->x = CLAMP(floorf(aabb_in[0]) - radius, 0, MAX(0, width - radius - 1));
   roi_in->y = CLAMP(floorf(aabb_in[1]) - radius, 0, MAX(0, height - radius - 1));
   roi_in->width = CLAMP(ceilf(aabb_in[2]) + radius + 1, MIN(width, radius + 1), width) - roi_in->x;
@@ -281,7 +281,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   const dt_iop_rotatepixels_params_t *p = (dt_iop_rotatepixels_params_t *)p1;
   dt_iop_rotatepixels_data_t *d = piece->data;
 
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_WARP;
   d->rx = p->rx;
   d->ry = p->ry;
 

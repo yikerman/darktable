@@ -337,6 +337,8 @@ static lfLensType _lenstype_to_lensfun_lenstype(const int lt)
   }
 }
 
+static constexpr int lf_warp = LF_MODIFY_TCA | LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE;
+
 static int _modflags_to_lensfun_mods(int modify_flags)
 {
   int mods = LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE;
@@ -1276,7 +1278,7 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
   d->grid_cache = c;
 
   gboolean ok = TRUE;
-  if(modflags & (LF_MODIFY_TCA | LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
     ok = _lens_grid_build(modifier, FALSE, orig_w, orig_h, roi_out, &c->coords);
   // the vignetting correction comes after the distortion in reverse
   // mode and before it otherwise
@@ -1327,10 +1329,7 @@ static gboolean _distort_transform_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, TRUE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
 
     DT_OMP_FOR(if(points_count > 100))
@@ -1364,10 +1363,7 @@ static gboolean _distort_backtransform_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, FALSE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
 
     DT_OMP_FOR(if(points_count > 100))
@@ -1387,10 +1383,11 @@ static gboolean _distort_backtransform_lf(dt_iop_module_t *self,
 
 // a sample at x reaches floor(x) + filter width inclusively. Round
 // the two ends independently so a fractional origin cannot drop a tap
-static void _lens_input_bounds(dt_iop_roi_t *roi, const int width, const int height,
-                               const float xm, const float ym, const float xM, const float yM,
-                               const int radius)
+static void _lens_input_bounds(dt_iop_roi_t *roi, const dt_dev_pixelpipe_iop_t *piece,
+                               const float xm, const float ym, const float xM, const float yM)
 {
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi->scale);
+  const int width = grid.width, height = grid.height, radius = piece->pipe->warp_filter->width;
   roi->x = CLAMP((int)floorf(xm) - radius, 0, MAX(0, width - 2));
   roi->y = CLAMP((int)floorf(ym) - radius, 0, MAX(0, height - 2));
   roi->width = CLAMP((int)ceilf(xM) + radius + 1 - roi->x, 1, width - roi->x);
@@ -1415,10 +1412,7 @@ static void _modify_roi_in_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, FALSE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
     const int xoff = roi_in->x;
     const int yoff = roi_in->y;
@@ -1490,7 +1484,7 @@ DT_OMP_PRAGMA(barrier)
     if(!isfinite(yM) || !(1 <= yM && yM < orig_h))
       yM = orig_h;
 
-    _lens_input_bounds(roi_in, orig_w, orig_h, xm, ym, xM, yM, piece->pipe->warp_filter->width);
+    _lens_input_bounds(roi_in, piece, xm, ym, xM, yM);
   }
   delete modifier;
 }
@@ -1589,25 +1583,18 @@ static void _commit_params_lf(dt_iop_module_t *self,
     d->do_nan_checks = FALSE;
   }
 
-  /* calculate which corrections will be applied by Lensfun */
+  // a vignette alone leaves the sampling grid unchanged
+  int modflags = 0;
+  if(d->lens && d->lens->Maker && d->crop > 0.f)
+  {
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    delete _get_modifier(&modflags, pipe->image.width, pipe->image.height, d, LF_MODIFY_ALL, FALSE);
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+  }
+  if(modflags & lf_warp) piece->region = DT_DEV_REGION_WARP;
+
   if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
   {
-    const gboolean raw_monochrome = dt_image_is_monochrome(&self->dev->image_storage);
-    const int used_lf_mask = (raw_monochrome)
-      ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-      : LF_MODIFY_ALL;
-
-    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-
-    int modflags;
-    /* we use the modifier only to get which corrections will be applied, we have
-     * to provide a size that won't be used so we use the image size */
-    _get_modifier(&modflags, self->dev->image_storage.width,
-                  self->dev->image_storage.height, d, used_lf_mask,
-                  FALSE);
-
-    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
     dt_iop_gui_enter_critical_section(self);
     g->corrections_done = _modflags_from_lensfun_mods(modflags);
     dt_iop_gui_leave_critical_section(self);
@@ -2241,6 +2228,12 @@ static void _commit_params_md(dt_iop_module_t *self,
      || (d->scale_md > 2.0f)) // reset image scale if unproper data
     d->scale_md = 1.0f;
 
+  // the map multiplies each radius by the spline and divides by scale_md
+  if(d->modify_flags != DT_IOP_LENS_MODFLAG_NONE)
+    for(int i = 0; i < d->nc; i++)
+      for_three_channels(c)
+        if(d->cor_rgb[c][i] != d->scale_md) piece->region = DT_DEV_REGION_WARP;
+
   if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
   {
     dt_iop_gui_enter_critical_section(self);
@@ -2297,8 +2290,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return FALSE;
+  if(piece->region != DT_DEV_REGION_WARP) return TRUE;
 
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
@@ -2343,8 +2335,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return FALSE;
+  if(piece->region != DT_DEV_REGION_WARP) return TRUE;
 
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
@@ -2374,9 +2365,6 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
   *roi_in = *roi_out;
-
-  if(!d->nc || d->modify_flags==DT_IOP_LENS_MODFLAG_NONE)
-    return;
 
   const float inv_scale_md = 1.0f / d->scale_md;
   const float orig_w = roi_in->scale * piece->buf_in.width;
@@ -2440,15 +2428,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
     }
   }
 
-  _lens_input_bounds(roi_in, orig_w, orig_h, xm, ym, xM, yM, piece->pipe->warp_filter->width);
-}
-
-static void _modify_roi_in_vg(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              const dt_iop_roi_t *const roi_out,
-                              dt_iop_roi_t *roi_in)
-{
-  *roi_in = *roi_out;
+  _lens_input_bounds(roi_in, piece, xm, ym, xM, yM);
 }
 
 /* embedded metadata processing end */
@@ -2510,7 +2490,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     if(!grids) return halide_error_code_out_of_memory;
   }
 
-  const gboolean warp = metadata || (grids && grids->coords.step);
+  const gboolean warp = metadata ? piece->region == DT_DEV_REGION_WARP : grids && grids->coords.step;
   const gboolean vignette = (metadata && !pass && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING))
                             || (grids && grids->vig.step);
   const gboolean reverse = grids && d->inverse;
@@ -2660,16 +2640,12 @@ void modify_roi_in(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
-  {
+  if(piece->region != DT_DEV_REGION_WARP)
+    *roi_in = *roi_out;
+  else if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
     _modify_roi_in_lf(self, piece, roi_out, roi_in);
-  }
-  else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
-  {
-    _modify_roi_in_md(self, piece, roi_out, roi_in);
-  }
   else
-    _modify_roi_in_vg(self, piece, roi_out, roi_in);
+    _modify_roi_in_md(self, piece, roi_out, roi_in);
 }
 
 static dt_iop_lens_method_t _get_method(const dt_image_t *image, const dt_iop_lens_method_t method)
@@ -2709,7 +2685,7 @@ void commit_params(dt_iop_module_t *self,
   d->v_strength = p.v_strength;
   _init_vignette_spline(d, &p);
 
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_POINTWISE;
 
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
   {
