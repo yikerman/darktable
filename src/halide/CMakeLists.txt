@@ -34,7 +34,8 @@ endfunction()
 
 dt_halide_kernels(exposure.cc exposure)
 dt_halide_kernels(colorin.cc colorin)
-dt_halide_kernels(colorspaces.cc rgb_to_lab lab_to_rgb hdr_to_lab lab_to_hdr trc_to_lab lab_to_trc)
+dt_halide_kernels(colorspaces.cc rgb_to_lab lab_to_rgb hdr_to_lab lab_to_hdr trc_to_lab lab_to_trc
+                  hdr_to_hdr trc_to_hdr hdr_to_trc trc_to_trc)
 dt_halide_kernels(channelmixerrgb.cc channelmixerrgb)
 dt_halide_kernels(sigmoid.cc sigmoid_channels sigmoid_ratio)
 dt_halide_kernels(colorcontrast.cc colorcontrast)

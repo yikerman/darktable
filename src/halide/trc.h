@@ -50,6 +50,11 @@ static inline gboolean dt_halide_lab_pair(const dt_iop_colorspace_type_t from,
   return (from == IOP_CS_RGB && to == IOP_CS_LAB) || (from == IOP_CS_LAB && to == IOP_CS_RGB);
 }
 
+static inline gboolean dt_halide_has_trc(float *const lut[3])
+{
+  return lut[0][0] >= 0.f || lut[1][0] >= 0.f || lut[2][0] >= 0.f;
+}
+
 static inline int dt_halide_lab(const dt_halide_call_t *call,
                                 const dt_iop_order_iccprofile_info_t *profile,
                                 const gboolean to_lab)
@@ -63,7 +68,7 @@ static inline int dt_halide_lab(const dt_halide_call_t *call,
       call->input, DT_HALIDE_MATRIX(*matrix), hdr, call->output);
 
   float *const *const lut = to_lab ? profile->lut_in : profile->lut_out;
-  if(lut[0][0] < 0.f && lut[1][0] < 0.f && lut[2][0] < 0.f)
+  if(!dt_halide_has_trc(lut))
     return (to_lab ? backend->rgb_to_lab : backend->lab_to_rgb)(
       call->input, DT_HALIDE_MATRIX(*matrix), call->output);
 
@@ -72,6 +77,42 @@ static inline int dt_halide_lab(const dt_halide_call_t *call,
   const int err = (to_lab ? backend->trc_to_lab : backend->lab_to_trc)(
     call->input, DT_HALIDE_MATRIX(*matrix), DT_HALIDE_TRC(trc, coeff), call->output);
   dt_halide_trc_free(trc);
+  return err;
+}
+
+static inline int dt_halide_rgb(const dt_halide_call_t *call,
+                                const dt_iop_order_iccprofile_info_t *from,
+                                const dt_iop_order_iccprofile_info_t *to)
+{
+  dt_colormatrix_t matrix;
+  dt_colormatrix_mul(matrix, from->matrix_in_transposed, to->matrix_out_transposed);
+  const int src_hdr = dt_colorspaces_hdr_transfer(from->type);
+  const int dst_hdr = dt_colorspaces_hdr_transfer(to->type);
+  const gboolean decode = !src_hdr && dt_halide_has_trc(from->lut_in);
+  const gboolean encode = !dst_hdr && dt_halide_has_trc(to->lut_out);
+  if(!decode && !encode)
+  {
+    if(!src_hdr && !dst_hdr)
+      return call->backend->primaries(call->input, DT_HALIDE_MATRIX(matrix), call->output);
+    return call->backend->hdr_to_hdr(call->input, DT_HALIDE_MATRIX(matrix), src_hdr, dst_hdr, call->output);
+  }
+
+  dt_halide_trc_t input, output;
+  if(decode) input = dt_halide_trc(DT_HALIDE_RGB(from->lut_in), from->lutsize);
+  if(encode) output = dt_halide_trc(DT_HALIDE_RGB(to->lut_out), to->lutsize);
+  int err;
+  if(decode && encode)
+    err = call->backend->trc_to_trc(call->input, DT_HALIDE_MATRIX(matrix),
+                                    DT_HALIDE_TRC(input, from->unbounded_coeffs_in),
+                                    DT_HALIDE_TRC(output, to->unbounded_coeffs_out), call->output);
+  else if(decode)
+    err = call->backend->trc_to_hdr(call->input, DT_HALIDE_MATRIX(matrix),
+                                    DT_HALIDE_TRC(input, from->unbounded_coeffs_in), dst_hdr, call->output);
+  else
+    err = call->backend->hdr_to_trc(call->input, DT_HALIDE_MATRIX(matrix), src_hdr,
+                                    DT_HALIDE_TRC(output, to->unbounded_coeffs_out), call->output);
+  if(encode) dt_halide_trc_free(output);
+  if(decode) dt_halide_trc_free(input);
   return err;
 }
 // clang-format off

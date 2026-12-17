@@ -27,7 +27,7 @@
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
-#include "halide/kernels.h"
+#include "halide/trc.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -662,6 +662,59 @@ static void _profile_window(void **state)
   }
 }
 
+static void _rgb_profiles(void **state)
+{
+  const dt_colorspaces_color_profile_type_t pairs[][2] = {
+    { DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020 },
+    { DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_SRGB },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_LIN_REC709 },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_ADOBERGB },
+    { DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_HLG_REC2020 },
+    { DT_COLORSPACE_HLG_REC2020, DT_COLORSPACE_SRGB },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_PQ_REC2020 }
+  };
+  dt_aligned_pixel_t pixels[] = { { .2f, .3f, .4f, .5f }, { 1.1f, .7f, .45f, .75f },
+                                  { -.1f, .6f, .28f, .25f } };
+  const dt_iop_roi_t roi = { 5, 17, G_N_ELEMENTS(pixels), 1, 1.f };
+  for(size_t i = 0; i < G_N_ELEMENTS(pairs); i++)
+  {
+    const dt_iop_order_iccprofile_info_t *const from =
+      dt_ioppr_add_profile_info_to_list(&dev, pairs[i][0], "", INTENT_RELATIVE_COLORIMETRIC);
+    const dt_iop_order_iccprofile_info_t *const to =
+      dt_ioppr_add_profile_info_to_list(&dev, pairs[i][1], "", INTENT_RELATIVE_COLORIMETRIC);
+    assert_true(dt_halide_matrix_profile(from));
+    assert_true(dt_halide_matrix_profile(to));
+    dt_aligned_pixel_t actual[G_N_ELEMENTS(pixels)], inplace[G_N_ELEMENTS(pixels)];
+    memcpy(inplace, pixels, sizeof(pixels));
+    dt_ioppr_transform_image_colorspace_rgb(inplace[0], inplace[0], roi.width, roi.height,
+                                            from, to, "test in-place transform");
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind(&src, &roi, pixels);
+    dt_halide_bind(&dst, &roi, actual);
+    src.buffer.flags = halide_buffer_flag_host_dirty;
+    const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+    assert_int_equal(dt_halide_rgb(&call, from, to), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    halide_device_free(NULL, &src.buffer);
+    halide_device_free(NULL, &dst.buffer);
+
+    // compare the composed matrix with the individual transforms through XYZ
+    for(int k = 0; k < roi.width; k++)
+    {
+      dt_aligned_pixel_t xyz, linear, expected;
+      dt_ioppr_rgb_to_xyz(pixels[k], xyz, from);
+      dt_apply_transposed_color_matrix(xyz, to->matrix_out_transposed, linear);
+      linear[3] = pixels[k][3];
+      dt_ioppr_encode_rgb(linear, expected, to);
+      for_four_channels(c)
+      {
+        assert_float_equal(actual[k][c], expected[c], c == 3 ? 0.f : 1e-3f);
+        assert_float_equal(inplace[k][c], expected[c], c == 3 ? 0.f : 1e-3f);
+      }
+    }
+  }
+}
+
 static void _color_path(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -718,6 +771,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_rgb_profiles, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
   rc = cmocka_run_group_tests(tests, NULL, NULL);

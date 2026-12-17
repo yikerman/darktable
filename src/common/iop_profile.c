@@ -361,10 +361,12 @@ static inline int _init_unbounded_coeffs(float *const lutr,
 }
 
 
-// legacy callers also convert in place. Keep Halide inputs separate and limit scratch to a strip
+// each RGB endpoint has a matrix profile. Lab has none
 static gboolean _transform_matrix(const float *image_in, float *image_out, int width, int height,
-                                   const dt_iop_order_iccprofile_info_t *profile, gboolean to_lab)
+                                   const dt_iop_order_iccprofile_info_t *from,
+                                   const dt_iop_order_iccprofile_info_t *to)
 {
+  // legacy callers also convert in place. Keep Halide inputs separate and limit scratch to a strip
   const gboolean inplace = image_in == image_out;
   const int rows = inplace ? MIN(height, 64) : height;
   float *const result = inplace ? dt_iop_image_alloc(width, rows, 4) : image_out;
@@ -379,35 +381,14 @@ static gboolean _transform_matrix(const float *image_in, float *image_out, int w
     const dt_iop_roi_t roi = { .width = width, .height = MIN(height - y, rows), .scale = 1.f };
     dt_halide_bind(&src, &roi, (void *)(image_in + offset));
     dt_halide_bind(&dst, &roi, result);
-    err = dt_halide_lab(&call, profile, to_lab);
+    err = from && to ? dt_halide_rgb(&call, from, to)
+                     : dt_halide_lab(&call, from ? from : to, !to);
     if(err) break;
     if(inplace) dt_iop_image_copy_by_size(image_out + offset, result, width, roi.height, 4);
   }
   if(inplace) dt_free_align(result);
   return !err;
 }
-
-static inline void _transform_matrix_rgb
-  (const float *const image_in, float *const image_out,
-   const int width, const int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info_from,
-   const dt_iop_order_iccprofile_info_t *const profile_info_to)
-{
-  const size_t npixels = (size_t)width * height;
-  dt_colormatrix_t product, matrix;
-  dt_colormatrix_mul(product, profile_info_to->matrix_out, profile_info_from->matrix_in);
-  transpose_3xSSE(product, matrix);
-  DT_OMP_FOR(shared(matrix))
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t rgb, converted;
-    dt_ioppr_decode_rgb(image_in + 4*k, rgb, profile_info_from);
-    dt_apply_transposed_color_matrix(rgb, matrix, converted);
-    converted[3] = rgb[3];
-    dt_ioppr_encode_rgb(converted, image_out + 4*k, profile_info_to);
-  }
-}
-
 
 #define DT_IOPPR_LUT_SAMPLES_FALLBACK 0x10000
 void dt_ioppr_init_profile_info(dt_iop_order_iccprofile_info_t *profile_info,
@@ -1068,8 +1049,10 @@ void dt_ioppr_transform_image_colorspace(struct dt_iop_module_t *self,
   const gboolean no_lcms = dt_halide_matrix_profile(profile_info);
   if(no_lcms)
   {
+    const gboolean to_lab = cst_to == IOP_CS_LAB;
     const gboolean ok = dt_halide_lab_pair(cst_from, cst_to)
-      && _transform_matrix(image_in, image_out, width, height, profile_info, cst_to == IOP_CS_LAB);
+      && _transform_matrix(image_in, image_out, width, height,
+                           to_lab ? profile_info : NULL, to_lab ? NULL : profile_info);
     *converted_cst = ok ? cst_to : cst_from;
   }
   else
@@ -1142,13 +1125,13 @@ void dt_ioppr_transform_image_colorspace_rgb
   dt_times_t start_time = { 0 };
   dt_get_perf_times(&start_time);
 
-  const gboolean no_lcms = dt_is_valid_colormatrix(profile_info_from->matrix_in[0][0])
-                        && dt_is_valid_colormatrix(profile_info_from->matrix_out[0][0])
-                        && dt_is_valid_colormatrix(profile_info_to->matrix_in[0][0])
-                        && dt_is_valid_colormatrix(profile_info_to->matrix_out[0][0]);
-
+  const gboolean no_lcms = dt_halide_matrix_profile(profile_info_from)
+                        && dt_halide_matrix_profile(profile_info_to);
   if(no_lcms)
-    _transform_matrix_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
+  {
+    if(!_transform_matrix(image_in, image_out, width, height, profile_info_from, profile_info_to))
+      dt_print(DT_DEBUG_ALWAYS, "[dt_ioppr_transform_image_colorspace_rgb] conversion failed");
+  }
   else
     _transform_lcms2_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
 

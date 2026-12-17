@@ -5,38 +5,12 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "curves.h"
-#include "hdr.h"
 #include "pointwise.h"
+#include "transfer.h"
 
 namespace
 {
 using namespace Halide;
-
-struct Linear
-{
-  dt::RGB operator()(const dt::RGB &rgb) const { return rgb; }
-};
-
-template<bool Decode>
-struct HDR
-{
-  GeneratorInput<int> transfer{ Decode ? "input_transfer" : "work_transfer" };
-
-  dt::RGB operator()(const dt::RGB &rgb) const
-  {
-    return Decode ? dt::decode_hdr(rgb, transfer) : dt::encode_hdr(rgb, transfer);
-  }
-};
-
-template<bool Source>
-struct Curves
-{
-  GeneratorInput<Buffer<float, 1>[3]> luts{ Source ? "input_luts" : "work_luts" };
-  GeneratorInput<float[9]> coeff{ Source ? "input_coeff" : "work_coeff" };
-
-  dt::RGB operator()(const dt::RGB &v) const { return dt::apply_trc(v, luts, coeff); }
-};
 
 struct FromLab
 {
@@ -68,12 +42,16 @@ public:
   }
 };
 
-using RGBToLab = Convert<Linear, ToLab>;
-using LabToRGB = Convert<FromLab, Linear>;
-using HDRToLab = Convert<HDR<true>, ToLab>;
-using LabToHDR = Convert<FromLab, HDR<false>>;
-using TRCToLab = Convert<Curves<true>, ToLab>;
-using LabToTRC = Convert<FromLab, Curves<false>>;
+using RGBToLab = Convert<dt::LinearRGB, ToLab>;
+using LabToRGB = Convert<FromLab, dt::LinearRGB>;
+using HDRToLab = Convert<dt::HDRTransfer<true>, ToLab>;
+using LabToHDR = Convert<FromLab, dt::HDRTransfer<false>>;
+using TRCToLab = Convert<dt::ProfileCurves<true>, ToLab>;
+using LabToTRC = Convert<FromLab, dt::ProfileCurves<false>>;
+using HDRToHDR = Convert<dt::HDRTransfer<true>, dt::HDRTransfer<false>>;
+using TRCToHDR = Convert<dt::ProfileCurves<true>, dt::HDRTransfer<false>>;
+using HDRToTRC = Convert<dt::HDRTransfer<true>, dt::ProfileCurves<false>>;
+using TRCToTRC = Convert<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
 }
 
 HALIDE_REGISTER_GENERATOR(RGBToLab, dt_rgb_to_lab)
@@ -82,6 +60,10 @@ HALIDE_REGISTER_GENERATOR(HDRToLab, dt_hdr_to_lab)
 HALIDE_REGISTER_GENERATOR(LabToHDR, dt_lab_to_hdr)
 HALIDE_REGISTER_GENERATOR(TRCToLab, dt_trc_to_lab)
 HALIDE_REGISTER_GENERATOR(LabToTRC, dt_lab_to_trc)
+HALIDE_REGISTER_GENERATOR(HDRToHDR, dt_hdr_to_hdr)
+HALIDE_REGISTER_GENERATOR(TRCToHDR, dt_trc_to_hdr)
+HALIDE_REGISTER_GENERATOR(HDRToTRC, dt_hdr_to_trc)
+HALIDE_REGISTER_GENERATOR(TRCToTRC, dt_trc_to_trc)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
