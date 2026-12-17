@@ -55,6 +55,7 @@ dt_halide_kernels(profile_gamma.cc profile_gamma profile_log)
 dt_halide_kernels(agx.cc agx)
 dt_halide_kernels(vignette.cc vignette)
 dt_halide_kernels(rgblevels.cc rgblevels rgblevels_norm rgblevels_trc)
+dt_halide_kernels(rgbcurve.cc rgbcurve rgbcurve_linked rgbcurve_norm rgbcurve_trc)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
