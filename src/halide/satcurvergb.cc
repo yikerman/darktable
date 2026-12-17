@@ -1,0 +1,257 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "curves.h"
+#include "gamut.h"
+#include "jzazbz.h"
+#include "pointwise.h"
+#include "ucs.h"
+
+#include <type_traits>
+
+namespace
+{
+using namespace Halide;
+using dt::RGB;
+
+struct Source
+{
+  GeneratorInput<Buffer<float, 3>> input{ "input" };
+  GeneratorInput<Buffer<float, 1>> gamut{ "gamut" };
+  GeneratorInput<float[9]> from_pipe{ "from_pipe" };
+  GeneratorInput<float> white{ "white" };
+
+  RGB xyz(Expr x, Expr y)
+  {
+    RGB rgb;
+    for(int i = 0; i < 3; i++) rgb[i] = max(input(x, y, i), 0.f);
+    return dt::transform(from_pipe, rgb);
+  }
+
+  Expr limit(Expr h)
+  {
+    return max(dt::lookup_gamut(gamut, h), FLT_MIN);
+  }
+
+  Expr ucs_limit(Expr j, Expr h)
+  {
+    // the saturation curve uses J divided by reference white in this fit
+    const Expr c = dt::ucs_chroma(j / white, limit(h), white);
+    return max(dt::ucs_saturation(c, dt::ucs_brightness(j, c)), FLT_MIN);
+  }
+
+  Expr ucs_coordinate(const RGB &jch)
+  {
+    const Expr brightness = dt::ucs_brightness(jch[0], jch[1]);
+    return dt::ucs_saturation(jch[1], brightness) / ucs_limit(jch[0], jch[2]);
+  }
+};
+
+struct JzPixel
+{
+  Expr j, c, h, limit, coordinate;
+
+  JzPixel(Source &source, const RGB &xyz)
+  {
+    const RGB jab = dt::xyz_to_jzazbz(xyz);
+    j = jab[0];
+    c = sqrt(jab[1] * jab[1] + jab[2] * jab[2]);
+    h = atan2(jab[2], jab[1]);
+    limit = source.limit(h);
+    coordinate = select(j > 0.f, c / j, 0.f) / limit;
+  }
+
+  RGB apply(Expr saturation, Expr brilliance) const
+  {
+    const Expr s = dt::soft_clip(max(coordinate * saturation, 0.f), .8f, 1.f) * limit;
+    const Expr radius = sqrt(j * j + c * c);
+    const Expr J = radius / sqrt(1.f + s * s);
+    const Expr C = dt::clip_jz_chroma(J, J * s, cos(h), sin(h));
+    const Expr final_j = J * brilliance;
+    const Expr final_c = dt::clip_jz_chroma(final_j, C * brilliance, cos(h), sin(h));
+    return dt::jzazbz_to_xyz({ final_j, final_c * cos(h), final_c * sin(h) });
+  }
+};
+
+static RGB _apply_ucs(Source &source, const RGB &jch, Expr saturation, Expr brilliance)
+{
+  const Expr b = dt::ucs_brightness(jch[0], jch[1]);
+  const Expr limit = source.ucs_limit(jch[0], jch[2]);
+  const Expr s = dt::soft_clip(max(dt::ucs_saturation(jch[1], b) * saturation, 0.f), .8f * limit, limit);
+  const Expr C = max(s * b * brilliance, 0.f), B = max(b * brilliance, 0.f);
+  const Expr new_limit = source.ucs_limit(dt::ucs_lightness(B, C), jch[2]);
+  const Expr out = B * dt::soft_clip(dt::ucs_saturation(C, B), .8f * new_limit, new_limit);
+  return dt::ucs_to_xyz({ dt::ucs_lightness(B, out), out, jch[2] }, source.white);
+}
+
+static Expr _smoothstep(Expr low, Expr high, Expr x)
+{
+  const Expr t = clamp((x - low) / max(high - low, 1e-6f), 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+struct Jz {};
+struct UCS {};
+
+struct Guided
+{
+  GeneratorInput<Buffer<float, 3>> guide{ "guide" }, raw{ "raw" }, filtered{ "filtered" };
+  GeneratorInput<float> protect_from{ "protect_from" }, protect_to{ "protect_to" }, noise{ "noise" };
+
+  Expr coordinate(Expr x, Expr y)
+  {
+    const Expr value = raw(x, y, 0);
+    const Expr weight = _smoothstep(protect_from, protect_to, value);
+    return value + weight * (filtered(x, y, 0) - value);
+  }
+
+  Expr damping(Expr x, Expr y)
+  {
+    dt::interleaved_rgba(guide);
+    Expr residual = 0.f, edge = 0.f;
+    for(int dy = -1; dy <= 1; dy++)
+      for(int dx = -1; dx <= 1; dx++)
+      {
+        const Expr i = clamp(x + dx, guide.dim(0).min(), guide.dim(0).max());
+        const Expr j = clamp(y + dy, guide.dim(1).min(), guide.dim(1).max());
+        const Expr diff = raw(i, j, 0) - filtered(i, j, 0);
+        residual += diff * diff;
+        for(int c = 0; c < 3; c++)
+        {
+          const Expr d = guide(i, j, c) - guide(x, y, c);
+          edge += d * d;
+        }
+      }
+    const Expr confidence = _smoothstep(.0005f, .01f, residual / 9.f)
+                          * (1.f - _smoothstep(.0005f, .01f, edge / 27.f));
+    return clamp(noise * confidence, 0.f, 1.f);
+  }
+};
+
+template<typename Mode>
+class SatCurve : public Generator<SatCurve<Mode>>
+{
+public:
+  Source source;
+  GeneratorInput<float[9]> to_pipe{ "to_pipe" };
+  GeneratorInput<Buffer<float, 1>> sat{ "sat" }, bri{ "bri" };
+  GeneratorInput<int> display{ "display" }, neutral{ "neutral" };
+  Mode mode;
+  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+
+  Expr factor(const GeneratorInput<Buffer<float, 1>> &lut, Expr coordinate, Expr damping)
+  {
+    const Expr change = 2.f * clamp(dt::interpolate_lut(lut, coordinate), 0.f, 1.f);
+    return 1.f + (1.f - damping) * (change - 1.f);
+  }
+
+  void generate()
+  {
+    Var x, y, c;
+    const RGB xyz = source.xyz(x, y);
+    Expr coordinate, damping = 0.f;
+    RGB adjusted;
+    if constexpr(std::is_same_v<Mode, Jz>)
+    {
+      const JzPixel pixel(source, xyz);
+      coordinate = pixel.coordinate;
+      adjusted = pixel.apply(factor(sat, coordinate, damping), factor(bri, coordinate, damping));
+    }
+    else
+    {
+      const RGB jch = dt::xyz_to_ucs(xyz, source.white);
+      if constexpr(std::is_same_v<Mode, Guided>)
+      {
+        coordinate = mode.coordinate(x, y);
+        damping = mode.damping(x, y);
+      }
+      else
+        coordinate = source.ucs_coordinate(jch);
+      adjusted = _apply_ucs(source, jch, factor(sat, coordinate, damping), factor(bri, coordinate, damping));
+    }
+
+    RGB result = dt::transform(to_pipe, adjusted);
+    const Expr t = sqrt(clamp(coordinate, 0.f, 1.f));
+    for(int i = 0; i < 3; i++)
+      result[i] = select(display != 0, 1.f - (i == 1 ? 1.f : .5f) * t,
+                         neutral != 0, source.input(x, y, i), max(result[i], 0.f));
+    output(x, y, c) = mux(c, { result[0], result[1], result[2], source.input(x, y, 3) });
+    dt::schedule_rgba(this->get_target(), source.input, output, x, y, c);
+  }
+};
+
+class SatCurveGuide : public Generator<SatCurveGuide>
+{
+public:
+  Source source;
+  Input<int> ucs{ "ucs" };
+  Output<Buffer<float, 3>> guide{ "guide" }, raw{ "raw" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const RGB xyz = source.xyz(x, y);
+    const RGB jch = dt::xyz_to_ucs(xyz, source.white);
+    const Expr scale = 1.f / max(source.white, 1e-6f);
+    guide(x, y, c) = scale * mux(c, { jch[0], jch[1] * cos(jch[2]), jch[1] * sin(jch[2]), 0.f });
+    raw(x, y, c) = select(ucs != 0, source.ucs_coordinate(jch), JzPixel(source, xyz).coordinate);
+    dt::schedule_rgba(get_target(), source.input, guide, x, y, c);
+    raw.dim(2).set_bounds(0, 1);
+    if(get_target().has_gpu_feature())
+    {
+      Var xi, yi;
+      raw.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
+    else
+      raw.vectorize(x, get_target().natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+  }
+};
+
+class SatCurveHistogram : public Generator<SatCurveHistogram>
+{
+public:
+  Source source;
+  Input<int> ucs{ "ucs" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void generate()
+  {
+    dt::interleaved_rgba(source.input);
+    Var i;
+    const Expr n = output.dim(0).extent();
+    RDom r(source.input.dim(0).min(), source.input.dim(0).extent(),
+           source.input.dim(1).min(), source.input.dim(1).extent());
+    const RGB xyz = source.xyz(r.x, r.y);
+    const Expr coordinate = select(ucs != 0, source.ucs_coordinate(dt::xyz_to_ucs(xyz, source.white)),
+                                   JzPixel(source, xyz).coordinate);
+    Func bins;
+    bins(i) = 0;
+    bins(clamp(cast<int>(coordinate * (n - 1)), 0, n - 1)) += 1;
+    output(i) = cast<float>(bins(i));
+    bins.compute_root();
+    if(get_target().has_gpu_feature())
+    {
+      Var ii;
+      RVar xi, yi;
+      bins.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+      bins.update().atomic().gpu_tile(r.x, r.y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      output.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+    }
+  }
+};
+}
+
+HALIDE_REGISTER_GENERATOR(SatCurve<Jz>, dt_satcurvergb_jz)
+HALIDE_REGISTER_GENERATOR(SatCurve<UCS>, dt_satcurvergb_ucs)
+HALIDE_REGISTER_GENERATOR(SatCurve<Guided>, dt_satcurvergb_guided)
+HALIDE_REGISTER_GENERATOR(SatCurveGuide, dt_satcurve_guide)
+HALIDE_REGISTER_GENERATOR(SatCurveHistogram, dt_satcurve_histogram)
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

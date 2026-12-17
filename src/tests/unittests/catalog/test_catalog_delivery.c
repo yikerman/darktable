@@ -407,6 +407,7 @@ static void _saturation_histogram(void **state)
   dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, curve);
   piece->enabled = TRUE;
   dt_iop_commit_params(curve, curve->default_params, curve->default_blendop_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   _run_operation(piece, reference);
   assert_null(piece->readout);
@@ -415,11 +416,43 @@ static void _saturation_histogram(void **state)
   piece->plan.readout = TRUE;
   _run_operation(piece, out);
   assert_memory_equal(out, reference, sizeof(out));
+  assert_null(piece->readout);
+  assert_int_equal(piece->readout_source, DT_DEV_READOUT_PREVIEW_INPUT);
+  assert_non_null(piece->record_readout);
+  assert_true(piece->record_readout(piece, input, NULL));
   assert_non_null(piece->readout);
   const float *const bins = g_bytes_get_data(piece->readout->value, NULL);
   float total = 0.f;
   for(size_t k = 0; k < piece->readout->width; k++) total += bins[k];
   assert_float_equal(total, 64.f, 0.f);
+}
+
+static void _saturation_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  _create_disabled_nodes(pipe);
+  dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, curve);
+  piece->enabled = TRUE;
+  *(int *)curve->get_p(curve->params, "formula") = 1; // darktable UCS
+  *(float *)curve->get_p(curve->params, "channel[0].curve[0].y") = .7f;
+  *(gboolean *)curve->get_p(curve->params, "use_guided_filter") = TRUE;
+  *(float *)curve->get_p(curve->params, "gf_radius") = 1.f;
+  *(float *)curve->get_p(curve->params, "noise_protection") = .5f;
+  dt_iop_commit_params(curve, curve->params, curve->default_blendop_params, pipe, piece);
+  _render(piece);
+  memcpy(reference, pipe->backbuf, sizeof(reference));
+
+  // one pixel needs two box-filter radii and the adjacent confidence samples
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 4, 1, 1, 1.f, DT_DEVICE_NONE));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_int_equal(piece->processed_roi_in.x, 1);
+  assert_int_equal(piece->processed_roi_in.y, 1);
+  assert_int_equal(piece->processed_roi_in.width, 7);
+  assert_int_equal(piece->processed_roi_in.height, 7);
+  for_four_channels(c)
+    assert_float_equal(((float *)pipe->backbuf)[c], reference[4 * (4 * 8 + 4) + c], 1e-4f);
 }
 
 static uint32_t _quick_access(dt_lib_module_t *panel)
@@ -651,6 +684,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_headroom),
     cmocka_unit_test(_mask_profile),
     cmocka_unit_test(_saturation_histogram),
+    cmocka_unit_test(_saturation_window),
     cmocka_unit_test(_operation_display),
     cmocka_unit_test(_retouch_preview),
     cmocka_unit_test(_gamut_profile),

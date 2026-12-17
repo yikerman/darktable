@@ -23,7 +23,6 @@
 #include "common/gamut_mapping.h"
 #include "common/gdk_event_utils.h"
 #include "common/guided_filter.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -37,6 +36,7 @@
 #include "gui/gtk.h"
 #include "gui/accelerators.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #define DT_IOP_SATCURVE_MAXNODES 20
@@ -107,9 +107,10 @@ typedef struct dt_iop_satcurve_data_t
   dt_iop_satcurve_channel_data_t channel[DT_IOP_SATCURVE_CHANNELS];
   float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
 
-  gboolean use_guided_filter;
-  float gf_radius;
-  float gf_feathering;
+  dt_colormatrix_t from_pipe, to_pipe;
+  gboolean neutral;
+  int radius;
+  float feathering;
   float gf_protect_from;
   float gf_protect_to;
   float noise_protection;
@@ -153,23 +154,6 @@ typedef struct dt_iop_satcurve_gui_data_t
   float picked_s_min;
   float picked_s_max;
 } dt_iop_satcurve_gui_data_t;
-
-typedef struct dt_iop_satcurve_global_data_t
-{
-  int kernel_satcurvergb;
-  int kernel_satcurve_histogram;
-  int kernel_satcurve_mask;
-  int kernel_satcurve_scalar_mask;
-  int kernel_satcurve_perceptual_guide;
-  int kernel_satcurve_filter_confidence;
-  int kernel_satcurve_mask_from_control;
-} dt_iop_satcurve_global_data_t;
-
-typedef struct dt_iop_satcurve_factors_t
-{
-  float sat_factor;
-  float bri_factor;
-} dt_iop_satcurve_factors_t;
 
 const char *name()
 {
@@ -254,143 +238,6 @@ static inline void reset_params(dt_iop_satcurve_params_t *p)
   p->noise_protection = 0.0f;
 }
 
-static inline float lookup_lut(const float *lut, const float x)
-{
-  const float position = CLAMP(x, 0.f, 1.f) * (DT_IOP_SATCURVE_RES - 1);
-  const int i = MIN((int)position, DT_IOP_SATCURVE_RES - 2);
-  return lut[i] + (position - i) * (lut[i + 1] - lut[i]);
-}
-
-static inline float curve_to_factor(const float c)
-{
-  return MAX(2.f * c, 0.f);
-}
-
-static inline float satcurve_lookup_gamut(const float *const gamut_lut, const float h)
-{
-  const float position = (h + M_PI_F) * (float)LUT_ELEM / DT_2PI_F;
-  const int bin0 = (int)floorf(position) & (LUT_ELEM - 1);
-  const int bin1 = (bin0 + 1) & (LUT_ELEM - 1);
-  const float f = position - floorf(position);
-  return gamut_lut[bin0] * (1.f - f) + gamut_lut[bin1] * f;
-}
-
-static inline float satcurve_soft_clip(const float x, const float knee, const float maximum)
-{
-  if(x <= knee)
-    return x;
-
-  const float range = maximum - knee;
-  if(range <= 0.f)
-    return maximum;
-
-  return knee + range * (1.f - expf(-(x - knee) / range));
-}
-
-static inline float clip_jz_chroma(const float Jz, const float Cz, const float ch, const float sh)
-{
-  const float d0 = 1.6295499532821566e-11f;
-  const float dd = -0.56f;
-  float Iz = (Jz + d0) / (1.f + dd - dd * (Jz + d0));
-  Iz = MAX(Iz, 0.f);
-
-  static const dt_colormatrix_t AI_trans = {
-      {1.f, 1.f, 1.f, 0.f},
-      {.1386050432715393f, -.1386050432715393f, -.0960192420263190f, 0.f},
-      {.0580473161561189f, -.0580473161561189f, -.8118918960560390f, 0.f}};
-
-  dt_aligned_pixel_t izab = {Iz, Cz * ch, Cz * sh, 0.f}, lms;
-  dt_apply_transposed_color_matrix(izab, AI_trans, lms);
-
-  float max_c = Cz;
-  if(lms[0] < 0.f)
-    max_c = MIN(max_c, -Iz / (AI_trans[1][0] * ch + AI_trans[2][0] * sh));
-  if(lms[1] < 0.f)
-    max_c = MIN(max_c, -Iz / (AI_trans[1][1] * ch + AI_trans[2][1] * sh));
-  if(lms[2] < 0.f)
-    max_c = MIN(max_c, -Iz / (AI_trans[1][2] * ch + AI_trans[2][2] * sh));
-
-  return MAX(max_c, 0.f);
-}
-
-static inline float pixel_s_in_norm_jzazbz(const float *const restrict rgb_in,
-                                           const dt_colormatrix_t inputmatrix_trans,
-                                           const float *const restrict gamut_lut,
-                                           float *const restrict h_out)
-{
-  dt_aligned_pixel_t rgb, xyz, jab;
-  copy_pixel(rgb, rgb_in);
-  dt_vector_clipneg(rgb);
-  dt_apply_transposed_color_matrix(rgb, inputmatrix_trans, xyz);
-  dt_XYZ_2_JzAzBz(xyz, jab);
-
-  const float Jz = MAX(jab[0], 0.f);
-  const float Cz = dt_fast_hypotf(jab[1], jab[2]);
-  const float h = atan2f(jab[2], jab[1]);
-  const float gamut = MAX(satcurve_lookup_gamut(gamut_lut, h), FLT_MIN);
-  const float s_in = Jz > 0.f ? Cz / Jz : 0.f;
-
-  if(h_out)
-    *h_out = h;
-  return s_in / gamut;
-}
-
-// maximum HSB saturation reachable at the gamut boundary for a given J, h in dt UCS;
-// fit constants (15.93.../0.652.../0.600...) come from the gamut-boundary polynomial
-// model used throughout darktable_ucs_22_helpers. Single source of truth for this
-// computation -- do not re-derive it inline at call sites.
-static inline float satcurve_ucs_gamut_saturation(const float J, const float h,
-                                                  const float L_white,
-                                                  const float *const restrict gamut_lut)
-{
-  const float max_colorfulness = MAX(satcurve_lookup_gamut(gamut_lut, h), FLT_MIN);
-  const float max_chroma = 15.932993652962535f * powf(J / L_white, 0.6523997524738018f) * powf(max_colorfulness, 0.6007557017508491f) / L_white;
-
-  const dt_aligned_pixel_t JCH_gamut_boundary = {J, max_chroma, h, 0.f};
-  dt_aligned_pixel_t HSB_gamut_boundary;
-  dt_UCS_JCH_to_HSB(JCH_gamut_boundary, HSB_gamut_boundary);
-
-  return MAX(HSB_gamut_boundary[1], FLT_MIN);
-}
-
-static inline float pixel_s_in_norm_ucs(const float *const restrict rgb_in,
-                                        const dt_colormatrix_t inputmatrix_trans,
-                                        const float *const restrict gamut_lut,
-                                        const float L_white,
-                                        float *const restrict h_out)
-{
-  dt_aligned_pixel_t rgb, xyz, xyY, JCH, HCB;
-
-  copy_pixel(rgb, rgb_in);
-  dt_vector_clipneg(rgb);
-  dt_apply_transposed_color_matrix(rgb, inputmatrix_trans, xyz);
-
-  dt_D65_XYZ_to_xyY(xyz, xyY);
-  xyY_to_dt_UCS_JCH(xyY, L_white, JCH);
-  dt_UCS_JCH_to_HCB(JCH, HCB);
-
-  const float gamut_s = satcurve_ucs_gamut_saturation(JCH[0], JCH[2], L_white, gamut_lut);
-
-  if(h_out)
-    *h_out = JCH[2];
-
-  const float saturation = HCB[2] > 0.f ? HCB[1] / HCB[2] : 0.f;
-  return saturation / gamut_s;
-}
-
-static inline float pixel_s_in_norm(const dt_iop_satcurve_formula_t formula,
-                                    const float *const restrict rgb_in,
-                                    const dt_colormatrix_t inputmatrix_trans,
-                                    const float *const restrict gamut_lut,
-                                    const float L_white,
-                                    float *const restrict h_out)
-{
-  if(formula == DT_IOP_SATCURVE_DTUCS)
-    return pixel_s_in_norm_ucs(rgb_in, inputmatrix_trans, gamut_lut, L_white, h_out);
-
-  return pixel_s_in_norm_jzazbz(rgb_in, inputmatrix_trans, gamut_lut, h_out);
-}
-
 static inline dt_iop_satcurve_channel_params_t *get_active_channel_params(dt_iop_module_t *self)
 {
   dt_iop_satcurve_gui_data_t *g = self->gui_data;
@@ -409,845 +256,113 @@ static inline gboolean channel_is_neutral(const dt_iop_satcurve_channel_data_t *
   return c->curve_num_nodes == 2 && fabsf(c->lut[0] - .5f) < 1e-6f && fabsf(c->lut[DT_IOP_SATCURVE_RES - 1] - .5f) < 1e-6f;
 }
 
-static inline gboolean guided_filter_active(const dt_iop_satcurve_data_t *d)
+static gboolean _sat_readout(dt_dev_pixelpipe_iop_t *piece, const float *input, const float *output)
 {
-  return d->formula == DT_IOP_SATCURVE_DTUCS && d->use_guided_filter && d->gf_radius >= 0.5f;
-}
-
-static inline dt_iop_satcurve_factors_t eval_curve_factors(const dt_iop_satcurve_data_t *d,
-                                                           const float s_in_sat,
-                                                           const float s_in_bri)
-{
-  const float sat_c = CLAMP(lookup_lut(d->channel[DT_IOP_SATCURVE_CHANNEL_SATURATION].lut, s_in_sat), 0.f, 1.f);
-  const float bri_c = CLAMP(lookup_lut(d->channel[DT_IOP_SATCURVE_CHANNEL_BRILLIANCE].lut, s_in_bri), 0.f, 1.f);
-
-  return (dt_iop_satcurve_factors_t){
-      .sat_factor = curve_to_factor(sat_c),
-      .bri_factor = curve_to_factor(bri_c)};
-}
-
-static inline float smoothstep01(const float edge0, const float edge1, const float x);
-
-// Combined neutral-/noise-protection weight for a single pixel. Replaces the
-// separate full-image pass apply_neutral_protection(): the neutral weight
-// (raw saturation vs. protect_from/to) is now computed inline in the main
-// pixel loop instead of upfront over the whole image.
-static inline float protection_weight(const float s_raw,
-                                      const float protect_from,
-                                      const float protect_to,
-                                      const float noise_confidence,
-                                      const float noise_protection)
-{
-  const float neutral_w = smoothstep01(protect_from, protect_to, s_raw);
-  const float noise_w = 1.0f - CLAMP(noise_protection * noise_confidence, 0.0f, 1.0f);
-  return neutral_w * noise_w;
-}
-
-static gboolean _record_sat_histogram(dt_dev_pixelpipe_iop_t *piece, const int *const bins)
-{
+  const dt_iop_satcurve_data_t *const d = piece->data;
   float *const counts = dt_alloc_align_float(DT_IOP_SATCURVE_HIST_RES);
   if(!counts) return FALSE;
-  for(int i = 0; i < DT_IOP_SATCURVE_HIST_RES; i++)
-    counts[i] = bins[i];
+  dt_halide_buffer_t src;
+  dt_halide_bind(&src, &piece->processed_roi_in, (void *)input);
+  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_lut, LUT_ELEM);
+  dt_halide_buffer_t *const bins = dt_halide_table(counts, DT_IOP_SATCURVE_HIST_RES);
+  const int err = dt_halide_backend(NULL)->satcurve_histogram(
+    &src.buffer, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
+    d->formula == DT_IOP_SATCURVE_DTUCS, &bins->buffer);
+  dt_halide_free(bins);
+  dt_halide_free(gamut);
+  if(err)
+  {
+    dt_free_align(counts);
+    return FALSE;
+  }
   dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
   return TRUE;
 }
 
-static gboolean _sat_histogram(dt_dev_pixelpipe_iop_t *piece,
-                               const dt_colormatrix_t inputmatrix_trans,
-                               const float *const restrict in,
-                               const size_t npixels)
+static int _guided(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                   halide_buffer_t *gamut, halide_buffer_t *sat, halide_buffer_t *bri)
 {
   const dt_iop_satcurve_data_t *const d = piece->data;
-  int local_hist[DT_IOP_SATCURVE_HIST_RES] = {0};
-  const float L_white = Y_to_dt_UCS_L_star(1.f);
+  const halide_dimension_t *const dim = call->input->dim;
+  const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent, 1.f };
+  const size_t stride = dt_round_size((size_t)roi.width * roi.height, 16);
+  float *const guide = dt_alloc_align_float(6 * stride);
+  if(!guide) return -1;
+  float *const raw = guide + 4 * stride;
+  float *const filtered = raw + stride;
+  dt_halide_buffer_t rgb, mask, control;
+  dt_halide_bind(&rgb, &roi, guide);
+  dt_halide_bind_channels(&mask, &roi, raw, 1);
+  dt_halide_bind_channels(&control, &roi, filtered, 1);
 
-  DT_OMP_FOR(reduction(+ : local_hist[:DT_IOP_SATCURVE_HIST_RES]))
-  for(size_t k = 0; k < npixels; k++)
+  // the shared guided filter consumes the guide and mask on the host
+  const float white = Y_to_dt_UCS_L_star(1.f);
+  int err = call->backend->satcurve_guide(call->input, gamut, DT_HALIDE_MATRIX(d->from_pipe),
+                                         white, TRUE, &rgb.buffer, &mask.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &rgb.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &mask.buffer);
+  if(!err)
   {
-    const float s_in_norm = pixel_s_in_norm(d->formula, in + 4 * k, inputmatrix_trans, d->gamut_lut, L_white, NULL);
-    const int bin = CLAMP((int)(s_in_norm * (DT_IOP_SATCURVE_HIST_RES - 1)),
-                          0, DT_IOP_SATCURVE_HIST_RES - 1);
-    local_hist[bin]++;
+    guided_filter(guide, raw, filtered, roi.width, roi.height, 4, d->radius,
+                  d->feathering, 1.f, 0.f, 1.f);
+    control.buffer.flags = halide_buffer_flag_host_dirty;
+    err = call->backend->satcurvergb_guided(
+      call->input, gamut, DT_HALIDE_MATRIX(d->from_pipe), white, DT_HALIDE_MATRIX(d->to_pipe),
+      sat, bri, piece->plan.display, FALSE, &rgb.buffer, &mask.buffer, &control.buffer,
+      d->gf_protect_from, d->gf_protect_to, d->noise_protection, call->output);
   }
-
-  return _record_sat_histogram(piece, local_hist);
-}
-
-static inline void apply_sat_and_brilliance_ucs(const dt_iop_satcurve_data_t *d,
-                                                dt_aligned_pixel_t xyz,
-                                                const float L_white,
-                                                const float s_in_sat,
-                                                const float s_in_bri,
-                                                const float noise_confidence)
-{
-  dt_aligned_pixel_t xyY, JCH, HCB, HSB;
-
-  dt_D65_XYZ_to_xyY(xyz, xyY);
-  xyY_to_dt_UCS_JCH(xyY, L_white, JCH);
-  dt_UCS_JCH_to_HCB(JCH, HCB);
-
-  HSB[0] = HCB[0];
-  HSB[1] = HCB[2] > 0.f ? HCB[1] / HCB[2] : 0.f;
-  HSB[2] = HCB[2];
-  HSB[3] = 0.f;
-
-  const float gamut_s = satcurve_ucs_gamut_saturation(JCH[0], JCH[2], L_white, d->gamut_lut);
-
-  // Compute curve factors from the (possibly independently blended) per-channel inputs
-  dt_iop_satcurve_factors_t f = eval_curve_factors(d, s_in_sat, s_in_bri);
-  const float effect = 1.0f - CLAMP(d->noise_protection * noise_confidence, 0.0f, 1.0f);
-  f.sat_factor = 1.0f + effect * (f.sat_factor - 1.0f);
-  f.bri_factor = 1.0f + effect * (f.bri_factor - 1.0f);
-
-  HSB[1] = MAX(HSB[1] * f.sat_factor, 0.f);
-  HSB[1] = satcurve_soft_clip(HSB[1], .8f * gamut_s, gamut_s);
-
-  dt_UCS_HSB_to_JCH(HSB, JCH);
-  dt_UCS_JCH_to_HCB(JCH, HCB);
-
-  HCB[1] = MAX(HCB[1] * f.bri_factor, 0.f);
-  HCB[2] = MAX(HCB[2] * f.bri_factor, 0.f);
-
-  dt_UCS_HCB_to_JCH(HCB, JCH);
-
-  const float gamut_s_out = satcurve_ucs_gamut_saturation(JCH[0], JCH[2], L_white, d->gamut_lut);
-
-  dt_aligned_pixel_t HSB_out;
-  HSB_out[0] = HCB[0];
-  HSB_out[1] = HCB[2] > 0.f ? HCB[1] / HCB[2] : 0.f;
-  HSB_out[2] = HCB[2];
-  HSB_out[3] = 0.f;
-
-  HSB_out[1] = satcurve_soft_clip(HSB_out[1], .8f * gamut_s_out, gamut_s_out);
-
-  dt_UCS_HSB_to_JCH(HSB_out, JCH);
-  dt_UCS_JCH_to_xyY(JCH, L_white, xyY);
-  dt_xyY_to_XYZ(xyY, xyz);
-}
-
-static inline void apply_sat_and_brilliance_jzazbz(const dt_iop_satcurve_data_t *d,
-                                                   dt_aligned_pixel_t xyz,
-                                                   const float s_in_sat,
-                                                   const float s_in_bri,
-                                                   const float noise_confidence)
-{
-  dt_aligned_pixel_t jab;
-  dt_XYZ_2_JzAzBz(xyz, jab);
-
-  const float Jz = MAX(jab[0], 0.f);
-  const float Cz = dt_fast_hypotf(jab[1], jab[2]);
-  const float h = atan2f(jab[2], jab[1]);
-  const float ch = cosf(h), sh = sinf(h);
-  const float gamut = MAX(satcurve_lookup_gamut(d->gamut_lut, h), FLT_MIN);
-
-  // Compute curve factors from the (possibly independently blended) per-channel inputs
-  dt_iop_satcurve_factors_t f = eval_curve_factors(d, s_in_sat, s_in_bri);
-  const float effect = 1.0f - CLAMP(d->noise_protection * noise_confidence, 0.0f, 1.0f);
-  f.sat_factor = 1.0f + effect * (f.sat_factor - 1.0f);
-  f.bri_factor = 1.0f + effect * (f.bri_factor - 1.0f);
-
-  const float s_out = satcurve_soft_clip(MAX(s_in_sat * f.sat_factor, 0.f), .8f, 1.f) * gamut;
-
-  const float r = dt_fast_hypotf(Jz, Cz);
-  const float inv_norm = 1.f / sqrtf(1.f + s_out * s_out);
-
-  float Jz_tmp = r * inv_norm;
-  float Cz_tmp = clip_jz_chroma(Jz_tmp, r * s_out * inv_norm, ch, sh);
-
-  Jz_tmp *= f.bri_factor;
-  Cz_tmp = clip_jz_chroma(Jz_tmp, Cz_tmp * f.bri_factor, ch, sh);
-
-  jab[0] = Jz_tmp;
-  jab[1] = Cz_tmp * ch;
-  jab[2] = Cz_tmp * sh;
-
-  dt_JzAzBz_2_XYZ(jab, xyz);
-}
-
-// Compute the normalized saturation for each pixel into a separate buffer,
-// analogous to compute_luminance_mask() in toneequal.c.
-static inline void prepare_scalar_mask(const dt_iop_satcurve_data_t *d,
-                                       const dt_colormatrix_t inputmatrix_trans,
-                                       const float L_white,
-                                       const float *const restrict in,
-                                       float *const restrict mask,
-                                       const size_t npixels)
-{
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    mask[k] = pixel_s_in_norm(d->formula, in + 4 * k, inputmatrix_trans,
-                              d->gamut_lut, L_white, NULL);
-  }
-}
-
-// Render the saturation mask as a color preview. Zero saturation is shown as
-// white, full saturation as purple/magenta, matching the chroma gradient end
-// color {0.5, 0.0, 0.5} used in blend_gui.c. A sqrt-like gamma makes low
-// values easier to see, analogous to display_luminance_mask() in toneequal.c.
-static inline void visualize_mask_preview(const float *const restrict in,
-                                          const float *const restrict mask,
-                                          float *const restrict out,
-                                          const size_t npixels)
-{
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // white at t = 0, magenta {0.5, 0.0, 0.5} at t = 1
-    const float t = sqrtf(CLAMP(mask[k], 0.f, 1.f));
-    out[4 * k + 0] = 1.0f - 0.5f * t;
-    out[4 * k + 1] = 1.0f - t;
-    out[4 * k + 2] = 1.0f - 0.5f * t;
-    out[4 * k + 3] = in[4 * k + 3];
-  }
-}
-
-static inline float smoothstep01(const float edge0, const float edge1, const float x)
-{
-  const float t = CLAMP((x - edge0) / MAX(edge1 - edge0, 1e-6f), 0.0f, 1.0f);
-  return t * t * (3.0f - 2.0f * t);
-}
-
-// Prepare the scalar curve coordinate, perceptual guide, and per-pixel
-// confidence used by the guided-filter branch. This matches the stage split in
-// the OpenCL implementation: scalar mask -> guide -> confidence -> control.
-static inline void prepare_guided_filter_control(const dt_iop_satcurve_data_t *d,
-                                                 const dt_colormatrix_t inputmatrix_trans,
-                                                 const float L_white,
-                                                 const float *const restrict in,
-                                                 float *const restrict raw,
-                                                 float *const restrict filtered,
-                                                 float *const restrict noise_confidence,
-                                                 const int width,
-                                                 const int height,
-                                                 const int radius)
-{
-  const size_t npixels = (size_t)width * height;
-  float *const restrict guide = dt_alloc_align_float(npixels * 3);
-  if(!guide)
-  {
-    memcpy(filtered, raw, npixels * sizeof(float));
-    memset(noise_confidence, 0, npixels * sizeof(float));
-    return;
-  }
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t rgb, xyz;
-    copy_pixel(rgb, in + 4 * k);
-    dt_vector_clipneg(rgb);
-    dt_apply_transposed_color_matrix(rgb, inputmatrix_trans, xyz);
-
-    if(d->formula == DT_IOP_SATCURVE_JZAZBZ)
-    {
-      dt_aligned_pixel_t jab;
-      dt_XYZ_2_JzAzBz(xyz, jab);
-      guide[3 * k + 0] = 100.0f * jab[0];
-      guide[3 * k + 1] = 100.0f * jab[1];
-      guide[3 * k + 2] = 100.0f * jab[2];
-    }
-    else
-    {
-      dt_aligned_pixel_t xyY, JCH;
-      dt_D65_XYZ_to_xyY(xyz, xyY);
-      xyY_to_dt_UCS_JCH(xyY, L_white, JCH);
-      guide[3 * k + 0] = JCH[0] / MAX(L_white, 1e-6f);
-      guide[3 * k + 1] = JCH[1] * cosf(JCH[2]) / MAX(L_white, 1e-6f);
-      guide[3 * k + 2] = JCH[1] * sinf(JCH[2]) / MAX(L_white, 1e-6f);
-    }
-  }
-
-  guided_filter(guide, raw, filtered, width, height, 3, MAX(1, radius),
-                MAX(0.01f, d->gf_feathering * 0.01f), 1.0f, 0.0f, 1.0f);
-
-  DT_OMP_FOR()
-  for(int row = 0; row < height; row++)
-  {
-    for(int col = 0; col < width; col++)
-    {
-      const size_t k = (size_t)row * width + col;
-      float residual_energy = 0.0f;
-      float edge_energy = 0.0f;
-      int count = 0;
-      for(int dy = -1; dy <= 1; dy++)
-      {
-        for(int dx = -1; dx <= 1; dx++)
-        {
-          const int r = CLAMP(row + dy, 0, height - 1);
-          const int c = CLAMP(col + dx, 0, width - 1);
-          const size_t n = (size_t)r * width + c;
-          const float residual = raw[n] - filtered[n];
-          residual_energy += residual * residual;
-          for(int channel = 0; channel < 3; channel++)
-          {
-            const float delta = guide[3 * n + channel] - guide[3 * k + channel];
-            edge_energy += delta * delta;
-          }
-          count++;
-        }
-      }
-      residual_energy /= (float)count;
-      edge_energy /= (float)(count * 3);
-      const float noisy = smoothstep01(0.0005f, 0.01f, residual_energy);
-      const float edge_safe = 1.0f - smoothstep01(0.0005f, 0.01f, edge_energy);
-      const float confidence = noisy * edge_safe;
-      noise_confidence[k] = confidence;
-    }
-  }
-
+  halide_device_free(NULL, &control.buffer);
+  halide_device_free(NULL, &mask.buffer);
+  halide_device_free(NULL, &rgb.buffer);
   dt_free_align(guide);
-}
-
-static inline void apply_guided_filter_control(const float *const restrict raw,
-                                               const float *const restrict filtered,
-                                               const float *const restrict confidence,
-                                               float *const restrict control,
-                                               const float protect_from,
-                                               const float protect_to,
-                                               const float noise_protection,
-                                               const size_t npixels)
-{
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float weight = protection_weight(raw[k], protect_from, protect_to,
-                                           confidence[k], noise_protection);
-    control[k] = raw[k] + weight * (filtered[k] - raw[k]);
-  }
-}
-
-// Allocate three aligned float scratch buffers of npixels elements each. If
-// any allocation fails, frees whatever succeeded and resets all three
-// pointers to NULL. Used by both the mask-preview branch and the main
-// processing branch of process() to allocate their guided-filter scratch
-// buffers.
-static gboolean alloc_scratch_floats(const size_t npixels, float **a, float **b, float **c)
-{
-  *a = dt_alloc_align_float(npixels);
-  *b = dt_alloc_align_float(npixels);
-  *c = dt_alloc_align_float(npixels);
-
-  if(*a && *b && *c)
-    return TRUE;
-
-  dt_free_align(*a);
-  dt_free_align(*b);
-  dt_free_align(*c);
-  *a = *b = *c = NULL;
-  return FALSE;
-}
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_satcurve_data_t *d = piece->data;
-
-  const dt_iop_order_iccprofile_info_t *work_profile = piece->plan.profile;
-  if(!work_profile || piece->colors != 4)
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
-    return;
-  }
-
-  dt_colormatrix_t inputmatrix = {{0.0f}};
-  dt_colormatrix_t outputmatrix = {{0.0f}};
-  dt_colormatrix_t inputmatrix_trans;
-  dt_colormatrix_t outputmatrix_trans;
-
-  dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
-  dt_colormatrix_mul(outputmatrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-  dt_colormatrix_transpose(outputmatrix_trans, outputmatrix);
-
-  const float *const restrict in = DT_IS_ALIGNED((const float *)ivoid);
-  float *const restrict out = DT_IS_ALIGNED((float *)ovoid);
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float L_white = Y_to_dt_UCS_L_star(1.f);
-
-  if(piece->plan.readout && !_sat_histogram(piece, inputmatrix_trans, in, npixels))
-  {
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  if(piece->plan.display)
-  {
-    float *const restrict mask = dt_alloc_align_float(npixels);
-    if(mask)
-    {
-      prepare_scalar_mask(d, inputmatrix_trans, L_white, in, mask, npixels);
-
-      // Show final coordinate fed into curve.
-      if(guided_filter_active(d))
-      {
-        float *filtered, *confidence, *control;
-        if(alloc_scratch_floats(npixels, &filtered, &confidence, &control))
-        {
-          prepare_guided_filter_control(d, inputmatrix_trans, L_white, in, mask, filtered, confidence,
-                                        roi_out->width, roi_out->height,
-                                        (int)d->gf_radius);
-          apply_guided_filter_control(mask, filtered, confidence, control,
-                                      d->gf_protect_from, d->gf_protect_to,
-                                      0.0f, npixels);
-          memcpy(mask, control, npixels * sizeof(float));
-        }
-        dt_free_align(filtered);
-        dt_free_align(confidence);
-        dt_free_align(control);
-      }
-
-      visualize_mask_preview(in, mask, out, npixels);
-      dt_free_align(mask);
-      piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-      return;
-    }
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  const gboolean neutral_sat = channel_is_neutral(&d->channel[DT_IOP_SATCURVE_CHANNEL_SATURATION]);
-  const gboolean neutral_bri = channel_is_neutral(&d->channel[DT_IOP_SATCURVE_CHANNEL_BRILLIANCE]);
-
-  if(neutral_sat && neutral_bri)
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
-    return;
-  }
-
-  // Compute curve inputs from guided-filtered saturation or raw saturation.
-  float *filtered_mask = NULL;
-  float *noise_confidence = NULL;
-  float *raw_mask = NULL;
-
-  if(guided_filter_active(d))
-  {
-    if(alloc_scratch_floats(npixels, &raw_mask, &filtered_mask, &noise_confidence))
-    {
-      prepare_scalar_mask(d, inputmatrix_trans, L_white, in, raw_mask, npixels);
-      prepare_guided_filter_control(d, inputmatrix_trans, L_white, in, raw_mask, filtered_mask,
-                                    noise_confidence, roi_out->width, roi_out->height,
-                                    (int)d->gf_radius);
-    }
-    else
-    {
-      dt_control_log(_("saturation curve: guided filter failed to allocate memory, disabling it for this run"));
-    }
-  }
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t rgb, xyz, pixout;
-    copy_pixel(rgb, in + 4 * k);
-    dt_vector_clipneg(rgb);
-    dt_apply_transposed_color_matrix(rgb, inputmatrix_trans, xyz);
-
-    // Guided filtering supplies same protected coordinate to both curves.
-    float s_in_sat, s_in_bri;
-    float noise_conf = 0.0f;
-    if(filtered_mask)
-    {
-      // noise_protection is deliberately NOT passed here (0.0f): the noise
-      // damping still acts on sat_factor/bri_factor inside
-      // apply_sat_and_brilliance_*(), not on the coordinate itself.
-      // protection_weight() effectively yields only the neutral component here.
-      const float weight = protection_weight(raw_mask[k], d->gf_protect_from, d->gf_protect_to,
-                                             noise_confidence[k], 0.0f);
-      const float protected_coord = raw_mask[k] + weight * (filtered_mask[k] - raw_mask[k]);
-      s_in_sat = s_in_bri = CLAMP(protected_coord, 0.f, 1.f);
-      noise_conf = noise_confidence[k];
-    }
-    else
-    {
-      s_in_sat = s_in_bri = pixel_s_in_norm(d->formula, in + 4 * k, inputmatrix_trans, d->gamut_lut, L_white, NULL);
-    }
-
-    if(d->formula == DT_IOP_SATCURVE_DTUCS)
-      apply_sat_and_brilliance_ucs(d, xyz, L_white, s_in_sat, s_in_bri, noise_conf);
-    else
-      apply_sat_and_brilliance_jzazbz(d, xyz, s_in_sat, s_in_bri, noise_conf);
-
-    dt_apply_transposed_color_matrix(xyz, outputmatrix_trans, pixout);
-    dt_vector_clipneg(pixout);
-    pixout[3] = in[4 * k + 3];
-
-    copy_pixel_nontemporal(out + 4 * k, pixout);
-  }
-  dt_omploop_sfence();
-
-  dt_free_align(raw_mask);
-  dt_free_align(filtered_mask);
-  dt_free_align(noise_confidence);
-}
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     struct dt_develop_tiling_t *tiling)
-{
-  dt_iop_satcurve_data_t *d = piece->data;
-
-  const float ioratio = (float)roi_out->width * roi_out->height / ((float)roi_in->width * roi_in->height);
-  const gboolean gf_active = guided_filter_active(d);
-
-  tiling->factor = 1.0f + ioratio;
-  tiling->factor_cl = tiling->factor;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
-
-  if(!gf_active)
-    return;
-
-  // Four scalar full-resolution buffers plus one three-channel perceptual
-  // guide are allocated in addition to the normal input/output buffers.
-  tiling->factor_cl += 2.0f;
-
-  const float filter_radius = d->gf_radius;
-  const int base_overlap = (int)ceilf(filter_radius);
-  const int resample_margin = 2;
-
-  tiling->overlap = MAX(tiling->overlap, base_overlap + resample_margin);
-}
-
-#if HAVE_OPENCL
-// Allocate the five guided-filter scratch buffers (scalar mask, filtered
-// mask, perceptual guide, noise confidence, control). On partial allocation
-// failure, releases whatever succeeded, resets all five pointers to NULL,
-// logs once, and returns FALSE so the caller can fall back to the
-// unfiltered mask instead of aborting. Used by both the mask-preview branch
-// and the main processing branch of process_cl().
-static gboolean alloc_gf_scratch_cl(const int devid, const int width, const int height,
-                                    cl_mem *mask_scalar_cl, cl_mem *mask_filtered_cl,
-                                    cl_mem *guide_cl, cl_mem *noise_confidence_cl,
-                                    cl_mem *mask_control_cl)
-{
-  *mask_scalar_cl = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-  *mask_filtered_cl = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-  *guide_cl = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
-  *noise_confidence_cl = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-  *mask_control_cl = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-
-  if(*mask_scalar_cl && *mask_filtered_cl && *guide_cl && *noise_confidence_cl && *mask_control_cl)
-    return TRUE;
-
-  dt_control_log(_("saturation curve: guided filter failed to allocate memory, "
-                   "disabling it for this run"));
-  dt_opencl_release_mem_object(*mask_scalar_cl);
-  dt_opencl_release_mem_object(*mask_filtered_cl);
-  dt_opencl_release_mem_object(*guide_cl);
-  dt_opencl_release_mem_object(*noise_confidence_cl);
-  dt_opencl_release_mem_object(*mask_control_cl);
-  *mask_scalar_cl = *mask_filtered_cl = *guide_cl = *noise_confidence_cl = *mask_control_cl = NULL;
-  return FALSE;
-}
-
-// Runs the four-stage guided-filter mask pipeline (scalar mask -> perceptual
-// guide -> guided filter -> filter confidence) into the already-allocated
-// scratch buffers. Shared by the mask-preview branch and the main processing
-// branch of process_cl(); previously duplicated verbatim in both places.
-static cl_int run_gf_pipeline_cl(const int devid,
-                                 const dt_iop_satcurve_global_data_t *gd,
-                                 const dt_iop_satcurve_data_t *d,
-                                 cl_mem dev_in,
-                                 cl_mem input_matrix_cl,
-                                 cl_mem gamut_lut_cl,
-                                 const float L_white,
-                                 const int width, const int height,
-                                 cl_mem mask_scalar_cl,
-                                 cl_mem guide_cl,
-                                 cl_mem mask_filtered_cl,
-                                 cl_mem mask_control_cl,
-                                 cl_mem noise_confidence_cl)
-{
-  cl_int err = dt_opencl_enqueue_kernel_2d_args(
-      devid, gd->kernel_satcurve_scalar_mask, width, height,
-      CLARG(dev_in), CLARG(mask_scalar_cl),
-      CLARG(width), CLARG(height),
-      CLARG(input_matrix_cl), CLARG(gamut_lut_cl),
-      CLARG(d->formula), CLARG(L_white));
-  if(err != CL_SUCCESS)
-    return err;
-
-  err = dt_opencl_enqueue_kernel_2d_args(
-      devid, gd->kernel_satcurve_perceptual_guide, width, height,
-      CLARG(dev_in), CLARG(guide_cl), CLARG(width), CLARG(height),
-      CLARG(input_matrix_cl), CLARG(L_white));
-  if(err != CL_SUCCESS)
-    return err;
-
-  err = guided_filter_cl(devid, guide_cl, mask_scalar_cl, mask_filtered_cl,
-                         width, height, 3,
-                         MAX(1, (int)d->gf_radius),
-                         MAX(0.01f, d->gf_feathering * 0.01f), 1.0f, 0.0f, 1.0f);
-  if(err != CL_SUCCESS)
-    return err;
-
-  return dt_opencl_enqueue_kernel_2d_args(
-      devid, gd->kernel_satcurve_filter_confidence, width, height,
-      CLARG(mask_scalar_cl), CLARG(mask_filtered_cl), CLARG(guide_cl),
-      CLARG(mask_control_cl), CLARG(noise_confidence_cl), CLARG(width), CLARG(height),
-      CLARG(d->gf_protect_from), CLARG(d->gf_protect_to));
-}
-
-// Combines allocation + pipeline execution. Returns FALSE if the scratch
-// buffers could not be allocated (caller should fall back to gf_active =
-// FALSE, matching the previous inline behaviour in both branches of
-// process_cl()). If allocation succeeds but a kernel/guided-filter stage
-// fails, TRUE is returned and *err carries the OpenCL error for the caller's
-// existing goto-error handling.
-static gboolean prepare_gf_mask_cl(const int devid,
-                                   const dt_iop_satcurve_global_data_t *gd,
-                                   const dt_iop_satcurve_data_t *d,
-                                   cl_mem dev_in,
-                                   cl_mem input_matrix_cl,
-                                   cl_mem gamut_lut_cl,
-                                   const float L_white,
-                                   const int width, const int height,
-                                   cl_mem *mask_scalar_cl, cl_mem *mask_filtered_cl,
-                                   cl_mem *guide_cl, cl_mem *noise_confidence_cl,
-                                   cl_mem *mask_control_cl,
-                                   cl_int *err)
-{
-  if(!alloc_gf_scratch_cl(devid, width, height, mask_scalar_cl, mask_filtered_cl,
-                           guide_cl, noise_confidence_cl, mask_control_cl))
-    return FALSE;
-
-  *err = run_gf_pipeline_cl(devid, gd, d, dev_in, input_matrix_cl, gamut_lut_cl, L_white,
-                            width, height, *mask_scalar_cl, *guide_cl, *mask_filtered_cl,
-                            *mask_control_cl, *noise_confidence_cl);
-  return TRUE;
-}
-
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_satcurve_data_t *d = piece->data;
-  const dt_iop_satcurve_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  if(piece->colors != 4)
-    return err;
-
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-  if(work_profile == NULL)
-    return err;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  // not const anymore: may be downgraded to FALSE below if the guided-filter
-  // scratch buffers fail to allocate, mirroring the CPU fallback in process()
-  gboolean gf_active = guided_filter_active(d);
-
-  cl_mem input_matrix_cl = NULL;
-  cl_mem output_matrix_cl = NULL;
-  cl_mem sat_lut_cl = NULL;
-  cl_mem bri_lut_cl = NULL;
-  cl_mem gamut_lut_cl = NULL;
-  cl_mem hist_bins_cl = NULL;
-  cl_mem mask_scalar_cl = NULL;
-  cl_mem mask_filtered_cl = NULL;
-  cl_mem guide_cl = NULL;
-  cl_mem noise_confidence_cl = NULL;
-  cl_mem mask_control_cl = NULL;
-
-  dt_colormatrix_t input_matrix = {{0.0f}};
-  dt_colormatrix_t output_matrix = {{0.0f}};
-  dt_colormatrix_mul(input_matrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_mul(output_matrix, work_profile->matrix_out, XYZ_D65_to_D50_CAT16);
-
-  input_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), input_matrix);
-  gamut_lut_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->gamut_lut), (void *)d->gamut_lut);
-
-  if(input_matrix_cl == NULL || gamut_lut_cl == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  const float L_white = Y_to_dt_UCS_L_star(1.f);
-
-  if(piece->plan.readout)
-  {
-    int bins[DT_IOP_SATCURVE_HIST_RES] = { 0 };
-    hist_bins_cl = dt_opencl_alloc_device_buffer(devid, sizeof(bins));
-    if(!hist_bins_cl)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto error;
-    }
-    err = dt_opencl_write_buffer_to_device(devid, bins, hist_bins_cl, 0, sizeof(bins), TRUE);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_opencl_enqueue_kernel_2d_args(
-        devid, gd->kernel_satcurve_histogram, width, height,
-        CLARG(dev_in), CLARG(width), CLARG(height),
-        CLARG(input_matrix_cl), CLARG(gamut_lut_cl),
-        CLARG(d->formula), CLARG(L_white), CLARG(hist_bins_cl));
-    if(err != CL_SUCCESS) goto error;
-    err = dt_opencl_read_buffer_from_device(devid, bins, hist_bins_cl, 0, sizeof(bins), TRUE);
-    if(err != CL_SUCCESS) goto error;
-    if(!_record_sat_histogram(piece, bins))
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto error;
-    }
-  }
-
-  // Mask preview mode mirrors CPU final coordinate.
-  if(piece->plan.display)
-  {
-    if(gf_active)
-    {
-      cl_int gf_err = CL_SUCCESS;
-      if(!prepare_gf_mask_cl(devid, gd, d, dev_in, input_matrix_cl, gamut_lut_cl, L_white,
-                              width, height, &mask_scalar_cl, &mask_filtered_cl, &guide_cl,
-                              &noise_confidence_cl, &mask_control_cl, &gf_err))
-        gf_active = FALSE;
-      else if(gf_err != CL_SUCCESS)
-      {
-        err = gf_err;
-        goto error;
-      }
-    }
-
-    if(!gf_active)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(
-          devid, gd->kernel_satcurve_mask, width, height,
-          CLARG(dev_in), CLARG(dev_out),
-          CLARG(width), CLARG(height),
-          CLARG(input_matrix_cl), CLARG(gamut_lut_cl),
-          CLARG(d->formula), CLARG(L_white));
-    }
-    else
-    {
-      // mask_control_cl holds final coordinate.
-      const float mask_noise_protection = 0.0f;
-      err = dt_opencl_enqueue_kernel_2d_args(
-          devid, gd->kernel_satcurve_mask_from_control, width, height,
-          CLARG(mask_scalar_cl), CLARG(mask_filtered_cl), CLARG(noise_confidence_cl),
-          CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-          CLARG(d->gf_protect_from), CLARG(d->gf_protect_to), CLARG(mask_noise_protection));
-    }
-
-    if(err == CL_SUCCESS)
-      piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    goto error;
-  }
-
-  const gboolean neutral_sat = channel_is_neutral(&d->channel[DT_IOP_SATCURVE_CHANNEL_SATURATION]);
-  const gboolean neutral_bri = channel_is_neutral(&d->channel[DT_IOP_SATCURVE_CHANNEL_BRILLIANCE]);
-  if(neutral_sat && neutral_bri)
-  {
-    err = dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out,
-                                       (size_t[]){0, 0, 0},
-                                       (size_t[]){0, 0, 0},
-                                       (size_t[]){roi_in->width, roi_in->height, 1});
-    goto error;
-  }
-
-  output_matrix_cl = dt_opencl_copy_host_to_device_constant(devid, 12 * sizeof(float), output_matrix);
-  sat_lut_cl = dt_opencl_copy_host_to_device_constant(
-      devid, DT_IOP_SATCURVE_RES * sizeof(float),
-      d->channel[DT_IOP_SATCURVE_CHANNEL_SATURATION].lut);
-  bri_lut_cl = dt_opencl_copy_host_to_device_constant(
-      devid, DT_IOP_SATCURVE_RES * sizeof(float),
-      d->channel[DT_IOP_SATCURVE_CHANNEL_BRILLIANCE].lut);
-
-  if(output_matrix_cl == NULL || sat_lut_cl == NULL || bri_lut_cl == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto error;
-  }
-
-  // 1. Prepare filtered saturation mask if guided filter is enabled
-  if(gf_active)
-  {
-    cl_int gf_err = CL_SUCCESS;
-    if(!prepare_gf_mask_cl(devid, gd, d, dev_in, input_matrix_cl, gamut_lut_cl, L_white,
-                            width, height, &mask_scalar_cl, &mask_filtered_cl, &guide_cl,
-                            &noise_confidence_cl, &mask_control_cl, &gf_err))
-      gf_active = FALSE;
-    else if(gf_err != CL_SUCCESS)
-    {
-      err = gf_err;
-      goto error;
-    }
-  }
-
-  const int use_mask = gf_active ? 1 : 0;
-  cl_mem sat_mask_arg = gf_active ? mask_control_cl : dev_in;
-  cl_mem bri_mask_arg = gf_active ? mask_control_cl : dev_in;
-  cl_mem noise_confidence_arg = gf_active ? noise_confidence_cl : dev_in;
-
-  // 2. Main processing pass: evaluate curves using the smoothed / blended masks
-  err = dt_opencl_enqueue_kernel_2d_args(
-      devid, gd->kernel_satcurvergb, width, height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(sat_mask_arg), CLARG(bri_mask_arg), CLARG(noise_confidence_arg), CLARG(use_mask),
-      CLARG(width), CLARG(height),
-      CLARG(input_matrix_cl), CLARG(output_matrix_cl),
-      CLARG(sat_lut_cl), CLARG(bri_lut_cl), CLARG(gamut_lut_cl),
-      CLARG(d->formula), CLARG(L_white), CLARG(d->noise_protection));
-
-error:
-  dt_opencl_release_mem_object(input_matrix_cl);
-  dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(sat_lut_cl);
-  dt_opencl_release_mem_object(bri_lut_cl);
-  dt_opencl_release_mem_object(gamut_lut_cl);
-  dt_opencl_release_mem_object(hist_bins_cl);
-  dt_opencl_release_mem_object(mask_scalar_cl);
-  dt_opencl_release_mem_object(mask_filtered_cl);
-  dt_opencl_release_mem_object(guide_cl);
-  dt_opencl_release_mem_object(noise_confidence_cl);
-  dt_opencl_release_mem_object(mask_control_cl);
   return err;
 }
 
-void init_global(dt_iop_module_so_t *self)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int program = 44; // satcurve.cl in programs.conf
-
-  dt_iop_satcurve_global_data_t *gd = malloc(sizeof(dt_iop_satcurve_global_data_t));
-  self->data = gd;
-  gd->kernel_satcurvergb = dt_opencl_create_kernel(program, "satcurvergb");
-  gd->kernel_satcurve_histogram = dt_opencl_create_kernel(program, "satcurve_histogram");
-  gd->kernel_satcurve_mask = dt_opencl_create_kernel(program, "satcurve_mask");
-  gd->kernel_satcurve_scalar_mask = dt_opencl_create_kernel(program, "satcurve_prepare_scalar_mask");
-  gd->kernel_satcurve_perceptual_guide = dt_opencl_create_kernel(program, "satcurve_prepare_perceptual_guide");
-  gd->kernel_satcurve_filter_confidence = dt_opencl_create_kernel(program, "satcurve_prepare_filter_confidence");
-  gd->kernel_satcurve_mask_from_control = dt_opencl_create_kernel(program, "satcurve_mask_from_control");
+  const dt_iop_satcurve_data_t *const d = piece->data;
+  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_lut, LUT_ELEM);
+  dt_halide_buffer_t *const sat = dt_halide_table(d->channel[0].lut, DT_IOP_SATCURVE_RES);
+  dt_halide_buffer_t *const bri = dt_halide_table(d->channel[1].lut, DT_IOP_SATCURVE_RES);
+  int err;
+  if(d->radius && (piece->plan.display || !d->neutral))
+    err = _guided(piece, call, &gamut->buffer, &sat->buffer, &bri->buffer);
+  else
+  {
+    const __typeof__(call->backend->satcurvergb_jz) kernel = d->formula == DT_IOP_SATCURVE_JZAZBZ
+      ? call->backend->satcurvergb_jz : call->backend->satcurvergb_ucs;
+    err = kernel(call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
+                 DT_HALIDE_MATRIX(d->to_pipe), &sat->buffer, &bri->buffer, piece->plan.display,
+                 d->neutral, call->output);
+  }
+  dt_halide_free(bri);
+  dt_halide_free(sat);
+  dt_halide_free(gamut);
+  if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  return err;
 }
 
-void cleanup_global(dt_iop_module_so_t *self)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  const dt_iop_satcurve_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_satcurvergb);
-  dt_opencl_free_kernel(gd->kernel_satcurve_histogram);
-  dt_opencl_free_kernel(gd->kernel_satcurve_mask);
-  dt_opencl_free_kernel(gd->kernel_satcurve_scalar_mask);
-  dt_opencl_free_kernel(gd->kernel_satcurve_perceptual_guide);
-  dt_opencl_free_kernel(gd->kernel_satcurve_filter_confidence);
-  dt_opencl_free_kernel(gd->kernel_satcurve_mask_from_control);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_satcurve_data_t *const d = piece->data;
+  // two box means for the guided filter and a one-pixel noise estimate
+  *roi_in = d->radius ? dt_iop_window_input(piece, roi_out, 2 * d->radius + 1) : *roi_out;
 }
-#endif
+
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     struct dt_develop_tiling_t *tiling)
+{
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_satcurve_data_t *const d = piece->data;
+  if(d->radius) tiling->factor += 1.5f;
+}
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->record_readout = _sat_readout;
   dt_iop_satcurve_data_t *d = dt_calloc_align_type(dt_iop_satcurve_data_t, 1);
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
@@ -1317,7 +432,10 @@ static dt_gamut_builder_t _gamut_builder(const dt_iop_satcurve_formula_t formula
 static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_satcurve_data_t *const d = piece->data;
-  dt_gamut_resolve(&piece->analysis_hash, piece->plan.profile, _gamut_builder(d->formula), d->gamut_lut);
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
+  dt_gamut_resolve(&piece->analysis_hash, profile, _gamut_builder(d->formula), d->gamut_lut);
+  dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
+  dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }
 
 // Synchronizes a dt_draw_curve_t (identified by its curve/curve_type/
@@ -1374,17 +492,14 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
     sync_channel_curve(&d->channel[ch], &p->channel[ch]);
 
-  d->use_guided_filter = p->use_guided_filter;
-  d->gf_radius = p->gf_radius;
-  d->gf_feathering = p->gf_feathering;
+  d->neutral = channel_is_neutral(&d->channel[0]) && channel_is_neutral(&d->channel[1]);
+  d->radius = p->formula == DT_IOP_SATCURVE_DTUCS && p->use_guided_filter && p->gf_radius >= .5f
+    ? MAX(1, (int)p->gf_radius) : 0;
+  d->feathering = MAX(.01f, p->gf_feathering * .01f);
   d->gf_protect_from = p->gf_protect_from;
   d->gf_protect_to = p->gf_protect_to;
   d->noise_protection = p->noise_protection;
-
-#ifdef HAVE_OPENCL
-  // As the OpenCL code uses atomic_inc() we must not use OpenCL in that case
-  piece->process_cl_ready = piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid);
-#endif
+  piece->region = d->radius ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
 }
 
 void init_presets(dt_iop_module_so_t *self)
@@ -1826,25 +941,33 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *widget, dt_dev_pixelpi
   if(!work_profile)
     return;
 
-  dt_colormatrix_t inputmatrix = {{0.0f}};
-  dt_colormatrix_t inputmatrix_trans;
-  dt_colormatrix_mul(inputmatrix, XYZ_D50_to_D65_CAT16, work_profile->matrix_in);
-  dt_colormatrix_transpose(inputmatrix_trans, inputmatrix);
-
-  const float L_white = Y_to_dt_UCS_L_star(1.f);
-
-  const dt_aligned_pixel_t mean_rgb = {self->picked_color[0], self->picked_color[1], self->picked_color[2], 0.f};
-  const dt_aligned_pixel_t min_rgb = {self->picked_color_min[0], self->picked_color_min[1], self->picked_color_min[2], 0.f};
-  const dt_aligned_pixel_t max_rgb = {self->picked_color_max[0], self->picked_color_max[1], self->picked_color_max[2], 0.f};
-
+  dt_colormatrix_t from_pipe;
+  dt_colormatrix_mul(from_pipe, work_profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   const dt_iop_satcurve_formula_t formula = ((const dt_iop_satcurve_params_t *)self->params)->formula;
   dt_gamut_resolve(&g->gamut_hash, work_profile, _gamut_builder(formula), g->gamut_lut);
-  const float *const gamut_lut = g->gamut_lut;
 
-  g->picked_s = pixel_s_in_norm(formula, mean_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
-  g->picked_s_min = pixel_s_in_norm(formula, min_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
-  g->picked_s_max = pixel_s_in_norm(formula, max_rgb, inputmatrix_trans, gamut_lut, L_white, NULL);
-  g->picker_valid = TRUE;
+  const dt_iop_roi_t roi = { .width = 3, .height = 1, .scale = 1.f };
+  dt_aligned_pixel_t values[3], guide[3];
+  copy_pixel(values[0], self->picked_color);
+  copy_pixel(values[1], self->picked_color_min);
+  copy_pixel(values[2], self->picked_color_max);
+  float coordinates[3];
+  dt_halide_buffer_t src, rgb, mask;
+  dt_halide_bind(&src, &roi, values);
+  dt_halide_bind(&rgb, &roi, guide);
+  dt_halide_bind_channels(&mask, &roi, coordinates, 1);
+  dt_halide_buffer_t *const gamut = dt_halide_table(g->gamut_lut, LUT_ELEM);
+  const int err = dt_halide_backend(NULL)->satcurve_guide(
+    &src.buffer, &gamut->buffer, DT_HALIDE_MATRIX(from_pipe), Y_to_dt_UCS_L_star(1.f),
+    formula == DT_IOP_SATCURVE_DTUCS, &rgb.buffer, &mask.buffer);
+  dt_halide_free(gamut);
+  g->picker_valid = !err;
+  if(!err)
+  {
+    g->picked_s = coordinates[0];
+    g->picked_s_min = coordinates[1];
+    g->picked_s_max = coordinates[2];
+  }
 
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 }
