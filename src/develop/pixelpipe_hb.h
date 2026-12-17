@@ -585,12 +585,6 @@ gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
                                   float *const rgb,
                                   const dt_iop_roi_t *const roi_in,
                                   const gboolean mode);
-#ifdef HAVE_OPENCL
-int dt_dev_write_scharr_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                const cl_mem in,
-                                const dt_iop_roi_t *const roi_in,
-                                const gboolean mode);
-#endif
 
 void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi);
 

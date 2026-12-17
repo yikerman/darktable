@@ -1670,35 +1670,6 @@ static inline float calcBlendFactor(float val, float threshold)
     return dtcl_recip(1.0f + dt_fast_expf(16.0f - threshold * val));
 }
 
-__kernel void calc_Y0_mask(global float *mask,
-                          __read_only image2d_t in,
-                          const int w,
-                          const int height,
-                          const float4 wb)
-{
-  const int col = get_global_id(0);
-  const int row = get_global_id(1);
-  if((col >= w) || (row >= height)) return;
-  const int idx = mad24(row, w, col);
-
-  const float4 pt = wb * fmax(0.0f, Areadpixel(in, col, row));
-  mask[idx] = sqrt_refined(mean3(pt));
-}
-
-__kernel void calc_scharr_mask(global float *in, global float *out, const int w, const int height)
-{
-  const int col = get_global_id(0);
-  const int row = get_global_id(1);
-  if((col >= w) || (row >= height)) return;
-
-  const int oidx = mad24(row, w, col);
-  const int incol = clamp(col, 1, w - 2);
-  const int inrow = clamp(row, 1, height -2);
-  const int idx = mad24(inrow, w, incol);
-  const float gradient_magnitude = scharr_gradient(in, idx, w);
-  out[oidx] = clipf(0.0625f * gradient_magnitude);
-}
-
 __kernel void calc_detail_blend(global float *in, global float *out, const int w, const int height, const float threshold, const int detail)
 {
   const int col = get_global_id(0);

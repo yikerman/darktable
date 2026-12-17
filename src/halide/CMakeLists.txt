@@ -90,6 +90,7 @@ dt_halide_kernels(markesteijn.cc demosaic_markesteijn demosaic_markesteijn3)
 dt_halide_kernels(vng.cc demosaic_vng demosaic_linear)
 dt_halide_kernels(amaze.cc demosaic_amaze)
 dt_halide_kernels(lmmse.cc demosaic_lmmse)
+dt_halide_kernels(ppg.cc demosaic_ppg demosaic_passthrough)
 dt_halide_kernels(nlmeans.cc nlmeans)
 dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet denoiseprofile_variance)
 dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_analyze highlights_analyze_linear

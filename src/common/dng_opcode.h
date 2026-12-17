@@ -19,7 +19,6 @@
 #pragma once
 
 #include <stdint.h>
-#include "common/opencl.h"
 #include "image.h"
 #include "halide/runtime.h"
 
@@ -80,30 +79,6 @@ int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,
                                   const float x0,
                                   const float y0,
                                   const float step);
-
-#ifdef HAVE_OPENCL
-typedef struct dt_dng_gain_map_cl_global_t
-{
-  int kernel_dng_gain_map;
-} dt_dng_gain_map_cl_global_t;
-
-dt_dng_gain_map_cl_global_t *dt_dng_gain_map_init_cl_global(void);
-void dt_dng_gain_map_free_cl_global(dt_dng_gain_map_cl_global_t *g);
-
-/* OpenCL counterpart of dt_dng_gain_map_apply_halide(). Returns a CL error code so the
-   caller can let the pixelpipe fall back to the CPU rather than silently
-   dropping the correction. */
-int dt_dng_gain_map_apply_cl(const int devid,
-                             const dt_dng_gain_map_t *gm,
-                             const dt_image_t *img,
-                             cl_mem dev_in,
-                             cl_mem dev_out,
-                             const int width,
-                             const int height,
-                             const float x0,
-                             const float y0,
-                             const float step);
-#endif
 
 G_END_DECLS
 

@@ -16,7 +16,8 @@ struct Ppg
   Halide::Func green;
   Halide::Expr pixel;
 
-  Ppg(Halide::Var x, Halide::Var y, Halide::Var c, Halide::Func raw, Halide::Func color, Halide::Func edge)
+  Ppg(Halide::Var x, Halide::Var y, Halide::Var c, Halide::Func raw, Halide::Func color,
+      Halide::Func edge, Halide::Func filtered = {})
   {
     using namespace Halide;
     struct Estimate
@@ -36,8 +37,10 @@ struct Ppg
         }
       return select(color(x, y) == channel || count == 0.f, raw(x, y), sum / max(1.f, count));
     };
+    // only the interior green estimate uses the filtered mosaic
+    const Func samples = filtered.defined() ? filtered : raw;
     const auto guess = [&](int dx, int dy) {
-      const auto sample = [&](int i) { return raw(x + i * dx, y + i * dy); };
+      const auto sample = [&](int i) { return samples(x + i * dx, y + i * dy); };
       const Expr a = sample(-1), b = sample(1), p = sample(0);
       const Expr value = .25f * (2.f * (a + p + b) - sample(2) - sample(-2));
       const Expr grad = 3.f * (abs(sample(-2) - p) + abs(sample(2) - p) + abs(a - b))
@@ -45,7 +48,7 @@ struct Ppg
       return Estimate{ clamp(value, min(a, b), max(a, b)), grad };
     };
     const Estimate gx = guess(1, 0), gy = guess(0, 1);
-    green(x, y) = max(0.f, select(edge(x, y) < 3, border(1), is_green, raw(x, y),
+    green(x, y) = max(0.f, select(edge(x, y) < 3, border(1), is_green, samples(x, y),
                                   gx.gradient > gy.gradient, gy.value, gx.value));
     const auto interpolate = [&](int dx, int dy) {
       const Expr a = max(0.f, raw(x - dx, y - dy)), b = max(0.f, raw(x + dx, y + dy));

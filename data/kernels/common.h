@@ -375,62 +375,6 @@ static inline float4 dt_fast_hypot_4(const float4 a, const float4 b)
     m = t2;                         \
   }
 
-/** Double-float ("float2") accumulator, a replacement for fp64 sums.
-    acc.x holds the leading part, acc.y the low-order remainder, so that
-    the represented value is acc.x + acc.y with |acc.y| <= ulp(acc.x) / 2.
-    This gives roughly 44 significant bits (Knuth's TwoSum, Dekker/Bailey double-float).
-
-    These rely on strict IEEE float add/sub, so they must not be reassociated:
-    never compile with -cl-fast-relaxed-math / -cl-unsafe-math-optimizations.
-    FP_CONTRACT is off above, -cl-mad-enable does not affect plain additions.
-    Initialize with (float2)(0.0f, 0.0f).
-*/
-
-// acc += x
-static inline float2 dt_accu_add(const float2 acc, const float x)
-{
-  // Knuth TwoSum of (acc.x, x): s + e == acc.x + x exactly
-  const float s = acc.x + x;
-  const float bb = s - acc.x;
-  const float e = (acc.x - (s - bb)) + (x - bb);
-  // fold the error and the old low part in, then renormalize (Fast2Sum)
-  const float lo = acc.y + e;
-  const float hi = s + lo;
-  return (float2)(hi, lo - (hi - s));
-}
-
-// the accumulated value rounded to float
-static inline float dt_accu_get(const float2 acc)
-{
-  return acc.x + acc.y;
-}
-
-// the accumulated value divided by d, rounded to float
-static inline float dt_accu_get_div(const float2 acc, const float d)
-{
-  // quotient of the leading part, plus the correction from its exact
-  // remainder (fma is exact here) and from the low part
-  const float q = precise_div(acc.x, d);
-  const float r = fma(-q, d, acc.x);
-  return q + precise_div(r + acc.y, d);
-}
-
-static inline float scharr_gradient(global float *in, const int k, const int w)
-{
-  /** Use these as the compiler folding works depending on the provided division
-      precision and that is only 2.5 ulp according to OpenCL precision specs and
-      might be even worse with fast relaxed math.
-      c47 = 47.0f / 255.0f, c162 = 162.0f / 255.0f
-  */
-  const float c47  = 0x1.79797ap-3f;
-  const float c162 = 0x1.454546p-1f;
-  const float gx = c47 * (in[k-w-1] - in[k-w+1] + in[k+w-1] - in[k+w+1])
-                + c162 * (in[k-1]   - in[k+1]);
-  const float gy = c47 * (in[k-w-1] - in[k+w-1] + in[k-w+1] - in[k+w+1])
-                + c162 * (in[k-w]   - in[k+w]);
-  return sqrt_refined(gx * gx + gy * gy);
-}
-
 static inline float dt_mix(const float x,
                            const float y,
                            const float a)
