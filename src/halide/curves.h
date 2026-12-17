@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include <Halide.h>
+#include "color.h"
 
 namespace dt
 {
@@ -25,6 +25,39 @@ Halide::Expr curve(const Table &table, const Coefficients &coeff, Halide::Expr v
   using namespace Halide;
   const Expr index = cast<int>(clamp(value * 65536.f, 0.f, 65535.f));
   return select(value < end, table(index), eval_exp(coeff, value));
+}
+
+// preserve the 16-bit steps of the levels curve below white
+inline Halide::Expr levels(Halide::Expr x, Halide::Expr black, Halide::Expr range, Halide::Expr gamma)
+{
+  using namespace Halide;
+  const Expr value = max((x - black) / range, 0.f);
+  const Expr sample = select(value < 1.f, floor(value * 65536.f) / 65536.f, value);
+  return pow(sample, gamma);
+}
+
+// profile curves interpolate adjacent samples. A negative first sample marks an identity channel
+template<typename Table, typename Coefficients>
+Halide::Expr trc(const Table &lut, const Coefficients &coeff, Halide::Expr value)
+{
+  using namespace Halide;
+  const Expr last = lut.dim(0).extent() - 1;
+  const Expr position = clamp(value, 0.f, 1.f) * last;
+  const Expr index = clamp(cast<int>(position), 0, last - 1);
+  const Expr sample = lerp(lut(index), lut(index + 1), position - index);
+  return select(lut(0) < 0.f, value, value < 1.f, sample, eval_exp(coeff, value));
+}
+
+template<typename Tables, typename Coefficients>
+RGB apply_trc(const RGB &rgb, const Tables &luts, const Coefficients &coeff)
+{
+  RGB result;
+  for(int c = 0; c < 3; c++)
+  {
+    const std::array<Halide::Expr, 3> fit = { coeff[3*c], coeff[3*c+1], coeff[3*c+2] };
+    result[c] = trc(luts[c], fit, rgb[c]);
+  }
+  return result;
 }
 }
 // clang-format off

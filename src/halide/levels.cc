@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "curves.h"
 #include "pointwise.h"
 
 namespace
@@ -22,10 +23,7 @@ public:
   {
     Var x, y, c;
     const Expr lightness = input(x, y, 0);
-    const Expr value = max((lightness / 100.f - black) / range, 0.f);
-    // preserve the 16-bit steps of the levels curve below white
-    const Expr sample = select(value < 1.f, floor(value * 65536.f) / 65536.f, value);
-    const Expr mapped = 100.f * pow(sample, gamma);
+    const Expr mapped = 100.f * dt::levels(lightness / 100.f, black, range, gamma);
     const Expr scale = mapped / max(lightness, .01f);
     output(x, y, c) = mux(c, { mapped, input(x, y, 1) * scale, input(x, y, 2) * scale,
                                input(x, y, 3) });

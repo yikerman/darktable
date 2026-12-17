@@ -28,6 +28,7 @@
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/trc.h"
 #include "libs/colorpicker.h"
 
 #define DT_GUI_CURVE_EDITOR_INSET DT_PIXEL_APPLY_DPI(5)
@@ -82,15 +83,9 @@ typedef struct dt_iop_rgblevels_gui_data_t
 
 typedef struct dt_iop_rgblevels_data_t
 {
-  dt_iop_rgblevels_params_t params;
-  float inv_gamma[DT_IOP_RGBLEVELS_MAX_CHANNELS];
-  float lut[DT_IOP_RGBLEVELS_MAX_CHANNELS][0x10000];
+  dt_iop_rgb_norms_t norm;
+  float black[3], range[3], gamma[3];
 } dt_iop_rgblevels_data_t;
-
-typedef struct dt_iop_rgblevels_global_data_t
-{
-  int kernel_levels;
-} dt_iop_rgblevels_global_data_t;
 
 const char *name()
 {
@@ -140,43 +135,6 @@ static void _turn_selregion_picker_off(dt_iop_module_t *self)
 {
   _turn_select_region_off(self);
   dt_iop_color_picker_reset(self, TRUE);
-}
-
-static void _compute_lut(dt_dev_pixelpipe_iop_t *piece)
-{
-  dt_iop_rgblevels_data_t *d = piece->data;
-
-  // Building the lut for values in the [0,1] range
-  if(d->params.autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS)
-  {
-    const int c = 0;
-    const float delta = (d->params.levels[c][2] - d->params.levels[c][0]) / 2.0f;
-    const float mid = d->params.levels[c][0] + delta;
-    const float tmp = (d->params.levels[c][1] - mid) / delta;
-    d->inv_gamma[0] = d->inv_gamma[1] = d->inv_gamma[2] = pow(10, tmp);
-
-    for(unsigned int i = 0; i < 0x10000; i++)
-    {
-      float percentage = (float)i / (float)0x10000ul;
-      d->lut[0][i] = d->lut[1][i] = d->lut[2][i] = pow(percentage, d->inv_gamma[c]);
-    }
-  }
-  else
-  {
-    for(int c = 0; c < 3; c++)
-    {
-      const float delta = (d->params.levels[c][2] - d->params.levels[c][0]) / 2.0f;
-      const float mid = d->params.levels[c][0] + delta;
-      const float tmp = (d->params.levels[c][1] - mid) / delta;
-      d->inv_gamma[c] = pow(10, tmp);
-
-      for(unsigned int i = 0; i < 0x10000; i++)
-      {
-        float percentage = (float)i / (float)0x10000ul;
-        d->lut[c][i] = pow(percentage, d->inv_gamma[c]);
-      }
-    }
-  }
 }
 
 static void _rgblevels_show_hide_controls(dt_iop_rgblevels_params_t *p, dt_iop_rgblevels_gui_data_t *g)
@@ -764,25 +722,21 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_rgblevels_data_t *d = piece->data;
-  dt_iop_rgblevels_params_t *p = (dt_iop_rgblevels_params_t *)p1;
+  dt_iop_rgblevels_data_t *const d = piece->data;
+  const dt_iop_rgblevels_params_t *const p = (const dt_iop_rgblevels_params_t *)p1;
 
+  piece->region = DT_DEV_REGION_POINTWISE;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
-
-  memcpy(&(d->params), p, sizeof(dt_iop_rgblevels_params_t));
-
-  for(int i = 0; i < DT_IOP_RGBLEVELS_MAX_CHANNELS; i++)
+  const gboolean linked = p->autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS;
+  d->norm = linked ? p->preserve_colors : DT_RGB_NORM_NONE;
+  for(int c = 0; c < 3; c++)
   {
-    for(int c = 0; c < 3; c++)
-    {
-      if(d->params.autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS)
-        d->params.levels[i][c] = p->levels[0][c];
-      else
-        d->params.levels[i][c] = p->levels[i][c];
-    }
+    const float *const levels = p->levels[linked ? 0 : c];
+    d->black[c] = levels[0];
+    d->range[c] = levels[2] - levels[0];
+    const float center = (levels[1] - levels[0]) / d->range[c];
+    d->gamma[c] = powf(10.f, 2.f * center - 1.f);
   }
-
-  _compute_lut(piece);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
@@ -841,22 +795,6 @@ void init(dt_iop_module_t *self)
     d->levels[c][1] = RGBLEVELS_MID;
     d->levels[c][2] = RGBLEVELS_MAX;
   }
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 29; // rgblevels.cl, from programs.conf
-  dt_iop_rgblevels_global_data_t *gd = malloc(sizeof(dt_iop_rgblevels_global_data_t));
-  self->data = gd;
-  gd->kernel_levels = dt_opencl_create_kernel(program, "rgblevels");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rgblevels_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_levels);
-  free(self->data);
-  self->data = NULL;
 }
 
 void change_image(dt_iop_module_t *self)
@@ -1054,207 +992,28 @@ static void _auto_levels(const dt_dev_pixelpipe_iop_t *piece, const float *pixel
   p->levels[channel][2] = white;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
+  const dt_iop_rgblevels_data_t *const d = piece->data;
+  if(d->norm == DT_RGB_NORM_NONE)
+    return call->backend->rgblevels(call->input, DT_HALIDE_RGB(d->black), DT_HALIDE_RGB(d->range),
+                                     DT_HALIDE_RGB(d->gamma), call->output);
 
-  const dt_iop_rgblevels_data_t *const d = (dt_iop_rgblevels_data_t *)piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  const dt_aligned_pixel_t mult =
-    { 1.f / (d->params.levels[0][2] - d->params.levels[0][0]),
-      1.f / (d->params.levels[1][2] - d->params.levels[1][0]),
-      1.f / (d->params.levels[2][2] - d->params.levels[2][0]) };
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float *const restrict in = (const float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-  if(d->params.autoscale == DT_IOP_RGBLEVELS_INDEPENDENT_CHANNELS
-     || d->params.preserve_colors == DT_RGB_NORM_NONE)
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const float *const weights = dt_halide_luma_weights(profile);
+  if(d->norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const dt_aligned_pixel_t min_levels
-      = { d->params.levels[0][0], d->params.levels[1][0], d->params.levels[2][0], 0.0f };
-    const dt_aligned_pixel_t max_levels
-      = { d->params.levels[0][2], d->params.levels[1][2], d->params.levels[2][2], 1.0f };
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4U*npixels; k += 4)
-    {
-      for(int c = 0; c < 3; c++)
-      {
-        const float L_in = in[k+c];
-
-        if(L_in <= min_levels[c])
-        {
-          // Anything below the lower threshold just clips to zero
-          out[k+c] = 0.0f;
-        }
-        else if(L_in >= max_levels[c])
-        {
-          // above the upper limit we extrapolate using the gamma value
-          const float percentage = (L_in - min_levels[c]) * mult[c];
-          out[k+c] = powf(percentage, d->inv_gamma[c]);
-        }
-        else
-        {
-          // Within the expected input range we can use the lookup table
-          const float percentage = (L_in - min_levels[c]) * mult[c];
-          out[k+c] = d->lut[c][CLAMP((int)(percentage * 0x10000ul), 0, 0xffff)];
-        }
-      }
-    }
+    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
+                                              profile->lut_in[2], profile->lutsize);
+    const int err = call->backend->rgblevels_trc(
+      call->input, d->black[0], d->range[0], d->gamma[0], DT_HALIDE_RGB(weights),
+      DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
+    dt_halide_trc_free(trc);
+    return err;
   }
-  else
-  {
-    const int ch_levels = 0;
-    const float mult_ch = mult[ch_levels];
-    const float *const restrict levels = d->params.levels[ch_levels];
-    const float min_level = levels[0];
-    const float max_level = levels[2];
-    static const dt_aligned_pixel_t zero = { 0.0f, 0.0f, 0.0f, 0.0f };
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4U*npixels; k += 4)
-    {
-      const float lum = dt_rgb_norm(in+k, d->params.preserve_colors, work_profile);
-      if(lum > min_level)
-      {
-        float curve_lum;
-        const float percentage = (lum - min_level) * mult_ch;
-        if(lum >= max_level)
-        {
-          curve_lum = powf(percentage, d->inv_gamma[ch_levels]);
-        }
-        else
-        {
-          // Within the expected input range we can use the lookup table
-          curve_lum = d->lut[ch_levels][CLAMP((int)(percentage * 0x10000ul), 0, 0xffff)];
-        }
-
-        const float ratio = curve_lum / lum;
-        dt_aligned_pixel_t res;
-
-        for_each_channel(c,aligned(in,out:16))
-        {
-          res[c] = (ratio * in[k+c]);
-        }
-        copy_pixel_nontemporal(out + k, res);
-      }
-      else
-      {
-        copy_pixel_nontemporal(out + k, zero);
-      }
-    }
-    dt_omploop_sfence(); // ensure nontemporal writes are flushed before continuing
-  }
+  return call->backend->rgblevels_norm(call->input, d->black[0], d->range[0], d->gamma[0],
+                                       d->norm, DT_HALIDE_RGB(weights), call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  dt_iop_rgblevels_data_t *const d = piece->data;
-  const dt_iop_rgblevels_global_data_t *const gd = self->global_data;
-
-  cl_int err = CL_SUCCESS;
-
-  cl_mem dev_lutr = NULL;
-  cl_mem dev_lutg = NULL;
-  cl_mem dev_lutb = NULL;
-
-  cl_mem dev_levels = NULL;
-  cl_mem dev_inv_gamma = NULL;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
-  cl_float *profile_lut_cl = NULL;
-
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const int autoscale = d->params.autoscale;
-  const int preserve_colors = d->params.preserve_colors;
-
-  dev_lutr = dt_opencl_copy_host_to_image(devid, d->lut[0], 256, 256, sizeof(float));
-  if(dev_lutr == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-  dev_lutg = dt_opencl_copy_host_to_image(devid, d->lut[1], 256, 256, sizeof(float));
-  if(dev_lutg == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-  dev_lutb = dt_opencl_copy_host_to_image(devid, d->lut[2], 256, 256, sizeof(float));
-  if(dev_lutb == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  dev_levels = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(float) * 3 * 3, (float *)d->params.levels);
-  if(dev_levels == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  dev_inv_gamma = dt_opencl_copy_host_to_device_constant
-    (devid, sizeof(float) * 3, (float *)d->inv_gamma);
-  if(dev_inv_gamma == NULL)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid,
-                                            &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args
-    (devid, gd->kernel_levels, width, height,
-     CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-     CLARG(autoscale), CLARG(preserve_colors),
-     CLARG(dev_lutr), CLARG(dev_lutg), CLARG(dev_lutb),
-     CLARG(dev_levels), CLARG(dev_inv_gamma), CLARG(dev_profile_info),
-     CLARG(dev_profile_lut), CLARG(use_work_profile));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_lutr);
-  dt_opencl_release_mem_object(dev_lutg);
-  dt_opencl_release_mem_object(dev_lutb);
-  dt_opencl_release_mem_object(dev_levels);
-  dt_opencl_release_mem_object(dev_inv_gamma);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl,
-                                     &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-
-  return err;
-}
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
