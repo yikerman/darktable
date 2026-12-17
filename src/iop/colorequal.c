@@ -591,6 +591,12 @@ void commit_params(dt_iop_module_t *self,
   // default inflection point at a sat of 6%; allow selection up to ~60%
   d->threshold = -0.015f + 0.3f * sqrf(5.0f * p->threshold);
   _init_satweights(d->satweights, p->contrast);
+  piece->guide = dt_hash(DT_INITHASH, &d->white, sizeof(d->white));
+  if(d->use_filter)
+  {
+    const float filter[] = { d->chroma_size, d->threshold, p->contrast };
+    piece->guide = dt_hash(piece->guide, filter, sizeof(filter));
+  }
   float DT_ALIGNED_ARRAY sat_values[NODES];
   float DT_ALIGNED_ARRAY hue_values[NODES];
   float DT_ALIGNED_ARRAY bright_values[NODES];

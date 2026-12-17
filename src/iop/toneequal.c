@@ -1121,6 +1121,15 @@ void commit_params(dt_iop_module_t *self,
   float samples[CHANNELS] DT_ALIGNED_ARRAY;
   _solve_curve(p, matrix, samples, d->factors, TRUE);
 
+  const float guide[] = { d->method, d->exposure_boost, d->iterations };
+  piece->guide = dt_hash(DT_INITHASH, guide, sizeof(guide));
+  if(d->iterations)
+  {
+    const float filter[] = { d->guided, d->average, d->blending, d->feathering, d->quantization,
+                             d->average ? 1.f : d->contrast_boost };
+    piece->guide = dt_hash(piece->guide, filter, sizeof(filter));
+  }
+
   // the reduced grid and the recursive Gaussian use the full image boundaries
   piece->region = d->iterations ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
 }

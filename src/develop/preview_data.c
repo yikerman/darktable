@@ -141,7 +141,7 @@ void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *d
   g_clear_pointer(&piece->readout, dt_dev_readout_free);
   piece->readout = g_new0(dt_dev_readout_t, 1);
   piece->readout->module = piece->module;
-  piece->readout->hash = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE);
+  piece->readout->hash = dt_dev_readout_key(piece);
   piece->readout->value = g_bytes_new(data, size);
 }
 
@@ -152,7 +152,7 @@ void dt_preview_data_record(dt_dev_pixelpipe_iop_t *piece, float *pixels,
   piece->readout = g_new(dt_dev_readout_t, 1);
   *piece->readout = (dt_dev_readout_t){
     .module = piece->module,
-    .hash = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE),
+    .hash = dt_dev_readout_key(piece),
     .iop_order = piece->iop_order, .roi = piece->processed_roi_in,
     .width = width, .height = height, .components = components,
     .value = g_bytes_new_with_free_func(pixels, width * height * components * sizeof(float),

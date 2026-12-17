@@ -154,6 +154,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
   dt_dev_readout_source_t readout_source;
   int readout_channels; // nonzero when the operation itself supplies a preview plane
+  dt_hash_t guide; // settings of a readout derived from the operation input alone
   // optional derived readout of the input alone or the unblended input and output pair
   int (*record_readout)(struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   struct dt_dev_readout_t *readout;

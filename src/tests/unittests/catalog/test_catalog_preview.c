@@ -434,6 +434,40 @@ static void _preview_plane(void **state)
   dt_preview_data_free(&pd);
 }
 
+static void _guide_identity(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_data_alloc(&pd, exposure);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->record_readout = _record_plane;
+  piece->guide = 1;
+  _attempt(pipe, .125f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  GBytes *const first = g_bytes_ref(pd.value);
+
+  // the rendered pixels change while the guide's inputs are identical
+  float *const ev = exposure->get_p(exposure->params, "exposure");
+  *ev = 1.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+  assert_ptr_equal(pd.value, first);
+
+  piece->guide++;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_ptr_not_equal(pd.value, first);
+  g_bytes_unref(first);
+  dt_preview_data_free(&pd);
+  piece->guide = 0;
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  piece->record_readout = NULL;
+  *ev = 0.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+}
+
 static void _input_geometry(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -999,6 +1033,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
+    cmocka_unit_test(_guide_identity),
     cmocka_unit_test(_input_geometry),
     cmocka_unit_test(_panel_demand),
     cmocka_unit_test(_adjustment),

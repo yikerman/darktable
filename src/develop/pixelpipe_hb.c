@@ -1760,6 +1760,15 @@ static dt_hash_t _image_key(const dt_dev_pixelpipe_iop_t *piece)
   return dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE);
 }
 
+dt_hash_t dt_dev_readout_key(const dt_dev_pixelpipe_iop_t *piece)
+{
+  if(!piece->guide)
+    return _region_hash(piece->pipe, piece->plan.operation, &piece->processed_roi_out);
+  dt_hash_t key = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_in, FALSE);
+  key = dt_hash(key, &piece->plan.input_cst, sizeof(piece->plan.input_cst));
+  return dt_hash(key, &piece->guide, sizeof(piece->guide));
+}
+
 typedef enum dt_pipe_stage_t
 {
   DT_PIPE_INPUT,
@@ -1807,7 +1816,7 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
       dt_masks_prepare_drawn(p);
     else
       _discard_drawn(p);
-    if(p->readout && (!p->plan.readout || pipe->nocache || p->readout->hash != key))
+    if(p->readout && (!p->plan.readout || pipe->nocache || p->readout->hash != dt_dev_readout_key(p)))
       g_clear_pointer(&p->readout, dt_dev_readout_free);
 
     if(!p->plan.active || range.stage == DT_PIPE_RESULT) continue;

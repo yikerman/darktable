@@ -442,6 +442,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   piece->resolve = _resolve_gamut;
   d->formula = p->formula;
+  piece->guide = dt_hash(DT_INITHASH, &d->formula, sizeof(d->formula));
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
     sync_channel_curve(&d->channel[ch], &p->channel[ch]);

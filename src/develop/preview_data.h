@@ -80,6 +80,7 @@ gboolean dt_preview_data_get(const dt_preview_data_t *pd, size_t x, size_t y, si
 // transfers an aligned buffer to the current preview attempt
 void dt_preview_data_record(dt_dev_pixelpipe_iop_t *piece, float *pixels,
                             size_t width, size_t height, size_t components);
+dt_hash_t dt_dev_readout_key(const dt_dev_pixelpipe_iop_t *piece);
 void dt_dev_readout_free(gpointer data);
 void dt_preview_data_apply(dt_preview_data_t *pd, const dt_dev_readout_t *plane);
 
