@@ -11,7 +11,7 @@ ENV CXX="clang++-15"
 # Install compiler packages
 RUN sudo apt-get update && \
     sudo eatmydata apt-get -y install \
-    clang-15 libomp-15-dev llvm-15-dev libc++-15-dev libc++abi1-15 lld-15 clang-tools-15 mlir-15-tools libmlir-15-dev cmake && \
+    clang-15 libomp-15-dev libc++-15-dev libc++abi1-15 lld-15 clang-tools-15 cmake && \
     sudo rm -rf /var/lib/apt/lists/*
 
 # Install Base Dependencies
@@ -24,6 +24,7 @@ RUN sudo apt-get update && \
     git \
     gdb \
     intltool \
+    libarchive-dev \
     libatk1.0-dev \
     libavif-dev \
     libcairo2-dev \
@@ -58,6 +59,7 @@ RUN sudo apt-get update && \
     libsecret-1-dev \
     libsqlite3-dev \
     libtiff5-dev \
+    libvulkan1 \
     libwebp-dev \
     libx11-dev \
     libxml2-dev \

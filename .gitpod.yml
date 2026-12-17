@@ -2,8 +2,9 @@ image:
   file: .gitpod.Dockerfile
 tasks:
 - name: Build darktable application
+  init: cmake -P .ci/build-halide.cmake "$PWD/build-halide"
   command: >
-    ./build.sh --prefix /opt/darktable --build-type Release --install --sudo
+    Halide_ROOT="$PWD/build-halide" ./build.sh --prefix /opt/darktable --build-type Release --install --sudo
 vscode:
   extensions:
     - twxs.cmake

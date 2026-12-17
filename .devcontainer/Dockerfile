@@ -28,13 +28,10 @@ RUN eatmydata apt-get update && eatmydata apt-get --yes install \
     g++-16 \
     clang-22 \
     libomp-22-dev \
-    llvm-22-dev \
     libc++-22-dev \
     libc++abi1 \
     lld-22 \
     clang-tools-22 \
-    mlir-22-tools \
-    libmlir-22-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install base dependencies — exact match with CI

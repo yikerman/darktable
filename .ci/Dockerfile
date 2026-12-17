@@ -65,6 +65,7 @@ RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
     gettext \
     git \
     intltool \
+    libarchive-dev \
     libatk1.0-dev \
     libc++-dev \
     libcairo2-dev \
