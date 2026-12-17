@@ -20,7 +20,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/iop_profile.h"
 #include "common/colorspaces_inline_conversions.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -28,6 +27,7 @@
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/presets.h"
+#include "halide/trc.h"
 #include "libs/colorpicker.h"
 
 DT_MODULE_INTROSPECTION(5, dt_iop_colorzones_params_t)
@@ -123,20 +123,10 @@ typedef struct dt_iop_colorzones_gui_data_t
 
 typedef struct dt_iop_colorzones_data_t
 {
-  dt_draw_curve_t *curve[DT_IOP_COLORZONES_MAX_CHANNELS];
-  int curve_nodes[DT_IOP_COLORZONES_MAX_CHANNELS]; // number of nodes
-  int curve_type[DT_IOP_COLORZONES_MAX_CHANNELS];  // curve style (e.g. CUBIC_SPLINE)
   dt_iop_colorzones_channel_t channel;
-  float lut[3][DT_IOP_COLORZONES_LUT_RES];
-  int mode;
+  dt_iop_colorzones_modes_t mode;
+  float lut[DT_IOP_COLORZONES_MAX_CHANNELS][DT_IOP_COLORZONES_LUT_RES];
 } dt_iop_colorzones_data_t;
-
-typedef struct dt_iop_colorzones_global_data_t
-{
-  int kernel_colorzones;
-  int kernel_colorzones_v3;
-} dt_iop_colorzones_global_data_t;
-
 
 const char *name()
 {
@@ -417,226 +407,36 @@ static void dt_iop_colorzones_get_params(dt_iop_colorzones_params_t *p,
   }
 }
 
-static float lookup(const float *lut, const float i)
-{
-  const int bin0 = MIN(0xffff, MAX(0, (int)(DT_IOP_COLORZONES_LUT_RES * i)));
-  const int bin1 = MIN(0xffff, MAX(0, (int)(DT_IOP_COLORZONES_LUT_RES * i) + 1));
-  const float f = DT_IOP_COLORZONES_LUT_RES * i - bin0;
-  return lut[bin1] * f + lut[bin0] * (1.f - f);
-}
-
 static inline float strength(const float value,
                              const float strength)
 {
   return value + (value - 0.5f) * (strength / 100.0f);
 }
 
-void process_display(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const void *const ivoid,
-                     void *const ovoid,
-                     const dt_iop_roi_t *const roi_in,
-                     const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_colorzones_data_t *d = piece->data;
-
-  const int ch = piece->colors;
-  const float normalize_C = 1.f / (128.0f * M_SQRT2_F);
-  const int display_channel = piece->plan.display - 1;
-
-  dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-  {
-    float *in = (float *)ivoid + ch * k;
-    float *out = (float *)ovoid + ch * k;
-
-    dt_aligned_pixel_t LCh;
-
-    dt_Lab_2_LCH(in, LCh);
-
-    float select = 0.0f;
-    switch(d->channel)
-    {
-      case DT_IOP_COLORZONES_L:
-        select = LCh[0] * 0.01f;
-        break;
-      case DT_IOP_COLORZONES_C:
-        select = LCh[1] * normalize_C;
-        break;
-      case DT_IOP_COLORZONES_h:
-      default:
-        select = LCh[2];
-        break;
-    }
-    select = CLAMP(select, 0.f, 1.f);
-
-    out[3] = fabsf(lookup(d->lut[display_channel], select) - .5f) * 4.f;
-    out[3] = CLAMP(out[3], 0.f, 1.f);
-  }
-
-  piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-  piece->pipe->bypass_blendif = TRUE;
-}
-
-void process_v1(dt_iop_module_t *self,
-                dt_dev_pixelpipe_iop_t *piece,
-                const void *const ivoid,
-                void *const ovoid,
-                const dt_iop_roi_t *const roi_in,
-                const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_colorzones_data_t *d = piece->data;
-
-  const int ch = piece->colors;
-  const float normalize_C = 1.f / (128.0f * M_SQRT2_F);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-  {
-    float *in = (float *)ivoid + ch * k;
-    float *out = (float *)ovoid + ch * k;
-
-    dt_aligned_pixel_t LCh;
-
-    dt_Lab_2_LCH(in, LCh);
-
-    float select = 0.0f;
-    switch(d->channel)
-    {
-      case DT_IOP_COLORZONES_L:
-        select = LCh[0] * 0.01f;
-        break;
-      case DT_IOP_COLORZONES_C:
-        select = LCh[1] * normalize_C;
-        break;
-      case DT_IOP_COLORZONES_h:
-      default:
-        select = LCh[2];
-        break;
-    }
-    select = CLAMP(select, 0.f, 1.f);
-
-    LCh[0] *= powf(2.0f, 4.0f * (lookup(d->lut[0], select) - .5f));
-    LCh[1] *= 2.f * lookup(d->lut[1], select);
-    LCh[2] += lookup(d->lut[2], select) - .5f;
-
-    dt_LCH_2_Lab(LCh, out);
-
-    out[3] = in[3];
-  }
-}
-
-void process_v3(dt_iop_module_t *self,
-                dt_dev_pixelpipe_iop_t *piece,
-                const void *const ivoid,
-                void *const ovoid,
-                const dt_iop_roi_t *const roi_in,
-                const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_colorzones_data_t *d = piece->data;
-  const int ch = piece->colors;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-  {
-    float *in = (float *)ivoid + ch * k;
-    float *out = (float *)ovoid + ch * k;
-    const float a = in[1], b = in[2];
-    const float h = fmodf(atan2f(b, a) + DT_2PI_F, DT_2PI_F) / DT_2PI_F;
-    const float C = dt_fast_hypotf(b, a);
-    float select = 0.0f;
-    float blend = 0.0f;
-    switch(d->channel)
-    {
-      case DT_IOP_COLORZONES_L:
-        select = fminf(1.0f, in[0] / 100.0f);
-        break;
-      case DT_IOP_COLORZONES_C:
-        select = fminf(1.0f, C / 128.0f);
-        break;
-      default:
-      case DT_IOP_COLORZONES_h:
-        select = h;
-        blend = sqrf(1.0f - C / 128.0f);
-        break;
-    }
-    const float Lm = (blend * .5f + (1.0f - blend) * lookup(d->lut[0], select)) - .5f;
-    const float hm = (blend * .5f + (1.0f - blend) * lookup(d->lut[2], select)) - .5f;
-    blend *= blend; // saturation isn't as prone to artifacts:
-    // const float Cm = 2.0 * (blend*.5f + (1.0f-blend)*lookup(d->lut[1], select));
-    const float Cm = 2.0f * lookup(d->lut[1], select);
-    const float L = in[0] * powf(2.0f, 4.0f * Lm);
-    out[0] = L;
-    out[1] = cosf(DT_2PI_F * (h + hm)) * Cm * C;
-    out[2] = sinf(DT_2PI_F * (h + hm)) * Cm * C;
-    out[3] = in[3];
-  }
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorzones_data_t *d = piece->data;
-
+  const dt_iop_colorzones_data_t *const d = piece->data;
   if(piece->plan.display)
-    process_display(self, piece, ivoid, ovoid, roi_in, roi_out);
-  else if(d->mode == DT_IOP_COLORZONES_MODE_SMOOTH)
-    process_v3(self, piece, ivoid, ovoid, roi_in, roi_out);
-  else
-    process_v1(self, piece, ivoid, ovoid, roi_in, roi_out);
-}
+  {
+    const float *const curve = d->lut[piece->plan.display - 1];
+    dt_halide_buffer_t *const table = dt_halide_table(curve, DT_IOP_COLORZONES_LUT_RES);
+    const int err = call->backend->colorzones_display(call->input, &table->buffer, d->channel, call->output);
+    dt_halide_free(table);
+    if(!err)
+    {
+      piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
+      piece->pipe->bypass_blendif = TRUE;
+    }
+    return err;
+  }
 
-#ifdef HAVE_OPENCL
-static void _resolve_display(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
-{
-  // only the CPU implements the selected curve overlay
-  piece->process_cl_ready = piece->module->process_cl && !piece->plan.display;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorzones_data_t *d = piece->data;
-  dt_iop_colorzones_global_data_t *gd = self->global_data;
-  cl_mem dev_L, dev_a, dev_b = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int kernel_colorzones
-      = (d->mode == DT_IOP_COLORZONES_MODE_SMOOTH)
-    ? gd->kernel_colorzones_v3
-    : gd->kernel_colorzones;
-
-  dev_L = dt_opencl_copy_host_to_image(devid, d->lut[0], 256, 256, sizeof(float));
-  dev_a = dt_opencl_copy_host_to_image(devid, d->lut[1], 256, 256, sizeof(float));
-  dev_b = dt_opencl_copy_host_to_image(devid, d->lut[2], 256, 256, sizeof(float));
-
-  if(dev_L == NULL || dev_a == NULL || dev_b == NULL)
-    goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel_colorzones, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(d->channel),
-                                         CLARG(dev_L), CLARG(dev_a), CLARG(dev_b));
-
-error:
-  dt_opencl_release_mem_object(dev_L);
-  dt_opencl_release_mem_object(dev_a);
-  dt_opencl_release_mem_object(dev_b);
+  const dt_halide_trc_t curves = dt_halide_trc(d->lut[0], d->lut[1], d->lut[2], DT_IOP_COLORZONES_LUT_RES);
+  const int err = call->backend->colorzones(call->input, &curves.lut[0]->buffer, &curves.lut[1]->buffer,
+                                          &curves.lut[2]->buffer, d->channel,
+                                          d->mode == DT_IOP_COLORZONES_MODE_SMOOTH, call->output);
+  dt_halide_trc_free(curves);
   return err;
 }
-#endif
 
 void init_presets(dt_iop_module_so_t *self)
 {
@@ -2757,141 +2557,42 @@ void gui_cleanup(dt_iop_module_t *self)
     dt_draw_curve_destroy(g->minmax_curve[ch]);
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_colorzones_global_data_t *gd = malloc(sizeof(dt_iop_colorzones_global_data_t));
-  self->data = gd;
-  gd->kernel_colorzones = dt_opencl_create_kernel(program, "colorzones");
-  gd->kernel_colorzones_v3 = dt_opencl_create_kernel(program, "colorzones_v3");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorzones_global_data_t *gd = self->data;
-
-  dt_opencl_free_kernel(gd->kernel_colorzones);
-  dt_opencl_free_kernel(gd->kernel_colorzones_v3);
-
-  free(self->data);
-  self->data = NULL;
-}
-
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  // pull in new params to pipe
-  dt_iop_colorzones_data_t *d = piece->data;
-  dt_iop_colorzones_params_t *p = (dt_iop_colorzones_params_t *)p1;
-
+  dt_iop_colorzones_data_t *const d = piece->data;
+  const dt_iop_colorzones_params_t *const p = (const dt_iop_colorzones_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   piece->histogram_cst = IOP_CS_LCH;
-
-#if 0 // print new preset
-  printf("p.channel = %d;\n", p->channel);
-  for(int k=0; k<3; k++) for(int i=0; i<DT_IOP_COLORZONES_MAXNODES; i++)
-    {
-      printf("p.curve[%d][%i].x = %f;\n", k, i, p->curve[k][i].x);
-      printf("p.curve[%d][%i].y = %f;\n", k, i, p->curve[k][i].y);
-    }
-#endif
-
-  d->channel = (dt_iop_colorzones_channel_t)p->channel;
+  d->channel = p->channel;
   d->mode = p->mode;
 
-  if(p->splines_version == DT_IOP_COLORZONES_SPLINES_V1)
+  const gboolean legacy = p->splines_version == DT_IOP_COLORZONES_SPLINES_V1;
+  const gboolean periodic = p->channel == DT_IOP_COLORZONES_h;
+  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
   {
-    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
-    {
-      const int nodes = _colorzones_nodes(p, ch);
-      // take care of possible change of curve type or number of nodes
-      // (not yet implemented in UI)
-      if(d->curve_type[ch] != p->curve_type[ch]
-         || d->curve_nodes[ch] != p->curve_num_nodes[ch])
-      {
-        dt_draw_curve_destroy(d->curve[ch]);
-        d->curve[ch] = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
-        d->curve_nodes[ch] = p->curve_num_nodes[ch];
-        d->curve_type[ch] = p->curve_type[ch];
+    const int count = _colorzones_nodes(p, ch);
+    const dt_iop_colorzones_node_t *const nodes = p->curve[ch];
+    dt_draw_curve_t *const curve = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
+    // legacy splines need two explicit anchors outside the domain
+    if(legacy)
+      dt_draw_curve_add_point(curve, nodes[count - 2].x - 1.f,
+                              strength(nodes[periodic ? count - 2 : 0].y, p->strength));
+    for(int i = 0; i < count; i++)
+      dt_draw_curve_add_point(curve, nodes[i].x, strength(nodes[i].y, p->strength));
 
-        if(d->channel == DT_IOP_COLORZONES_h)
-          dt_draw_curve_add_point(d->curve[ch],
-                                  p->curve[ch][nodes - 2].x - 1.f,
-                                  strength(p->curve[ch][nodes - 2].y,
-                                           p->strength));
-        else
-          dt_draw_curve_add_point(d->curve[ch],
-                                  p->curve[ch][nodes - 2].x - 1.f,
-                                  strength(p->curve[ch][0].y, p->strength));
-        for(int k = 0; k < nodes; k++)
-          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][k].x,
-                                  strength(p->curve[ch][k].y, p->strength));
-        if(d->channel == DT_IOP_COLORZONES_h)
-          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.f,
-                                  strength(p->curve[ch][1].y, p->strength));
-        else
-          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][1].x + 1.f,
-                                  strength(p->curve[ch][nodes - 1].y,
-                                           p->strength));
-      }
-      else
-      {
-        if(d->channel == DT_IOP_COLORZONES_h)
-          dt_draw_curve_set_point(d->curve[ch], 0,
-                                  p->curve[ch][nodes - 2].x - 1.f,
-                                  strength(p->curve[ch][nodes - 2].y,
-                                           p->strength));
-        else
-          dt_draw_curve_set_point(d->curve[ch], 0,
-                                  p->curve[ch][nodes - 2].x - 1.f,
-                                  strength(p->curve[ch][0].y, p->strength));
-        for(int k = 0; k < nodes; k++)
-          dt_draw_curve_set_point(d->curve[ch], k + 1, p->curve[ch][k].x,
-                                  strength(p->curve[ch][k].y, p->strength));
-        if(d->channel == DT_IOP_COLORZONES_h)
-          dt_draw_curve_set_point(d->curve[ch], nodes + 1,
-                                  p->curve[ch][1].x + 1.f,
-                                  strength(p->curve[ch][1].y, p->strength));
-        else
-          dt_draw_curve_set_point(d->curve[ch], nodes + 1,
-                                  p->curve[ch][1].x + 1.f,
-                                  strength(p->curve[ch][nodes - 1].y,
-                                           p->strength));
-      }
-      dt_draw_curve_calc_values(d->curve[ch], 0.f, 1.f,
-                                DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch]);
-    }
-  }
-  else
-  {
-    for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
+    if(legacy)
     {
-      const int nodes = _colorzones_nodes(p, ch);
-      if(d->curve_type[ch] != p->curve_type[ch]
-         || d->curve_nodes[ch] != p->curve_num_nodes[ch]
-         || d->curve[ch]->c.m_numAnchors != p->curve_num_nodes[ch])
-      {
-        dt_draw_curve_destroy(d->curve[ch]);
-        d->curve[ch] = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
-        d->curve_nodes[ch] = p->curve_num_nodes[ch];
-        d->curve_type[ch] = p->curve_type[ch];
-
-        for(int k = 0; k < nodes; k++)
-          dt_draw_curve_add_point(d->curve[ch], p->curve[ch][k].x,
-                                  strength(p->curve[ch][k].y, p->strength));
-      }
-      else
-      {
-        for(int k = 0; k < nodes; k++)
-          dt_draw_curve_set_point(d->curve[ch], k, p->curve[ch][k].x,
-                                  strength(p->curve[ch][k].y, p->strength));
-      }
-      dt_draw_curve_calc_values_V2(d->curve[ch], 0.f, 1.f,
-                                   DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch],
-                                   p->channel == DT_IOP_COLORZONES_h);
+      dt_draw_curve_add_point(curve, nodes[1].x + 1.f,
+                              strength(nodes[periodic ? 1 : count - 1].y, p->strength));
+      dt_draw_curve_calc_values(curve, 0.f, 1.f, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch]);
     }
+    else
+      dt_draw_curve_calc_values_V2(curve, 0.f, 1.f, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch], periodic);
+    dt_draw_curve_destroy(curve);
   }
 }
 
@@ -2899,39 +2600,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorzones_data_t *d = malloc(sizeof(dt_iop_colorzones_data_t));
-  const dt_iop_colorzones_params_t *const default_params = self->default_params;
-  piece->data = d;
-#ifdef HAVE_OPENCL
-  piece->resolve = _resolve_display;
-#endif
-
-  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
-  {
-    d->curve[ch] = dt_draw_curve_new(0.f, 1.f, default_params->curve_type[ch]);
-    d->curve_nodes[ch] = default_params->curve_num_nodes[ch];
-    d->curve_type[ch] = default_params->curve_type[ch];
-    for(int k = 0; k < default_params->curve_num_nodes[ch]; k++)
-      dt_draw_curve_add_point(d->curve[ch],
-                              default_params->curve[ch][k].x,
-                              default_params->curve[ch][k].y);
-  }
-  d->channel = (dt_iop_colorzones_channel_t)default_params->channel;
-  d->mode = default_params->mode;
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  // clean up everything again.
-  dt_iop_colorzones_data_t *d = piece->data;
-
-  for(int ch = 0; ch < DT_IOP_COLORZONES_MAX_CHANNELS; ch++)
-    dt_draw_curve_destroy(d->curve[ch]);
-
-  free(piece->data);
-  piece->data = NULL;
+  piece->data = calloc(1, sizeof(dt_iop_colorzones_data_t));
 }
 
 void init(dt_iop_module_t *self)

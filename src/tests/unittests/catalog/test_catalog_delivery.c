@@ -465,6 +465,9 @@ static void _operation_display(void **state)
   // switching tabs while a mask is visible changes the requested curve
   dt_dev_pixelpipe_iop_t *const lab = dt_dev_distort_get_iop_pipe(&dev, pipe, zones);
   lab->enabled = TRUE;
+  *(int *)zones->get_p(zones->default_params, "channel") = 0; // select by lightness
+  *(float *)zones->get_p(zones->default_params, "curve[0][0].x") = input[0] / 100.f;
+  *(float *)zones->get_p(zones->default_params, "curve[0][0].y") = .75f;
   dt_iop_commit_params(zones, zones->default_params, zones->default_blendop_params, pipe, lab);
   // quick access can select an operation's display without blend focus
   dt_lib_module_t panel = { 0 };
@@ -486,15 +489,29 @@ static void _operation_display(void **state)
   assert_int_equal(rgb->plan.display, 0);
   assert_int_equal(rgb->plan.output, plain);
   const dt_hash_t hue = lab->plan.operation;
-  assert_false(lab->process_cl_ready);
+  pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  pipe->bypass_blendif = FALSE;
+  _run_operation(lab, out);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_MASK);
+  assert_true(pipe->bypass_blendif);
+  assert_memory_equal(out, input, 3 * sizeof(float));
+  assert_float_equal(out[3], 0.f, 1e-4f);
+
   pipe->view.operation_display = 1;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_not_equal(lab->plan.operation, hue);
+  _run_operation(lab, out);
+  assert_memory_equal(out, input, 3 * sizeof(float));
+  assert_float_equal(out[3], 1.f, 1e-3f);
+
   pipe->view.operation_display = 0;
+  pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
+  pipe->bypass_blendif = FALSE;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-#ifdef HAVE_OPENCL
-  assert_int_equal(lab->process_cl_ready, zones->process_cl != NULL);
-#endif
+  _run_operation(lab, out);
+  assert_int_equal(pipe->mask_display, DT_DEV_PIXELPIPE_DISPLAY_NONE);
+  assert_false(pipe->bypass_blendif);
+  assert_float_equal(out[3], input[3], 0.f);
   pipe->view = (dt_dev_pixelpipe_view_t){ 0 };
   dt_dev_pixelpipe_cleanup_nodes(pipe);
 }

@@ -36,16 +36,36 @@ inline Halide::Expr levels(Halide::Expr x, Halide::Expr black, Halide::Expr rang
   return pow(sample, gamma);
 }
 
+template<typename Table>
+Halide::Expr sample_lut(const Table &lut, Halide::Expr position)
+{
+  using namespace Halide;
+  const Expr last = lut.dim(0).extent() - 1;
+  position = clamp(position, 0.f, cast<float>(last));
+  const Expr index = clamp(cast<int>(position), 0, last - 1);
+  return lerp(lut(index), lut(index + 1), position - index);
+}
+
+// profile and saturation curves include both endpoints
+template<typename Table>
+Halide::Expr interpolate_lut(const Table &lut, Halide::Expr value)
+{
+  return sample_lut(lut, value * (lut.dim(0).extent() - 1));
+}
+
+// lowlight and color zones extend the last bin to one
+template<typename Table>
+Halide::Expr lookup(const Table &lut, Halide::Expr value)
+{
+  return sample_lut(lut, value * lut.dim(0).extent());
+}
+
 // profile curves interpolate adjacent samples. A negative first sample marks an identity channel
 template<typename Table, typename Coefficients>
 Halide::Expr trc(const Table &lut, const Coefficients &coeff, Halide::Expr value)
 {
-  using namespace Halide;
-  const Expr last = lut.dim(0).extent() - 1;
-  const Expr position = clamp(value, 0.f, 1.f) * last;
-  const Expr index = clamp(cast<int>(position), 0, last - 1);
-  const Expr sample = lerp(lut(index), lut(index + 1), position - index);
-  return select(lut(0) < 0.f, value, value < 1.f, sample, eval_exp(coeff, value));
+  const Halide::Expr sample = interpolate_lut(lut, value);
+  return Halide::select(lut(0) < 0.f, value, value < 1.f, sample, eval_exp(coeff, value));
 }
 
 template<typename Tables, typename Coefficients>

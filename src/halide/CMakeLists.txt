@@ -62,6 +62,7 @@ dt_halide_kernels(geometry.cc reorient)
 dt_halide_kernels(tonecurve.cc tonecurve_channels tonecurve_lab tonecurve_xyz tonecurve_rgb)
 dt_halide_kernels(colorbalancergb.cc colorbalancergb_jz colorbalancergb_ucs)
 dt_halide_kernels(colorharmonizer.cc colorharmonizer colorharmonizer_smooth)
+dt_halide_kernels(colorzones.cc colorzones colorzones_display)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

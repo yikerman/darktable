@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "color.h"
+#include "curves.h"
 #include "pointwise.h"
 
 namespace
@@ -30,9 +30,7 @@ public:
     const Expr ratio = (xyz[1] + xyz[2]) / max(xyz[0], .01f);
     const Expr scotopic = clamp(.5f * xyz[1] * (1.33f * (1.f + ratio) - 1.68f), 0.f, 1.f);
 
-    const Expr position = clamp(lab[0] * (65536.f / 100.f), 0.f, 65535.f);
-    const Expr index = cast<int>(position);
-    const Expr weight = lerp(lut(index), lut(min(index + 1, 65535)), position - index);
+    const Expr weight = dt::lookup(lut, lab[0] / 100.f);
     for(int i = 0; i < 3; i++)
       xyz[i] = weight * xyz[i] + (1.f - weight) * scotopic * white[i];
 
