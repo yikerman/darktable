@@ -59,8 +59,6 @@ static inline gboolean _is_debug_pipe(dt_dev_pixelpipe_t *pipe)
       && (dt_atomic_get_int(&pipe->shutdown) == DT_DEV_PIXELPIPE_PROCESSING);
 }
 
-static void _free_distort_bufs(dt_dev_pixelpipe_t *pipe);
-
 static void _discard_drawn(dt_dev_pixelpipe_iop_t *piece)
 {
   if(!piece->drawn) return;
@@ -319,8 +317,6 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->output_encoding.type = DT_COLORSPACE_NONE;
   pipe->plan_complete = FALSE;
   pipe->runs = 0;
-  memset(pipe->mask_distort_buf, 0, sizeof(pipe->mask_distort_buf));
-  memset(pipe->mask_distort_buf_size, 0, sizeof(pipe->mask_distort_buf_size));
   pipe->mask_cache_size = 0;
   dt_dev_wb_set_neutral(&pipe->wb);
   return dt_dev_pixelpipe_cache_init(pipe, entries, size, fraction);
@@ -451,7 +447,6 @@ void dt_dev_pixelpipe_cleanup(dt_dev_pixelpipe_t *pipe)
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
   // so now it's safe to clean up cache:
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  _free_distort_bufs(pipe);
 
   _release_measurements(pipe->measurements);
   _discard_observations(pipe->observations);
@@ -556,8 +551,8 @@ void dt_dev_pixelpipe_create_nodes(dt_dev_pixelpipe_t *pipe,
     piece->pipe = pipe;
     _piece_input_grid(piece);
     piece->hash = DT_INVALID_HASH;
-    piece->raster_masks = g_hash_table_new_full(g_direct_hash,
-                                                g_direct_equal, NULL, dt_free_align_ptr);
+    piece->raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+                                                (GDestroyNotify)dt_halide_free);
     dt_iop_init_pipe(piece->module, pipe, piece);
     pipe->nodes = g_list_append(pipe->nodes, piece);
   }
@@ -1360,11 +1355,9 @@ static gboolean _request_mask_inputs(const dt_masks_point_group_t *pt,
   return FALSE;
 }
 
-static void _window_mask(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                         const float *in, float *out, const dt_iop_roi_t *roi_in,
-                         const dt_iop_roi_t *roi_out)
+static int _window_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  return call->backend->copy_window(call->input, 0, 0, call->output);
 }
 
 // a distortion can request padding outside the delivered frame
@@ -1388,7 +1381,7 @@ static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last
   {
     dt_iop_roi_t *const in = &p->processed_roi_in;
     p->processed_roi_out = *in = *output;
-    p->plan.distort_mask = p->module->distort_mask;
+    p->plan.distort_mask = p->process_mask;
     p->plan.domain = _cover(&frame, output);
     if(p->region == DT_DEV_REGION_WHOLE)
       frame = *in = p->plan.domain;
@@ -1752,15 +1745,12 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
 {
   const size_t limit = _cache_limit(pipe);
   const gboolean discard = !complete || pipe->mask_display;
-  if(!discard && !pipe->nocache && pipe->mask_cache_size + pipe->mask_distort_buf_size[0]
-                  + pipe->mask_distort_buf_size[1] <= limit)
-    return;
+  if(!discard && !pipe->nocache && pipe->mask_cache_size <= limit) return;
 
   // a two-slot render can still supply an analysis to GTK. Only the
   // suffix computed with a missing input has no valid analysis key
   gboolean missing_input = FALSE;
   if(discard || pipe->nocache) dt_dev_clear_scharr_mask(pipe);
-  _free_distort_bufs(pipe);
   for(GList *n = pipe->nodes; n; n = n->next)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
@@ -2692,30 +2682,6 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
   dt_pthread_mutex_unlock(&pipe->busy_mutex);
 }
 
-// ensure ping-pong buffer [idx] can hold at least 'num_floats' floats.
-// returns pointer or NULL on OOM.
-static float *_ensure_distort_buf(dt_dev_pixelpipe_t *pipe, const int idx, const size_t num_floats)
-{
-  const size_t needed = num_floats * sizeof(float);
-  if(pipe->mask_distort_buf_size[idx] >= needed)
-    return pipe->mask_distort_buf[idx];
-
-  dt_free_align(pipe->mask_distort_buf[idx]);
-  pipe->mask_distort_buf[idx] = dt_alloc_align_float(num_floats);
-  pipe->mask_distort_buf_size[idx] = pipe->mask_distort_buf[idx] ? needed : 0;
-  return pipe->mask_distort_buf[idx];
-}
-
-static void _free_distort_bufs(dt_dev_pixelpipe_t *pipe)
-{
-  for(int i = 0; i < 2; i++)
-  {
-    dt_free_align(pipe->mask_distort_buf[i]);
-    pipe->mask_distort_buf[i] = NULL;
-    pipe->mask_distort_buf_size[i] = 0;
-  }
-}
-
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_iop_t *sink,
                                                        const char *operation,
                                                        const int instance)
@@ -2733,11 +2699,16 @@ gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece)
                                 || (piece->module->flags() & IOP_FLAGS_WRITE_RASTER));
 }
 
-// propagate coverage on the very same grids as the image. Each transform
-// borrows the preceding plane until it has written the next one
-static const float *_transform_mask(dt_dev_pixelpipe_iop_t *first, const dt_dev_pixelpipe_iop_t *last,
-                                    const float *in)
+// a mask follows the image grids. An identity forwards its reference and
+// each actual transform releases the preceding temporary
+static dt_halide_buffer_t *_transform_mask(dt_dev_pixelpipe_iop_t *first,
+                                           dt_dev_pixelpipe_iop_t *last,
+                                           dt_halide_buffer_t *source)
 {
+  const dt_halide_backend_t *const backend = last->blend_images ? last->blend_images->backend
+                                                               : last->pipe->halide;
+  dt_halide_buffer_t *mask = dt_halide_ref(source);
+  if(!dt_halide_on_device(backend) && !dt_halide_host(mask)) goto error;
   for(dt_dev_pixelpipe_iop_t *p = first; p != last->plan.next; p = p->plan.next)
   {
     const dt_iop_roi_t *const roi = &p->processed_roi_out;
@@ -2745,27 +2716,31 @@ static const float *_transform_mask(dt_dev_pixelpipe_iop_t *first, const dt_dev_
     {
       if(!memcmp(&p->processed_roi_in, roi, sizeof(*roi))) continue;
       dt_print_pipe(DT_DEBUG_ALWAYS, "distort mask request", p->pipe, p->module,
-                    &p->processed_roi_in, roi, "missing distort_mask() function");
-      return NULL;
+                    &p->processed_roi_in, roi, "missing mask transform");
+      goto error;
     }
-    const size_t count = (size_t)roi->width * roi->height;
-    float *const out = _ensure_distort_buf(p->pipe, in == p->pipe->mask_distort_buf[0], count);
-    if(!out) return NULL;
-    p->plan.distort_mask(p->module, p, in, out, &p->processed_roi_in, roi);
-    in = out;
+    dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, roi, 1);
+    if(!next) goto error;
+    const dt_halide_call_t call = { backend, &mask->buffer, &next->buffer };
+    const int err = p->plan.distort_mask(p, &call);
+    dt_halide_free(mask);
+    mask = next;
+    if(err) goto error;
   }
-  return in;
+  return mask;
+
+error:
+  last->process_failed = TRUE;
+  dt_halide_free(mask);
+  return NULL;
 }
 
-const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
-                                     dt_dev_pixelpipe_iop_t *target)
+dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
+                                           dt_dev_pixelpipe_iop_t *target)
 {
   if(!source || !dt_dev_pixelpipe_writes_raster(source)) return NULL;
-  const float *const mask = g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id));
-  if(!mask) return NULL;
-  const float *const result = _transform_mask(source->plan.next, target, mask);
-  if(!result) target->process_failed = TRUE;
-  return result;
+  dt_halide_buffer_t *const mask = g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id));
+  return mask ? _transform_mask(source->plan.next, target, mask) : NULL;
 }
 
 float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, const dt_mask_id_t id,
@@ -2774,29 +2749,27 @@ float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, const dt_mask_i
   *free_mask = FALSE;
   dt_dev_pixelpipe_iop_t *last = g_list_last(source->pipe->nodes)->data;
   if(!last->plan.active) last = last->plan.previous;
-  const float *const mask = dt_dev_get_raster_mask(source, id, last);
-  float *const original = g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id));
-  if(mask == original) return original;
+  dt_halide_buffer_t *const mask = dt_dev_get_raster_mask(source, id, last);
   if(!mask) return NULL;
 
-  // OpenEXR retains all channel pointers until the file is written
-  const dt_iop_roi_t *const roi = &last->processed_roi_out;
-  float *const copy = dt_iop_image_alloc(roi->width, roi->height, 1);
-  if(copy)
+  // the encoder borrows a producer's plane but owns a transformed channel
+  float *const pixels = dt_halide_host(mask);
+  if(pixels && mask != g_hash_table_lookup(source->raster_masks, GINT_TO_POINTER(id)))
   {
-    dt_iop_image_copy(copy, mask, (size_t)roi->width * roi->height);
+    mask->storage = NULL;
     *free_mask = TRUE;
   }
-  return copy;
+  dt_halide_free(mask);
+  return pixels;
 }
 
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe)
 {
-  if(pipe->scharr.data) dt_free_align(pipe->scharr.data);
-  memset(&pipe->scharr, 0, sizeof(dt_dev_detail_mask_t));
+  dt_halide_free(pipe->scharr.data);
+  pipe->scharr = (dt_dev_detail_mask_t){ 0 };
 }
 
-const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src)
+dt_halide_buffer_t *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *src)
 {
   dt_dev_pixelpipe_iop_t *const producer = piece->pipe->detail_source;
   if(!producer || piece->iop_order < producer->iop_order) return NULL;

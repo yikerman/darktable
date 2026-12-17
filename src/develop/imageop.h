@@ -121,6 +121,7 @@ enum
 };
 
 struct dt_halide_call_t;
+struct dt_halide_buffer_t;
 
 /** part of the module which only contains the cached dlopen stuff. */
 typedef struct dt_iop_module_so_t
@@ -480,12 +481,9 @@ void dt_iop_update_multi_name(dt_iop_module_t *module,
 gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece,
                                           const dt_mask_id_t id);
 
-/** transfer ownership of the blend mask to the current render */
-void dt_iop_piece_set_raster(const struct dt_dev_pixelpipe_iop_t *piece,
-                             float *mask,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out);
-void dt_iop_piece_clear_raster(const struct dt_dev_pixelpipe_iop_t *piece, float *mask);
+/** retain a requested plane or clear the previous value */
+void dt_iop_piece_set_raster(const struct dt_dev_pixelpipe_iop_t *piece, dt_mask_id_t id,
+                             struct dt_halide_buffer_t *mask);
 
 /** returns the previous visible module on the module list */
 dt_iop_module_t *dt_iop_gui_get_previous_visible_module(const dt_iop_module_t *module);

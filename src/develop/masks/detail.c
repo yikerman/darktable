@@ -42,9 +42,8 @@
   The pipe retains the Scharr response on that grid so each refinement
   can apply its own threshold and blur at a constant scale.
 
-  dt_dev_distort_detail_mask() then applies exactly the transforms from
-  that grid through the consuming operation. The result is borrowed
-  until the next mask lookup.
+  dt_dev_distort_detail_mask() applies the transforms from that grid
+  through the consuming operation on the processing target.
 
   Some additional comments:
 
@@ -86,41 +85,20 @@ int dt_dev_write_scharr_mask_halide(const dt_dev_pixelpipe_iop_t *piece, const d
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
   dt_dev_clear_scharr_mask(pipe);
   dt_dev_detail_mask_t *const mask = &pipe->scharr;
-  float *const samples = dt_iop_image_alloc(roi->width, roi->height, 1);
-  if(!samples) return halide_error_code_out_of_memory;
-  // the retained gradient is shared by later mask distortions
-  dt_halide_buffer_t output;
-  dt_halide_bind_channels(&output, roi, samples, 1);
-  const dt_halide_call_t gradient = { call->backend, call->input, &output.buffer };
-  int err = dt_masks_calc_scharr_mask(&piece->plan.format, &gradient, rawmode);
-  if(!err) err = halide_copy_to_host(NULL, &output.buffer);
-  halide_device_free(NULL, &output.buffer);
+  dt_halide_buffer_t *const output = dt_halide_alloc_channels(call->backend, roi, 1);
+  if(!output) return halide_error_code_out_of_memory;
+  const dt_halide_call_t gradient = { call->backend, call->input, &output->buffer };
+  const int err = dt_masks_calc_scharr_mask(&piece->plan.format, &gradient, rawmode);
   if(err)
   {
-    dt_free_align(samples);
+    dt_halide_free(output);
     return err;
   }
-  mask->data = samples;
+  mask->data = output;
   mask->size = sizeof(float) * roi->width * roi->height;
   mask->roi = *roi;
   mask->hash = dt_dev_pixelpipe_piece_hash(piece, roi, TRUE);
   return 0;
-}
-
-float *dt_masks_calc_detail_mask(float *gradient, const dt_iop_roi_t *roi,
-                                 const float threshold, const gboolean detail)
-{
-  float *const mask = dt_iop_image_alloc(roi->width, roi->height, 1);
-  if(!mask) return NULL;
-  dt_halide_buffer_t input, output;
-  dt_halide_bind_channels(&input, roi, gradient, 1);
-  dt_halide_bind_channels(&output, roi, mask, 1);
-  if(dt_halide_backend(NULL)->detail_mask(&input.buffer, threshold, detail, &output.buffer))
-  {
-    dt_free_align(mask);
-    return NULL;
-  }
-  return mask;
 }
 
 // clang-format off

@@ -71,10 +71,6 @@ int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_ha
 int dt_interpolation_resample_source(const dt_interpolation_t *itor, const dt_halide_call_t *call,
                                      float scale, gboolean gamma);
 
-void dt_interpolation_resample_roi_mask(const dt_interpolation_t *itor,
-                                      float *out, const dt_iop_roi_t *const roi_out,
-                                      const float *const in, const dt_iop_roi_t *const roi_in);
-
 G_END_DECLS
 
 // clang-format off

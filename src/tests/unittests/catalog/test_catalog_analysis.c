@@ -937,7 +937,10 @@ static void _linear_highlights(void **state)
   _render(pipe, 0, 0, W, H);
   const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   assert_int_equal(piece->readout_source, DT_DEV_READOUT_NONE);
-  const float *const mask = g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  dt_halide_buffer_t *const plane = g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  assert_non_null(plane);
+  if(dt_halide_on_device(pipe->halide)) assert_null(plane->buffer.host);
+  const float *const mask = dt_halide_host(plane);
   assert_non_null(mask);
   assert_float_equal(mask[12 * W + 12], .057802f, 1e-5f);
 

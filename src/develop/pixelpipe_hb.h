@@ -103,8 +103,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   dt_hash_t drawn_key;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
-  void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
-                       const float *, float *, const dt_iop_roi_t *, const dt_iop_roi_t *);
+  int (*distort_mask)(const struct dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
   dt_iop_colorspace_type_t input_cst, blend_cst;
   dt_iop_buffer_dsc_t format; // result before blending
   size_t bpp;
@@ -152,6 +151,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
   int (*process_halide)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
+  int (*process_mask)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   const void *resolved;
   size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
@@ -168,7 +168,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_iop_buffer_dsc_t dsc_in;
   uint8_t xtrans[6][6];
   uint32_t filters;
-  GHashTable *raster_masks; // output id -> float plane for one producer region
+  GHashTable *raster_masks; // output id -> Halide plane for one producer region
   dt_hash_t raster_hash;
   size_t raster_bytes;
   dt_halide_buffer_t *drawn;
@@ -236,7 +236,7 @@ typedef struct dt_dev_detail_mask_t
 {
   dt_iop_roi_t roi;
   dt_hash_t hash;
-  float *data;
+  dt_halide_buffer_t *data;
   size_t size;
 } dt_dev_detail_mask_t;
 
@@ -362,10 +362,7 @@ typedef struct dt_dev_pixelpipe_t
   // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
   gboolean store_all_raster_masks;
 
-  // reusable ping-pong buffers for mask distortion walks
-  float *mask_distort_buf[2];
-  size_t mask_distort_buf_size[2];
-  // bytes held by raster producers
+  // bytes held by raster producers and independent drawn groups
   size_t mask_cache_size;
   gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
@@ -583,9 +580,9 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
-// borrowed until the next mask lookup on this pipe
-const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
-                                     dt_dev_pixelpipe_iop_t *target);
+// the caller owns one reference on the consumer's grid
+dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                           dt_dev_pixelpipe_iop_t *target);
 // export layers can outlive subsequent lookups
 float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                  gboolean *free_mask);
@@ -605,8 +602,7 @@ void dt_print_pipe_ext(const char *title,
                        const char *msg, ...)
   __attribute__((format(printf, 6, 7)));
 
-// borrowed until the next mask lookup, like a raster plane
-const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);
+dt_halide_buffer_t *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *src);
 
 dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,

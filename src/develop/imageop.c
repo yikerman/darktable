@@ -218,7 +218,8 @@ void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *inpu
   dt_halide_buffer_t src, dst;
   dt_halide_bind_channels(&src, in, (void *)input, 1);
   dt_halide_bind_channels(&dst, out, output, 1);
-  _process_halide_host(piece, &src, &dst);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = piece->process_mask(piece, &call) != 0;
 }
 
 static void default_process(dt_iop_module_t *self,
@@ -496,6 +497,7 @@ void dt_iop_init_pipe(dt_iop_module_t *module,
                       dt_dev_pixelpipe_iop_t *piece)
 {
   piece->process_halide = module->process_halide;
+  piece->process_mask = module->distort_mask ? module->process_halide : NULL;
   module->init_pipe(module, pipe, piece);
   piece->blendop_data = calloc(1, sizeof(dt_develop_blend_params_t));
 }
@@ -4080,20 +4082,18 @@ gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const
                                 || g_slist_find(piece->plan.raster_ids, GINT_TO_POINTER(id)));
 }
 
-void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece,
-                             float *mask,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
+void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id,
+                             dt_halide_buffer_t *mask)
 {
-  g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID), mask);
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask",
-                piece->pipe, piece->module, roi_in, roi_out);
-}
-
-void dt_iop_piece_clear_raster(const dt_dev_pixelpipe_iop_t *piece, float *mask)
-{
-  g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
-  dt_free_align(mask);
+  if(mask && dt_iop_is_raster_mask_stored(piece, id))
+  {
+    if(!mask->buffer.device) mask->buffer.flags = halide_buffer_flag_host_dirty;
+    g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(id), dt_halide_ref(mask));
+    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask", piece->pipe, piece->module,
+                  &piece->processed_roi_in, &piece->processed_roi_out);
+  }
+  else
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(id));
 }
 
 dt_iop_module_t *dt_iop_get_module_by_op_priority(GList *modules,

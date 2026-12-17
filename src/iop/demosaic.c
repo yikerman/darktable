@@ -461,6 +461,14 @@ void output_format(dt_iop_module_t *self,
     dt_colorspaces_cygm_to_rgb(dsc->processed_maximum, 1, d->CAM_to_RGB);
 }
 
+static int _map_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  return in->scale == out->scale ? call->backend->copy_window(call->input, 0, 0, call->output)
+                                 : dt_interpolation_resample_halide(piece->pipe->warp_filter, call, in, out);
+}
+
 void distort_mask(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece,
                   const float *const in,
@@ -468,13 +476,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  if(roi_out->scale != roi_in->scale)
-  {
-    const dt_interpolation_t *itor = piece->pipe->warp_filter;
-    dt_interpolation_resample_roi_mask(itor, out, roi_out, in, roi_in);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -888,6 +890,7 @@ void commit_params(dt_iop_module_t *self,
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->process_mask = _map_mask;
   dt_iop_demosaic_data_t *const d = calloc(1, sizeof(*d));
   piece->data = d;
   piece->resolve = _resolve_demosaic;

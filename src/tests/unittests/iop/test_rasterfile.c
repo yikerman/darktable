@@ -56,7 +56,7 @@ static void _init_render(render_t *r, const dt_dev_pixelpipe_type_t type)
   r->piece.enabled = TRUE;
   r->piece.buf_in = r->piece.buf_out = roi;
   r->piece.process_halide = process_halide;
-  r->piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr);
+  r->piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)dt_halide_free);
   r->pipe.nodes = g_list_append(NULL, &r->piece);
   init_pipe(&module, &r->pipe, &r->piece);
 }
@@ -124,7 +124,8 @@ static const float *_render(render_t *r, const float *input, float *output)
   dt_iop_process_halide_cpu(&module, &r->piece, input, output, &r->piece.processed_roi_in,
                             &r->piece.processed_roi_out);
   assert_false(r->piece.process_failed);
-  return g_hash_table_lookup(r->piece.raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  dt_halide_buffer_t *const plane = g_hash_table_lookup(r->piece.raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  return plane ? dt_halide_host(plane) : NULL;
 }
 
 static const float *_mask(render_t *r)

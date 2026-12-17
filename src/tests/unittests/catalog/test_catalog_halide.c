@@ -581,9 +581,13 @@ static void _detail_plane(void **state)
   const dt_halide_call_t call = { backend, &image->buffer, NULL };
   assert_int_equal(dt_dev_write_scharr_mask_halide(&piece, &call, &roi, TRUE), 0);
   if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  if(dt_halide_on_device(backend)) assert_null(pipe_data.scharr.data->buffer.host);
+  const float *const gradient = dt_halide_host(pipe_data.scharr.data);
+  assert_non_null(gradient);
+  assert_ptr_equal(dt_halide_host(pipe_data.scharr.data), gradient);
   // after undoing white balance and taking the square root this is a unit ramp
   for(int k = 0; k < 9 * 5; k++)
-    assert_float_equal(pipe_data.scharr.data[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
+    assert_float_equal(gradient[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
   dt_halide_free(image);
   dt_halide_free(src);
 }

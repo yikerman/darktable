@@ -665,6 +665,19 @@ static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_p
     return _group_plane(module, piece, form, roi, missing, depth);
 
   const dt_halide_call_t *const images = piece->blend_images;
+  if(images && (form->type & DT_MASKS_RASTER) && form->points)
+  {
+    const dt_masks_point_raster_t *const ref = form->points->data;
+    const dt_dev_pixelpipe_iop_t *const src =
+      dt_dev_pixelpipe_raster_source(piece, ref->source, ref->instance);
+    dt_halide_buffer_t *const plane = dt_dev_get_raster_mask(src, ref->id, piece);
+    if(plane || piece->process_failed) return plane;
+
+    // an unresolved member contributes zero. Omitting it would change the group
+    dt_halide_buffer_t *const zero = dt_halide_alloc_channels(images->backend, roi, 1);
+    if(!zero || images->backend->blend_fill(0.f, &zero->buffer)) piece->process_failed = TRUE;
+    return zero;
+  }
   const gboolean parametric = images && (form->type & DT_MASKS_PARAMETRIC);
   const dt_halide_backend_t *const backend = parametric ? images->backend : dt_halide_backend(NULL);
   dt_halide_buffer_t *const member = dt_halide_alloc_channels(backend, roi, 1);

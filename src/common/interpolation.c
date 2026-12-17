@@ -400,20 +400,6 @@ int dt_interpolation_resample_source(const dt_interpolation_t *itor, const dt_ha
   return _resample(itor, call, &grid, &grid, gamma);
 }
 
-void dt_interpolation_resample_roi_mask(const dt_interpolation_t *itor,
-                                      float *out,
-                                      const dt_iop_roi_t *const roi_out,
-                                      const float *const in,
-                                      const dt_iop_roi_t *const roi_in)
-{
-  dt_halide_buffer_t src, dst;
-  dt_halide_bind_channels(&src, roi_in, (void *)in, 1);
-  dt_halide_bind_channels(&dst, roi_out, out, 1);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-  if(dt_interpolation_resample_halide(itor, &call, roi_in, roi_out))
-    dt_print_pipe(DT_DEBUG_ALWAYS, "resample mask failed", NULL, NULL, roi_in, roi_out);
-}
-
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

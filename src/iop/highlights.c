@@ -348,6 +348,15 @@ int legacy_params(dt_iop_module_t *self,
 #include "hlreconstruct/segmentation.c"
 #include "hlreconstruct/segbased.c"
 
+static int _map_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_roi_t sensor = { .scale = 1.f };
+  const dt_iop_roi_t grid = { .scale = piece->processed_roi_out.scale };
+  return grid.scale == piece->processed_roi_in.scale
+    ? call->backend->copy_window(call->input, 0, 0, call->output)
+    : dt_interpolation_resample_halide(piece->pipe->warp_filter, call, &sensor, &grid);
+}
+
 void distort_mask(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece,
                   const float *const in,
@@ -355,14 +364,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  dt_halide_buffer_t src, dst;
-  dt_halide_bind_channels(&src, roi_in, (void *)in, 1);
-  dt_halide_bind_channels(&dst, roi_out, out, 1);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-  const dt_iop_roi_t grid = { .scale = roi_out->scale };
-  piece->process_failed = (roi_out->scale == roi_in->scale
-    ? call.backend->copy_window(call.input, 0, 0, call.output)
-    : dt_interpolation_resample_halide(piece->pipe->warp_filter, &call, &(dt_iop_roi_t){ .scale = 1.f }, &grid)) != 0;
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -493,7 +495,7 @@ static int _raster(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   if(!dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
   {
-    dt_iop_piece_clear_raster(piece, NULL);
+    dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, NULL);
     return 0;
   }
 
@@ -501,16 +503,13 @@ static int _raster(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_highlights_input_t *const p = &d->input;
   const dt_iop_roi_t *const roi = &piece->processed_roi_out;
   const float *const levels = p->filters ? piece->dsc_in.processed_maximum : piece->plan.format.processed_maximum;
-  float *const mask = dt_alloc_align_float((size_t)roi->width * roi->height);
+  dt_halide_buffer_t *const mask = dt_halide_alloc_channels(call->backend, roi, 1);
   if(!mask) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t plane;
-  dt_halide_bind_channels(&plane, roi, mask, 1);
-  int err = call->backend->highlights_raster(call->output, SENSOR_ARGS(p), p->clip * levels[0],
-                                             p->clip * levels[1], p->clip * levels[2], p->clip, &plane.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &plane.buffer);
-  halide_device_free(NULL, &plane.buffer);
-  if(err) dt_free_align(mask);
-  else dt_iop_piece_set_raster(piece, mask, &piece->processed_roi_in, roi);
+  const int err = call->backend->highlights_raster(call->output, SENSOR_ARGS(p), p->clip * levels[0],
+                                                   p->clip * levels[1], p->clip * levels[2], p->clip,
+                                                   &mask->buffer);
+  dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, err ? NULL : mask);
+  dt_halide_free(mask);
   return err;
 }
 
@@ -666,7 +665,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(err) return err;
   if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
   {
-    dt_iop_piece_clear_raster(piece, NULL);
+    dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, NULL);
     return 0;
   }
   return _raster(piece, call);
@@ -799,6 +798,7 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->process_mask = _map_mask;
   dt_iop_highlights_data_t *const d = dt_calloc1_align_type(dt_iop_highlights_data_t);
   piece->data = d;
   piece->resolve = _resolve;

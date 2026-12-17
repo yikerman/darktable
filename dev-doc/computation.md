@@ -143,13 +143,13 @@ guide image.
 
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.
-Classic and flexi blends transform a plane through the active chain
-using two alternating scratch buffers. They render drawn shapes against
-the current mapping. Moving a crop can leave the form and destination
-rectangle unchanged while moving the shape in that rectangle.
-Consumers borrow coverage until the next lookup. The export adapter
-copies transformed masks so a subsequent lookup cannot overwrite an
-earlier OpenEXR channel.
+Classic and flexi blends take a reference to a plane and transform it
+through the active chain on the consuming target. Each transform
+releases the preceding temporary. Moving a crop can leave the form
+and destination rectangle unchanged while moving the shape in that
+rectangle. A host reader such as a hover preview or a layer encoder
+requests samples explicitly. The encoder borrows a producer's plane
+and takes ownership of a transformed channel.
 
 A missing plane forces execution from its producer. The prefix stays
 reusable. If the producer returns pixels without a requested plane, the

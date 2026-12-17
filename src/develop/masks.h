@@ -1463,8 +1463,6 @@ void dt_masks_calculate_source_pos_value(const dt_masks_form_gui_t *gui,
 /** detail mask support */
 int dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format, const dt_halide_call_t *call,
                                gboolean rawmode);
-float *dt_masks_calc_detail_mask(float *gradient, const struct dt_iop_roi_t *roi,
-                                 float threshold, gboolean detail);
 
 /** return the list of possible mouse actions */
 GSList *dt_masks_mouse_actions(const dt_masks_form_t *form);

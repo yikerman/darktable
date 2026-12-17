@@ -94,7 +94,6 @@ typedef struct dt_iop_rasterfile_data_t
 {
   dt_rasterfile_source_t source;
   dt_rasterfile_mask_t mask;
-  gboolean requested;
 } dt_iop_rasterfile_data_t;
 
 typedef struct dt_rasterfile_cache_t
@@ -604,11 +603,22 @@ static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
   piece->plan.display = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
-  d->requested = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
   g_clear_pointer(&d->mask.pixels, g_bytes_unref);
-  d->mask = piece->plan.display || d->requested
+  d->mask = piece->plan.display || dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID)
     ? _acquire_mask(piece->module->data, &d->source, piece->pipe->image.id)
     : (dt_rasterfile_mask_t){ 0 };
+}
+
+static int _resample(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                     const float scale)
+{
+  const dt_iop_roi_t grid = { .scale = scale };
+  return dt_interpolation_resample_halide(piece->pipe->warp_filter, call, &grid, &grid);
+}
+
+static int _map_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return _resample(piece, call, piece->processed_roi_out.scale);
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -618,6 +628,7 @@ void init_pipe(dt_iop_module_t *self,
   dt_iop_rasterfile_data_t *const d = calloc(1, sizeof(*d));
   piece->data = d;
   piece->region = DT_DEV_REGION_WINDOW;
+  piece->process_mask = _map_mask;
   piece->resolve = _resolve_mask;
   piece->resolved = &d->mask.content;
   piece->resolved_size = sizeof(d->mask.content);
@@ -631,13 +642,6 @@ void cleanup_pipe(dt_iop_module_t *self,
   g_clear_pointer(&d->mask.pixels, g_bytes_unref);
   free(d);
   piece->data = NULL;
-}
-
-static int _resample(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                     const float scale)
-{
-  const dt_iop_roi_t grid = { .scale = scale };
-  return dt_interpolation_resample_halide(piece->pipe->warp_filter, call, &grid, &grid);
 }
 
 static int _coverage(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
@@ -715,21 +719,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
       err = _resample(piece, call, out->scale);
   }
 
-  float *mask = NULL;
-  if(!err && d->requested && d->mask.pixels)
-  {
-    mask = g_steal_pointer(&plane->storage);
-    if(!mask)
-    {
-      mask = dt_iop_image_alloc(out->width, out->height, 1);
-      err = mask ? dt_halide_download(plane, mask) : halide_error_code_out_of_memory;
-    }
-  }
+  dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, !err && d->mask.pixels ? plane : NULL);
   dt_halide_free(plane);
-  if(!err && mask)
-    dt_iop_piece_set_raster(piece, mask, &piece->processed_roi_in, out);
-  else
-    dt_iop_piece_clear_raster(piece, mask);
   return err;
 }
 
@@ -797,11 +788,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  dt_halide_buffer_t src, dst;
-  dt_halide_bind_channels(&src, roi_in, (void *)in, 1);
-  dt_halide_bind_channels(&dst, roi_out, out, 1);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-  piece->process_failed = _resample(piece, &call, roi_out->scale) != 0;
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void gui_changed(dt_iop_module_t *self,

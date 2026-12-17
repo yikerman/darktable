@@ -37,8 +37,6 @@ static inline size_t _get_pipe_cache_mem(const dt_dev_pixelpipe_t *pipe)
   return  pipe->cache.allmem
         + pipe->cache.source_bytes
         + pipe->scharr.size
-        + pipe->mask_distort_buf_size[0]
-        + pipe->mask_distort_buf_size[1]
         + pipe->mask_cache_size;
 }
 
