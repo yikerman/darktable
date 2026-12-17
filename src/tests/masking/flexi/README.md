@@ -167,7 +167,7 @@ its reference:
 ```
 darktable-cli --width 400 --height 225 --hq true --apply-custom-presets false \
     images/Sweep_sRGB_Linear_Half_Zip_01.tif xmps/<name>.xmp expected/<name>.png \
-    --core --disable-opencl --library :memory: \
+    --core --library :memory: \
     --conf host_memory_limit=8192 --conf resourcelevel=reference \
     --conf worker_threads=4 -t 4 \
     --conf plugins/lighttable/export/pixel_interpolator=lanczos3 \

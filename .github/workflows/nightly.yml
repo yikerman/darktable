@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 0 * * *"
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release after building the packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -160,13 +165,14 @@ jobs:
           sudo cmake --install build
           cd ..
       - name: Cancel workflow if job fails
-        if: ${{ failure() }}
+        if: failure() && github.event_name != 'workflow_dispatch'
         uses: andymckay/cancel-action@0.5
-      - name: Checkout darktable master branch
+      - uses: actions/checkout@v7
+        with:
+          path: src
+          fetch-depth: 0
+      - name: Get the build submodules
         run: |
-          # Note that we can't make a shallow clone to reduce clone traffic and time, as we have to
-          # fetch the entire history to correctly generate the version for the AppImage filename
-          git clone -b ${{ github.ref_name }} https://github.com/${{ github.repository }} src
           pushd src
           git submodule init
           git config submodule.src/tests/integration.update none
@@ -182,6 +188,7 @@ jobs:
           # for release builds, for nightly builds the build script does the
           # right thing even if this environment variable is not present.
           echo "DARKTABLE_APPIMAGE_UPDATE=release" >> $GITHUB_ENV
+      - uses: ./src/.github/actions/halide
       - name: Build AppImage
         run: |
           cd src
@@ -198,7 +205,7 @@ jobs:
     name: Nightly darktable Windows
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         btype:
           - Release
@@ -293,15 +300,16 @@ jobs:
           cmake --install build
           cd ..
       - name: Cancel workflow if job fails
-        if: ${{ failure() }}
+        if: failure() && github.event_name != 'workflow_dispatch'
         uses: andymckay/cancel-action@0.5
       - run: git config --global core.autocrlf input
         shell: bash
-      - name: Checkout darktable master branch
+      - uses: actions/checkout@v7
+        with:
+          path: src
+          fetch-depth: 0
+      - name: Get the build submodules
         run: |
-          # Note that we can't make a shallow clone to reduce clone traffic and time, as we have to
-          # fetch the entire history to correctly generate the version for the installation package filename
-          git clone -b ${{ github.ref_name }} https://github.com/${{ github.repository }} src
           pushd src
           git submodule init
           git config submodule.src/tests/integration.update none
@@ -310,6 +318,7 @@ jobs:
       - name: Update Lensfun data
         run: |
           lensfun-update-data
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}"
@@ -346,7 +355,7 @@ jobs:
     name: Nightly darktable macOS
     runs-on: ${{ matrix.build.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         build:
           - { os: macos-15,       xcode: 26.3, deployment: 15.0 } # AppleClang 17, arm64
@@ -371,11 +380,12 @@ jobs:
       GENERATOR: ${{ matrix.generator }}
       TARGET: ${{ matrix.target }}
     steps:
-      - name: Checkout darktable master branch
+      - uses: actions/checkout@v7
+        with:
+          path: src
+          fetch-depth: 0
+      - name: Get the build submodules
         run: |
-          # Note that we can't make a shallow clone to reduce clone traffic and time, as we have to
-          # fetch the entire history to correctly generate the version for the disk image filename
-          git clone -b ${{ github.ref_name }} https://github.com/${{ github.repository }} src
           pushd src
           git submodule init
           git config submodule.src/tests/integration.update none
@@ -399,8 +409,9 @@ jobs:
           mv gm_formula.tmp $gm_formula
           brew reinstall --build-from-source --force --quiet graphicsmagick
       - name: Cancel workflow if job fails
-        if: ${{ failure() }}
+        if: failure() && github.event_name != 'workflow_dispatch'
         uses: andymckay/cancel-action@0.5
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}";
@@ -425,6 +436,7 @@ jobs:
           retention-days: 1
 
   upload_to_release:
+    if: github.event_name == 'schedule' || inputs.publish
     permissions:
       # We need write permission to update the nightly tag
       contents: write

@@ -24,7 +24,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/darktable.h"
-#include "common/opencl.h"
 #include "common/wb_presets.h"
 #include "control/control.h"
 #include "control/conf.h"
@@ -36,6 +35,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 // for Kelvin temperature and bogus WB
@@ -96,13 +96,6 @@ typedef struct dt_iop_temperature_gui_data_t
   gboolean button_bar_visible;
   dt_gui_collapsible_section_t cs;
 } dt_iop_temperature_gui_data_t;
-
-typedef struct dt_iop_temperature_global_data_t
-{
-  int kernel_whitebalance_4f;
-  int kernel_whitebalance_1f;
-  int kernel_whitebalance_1f_xtrans;
-} dt_iop_temperature_global_data_t;
 
 typedef struct dt_iop_temperature_preset_data_t
 {
@@ -526,17 +519,6 @@ static void _mul2temp(dt_iop_module_t *self,
   _XYZ_to_temperature(_mul2xyz(self, p), TempK, tint);
 }
 
-DT_OMP_DECLARE_SIMD(aligned(inp,outp))
-static inline void scaled_copy_4wide(float *const outp,
-                                     const float *const inp,
-                                     const float *const coeffs)
-{
-  // this needs to be in a separate function to make GCC8 vectorize it
-  // at -O2 as well as -O3
-  for_four_channels(c, aligned(inp, coeffs, outp))
-    outp[c] = inp[c] * coeffs[c];
-}
-
 void output_format(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece,
@@ -614,153 +596,15 @@ static void _wb_from_params(const dt_iop_temperature_params_t *p,
   wb->late_correction = applied && !wb->camera_reference && p->late_correction;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const uint32_t filters = piece->filters;
-  const uint8_t(*const xtrans)[6] = piece->xtrans;
-
-  const float *const in = (const float *const)ivoid;
-  float *const out = (float *const)ovoid;
-  const float *const d_coeffs = piece->pipe->wb.coeffs;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  if(filters == 9u)
-  { // xtrans float mosaiced
-    DT_OMP_FOR()
-    for(int j = 0; j < height; j++)
-    {
-      const float DT_ALIGNED_PIXEL coeffs[3][4] =
-      {
-        { d_coeffs[FCNxtrans(j, 0, xtrans)],
-          d_coeffs[FCNxtrans(j, 1, xtrans)],
-          d_coeffs[FCNxtrans(j, 2, xtrans)],
-          d_coeffs[FCNxtrans(j, 3, xtrans)] },
-        { d_coeffs[FCNxtrans(j, 4, xtrans)],
-          d_coeffs[FCNxtrans(j, 5, xtrans)],
-          d_coeffs[FCNxtrans(j, 6, xtrans)],
-          d_coeffs[FCNxtrans(j, 7, xtrans)] },
-        { d_coeffs[FCNxtrans(j, 8, xtrans)],
-          d_coeffs[FCNxtrans(j, 9, xtrans)],
-          d_coeffs[FCNxtrans(j, 10, xtrans)],
-          d_coeffs[FCNxtrans(j, 11, xtrans)] },
-      };
-      // process sensels four at a time (note that attempting to
-      //ensure alignment for this main loop actually slowed things
-      //down marginally)
-      int i = 0;
-      for(int coeff = 0; i + 4 < width; i += 4, coeff = (coeff+1)%3)
-      {
-        const size_t p = (size_t)j * width + i;
-        for_four_channels(c) // in and out are NOT aligned when width is not a multiple of 4
-          out[p+c] = in[p+c] * coeffs[coeff][c];
-      }
-      // process the leftover sensels
-      for(; i < width; i++)
-      {
-        const size_t p = (size_t)j * width + i;
-        out[p] = in[p] * d_coeffs[FCNxtrans(j, i, xtrans)];
-      }
-    }
-  }
-  else if(filters)
-  { // bayer float mosaiced
-    DT_OMP_FOR()
-    for(int j = 0; j < height; j++)
-    {
-      int i = 0;
-
-      const int alignment = 3 & (4 - ((j*width) & 3));
-
-      // process the unaligned sensels at the start of the row (when
-      // width is not a multiple of 4)
-      for(; i < alignment; i++)
-      {
-        const size_t p = (size_t)j * width + i;
-        out[p] = in[p] * d_coeffs[FC(j, i, filters)];
-      }
-      const dt_aligned_pixel_t coeffs =
-        { d_coeffs[FC(j, i, filters)],
-          d_coeffs[FC(j, i + 1,filters)],
-          d_coeffs[FC(j, i + 2, filters)],
-          d_coeffs[FC(j, i + 3, filters)] };
-
-      // process sensels four at a time
-      for(; i < width - 4; i += 4)
-      {
-        const size_t p = (size_t)j * width + i;
-        scaled_copy_4wide(out + p,in + p, coeffs);
-      }
-
-      // process the leftover sensels
-      for(; i < width; i++)
-      {
-        const size_t p = (size_t)j * width + i;
-        out[p] = in[p] * d_coeffs[FC(j, i, filters)];
-      }
-    }
-  }
-  else
-  { // non-mosaiced
-    const size_t npixels = (size_t)height * width;
-
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4*npixels; k += 4)
-    {
-      for_each_channel(c,aligned(in,out))
-      {
-        out[k+c] = in[k+c] * d_coeffs[c];
-      }
-    }
-  }
+  const dt_iop_buffer_dsc_t *const input = &piece->dsc_in;
+  const float *const coeffs = piece->plan.format.temperature.coeffs;
+  uint32_t pattern[3] = { 0 };
+  if(input->filters == 9) dt_halide_pack_xtrans(pattern, input->xtrans);
+  return call->backend->temperature(call->input, input->filters, pattern[0], pattern[1], pattern[2],
+                                     coeffs[0], coeffs[1], coeffs[2], coeffs[3], call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_temperature_global_data_t *gd = self->global_data;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-
-  const int devid = pipe->devid;
-  const uint32_t filters = piece->filters;
-  cl_mem dev_coeffs = NULL;
-  cl_mem dev_xtrans = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  int kernel = -1;
-  if(filters == 9u) kernel = gd->kernel_whitebalance_1f_xtrans;
-  else if(filters)  kernel = gd->kernel_whitebalance_1f;
-  else              kernel = gd->kernel_whitebalance_4f;
-
-  if(filters == 9u)
-  {
-    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-    if(dev_xtrans == NULL) goto error;
-  }
-
-  dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(pipe->wb.coeffs), pipe->wb.coeffs);
-  if(dev_coeffs == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, roi_in->width, roi_in->height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(roi_in->width), CLARG(roi_in->height),
-                                         CLARG(dev_coeffs), CLARG(filters), CLARG(dev_xtrans));
-
-error:
-  dt_opencl_release_mem_object(dev_coeffs);
-  dt_opencl_release_mem_object(dev_xtrans);
-  return err;
-}
-#endif
 
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
@@ -784,9 +628,7 @@ void commit_params(dt_iop_module_t *self,
   _wb_from_params(p, piece->enabled, true_monochrome,
                   chr->as_shot, chr->D65coeffs, &pipe->wb);
 
-  // 4Bayer images not implemented in OpenCL yet
-  if(pipe->image.flags & DT_IMAGE_4BAYER)
-    piece->process_cl_ready = FALSE;
+  piece->region = DT_DEV_REGION_POINTWISE;
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -1437,7 +1279,7 @@ void gui_update(dt_iop_module_t *self)
   _color_finetuning_slider(self);
 
   dt_print_pipe(DT_DEBUG_PIPE,
-    "used preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
+    "used preset", NULL, self, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(p->preset),
     chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
@@ -1755,27 +1597,6 @@ void reload_defaults(dt_iop_module_t *self)
   }
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_temperature_global_data_t *gd = malloc(sizeof(dt_iop_temperature_global_data_t));
-  self->data = gd;
-  gd->kernel_whitebalance_4f = dt_opencl_create_kernel(program, "whitebalance_4f");
-  gd->kernel_whitebalance_1f = dt_opencl_create_kernel(program, "whitebalance_1f");
-  gd->kernel_whitebalance_1f_xtrans =
-    dt_opencl_create_kernel(program, "whitebalance_1f_xtrans");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_temperature_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_whitebalance_4f);
-  dt_opencl_free_kernel(gd->kernel_whitebalance_1f);
-  dt_opencl_free_kernel(gd->kernel_whitebalance_1f_xtrans);
-  free(self->data);
-  self->data = NULL;
-}
-
 static void _temp_tint_callback(GtkWidget *slider, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
@@ -1845,7 +1666,7 @@ static void _btn_toggled(GtkGestureSingle *gesture,
 
   const dt_dev_chroma_t *chr = &self->dev->chroma;
   dt_print_pipe(DT_DEBUG_PIPE,
-    "toggled preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
+    "toggled preset", NULL, self, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(preset),
     chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);

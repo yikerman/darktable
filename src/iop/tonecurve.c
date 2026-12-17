@@ -24,7 +24,6 @@
 #include <string.h>
 
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/rgb_norms.h"
 #include "control/control.h"
@@ -39,6 +38,7 @@
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/accelerators.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 #include "libs/colorpicker.h"
 
@@ -137,12 +137,9 @@ typedef struct dt_iop_tonecurve_gui_data_t
 typedef struct dt_iop_tonecurve_data_t
 {
   const dt_iop_order_iccprofile_info_t *prophoto;
-  dt_draw_curve_t *curve[3];     // curves for pipe piece and pixel processing
-  int curve_nodes[3];            // number of nodes
-  int curve_type[3];             // curve style (e.g. CUBIC_SPLINE)
-  float table[3][0x10000];       // precomputed look-up tables for tone curve
-  float unbounded_coeffs_L[3];   // approximation for extrapolation of L
-  float unbounded_coeffs_ab[12]; // approximation for extrapolation of ab (left and right)
+  float table[ch_max][0x10000];
+  float right[ch_max][3];
+  float left[2][3];
   int autoscale_ab;
   int unbound_ab;
   int preserve_colors;
@@ -154,7 +151,6 @@ typedef struct dt_iop_tonecurve_global_data_t
   float picked_color_min[3];
   float picked_color_max[3];
   float picked_output_color[3];
-  int kernel_tonecurve;
 } dt_iop_tonecurve_global_data_t;
 
 
@@ -303,200 +299,36 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_tonecurve_data_t *d = piece->data;
-  dt_iop_tonecurve_global_data_t *gd = self->global_data;
-  cl_mem dev_L = NULL;
-  cl_mem dev_a = NULL;
-  cl_mem dev_b = NULL;
-  cl_mem dev_coeffs_L = NULL;
-  cl_mem dev_coeffs_ab = NULL;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int autoscale_ab = d->autoscale_ab;
-  const int unbound_ab = d->unbound_ab;
-  const float low_approximation = d->table[0][(int)(0.01f * 0x10000ul)];
-  const int preserve_colors = d->preserve_colors;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
-  cl_float *profile_lut_cl = NULL;
-
-  err = dt_ioppr_build_iccprofile_params_cl(d->prophoto, devid,
-                                            &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto error;
-
-  dev_L = dt_opencl_copy_host_to_image(devid, d->table[ch_L], 256, 256, sizeof(float));
-  if(dev_L == NULL) goto error;
-
-  dev_a = dt_opencl_copy_host_to_image(devid, d->table[ch_a], 256, 256, sizeof(float));
-  if(dev_a == NULL) goto error;
-
-  dev_b = dt_opencl_copy_host_to_image(devid, d->table[ch_b], 256, 256, sizeof(float));
-  if(dev_b == NULL) goto error;
-
-  dev_coeffs_L = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3,
-                                                        d->unbounded_coeffs_L);
-  if(dev_coeffs_L == NULL) goto error;
-
-  dev_coeffs_ab = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 12,
-                                                         d->unbounded_coeffs_ab);
-  if(dev_coeffs_ab == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_tonecurve, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(dev_L), CLARG(dev_a), CLARG(dev_b),
-                                         CLARG(autoscale_ab), CLARG(unbound_ab),
-                                         CLARG(dev_coeffs_L), CLARG(dev_coeffs_ab),
-                                         CLARG(low_approximation),
-                                         CLARG(preserve_colors), CLARG(dev_profile_info),
-                                         CLARG(dev_profile_lut));
-
-error:
-  dt_opencl_release_mem_object(dev_L);
-  dt_opencl_release_mem_object(dev_a);
-  dt_opencl_release_mem_object(dev_b);
-  dt_opencl_release_mem_object(dev_coeffs_L);
-  dt_opencl_release_mem_object(dev_coeffs_ab);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl,
-                                     &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-  return err;
-}
-#endif
-/*
-static inline float dt_prophoto_rgb_luminance(const float *const rgb)
-{
-  return (rgb[0] * 0.2880402f + rgb[1] * 0.7118741f + rgb[2] * 0.0000857f);
-}
-*/
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                         i, o, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
-
-  const dt_iop_tonecurve_data_t *const restrict d = piece->data;
-  const float xm_L = 1.0f / d->unbounded_coeffs_L[0];
-  const float xm_ar = 1.0f / d->unbounded_coeffs_ab[0];
-  const float xm_al = 1.0f - 1.0f / d->unbounded_coeffs_ab[3];
-  const float xm_br = 1.0f / d->unbounded_coeffs_ab[6];
-  const float xm_bl = 1.0f - 1.0f / d->unbounded_coeffs_ab[9];
-  const float low_approximation = d->table[0][(int)(0.01f * 0x10000ul)];
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const int autoscale_ab = d->autoscale_ab;
-  const int unbound_ab = d->unbound_ab;
-
-  const float *const restrict in = (float*)i;
-  float *const restrict out = (float*)o;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4*npixels; k += 4)
+  const dt_iop_tonecurve_data_t *const d = piece->data;
+  if(d->autoscale_ab == DT_S_SCALE_MANUAL)
   {
-    const float L_in = in[k] / 100.0f;
-
-    out[k+0] = (L_in < xm_L) ? d->table[ch_L][CLAMP((int)(L_in * 0x10000ul), 0, 0xffff)]
-      : dt_iop_eval_exp(d->unbounded_coeffs_L, L_in);
-
-    if(autoscale_ab == DT_S_SCALE_MANUAL)
-    {
-      const float a_in = (in[k+1] + 128.0f) / 256.0f;
-      const float b_in = (in[k+2] + 128.0f) / 256.0f;
-
-      if(unbound_ab == 0)
-      {
-        // old style handling of a/b curves: only lut lookup with clamping
-        out[k+1] = d->table[ch_a][CLAMP((int)(a_in * 0x10000ul), 0, 0xffff)];
-        out[k+2] = d->table[ch_b][CLAMP((int)(b_in * 0x10000ul), 0, 0xffff)];
-      }
-      else
-      {
-        // new style handling of a/b curves: lut lookup with two-sided extrapolation;
-        // mind the x-axis reversal for the left-handed side
-        out[k+1] = (a_in > xm_ar)
-          ? dt_iop_eval_exp(d->unbounded_coeffs_ab, a_in)
-          : ((a_in < xm_al) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 3, 1.0f - a_in)
-             : d->table[ch_a][CLAMP((int)(a_in * 0x10000ul), 0, 0xffff)]);
-        out[k+2] = (b_in > xm_br)
-          ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 6, b_in)
-          : ((b_in < xm_bl) ? dt_iop_eval_exp(d->unbounded_coeffs_ab + 9, 1.0f - b_in)
-             : d->table[ch_b][CLAMP((int)(b_in * 0x10000ul), 0, 0xffff)]);
-      }
-    }
-    else if(autoscale_ab == DT_S_SCALE_AUTOMATIC)
-    {
-      // in Lab: correct compressed Luminance for saturation:
-      if(L_in > 0.01f)
-      {
-        out[k+1] = in[k+1] * out[k] / in[k+0];
-        out[k+2] = in[k+2] * out[k] / in[k+0];
-      }
-      else
-      {
-        out[k+1] = in[k+1] * low_approximation;
-        out[k+2] = in[k+2] * low_approximation;
-      }
-    }
-    else if(autoscale_ab == DT_S_SCALE_AUTOMATIC_XYZ)
-    {
-      dt_aligned_pixel_t XYZ;
-      dt_Lab_to_XYZ(in + k, XYZ);
-      for(int c=0;c<3;c++)
-        XYZ[c] = (XYZ[c] < xm_L)
-          ? d->table[ch_L][CLAMP((int)(XYZ[c] * 0x10000ul), 0, 0xffff)]
-          : dt_iop_eval_exp(d->unbounded_coeffs_L, XYZ[c]);
-      dt_XYZ_to_Lab(XYZ, out + k);
-    }
-    else if(autoscale_ab == DT_S_SCALE_AUTOMATIC_RGB)
-    {
-      dt_aligned_pixel_t rgb = {0, 0, 0};
-      dt_Lab_to_prophotorgb(in + k, rgb);
-      if(d->preserve_colors == DT_RGB_NORM_NONE)
-      {
-        for(int c = 0; c < 3; c++)
-        {
-          rgb[c] = (rgb[c] < xm_L)
-            ? d->table[ch_L][CLAMP((int)(rgb[c] * 0x10000ul), 0, 0xffff)]
-            : dt_iop_eval_exp(d->unbounded_coeffs_L, rgb[c]);
-        }
-      }
-      else
-      {
-        float ratio = 1.f;
-        const float lum = dt_rgb_norm(rgb, d->preserve_colors, d->prophoto);
-        if(lum > 0.f)
-        {
-          const float curve_lum = (lum < xm_L)
-            ? d->table[ch_L][CLAMP((int)(lum * 0x10000ul), 0, 0xffff)]
-            : dt_iop_eval_exp(d->unbounded_coeffs_L, lum);
-          ratio = curve_lum / lum;
-        }
-        for(size_t c = 0; c < 3; c++)
-        {
-          rgb[c] = (ratio * rgb[c]);
-        }
-      }
-      dt_prophotorgb_to_Lab(rgb, out + k);
-    }
-
-    out[k+3] = in[k+3];
+    const dt_halide_trc_t curves = dt_halide_trc(d->table[ch_L], d->table[ch_a], d->table[ch_b], 65536);
+    const int err = call->backend->tonecurve_channels(
+      call->input, DT_HALIDE_TRC(curves, d->right), DT_HALIDE_RGB(d->left[0]),
+      DT_HALIDE_RGB(d->left[1]), d->unbound_ab, call->output);
+    dt_halide_trc_free(curves);
+    return err;
   }
+
+  dt_halide_buffer_t *const table = dt_halide_table(d->table[ch_L], 65536);
+  const float *const fit = d->right[ch_L];
+  int err;
+  if(d->autoscale_ab == DT_S_SCALE_AUTOMATIC_RGB)
+  {
+    const float *const weights = dt_halide_luma_weights(d->prophoto);
+    err = call->backend->tonecurve_rgb(
+      call->input, &table->buffer, DT_HALIDE_RGB(fit), DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
+      DT_HALIDE_MATRIX(prophotorgb_to_xyz_transpose), d->preserve_colors, DT_HALIDE_RGB(weights),
+      call->output);
+  }
+  else if(d->autoscale_ab == DT_S_SCALE_AUTOMATIC_XYZ)
+    err = call->backend->tonecurve_xyz(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
+  else
+    err = call->backend->tonecurve_lab(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
+  dt_halide_free(table);
+  return err;
 }
 
 static const struct
@@ -724,50 +556,46 @@ static inline int _tonecurve_nodes(const int nodes)
   return CLAMP(nodes, 1, DT_IOP_TONECURVE_MAXNODES);
 }
 
+static void _fit_curve(const float *table, const float end, const gboolean mirror, float *fit)
+{
+  const float x[4] = { .7f * end, .8f * end, .9f * end, end };
+  float y[4];
+  for(int i = 0; i < 4; i++)
+  {
+    const float sample = mirror ? 1.f - x[i] : x[i];
+    y[i] = table[CLAMP((int)(sample * 0x10000), 0, 0xffff)];
+  }
+  dt_iop_estimate_exp(x, y, 4, fit);
+}
+
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_tonecurve_data_t *d = piece->data;
-  dt_iop_tonecurve_params_t *p = (dt_iop_tonecurve_params_t *)p1;
-
-  d->prophoto = piece->enabled
+  dt_iop_tonecurve_data_t *const d = piece->data;
+  const dt_iop_tonecurve_params_t *const p = (const dt_iop_tonecurve_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  d->autoscale_ab = p->tonecurve_autoscale_ab;
+  d->unbound_ab = p->tonecurve_unbound_ab;
+  d->preserve_colors = p->preserve_colors;
+  d->prophoto = piece->enabled && d->autoscale_ab == DT_S_SCALE_AUTOMATIC_RGB
     ? dt_ioppr_add_profile_info_to_list(self->dev, DT_COLORSPACE_PROPHOTO_RGB, "", INTENT_PERCEPTUAL)
     : NULL;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 
-  for(int ch = 0; ch < ch_max; ch++)
+  const int channels = d->autoscale_ab == DT_S_SCALE_MANUAL ? ch_max : 1;
+  for(int ch = 0; ch < channels; ch++)
   {
-    // take care of possible change of curve type or number of nodes
-    // (not yet implemented in UI)
-    if(d->curve_type[ch] != p->tonecurve_type[ch]
-       || d->curve_nodes[ch] != p->tonecurve_nodes[ch])
-    {
-      dt_draw_curve_destroy(d->curve[ch]);
-      d->curve[ch] = dt_draw_curve_new(0.0, 1.0, p->tonecurve_type[ch]);
-      d->curve_nodes[ch] = p->tonecurve_nodes[ch];
-      d->curve_type[ch] = p->tonecurve_type[ch];
-      for(int k = 0; k < _tonecurve_nodes(p->tonecurve_nodes[ch]); k++)
-        (void)dt_draw_curve_add_point(d->curve[ch],
-                                      p->tonecurve[ch][k].x, p->tonecurve[ch][k].y);
-    }
-    else
-    {
-      for(int k = 0; k < _tonecurve_nodes(p->tonecurve_nodes[ch]); k++)
-        dt_draw_curve_set_point(d->curve[ch], k,
-                                p->tonecurve[ch][k].x, p->tonecurve[ch][k].y);
-    }
-    dt_draw_curve_calc_values(d->curve[ch], 0.0f, 1.0f, 0x10000, NULL, d->table[ch]);
-  }
-  for(int k = 0; k < 0x10000; k++)
-  {
-    d->table[ch_L][k] *= 100.0f;
-    d->table[ch_a][k] = d->table[ch_a][k] * 256.0f - 128.0f;
-    d->table[ch_b][k] = d->table[ch_b][k] * 256.0f - 128.0f;
+    dt_draw_curve_t *const curve = dt_draw_curve_new(0.f, 1.f, p->tonecurve_type[ch]);
+    const int count = _tonecurve_nodes(p->tonecurve_nodes[ch]);
+    for(int i = 0; i < count; i++)
+      dt_draw_curve_add_point(curve, p->tonecurve[ch][i].x, p->tonecurve[ch][i].y);
+    dt_draw_curve_calc_values(curve, ch == ch_L ? 0.f : -128.f, ch == ch_L ? 100.f : 128.f,
+                              0x10000, NULL, d->table[ch]);
+    dt_draw_curve_destroy(curve);
   }
 
-  piece->process_cl_ready = TRUE;
   if(p->tonecurve_autoscale_ab == DT_S_SCALE_AUTOMATIC_XYZ)
   {
     // derive curve for XYZ:
@@ -795,54 +623,13 @@ void commit_params(dt_iop_module_t *self,
     }
   }
 
-  d->autoscale_ab = p->tonecurve_autoscale_ab;
-  d->unbound_ab = p->tonecurve_unbound_ab;
-  d->preserve_colors = p->preserve_colors;
-
-  // extrapolation for L-curve (right hand side only):
-  const float xm_L = p->tonecurve[ch_L][_tonecurve_nodes(p->tonecurve_nodes[ch_L]) - 1].x;
-  const float x_L[4] = { 0.7f * xm_L, 0.8f * xm_L, 0.9f * xm_L, 1.0f * xm_L };
-  const float y_L[4] = { d->table[ch_L][CLAMP((int)(x_L[0] * 0x10000ul), 0, 0xffff)],
-                         d->table[ch_L][CLAMP((int)(x_L[1] * 0x10000ul), 0, 0xffff)],
-                         d->table[ch_L][CLAMP((int)(x_L[2] * 0x10000ul), 0, 0xffff)],
-                         d->table[ch_L][CLAMP((int)(x_L[3] * 0x10000ul), 0, 0xffff)] };
-  dt_iop_estimate_exp(x_L, y_L, 4, d->unbounded_coeffs_L);
-
-  // extrapolation for a-curve right side:
-  const float xm_ar = p->tonecurve[ch_a][_tonecurve_nodes(p->tonecurve_nodes[ch_a]) - 1].x;
-  const float x_ar[4] = { 0.7f * xm_ar, 0.8f * xm_ar, 0.9f * xm_ar, 1.0f * xm_ar };
-  const float y_ar[4] = { d->table[ch_a][CLAMP((int)(x_ar[0] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)(x_ar[1] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)(x_ar[2] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)(x_ar[3] * 0x10000ul), 0, 0xffff)] };
-  dt_iop_estimate_exp(x_ar, y_ar, 4, d->unbounded_coeffs_ab);
-
-  // extrapolation for a-curve left side (we need to mirror the x-axis):
-  const float xm_al = 1.0f - p->tonecurve[ch_a][0].x;
-  const float x_al[4] = { 0.7f * xm_al, 0.8f * xm_al, 0.9f * xm_al, 1.0f * xm_al };
-  const float y_al[4] = { d->table[ch_a][CLAMP((int)((1.0f - x_al[0]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)((1.0f - x_al[1]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)((1.0f - x_al[2]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_a][CLAMP((int)((1.0f - x_al[3]) * 0x10000ul), 0, 0xffff)] };
-  dt_iop_estimate_exp(x_al, y_al, 4, d->unbounded_coeffs_ab + 3);
-
-  // extrapolation for b-curve right side:
-  const float xm_br = p->tonecurve[ch_b][_tonecurve_nodes(p->tonecurve_nodes[ch_b]) - 1].x;
-  const float x_br[4] = { 0.7f * xm_br, 0.8f * xm_br, 0.9f * xm_br, 1.0f * xm_br };
-  const float y_br[4] = { d->table[ch_b][CLAMP((int)(x_br[0] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)(x_br[1] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)(x_br[2] * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)(x_br[3] * 0x10000ul), 0, 0xffff)] };
-  dt_iop_estimate_exp(x_br, y_br, 4, d->unbounded_coeffs_ab + 6);
-
-  // extrapolation for b-curve left side (we need to mirror the x-axis):
-  const float xm_bl = 1.0f - p->tonecurve[ch_b][0].x;
-  const float x_bl[4] = { 0.7f * xm_bl, 0.8f * xm_bl, 0.9f * xm_bl, 1.0f * xm_bl };
-  const float y_bl[4] = { d->table[ch_b][CLAMP((int)((1.0f - x_bl[0]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)((1.0f - x_bl[1]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)((1.0f - x_bl[2]) * 0x10000ul), 0, 0xffff)],
-                          d->table[ch_b][CLAMP((int)((1.0f - x_bl[3]) * 0x10000ul), 0, 0xffff)] };
-  dt_iop_estimate_exp(x_bl, y_bl, 4, d->unbounded_coeffs_ab + 9);
+  for(int ch = 0; ch < channels; ch++)
+  {
+    const int last = _tonecurve_nodes(p->tonecurve_nodes[ch]) - 1;
+    _fit_curve(d->table[ch], p->tonecurve[ch][last].x, FALSE, d->right[ch]);
+    if(ch != ch_L)
+      _fit_curve(d->table[ch], 1.f - p->tonecurve[ch][0].x, TRUE, d->left[ch-1]);
+  }
 }
 
 static inline float eval_grey(const float x)
@@ -856,40 +643,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  // create part of the pixelpipe
-  dt_iop_tonecurve_data_t *d = malloc(sizeof(dt_iop_tonecurve_data_t));
-  const dt_iop_tonecurve_params_t *const default_params = self->default_params;
-  piece->data = (void *)d;
-  d->autoscale_ab = DT_S_SCALE_AUTOMATIC;
-  d->unbound_ab = 1;
-  for(int ch = 0; ch < ch_max; ch++)
-  {
-    d->curve[ch] = dt_draw_curve_new(0.0, 1.0, default_params->tonecurve_type[ch]);
-    d->curve_nodes[ch] = default_params->tonecurve_nodes[ch];
-    d->curve_type[ch] = default_params->tonecurve_type[ch];
-    for(int k = 0; k < default_params->tonecurve_nodes[ch]; k++)
-      (void)dt_draw_curve_add_point(d->curve[ch], default_params->tonecurve[ch][k].x,
-                                    default_params->tonecurve[ch][k].y);
-  }
-  for(int k = 0; k < 0x10000; k++)
-  {
-    const float ab = 256.0f * k / 0x10000 - 128.0f;
-    d->table[ch_L][k] = 100.0f * k / 0x10000;          // identity for L
-    d->table[ch_a][k] = ab; // identity for a
-    d->table[ch_b][k] = ab; // identity for b
-  }
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  // clean up everything again.
-  dt_iop_tonecurve_data_t *d = piece->data;
-  for(int ch = 0; ch < ch_max; ch++)
-    dt_draw_curve_destroy(d->curve[ch]);
-  free(piece->data);
-  piece->data = NULL;
+  piece->data = calloc(1, sizeof(dt_iop_tonecurve_data_t));
 }
 
 void gui_reset(dt_iop_module_t *self)
@@ -942,23 +696,11 @@ void init(dt_iop_module_t *self)
 
 void init_global(dt_iop_module_so_t *self)
 {
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_tonecurve_global_data_t *gd = malloc(sizeof(dt_iop_tonecurve_global_data_t));
-  self->data = gd;
-  gd->kernel_tonecurve = dt_opencl_create_kernel(program, "tonecurve");
-  for(int k = 0; k < 3; k++)
-  {
-    gd->picked_color[k] = .0f;
-    gd->picked_color_min[k] = .0f;
-    gd->picked_color_max[k] = .0f;
-    gd->picked_output_color[k] = .0f;
-  }
+  self->data = calloc(1, sizeof(dt_iop_tonecurve_global_data_t));
 }
 
 void cleanup_global(dt_iop_module_so_t *self)
 {
-  dt_iop_tonecurve_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_tonecurve);
   free(self->data);
   self->data = NULL;
 }

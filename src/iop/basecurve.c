@@ -19,11 +19,7 @@
 #include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
-#include "common/colorspaces_inline_conversions.h"
-#include "common/debug.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "common/rgb_norms.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -36,6 +32,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/accelerators.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 
 #include <regex.h>
@@ -338,26 +335,6 @@ typedef struct dt_iop_basecurve_data_t
   int preserve_colors;
 } dt_iop_basecurve_data_t;
 
-typedef struct dt_iop_basecurve_global_data_t
-{
-  int kernel_basecurve_lut;
-  int kernel_basecurve_legacy_lut;
-  int kernel_basecurve_compute_features;
-  int kernel_basecurve_blur_h;
-  int kernel_basecurve_blur_v;
-  int kernel_basecurve_expand;
-  int kernel_basecurve_reduce;
-  int kernel_basecurve_detail;
-  int kernel_basecurve_adjust_features;
-  int kernel_basecurve_blend_gaussian;
-  int kernel_basecurve_blend_laplacian;
-  int kernel_basecurve_normalize;
-  int kernel_basecurve_reconstruct;
-  int kernel_basecurve_finalize;
-} dt_iop_basecurve_global_data_t;
-
-
-
 const char *name()
 {
   return _("base curve");
@@ -568,828 +545,147 @@ static float exposure_increment(float stops, int e, float fusion, float bias)
   return powf(2.0f, stops * e + offset);
 }
 
-#ifdef HAVE_OPENCL
-static
-int gauss_blur_cl(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_iop_t *piece,
-                  cl_mem dev_in,
-                  cl_mem dev_out,
-                  cl_mem dev_tmp,
-                  const int width,
-                  const int height)
+#define MAX_LEVELS 8
+
+static int _levels(const dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_basecurve_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  /* horizontal blur */
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_blur_h, width, height,
-    CLARG(dev_in), CLARG(dev_tmp), CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS) return FALSE;
-
-  /* vertical blur */
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_blur_v, width, height,
-    CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS) return FALSE;
-
-  return TRUE;
+  const dt_iop_roi_t *const domain = &piece->plan.domain;
+  const int radius = ceilf(256.f * domain->scale / piece->iscale);
+  // a level of step s has ceil(size / s) samples and needs at least four
+  const int limit = MIN(radius, (MIN(domain->width, domain->height) - 1) / 3);
+  int levels = 1;
+  while(levels < MAX_LEVELS && (1 << levels) <= limit) ++levels;
+  return levels;
 }
 
-static
-int gauss_expand_cl(dt_iop_module_t *self,
-                    dt_dev_pixelpipe_iop_t *piece,
-                    cl_mem dev_in,
-                    cl_mem dev_out,
-                    cl_mem dev_tmp,
-                    const int width,
-                    const int height)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  dt_iop_basecurve_global_data_t *gd = self->global_data;
+  const dt_iop_basecurve_data_t *const d = piece->data;
+  *roi_in = *roi_out;
+  if(!d->exposure_fusion) return;
 
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_expand, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS) return FALSE;
-
-  return gauss_blur_cl(self, piece, dev_out, dev_out, dev_tmp, width, height);
+  // reduction and expansion each need 2 * (step - 1) pixels, plus four for contrast
+  const int step = 1 << (_levels(piece) - 1);
+  *roi_in = dt_iop_window_input(piece, roi_out, 4 * step);
+  // every reduction must select the same even samples as the full image
+  const int phase = MAX(step, 2);
+  const int dx = (roi_in->x - piece->plan.domain.x) % phase;
+  const int dy = (roi_in->y - piece->plan.domain.y) % phase;
+  roi_in->x -= dx;
+  roi_in->y -= dy;
+  roi_in->width += dx;
+  roi_in->height += dy;
 }
 
-
-static
-int gauss_reduce_cl(dt_iop_module_t *self,
-                    dt_dev_pixelpipe_iop_t *piece,
-                    cl_mem dev_in,
-                    cl_mem dev_coarse,
-                    cl_mem dev_detail,
-                    cl_mem dev_tmp1,
-                    cl_mem dev_tmp2,
-                    const int width,
-                    const int height)
-{
-  dt_iop_basecurve_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  {
-    if(!gauss_blur_cl(self, piece, dev_in, dev_tmp1, dev_tmp2, width, height))
-      return FALSE;
-
-    const int cw = (width - 1) / 2 + 1;
-    const int ch = (height - 1) / 2 + 1;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_reduce, cw, ch,
-      CLARG(dev_tmp1), CLARG(dev_coarse), CLARG(cw), CLARG(ch));
-    if(err != CL_SUCCESS) return FALSE;
-  }
-
-  if(dev_detail != NULL)
-  {
-    if(!gauss_expand_cl(self, piece, dev_coarse, dev_tmp1, dev_tmp2, width, height))
-      return FALSE;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_detail, width, height,
-      CLARG(dev_in), CLARG(dev_tmp1), CLARG(dev_detail), CLARG(width), CLARG(height));
-    if(err != CL_SUCCESS) return FALSE;
-  }
-
-  return TRUE;
-}
-
-static
-int process_cl_fusion(dt_iop_module_t *self,
-                      dt_dev_pixelpipe_iop_t *piece,
-                      cl_mem dev_in,
-                      cl_mem dev_out,
-                      const dt_iop_roi_t *const roi_in,
-                      const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_basecurve_data_t *d = piece->data;
-  dt_iop_basecurve_global_data_t *gd = self->global_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  const int num_levels_max = 8;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int rad = MIN(width, (int)ceilf(256 * roi_in->scale / piece->iscale));
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
-  cl_float *profile_lut_cl = NULL;
-
-  cl_mem *dev_col = calloc(num_levels_max, sizeof(cl_mem));
-  cl_mem *dev_comb = calloc(num_levels_max, sizeof(cl_mem));
-
-  cl_mem dev_tmp1 = NULL;
-  cl_mem dev_tmp2 = NULL;
-  cl_mem dev_m = NULL;
-  cl_mem dev_coeffs = NULL;
-
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-  const int preserve_colors = d->preserve_colors;
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid, &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto error;
-
-  int num_levels = num_levels_max;
-
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_tmp1 = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  if(dev_tmp1 == NULL) goto error;
-
-  dev_tmp2 = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  if(dev_tmp2 == NULL) goto error;
-
-  // allocate buffers for wavelet transform and blending
-  for(int k = 0, step = 1, w = width, h = height; k < num_levels; k++)
-  {
-    const size_t area[2] = { w, h };
-    // coarsest step is some % of image width.
-    dev_col[k] = dt_opencl_alloc_device(devid, w, h, sizeof(float) * 4);
-    if(dev_col[k] == NULL) goto error;
-
-    dev_comb[k] = dt_opencl_alloc_device(devid, w, h, sizeof(float) * 4);
-    if(dev_comb[k] == NULL) goto error;
-
-    err = dt_opencl_fill_image(devid, dev_comb[k], CLIMG_ORIGIN, area, 0.0f);
-    if(err != CL_SUCCESS) goto error;
-
-    w = (w - 1) / 2 + 1;
-    h = (h - 1) / 2 + 1;
-    step *= 2;
-
-    if(step > rad || w < 4 || h < 4)
-    {
-      num_levels = k + 1;
-      break;
-    }
-  }
-
-  dev_m = dt_opencl_copy_host_to_image(devid, d->table, 256, 256, sizeof(float));
-  if(dev_m == NULL) goto error;
-
-  dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->unbounded_coeffs);
-  if(dev_coeffs == NULL) goto error;
-
-
-  for(int e = 0; e < d->exposure_fusion + 1; e++)
-  {
-    // for every exposure fusion image: push by some ev, apply base curve and compute features
-    {
-      const float mul = exposure_increment(d->exposure_stops, e, d->exposure_fusion, d->exposure_bias);
-
-      if(d->preserve_colors == DT_RGB_NORM_NONE)
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_legacy_lut, width, height,
-          CLARG(dev_in), CLARG(dev_tmp1),
-          CLARG(width), CLARG(height), CLARG(mul), CLARG(dev_m), CLARG(dev_coeffs));
-      else
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_lut, width, height,
-          CLARG(dev_in), CLARG(dev_tmp1), CLARG(width),
-          CLARG(height), CLARG(mul), CLARG(dev_m), CLARG(dev_coeffs), CLARG(preserve_colors), CLARG(dev_profile_info),
-          CLARG(dev_profile_lut), CLARG(use_work_profile));
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_compute_features, width, height,
-        CLARG(dev_tmp1), CLARG(dev_col[0]),
-        CLARG(width), CLARG(height));
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    // create gaussian pyramid of color buffer
-    if(!gauss_reduce_cl(self, piece, dev_col[0], dev_col[1], dev_out, dev_tmp1, dev_tmp2, width, height))
-      goto error;
-
-    // adjust features
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_adjust_features, width, height,
-        CLARG(dev_col[0]), CLARG(dev_out), CLARG(dev_tmp1), CLARG(width), CLARG(height));
-      if(err != CL_SUCCESS) goto error;
-
-      const size_t region[2] = { width, height };
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp1, dev_col[0], CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    for(int k = 1, w = width, h = height; k < num_levels; k++)
-    {
-      if(!gauss_reduce_cl(self, piece, dev_col[k-1], dev_col[k], NULL, dev_tmp1, dev_tmp2, w, h))
-        goto error;
-
-      w = (w - 1) / 2 + 1;
-      h = (h - 1) / 2 + 1;
-    }
-
-    // update pyramid coarse to fine
-    for(int k = num_levels - 1; k >= 0; k--)
-    {
-      int w = width;
-      int h = height;
-
-      for(int i = 0; i < k; i++)
-      {
-        w = (w - 1) / 2 + 1;
-        h = (h - 1) / 2 + 1;
-      }
-
-      // dev_col[k+1] -> dev_tmp2[k]
-      if(k != num_levels - 1)
-        if(!gauss_expand_cl(self, piece, dev_col[k+1], dev_tmp2, dev_tmp1, w, h))
-          goto error;
-
-      // blend images into output pyramid
-      if(k == num_levels - 1)
-        // blend gaussian base
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_blend_gaussian, w, h,
-          CLARG(dev_comb[k]), CLARG(dev_col[k]), CLARG(dev_tmp1), CLARG(w), CLARG(h));
-      else
-        // blend laplacian
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_blend_laplacian, w, h,
-          CLARG(dev_comb[k]), CLARG(dev_col[k]), CLARG(dev_tmp2), CLARG(dev_tmp1), CLARG(w), CLARG(h));
-
-      if(err != CL_SUCCESS) goto error;
-
-      const size_t region[2] = { w, h };
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp1, dev_comb[k], CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS) goto error;
-    }
-  }
-
-  // normalize and reconstruct output pyramid buffer coarse to fine
-  for(int k = num_levels - 1; k >= 0; k--)
-  {
-    int w = width;
-    int h = height;
-
-    for(int i = 0; i < k; i++)
-    {
-      w = (w - 1) / 2 + 1;
-      h = (h - 1) / 2 + 1;
-    }
-
-    {
-      // normalize both gaussian base and laplacian
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_normalize, w, h,
-        CLARG(dev_comb[k]), CLARG(dev_tmp1), CLARG(w), CLARG(h));
-      if(err != CL_SUCCESS) goto error;
-
-      // dev_tmp1[k] -> dev_comb[k]
-      const size_t region[2] = { w, h };
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp1, dev_comb[k], CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    if(k < num_levels - 1)
-    {
-      // reconstruct output image
-
-      // dev_comb[k+1] -> dev_tmp1
-      if(!gauss_expand_cl(self, piece, dev_comb[k+1], dev_tmp1, dev_tmp2, w, h))
-        goto error;
-
-      // dev_comb[k] + dev_tmp1 -> dev_tmp2
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_reconstruct, w, h,
-        CLARG(dev_comb[k]), CLARG(dev_tmp1), CLARG(dev_tmp2), CLARG(w), CLARG(h));
-      if(err != CL_SUCCESS) goto error;
-
-      // dev_tmp2 -> dev_comb[k]
-      const size_t region[2] = { w, h };
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp2, dev_comb[k], CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS) goto error;
-    }
-  }
-
-  // copy output buffer
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_finalize, width, height,
-      CLARG(dev_in), CLARG(dev_comb[0]), CLARG(dev_out), CLARG(width), CLARG(height));
-
-error:
-  for(int k = 0; k < num_levels_max; k++)
-  {
-    dt_opencl_release_mem_object(dev_col[k]);
-    dt_opencl_release_mem_object(dev_comb[k]);
-  }
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-  dt_opencl_release_mem_object(dev_m);
-  dt_opencl_release_mem_object(dev_coeffs);
-  dt_opencl_release_mem_object(dev_tmp1);
-  dt_opencl_release_mem_object(dev_tmp2);
-  free(dev_comb);
-  free(dev_col);
-  return err;
-}
-
-static
-int process_cl_lut(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   cl_mem dev_in,
-                   cl_mem dev_out,
-                   const dt_iop_roi_t *const roi_in,
-                   const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_basecurve_data_t *d = piece->data;
-  dt_iop_basecurve_global_data_t *gd = self->global_data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  cl_mem dev_m = NULL;
-  cl_mem dev_coeffs = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
-  cl_float *profile_lut_cl = NULL;
-
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int preserve_colors = d->preserve_colors;
-
-  dev_m = dt_opencl_copy_host_to_image(devid, d->table, 256, 256, sizeof(float));
-  dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->unbounded_coeffs);
-  if(!dev_m || !dev_coeffs) goto error;
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid, &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto error;
-
-  // read data/kernels/basecurve.cl for a description of "legacy" vs current
-  // Conditional is moved outside of the OpenCL operations for performance.
-  if(d->preserve_colors == DT_RGB_NORM_NONE)
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_legacy_lut, width, height,
-          CLARG(dev_in), CLARG(dev_out),
-          CLARG(width), CLARG(height), CLARGFLOAT(1.0f), CLARG(dev_m), CLARG(dev_coeffs));
-  else
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basecurve_lut, width, height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(width), CLARG(height),
-      CLARGFLOAT(1.0f), CLARG(dev_m), CLARG(dev_coeffs), CLARG(preserve_colors), CLARG(dev_profile_info),
-      CLARG(dev_profile_lut), CLARG(use_work_profile));
-
-error:
-  dt_opencl_release_mem_object(dev_m);
-  dt_opencl_release_mem_object(dev_coeffs);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-  return err;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_basecurve_data_t *d = piece->data;
-
-  if(d->exposure_fusion)
-    return process_cl_fusion(self, piece, dev_in, dev_out, roi_in, roi_out);
-  else
-    return process_cl_lut(self, piece, dev_in, dev_out, roi_in, roi_out);
-}
-
-#endif
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  dt_iop_basecurve_data_t *const d = piece->data;
-
-  tiling->maxbuf = 1.0f;
-  tiling->overhead = 0;
-  tiling->align = 1;
-
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  const dt_iop_basecurve_data_t *const d = piece->data;
   if(d->exposure_fusion)
   {
-    const int rad = MIN(roi_in->width, (int)ceilf(256 * roi_in->scale / piece->iscale));
-    tiling->factor = 6.666f;                 // in + out + col[] + comb[] + 2*tmp
-    tiling->overlap = rad;
-  }
-  else
-  {
-    tiling->factor = 2.0f;                   // in + out
-    tiling->overlap = 0;
+    tiling->factor += 4.5f; // three pyramids with odd dimensions rounded up
   }
 }
 
-// See comments of opencl version in data/kernels/basecurve.cl for description of the meaning of "legacy"
-static inline void apply_legacy_curve(
-    const float *const in,
-    float *const out,
-    const int width,
-    const int height,
-    const float mul,
-    const float *const table,
-    const float *const unbounded_coeffs)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const size_t npixels = (size_t)width * height;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4*npixels; k += 4)
+  const dt_iop_basecurve_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.work_profile;
+  const float *const weights = dt_halide_luma_weights(profile);
+  const float *const fit = d->unbounded_coeffs;
+  dt_halide_buffer_t *const table = dt_halide_table(d->table, 65536);
+  const gboolean nonlinear = d->preserve_colors == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut;
+  dt_halide_trc_t trc = { 0 };
+  if(nonlinear) trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+
+  const int levels = d->exposure_fusion ? _levels(piece) : 0;
+  // even a single-level blend measures contrast against a reduced image
+  const int images = levels ? MAX(levels, 2) : 0;
+  const halide_dimension_t *const in = call->input->dim;
+  dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->plan.domain.scale };
+  dt_halide_buffer_t *color[MAX_LEVELS] = { NULL }, *sum[2][MAX_LEVELS] = { { NULL } };
+  int err = halide_error_code_out_of_memory;
+  for(int k = 0; k < images; ++k)
   {
-    for(int i = 0; i < 3; i++)
+    color[k] = dt_halide_alloc(backend, &roi);
+    if(!color[k]) goto cleanup;
+    if(k < levels)
+      for(int i = 0; i < 2; ++i)
+      {
+        sum[i][k] = dt_halide_alloc(backend, &roi);
+        if(!sum[i][k]) goto cleanup;
+      }
+    roi.width = (roi.width + 1) / 2;
+    roi.height = (roi.height + 1) / 2;
+  }
+
+  for(int e = 0; e <= d->exposure_fusion; ++e)
+  {
+    if(dt_dev_piece_shutdown(piece, levels > 0))
     {
-      const float f = in[k+i] * mul;
-      // use base curve for values < 1, else use extrapolation.
-      if(f < 1.0f)
-        out[k+i] = fmaxf(table[CLAMP((int)(f * 0x10000ul), 0, 0xffff)], 0.f);
-      else
-        out[k+i] = fmaxf(dt_iop_eval_exp(unbounded_coeffs, f), 0.f);
-    }
-    out[k+3] = in[k+3];
-  }
-}
-
-// See description of the equivalent OpenCL function in data/kernels/basecurve.cl
-static inline void apply_curve(
-    const float *const in,
-    float *const out,
-    const int width,
-    const int height,
-    const int preserve_colors,
-    const float mul,
-    const float *const table,
-    const float *const unbounded_coeffs,
-    const dt_iop_order_iccprofile_info_t *const work_profile)
-{
-  const size_t npixels = (size_t)width * height;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4*npixels; k += 4)
-  {
-    float ratio = 1.f;
-    // FIXME: Determine if we can get rid of the conditionals within this function in some way to improve performance.
-    // However, solving this one is much harder than the conditional for legacy vs. current
-    const float lum = mul * dt_rgb_norm(in+k, preserve_colors, work_profile);
-    if(lum > 0.f)
-    {
-      const float curve_lum = (lum < 1.0f)
-        ? table[CLAMP((int)(lum * 0x10000ul), 0, 0xffff)]
-        : dt_iop_eval_exp(unbounded_coeffs, lum);
-      ratio = mul * curve_lum / lum;
-    }
-    for(size_t c = 0; c < 3; c++)
-    {
-      out[k+c] = fmaxf(ratio * in[k+c], 0.f);
-    }
-    out[k+3] = in[k+3];
-  }
-}
-
-static inline void compute_features(
-    float *const col,
-    const int wd,
-    const int ht)
-{
-  // features are product of
-  // 1) well exposedness
-  // 2) saturation
-  // 3) local contrast (handled in laplacian form later)
-  const size_t npixels = (size_t)wd * ht;
-  DT_OMP_FOR()
-  for(size_t x = 0; x < 4*npixels; x += 4)
-  {
-    const float max = MAX(col[x], MAX(col[x+1], col[x+2]));
-    const float min = MIN(col[x], MIN(col[x+1], col[x+2]));
-    const float sat = .1f + .1f*(max-min)/MAX(1e-4f, max);
-
-    const float c = 0.54f;
-    float v = fabsf(col[x]-c);
-    v = MAX(fabsf(col[x+1]-c), v);
-    v = MAX(fabsf(col[x+2]-c), v);
-    const float var = 0.5;
-    const float exp = .2f + dt_fast_expf(-v*v/(var*var));
-    col[x+3] = sat * exp;
-  }
-}
-
-static inline void gauss_blur(
-    const float *const input,
-    float *const output,
-    const size_t wd,
-    const size_t ht)
-{
-  const float w[5] = { 1.f / 16.f, 4.f / 16.f, 6.f / 16.f, 4.f / 16.f, 1.f / 16.f };
-  float *tmp = dt_alloc_align_float((size_t)4 * wd * ht);
-  dt_iop_image_fill(tmp, 0.0f, wd, ht, 4);
-  DT_OMP_FOR()
-  for(int j=0;j<ht;j++)
-  { // horizontal pass
-    // left borders
-    for(int i=0;i<2;i++)
-      for(int ii=-2;ii<=2;ii++)
-        for_four_channels(c)
-          tmp[4*(j*wd+i)+c] += input[4*(j*wd+MAX(-i-ii,i+ii))+c] * w[ii+2];
-    // most pixels
-    for(int i=2;i<wd-2;i++)
-      for(int ii=-2;ii<=2;ii++)
-        for_four_channels(c)
-          tmp[4*(j*wd+i)+c] += input[4*(j*wd+i+ii)+c] * w[ii+2];
-    // right borders
-    for(int i=wd-2;i<wd;i++)
-      for(int ii=-2;ii<=2;ii++)
-        for_four_channels(c)
-          tmp[4*(j*wd+i)+c] += input[4*(j*wd+MIN(i+ii, wd-(i+ii-wd+1) ))+c] * w[ii+2];
-  }
-  dt_iop_image_fill(output, 0.0f, wd, ht, 4);
-  DT_OMP_FOR()
-  for(int i=0;i<wd;i++)
-  { // vertical pass
-    for(int j=0;j<2;j++)
-      for(int jj=-2;jj<=2;jj++)
-        for_four_channels(c)
-          output[4*(j*wd+i)+c] += tmp[4*(MAX(-j-jj,j+jj)*wd+i)+c] * w[jj+2];
-    for(int j=2;j<ht-2;j++)
-      for(int jj=-2;jj<=2;jj++)
-        for_four_channels(c)
-          output[4*(j*wd+i)+c] += tmp[4*((j+jj)*wd+i)+c] * w[jj+2];
-    for(int j=ht-2;j<ht;j++)
-      for(int jj=-2;jj<=2;jj++)
-        for_four_channels(c)
-          output[4*(j*wd+i)+c] += tmp[4*(MIN(j+jj, ht-(j+jj-ht+1))*wd+i)+c] * w[jj+2];
-  }
-  dt_free_align(tmp);
-}
-
-static inline void gauss_expand(
-    const float *const input, // coarse input
-    float *const fine,        // upsampled, blurry output
-    const size_t wd,          // fine res
-    const size_t ht)
-{
-  const size_t cw = (wd-1)/2+1;
-  // fill numbers in even pixels, zero odd ones
-  dt_iop_image_fill(fine, 0.0f, wd, ht, 4);
-  DT_OMP_FOR(collapse(2))
-  for(int j=0;j<ht;j+=2)
-    for(int i=0;i<wd;i+=2)
-      for_four_channels(c)
-        fine[4*(j*wd+i)+c] = 4.0f * input[4*(j/2*cw + i/2)+c];
-
-  // convolve with same kernel weights mul by 4:
-  gauss_blur(fine, fine, wd, ht);
-}
-
-// XXX FIXME: we'll need to pad up the image to get a good boundary condition!
-// XXX FIXME: downsampling will not result in an energy conserving pattern (every 4 pixels one sample)
-// XXX FIXME: neither will a mirror boundary condition (mirrors in subsampled values at random density)
-// TODO: copy laplacian code from local laplacian filters, it's faster.
-static inline void gauss_reduce(
-    const float *const input, // fine input buffer
-    float *const coarse,      // coarse scale, blurred input buf
-    float *const detail,      // detail/laplacian, fine scale, or 0
-    const size_t wd,
-    const size_t ht)
-{
-  // blur, store only coarse res
-  const size_t cw = (wd-1)/2+1, ch = (ht-1)/2+1;
-
-  float *blurred = dt_alloc_align_float((size_t)4 * wd * ht);
-  if(blurred)
-  {
-    gauss_blur(input, blurred, wd, ht);
-  }
-  else
-  {
-    blurred = (float*)input;
-    dt_print(DT_DEBUG_ALWAYS,"[basecurve] gauss_reduce out of memory, skipping blurring");
-  }
-  for(size_t j=0;j<ch;j++)
-    for(size_t i=0;i<cw;i++)
-      for_four_channels(c)
-        coarse[4*(j*cw+i)+c] = blurred[4*(2*j*wd+2*i)+c];
-  if(blurred != input)
-    dt_free_align(blurred);
-
-  if(detail)
-  {
-    // compute laplacian/details: expand coarse buffer into detail
-    // buffer subtract expanded buffer from input in place
-    gauss_expand(coarse, detail, wd, ht);
-    for(size_t k=0;k<wd*ht*4;k++)
-      detail[k] = input[k] - detail[k];
-  }
-}
-
-void process_fusion(dt_iop_module_t *self,
-                    dt_dev_pixelpipe_iop_t *piece,
-                    const void *const ivoid,
-                    void *const ovoid,
-                    const dt_iop_roi_t *const roi_in,
-                    const dt_iop_roi_t *const roi_out)
-{
-  const float *const in = (const float *)ivoid;
-  float *const out = (float *)ovoid;
-  dt_iop_basecurve_data_t *const d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  // allocate temporary buffer for wavelet transform + blending
-  const int wd = roi_in->width, ht = roi_in->height;
-  int num_levels = 8;
-  float **col = calloc(sizeof(float *),num_levels);
-  float **comb = calloc(sizeof(float *),num_levels);
-  int w = wd, h = ht;
-  const int rad = MIN(wd, (int)ceilf(256 * roi_in->scale / piece->iscale));
-  int step = 1;
-  for(int k = 0; k < num_levels; k++)
-  {
-    // coarsest step is some % of image width.
-    col[k]  = dt_alloc_align_float((size_t)4 * w * h);
-    comb[k] = dt_alloc_align_float((size_t)4 * w * h);
-    if(!col[k] || !comb[k])
-    {
-      dt_iop_copy_image_roi(ovoid, ivoid, piece->colors, roi_in, roi_out);
-      dt_print(DT_DEBUG_ALWAYS,"[basecurve] process_fusion out of memory, skipping");
+      err = halide_error_code_generic_error;
       goto cleanup;
     }
-    dt_iop_image_fill(comb[k],  0.0f, w, h, 4);
-    w = (w - 1) / 2 + 1;
-    h = (h - 1) / 2 + 1;
-    step *= 2;
-    if(step > rad || w < 4 || h < 4)
-    {
-      num_levels = k + 1;
-      break;
-    }
-  }
 
-  for(int e = 0; e < d->exposure_fusion + 1; e++)
-  {
-    // for every exposure fusion image:
-    // push by some ev, apply base curve:
+    const float gain = exposure_increment(d->exposure_stops, e, d->exposure_fusion, d->exposure_bias);
+    dt_halide_buffer_t **const next = sum[e % 2];
+    halide_buffer_t *const mapped = levels ? &next[0]->buffer : call->output;
     if(d->preserve_colors == DT_RGB_NORM_NONE)
-      apply_legacy_curve(in, col[0], wd, ht,
-                         exposure_increment(d->exposure_stops, e, d->exposure_fusion, d->exposure_bias),
-                         d->table, d->unbounded_coeffs);
+      err = backend->basecurve_channels(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain, mapped);
+    else if(nonlinear)
+      err = backend->basecurve_trc(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain,
+                                  DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), mapped);
     else
-      apply_curve(in, col[0], wd, ht, d->preserve_colors, exposure_increment(d->exposure_stops, e, d->exposure_fusion, d->exposure_bias),
-                  d->table, d->unbounded_coeffs, work_profile);
+      err = backend->basecurve_norm(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain,
+                                   d->preserve_colors, DT_HALIDE_RGB(weights), mapped);
+    if(err || !levels) goto cleanup;
 
-    // compute features
-    compute_features(col[0], wd, ht);
+    // the first reduction measures contrast. Only then can the weight pyramid begin
+    err = backend->basecurve_reduce(mapped, &color[1]->buffer);
+    if(err) goto cleanup;
+    err = backend->basecurve_features(mapped, &color[1]->buffer, &color[0]->buffer);
+    if(err) goto cleanup;
 
-    // create gaussian pyramid of colour buffer
-    w = wd;
-    h = ht;
-    gauss_reduce(col[0], col[1], out, w, h);
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4ul * wd * ht; k += 4)
-      col[0][k + 3] *= .1f + sqrtf(out[k] * out[k] + out[k + 1] * out[k + 1] + out[k + 2] * out[k + 2]);
-
-// #define DEBUG_VIS2
-#ifdef DEBUG_VIS2 // transform weights in channels
-    for(size_t k = 0; k < 4ul * w * h; k += 4) col[0][k + e] = col[0][k + 3];
-#endif
-
-// #define DEBUG_VIS
-#ifdef DEBUG_VIS // DEBUG visualise weight buffer
-    for(size_t k = 0; k < 4ul * w * h; k += 4) comb[0][k + e] = col[0][k + 3];
-    continue;
-#endif
-
-    for(int k = 1; k < num_levels; k++)
+    for(int k = 0; k < levels; ++k)
     {
-      gauss_reduce(col[k - 1], col[k], 0, w, h);
-      w = (w - 1) / 2 + 1;
-      h = (h - 1) / 2 + 1;
-    }
-
-    // update pyramid coarse to fine
-    for(int k = num_levels - 1; k >= 0; k--)
-    {
-      w = wd;
-      h = ht;
-      for(int i = 0; i < k; i++)
+      const gboolean base = k == levels - 1;
+      halide_buffer_t *const fine = &color[k]->buffer;
+      halide_buffer_t *const coarse = base ? fine : &color[k + 1]->buffer;
+      halide_buffer_t *const previous = e ? &sum[(e + 1) % 2][k]->buffer : fine;
+      if(!base)
       {
-        w = (w - 1) / 2 + 1;
-        h = (h - 1) / 2 + 1;
+        err = backend->basecurve_reduce(fine, coarse);
+        if(err) goto cleanup;
       }
-      // abuse output buffer as temporary memory:
-      if(k != num_levels - 1)
-        gauss_expand(col[k + 1], out, w, h);
-      const size_t npixels = (size_t)w * h;
-      DT_OMP_FOR()
-      for(size_t x = 0; x < 4 * npixels; x += 4)
-      {
-        // blend images into output pyramid
-        if(k == num_levels - 1) // blend gaussian base
-#ifdef DEBUG_VIS2
-          ;
-#else
-        {
-        for(int c = 0; c < 3; c++)
-          comb[k][x + c] += col[k][x + 3] * col[k][x + c];
-        }
-#endif
-        else // laplacian
-        {
-          for(int c = 0; c < 3; c++)
-            comb[k][x + c] += col[k][x + 3] * (col[k][x + c] - out[x + c]);
-        }
-        comb[k][x + 3] += col[k][x + 3];
-      }
+      err = backend->basecurve_blend(fine, coarse, previous, base, e == 0, &next[k]->buffer);
+      if(err) goto cleanup;
     }
   }
 
-#ifndef DEBUG_VIS // DEBUG: switch off when visualising weight buf
-  // normalise and reconstruct output pyramid buffer coarse to fine
-  for(int k = num_levels - 1; k >= 0; k--)
+  for(int k = levels - 1; k >= 0; --k)
   {
-    w = wd;
-    h = ht;
-    for(int i = 0; i < k; i++)
-    {
-      w = (w - 1) / 2 + 1;
-      h = (h - 1) / 2 + 1;
-    }
-
-    // normalise both gaussian base and laplacians:
-    DT_OMP_FOR()
-    for(size_t i = 0; i < (size_t)4 * w * h; i += 4)
-      if(comb[k][i + 3] > 1e-8f)
-        for(int c = 0; c < 3; c++) comb[k][i + c] /= comb[k][i + 3];
-
-    if(k < num_levels - 1)
-    { // reconstruct output image
-      gauss_expand(comb[k + 1], out, w, h);
-      DT_OMP_FOR()
-      for(size_t x = 0; x < (size_t)4 * h * w; x += 4)
-        {
-        for(int c = 0; c < 3; c++)
-          comb[k][x + c] += out[x + c];
-        }
-    }
-  }
-#endif
-  // copy output buffer
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)4 * wd * ht; k += 4)
-  {
-    out[k + 0] = fmaxf(comb[0][k + 0], 0.f);
-    out[k + 1] = fmaxf(comb[0][k + 1], 0.f);
-    out[k + 2] = fmaxf(comb[0][k + 2], 0.f);
-    out[k + 3] = in[k + 3]; // pass on 4th channel
+    const gboolean base = k == levels - 1;
+    halide_buffer_t *const band = &sum[d->exposure_fusion % 2][k]->buffer;
+    halide_buffer_t *const coarse = base ? band : &color[k + 1]->buffer;
+    halide_buffer_t *const output = k ? &color[k]->buffer : call->output;
+    err = backend->basecurve_reconstruct(band, coarse, call->input, base, k == 0, output);
+    if(err) break;
   }
 
-  // free temp buffers
 cleanup:
-  for(int k = 0; k < num_levels; k++)
+  for(int k = 0; k < images; ++k)
   {
-    dt_free_align(col[k]);
-    dt_free_align(comb[k]);
+    dt_halide_free(color[k]);
+    dt_halide_free(sum[0][k]);
+    dt_halide_free(sum[1][k]);
   }
-  free(col);
-  free(comb);
-}
-
-void process_lut(dt_iop_module_t *self,
-                 dt_dev_pixelpipe_iop_t *piece,
-                 const void *const ivoid,
-                 void *const ovoid,
-                 const dt_iop_roi_t *const roi_in,
-                 const dt_iop_roi_t *const roi_out)
-{
-  const float *const in = (const float *)ivoid;
-  float *const out = (float *)ovoid;
-  //const int ch = piece->colors; <-- it appears someone was trying to make this handle monochrome data,
-  //however the for loops only handled RGBA - FIXME, determine what possible data formats and channel
-  //configurations we might encounter here and handle those too
-  dt_iop_basecurve_data_t *const d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  const int wd = roi_in->width, ht = roi_in->height;
-
-  // Compared to previous implementation, we've at least moved this conditional outside of the image processing loops
-  // so that it is evaluated only once.  See FIXME comments in apply_curve for more potential performance improvements
-  if(d->preserve_colors == DT_RGB_NORM_NONE)
-    apply_legacy_curve(in, out, wd, ht, 1.0, d->table, d->unbounded_coeffs);
-  else
-    apply_curve(in, out, wd, ht, d->preserve_colors, 1.0, d->table, d->unbounded_coeffs, work_profile);
-}
-
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_basecurve_data_t *const d = piece->data;
-
-  // are we doing exposure fusion?
-  if(d->exposure_fusion)
-    process_fusion(self, piece, ivoid, ovoid, roi_in, roi_out);
-  else
-    process_lut(self, piece, ivoid, ovoid, roi_in, roi_out);
+  if(nonlinear) dt_halide_trc_free(trc);
+  dt_halide_free(table);
+  return err;
 }
 
 static inline int _basecurve_nodes(const int nodes)
@@ -1410,6 +706,9 @@ void commit_params(dt_iop_module_t *self,
   d->exposure_stops = p->exposure_stops;
   d->exposure_bias = p->exposure_bias;
   d->preserve_colors = p->preserve_colors;
+  piece->region = d->exposure_fusion ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
+  piece->resolved = &piece->plan.domain;
+  piece->resolved_size = d->exposure_fusion ? sizeof(piece->plan.domain) : 0;
 
   const int ch = 0;
   // take care of possible change of curve type or number of nodes (not yet implemented in UI)
@@ -1492,48 +791,6 @@ void init(dt_iop_module_t *self)
   dt_iop_basecurve_params_t *d = self->default_params;
   d->basecurve[0][1].x = d->basecurve[0][1].y = 1.0;
   d->basecurve_nodes[0] = 2;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 18; // basecurve.cl, from programs.conf
-  dt_iop_basecurve_global_data_t *gd = malloc(sizeof(dt_iop_basecurve_global_data_t));
-  self->data = gd;
-  gd->kernel_basecurve_lut = dt_opencl_create_kernel(program, "basecurve_lut");
-  gd->kernel_basecurve_legacy_lut = dt_opencl_create_kernel(program, "basecurve_legacy_lut");
-  gd->kernel_basecurve_compute_features = dt_opencl_create_kernel(program, "basecurve_compute_features");
-  gd->kernel_basecurve_blur_h = dt_opencl_create_kernel(program, "basecurve_blur_h");
-  gd->kernel_basecurve_blur_v = dt_opencl_create_kernel(program, "basecurve_blur_v");
-  gd->kernel_basecurve_expand = dt_opencl_create_kernel(program, "basecurve_expand");
-  gd->kernel_basecurve_reduce = dt_opencl_create_kernel(program, "basecurve_reduce");
-  gd->kernel_basecurve_detail = dt_opencl_create_kernel(program, "basecurve_detail");
-  gd->kernel_basecurve_adjust_features = dt_opencl_create_kernel(program, "basecurve_adjust_features");
-  gd->kernel_basecurve_blend_gaussian = dt_opencl_create_kernel(program, "basecurve_blend_gaussian");
-  gd->kernel_basecurve_blend_laplacian = dt_opencl_create_kernel(program, "basecurve_blend_laplacian");
-  gd->kernel_basecurve_normalize = dt_opencl_create_kernel(program, "basecurve_normalize");
-  gd->kernel_basecurve_reconstruct = dt_opencl_create_kernel(program, "basecurve_reconstruct");
-  gd->kernel_basecurve_finalize = dt_opencl_create_kernel(program, "basecurve_finalize");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_basecurve_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_basecurve_lut);
-  dt_opencl_free_kernel(gd->kernel_basecurve_legacy_lut);
-  dt_opencl_free_kernel(gd->kernel_basecurve_compute_features);
-  dt_opencl_free_kernel(gd->kernel_basecurve_blur_h);
-  dt_opencl_free_kernel(gd->kernel_basecurve_blur_v);
-  dt_opencl_free_kernel(gd->kernel_basecurve_expand);
-  dt_opencl_free_kernel(gd->kernel_basecurve_reduce);
-  dt_opencl_free_kernel(gd->kernel_basecurve_detail);
-  dt_opencl_free_kernel(gd->kernel_basecurve_adjust_features);
-  dt_opencl_free_kernel(gd->kernel_basecurve_blend_gaussian);
-  dt_opencl_free_kernel(gd->kernel_basecurve_blend_laplacian);
-  dt_opencl_free_kernel(gd->kernel_basecurve_normalize);
-  dt_opencl_free_kernel(gd->kernel_basecurve_reconstruct);
-  dt_opencl_free_kernel(gd->kernel_basecurve_finalize);
-  free(self->data);
-  self->data = NULL;
 }
 
 static void dt_iop_basecurve_leave_notify(GtkEventControllerMotion *controller,

@@ -239,8 +239,7 @@ void commit_params(dt_iop_module_t *self,
 
 #if 0
 /** optional, always needed if tiling is permitted by setting
-    IOP_FLAGS_ALLOW_TILING Also define this if the module uses more
-    memory on the OpenCl device than the in& output buffers.
+    IOP_FLAGS_ALLOW_TILING
 */
 void tiling_callback(dt_iop_module_t *self,
                      dt_dev_pixelpipe_iop_t *piece,
@@ -250,10 +249,8 @@ void tiling_callback(dt_iop_module_t *self,
 {
   tiling->factor = 2.0f;    // input buffer + output buffer; increase
                             // if additional memory allocated
-  tiling->factor_cl = 2.0f; // same, but for OpenCL code path running on GPU
   tiling->maxbuf = 1.0f;    // largest buffer needed regardless of how
                             // tiling splits up the processing
-  tiling->maxbuf_cl = 1.0f; // same, but for running on GPU
   tiling->overhead = 0;     // number of bytes of fixed overhead
   tiling->overlap = 0;      // how many pixels do we need to access
                             // from the neighboring tile?

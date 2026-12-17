@@ -17,7 +17,6 @@
 */
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces_inline_conversions.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -25,6 +24,7 @@
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #ifdef GDK_WINDOWING_QUARTZ
 #include "osx/osx.h"
@@ -60,11 +60,6 @@ typedef struct dt_iop_colorize_data_t
   float b;
   float mix;
 } dt_iop_colorize_data_t;
-
-typedef struct dt_iop_colorize_global_data_t
-{
-  int kernel_colorize;
-} dt_iop_colorize_global_data_t;
 
 const char *name()
 {
@@ -140,77 +135,10 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const float *const in = (float*)ivoid;
-  float *const out = (float*)ovoid;
-  dt_iop_colorize_data_t *d = piece->data;
-
-  const float L = d->L;
-  const float a = d->a;
-  const float b = d->b;
-  const float mix = d->mix;
-  const float Lmlmix = L - (mix * 100.0f) / 2.0f;
-  const size_t npixels = (size_t)roi_out->height * roi_out->width;
-  const dt_aligned_pixel_t color = { 0.0f, a, b, 0.0f };
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float mixed_L = Lmlmix + in[4*k + 0] * mix;
-    copy_pixel(out + 4*k, color);
-    out[4*k] = mixed_L;
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorize_data_t *data = piece->data;
-  dt_iop_colorize_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float L = data->L;
-  const float a = data->a;
-  const float b = data->b;
-  const float mix = data->mix;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorize, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(mix), CLARG(L), CLARG(a), CLARG(b));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_colorize_global_data_t *gd = malloc(sizeof(dt_iop_colorize_global_data_t));
-  self->data = gd;
-  gd->kernel_colorize = dt_opencl_create_kernel(program, "colorize");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorize_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorize);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_colorize_data_t *const d = piece->data;
+  return call->backend->colorize(call->input, d->L, d->a, d->b, d->mix, call->output);
 }
 
 static inline void update_saturation_slider_end_color(GtkWidget *slider, float hue)
@@ -275,7 +203,8 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorize_params_t *p = (dt_iop_colorize_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  const dt_iop_colorize_params_t *const p = (const dt_iop_colorize_params_t *)p1;
   dt_iop_colorize_data_t *d = piece->data;
 
   /* create Lab */
@@ -310,14 +239,6 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_colorize_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)

@@ -25,7 +25,6 @@
 #include "common/interpolation.h"
 #include "common/math.h"
 #include "common/matrices.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -36,6 +35,7 @@
 #include "gui/accelerators.h"
 #include "gui/draw.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include "gui/guides.h"
 
@@ -437,14 +437,6 @@ typedef struct dt_iop_ashift_data_t
   float cb;
 } dt_iop_ashift_data_t;
 
-typedef struct dt_iop_ashift_global_data_t
-{
-  int kernel_ashift_bilinear;
-  int kernel_ashift_bicubic;
-  int kernel_ashift_lanczos2;
-  int kernel_ashift_lanczos3;
-} dt_iop_ashift_global_data_t;
-
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
                   const int old_version,
@@ -641,18 +633,6 @@ int legacy_params(dt_iop_module_t *self,
   }
 
   return 1;
-}
-
-// normalized product of two 3x1 vectors
-// dst needs to be different from v1 and v2
-// same accumulation order and fma as the ashift OpenCL kernels, so both sides round identically
-static inline void _mat3mulv_fma(float *dst, const float *const mat, const float *const v)
-{
-  for(int i = 0; i < 3; i++)
-  {
-    dst[i] = 0.0f;
-    for(int j = 0; j < 3; j++) dst[i] = fmaf(mat[3 * i + j], v[j], dst[i]);
-  }
 }
 
 static inline void vec3prodn(float *dst, const float *const v1, const float *const v2)
@@ -940,12 +920,12 @@ static void _homography(float *homograph,
   // no negative coordinates occur in output vector
   float umin = FLT_MAX, vmin = FLT_MAX;
   // visit all four corners
-  for(int y = 0; y < height; y += height - 1)
-    for(int x = 0; x < width; x += width - 1)
+  for(int y = 0; y < 2; y++)
+    for(int x = 0; x < 2; x++)
     {
       float pi[3], po[3];
-      pi[0] = x;
-      pi[1] = y;
+      pi[0] = x * (width - 1);
+      pi[1] = y * (height - 1);
       pi[2] = 1.0f;
       // moutput expects input in (x:y:1) format and gives output as (x:y:1)
       mat3mulv(po, (float *)moutput, pi);
@@ -1047,6 +1027,20 @@ gboolean distort_transform(dt_iop_module_t *self,
 }
 
 
+static void _inverse_homography(const dt_dev_pixelpipe_iop_t *piece, const float scale,
+                                float matrix[3][3], float *cx, float *cy)
+{
+  const dt_iop_ashift_data_t *const data = piece->data;
+  _homography((float *)matrix, data->rotation, data->lensshift_v, data->lensshift_h,
+              data->shear, data->f_length_kb, data->orthocorr, data->aspect,
+              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
+
+  const float fullwidth = (float)piece->buf_out.width / (data->cr - data->cl);
+  const float fullheight = (float)piece->buf_out.height / (data->cb - data->ct);
+  *cx = scale * fullwidth * data->cl;
+  *cy = scale * fullheight * data->ct;
+}
+
 gboolean distort_backtransform(dt_iop_module_t *self,
                                dt_dev_pixelpipe_iop_t *piece,
                                float *points,
@@ -1058,16 +1052,8 @@ gboolean distort_backtransform(dt_iop_module_t *self,
   if(_isneutral(data)) return TRUE;
 
   float DT_ALIGNED_ARRAY ihomograph[3][3];
-  _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
-              data->shear, data->f_length_kb,
-              data->orthocorr, data->aspect,
-              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
-
-  // clipping offset
-  const float fullwidth = (float)piece->buf_out.width / (data->cr - data->cl);
-  const float fullheight = (float)piece->buf_out.height / (data->cb - data->ct);
-  const float cx = fullwidth * data->cl;
-  const float cy = fullheight * data->ct;
+  float cx, cy;
+  _inverse_homography(piece, 1.f, ihomograph, &cx, &cy);
 
   float *const pts = DT_IS_ALIGNED(points);
 
@@ -1091,62 +1077,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_ashift_data_t *const data = piece->data;
-
-  // if module is set to neutral parameters we just copy input->output and are done
-  if(_isneutral(data))
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, 1);
-    return;
-  }
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  float DT_ALIGNED_ARRAY ihomograph[3][3];
-  _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
-              data->shear, data->f_length_kb,
-              data->orthocorr, data->aspect,
-              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
-
-  // clipping offset
-  const float fullwidth = (float)piece->buf_out.width / (data->cr - data->cl);
-  const float fullheight = (float)piece->buf_out.height / (data->cb - data->ct);
-  const float cx = roi_out->scale * fullwidth * data->cl;
-  const float cy = roi_out->scale * fullheight * data->ct;
-
-  DT_OMP_FOR(shared(ihomograph))
-  // go over all pixels of output image
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *const restrict _out = out + (size_t)j * roi_out->width;
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      float DT_ALIGNED_PIXEL pin[3], DT_ALIGNED_PIXEL pout[3];
-
-      // convert output pixel coordinates to original image coordinates
-      pout[0] = roi_out->x + i + cx;
-      pout[1] = roi_out->y + j + cy;
-      pout[0] /= roi_out->scale;
-      pout[1] /= roi_out->scale;
-      pout[2] = 1.0f;
-
-      // apply homograph
-      mat3mulv(pin, (float *)ihomograph, pout);
-
-      // convert to input pixel coordinates
-      pin[0] /= pin[2];
-      pin[1] /= pin[2];
-      pin[0] *= roi_in->scale;
-      pin[1] *= roi_in->scale;
-      pin[0] -= roi_in->x;
-      pin[1] -= roi_in->y;
-
-      // get output values by interpolation from input image
-      _out[i] = CLIP(dt_interpolation_compute_sample(interpolation, in,
-                                                     pin[0], pin[1],
-                                                     roi_in->width, roi_in->height, 1, roi_in->width));
-    }
-  }
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -1169,15 +1100,15 @@ void modify_roi_out(dt_iop_module_t *self,
   float xm = FLT_MAX, xM = -FLT_MAX, ym = FLT_MAX, yM = -FLT_MAX;
 
   // go through all four vertices of input roi and convert coordinates to output
-  for(int y = 0; y < roi_in->height; y += roi_in->height - 1)
+  for(int y = 0; y < 2; y++)
   {
-    for(int x = 0; x < roi_in->width; x += roi_in->width - 1)
+    for(int x = 0; x < 2; x++)
     {
       float DT_ALIGNED_PIXEL pin[3], DT_ALIGNED_PIXEL pout[3];
 
       // convert from input coordinates to original image coordinates
-      pin[0] = roi_in->x + x;
-      pin[1] = roi_in->y + y;
+      pin[0] = roi_in->x + x * (roi_in->width - 1);
+      pin[1] = roi_in->y + y * (roi_in->height - 1);
       pin[0] /= roi_in->scale;
       pin[1] /= roi_in->scale;
       pin[2] = 1.0f;
@@ -1206,7 +1137,7 @@ void modify_roi_out(dt_iop_module_t *self,
   if(roi_out->width < 4 || roi_out->height < 4)
   {
     dt_print_pipe(DT_DEBUG_PIPE,
-        "insane data", piece->pipe, self, DT_DEVICE_NONE, roi_in, roi_out);
+        "insane data", piece->pipe, self, roi_in, roi_out);
     if(dt_pipe_is_full(piece->pipe))
     {
       dt_control_log
@@ -1232,38 +1163,33 @@ void modify_roi_in(dt_iop_module_t *self,
   if(_isneutral(data)) return;
 
   float DT_ALIGNED_ARRAY ihomograph[3][3];
-  _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
-              data->shear, data->f_length_kb,
-              data->orthocorr, data->aspect,
-              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
+  float cx, cy;
+  _inverse_homography(piece, roi_out->scale, ihomograph, &cx, &cy);
 
-  const float orig_w = roi_in->scale * piece->buf_in.width;
-  const float orig_h = roi_in->scale * piece->buf_in.height;
-
-  // clipping offset
-  const float fullwidth = (float)piece->buf_out.width / (data->cr - data->cl);
-  const float fullheight = (float)piece->buf_out.height / (data->cb - data->ct);
-  const float cx = roi_out->scale * fullwidth * data->cl;
-  const float cy = roi_out->scale * fullheight * data->ct;
-
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi_in->scale);
+  const int width = grid.width, height = grid.height;
   float xm = FLT_MAX, xM = -FLT_MAX, ym = FLT_MAX, yM = -FLT_MAX;
+  float z = 0.f;
 
-  // go through all four vertices of output roi and convert coordinates to input
-  for(int y = 0; y < roi_out->height; y += roi_out->height - 1)
+  for(int y = 0; y < 2; y++)
   {
-    for(int x = 0; x < roi_out->width; x += roi_out->width - 1)
+    for(int x = 0; x < 2; x++)
     {
-      float DT_ALIGNED_PIXEL pin[3], DT_ALIGNED_PIXEL pout[3];
-
-      // convert from output image coordinates to original image coordinates
-      pout[0] = roi_out->x + x + cx;
-      pout[1] = roi_out->y + y + cy;
-      pout[0] /= roi_out->scale;
-      pout[1] /= roi_out->scale;
-      pout[2] = 1.0f;
-
-      // apply homograph
+      const float DT_ALIGNED_PIXEL pout[3] = {
+        (roi_out->x + x * (roi_out->width - 1) + cx) / roi_out->scale,
+        (roi_out->y + y * (roi_out->height - 1) + cy) / roi_out->scale,
+        1.f
+      };
+      float DT_ALIGNED_PIXEL pin[3];
       mat3mulv(pin, (float *)ihomograph, pout);
+
+      // corner extrema only bound the projection if the window avoids the horizon
+      if(pin[2] == 0.f || z * pin[2] < 0.f)
+      {
+        *roi_in = grid;
+        return;
+      }
+      z = pin[2];
 
       // convert to input image coordinates
       pin[0] /= pin[2];
@@ -1277,21 +1203,12 @@ void modify_roi_in(dt_iop_module_t *self,
     }
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  const float iw1 = interpolation->width;
-  const float iw2 = 2.0f * iw1;
-  roi_in->x       = xm - iw1;
-  roi_in->y       = ym - iw1;
-  roi_in->width   = xM + iw2 - xm + 1.0f;
-  roi_in->height  = yM + iw2 - ym + 1.0f;
-
-
-  // sanity check.
-  roi_in->x       = CLAMP(roi_in->x, 0, (int)floorf(orig_w));
-  roi_in->y       = CLAMP(roi_in->y, 0, (int)floorf(orig_h));
-  roi_in->width   = CLAMP(roi_in->width, 4, (int)floorf(orig_w) - roi_in->x);
-  roi_in->height  = CLAMP(roi_in->height, 4, (int)floorf(orig_h) - roi_in->y);
+  // round each end independently and include the reflected taps at the image edges
+  const int radius = piece->pipe->warp_filter->width;
+  roi_in->x = CLAMP(floorf(xm) - radius, 0, MAX(0, width - radius - 1));
+  roi_in->y = CLAMP(floorf(ym) - radius, 0, MAX(0, height - radius - 1));
+  roi_in->width = CLAMP(ceilf(xM) + radius + 1, MIN(width, radius + 1), width) - roi_in->x;
+  roi_in->height = CLAMP(ceilf(yM) + radius + 1, MIN(height, radius + 1), height) - roi_in->y;
 }
 
 // simple conversion of rgb image into greyscale variant suitable for
@@ -1416,54 +1333,31 @@ error:
   return FALSE;
 }
 
-// detail enhancement via bilateral grid (function arguments in and
-// out may represent identical buffers)
-static gboolean detail_enhance(const float *const in,
-                          float *const out,
-                          const int width,
-                          const int height)
+// line detection only needs contrast, so the preview is treated as linear sRGB
+static gboolean _detail_enhance(const float *const in,
+                                float *const scratch,
+                                float *const out,
+                                const int width,
+                                const int height)
 {
-  const float sigma_r = 5.0f;
-  const float sigma_s = fminf(width, height) * 0.02f;
-  const float detail = 10.0f;
-  const size_t npixels = (size_t)width * height;
-  gboolean success = TRUE;
+  const float detail = 10.f;
+  dt_bilateral_t grid;
+  dt_bilateral_grid_size(&grid, width, height, 100.f, fminf(width, height) * .02f, 5.f);
 
-  // we need to convert from RGB to Lab first;
-  // as colors don't matter we are safe to assume data to be sRGB
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  const dt_iop_roi_t roi = { .width = width, .height = height, .scale = 1.f };
+  dt_halide_buffer_t src, tmp, dst;
+  dt_halide_bind(&src, &roi, (void *)in);
+  dt_halide_bind(&tmp, &roi, scratch);
+  dt_halide_bind(&dst, &roi, out);
 
-  // convert RGB input to Lab, use output buffer for intermediate storage
-  DT_OMP_FOR()
-  for(size_t index = 0; index < 4*npixels; index += 4)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_Rec709_to_XYZ_D50(in + index, XYZ);  // convert linear sRBG to XYZ
-    dt_XYZ_to_Lab(XYZ, out + index);
-  }
-
-  // bilateral grid detail enhancement
-  dt_bilateral_t *b = dt_bilateral_init(width, height, sigma_s, sigma_r);
-
-  if(b != NULL)
-  {
-    dt_bilateral_splat(b, out);
-    dt_bilateral_blur(b);
-    dt_bilateral_slice_to_output(b, out, out, detail);
-    dt_bilateral_free(b);
-  }
-  else
-    success = FALSE;
-
-  // convert resulting Lab to RGB output
-  DT_OMP_FOR()
-  for(size_t index = 0; index < 4*npixels; index += 4)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_Lab_to_XYZ(out + index, XYZ);
-    dt_XYZ_to_linearRGB(XYZ, out + index);
-  }
-
-  return success;
+  int err = cpu->rgb_to_lab(&src.buffer, DT_HALIDE_MATRIX(sRGB_to_xyz_transposed), &dst.buffer);
+  if(!err)
+    err = cpu->bilateral_grid(&dst.buffer, grid.size_x, grid.size_y, grid.size_z, grid.sigma_s,
+                              grid.sigma_s_inv, grid.sigma_r_inv, -.04f * detail * grid.sigma_r,
+                              TRUE, &tmp.buffer);
+  if(!err) err = cpu->lab_to_rgb(&tmp.buffer, DT_HALIDE_MATRIX(xyz_to_srgb_transposed), &dst.buffer);
+  return !err;
 }
 
 // apply gamma correction to RGB buffer (function arguments in and out
@@ -1479,6 +1373,7 @@ static void gamma_correct(const float *const in,
   {
     for_three_channels(c)
       out[index+c] = powf(in[index+c], LSD_GAMMA);
+    out[index+3] = 0.f;
   }
 }
 
@@ -1516,7 +1411,14 @@ static gboolean line_detect(const float *const in,
     if(!scratch) goto error;
     if(is_raw) gamma_correct(in, scratch, width, height);
     if(enhance & ASHIFT_ENHANCE_DETAIL)
-      detail_enhance(is_raw ? scratch : in, scratch, width, height);
+    {
+      float *const enhanced = dt_iop_image_alloc(width, height, 4);
+      if(!enhanced) goto error;
+      const gboolean ok = _detail_enhance(is_raw ? scratch : in, scratch, enhanced, width, height);
+      dt_free_align(scratch);
+      scratch = enhanced;
+      if(!ok) goto error;
+    }
   }
 
   greyscale = malloc(sizeof(double) * width * height);
@@ -3348,155 +3250,19 @@ static void do_fit(dt_iop_module_t *self,
   DT_LEAVE_GUI_UPDATE();
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_ashift_data_t *data = piece->data;
+  if(_isneutral(piece->data))
+    return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  const int ch = piece->colors;
-  const int ch_width = ch * roi_in->width;
+  const float scale = piece->processed_roi_out.scale;
+  float DT_ALIGNED_ARRAY inverse[3][3];
+  float cx, cy;
+  _inverse_homography(piece, scale, inverse, &cx, &cy);
 
-  // if module is set to neutral parameters we just copy input->output and are done
-  if(_isneutral(data))
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  float DT_ALIGNED_ARRAY ihomograph[3][3];
-  _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
-              data->shear, data->f_length_kb,
-              data->orthocorr, data->aspect,
-              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
-
-  // clipping offset
-  const float fullwidth = (float)piece->buf_out.width / (data->cr - data->cl);
-  const float fullheight = (float)piece->buf_out.height / (data->cb - data->ct);
-  const float cx = roi_out->scale * fullwidth * data->cl;
-  const float cy = roi_out->scale * fullheight * data->ct;
-
-  DT_OMP_FOR(shared(ihomograph))
-  // go over all pixels of output image
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *const restrict out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      float pin[3], pout[3];
-
-      // convert output pixel coordinates to original image coordinates
-      pout[0] = roi_out->x + i + cx;
-      pout[1] = roi_out->y + j + cy;
-      pout[0] /= roi_out->scale;
-      pout[1] /= roi_out->scale;
-      pout[2] = 1.0f;
-
-      // apply homograph
-      _mat3mulv_fma(pin, (float *)ihomograph, pout);
-
-      // convert to input pixel coordinates
-      pin[0] /= pin[2];
-      pin[1] /= pin[2];
-      pin[0] *= roi_in->scale;
-      pin[1] *= roi_in->scale;
-      pin[0] -= roi_in->x;
-      pin[1] -= roi_in->y;
-
-      // get output values by interpolation from input image
-      dt_interpolation_compute_pixel4c(interpolation, (float *)ivoid, out + ch*i,
-                                       pin[0], pin[1], roi_in->width,
-                                       roi_in->height, ch_width);
-    }
-  }
+  const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+  return dt_interpolation_projective_halide(filter, call, inverse, cx, cy, scale);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_ashift_data_t *d = piece->data;
-  const dt_iop_ashift_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  cl_mem dev_homo = NULL;
-
-  // if module is set to neutral parameters we just copy input->output and are done
-  if(_isneutral(d))
-  {
-    const size_t region[2] = { roi_out->width, roi_out->height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-    if(err != CL_SUCCESS) goto error;
-    return CL_SUCCESS;
-  }
-
-  float DT_ALIGNED_ARRAY ihomograph[3][3];
-  _homography((float *)ihomograph, d->rotation, d->lensshift_v, d->lensshift_h,
-              d->shear, d->f_length_kb,
-              d->orthocorr, d->aspect,
-              piece->buf_in.width, piece->buf_in.height, ASHIFT_HOMOGRAPH_INVERTED);
-
-  // clipping offset
-  const float fullwidth = (float)piece->buf_out.width / (d->cr - d->cl);
-  const float fullheight = (float)piece->buf_out.height / (d->cb - d->ct);
-  const float cx = roi_out->scale * fullwidth * d->cl;
-  const float cy = roi_out->scale * fullheight * d->ct;
-
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_homo = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, ihomograph);
-  if(dev_homo == NULL) goto error;
-
-  const int iroi[2] = { roi_in->x, roi_in->y };
-  const int oroi[2] = { roi_out->x, roi_out->y };
-  const float clip[2] = { cx, cy };
-
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  int ldkernel = -1;
-
-  switch(interpolation->id)
-  {
-    case DT_INTERPOLATION_BILINEAR:
-      ldkernel = gd->kernel_ashift_bilinear;
-      break;
-    case DT_INTERPOLATION_BICUBIC:
-      ldkernel = gd->kernel_ashift_bicubic;
-      break;
-    case DT_INTERPOLATION_LANCZOS2:
-      ldkernel = gd->kernel_ashift_lanczos2;
-      break;
-    case DT_INTERPOLATION_LANCZOS3:
-      ldkernel = gd->kernel_ashift_lanczos3;
-      break;
-    default:
-      err = DT_OPENCL_DEFAULT_ERROR;
-      goto error;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args
-    (devid, ldkernel, roi_out->width, roi_out->height,
-     CLARG(dev_in), CLARG(dev_out), CLARG(roi_out->width), CLARG(roi_out->height),
-     CLARG(roi_in->width), CLARG(roi_in->height), CLARRAY(2, iroi),
-     CLARRAY(2, oroi),
-     CLARG(roi_in->scale), CLARG(roi_out->scale), CLARRAY(2, clip), CLARG(dev_homo));
-
-error:
-  dt_opencl_release_mem_object(dev_homo);
-  return err;
-}
-#endif
 
 // gather information about "near"-ness in g->points_idx
 static void _get_near(const float *points,
@@ -5269,6 +5035,7 @@ void commit_params(dt_iop_module_t *self,
     d->ct = p->ct;
     d->cb = p->cb;
   }
+  piece->region = _isneutral(d) ? DT_DEV_REGION_POINTWISE : DT_DEV_REGION_WARP;
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -5396,29 +5163,6 @@ void reload_defaults(dt_iop_module_t *self)
   }
 }
 
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_ashift_global_data_t *gd = malloc(sizeof(dt_iop_ashift_global_data_t));
-  self->data = gd;
-
-  const int program = 2; // basic.cl, from programs.conf
-  gd->kernel_ashift_bilinear = dt_opencl_create_kernel(program, "ashift_bilinear");
-  gd->kernel_ashift_bicubic = dt_opencl_create_kernel(program, "ashift_bicubic");
-  gd->kernel_ashift_lanczos2 = dt_opencl_create_kernel(program, "ashift_lanczos2");
-  gd->kernel_ashift_lanczos3 = dt_opencl_create_kernel(program, "ashift_lanczos3");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_ashift_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_ashift_bilinear);
-  dt_opencl_free_kernel(gd->kernel_ashift_bicubic);
-  dt_opencl_free_kernel(gd->kernel_ashift_lanczos2);
-  dt_opencl_free_kernel(gd->kernel_ashift_lanczos3);
-  free(self->data);
-  self->data = NULL;
-}
 
 // adjust labels of lens shift parameters according to flip status of image
 static gboolean _event_draw(GtkWidget *widget,

@@ -18,20 +18,18 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
-#include "common/imagebuf.h"
 #include "common/interpolation.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/guides.h"
 #include "gui/presets.h"
+#include "halide/orientation.h"
 #include "iop/iop_api.h"
 
 #include <gdk/gdkkeysyms.h>
@@ -41,13 +39,6 @@
 #include <string.h>
 
 DT_MODULE_INTROSPECTION(5, dt_iop_clipping_params_t)
-
-/** flip H/V, rotate an image, then clip the buffer. */
-typedef enum dt_iop_clipping_flags_t
-{
-  FLAG_FLIP_HORIZONTAL = 1 << 0,
-  FLAG_FLIP_VERTICAL   = 1 << 1
-} dt_iop_clipping_flags_t;
 
 typedef struct dt_iop_clipping_aspect_t
 {
@@ -297,7 +288,7 @@ typedef struct dt_iop_clipping_data_t
   float cx, cy, cw, ch;     // crop window
   float cix, ciy;           // crop window on roi_out 1.0 scale
   uint32_t all_off;         // 1: v and h off, else one of them is used
-  uint32_t flags;           // flipping flags
+  dt_image_orientation_t flags;
   uint32_t flip;            // flipped output buffer so more area would fit.
 
   dt_boundingbox_t k_space; // space for the "destination" rectangle of the keystone quadrilateral
@@ -308,14 +299,6 @@ typedef struct dt_iop_clipping_data_t
   int crop_auto;
   float enlarge_x, enlarge_y;
 } dt_iop_clipping_data_t;
-
-typedef struct dt_iop_clipping_global_data_t
-{
-  int kernel_clip_rotate_bilinear;
-  int kernel_clip_rotate_bicubic;
-  int kernel_clip_rotate_lanczos2;
-  int kernel_clip_rotate_lanczos3;
-} dt_iop_clipping_global_data_t;
 
 static void commit_box(dt_iop_module_t *self, dt_iop_clipping_gui_data_t *g, dt_iop_clipping_params_t *p);
 
@@ -615,68 +598,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_clipping_data_t *d = piece->data;
-
-  // only crop, no rot fast and sharp path:
-  if(!d->flags && d->angle == 0.0 && d->all_off && roi_in->width == roi_out->width &&
-     roi_in->height == roi_out->height)
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, 1);
-  }
-  else
-  {
-    const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    const float rx = piece->buf_in.width * roi_in->scale;
-    const float ry = piece->buf_in.height * roi_in->scale;
-    const dt_boundingbox_t k_space =
-      { d->k_space[0] * rx, d->k_space[1] * ry, d->k_space[2] * rx, d->k_space[3] * ry };
-    const float kxa = d->kxa * rx, kxb = d->kxb * rx, kxc = d->kxc * rx, kxd = d->kxd * rx;
-    const float kya = d->kya * ry, kyb = d->kyb * ry, kyc = d->kyc * ry, kyd = d->kyd * ry;
-    float ma, mb, md, me, mg, mh;
-    if(d->k_apply == 1)
-      keystone_get_matrix(k_space, kxa, kxb, kxc, kxd, kya, kyb, kyc, kyd, &ma, &mb, &md, &me, &mg, &mh);
-
-    DT_OMP_FOR(dt_omp_sharedconst(k_space))
-    // (slow) point-by-point transformation.
-    // TODO: optimize with scanlines and linear steps between?
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      float *_out = out + (size_t)j * roi_out->width;
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        float pi[2] = { 0.0f }, po[2] = { 0.0f };
-
-        pi[0] = roi_out->x - roi_out->scale * d->enlarge_x + roi_out->scale * d->cix + i + 0.5f;
-        pi[1] = roi_out->y - roi_out->scale * d->enlarge_y + roi_out->scale * d->ciy + j + 0.5f;
-
-        // transform this point using matrix m
-        if(d->flip)
-        {
-          pi[1] -= d->tx * roi_out->scale;
-          pi[0] -= d->ty * roi_out->scale;
-        }
-        else
-        {
-          pi[0] -= d->tx * roi_out->scale;
-          pi[1] -= d->ty * roi_out->scale;
-        }
-        pi[0] /= roi_out->scale;
-        pi[1] /= roi_out->scale;
-        backtransform(pi, po, d->m, d->k_h, d->k_v);
-        po[0] *= roi_in->scale;
-        po[1] *= roi_in->scale;
-        po[0] += d->tx * roi_in->scale;
-        po[1] += d->ty * roi_in->scale;
-        if(d->k_apply == 1) keystone_backtransform(po, k_space, ma, mb, md, me, mg, mh, kxa, kya);
-        po[0] -= roi_in->x + 0.5f;
-        po[1] -= roi_in->y + 0.5f;
-
-        _out[i] = CLIP(dt_interpolation_compute_sample(interpolation, in,
-                                                       po[0], po[1],
-                                                       roi_in->width, roi_in->height, 1, roi_in->width));
-      }
-    }
-  }
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 static int _iop_clipping_set_max_clip(dt_iop_module_t *self)
@@ -735,12 +657,12 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   }
 
   for(int k = 0; k < 4; k++) d->m[k] = rt[k];
-  if(d->flags & FLAG_FLIP_HORIZONTAL)
+  if(d->flags & ORIENTATION_FLIP_X)
   {
     d->m[0] = -rt[0];
     d->m[2] = -rt[2];
   }
-  if(d->flags & FLAG_FLIP_VERTICAL)
+  if(d->flags & ORIENTATION_FLIP_Y)
   {
     d->m[1] = -rt[1];
     d->m[3] = -rt[3];
@@ -899,7 +821,7 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   if(roi_out->width < 4 || roi_out->height < 4)
   {
     dt_print_pipe(DT_DEBUG_PIPE,
-      "safety check", piece->pipe, self, DT_DEVICE_NONE, roi_in, roi_out);
+      "safety check", piece->pipe, self, roi_in, roi_out);
 
     roi_out->x = roi_in->x;
     roi_out->y = roi_in->y;
@@ -918,254 +840,120 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   d->ciy = roi_out->y;
 }
 
+typedef struct dt_iop_clipping_map_t
+{
+  float cx, cy, kh, kv;
+  float inverse[3][3];
+  float dx, dy;
+} dt_iop_clipping_map_t;
+
+static dt_orientation_t _orientation(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_clipping_data_t *const d = piece->data;
+  return dt_orientation(piece, scale, d->flags, (int)(d->cix * scale), (int)(d->ciy * scale));
+}
+
+// express both sides of the projection in the scaled grid of pixel centers
+static dt_iop_clipping_map_t _inverse_map(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_clipping_data_t *d = piece->data;
+  dt_iop_clipping_map_t map = {
+    .cx = .5f + scale * (d->cix - d->enlarge_x - (d->flip ? d->ty : d->tx)),
+    .cy = .5f + scale * (d->ciy - d->enlarge_y - (d->flip ? d->tx : d->ty)),
+    .kh = d->k_h / scale, .kv = d->k_v / scale,
+    .inverse = { { d->m[0], d->m[1], d->tx * scale },
+                 { d->m[2], d->m[3], d->ty * scale },
+                 { 0.f, 0.f, 1.f } },
+    .dx = -.5f, .dy = -.5f
+  };
+
+  if(d->k_apply)
+  {
+    const float rx = piece->buf_in.width * scale, ry = piece->buf_in.height * scale;
+    const dt_boundingbox_t space =
+      { d->k_space[0] * rx, d->k_space[1] * ry, d->k_space[2] * rx, d->k_space[3] * ry };
+    float a, b, c, e, g, h;
+    keystone_get_matrix(space, d->kxa * rx, d->kxb * rx, d->kxc * rx, d->kxd * rx,
+                        d->kya * ry, d->kyb * ry, d->kyc * ry, d->kyd * ry, &a, &b, &c, &e, &g, &h);
+    // keystone_backtransform in homogeneous coordinates
+    const float projection[3][3] = { { e, -b, 0.f }, { -c, a, 0.f },
+                                      { c*h - e*g, b*g - a*h, a*e - b*c } };
+    float rotation[3][3];
+    memcpy(rotation, map.inverse, sizeof(rotation));
+    rotation[0][2] -= space[0];
+    rotation[1][2] -= space[1];
+    mat3mul((float *)map.inverse, (const float *)projection, (const float *)rotation);
+    map.dx += d->kxa * rx;
+    map.dy += d->kya * ry;
+  }
+  return map;
+}
+
 void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  const dt_iop_clipping_data_t *d = piece->data;
-  *roi_in = *roi_out;
-  // modify_roi_out took care of bounds checking for us. we hopefully do not get requests outside the clipping
-  // area.
-  // transform aabb back to roi_in
-
-  // this aabb is set off by cx/cy
-  const float so = roi_out->scale;
-  const float kw = piece->buf_in.width * so, kh = piece->buf_in.height * so;
-  const float roi_out_x = roi_out->x - d->enlarge_x * so, roi_out_y = roi_out->y - d->enlarge_y * so;
-  float p[2], o[2];
-  const dt_boundingbox_t aabb = { roi_out_x + d->cix * so, roi_out_y + d->ciy * so, roi_out_x + d->cix * so + roi_out->width,
-                  roi_out_y + d->ciy * so + roi_out->height };
-  dt_boundingbox_t aabb_in = { FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
-  for(int c = 0; c < 4; c++)
+  const float scale = roi_out->scale;
+  if(piece->region != DT_DEV_REGION_WARP)
   {
-    // get corner points of roi_out
-    get_corner(aabb, c, p);
-
-    // backtransform aabb using m
-    if(d->flip)
-    {
-      p[1] -= d->tx * so;
-      p[0] -= d->ty * so;
-    }
-    else
-    {
-      p[0] -= d->tx * so;
-      p[1] -= d->ty * so;
-    }
-    p[0] *= 1.0 / so;
-    p[1] *= 1.0 / so;
-    backtransform(p, o, d->m, d->k_h, d->k_v);
-    o[0] *= so;
-    o[1] *= so;
-    o[0] += d->tx * so;
-    o[1] += d->ty * so;
-    o[0] /= kw;
-    o[1] /= kh;
-    if(d->k_apply == 1)
-      keystone_backtransform(o, d->k_space, d->a, d->b, d->d, d->e, d->g, d->h, d->kxa, d->kya);
-    o[0] *= kw;
-    o[1] *= kh;
-    // transform to roi_in space, get aabb.
-    adjust_aabb(o, aabb_in);
+    *roi_in = dt_orientation_input(piece, roi_out, _orientation(piece, scale));
+    return;
   }
 
-  // adjust roi_in to minimally needed region
-  roi_in->x = aabb_in[0] - 1;
-  roi_in->y = aabb_in[1] - 1;
-  roi_in->width = aabb_in[2] - aabb_in[0] + 2;
-  roi_in->height = aabb_in[3] - aabb_in[1] + 2;
+  *roi_in = dt_dev_piece_input_grid(piece, scale);
+  const int width = roi_in->width, height = roi_in->height;
+  const dt_iop_clipping_map_t map = _inverse_map(piece, scale);
+  dt_boundingbox_t bounds = { roi_out->x + map.cx, roi_out->y + map.cy,
+                              roi_out->x + roi_out->width - 1 + map.cx,
+                              roi_out->y + roi_out->height - 1 + map.cy };
 
-  if(d->angle == 0.0f && d->all_off)
+  // each legacy correction can move the next one's extrema away from the original corners
+  for(int axis = 1; axis >= 0; axis--)
   {
-    // just crop: make sure everything is precise.
-    roi_in->x = aabb_in[0];
-    roi_in->y = aabb_in[1];
-    roi_in->width = roi_out->width;
-    roi_in->height = roi_out->height;
+    const float k = axis ? map.kh : map.kv;
+    if(k == 0.f) continue;
+    const float a = 1.f + k * bounds[1 - axis], b = 1.f + k * bounds[3 - axis];
+    if(a * b <= 0.f) return;
+    const dt_boundingbox_t values = { bounds[axis] / a, bounds[axis] / b,
+                                      bounds[axis+2] / a, bounds[axis+2] / b };
+    bounds[axis] = min4f(values);
+    bounds[axis+2] = max4f(values);
   }
 
-  // sanity check.
-  const float scwidth = piece->buf_in.width * so, scheight = piece->buf_in.height * so;
-  roi_in->x = CLAMP(roi_in->x, 0, (int)floorf(scwidth));
-  roi_in->y = CLAMP(roi_in->y, 0, (int)floorf(scheight));
-  roi_in->width = CLAMP(roi_in->width, 1, (int)ceilf(scwidth) - roi_in->x);
-  roi_in->height = CLAMP(roi_in->height, 1, (int)ceilf(scheight) - roi_in->y);
+  dt_boundingbox_t input = { FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
+  float z = 0.f;
+  for(int i = 0; i < 4; i++)
+  {
+    float p[3] = { 0.f, 0.f, 1.f }, q[3];
+    get_corner(bounds, i, p);
+    mat3mulv(q, (const float *)map.inverse, p);
+    // a window crossing the horizon can reach any part of the image
+    if(q[2] == 0.f || q[2] * z < 0.f) return;
+    z = q[2];
+    q[0] = q[0] / z + map.dx;
+    q[1] = q[1] / z + map.dy;
+    adjust_aabb(q, input);
+  }
+
+  // include reflected taps even for windows wholly outside the input grid
+  const int radius = piece->pipe->warp_filter->width;
+  roi_in->x = CLAMP(floorf(input[0]) - radius, 0, MAX(0, width - radius - 1));
+  roi_in->y = CLAMP(floorf(input[1]) - radius, 0, MAX(0, height - radius - 1));
+  roi_in->width = CLAMP(ceilf(input[2]) + radius + 1, MIN(width, radius + 1), width) - roi_in->x;
+  roi_in->height = CLAMP(ceilf(input[3]) + radius + 1, MIN(height, radius + 1), height) - roi_in->y;
 }
 
-// 3rd (final) pass: you get this input region (may be different from what was requested above),
-// do your best to fill the output region!
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4/*need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return; // unsupported format, image has been copied to output and module's trouble flag set
+  const float scale = piece->processed_roi_out.scale;
+  if(piece->region != DT_DEV_REGION_WARP)
+    return dt_halide_reorient(call, _orientation(piece, scale));
 
-  const dt_iop_clipping_data_t *d = piece->data;
-
-  const int ch = 4;
-  const int ch_width = ch * roi_in->width;
-
-  // only crop, no rot fast and sharp path:
-  if(!d->flags && d->angle == 0.0 && d->all_off && roi_in->width == roi_out->width
-     && roi_in->height == roi_out->height)
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-  }
-  else
-  {
-    const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    const float rx = piece->buf_in.width * roi_in->scale;
-    const float ry = piece->buf_in.height * roi_in->scale;
-    const dt_boundingbox_t k_space =
-      { d->k_space[0] * rx, d->k_space[1] * ry, d->k_space[2] * rx, d->k_space[3] * ry };
-    const float kxa = d->kxa * rx, kxb = d->kxb * rx, kxc = d->kxc * rx, kxd = d->kxd * rx;
-    const float kya = d->kya * ry, kyb = d->kyb * ry, kyc = d->kyc * ry, kyd = d->kyd * ry;
-    float ma, mb, md, me, mg, mh;
-    if(d->k_apply == 1)
-      keystone_get_matrix(k_space, kxa, kxb, kxc, kxd, kya, kyb, kyc, kyd, &ma, &mb, &md, &me, &mg, &mh);
-
-    DT_OMP_FOR(dt_omp_sharedconst(k_space))
-    // (slow) point-by-point transformation.
-    // TODO: optimize with scanlines and linear steps between?
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        float pi[2], po[2];
-
-        pi[0] = roi_out->x - roi_out->scale * d->enlarge_x + roi_out->scale * d->cix + i + 0.5f;
-        pi[1] = roi_out->y - roi_out->scale * d->enlarge_y + roi_out->scale * d->ciy + j + 0.5f;
-
-        // transform this point using matrix m
-        if(d->flip)
-        {
-          pi[1] -= d->tx * roi_out->scale;
-          pi[0] -= d->ty * roi_out->scale;
-        }
-        else
-        {
-          pi[0] -= d->tx * roi_out->scale;
-          pi[1] -= d->ty * roi_out->scale;
-        }
-        pi[0] /= roi_out->scale;
-        pi[1] /= roi_out->scale;
-        backtransform(pi, po, d->m, d->k_h, d->k_v);
-        po[0] *= roi_in->scale;
-        po[1] *= roi_in->scale;
-        po[0] += d->tx * roi_in->scale;
-        po[1] += d->ty * roi_in->scale;
-        if(d->k_apply == 1) keystone_backtransform(po, k_space, ma, mb, md, me, mg, mh, kxa, kya);
-        po[0] -= roi_in->x + 0.5f;
-        po[1] -= roi_in->y + 0.5f;
-
-        dt_interpolation_compute_pixel4c(interpolation, (float *)ivoid, out + ch*i, po[0], po[1], roi_in->width,
-                                         roi_in->height, ch_width);
-      }
-    }
-  }
+  const dt_iop_clipping_map_t map = _inverse_map(piece, scale);
+  const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+  const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
+  return call->backend->clipping(call->input, DT_HALIDE_MATRIX(map.inverse), map.cx, map.cy,
+                                 map.kh, map.kv, map.dx, map.dy, filter->width, lanczos, call->output);
 }
-
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_clipping_data_t *d = piece->data;
-  const dt_iop_clipping_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  // only crop, no rot fast and sharp path:
-  if(!d->flags && d->angle == 0.0 && d->all_off && roi_in->width == roi_out->width
-     && roi_in->height == roi_out->height)
-  {
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-    if(err != CL_SUCCESS) goto error;
-  }
-  else
-  {
-    int crkernel = -1;
-
-    const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-    switch(interpolation->id)
-    {
-      case DT_INTERPOLATION_BILINEAR:
-        crkernel = gd->kernel_clip_rotate_bilinear;
-        break;
-      case DT_INTERPOLATION_BICUBIC:
-        crkernel = gd->kernel_clip_rotate_bicubic;
-        break;
-      case DT_INTERPOLATION_LANCZOS2:
-        crkernel = gd->kernel_clip_rotate_lanczos2;
-        break;
-      case DT_INTERPOLATION_LANCZOS3:
-        crkernel = gd->kernel_clip_rotate_lanczos3;
-        break;
-      default:
-        return err;
-    }
-
-    const int roi[2] = { roi_in->x, roi_in->y };
-    const float roo[2] = { roi_out->x - roi_out->scale * d->enlarge_x + roi_out->scale * d->cix,
-                     roi_out->y - roi_out->scale * d->enlarge_y + roi_out->scale * d->ciy };
-    const float t[2] = { d->tx, d->ty };
-    const float k[2] = { d->k_h, d->k_v };
-    const float m[4] = { d->m[0], d->m[1], d->m[2], d->m[3] };
-
-    const float k_sizes[2] = { piece->buf_in.width * roi_in->scale, piece->buf_in.height * roi_in->scale };
-    const dt_boundingbox_t k_space = { d->k_space[0] * k_sizes[0], d->k_space[1] * k_sizes[1],
-                                       d->k_apply ? d->k_space[2] * k_sizes[0] : 0.0f,
-                                       d->k_space[3] * k_sizes[1] };
-    float ma, mb, md, me, mg, mh;
-    keystone_get_matrix(k_space, d->kxa * k_sizes[0], d->kxb * k_sizes[0], d->kxc * k_sizes[0],
-                        d->kxd * k_sizes[0], d->kya * k_sizes[1], d->kyb * k_sizes[1], d->kyc * k_sizes[1],
-                        d->kyd * k_sizes[1], &ma, &mb, &md, &me, &mg, &mh);
-    const float ka[2] = { d->kxa * k_sizes[0], d->kya * k_sizes[1] };
-    const float maa[4] = { ma, mb, md, me };
-    const float mbb[2] = { mg, mh };
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, crkernel, width, height,
-      CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-      CLARG(roi_in->width), CLARG(roi_in->height), CLARG(roi), CLARG(roo), CLARG(roi_in->scale), CLARG(roi_out->scale),
-      CLARG(d->flip), CLARG(t), CLARG(k), CLARG(m), CLARG(k_space), CLARG(ka), CLARG(maa), CLARG(mbb));
-  }
-
-error:
-  return err;
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-  dt_iop_clipping_global_data_t *gd = malloc(sizeof(dt_iop_clipping_global_data_t));
-  self->data = gd;
-  gd->kernel_clip_rotate_bilinear = dt_opencl_create_kernel(program, "clip_rotate_bilinear");
-  gd->kernel_clip_rotate_bicubic = dt_opencl_create_kernel(program, "clip_rotate_bicubic");
-  gd->kernel_clip_rotate_lanczos2 = dt_opencl_create_kernel(program, "clip_rotate_lanczos2");
-  gd->kernel_clip_rotate_lanczos3 = dt_opencl_create_kernel(program, "clip_rotate_lanczos3");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_clipping_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_clip_rotate_bilinear);
-  dt_opencl_free_kernel(gd->kernel_clip_rotate_bicubic);
-  dt_opencl_free_kernel(gd->kernel_clip_rotate_lanczos2);
-  dt_opencl_free_kernel(gd->kernel_clip_rotate_lanczos3);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
@@ -1189,7 +977,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->angle = deg2radf(p->angle);
 
   // image flip
-  d->flags = (p->ch < 0 ? FLAG_FLIP_VERTICAL : 0) | (p->cw < 0 ? FLAG_FLIP_HORIZONTAL : 0);
+  d->flags = (p->ch < 0 ? ORIENTATION_FLIP_Y : 0) | (p->cw < 0 ? ORIENTATION_FLIP_X : 0);
   d->crop_auto = p->crop_auto;
 
   // keystones values computation
@@ -1313,6 +1101,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     d->k_apply = 0;
   }
 
+  piece->region = d->angle == 0.f && d->all_off ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_WARP;
+
   if(dt_pipe_has_focus(piece))
   {
     d->cx = 0.0f;
@@ -1435,7 +1225,7 @@ static float _ratio_get_aspect(dt_iop_module_t *self, GtkWidget *combo)
     }
     else
     {
-      const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+      const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
       const float whratio = ((float)(iwd - 2 * interpolation->width) * (fabsf(p->cw) - p->cx))
                             / ((float)(iht - 2 * interpolation->width) * (fabsf(p->ch) - p->cy));
       const float ri = (float)iwd / (float)iht;

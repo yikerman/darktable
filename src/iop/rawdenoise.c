@@ -19,19 +19,16 @@
 #include "common/gdk_event_utils.h"
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
-#include "common/imagebuf.h"
-#include "common/dwt.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
-#include "develop/openmp_maths.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
-#include "common/opencl.h"
 
 #include <gtk/gtk.h>
 #include <stdlib.h>
@@ -84,14 +81,6 @@ typedef struct dt_iop_rawdenoise_data_t
   dt_iop_rawdenoise_channel_t channel;
   float force[DT_RAWDENOISE_NONE][DT_IOP_RAWDENOISE_BANDS];
 } dt_iop_rawdenoise_data_t;
-
-typedef struct dt_iop_rawdenoise_global_data_t
-{
-  int kernel_rawdenoise_extract;
-  int kernel_rawdenoise_scatter;
-  int kernel_rawdenoise_dwt_vert;
-  int kernel_rawdenoise_dwt_horiz;
-} dt_iop_rawdenoise_global_data_t;
 
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
@@ -152,7 +141,7 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
 }
 
 int default_group()
@@ -167,9 +156,7 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RAW;
 }
 
-#define BIT16 65536.0
-
-static void compute_channel_noise(float *const noise, int color, const dt_iop_rawdenoise_data_t *const data)
+static void _compute_channel_noise(float *const noise, int color, const dt_iop_rawdenoise_data_t *const data)
 {
   // note that these constants are the same for X-Trans and Bayer, as they are proportional to image detail on
   // each channel, not the sensor pattern
@@ -204,391 +191,83 @@ static void compute_channel_noise(float *const noise, int color, const dt_iop_ra
   }
 }
 
-static void wavelet_denoise(const float *const restrict in, float *const restrict out, const dt_iop_roi_t *const roi,
-                            const dt_iop_rawdenoise_data_t * const data, const uint32_t filters)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  const size_t size = (size_t)(roi->width / 2 + 1) * (roi->height / 2 + 1);
-  float *const restrict fimg = dt_alloc_align_float(size);
-  if(!fimg)
-    return;
-
-  const int nc = 4;
-  for(int c = 0; c < nc; c++) /* denoise R,G1,B,G3 individually */
-  {
-    const int color = FC(c % 2, c / 2, filters);
-    float noise[DT_IOP_RAWDENOISE_BANDS];
-    compute_channel_noise(noise,color,data);
-
-    // adjust for odd width and height
-    const int halfwidth = roi->width / 2 + (roi->width & (~(c >> 1)) & 1);
-    const int halfheight = roi->height / 2 + (roi->height & (~c) & 1);
-
-    // collect one of the R/G1/G2/B channels into a monochrome image, applying sqrt() to the values as a
-    // variance-stabilizing transform
-    DT_OMP_FOR()
-    for(int row = c & 1; row < roi->height; row += 2)
-    {
-      float *const restrict fimgp = fimg + (size_t)row / 2 * halfwidth;
-      const int offset = (c & 2) >> 1;
-      const float *const restrict inp = in + (size_t)row * roi->width + offset;
-      const int senselwidth = (roi->width-offset+1)/2;
-      for(int col = 0; col < senselwidth; col++)
-        fimgp[col] = sqrtf(MAX(0.0f, inp[2*col]));
-    }
-
-    // perform the wavelet decomposition and denoising
-    dwt_denoise(fimg,halfwidth,halfheight,DT_IOP_RAWDENOISE_BANDS,noise);
-
-    // distribute the denoised data back out to the original R/G1/G2/B channel, squaring the resulting values to
-    // undo the original transform
-    DT_OMP_FOR()
-    for(int row = c & 1; row < roi->height; row += 2)
-    {
-      const float *const restrict fimgp = fimg + (size_t)row / 2 * halfwidth;
-      const int offset = (c & 2) >> 1;
-      float *const restrict outp = out + (size_t)row * roi->width + offset;
-      const int senselwidth = (roi->width-offset+1)/2;
-      for(int col = 0; col < senselwidth; col++)
-      {
-        float d = fimgp[col];
-        outp[2*col] = d * d;
-      }
-    }
-  }
-#if 0
-  /* FIXME: Haven't ported this part yet */
-  float maximum = 1.0;		/* FIXME */
-  float black = 0.0;		/* FIXME */
-  maximum *= BIT16;
-  black *= BIT16;
-  for(c=0; c<4; c++)
-    cblack[c] *= BIT16;
-  if(filters && colors == 3)	/* pull G1 and G3 closer together */
-  {
-    float *window[4];
-    int wlast, blk[2];
-    float mul[2];
-    float thold = threshold/512;
-    for(row=0; row < 2; row++)
-    {
-      mul[row] = 0.125 * pre_mul[FC(row+1,0) | 1] / pre_mul[FC(row,0) | 1];
-      blk[row] = cblack[FC(row,0) | 1];
-    }
-    for(i=0; i < 4; i++)
-      window[i] = fimg + width*i;
-    for(wlast=-1, row=1; row < height-1; row++)
-    {
-      while(wlast < row+1)
-      {
-        for(wlast++, i=0; i < 4; i++)
-          window[(i+3) & 3] = window[i];
-        for(col = FC(wlast,1) & 1; col < width; col+=2)
-          window[2][col] = BAYER(wlast,col);
-      }
-      for(col = (FC(row,0) & 1)+1; col < width-1; col+=2)
-      {
-        float avg = ( window[0][col-1] + window[0][col+1] +
-                      window[2][col-1] + window[2][col+1] - blk[~row & 1]*4 )
-                    * mul[row & 1] + (window[1][col] + blk[row & 1]) * 0.5;
-        avg = avg > 0 ? sqrtf(avg) : 0;
-        float diff = sqrtf(BAYER(row,col)) - avg;
-        if      (diff < -thold) diff += thold;
-        else if(diff >  thold) diff -= thold;
-        else diff = 0;
-        BAYER(row,col) = SQR(avg+diff);
-      }
-    }
-  }
-#endif
-  dt_free_align(fimg);
+  const dt_iop_rawdenoise_data_t *const d = piece->data;
+  // each Bayer step spans two sensels. X-Trans can fill a missing row
+  // from an adjacent row which in turn reads its neighbors
+  const int support = (1 << DT_IOP_RAWDENOISE_BANDS) - 1;
+  const int radius = piece->pipe->image.buf_dsc.filters == 9 ? support + 2 : 2 * support;
+  *roi_in = dt_iop_window_input(piece, roi_out, d->threshold > 0.f ? radius : 0);
 }
 
-static inline float vstransform(const float value)
-{
-  return sqrtf(fmaxf(0.0f, value));
-}
-
-static void wavelet_denoise_xtrans(const float *const restrict in,
-                                   float *const restrict out,
-                                   const dt_iop_roi_t *const restrict roi,
-                                   const dt_iop_rawdenoise_data_t *const data,
-                                   const uint8_t (*const xtrans)[6])
-{
-  const int width = roi->width;
-  const int height = roi->height;
-  const size_t size = (size_t)width * height;
-  // regions smaller than a CFA period may lack matching sensels for the border interpolation
-  if(width < 6 || height < 6)
-  {
-    memcpy(out, in, sizeof(float) * size);
-    return;
-  }
-  // allocate a buffer for the particular color channel to be denoise; we add two rows to simplify the
-  // channel-extraction code (no special case for top/bottom row)
-  float *const img = dt_alloc_align_float((size_t)width * (height+2));
-  if(!img)
-  {
-    // we ran out of memory, so just pass through the image without denoising
-    memcpy(out, in, sizeof(float) * size);
-    return;
-  }
-  float *const fimg = img + width;	// point at the actual color channel contents in the buffer
-
-  for(int c = 0; c < 3; c++)
-  {
-    float noise[DT_IOP_RAWDENOISE_BANDS];
-    compute_channel_noise(noise, c, data);
-
-    // negative values mark border positions that no matching sensel fills; vstransform() is nonnegative
-    // so these positions can be filled from the completed plane before wavelet filtering
-    for(size_t col = 0; col < width; col++)
-    {
-      fimg[col] = -1.0f;
-      fimg[(size_t)(height-1)*width + col] = -1.0f;
-    }
-    // build the plane in one pass, top to bottom: sensels are also copied into the neighboring rows, so
-    // the order of the writes decides which value a position keeps; splitting the rows among threads
-    // would make the result depend on the thread count
-    for(size_t row = 0; row < height; row++)
-    {
-      const float *const restrict inp = in + row * width;
-      float *const restrict fimgp = fimg + row * width;
-      // handle red/blue pixel in first column
-      if(c != 1 && FCNxtrans(row, 0, xtrans) == c)
-      {
-        // copy to neighbors above and right
-        const float d = vstransform(inp[0]);
-        fimgp[0] = fimgp[-width] = fimgp[-width+1] = d;
-      }
-      for(size_t col = (c != 1); col < width-1; col++)
-      {
-        if(FCNxtrans(row, col, xtrans) == c)
-        {
-          // the pixel at the current location has the desired color, so apply sqrt() as a variance-stablizing
-          // transform, and then do cheap nearest-neighbor interpolation by copying it to appropriate neighbors
-          const float d = vstransform(inp[col]);
-          fimgp[col] = d;
-          if(c == 1) // green pixel
-          {
-            // Copy to the right and down.  The X-Trans color layout is such that copying to those two neighbors
-            // results in all positions being filled except in the left-most and right-most columns and sometimes
-            // the topmost and bottom-most rows (depending on how the ROI aligns with the CFA).
-            fimgp[col+1] = fimgp[col+width] = d;
-          }
-          else // red or blue pixel
-          {
-            // Copy value to all eight neighbors; it's OK to copy to the row above even when we're in row 0 (or
-            // the row below when in the last row) because the destination is then one of the two extra rows of
-            // the buffer, which dwt_denoise() never reads.  We need to copy to all adjacent positions because
-            // there may be two green pixels between nearest red/red or blue/blue, so each will cover one of the
-            // greens.
-            fimgp[col-width-1] = fimgp[col-width] = fimgp[col-width+1] = d; // row above
-            fimgp[col-1] = fimgp[col+1] = d;                                // left and right
-            fimgp[col+width-1] = fimgp[col+width] = fimgp[col+width+1] = d; // row below
-          }
-        }
-      }
-      // leftmost and rightmost pixel in the row may still need to be filled in from a neighbor
-      if(FCNxtrans(row, 0, xtrans) != c)
-      {
-        int src = 0;	// fallback is current sensel even if it has the wrong color
-        if(row > 0 && FCNxtrans(row-1, 0, xtrans) == c)
-          src = -width;
-        else if(FCNxtrans(row, 1, xtrans) == c)
-          src = 1;
-        else if(row > 0 && FCNxtrans(row-1, 1, xtrans) == c)
-          src = -width + 1;
-        fimgp[0] = (src == 0 && (row == 0 || row == height-1)) ? -1.0f : vstransform(inp[src]);
-      }
-      // check the right-most pixel; if it's the desired color and not green, copy it to the neighbors
-      if(c != 1 && FCNxtrans(row, width-1, xtrans) == c)
-      {
-        // copy to neighbors above and left
-        const float d = vstransform(inp[width-1]);
-        fimgp[width-2] = fimgp[width-1] = fimgp[-1] = d;
-      }
-      else if(FCNxtrans(row, width-1, xtrans) != c)
-      {
-        int src = width-1;	// fallback is current sensel even if it has the wrong color
-        if(FCNxtrans(row, width-2, xtrans) == c)
-          src = width-2;
-        else if(row > 0 && FCNxtrans(row-1, width-1, xtrans) == c)
-          src = -1;
-        else if(row > 0 && FCNxtrans(row-1, width-2, xtrans) == c)
-          src = -2;
-        fimgp[width-1] = (src == width-1 && (row == 0 || row == height-1)) ? -1.0f : vstransform(inp[src]);
-      }
-      else // green right-most pixel in the green plane
-      {
-        // the loop above stops one column short, so it never writes this sensel into the plane. If the left
-        // neighbor is green, the position would keep that neighbor's value. Otherwise it would keep the value
-        // the red pass left there, or an unset position in the top and bottom rows
-        fimgp[width-1] = vstransform(inp[width-1]);
-      }
-    }
-
-    // missing neighbors beyond the border leave holes; extend the completed plane one row outward
-    float *const last = fimg + (size_t)(height-1)*width;
-    for(size_t col = 0; col < width; col++)
-    {
-      if(fimg[col] < 0.0f) fimg[col] = fimg[width + col];
-      if(last[col] < 0.0f) last[col] = fimg[(size_t)(height-2)*width + col];
-    }
-
-    // perform the wavelet decomposition and denoising
-    dwt_denoise(fimg,width,height,DT_IOP_RAWDENOISE_BANDS,noise);
-
-    // distribute the denoised data back out to the original R/G/B channel, squaring the resulting values to
-    // undo the original transform
-    DT_OMP_FOR()
-    for(int row = 0; row < height; row++)
-    {
-      const float *const restrict fimgp = fimg + (size_t)row * width;
-      float *const restrict outp = out + (size_t)row * width;
-      for(int col = 0; col < width; col++)
-        if(FCNxtrans(row, col, xtrans) == c)
-        {
-          float d = fimgp[col];
-          outp[col] = d * d;
-        }
-    }
-  }
-
-  dt_free_align(img);
-}
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_rawdenoise_data_t *const restrict d = piece->data;
-
-  if(!(d->threshold > 0.0f))
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_in->width, roi_in->height, piece->colors);
-  }
-  else
-  {
-    const uint32_t filters = piece->filters;
-    const uint8_t(*const xtrans)[6] = piece->xtrans;
-    if(filters != 9u)
-      wavelet_denoise(ivoid, ovoid, roi_in, d, filters);
-    else
-      wavelet_denoise_xtrans(ivoid, ovoid, roi_in, d, xtrans);
-  }
-}
-
-#ifdef HAVE_OPENCL
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
-  // process_cl() adds three quarter-size planes for the Bayer wavelets
-  tiling->factor_cl += 0.75f;
+  const dt_iop_rawdenoise_data_t *const d = piece->data;
+  if(d->threshold > 0.f)
+  {
+    const gboolean xtrans = piece->dsc_in.filters == 9;
+    tiling->factor += xtrans ? 4.f : 1.f;
+    tiling->maxbuf = xtrans ? 2.f : 1.f;
+  }
 }
 
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_rawdenoise_data_t *const d = piece->data;
-  const dt_iop_rawdenoise_global_data_t *const gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim;
+  const uint32_t filters = piece->dsc_in.filters;
+  const gboolean xtrans = filters == 9;
+  const int w = in[0].extent, h = in[1].extent;
+  if(!(d->threshold > 0.f) || (xtrans && (w < 6 || h < 6)))
+    return backend->copy_window(call->input, 0, 0, call->output);
 
-  if(!(d->threshold > 0.0f))
+  uint32_t pattern[3] = { 0 };
+  if(xtrans) dt_halide_pack_xtrans(pattern, piece->dsc_in.xtrans);
+  const dt_iop_roi_t roi = { in[0].min, in[1].min, xtrans ? w : (w+1)/2, xtrans ? h : (h+1)/2,
+                             piece->processed_roi_in.scale };
+  // one coarse value and the accumulated details alternate between two buffers
+  dt_halide_buffer_t *const scratch[] = { dt_halide_alloc_channels(backend, &roi, 2),
+                                         dt_halide_alloc_channels(backend, &roi, 2) };
+  int err = scratch[0] && scratch[1] ? 0 : halide_error_code_out_of_memory;
+  for(int plane = 0; !err && plane < (xtrans ? 3 : 4); ++plane)
   {
-    const size_t region[2] = { width, height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  }
-
-  // the X-Trans planes are built sequentially, see wavelet_denoise_xtrans()
-  const uint32_t filters = piece->filters;
-  if(filters == 9u) return DT_OPENCL_PROCESS_CL;
-
-  const int maxhalfwidth = width / 2 + (width & 1);
-  const int maxhalfheight = height / 2 + (height & 1);
-  const size_t size = (size_t)maxhalfwidth * maxhalfheight * sizeof(float);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_fimg = dt_opencl_alloc_device_buffer(devid, size);
-  cl_mem dev_interm = dt_opencl_alloc_device_buffer(devid, size);
-  cl_mem dev_accum = dt_opencl_alloc_device_buffer(devid, size);
-  if(!dev_fimg || !dev_interm || !dev_accum) goto error;
-
-  for(int c = 0; c < 4; c++) /* denoise R,G1,B,G3 individually */
-  {
-    const int color = FC(c % 2, c / 2, filters);
-    float noise[DT_IOP_RAWDENOISE_BANDS];
-    compute_channel_noise(noise, color, d);
-
-    // as in wavelet_denoise()
-    const int halfwidth = width / 2 + (width & (~(c >> 1)) & 1);
-    const int halfheight = height / 2 + (height & (~c) & 1);
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_extract, halfwidth, halfheight,
-            CLARG(dev_in), CLARG(dev_fimg), CLARG(c), CLARG(halfwidth), CLARG(halfheight));
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_fill_buffer(devid, dev_accum, size / sizeof(float), 1, 0.0f);
-    if(err != CL_SUCCESS) goto error;
-
-    for(int lev = 0; lev < DT_IOP_RAWDENOISE_BANDS; lev++)
+    const int dx = plane >> 1, dy = plane & 1;
+    const int width = xtrans ? w : (w + 1 - dx) / 2;
+    const int height = xtrans ? h : (h + 1 - dy) / 2;
+    if(!width || !height) continue;
+    // retain the allocation stride but reflect at this plane's own last sample
+    for(int i = 0; i < 2; ++i)
     {
-      const int last = lev + 1 == DT_IOP_RAWDENOISE_BANDS;
-      const int vscale = MIN(1 << lev, halfheight - 1);
-      const int hscale = MIN(1 << lev, halfwidth - 1);
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_dwt_vert, halfwidth, halfheight,
-              CLARG(dev_fimg), CLARG(dev_interm), CLARG(halfwidth), CLARG(halfheight), CLARG(vscale));
-      if(err != CL_SUCCESS) goto error;
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_dwt_horiz, halfwidth, halfheight,
-              CLARG(dev_interm), CLARG(dev_fimg), CLARG(dev_accum),
-              CLARG(halfwidth), CLARG(halfheight), CLARG(hscale), CLARG(noise[lev]), CLARG(last));
-      if(err != CL_SUCCESS) goto error;
+      scratch[i]->shape[0].extent = width;
+      scratch[i]->shape[1].extent = height;
     }
 
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rawdenoise_scatter, halfwidth, halfheight,
-            CLARG(dev_fimg), CLARG(dev_out), CLARG(c), CLARG(halfwidth), CLARG(halfheight));
-    if(err != CL_SUCCESS) goto error;
+    const int color = xtrans ? plane : FC(roi.y + dy, roi.x + dx, filters);
+    float noise[DT_IOP_RAWDENOISE_BANDS];
+    _compute_channel_noise(noise, color, d);
+    halide_buffer_t *current = &scratch[0]->buffer;
+    err = xtrans ? backend->rawdenoise_xtrans(call->input, filters, pattern[0], pattern[1], pattern[2],
+                                              plane, current)
+                 : backend->rawdenoise_bayer(call->input, plane, current);
+    for(int i = 0; !err && i < DT_IOP_RAWDENOISE_BANDS; ++i)
+    {
+      halide_buffer_t *const next = &scratch[(i+1) % 2]->buffer;
+      err = backend->rawdenoise_wavelet(current, 1 << i, noise[i], next);
+      current = next;
+    }
+    if(!err)
+      err = backend->rawdenoise_scatter(current, filters, pattern[0], pattern[1], pattern[2],
+                                        plane, call->output);
   }
-
-error:
-  dt_opencl_release_mem_object(dev_fimg);
-  dt_opencl_release_mem_object(dev_interm);
-  dt_opencl_release_mem_object(dev_accum);
+  dt_halide_free(scratch[0]);
+  dt_halide_free(scratch[1]);
   return err;
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 20; // dwt.cl, from programs.conf
-  dt_iop_rawdenoise_global_data_t *gd = malloc(sizeof(dt_iop_rawdenoise_global_data_t));
-  self->data = gd;
-  gd->kernel_rawdenoise_extract = dt_opencl_create_kernel(program, "rawdenoise_extract");
-  gd->kernel_rawdenoise_scatter = dt_opencl_create_kernel(program, "rawdenoise_scatter");
-  gd->kernel_rawdenoise_dwt_vert = dt_opencl_create_kernel(program, "rawdenoise_dwt_vert");
-  gd->kernel_rawdenoise_dwt_horiz = dt_opencl_create_kernel(program, "rawdenoise_dwt_horiz");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rawdenoise_global_data_t *gd = self->data;
-  if(gd)
-  {
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_extract);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_scatter);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_dwt_vert);
-    dt_opencl_free_kernel(gd->kernel_rawdenoise_dwt_horiz);
-  }
-  free(self->data);
-  self->data = NULL;
 }
 
 void init(dt_iop_module_t *self)
@@ -626,6 +305,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   dt_iop_rawdenoise_data_t *d = piece->data;
 
   d->threshold = p->threshold;
+  piece->region = p->threshold > 0.f ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
 
   for(int ch = 0; ch < DT_RAWDENOISE_NONE; ch++)
   {

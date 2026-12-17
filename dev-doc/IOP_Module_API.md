@@ -15,7 +15,7 @@ See also:
 
 **Required — every IOP module has these:**
 1. **Parameter struct** (`dt_iop_modulename_params_t`) - the user-facing parameters, serialized to the database, controlled via UI widgets in `self->params`
-2. **Core functions** - `name()`, `default_colorspace()`, `process()`
+2. **Core functions** - `name()`, `default_colorspace()` and either [`process_halide()`](#halide-processing) or `process()`
 
 **Conditional — present when the module's shape calls for them:**
 
@@ -52,7 +52,7 @@ lock:
 | Struct | Written by | Read by | What makes it safe |
 |--------|------------|---------|--------------------|
 | `params_t` in `self->params` | in the darkroom, the GTK thread through widgets, history navigation, `init()`, `reload_defaults()` and presets | the GTK thread, in `gui_update()` and `gui_changed()` | the editor owns this copy and commits changes to `dev->edits` |
-| `data_t` | `init_pipe()`, `commit_params()` | `process()`, `process_cl()`, the tiling and ROI callbacks | it belongs to one pipe node. A pipe serializes its own synchronization against its own run, and every pipe has its own `piece`, so there is no sharing to protect |
+| `data_t` | `init_pipe()`, `commit_params()` | `process()`, `process_halide()`, the tiling and ROI callbacks | it belongs to one pipe node. A pipe serializes its own synchronization against its own run, and every pipe has its own `piece`, so there is no sharing to protect |
 | `gui_data_t` | the GTK thread, and the pipe worker threads | both | nothing implicit. Every field both sides touch needs the module's `gui_lock` (`dt_iop_gui_enter_critical_section()`), and GTK calls have to be marshalled onto the main loop |
 
 **Use the parameters supplied to the callback.** During synchronization, `_bind_document()` in
@@ -224,13 +224,14 @@ A common source of confusion is the relationship between the parameter struct (`
 **Concrete examples from the codebase:**
 
 ```c
-// exposure.c: data_t embeds params_t and adds precomputed fields
+// exposure keeps the raw histogram across percentile changes
 typedef struct dt_iop_exposure_data_t
 {
-  dt_iop_exposure_params_t params;  // raw user params
-  gboolean deflicker;               // computed: is deflicker mode active?
-  float black;                      // computed: adjusted black point
-  float scale;                      // computed: exposure multiplier
+  dt_iop_exposure_params_t params;
+  dt_imgid_t deflicker_imgid;
+  dt_histogram_roi_t deflicker_roi;
+  uint32_t *deflicker_histogram;
+  dt_dev_histogram_stats_t deflicker_histogram_stats;
 } dt_iop_exposure_data_t;
 
 // filmicrgb.c: data_t is entirely different from params_t
@@ -272,7 +273,7 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 }
 ```
 
-### `process()` - Image Processing
+### `process()` - Host processing
 
 ```c
 void process(dt_iop_module_t *self,
@@ -311,7 +312,7 @@ void process(dt_iop_module_t *self,
 ```
 
 **Important:**
-- Publish [readouts and measurements](GUI_Threading.md#the-framework-service-for-per-pixel-readouts) with the frame. Keep GTK and live widget state out of `process()` and `process_cl()`.
+- Publish [readouts and measurements](GUI_Threading.md#the-framework-service-for-per-pixel-readouts) with the frame. Keep GTK and live widget state out of `process()` and `process_halide()`.
 - **`commit_params()` has no thread affinity either** — `gui_data` it shares with widget callbacks needs the GUI critical section, and only when a GUI exists; see [`commit_params()`](#commit_params---transform-parameters-into-processing-data)
 - Use `piece->data` for parameters, not `self->params`
 - Use `DT_OMP_FOR()` for parallelization
@@ -379,7 +380,7 @@ See [format propagation](pixelpipe_architecture.md#resolved-inputs-and-observati
 If a CPU `process()` callback cannot produce its output, set
 `piece->process_failed` and return after releasing any owned buffers.
 The pipe tests this before blending and publishing the result. The
-next attempt starts with a fresh status. The OpenCL callback returns
+next attempt starts with a fresh status. The Halide callback returns
 its error code directly.
 
 ```c
@@ -407,7 +408,7 @@ dt_iop_set_module_trouble_message(module, NULL, NULL, NULL);  // clear
 
 For a module-specific display, request focus and call
 `dt_iop_request_operation_display(self, mode)`. Zero restores ordinary
-processing. The CPU and OpenCL paths read `piece->plan.display`.
+processing. Both targets read `piece->plan.display`.
 
 For other changes, trigger reprocessing from GUI callbacks.
 
@@ -468,30 +469,10 @@ void init(dt_iop_module_t *self)
 
 ### `init_global()` / `cleanup_global()` - Module-Level Resources
 
-Called once per module *type* (not per instance). Used primarily to load OpenCL kernels:
-
-```c
-typedef struct dt_iop_mymodule_global_data_t
-{
-  int kernel_process;
-} dt_iop_mymodule_global_data_t;
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_mymodule_global_data_t *gd = calloc(1, sizeof(*gd));
-  self->data = gd;
-  gd->kernel_process = dt_opencl_create_kernel(42, "mymodule_process");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_mymodule_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_process);
-  free(gd);
-}
-```
-
-Access in `process_cl()` via `self->global_data`.
+The loader calls these once per module type. Put resources shared by
+all instances in `self->data` and access them through `self->global_data`
+on the instance. The generated kernel functions are already linked into
+`libdarktable` and need no per-module initialization.
 
 ### `reload_defaults()` - Per-Image Defaults
 
@@ -678,9 +659,29 @@ int legacy_params(dt_iop_module_t *self,
 
 ---
 
-## OpenCL Processing (Optional)
+## Halide processing
 
-If the module can use the GPU, implement `process_cl()` wrapped in `#ifdef HAVE_OPENCL`. OpenCL kernels are loaded in `init_global()` and accessed via `self->global_data`. The pipeline falls back to CPU `process()` on failure. See existing modules (e.g., `exposure.c`, `sharpen.c`) for complete examples.
+Export one callback for all [Halide targets](pixelpipe_architecture.md#halide-kernels).
+
+```c
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return call->backend->exposure(call->input, piece->linear.offset, piece->linear.scale, call->output);
+}
+```
+
+The executor lends the callback its buffers. Return the generated function's
+status. The loader supplies a shared CPU adapter for host calls when the
+module omits `process()`. Use the bounds of the supplied buffers, since
+the host tiler can request a smaller window than the piece.
+See [exposure](../src/iop/exposure.c) for a single kernel and
+[sigmoid](../src/iop/sigmoid.c) for a choice between two kernels.
+
+For a derived readout, set `piece->record_readout` at binding. Its call
+borrows the input and, for a paired observation, the unblended result
+on the processing target. Return the kernel status and record only the
+requested values. [Saturation](../src/iop/satcurvergb.c) returns histogram
+bins. [Zone system](../src/iop/zonesystem.c) returns a pair of zone maps.
 
 ---
 
@@ -690,16 +691,16 @@ If `IOP_FLAGS_ALLOW_TILING` is set, the pixelpipe is allowed to process a piece 
 
 Memory requirements and tile alignment are reported by `tiling_callback()`. A module that does not provide one gets the defaults computed by `default_tiling_callback()`.
 
-Provide a specific `tiling_callback()` whenever the module may exceed the requirements assumed by `default_tiling_callback()`, or needs special alignment, so that:
-
-- the tiling process will not allocate more memory than it was granted;
-- the OpenCL code path will not be tried when the requirements are too high, which avoids costly late fallbacks to the CPU path;
-- tile stitching will be correct for the alignment the module needs.
+Provide a specific callback for host operations that require more memory,
+overlap or alignment than the defaults. The host tiler splits the output
+into disjoint interiors and maps each padded tile back to its input.
+A GPU allocation failure retries the render on CPU, where the same
+tiling declaration applies.
 
 | Field | Purpose |
 |-------|---------|
-| `factor` / `factor_cl` | Total CPU/GPU memory as a multiple of input buffer size |
-| `maxbuf` / `maxbuf_cl` | Largest single temporary buffer as a multiple of input size |
+| `factor` | Total host memory as a multiple of input buffer size |
+| `maxbuf` | Largest single temporary buffer as a multiple of input size |
 | `overhead` | Fixed memory overhead in bytes |
 | `overlap` | Pixels of overlap between adjacent tiles (for spatial filters) |
 | `align` | Tile origin alignment (1 = none, other values only for special algorithms) |
@@ -712,9 +713,7 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      dt_develop_tiling_t *tiling)
 {
   tiling->factor = 2.5f;     // input + output + 2 single channel temp buffers
-  tiling->factor_cl = 3.75f; // as above but we need an additional rgb buffer plus a single channel buffer for a mask
   tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
   tiling->overhead = 0;
   tiling->overlap = 4;       // 4-pixel overlap for a 3×3 kernel
   tiling->align = 1;         // no special care for sensor patterns

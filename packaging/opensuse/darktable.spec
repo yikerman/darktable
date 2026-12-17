@@ -24,7 +24,8 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRoot:      %{_tmppath}/%{name}-%{version}-build
 BuildRequires:  Mesa-devel
 BuildRequires:  OpenEXR-devel
-BuildRequires:  cmake
+BuildRequires:  cmake >= 3.28
+BuildRequires:  cmake(Halide) >= 23
 BuildRequires:  dbus-1-glib-devel
 BuildRequires:  fdupes
 BuildRequires:  gcc-c++
@@ -87,7 +88,6 @@ find %{buildroot}%{_libdir} -name "*.la" -delete
 %defattr(-,root,root)
 %doc doc/AUTHORS doc/TODO doc/LICENSE
 %{_bindir}/darktable
-%{_bindir}/darktable-cltest
 %{_libdir}/darktable
 %{_datadir}/applications/darktable.desktop
 %{_datadir}/darktable

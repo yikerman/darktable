@@ -21,9 +21,14 @@ add_cmocka_test(test_colorin_rgb
 add_cmocka_test(test_computation
                 SOURCES test_computation.c
                 LINK_LIBRARIES lib_darktable cmocka)
+target_compile_definitions(test_computation PRIVATE DT_TEST_GPU="${DT_GPU}")
 
 add_cmocka_test(test_toneequal
                 SOURCES test_toneequal.c
+                LINK_LIBRARIES lib_darktable cmocka)
+
+add_cmocka_test(test_liquify
+                SOURCES test_liquify.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
 add_cmocka_test(test_rasterfile
@@ -44,15 +49,10 @@ target_compile_definitions(test_gamut_marks PRIVATE
     GAMUT_MARKS_TEST_DATADIR="${CMAKE_BINARY_DIR}/share/darktable"
     GAMUT_MARKS_TEST_MODULEDIR="${CMAKE_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}/darktable")
 
-if(USE_OPENCL)
-    target_compile_definitions(test_colorin_rgb PRIVATE
-        COLORIN_TEST_DATADIR="${CMAKE_BINARY_DIR}/share/darktable"
-        COLORIN_TEST_MODULEDIR="${CMAKE_BINARY_DIR}/lib/darktable")
-    add_test(NAME test_colorin_rgb_opencl COMMAND test_colorin_rgb --opencl)
-    set_tests_properties(test_colorin_rgb_opencl PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME test_colorout_opencl COMMAND test_colorout --opencl)
-    set_tests_properties(test_colorout_opencl PROPERTIES SKIP_RETURN_CODE 77)
-endif()
+foreach(suite IN ITEMS test_colorin_rgb test_colorout)
+  add_test(NAME ${suite}_${DT_GPU} COMMAND ${suite} ${DT_GPU})
+  set_tests_properties(${suite}_${DT_GPU} PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
 
 # Windows: libs have to be copied next to the executable
 if(WIN32)
@@ -65,5 +65,6 @@ if(WIN32)
     _copy_required_library(test_rawdenoise lib_darktable)
     _copy_required_library(test_computation lib_darktable)
     _copy_required_library(test_toneequal lib_darktable)
+    _copy_required_library(test_liquify lib_darktable)
     _copy_required_library(test_rasterfile lib_darktable)
 endif(WIN32)

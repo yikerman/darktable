@@ -74,7 +74,7 @@
 
 #ifdef HAVE_OPENCV
 /* CFA color lookup.  Reproduced from develop/imageop_math.h (FC / FCNxtrans) so
- * this lean common file does not have to pull in the OpenCL / imageop headers
+ * this lean common file does not have to pull in the imageop headers
  * that imageop_math.h depends on.  Only the OpenCV-backed alignment path
  * resamples the mosaic, so these stay inside the guard to avoid an unused
  * function warning in builds without OpenCV. */

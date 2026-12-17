@@ -17,7 +17,6 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
 #include "common/variables.h"
 #include "common/utility.h"
@@ -32,6 +31,7 @@
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/gtkentry.h"
+#include "halide/cairo_over.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -670,8 +670,7 @@ static cairo_status_t _read_png(void *stream, unsigned char *data, unsigned int 
 }
 
 static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
-                                          const dt_iop_roi_t *roi_in,
-                                          const dt_iop_roi_t *roi_out)
+                                          const halide_dimension_t *out)
 {
   const dt_iop_watermark_data_t *const d = piece->data;
   RsvgHandle *svg = NULL;
@@ -708,8 +707,9 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
   }
 
   const float angle = deg2radf(-d->params.rotate);
+  const float scale = piece->processed_roi_out.scale;
   const dt_watermark_layout_t layout =
-    _layout(&d->params, piece->buf_in.width, piece->buf_in.height, width, height, roi_out->scale, angle);
+    _layout(&d->params, piece->buf_in.width, piece->buf_in.height, width, height, scale, angle);
   const float margin = d->svg ? ceilf(3.f * layout.scale) : 0.f;
   if(svg)
   {
@@ -726,12 +726,12 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
     g_object_unref(svg);
   }
 
-  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, roi_out->width, roi_out->height);
+  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out[0].extent, out[1].extent);
   cairo_t *cr = cairo_create(surface);
-  const float cx = layout.width / 2.f * roi_out->scale;
-  const float cy = layout.height / 2.f * roi_out->scale;
-  cairo_translate(cr, -roi_in->x, -roi_in->y);
-  cairo_translate(cr, layout.x * roi_out->scale, layout.y * roi_out->scale);
+  const float cx = layout.width / 2.f * scale;
+  const float cy = layout.height / 2.f * scale;
+  cairo_translate(cr, -out[0].min, -out[1].min);
+  cairo_translate(cr, layout.x * scale, layout.y * scale);
   cairo_translate(cr, cx, cy);
   cairo_rotate(cr, angle);
   cairo_translate(cr, -cx, -cy);
@@ -747,51 +747,27 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
     cairo_surface_destroy(surface);
     return NULL;
   }
-  cairo_surface_flush(surface);
   return surface;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_watermark_data_t *const d = piece->data;
+  const float opacity = d->params.opacity / 100.f;
   cairo_surface_t *surface = NULL;
-  if(piece->resolved_size)
+  if(piece->resolved_size && opacity != 0.f)
   {
     // font rendering in librsvg and cairo requires serialization
     dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-    surface = _render_watermark(piece, roi_in, roi_out);
+    surface = _render_watermark(piece, call->output->dim);
     dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
   }
   if(!surface)
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
-    return;
-  }
+    return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  const float *const restrict in = ivoid;
-  float *const restrict out = ovoid;
-  const guint8 *const pixels = cairo_image_surface_get_data(surface);
-  const float opacity = d->params.opacity / 100.f;
-  const size_t count = (size_t)roi_out->width * roi_out->height;
-  DT_OMP_FOR()
-  for(size_t j = 0; j < count; j++)
-  {
-    const float *const i = in + 4*j;
-    float *const o = out + 4*j;
-    const guint8 *const s = pixels + 4*j;
-    const float alpha = (s[3] / 255.f) * opacity;
-    // cairo supplies premultiplied color
-    o[0] = (1.f - alpha) * i[0] + opacity * (s[2] / 255.f);
-    o[1] = (1.f - alpha) * i[1] + opacity * (s[1] / 255.f);
-    o[2] = (1.f - alpha) * i[2] + opacity * (s[0] / 255.f);
-    o[3] = i[3];
-  }
+  const int err = dt_halide_cairo_over(call, surface, opacity);
   cairo_surface_destroy(surface);
+  return err;
 }
 
 static void _watermark_callback(GtkWidget *tb,
@@ -1007,6 +983,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_watermark_data_t));
+  piece->region = DT_DEV_REGION_POINTWISE;
   piece->resolve = _resolve_watermark;
 }
 

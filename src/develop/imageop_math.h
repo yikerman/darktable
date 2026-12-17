@@ -17,9 +17,6 @@
 */
 
 #pragma once
-#ifdef HAVE_OPENCL
-#include <CL/cl.h>           // for cl_mem
-#endif
 
 #include "common/image.h"    // for dt_image_t, dt_image_orientation_t
 #include "develop/imageop.h" // for dt_iop_roi_t
@@ -32,69 +29,10 @@
 void dt_iop_flip_and_zoom_8(const uint8_t *in, int32_t iw, int32_t ih, uint8_t *out, int32_t ow, int32_t oh,
                             const dt_image_orientation_t orientation, uint32_t *width, uint32_t *height);
 
-/** for homebrew pixel pipe: zoom pixel array. */
-void dt_iop_clip_and_zoom(float *out, const float *const in, const struct dt_iop_roi_t *const roi_out,
-                          const struct dt_iop_roi_t *const roi_in, const gboolean gamma);
-
-/** zoom pixel array for roi buffers. */
-void dt_iop_clip_and_zoom_roi(float *out, const float *const in, const struct dt_iop_roi_t *const roi_out,
-                              const struct dt_iop_roi_t *const roi_in);
-
-/** zoom one tile of a larger image, placed by the roi offsets. */
-void dt_iop_clip_and_zoom_tile(float *out, const float *const in, const struct dt_iop_roi_t *const roi_out,
-                               const struct dt_iop_roi_t *const roi_in);
-#ifdef HAVE_OPENCL
-int dt_iop_clip_and_zoom_cl(int devid, cl_mem dev_out, cl_mem dev_in,
-                            const struct dt_iop_roi_t *const roi_out,
-                            const struct dt_iop_roi_t *const roi_in);
-
-int dt_iop_clip_and_zoom_roi_cl(int devid, cl_mem dev_out, cl_mem dev_in,
-                                const struct dt_iop_roi_t *const roi_out,
-                                const struct dt_iop_roi_t *const roi_in);
-
-int dt_iop_clip_and_zoom_tile_cl(int devid, cl_mem dev_out, cl_mem dev_in,
-                                 const struct dt_iop_roi_t *const roi_out,
-                                 const struct dt_iop_roi_t *const roi_in);
-#endif
-
-void dt_iop_clip_and_zoom_mosaic_half_size_f(float *const out, const float *const in,
-                                             const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
-                                             const int32_t out_stride, const int32_t in_stride,
-                                             const uint32_t filters);
-
-void dt_iop_clip_and_zoom_mosaic_half_size(uint16_t *const out, const uint16_t *const in,
-                                           const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
-                                           const int32_t out_stride, const int32_t in_stride,
-                                           const uint32_t filters);
-
-void dt_iop_clip_and_zoom_mosaic_third_size_xtrans(uint16_t *const out, const uint16_t *const in,
-                                                   const dt_iop_roi_t *const roi_out,
-                                                   const dt_iop_roi_t *const roi_in, const int32_t out_stride,
-                                                   const int32_t in_stride, const uint8_t (*const xtrans)[6]);
-
-void dt_iop_clip_and_zoom_mosaic_third_size_xtrans_f(float *const out, const float *const in,
-                                                     const dt_iop_roi_t *const roi_out,
-                                                     const dt_iop_roi_t *const roi_in, const int32_t out_stride,
-                                                     const int32_t in_stride, const uint8_t (*const xtrans)[6]);
-
-void dt_iop_clip_and_zoom_demosaic_passthrough_monochrome_f(float *out, const float *const in,
-                                                            const struct dt_iop_roi_t *const roi_out,
-                                                            const struct dt_iop_roi_t *const roi_in,
-                                                            const int32_t out_stride,
-                                                            const int32_t in_stride);
-
-void dt_iop_clip_and_zoom_demosaic_half_size_f(float *out, const float *const in,
-                                               const struct dt_iop_roi_t *const roi_out,
-                                               const struct dt_iop_roi_t *const roi_in, const int32_t out_stride,
-                                               const int32_t in_stride, const uint32_t filters);
-
-/** x-trans sensor downscaling */
-
-void dt_iop_clip_and_zoom_demosaic_third_size_xtrans_f(float *out, const float *const in,
-                                                       const struct dt_iop_roi_t *const roi_out,
-                                                       const struct dt_iop_roi_t *const roi_in,
-                                                       const int32_t out_stride, const int32_t in_stride,
-                                                       const uint8_t (*const xtrans)[6]);
+struct dt_interpolation_t;
+void dt_iop_clip_and_zoom(const struct dt_interpolation_t *itor, float *out, const float *const in,
+                          const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
+                          const gboolean gamma);
 
 /** as dt_iop_clip_and_zoom, but for rgba 8-bit channels. */
 void dt_iop_clip_and_zoom_8(const uint8_t *i, int32_t ix, int32_t iy, int32_t iw, int32_t ih, int32_t ibw,
@@ -115,8 +53,8 @@ static inline void dt_iop_estimate_exp(const float *const x, const float *const 
   // solving for g yields
   // g = log(y/y0)/log(x/x0)
   //
-  // average that over the course of the other samples:
-  for(int k = 0; k < num - 1; k++)
+  // a zero endpoint makes the tail identically zero. Its log slope is undefined
+  for(int k = 0; y0 != 0.0f && k < num - 1; k++)
   {
     const float yy = y[k] / y0, xx = x[k] / x0;
     if(yy > 0.0f && xx > 0.0f)

@@ -3,9 +3,11 @@
 How a flexi mask is stored: a module's mask as a tree of groups, in the
 structures darktable already has. There is no database schema change.
 
-A module whose `mask_mode` has `DEVELOP_MASK_FLEXI` renders its mask
-through `_group_get_mask_roi_flexi` in `masks/group.c`. Classic masks are
-converted to this model when an edit is loaded, by `masks/migrate_legacy.c`.
+[Group rendering](../src/develop/masks/group.c) returns one coverage
+plane per active group. Parametric members can read the unblended
+images and combine their planes on the selected target. A host shape
+supplies just its coverage. Classic masks are converted to flexi when
+an edit is loaded by `masks/migrate_legacy.c`.
 
 ## Summary
 

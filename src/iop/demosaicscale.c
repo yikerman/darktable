@@ -17,10 +17,7 @@
 */
 
 #include "common/interpolation.h"
-#include "common/opencl.h"
-#include "common/imagebuf.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/tiling.h"
 #include "iop/iop_api.h"
 
@@ -30,8 +27,6 @@ typedef struct dt_iop_demosaicscale_params_t
 {
   int dummy;
 } dt_iop_demosaicscale_params_t;
-
-typedef dt_iop_demosaicscale_params_t dt_iop_demosaicscale_data_t;
 
 const char *name()
 {
@@ -80,24 +75,13 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->scale = 1.0f;
 }
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     struct dt_develop_tiling_t *tiling)
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
 {
-  const float ioratio
-      = (float)(roi_out->width * roi_out->height) / (float)(roi_in->width * roi_in->height);
-
-  tiling->factor = 1.0f + ioratio;
-  tiling->factor += ioratio != 1.0f ? 0.5f : 0.0f; // approximate extra requirements for interpolation
-  tiling->factor_cl = tiling->factor;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = tiling->maxbuf;
-  tiling->overhead = 0;
-
-  tiling->overlap = 4;
-  tiling->align = 1;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  if(roi_out->scale != 1.f)
+    tiling->factor += (float)roi_out->width / roi_in->width; // horizontally resampled rows
 }
 
 void distort_mask(dt_iop_module_t *self,
@@ -107,30 +91,13 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
-  dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  return dt_iop_clip_and_zoom_cl(piece->pipe->devid, dev_out, dev_in, roi_out, roi_in);
-}
-#endif
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_clip_and_zoom((float *)ovoid, (float *)ivoid, roi_out, roi_in, FALSE);
+  const dt_iop_roi_t grid = { .scale = piece->processed_roi_out.scale };
+  return dt_interpolation_resample_halide(piece->pipe->scale_filter, call, &grid, &grid);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -158,21 +125,6 @@ void commit_params(dt_iop_module_t *self,
   */
   if(dt_pipe_is_full(pipe) && pipe->view.late_scaling)
     piece->enabled = FALSE;
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_demosaicscale_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void init(dt_iop_module_t *self)

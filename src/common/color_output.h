@@ -141,7 +141,7 @@ static inline dt_color_fit_t dt_color_fit_read(const float carried)
   return (dt_color_fit_t)roundf(CLAMP(carried, (float)DT_COLOR_TOO_SATURATED, (float)DT_COLOR_FITS));
 }
 
-// keep in sync with color_range_fit() in data/kernels/basic.cl
+// keep in sync with Encoding::fit() in src/halide/colorout.cc
 static inline dt_color_fit_t dt_color_range_fit(const float *const rgb,
                                                 const dt_color_range_t *const range)
 {

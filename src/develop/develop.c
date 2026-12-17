@@ -30,7 +30,6 @@
 #include "common/history.h"
 #include "common/image_cache.h"
 #include "common/mipmap_cache.h"
-#include "common/opencl.h"
 #include "common/tags.h"
 #include "common/presets.h"
 #include "control/conf.h"
@@ -447,6 +446,7 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
   if(dev->gui_attached && pipe == dev->full.pipe)
   {
+    view.interactive = dev->full.interaction != NULL;
     view.mask_mix = CLIP(dt_conf_get_float("darkroom/ui/develop_mask_mix"));
     view.false_color = dt_conf_is_equal("channel_display", "false color");
   }
@@ -504,7 +504,7 @@ void dt_dev_process_image(dt_develop_t *dev)
 
 void dt_dev_process_preview(dt_develop_t *dev)
 {
-  if(!dev->gui_attached) return;
+  if(!dev->gui_attached || dev->full.interaction) return;
   dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
   dt_dev_pixelpipe_capture_observations(dev);
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
@@ -845,8 +845,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,
                               dt_dev_pixelpipe_t *pipe,
-                              dt_signal_t signal,
-                              const int devid)
+                              dt_signal_t signal)
 {
   if(dev->full.pipe->loading && pipe != dev->full.pipe)
   {
@@ -1023,7 +1022,6 @@ restart:
                     "dt_dev_zoom_move",
                     pipe,
                     NULL,
-                    DT_DEVICE_NONE,
                     NULL,
                     NULL,
                     "restore centre %.4f/%.4f",
@@ -1034,7 +1032,7 @@ restart:
     }
     else if(port_loading || (require_zoom_test && !mask_overlay_shown))
     {
-      dt_print_pipe(DT_DEBUG_PIPE, "dt_dev_zoom_move", pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%s%s",
+      dt_print_pipe(DT_DEBUG_PIPE, "dt_dev_zoom_move", pipe, NULL, NULL, NULL, "%s%s",
         port_loading ? "port_loading " : "",
         require_zoom_test ? "required_test" : "");
       // Clamp to image geometry only; mask overlays are mutable GUI state.
@@ -1045,15 +1043,17 @@ restart:
     dt_dev_zoom_t zoom;
     int closeup;
     dt_dev_get_viewport_params(port, &zoom, &closeup, &zoom_x, &zoom_y);
-    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * port->ppd;
+    // change sample density without moving the viewport or bypassing any operations
+    const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
+    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * density;
     // Make sure we always have enough data for the port's width & height
     const int cscale = 1 << closeup;
-    window_width = port->width * port->ppd * anticipate_move / cscale + 2*cscale;
-    window_height = port->height * port->ppd * anticipate_move / cscale + 2*cscale;
+    window_width = port->width * density * anticipate_move / cscale + 2*cscale;
+    window_height = port->height * density * anticipate_move / cscale + 2*cscale;
   }
 
-  const int pipe_width = scale * pipe->processed_width;
-  const int pipe_height = scale * pipe->processed_height;
+  const int pipe_width = MAX(1, (int)(scale * pipe->processed_width));
+  const int pipe_height = MAX(1, (int)(scale * pipe->processed_height));
   const int wd = MIN(window_width, pipe_width);
   const int ht = MIN(window_height, pipe_height);
   const int x = port ? CLAMP(pipe_width  * (.5 + zoom_x) - wd / 2, 0, pipe_width  - wd) : 0;
@@ -1061,13 +1061,13 @@ restart:
 
   dt_get_perf_times(&start);
   pipe->started_time = g_get_monotonic_time();
-  const gboolean early = dt_dev_pixelpipe_process(pipe, dev, x, y, wd, ht, scale, devid);
+  const gboolean early = dt_dev_pixelpipe_process(pipe, dev, x, y, wd, ht, scale);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
 
   const dt_iop_roi_t proi = (dt_iop_roi_t) {.x = x, .y = y, .width = wd, .height = ht, .scale = scale };
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
-              pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "%s%s %s%s%s%s%s",
+              pipe, NULL, &proi, NULL, "%s%s %s%s%s%s%s",
                 restarts > 5 ? "LOOPING " : "",
                 dt_dev_pixelpipe_shutdown_to_str(shutdown),
                 dev->image_force_reload ? "image_force_reload " : "",
@@ -1099,7 +1099,7 @@ restart:
     // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
     if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, DT_DEVICE_NONE, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
       goto restart;
     }
   }
@@ -1128,7 +1128,7 @@ restart:
     }
     else
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, DT_DEVICE_NONE, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
       goto restart;
     }
   }
@@ -1150,7 +1150,7 @@ restart:
   _dev_average_delay_update(elapsed, &pipe->average_delay);
 
   dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
-    pipe, NULL, DT_DEVICE_NONE, &proi, NULL, "took %dms, average=%dms\n",
+    pipe, NULL, &proi, NULL, "took %dms, average=%dms\n",
     (int)elapsed / 1000, (int)pipe->average_delay / 1000);
 
   pipe->loading = FALSE;
@@ -3303,7 +3303,7 @@ gboolean dt_dev_pixelpipe_transform(const dt_dev_pixelpipe_t *pipe, const gboole
                    p, old[2*p], old[2*p+1], points[2*p], points[2*p+1]);
         }
         dt_print_pipe(DT_DEBUG_ALWAYS, "distort_transform",
-                      pipe, module, DT_DEVICE_NONE, NULL, NULL,
+                      pipe, module, NULL, NULL,
                       "%s %s, order=%d, %d points:%s",
                       (back ? "back" : "forward"),
                       _transform_type(transf_direction),
@@ -3715,7 +3715,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   }
 
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_CONTROL | DT_DEBUG_VERBOSE,
-    "dt_dev_zoom_move", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
+    "dt_dev_zoom_move", port->pipe, NULL, NULL, NULL,
       "set DT_DEV_PIPE_ZOOMED%s%s",
       port->widget ? ", redraw_widget" : "",
       port == &dev->full ? ", navigation_redraw" : "");
@@ -4319,7 +4319,6 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
                          const int history_end,
                          const int snapshot_id,
                          GList *module_filter_out,
-                         const int devid,
                          const gboolean finalscale,
                          const dt_display_output_t *output,
                          const dt_proof_settings_t *proof)
@@ -4362,7 +4361,7 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
     dev.full.widget = NULL;
   }
 
-  dt_dev_process_image_job(&dev, &dev.full, pipe, -1, devid);
+  dt_dev_process_image_job(&dev, &dev.full, pipe, -1);
 
   // the frame names its profile as the registry holds it, so it outlives
   // this develop and the profile infos it frees

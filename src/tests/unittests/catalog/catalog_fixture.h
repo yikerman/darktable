@@ -23,7 +23,7 @@
 // darktable started without GUI on an in-memory library, as darktable-cli
 // does, with the integration test images imported. One per test process:
 // call from the group setup and teardown.
-int dt_test_catalog_init(gboolean opencl);
+int dt_test_catalog_init(const char *backend);
 int dt_test_catalog_setup(void **state);
 int dt_test_catalog_teardown(void **state);
 

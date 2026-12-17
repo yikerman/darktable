@@ -28,15 +28,13 @@
 #include "gui/color_picker_proxy.h"
 #include "gui/presets.h"
 #include "gui/accelerators.h"
+#include "halide/trc.h"
 #include "libs/colorpicker.h"
 
 #define DT_GUI_CURVE_EDITOR_INSET DT_PIXEL_APPLY_DPI(1)
 #define DT_IOP_RGBCURVE_RES 256
 #define DT_IOP_RGBCURVE_MAXNODES MAX_ANCHORS
 #define DT_IOP_RGBCURVE_MIN_X_DISTANCE 0.0025f
-// max iccprofile file name length
-// must be in synch with filename in dt_colorspaces_color_profile_t in colorspaces.h
-#define DT_IOP_COLOR_ICC_LEN 512
 
 DT_MODULE_INTROSPECTION(1, dt_iop_rgbcurve_params_t)
 
@@ -97,22 +95,10 @@ typedef struct dt_iop_rgbcurve_gui_data_t
 
 typedef struct dt_iop_rgbcurve_data_t
 {
-  float table[DT_IOP_RGBCURVE_MAX_CHANNELS][0x10000];      // precomputed look-up tables for tone curve
   dt_iop_rgbcurve_params_t params;
-  dt_draw_curve_t *curve[DT_IOP_RGBCURVE_MAX_CHANNELS];    // curves for pipe piece and pixel processing
-  float unbounded_coeffs[DT_IOP_RGBCURVE_MAX_CHANNELS][3]; // approximation for extrapolation
-  gboolean curve_changed[DT_IOP_RGBCURVE_MAX_CHANNELS];    // curve type changed?
-  dt_colorspaces_color_profile_type_t type_work; // working color profile
-  char filename_work[DT_IOP_COLOR_ICC_LEN];
+  float table[DT_IOP_RGBCURVE_MAX_CHANNELS][0x10000];
+  float unbounded_coeffs[DT_IOP_RGBCURVE_MAX_CHANNELS][3];
 } dt_iop_rgbcurve_data_t;
-
-typedef float (*_curve_table_ptr)[0x10000];
-typedef float (*_coeffs_table_ptr)[3];
-
-typedef struct dt_iop_rgbcurve_global_data_t
-{
-  int kernel_rgbcurve;
-} dt_iop_rgbcurve_global_data_t;
 
 const char *name()
 {
@@ -1596,40 +1582,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  // create part of the pixelpipe
-  dt_iop_rgbcurve_data_t *d = dt_alloc1_align_type(dt_iop_rgbcurve_data_t);
-  const dt_iop_rgbcurve_params_t *const default_params = self->default_params;
-  piece->data = (void *)d;
-  memcpy(&d->params, default_params, sizeof(dt_iop_rgbcurve_params_t));
-
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-  {
-    d->curve[ch] = dt_draw_curve_new(0.0, 1.0, default_params->curve_type[ch]);
-    d->params.curve_num_nodes[ch] = default_params->curve_num_nodes[ch];
-    d->params.curve_type[ch] = default_params->curve_type[ch];
-    for(int k = 0; k < default_params->curve_num_nodes[ch]; k++)
-      dt_draw_curve_add_point(d->curve[ch], default_params->curve_nodes[ch][k].x,
-                                    default_params->curve_nodes[ch][k].y);
-  }
-
-  for(int k = 0; k < 0x10000; k++)
-    d->table[DT_IOP_RGBCURVE_R][k] = k / 0x10000; // identity for r
-  for(int k = 0; k < 0x10000; k++)
-    d->table[DT_IOP_RGBCURVE_G][k] = k / 0x10000; // identity for g
-  for(int k = 0; k < 0x10000; k++)
-    d->table[DT_IOP_RGBCURVE_B][k] = k / 0x10000; // identity for b
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  // clean up everything again.
-  dt_iop_rgbcurve_data_t *d = piece->data;
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-    dt_draw_curve_destroy(d->curve[ch]);
-  dt_free_align(piece->data);
-  piece->data = NULL;
+  piece->data = calloc(1, sizeof(dt_iop_rgbcurve_data_t));
 }
 
 void init(dt_iop_module_t *self)
@@ -1643,94 +1596,37 @@ void init(dt_iop_module_t *self)
   d->curve_nodes[2][1].x = d->curve_nodes[2][1].y = 1.0;
 }
 
-void init_global(dt_iop_module_so_t *self)
+static void _resolve_curves(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *format)
 {
-  const int program = 25; // rgbcurve.cl, from programs.conf
-  dt_iop_rgbcurve_global_data_t *gd =dt_alloc1_align_type(dt_iop_rgbcurve_global_data_t);
-  self->data = gd;
-
-  gd->kernel_rgbcurve = dt_opencl_create_kernel(program, "rgbcurve");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rgbcurve_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_rgbcurve);
-  dt_free_align(self->data);
-  self->data = NULL;
-}
-
-// called from process*(), takes care of changed curve type
-static void _generate_curve_lut(dt_dev_pixelpipe_t *pipe,
-                                dt_iop_rgbcurve_data_t *d)
-{
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(pipe);
-
-  DT_ALIGNED_ARRAY dt_iop_rgbcurve_node_t curve_nodes[3][DT_IOP_RGBCURVE_MAXNODES];
-
-  if(work_profile)
+  dt_iop_rgbcurve_data_t *const d = piece->data;
+  const dt_iop_rgbcurve_params_t *const p = &d->params;
+  const dt_iop_order_iccprofile_info_t *const profile = p->compensate_middle_grey
+    ? dt_ioppr_get_pipe_work_profile_info(piece->pipe) : NULL;
+  const int channels = p->curve_autoscale == DT_S_SCALE_MANUAL_RGB ? 3 : 1;
+  for(int ch = 0; ch < channels; ch++)
   {
-    if(d->type_work == work_profile->type && strcmp(d->filename_work,
-                                                    work_profile->filename) == 0) return;
-  }
-
-  if(work_profile && d->params.compensate_middle_grey)
-  {
-    d->type_work = work_profile->type;
-    g_strlcpy(d->filename_work, work_profile->filename, sizeof(d->filename_work));
-
-    for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
+    dt_draw_curve_t *const curve = dt_draw_curve_new(0.f, 1.f, p->curve_type[ch]);
+    const int count = _rgbcurve_nodes(p->curve_num_nodes[ch]);
+    for(int i = 0; i < count; i++)
     {
-      for(int k = 0; k < d->params.curve_num_nodes[ch]; k++)
+      dt_iop_rgbcurve_node_t node = p->curve_nodes[ch][i];
+      if(profile)
       {
-        curve_nodes[ch][k].x =
-          dt_ioppr_uncompensate_middle_grey(d->params.curve_nodes[ch][k].x, work_profile);
-        curve_nodes[ch][k].y =
-          dt_ioppr_uncompensate_middle_grey(d->params.curve_nodes[ch][k].y, work_profile);
+        node.x = dt_ioppr_uncompensate_middle_grey(node.x, profile);
+        node.y = dt_ioppr_uncompensate_middle_grey(node.y, profile);
       }
-    }
-  }
-  else
-  {
-    for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-    {
-      memcpy(curve_nodes[ch], d->params.curve_nodes[ch],
-             sizeof(dt_iop_rgbcurve_node_t) * DT_IOP_RGBCURVE_MAXNODES);
-    }
-  }
-
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-  {
-    /* take care of possible change of curve type, number of nodes is explicitly set.
-       We only need a new curve if it's type has changed for a different interpolation.
-       If we change the curve we avoid a possible race condition between pixelpipes.
-    */
-    if(d->curve_changed[ch])
-    {
-      dt_draw_curve_t *oldcurve = d->curve[ch];
-      d->curve[ch] = dt_draw_curve_new(0.0, 1.0, d->params.curve_type[ch]);
-      d->curve_changed[ch] = FALSE;
-      dt_draw_curve_destroy(oldcurve);
+      dt_draw_curve_add_point(curve, node.x, node.y);
     }
 
-    for(int k = 0; k < d->params.curve_num_nodes[ch]; k++)
-      dt_draw_curve_set_point(d->curve[ch], k, curve_nodes[ch][k].x, curve_nodes[ch][k].y);
-    d->curve[ch]->c.m_numAnchors = d->params.curve_num_nodes[ch];
+    const float end = curve->c.m_anchors[count - 1].x;
+    dt_draw_curve_calc_values(curve, 0.f, 1.f, 0x10000, NULL, d->table[ch]);
+    dt_draw_curve_destroy(curve);
 
-    dt_draw_curve_calc_values(d->curve[ch], 0.0f, 1.0f, 0x10000, NULL, d->table[ch]);
-  }
-
-  // extrapolation for each curve (right hand side only):
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-  {
-    const float xm_L = curve_nodes[ch][d->params.curve_num_nodes[ch] - 1].x;
-    const float x_L[4] = { 0.7f * xm_L, 0.8f * xm_L, 0.9f * xm_L, 1.0f * xm_L };
-    const float y_L[4] = { d->table[ch][CLAMP((int)(x_L[0] * 0x10000ul), 0, 0xffff)],
-                           d->table[ch][CLAMP((int)(x_L[1] * 0x10000ul), 0, 0xffff)],
-                           d->table[ch][CLAMP((int)(x_L[2] * 0x10000ul), 0, 0xffff)],
-                           d->table[ch][CLAMP((int)(x_L[3] * 0x10000ul), 0, 0xffff)] };
-    dt_iop_estimate_exp(x_L, y_L, 4, d->unbounded_coeffs[ch]);
+    const float x[4] = { .7f * end, .8f * end, .9f * end, end };
+    float y[4];
+    for(int i = 0; i < 4; i++)
+      y[i] = d->table[ch][CLAMP((int)(x[i] * 0x10000), 0, 0xffff)];
+    dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs[ch]);
   }
 }
 
@@ -1739,201 +1635,54 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_rgbcurve_data_t *d = piece->data;
-  dt_iop_rgbcurve_params_t *p = (dt_iop_rgbcurve_params_t *)p1;
-
+  dt_iop_rgbcurve_data_t *const d = piece->data;
+  d->params = *(const dt_iop_rgbcurve_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
-  piece->histogram_middle_grey = p->compensate_middle_grey;
-
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-    d->curve_changed[ch] = d->params.curve_type[ch] != p->curve_type[ch];
-
-  memcpy(&d->params, p, sizeof(dt_iop_rgbcurve_params_t));
-  for(int ch = 0; ch < DT_IOP_RGBCURVE_MAX_CHANNELS; ch++)
-    d->params.curve_num_nodes[ch] = _rgbcurve_nodes(d->params.curve_num_nodes[ch]);
-
-  // working color profile
-  d->type_work = DT_COLORSPACE_NONE;
-  d->filename_work[0] = '\0';
+  piece->histogram_middle_grey = d->params.compensate_middle_grey;
+  piece->resolve = _resolve_curves;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  dt_iop_rgbcurve_data_t *d = piece->data;
-  dt_iop_rgbcurve_global_data_t *gd = self->global_data;
-
- _generate_curve_lut(piece->pipe, d);
-  cl_int err = CL_SUCCESS;
-
-  cl_mem dev_r = NULL;
-  cl_mem dev_g = NULL;
-  cl_mem dev_b = NULL;
-  cl_mem dev_coeffs_r = NULL;
-  cl_mem dev_coeffs_g = NULL;
-  cl_mem dev_coeffs_b = NULL;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl;
-  cl_float *profile_lut_cl = NULL;
-
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int autoscale = d->params.curve_autoscale;
-  const int preserve_colors = d->params.preserve_colors;
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid,
-                                            &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto cleanup;
-
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_r = dt_opencl_copy_host_to_image(devid, d->table[DT_IOP_RGBCURVE_R],
-                                        256, 256, sizeof(float));
-  if(dev_r == NULL) goto cleanup;
-
-  dev_g = dt_opencl_copy_host_to_image(devid, d->table[DT_IOP_RGBCURVE_G],
-                                        256, 256, sizeof(float));
-  if(dev_g == NULL) goto cleanup;
-
-  dev_b = dt_opencl_copy_host_to_image(devid, d->table[DT_IOP_RGBCURVE_B],
-                                        256, 256, sizeof(float));
-  if(dev_b == NULL) goto cleanup;
-
-  dev_coeffs_r = dt_opencl_copy_host_to_device_constant
-    (devid,
-     sizeof(float) * DT_IOP_RGBCURVE_MAX_CHANNELS, d->unbounded_coeffs[0]);
-  if(dev_coeffs_r == NULL) goto cleanup;
-
-  dev_coeffs_g = dt_opencl_copy_host_to_device_constant
-    (devid,
-     sizeof(float) * DT_IOP_RGBCURVE_MAX_CHANNELS, d->unbounded_coeffs[1]);
-  if(dev_coeffs_g == NULL) goto cleanup;
-
-  dev_coeffs_b = dt_opencl_copy_host_to_device_constant
-    (devid,
-     sizeof(float) * DT_IOP_RGBCURVE_MAX_CHANNELS, d->unbounded_coeffs[2]);
-  if(dev_coeffs_b == NULL) goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rgbcurve, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(dev_r), CLARG(dev_g), CLARG(dev_b),
-                                         CLARG(dev_coeffs_r),
-                                         CLARG(dev_coeffs_g),
-                                         CLARG(dev_coeffs_b),
-                                         CLARG(autoscale),
-                                         CLARG(preserve_colors),
-                                         CLARG(dev_profile_info),
-                                         CLARG(dev_profile_lut),
-                                         CLARG(use_work_profile));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_r);
-  dt_opencl_release_mem_object(dev_g);
-  dt_opencl_release_mem_object(dev_b);
-  dt_opencl_release_mem_object(dev_coeffs_r);
-  dt_opencl_release_mem_object(dev_coeffs_g);
-  dt_opencl_release_mem_object(dev_coeffs_b);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl,
-                                     &dev_profile_info, &dev_profile_lut);
-  return err;
-}
-#endif
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        in, out, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
-
-  dt_iop_rgbcurve_data_t *const restrict d = piece->data;
-  _generate_curve_lut(piece->pipe, d);
-
-  const float xm_L = 1.0f / d->unbounded_coeffs[DT_IOP_RGBCURVE_R][0];
-  const float xm_g = 1.0f / d->unbounded_coeffs[DT_IOP_RGBCURVE_G][0];
-  const float xm_b = 1.0f / d->unbounded_coeffs[DT_IOP_RGBCURVE_B][0];
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const size_t npixels = (size_t)width * height;
-  const int autoscale = d->params.curve_autoscale;
-  const _curve_table_ptr restrict table = d->table;
-  const _coeffs_table_ptr restrict unbounded_coeffs = d->unbounded_coeffs;
-
-  DT_OMP_FOR()
-  for(size_t y = 0; y < 4*npixels; y += 4)
+  const dt_iop_rgbcurve_data_t *const d = piece->data;
+  if(d->params.curve_autoscale == DT_S_SCALE_MANUAL_RGB)
   {
-    if(autoscale == DT_S_SCALE_MANUAL_RGB)
-    {
-      out[y+0] = (in[y+0] < xm_L) ? table[DT_IOP_RGBCURVE_R][CLAMP((int)(in[y+0] * 0x10000ul), 0, 0xffff)]
-                                  : dt_iop_eval_exp(unbounded_coeffs[DT_IOP_RGBCURVE_R], in[y+0]);
-      out[y+1] = (in[y+1] < xm_g) ? table[DT_IOP_RGBCURVE_G][CLAMP((int)(in[y+1] * 0x10000ul), 0, 0xffff)]
-                                  : dt_iop_eval_exp(unbounded_coeffs[DT_IOP_RGBCURVE_G], in[y+1]);
-      out[y+2] = (in[y+2] < xm_b) ? table[DT_IOP_RGBCURVE_B][CLAMP((int)(in[y+2] * 0x10000ul), 0, 0xffff)]
-                                  : dt_iop_eval_exp(unbounded_coeffs[DT_IOP_RGBCURVE_B], in[y+2]);
-    }
-    else if(autoscale == DT_S_SCALE_AUTOMATIC_RGB)
-    {
-      if(d->params.preserve_colors == DT_RGB_NORM_NONE)
-      {
-        for(int c = 0; c < 3; c++)
-        {
-          out[y+c] = (in[y+c] < xm_L)
-            ? table[DT_IOP_RGBCURVE_R][CLAMP((int)(in[y+c] * 0x10000ul), 0, 0xffff)]
-            : dt_iop_eval_exp(unbounded_coeffs[DT_IOP_RGBCURVE_R], in[y+c]);
-        }
-      }
-      else
-      {
-        float ratio = 1.f;
-        const float lum = dt_rgb_norm(in + y, d->params.preserve_colors, work_profile);
-        if(lum > 0.f)
-        {
-          const float curve_lum = (lum < xm_L)
-            ? table[DT_IOP_RGBCURVE_R][CLAMP((int)(lum * 0x10000ul), 0, 0xffff)]
-            : dt_iop_eval_exp(unbounded_coeffs[DT_IOP_RGBCURVE_R], lum);
-          ratio = curve_lum / lum;
-        }
-        for(size_t c = 0; c < 3; c++)
-        {
-          out[y+c] = (ratio * in[y+c]);
-        }
-      }
-    }
-    out[y+3] = in[y+3];
+    const dt_halide_trc_t curves = dt_halide_trc(d->table[0], d->table[1], d->table[2], 65536);
+    const int err = call->backend->rgbcurve(call->input, DT_HALIDE_TRC(curves, d->unbounded_coeffs),
+                                           call->output);
+    dt_halide_trc_free(curves);
+    return err;
   }
+
+  const dt_iop_rgb_norms_t norm = d->params.preserve_colors;
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const float *const weights = dt_halide_luma_weights(profile);
+  const float *const fit = d->unbounded_coeffs[0];
+  dt_halide_buffer_t *const table = dt_halide_table(d->table[0], 65536);
+  int err;
+  if(norm == DT_RGB_NORM_NONE)
+    err = call->backend->rgbcurve_linked(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
+  else if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
+  {
+    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
+                                              profile->lut_in[2], profile->lutsize);
+    err = call->backend->rgbcurve_trc(call->input, &table->buffer, DT_HALIDE_RGB(fit),
+                                      DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in),
+                                      call->output);
+    dt_halide_trc_free(trc);
+  }
+  else
+    err = call->backend->rgbcurve_norm(call->input, &table->buffer, DT_HALIDE_RGB(fit),
+                                       norm, DT_HALIDE_RGB(weights), call->output);
+  dt_halide_free(table);
+  return err;
 }
 
 #undef DT_GUI_CURVE_EDITOR_INSET
 #undef DT_IOP_RGBCURVE_RES
 #undef DT_IOP_RGBCURVE_MAXNODES
 #undef DT_IOP_RGBCURVE_MIN_X_DISTANCE
-#undef DT_IOP_COLOR_ICC_LEN
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

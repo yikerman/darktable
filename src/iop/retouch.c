@@ -19,18 +19,16 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/bilateral.h"
-#include "common/bilateralcl.h"
 #include "common/colorspaces_inline_conversions.h"
-#include "common/dwt.h"
-#include "common/gaussian.h"
-#include "common/heal.h"
 #include "common/imagebuf.h"
-#include "common/opencl.h"
+#include "develop/develop.h"
+#include "develop/imageop.h"
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/masks.h"
-#include "develop/tiling.h"
+#include "halide/filters.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/accelerators.h"
@@ -102,12 +100,6 @@ typedef struct dt_iop_retouch_result_t
   float levels[3];
 } dt_iop_retouch_result_t;
 
-typedef struct retouch_user_data_t
-{
-  dt_dev_pixelpipe_iop_t *piece;
-  dt_iop_roi_t roi;
-} retouch_user_data_t;
-
 typedef struct dt_iop_retouch_params_t
 {
   dt_iop_retouch_form_data_t rt_forms[RETOUCH_NO_FORMS]; // array of masks index and additional data
@@ -178,22 +170,11 @@ typedef struct dt_iop_retouch_gui_data_t
   GtkWidget *sl_mask_opacity; // draw mask opacity
 } dt_iop_retouch_gui_data_t;
 
-typedef struct dt_iop_retouch_params_t dt_iop_retouch_data_t;
-
-typedef struct dt_iop_retouch_global_data_t
+typedef struct dt_iop_retouch_data_t
 {
-  int kernel_retouch_clear_alpha;
-  int kernel_retouch_copy_alpha;
-  int kernel_retouch_copy_buffer_to_buffer;
-  int kernel_retouch_copy_buffer_to_image;
-  int kernel_retouch_fill;
-  int kernel_retouch_copy_image_to_buffer_masked;
-  int kernel_retouch_copy_buffer_to_buffer_masked;
-  int kernel_retouch_image_rgb2lab;
-  int kernel_retouch_image_lab2rgb;
-  int kernel_retouch_copy_mask_to_alpha;
-} dt_iop_retouch_global_data_t;
-
+  dt_iop_retouch_params_t params;
+  dt_iop_retouch_result_t result;
+} dt_iop_retouch_data_t;
 
 // this returns a translatable name
 const char *name()
@@ -884,7 +865,7 @@ static void rt_resynch_params(dt_iop_module_t *self)
 }
 
 static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self,
-                                        dt_dev_pixelpipe_iop_t *piece,
+                                        const dt_dev_pixelpipe_iop_t *piece,
                                         dt_masks_form_t *form,
                                         const dt_iop_roi_t *roi_in,
                                         const dt_iop_roi_t *roi_out)
@@ -906,7 +887,7 @@ static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self,
   return TRUE;
 }
 
-static void rt_masks_point_denormalize(dt_dev_pixelpipe_iop_t *piece,
+static void rt_masks_point_denormalize(const dt_dev_pixelpipe_iop_t *piece,
                                        const dt_iop_roi_t *roi,
                                        const float *points,
                                        size_t points_count,
@@ -923,7 +904,7 @@ static void rt_masks_point_denormalize(dt_dev_pixelpipe_iop_t *piece,
 }
 
 static int rt_masks_point_calc_delta(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
+                                     const dt_dev_pixelpipe_iop_t *piece,
                                      const dt_iop_roi_t *roi,
                                      const float *target,
                                      const float *source,
@@ -970,7 +951,7 @@ static int rt_masks_point_calc_delta(dt_iop_module_t *self,
 
 /* returns (dx dy) to get from the source to the destination */
 static int rt_masks_get_transform_to_destination(dt_iop_module_t *self,
-                                             dt_dev_pixelpipe_iop_t *piece,
+                                             const dt_dev_pixelpipe_iop_t *piece,
                                              const dt_iop_roi_t *roi,
                                              dt_masks_form_t *form,
                                              float *dx,
@@ -2109,52 +2090,6 @@ void init(dt_iop_module_t *self)
   d->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 21; // retouch.cl, from programs.conf
-  dt_iop_retouch_global_data_t *gd = malloc(sizeof(dt_iop_retouch_global_data_t));
-  self->data = gd;
-  gd->kernel_retouch_clear_alpha =
-    dt_opencl_create_kernel(program, "retouch_clear_alpha");
-  gd->kernel_retouch_copy_alpha =
-    dt_opencl_create_kernel(program, "retouch_copy_alpha");
-  gd->kernel_retouch_copy_buffer_to_buffer =
-    dt_opencl_create_kernel(program, "retouch_copy_buffer_to_buffer");
-  gd->kernel_retouch_copy_buffer_to_image =
-    dt_opencl_create_kernel(program, "retouch_copy_buffer_to_image");
-  gd->kernel_retouch_fill =
-    dt_opencl_create_kernel(program, "retouch_fill");
-  gd->kernel_retouch_copy_image_to_buffer_masked =
-    dt_opencl_create_kernel(program, "retouch_copy_image_to_buffer_masked");
-  gd->kernel_retouch_copy_buffer_to_buffer_masked =
-    dt_opencl_create_kernel(program, "retouch_copy_buffer_to_buffer_masked");
-  gd->kernel_retouch_image_rgb2lab =
-    dt_opencl_create_kernel(program, "retouch_image_rgb2lab");
-  gd->kernel_retouch_image_lab2rgb =
-    dt_opencl_create_kernel(program, "retouch_image_lab2rgb");
-  gd->kernel_retouch_copy_mask_to_alpha =
-    dt_opencl_create_kernel(program, "retouch_copy_mask_to_alpha");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_retouch_global_data_t *gd = self->data;
-
-  dt_opencl_free_kernel(gd->kernel_retouch_clear_alpha);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_alpha);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_buffer_to_buffer);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_buffer_to_image);
-  dt_opencl_free_kernel(gd->kernel_retouch_fill);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_image_to_buffer_masked);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_buffer_to_buffer_masked);
-  dt_opencl_free_kernel(gd->kernel_retouch_image_rgb2lab);
-  dt_opencl_free_kernel(gd->kernel_retouch_image_lab2rgb);
-  dt_opencl_free_kernel(gd->kernel_retouch_copy_mask_to_alpha);
-
-  free(self->data);
-  self->data = NULL;
-}
-
 void gui_focus(dt_iop_module_t *self, const gboolean in)
 {
   if(!in) dt_iop_request_operation_display(self, self->request_operation_display & ~RT_AUTO_LEVELS);
@@ -2206,38 +2141,48 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
   }
 }
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *out, dt_iop_roi_t *in)
 {
-  const dt_iop_retouch_data_t *const p = piece->data;
-  const float require = 2.0f;
-  const float require_cl = 1.0f  // in_retouch
-     + ((p->num_scales > 0) ? 4.0f : 2.0f); // dwt_wavelet_decompose_cl
-                                            // requires 4 buffers,
-                                            // otherwise 2.0f is
-                                            // enough
+  // a clone can read an earlier repair outside the delivered frame. Include
+  // all donor areas before decomposing the image, independent of the viewport
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  const dt_masks_form_t *const group = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
+  *in = piece->plan.domain;
+  if(!group || !(group->type & DT_MASKS_GROUP)) return;
 
-  // FIXME the above are worst case values, we might iterate through
-  // the dt_iop_retouch_form_data_t to get the largest bounding box
+  int right = in->x + in->width, bottom = in->y + in->height;
+  for(const GList *it = group->points; it; it = it->next)
+  {
+    const dt_masks_point_group_t *const point = it->data;
+    dt_masks_form_t *const form = dt_masks_get_from_id_ext(piece->pipe->forms, point->formid);
+    int x, y, w, h;
+    if(!form || !(form->type & DT_MASKS_CLONE)
+       || !dt_masks_get_source_area(self, piece, form, &w, &h, &x, &y)) continue;
+    in->x = MIN(in->x, MAX(0, (int)floorf(x * out->scale)));
+    in->y = MIN(in->y, MAX(0, (int)floorf(y * out->scale)));
+    right = MAX(right, (int)ceilf(MIN(x + w, piece->buf_in.width) * out->scale));
+    bottom = MAX(bottom, (int)ceilf(MIN(y + h, piece->buf_in.height) * out->scale));
+  }
+  in->width = right - in->x;
+  in->height = bottom - in->y;
+}
 
-  tiling->factor = 2.0f + require; // input & output buffers + internal requirements
-  tiling->factor_cl = 2.0f + require_cl;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
+static int _record_retouch(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_retouch_data_t *const d = piece->data;
+  dt_dev_pixelpipe_record_result(piece, &d->result, sizeof(d->result));
+  return 0;
 }
 
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_retouch_data_t));
+  piece->data = calloc(1, sizeof(dt_iop_retouch_data_t));
   piece->readout_source = DT_DEV_READOUT_FULL;
+  piece->record_readout = _record_retouch;
+  piece->region = DT_DEV_REGION_WINDOW;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -2655,518 +2600,8 @@ void reload_defaults(dt_iop_module_t *self)
   p->algorithm = dt_conf_get_int("plugins/darkroom/retouch/default_algo");
 }
 
-static void rt_compute_roi_in(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              dt_iop_roi_t *roi_in,
-                              int *_roir,
-                              int *_roib,
-                              int *_roix,
-                              int *_roiy)
-{
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
-  int roir = *_roir;
-  int roib = *_roib;
-  int roix = *_roix;
-  int roiy = *_roiy;
-
-  // We iterate through all forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
-  {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
-    {
-      const dt_masks_point_group_t *grpt = forms->data;
-      if(grpt)
-      {
-        const dt_mask_id_t formid = grpt->formid;
-        const int index = rt_get_index_from_formid(p, formid);
-        if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_FILL)
-        {
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form)
-        {
-          // if the form is outside the roi, we just skip it
-          // we get the area for the form
-          int fl, ft, fw, fh;
-          if(!dt_masks_get_area(self, piece, form, &fw, &fh, &fl, &ft))
-          {
-            continue;
-          }
-
-          // is the form outside of the roi?
-          fw *= roi_in->scale;
-          fh *= roi_in->scale;
-          fl *= roi_in->scale;
-          ft *= roi_in->scale;
-
-          if(ft >= roi_in->y + roi_in->height
-             || ft + fh <= roi_in->y
-             || fl >= roi_in->x + roi_in->width
-             || fl + fw <= roi_in->x)
-          {
-            continue;
-          }
-
-          // heal need the entire area
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL)
-          {
-            // we enlarge the roi if needed
-            roiy = fminf(ft, roiy);
-            roix = fminf(fl, roix);
-            roir = fmaxf(fl + fw, roir);
-            roib = fmaxf(ft + fh, roib);
-          }
-          // blur need an overlap of 4 * radius (scaled)
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_BLUR)
-          {
-            if(index >= 0)
-            {
-              const int overlap =
-                ceilf(4 * (p->rt_forms[index].blur_radius * roi_in->scale / piece->iscale));
-              if(roiy > ft)
-                roiy = MAX(roiy - overlap, ft);
-              if(roix > fl)
-                roix = MAX(roix - overlap, fl);
-              if(roir < fl + fw)
-                roir = MAX(roir + overlap, fl + fw);
-              if(roib < ft + fh)
-                roib = MAX(roib + overlap, ft + fh);
-            }
-          }
-          // heal and clone need both source and destination areas
-          if(p->rt_forms[index].algorithm == DT_IOP_RETOUCH_HEAL
-             || p->rt_forms[index].algorithm == DT_IOP_RETOUCH_CLONE)
-          {
-            float dx = 0.f, dy = 0.f, angle = 0.f;
-            if(rt_masks_get_transform_to_destination(
-                 self, piece, roi_in, form, &dx, &dy, &angle, p->rt_forms[index].distort_mode))
-            {
-              // source region = destination box translated by (-dx, -dy)
-              roiy = fminf(ft - dy, roiy);
-              roix = fminf(fl - dx, roix);
-              roir = fmaxf(fl + fw - dx, roir);
-              roib = fmaxf(ft + fh - dy, roib);
-
-              // when the source is rotated, the box above does not bound the
-              // rotated footprint. dt_masks_get_source_area already applies the
-              // source rotation (it goes through the source point generation), so
-              // it gives the true rotated source bbox -- union it in.
-              if(!feqf(angle, 0.0f, 0.01f))
-              {
-                int sfl, sft, sfw, sfh;
-                if(dt_masks_get_source_area(self, piece, form, &sfw, &sfh, &sfl, &sft))
-                {
-                  sfw *= roi_in->scale;
-                  sfh *= roi_in->scale;
-                  sfl *= roi_in->scale;
-                  sft *= roi_in->scale;
-                  roiy = fminf(sft, roiy);
-                  roix = fminf(sfl, roix);
-                  roir = fmaxf(sfl + sfw, roir);
-                  roib = fmaxf(sft + sfh, roib);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  *_roir = roir;
-  *_roib = roib;
-  *_roix = roix;
-  *_roiy = roiy;
-}
-
-// for a given form, if a previous clone/heal destination intersects the source area,
-// include that area in roi_in too
-static void rt_extend_roi_in_from_source_clones(dt_iop_module_t *self,
-                                                dt_dev_pixelpipe_iop_t *piece,
-                                                dt_iop_roi_t *roi_in,
-                                                const dt_mask_id_t formid_src,
-                                                const int fl_src,
-                                                const int ft_src,
-                                                const int fw_src,
-                                                const int fh_src,
-                                                int *_roir,
-                                                int *_roib,
-                                                int *_roix,
-                                                int *_roiy)
-{
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
-  int roir = *_roir;
-  int roib = *_roib;
-  int roix = *_roix;
-  int roiy = *_roiy;
-
-  // We iterate through all forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-
-  if(grp && (grp->type & DT_MASKS_GROUP))
-  {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
-    {
-      const dt_masks_point_group_t *grpt = forms->data;
-      if(grpt)
-      {
-        const dt_mask_id_t formid = grpt->formid;
-
-        // just need the previous forms
-        if(formid == formid_src) break;
-
-        const int index = rt_get_index_from_formid(p, formid);
-
-        // only process clone and heal
-        if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
-           && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
-        {
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form)
-        {
-          // we get the source area
-          int fl, ft, fw, fh;
-          if(!dt_masks_get_source_area(self, piece, form, &fw, &fh, &fl, &ft))
-          {
-            continue;
-          }
-          fw *= roi_in->scale;
-          fh *= roi_in->scale;
-          fl *= roi_in->scale;
-          ft *= roi_in->scale;
-
-          // get the destination area
-          int fl_dest, ft_dest;
-          float dx = 0.f, dy = 0.f;
-          if(!rt_masks_get_transform_to_destination(self, piece, roi_in, form, &dx, &dy, NULL,
-                                                p->rt_forms[index].distort_mode))
-          {
-            continue;
-          }
-
-          ft_dest = ft + dy;
-          fl_dest = fl + dx;
-
-          // check if the destination of this form intersects the source of the formid_src
-          const int intersects = !(ft_dest + fh < ft_src
-                                   || ft_src + fh_src < ft_dest
-                                   || fl_dest + fw < fl_src
-                                   || fl_src + fw_src < fl_dest);
-          if(intersects)
-          {
-            // we enlarge the roi if needed
-            roiy = fminf(ft, roiy);
-            roix = fminf(fl, roix);
-            roir = fmaxf(fl + fw, roir);
-            roib = fmaxf(ft + fh, roib);
-
-            // need both source and destination areas
-            roiy = fminf(ft + dy, roiy);
-            roix = fminf(fl + dx, roix);
-            roir = fmaxf(fl + fw + dx, roir);
-            roib = fmaxf(ft + fh + dy, roib);
-          }
-        }
-      }
-    }
-  }
-
-  *_roir = roir;
-  *_roib = roib;
-  *_roix = roix;
-  *_roiy = roiy;
-}
-
-// for clone and heal, if the source area is the destination from another clone/heal,
-// we also need the area from that previous clone/heal
-static void rt_extend_roi_in_for_clone(dt_iop_module_t *self,
-                                       dt_dev_pixelpipe_iop_t *piece,
-                                       dt_iop_roi_t *roi_in,
-                                       int *_roir,
-                                       int *_roib,
-                                       int *_roix,
-                                       int *_roiy)
-{
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
-  int roir = *_roir;
-  int roib = *_roib;
-  int roix = *_roix;
-  int roiy = *_roiy;
-
-  // go through all clone and heal forms
-  const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
-  {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
-    {
-      dt_masks_point_group_t *grpt = forms->data;
-      if(grpt)
-      {
-        const dt_mask_id_t formid = grpt->formid;
-        const int index = rt_get_index_from_formid(p, formid);
-
-        if(p->rt_forms[index].algorithm != DT_IOP_RETOUCH_HEAL
-           && p->rt_forms[index].algorithm != DT_IOP_RETOUCH_CLONE)
-        {
-          continue;
-        }
-
-        // we get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          continue;
-        }
-
-        // get the source area
-        int fl_src, ft_src, fw_src, fh_src;
-        if(!dt_masks_get_source_area(self, piece, form,
-                                     &fw_src, &fh_src, &fl_src, &ft_src))
-        {
-          continue;
-        }
-
-        fw_src *= roi_in->scale;
-        fh_src *= roi_in->scale;
-        fl_src *= roi_in->scale;
-        ft_src *= roi_in->scale;
-
-        // we only want to process forms already in roi_in
-        const int intersects
-            = !(roib < ft_src
-                || ft_src + fh_src < roiy
-                || roir < fl_src
-                || fl_src + fw_src < roix);
-        if(intersects)
-          rt_extend_roi_in_from_source_clones(self, piece, roi_in,
-                                              formid, fl_src, ft_src, fw_src, fh_src,
-                                              &roir, &roib, &roix, &roiy);
-      }
-    }
-  }
-
-  *_roir = roir;
-  *_roib = roib;
-  *_roix = roix;
-  *_roiy = roiy;
-}
-
-// needed if mask dest is in roi and mask src is not
-void modify_roi_in(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out,
-                   dt_iop_roi_t *roi_in)
-{
-  *roi_in = *roi_out;
-
-  int roir = roi_in->width + roi_in->x;
-  int roib = roi_in->height + roi_in->y;
-  int roix = roi_in->x;
-  int roiy = roi_in->y;
-
-  rt_compute_roi_in(self, piece, roi_in, &roir, &roib, &roix, &roiy);
-
-  int roir_prev = -1, roib_prev = -1, roix_prev = -1, roiy_prev = -1;
-
-  while(roir != roir_prev
-        || roib != roib_prev
-        || roix != roix_prev
-        || roiy != roiy_prev)
-  {
-    roir_prev = roir;
-    roib_prev = roib;
-    roix_prev = roix;
-    roiy_prev = roiy;
-
-    rt_extend_roi_in_for_clone(self, piece, roi_in, &roir, &roib, &roix, &roiy);
-  }
-
-  // now we set the values
-  const float scwidth = piece->buf_in.width * roi_in->scale;
-  const float scheight = piece->buf_in.height * roi_in->scale;
-
-  roi_in->x = CLAMP(roix, 0, scwidth - 1);
-  roi_in->y = CLAMP(roiy, 0, scheight - 1);
-  roi_in->width = CLAMP(roir - roi_in->x, 1, scwidth + .5f - roi_in->x);
-  roi_in->height = CLAMP(roib - roi_in->y, 1, scheight + .5f - roi_in->y);
-}
-
-//--------------------------------------------------------------------------------------------------
-// process
-//--------------------------------------------------------------------------------------------------
-
-static void image_rgb2lab(float *img_src,
-                          const int width,
-                          const int height)
-{
-  const size_t npixels = (size_t)width * height;
-
-  DT_OMP_FOR()
-  for(size_t i = 0; i < npixels; i++)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_linearRGB_to_XYZ(img_src + 4*i, XYZ);
-    dt_XYZ_to_Lab(XYZ, img_src + 4*i);
-  }
-}
-
-static void image_lab2rgb(float *img_src,
-                          const int width,
-                          const int height)
-{
-  const size_t npixels = (size_t)width * height;
-
-  DT_OMP_FOR()
-  for(size_t i = 0; i < npixels; i++)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_Lab_to_XYZ(img_src + 4*i, XYZ);
-    dt_XYZ_to_linearRGB(XYZ, img_src + 4*i);
-  }
-}
-
-static void _measure_levels(const dt_dev_pixelpipe_iop_t *piece, const float *img_src,
-                            const size_t npixels, float levels[3])
-{
-  float l_max = -FLT_MAX;
-  float l_min = FLT_MAX;
-  float l_sum = 0.f;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-  DT_OMP_FOR(reduction(+ : l_sum) reduction(max : l_max) reduction(min : l_min))
-  for(size_t i = 0; i < 4 * npixels; i += 4)
-  {
-    dt_aligned_pixel_t Lab = { 0 };
-
-    if(work_profile)
-    {
-      dt_ioppr_rgb_matrix_to_lab(img_src + i, Lab, work_profile->matrix_in_transposed,
-                                  work_profile->lut_in, work_profile->unbounded_coeffs_in,
-                                  work_profile->lutsize, work_profile->nonlinearlut);
-    }
-    else
-    {
-      dt_aligned_pixel_t XYZ;
-      dt_linearRGB_to_XYZ(img_src + i, XYZ);
-      dt_XYZ_to_Lab(XYZ, Lab);
-    }
-
-    l_max = MAX(l_max, Lab[0]);
-    l_min = MIN(l_min, Lab[0]);
-    l_sum += Lab[0];
-  }
-
-  levels[0] = l_min / 100.f;
-  levels[2] = l_max / 100.f;
-  levels[1] = (l_sum / (float)npixels) / 100.f;
-  _clamp_levels(levels);
-}
-
-static gboolean _needs_levels(const dt_dev_pixelpipe_iop_t *piece, dt_iop_retouch_result_t *result,
-                              const int layer, const int scales)
-{
-  result->scales = scales;
-  if(layer <= 0 || layer > scales) return FALSE;
-  const dt_iop_retouch_data_t *const p = piece->data;
-  // a small image may clamp the requested detail layer to a different one
-  if((piece->plan.display & RT_AUTO_LEVELS) && layer == p->curr_scale)
-    result->auto_scale = layer;
-  return result->auto_scale || !_neutral_levels(p->preview_levels);
-}
-
-static void _preview_levels(const dt_dev_pixelpipe_iop_t *piece, float *img_src,
-                            const size_t npixels, dt_iop_retouch_result_t *result)
-{
-  const dt_iop_retouch_data_t *const p = piece->data;
-  const float *levels = p->preview_levels;
-  if(result->auto_scale)
-  {
-    _measure_levels(piece, img_src, npixels, result->levels);
-    levels = result->levels;
-  }
-  if(_neutral_levels(levels)) return;
-
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const float left = levels[0];
-  const float middle = levels[1];
-  const float right = levels[2];
-
-  const float delta = (right - left) / 2.0f;
-  const float mid = left + delta;
-  const float tmp = (middle - mid) / delta;
-  const float in_inv_gamma = powf(10, tmp);
-
-  DT_OMP_FOR()
-  for(size_t i = 0; i < 4 * npixels; i += 4)
-  {
-    const float alpha = img_src[i+3];
-    if(work_profile)
-    {
-      dt_ioppr_rgb_matrix_to_lab(img_src + i, img_src + i,
-                                 work_profile->matrix_in_transposed,
-                                 work_profile->lut_in,
-                                 work_profile->unbounded_coeffs_in,
-                                 work_profile->lutsize,
-                                 work_profile->nonlinearlut);
-    }
-    else
-    {
-      dt_aligned_pixel_t XYZ;
-
-      dt_linearRGB_to_XYZ(img_src + i, XYZ);
-      dt_XYZ_to_Lab(XYZ, img_src + i);
-    }
-
-    const float L = img_src[i] / 100.f;
-    img_src[i] = L <= left ? 0.f : 100.f * powf((L - left) / (right - left), in_inv_gamma);
-
-    if(work_profile)
-    {
-      dt_ioppr_lab_to_rgb_matrix(img_src + i, img_src + i,
-                                 work_profile->matrix_out_transposed,
-                                 work_profile->lut_out,
-                                 work_profile->unbounded_coeffs_out,
-                                 work_profile->lutsize,
-                                 work_profile->nonlinearlut);
-    }
-    else
-    {
-      dt_aligned_pixel_t XYZ;
-
-      dt_Lab_to_XYZ(img_src + i, XYZ);
-      dt_XYZ_to_linearRGB(XYZ, img_src + i);
-    }
-    img_src[i+3] = alpha;
-  }
-}
-
-#undef RT_WDBAR_INSET
-
-#undef RETOUCH_NO_FORMS
-#undef RETOUCH_MAX_SCALES
-#undef RETOUCH_NO_SCALES
-
-#undef RETOUCH_PREVIEW_LVL_MIN
-#undef RETOUCH_PREVIEW_LVL_MAX
-
 static void rt_intersect_2_rois(dt_iop_roi_t *const roi_1,
-                                dt_iop_roi_t *const roi_2,
+                                const dt_iop_roi_t *const roi_2,
                                 const int dx,
                                 const int dy,
                                 const int padding,
@@ -3231,111 +2666,16 @@ static void rt_mask_centroid(const float *const mask_scaled,
   }
 }
 
-// (cx, cy) is the rotation pivot in roi_out-local coords (the mask centroid);
-// only used when angle != 0.
-static void rt_copy_in_to_out(const float *const in,
-                              const dt_iop_roi_t *const roi_in,
-                              float *const out,
-                              const dt_iop_roi_t *const roi_out,
-                              const int ch,
-                              const int dx,
-                              const int dy,
-                              const float angle,
-                              const float cx,
-                              const float cy)
-{
-  const size_t rowsize = sizeof(float) * ch * MIN(roi_out->width, roi_in->width);
-  const int xoffs = roi_out->x - roi_in->x - dx;
-  const int yoffs = roi_out->y - roi_in->y - dy;
-  const int y_to = MIN(roi_out->height, roi_in->height);
-
-  // treat a negligibly small rotation as no rotation: skips the resampling
-  // path (cheaper) and avoids artifacts from repeated UI actions
-  if(feqf(angle, 0.0f, 0.01f))
-  {
-    DT_OMP_FOR()
-    for(int y = 0; y < y_to; y++)
-    {
-      const size_t iindex = ((size_t)(y + yoffs) * roi_in->width + xoffs) * ch;
-      const size_t oindex = (size_t)y * roi_out->width * ch;
-      const float *in1 = in + iindex;
-      float *out1 = out + oindex;
-
-      memcpy(out1, in1, rowsize);
-    }
-  }
-  else
-  {
-    // Sampling with rotation: the destination pixel at offset (rx,ry) from the
-    // mask centroid is filled with the image pixel that lies under the rotated
-    // source overlay at the matching offset, i.e. centroid + R(angle)*(rx,ry).
-    // This uses the SAME rotation and pivot as the on-screen source outline
-    // (masks code), so the overlay marks the region being copied.
-    const float c = cosf(angle);
-    const float s = sinf(angle);
-    // Rotation pivot: the mask centroid (passed in as cx, cy in roi_out-local
-    // coords), mapped into the source region in roi_in coordinates.
-    const float cx_source = cx + xoffs;
-    const float cy_source = cy + yoffs;
-    const int x_to = MIN(roi_out->width, roi_in->width);
-
-    DT_OMP_FOR()
-    for(int y = 0; y < y_to; y++)
-    {
-      for(int x = 0; x < x_to; x++)
-      {
-        // Translate to source, rotate around source center, get final position
-        const float sx = x + xoffs;
-        const float sy = y + yoffs;
-        const float rx = sx - cx_source;
-        const float ry = sy - cy_source;
-        const float ix = cx_source + rx * c - ry * s;
-        const float iy = cy_source + rx * s + ry * c;
-
-        const size_t oindex = ((size_t)y * roi_out->width + x) * ch;
-        float *out1 = out + oindex;
-
-        // Edge-clamp (replicate) rather than zero-filling out-of-bounds samples:
-        // rt_compute_roi_in grows roi_in to the rotation-aware source area, but it
-        // cannot grow past the actual image border (and the box corners outside
-        // the mask are not covered), so a rotated source near the image edge can
-        // still sample just outside roi_in. Replicating the border keeps a benign
-        // smear there instead of seeding black pixels, which would otherwise
-        // create a hard seam for heal.
-        const float ixc = CLAMPF(ix, 0.0f, roi_in->width - 1.0f);
-        const float iyc = CLAMPF(iy, 0.0f, roi_in->height - 1.0f);
-
-        const int x0 = CLAMP((int)ixc, 0, roi_in->width - 2);
-        const int y0 = CLAMP((int)iyc, 0, roi_in->height - 2);
-        const float dx0 = ixc - x0;
-        const float dy0 = iyc - y0;
-
-        const float *in00 = in + ((size_t)y0 * roi_in->width + x0) * ch;
-        const float *in10 = in + ((size_t)y0 * roi_in->width + x0 + 1) * ch;
-        const float *in01 = in + ((size_t)(y0 + 1) * roi_in->width + x0) * ch;
-        const float *in11 = in + ((size_t)(y0 + 1) * roi_in->width + x0 + 1) * ch;
-
-        for(int c_idx = 0; c_idx < ch; c_idx++)
-        {
-          const float val = in00[c_idx] * (1.0f - dx0) * (1.0f - dy0) +
-                            in10[c_idx] * dx0 * (1.0f - dy0) + in01[c_idx] * (1.0f - dx0) * dy0 +
-                            in11[c_idx] * dx0 * dy0;
-          out1[c_idx] = val;
-        }
-      }
-    }
-  }
-}
-
 // Return TRUE in case of an error
 static gboolean rt_build_scaled_mask(float *const mask,
                                  dt_iop_roi_t *const roi_mask,
                                  float **mask_scaled,
                                  dt_iop_roi_t *roi_mask_scaled,
-                                 dt_iop_roi_t *const roi_in,
+                                 const dt_iop_roi_t *const roi_in,
                                  const int dx,
                                  const int dy,
-                                 const int algo)
+                                 const int algo,
+                                 size_t *const count)
 {
   float *mask_tmp = NULL;
 
@@ -3365,7 +2705,8 @@ static gboolean rt_build_scaled_mask(float *const mask,
   }
   dt_iop_image_fill(mask_tmp, 0.0f, roi_mask_scaled->width, roi_mask_scaled->height, 1);
 
-  DT_OMP_FOR()
+  size_t nmask = 0;
+  DT_OMP_FOR(reduction(+:nmask))
   for(int yy = roi_mask_scaled->y; yy < y_to; yy++)
   {
     const int mask_index = ((int)(yy / roi_in->scale)) - roi_mask->y;
@@ -3382,255 +2723,184 @@ static gboolean rt_build_scaled_mask(float *const mask,
       if(mx < 0 || mx >= roi_mask->width) continue;
 
       *ms = m[mx];
+      nmask += m[mx] != 0.f;
     }
   }
+  *count = nmask;
 
 cleanup:
   *mask_scaled = mask_tmp;
   return error;
 }
 
-// img_src and mask_scaled must have the same roi
-static void rt_copy_image_masked(float *const img_src,
-                                 float *img_dest,
-                                 dt_iop_roi_t *const roi_dest,
-                                 float *const mask_scaled,
-                                 dt_iop_roi_t *const roi_mask_scaled,
-                                 const float opacity)
+static int _convert(const dt_iop_order_iccprofile_info_t *profile, const dt_halide_backend_t *backend,
+                    halide_buffer_t *input, halide_buffer_t *output, const gboolean to_lab,
+                    const gboolean preview)
 {
-  DT_OMP_FOR()
-  for(int yy = 0; yy < roi_mask_scaled->height; yy++)
-  {
-    const int mask_index = yy * roi_mask_scaled->width;
-    const int src_index = 4 * mask_index;
-    const int dest_index
-      = 4 * (((yy + roi_mask_scaled->y - roi_dest->y)
-              * roi_dest->width) + (roi_mask_scaled->x - roi_dest->x));
+  if(!profile)
+    return to_lab ? backend->rgb_to_lab(input, DT_HALIDE_MATRIX(sRGB_to_xyz_transposed), output)
+                  : backend->lab_to_rgb(input, DT_HALIDE_MATRIX(xyz_to_srgb_transposed), output);
 
-    const float *s = img_src + src_index;
-    const float *m = mask_scaled + mask_index;
-    float *d = img_dest + dest_index;
-
-    for(int xx = 0; xx < roi_mask_scaled->width; xx++)
-    {
-      const float f = m[xx] * opacity;
-      const float f1 = (1.0f - f);
-
-      for_each_channel(c,aligned(s,d))
-      {
-        d[4*xx + c] = d[4*xx + c] * f1 + s[4*xx + c] * f;
-      }
-    }
-  }
+  // preview levels use the stored curves even when the working space has an HDR transfer
+  const dt_halide_call_t call = { backend, input, output };
+  return preview ? dt_halide_lab_curves(&call, profile, to_lab) : dt_halide_lab(&call, profile, to_lab);
 }
 
-static void rt_copy_mask_to_alpha(float *const img,
-                                  dt_iop_roi_t *const roi_img,
-                                  const int ch,
-                                  float *const mask_scaled,
-                                  dt_iop_roi_t *const roi_mask_scaled,
-                                  const float opacity)
+static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                           halide_buffer_t *layer, halide_buffer_t *lab, halide_buffer_t *adjusted)
 {
-  DT_OMP_FOR()
-  for(int yy = 0; yy < roi_mask_scaled->height; yy++)
+  dt_iop_retouch_data_t *const d = piece->data;
+  const float *levels = d->params.preview_levels;
+  if(!d->result.auto_scale && _neutral_levels(levels)) return 0;
+
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  int err = _convert(profile, backend, layer, lab, TRUE, TRUE);
+  if(err) return err;
+
+  if(d->result.auto_scale)
   {
-    const int mask_index = yy * roi_mask_scaled->width;
-    const int dest_index
-        = (((yy + roi_mask_scaled->y - roi_img->y) * roi_img->width)
-           + (roi_mask_scaled->x - roi_img->x)) * ch;
-
-    float *d = img + dest_index;
-    const float *m = mask_scaled + mask_index;
-
-    for(int xx = 0; xx < roi_mask_scaled->width; xx++, d += ch, m++)
-    {
-      const float f = (*m) * opacity;
-      if(f > d[3]) d[3] = f;
-    }
+    halide_dimension_t dim = { 0, 3, 1, 0 };
+    halide_buffer_t stats = { .host = (uint8_t *)d->result.levels, .dimensions = 1, .dim = &dim,
+                              .type = { .code = halide_type_float, .bits = 32 } };
+    err = backend->retouch_measure(lab, &stats);
+    if(!err) err = halide_copy_to_host(NULL, &stats);
+    halide_device_free(NULL, &stats);
+    if(err) return err;
+    _clamp_levels(d->result.levels);
+    levels = d->result.levels;
   }
+
+  if(_neutral_levels(levels)) return 0;
+  const float delta = (levels[2] - levels[0]) * .5f;
+  const float gamma = powf(10.f, (levels[1] - (levels[0] + delta)) / delta);
+  err = backend->retouch_levels(lab, levels[0], levels[2], gamma, adjusted);
+  if(!err) err = _convert(profile, backend, adjusted, layer, FALSE, TRUE);
+  return err;
 }
 
-static void _retouch_fill(float *const in,
-                          dt_iop_roi_t *const roi_in,
-                          float *const mask_scaled,
-                          dt_iop_roi_t *const roi_mask_scaled,
-                          const float opacity,
-                          const float *const fill_color)
+static int _blur(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                 const dt_iop_retouch_form_data_t *form, const dt_iop_roi_t *roi,
+                 halide_buffer_t *layer, halide_buffer_t *scratch, halide_buffer_t *patch)
 {
-  DT_OMP_FOR()
-  for(int yy = 0; yy < roi_mask_scaled->height; yy++)
+  const float sigma = form->blur_radius * roi->scale / piece->iscale;
+  if(form->blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN)
   {
-    const int mask_index = yy * roi_mask_scaled->width;
-    const int dest_index
-        = (((yy + roi_mask_scaled->y - roi_in->y) * roi_in->width)
-           + (roi_mask_scaled->x - roi_in->x)) * 4;
-
-    float *d = in + dest_index;
-    const float *m = mask_scaled + mask_index;
-
-    for(int xx = 0; xx < roi_mask_scaled->width; xx++)
-    {
-      const float f = m[xx] * opacity;
-
-      for_each_channel(c,aligned(d,fill_color))
-        d[4*xx + c] = d[4*xx + c] * (1.0f - f) + fill_color[c] * f;
-    }
+    const dt_halide_gaussian_t g = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ZERO);
+    return backend->retouch_gaussian(layer, DT_HALIDE_GAUSSIAN(g), patch);
   }
+
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  dt_bilateral_t grid;
+  dt_bilateral_grid_size(&grid, roi->width, roi->height, 100.f, sigma, 100.f);
+  int err = _convert(profile, backend, layer, patch, TRUE, FALSE);
+  // the fixed sRGB matrix fallback clears alpha, the working-profile transform preserves it
+  if(!err)
+    err = backend->bilateral_grid(patch, grid.size_x, grid.size_y, grid.size_z,
+                                     grid.sigma_s, grid.sigma_s_inv, grid.sigma_r_inv,
+                                     .04f * grid.sigma_r, !profile, scratch);
+  if(!err) err = _convert(profile, backend, scratch, patch, FALSE, FALSE);
+  return err;
 }
 
-static void _retouch_clone(float *const in,
-                           dt_iop_roi_t *const roi_in,
-                           float *const mask_scaled,
-                           dt_iop_roi_t *const roi_mask_scaled,
-                           const int dx,
-                           const int dy,
-                           const float angle,
-                           const float cx,
-                           const float cy,
-                           const float opacity)
+static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                 const dt_iop_roi_t *roi, halide_buffer_t *layer, halide_buffer_t *source,
+                 halide_buffer_t *mask, const size_t nmask, halide_buffer_t *patch)
 {
-  // alloc temp image to avoid issues when areas self-intersects
-  float *img_src = dt_alloc_align_float((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  if(img_src == NULL)
+  const dt_iop_retouch_data_t *const d = piece->data;
+  const float weight = (2.f - 1.f / (.1575f * sqrtf(nmask) + .8f)) * .25f;
+  const float epsilon = .1f / 255.f;
+  const float threshold = epsilon * epsilon * weight * weight;
+  float error;
+  halide_buffer_t residual = { .host = (uint8_t *)&error, .type = { .code = halide_type_float, .bits = 32 } };
+  dt_halide_buffer_t *const diff[] = { dt_halide_alloc(backend, roi), dt_halide_alloc(backend, roi) };
+  int err = halide_error_code_out_of_memory;
+  if(!diff[0] || !diff[1]) goto cleanup;
+
+  int current = 0;
+  err = backend->retouch_combine(layer, source, -1.f, &diff[current]->buffer);
+  for(int i = 0; !err && i < d->params.max_heal_iter; ++i)
   {
-    dt_print(DT_DEBUG_ALWAYS, "[retouch] error allocating memory for cloning");
-    goto cleanup;
+    if(dt_dev_piece_shutdown(piece, TRUE))
+    {
+      err = halide_error_code_generic_error;
+      break;
+    }
+    err = backend->retouch_heal(&diff[current]->buffer, mask, weight, &diff[1 - current]->buffer, &residual);
+    current = 1 - current;
+    if(!err) err = halide_copy_to_host(NULL, &residual);
+    if(!err && error < threshold) break;
   }
-
-  // copy source image to tmp
-  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, 4, dx, dy, angle, cx, cy);
-
-  // clone it
-  rt_copy_image_masked(img_src, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
+  if(!err) err = backend->retouch_combine(source, &diff[current]->buffer, 1.f, patch);
 
 cleanup:
-  dt_free_align(img_src);
+  halide_device_free(NULL, &residual);
+  dt_halide_free(diff[0]);
+  dt_halide_free(diff[1]);
+  return err;
 }
 
-static void _retouch_blur(dt_iop_module_t *self,
-                          float *const in,
-                          dt_iop_roi_t *const roi_in,
-                          float *const mask_scaled,
-                          dt_iop_roi_t *const roi_mask_scaled,
-                          const float opacity,
-                          const int blur_type,
-                          const float blur_radius,
-                          dt_dev_pixelpipe_iop_t *piece)
+static int _repair(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                   halide_buffer_t *layer, const dt_iop_retouch_form_data_t *form,
+                   const dt_iop_roi_t *roi, float *mask, const size_t count, const int dx,
+                   const int dy, const float angle, const float opacity, const gboolean display)
 {
-  if(fabsf(blur_radius) <= 0.1f) return;
+  const gboolean fill = form->algorithm == DT_IOP_RETOUCH_FILL;
+  const gboolean blur = form->algorithm == DT_IOP_RETOUCH_BLUR;
+  const gboolean copy = !fill && (!blur || fabsf(form->blur_radius) > .1f);
+  dt_halide_buffer_t coverage;
+  dt_halide_bind_channels(&coverage, roi, mask, 1);
+  coverage.buffer.flags = halide_buffer_flag_host_dirty;
 
-  const float sigma = blur_radius * roi_in->scale / piece->iscale;
+  dt_halide_buffer_t *const src = copy ? dt_halide_alloc(backend, roi) : NULL;
+  dt_halide_buffer_t *const dst = dt_halide_alloc(backend, roi);
+  int err = halide_error_code_out_of_memory;
+  if(!dst || (copy && !src)) goto cleanup;
 
-  // alloc temp image to blur
-  float *img_dest = dt_alloc_align_float((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  if(img_dest == NULL)
+  halide_buffer_t *patch = copy ? &src->buffer : layer;
+  halide_buffer_t *result = &dst->buffer;
+  float color[3] = { 0.f };
+  err = 0;
+  if(fill)
   {
-    dt_print(DT_DEBUG_ALWAYS, "[retouch] error allocating memory for blurring");
-    goto cleanup;
+    for(int c = 0; c < 3; ++c)
+      color[c] = form->fill_brightness
+                 + (form->fill_mode == DT_IOP_RETOUCH_FILL_COLOR ? form->fill_color[c] : 0.f);
   }
-
-  // copy source image so we blur just the mask area (at least the
-  // smallest rect that covers it)
-  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, 4, 0, 0, 0.0f, 0.0f, 0.0f);
-
-  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabsf(blur_radius) > 0.1f)
+  else if(blur)
   {
-    static const float Labmax[] = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-    static const float Labmin[] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-
-    dt_gaussian_t *g = dt_gaussian_init(roi_mask_scaled->width,
-                                        roi_mask_scaled->height,
-                                        4, Labmax, Labmin, sigma,
-                                        DT_IOP_GAUSSIAN_ZERO);
-    if(g)
+    if(copy) err = _blur(piece, backend, form, roi, layer, result, patch);
+  }
+  else
+  {
+    if(feqf(angle, 0.f, .01f))
+      err = backend->copy_window(layer, -dx, -dy, patch);
+    else
     {
-      dt_gaussian_blur_4c(g, img_dest, img_dest);
-      dt_gaussian_free(g);
+      float cx, cy;
+      rt_mask_centroid(mask, roi, &cx, &cy);
+      cx += roi->x - layer->dim[0].min - dx;
+      cy += roi->y - layer->dim[1].min - dy;
+      err = backend->retouch_rotate(layer, dx, dy, cx, cy, cosf(angle), sinf(angle), patch);
     }
-  }
-  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabsf(blur_radius) > 0.1f)
-  {
-    const float sigma_r = 100.0f; // does not depend on scale
-    const float sigma_s = sigma;
-    const float detail = -1.0f; // we want the bilateral base layer
-
-    dt_bilateral_t *b = dt_bilateral_init(roi_mask_scaled->width,
-                                          roi_mask_scaled->height, sigma_s, sigma_r);
-    if(b)
+    if(!err && form->algorithm == DT_IOP_RETOUCH_HEAL)
     {
-      int converted_cst;
-      const dt_iop_order_iccprofile_info_t *const work_profile =
-        dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-
-      if(work_profile)
-        dt_ioppr_transform_image_colorspace(self, img_dest, img_dest,
-                                            roi_mask_scaled->width,
-                                            roi_mask_scaled->height,
-                                            IOP_CS_RGB, IOP_CS_LAB,
-                                            &converted_cst,
-                                            work_profile);
-      else
-        image_rgb2lab(img_dest, roi_mask_scaled->width, roi_mask_scaled->height);
-
-      dt_bilateral_splat(b, img_dest);
-      dt_bilateral_blur(b);
-      dt_bilateral_slice(b, img_dest, img_dest, detail);
-      dt_bilateral_free(b);
-
-      if(work_profile)
-        dt_ioppr_transform_image_colorspace(self, img_dest, img_dest,
-                                            roi_mask_scaled->width,
-                                            roi_mask_scaled->height,
-                                            IOP_CS_LAB, IOP_CS_RGB,
-                                            &converted_cst,
-                                            work_profile);
-      else
-        image_lab2rgb(img_dest, roi_mask_scaled->width, roi_mask_scaled->height);
+      err = _heal(piece, backend, roi, layer, patch, &coverage.buffer, count, result);
+      patch = &dst->buffer;
+      result = &src->buffer;
     }
   }
 
-  // copy blurred (temp) image to destination image
-  rt_copy_image_masked(img_dest, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
+  // finish reading the source before writing any part of an overlapping destination
+  if(!err)
+    err = backend->retouch_mix(layer, patch, &coverage.buffer, opacity, display, fill,
+                                DT_HALIDE_RGB(color), result);
+  if(!err) err = backend->retouch_stamp(result, layer);
 
 cleanup:
-  dt_free_align(img_dest);
-}
-
-static void _retouch_heal(float *const in,
-                          dt_iop_roi_t *const roi_in,
-                          float *const mask_scaled,
-                          dt_iop_roi_t *const roi_mask_scaled,
-                          const int dx,
-                          const int dy,
-                          const float angle,
-                          const float cx,
-                          const float cy,
-                          const float opacity,
-                          const int max_iter)
-{
-  // alloc temp images for source and destination
-  float *img_src  = dt_alloc_align_float((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  float *img_dest = dt_alloc_align_float((size_t)4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  if((img_src == NULL) || (img_dest == NULL))
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[retouch] error allocating memory for healing");
-    goto cleanup;
-  }
-
-  // copy source and destination to temp images
-  rt_copy_in_to_out(in, roi_in, img_src, roi_mask_scaled, 4, dx, dy, angle, cx, cy);
-  rt_copy_in_to_out(in, roi_in, img_dest, roi_mask_scaled, 4, 0, 0, 0.0f, 0.0f, 0.0f);
-
-  // heal it
-  dt_heal(img_src, img_dest, mask_scaled,
-          roi_mask_scaled->width, roi_mask_scaled->height, 4, max_iter);
-
-  // copy healed (temp) image to destination image
-  rt_copy_image_masked(img_dest, in, roi_in, mask_scaled, roi_mask_scaled, opacity);
-
-cleanup:
-  dt_free_align(img_src);
-  dt_free_align(img_dest);
+  halide_device_free(NULL, &coverage.buffer);
+  dt_halide_free(src);
+  dt_halide_free(dst);
+  return err;
 }
 
 static gboolean _display_layer(const dt_dev_pixelpipe_iop_t *piece)
@@ -3638,958 +2908,213 @@ static gboolean _display_layer(const dt_dev_pixelpipe_iop_t *piece)
   return (piece->plan.display & (RT_DISPLAY_SCALE | RT_DISPLAY_MASK)) != 0;
 }
 
-static void _finish_retouch(dt_dev_pixelpipe_iop_t *piece, const dt_iop_retouch_result_t *result)
+static int _process_forms(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                          const dt_iop_roi_t *roi, halide_buffer_t *layer, const int scale,
+                          const int preview)
 {
-  if(_display_layer(piece))
+  if(piece->plan.display & RT_SUPPRESS) return 0;
+  const dt_iop_retouch_data_t *const d = piece->data;
+  const dt_iop_retouch_params_t *const p = &d->params;
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  const dt_masks_form_t *const group = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
+  if(!group || !(group->type & DT_MASKS_GROUP)) return 0;
+
+  // clamping the number of scales moves the residual but its forms keep their original index
+  const int index = !preview && scale == d->result.scales + 1 ? p->num_scales + 1 : scale;
+  const gboolean display = _display_layer(piece) && scale == p->curr_scale;
+  for(const GList *it = group->points; it; it = it->next)
+  {
+    const dt_masks_point_group_t *const point = it->data;
+    if(!point || !dt_is_valid_maskid(point->formid)) continue;
+    const int i = rt_get_index_from_formid(p, point->formid);
+    if(i < 0 || p->rt_forms[i].scale != index) continue;
+
+    const dt_iop_retouch_form_data_t *const edit = &p->rt_forms[i];
+    if(edit->algorithm == DT_IOP_RETOUCH_NONE) continue;
+    dt_masks_form_t *const form = dt_masks_get_from_id_ext(piece->pipe->forms, point->formid);
+    if(!form || !rt_masks_form_is_in_roi(piece->module, piece, form, roi, roi)) continue;
+    if(dt_dev_piece_shutdown(piece, TRUE)) return halide_error_code_generic_error;
+
+    float dx = 0.f, dy = 0.f, angle = 0.f;
+    if(edit->algorithm != DT_IOP_RETOUCH_BLUR && edit->algorithm != DT_IOP_RETOUCH_FILL)
+    {
+      if(!rt_masks_get_transform_to_destination(piece->module, piece, roi, form, &dx, &dy, &angle,
+                                                edit->distort_mode)
+         || (dx == 0.f && dy == 0.f))
+        continue;
+    }
+
+    dt_iop_roi_t bounds = { 0 }, window = { 0 };
+    float *mask = NULL, *scaled = NULL;
+    dt_masks_get_mask(piece->module, piece, form, &mask,
+                      &bounds.width, &bounds.height, &bounds.x, &bounds.y);
+    if(!mask) continue;
+
+    size_t count = 0;
+    const gboolean failed = rt_build_scaled_mask(mask, &bounds, &scaled, &window, roi,
+                                                 dx, dy, edit->algorithm, &count);
+    dt_free_align(mask);
+    if(failed) return halide_error_code_out_of_memory;
+    int err = 0;
+    if(count && window.width > 2 && window.height > 2)
+      err = _repair(piece, backend, layer, edit, &window, scaled, count,
+                    dx, dy, angle, point->opacity, display);
+    dt_free_align(scaled);
+    if(err) return err;
+  }
+  return 0;
+}
+
+// the old low-pass buffer is free once a scale has been split
+static int _accumulate(const dt_halide_backend_t *backend, halide_buffer_t **sum,
+                       halide_buffer_t **detail, halide_buffer_t **low, const gboolean first)
+{
+  if(!first)
+  {
+    const int err = backend->retouch_combine(*sum, *detail, 1.f, *low);
+    if(err) return err;
+  }
+  halide_buffer_t **const result = first ? detail : low;
+  halide_buffer_t *const spare = *sum;
+  *sum = *result;
+  *result = spare;
+  return 0;
+}
+
+// a detail layer narrower than a sample has zero support at this zoom
+static int _wavelet_step(const int scale, const float zoom)
+{
+  return (int)((1 << (scale - 1)) * zoom);
+}
+
+static int _decompose(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                      const dt_iop_roi_t *roi, halide_buffer_t **buffers, const int preview,
+                      halide_buffer_t **image)
+{
+  const dt_iop_retouch_data_t *const d = piece->data;
+  const int scales = d->result.scales;
+  const int merge = d->params.merge_from_scale;
+  halide_buffer_t *low = buffers[0], *next = buffers[1], *detail = buffers[2];
+  halide_buffer_t *layers = buffers[3], *merged = buffers[4];
+
+  int err = _process_forms(piece, backend, roi, low, 0, preview);
+  if(err || !scales)
+  {
+    *image = low;
+    return err;
+  }
+
+  for(int s = 1; s <= scales; ++s)
+  {
+    if(dt_dev_piece_shutdown(piece, TRUE)) return halide_error_code_generic_error;
+    err = backend->retouch_wavelet(low, _wavelet_step(s, roi->scale / piece->iscale), next, detail);
+    if(err) return err;
+
+    const gboolean merging = merge > 0 && s >= merge;
+    if(merging)
+    {
+      err = _accumulate(backend, &merged, &detail, &low, s == merge);
+      if(err) return err;
+    }
+
+    halide_buffer_t *const layer = merging ? merged : detail;
+    if(!preview || preview == s || merging)
+    {
+      err = _process_forms(piece, backend, roi, layer, s, preview);
+      if(err) return err;
+    }
+    if(preview == s)
+    {
+      *image = layer;
+      return _preview_levels(piece, backend, layer, low, next);
+    }
+    if(!preview && !merging)
+    {
+      err = _accumulate(backend, &layers, &detail, &low, s == 1);
+      if(err) return err;
+    }
+    halide_buffer_t *const spare = low;
+    low = next;
+    next = spare;
+  }
+
+  err = _process_forms(piece, backend, roi, low, scales + 1, preview);
+  if(err) return err;
+  if(preview)
+  {
+    *image = low;
+    return 0;
+  }
+
+  if(merged)
+  {
+    err = _accumulate(backend, &layers, &merged, &detail, merge == 1);
+    if(err) return err;
+  }
+  *image = next;
+  return backend->retouch_combine(layers, low, 1.f, next);
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  dt_iop_retouch_data_t *const d = piece->data;
+  const dt_iop_retouch_params_t *const p = &d->params;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim;
+  const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
+  const float zoom = roi.scale / piece->iscale;
+  const int size = MIN(roi.width, roi.height) / zoom;
+  int scales = p->num_scales;
+  while(scales > 0 && ((1 << scales) > size || (1 << scales) * zoom >= size)) --scales;
+
+  d->result = (dt_iop_retouch_result_t){ .scales = scales };
+  for(int s = 1; s <= p->num_scales; ++s)
+    if(_wavelet_step(s, zoom) > 0)
+    {
+      d->result.first_scale_visible = s;
+      break;
+    }
+
+  const int requested = piece->plan.display & RT_DISPLAY_SCALE ? p->curr_scale : 0;
+  const int preview = requested > p->num_scales ? scales + 1 : MIN(requested, scales);
+  if(preview > 0 && preview <= scales && preview == p->curr_scale && (piece->plan.display & RT_AUTO_LEVELS))
+    d->result.auto_scale = preview;
+  const gboolean merge = p->merge_from_scale > 0 && p->merge_from_scale <= scales;
+  const gboolean accumulate = scales > 0 && !preview && p->merge_from_scale != 1;
+  const gboolean needed[] = { TRUE, scales > 0, scales > 0, accumulate, merge };
+  dt_halide_buffer_t *scratch[5] = { NULL };
+  halide_buffer_t *buffers[5] = { NULL };
+  int err = halide_error_code_out_of_memory;
+  for(int i = 0; i < 5; ++i)
+    if(needed[i])
+    {
+      scratch[i] = dt_halide_alloc(backend, &roi);
+      if(!scratch[i]) goto cleanup;
+      buffers[i] = &scratch[i]->buffer;
+    }
+
+  err = backend->retouch_layer(call->input, call->input, _display_layer(piece), buffers[0]);
+  if(err) goto cleanup;
+  halide_buffer_t *image = NULL;
+  err = _decompose(piece, backend, &roi, buffers, preview, &image);
+  if(err) goto cleanup;
+
+  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !_display_layer(piece))
+    err = backend->retouch_layer(image, call->input, FALSE, call->output);
+  else
+    err = backend->copy_window(image, 0, 0, call->output);
+
+  if(!err && _display_layer(piece))
   {
     piece->pipe->mask_display = piece->plan.display & RT_DISPLAY_MASK
       ? DT_DEV_PIXELPIPE_DISPLAY_MASK : DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
     piece->pipe->bypass_blendif = TRUE;
   }
-  if(piece->plan.readout)
-    dt_dev_pixelpipe_record_result(piece, result, sizeof(*result));
-}
-
-static void rt_process_forms(float *layer, dwt_params_t *const wt_p, const int scale1)
-{
-  int scale = scale1;
-  retouch_user_data_t *usr_d = wt_p->user_data;
-  dt_dev_pixelpipe_iop_t *const piece = usr_d->piece;
-  dt_iop_module_t *const self = piece->module;
-
-  // if preview a single scale, just process that scale and original image
-  // unless merge is activated
-  if(wt_p->merge_from_scale == 0
-     && wt_p->return_layer > 0
-     && scale != wt_p->return_layer
-     && scale != 0)
-    return;
-  // do not process the reconstructed image
-  if(scale > wt_p->scales + 1) return;
-
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_iop_roi_t *roi_layer = &usr_d->roi;
-  const gboolean mask_display = _display_layer(piece) && scale == p->curr_scale;
-
-  // when the requested scales is grather than max scales the residual
-  // image index will be different from the one defined by the user,
-  // so we need to adjust it here, otherwise we will be using the
-  // shapes from a scale on the residual image
-  if(wt_p->scales < p->num_scales
-     && wt_p->return_layer == 0
-     && scale == wt_p->scales + 1)
-  {
-    scale = p->num_scales + 1;
-  }
-
-  // iterate through all forms
-  if(!(piece->plan.display & RT_SUPPRESS))
-  {
-    const dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-    if(grp && (grp->type & DT_MASKS_GROUP))
-    {
-      for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
-      {
-        const dt_masks_point_group_t *grpt = forms->data;
-        if(grpt == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: invalid form");
-          continue;
-        }
-        const dt_mask_id_t formid = grpt->formid;
-        const float form_opacity = grpt->opacity;
-        if(!dt_is_valid_maskid(formid))
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: form is null");
-          continue;
-        }
-        const int index = rt_get_index_from_formid(p, formid);
-        if(index == -1)
-        {
-          // FIXME: we get this error when user go back in history, so
-          // forms are the same but the array has changed
-          dt_print(DT_DEBUG_ALWAYS,
-                   "rt_process_forms: missing form=%i from array", formid);
-          continue;
-        }
-
-        // only process current scale
-        if(p->rt_forms[index].scale != scale)
-        {
-          continue;
-        }
-
-        // get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS,
-                   "rt_process_forms: missing form=%i from masks", formid);
-          continue;
-        }
-
-        // if the form is outside the roi, we just skip it
-        if(!rt_masks_form_is_in_roi(self, piece, form, roi_layer, roi_layer))
-        {
-          continue;
-        }
-
-        // get the mask
-        float *mask = NULL;
-        dt_iop_roi_t roi_mask = { 0 };
-
-        dt_masks_get_mask(self, piece, form, &mask,
-                          &roi_mask.width, &roi_mask.height, &roi_mask.x, &roi_mask.y);
-        if(mask == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: error retrieving mask");
-          continue;
-        }
-
-        // search the delta with the source
-        const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
-        float dx = 0.f, dy = 0.f, angle = 0.f;
-
-        if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
-        {
-          if(!rt_masks_get_transform_to_destination(self, piece, roi_layer, form, &dx, &dy, &angle,
-                                                p->rt_forms[index].distort_mode))
-          {
-            dt_free_align(mask);
-            continue;
-          }
-        }
-
-        // scale the mask
-        float *mask_scaled = NULL;
-        dt_iop_roi_t roi_mask_scaled = { 0 };
-
-        rt_build_scaled_mask(mask, &roi_mask,
-                             &mask_scaled, &roi_mask_scaled, roi_layer, dx, dy, algo);
-
-        // we don't need the original mask anymore
-        if(mask)
-        {
-          dt_free_align(mask);
-          mask = NULL;
-        }
-
-        if(mask_scaled == NULL)
-        {
-          continue;
-        }
-
-        // rotation pivot: mask centroid in roi_mask_scaled-local coords
-        float cx = 0.f, cy = 0.f;
-        if(!feqf(angle, 0.0f, 0.01f))
-          rt_mask_centroid(mask_scaled, &roi_mask_scaled, &cx, &cy);
-
-        if((dx != 0
-            || dy != 0
-            || algo == DT_IOP_RETOUCH_BLUR
-            || algo == DT_IOP_RETOUCH_FILL)
-           && ((roi_mask_scaled.width > 2)
-               && (roi_mask_scaled.height > 2)))
-        {
-          if(algo == DT_IOP_RETOUCH_CLONE)
-          {
-            _retouch_clone(layer, roi_layer, mask_scaled,
-                           &roi_mask_scaled, dx, dy, angle, cx, cy, form_opacity);
-          }
-          else if(algo == DT_IOP_RETOUCH_HEAL)
-          {
-            _retouch_heal(layer, roi_layer, mask_scaled,
-                          &roi_mask_scaled, dx, dy, angle, cx, cy, form_opacity, p->max_heal_iter);
-          }
-          else if(algo == DT_IOP_RETOUCH_BLUR)
-          {
-            _retouch_blur(self, layer, roi_layer, mask_scaled,
-                          &roi_mask_scaled, form_opacity,
-                          p->rt_forms[index].blur_type,
-                          p->rt_forms[index].blur_radius, piece);
-          }
-          else if(algo == DT_IOP_RETOUCH_FILL)
-          {
-            // add a brightness to the color so it can be fine-adjusted by the user
-            dt_aligned_pixel_t fill_color;
-
-            if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
-            {
-              fill_color[0] = fill_color[1] = fill_color[2] =
-                p->rt_forms[index].fill_brightness;
-            }
-            else
-            {
-              fill_color[0] =
-                p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
-              fill_color[1] =
-                p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
-              fill_color[2] =
-                p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
-            }
-            fill_color[3] = 0.0f;
-
-            _retouch_fill(layer, roi_layer, mask_scaled,
-                          &roi_mask_scaled, form_opacity, fill_color);
-          }
-          else
-            dt_print(DT_DEBUG_ALWAYS,
-                     "rt_process_forms: unknown algorithm %i", algo);
-
-          if(mask_display)
-            rt_copy_mask_to_alpha(layer, roi_layer, wt_p->ch,
-                                  mask_scaled, &roi_mask_scaled, form_opacity);
-        }
-
-        dt_free_align(mask);
-        dt_free_align(mask_scaled);
-      }
-    }
-  }
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const dt_iop_retouch_data_t *const p = piece->data;
-  retouch_user_data_t usr_data = { .piece = piece, .roi = *roi_in };
-  const int layer = piece->plan.display & RT_DISPLAY_SCALE ? p->curr_scale : 0;
-  const size_t npixels = (size_t)roi_in->width * roi_in->height;
-
-  // each repair can use the output of the preceding one as its source
-  float *const work = dt_alloc_align_float(4 * npixels);
-  if(!work)
-  {
-    piece->process_failed = TRUE;
-    return;
-  }
-  dt_iop_image_copy(work, ivoid, 4 * npixels);
-  dwt_params_t *const dwt = dt_dwt_init(work, roi_in->width, roi_in->height, 4, p->num_scales,
-                                        layer, p->merge_from_scale, &usr_data,
-                                        roi_in->scale / piece->iscale);
-  if(!dwt)
-  {
-    dt_free_align(work);
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  if(_display_layer(piece))
-    for(size_t j = 0; j < npixels; j++)
-      work[4*j + 3] = 0.f;
-
-  dt_iop_retouch_result_t result = { .first_scale_visible = dt_dwt_first_scale_visible(dwt) };
-  dwt_decompose(dwt, rt_process_forms);
-  if(_needs_levels(piece, &result, dwt->return_layer, dwt->scales))
-    _preview_levels(piece, work, npixels, &result);
-
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !_display_layer(piece))
-    dt_iop_alpha_copy(ivoid, work, roi_in->width, roi_in->height);
-
-  rt_copy_in_to_out(work, roi_in, ovoid, roi_out, 4, 0, 0, 0.f, 0.f, 0.f);
-  _finish_retouch(piece, &result);
-  dt_free_align(work);
-  dt_dwt_free(dwt);
-}
-
-void distort_mask(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_iop_t *piece,
-                  const float *const in,
-                  float *const out,
-                  const dt_iop_roi_t *const roi_in,
-                  const dt_iop_roi_t *const roi_out)
-{
-  rt_copy_in_to_out(in, roi_in, out, roi_out, 1, 0, 0, 0.0f, 0.0f, 0.0f);
-}
-
-#ifdef HAVE_OPENCL
-
-static cl_int _preview_levels_cl(dt_dev_pixelpipe_iop_t *piece, cl_mem image, const size_t npixels,
-                                 dt_iop_retouch_result_t *result)
-{
-  const int devid = piece->pipe->devid;
-  const size_t bytes = 4 * npixels * sizeof(float);
-  float *const work = dt_alloc_align_float(4 * npixels);
-  if(!work) return DT_OPENCL_SYSMEM_ALLOCATION;
-  cl_int err = dt_opencl_read_buffer_from_device(devid, work, image, 0, bytes, TRUE);
-  if(err == CL_SUCCESS)
-  {
-    _preview_levels(piece, work, npixels, result);
-    err = dt_opencl_write_buffer_to_device(devid, work, image, 0, bytes, TRUE);
-  }
-  dt_free_align(work);
-  return err;
-}
-
-static cl_int rt_copy_in_to_out_cl(const int devid,
-                                   cl_mem dev_in,
-                                   const dt_iop_roi_t *const roi_in,
-                                   cl_mem dev_out,
-                                   const dt_iop_roi_t *const roi_out,
-                                   const int dx,
-                                   const int dy,
-                                   const float angle,
-                                   const float cx,
-                                   const float cy,
-                                   const int kernel)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const int xoffs = roi_out->x - roi_in->x - dx;
-  const int yoffs = roi_out->y - roi_in->y - dy;
-
-  cl_mem dev_roi_in = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_in);
-  cl_mem dev_roi_out = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), (void *)roi_out);
-  if(dev_roi_in == NULL || dev_roi_out == NULL)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "rt_copy_in_to_out_cl error 1");
-    goto cleanup;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, MIN(roi_out->width, roi_in->width), MIN(roi_out->height, roi_in->height),
-     CLARG(dev_in), CLARG(dev_roi_in),
-     CLARG(dev_out), CLARG(dev_roi_out),
-     CLARG(xoffs), CLARG(yoffs), CLARG(angle), CLARG(cx), CLARG(cy));
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_ALWAYS, "rt_copy_in_to_out_cl error 2");
 
 cleanup:
-  dt_opencl_release_mem_object(dev_roi_in);
-  dt_opencl_release_mem_object(dev_roi_out);
-
+  for(int i = 0; i < 5; ++i) dt_halide_free(scratch[i]);
   return err;
 }
-
-static cl_int rt_build_scaled_mask_cl(const int devid,
-                                      float *const mask,
-                                      dt_iop_roi_t *const roi_mask,
-                                      float **mask_scaled,
-                                      cl_mem *p_dev_mask_scaled,
-                                      dt_iop_roi_t *roi_mask_scaled,
-                                      dt_iop_roi_t *const roi_in,
-                                      const int dx,
-                                      const int dy,
-                                      const int algo)
-{
-  cl_int err = rt_build_scaled_mask(mask, roi_mask, mask_scaled, roi_mask_scaled, roi_in, dx, dy, algo)
-                ? CL_MEM_OBJECT_ALLOCATION_FAILURE : CL_SUCCESS;
-
-  if(*mask_scaled == NULL)
-    goto cleanup;
-
-  const cl_mem dev_mask_scaled = dt_opencl_alloc_device_buffer(devid,
-                                  sizeof(float) * roi_mask_scaled->width * roi_mask_scaled->height);
-  if(dev_mask_scaled == NULL)
-    goto cleanup;
-
-  err = dt_opencl_write_buffer_to_device(devid, *mask_scaled, dev_mask_scaled, 0,
-          sizeof(float) * roi_mask_scaled->width * roi_mask_scaled->height, TRUE);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  *p_dev_mask_scaled = dev_mask_scaled;
-
-cleanup:
-  if(err != CL_SUCCESS) dt_print(DT_DEBUG_ALWAYS, "rt_build_scaled_mask_cl error");
-
-  return err;
-}
-
-static cl_int rt_copy_image_masked_cl(const int devid,
-                                      cl_mem dev_src,
-                                      cl_mem dev_dest,
-                                      dt_iop_roi_t *const roi_dest,
-                                      cl_mem dev_mask_scaled,
-                                      dt_iop_roi_t *const roi_mask_scaled,
-                                      const float opacity, const int kernel)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const cl_mem dev_roi_dest = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_dest);
-  const cl_mem dev_roi_mask_scaled = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_mask_scaled);
-
-  if(dev_roi_dest == NULL || dev_roi_mask_scaled == NULL)
-    goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel,
-                                         roi_mask_scaled->width,
-                                         roi_mask_scaled->height,
-                                         CLARG(dev_src), CLARG(dev_dest),
-                                         CLARG(dev_roi_dest),
-                                         CLARG(dev_mask_scaled),
-                                         CLARG(dev_roi_mask_scaled),
-                                         CLARG(opacity));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_roi_dest);
-  dt_opencl_release_mem_object(dev_roi_mask_scaled);
-
-  return err;
-}
-
-static cl_int rt_copy_mask_to_alpha_cl(const int devid,
-                                       cl_mem dev_layer,
-                                       dt_iop_roi_t *const roi_layer,
-                                       cl_mem dev_mask_scaled,
-                                       dt_iop_roi_t *const roi_mask_scaled,
-                                       const float opacity,
-                                       dt_iop_retouch_global_data_t *gd)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  // fill it
-  const int kernel = gd->kernel_retouch_copy_mask_to_alpha;
-
-  const cl_mem  dev_roi_layer = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_layer);
-  const cl_mem dev_roi_mask_scaled = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_mask_scaled);
-  if(dev_roi_layer == NULL || dev_roi_mask_scaled == NULL)
-    goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel,
-                                         roi_mask_scaled->width,
-                                         roi_mask_scaled->height,
-                                         CLARG(dev_layer), CLARG(dev_roi_layer),
-                                         CLARG(dev_mask_scaled),
-                                         CLARG(dev_roi_mask_scaled),
-                                         CLARG(opacity));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_roi_layer);
-  dt_opencl_release_mem_object(dev_roi_mask_scaled);
-
-  return err;
-}
-
-static cl_int _retouch_clone_cl(const int devid,
-                                cl_mem dev_layer,
-                                dt_iop_roi_t *const roi_layer,
-                                cl_mem dev_mask_scaled,
-                                dt_iop_roi_t *const roi_mask_scaled,
-                                const int dx,
-                                const int dy,
-                                const float angle,
-                                const float cx,
-                                const float cy,
-                                const float opacity,
-                                dt_iop_retouch_global_data_t *gd)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  // alloc source temp image to avoid issues when areas self-intersects
-  const cl_mem dev_src = dt_opencl_alloc_device_buffer(devid, sizeof(float)*4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  if(dev_src == NULL)
-    goto cleanup;
-
-  // copy source image to tmp
-  err = rt_copy_in_to_out_cl(devid, dev_layer, roi_layer, dev_src, roi_mask_scaled, dx, dy, angle, cx, cy,
-                             gd->kernel_retouch_copy_buffer_to_buffer);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  // clone it
-  err = rt_copy_image_masked_cl(devid, dev_src, dev_layer, roi_layer, dev_mask_scaled, roi_mask_scaled, opacity,
-                              gd->kernel_retouch_copy_buffer_to_buffer_masked);
-
-cleanup:
-  dt_opencl_release_mem_object(dev_src);
-
-  return err;
-}
-
-static cl_int _retouch_fill_cl(const int devid,
-                               cl_mem dev_layer,
-                               dt_iop_roi_t *const roi_layer,
-                               cl_mem dev_mask_scaled,
-                               dt_iop_roi_t *const roi_mask_scaled,
-                               const float opacity,
-                               float *color,
-                               dt_iop_retouch_global_data_t *gd)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  // fill it
-  const int kernel = gd->kernel_retouch_fill;
-
-  const cl_mem dev_roi_layer = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_layer);
-  const cl_mem dev_roi_mask_scaled = dt_opencl_copy_host_to_device_constant(devid, sizeof(dt_iop_roi_t), roi_mask_scaled);
-  if(dev_roi_layer == NULL || dev_roi_mask_scaled == NULL)
-    goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel,
-                                         roi_mask_scaled->width,
-                                         roi_mask_scaled->height,
-                                         CLARG(dev_layer), CLARG(dev_roi_layer),
-                                         CLARG(dev_mask_scaled),
-                                         CLARG(dev_roi_mask_scaled),
-                                         CLARG(opacity),
-                                         CLARG((color[0])),
-                                         CLARG((color[1])),
-                                         CLARG((color[2])));
-cleanup:
-  dt_opencl_release_mem_object(dev_roi_layer);
-  dt_opencl_release_mem_object(dev_roi_mask_scaled);
-
-  return err;
-}
-
-static cl_int _retouch_blur_cl(const int devid,
-                               cl_mem dev_layer,
-                               dt_iop_roi_t *const roi_layer,
-                               cl_mem dev_mask_scaled,
-                               dt_iop_roi_t *const roi_mask_scaled,
-                               const float opacity,
-                               const int blur_type,
-                               const float blur_radius,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               dt_iop_retouch_global_data_t *gd)
-{
-  if(fabsf(blur_radius) <= 0.1f) return CL_SUCCESS;
-
-  const float sigma = blur_radius * roi_layer->scale / piece->iscale;
-
-  const cl_mem dev_dest = dt_opencl_alloc_device(devid, roi_mask_scaled->width, roi_mask_scaled->height, sizeof(float) * 4);
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  if(dev_dest == NULL)
-    goto cleanup;
-
-  if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL)
-  {
-    const int kernel = gd->kernel_retouch_image_rgb2lab;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, roi_layer->width,
-                                           roi_layer->height,
-                                           CLARG(dev_layer), CLARG((roi_layer->width)),
-                                           CLARG((roi_layer->height)));
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  err = rt_copy_in_to_out_cl(devid, dev_layer, roi_layer, dev_dest,
-                             roi_mask_scaled, 0, 0, 0.0f, 0.0f, 0.0f,
-                             gd->kernel_retouch_copy_buffer_to_image);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  err = DT_OPENCL_PROCESS_CL;
-  if(blur_type == DT_IOP_RETOUCH_BLUR_GAUSSIAN && fabsf(blur_radius) > 0.1f)
-  {
-    static const float Labmax[] = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-    static const float Labmin[] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-
-    dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, roi_mask_scaled->width,
-                                              roi_mask_scaled->height, 4, Labmax,
-                                              Labmin, sigma, DT_IOP_GAUSSIAN_ZERO);
-    if(g)
-    {
-      err = dt_gaussian_blur_cl(g, dev_dest, dev_dest);
-      dt_gaussian_free_cl(g);
-    }
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-  else if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL && fabsf(blur_radius) > 0.1f)
-  {
-    const float sigma_r = 100.0f; // does not depend on scale
-    const float sigma_s = sigma;
-    const float detail = -1.0f; // we want the bilateral base layer
-
-    dt_bilateral_cl_t *b = dt_bilateral_init_cl(devid, roi_mask_scaled->width,
-                               roi_mask_scaled->height, sigma_s, sigma_r);
-    if(b)
-    {
-      err = dt_bilateral_splat_cl(b, dev_dest);
-      if(err == CL_SUCCESS) err = dt_bilateral_blur_cl(b);
-      if(err == CL_SUCCESS) err = dt_bilateral_slice_cl(b, dev_dest, dev_dest, detail);
-      dt_bilateral_free_cl(b);
-    }
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  // copy blurred (temp) image to destination image
-  err = rt_copy_image_masked_cl(devid, dev_dest, dev_layer, roi_layer,
-                                dev_mask_scaled, roi_mask_scaled, opacity,
-                                gd->kernel_retouch_copy_image_to_buffer_masked);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  if(blur_type == DT_IOP_RETOUCH_BLUR_BILATERAL)
-  {
-    const int kernel = gd->kernel_retouch_image_lab2rgb;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, roi_layer->width,
-                                           roi_layer->height,
-                                           CLARG(dev_layer),
-                                           CLARG((roi_layer->width)),
-                                           CLARG((roi_layer->height)));
-  }
-
-cleanup:
-  dt_opencl_release_mem_object(dev_dest);
-
-  return err;
-}
-
-static cl_int _retouch_heal_cl(const int devid,
-                               cl_mem dev_layer,
-                               dt_iop_roi_t *const roi_layer,
-                               cl_mem dev_mask_scaled,
-                               float *const mask_scaled,
-                               dt_iop_roi_t *const roi_mask_scaled,
-                               const int dx,
-                               const int dy,
-                               const float angle,
-                               const float cx,
-                               const float cy,
-                               const float opacity,
-                               const int max_iter,
-                               dt_iop_retouch_global_data_t *gd)
-{
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  cl_mem dev_src = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * roi_mask_scaled->width * roi_mask_scaled->height);
-  cl_mem dev_dest = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * roi_mask_scaled->width * roi_mask_scaled->height);
-
-  if(dev_dest == NULL || dev_src == NULL)
-    goto cleanup;
-
-  err = rt_copy_in_to_out_cl(devid, dev_layer, roi_layer, dev_src,
-                             roi_mask_scaled, dx, dy, angle, cx, cy,
-                             gd->kernel_retouch_copy_buffer_to_buffer);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  err = rt_copy_in_to_out_cl(devid, dev_layer, roi_layer, dev_dest,
-                             roi_mask_scaled, 0, 0, 0.0f, 0.0f, 0.0f,
-                             gd->kernel_retouch_copy_buffer_to_buffer);
-  if(err != CL_SUCCESS)
-    goto cleanup;
-
-  // heal it
-  heal_params_cl_t *hp = dt_heal_init_cl(devid);
-  if(hp)
-  {
-    err = dt_heal_cl(hp, dev_src, dev_dest, mask_scaled, dev_mask_scaled,
-                     roi_mask_scaled->width, roi_mask_scaled->height, max_iter);
-    dt_heal_free_cl(hp);
-
-    dt_opencl_release_mem_object(dev_src);
-    dev_src = NULL;
-
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  // copy healed (temp) image to destination image
-  err = rt_copy_image_masked_cl(devid, dev_dest, dev_layer, roi_layer,
-                                dev_mask_scaled, roi_mask_scaled, opacity,
-                                gd->kernel_retouch_copy_buffer_to_buffer_masked);
-
-cleanup:
-  dt_opencl_release_mem_object(dev_src);
-  dt_opencl_release_mem_object(dev_dest);
-
-  return err;
-}
-
-static cl_int rt_process_forms_cl(cl_mem dev_layer,
-                                  dwt_params_cl_t *const wt_p,
-                                  const int scale1)
-{
-  cl_int err = CL_SUCCESS;
-
-  int scale = scale1;
-  retouch_user_data_t *usr_d = wt_p->user_data;
-  dt_dev_pixelpipe_iop_t *const piece = usr_d->piece;
-  dt_iop_module_t *const self = piece->module;
-
-  // if preview a single scale, just process that scale and original image
-  // unless merge is activated
-  if(wt_p->merge_from_scale == 0
-     && wt_p->return_layer > 0
-     && scale != wt_p->return_layer
-     && scale != 0)
-    return err;
-  // do not process the reconstructed image
-  if(scale > wt_p->scales + 1) return err;
-
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-  dt_iop_retouch_params_t *p = piece->data;
-  dt_iop_retouch_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  dt_iop_roi_t *roi_layer = &usr_d->roi;
-  const gboolean mask_display = _display_layer(piece) && scale == p->curr_scale;
-
-  // when the requested scales is grather than max scales the residual
-  // image index will be different from the one defined by the user,
-  // so we need to adjust it here, otherwise we will be using the
-  // shapes from a scale on the residual image
-  if(wt_p->scales < p->num_scales
-     && wt_p->return_layer == 0
-     && scale == wt_p->scales + 1)
-  {
-    scale = p->num_scales + 1;
-  }
-
-  // iterate through all forms
-  if(!(piece->plan.display & RT_SUPPRESS))
-  {
-    dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-    if(grp && (grp->type & DT_MASKS_GROUP))
-    {
-      for(const GList *forms = grp->points;
-          forms && err == CL_SUCCESS;
-          forms = g_list_next(forms))
-      {
-        dt_masks_point_group_t *grpt = forms->data;
-        if(grpt == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: invalid form");
-          continue;
-        }
-        const dt_mask_id_t formid = grpt->formid;
-        const float form_opacity = grpt->opacity;
-        if(!dt_is_valid_maskid(formid))
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: form is null");
-          continue;
-        }
-        const int index = rt_get_index_from_formid(p, formid);
-        if(index == -1)
-        {
-          // FIXME: we get this error when user go back in history, so
-          // forms are the same but the array has changed
-          dt_print(DT_DEBUG_ALWAYS,
-                   "rt_process_forms: missing form=%i from array", formid);
-          continue;
-        }
-
-        // only process current scale
-        if(p->rt_forms[index].scale != scale)
-        {
-          continue;
-        }
-
-        // get the spot
-        dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, formid);
-        if(form == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS,
-                   "rt_process_forms: missing form=%i from masks", formid);
-          continue;
-        }
-
-        // if the form is outside the roi, we just skip it
-        if(!rt_masks_form_is_in_roi(self, piece, form, roi_layer, roi_layer))
-        {
-          continue;
-        }
-
-        // get the mask
-        float *mask = NULL;
-        dt_iop_roi_t roi_mask = { 0 };
-
-        dt_masks_get_mask(self, piece, form, &mask,
-                          &roi_mask.width, &roi_mask.height,
-                          &roi_mask.x, &roi_mask.y);
-        if(mask == NULL)
-        {
-          dt_print(DT_DEBUG_ALWAYS, "rt_process_forms: error retrieving mask");
-          continue;
-        }
-
-        float dx = 0.f, dy = 0.f, angle = 0.f;
-
-        // search the delta with the source
-        const dt_iop_retouch_algo_type_t algo = p->rt_forms[index].algorithm;
-        if(algo != DT_IOP_RETOUCH_BLUR && algo != DT_IOP_RETOUCH_FILL)
-        {
-          if(!rt_masks_get_transform_to_destination(self, piece, roi_layer, form, &dx, &dy, &angle,
-                                                p->rt_forms[index].distort_mode))
-          {
-            dt_free_align(mask);
-            continue;
-          }
-        }
-
-        // scale the mask
-        cl_mem dev_mask_scaled = NULL;
-        float *mask_scaled = NULL;
-        dt_iop_roi_t roi_mask_scaled = { 0 };
-
-        err = rt_build_scaled_mask_cl(devid, mask,
-                                      &roi_mask,
-                                      &mask_scaled,
-                                      &dev_mask_scaled,
-                                      &roi_mask_scaled,
-                                      roi_layer, dx, dy, algo);
-
-        // rotation pivot: mask centroid in roi_mask_scaled-local coords
-        // (computed before mask_scaled may be freed below)
-        float cx = 0.f, cy = 0.f;
-        if(!feqf(angle, 0.0f, 0.01f) && mask_scaled != NULL)
-          rt_mask_centroid(mask_scaled, &roi_mask_scaled, &cx, &cy);
-
-        // only heal needs mask scaled
-        if(algo != DT_IOP_RETOUCH_HEAL && mask_scaled != NULL)
-        {
-          dt_free_align(mask_scaled);
-          mask_scaled = NULL;
-        }
-
-        // we don't need the original mask anymore
-        dt_free_align(mask);
-        mask = NULL;
-
-        if(mask_scaled == NULL && algo == DT_IOP_RETOUCH_HEAL)
-        {
-          dt_opencl_release_mem_object(dev_mask_scaled);
-          dev_mask_scaled = NULL;
-          continue;
-        }
-
-        if((err == CL_SUCCESS)
-           && (dx != 0
-               || dy != 0
-               || algo == DT_IOP_RETOUCH_BLUR
-               || algo == DT_IOP_RETOUCH_FILL)
-           && ((roi_mask_scaled.width > 2) && (roi_mask_scaled.height > 2)))
-        {
-          if(algo == DT_IOP_RETOUCH_CLONE)
-          {
-            err = _retouch_clone_cl(devid, dev_layer, roi_layer,
-                                    dev_mask_scaled, &roi_mask_scaled, dx, dy, angle, cx, cy,
-                                    form_opacity, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_HEAL)
-          {
-            err = _retouch_heal_cl(devid, dev_layer, roi_layer,
-                                   dev_mask_scaled, mask_scaled, &roi_mask_scaled, dx,
-                                   dy, angle, cx, cy, form_opacity, p->max_heal_iter, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_BLUR)
-          {
-            err = _retouch_blur_cl(devid, dev_layer, roi_layer,
-                                   dev_mask_scaled, &roi_mask_scaled,
-                                   form_opacity,
-                                   p->rt_forms[index].blur_type,
-                                   p->rt_forms[index].blur_radius, piece, gd);
-          }
-          else if(algo == DT_IOP_RETOUCH_FILL)
-          {
-            // add a brightness to the color so it can be fine-adjusted by the user
-            dt_aligned_pixel_t fill_color;
-
-            if(p->rt_forms[index].fill_mode == DT_IOP_RETOUCH_FILL_ERASE)
-            {
-              fill_color[0] = fill_color[1] = fill_color[2] =
-                p->rt_forms[index].fill_brightness;
-            }
-            else
-            {
-              fill_color[0] =
-                p->rt_forms[index].fill_color[0] + p->rt_forms[index].fill_brightness;
-              fill_color[1] =
-                p->rt_forms[index].fill_color[1] + p->rt_forms[index].fill_brightness;
-              fill_color[2] =
-                p->rt_forms[index].fill_color[2] + p->rt_forms[index].fill_brightness;
-            }
-
-            err = _retouch_fill_cl(devid, dev_layer, roi_layer,
-                                   dev_mask_scaled, &roi_mask_scaled, form_opacity,
-                                   fill_color, gd);
-          }
-          else
-          {
-            dt_print(DT_DEBUG_ALWAYS,
-                     "rt_process_forms: unknown algorithm %i", algo);
-          }
-
-          if(mask_display)
-          {
-            err = rt_copy_mask_to_alpha_cl(devid, dev_layer, roi_layer,
-                                     dev_mask_scaled, &roi_mask_scaled,
-                                     form_opacity,
-                                     gd);
-          }
-        }
-
-        dt_free_align(mask);
-        dt_free_align(mask_scaled);
-        dt_opencl_release_mem_object(dev_mask_scaled);
-      }
-    }
-  }
-
-  return err;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_retouch_data_t *const p = piece->data;
-  const dt_iop_retouch_global_data_t *const gd = self->global_data;
-  const int devid = piece->pipe->devid;
-  retouch_user_data_t usr_data = { .piece = piece, .roi = *roi_in };
-  const int layer = piece->plan.display & RT_DISPLAY_SCALE ? p->curr_scale : 0;
-  const size_t npixels = (size_t)roi_in->width * roi_in->height;
-  const size_t region[2] = { roi_in->width, roi_in->height };
-
-  const cl_mem work = dt_opencl_alloc_device_buffer(devid, 4 * npixels * sizeof(float));
-  if(!work) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dwt_params_cl_t *const dwt = dt_dwt_init_cl(devid, work, roi_in->width, roi_in->height, p->num_scales,
-                                               layer, p->merge_from_scale, &usr_data,
-                                               roi_in->scale / piece->iscale);
-  if(!dwt)
-  {
-    dt_opencl_release_mem_object(work);
-    return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  }
-
-  cl_int err = dt_opencl_enqueue_copy_image_to_buffer(devid, dev_in, work, CLIMG_ORIGIN, region, 0);
-  if(err != CL_SUCCESS) goto cleanup;
-  if(_display_layer(piece))
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_retouch_clear_alpha, roi_in->width, roi_in->height,
-                                           CLARG(work), CLARG(roi_in->width), CLARG(roi_in->height));
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  dt_iop_retouch_result_t result = { .first_scale_visible = dt_dwt_first_scale_visible_cl(dwt) };
-  err = dwt_decompose_cl(dwt, rt_process_forms_cl);
-  if(err != CL_SUCCESS) goto cleanup;
-  if(_needs_levels(piece, &result, dwt->return_layer, dwt->scales))
-  {
-    err = _preview_levels_cl(piece, work, npixels, &result);
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  if((piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) && !_display_layer(piece))
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_retouch_copy_alpha, roi_in->width, roi_in->height,
-                                           CLARG(dev_in), CLARG(work), CLARG(roi_in->width), CLARG(roi_in->height));
-    if(err != CL_SUCCESS) goto cleanup;
-  }
-
-  err = rt_copy_in_to_out_cl(devid, work, roi_in, dev_out, roi_out, 0, 0, 0.f, 0.f, 0.f,
-                             gd->kernel_retouch_copy_buffer_to_image);
-  if(err == CL_SUCCESS) _finish_retouch(piece, &result);
-
-cleanup:
-  dt_dwt_free_cl(dwt);
-  dt_opencl_release_mem_object(work);
-  return err;
-}
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

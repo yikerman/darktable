@@ -34,17 +34,19 @@
 // what colorout marks in the fourth channel reaches the end of the pipe
 
 #define SIZE 32
+static const dt_iop_roi_t roi = { .width = SIZE, .height = SIZE, .scale = 1.0f };
 static dt_develop_t dev;
 static dt_dev_pixelpipe_t pipe_;
 static float *input, *output;
 
 static float _mark(const size_t k)
 {
-  return -(float)(k % 4);
+  return -(float)((k + k / SIZE) % 4);
 }
 
 // module on the pipe, with one of its choices and the opacity of its blending
-static void _run(const char *op, const char *field, const int choice, const float opacity)
+static void _run(const char *op, const char *field, const int choice, const float opacity,
+                 const dt_iop_roi_t *window)
 {
   dt_iop_module_t *module = dt_iop_get_module_from_list(dev.iop, op);
   assert_non_null(module);
@@ -60,7 +62,8 @@ static void _run(const char *op, const char *field, const int choice, const floa
   dt_iop_commit_params(module, module->params, &blend, &pipe_, piece);
   dt_dev_pixelpipe_get_dimensions(&pipe_, &dev, SIZE, SIZE, &pipe_.processed_width, &pipe_.processed_height);
   dt_dev_pixelpipe_cache_begin(&pipe_);
-  assert_ptr_equal(dt_dev_pixelpipe_plan(&pipe_, &dev, NULL), piece);
+  const dt_dev_render_request_t request = { .roi = *window };
+  assert_ptr_equal(_plan_request(&pipe_, &dev, &request, NULL), piece);
   assert_int_equal(piece->plan.blend_cst != IOP_CS_NONE, opacity < 100.f);
 
   for(size_t k = 0; k < 4 * SIZE * SIZE; k++)
@@ -72,7 +75,9 @@ static void _run(const char *op, const char *field, const int choice, const floa
   dt_preview_readout_t readout = { 0 };
   dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_PROCESSING);
   assert_true(_execute_step(piece, &image, &readout));
-  memcpy(output, image.host, 4 * SIZE * SIZE * sizeof(float));
+  assert_true(_readback(&pipe_, piece, window, &image));
+  memcpy(output, image.host, 4 * window->width * window->height * sizeof(float));
+  dt_halide_free(image.halide);
   dt_dev_pixelpipe_cache_finish(&pipe_, TRUE);
   dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   piece->enabled = FALSE;
@@ -95,9 +100,24 @@ static void _modules(void **state)
     {
       print_message("dither %d, %s\n", methods[i], blended ? "blended" : "alone");
       pipe_.gamut_warning.enabled = TRUE;
-      _run("dither", "dither_type", methods[i], blended ? 50.f : 100.f);
+      _run("dither", "dither_type", methods[i], blended ? 50.f : 100.f, &roi);
       assert_int_equal(_lost(), 0);
     }
+}
+
+// error diffusion reads the whole image even for a zoomed canvas
+static void _window(void **state)
+{
+  const dt_iop_roi_t window = { .x = 5, .y = 6, .width = 13, .height = 11, .scale = 1.f };
+  pipe_.gamut_warning.enabled = TRUE;
+  for(int blended = 0; blended < 2; blended++)
+  {
+    _run("dither", "dither_type", 3, blended ? 50.f : 100.f, &window);
+    for(int y = 0; y < window.height; y++)
+      for(int x = 0; x < window.width; x++)
+        assert_float_equal(output[4 * (y * window.width + x) + 3],
+                           _mark((window.y + y) * SIZE + window.x + x), 0.f);
+  }
 }
 
 // the opacity that a mask view shows is not replaced
@@ -105,7 +125,7 @@ static void _mask_view(void **state)
 {
   pipe_.gamut_warning.enabled = TRUE;
   pipe_.mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
-  _run("dither", "dither_type", 0, 100.f);
+  _run("dither", "dither_type", 0, 100.f, &roi);
   pipe_.mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;
   assert_true(_lost() > 0);
 }
@@ -114,10 +134,11 @@ static void _mask_view(void **state)
 static void _before_colorout(void **state)
 {
   dt_iop_module_t *module = dt_iop_get_module_from_list(dev.iop, "dither");
-  dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_, module);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_, module);
   const int order = piece->iop_order;
+  pipe_.gamut_warning.enabled = TRUE;
   piece->iop_order = dt_ioppr_get_iop_order(dev.iop_order_list, "colorout", 0) - 1;
-  _run("dither", "dither_type", 0, 100.f);
+  _run("dither", "dither_type", 0, 100.f, &roi);
   piece->iop_order = order;
   assert_true(_lost() > 0);
 }
@@ -138,7 +159,15 @@ static void _scaling(void **state)
       {
         // the left half is marked
         for(int k = 0; k < 4 * IN * IN; k++) in[k] = k % 4 == 3 && k / 4 % IN < IN / 2 ? mark : 0.f;
-        dt_interpolation_resample(filter, out, &roi_out, in, &roi_in);
+        dt_halide_buffer_t src, dst;
+        dt_halide_bind(&src, &roi_in, in);
+        dt_halide_bind(&dst, &roi_out, out);
+        src.buffer.flags = halide_buffer_flag_host_dirty;
+        const dt_halide_call_t call = { pipe_.halide, &src.buffer, &dst.buffer };
+        assert_int_equal(dt_interpolation_resample_halide(filter, &call, &roi_in, &roi_out), 0);
+        assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+        halide_device_free(NULL, &src.buffer);
+        halide_device_free(NULL, &dst.buffer);
         const float reach = 4.f * MAX(scale, 1.f);
         for(int k = 0; k < roi_out.width * roi_out.height; k++)
         {
@@ -182,6 +211,7 @@ static void _target_key(void **state)
       const int type = !aiming[i].headroom && k ? DT_COLORSPACE_DISPLAY_P3 : DT_COLORSPACE_SRGB;
       pipe_.image_profile_info = dt_ioppr_add_profile_info_to_list(&dev, type, "", DT_INTENT_RELATIVE_COLORIMETRIC);
       assert_ptr_equal(dt_dev_pixelpipe_plan(&pipe_, &dev, NULL), piece);
+      assert_int_not_equal(piece->plan.blend_cst, IOP_CS_NONE);
       before[k] = piece->plan.input;
       with[k] = piece->plan.operation;
       blended[k] = piece->plan.output;
@@ -212,10 +242,25 @@ int main(int argc, char *argv[])
 {
   char *tmpdir = g_dir_make_tmp("darktable-gamut-marks-XXXXXX", NULL);
   if(!tmpdir) return 1;
+  const char *const name = argc > 1 ? argv[1] : "cpu";
+  g_autofree char *target = g_strdup_printf("compute_backend=%s", name);
   char *args[] = { "test_gamut_marks", "--library", ":memory:", "--configdir", tmpdir, "--cachedir", tmpdir,
                    "--datadir", GAMUT_MARKS_TEST_DATADIR, "--moduledir", GAMUT_MARKS_TEST_MODULEDIR,
-                   "--conf", "opencl=FALSE", "-t", "2", NULL };
+                   "--conf", target, "-t", "2", NULL };
   int result = dt_init(G_N_ELEMENTS(args) - 1, args, FALSE, TRUE, NULL);
+  if(result == 0)
+  {
+    const dt_halide_backend_t *const backend = dt_halide_backend(name);
+    if(!backend || backend != darktable.compute_backend)
+      result = 1;
+    else if(dt_halide_on_device(backend))
+    {
+      dt_halide_buffer_t *const probe = dt_halide_alloc(backend, &roi);
+      if(!probe) result = 77;
+      dt_halide_free(probe);
+    }
+    if(result) dt_cleanup();
+  }
   if(result == 0)
   {
     dt_dev_init(&dev, FALSE);
@@ -234,7 +279,8 @@ int main(int argc, char *argv[])
     pipe_.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
 
     const struct CMUnitTest tests[] = {
-      cmocka_unit_test(_modules), cmocka_unit_test(_mask_view), cmocka_unit_test(_before_colorout),
+      cmocka_unit_test(_modules), cmocka_unit_test(_window),
+      cmocka_unit_test(_mask_view), cmocka_unit_test(_before_colorout),
       cmocka_unit_test(_scaling), cmocka_unit_test(_target_key)
     };
     result = cmocka_run_group_tests(tests, NULL, NULL);

@@ -1,0 +1,43 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+struct dt_iop_roi_t;
+struct dt_iop_buffer_dsc_t;
+typedef struct dt_halide_backend_t dt_halide_backend_t;
+typedef struct dt_halide_buffer_t dt_halide_buffer_t;
+typedef struct dt_halide_call_t dt_halide_call_t;
+
+const dt_halide_backend_t *dt_halide_backend(const char *name);
+void dt_halide_cleanup(void);
+const char *dt_halide_name(const dt_halide_backend_t *backend);
+gboolean dt_halide_on_device(const dt_halide_backend_t *backend);
+void dt_halide_bind_channels(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi,
+                             void *host, int channels);
+void dt_halide_bind(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi, void *host);
+void dt_halide_bind_image(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi, void *host,
+                          const struct dt_iop_buffer_dsc_t *format);
+dt_halide_buffer_t *dt_halide_wrap(const struct dt_iop_roi_t *roi, void *host,
+                                   const struct dt_iop_buffer_dsc_t *format);
+dt_halide_buffer_t *dt_halide_table(const float *values, int length);
+dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,
+                                             const struct dt_iop_roi_t *roi, int channels);
+dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi);
+int dt_halide_download(const dt_halide_buffer_t *image, void *host);
+void dt_halide_free(dt_halide_buffer_t *image);
+
+G_END_DECLS
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

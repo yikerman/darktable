@@ -18,7 +18,6 @@
 
 // our includes go first:
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
 #include "develop/imageop.h"
 #include "develop/borders_helper.h"
 #include "develop/imageop_gui.h"
@@ -49,20 +48,6 @@ typedef struct dt_iop_enlargecanvas_params_t
   float percent_bottom; // $MIN: 0 $MAX: 100.0 $DEFAULT: 0 $DESCRIPTION: "percent bottom"
   dt_iop_canvas_color_t color;  // $DESCRIPTION: "color"
 } dt_iop_enlargecanvas_params_t;
-
-typedef struct dt_iop_enlargecanvas_data_t
-{
-  float percent_left;
-  float percent_right;
-  float percent_top;
-  float percent_bottom;
-  dt_iop_canvas_color_t color;
-} dt_iop_enlargecanvas_data_t;
-
-typedef struct dt_iop_enlargecanvas_global_data_t
-{
-  int kernel_borders_fill;
-} dt_iop_enlargecanvas_global_data_t;
 
 typedef struct dt_iop_enlargecanvas_gui_data_t
 {
@@ -131,7 +116,7 @@ void modify_roi_out(dt_iop_module_t *self,
                     dt_iop_roi_t *roi_out,
                     const dt_iop_roi_t *roi_in)
 {
-  dt_iop_enlargecanvas_data_t *d = piece->data;
+  dt_iop_enlargecanvas_params_t *d = piece->data;
   *roi_out = *roi_in;
 
   const int border_size_l = roi_in->width * d->percent_left / 100.f;
@@ -160,7 +145,7 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->height = CLAMP(roi_out->height, 5, roi_in->height * 3);
 }
 
-static void _compute_pos(const dt_iop_enlargecanvas_data_t *const d,
+static void _compute_pos(const dt_iop_enlargecanvas_params_t *const d,
                          float *pos_v,
                          float *pos_h)
 {
@@ -182,60 +167,12 @@ static void _compute_pos(const dt_iop_enlargecanvas_data_t *const d,
   *pos_h = CLAMP(*pos_h, 0.0f, 1.0f);
 }
 
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_enlargecanvas_data_t));
-}
-
-static void _border_color(const dt_iop_enlargecanvas_data_t *const d,
-                          dt_aligned_pixel_t bcolor)
-{
-  bcolor[3] = 1.0f;
-
-  // default is green, check for alternatives
-  switch(d->color)
-  {
-      case DT_IOP_CANVAS_COLOR_BLACK:
-        bcolor[0] = 0.f;
-        bcolor[1] = 0.f;
-        bcolor[2] = 0.f;
-        break;
-      case DT_IOP_CANVAS_COLOR_WHITE:
-        bcolor[0] = 1.f;
-        bcolor[1] = 1.f;
-        bcolor[2] = 1.f;
-        break;
-      case DT_IOP_CANVAS_COLOR_RED:
-        bcolor[0] = 1.f;
-        bcolor[1] = 0.f;
-        bcolor[2] = 0.f;
-        break;
-      case DT_IOP_CANVAS_COLOR_GREEN:
-        bcolor[0] = 0.f;
-        bcolor[1] = 1.f;
-        bcolor[2] = 0.f;
-        break;
-      case DT_IOP_CANVAS_COLOR_BLUE:
-        bcolor[0] = 0.f;
-        bcolor[1] = 0.f;
-        bcolor[2] = 1.f;
-        break;
-      case DT_IOP_CANVAS_COLOR_COUNT:
-        // should never happen
-        break;
-  }
-}
-
 static dt_iop_border_positions_t _layout(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
 {
-  const dt_iop_enlargecanvas_data_t *const d = piece->data;
+  const dt_iop_enlargecanvas_params_t *const d = piece->data;
   float pos_h, pos_v;
   _compute_pos(d, &pos_v, &pos_h);
-  dt_aligned_pixel_t color;
-  _border_color(d, color);
-  return dt_iop_border_layout(piece, out, pos_h, pos_v, color, color, 0.f, 0.f);
+  return dt_iop_border_layout(piece, out, pos_h, pos_v, 0.f, 0.f);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -273,50 +210,18 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  dt_iop_copy_mask_with_border(out, in, roi_in->width, &binfo);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  dt_iop_copy_image_with_border(ovoid, ivoid, roi_in->width, &binfo);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_enlargecanvas_global_data_t *const gd = self->global_data;
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  return dt_iop_copy_image_with_border_cl(piece->pipe->devid, gd->kernel_borders_fill,
-                                           dev_in, dev_out, &binfo);
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-
-  dt_iop_enlargecanvas_global_data_t *gd = malloc(sizeof(dt_iop_enlargecanvas_global_data_t));
-  self->data = gd;
-  gd->kernel_borders_fill = dt_opencl_create_kernel(program, "borders_fill");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_enlargecanvas_global_data_t *gd = self->data;
-  if(gd) dt_opencl_free_kernel(gd->kernel_borders_fill);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_enlargecanvas_params_t *const p = piece->data;
+  const gboolean white = p->color == DT_IOP_CANVAS_COLOR_WHITE;
+  const float color[] = { white || p->color == DT_IOP_CANVAS_COLOR_RED,
+                          white || p->color == DT_IOP_CANVAS_COLOR_GREEN,
+                          white || p->color == DT_IOP_CANVAS_COLOR_BLUE };
+  const dt_iop_border_positions_t layout = _layout(piece, &piece->processed_roi_out);
+  return dt_iop_border_process(call, &layout, color, color);
 }
 
 /** gui setup and update, these are needed. */

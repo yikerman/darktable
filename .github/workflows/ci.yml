@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ${{ matrix.distro }}
-      options: --tmpfs /tmp:exec --tmpfs /__w/${{ github.event.repository.name }}/${{ github.event.repository.name }}:exec
+      options: --tmpfs /tmp:exec
     strategy:
       fail-fast: true
       matrix:
@@ -63,7 +63,7 @@ jobs:
           # GCC 16 build is commented out here as we are building the same thing but including unit tests (see the
           # "include" section below); building a subset of the code using the same compiler serves no purpose.
           # - { compiler: GNU16,  CC: gcc-16,   CXX: g++-16,     packages: gcc-16 g++-16 }
-          - { compiler: LLVM22, CC: clang-22, CXX: clang++-22, packages: clang-22 libomp-22-dev llvm-22-dev libc++-22-dev libc++abi1 lld-22 clang-tools-22 mlir-22-tools libmlir-22-dev}
+          - { compiler: LLVM22, CC: clang-22, CXX: clang++-22, packages: clang-22 libomp-22-dev libc++-22-dev libc++abi1 lld-22 clang-tools-22}
         btype:
           - Release
         target:
@@ -226,6 +226,7 @@ jobs:
           git clone --depth 1 https://github.com/darktable-org/darktable-spektrafilm.git \
               "$GITHUB_WORKSPACE/spektrafilm"
           echo "SPEKTRA_PACK_DIR=$GITHUB_WORKSPACE/spektrafilm/packs" >> "$GITHUB_ENV"
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}";
@@ -239,7 +240,7 @@ jobs:
                  --hq true --apply-custom-presets false \
                  "${SRC_DIR}/data/pixmaps/256x256/darktable.png" \
                  output.png \
-                 --core --disable-opencl --conf host_memory_limit=8192 \
+                 --core --conf compute_backend=CPU --conf host_memory_limit=8192 \
                  --conf worker_threads=4 -t 4 \
                  --conf plugins/lighttable/export/force_lcms2=FALSE \
                  --conf plugins/lighttable/export/iccintent=0
@@ -340,6 +341,7 @@ jobs:
           git config submodule.src/tests/integration.update none
           git submodule update
           cd -
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}"
@@ -355,7 +357,7 @@ jobs:
                  --hq true --apply-custom-presets false \
                  $(cygpath ${SRC_DIR})/data/pixmaps/256x256/darktable.png \
                  output.png \
-                 --core --disable-opencl --conf host_memory_limit=8192 \
+                 --core --conf compute_backend=CPU --conf host_memory_limit=8192 \
                  --conf worker_threads=4 -t 4 \
                  --conf plugins/lighttable/export/force_lcms2=FALSE \
                  --conf plugins/lighttable/export/iccintent=0
@@ -439,6 +441,7 @@ jobs:
           git clone --depth 1 https://github.com/darktable-org/darktable-spektrafilm.git \
               "$GITHUB_WORKSPACE/spektrafilm"
           echo "SPEKTRA_PACK_DIR=$GITHUB_WORKSPACE/spektrafilm/packs" >> "$GITHUB_ENV"
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}";
@@ -452,7 +455,7 @@ jobs:
                  --hq true --apply-custom-presets false \
                  "${SRC_DIR}/data/pixmaps/256x256/darktable.png" \
                  output.png \
-                 --core --disable-opencl --conf host_memory_limit=8192 \
+                 --core --conf compute_backend=CPU --conf host_memory_limit=8192 \
                  --conf worker_threads=4 -t 4 \
                  --conf plugins/lighttable/export/force_lcms2=FALSE \
                  --conf plugins/lighttable/export/iccintent=0

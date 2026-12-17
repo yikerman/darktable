@@ -1418,7 +1418,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
     .omit_finalscale = !high_quality_processing && scale <= 1.0f
   };
   dt_get_perf_times(&start);
-  const gboolean failed = dt_dev_pixelpipe_render(&pipe, &dev, &request, DT_DEVICE_NONE);
+  const gboolean failed = dt_dev_pixelpipe_render(&pipe, &dev, &request);
   if(failed || !pipe.backbuf) goto error;
   dt_show_times(&start,
                 thumbnail_export

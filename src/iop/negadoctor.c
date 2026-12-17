@@ -18,7 +18,6 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -31,6 +30,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <glib.h>
@@ -99,7 +99,6 @@ typedef struct dt_iop_negadoctor_data_t
   float black;                            // display black level
   float gamma;                            // display gamma
   float soft_clip;                        // highlights roll-off
-  float soft_clip_comp;                   // 1 - softclip, complement to 1
   float exposure;                         // extra exposure
 } dt_iop_negadoctor_data_t;
 
@@ -118,12 +117,6 @@ typedef struct dt_iop_negadoctor_gui_data_t
   GtkWidget *WB_high_picker, *WB_high_sampler;
   GtkWidget *WB_low_picker, *WB_low_sampler;
 } dt_iop_negadoctor_gui_data_t;
-
-
-typedef struct dt_iop_negadoctor_global_data_t
-{
-  int kernel_negadoctor;
-} dt_iop_negadoctor_global_data_t;
 
 
 const char *name()
@@ -238,11 +231,12 @@ int legacy_params(dt_iop_module_t *self,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   const dt_iop_negadoctor_params_t *const p = (dt_iop_negadoctor_params_t *)p1;
   dt_iop_negadoctor_data_t *const d = piece->data;
 
   // keep WB_high even in B&W mode to apply sepia or warm tone look
-  // but premultiply it aheard with Dmax to spare one div per pixel
+  // but premultiply it with the reciprocal of Dmax to spare one div per pixel
   for(size_t c = 0; c < 4; c++) d->wb_high[c] = p->wb_high[c] / p->D_max;
 
   for(size_t c = 0; c < 4; c++) d->offset[c] = p->wb_high[c] * p->offset * p->wb_low[c];
@@ -258,126 +252,21 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   // highlights soft clip
   d->soft_clip = p->soft_clip;
-  d->soft_clip_comp = 1.0f - p->soft_clip;
 
   // copy
   d->exposure = p->exposure;
   d->gamma = p->gamma;
 }
 
-static inline void _process_pixel(const dt_aligned_pixel_t pix_in,
-                                  dt_aligned_pixel_t pix_out,
-                                  const dt_aligned_pixel_t Dmin,
-                                  const dt_aligned_pixel_t wb_high,
-                                  const dt_aligned_pixel_t offset,
-                                  const dt_aligned_pixel_t black,
-                                  const dt_aligned_pixel_t exposure,
-                                  const dt_aligned_pixel_t gamma,
-                                  const dt_aligned_pixel_t soft_clip,
-                                  const dt_aligned_pixel_t soft_clip_comp)
-{
-    dt_aligned_pixel_t density;
-    // Convert transmission to density using Dmin as a fulcrum
-    dt_aligned_pixel_t clamped;
-    for_each_channel(c)
-    {
-      clamped[c] = MAX(pix_in[c],THRESHOLD);  // threshold to -32 EV
-      density[c] = Dmin[c] / clamped[c];
-    }
-    dt_aligned_pixel_t log_density;
-    dt_vector_log2(density, log_density);
-    #define LOG2_to_LOG10 0.3010299956f
-    for_each_channel(c)
-      log_density[c] *= -LOG2_to_LOG10;
-    // now log_density = -log10f( Dmin / MAX(pix_in, THRESHOLD) )
-    dt_aligned_pixel_t corrected_de;
-    for_each_channel(c)
-    {
-      // Correct density in log space
-      corrected_de[c] = wb_high[c] * log_density[c] + offset[c];
-    }
-    dt_aligned_pixel_t ten_to_x;
-    dt_vector_exp10(corrected_de, ten_to_x);
-    dt_aligned_pixel_t print_linear;
-    for_each_channel(c)
-    {
-      // Print density on paper : ((1 - 10^corrected_de + black) * exposure)^gamma rewritten for FMA
-      print_linear[c] = -(exposure[c] * ten_to_x[c] + black[c]);
-      print_linear[c] = MAX(print_linear[c], 0.0f);
-    }
-    dt_aligned_pixel_t print_gamma;
-    dt_vector_powf(print_linear, gamma, print_gamma); // note : this is always > 0
-    dt_aligned_pixel_t e_to_gamma;
-    dt_aligned_pixel_t clipped_gamma;
-    // exp(x) = 2^(x / ln(2)). Not dt_vector_exp(): it is off by more than
-    // 10% below -1, and the OpenCL kernel uses the real exp()
-    for_each_channel(c)
-      clipped_gamma[c] = -(print_gamma[c] - soft_clip[c]) / soft_clip_comp[c] * 1.44269504f;
-    dt_vector_exp2(clipped_gamma, e_to_gamma);
-    for_each_channel(c)
-    {
-      // Compress highlights. from https://lists.gnu.org/archive/html/openexr-devel/2005-03/msg00009.html
-      pix_out[c] = (print_gamma[c] > soft_clip[c])
-        ? soft_clip[c] + (1.0f - e_to_gamma[c]) * soft_clip_comp[c]
-        : print_gamma[c];
-    }
-}
-
-void process(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece,
-             const void *const restrict ivoid, void *const restrict ovoid,
-             const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_negadoctor_data_t *const d = piece->data;
-  assert(piece->colors == 4);
-
-  const float *const restrict in = (float *)ivoid;
-  float *const restrict out = (float *)ovoid;
-
-  dt_aligned_pixel_t gamma;
-  dt_aligned_pixel_t black;
-  dt_aligned_pixel_t exposure;
-  dt_aligned_pixel_t soft_clip;
-  dt_aligned_pixel_t soft_clip_comp;
-  for_each_channel(c)
-  {
-    gamma[c] = d->gamma;
-    black[c] = d->black;
-    exposure[c] = d->exposure;
-    soft_clip[c] = d->soft_clip;
-    soft_clip_comp[c] = d->soft_clip_comp;
-  }
-  // Unpack vectors one by one with extra pragmas to be sure the compiler understands they can be vectorized
-  const float *const restrict Dmin = DT_IS_ALIGNED_PIXEL(d->Dmin);
-  const float *const restrict wb_high = DT_IS_ALIGNED_PIXEL(d->wb_high);
-  const float *const restrict offset = DT_IS_ALIGNED_PIXEL(d->offset);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)roi_out->height * roi_out->width * 4; k += 4)
-  {
-    const float *const restrict pix_in = in + k;
-    float *const restrict pix_out = out + k;
-    _process_pixel(pix_in, pix_out, Dmin, wb_high, offset, black, exposure, gamma, soft_clip, soft_clip_comp);
-  }
+  return call->backend->negadoctor(
+    call->input, d->Dmin[0], d->Dmin[1], d->Dmin[2], d->Dmin[3],
+    d->wb_high[0], d->wb_high[1], d->wb_high[2], d->wb_high[3],
+    d->offset[0], d->offset[1], d->offset[2], d->offset[3],
+    THRESHOLD, d->exposure, d->black, d->gamma, d->soft_clip, call->output);
 }
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *const self, dt_dev_pixelpipe_iop_t *const piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const restrict roi_in, const dt_iop_roi_t *const restrict roi_out)
-{
-  const dt_iop_negadoctor_data_t *const d = piece->data;
-  const dt_iop_negadoctor_global_data_t *const gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_negadoctor, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->Dmin), CLARG(d->wb_high),
-    CLARG(d->offset), CLARG(d->exposure), CLARG(d->black), CLARG(d->gamma), CLARG(d->soft_clip), CLARG(d->soft_clip_comp));
-}
-#endif
-
 
 void init(dt_iop_module_t *self)
 {
@@ -422,23 +311,6 @@ void init_presets(dt_iop_module_so_t *self)
 
   dt_gui_presets_add_generic(_("black and white film"), self->op,
                              self->version(), &tmq, sizeof(tmq), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_negadoctor_global_data_t *gd = malloc(sizeof(dt_iop_negadoctor_global_data_t));
-
-  self->data = gd;
-  const int program = 30; // negadoctor.cl, from programs.conf
-  gd->kernel_negadoctor = dt_opencl_create_kernel(program, "negadoctor");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_negadoctor_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_negadoctor);
-  free(self->data);
-  self->data = NULL;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

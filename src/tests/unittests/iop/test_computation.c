@@ -47,11 +47,12 @@ static int _setup(void **state)
   dev.image_storage.id = 42;
   pipe->image = dev.image_storage;
   pipe->type = DT_DEV_PIXELPIPE_PREVIEW;
+  pipe->halide = dt_halide_backend(NULL);
   params = (dt_iop_exposure_params_t){ .exposure = 1.f };
   module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &params,
                               .output_format = output_format, .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
   piece = (dt_dev_pixelpipe_iop_t){ .module = &module, .pipe = pipe, .enabled = TRUE,
-                                    .colors = 4, .hash = 42 };
+                                    .colors = 4, .hash = 42, .process_halide = process_halide };
   init_pipe(&module, pipe, &piece);
   pipe->nodes = g_list_append(NULL, &piece);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
@@ -75,7 +76,8 @@ static void _retry(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  const dt_iop_buffer_dsc_t input = { .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
+  const dt_iop_buffer_dsc_t input = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB,
+                                      .processed_maximum = { 1.f, 2.f, 4.f, 1.f } };
   piece.dsc_in = piece.plan.format = input;
   output_format(&module, pipe, &piece, &piece.plan.format);
   const float in[4] DT_ALIGNED_ARRAY = { -.5f, .25f, 1.5f, 1.f };
@@ -85,7 +87,7 @@ static void _retry(void **state)
   params.exposure = 3.f;
   for(int attempt = 0; attempt < 2; attempt++)
   {
-    process(&module, &piece, in, out, &roi, &roi);
+    dt_iop_process_halide_cpu(&module, &piece, in, out, &roi, &roi);
     assert_memory_equal(out, expected, sizeof(expected));
     assert_memory_equal(piece.plan.format.processed_maximum, maximum, sizeof(maximum));
   }
@@ -190,24 +192,25 @@ static void _device_identity(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  pipe->devid = DT_DEVICE_CPU;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t semantic = dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE);
   const dt_hash_t cpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
-  pipe->devid = 0;
+  pipe->halide = dt_halide_backend(DT_TEST_GPU);
+  assert_non_null(pipe->halide);
+  assert_true(dt_halide_on_device(pipe->halide));
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t gpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
   assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
   assert_int_not_equal(cpu, gpu);
 
-  // releasing the device must leave the completed preview's key unchanged
-  pipe->devid = DT_DEVICE_CPU;
+  // the next render's preference must leave the completed preview's key unchanged
+  const dt_halide_backend_t *const selected = darktable.compute_backend;
+  darktable.compute_backend = dt_halide_backend(NULL);
   assert_int_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+  pipe->halide = darktable.compute_backend;
+  darktable.compute_backend = selected;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
-  pipe->devid = 1;
-  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_int_not_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
 }
 
 static void _publication(void **state)
@@ -284,8 +287,8 @@ static void _idle_budget(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   const dt_sys_resources_t saved = darktable.dtresources;
-  int memory[4] = { 4096 };
-  darktable.dtresources = (dt_sys_resources_t){ .refresource = memory, .level = -1 };
+  const dt_resource_limits_t memory = { .available = 4096 };
+  darktable.dtresources = (dt_sys_resources_t){ .refresource = &memory, .level = -1 };
   for(int entries = DT_PIPECACHE_MIN; entries <= DT_PIPECACHE_MIN + 1; entries++)
   {
     dt_dev_pixelpipe_cache_cleanup(pipe);

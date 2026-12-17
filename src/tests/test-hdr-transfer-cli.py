@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import shutil
 import struct
 import subprocess
@@ -89,7 +88,7 @@ def hdr_decode(signal: np.ndarray, transfer: str, primaries: str) -> np.ndarray:
 
 def export(cli: Path, source: Path, output: Path, profile: str,
            force_lcms: bool, xmp: Path | None = None,
-           opencl: bool = False) -> None:
+           backend: str = "CPU") -> None:
     case = output.stem
     command = [str(cli), str(source)]
     if xmp is not None:
@@ -99,29 +98,24 @@ def export(cli: Path, source: Path, output: Path, profile: str,
                "--configdir", str(output.parent / (case + "-config")),
                "--cachedir", str(output.parent / (case + "-cache")),
                "--library", ":memory:", "--threads", "4",
+               "--conf", f"compute_backend={backend}",
                "--conf", "plugins/darkroom/workflow=none",
                "--conf", "plugins/imageio/format/png/bpp=16",
                "--conf", "plugins/lighttable/export/force_lcms2=" + str(force_lcms).lower()]
-    if not opencl:
-        command.append("--disable-opencl")
-    else:
-        command += ["-d", "opencl", "-d", "pipe", "--conf", "opencl=TRUE",
-                    "--conf", "opencl_device_priority=+*/+*/+*/+*/+*"]
+    if backend != "CPU":
+        command += ["-d", "perf"]
     # Never reuse a previous image as evidence for a failed current invocation.
     output.unlink(missing_ok=True)
     with output.with_suffix(".log").open("w") as log:
         subprocess.run(command, stdout=log, stderr=log, check=True, timeout=120)
     if not output.is_file():
         raise AssertionError(f"CLI produced no output for {case}")
-    if opencl:
+    if backend != "CPU":
         log_text = output.with_suffix(".log").read_text()
-        if not re.search(r"\bprocess\s+CL\d+\b[^\n]*\bcolorin\b", log_text):
-            raise AssertionError(f"{case}: colorin did not run on an OpenCL device")
-        if re.search(r"\bprocess\s+CPU\b[^\n]*\bcolorin\b", log_text):
-            raise AssertionError(f"{case}: colorin fell back to CPU")
-        events = re.findall(r"(\d+) out of (\d+) events were successful and (\d+) events lost", log_text)
-        if not events or any(success != total or int(lost) != 0 for success, total, lost in events):
-            raise AssertionError(f"{case}: OpenCL events failed or were lost")
+        if "retrying on CPU" in log_text:
+            raise AssertionError(f"{case}: {backend} failed, export retried on CPU")
+        if f"[export] processed `colorin' on {backend.lower()}" not in log_text:
+            raise AssertionError(f"{case}: colorin did not run on {backend}")
 
 
 def clipping_png(source: Path, output: Path, magick: str) -> None:
@@ -169,11 +163,11 @@ def main() -> int:
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true", help="AVIF Rec2020 only")
-    parser.add_argument("--clipping-opencl", action="store_true",
-                        help="also check the four gamut-clipping cases with OpenCL")
+    parser.add_argument("--clipping-gpu", choices=("Vulkan", "Metal", "D3D12"),
+                        help="also check the four gamut-clipping cases on the specified GPU backend")
     args = parser.parse_args()
-    if args.smoke and args.clipping_opencl:
-        parser.error("--clipping-opencl requires the full PNG fixtures, without --smoke")
+    if args.smoke and args.clipping_gpu:
+        parser.error("--clipping-gpu requires the full PNG fixtures, without --smoke")
     magick = shutil.which("magick")
     if magick is None:
         parser.error("ImageMagick is required for unmodified 16-bit PNG sample decoding")
@@ -234,17 +228,17 @@ def main() -> int:
                 if not np.any(np.max(linear, axis=-1) < CLIPPING_LOW_LEVEL_MAX):
                     raise AssertionError(f"{name}: fixture does not exercise the low end")
                 expected = srgb_encode(np.clip(linear, 0.0, 1.0))
-                backends = (False, True) if args.clipping_opencl else (False,)
-                for opencl in backends:
-                    case = name + ("-opencl" if opencl else "")
+                backends = ("CPU", args.clipping_gpu) if args.clipping_gpu else ("CPU",)
+                for backend in backends:
+                    case = name if backend == "CPU" else f"{name}-{backend.lower()}"
                     path = output / (case + ".png")
-                    export(cli, input_path, path, "SRGB", False, sidecar, opencl)
+                    export(cli, input_path, path, "SRGB", False, sidecar, backend)
                     error = float(np.max(np.abs(read_png(path, magick) - expected)))
                     cases.append({"case": case, "max_error": error})
                     if error > IMPORT_TOLERANCE:
                         raise AssertionError(f"{case}: max error {error}, limit {IMPORT_TOLERANCE}")
     report = {"status": "passed", "cases": cases,
-              "gpu_runtime": "four clipping cases verified on OpenCL with no lost events" if args.clipping_opencl
+              "gpu_runtime": f"four clipping cases verified on {args.clipping_gpu}" if args.clipping_gpu
                              else "not tested by this CPU regression harness"}
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report))

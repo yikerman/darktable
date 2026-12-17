@@ -82,9 +82,6 @@ add_iop(equalizer "equalizer.c")
 add_iop(rgbcurve "rgbcurve.c")
 add_iop(colorbalance "colorbalance.c" DEFAULT_VISIBLE)
 add_iop(colorin "colorin.c" DEFAULT_VISIBLE)
-# The matrix and Lab conversion must round like the OpenCL kernels: the
-# Release -ffast-math contracts them to fma and turns the division in the
-# Lab function into a reciprocal multiply.
 target_compile_options(colorin PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(colorout "colorout.c")
 add_iop(colorchecker "colorchecker.c")
@@ -120,18 +117,13 @@ add_iop(graduatednd "graduatednd.c")
 add_iop(relight "relight.c")
 add_iop(zonesystem "zonesystem.c")
 
-# Many demosaicers decide by comparing nearly equal floats.
-# Reassociation and fma contraction flip some of those decisions so the CPU
-# code would differ from its OpenCL twin by up to 1e-2 on single photosites.
-add_iop(demosaic "demosaic.c" "demosaicing/amaze.cc" DEFAULT_VISIBLE)
+add_iop(demosaic "demosaic.c" DEFAULT_VISIBLE)
 target_compile_options(demosaic PRIVATE -fno-fast-math -ffp-contract=off)
 
 add_iop(rotatepixels "rotatepixels.c")
 add_iop(scalepixels "scalepixels.c")
 add_iop(atrous "atrous.c")
 add_iop(cacorrect "cacorrect.c")
-# We must avoid phositie flipping both in release build for the CPU
-# and for OpenCL code
 target_compile_options(cacorrect PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(hotpixels "hotpixels.c")
 add_iop(lowlight "lowlight.c")
@@ -167,8 +159,6 @@ add_iop(toneequal "toneequal.c" DEFAULT_VISIBLE)
 add_iop(filmicrgb "filmicrgb.c")
 add_iop(negadoctor "negadoctor.c")
 add_iop(channelmixerrgb "channelmixerrgb.c" "../chart/common.c")
-# The OpenCL kernels follow the CPU loop operation by operation, which the
-# Release -ffast-math would reassociate and contract to fma.
 target_compile_options(channelmixerrgb PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(censorize "censorize.c")
 add_iop(colorbalancergb "colorbalancergb.c")

@@ -20,8 +20,8 @@
 
 #include "common/darktable.h"
 #include "common/dtdata.h"
-#include "common/opencl.h"
 #include "develop/pixelpipe.h"
+#include "halide/runtime.h"
 #include "dtgtk/button.h"
 #include "dtgtk/gradientslider.h"
 #include "gui/gtk.h"
@@ -439,11 +439,7 @@ typedef struct dt_masks_functions_t
                   int *height,
                   int *posx,
                   int *posy);
-  /* extent is NULL, or a group folding only what a circle, ellipse, path,
-     brush or gradient draws (_group_get_mask_roi_flexi). That shape then
-     neither clears nor relies on a cleared buffer: it writes every pixel of
-     a rectangle, zeros included, nothing outside it, and sets *extent to the
-     rectangle before returning 1. Other forms are never passed one */
+  // a shape given an extent writes every pixel of that rectangle, including zeros
   int (*get_mask_roi)(const dt_iop_module_t *const fmodule,
                       const dt_dev_pixelpipe_iop_t *const piece,
                       struct dt_masks_form_t *const form,
@@ -995,16 +991,11 @@ int dt_masks_group_render(dt_iop_module_t *module,
                           float **buffer,
                           int *roi,
                           const float scale);
-/** render a module's mask group. FALSE when nothing rendered, and then
-    *pixels_missing, if given, is TRUE when that is for a pixel form whose
-    stored mask could not be read rather than for a group with nothing to
-    contribute */
-int dt_masks_group_render_roi(dt_iop_module_t *module,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              dt_masks_form_t *form,
-                              const dt_iop_roi_t *roi,
-                              float *buffer,
-                              gboolean *pixels_missing);
+/** caller owns the returned coverage. NULL means no active member.
+    pixels_missing distinguishes unreadable stored data from an empty group */
+dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                              dt_masks_form_t *form, const dt_iop_roi_t *roi,
+                                              gboolean *pixels_missing);
 
 // returns current masks version
 int dt_masks_version(void);
@@ -1470,20 +1461,10 @@ void dt_masks_calculate_source_pos_value(const dt_masks_form_gui_t *gui,
                                          const int adding);
 
 /** detail mask support */
-float *dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format,
-                                 float *src,
-                                 const int width,
-                                 const int height,
-                                 const gboolean rawmode);
-float *dt_masks_calc_detail_mask(struct dt_dev_pixelpipe_iop_t *piece,
-                                 const float threshold,
-                                 const gboolean detail);
-void dt_masks_calc_detail_blend(float *const src,
-                                float *out,
-                                const size_t msize,
-                                const float threshold,
-                                const gboolean detail);
-
+int dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format, const dt_halide_call_t *call,
+                               gboolean rawmode);
+float *dt_masks_calc_detail_mask(float *gradient, const struct dt_iop_roi_t *roi,
+                                 float threshold, gboolean detail);
 
 /** return the list of possible mouse actions */
 GSList *dt_masks_mouse_actions(const dt_masks_form_t *form);

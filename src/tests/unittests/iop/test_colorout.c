@@ -28,9 +28,9 @@
 #include "win/main_wrapper.h"
 #endif
 
+static const dt_halide_backend_t *backend;
 static dt_develop_t dev;
 static dt_iop_module_t module = { .op = "colorout", .dev = &dev };
-static int device = DT_DEVICE_CPU;
 
 #define COUNT 12
 static const dt_iop_roi_t roi = { .width = 4, .height = 3, .scale = 1.0f };
@@ -62,7 +62,7 @@ static void _render_colors(const dt_colorspaces_color_profile_type_t type, const
                            const dt_aligned_pixel_t *const colors, dt_aligned_pixel_t *const out)
 {
   dt_iop_colorout_params_t p = { .type = type, .intent = intent, .peak = peak };
-  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .devid = device, .icc = DT_COLOR_TARGET_NONE,
+  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .icc = DT_COLOR_TARGET_NONE,
                               .proof = DT_PROOF_NONE, .gamut_warning = warning };
   dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .colors = 4, .enabled = TRUE };
   init_pipe(&module, &pipe, &piece);
@@ -84,22 +84,25 @@ static void _render_colors(const dt_colorspaces_color_profile_type_t type, const
   // a cache line holds what an earlier run left
   for(int k = 0; k < COUNT; k++)
     for(int c = 0; c < 4; c++) out[k][c] = -3.f;
-#ifdef HAVE_OPENCL
-  if(device != DT_DEVICE_CPU)
+  if(dt_conf_get_bool("plugins/lighttable/export/force_lcms2"))
   {
-    assert_true(piece.process_cl_ready);
-    cl_mem src = dt_opencl_copy_host_to_image(device, lab, roi.width, roi.height, 4 * sizeof(float));
-    cl_mem dst = dt_opencl_alloc_device(device, roi.width, roi.height, 4 * sizeof(float));
-    assert_non_null(src);
-    assert_non_null(dst);
-    assert_int_equal(process_cl(&module, &piece, src, dst, &roi, &roi), CL_SUCCESS);
-    assert_int_equal(dt_opencl_copy_image_to_host(device, out, dst, roi.width, roi.height, 4 * sizeof(float)), CL_SUCCESS);
-    dt_opencl_release_mem_object(src);
-    dt_opencl_release_mem_object(dst);
+    assert_null(piece.process_halide);
+    process(&module, &piece, lab, out, &roi, &roi);
+    assert_false(piece.process_failed);
   }
   else
-#endif
-    process(&module, &piece, lab, out, &roi, &roi);
+  {
+    assert_non_null(piece.process_halide);
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind(&src, &roi, lab);
+    dt_halide_bind(&dst, &roi, out);
+    src.buffer.flags = halide_buffer_flag_host_dirty;
+    const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+    assert_int_equal(piece.process_halide(&piece, &call), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    halide_device_free(NULL, &src.buffer);
+    halide_device_free(NULL, &dst.buffer);
+  }
   cleanup_pipe(&module, &pipe, &piece);
 }
 
@@ -230,7 +233,6 @@ static void _intents(void **state)
 // littlecms writes no fourth channel
 static void _forced_lcms(void **state)
 {
-  if(device != DT_DEVICE_CPU) skip();
   dt_conf_set_bool("plugins/lighttable/export/force_lcms2", TRUE);
   dt_aligned_pixel_t linear[COUNT];
   _render(DT_COLORSPACE_LIN_REC2020, 203.f, limits, linear);
@@ -242,7 +244,7 @@ static void _forced_lcms(void **state)
 static void _sink_without_encoding(void **state)
 {
   const dt_iop_colorout_params_t p = { .type = DT_COLORSPACE_SRGB, .peak = 203.f };
-  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .devid = device, .icc = DT_COLOR_TARGET_NONE,
+  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .icc = DT_COLOR_TARGET_NONE,
                               .proof = DT_PROOF_NONE, .gamut_warning = none,
                               .output.image.type = DT_COLORSPACE_NONE };
   dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .colors = 4, .enabled = TRUE };
@@ -294,41 +296,39 @@ static void _remove_directory(const char *path)
 
 int main(int argc, char *argv[])
 {
-  const gboolean opencl = argc > 1 && !strcmp(argv[1], "--opencl");
+  const char *const name = argc > 1 ? argv[1] : "cpu";
+  g_autofree char *target = g_strdup_printf("compute_backend=%s", name);
   char *tmpdir = g_dir_make_tmp("darktable-colorout-XXXXXX", NULL);
   if(!tmpdir) return 1;
   char *args[] = { "test_colorout", "--library", ":memory:", "--configdir", tmpdir, "--cachedir", tmpdir,
                    "--datadir", COLOROUT_TEST_DATADIR, "--moduledir", COLOROUT_TEST_MODULEDIR,
-                   "--conf", opencl ? "opencl=TRUE" : "opencl=FALSE", "--conf", "clplatform_other=TRUE",
-                   "-t", "2", NULL };
+                   "--conf", target, "-t", "2", NULL };
   int result = dt_init(G_N_ELEMENTS(args) - 1, args, FALSE, FALSE, NULL);
+  if(result == 0)
+  {
+    backend = dt_halide_backend(name);
+    if(!backend)
+      result = 1;
+    else if(dt_halide_on_device(backend))
+    {
+      dt_halide_buffer_t *const probe = dt_halide_alloc(backend, &roi);
+      if(!probe) result = 77;
+      dt_halide_free(probe);
+    }
+    if(result) dt_cleanup();
+  }
   if(result == 0)
   {
     dt_iop_module_so_t so = { 0 };
     module.so = &so;
-#ifdef HAVE_OPENCL
-    if(opencl)
-    {
-      device = dt_opencl_lock_device(DT_DEV_PIXELPIPE_FULL);
-      if(device != DT_DEVICE_CPU) init_global(&so);
-      module.global_data = so.data;
-    }
-#endif
     const struct CMUnitTest tests[] = {
       cmocka_unit_test(_warning), cmocka_unit_test(_marks_only), cmocka_unit_test(_lower_threshold),
       cmocka_unit_test(_upper_threshold), cmocka_unit_test(_intents),
       cmocka_unit_test(_forced_lcms), cmocka_unit_test(_sink_without_encoding), cmocka_unit_test(_migration)
     };
-    result = opencl && device == DT_DEVICE_CPU ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
+    result = cmocka_run_group_tests(tests, NULL, NULL);
     for(GList *l = dev.allprofile_info; l; l = l->next) dt_ioppr_free_profile_info(l->data);
     g_list_free(dev.allprofile_info);
-#ifdef HAVE_OPENCL
-    if(device != DT_DEVICE_CPU)
-    {
-      cleanup_global(&so);
-      dt_opencl_unlock_device(device);
-    }
-#endif
     dt_cleanup();
   }
   _remove_directory(tmpdir);

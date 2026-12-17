@@ -20,7 +20,6 @@
 #include "common/colorspaces_inline_conversions.h"
 #include "common/darktable.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop_math.h"
@@ -30,6 +29,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <math.h>
@@ -71,22 +71,12 @@ typedef struct dt_iop_profilegamma_gui_data_t
 typedef struct dt_iop_profilegamma_data_t
 {
   dt_iop_profilegamma_mode_t mode;
-  float linear;
-  float gamma;
   float table[0x10000];      // precomputed look-up table
   float unbounded_coeffs[3]; // approximation for extrapolation of curve
   float dynamic_range;
   float grey_point;
   float shadows_range;
-  float security_factor;
 } dt_iop_profilegamma_data_t;
-
-typedef struct dt_iop_profilegamma_global_data_t
-{
-  int kernel_profilegamma;
-  int kernel_profilegamma_log;
-} dt_iop_profilegamma_global_data_t;
-
 
 const char *name()
 {
@@ -207,116 +197,19 @@ int legacy_params(dt_iop_module_t *self,
 }
 
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_profilegamma_data_t *d = piece->data;
-  dt_iop_profilegamma_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  cl_mem dev_table = NULL;
-  cl_mem dev_coeffs = NULL;
-
+  const dt_iop_profilegamma_data_t *const d = piece->data;
   if(d->mode == PROFILEGAMMA_LOG)
-  {
-    const float dynamic_range = d->dynamic_range;
-    const float shadows_range = d->shadows_range;
-    const float grey = d->grey_point / 100.0f;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_profilegamma_log, width, height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(width), CLARG(height), CLARG(dynamic_range), CLARG(shadows_range), CLARG(grey));
-  }
-  else if(d->mode == PROFILEGAMMA_GAMMA)
-  {
-    dev_table = dt_opencl_copy_host_to_image(devid, d->table, 256, 256, sizeof(float));
-    if(dev_table == NULL) goto error;
+    return call->backend->profile_log(call->input, d->grey_point, d->shadows_range, d->dynamic_range,
+                                      piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK, call->output);
 
-    dev_coeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->unbounded_coeffs);
-    if(dev_coeffs == NULL) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_profilegamma, width, height,
-      CLARG(dev_in), CLARG(dev_out), CLARG(width),
-      CLARG(height), CLARG(dev_table), CLARG(dev_coeffs));
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_table);
-  dt_opencl_release_mem_object(dev_coeffs);
+  dt_halide_buffer_t *const lut = dt_halide_table(d->table, 65536);
+  const float *const coeff = d->unbounded_coeffs;
+  const int err = call->backend->profile_gamma(call->input, &lut->buffer, coeff[0], coeff[1],
+                                               coeff[2], call->output);
+  dt_halide_free(lut);
   return err;
-}
-#endif
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_profilegamma_data_t *data = piece->data;
-
-  const int ch = piece->colors;
-
-  switch(data->mode)
-  {
-    case PROFILEGAMMA_LOG:
-    {
-      const float grey = data->grey_point / 100.0f;
-
-      /** The log2(x) -> -INF when x -> 0
-      * thus very low values (noise) will get even lower, resulting in noise negative amplification,
-      * which leads to pepper noise in shadows. To avoid that, we need to clip values that are noise for sure.
-      * Using 16 bits RAW data, the black value (known by rawspeed for every manufacturer) could be used as a threshold.
-      * However, at this point of the pixelpipe, the RAW levels have already been corrected and everything can happen with black levels
-      * in the exposure module. So we define the threshold as the first non-null 16 bit integer
-      */
-      const float noise = powf(2.0f, -16.0f);
-
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)ch * roi_out->width * roi_out->height; k++)
-      {
-        float tmp = ((const float *)ivoid)[k] / grey;
-        if(tmp < noise) tmp = noise;
-        tmp = (fastlog2(tmp) - data->shadows_range) / (data->dynamic_range);
-
-        if(tmp < noise)
-        {
-          ((float *)ovoid)[k] = noise;
-        }
-        else
-        {
-          ((float *)ovoid)[k] = tmp;
-        }
-      }
-      break;
-    }
-
-    case PROFILEGAMMA_GAMMA:
-    {
-      DT_OMP_FOR()
-      for(int k = 0; k < roi_out->height; k++)
-      {
-        const float *in = ((float *)ivoid) + (size_t)ch * k * roi_out->width;
-        float *out = ((float *)ovoid) + (size_t)ch * k * roi_out->width;
-
-        for(int j = 0; j < roi_out->width; j++, in += ch, out += ch)
-        {
-          for(int i = 0; i < 3; i++)
-          {
-            // use base curve for values < 1, else use extrapolation.
-            if(in[i] < 1.0f)
-              out[i] = data->table[CLAMP((int)(in[i] * 0x10000ul), 0, 0xffff)];
-            else
-              out[i] = dt_iop_eval_exp(data->unbounded_coeffs, in[i]);
-          }
-        }
-      }
-      break;
-    }
-  }
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
 }
 
 static void apply_auto_grey(dt_iop_module_t *self)
@@ -472,14 +365,20 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_profilegamma_params_t *p = (dt_iop_profilegamma_params_t *)p1;
-  dt_iop_profilegamma_data_t *d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  const dt_iop_profilegamma_params_t *const p = (const dt_iop_profilegamma_params_t *)p1;
+  dt_iop_profilegamma_data_t *const d = piece->data;
+  d->mode = p->mode;
+  if(d->mode == PROFILEGAMMA_LOG)
+  {
+    d->dynamic_range = p->dynamic_range;
+    d->grey_point = p->grey_point / 100.f;
+    d->shadows_range = p->shadows_range;
+    return;
+  }
 
   const float linear = p->linear;
   const float gamma = p->gamma;
-
-  d->linear = p->linear;
-  d->gamma = p->gamma;
 
   float a, b, c, g;
   if(gamma == 1.0)
@@ -529,17 +428,6 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
           d->table[CLAMP((int)(x[2] * 0x10000ul), 0, 0xffff)],
           d->table[CLAMP((int)(x[3] * 0x10000ul), 0, 0xffff)] };
   dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs);
-
-  d->dynamic_range = p->dynamic_range;
-  d->grey_point = p->grey_point;
-  d->shadows_range = p->shadows_range;
-  d->security_factor = p->security_factor;
-  d->mode = p->mode;
-
-  //piece->process_cl_ready = 1;
-
-  // no OpenCL for log yet.
-  //if(d->mode == PROFILEGAMMA_LOG) piece->process_cl_ready = 0;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -566,26 +454,6 @@ void gui_update(dt_iop_module_t *self)
 
   gui_changed(self, g->mode, 0);
 }
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_profilegamma_global_data_t *gd = malloc(sizeof(dt_iop_profilegamma_global_data_t));
-
-  self->data = gd;
-  gd->kernel_profilegamma = dt_opencl_create_kernel(program, "profilegamma");
-  gd->kernel_profilegamma_log = dt_opencl_create_kernel(program, "profilegamma_log");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_profilegamma_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_profilegamma);
-  dt_opencl_free_kernel(gd->kernel_profilegamma_log);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void gui_init(dt_iop_module_t *self)
 {

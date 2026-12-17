@@ -24,18 +24,17 @@
 #include "common/colorspaces.h"
 #include "common/debug.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "dtgtk/gradientslider.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(1, dt_iop_graduatednd_params_t)
@@ -49,13 +48,6 @@ typedef struct dt_iop_graduatednd_params_t
   float hue;         // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "hue"
   float saturation;  // $MIN: 0.0 $MAX: 1.0 $DEFAULT: 0.0 $DESCRIPTION: "saturation"
 } dt_iop_graduatednd_params_t;
-
-typedef struct dt_iop_graduatednd_global_data_t
-{
-  int kernel_graduatedndp;
-  int kernel_graduatedndm;
-} dt_iop_graduatednd_global_data_t;
-
 
 void init_presets(dt_iop_module_so_t *self)
 {
@@ -123,12 +115,9 @@ typedef struct dt_iop_graduatednd_gui_data_t
 
 typedef struct dt_iop_graduatednd_data_t
 {
-  float density;     // The density of filter 0-8 EV
-  float hardness; // Default 0% = soft and 100% = hard
-  float rotation;    // 2*PI -180 - +180
-  float offset;      // Default 50%, centered, can be offsetted...
-  dt_aligned_pixel_t color;    // RGB color of gradient
-  dt_aligned_pixel_t color1;   // inverted color (1 - c)
+  float density, hardness;
+  float sine, cosine, offset;
+  dt_aligned_pixel_t color;
 } dt_iop_graduatednd_data_t;
 
 
@@ -749,216 +738,18 @@ int scrolled(
   return 0;
 }
 
-static inline float _compute_density(const float dens, const float length)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  return exp2f(dens * CLIP(0.5f + length));
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return;	// input buffer has been copied to output unchanged and the trouble flag set
-
-  const dt_iop_graduatednd_data_t *const data = (const dt_iop_graduatednd_data_t *const)piece->data;
-  const int ix = roi_in->x;
-  const int iy = roi_in->y;
-  const float iw = piece->buf_in.width * roi_out->scale;
-  const float ih = piece->buf_in.height * roi_out->scale;
-  const float hw = iw / 2.0f;
-  const float hh = ih / 2.0f;
-  const float hw_inv = 1.0f / hw;
-  const float hh_inv = 1.0f / hh;
-  const float v = deg2radf(-data->rotation);
-  const float sinv = sinf(v);
-  const float cosv = cosf(v);
-  const float cosv_hh_inv = cosv * hh_inv;
-  const float filter_radie = dt_fast_hypotf(hh, hw) / hh;
-  const float offset = data->offset / 100.0f * 2.0f;
-
-  const float filter_hardness = (1.0f / filter_radie)
-                                / (1.0f - (0.5f + (data->hardness / 100.0f) * 0.9f / 2.0f)) * 0.5f;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const float length_base = sinv * (-1.0f + ix * hw_inv) + cosv - 1.0f + offset;
-  const float length_inc = sinv * hw_inv * filter_hardness;
-  const float density = data->density;
-  // preload data into aligned storage; the compiler will optimize
-  // these into registers when it vectorizes
-  const dt_aligned_pixel_t color = { data->color[0], data->color[1], data->color[2], data->color[3] };
-  const dt_aligned_pixel_t color1 = { data->color1[0], data->color1[1], data->color1[2], data->color1[3] };
-
-  if(density > 0)
-  {
-    DT_OMP_FOR()
-    for(int y = 0; y < height; y++)
-    {
-      const size_t k = (size_t)4 * width * y;
-      const float *const restrict in = (float *)ivoid + k;
-      float *const restrict out = (float *)ovoid + k;
-
-      const float row_length = (length_base - (iy + y) * cosv_hh_inv) * filter_hardness;
-
-      // process pixels four at a time so that the compiler can
-      // vectorize the density computation
-      for(int x = 0; x+3 < width; x += 4)
-      {
-        dt_aligned_pixel_t curr_density;
-        for_four_channels(i)
-        {
-          const float length = row_length + (float)(x + i) * length_inc;
-          curr_density[i] = _compute_density(density, length);
-        }
-        for(int i = 0; i < 4; i++)
-        {
-          dt_aligned_pixel_t res;	// the compiler will optimize this into a register
-          for_each_channel(l, aligned(in : 16))
-          {
-            res[l] = in[4*(x+i)+l] / (color[l] + color1[l] * curr_density[i]);
-          }
-          // use streaming writes to eliminate the memory reads from loading cache lines
-          copy_pixel_nontemporal(out + 4*(x+i), res);
-        }
-      }
-      // handle the left-over pixels
-      for(int x = width & ~3; x < width; x++)
-      {
-        const float length = row_length + (float)x * length_inc;
-        const float curr_density = _compute_density(density, length);
-        dt_aligned_pixel_t res;	// the compiler will optimize this into a register
-        for_each_channel(l, aligned(in : 16))
-        {
-          res[l] = in[4*x+l] / (color[l] + color1[l] * curr_density);
-        }
-        // use streaming writes to eliminate the memory reads from loading cache lines
-        copy_pixel_nontemporal(out + 4*x, res);
-      }
-    }
-    // ensure that the nontemporal writes have finished before continuing
-    dt_omploop_sfence();
-  }
-  else
-  {
-    DT_OMP_FOR()
-    for(int y = 0; y < height; y++)
-    {
-      const size_t k = (size_t)4 * width * y;
-      const float *const restrict in = (float *)ivoid + k;
-      float *const restrict out = (float *)ovoid + k;
-      const float row_length = (length_base - (iy + y) * cosv_hh_inv) * filter_hardness;
-
-      // process pixels four at a time so that the compiler can
-      // vectorize the density computation
-      for(int x = 0; x+3 < width; x += 4)
-      {
-        dt_aligned_pixel_t curr_density;
-        for_four_channels(i)
-        {
-          const float length = row_length + (float)(x + i) * length_inc;
-          curr_density[i] = _compute_density(-density, -length);
-        }
-        for(int i = 0; i < 4; i++)
-        {
-          dt_aligned_pixel_t res;	// the compiler will optimize this into a register
-          for_each_channel(l, aligned(in : 16))
-          {
-            res[l] = in[4*(x+i)+l] * (color[l] + color1[l] * curr_density[i]);
-          }
-          // use streaming writes to eliminate the memory reads from loading cache lines
-          copy_pixel_nontemporal(out + 4*(x+i), res);
-        }
-      }
-      // handle the left-over pixels
-      for(int x = width & ~3; x < width; x++)
-      {
-        const float length = row_length + (float)x * length_inc;
-        const float curr_density = _compute_density(-density, -length);
-        dt_aligned_pixel_t res;	// the compiler will optimize this into a register
-        for_each_channel(l, aligned(in : 16))
-        {
-          res[l] = in[4*x+l] * (color[l] + color1[l] * curr_density);
-        }
-        // use streaming writes to eliminate the memory reads from loading cache lines
-        copy_pixel_nontemporal(out + 4*x, res);
-      }
-    }
-    // ensure that the nontemporal writes have finished before continuing
-    dt_omploop_sfence();
-  }
-
-  if(piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-    dt_iop_alpha_copy(ivoid, ovoid, roi_out->width, roi_out->height);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_graduatednd_data_t *data = piece->data;
-  const dt_iop_graduatednd_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const int ix = roi_in->x;
-  const int iy = roi_in->y;
-  const float iw = piece->buf_in.width * roi_out->scale;
-  const float ih = piece->buf_in.height * roi_out->scale;
-  const float hw = iw / 2.0f;
-  const float hh = ih / 2.0f;
-  const float hw_inv = 1.0f / hw;
-  const float hh_inv = 1.0f / hh;
-  const float v = deg2radf(-data->rotation);
-  const float sinv = sinf(v);
-  const float cosv = cosf(v);
-  const float filter_radie = dt_fast_hypotf(hh, hw) / hh;
-  const float offset = data->offset / 100.0f * 2.0f;
-  const float density = data->density;
-
-  const float filter_hardness = (1.0f / filter_radie)
-                                / (1.0f - (0.5f + (data->hardness / 100.0f) * 0.9f / 2.0f)) * 0.5f;
-
-  const float length_base = (sinv * (-1.0f + ix * hw_inv) - cosv * (-1.0f + iy * hh_inv) - 1.0f + offset)
-                            * filter_hardness;
-  const float length_inc_y = -cosv * hh_inv * filter_hardness;
-  const float length_inc_x = sinv * hw_inv * filter_hardness;
-
-
-  const int kernel = density > 0 ? gd->kernel_graduatedndp : gd->kernel_graduatedndm;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(data->color), CLARG(density),
-    CLARG(length_base), CLARG(length_inc_x), CLARG(length_inc_y));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_graduatednd_global_data_t *gd = malloc(sizeof(dt_iop_graduatednd_global_data_t));
-  self->data = gd;
-  gd->kernel_graduatedndp = dt_opencl_create_kernel(program, "graduatedndp");
-  gd->kernel_graduatedndm = dt_opencl_create_kernel(program, "graduatedndm");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_graduatednd_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_graduatedndp);
-  dt_opencl_free_kernel(gd->kernel_graduatedndm);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_graduatednd_data_t *const d = piece->data;
+  const float width = piece->buf_in.width * piece->processed_roi_out.scale;
+  const float height = piece->buf_in.height * piece->processed_roi_out.scale;
+  // the gradient is anchored to the full image at the requested scale
+  const float slope = d->hardness * height / dt_fast_hypotf(width, height);
+  const float dx = 2.f * d->sine * slope / width;
+  const float dy = -2.f * d->cosine * slope / height;
+  const float alpha = piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK ? 1.f : d->color[3];
+  return call->backend->graduatednd(call->input, d->density, d->offset * slope, dx, dy,
+                                    d->color[0], d->color[1], d->color[2], alpha, call->output);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -984,18 +775,19 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_graduatednd_params_t *p = (dt_iop_graduatednd_params_t *)p1;
   dt_iop_graduatednd_data_t *d = piece->data;
 
+  piece->region = DT_DEV_REGION_POINTWISE;
   d->density = p->density;
-  d->hardness = p->hardness;
-  d->rotation = p->rotation;
-  d->offset = p->offset;
+  d->hardness = 1.f / (1.f - .009f * p->hardness);
+  const float angle = deg2radf(-p->rotation);
+  d->sine = sinf(angle);
+  d->cosine = cosf(angle);
+  d->offset = d->cosine - d->sine - 1.f + .02f * p->offset;
 
   hsl2rgb(d->color, p->hue, p->saturation, 0.5f);
   d->color[3] = 0.0f;
 
   if(d->density < 0)
     for(int l = 0; l < 4; l++) d->color[l] = 1.0f - d->color[l];
-
-  for(int l = 0; l < 4; l++) d->color1[l] = 1.0f - d->color[l];
 }
 
 void init_pipe(dt_iop_module_t *self,

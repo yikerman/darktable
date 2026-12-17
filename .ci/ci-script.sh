@@ -83,9 +83,8 @@ case "$TARGET" in
       -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
       -DVALIDATE_APPDATA_FILE=ON \
       -DBUILD_TESTING=ON \
-      -DTESTBUILD_OPENCL_PROGRAMS=ON \
       -DUSE_AI=ON \
-      $ECO "$SRC_DIR" || (cat "$BUILD_DIR"/CMakeFiles/CMakeOutput.log; cat "$BUILD_DIR"/CMakeFiles/CMakeError.log)
+      $ECO "$SRC_DIR"
     target_build
     ;;
   "skiptest")
@@ -93,7 +92,7 @@ case "$TARGET" in
       -G"$GENERATOR" \
       -DCMAKE_BUILD_TYPE="$CMAKE_BUILD_TYPE" \
       -DUSE_AI=ON \
-      $ECO "$SRC_DIR" || (cat "$BUILD_DIR"/CMakeFiles/CMakeOutput.log; cat "$BUILD_DIR"/CMakeFiles/CMakeError.log)
+      $ECO "$SRC_DIR"
     target_notest
     ;;
   *)

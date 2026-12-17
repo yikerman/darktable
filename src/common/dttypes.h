@@ -209,6 +209,7 @@ static inline void dt_colormatrix_mul(dt_colormatrix_t dst, const dt_colormatrix
       dst[k][i] = sum[i];
     }
   }
+  for_four_channels(i) dst[3][i] = 0.0f;
 }
 
 static inline void dt_colormatrix_transpose(dt_colormatrix_t dst,

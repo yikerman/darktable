@@ -21,7 +21,7 @@
 // the replay harness of the harvest checks that render: it builds a
 // dt_develop_t, a module, a pixelpipe and a piece around a harvested edit,
 // over the probe image, and renders the mask through
-// dt_develop_blend_process(). Checks differ in what they do to the mask
+// dt_develop_blend_halide(). Checks differ in what they do to the mask
 // between renders, not in how they render it. For the harvest tools in
 // src/develop/masks/ only, never the pipeline
 
@@ -49,22 +49,13 @@ typedef struct
   gboolean dev_mutex_ready;
   dt_iop_roi_t roi;
   float *probe;
-  // the module's output: the probe with a synthetic effect applied
-  // (_make_module_output). The blend mixes it with `probe` by the mask, so
-  // the image responds to the mask, and the blendif output channels have
-  // something of their own to select on
   float *modout;
-  float *out;
 
   // the upstream module a raster edit reads its mask from, present only for
   // raster edits (see _attach_raster_source)
   dt_iop_module_t source_module;
   dt_dev_pixelpipe_iop_t source_piece;
   gboolean source_loaded;
-
-  // the OpenCL device to replay the GPU blend on, or -1 without one (the CPU
-  // comparison stands on its own)
-  int devid;
 
   // darktable.develop before the replay took it over, restored on cleanup
   // (see dt_masks_verify_replay_init)
@@ -94,9 +85,8 @@ const char *dt_masks_verify_replay_init(replay_t *r,
                                         const int width,
                                         const int height);
 
-/** render the mask of the current blend params and forms into a copy the
-    caller owns; NULL if the blend published nothing. `image`, which may be
-    NULL, receives the rendered RGBA image the same way */
+/** render the current mask on the CPU. The caller owns the mask and the
+    optional RAW or RGBA image. A failed blend returns NULL */
 float *dt_masks_verify_render_mask(replay_t *r, float **image);
 
 /** free everything the replay allocated */

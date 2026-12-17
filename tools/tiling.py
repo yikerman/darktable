@@ -18,14 +18,15 @@
 
 # Read an IOP file and guess how many buffers it needs from reading allocs
 # This can be used to predict the RAM footprint of an IOP and setup tiling properly
-# Example use :
-#  `python tiling.py filmicrgb.c OpenCL` for OpenCL buffers
-#  `python tiling.py filmicrgb.c C` for C buffers
+#  `python tiling.py filmicrgb.c Halide` lists Halide buffer allocations
 
 import os
 import re
 import sys
 directory = "../src/iop/"
+
+if len(sys.argv) != 3 or sys.argv[2] not in ("C", "Halide"):
+  sys.exit("usage: python tiling.py FILE C|Halide")
 
 path = os.path.join(directory, sys.argv[1])
 
@@ -33,28 +34,17 @@ if(not os.path.isfile(path)):
   print("%s is not a file" % path)
   exit(1)
 
-lang = ""
-if(len(sys.argv) > 2):
-  lang = sys.argv[2]
-
 f = open(path, "r")
 content = f.read()
 print(path)
 
-excluded_keywords = [ "float", "size_t", "int", "uint", "uint8_t", "uint16_t", "cl_mem", "sizeof" ]
+excluded_keywords = [ "float", "size_t", "int", "uint", "uint8_t", "uint16_t", "sizeof" ]
 
 def parse_allocs(regex, content):
   matches = re.finditer(regex, content, re.MULTILINE)
 
-  for matchNum, match in enumerate(matches):
-    # Get the name of the pointer to the allocation
-    variable_name = match.group(1)
-
-    # Get the type of alloc function
-    alloc_type = match.group(2)
-
-    # Get the arguments of the function
-    args = match.group(3)
+  for match in matches:
+    args = match.group(1)
     print("\t", match.group(0))
 
     # Extract all arguments
@@ -82,24 +72,7 @@ def parse_allocs(regex, content):
           else:
             print("\t\t\t no assignation found")
 
-if(lang == "C"):
-  print("C buffers allocated:")
-  alloc_regex = r"([a-zA-Z0-9_\-\>\.\[\]]+) = (dt_|c|m)alloc.*\((.+)\)"
-  parse_allocs(alloc_regex, content)
-
-elif(lang == "OpenCL"):
-  print("\nOpenCL buffers allocated:")
-  alloc_regex = r"([a-zA-Z0-9_\-\>\.\[\]]+) = dt_opencl(.*)alloc[a-zA-Z_-]*\((.+)\)"
-  parse_allocs(alloc_regex, content)
-
-else:
-  print("Option 2 `%s` not recognized" % lang)
-  print("valid options are `C` or `OpenCL`")
-  print("Example:")
-  print("\t`python tiling.py filmicrgb.c OpenCL` for OpenCL buffers")
-  print("\t`python tiling.py filmicrgb.c C` for C buffers")
-
-  f.close()
-  exit(1)
-
+prefix = "dt_halide_" if sys.argv[2] == "Halide" else "(?:dt_|c|m)"
+alloc_regex = rf"[a-zA-Z_][\w.>\-]*(?:\[[^\]\n]+\])* = {prefix}alloc\w*\((.+)\)"
+parse_allocs(alloc_regex, content)
 f.close()

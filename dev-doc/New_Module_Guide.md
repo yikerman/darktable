@@ -54,7 +54,7 @@ If darktable crashes on startup with `[dt_init] ERROR: iop order looks bad, abor
 ### Required Functions
 -   `name()`: unique internal name.
 -   `default_colorspace()`: usually `IOP_CS_RGB` or `IOP_CS_LAB`.
--   `process()`: The core logic.
+-   [`process_halide()`](IOP_Module_API.md#halide-processing) for an AOT kernel or `process()` for a host operation.
 
 See [IOP_Module_API.md — Required Functions](IOP_Module_API.md#required-functions) for details.
 

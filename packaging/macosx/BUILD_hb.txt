@@ -5,6 +5,10 @@ How to make disk image with darktable application bundle from source (using Home
 1). Install required homebrew packages:
      $ 1_install_hb_dependencies.sh
 
+    Run the following commands in packaging/macosx to build the Halide compiler.
+     $ export Halide_ROOT="$PWD/../../build-halide"
+     $ cmake -P ../../.ci/build-halide.cmake "$Halide_ROOT"
+
 2). Optional step for GraphicsMagick:
      darktable can be build with either ImageMagick or GraphicsMagick. If you want to use GraphicsMagick you need to rebuild the homebrew package so it 
      can be packed into the macOS bundle. Open the terminal and perform the following steps:

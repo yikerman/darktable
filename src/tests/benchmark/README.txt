@@ -51,8 +51,7 @@ The following commandline options are available:
 		the number of hardware threads)
 
    -C / --cpuonly
-		disable OpenCL GPU acceleration and run using the CPU
-		only
+		run on the CPU instead of the default GPU backend
 
    -T PATH / --tempdir PATH
    		store temporary files in a scratch directory under

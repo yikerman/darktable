@@ -17,23 +17,17 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/colorspaces.h"
 #include "common/darktable.h"
-#include "common/math.h"
 #include "control/control.h"
-#include "common/dttypes.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "dtgtk/resetlabel.h"
+#include "develop/tiling.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
-#include <inttypes.h>
 #include <stdlib.h>
-#include <string.h>
-
-#define ROUND_POSISTIVE(f) ((unsigned int)((f)+0.5))
 
 DT_MODULE(1)
 
@@ -47,13 +41,6 @@ typedef struct dt_iop_rlce_gui_data_t
 {
   GtkWidget *scale1, *scale2; // radie pixels, slope
 } dt_iop_rlce_gui_data_t;
-
-typedef struct dt_iop_rlce_data_t
-{
-  double radius;
-  double slope;
-} dt_iop_rlce_data_t;
-
 
 const char *name()
 {
@@ -82,170 +69,23 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static int _radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)
 {
-  dt_iop_rlce_data_t *data = piece->data;
-  const int ch = piece->colors;
+  const dt_iop_rlce_params_t *p = piece->data;
+  return p->radius * scale / piece->iscale;
+}
 
-  // PASS1: Get a luminance map of image...
-  float *luminance = malloc(sizeof(float) * ((size_t)roi_out->width * roi_out->height));
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
+{
+  *roi_in = dt_iop_window_input(piece, roi_out, _radius(piece, roi_out->scale));
+}
 
-  DT_OMP_FOR()
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *in = (float *)ivoid + (size_t)j * roi_out->width * ch;
-    float *lm = luminance + (size_t)j * roi_out->width;
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      const float pmax = CLIP(max3f(in)); // Max value in RGB set
-      const float pmin = CLIP(min3f(in)); // Min value in RGB set
-      *lm = (pmax + pmin) / 2.f;    // Pixel luminosity
-      in += ch;
-      lm++;
-    }
-  }
-
-
-  // Params
-  const int rad = data->radius * roi_in->scale / piece->iscale;
-
-#define BINS (256)
-
-  const float slope = data->slope;
-
-  size_t destbuf_size;
-  float *const restrict dest_buf = dt_alloc_perthread_float(roi_out->width, &destbuf_size);
-
-// CLAHE
-  DT_OMP_FOR()
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    const int yMin = fmax(0, j - rad);
-    const int yMax = fmin(roi_in->height, j + rad + 1);
-    const int h = yMax - yMin;
-
-    const int xMin0 = fmax(0, 0 - rad);
-    const int xMax0 = fmin(roi_in->width - 1, rad);
-
-    int hist[BINS + 1];
-    int clippedhist[BINS + 1];
-
-    float *dest = dt_get_perthread(dest_buf, destbuf_size);
-
-    /* initially fill histogram */
-    memset(hist, 0, sizeof(int) * (BINS + 1));
-    for(int yi = yMin; yi < yMax; ++yi)
-      for(int xi = xMin0; xi < xMax0; ++xi)
-        ++hist[ROUND_POSISTIVE(luminance[(size_t)yi * roi_in->width + xi] * (float)BINS)];
-
-    // Destination row
-    memset(dest, 0, sizeof(float) * roi_out->width);
-    float *ld = dest;
-
-    for(int i = 0; i < roi_out->width; i++)
-    {
-
-      int v = ROUND_POSISTIVE(luminance[(size_t)j * roi_in->width + i] * (float)BINS);
-
-      const int xMin = fmax(0, i - rad);
-      const int xMax = i + rad + 1;
-      const int w = fmin(roi_in->width, xMax) - xMin;
-      const int n = h * w;
-
-      const int limit = (int)(slope * n / BINS + 0.5f);
-
-      /* remove left behind values from histogram */
-      if(xMin > 0)
-      {
-        const int xMin1 = xMin - 1;
-        for(int yi = yMin; yi < yMax; ++yi)
-          --hist[ROUND_POSISTIVE
-                 (luminance[(size_t)yi * roi_in->width + xMin1] * (float)BINS)];
-      }
-
-      /* add newly included values to histogram */
-      if(xMax <= roi_in->width)
-      {
-        const int xMax1 = xMax - 1;
-        for(int yi = yMin; yi < yMax; ++yi)
-          ++hist[ROUND_POSISTIVE
-                 (luminance[(size_t)yi * roi_in->width + xMax1] * (float)BINS)];
-      }
-
-      /* clip histogram and redistribute clipped entries */
-      memcpy(clippedhist, hist, sizeof(int) * (BINS + 1));
-      int ce = 0, ceb = 0;
-      do
-      {
-        ceb = ce;
-        ce = 0;
-        for(int b = 0; b <= BINS; b++)
-        {
-          const int d = clippedhist[b] - limit;
-          if(d > 0)
-          {
-            ce += d;
-            clippedhist[b] = limit;
-          }
-        }
-
-        const int d = (ce / (float)(BINS + 1));
-        const int m = ce % (BINS + 1);
-        for(int b = 0; b <= BINS; b++) clippedhist[b] += d;
-
-        if(m != 0)
-        {
-          const int s = BINS / (float)m;
-          for(int b = 0; b <= BINS; b += s) ++clippedhist[b];
-        }
-      } while(ce != ceb);
-
-      /* build cdf of clipped histogram */
-      unsigned int hMin = BINS;
-      for(int b = 0; b < hMin; b++)
-        if(clippedhist[b] != 0) hMin = b;
-
-      int cdf = 0;
-      for(int b = hMin; b <= v; b++)
-        cdf += clippedhist[b];
-
-      int cdfMax = cdf;
-      for(int b = v + 1; b <= BINS; b++)
-        cdfMax += clippedhist[b];
-
-      const int cdfMin = clippedhist[hMin];
-
-      *ld = (cdf - cdfMin) / (float)(cdfMax - cdfMin);
-
-      ld++;
-    }
-
-    // Apply row
-    float *in = ((float *)ivoid) + (size_t)j * roi_out->width * ch;
-    float *out = ((float *)ovoid) + (size_t)j * roi_out->width * ch;
-    for(int r = 0; r < roi_out->width; r++)
-    {
-      float H, S, L;
-      rgb2hsl(in, &H, &S, &L);
-      // hsl2rgb(out,H,S,( L / dest[r] ) * (L-lsmin) + lsmin );
-      hsl2rgb(out, H, S, dest[r]);
-      out += ch;
-      in += ch;
-      ld++;
-    }
-  }
-
-  dt_free_align(dest_buf);
-
-  // Cleanup
-  free(luminance);
-
-#undef BINS
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_rlce_params_t *p = piece->data;
+  return call->backend->clahe(call->input, _radius(piece, piece->processed_roi_out.scale),
+                              p->slope, call->output);
 }
 
 static void radius_callback(GtkWidget *slider,
@@ -266,33 +106,12 @@ static void slope_callback(GtkWidget *slider,
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-
-
-void commit_params(dt_iop_module_t *self,
-                   dt_iop_params_t *p1,
-                   dt_dev_pixelpipe_t *pipe,
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_rlce_params_t *p = (dt_iop_rlce_params_t *)p1;
-  dt_iop_rlce_data_t *d = piece->data;
-
-  d->radius = p->radius;
-  d->slope = p->slope;
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_rlce_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  const dt_iop_rlce_params_t *p = (const dt_iop_rlce_params_t *)params;
+  *(dt_iop_rlce_params_t *)piece->data = *p;
+  piece->region = DT_DEV_REGION_WINDOW;
 }
 
 void gui_update(dt_iop_module_t *self)

@@ -30,7 +30,6 @@
 #include "common/interpolation.h"
 #include "common/iop_group.h"
 #include "common/module.h"
-#include "common/opencl.h"
 #include "common/presets.h"
 #include "common/usermanual_url.h"
 #include "control/control.h"
@@ -50,6 +49,7 @@
 #include "gui/guides.h"
 #include "gui/presets.h"
 #include "gui/splash.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_rawspeed.h"
 #include "libs/modulegroups.h"
 
@@ -195,6 +195,32 @@ static void default_cleanup(dt_iop_module_t *module)
   module->default_params = NULL;
 }
 
+static void _process_halide_host(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *input,
+                                 dt_halide_buffer_t *output)
+{
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &input->buffer, &output->buffer };
+  piece->process_failed = piece->process_halide(piece, &call) != 0;
+}
+
+void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                               const void *input, void *output,
+                               const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_image(&src, in, (void *)input, &piece->dsc_in);
+  dt_halide_bind_channels(&dst, out, output, piece->plan.format.channels);
+  _process_halide_host(piece, &src, &dst);
+}
+
+void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,
+                                const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, in, (void *)input, 1);
+  dt_halide_bind_channels(&dst, out, output, 1);
+  _process_halide_host(piece, &src, &dst);
+}
+
 static void default_process(dt_iop_module_t *self,
                             dt_dev_pixelpipe_iop_t *piece,
                             const void *const i,
@@ -202,10 +228,9 @@ static void default_process(dt_iop_module_t *self,
                             const dt_iop_roi_t *const roi_in,
                             const dt_iop_roi_t *const roi_out)
 {
-  // point operations need just one sample. A window may also be a single
-  // sample even though its input spans the full analysis image
-  const int min_input = piece->region == DT_DEV_REGION_POINTWISE ? 1 : 2;
-  const int min_output = piece->region == DT_DEV_REGION_EXACT ? 2 : 1;
+  // generated kernels accept a single sample at either end of a mapped window
+  const int min_input = piece->process_halide || piece->region == DT_DEV_REGION_POINTWISE ? 1 : 2;
+  const int min_output = piece->process_halide || piece->region != DT_DEV_REGION_EXACT ? 1 : 2;
   if(roi_in->width < min_input
      || roi_in->height < min_input
      || roi_out->width < min_output
@@ -215,10 +240,7 @@ static void default_process(dt_iop_module_t *self,
     return;
   }
 
-  if(self->process_plain)
-    self->process_plain(self, piece, i, o, roi_in, roi_out);
-  else
-    dt_unreachable_codepath_with_desc(self->op);
+  self->process_plain(self, piece, i, o, roi_in, roi_out);
 }
 
 static dt_introspection_field_t *default_get_introspection_linear(void)
@@ -347,7 +369,9 @@ int dt_iop_load_module_so(void *m, const char *libname, const char *module_name)
   if(!module->modify_roi_out)
     module->modify_roi_out = _iop_modify_roi_out;
 
-  module->process_plain = module->process;
+  if(!module->process_halide && !module->process)
+    goto api_h_error;
+  module->process_plain = module->process ? module->process : dt_iop_process_halide_cpu;
   module->process = default_process;
 
   module->data = NULL;
@@ -471,6 +495,7 @@ void dt_iop_init_pipe(dt_iop_module_t *module,
                       dt_dev_pixelpipe_t *pipe,
                       dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->process_halide = module->process_halide;
   module->init_pipe(module, pipe, piece);
   piece->blendop_data = calloc(1, sizeof(dt_develop_blend_params_t));
 }
@@ -2090,7 +2115,7 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
     if(g_hash_table_insert(module->raster_mask_names, GINT_TO_POINTER(key), modulename))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-        "raster mask advertised", NULL, module, DT_DEVICE_NONE, NULL, NULL);
+        "raster mask advertised", NULL, module, NULL, NULL);
     }
   }
   else
@@ -2098,7 +2123,7 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
     if(g_hash_table_remove(module->raster_mask_names, GINT_TO_POINTER(key)))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-        "NO raster mask support", NULL, module, DT_DEVICE_NONE, NULL, NULL);
+        "NO raster mask support", NULL, module, NULL, NULL);
     }
   }
 }
@@ -2329,11 +2354,6 @@ void dt_iop_commit_params(dt_iop_module_t *module,
   // data's lock: the renderer reads only this copy
   dt_masks_refine_bypass_commit(module, piece);
 
-#ifdef HAVE_OPENCL
-  // assume process_cl is ready, commit_params can overwrite this.
-  if(module->process_cl)
-    piece->process_cl_ready = TRUE;
-#endif
 
   // register if module allows tiling, commit_params can overwrite this.
   if(module->flags() & IOP_FLAGS_ALLOW_TILING)
@@ -2693,9 +2713,6 @@ void dt_iop_request_focus(dt_iop_module_t *module)
     /* and finally collection restore hinter messages */
     dt_collection_hint_message(darktable.collection);
 
-    if(darktable.cldiff_stats)  // handle visualizing of module having focus
-      dt_dev_reprocess_center(dev, out_focus_module->iop_order);
-
     // we also remove the focus css class
     GtkWidget *iop_w = gtk_widget_get_parent(dt_iop_gui_get_pluginui(out_focus_module));
     dt_gui_remove_class(iop_w, "dt_module_focus");
@@ -2722,9 +2739,6 @@ void dt_iop_request_focus(dt_iop_module_t *module)
 
     /* redraw the expander */
     gtk_widget_queue_draw(module->expander);
-
-    if(darktable.cldiff_stats)  // handle visualizing of module getting focus
-      dt_dev_reprocess_center(dev, module->iop_order);
 
     // we also add the focus css class
     GtkWidget *iop_w =
@@ -4069,17 +4083,17 @@ gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const
                                 || g_slist_find(piece->plan.raster_ids, GINT_TO_POINTER(id)));
 }
 
-void dt_iop_piece_set_raster(dt_dev_pixelpipe_iop_t *piece,
+void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece,
                              float *mask,
                              const dt_iop_roi_t *const roi_in,
                              const dt_iop_roi_t *const roi_out)
 {
   g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID), mask);
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask",
-                piece->pipe, piece->module, piece->pipe->devid, roi_in, roi_out);
+                piece->pipe, piece->module, roi_in, roi_out);
 }
 
-void dt_iop_piece_clear_raster(dt_dev_pixelpipe_iop_t *piece, float *mask)
+void dt_iop_piece_clear_raster(const dt_dev_pixelpipe_iop_t *piece, float *mask)
 {
   g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
   dt_free_align(mask);
@@ -4426,7 +4440,7 @@ gboolean dt_iop_have_required_input_format(const int req_ch,
     else
     {
       dt_print_pipe(DT_DEBUG_ALWAYS,
-        "unsupported data format", NULL, NULL, DT_DEVICE_NONE, roi_in, roi_out, "no module given");
+        "unsupported data format", NULL, NULL, roi_in, roi_out, "no module given");
     }
     return FALSE;
   }

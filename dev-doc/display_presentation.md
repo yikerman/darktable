@@ -355,8 +355,8 @@ The warning marks colors as too bright, too dark or too saturated. It tests
 the picture against the range of the export, before the values are clipped,
 and `exported` against the range of the device.
 
-- colorout tests an RGB matrix profile on linear light, in C and in OpenCL
-  (`dt_color_range_fit()`), and passes the result in the alpha channel. The
+- colorout tests an RGB matrix profile on linear light, in Halide
+  (`Encoding::fit()`), and passes the result in the alpha channel. The
   marks have to go through the cache and the geometry of later modules with
   the colors. No module needs to know them: `_carries_marks()` in
   `pixelpipe_hb.c` puts them back after each one, on the CPU. With an older

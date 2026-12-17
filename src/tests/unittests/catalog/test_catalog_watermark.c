@@ -41,6 +41,7 @@ static void _render(float *out)
 {
   const float in[8 * 8 * 4] DT_ALIGNED_ARRAY = { 0 };
   module.process(&module, &piece, in, out, &roi, &roi);
+  assert_false(piece.process_failed);
 }
 
 static int _setup(void **state)
@@ -51,9 +52,13 @@ static int _setup(void **state)
   assert_non_null(so);
   assert_false(dt_iop_load_module_by_so(&module, so, &dev));
   pipe_data.image.id = id;
+  pipe_data.image.buf_dsc = (dt_iop_buffer_dsc_t){
+    .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
+  };
   pipe_data.nodes = g_list_append(NULL, &piece);
   piece = (dt_dev_pixelpipe_iop_t){ .module = &module, .pipe = &pipe_data, .colors = 4,
-                                    .enabled = TRUE, .buf_in = roi };
+                                    .enabled = TRUE, .buf_in = roi, .buf_out = roi,
+                                    .process_halide = module.process_halide };
   module.init_pipe(&module, &pipe_data, &piece);
   dir = g_build_filename(darktable.configdir, "watermarks", NULL);
   assert_int_equal(g_mkdir_with_parents(dir, 0700), 0);
@@ -113,6 +118,7 @@ static void _png(void **state)
 {
   char *filename = module.get_p(module.default_params, "filename");
   g_strlcpy(filename, "test.png", DT_MAX_FILENAME_LEN);
+  *(float *)module.get_p(module.default_params, "opacity") = 50.f;
   module.commit_params(&module, module.default_params, &pipe_data, &piece);
 
   char *file = g_build_filename(dir, filename, NULL);
@@ -120,6 +126,10 @@ static void _png(void **state)
   cairo_t *cr = cairo_create(surface);
   cairo_set_source_rgb(cr, 0, 1, 0);
   cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_set_source_rgba(cr, 1, 0, 0, 2. / 3.);
+  cairo_rectangle(cr, 6, 3, 1, 1);
+  cairo_fill(cr);
   cairo_destroy(cr);
   assert_int_equal(cairo_surface_write_to_png(surface, file), CAIRO_STATUS_SUCCESS);
   cairo_surface_destroy(surface);
@@ -130,11 +140,23 @@ static void _png(void **state)
   g_free(file);
   float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
   _render(out);
-  assert_float_equal(out[1], 1.f, 1e-6f);
+  assert_float_equal(out[1], .5f, 1e-6f);
+
+  // the red pixel covers two thirds of the window at half opacity
+  const dt_iop_roi_t window = { 6, 3, 1, 1, 1.f };
+  const dt_aligned_pixel_t in = { .25f, 2.f, -.75f, .375f };
+  module.process(&module, &piece, in, out, &window, &window);
+  assert_false(piece.process_failed);
+  assert_float_equal(out[0], .5f, 1e-6f);
+  assert_float_equal(out[1], 4.f / 3.f, 1e-6f);
+  assert_float_equal(out[2], -.5f, 1e-6f);
+  assert_float_equal(out[3], in[3], 0.f);
+
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_not_equal(piece.plan.output, key);
-  _render(out);
-  assert_float_equal(out[1], 0.f, 1e-6f);
+  module.process(&module, &piece, in, out, &window, &window);
+  assert_false(piece.process_failed);
+  assert_memory_equal(out, in, sizeof(in));
 }
 
 int main(int argc, char *argv[])

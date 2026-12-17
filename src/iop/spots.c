@@ -19,13 +19,13 @@
 #include "control/conf.h"
 #include "control/control.h"
 #include "common/gdk_event_utils.h"
-#include "common/imagebuf.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/masks.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -416,323 +416,140 @@ static void _edit_masks(GtkGestureSingle *gesture,
   dt_control_queue_redraw_center();
 }
 
-static gboolean masks_form_is_in_roi(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
-                                     dt_masks_form_t *form,
-                                     const dt_iop_roi_t *roi_in,
-                                     const dt_iop_roi_t *roi_out)
+typedef struct dt_spot_t
 {
-  // we get the area for the form
-  int fl, ft, fw, fh;
+  dt_masks_form_t *form;
+  GdkRectangle area;
+  int dx, dy, x0, y0, radius;
+  float opacity;
+} dt_spot_t;
 
-  if(!dt_masks_get_area(self, piece, form, &fw, &fh, &fl, &ft)) return FALSE;
-
-  // is the form outside of the roi?
-  fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
-  if(ft >= roi_out->y + roi_out->height
-     || ft + fh <= roi_out->y
-     || fl >= roi_out->x + roi_out->width
-     || fl + fw <= roi_out->x)
-    return FALSE;
-
-  return TRUE;
-}
-
-// needed if mask dest is in roi and mask src is not
-void modify_roi_in(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out,
-                   dt_iop_roi_t *roi_in)
+// clip in destination coordinates, preserving the mask origin for partial windows
+static int _spots(const dt_dev_pixelpipe_iop_t *piece, const float scale,
+                  const GdkRectangle *in, const GdkRectangle *out, dt_spot_t spots[64])
 {
-  *roi_in = *roi_out;
+  const dt_iop_spots_data_t *const d = piece->data;
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  const dt_masks_form_t *const group = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
+  if(!group || !(group->type & DT_MASKS_GROUP)) return 0;
 
-  int roir = roi_in->width + roi_in->x;
-  int roib = roi_in->height + roi_in->y;
-  int roix = roi_in->x;
-  int roiy = roi_in->y;
-
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
-  // We iterate through all spots or polygons
-  dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  if(grp && (grp->type & DT_MASKS_GROUP))
+  const float sx = piece->pipe->iwidth * scale, sy = piece->pipe->iheight * scale;
+  int count = 0, pos = 0;
+  for(const GList *it = group->points; it && pos < 64; it = it->next, pos++)
   {
-    for(const GList *forms = grp->points; forms; forms = g_list_next(forms))
+    const dt_masks_point_group_t *const point = it->data;
+    dt_masks_form_t *const form = dt_masks_get_from_id_ext(piece->pipe->forms, point->formid);
+    if(!form) continue;
+
+    const float *target;
+    if(form->type & DT_MASKS_PATH)
+      target = ((const dt_masks_point_path_t *)form->points->data)->corner;
+    else if(form->type & DT_MASKS_CIRCLE)
+      target = ((const dt_masks_point_circle_t *)form->points->data)->center;
+    else if(form->type & DT_MASKS_ELLIPSE)
+      target = ((const dt_masks_point_ellipse_t *)form->points->data)->center;
+    else
+      continue;
+
+    dt_boundingbox_t points DT_ALIGNED_ARRAY = {
+      target[0] * sx, target[1] * sy, form->source[0] * sx, form->source[1] * sy
+    };
+    if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
+                                   DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2)) continue;
+
+    dt_spot_t spot = { .form = form, .opacity = point->opacity };
+    GdkRectangle extent;
+    if(d->clone_algo[pos] == 1 && (form->type & DT_MASKS_CIRCLE))
     {
-      dt_masks_point_group_t *grpt = forms->data;
-      // we get the spot
-      dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, grpt->formid);
-      if(form)
-      {
-        // if the form is outside the roi, we just skip it
-        if(!masks_form_is_in_roi(self, piece, form, roi_in, roi_out))
-        {
-          continue;
-        }
-
-        // we get the area for the source
-        int fl, ft, fw, fh;
-
-        if(!dt_masks_get_source_area(self, piece, form, &fw, &fh, &fl, &ft))
-        {
-          continue;
-        }
-        fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
-
-        // we enlarge the roi if needed
-        roiy = fminf(ft, roiy);
-        roix = fminf(fl, roix);
-        roir = fmaxf(fl + fw, roir);
-        roib = fmaxf(ft + fh, roib);
-      }
+      // legacy circles truncate the two corners separately and ignore group opacity
+      const dt_masks_point_circle_t *const circle = form->points->data;
+      const int radius = circle->radius * MIN(sx, sy);
+      if(!radius) continue;
+      spot.radius = radius;
+      spot.x0 = points[0] - radius;
+      spot.y0 = points[1] - radius;
+      spot.dx = spot.x0 - (int)(points[2] - radius);
+      spot.dy = spot.y0 - (int)(points[3] - radius);
+      extent = (GdkRectangle){ spot.x0, spot.y0, 2 * radius, 2 * radius };
     }
-  }
-
-  // now we set the values
-  const float scwidth = piece->buf_in.width * roi_in->scale;
-  const float scheight = piece->buf_in.height * roi_in->scale;
-  roi_in->x = CLAMP(roix, 0, scwidth - 1);
-  roi_in->y = CLAMP(roiy, 0, scheight - 1);
-  // we want to stay in the range of available data
-  roi_in->width = CLAMP(roir - roi_in->x, 1, scwidth - roi_in->x);
-  roi_in->height = CLAMP(roib - roi_in->y, 1, scheight - roi_in->y);
-}
-
-static void masks_point_denormalize(dt_dev_pixelpipe_iop_t *piece,
-                                    const dt_iop_roi_t *roi,
-                                    const float *points,
-                                    size_t points_count,
-                                    float *new)
-{
-  const float scalex = piece->pipe->iwidth * roi->scale;
-  const float scaley = piece->pipe->iheight * roi->scale;
-
-  for(size_t i = 0; i < points_count * 2; i += 2)
-  {
-    new[i] = points[i] * scalex;
-    new[i + 1] = points[i + 1] * scaley;
-  }
-}
-
-static int masks_point_calc_delta(dt_iop_module_t *self,
-                                  dt_dev_pixelpipe_iop_t *piece,
-                                  const dt_iop_roi_t *roi,
-                                  const float *target,
-                                  const float *source,
-                                  int *dx,
-                                  int *dy)
-{
-  dt_boundingbox_t points;
-  masks_point_denormalize(piece, roi, target, 1, points);
-  masks_point_denormalize(piece, roi, source, 1, points + 2);
-
-  const int res =
-    dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
-                                  DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2);
-  if(!res) return res;
-
-  *dx = points[0] - points[2];
-  *dy = points[1] - points[3];
-
-  return res;
-}
-
-static int masks_get_delta(dt_iop_module_t *self,
-                           dt_dev_pixelpipe_iop_t *piece,
-                           const dt_iop_roi_t *roi,
-                           dt_masks_form_t *form,
-                           int *dx,
-                           int *dy)
-{
-  int res = 0;
-
-  if(form->type & DT_MASKS_PATH)
-  {
-    dt_masks_point_path_t *pt = form->points->data;
-
-    res = masks_point_calc_delta(self, piece, roi, pt->corner, form->source, dx, dy);
-  }
-  else if(form->type & DT_MASKS_CIRCLE)
-  {
-    dt_masks_point_circle_t *pt = form->points->data;
-
-    res = masks_point_calc_delta(self, piece, roi, pt->center, form->source, dx, dy);
-  }
-  else if(form->type & DT_MASKS_ELLIPSE)
-  {
-    dt_masks_point_ellipse_t *pt = form->points->data;
-
-    res = masks_point_calc_delta(self, piece, roi, pt->center, form->source, dx, dy);
-  }
-
-  return res;
-}
-
-static void _process(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const float *const in,
-                     float *const out,
-                     const dt_iop_roi_t *const roi_in,
-                     const dt_iop_roi_t *const roi_out,
-                     const int ch)
-{
-  dt_iop_spots_params_t *d = piece->data;
-  dt_develop_blend_params_t *bp = piece->blendop_data;
-
-// we don't modify most of the image:
-  dt_iop_copy_image_roi(out, in, ch, roi_in, roi_out);
-
-  // iterate through all forms
-  dt_masks_form_t *grp = dt_masks_get_from_id_ext(piece->pipe->forms, bp->mask_id);
-  int pos = 0;
-  if(grp && (grp->type & DT_MASKS_GROUP))
-  {
-    for(const GList *forms = grp->points;
-        (pos < 64) && forms;
-        pos++, forms = g_list_next(forms))
+    else
     {
-      dt_masks_point_group_t *grpt = forms->data;
-      // we get the spot
-      dt_masks_form_t *form = dt_masks_get_from_id_ext(piece->pipe->forms, grpt->formid);
-      if(!form)
-      {
-        continue;
-      }
-
-      // if the form is outside the roi, we just skip it
-      if(!masks_form_is_in_roi(self, piece, form, roi_in, roi_out))
-      {
-        continue;
-      }
-
-      if(d->clone_algo[pos] == 1 && (form->type & DT_MASKS_CIRCLE))
-      {
-        dt_masks_point_circle_t *circle = form->points->data;
-
-        dt_boundingbox_t points;
-        masks_point_denormalize(piece, roi_in, circle->center, 1, points);
-        masks_point_denormalize(piece, roi_in, form->source, 1, points + 2);
-
-        if(!dt_dev_pixelpipe_transform(piece->pipe, FALSE, piece->iop_order,
-                                          DT_DEV_TRANSFORM_DIR_BACK_INCL, points, 2))
-        {
-          continue;
-        }
-
-        // convert from world space:
-        float radius10[2] = { circle->radius, circle->radius };
-        float radf[2];
-        masks_point_denormalize(piece, roi_in, radius10, 1, radf);
-
-        const int rad = MIN(radf[0], radf[1]);
-        const int posx = points[0] - rad;
-        const int posy = points[1] - rad;
-        const int posx_source = points[2] - rad;
-        const int posy_source = points[3] - rad;
-        const int dx = posx - posx_source;
-        const int dy = posy - posy_source;
-        const int fw = 2 * rad, fh = 2 * rad;
-
-        float *filter = malloc(sizeof(float) * (2 * rad + 1));
-
-        if(rad > 0)
-        {
-          for(int k = -rad; k <= rad; k++)
-          {
-            const float kk = 1.0f - fabsf(k / (float)rad);
-            filter[rad + k] = kk * kk * (3.0f - 2.0f * kk);
-          }
-        }
-        else
-        {
-          filter[0] = 1.0f;
-        }
-
-        for(int yy = posy; yy < posy + fh; yy++)
-        {
-          // we test if we are inside roi_out
-          if(yy < roi_out->y || yy >= roi_out->y + roi_out->height) continue;
-          // we test if the source point is inside roi_in
-          if(yy - dy < roi_in->y || yy - dy >= roi_in->y + roi_in->height) continue;
-          for(int xx = posx; xx < posx + fw; xx++)
-          {
-            // we test if we are inside roi_out
-            if(xx < roi_out->x || xx >= roi_out->x + roi_out->width) continue;
-            // we test if the source point is inside roi_in
-            if(xx - dx < roi_in->x || xx - dx >= roi_in->x + roi_in->width) continue;
-
-            const float f = filter[xx - posx + 1] * filter[yy - posy + 1];
-            for(int c = 0; c < ch; c++)
-              out[ch * ((size_t)roi_out->width * (yy - roi_out->y) + xx - roi_out->x) + c]
-                  = out[ch * ((size_t)roi_out->width * (yy - roi_out->y) + xx - roi_out->x) + c] * (1.0f - f)
-                    + in[ch * ((size_t)roi_in->width * (yy - posy + posy_source - roi_in->y) + xx - posx
-                              + posx_source - roi_in->x) + c] * f;
-          }
-        }
-
-        free(filter);
-      }
-      else
-      {
-        // we get the mask
-        float *mask = NULL;
-        int posx, posy, width, height;
-        dt_masks_get_mask(self, piece, form, &mask, &width, &height, &posx, &posy);
-        const int fts = posy * roi_in->scale;
-        const int fhs = height * roi_in->scale;
-        const int fls = posx * roi_in->scale;
-        const int fws = width * roi_in->scale;
-        int dx = 0, dy = 0;
-
-        // now we search the delta with the source
-        if(!masks_get_delta(self, piece, roi_in, form, &dx, &dy))
-        {
-          dt_free_align(mask);
-          continue;
-        }
-
-        if(dx != 0 || dy != 0)
-        {
-          // now we do the pixel clone
-          for(int yy = fts + 1; yy < fts + fhs - 1; yy++)
-          {
-            // we test if we are inside roi_out
-            if(yy < roi_out->y || yy >= roi_out->y + roi_out->height) continue;
-            // we test if the source point is inside roi_in
-            if(yy - dy < roi_in->y || yy - dy >= roi_in->y + roi_in->height) continue;
-            for(int xx = fls + 1; xx < fls + fws - 1; xx++)
-            {
-              // we test if we are inside roi_out
-              if(xx < roi_out->x || xx >= roi_out->x + roi_out->width) continue;
-              // we test if the source point is inside roi_in
-              if(xx - dx < roi_in->x || xx - dx >= roi_in->x + roi_in->width) continue;
-
-              const float f = mask[((int)((yy - fts) / roi_in->scale)) * width
-                                  + (int)((xx - fls) / roi_in->scale)] * grpt->opacity;
-
-              for(int c = 0; c < ch; c++)
-                out[ch * ((size_t)roi_out->width * (yy - roi_out->y) + xx - roi_out->x) + c]
-                    = out[ch * ((size_t)roi_out->width * (yy - roi_out->y) + xx - roi_out->x) + c] * (1.0f - f)
-                      + in[ch * ((size_t)roi_in->width * (yy - dy - roi_in->y) + xx - dx - roi_in->x) + c] * f;
-            }
-          }
-        }
-        dt_free_align(mask);
-      }
+      spot.dx = points[0] - points[2];
+      spot.dy = points[1] - points[3];
+      if(!spot.dx && !spot.dy) continue;
+      int x, y, w, h;
+      if(!dt_masks_get_area(piece->module, piece, form, &w, &h, &x, &y)) continue;
+      spot.x0 = x * scale;
+      spot.y0 = y * scale;
+      // the outermost row and column on each side are excluded after scaling
+      extent = (GdkRectangle){ spot.x0 + 1, spot.y0 + 1, (int)(w * scale) - 2, (int)(h * scale) - 2 };
     }
+
+    const GdkRectangle available = { in->x + spot.dx, in->y + spot.dy, in->width, in->height };
+    if(gdk_rectangle_intersect(&extent, out, &spot.area)
+       && gdk_rectangle_intersect(&spot.area, &available, &spot.area))
+      spots[count++] = spot;
   }
+  return count;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *out, dt_iop_roi_t *in)
 {
-  const float *in = (float *)i;
-  float *out = (float *)o;
-  _process(self, piece, in, out, roi_in, roi_out, piece->colors);
+  // a donor can lie outside a downstream crop
+  const GdkRectangle image = { 0, 0, ceilf(piece->buf_in.width * out->scale),
+                                ceilf(piece->buf_in.height * out->scale) };
+  GdkRectangle required = { out->x, out->y, out->width, out->height };
+  dt_spot_t spots[64];
+  const int count = _spots(piece, out->scale, &image, &required, spots);
+  for(int i = 0; i < count; i++)
+  {
+    GdkRectangle donor = spots[i].area;
+    donor.x -= spots[i].dx;
+    donor.y -= spots[i].dy;
+    gdk_rectangle_union(&required, &donor, &required);
+  }
+  *in = (dt_iop_roi_t){ required.x, required.y, required.width, required.height, out->scale };
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  int err = call->backend->copy_window(call->input, 0, 0, call->output);
+  if(err) return err;
+
+  const halide_dimension_t *const src = call->input->dim, *const dst = call->output->dim;
+  const GdkRectangle in = { src[0].min, src[1].min, src[0].extent, src[1].extent };
+  const GdkRectangle out = { dst[0].min, dst[1].min, dst[0].extent, dst[1].extent };
+  const float scale = piece->processed_roi_out.scale;
+  dt_spot_t spots[64];
+  const int count = _spots(piece, scale, &in, &out, spots);
+  for(int i = 0; i < count; i++)
+  {
+    if(dt_dev_piece_shutdown(piece, TRUE)) return halide_error_code_generic_error;
+    const dt_spot_t *const s = spots + i;
+    const GdkRectangle a = s->area;
+    if(s->radius)
+      err = call->backend->spots_circle(call->input, a.x, a.y, a.width, a.height,
+                                         s->dx, s->dy, s->x0, s->y0, s->radius, call->output);
+    else
+    {
+      float *mask = NULL;
+      int x, y, w, h;
+      if(!dt_masks_get_mask(piece->module, piece, s->form, &mask, &w, &h, &x, &y))
+        return halide_error_code_generic_error;
+      const dt_iop_roi_t bounds = { 0, 0, w, h, 1.f };
+      dt_halide_buffer_t coverage;
+      dt_halide_bind_channels(&coverage, &bounds, mask, 1);
+      coverage.buffer.flags = halide_buffer_flag_host_dirty;
+      err = call->backend->spots_drawn(call->input, a.x, a.y, a.width, a.height,
+                                        s->dx, s->dy, s->x0, s->y0, &coverage.buffer,
+                                        scale, s->opacity, call->output);
+      halide_device_free(NULL, &coverage.buffer);
+      dt_free_align(mask);
+    }
+    if(err) return err;
+  }
+  return 0;
 }
 
 void distort_mask(dt_iop_module_t *self,
@@ -742,7 +559,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  _process(self, piece, in, out, roi_in, roi_out, 1);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 /** init, cleanup, commit to pipeline */
@@ -812,6 +629,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = malloc(sizeof(dt_iop_spots_data_t));
+  piece->region = DT_DEV_REGION_WINDOW;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,

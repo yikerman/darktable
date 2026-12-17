@@ -33,6 +33,7 @@
 #include "gui/accelerators.h"
 #include "gui/drag_and_drop.h"
 #include "gui/gtk.h"
+#include "halide/cairo_over.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -114,12 +115,6 @@ typedef struct dt_iop_overlay_data_t
   dt_iop_overlay_source_t source;
   dt_frame_t *frame;
 } dt_iop_overlay_data_t;
-
-typedef struct dt_iop_overlay_global_data_t
-{
-  int kernel_overlay_blend;        // float RGBA blend (HQ)
-  int kernel_overlay_blend_legacy; // 8-bit Cairo ARGB blend (legacy)
-} dt_iop_overlay_global_data_t;
 
 typedef struct dt_iop_overlay_gui_data_t
 {
@@ -206,7 +201,7 @@ static GList *_get_disabled_modules(const dt_dev_pixelpipe_iop_t *piece,
       g_strlcat(buf, " ", PATH_MAX);
     }
     dt_print_pipe(DT_DEBUG_PARAMS | DT_DEBUG_PIPE, "module_filter_out",
-          piece->pipe, piece->module, DT_DEVICE_NONE, NULL, NULL,
+          piece->pipe, piece->module, NULL, NULL,
           "%s", buf);
     g_free(buf);
   }
@@ -271,7 +266,7 @@ static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_
 
   g_private_set(&ancestors, &path);
   d->frame = dt_dev_image(imgid, width, height, TRUE, -1, -1,
-                          _get_disabled_modules(piece, imgid), piece->pipe->devid, TRUE, &sink, NULL);
+                          _get_disabled_modules(piece, imgid), TRUE, &sink, NULL);
   g_private_set(&ancestors, path.next);
 
   if(!d->frame) return;
@@ -534,351 +529,92 @@ static void _picture_shift(const dt_dev_pixelpipe_iop_t *piece,
   }
 }
 
-// the float path prefilters minification, then samples the rotated placement
-// with bicubic interpolation. the fourth channel carries coverage
-static float *_get_overlay_rgba_f(const dt_dev_pixelpipe_iop_t *piece,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const dt_iop_roi_t *const roi_out)
+static int _process_legacy(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                           const _overlay_geometry_t geo, const float angle, const float opacity)
 {
   const dt_iop_overlay_data_t *const d = piece->data;
-  if(!d->frame) return NULL;
-  const float angle = deg2radf(-d->params.rotate);
-  const size_t bw = d->source.width;
-  const size_t bh = d->source.height;
-
-  const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi_out, angle);
-  const float scale = geo.scale;
-  const float tx = geo.tx;
-  const float ty = geo.ty;
-  const float cX = geo.cX;
-  const float cY = geo.cY;
-
-  // ── Two-stage float resample ─────────────────────────────────────────────
-  // Stage 1: anti-aliased minification of the source down to roughly its
-  // displayed footprint, so the per-pixel sampling below runs near 1:1 and does
-  // not alias on heavy downscales (storage resolution → preview).
-  const float *src = dt_frame_pixels(d->frame);
-  size_t sw = bw;
-  size_t sh = bh;
-  float *mip = NULL;
-  if(scale < 1.0f)
-  {
-    const int mw = MAX(1, (int)roundf((float)bw * scale));
-    const int mh = MAX(1, (int)roundf((float)bh * scale));
-    mip = dt_alloc_align_float((size_t)4 * mw * mh);
-    if(mip)
-    {
-      const dt_iop_roi_t rin = { 0, 0, (int)bw, (int)bh, 1.0f };
-      const dt_iop_roi_t rout = { 0, 0, mw, mh, (float)mw / (float)bw };
-      const dt_interpolation_t *down = dt_interpolation_new(DT_INTERPOLATION_LANCZOS3);
-      dt_interpolation_resample(down, mip, &rout, src, &rin);
-      src = mip;
-      sw = mw;
-      sh = mh;
-    }
-  }
-
-  // the bicubic below reads 2 pixels either side, and its mirrored borders
-  // need a source at least that wide: a smaller one is not drawn
-  if(sw < 3 || sh < 3)
-  {
-    dt_free_align(mip);
-    return NULL;
-  }
-
-  const int ow = roi_out->width;
-  const int oh = roi_out->height;
-  float *canvas = dt_alloc_align_float((size_t)4 * ow * oh);
-  if(!canvas)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overlay] out of memory %d*%d", ow, oh);
-    dt_free_align(mip);
-    return NULL;
-  }
-
-  // Stage 2: inverse-map each output pixel back to source coordinates, applying
-  // the same translate / rotate / scale chain Cairo used, then sample.
-  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_BICUBIC);
-  const float ca = cosf(angle);
-  const float sa = sinf(angle);
-  const float t2x = tx * roi_out->scale;
-  const float t2y = ty * roi_out->scale;
-  const float msx = (float)sw / (float)bw; // mip scale (1.0 when no prefilter)
-  const float msy = (float)sh / (float)bh;
-  // dt_interpolation_compute_pixel4c expects the line stride in floats
-  // (elements), not bytes — it indexes a float* as `in + linestride * iy`.
-  const int src_stride = (int)(sw * 4);
-  const float fsw = (float)sw;
-  const float fsh = (float)sh;
-  // follow the picture where flip put it, see _picture_shift()
-  float shx, shy;
-  _picture_shift(piece, roi_out->scale, &shx, &shy);
-
-  DT_OMP_FOR(collapse(2))
-  for(int y = 0; y < oh; y++)
-    for(int x = 0; x < ow; x++)
-    {
-      // device → pre-scale frame (inverse translate/rotate)
-      const float dvx = (float)x + (float)roi_in->x - t2x - cX - shx;
-      const float dvy = (float)y + (float)roi_in->y - t2y - cY - shy;
-      const float rx = ca * dvx + sa * dvy; // inverse rotation (by -angle)
-      const float ry = -sa * dvx + ca * dvy;
-      // → full-res source coordinates → mip coordinates
-      const float u = (rx + cX) / scale;
-      const float v = (ry + cY) / scale;
-      const float mu = u * msx;
-      const float mv = v * msy;
-
-      float *const o = canvas + (size_t)4 * ((size_t)y * ow + x);
-
-      // antialiased rectangle coverage (~1px ramps at the source borders).
-      // source pixel k covers [k - 0.5, k + 0.5], so the source spans
-      // [-0.5, fsw - 0.5]: a pixel centered on the first or last source
-      // pixel is covered fully, not by half
-      const float covu = CLAMP(mu + 1.0f, 0.0f, 1.0f) - CLAMP(mu - (fsw - 1.0f), 0.0f, 1.0f);
-      const float covv = CLAMP(mv + 1.0f, 0.0f, 1.0f) - CLAMP(mv - (fsh - 1.0f), 0.0f, 1.0f);
-      const float cov = covu * covv;
-
-      if(cov <= 0.0f)
-      {
-        o[0] = o[1] = o[2] = o[3] = 0.0f;
-        continue;
-      }
-
-      float px[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_interpolation_compute_pixel4c(itor, src, px, mu, mv, (int)sw, (int)sh, src_stride);
-      o[0] = px[0];
-      o[1] = px[1];
-      o[2] = px[2];
-      o[3] = cov;
-    }
-
-  dt_free_align(mip);
-  return canvas;
-}
-
-static guint8 *_get_overlay_argb(const dt_dev_pixelpipe_iop_t *piece,
-                                 const dt_iop_roi_t *const roi_in,
-                                 const dt_iop_roi_t *const roi_out,
-                                 int *out_stride)
-{
-  const dt_iop_overlay_data_t *const d = piece->data;
-  if(!d->frame) return NULL;
-  const float angle = deg2radf(-d->params.rotate);
-  const int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, roi_out->width);
-  if(stride < 0)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo stride error");
-    return NULL;
-  }
-
-  guint8 *image = (guint8 *)g_try_malloc0_n(roi_out->height, stride);
-  if(!image)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overlay] out of memory %d*%d", roi_out->height, stride);
-    return NULL;
-  }
-
-  cairo_surface_t *surface = cairo_image_surface_create_for_data(
-    image, CAIRO_FORMAT_ARGB32, roi_out->width, roi_out->height, stride);
-
+  const halide_dimension_t *const out = call->output->dim;
+  cairo_surface_t *const surface =
+    cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out[0].extent, out[1].extent);
   if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS)
   {
-    dt_print(DT_DEBUG_ALWAYS,
-             "[overlay] cairo surface error: %s",
+    dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo surface error: %s",
              cairo_status_to_string(cairo_surface_status(surface)));
     cairo_surface_destroy(surface);
-    g_free(image);
-    return NULL;
+    return call->backend->copy_window(call->input, 0, 0, call->output);
   }
 
-  const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi_out, angle);
+  const float scale = piece->processed_roi_out.scale;
   cairo_surface_t *const packed = dt_frame_surface(d->frame, NULL);
   dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
   cairo_t *cr = cairo_create(surface);
-
-  cairo_translate(cr, -roi_in->x, -roi_in->y);
-  cairo_translate(cr, geo.tx * roi_out->scale, geo.ty * roi_out->scale);
-
+  cairo_translate(cr, -out[0].min, -out[1].min);
+  cairo_translate(cr, geo.tx * scale, geo.ty * scale);
   cairo_translate(cr, geo.cX, geo.cY);
   cairo_rotate(cr, angle);
   cairo_translate(cr, -geo.cX, -geo.cY);
-
   cairo_scale(cr, geo.scale, geo.scale);
   cairo_set_source_surface(cr, packed, 0.0, 0.0);
   cairo_paint(cr);
   cairo_destroy(cr);
   dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-  cairo_surface_flush(surface);
+
+  const int err = dt_halide_cairo_over(call, surface, opacity);
   cairo_surface_destroy(surface);
-
-  *out_stride = stride;
-  return image;
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_overlay_data_t *data = piece->data;
-  const int ch = piece->colors;
-  const float *const in  = (const float *)ivoid;
-  float *const       out = (float *)ovoid;
-  const float opacity = data->params.opacity / 100.0f;
-
-  if(data->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
-  {
-    // legacy 8-bit Cairo ARGB32 overlay (display-encoded sRGB, BGRA byte order)
-    int stride = 0;
-    guint8 *image = _get_overlay_argb(piece, roi_in, roi_out, &stride);
-
-    if(!image)
-    {
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-      return;
-    }
-
-    DT_OMP_FOR(collapse(2))
-    for(int y = 0; y < roi_out->height; y++)
-      for(int x = 0; x < roi_out->width; x++)
-      {
-        const int j = y * roi_out->width + x;
-        const float *i = in + ch * j;
-        float *o = out + ch * j;
-        // Cairo ARGB32 (little-endian): byte order is [B, G, R, A]
-        const guint8 *s = image + (size_t)y * stride + (size_t)x * 4;
-
-        const float alpha = (s[3] / 255.0f) * opacity;
-        o[0] = (1.0f - alpha) * i[0] + opacity * s[2] / 255.0f;
-        o[1] = (1.0f - alpha) * i[1] + opacity * s[1] / 255.0f;
-        o[2] = (1.0f - alpha) * i[2] + opacity * s[0] / 255.0f;
-        o[3] = i[3];
-      }
-
-    g_free(image);
-    return;
-  }
-
-  // HQ: straight-alpha float RGBA overlay (R,G,B linear working RGB, A=coverage)
-  float *const image = _get_overlay_rgba_f(piece, roi_in, roi_out);
-
-  if(!image)
-  {
-    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  DT_OMP_FOR(collapse(2))
-  for(int y = 0; y < roi_out->height; y++)
-    for(int x = 0; x < roi_out->width; x++)
-    {
-      const int    j = y * roi_out->width + x;
-      const float *i = in  + ch * j;
-      float       *o = out + ch * j;
-      const float *s = image + (size_t)4 * j;
-
-      const float alpha = s[3] * opacity;
-      o[0] = (1.0f - alpha) * i[0] + alpha * s[0];
-      o[1] = (1.0f - alpha) * i[1] + alpha * s[1];
-      o[2] = (1.0f - alpha) * i[2] + alpha * s[2];
-      o[3] = i[3];
-    }
-
-  dt_free_align(image);
-}
-
-#ifdef HAVE_OPENCL
-// GPU alpha-blend path. The overlay resample runs on CPU (_get_overlay_rgba_f),
-// but the pixel-blending of the full output image runs on the GPU.
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_overlay_data_t *data = piece->data;
-  const dt_iop_overlay_global_data_t *gd = self->global_data;
-  const int devid  = piece->pipe->devid;
-  const int width  = roi_out->width;
-  const int height = roi_out->height;
-  const float opacity = data->params.opacity / 100.0f;
-
-  if(data->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
-  {
-    // legacy 8-bit Cairo ARGB32 overlay, blended by the legacy kernel (stride)
-    int stride = 0;
-    guint8 *limage = _get_overlay_argb(piece, roi_in, roi_out, &stride);
-
-    if(!limage)
-      return dt_opencl_enqueue_copy_image(
-        devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, (size_t[2]){ width, height });
-
-    cl_int lerr = DT_OPENCL_SYSMEM_ALLOCATION;
-    const size_t lsize = (size_t)height * stride;
-    cl_mem dev_lov = dt_opencl_alloc_device_buffer(devid, lsize);
-    if(!dev_lov)
-      goto legacy_cleanup;
-
-    lerr = dt_opencl_write_buffer_to_device(devid, limage, dev_lov, 0, lsize, TRUE);
-    if(lerr != CL_SUCCESS)
-      goto legacy_cleanup;
-
-    lerr = dt_opencl_enqueue_kernel_2d_args(devid,
-                                            gd->kernel_overlay_blend_legacy,
-                                            width,
-                                            height,
-                                            CLARG(dev_in),
-                                            CLARG(dev_lov),
-                                            CLARG(dev_out),
-                                            CLARG(width),
-                                            CLARG(height),
-                                            CLARG(opacity),
-                                            CLARG(stride));
-
-  legacy_cleanup:
-    dt_opencl_release_mem_object(dev_lov);
-    g_free(limage);
-    return lerr;
-  }
-
-  // HQ: straight-alpha float RGBA overlay (R,G,B linear working RGB, A=coverage)
-  float *image = _get_overlay_rgba_f(piece, roi_in, roi_out);
-
-  if(!image)
-  {
-    // No overlay: copy input to output on GPU
-    return dt_opencl_enqueue_copy_image(
-      devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, (size_t[2]){ width, height });
-  }
-
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-
-  // Upload the float RGBA overlay (4 floats/pixel) to GPU as a plain buffer
-  const size_t overlay_size = (size_t)width * height * 4 * sizeof(float);
-  cl_mem dev_overlay = dt_opencl_alloc_device_buffer(devid, overlay_size);
-  if(!dev_overlay) goto cleanup;
-
-  err = dt_opencl_write_buffer_to_device(devid, image, dev_overlay, 0, overlay_size, TRUE);
-  if(err != CL_SUCCESS) goto cleanup;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid,
-                                         gd->kernel_overlay_blend,
-                                         width,
-                                         height,
-                                         CLARG(dev_in),
-                                         CLARG(dev_overlay),
-                                         CLARG(dev_out),
-                                         CLARG(width),
-                                         CLARG(height),
-                                         CLARG(opacity));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_overlay);
-  dt_free_align(image);
   return err;
 }
-#endif
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_overlay_data_t *const d = piece->data;
+  const float opacity = d->params.opacity / 100.f;
+  if(!d->frame || opacity == 0.f)
+    return call->backend->copy_window(call->input, 0, 0, call->output);
+
+  const dt_iop_roi_t *const roi = &piece->processed_roi_out;
+  const float angle = deg2radf(-d->params.rotate);
+  const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi, angle);
+  if(d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
+    return _process_legacy(piece, call, geo, angle, opacity);
+
+  const int w = d->source.width, h = d->source.height;
+  const float scale = fminf(geo.scale, 1.f);
+  const int mw = roundf(w * scale), mh = roundf(h * scale);
+  // the original compositor omits layers too small for its mirrored bicubic taps
+  if(mw < 3 || mh < 3)
+    return call->backend->copy_window(call->input, 0, 0, call->output);
+
+  const dt_iop_roi_t source = { 0, 0, w, h, 1.f };
+  dt_halide_buffer_t layer;
+  dt_halide_bind(&layer, &source, (void *)dt_frame_pixels(d->frame));
+  layer.buffer.flags = halide_buffer_flag_host_dirty;
+
+  int err = 0;
+  dt_halide_buffer_t *mip = NULL;
+  if(mw != w || mh != h)
+  {
+    // the Lanczos prefilter uses the rounded horizontal scale on both axes
+    const dt_iop_roi_t grid = { 0, 0, mw, mh, (float)mw / w };
+    mip = dt_halide_alloc(call->backend, &grid);
+    if(!mip) return halide_error_code_out_of_memory;
+    const dt_halide_call_t down = { call->backend, &layer.buffer, &mip->buffer };
+    err = dt_interpolation_resample_halide(dt_interpolation_new(DT_INTERPOLATION_LANCZOS3),
+                                           &down, &source, &grid);
+  }
+
+  if(!err)
+  {
+    float dx, dy;
+    _picture_shift(piece, roi->scale, &dx, &dy);
+    err = call->backend->overlay(call->input, mip ? &mip->buffer : &layer.buffer,
+                                 geo.tx * roi->scale + dx, geo.ty * roi->scale + dy, geo.cX, geo.cY,
+                                 cosf(angle), sinf(angle), (float)mw / w / geo.scale,
+                                 (float)mh / h / geo.scale, opacity, call->output);
+  }
+  dt_halide_free(mip);
+  halide_device_free(NULL, &layer.buffer);
+  return err;
+}
 
 static gboolean _draw_thumb(GtkWidget *area,
                             cairo_t *crf,
@@ -1059,6 +795,7 @@ void init_pipe(dt_iop_module_t *self,
 {
   dt_iop_overlay_data_t *const d = calloc(1, sizeof(*d));
   piece->data = d;
+  piece->region = DT_DEV_REGION_POINTWISE;
   piece->resolve = _resolve_overlay;
   piece->resolved = &d->source;
   piece->resolved_size = sizeof(d->source);
@@ -1148,28 +885,6 @@ void gui_changed(dt_iop_module_t *self,
   gtk_widget_queue_draw(GTK_WIDGET(g->area));
 
   dt_dev_add_history_item(darktable.develop, self, TRUE);
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_overlay_global_data_t *gd = calloc(1, sizeof(dt_iop_overlay_global_data_t));
-
-  const int program = 41; // overlay.cl
-  gd->kernel_overlay_blend = dt_opencl_create_kernel(program, "overlay_blend");
-  gd->kernel_overlay_blend_legacy = dt_opencl_create_kernel(program, "overlay_blend_legacy");
-
-  self->data = gd;
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_overlay_global_data_t *gd = self->data;
-
-  dt_opencl_free_kernel(gd->kernel_overlay_blend);
-  dt_opencl_free_kernel(gd->kernel_overlay_blend_legacy);
-
-  free(gd);
-  self->data = NULL;
 }
 
 static gboolean _set_overlay(dt_iop_module_t *self, const dt_imgid_t imgid)

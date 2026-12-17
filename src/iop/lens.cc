@@ -30,14 +30,13 @@
 #include "bauhaus/bauhaus.h"
 #include "common/interpolation.h"
 #include "common/file_location.h"
-#include "common/imagebuf.h"
-#include "common/opencl.h"
 #include "common/utility.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <ctype.h>
@@ -193,14 +192,6 @@ typedef struct dt_iop_lens_gui_data_t
 
 typedef struct dt_iop_lens_global_data_t
 {
-  int kernel_lens_distort_bilinear;
-  int kernel_lens_distort_bicubic;
-  int kernel_lens_distort_lanczos2;
-  int kernel_lens_distort_lanczos3;
-  int kernel_lens_vignette;
-  int kernel_lens_man_vignette;
-  int kernel_md_vignette;
-  int kernel_md_correct;
   lfDatabase *db;
 } dt_iop_lens_global_data_t;
 
@@ -211,9 +202,7 @@ typedef struct dt_iop_lens_grid_t
   float *data;
   int step;
   int stride;
-  // the pixel of the first point
-  int x0;
-  int y0;
+  int x0, y0; // origin in grid points
   int gwidth;
   int gheight;
 } dt_iop_lens_grid_t;
@@ -230,10 +219,7 @@ typedef struct dt_iop_lens_grid_cache_t
   dt_iop_roi_t roi_out;
   float orig_w;
   float orig_h;
-  gboolean pass_mode;
   int modflags;
-  // whether a grid of step 1 has its data
-  gboolean buffer;
   dt_iop_lens_grid_t coords;
   dt_iop_lens_grid_t vig;
 } dt_iop_lens_grid_cache_t;
@@ -350,6 +336,8 @@ static lfLensType _lenstype_to_lensfun_lenstype(const int lt)
       return LF_UNKNOWN;
   }
 }
+
+static constexpr int lf_warp = LF_MODIFY_TCA | LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE;
 
 static int _modflags_to_lensfun_mods(int modify_flags)
 {
@@ -1095,11 +1083,8 @@ static float _get_autoscale_lf(dt_iop_module_t *self,
   return scale;
 }
 
-// lensfun is asked only at every step-th pixel, and the pixels in between
-// are interpolated bilinearly, on the CPU and in OpenCL alike. This removes
-// the per-pixel lensfun work and upload of the OpenCL path. The step is
-// halved while the interpolation misses lensfun's own values at sampled cell
-// centers by more than the tolerance.
+// halve the grid spacing until bilinear interpolation agrees with
+// lensfun at sampled cell centers
 #define LENS_GRID_STEP 8
 #define LENS_GRID_TOL_COORD 0.01f
 #define LENS_GRID_TOL_VIG 1e-4f
@@ -1140,61 +1125,80 @@ static inline gboolean _lens_coords_finite(const lfModifier *modifier,
   return finite;
 }
 
-// with buffer FALSE, a grid of step 1 gets no data, and _lens_grid_row()
-// asks lensfun for each row instead
+// sample the same cells for every window. Otherwise a crop can change
+// the grid spacing, even at pixels far from its edges
+static int _lens_grid_step(const lfModifier *modifier,
+                           const gboolean vig,
+                           const int width,
+                           const int height)
+{
+  const int count = vig ? 3 : 6;
+  const float tol = vig ? LENS_GRID_TOL_VIG : LENS_GRID_TOL_COORD;
+  const float noise_max = vig ? LENS_GRID_TOL_VIG : LENS_GRID_NOISE_COORD;
+  float prev_err = INFINITY;
+  for(int step = LENS_GRID_STEP; step > 1; step /= 2)
+  {
+    const int gw = ((width - 1) / step + 3) & ~1;
+    const int gh = (height - 1) / step + 2;
+    if(!vig)
+    {
+      for(int i = 0; i < gw; i++)
+        if(!_lens_coords_finite(modifier, i * step, 0)
+           || !_lens_coords_finite(modifier, i * step, (gh - 1) * step))
+          return 1;
+      for(int j = 0; j < gh; j++)
+        if(!_lens_coords_finite(modifier, 0, j * step)
+           || !_lens_coords_finite(modifier, (gw - 1) * step, j * step))
+          return 1;
+    }
+
+    float err = 0.0f;
+    DT_OMP_FOR(reduction(max: err))
+    for(int j = 0; j < gh - 1; j += 4)
+      for(int i = 0; i < gw - 1; i += 4)
+      {
+        const int x = i * step, y = j * step;
+        float a[6], b[6], c[6], d[6], exact[6];
+        _lens_grid_eval(modifier, vig, x, y, 1, a);
+        _lens_grid_eval(modifier, vig, x + step, y, 1, b);
+        _lens_grid_eval(modifier, vig, x, y + step, 1, c);
+        _lens_grid_eval(modifier, vig, x + step, y + step, 1, d);
+        _lens_grid_eval(modifier, vig, x + step / 2, y + step / 2, 1, exact);
+        for(int n = 0; n < count; n++)
+        {
+          const float mid = .25f * (a[n] + b[n] + c[n] + d[n]);
+          const float e = fabsf(mid - exact[n]);
+          err = isfinite(e) ? fmaxf(err, e) : INFINITY;
+        }
+      }
+    // halving the step quarters the error of a smooth field. If it
+    // doesn't even halve, lensfun's iterative solution itself is noisy
+    if(err <= tol) return step;
+    if(err > .5f * prev_err) return err <= noise_max ? step : 1;
+    prev_err = err;
+  }
+  return 1;
+}
+
 static gboolean _lens_grid_build(const lfModifier *modifier,
                                  const gboolean vig,
-                                 const gboolean buffer,
-                                 const int x0,
-                                 const int y0,
                                  const int width,
                                  const int height,
+                                 const dt_iop_roi_t *roi,
                                  dt_iop_lens_grid_t *grid)
 {
   const int stride = vig ? 4 : 6;
   const int count = vig ? 3 : 6;
-  const float tol = vig ? LENS_GRID_TOL_VIG : LENS_GRID_TOL_COORD;
-  const float noise_max = vig ? LENS_GRID_TOL_VIG : LENS_GRID_NOISE_COORD;
-
-  float prev_err = INFINITY;
-  for(int step = LENS_GRID_STEP; step >= 1; step /= 2)
+  int step = _lens_grid_step(modifier, vig, width, height);
+  for(;;)
   {
-    // one more point than needed in each direction, so that the last
-    // pixels interpolate rather than extrapolate. An even row length keeps
-    // the rows 16-byte aligned, which lensfun's SSE code requires.
-    const int gw = ((width - 1) / step + 3) & ~1;
-    const int gh = (height - 1) / step + 2;
-
-    grid->step = step;
-    grid->stride = stride;
-    grid->x0 = x0;
-    grid->y0 = y0;
-    grid->gwidth = gw;
-    grid->gheight = gh;
-    grid->data = NULL;
-    if(step == 1 && !buffer) return TRUE;
-
-    // where lensfun can't map a pixel, it's usually at the edge of the
-    // image, so check the edge before filling the whole grid
-    if(step > 1 && !vig)
-    {
-      const int x1 = x0 + (gw - 1) * step;
-      const int y1 = y0 + (gh - 1) * step;
-      gboolean edge_finite = TRUE;
-      for(int i = 0; i < gw && edge_finite; i++)
-        edge_finite = _lens_coords_finite(modifier, x0 + i * step, y0)
-                      && _lens_coords_finite(modifier, x0 + i * step, y1);
-      for(int j = 0; j < gh && edge_finite; j++)
-        edge_finite = _lens_coords_finite(modifier, x0, y0 + j * step)
-                      && _lens_coords_finite(modifier, x1, y0 + j * step);
-      if(!edge_finite)
-      {
-        step = 2;
-        continue;
-      }
-    }
-
-    float *data = dt_alloc_align_float((size_t)gw * gh * stride);
+    const int x0 = floorf((float)roi->x / step);
+    const int y0 = floorf((float)roi->y / step);
+    // one point past the last sample for interpolation. Lensfun's SSE
+    // code needs 16-byte row alignment
+    const int gw = (((roi->x - x0 * step + roi->width - 1) / step + 3) & ~1);
+    const int gh = (roi->y - y0 * step + roi->height - 1) / step + 2;
+    float *const data = dt_alloc_align_float((size_t)gw * gh * stride);
     if(!data) return FALSE;
 
     int finite = 1;
@@ -1208,98 +1212,20 @@ static gboolean _lens_grid_build(const lfModifier *modifier,
         for(int i = 0; i < gw; i++)
         {
           float *p = row + (size_t)i * stride;
-          _lens_grid_eval(modifier, vig, x0 + i * step, y0 + j * step, 1, p);
+          _lens_grid_eval(modifier, vig, (x0 + i) * step, (y0 + j) * step, 1, p);
           for(int n = 0; n < count; n++) finite = finite && isfinite(p[n]);
         }
     }
 
-    // non-finite coordinates mark pixels lensfun can't map, and
-    // interpolating would spread them over whole cells
-    if(step > 1 && !finite)
+    if(finite)
     {
-      dt_free_align(data);
-      step = 2;
-      continue;
+      *grid = { data, step, stride, x0, y0, gw, gh };
+      return TRUE;
     }
 
-    if(step > 1)
-    {
-      float err = 0.0f;
-      DT_OMP_FOR(reduction(max: err))
-      for(int j = 0; j < gh - 1; j += 4)
-        for(int i = 0; i < gw - 1; i += 4)
-        {
-          float exact[6];
-          _lens_grid_eval(modifier, vig, x0 + i * step + step / 2,
-                          y0 + j * step + step / 2, 1, exact);
-          const float *p00 = data + ((size_t)j * gw + i) * stride;
-          const float *p01 = p00 + (size_t)gw * stride;
-          for(int n = 0; n < count; n++)
-          {
-            const float mid = 0.25f * (p00[n] + p00[stride + n] + p01[n] + p01[stride + n]);
-            const float e = fabsf(mid - exact[n]);
-            err = isfinite(e) ? fmaxf(err, e) : INFINITY;
-          }
-        }
-      // halving the step quarters the error of a smooth field. When it
-      // doesn't even halve, the error is noise in lensfun's own values, as
-      // from its iterative solution in reverse mode. Its per-pixel values
-      // carry the same noise, so the grid is kept unless the noise is large.
-      const gboolean noise = err > 0.5f * prev_err;
-      if(err > tol && !(noise && err <= noise_max))
-      {
-        dt_free_align(data);
-        if(noise) step = 2;
-        prev_err = err;
-        continue;
-      }
-    }
-
-    grid->data = data;
-    return TRUE;
-  }
-  return FALSE;
-}
-
-// row y of the grid, relative to its origin, interpolated to width pixels of
-// stride floats. This is the C version of _lens_grid_sample() in
-// data/kernels/basic.cl, and computes the same values.
-static inline void _lens_grid_row(const dt_iop_lens_grid_t *grid,
-                                  const lfModifier *modifier,
-                                  const int y,
-                                  const int width,
-                                  float *row)
-{
-  const int step = grid->step;
-  const int stride = grid->stride;
-  if(!grid->data)
-  {
-    _lens_grid_eval(modifier, stride == 4, grid->x0, grid->y0 + y, width, row);
-    return;
-  }
-  if(step == 1)
-  {
-    memcpy(row, grid->data + (size_t)y * grid->gwidth * stride, sizeof(float) * width * stride);
-    return;
-  }
-  const int j = y / step;
-  const float ty = (float)(y - j * step) / (float)step;
-  const float *g0 = grid->data + (size_t)j * grid->gwidth * stride;
-  const float *g1 = g0 + (size_t)grid->gwidth * stride;
-  float tx[LENS_GRID_STEP];
-  for(int k = 0; k < step; k++) tx[k] = (float)k / (float)step;
-  for(int x0 = 0, i = 0; x0 < width; x0 += step, i++)
-  {
-    float left[6], right[6];
-    for(int n = 0; n < stride; n++)
-    {
-      left[n] = mixf(g0[i * stride + n], g1[i * stride + n], ty);
-      right[n] = mixf(g0[(i + 1) * stride + n], g1[(i + 1) * stride + n], ty);
-    }
-    const int n_x = MIN(step, width - x0);
-    float *out = row + (size_t)x0 * stride;
-    for(int k = 0; k < n_x; k++, out += stride)
-      for(int n = 0; n < stride; n++) out[n] = mixf(left[n], right[n], tx[k]);
+    // interpolating unmappable coordinates would contaminate whole cells
+    dt_free_align(data);
+    step = 1;
   }
 }
 
@@ -1321,18 +1247,13 @@ static void _lens_grid_cache_release(dt_iop_lens_data_t *d)
     _lens_grid_cache_free(d);
 }
 
-// the grids for this run of the CPU path (buffer FALSE) or the OpenCL path
-// (buffer TRUE), from the cache when nothing they depend on changed. NULL
-// when out of memory.
 static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
                                                    const lfModifier *modifier,
                                                    const int modflags,
                                                    const dt_iop_roi_t *const roi_in,
                                                    const dt_iop_roi_t *const roi_out,
                                                    const float orig_w,
-                                                   const float orig_h,
-                                                   const gboolean pass_mode,
-                                                   const gboolean buffer)
+                                                   const float orig_h)
 {
   dt_iop_lens_grid_cache_t *c = d->grid_cache;
   if(c
@@ -1340,9 +1261,7 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
      && !memcmp(&c->roi_in, roi_in, sizeof(dt_iop_roi_t))
      && !memcmp(&c->roi_out, roi_out, sizeof(dt_iop_roi_t))
      && c->orig_w == orig_w && c->orig_h == orig_h
-     && c->pass_mode == pass_mode
-     && c->modflags == modflags
-     && (c->buffer || !buffer))
+     && c->modflags == modflags)
     return c;
 
   _lens_grid_cache_free(d);
@@ -1355,22 +1274,18 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
   c->roi_out = *roi_out;
   c->orig_w = orig_w;
   c->orig_h = orig_h;
-  c->pass_mode = pass_mode;
   c->modflags = modflags;
-  c->buffer = buffer;
   d->grid_cache = c;
 
   gboolean ok = TRUE;
-  if(modflags & (LF_MODIFY_TCA | LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE))
-    ok = _lens_grid_build(modifier, FALSE, buffer, roi_out->x, roi_out->y,
-                          roi_out->width, roi_out->height, &c->coords);
+  if(modflags & lf_warp)
+    ok = _lens_grid_build(modifier, FALSE, orig_w, orig_h, roi_out, &c->coords);
   // the vignetting correction comes after the distortion in reverse
   // mode and before it otherwise
-  if(ok && !pass_mode && (modflags & LF_MODIFY_VIGNETTING))
+  if(ok && (modflags & LF_MODIFY_VIGNETTING))
   {
     const dt_iop_roi_t *vroi = d->inverse ? roi_out : roi_in;
-    ok = _lens_grid_build(modifier, TRUE, buffer, vroi->x, vroi->y,
-                          vroi->width, vroi->height, &c->vig);
+    ok = _lens_grid_build(modifier, TRUE, orig_w, orig_h, vroi, &c->vig);
   }
 
   if(!ok)
@@ -1384,446 +1299,13 @@ static const dt_iop_lens_grid_cache_t *_lens_grids(dt_iop_lens_data_t *d,
   return c;
 }
 
-static void _process_lf(dt_iop_module_t *self,
-                        dt_dev_pixelpipe_iop_t *piece,
-                        const void *const ivoid,
-                        void *const ovoid,
-                        const dt_iop_roi_t *const roi_in,
-                        const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_lens_data_t *const d = (dt_iop_lens_data_t *)piece->data;
-
-  const int ch = piece->colors;
-  const int ch_width = ch * roi_in->width;
-  const dt_dev_pixelpipe_display_mask_t mask_display = piece->pipe->mask_display;
-
-  if(!d->lens || !d->lens->Maker || d->crop <= 0.0f)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE, "lensfun bypass", piece->pipe, self, piece->pipe->devid, roi_in, roi_out);
-    dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid,
-                              roi_out->width, roi_out->height, ch);
-    return;
-  }
-
-  const gboolean pass_mode = mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-  const int used_lf_mask = pass_mode ? LF_MODIFY_ALL & ~LF_MODIFY_TCA : LF_MODIFY_ALL;
-
-  const float orig_w = roi_in->scale * piece->buf_in.width;
-  const float orig_h = roi_in->scale * piece->buf_in.height;
-
-  dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-
-  int modflags;
-  const lfModifier *modifier =
-    _get_modifier(&modflags, orig_w, orig_h, d, used_lf_mask, FALSE);
-
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
-  const dt_iop_lens_grid_cache_t *const grids =
-    _lens_grids(d, modifier, modflags, roi_in, roi_out,
-                orig_w, orig_h, pass_mode, FALSE);
-  if(!grids)
-  {
-    dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid,
-                              roi_out->width, roi_out->height, ch);
-    delete modifier;
-    return;
-  }
-
-  const dt_interpolation_t *const interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  if(d->inverse)
-  {
-    // reverse direction (useful for renderings)
-    if(modflags & (LF_MODIFY_TCA
-                   | LF_MODIFY_DISTORTION
-                   | LF_MODIFY_GEOMETRY
-                   | LF_MODIFY_SCALE))
-    {
-      // acquire temp memory for distorted pixel coords
-      const size_t bufsize = (size_t)roi_out->width * 2 * 3;
-
-      size_t padded_bufsize;
-      float *const buf = dt_alloc_perthread_float(bufsize, &padded_bufsize);
-
-      DT_OMP_FOR(dt_omp_sharedconst(buf) shared(grids, modifier))
-      for(int y = 0; y < roi_out->height; y++)
-      {
-        float *bufptr = (float*)dt_get_perthread(buf, padded_bufsize);
-        _lens_grid_row(&grids->coords, modifier, y, roi_out->width, bufptr);
-
-        // reverse transform the global coords from lf to our buffer
-        float *out = ((float *)ovoid) + (size_t)y * roi_out->width * ch;
-        for(int x = 0; x < roi_out->width; x++, bufptr += 6, out += ch)
-        {
-          for(int c = 0; c < 3; c++)
-          {
-            if(d->do_nan_checks
-               && (!isfinite(bufptr[c * 2])
-                   || !isfinite(bufptr[c * 2 + 1])))
-            {
-              out[c] = 0.0f;
-              continue;
-            }
-
-            const float *const inptr = (const float *const)ivoid + (size_t)c;
-            const float pi0 = fmaxf(fminf(bufptr[c * 2] - roi_in->x,
-                                          roi_in->width - 1.0f), 0.0f);
-            const float pi1 = fmaxf(fminf(bufptr[c * 2 + 1] - roi_in->y,
-                                          roi_in->height - 1.0f),
-                                    0.0f);
-            out[c] = dt_interpolation_compute_sample(interpolation, inptr,
-                                                     pi0, pi1,
-                                                     roi_in->width, roi_in->height, ch, ch_width);
-          }
-
-          if(mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-          {
-            if(d->do_nan_checks
-               && (!isfinite(bufptr[2])
-                   || !isfinite(bufptr[3])))
-            {
-              out[3] = 0.0f;
-              continue;
-            }
-
-            // take green channel distortion also for alpha channel
-            const float *const inptr = (const float *const)ivoid + (size_t)3;
-            const float pi0 = fmaxf(fminf(bufptr[2] - roi_in->x,
-                                          roi_in->width - 1.0f),
-                                    0.0f);
-            const float pi1 = fmaxf(fminf(bufptr[3] - roi_in->y,
-                                          roi_in->height - 1.0f),
-                                    0.0f);
-            out[3] = dt_interpolation_compute_sample(interpolation, inptr,
-                                                     pi0, pi1,
-                                                     roi_in->width, roi_in->height, ch, ch_width);
-          }
-        }
-      }
-      dt_free_align(buf);
-    }
-    else
-    {
-      dt_iop_image_copy_by_size((float*)ovoid, (float*)ivoid,
-                                roi_out->width, roi_out->height, ch);
-    }
-
-    if(grids->vig.step)
-    {
-      const size_t vigsize = (size_t)roi_out->width * 4;
-      size_t padded_vigsize;
-      float *const vig = dt_alloc_perthread_float(vigsize, &padded_vigsize);
-
-      DT_OMP_FOR(dt_omp_sharedconst(vig) shared(grids, modifier))
-      for(int y = 0; y < roi_out->height; y++)
-      {
-        /* Colour correction: vignetting */
-        float *vigptr = (float*)dt_get_perthread(vig, padded_vigsize);
-        _lens_grid_row(&grids->vig, modifier, y, roi_out->width, vigptr);
-        float *out = ((float *)ovoid) + (size_t)y * roi_out->width * ch;
-        for(int x = 0; x < roi_out->width; x++, out += ch, vigptr += 4)
-          for(int c = 0; c < 3; c++) out[c] *= vigptr[c];
-      }
-      dt_free_align(vig);
-    }
-  }
-  else // correct distortions:
-  {
-    // acquire temp memory for image buffer
-    const size_t bufsize =
-      (size_t)roi_in->width * roi_in->height * ch * sizeof(float);
-    void *buf = dt_alloc_aligned(bufsize);
-    memcpy(buf, ivoid, bufsize);
-
-    if(grids->vig.step)
-    {
-      const size_t vigsize = (size_t)roi_in->width * 4;
-      size_t padded_vigsize;
-      float *const vig = dt_alloc_perthread_float(vigsize, &padded_vigsize);
-
-      DT_OMP_FOR(dt_omp_sharedconst(vig) shared(buf, grids, modifier))
-      for(int y = 0; y < roi_in->height; y++)
-      {
-        /* Colour correction: vignetting */
-        float *vigptr = (float*)dt_get_perthread(vig, padded_vigsize);
-        _lens_grid_row(&grids->vig, modifier, y, roi_in->width, vigptr);
-        float *bufptr = ((float *)buf) + (size_t)ch * roi_in->width * y;
-        for(int x = 0; x < roi_in->width; x++, bufptr += ch, vigptr += 4)
-          for(int c = 0; c < 3; c++) bufptr[c] *= vigptr[c];
-      }
-      dt_free_align(vig);
-    }
-
-    if(modflags & (LF_MODIFY_TCA
-                   | LF_MODIFY_DISTORTION
-                   | LF_MODIFY_GEOMETRY
-                   | LF_MODIFY_SCALE))
-    {
-      // acquire temp memory for distorted pixel coords
-      const size_t buf2size = (size_t)roi_out->width * 2 * 3;
-      size_t padded_buf2size;
-      float *const buf2 = dt_alloc_perthread_float(buf2size, &padded_buf2size);
-
-      DT_OMP_FOR(dt_omp_sharedconst(buf2) shared(buf, grids, modifier))
-      for(int y = 0; y < roi_out->height; y++)
-      {
-        float *buf2ptr = (float*)dt_get_perthread(buf2, padded_buf2size);
-        _lens_grid_row(&grids->coords, modifier, y, roi_out->width, buf2ptr);
-        // reverse transform the global coords from lf to our buffer
-        float *out = ((float *)ovoid) + (size_t)y * roi_out->width * ch;
-        for(int x = 0; x < roi_out->width; x++, buf2ptr += 6, out += ch)
-        {
-          for(int c = 0; c < 3; c++)
-          {
-            if(d->do_nan_checks
-               && (!isfinite(buf2ptr[c * 2])
-                   || !isfinite(buf2ptr[c * 2 + 1])))
-            {
-              out[c] = 0.0f;
-              continue;
-            }
-
-            float *bufptr = ((float *)buf) + c;
-            const float pi0 = fmaxf(fminf(buf2ptr[c * 2] - roi_in->x,
-                                          roi_in->width - 1.0f), 0.0f);
-            const float pi1 = fmaxf(fminf(buf2ptr[c * 2 + 1] - roi_in->y,
-                                          roi_in->height - 1.0f), 0.0f);
-            out[c] = dt_interpolation_compute_sample(interpolation, bufptr,
-                                                     pi0, pi1,
-                                                     roi_in->width, roi_in->height, ch, ch_width);
-          }
-
-          if(mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK)
-          {
-            if(d->do_nan_checks
-               && (!isfinite(buf2ptr[2])
-                   || !isfinite(buf2ptr[3])))
-            {
-              out[3] = 0.0f;
-              continue;
-            }
-
-            // take green channel distortion also for alpha channel
-            float *bufptr = ((float *)buf) + 3;
-            const float pi0 = fmaxf(fminf(buf2ptr[2] - roi_in->x,
-                                          roi_in->width - 1.0f), 0.0f);
-            const float pi1 = fmaxf(fminf(buf2ptr[3] - roi_in->y,
-                                          roi_in->height - 1.0f), 0.0f);
-            out[3] = dt_interpolation_compute_sample(interpolation,
-                                                     bufptr, pi0, pi1,
-                                                     roi_in->width,
-                                                     roi_in->height,
-                                                     ch,
-                                                     ch_width);
-          }
-        }
-      }
-      dt_free_align(buf2);
-    }
-    else
-    {
-      memcpy(ovoid, buf, bufsize);
-    }
-    dt_free_align(buf);
-  }
-  _lens_grid_cache_release(d);
-  delete modifier;
-}
-
-#ifdef HAVE_OPENCL
-static int _process_cl_lf(dt_iop_module_t *self,
-                          dt_dev_pixelpipe_iop_t *piece,
-                          cl_mem dev_in, cl_mem dev_out,
-                          const dt_iop_roi_t *const roi_in,
-                          const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  dt_iop_lens_global_data_t *gd = (dt_iop_lens_global_data_t *)self->global_data;
-
-  const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-  const int used_lf_mask = pass_mode ? LF_MODIFY_ALL & ~LF_MODIFY_TCA : LF_MODIFY_ALL;
-
-  cl_mem dev_coords = NULL;
-  cl_mem dev_vig = NULL;
-  cl_mem dev_tmp = NULL;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  lfModifier *modifier = NULL;
-  const dt_iop_lens_grid_cache_t *grids = NULL;
-  int coord_step = 0, coord_gwidth = 0, vig_step = 0, vig_gwidth = 0;
-
-  const int devid = piece->pipe->devid;
-  const int iwidth = roi_in->width;
-  const int iheight = roi_in->height;
-  const int owidth = roi_out->width;
-  const int oheight = roi_out->height;
-  const int roi_in_x = roi_in->x;
-  const int roi_in_y = roi_in->y;
-  const int width = MAX(iwidth, owidth);
-  const int height = MAX(iheight, oheight);
-
-  const float orig_w = roi_in->scale * piece->buf_in.width;
-  const float orig_h = roi_in->scale * piece->buf_in.height;
-
-  const size_t iregion[2] = { (size_t)iwidth, (size_t)iheight };
-  const size_t oregion[2] = { (size_t)owidth, (size_t)oheight };
-
-  int modflags;
-  int ldkernel = -1;
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-  const int show_mask = (piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) != 0;
-
-  if(!d->lens || !d->lens->Maker || d->crop <= 0.0f)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE, "lensfun bypass", piece->pipe, self, piece->pipe->devid, roi_in, roi_out);
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out,
-                                        CLIMG_ORIGIN, CLIMG_ORIGIN, oregion);
-  }
-
-  switch(interpolation->id)
-  {
-    case DT_INTERPOLATION_BILINEAR:
-      ldkernel = gd->kernel_lens_distort_bilinear;
-      break;
-    case DT_INTERPOLATION_BICUBIC:
-      ldkernel = gd->kernel_lens_distort_bicubic;
-      break;
-    case DT_INTERPOLATION_LANCZOS2:
-      ldkernel = gd->kernel_lens_distort_lanczos2;
-      break;
-    case DT_INTERPOLATION_LANCZOS3:
-      ldkernel = gd->kernel_lens_distort_lanczos3;
-      break;
-    default:
-      return DT_OPENCL_PROCESS_CL;
-  }
-
-  dev_tmp = (cl_mem)dt_opencl_alloc_device(devid, width, height,
-                                           sizeof(float) * 4);
-  if(dev_tmp == NULL) goto error;
-
-  dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-  modifier = _get_modifier(&modflags, orig_w, orig_h, d, used_lf_mask, FALSE);
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
-  grids = _lens_grids(d, modifier, modflags, roi_in, roi_out,
-                      orig_w, orig_h, pass_mode, TRUE);
-  if(!grids) goto error;
-  coord_step = grids->coords.step;
-  coord_gwidth = grids->coords.gwidth;
-  vig_step = grids->vig.step;
-  vig_gwidth = grids->vig.gwidth;
-
-  if(grids->coords.data)
-  {
-    dev_coords = (cl_mem)dt_opencl_copy_host_to_device_constant
-      (devid, sizeof(float) * 6 * grids->coords.gwidth * grids->coords.gheight,
-       grids->coords.data);
-    if(dev_coords == NULL) goto error;
-  }
-  if(grids->vig.data)
-  {
-    dev_vig = (cl_mem)dt_opencl_copy_host_to_device_constant
-      (devid, sizeof(float) * 4 * grids->vig.gwidth * grids->vig.gheight,
-       grids->vig.data);
-    if(dev_vig == NULL) goto error;
-  }
-
-  if(d->inverse)
-  {
-    // reverse direction (useful for renderings)
-    if(dev_coords)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args(devid, ldkernel, owidth, oheight,
-         CLARG(dev_in), CLARG(dev_tmp),
-         CLARG(owidth), CLARG(oheight),
-         CLARG(iwidth), CLARG(iheight),
-         CLARG(roi_in_x), CLARG(roi_in_y),
-         CLARG(dev_coords), CLARG((d->do_nan_checks)),
-         CLARG(coord_step), CLARG(coord_gwidth), CLARG(show_mask));
-      if(err != CL_SUCCESS) goto error;
-    }
-    else
-    {
-      err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_tmp,
-                                         CLIMG_ORIGIN, CLIMG_ORIGIN, oregion);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    if(dev_vig)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args
-        (devid,
-         gd->kernel_lens_vignette,
-         owidth, oheight,
-         CLARG(dev_tmp), CLARG(dev_out),
-         CLARG(owidth), CLARG(oheight),
-         CLARG(dev_vig), CLARG(vig_step), CLARG(vig_gwidth));
-      if(err != CL_SUCCESS) goto error;
-    }
-    else
-    {
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp, dev_out,
-                                         CLIMG_ORIGIN, CLIMG_ORIGIN, oregion);
-      if(err != CL_SUCCESS) goto error;
-    }
-  }
-
-  else // correct distortions:
-  {
-    if(dev_vig)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args
-        (devid,
-         gd->kernel_lens_vignette, iwidth, iheight,
-         CLARG(dev_in), CLARG(dev_tmp),
-         CLARG(iwidth), CLARG(iheight),
-         CLARG(dev_vig), CLARG(vig_step), CLARG(vig_gwidth));
-      if(err != CL_SUCCESS) goto error;
-    }
-    else
-    {
-      err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_tmp,
-                                         CLIMG_ORIGIN, CLIMG_ORIGIN, iregion);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    if(dev_coords)
-    {
-      err = dt_opencl_enqueue_kernel_2d_args
-        (devid, ldkernel, owidth, oheight,
-         CLARG(dev_tmp), CLARG(dev_out),
-         CLARG(owidth), CLARG(oheight),
-         CLARG(iwidth), CLARG(iheight),
-         CLARG(roi_in_x), CLARG(roi_in_y),
-         CLARG(dev_coords), CLARG((d->do_nan_checks)),
-         CLARG(coord_step), CLARG(coord_gwidth), CLARG(show_mask));
-    }
-    else
-    {
-      err = dt_opencl_enqueue_copy_image(devid, dev_tmp, dev_out,
-                                         CLIMG_ORIGIN, CLIMG_ORIGIN, oregion);
-    }
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_coords);
-  dt_opencl_release_mem_object(dev_vig);
-  _lens_grid_cache_release(d);
-  if(modifier != NULL) delete modifier;
-  return err;
-}
-#endif
-
 static void _tiling_callback_lf(dt_iop_module_t *self,
                                 dt_dev_pixelpipe_iop_t *piece,
                                 const dt_iop_roi_t *roi_in,
                                 const dt_iop_roi_t *roi_out,
                                 dt_develop_tiling_t *tiling)
 {
-  tiling->factor = 4.5f; // in + out + tmp + tmpbuf
+  tiling->factor = 5.5f; // in + out + tmp + full resolution coordinates and shading
   tiling->maxbuf = 1.5f;
   tiling->overhead = 0;
   tiling->overlap = 4;
@@ -1847,10 +1329,7 @@ static gboolean _distort_transform_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, TRUE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
 
     DT_OMP_FOR(if(points_count > 100))
@@ -1884,10 +1363,7 @@ static gboolean _distort_backtransform_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, FALSE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
 
     DT_OMP_FOR(if(points_count > 100))
@@ -1905,87 +1381,17 @@ static gboolean _distort_backtransform_lf(dt_iop_module_t *self,
   return TRUE;
 }
 
-// TODO: Shall we keep LF_MODIFY_TCA in the modifiers?
-static void _distort_mask_lf(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             const float *const in,
-                             float *const out,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
+// a sample at x reaches floor(x) + filter width inclusively. Round
+// the two ends independently so a fractional origin cannot drop a tap
+static void _lens_input_bounds(dt_iop_roi_t *roi, const dt_dev_pixelpipe_iop_t *piece,
+                               const float xm, const float ym, const float xM, const float yM)
 {
-  const dt_iop_lens_data_t *const d = (dt_iop_lens_data_t *)piece->data;
-
-  if(!d->lens || !d->lens->Maker || d->crop <= 0.0f)
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, 1);
-    return;
-  }
-
-  const float orig_w = roi_in->scale * piece->buf_in.width;
-  const float orig_h = roi_in->scale * piece->buf_in.height;
-
-  dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-  int modflags;
-  const lfModifier *modifier =
-    _get_modifier(&modflags, orig_w, orig_h, d,
-                  LF_MODIFY_DISTORTION | LF_MODIFY_GEOMETRY | LF_MODIFY_SCALE, FALSE);
-
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
-  if(!(modflags & (LF_MODIFY_TCA
-                   | LF_MODIFY_DISTORTION
-                   | LF_MODIFY_GEOMETRY
-                   | LF_MODIFY_SCALE)))
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, 1);
-    delete modifier;
-    return;
-  }
-
-  const dt_interpolation_t *const interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  // the same coordinates as the image, see _lens_grid_build()
-  dt_iop_lens_grid_t grid = { NULL, 0, 0, 0, 0, 0, 0 };
-  if(!_lens_grid_build(modifier, FALSE, FALSE, roi_out->x, roi_out->y,
-                       roi_out->width, roi_out->height, &grid))
-  {
-    dt_iop_image_copy_by_size(out, in, roi_out->width, roi_out->height, 1);
-    delete modifier;
-    return;
-  }
-
-  // acquire temp memory for distorted pixel coords
-  const size_t bufsize = (size_t)roi_out->width * 2 * 3;
-  size_t padded_bufsize;
-  float *const buf = dt_alloc_perthread_float(bufsize, &padded_bufsize);
-
-  DT_OMP_FOR(dt_omp_sharedconst(buf) shared(grid, modifier))
-  for(int y = 0; y < roi_out->height; y++)
-  {
-    float *bufptr = (float*)dt_get_perthread(buf, padded_bufsize);
-    _lens_grid_row(&grid, modifier, y, roi_out->width, bufptr);
-
-    // reverse transform the global coords from lf to our buffer
-    float *_out = out + (size_t)y * roi_out->width;
-    for(int x = 0; x < roi_out->width; x++, bufptr += 6, _out++)
-    {
-      if(d->do_nan_checks && (!isfinite(bufptr[2]) || !isfinite(bufptr[3])))
-      {
-        *_out = 0.0f;
-        continue;
-      }
-
-      // take green channel distortion also for alpha channel
-      const float pi0 = bufptr[2] - roi_in->x;
-      const float pi1 = bufptr[3] - roi_in->y;
-      *_out = CLIP(dt_interpolation_compute_sample(interpolation, in,
-                                                   pi0, pi1,
-                                                   roi_in->width, roi_in->height, 1, roi_in->width));
-    }
-  }
-  dt_free_align(buf);
-  dt_free_align(grid.data);
-  delete modifier;
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi->scale);
+  const int width = grid.width, height = grid.height, radius = piece->pipe->warp_filter->width;
+  roi->x = CLAMP((int)floorf(xm) - radius, 0, MAX(0, width - 2));
+  roi->y = CLAMP((int)floorf(ym) - radius, 0, MAX(0, height - 2));
+  roi->width = CLAMP((int)ceilf(xM) + radius + 1 - roi->x, 1, width - roi->x);
+  roi->height = CLAMP((int)ceilf(yM) + radius + 1 - roi->y, 1, height - roi->y);
 }
 
 static void _modify_roi_in_lf(dt_iop_module_t *self,
@@ -2006,10 +1412,7 @@ static void _modify_roi_in_lf(dt_iop_module_t *self,
   const lfModifier *modifier =
     _get_modifier(&modflags, orig_w, orig_h, d, LF_MODIFY_ALL, FALSE);
 
-  if(modflags & (LF_MODIFY_TCA
-                 | LF_MODIFY_DISTORTION
-                 | LF_MODIFY_GEOMETRY
-                 | LF_MODIFY_SCALE))
+  if(modflags & lf_warp)
   {
     const int xoff = roi_in->x;
     const int yoff = roi_in->y;
@@ -2081,17 +1484,7 @@ DT_OMP_PRAGMA(barrier)
     if(!isfinite(yM) || !(1 <= yM && yM < orig_h))
       yM = orig_h;
 
-    const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    roi_in->x = MAX(0.0f, xm - interpolation->width);
-    roi_in->y = MAX(0.0f, ym - interpolation->width);
-    roi_in->width = MIN(orig_w - roi_in->x,  xM - roi_in->x + interpolation->width);
-    roi_in->height = MIN(orig_h - roi_in->y, yM - roi_in->y + interpolation->width);
-
-    // sanity check.
-    roi_in->x = CLAMP(roi_in->x, 0, (int)floorf(orig_w - 2.0f));
-    roi_in->y = CLAMP(roi_in->y, 0, (int)floorf(orig_h - 2.0f));
-    roi_in->width = CLAMP(roi_in->width, 1, (int)ceilf(orig_w) - roi_in->x);
-    roi_in->height = CLAMP(roi_in->height, 1, (int)ceilf(orig_h) - roi_in->y);
+    _lens_input_bounds(roi_in, piece, xm, ym, xM, yM);
   }
   delete modifier;
 }
@@ -2190,25 +1583,18 @@ static void _commit_params_lf(dt_iop_module_t *self,
     d->do_nan_checks = FALSE;
   }
 
-  /* calculate which corrections will be applied by Lensfun */
+  // a vignette alone leaves the sampling grid unchanged
+  int modflags = 0;
+  if(d->lens && d->lens->Maker && d->crop > 0.f)
+  {
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    delete _get_modifier(&modflags, pipe->image.width, pipe->image.height, d, LF_MODIFY_ALL, FALSE);
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+  }
+  if(modflags & lf_warp) piece->region = DT_DEV_REGION_WARP;
+
   if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
   {
-    const gboolean raw_monochrome = dt_image_is_monochrome(&self->dev->image_storage);
-    const int used_lf_mask = (raw_monochrome)
-      ? LF_MODIFY_ALL & ~LF_MODIFY_TCA
-      : LF_MODIFY_ALL;
-
-    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-
-    int modflags;
-    /* we use the modifier only to get which corrections will be applied, we have
-     * to provide a size that won't be used so we use the image size */
-    _get_modifier(&modflags, self->dev->image_storage.width,
-                  self->dev->image_storage.height, d, used_lf_mask,
-                  FALSE);
-
-    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
     dt_iop_gui_enter_critical_section(self);
     g->corrections_done = _modflags_from_lensfun_mods(modflags);
     dt_iop_gui_leave_critical_section(self);
@@ -2228,55 +1614,6 @@ static void _init_vignette_spline(dt_iop_lens_data_t *d, const dt_iop_lens_param
     d->vigspline[i] = (float)(v + mul * tanh(b * (1.0 - radius)));
   }
 }
-
-static inline float _calc_vignette_spline(const float radius,
-                                          const float *spline)
-{
-  if(radius >= 1.0f) return spline[VIGSPLINES-1];
-
-  const float r = radius * (float)(VIGSPLINES - 1);
-  const float frac = r - truncf(r);
-  const int i = (int)r;
-
-  const float p0 = spline[i];
-  return fmaf(spline[i+1] - p0, frac, p0);
-}
-
-
-static void _preprocess_vignette(dt_iop_module_t *self,
-                                 dt_dev_pixelpipe_iop_t *piece,
-                                 const float *const data,
-                                 float *vig,
-                                 const dt_iop_roi_t *const roi,
-                                 const gboolean mask)
-{
-  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
-
-  const float w2 = 0.5f * roi->scale * piece->buf_in.width;
-  const float h2 = 0.5f * roi->scale * piece->buf_in.height;
-  const float inv_maxr = 1.0f / hypotf_refined(w2, h2);
-  const float strength = 2.0f * d->v_strength;
-  const float *spline = d->vigspline;
-
-  DT_OMP_FOR(collapse(2))
-  for(int row = 0; row < roi->height; row++)
-  {
-    for(int col = 0; col < roi->width; col++)
-    {
-      const size_t idx = 4 * (size_t)(row * roi->width + col);
-      const float dx = ((float)(roi->x + col) - w2);
-      const float dy = ((float)(roi->y + row) - h2);
-      const float radius = hypotf_refined(dx, dy) * inv_maxr;
-      const float val = MAX(0.0f, strength * _calc_vignette_spline(radius, spline));
-
-      for_three_channels(c)
-        vig[idx + c] = (1.0f + val) * data[idx+c];
-
-      vig[idx + 3] = mask ? val : data[idx+3];
-    }
-  }
-}
-/* manually controlled vignette end */
 
 /* embedded metadata processing start */
 
@@ -2759,7 +2096,7 @@ static int _init_coeffs_md_v2(const dt_image_t *img,
   const float iwd2 = 0.5f * img->p_width;
   const float iht2 = 0.5f * img->p_height;
 
-  const float r = hypotf_refined(iwd2, iht2);
+  const float r = hypotf(iwd2, iht2);
   const float sr = MIN(iwd2, iht2);
   const float srr = sr / r;
 
@@ -2891,6 +2228,12 @@ static void _commit_params_md(dt_iop_module_t *self,
      || (d->scale_md > 2.0f)) // reset image scale if unproper data
     d->scale_md = 1.0f;
 
+  // the map multiplies each radius by the spline and divides by scale_md
+  if(d->modify_flags != DT_IOP_LENS_MODFLAG_NONE)
+    for(int i = 0; i < d->nc; i++)
+      for_three_channels(c)
+        if(d->cor_rgb[c][i] != d->scale_md) piece->region = DT_DEV_REGION_WARP;
+
   if(self->dev->gui_attached && g && dt_pipe_is_preview(piece->pipe))
   {
     dt_iop_gui_enter_critical_section(self);
@@ -2947,13 +2290,12 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return FALSE;
+  if(piece->region != DT_DEV_REGION_WARP) return TRUE;
 
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -2966,7 +2308,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
       const float cy = (p2 - h2) * inv_scale_md;
       const float dr =
         _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                   d->nc, r * hypotf_refined(cx, cy));
+                                   d->nc, r * hypotf(cx, cy));
 
       const float dist1 = points[i] - (dr*cx + w2);
       const float dist2 = points[i + 1] - (dr*cy + h2);
@@ -2993,13 +2335,12 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return FALSE;
+  if(piece->region != DT_DEV_REGION_WARP) return TRUE;
 
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -3007,7 +2348,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
     const float cy = (points[i + 1] - h2) * inv_scale_md;
     const float dr =
       _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                 d->nc, r * hypotf_refined(cx, cy));
+                                 d->nc, r * hypotf(cx, cy));
 
     points[i] = dr*cx + w2;
     points[i + 1] = dr*cy + h2;
@@ -3015,219 +2356,6 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
 
   return TRUE;
 }
-
-static void _distort_mask_md(dt_iop_module_t *self,
-                             dt_dev_pixelpipe_iop_t *piece,
-                             const float *const in,
-                             float *const out,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return dt_iop_image_copy_by_size(out, in,
-                                     roi_out->width,
-                                     roi_out->height, 1);
-
-  const float inv_scale_md = 1.0f / d->scale_md;
-  const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
-  const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
-
-  const float limw = roi_in->width - 1;
-  const float limh = roi_in->height - 1;
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  DT_OMP_FOR(collapse(2))
-  for(int y = 0; y < roi_out->height; y++)
-  {
-    for(int x = 0; x < roi_out->width; x++)
-    {
-      const float cx = (roi_out->x + x - w2) * inv_scale_md;
-      const float cy = (roi_out->y + y - h2) * inv_scale_md;
-      const float dr =
-        _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                   d->nc, r*hypotf_refined(cx, cy));
-      const float xs = CLAMP(fmaf(dr, cx, w2) - roi_in->x, 0.0f, limw);
-      const float ys = CLAMP(fmaf(dr, cy, h2) - roi_in->y, 0.0f, limh);
-      out[y * roi_out->width + x] = CLIP(dt_interpolation_compute_sample(interpolation, in,
-                                                                         xs, ys,
-                                                                         roi_in->width, roi_in->height, 1, roi_in->width));
-    }
-  }
-}
-
-static void _process_md(dt_iop_module_t *self,
-                        dt_dev_pixelpipe_iop_t *piece,
-                        const void *const ivoid,
-                        void *const ovoid,
-                        const dt_iop_roi_t *const roi_in,
-                        const dt_iop_roi_t *const roi_out,
-                        const gboolean backbuf)
-{
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-    return dt_iop_copy_image_roi((float *)ovoid, (float *)ivoid, 4,
-                                 roi_in, roi_out);
-
-  const float inv_scale_md = 1.0f / d->scale_md;
-  const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
-  const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-  const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-  // Allocate temporary storage if we haven't got that from manual vignette
-  float *buf = (float *) ivoid;
-  if(!backbuf)
-  {
-    const size_t bufsize = (size_t) roi_in->width * roi_in->height * 4;
-    buf = dt_alloc_align_float(bufsize);
-    if(!buf)
-    {
-      piece->process_failed = TRUE;
-      return;
-    }
-    dt_iop_image_copy(buf, (float*)ivoid, bufsize);
-  }
-
-  // Correct vignetting
-  if(!pass_mode && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING))
-  {
-    DT_OMP_FOR(collapse(2))
-    for(int y = 0; y < roi_in->height; y++)
-    {
-      for(int x = 0; x < roi_in->width; x++)
-      {
-        const size_t idx = 4 * (y * roi_in->width + x);
-        const float cx = roi_in->x + x - w2;
-        const float cy = roi_in->y + y - h2;
-        const float sf =
-          _interpolate_linear_spline(d->knots_vig, d->vig,
-                                     d->nc, r*hypotf_refined(cx, cy));
-
-        for_each_channel(c)
-          buf[idx + c] /= MAX(1e-4f, sf);
-      }
-    }
-  }
-
-  float *out = ((float *) ovoid);
-  // Correct distortion and/or chromatic aberration
-
-  const float limw = roi_in->width - 1;
-  const float limh = roi_in->height - 1;
-  DT_OMP_FOR(collapse(2))
-  for(int y = 0; y < roi_out->height; y++)
-  {
-    for(int x = 0; x < roi_out->width; x++)
-    {
-      const size_t odx = 4 * (y * roi_out->width + x);
-      const float cx = (roi_out->x + x - w2) * inv_scale_md;
-      const float cy = (roi_out->y + y - h2) * inv_scale_md;
-
-      const float radius = r*hypotf_refined(cx, cy);
-
-      for_each_channel(c)
-      {
-        // use green data for alpha channel
-        const int plane = (c == 3 || pass_mode) ? 1 : c;
-        const float dr =
-          _interpolate_linear_spline(d->knots_dist, d->cor_rgb[plane], d->nc, radius);
-        const float xs = CLAMP(fmaf(dr, cx, w2) - roi_in->x, 0.0f, limw);
-        const float ys = CLAMP(fmaf(dr, cy, h2) - roi_in->y, 0.0f, limh);
-        out[odx+c] = dt_interpolation_compute_sample(interpolation, buf + c,
-                                                     xs, ys,
-                                                     roi_in->width, roi_in->height, 4, 4*roi_in->width);
-      }
-    }
-  }
-
-  if(!backbuf)
-    dt_free_align(buf);
-}
-
-#ifdef HAVE_OPENCL
-static int _process_cl_md(dt_iop_module_t *self,
-                          dt_dev_pixelpipe_iop_t *piece,
-                          cl_mem dev_in,
-                          cl_mem dev_out,
-                          const dt_iop_roi_t *const roi_in,
-                          const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  dt_iop_lens_global_data_t *gd = (dt_iop_lens_global_data_t *)self->global_data;
-
-  const int devid = piece->pipe->devid;
-
-  if(!d->nc || d->modify_flags == DT_IOP_LENS_MODFLAG_NONE)
-  {
-    const size_t oregion[2] = { (size_t)roi_out->width, (size_t)roi_out->height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out,
-                                        CLIMG_ORIGIN, CLIMG_ORIGIN, oregion);
-  }
-
-  const float w2 = 0.5f * roi_in->scale * piece->buf_in.width;
-  const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
-  const int knots = d->nc;
-
-  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-  const int itor_width = itor->width;
-  const int pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-  cl_mem data = dev_in;
-  cl_mem knots_dist = NULL;
-  cl_mem cor_rgb = NULL;
-  cl_int err = DT_OPENCL_SYSMEM_ALLOCATION;
-
-  // Correct vignetting
-  if(!pass_mode && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING))
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    data = (cl_mem)dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
-    if(data == NULL) goto error;
-
-    cl_mem knots_vig = (cl_mem)dt_opencl_copy_host_to_device_constant(devid, sizeof(d->knots_vig), &d->knots_vig);
-    cl_mem vig = (cl_mem)dt_opencl_copy_host_to_device_constant(devid, sizeof(d->vig), &d->vig);
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_md_vignette, roi_in->width, roi_in->height,
-       CLARG(dev_in), CLARG(data),
-       CLARG(knots_vig), CLARG(vig),
-       CLARG(roi_in->width), CLARG(roi_in->height),
-       CLARG(w2), CLARG(h2), CLARG(r),
-       CLARG(roi_in->x), CLARG(roi_in->y),
-       CLARG(knots));
-
-    dt_opencl_release_mem_object(knots_vig);
-    dt_opencl_release_mem_object(vig);
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  knots_dist = (cl_mem)dt_opencl_copy_host_to_device_constant(devid, sizeof(d->knots_dist), &d->knots_dist);
-  cor_rgb = (cl_mem)dt_opencl_copy_host_to_device_constant(devid, sizeof(d->cor_rgb), &d->cor_rgb);
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_md_correct, roi_out->width, roi_out->height,
-     CLARG(data), CLARG(dev_out),
-     CLARG(knots_dist), CLARG(cor_rgb),
-     CLARG(roi_out->width), CLARG(roi_out->height),
-     CLARG(roi_in->width), CLARG(roi_in->height),
-     CLARG(w2), CLARG(h2), CLARG(r), CLARG(d->scale_md),
-     CLARG(roi_in->x), CLARG(roi_in->y),
-     CLARG(roi_out->x), CLARG(roi_out->y),
-     CLARG(knots), CLARG(itor->id), CLARG(itor_width), CLARG(pass_mode));
-
-error:
-  if(data != dev_in) dt_opencl_release_mem_object(data);
-  dt_opencl_release_mem_object(knots_dist);
-  dt_opencl_release_mem_object(cor_rgb);
-  return err;
-}
-#endif
 
 static void _modify_roi_in_md(dt_iop_module_t *self,
                               dt_dev_pixelpipe_iop_t *piece,
@@ -3238,15 +2366,12 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
 
   *roi_in = *roi_out;
 
-  if(!d->nc || d->modify_flags==DT_IOP_LENS_MODFLAG_NONE)
-    return;
-
   const float inv_scale_md = 1.0f / d->scale_md;
   const float orig_w = roi_in->scale * piece->buf_in.width;
   const float orig_h = roi_in->scale * piece->buf_in.height;
   const float w2 = 0.5f * orig_w;
   const float h2 = 0.5f * orig_h;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   const int xoff = roi_in->x;
   const int yoff = roi_in->y;
@@ -3270,7 +2395,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*hypotf_refined(cx, cy));
+                                                    r*hypotf(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -3292,7 +2417,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*hypotf_refined(cx, cy));
+                                                    r*hypotf(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -3303,28 +2428,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
     }
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  const float iw1 = interpolation->width;
-  const float iw2 = 2.0f * iw1;
-  roi_in->x       = xm - iw1;
-  roi_in->y       = ym - iw1;
-  roi_in->width   = xM + iw2 - xm + 1.0f;
-  roi_in->height  = yM + iw2 - ym + 1.0f;
-
-  // sanity check.
-  roi_in->x = CLAMP(roi_in->x, 0, (int)floorf(orig_w - 2.0f));
-  roi_in->y = CLAMP(roi_in->y, 0, (int)floorf(orig_h - 2.0f));
-  roi_in->width = CLAMP(roi_in->width, 1, (int)floorf(orig_w) - roi_in->x);
-  roi_in->height = CLAMP(roi_in->height, 1, (int)floorf(orig_h) - roi_in->y);
-}
-
-static void _modify_roi_in_vg(dt_iop_module_t *self,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              const dt_iop_roi_t *const roi_out,
-                              dt_iop_roi_t *roi_in)
-{
-  *roi_in = *roi_out;
+  _lens_input_bounds(roi_in, piece, xm, ym, xM, yM);
 }
 
 /* embedded metadata processing end */
@@ -3337,121 +2441,131 @@ static gboolean _manual_vignette(const dt_dev_pixelpipe_iop_t *piece)
   return piece->plan.display || d->v_strength > 0.0f;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static void _bind_grid(dt_halide_buffer_t *buffer, const dt_iop_lens_grid_t *grid)
 {
-  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
-  float *data = (float *)ivoid;
-
-  if(_manual_vignette(piece))
-  {
-    data = dt_alloc_align_float((size_t) 4 * roi_in->width * roi_in->height);
-    if(!data)
-    {
-      piece->process_failed = TRUE;
-      return;
-    }
-    _preprocess_vignette(self, piece, (const float *)ivoid, data, roi_in, piece->plan.display);
-  }
-
-  if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
-  {
-    _process_lf(self, piece, data, ovoid, roi_in, roi_out);
-  }
-  else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
-  {
-    _process_md(self, piece, data, ovoid, roi_in, roi_out, data != ivoid);
-  }
-  else
-    dt_iop_copy_image_roi((float *)ovoid, data, 4, roi_in, roi_out);
-
-  if(data != (float *)ivoid)
-    dt_free_align(data);
+  const dt_iop_roi_t roi = { grid->x0, grid->y0, grid->gwidth, grid->gheight, 1.f };
+  dt_halide_bind_channels(buffer, &roi, grid->data, grid->stride);
+  buffer->buffer.flags = halide_buffer_flag_host_dirty;
 }
 
-
-#ifdef HAVE_OPENCL
-cl_int _preprocess_vignette_cl(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               cl_mem dev_in,
-                               cl_mem dev_vig,
-                               const dt_iop_roi_t *const roi,
-                               const gboolean mask)
+static int _vignette_lf(const dt_halide_backend_t *backend, const dt_iop_lens_grid_t *grid,
+                        halide_buffer_t *input, halide_buffer_t *output)
 {
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-  dt_iop_lens_global_data_t *gd = (dt_iop_lens_global_data_t *)self->global_data;
-
-  cl_mem dev_spline = (cl_mem)dt_opencl_copy_host_to_device_constant(piece->pipe->devid, sizeof(d->vigspline), d->vigspline);
-  if(dev_spline == NULL) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const float w2 = 0.5f * roi->scale * piece->buf_in.width;
-  const float h2 = 0.5f * roi->scale * piece->buf_in.height;
-  const float inv_maxr = 1.0f / hypotf_refined(w2, h2);
-  const float strength = 2.0f * d->v_strength;
-  const int splinesize = VIGSPLINES;
-
-  cl_int err = dt_opencl_enqueue_kernel_2d_args(piece->pipe->devid, gd->kernel_lens_man_vignette, roi->width, roi->height,
-     CLARG(dev_in), CLARG(dev_vig), CLARG(dev_spline),
-     CLARG(roi->width), CLARG(roi->height),
-     CLARG(w2), CLARG(h2), CLARG(roi->x), CLARG(roi->y), CLARG(inv_maxr),
-     CLARG(strength),
-     CLARG(splinesize),
-     CLARG(mask));
-
-  dt_opencl_release_mem_object(dev_spline);
+  dt_halide_buffer_t factors;
+  _bind_grid(&factors, grid);
+  const int err = backend->lensfun_vignette(input, &factors.buffer, grid->step, output);
+  halide_device_free(NULL, &factors.buffer);
   return err;
 }
 
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  cl_mem data = dev_in;
+  dt_iop_lens_data_t *const d = (dt_iop_lens_data_t *)piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
+  const dt_iop_roi_t roi_in = { in[0].min, in[1].min, in[0].extent, in[1].extent,
+                                piece->processed_roi_in.scale };
+  const dt_iop_roi_t roi_out = { out[0].min, out[1].min, out[0].extent, out[1].extent,
+                                 piece->processed_roi_out.scale };
+  const gboolean mask = in[2].extent == 1;
+  const gboolean pass = mask || piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const gboolean manual = !mask && _manual_vignette(piece);
+  const gboolean metadata = d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA
+                            && d->nc && d->modify_flags != DT_IOP_LENS_MODFLAG_NONE;
+  const float w = roi_in.scale * piece->buf_in.width;
+  const float h = roi_in.scale * piece->buf_in.height;
+  const float cx = .5f * w, cy = .5f * h;
+  const float radius_scale = 1.f / hypotf(cx, cy);
 
-  const dt_iop_lens_data_t *const d = (const dt_iop_lens_data_t *)piece->data;
-
-  cl_int err = CL_SUCCESS;
-  if(_manual_vignette(piece))
+  const dt_iop_lens_grid_cache_t *grids = NULL;
+  if(d->method == DT_IOP_LENS_METHOD_LENSFUN && d->lens && d->lens->Maker && d->crop > 0.f)
   {
-    data = (cl_mem)dt_opencl_alloc_device(piece->pipe->devid,
-                                          roi_in->width,
-                                          roi_in->height, 4 * sizeof(float));
-    if(!data) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    err = _preprocess_vignette_cl(self, piece, dev_in, data, roi_in, piece->plan.display);
-    if(err != CL_SUCCESS)
+    const int flags = pass ? LF_MODIFY_ALL & ~(LF_MODIFY_TCA | LF_MODIFY_VIGNETTING) : LF_MODIFY_ALL;
+    int mods;
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    const lfModifier *const modifier = _get_modifier(&mods, w, h, d, flags, FALSE);
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+    grids = _lens_grids(d, modifier, mods, &roi_in, &roi_out, w, h);
+    delete modifier;
+    if(!grids) return halide_error_code_out_of_memory;
+  }
+
+  const gboolean warp = metadata ? piece->region == DT_DEV_REGION_WARP : grids && grids->coords.step;
+  const gboolean vignette = (metadata && !pass && (d->modify_flags & DT_IOP_LENS_MODIFY_FLAG_VIGNETTING))
+                            || (grids && grids->vig.step);
+  const gboolean reverse = grids && d->inverse;
+  if(!manual && !warp && !vignette)
+    return backend->copy_window(call->input, 0, 0, call->output);
+
+  // manual vignetting always works in source coordinates. Lensfun shading
+  // works in destination coordinates when simulating a lens
+  const gboolean prepare = manual && (warp || vignette);
+  const gboolean split = warp && vignette;
+  dt_halide_buffer_t *const prepared = prepare ? dt_halide_alloc(backend, &roi_in) : NULL;
+  dt_halide_buffer_t *const tmp = split ? dt_halide_alloc(backend, reverse ? &roi_out : &roi_in) : NULL;
+  int err = (prepare && !prepared) || (split && !tmp) ? halide_error_code_out_of_memory : 0;
+
+  halide_buffer_t *src = call->input;
+  if(!err && manual)
+  {
+    dt_halide_buffer_t *const spline = dt_halide_table(d->vigspline, VIGSPLINES);
+    halide_buffer_t *const dst = prepared ? &prepared->buffer : call->output;
+    err = backend->lens_manual(src, &spline->buffer, cx, cy, radius_scale,
+                               2.f * d->v_strength, piece->plan.display, dst);
+    dt_halide_free(spline);
+    src = dst;
+  }
+
+  if(!err && vignette && !reverse)
+  {
+    halide_buffer_t *const dst = tmp ? &tmp->buffer : call->output;
+    if(metadata)
     {
-      dt_opencl_release_mem_object(data);
-      return err;
+      dt_halide_buffer_t *const knots = dt_halide_table(d->knots_vig, d->nc);
+      dt_halide_buffer_t *const factors = dt_halide_table(d->vig, d->nc);
+      err = backend->lens_metadata_vignette(src, &knots->buffer, &factors->buffer,
+                                            cx, cy, radius_scale, dst);
+      dt_halide_free(factors);
+      dt_halide_free(knots);
     }
+    else
+      err = _vignette_lf(backend, &grids->vig, src, dst);
+    src = dst;
   }
 
-  if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
+  if(!err && warp)
   {
-    err = _process_cl_lf(self, piece, data, dev_out, roi_in, roi_out);
-  }
-  else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
-  {
-    err = _process_cl_md(self, piece, data, dev_out, roi_in, roi_out);
-  }
-  else
-  {
-    const size_t region[2] = { (size_t)roi_in->width, (size_t)roi_in->height };
-    err = dt_opencl_enqueue_copy_image(piece->pipe->devid, data,
-                                       dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+    const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+    const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
+    halide_buffer_t *const dst = reverse && tmp ? &tmp->buffer : call->output;
+    if(metadata)
+    {
+      dt_halide_buffer_t *const knots = dt_halide_table(d->knots_dist, d->nc);
+      dt_halide_buffer_t *const factors = dt_halide_table(d->cor_rgb[0], 3 * MAXKNOTS);
+      err = backend->lens_metadata_warp(src, &knots->buffer, &factors->buffer, cx, cy, radius_scale,
+                                        1.f / d->scale_md, pass, filter->width, lanczos, dst);
+      dt_halide_free(factors);
+      dt_halide_free(knots);
+    }
+    else
+    {
+      dt_halide_buffer_t coords;
+      _bind_grid(&coords, &grids->coords);
+      err = backend->lensfun_warp(src, &coords.buffer, grids->coords.step, filter->width, lanczos,
+                                  d->do_nan_checks, dst);
+      halide_device_free(NULL, &coords.buffer);
+    }
+    src = dst;
   }
 
-  if(data != dev_in)
-    dt_opencl_release_mem_object(data);
+  if(!err && vignette && reverse)
+    err = _vignette_lf(backend, &grids->vig, src, call->output);
+
+  dt_halide_free(tmp);
+  dt_halide_free(prepared);
+  _lens_grid_cache_release(d);
   return err;
 }
-#endif
 
 void tiling_callback(dt_iop_module_t *self,
                      dt_dev_pixelpipe_iop_t *piece,
@@ -3516,18 +2630,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
-
-  if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
-  {
-    _distort_mask_lf(self, piece, in, out, roi_in, roi_out);
-  }
-  else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
-  {
-    _distort_mask_md(self, piece, in, out, roi_in, roi_out);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -3537,16 +2640,12 @@ void modify_roi_in(dt_iop_module_t *self,
 {
   dt_iop_lens_data_t *d = (dt_iop_lens_data_t *)piece->data;
 
-  if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
-  {
+  if(piece->region != DT_DEV_REGION_WARP)
+    *roi_in = *roi_out;
+  else if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
     _modify_roi_in_lf(self, piece, roi_out, roi_in);
-  }
-  else if(d->method == DT_IOP_LENS_METHOD_EMBEDDED_METADATA)
-  {
-    _modify_roi_in_md(self, piece, roi_out, roi_in);
-  }
   else
-    _modify_roi_in_vg(self, piece, roi_out, roi_in);
+    _modify_roi_in_md(self, piece, roi_out, roi_in);
 }
 
 static dt_iop_lens_method_t _get_method(const dt_image_t *image, const dt_iop_lens_method_t method)
@@ -3586,7 +2685,7 @@ void commit_params(dt_iop_module_t *self,
   d->v_strength = p.v_strength;
   _init_vignette_spline(d, &p);
 
-  piece->process_cl_ready = TRUE;
+  piece->region = DT_DEV_REGION_POINTWISE;
 
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN)
   {
@@ -3626,27 +2725,9 @@ void cleanup_pipe(dt_iop_module_t *self,
 
 void init_global(dt_iop_module_so_t *self)
 {
-  const int program = 2; // basic.cl, from programs.conf
   dt_iop_lens_global_data_t *gd =
     (dt_iop_lens_global_data_t *)calloc(1, sizeof(dt_iop_lens_global_data_t));
   self->data = gd;
-  gd->kernel_lens_distort_bilinear =
-    dt_opencl_create_kernel(program, "lens_distort_bilinear");
-  gd->kernel_lens_distort_bicubic =
-    dt_opencl_create_kernel(program, "lens_distort_bicubic");
-  gd->kernel_lens_distort_lanczos2 =
-    dt_opencl_create_kernel(program, "lens_distort_lanczos2");
-  gd->kernel_lens_distort_lanczos3 =
-    dt_opencl_create_kernel(program, "lens_distort_lanczos3");
-  gd->kernel_lens_vignette =
-    dt_opencl_create_kernel(program, "lens_vignette");
-  gd->kernel_lens_man_vignette =
-    dt_opencl_create_kernel(program, "lens_man_vignette");
-  gd->kernel_md_vignette =
-    dt_opencl_create_kernel(program, "md_vignette");
-  gd->kernel_md_correct =
-    dt_opencl_create_kernel(program, "md_lens_correction");
-
   lfDatabase *dt_iop_lensfun_db = new lfDatabase;
   gd->db = (lfDatabase *)dt_iop_lensfun_db;
 
@@ -3887,14 +2968,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   lfDatabase *dt_iop_lensfun_db = (lfDatabase *)gd->db;
   delete dt_iop_lensfun_db;
 
-  dt_opencl_free_kernel(gd->kernel_lens_distort_bilinear);
-  dt_opencl_free_kernel(gd->kernel_lens_distort_bicubic);
-  dt_opencl_free_kernel(gd->kernel_lens_distort_lanczos2);
-  dt_opencl_free_kernel(gd->kernel_lens_distort_lanczos3);
-  dt_opencl_free_kernel(gd->kernel_lens_vignette);
-  dt_opencl_free_kernel(gd->kernel_lens_man_vignette);
-  dt_opencl_free_kernel(gd->kernel_md_vignette);
-  dt_opencl_free_kernel(gd->kernel_md_correct);
   free(self->data);
   self->data = NULL;
 }

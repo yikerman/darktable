@@ -147,9 +147,9 @@ Before hand-rolling buffer, hash and lock plumbing to show a per-pixel value und
 | `cleanup_pipe()` | Free `piece->data` and any sub-allocations |
 | `color_picker_apply()` | Handle color picker results (if using pickers) |
 | `reload_defaults()` | Update defaults for different image types |
-| `init_global()` | One-time setup per module type (OpenCL kernels, shared LUTs) |
+| `init_global()` | One-time setup per module type (for example, shared LUTs) |
 | `cleanup_global()` | Free resources from `init_global()` |
-| `process_cl()` | GPU (OpenCL) processing — optional, falls back to `process()` |
+| [`process_halide()`](IOP_Module_API.md#halide-processing) | Run the generated CPU or GPU operation on borrowed buffers |
 | `tiling_callback()` | Report memory requirements for tiled processing |
 
 ### Key Data Structures

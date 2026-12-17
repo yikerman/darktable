@@ -7,8 +7,6 @@
 	/>
 	<xsl:strip-space elements="*"/>
 
-        <xsl:param name="HAVE_OPENCL">1</xsl:param>
-
 <xsl:template match="/">
   <xsl:text><![CDATA[/** generated file, do not edit! */
 #ifndef DT_CONFGEN_H

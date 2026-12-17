@@ -1,6 +1,6 @@
 /*
     This file is part of darktable,
-    Copyright (C) 2012-2023 darktable developers.
+    Copyright (C) 2012-2026 darktable developers.
 
     darktable is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -19,16 +19,11 @@
 // our includes go first:
 #include "bauhaus/bauhaus.h"
 #include "common/bilateral.h"
-#include "common/bilateralcl.h"
-#include "common/imagebuf.h"
-#include "common/locallaplacian.h"
-#include "common/locallaplaciancl.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -54,8 +49,6 @@ typedef struct dt_iop_bilat_params_t
   float detail;  // $MIN: -1.0 $MAX: 4.0 $DEFAULT: 0.25
   float midtone; // $MIN: 0.001 $MAX: 1.0 $DEFAULT: 0.5 $DESCRIPTION: "midtone range"
 } dt_iop_bilat_params_t;
-
-typedef dt_iop_bilat_params_t dt_iop_bilat_data_t;
 
 typedef struct dt_iop_bilat_gui_data_t
 {
@@ -91,7 +84,7 @@ const char **description(dt_iop_module_t *self)
 // some additional flags (self explanatory i think):
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
 }
 
 // where does it appear in the gui?
@@ -196,173 +189,72 @@ void init_presets(dt_iop_module_so_t *self)
                              self->version(), &p, sizeof(p), TRUE, DEVELOP_BLEND_CS_RGB_SCENE);
 }
 
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_bilat_data_t *d = piece->data;
-
-  cl_int err = DT_OPENCL_PROCESS_CL;
-  if(d->mode == s_mode_bilateral)
-  {
-    // the total scale is composed of scale before input to the pipeline (iscale),
-    // and the scale of the roi.
-    const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-    const float sigma_r = d->sigma_r; // does not depend on scale
-    const float sigma_s = d->sigma_s / scale;
-
-    dt_bilateral_cl_t *b
-      = dt_bilateral_init_cl(piece->pipe->devid, roi_in->width, roi_in->height,
-                             sigma_s, sigma_r);
-    if(!b) goto error;
-    err = dt_bilateral_splat_cl(b, dev_in);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_bilateral_blur_cl(b);
-    if(err != CL_SUCCESS) goto error;
-    err = dt_bilateral_slice_cl(b, dev_in, dev_out, d->detail);
-error:
-    dt_bilateral_free_cl(b);
-    return err;
-  }
-  else // mode == s_mode_local_laplacian
-  {
-    dt_local_laplacian_cl_t *b =
-      dt_local_laplacian_init_cl(piece->pipe->devid, roi_in->width, roi_in->height,
-        d->midtone, d->sigma_s, d->sigma_r, d->detail);
-    if(!b) goto error_ll;
-    err = dt_local_laplacian_cl(b, dev_in, dev_out);
-error_ll:
-    if(b) dt_local_laplacian_free_cl(b);
-    return err;
-  }
-}
-#endif
-
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  dt_iop_bilat_data_t *d = piece->data;
-  // the total scale is composed of scale before input to the pipeline (iscale),
-  // and the scale of the roi.
-
-  tiling->align = 1;
-  tiling->overhead = 0;
-  if(d->mode == s_mode_bilateral)
-  {
-    // used to adjuste blur level depending on size. Don't amplify noise if magnified > 100%
-    const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-    const float sigma_r = d->sigma_r;
-    const float sigma_s = d->sigma_s / scale;
-
-    const int width = roi_in->width;
-    const int height = roi_in->height;
-    const int channels = piece->colors;
-
-    const size_t basebuffer = sizeof(float) * channels * width * height;
-
-    tiling->factor = 2.0f + (float)dt_bilateral_memory_use(width, height, sigma_s, sigma_r) / basebuffer;
-    tiling->maxbuf
-        = fmax(1.0f, (float)dt_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r) / basebuffer);
-    tiling->overlap = ceilf(4 * sigma_s);
-  }
-  else  // mode == s_mode_local_laplacian
-  {
-    const int width = roi_in->width;
-    const int height = roi_in->height;
-    const int channels = piece->colors;
-
-    const size_t basebuffer = sizeof(float) * channels * width * height;
-    const int rad = MIN(roi_in->width, ceilf(256 * roi_in->scale / piece->iscale));
-
-    tiling->factor = 2.0f + (float)local_laplacian_memory_use(width, height) / basebuffer;
-    tiling->maxbuf
-        = fmax(1.0f, (float)local_laplacian_singlebuffer_size(width, height) / basebuffer);
-    tiling->overlap = rad;
-  }
-}
-
-void commit_params(dt_iop_module_t *self,
-                   dt_iop_params_t *p1,
-                   dt_dev_pixelpipe_t *pipe,
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_bilat_params_t *p = (dt_iop_bilat_params_t *)p1;
-  dt_iop_bilat_data_t *d = piece->data;
-  *d = *p;
-
-#ifdef HAVE_OPENCL
-  if(d->mode == s_mode_bilateral)
-    piece->process_cl_ready =
-      (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
-#endif
-  if(d->mode == s_mode_local_laplacian)
-    piece->process_tiling_ready = FALSE; // can't deal with tiles, sorry.
+  // both grid spacing and pyramid depth depend on the full image dimensions
+  piece->region = DT_DEV_REGION_WHOLE;
+  *(dt_iop_bilat_params_t *)piece->data = *(const dt_iop_bilat_params_t *)params;
 }
 
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  piece->data = calloc(1, sizeof(dt_iop_bilat_data_t));
-}
-
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
-}
-
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i, void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  // this is called for preview and full pipe separately, each with its own pixelpipe piece.
-  // get our data struct:
-  dt_iop_bilat_data_t *d = piece->data;
-  // the total scale is composed of scale before input to the pipeline (iscale),
-  // and the scale of the roi.
-  // used to adjuste blur level depending on size. Don't amplify noise if magnified > 100%
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const float sigma_r = d->sigma_r; // does not depend on scale
-  const float sigma_s = d->sigma_s / scale;
-
+  const dt_iop_bilat_params_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const int width = call->input->dim[0].extent, height = call->input->dim[1].extent;
   if(d->mode == s_mode_bilateral)
   {
-    dt_bilateral_t *b = dt_bilateral_init(roi_in->width, roi_in->height, sigma_s, sigma_r);
-    if(b)
-    {
-      dt_bilateral_splat(b, (float *)i);
-      dt_bilateral_blur(b);
-      dt_bilateral_slice(b, (float *)i, (float *)o, d->detail);
-      dt_bilateral_free(b);
-    }
+    const float scale = fmaxf(piece->iscale / piece->processed_roi_in.scale, 1.f);
+    dt_bilateral_t grid;
+    dt_bilateral_grid_size(&grid, width, height, 100.f, d->sigma_s / scale, d->sigma_r);
+    return backend->bilateral_grid(call->input, grid.size_x, grid.size_y, grid.size_z,
+                                       grid.sigma_s, grid.sigma_s_inv, grid.sigma_r_inv,
+                                       -.04f * d->detail * grid.sigma_r, FALSE, call->output);
+  }
+
+  const int last = 30 - __builtin_clz(MIN(width, height));
+  if(last < 1) return backend->copy_window(call->input, 0, 0, call->output);
+
+  // each reduction halves distances and reaches two fine samples on either side.
+  // four padding samples per level suffice, including the replicated outer sample
+  dt_iop_roi_t roi[30];
+  dt_halide_buffer_t *pyramid[30] = { NULL };
+  dt_halide_buffer_t *base = NULL;
+  int err = 0;
+  for(int l = 1; l <= last && !err; l++)
+  {
+    const int pad = MIN(4, 1 << (last - l));
+    roi[l] = (dt_iop_roi_t){ -pad, -pad, ((width - 1) >> l) + 1 + 2 * pad,
+                              ((height - 1) >> l) + 1 + 2 * pad, 1.f };
+    pyramid[l] = dt_halide_alloc_channels(backend, &roi[l], 7);
+    if(!pyramid[l]) err = halide_error_code_out_of_memory;
+    else if(l == 1)
+      err = backend->bilat_start(call->input, d->midtone, d->sigma_s, d->sigma_r, d->detail,
+                                 &pyramid[l]->buffer);
+    else
+      err = backend->bilat_reduce(&pyramid[l-1]->buffer, &pyramid[l]->buffer);
+  }
+
+  for(int l = last - 1; l >= 0 && !err; l--)
+  {
+    halide_buffer_t *const coarse = &pyramid[l+1]->buffer;
+    halide_buffer_t *const previous = base ? &base->buffer : coarse;
+    if(l == 0)
+      err = backend->bilat_finish(call->input, coarse, previous, d->midtone, d->sigma_s,
+                                  d->sigma_r, d->detail, call->output);
     else
     {
-      // dt_bilateral_init will have spit out an error message.  Now just copy the input to output
-      dt_iop_image_copy_by_size(o, i, roi_out->width, roi_out->height, piece->colors);
+      dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, &roi[l], 1);
+      err = next ? backend->bilat_expand(&pyramid[l]->buffer, coarse, previous, &next->buffer)
+                 : halide_error_code_out_of_memory;
+      dt_halide_free(base);
+      base = next;
     }
   }
-  else // s_mode_local_laplacian
-  {
-    local_laplacian(i, o, roi_in->width, roi_in->height,
-                    d->midtone, d->sigma_s, d->sigma_r, d->detail, 0);
-  }
+
+  dt_halide_free(base);
+  for(int l = 1; l <= last; l++) dt_halide_free(pyramid[l]);
+  return err;
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)

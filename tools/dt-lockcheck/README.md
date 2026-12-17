@@ -174,7 +174,7 @@ one of three threads, or `?` when it cannot tell. Most of this section explains
 | label | what it means |
 | --- | --- |
 | `gtk` | the GTK main thread: `gui_init`, `gui_update`, `gui_changed`, widget and draw callbacks, mouse and scroll handlers |
-| `pipe` | a pixelpipe worker thread, never the main thread, for the instance that owns `gui_data`: `process`, `process_cl`, `process_tiling*`, `modify_roi_in/out`, `tiling_callback`, `distort_mask`, `output_format` |
+| `pipe` | a pixelpipe worker thread, never the main thread, for the instance that owns `gui_data`: `process`, `process_halide`, `process_tiling*`, `modify_roi_in/out`, `tiling_callback`, `distort_mask`, `output_format` |
 | `either` | driven by the pipe, but GTK-thread code reaches it too, so it has no thread you can rely on |
 
 `either` covers `commit_params`, `init_pipe`, `cleanup_pipe`,

@@ -18,10 +18,8 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
-#include "common/imagebuf.h"
 #include "common/interpolation.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -32,6 +30,7 @@
 #include "gui/gtk.h"
 #include "gui/guides.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gdk/gdkkeysyms.h>
@@ -514,7 +513,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -567,7 +566,7 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->width = MAX(4, roi_out->width - dw);
   roi_out->height = MAX(4, roi_out->height - dh);
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-    "crop aspects", piece->pipe, self, DT_DEVICE_NONE, roi_in, NULL,
+    "crop aspects", piece->pipe, self, roi_in, NULL,
     " %s%s%sAspect=%.3f. odx: %.1f ody: %.1f --> width: %.1f height: %.1f aligners=%d %d corr=%d %d",
     d->aspect < 0.0f ? "toggled " : "",
     keep_aspect ? "fixed " : "",
@@ -594,28 +593,10 @@ void modify_roi_in(dt_iop_module_t *self,
   roi_in->y = CLAMP(roi_in->y, 0, (int)floorf(ih));
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_copy_image_roi(ovoid, ivoid, 4, roi_in, roi_out);
+  return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const size_t region[2] = { roi_out->width, roi_out->height };
-  return dt_opencl_enqueue_copy_image(piece->pipe->devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-}
-#endif
 
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,

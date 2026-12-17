@@ -38,7 +38,7 @@ static void test_independent_curves(void **state)
   init_pipe(&module, NULL, &piece);
   const dt_iop_toneequalizer_data_t *const data = piece.data;
   commit_params(&module, &saved, NULL, &piece);
-  const float correction = data->correction_lut[4 * LUT_RESOLUTION];
+  const float correction = pixel_correction(-4.f, data->factors, data->smoothing);
 
   // the editor has already moved on when the worker receives the saved edit
   live.shadows = -1.f;
@@ -48,11 +48,11 @@ static void test_independent_curves(void **state)
   module.gui_data = &gui;
   assert_true(update_curve_lut(&module));
   commit_params(&module, &saved, NULL, &piece);
-  assert_float_equal(data->correction_lut[4 * LUT_RESOLUTION], correction, 0.f);
+  assert_float_equal(pixel_correction(-4.f, data->factors, data->smoothing), correction, 0.f);
   assert_float_equal(gui.sigma, live.smoothing, 0.f);
 
   commit_params(&module, &live, NULL, &piece);
-  assert_true(data->correction_lut[4 * LUT_RESOLUTION] < correction);
+  assert_true(pixel_correction(-4.f, data->factors, data->smoothing) < correction);
   assert_memory_equal(data->factors, gui.factors, sizeof(data->factors));
   cleanup_pipe(&module, NULL, &piece);
 }
@@ -64,7 +64,7 @@ static void test_luminance_outputs(void **state)
   dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_PREVIEW };
   const dt_iop_roi_t roi = { 0, 0, 2, 1, 1.f };
   dt_dev_pixelpipe_iop_t piece = {
-    .module = &module, .pipe = &pipe, .colors = 4, .processed_roi_out = roi
+    .module = &module, .pipe = &pipe, .colors = 4, .processed_roi_in = roi, .processed_roi_out = roi
   };
   dt_iop_toneequalizer_params_t p = {
     .smoothing = M_SQRT2_F, .feathering = 1.f, .details = DT_TONEEQ_NONE,
@@ -74,12 +74,18 @@ static void test_luminance_outputs(void **state)
   commit_params(&module, &p, &pipe, &piece);
   const float in[8] DT_ALIGNED_ARRAY = { .125f, .25f, .125f, .75f, 1.f, .5f, 0.f, .5f };
   float plain[8] DT_ALIGNED_ARRAY, out[8] DT_ALIGNED_ARRAY;
-  process(&module, &piece, in, plain, &roi, &roi);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &roi, (void *)in);
+  dt_halide_bind(&dst, &roi, plain);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  assert_int_equal(process_halide(&piece, &call), 0);
   assert_null(piece.readout);
 
   // the observed plane is the boosted value before display normalization
   piece.plan.readout = TRUE;
-  process(&module, &piece, in, out, &roi, &roi);
+  dt_halide_bind(&dst, &roi, out);
+  assert_int_equal(process_halide(&piece, &call), 0);
+  assert_int_equal(piece.record_readout(&piece, &call), 0);
   assert_memory_equal(plain, out, sizeof(out));
   assert_non_null(piece.readout);
   const float *const mask = g_bytes_get_data(piece.readout->value, NULL);
@@ -91,7 +97,7 @@ static void test_luminance_outputs(void **state)
   module.request_operation_display = FALSE;
   piece.plan.readout = FALSE;
   piece.plan.display = TRUE;
-  process(&module, &piece, in, out, &roi, &roi);
+  assert_int_equal(process_halide(&piece, &call), 0);
   assert_null(piece.readout);
   assert_int_equal(pipe.mask_display, DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU);
   for(int c = 0; c < 3; c++)

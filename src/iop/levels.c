@@ -25,19 +25,16 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces.h"
-#include "common/imagebuf.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/openmp_maths.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/accelerators.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include "libs/colorpicker.h"
 
@@ -87,20 +84,6 @@ typedef struct dt_iop_levels_gui_data_t
   GtkWidget *percentile_white;
   GtkWidget *blackpick, *greypick, *whitepick;
 } dt_iop_levels_gui_data_t;
-
-typedef struct dt_iop_levels_data_t
-{
-  float percentiles[3];
-  float levels[3];
-  float in_inv_gamma;
-  float lut[0x10000];
-} dt_iop_levels_data_t;
-
-typedef struct dt_iop_levels_global_data_t
-{
-  int kernel_levels;
-} dt_iop_levels_global_data_t;
-
 
 const char *deprecated_msg()
 {
@@ -219,34 +202,6 @@ static float _percentile(const dt_dev_pixelpipe_iop_t *piece, const float percen
   return 1.f;
 }
 
-static void compute_lut(dt_dev_pixelpipe_iop_t *piece)
-{
-  dt_iop_levels_data_t *d = piece->data;
-
-  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS)
-  {
-    const float black = _percentile(piece, d->percentiles[0]);
-    const float white = _percentile(piece, d->percentiles[2]);
-    // coincident percentiles contain no range to stretch
-    const float center = black < white ? d->percentiles[1] / 100.f : .5f;
-    d->levels[0] = black < white ? black : 0.f;
-    d->levels[2] = black < white ? white : 1.f;
-    d->levels[1] = (1.f - center) * d->levels[0] + center * d->levels[2];
-  }
-
-  // Building the lut for values in the [0,1] range
-  float delta = (d->levels[2] - d->levels[0]) / 2.0f;
-  float mid = d->levels[0] + delta;
-  float tmp = (d->levels[1] - mid) / delta;
-  d->in_inv_gamma = pow(10, tmp);
-
-  for(unsigned int i = 0; i < 0x10000; i++)
-  {
-    float percentage = (float)i / (float)0x10000ul;
-    d->lut[i] = 100.0f * powf(percentage, d->in_inv_gamma);
-  }
-}
-
 void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
                         dt_dev_pixelpipe_t *pipe)
 {
@@ -311,78 +266,33 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   }
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-  const dt_iop_levels_data_t *const d = piece->data;
-
-  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS) compute_lut(piece);
-
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-  const size_t offset = (size_t)(roi_out->y - roi_in->y) * roi_in->width + (roi_out->x - roi_in->x);
-  const float level_black = d->levels[0];
-  const float level_range = d->levels[2] - d->levels[0];
-  const float inv_gamma = d->in_inv_gamma;
-  const float *lut = d->lut;
-
-  DT_OMP_FOR()
-  for(size_t y = 0; y < roi_out->height; y++)
+  const dt_iop_levels_params_t *const d = piece->data;
+  float black, range, center;
+  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS)
   {
-    const float *const row = in + 4 * (offset + y * roi_in->width);
-    float *const dest = out + 4 * y * roi_out->width;
-    for(size_t i = 0; i < 4U * roi_out->width; i += 4)
+    black = _percentile(piece, d->black);
+    const float white = _percentile(piece, d->white);
+    range = white - black;
+    center = d->gray / 100.f;
+    // coincident percentiles contain no range to stretch
+    if(range <= 0.f)
     {
-      const float L = row[i] / 100.f;
-      const float value = L <= level_black ? 0.f : (L - level_black) / level_range;
-      const float mapped = value < 1.f ? lut[(unsigned int)(value * 0x10000ul)]
-                                       : 100.f * powf(value, inv_gamma);
-      const float denom = MAX(row[i], .01f);
-      dest[i] = mapped;
-      dest[i+1] = row[i+1] * mapped / denom;
-      dest[i+2] = row[i+2] * mapped / denom;
-      dest[i+3] = row[i+3];
+      black = 0.f;
+      range = 1.f;
+      center = .5f;
     }
   }
+  else
+  {
+    black = d->levels[0];
+    range = d->levels[2] - black;
+    center = (d->levels[1] - black) / range;
+  }
+  const float gamma = powf(10.f, 2.f * center - 1.f);
+  return call->backend->levels(call->input, black, range, gamma, call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_levels_data_t *d = piece->data;
-  dt_iop_levels_global_data_t *gd = self->global_data;
-
-  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS) compute_lut(piece);
-
-  cl_mem dev_lut = NULL;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const int dx = roi_out->x - roi_in->x;
-  const int dy = roi_out->y - roi_in->y;
-  dev_lut = dt_opencl_copy_host_to_image(devid, d->lut, 256, 256, sizeof(float));
-  if(dev_lut == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_levels, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_lut), CLARG(d->levels[0]),
-    CLARG(d->levels[2]), CLARG(d->in_inv_gamma), CLARG(dx), CLARG(dy));
-
-error:
-  dt_opencl_release_mem_object(dev_lut);
-  return err;
-}
-#endif
 
 // void init_presets (dt_iop_module_so_t *self)
 //{
@@ -398,41 +308,12 @@ error:
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_levels_data_t *d = piece->data;
-  dt_iop_levels_params_t *p = (dt_iop_levels_params_t *)p1;
-
-  if(p->mode == LEVELS_MODE_AUTOMATIC)
-  {
-    piece->region = DT_DEV_REGION_WHOLE;
-    piece->histogram_domain = DT_DEV_HISTOGRAM_PROCESS;
-    piece->histogram_bins = 16384;
-    d->percentiles[0] = p->black;
-    d->percentiles[1] = p->gray;
-    d->percentiles[2] = p->white;
-  }
-  else
-  {
-    piece->region = DT_DEV_REGION_POINTWISE;
-    piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
-    piece->histogram_bins = 256;
-
-    d->levels[0] = p->levels[0];
-    d->levels[1] = p->levels[1];
-    d->levels[2] = p->levels[2];
-    compute_lut(piece);
-  }
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_levels_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  // clean up everything again.
-  free(piece->data);
-  piece->data = NULL;
+  dt_iop_levels_params_t *const d = piece->data;
+  *d = *(const dt_iop_levels_params_t *)p1;
+  const gboolean automatic = d->mode == LEVELS_MODE_AUTOMATIC;
+  piece->region = automatic ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+  piece->histogram_domain = automatic ? DT_DEV_HISTOGRAM_PROCESS : DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = automatic ? 16384 : 256;
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -470,22 +351,6 @@ void init(dt_iop_module_t *self)
   d->levels[0] = 0.0f;
   d->levels[1] = 0.5f;
   d->levels[2] = 1.0f;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_levels_global_data_t *gd = malloc(sizeof(dt_iop_levels_global_data_t));
-  self->data = gd;
-  gd->kernel_levels = dt_opencl_create_kernel(program, "levels");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_levels_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_levels);
-  free(self->data);
-  self->data = NULL;
 }
 
 void gui_init(dt_iop_module_t *self)

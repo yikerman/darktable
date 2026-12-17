@@ -28,31 +28,8 @@
  * spektrafilm release is adopted by re-running the exporter — no rebake, no
  * code changes as long as the model version matches.
  *
- * Model version tracked by this port: spektrafilm 0.3.x runtime
- * (SimulationPipeline: filming.expose → filming.develop → printing.expose →
- * printing.develop → scanning.scan). The stochastic / spatial effects
- * (grain, halation, scatter, diffusion filters, coupler diffusion blur) are
- * intentionally *not* in this engine — they act between the per-pixel
- * stages and stay in the caller (darktable already has fast gaussian
- * infrastructure; see spektra_core.c).
- *
- * Pipeline stages exposed here (all deterministic, all pure per-pixel):
- *
- *   rgb_in --expose--> raw (linear film exposure)          [caller: highlight
- *      boost, diffusion filter, scatter, halation in linear domain]
- *   raw --lograw--> log_raw
- *   log_raw --develop_corr--> DIR coupler correction       [caller: blur]
- *   (log_raw, corr) --develop--> cmy film density          [caller: grain]
- *   cmy --print_expose--> log_raw_print
- *   log_raw_print --print_develop--> cmy print density
- *   cmy --scan--> rgb_out (linear, output primaries, gamut compressed)
- *
- * The heavy spectral integrals (print exposure through the filtered
- * enlarger illuminant, scan through the viewing illuminant to XYZ) can run
- * either exactly per pixel or through runtime-built 3D tables with monotone
- * PCHIP interpolation — the same two paths the reference implementation
- * has (use_enlarger_lut / use_scanner_lut). The tables are built here from
- * profile data at sf_sim_build() time; nothing is pre-baked on disk.
+ * The simulation owns the tables used for image rendering. The host also
+ * evaluates a single sample for the output gain pickers.
  */
 
 #pragma once
@@ -243,179 +220,53 @@ sf_profile_t *sf_profile_load(const char *path,
                               float development_min,
                               char **errmsg);
 void sf_profile_free(sf_profile_t *profile);
-/* ---------------------------------------------------------- GPU export -- */
 
-/* Float copies of everything a per-pixel GPU port needs. Buffers are malloc'd
- * and owned by this struct EXCEPT cmax_table, which borrows the sim's own
- * float table (keep the sim alive while using the export).
- * Only the table-based paths export: lut_steps must be >= 2 (exact spectral
- * has no GPU path) or sf_sim_gpu_export() returns NULL. */
-typedef struct sf_sim_gpu_t
+typedef struct sf_spectral_lut_t
 {
-  /* expose: work RGB -> film raw exposure */
-  float m_in[9];
-  float ev_scale;
-  float raw_scale; /* applied with the log, after the pre-film spatial effects */
+  float base[3], inverse[3];
+  const float *values, *sx, *sy, *sz, *low, *high;
+} sf_spectral_lut_t;
+
+// borrowed from the simulation until sf_sim_free(). The matrices group
+// contributions by input component, as in dt_apply_transposed_color_matrix
+typedef struct sf_sim_tables_t
+{
+  float m_in[3][3], ev_scale, raw_scale;
   int tc_n;
-  float *tc_lut; /* tc_n * tc_n * 3 */
-  /* film develop */
-  /* inv_le_step = 1/le_step, computed once in double by the host and rounded
-     a single time to float -- the same value the CPU path uses in
-     interp_curve_uniform_f(). Not le_step: the kernel must not re-derive the
-     reciprocal on-device from an independently-rounded le_step, for the same
-     reason as enl_inv_range below. */
+  const float *tc_lut;
   float le0, inv_le_step;
-  float *curves_norm;   /* SF_NLE*3 */
-  float *curves_before; /* SF_NLE*3 (== curves_norm when couplers off) */
-  float couplers_M[9];  /* row donor -> column receiver, amount-scaled */
-  float film_dmax[3];
-  int film_positive, couplers_active;
-  /* printing (has_print == 0 in scan-film mode; buffers NULL then) */
-  int has_print, steps;
-  /* enl_inv_range[c] = 1/(enl_hi[c]-enl_lo[c]), computed once in double
-     precision by the host (spektra_sim.c's sf_sim_build) and rounded a
-     single time to float -- the same value the CPU fast path uses in
-     sf_sim_print_expose. Not enl_hi: the kernel must not re-derive
-     hi-lo on-device from independently-rounded lo/hi, which is a
-     catastrophic-cancellation hazard on narrow-range channels and was
-     the source of a real CPU/GPU divergence (see spektrafilm.cl's
-     spektrafilm_print_expose). */
-  float enl_lo[3], enl_inv_range[3];
-  float *enl_lut, *enl_sx, *enl_sy, *enl_sz; /* steps^3 * 3 */
-  float *enl_cmin, *enl_cmax;                /* (steps-1)^3 * 3 */
-  /* log10_print_exposure, NOT print_exposure: the print exposure is applied
-     as an addition in the log domain (see spektrafilm_print_expose), matching
-     what sf_sim_print_expose does on the CPU. */
-  float log10_print_exposure;
-  float *print_curves; /* SF_NLE*3 */
-  /* scanning */
-  /* scan_inv_range[c] = 1/(scan_hi[c]-scan_lo[c]); see enl_inv_range above. */
-  float scan_lo[3], scan_inv_range[3];
-  float *scan_lut, *scan_sx, *scan_sy, *scan_sz, *scan_cmin, *scan_cmax;
-  float m_out[9]; /* XYZ(view illuminant) -> output RGB, CAT02 included */
-  int scan_bw_on;   /* scanner black/white point (positive film scans) */
-  float scan_bw_m, scan_bw_q;
-  float glare_xyz[3]; /* viewing illuminant XYZ, Y = 1: the glare veil's colour */
-  /* Langmuir couplers (dev/0.4+ packs; flags 0 on 0.3.x = linear) */
-  int film_bw; /* B&W stock: achromatic (channel-coupled) grain */
+  const float *curves_norm, *curves_before;
+  float couplers_M[3][3], film_dmax[3];
+  int film_positive, film_bw, couplers_active;
   float coupler_diff_um, coupler_tail_um, coupler_tail_w;
   int couplers_donor_lm, couplers_recv_lm;
   float couplers_donor_K[3], couplers_donor_Dref[3];
   float couplers_recv_Kr[3], couplers_recv_cref[3];
-  /* per-film grain catalogue data (film_render_defaults[stock].grain in the
-     pack): RMS-granularity, uniformity and density floor, replacing the
-     earlier one-size-fits-all constants */
-  float grain_rms[3], grain_uniformity[3], grain_dmin[3];
-  /* multi-sublayer grain model (see sf_grain_layers_t / _sf_build_grain_layers
-     in spektra_sim.c): n==1 for a single-layer curve fit, the existing
-     single-layer behavior. The two per-exposure-grid tables are borrowed
-     pointers into the sim's own storage (same convention as cmax_table
-     below), not copied -- process_cl() turns them into a device constant
-     buffer the same way it already does for cmax_table. */
+
+  float grain_uniformity[3], grain_dmin[3];
   int grain_n_sublayers;
-  float grain_particle_scale[SF_GRAIN_MAX_SUBLAYERS];
   float grain_layer_dmax[SF_GRAIN_MAX_SUBLAYERS][3];
   float grain_layer_npart[SF_GRAIN_MAX_SUBLAYERS][3];
   float grain_layer_dmin[SF_GRAIN_MAX_SUBLAYERS][3];
-  const float *grain_layer_curve;       /* [SF_NLE][SF_GRAIN_MAX_SUBLAYERS][3], borrowed */
-  const float *grain_layer_curve_total; /* [SF_NLE][3], borrowed */
-  /* per-film halation preset (film_render_defaults[stock].halation in the
-     pack): back-reflection strength per channel and first-bounce radius;
-     falls back to SF_HALATION_STRENGTH_DEFAULT_* / SF_HALATION_SIGMA_DEFAULT_UM
-     (spektra_sim.c) when the pack has no per-stock entry. See
-     sf_sim_halation_params(). */
-  float halation_strength[3], halation_first_sigma_um;
-  float scatter_core_um[3], scatter_tail_um[3], scatter_tail_weight[3];
-  /* output gamut compression */
-  int out_compress; /* sf_output_compress_t */
-  float out_luminance_boost;
-  float out_scale;
-  float out_rgb2xyz[9], out_xyz2rgb[9];
-  float oklab_m1[9], oklab_m2[9], oklab_m1inv[9], oklab_m2inv[9];
-  const float *cmax_table; /* cmax_nl * cmax_nh, borrowed from the sim */
+  const float *grain_layer_curve, *grain_layer_curve_total;
+  double halation_strength[3], halation_first_sigma_um;
+  double scatter_core_um[3], scatter_tail_um[3], scatter_tail_weight[3];
+
+  int steps;
+  sf_spectral_lut_t enlarger, scanner;
+  float log10_print_exposure;
+  const float *print_curves;
+  int scan_bw_on;
+  float scan_bw_m, scan_bw_q, glare_xyz[3];
+  float m_out[3][3], rgb_to_lms[3][3], lms_to_rgb[3][3];
+  float oklab_m2[3][3], oklab_m2inv[3][3];
+  const float *cmax_table;
   int cmax_nl, cmax_nh;
-} sf_sim_gpu_t;
+} sf_sim_tables_t;
 
-sf_sim_gpu_t *sf_sim_gpu_export(const sf_sim_t *sim);
-void sf_sim_gpu_free(sf_sim_gpu_t *g);
+// only simulations with complete float LUTs can be exported
+bool sf_sim_export(const sf_sim_t *sim, sf_sim_tables_t *tables);
 
-int sf_sim_film_bw(const sf_sim_t *sim);
-/* per-film grain catalogue data (rms_granularity, uniformity, density_min);
-   falls back to the legacy fixed constants (SF_GRAIN_LEGACY_* in
-   spektra_core.h) when sim is NULL or the pack predates per-film grain. */
-void sf_sim_film_grain3(const sf_sim_t *sim,
-                        float rms[3],
-                        float uniformity[3],
-                        float dmin[3]);
-/* Sum of the per-sub-layer density floors, per channel -- the amount the grain
- * sampler actually adds to a pixel's density, and so the amount the caller has
- * to take back off to recover a zero-mean delta. Equals grain_density_min for a
- * single-layer stock, but NOT in general: the multi-sub-layer table's floors are
- * density_max_fractions[l] * density_min and their sum is not constrained to
- * density_min. Only this sum leaves the delta zero-mean; grain_density_min in
- * its place biases it by (sum - density_min) per unit grain strength. */
-void sf_sim_grain_dmin_total(const sf_sim_t *sim,
-                             float dmin_total[3]);
-
-/* Multi-sublayer grain model (see _sf_build_grain_layers in spektra_sim.c):
- * n==1 for any stock whose own fitted density-curve model is single-layer
- * (or the pack has no particle_scale_sublayers for it) -- the existing
- * single-layer behavior, not a fallback approximation of a separate case.
- * layer_curve/layer_curve_total point into the sim's own storage (valid for
- * the sim's lifetime; not copied, since the table is a small but non-trivial
- * SF_NLE*SF_GRAIN_MAX_SUBLAYERS*3 floats). */
-typedef struct sf_grain_layers_t
-{
-  int n;
-  double particle_scale[SF_GRAIN_MAX_SUBLAYERS];
-  double layer_dmax[SF_GRAIN_MAX_SUBLAYERS][3];
-  double layer_npart[SF_GRAIN_MAX_SUBLAYERS][3];
-  double layer_dmin[SF_GRAIN_MAX_SUBLAYERS][3];
-  const float (*layer_curve)[SF_GRAIN_MAX_SUBLAYERS][3]; /* [SF_NLE][sublayer][channel] */
-  const float (*layer_curve_total)[3];                   /* [SF_NLE][channel] */
-} sf_grain_layers_t;
-void sf_sim_grain_layers(const sf_sim_t *sim,
-                         sf_grain_layers_t *out);
-/* Multi-sublayer grain delta (see _sf_build_grain_layers / sf_grain_layers_t
- * above). A single-layer curve fit is the trivial n == 1 case of the same
- * model, so every stock goes through here.
- * npart_scale rescales the build-time-precomputed layer_npart (built at the
- * fixed SF_GRAIN_REF_UM reference scale, since it depends on curve/coupler
- * state baked in at sf_sim_build time, not just resolution) up to the live
- * pipe's real pixel_um: pass (pixel_um*pixel_um)/(SF_GRAIN_REF_UM*SF_GRAIN_REF_UM). */
-void sf_grain_delta_ml(const sf_grain_layers_t *layers,
-                       const float dens[3],
-                       float amount,
-                       float out_delta[3],
-                       uint32_t xi,
-                       uint32_t yi,
-                       int mono,
-                       const float dmin_c[3],
-                       const float unif_c[3],
-                       float npart_scale,
-                       uint32_t salt);
-/* Same per-sub-layer sampling as sf_grain_delta_ml, split in two so the
- * caller can dye-cloud-blur each sub-layer's whole-image buffer
- * independently (upstream's layer_particle_model blur_particle) before
- * summing them -- see the definitions in spektra_sim.c for the full
- * rationale. sf_grain_curve_pos() is the position of `density` on the
- * channel's total curve, sf_grain_raw_sample_sl() sub-layer sl's raw
- * (un-combined, pre-dmin-subtraction) sample at that position. */
-float sf_grain_curve_pos(const sf_grain_layers_t *layers,
-                         float density,
-                         int channel_idx);
-float sf_grain_raw_sample_sl(const sf_grain_layers_t *layers,
-                             float pos,
-                             int channel_idx,
-                             int seed_ch,
-                             int sl,
-                             uint32_t xi,
-                             uint32_t yi,
-                             float unif_c,
-                             float npart_scale,
-                             uint32_t salt);
-/* SF_GRAIN_MAX_SUBLAYERS is defined earlier in this header, next to SF_NLE
-   (both are needed by sf_sim_gpu_t above, which comes before this point). */
 bool sf_pack_film_grain(const sf_pack_t *pack,
                         const char *film_stock,
                         double rms[3],
@@ -432,33 +283,11 @@ bool sf_pack_film_grain(const sf_pack_t *pack,
 #define SF_EXPTAIL_R1 1.5236
 #define SF_EXPTAIL_R2 2.7684
 
-void sf_sim_coupler_diffusion(const sf_sim_t *sim,
-                              double *size_um,
-                              double *tail_um,
-                              double *tail_w);
 bool sf_pack_film_coupler_diffusion(const sf_pack_t *pack,
                                     const char *film_stock,
                                     double *size_um,
                                     double *tail_um,
                                     double *tail_w);
-
-/* per-film halation preset (film_render_defaults[stock].halation in the pack):
- * back-reflection strength per channel (R/G/B) and the first-bounce Gaussian
- * radius in micrometres. Both `strength` and `first_sigma_um` may be NULL if
- * the caller only wants one. Falls back to the generic still-film /
- * strong-antihalation baseline (SF_HALATION_STRENGTH_DEFAULT_* /
- * SF_HALATION_SIGMA_DEFAULT_UM in spektra_sim.c) when `sim` is NULL or the
- * pack predates per-stock halation data. */
-void sf_sim_halation_params(const sf_sim_t *sim,
-                            double strength[3],
-                            double *first_sigma_um);
-/* [df] per-film in-emulsion scatter PSF: Gaussian core radius, exponential tail
- * decay (both micrometres on film) and the core/tail mix weight, per channel.
- * Falls back to the schema defaults when sim is NULL or the pack has no entry. */
-void sf_sim_scatter_params(const sf_sim_t *sim,
-                           double core_um[3],
-                           double tail_um[3],
-                           double tail_weight[3]);
 
 const char *sf_profile_stock(const sf_profile_t *p);
 const char *sf_profile_name(const sf_profile_t *p);
@@ -645,85 +474,6 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
                        char **errmsg);
 void sf_sim_free(sf_sim_t *sim);
 
-/* Replace the two output gains of a built simulation: the pre-compression XYZ
- * multiplier and the post-compression scale (params out_luminance_boost and
- * out_scale). Neither enters any table, so a caller can move them without
- * rebuilding. Not synchronised: call it while nothing is rendering with sim. */
-void sf_sim_set_output_gain(sf_sim_t *sim,
-                            float out_luminance_boost,
-                            float out_scale);
-
-/* info for the caller's spatial effects */
-double sf_sim_film_dmax(const sf_sim_t *sim,
-                        int ch); /* normalized curve max */
-
-/* ------------------------------------------------------ per-pixel API --- */
-/* All buffers are interleaved float with `nch` floats per pixel (>= 3);
- * channels 0..2 are read/written, remaining channels are left untouched.
- * In-place operation (in == out) is allowed for every stage. */
-
-/* linear input RGB -> linear film raw exposure (includes 2^ev), floored at 0 */
-void sf_sim_expose(const sf_sim_t *sim,
-                   const float *rgb_in,
-                   float *raw,
-                   size_t npix,
-                   int nch_in,
-                   int nch_out);
-
-/* raw -> log10(max(raw * raw_scale, 0) + 1e-10), in place. raw_scale is the
- * positive scan's black/white exposure correction, 1 otherwise */
-void sf_sim_lograw(const sf_sim_t *sim,
-                   float *raw,
-                   size_t npix,
-                   int nch);
-
-/* DIR coupler correction field (to be spatially blurred by the caller).
- * corr is a 3-channel interleaved buffer. No-op fill of zeros when couplers
- * are inactive. */
-void sf_sim_develop_corr(const sf_sim_t *sim,
-                         const float *lograw,
-                         float *corr,
-                         size_t npix,
-                         int nch_in);
-
-/* (lograw, blurred corr) -> cmy film density. corr may be NULL (no couplers). */
-void sf_sim_develop(const sf_sim_t *sim,
-                    const float *lograw,
-                    const float *corr,
-                    float *cmy,
-                    size_t npix,
-                    int nch_in,
-                    int nch_out);
-
-/* cmy film density -> log print raw exposure (through the enlarger) */
-void sf_sim_print_expose(const sf_sim_t *sim,
-                         const float *cmy,
-                         float *lograw,
-                         size_t npix,
-                         int nch_in,
-                         int nch_out);
-
-/* log print raw -> cmy print density */
-void sf_sim_print_develop(const sf_sim_t *sim,
-                          const float *lograw,
-                          float *cmy,
-                          size_t npix,
-                          int nch_in,
-                          int nch_out);
-
-/* cmy density (print, or film when scan_film) -> linear output RGB,
- * gamut compressed per params->output_compress. glare, when not NULL, is a
- * per-pixel veil (one float per pixel, see sf_glare_field) added as the viewing
- * illuminant in XYZ before the output matrix */
-void sf_sim_scan(const sf_sim_t *sim,
-                 const float *cmy,
-                 const float *glare,
-                 float *rgb_out,
-                 size_t npix,
-                 int nch_in,
-                 int nch_out);
-
-
 /* pre-compression OkLab lightness a single RGB triple would land at, using
  * boost_override in place of the sim's own out_luminance_boost -- see
  * spektra_sim.c for the full rationale (used by the precompression-boost
@@ -740,3 +490,8 @@ float sf_sim_probe_lightness_scale(const sf_sim_t *sim,
 #ifdef __cplusplus
 }
 #endif
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

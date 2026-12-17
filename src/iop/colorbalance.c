@@ -24,7 +24,6 @@ http://www.youtube.com/watch?v=JVoUgR6bhBc
 #include "common/exif.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
@@ -35,6 +34,7 @@ http://www.youtube.com/watch?v=JVoUgR6bhBc
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <stdlib.h>
@@ -129,16 +129,9 @@ typedef struct dt_iop_colorbalance_gui_data_t
 typedef struct dt_iop_colorbalance_data_t
 {
   dt_iop_colorbalance_mode_t mode;
-  float lift[CHANNEL_SIZE], gamma[CHANNEL_SIZE], gain[CHANNEL_SIZE];
+  float slope[3], offset[3], power[3];
   float saturation, contrast, grey, saturation_out;
 } dt_iop_colorbalance_data_t;
-
-typedef struct dt_iop_colorbalance_global_data_t
-{
-  int kernel_colorbalance;
-  int kernel_colorbalance_cdl;
-  int kernel_colorbalance_lgg;
-} dt_iop_colorbalance_global_data_t;
 
 
 const char *name()
@@ -320,7 +313,6 @@ void init_presets(dt_iop_module_so_t *self)
 }
 
 static const dt_aligned_pixel_t zero = { 0.0f, 0.0f, 0.0f, 0.0f };
-static const dt_aligned_pixel_t one = { 1.0f, 1.0f, 1.0f, 1.0f };
 
 DT_OMP_DECLARE_SIMD(simdlen(4))
 static inline float CDL(float x, float slope, float offset, float power)
@@ -344,415 +336,20 @@ static inline void _apply_CDL(dt_aligned_pixel_t x,
   dt_vector_powf(res, power, x);
 }
 
-static inline void _apply_fulcrum_contrast(dt_aligned_pixel_t rgb,
-                                           const dt_aligned_pixel_t grey,
-                                           const dt_aligned_pixel_t contrast_power)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_vector_max(rgb, rgb, zero);	// clip away negatives
-  for_each_channel(c)
-    rgb[c] /= grey[c];
-  dt_vector_powf(rgb, contrast_power, rgb);
-  for_each_channel(c)
-    rgb[c] *= grey[c];
+  const dt_iop_colorbalance_data_t *const d = piece->data;
+  const gboolean legacy = d->mode == LEGACY;
+  const dt_colormatrix_t *const from_xyz =
+    legacy ? &xyz_to_srgb_transposed : &xyz_to_prophotorgb_transpose;
+  const dt_colormatrix_t *const to_xyz =
+    legacy ? &sRGB_to_xyz_transposed : &prophotorgb_to_xyz_transpose;
+  return call->backend->colorbalance(
+    call->input, DT_HALIDE_MATRIX(*from_xyz), DT_HALIDE_MATRIX(*to_xyz),
+    d->slope[0], d->slope[1], d->slope[2], d->offset[0], d->offset[1], d->offset[2],
+    d->power[0], d->power[1], d->power[2], d->saturation, d->saturation_out,
+    d->contrast, d->grey, legacy, d->mode == LIFT_GAMMA_GAIN, call->output);
 }
-
-static void _process_legacy(const dt_aligned_pixel_t in,
-                            dt_aligned_pixel_t out,
-                            const size_t npixels,
-                            const dt_aligned_pixel_t lift,
-                            const dt_aligned_pixel_t gamma_inv,
-                            const dt_aligned_pixel_t gain)
-{
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // transform the pixel to sRGB:
-    // Lab -> XYZ
-    dt_aligned_pixel_t XYZ = { 0.0f };
-    dt_Lab_to_XYZ(in + 4*k, XYZ);
-
-    // XYZ -> sRGB
-    dt_aligned_pixel_t rgb = { 0.0f };
-    dt_XYZ_to_sRGB(XYZ, rgb);
-
-    // do the calculation in RGB space
-    for_each_channel(c)
-    {
-      // lift gamma gain - apply lift and gain
-      rgb[c] = ((( rgb[c] - one[c]) * lift[c]) + one[c]) * gain[c];
-    }
-    dt_vector_max(rgb, rgb, zero);  // clip away negatives
-    // lift gamma gain - apply gamma
-    dt_vector_powf(rgb, gamma_inv, rgb);
-
-    // transform the result back to Lab
-    // sRGB -> XYZ
-    dt_sRGB_to_XYZ(rgb, XYZ);
-
-    // XYZ -> Lab
-    dt_aligned_pixel_t res;
-    dt_XYZ_to_Lab(XYZ, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static inline void _apply_lgg(dt_aligned_pixel_t rgb,
-                       const dt_aligned_pixel_t lift,
-                       const dt_aligned_pixel_t gamma_inv,
-                       const dt_aligned_pixel_t gain)
-{
-  dt_vector_max(rgb, rgb, zero);  	// clip away negatives
-  // RGB gamma correction
-  static const dt_aligned_pixel_t power = { 1.0f/2.2f, 1.0f/2.2f, 1.0f/2.2f, 1.0f/2.2f };
-  dt_vector_powf(rgb, power, rgb);
-  for_each_channel(c)
-  {
-    // lift gamma gain - apply lift and gain
-    rgb[c] = ((( rgb[c] - one[c]) * lift[c]) + one[c]) * gain[c];
-  }
-  dt_vector_max(rgb, rgb, zero);	// clip away negatives
-  dt_vector_powf(rgb, gamma_inv, rgb);
-}
-
-static void _process_lgg(const dt_aligned_pixel_t in,
-                         dt_aligned_pixel_t out,
-                         const size_t npixels,
-                         const dt_aligned_pixel_t lift_,
-                         const dt_aligned_pixel_t gamma_inv_,
-                         const dt_aligned_pixel_t gain_,
-                         const float grey,
-                         const float saturation,
-                         const float saturation_out,
-                         const dt_aligned_pixel_t contrast_power)
-{
-  const int run_saturation = fabsf(saturation - 1.0f) > 1e-6;
-  const int run_saturation_out = fabsf(saturation_out - 1.0f) > 1e-6;
-  const int run_contrast = fabsf(contrast_power[0] - 1.0f) > 1e-6;
-
-  if(!run_saturation && !run_saturation_out && !run_contrast)
-  {
-    // fully neutral settings, only apply the curves
-    for(size_t k = 0; k < npixels; k++)
-    {
-      // transform the pixel to ProphotoRGB:
-      // Lab -> XYZ -> RGB, return Y as luma
-      dt_aligned_pixel_t rgb;
-      (void)dt_Lab_to_prophotorgb(in + 4*k, rgb);
-      _apply_lgg(rgb, lift_, gamma_inv_, gain_);
-      // transform the result back to Lab
-      // ProphotoRGB -> XYZ -> Lab
-      dt_aligned_pixel_t res;
-      dt_prophotorgb_to_Lab(rgb, res);
-      copy_pixel_nontemporal(out + 4*k, res);
-    }
-    return;
-  }
-
-  const dt_aligned_pixel_t grey4 = { grey, grey, grey, grey };
-  const dt_aligned_pixel_t saturation4 = { saturation, saturation, saturation, saturation };
-  const dt_aligned_pixel_t saturation_out4
-    = { saturation_out, saturation_out, saturation_out, saturation_out };
-
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // transform the pixel to ProphotoRGB:
-    // Lab -> XYZ -> RGB, return Y as luma
-    dt_aligned_pixel_t rgb;
-    float luma = dt_Lab_to_prophotorgb(in + 4*k, rgb);
-    if(run_saturation)
-    {
-      // main saturation input
-      for_each_channel(c)
-        rgb[c] = luma + saturation4[c] * (rgb[c] - luma);
-    }
-    _apply_lgg(rgb, lift_, gamma_inv_, gain_);
-    // main saturation output
-    if(run_saturation_out)
-    {
-      luma = dt_prophotorgb_to_XYZ_luma(rgb);
-      for_each_channel(c)
-        rgb[c] = luma + saturation_out4[c] * (rgb[c] - luma);
-    }
-
-    // fulcrum contrat
-    if(run_contrast)
-    {
-      _apply_fulcrum_contrast(rgb, grey4, contrast_power);
-    }
-    // transform the result back to Lab
-    // ProphotoRGB -> XYZ -> Lab
-    dt_aligned_pixel_t res;
-    dt_prophotorgb_to_Lab(rgb, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static void _process_sop(const dt_aligned_pixel_t in,
-                         dt_aligned_pixel_t out,
-                         const size_t npixels,
-                         const dt_aligned_pixel_t lift,
-                         const dt_aligned_pixel_t gamma,
-                         const dt_aligned_pixel_t gain,
-                         const float grey,
-                         const float saturation,
-                         const float saturation_out,
-                         const float contrast_amt,
-                         const dt_aligned_pixel_t contrast_power)
-{
-  const int run_saturation = fabsf(saturation - 1.0f) > 1e-6;
-  const int run_saturation_out = fabsf(saturation_out - 1.0f) > 1e-6;
-  const int run_contrast = fabsf(contrast_amt - 1.0f) > 1e-6;
-
-  if(!run_saturation && !run_saturation_out && !run_contrast)
-  {
-    // fully neutral settings, only apply the curves
-    for(size_t k = 0; k < npixels; k++)
-    {
-    // transform the pixel to RGB:
-    // Lab -> XYZ -> RGB, return Y as luma
-    dt_aligned_pixel_t rgb;
-    (void)dt_Lab_to_prophotorgb(in + 4*k, rgb);
-    _apply_CDL(rgb, gain, lift, gamma);
-    // transform the result back to Lab
-    // ProphotoRGB -> XYZ -> Lab
-    dt_aligned_pixel_t res;
-    dt_prophotorgb_to_Lab(rgb , res);
-    copy_pixel_nontemporal(out + 4*k, res);
-    }
-    return;
-  }
-
-  const dt_aligned_pixel_t grey4 = { grey, grey, grey, grey };
-  const dt_aligned_pixel_t saturation4 = { saturation, saturation, saturation, saturation };
-  const dt_aligned_pixel_t saturation_out4
-    = { saturation_out, saturation_out, saturation_out, saturation_out };
-
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // transform the pixel to RGB:
-    // Lab -> XYZ -> RGB, return Y as luma
-    dt_aligned_pixel_t rgb;
-    float luma = dt_Lab_to_prophotorgb(in + 4*k, rgb);
-    if(run_saturation)
-    {
-      // main saturation input
-      for_each_channel(c)
-        rgb[c] = luma + saturation4[c] * (rgb[c] - luma);
-    }
-    _apply_CDL(rgb, gain, lift, gamma);
-
-    // main saturation output
-    if(run_saturation_out)
-    {
-      luma = dt_prophotorgb_to_XYZ_luma(rgb);
-      for_each_channel(c)
-        rgb[c] = luma + saturation_out4[c] * (rgb[c] - luma);
-    }
-
-    // fulcrum contrast
-    if(run_contrast)
-    {
-      _apply_fulcrum_contrast(rgb, grey4, contrast_power);
-    }
-
-    // transform the result back to Lab
-    // ProphotoRGB -> XYZ -> Lab
-    dt_aligned_pixel_t res;
-    dt_prophotorgb_to_Lab(rgb , res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-// see http://www.brucelindbloom.com/Eqn_RGB_XYZ_Matrix.html for the transformation matrices
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  dt_iop_colorbalance_data_t *d = piece->data;
-  const float contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
-              grey = d->grey / 100.0f;
-  const float saturation = d->saturation;
-  const float saturation_out = d->saturation_out;
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float *const restrict in = ivoid;
-  float *const restrict out = ovoid;
-  const dt_aligned_pixel_t contrast_power = { contrast, contrast, contrast, contrast };
-
-  // these are RGB values!
-  const dt_aligned_pixel_t lift =
-    { 2.0f - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-      2.0f - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-      2.0f - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]),
-      0.0f };
-  const dt_aligned_pixel_t lift_sop =
-    { ( d->lift[CHANNEL_RED] + d->lift[CHANNEL_FACTOR] - 2.0f),
-      ( d->lift[CHANNEL_GREEN] + d->lift[CHANNEL_FACTOR] - 2.0f),
-      ( d->lift[CHANNEL_BLUE] + d->lift[CHANNEL_FACTOR] - 2.0f),
-      0.0f };
-  const dt_aligned_pixel_t gamma =
-    { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-      d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-      d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR],
-      1.0f };
-  const dt_aligned_pixel_t gamma_sop =
-    { (2.0f - d->gamma[CHANNEL_RED]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-      (2.0f - d->gamma[CHANNEL_GREEN]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-      (2.0f - d->gamma[CHANNEL_BLUE]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-      1.0f };
-  const dt_aligned_pixel_t gamma_inv_legacy =
-    { (gamma[0] != 0.0f) ? 1.0f / gamma[0] : 1000000.0f,
-      (gamma[1] != 0.0f) ? 1.0f / gamma[1] : 1000000.0f,
-      (gamma[2] != 0.0f) ? 1.0f / gamma[2] : 1000000.0f,
-      1.0f };
-  const dt_aligned_pixel_t gamma_inv_lgg =
-    { 2.2f * ((gamma[0] != 0.0f) ? 1.0f / gamma[0] : 1000000.0f),
-      2.2f * ((gamma[1] != 0.0f) ? 1.0f / gamma[1] : 1000000.0f),
-      2.2f * ((gamma[2] != 0.0f) ? 1.0f / gamma[2] : 1000000.0f),
-      1.0f };
-  const dt_aligned_pixel_t gain =
-    { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-      d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-      d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR],
-      1.0f };
-
-  const int mode = d->mode;
-  // figure out the number of pixels each thread needs to process,
-  // rounded up to a multiple of the CPU's cache line size
-  const size_t nthreads = dt_get_num_threads();
-  const size_t chunksize = dt_cacheline_chunks(npixels, nthreads);
-  DT_OMP_FOR()
-  for(size_t chunkstart = 0; chunkstart < npixels; chunkstart += chunksize)
-  {
-    size_t end = MIN(chunkstart + chunksize, npixels);
-    switch(mode)
-    {
-      case LEGACY:
-        _process_legacy(in + 4*chunkstart, out + 4*chunkstart, end-chunkstart, lift, gamma_inv_legacy, gain);
-        break;
-      case LIFT_GAMMA_GAIN:
-        _process_lgg(in + 4*chunkstart, out + 4*chunkstart, end-chunkstart, lift, gamma_inv_lgg, gain,
-                     grey, saturation, saturation_out, contrast_power);
-        break;
-      case SLOPE_OFFSET_POWER:
-        _process_sop(in + 4*chunkstart, out + 4*chunkstart, end-chunkstart,
-                     lift_sop, gamma_sop, gain, grey, saturation,
-                     saturation_out, contrast, contrast_power);
-        break;
-    }
-  }
-  dt_omploop_sfence();
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorbalance_data_t *d = piece->data;
-  dt_iop_colorbalance_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  switch(d->mode)
-  {
-    case LEGACY:
-    {
-      const float lift[4] = { 2.0f - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                              2.0f - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                              2.0f - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]), 0.0f },
-                  gamma[4] = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                               d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                               d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR], 0.0f },
-                  gamma_inv[4] = { (gamma[0] != 0.0f) ? 1.0f / gamma[0] : 1000000.0f,
-                                   (gamma[1] != 0.0f) ? 1.0f / gamma[1] : 1000000.0f,
-                                   (gamma[2] != 0.0f) ? 1.0f / gamma[2] : 1000000.0f, 0.0f },
-                  gain[4] = { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR], 0.0f },
-                  contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
-                  grey = d->grey / 100.0f,
-                  saturation = d->saturation;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorbalance, width, height,
-        CLARG(dev_in), CLARG(dev_out), CLARG(width),
-        CLARG(height), CLARG(lift), CLARG(gain), CLARG(gamma_inv), CLARG(saturation), CLARG(contrast),
-        CLARG(grey));
-      if(err != CL_SUCCESS) goto error;
-      return CL_SUCCESS;
-
-      break;
-    }
-    case LIFT_GAMMA_GAIN:
-    {
-      const float lift[4] = { 2.0f - (d->lift[CHANNEL_RED] * d->lift[CHANNEL_FACTOR]),
-                              2.0f - (d->lift[CHANNEL_GREEN] * d->lift[CHANNEL_FACTOR]),
-                              2.0f - (d->lift[CHANNEL_BLUE] * d->lift[CHANNEL_FACTOR]), 0.0f },
-                  gamma[4] = { d->gamma[CHANNEL_RED] * d->gamma[CHANNEL_FACTOR],
-                               d->gamma[CHANNEL_GREEN] * d->gamma[CHANNEL_FACTOR],
-                               d->gamma[CHANNEL_BLUE] * d->gamma[CHANNEL_FACTOR], 0.0f },
-                  gamma_inv[4] = { (gamma[0] != 0.0f) ? 1.0f / gamma[0] : 1000000.0f,
-                                   (gamma[1] != 0.0f) ? 1.0f / gamma[1] : 1000000.0f,
-                                   (gamma[2] != 0.0f) ? 1.0f / gamma[2] : 1000000.0f, 0.0f },
-                  gain[4] = { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR], 0.0f },
-                  contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
-                  grey = d->grey / 100.0f,
-                  saturation = d->saturation,
-                  saturation_out = d->saturation_out;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorbalance_lgg, width, height,
-        CLARG(dev_in), CLARG(dev_out),
-        CLARG(width), CLARG(height), CLARG(lift), CLARG(gain), CLARG(gamma_inv), CLARG(saturation), CLARG(contrast),
-        CLARG(grey), CLARG(saturation_out));
-      if(err != CL_SUCCESS) goto error;
-      return CL_SUCCESS;
-
-      break;
-    }
-    case SLOPE_OFFSET_POWER:
-    {
-      const float lift[4] = { ( d->lift[CHANNEL_RED] + d->lift[CHANNEL_FACTOR] - 2.0f ),
-                              ( d->lift[CHANNEL_GREEN] + d->lift[CHANNEL_FACTOR] - 2.0f ),
-                              ( d->lift[CHANNEL_BLUE] + d->lift[CHANNEL_FACTOR] - 2.0f ),
-                              0.0f },
-                  gamma[4] = { (2.0f - d->gamma[CHANNEL_RED]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                               (2.0f - d->gamma[CHANNEL_GREEN]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                               (2.0f - d->gamma[CHANNEL_BLUE]) * (2.0f - d->gamma[CHANNEL_FACTOR]),
-                               0.0f },
-                  gain[4] = { d->gain[CHANNEL_RED] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_GREEN] * d->gain[CHANNEL_FACTOR],
-                              d->gain[CHANNEL_BLUE] * d->gain[CHANNEL_FACTOR],
-                              0.0f },
-                  contrast = (d->contrast != 0.0f) ? 1.0f / d->contrast : 1000000.0f,
-                  grey = d->grey / 100.0f,
-                  saturation = d->saturation,
-                  saturation_out = d->saturation_out;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorbalance_cdl, width, height,
-        CLARG(dev_in), CLARG(dev_out),
-        CLARG(width), CLARG(height), CLARG(lift), CLARG(gain), CLARG(gamma), CLARG(saturation), CLARG(contrast),
-        CLARG(grey), CLARG(saturation_out));
-      if(err != CL_SUCCESS) goto error;
-      return CL_SUCCESS;
-
-      break;
-    }
-  }
-
-error:
-  return err;
-}
-#endif
 
 static inline void update_saturation_slider_color(GtkWidget *slider, float hue)
 {
@@ -1263,110 +860,54 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   _check_tuner_picker_labels(self);
 }
 
-void init_global(dt_iop_module_so_t *self)
+static void _normalize_controls(dt_aligned_pixel_t rgb)
 {
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_colorbalance_global_data_t *gd = malloc(sizeof(dt_iop_colorbalance_global_data_t));
-  self->data = gd;
-  gd->kernel_colorbalance = dt_opencl_create_kernel(program, "colorbalance");
-  gd->kernel_colorbalance_lgg = dt_opencl_create_kernel(program, "colorbalance_lgg");
-  gd->kernel_colorbalance_cdl = dt_opencl_create_kernel(program, "colorbalance_cdl");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorbalance_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorbalance);
-  dt_opencl_free_kernel(gd->kernel_colorbalance_lgg);
-  dt_opencl_free_kernel(gd->kernel_colorbalance_cdl);
-  free(self->data);
-  self->data = NULL;
+  const float y = dt_prophotorgb_to_XYZ_luma(rgb);
+  for(int c = 0; c < 3; c++) rgb[c] = rgb[c] - y + 1.f;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorbalance_data_t *d = piece->data;
-  dt_iop_colorbalance_params_t *p = (dt_iop_colorbalance_params_t *)p1;
-
+  piece->region = DT_DEV_REGION_POINTWISE;
+  dt_iop_colorbalance_data_t *const d = piece->data;
+  const dt_iop_colorbalance_params_t *const p = (const dt_iop_colorbalance_params_t *)p1;
+  const gboolean legacy = p->mode == LEGACY;
   d->mode = p->mode;
+  d->grey = p->grey / 100.f;
+  d->saturation = legacy ? 1.f : p->saturation;
+  d->saturation_out = legacy ? 1.f : p->saturation_out;
+  d->contrast = legacy ? 1.f : (p->contrast != 0.f ? 1.f / p->contrast : 1e6f);
 
-  const dt_aligned_pixel_t lift = { p->lift[CHANNEL_RED], p->lift[CHANNEL_GREEN], p->lift[CHANNEL_BLUE] };
-  const dt_aligned_pixel_t gamma = { p->gamma[CHANNEL_RED], p->gamma[CHANNEL_GREEN], p->gamma[CHANNEL_BLUE] };
-  const dt_aligned_pixel_t gain = { p->gain[CHANNEL_RED], p->gain[CHANNEL_GREEN], p->gain[CHANNEL_BLUE] };
-
-  switch(d->mode)
+  dt_aligned_pixel_t lift = { p->lift[CHANNEL_RED], p->lift[CHANNEL_GREEN], p->lift[CHANNEL_BLUE] };
+  dt_aligned_pixel_t gamma = { p->gamma[CHANNEL_RED], p->gamma[CHANNEL_GREEN], p->gamma[CHANNEL_BLUE] };
+  dt_aligned_pixel_t gain = { p->gain[CHANNEL_RED], p->gain[CHANNEL_GREEN], p->gain[CHANNEL_BLUE] };
+  if(!legacy)
   {
-    case SLOPE_OFFSET_POWER:
-    {
-      // Correct the luminance in RGB parameters so we don't affect it
-      dt_aligned_pixel_t XYZ;
-
-      dt_prophotorgb_to_XYZ(lift, XYZ);
-      d->lift[CHANNEL_FACTOR] = p->lift[CHANNEL_FACTOR];
-      d->lift[CHANNEL_RED] = (p->lift[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->lift[CHANNEL_GREEN] = (p->lift[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->lift[CHANNEL_BLUE] = (p->lift[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      dt_prophotorgb_to_XYZ(gamma, XYZ);
-      d->gamma[CHANNEL_FACTOR] = p->gamma[CHANNEL_FACTOR];
-      d->gamma[CHANNEL_RED] = (p->gamma[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->gamma[CHANNEL_GREEN] = (p->gamma[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->gamma[CHANNEL_BLUE] = (p->gamma[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      dt_prophotorgb_to_XYZ(gain, XYZ);
-      d->gain[CHANNEL_FACTOR] = p->gain[CHANNEL_FACTOR];
-      d->gain[CHANNEL_RED] = (p->gain[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->gain[CHANNEL_GREEN] = (p->gain[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->gain[CHANNEL_BLUE] = (p->gain[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      break;
-    }
-
-    case LEGACY:
-    {
-      // Luminance is not corrected in lift/gamma/gain for compatibility
-      for(int i = 0; i < CHANNEL_SIZE; i++)
-      {
-        d->lift[i] = p->lift[i];
-        d->gamma[i] = p->gamma[i];
-        d->gain[i] = p->gain[i];
-      }
-
-      break;
-    }
-
-    case LIFT_GAMMA_GAIN:
-    {
-      // Correct the luminance in RGB parameters so we don't affect it
-      dt_aligned_pixel_t XYZ;
-
-      dt_prophotorgb_to_XYZ(lift, XYZ);
-      d->lift[CHANNEL_FACTOR] = p->lift[CHANNEL_FACTOR];
-      d->lift[CHANNEL_RED] = (p->lift[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->lift[CHANNEL_GREEN] = (p->lift[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->lift[CHANNEL_BLUE] = (p->lift[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      dt_prophotorgb_to_XYZ(gamma, XYZ);
-      d->gamma[CHANNEL_FACTOR] = p->gamma[CHANNEL_FACTOR];
-      d->gamma[CHANNEL_RED] = (p->gamma[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->gamma[CHANNEL_GREEN] = (p->gamma[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->gamma[CHANNEL_BLUE] = (p->gamma[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      dt_prophotorgb_to_XYZ(gain, XYZ);
-      d->gain[CHANNEL_FACTOR] = p->gain[CHANNEL_FACTOR];
-      d->gain[CHANNEL_RED] = (p->gain[CHANNEL_RED] - XYZ[1]) + 1.f;
-      d->gain[CHANNEL_GREEN] = (p->gain[CHANNEL_GREEN] - XYZ[1]) + 1.f;
-      d->gain[CHANNEL_BLUE] = (p->gain[CHANNEL_BLUE] - XYZ[1]) + 1.f;
-
-      break;
-    }
+    _normalize_controls(lift);
+    _normalize_controls(gamma);
+    _normalize_controls(gain);
   }
 
-  d->grey = p->grey;
-  d->saturation = p->saturation;
-  d->saturation_out = p->saturation_out;
-  d->contrast = p->contrast;
+  for(int c = 0; c < 3; c++)
+  {
+    const float g = gain[c] * p->gain[CHANNEL_FACTOR];
+    if(p->mode == SLOPE_OFFSET_POWER)
+    {
+      d->slope[c] = g;
+      d->offset[c] = lift[c] + p->lift[CHANNEL_FACTOR] - 2.f;
+      d->power[c] = (2.f - gamma[c]) * (2.f - p->gamma[CHANNEL_FACTOR]);
+    }
+    else
+    {
+      // fold ((x - 1) * lift + 1) * gain into the same affine transform
+      const float l = 2.f - lift[c] * p->lift[CHANNEL_FACTOR];
+      const float exponent = gamma[c] * p->gamma[CHANNEL_FACTOR];
+      d->slope[c] = l * g;
+      d->offset[c] = (1.f - l) * g;
+      d->power[c] = (legacy ? 1.f : 2.2f) * (exponent != 0.f ? 1.f / exponent : 1e6f);
+    }
+  }
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

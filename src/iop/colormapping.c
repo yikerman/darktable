@@ -18,10 +18,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/bilateral.h"
-#include "common/bilateralcl.h"
 #include "common/colorspaces.h"
-#include "common/imagebuf.h"
-#include "common/opencl.h"
 #include "common/points.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -29,11 +26,11 @@
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/preview_data.h"
-#include "develop/tiling.h"
 #include "dtgtk/drawingarea.h"
 #include "dtgtk/resetlabel.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -116,14 +113,11 @@ typedef struct dt_iop_colormapping_params_t
 
 typedef struct dt_iop_colormapping_data_t
 {
-  gboolean apply;
+  gboolean apply, smooth;
   int n;
   float equalization;
-  int target_hist[HISTN];
-  float source_ihist[HISTN];
-  float2 target_mean[MAXN], source_mean[MAXN];
-  float2 var_ratio[MAXN];
-  int mapio[MAXN];
+  float histogram[HISTN];
+  float clusters[6 * MAXN];
 } dt_iop_colormapping_data_t;
 
 typedef struct dt_iop_colormapping_gui_data_t
@@ -139,13 +133,6 @@ typedef struct dt_iop_colormapping_gui_data_t
   GtkWidget *equalization;
   cmsHTRANSFORM xform;
 } dt_iop_colormapping_gui_data_t;
-
-typedef struct dt_iop_colormapping_global_data_t
-{
-  int kernel_histogram;
-  int kernel_mapping;
-} dt_iop_colormapping_global_data_t;
-
 
 const char *name()
 {
@@ -224,6 +211,7 @@ static void _map_clusters(const dt_iop_colormapping_params_t *const p, dt_iop_co
   const float dominance = p->dominance / 100.f;
   for(int k = 0; k < d->n; k++)
   {
+    int source = 0;
     float minimum = FLT_MAX;
     for(int j = 0; j < d->n; j++)
     {
@@ -234,36 +222,20 @@ static void _map_clusters(const dt_iop_colormapping_params_t *const p, dt_iop_co
       if(distance < minimum)
       {
         minimum = distance;
-        d->mapio[k] = j;
+        source = j;
       }
     }
 
+    float *const cluster = d->clusters + 6 * k;
     for(int c = 0; c < 2; c++)
-      d->var_ratio[k][c] = p->target_var[k][c] > 0.f
-        ? p->source_var[d->mapio[k]][c] / p->target_var[k][c] : 0.f;
+    {
+      cluster[c] = p->target_mean[k][c];
+      cluster[2 + c] = p->target_var[k][c] > 0.f
+        ? p->source_var[source][c] / p->target_var[k][c] : 0.f;
+      cluster[4 + c] = p->source_mean[source][c];
+    }
   }
 }
-
-// inverse distant weighting according to D. Shepard's method; with power parameter 2.0
-static void get_clusters(const float *col, const int n, const float2 *mean, float *weight)
-{
-  float mdist = FLT_MAX;
-  for(int k = 0; k < n; k++)
-  {
-    const float dist2 = (col[1] - mean[k][0]) * (col[1] - mean[k][0])
-                        + (col[2] - mean[k][1]) * (col[2] - mean[k][1]); // dist^2
-    weight[k] = dist2 > 1.0e-6f ? 1.0f / dist2 : -1.0f;                  // direct hits marked as -1
-    if(dist2 < mdist) mdist = dist2;
-  }
-  if(mdist < 1.0e-6f)
-    for(int k = 0; k < n; k++)
-      weight[k] = weight[k] < 0.0f ? 1.0f : 0.0f; // correction in case of direct hits
-  float sum = 0.0f;
-  for(int k = 0; k < n; k++) sum += weight[k];
-  if(sum > 0.0f)
-    for(int k = 0; k < n; k++) weight[k] /= sum;
-}
-
 
 static int get_cluster(const float *col, const int n, float2 *mean)
 {
@@ -420,219 +392,31 @@ static void kmeans(const float *col, const int width, const int height, const in
   }
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_colormapping_data_t *const restrict data = piece->data;
-  const float *const restrict in = ivoid;
-  float *const restrict out = (float *)ovoid;
+  const dt_iop_colormapping_data_t *const d = piece->data;
+  if(!d->apply) return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         in, out, roi_in, roi_out))
-    return; // image has been copied through to output and module's trouble flag has been updated
-
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_s = 50.0f / scale;
-  const float sigma_r = 8.0f; // does not depend on scale
-
-  if(data->apply)
+  dt_halide_buffer_t *const histogram = dt_halide_table(d->histogram, HISTN);
+  dt_halide_buffer_t *const clusters = dt_halide_table(d->clusters, 6 * MAXN);
+  int err;
+  if(d->smooth)
   {
-    const float equalization = data->equalization;
-    const size_t npixels = (size_t)height * width;
-// first get delta L of equalized L minus original image L, scaled to fit into [0 .. 100]
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels * 4; k += 4)
-    {
-      const float L = in[k];
-      out[k] = 0.5f * ((L * (1.0f - equalization)
-                        + data->source_ihist[data->target_hist[(int)CLAMP(
-                              HISTN * L / 100.0f, 0.0f, (float)HISTN - 1.0f)]] * equalization) - L) + 50.0f;
-      out[k] = CLAMP(out[k], 0.0f, 100.0f);
-    }
-
-    if(equalization > 0.001f)
-    {
-      // bilateral blur of delta L to avoid artifacts caused by limited histogram resolution
-      dt_bilateral_t *b = dt_bilateral_init(width, height, sigma_s, sigma_r);
-      if(!b)
-      {
-        piece->process_failed = TRUE;
-        return;
-      }
-      dt_bilateral_splat(b, out);
-      dt_bilateral_blur(b);
-      dt_bilateral_slice(b, out, out, -1.0f);
-      dt_bilateral_free(b);
-    }
-
-    DT_OMP_FOR()
-    for(size_t j = 0; j < 4*npixels; j += 4)
-    {
-      float weight[MAXN];
-      const float L = in[j];
-      const dt_aligned_pixel_t Lab = { L, in[j + 1], in[j + 2] };
-
-      // transfer back scaled and blurred delta L to output L
-      out[j] = 2.0f * (out[j] - 50.0f) + L;
-      out[j] = CLAMP(out[j], 0.0f, 100.0f);
-
-      get_clusters(in + j, data->n, data->target_mean, weight);
-      // zero the 'a' and 'b' channels
-      out[j + 1] = out[j + 2] = 0.0f;
-      // then accumulate a weighted average for a and b
-      for(int c = 0; c < data->n; c++)
-      {
-        out[j + 1] += weight[c] * ((Lab[1] - data->target_mean[c][0]) * data->var_ratio[c][0]
-                                   + data->source_mean[data->mapio[c]][0]);
-        out[j + 2] += weight[c] * ((Lab[2] - data->target_mean[c][1]) * data->var_ratio[c][1]
-                                   + data->source_mean[data->mapio[c]][1]);
-      }
-      // black has no chroma: L clamped to 0 with a/b kept has zero
-      // luminance, so a later luminance ratio (basecurve) picks black or
-      // a saturated color by the sign of a rounding error
-      if(out[j] <= 0.0f) out[j + 1] = out[j + 2] = 0.0f;
-      // pass through the alpha channel
-      out[j + 3] = in[j + 3];
-    }
-  }
-  // incomplete parameter set -> do nothing
-  else
-  {
-    dt_iop_image_copy_by_size(out, in, width, height, 4);
-  }
-}
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colormapping_data_t *data = piece->data;
-  dt_iop_colormapping_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_s = 50.0f / scale;
-  const float sigma_r = 8.0f; // does not depend on scale
-
-  const float equalization = data->equalization;
-
-  dt_bilateral_cl_t *b = NULL;
-  cl_mem dev_tmp = NULL;
-  cl_mem dev_target_hist = NULL;
-  cl_mem dev_source_ihist = NULL;
-  cl_mem dev_target_mean = NULL;
-  cl_mem dev_source_mean = NULL;
-  cl_mem dev_var_ratio = NULL;
-  cl_mem dev_mapio = NULL;
-
-  if(data->apply)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-    if(dev_tmp == NULL) goto error;
-
-    dev_target_hist = dt_opencl_copy_host_to_device_constant(devid, sizeof(int) * HISTN, data->target_hist);
-    if(dev_target_hist == NULL) goto error;
-
-    dev_source_ihist
-        = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * HISTN, data->source_ihist);
-    if(dev_source_ihist == NULL) goto error;
-
-    dev_target_mean
-        = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * MAXN * 2, data->target_mean);
-    if(dev_target_mean == NULL) goto error;
-
-    dev_source_mean
-        = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * MAXN * 2, data->source_mean);
-    if(dev_source_mean == NULL) goto error;
-
-    dev_var_ratio = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->var_ratio), data->var_ratio);
-    if(dev_var_ratio == NULL) goto error;
-
-    dev_mapio = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->mapio), data->mapio);
-    if(dev_mapio == NULL) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_histogram, width, height,
-      CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(equalization), CLARG(dev_target_hist),
-      CLARG(dev_source_ihist));
-    if(err != CL_SUCCESS) goto error;
-
-    if(equalization > 0.001f)
-    {
-      b = dt_bilateral_init_cl(devid, width, height, sigma_s, sigma_r);
-      if(!b)
-      {
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto error;
-      }
-      err = dt_bilateral_splat_cl(b, dev_out);
-      if(err != CL_SUCCESS) goto error;
-      err = dt_bilateral_blur_cl(b);
-      if(err != CL_SUCCESS) goto error;
-      err = dt_bilateral_slice_cl(b, dev_out, dev_tmp, -1.0f);
-      if(err != CL_SUCCESS) goto error;
-      dt_bilateral_free_cl(b);
-      b = NULL; // make sure we don't clean it up twice
-    }
-    else
-    {
-      const size_t region[2] = { width, height };
-      err = dt_opencl_enqueue_copy_image(devid, dev_out, dev_tmp, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_mapping, width, height,
-      CLARG(dev_in), CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(data->n), CLARG(dev_target_mean),
-      CLARG(dev_source_mean), CLARG(dev_var_ratio), CLARG(dev_mapio));
+    const float scale = piece->iscale / piece->processed_roi_in.scale;
+    dt_bilateral_t grid;
+    dt_bilateral_grid_size(&grid, call->input->dim[0].extent, call->input->dim[1].extent,
+                           100.f, 50.f / scale, 8.f);
+    err = call->backend->colormapping_smooth(call->input, &histogram->buffer, &clusters->buffer,
+                                             d->n, d->equalization, grid.size_x, grid.size_y,
+                                             grid.size_z, grid.sigma_s, grid.sigma_s_inv,
+                                             grid.sigma_r_inv, .04f * grid.sigma_r, call->output);
   }
   else
-  {
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  }
-
-error:
-  if(b != NULL) dt_bilateral_free_cl(b);
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_target_hist);
-  dt_opencl_release_mem_object(dev_source_ihist);
-  dt_opencl_release_mem_object(dev_target_mean);
-  dt_opencl_release_mem_object(dev_source_mean);
-  dt_opencl_release_mem_object(dev_var_ratio);
-  dt_opencl_release_mem_object(dev_mapio);
+    err = call->backend->colormapping(call->input, &histogram->buffer, &clusters->buffer,
+                                      d->n, d->equalization, call->output);
+  dt_halide_free(clusters);
+  dt_halide_free(histogram);
   return err;
-}
-#endif
-
-
-void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_s = 50.0f / scale;
-  const float sigma_r = 8.0f; // does not depend on scale
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int channels = piece->colors;
-
-  const size_t basebuffer = sizeof(float) * channels * width * height;
-
-  tiling->factor = 3.0f + (float)dt_bilateral_memory_use(width, height, sigma_s, sigma_r) / basebuffer;
-  tiling->maxbuf
-      = fmaxf(1.0f, (float)dt_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r) / basebuffer);
-  tiling->overhead = 0;
-  tiling->overlap = ceilf(4 * sigma_s);
-  tiling->align = 1;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -646,18 +430,13 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     .n = CLAMP(p->n, 0, MAXN),
     .equalization = p->equalization / 100.f
   };
+  d->smooth = d->apply && d->equalization > .001f;
+  piece->region = d->smooth ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
   if(!d->apply) return;
 
-  memcpy(d->target_mean, p->target_mean, sizeof(d->target_mean));
-  memcpy(d->source_mean, p->source_mean, sizeof(d->source_mean));
-  memcpy(d->source_ihist, p->source_ihist, sizeof(d->source_ihist));
   for(int k = 0; k < HISTN; k++)
-    d->target_hist[k] = CLAMP(p->target_hist[k], 0, HISTN - 1);
+    d->histogram[k] = p->source_ihist[CLAMP(p->target_hist[k], 0, HISTN - 1)];
   _map_clusters(p, d);
-#ifdef HAVE_OPENCL
-  if(p->equalization > 0.1f)
-    piece->process_cl_ready = (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
-#endif
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -691,24 +470,6 @@ void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
 {
   free(piece->data);
   piece->data = NULL;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_colormapping_global_data_t *gd = malloc(sizeof(dt_iop_colormapping_global_data_t));
-  self->data = gd;
-  gd->kernel_histogram = dt_opencl_create_kernel(program, "colormapping_histogram");
-  gd->kernel_mapping = dt_opencl_create_kernel(program, "colormapping_mapping");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colormapping_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_histogram);
-  dt_opencl_free_kernel(gd->kernel_mapping);
-  free(self->data);
-  self->data = NULL;
 }
 
 void reload_defaults(dt_iop_module_t *self)

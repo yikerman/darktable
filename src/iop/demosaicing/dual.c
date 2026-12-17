@@ -22,132 +22,43 @@
    and has been modified to work for darktable by Hanno Schwalm (hanno@schwalm-bremen.de).
 */
 
-static float _slider2contrast(const float slider)
+static int _dual_demosaic(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                           halide_buffer_t *raw, const dt_iop_roi_t *grid, const gboolean show_mask)
 {
-  return 0.005f * powf(slider, 1.1f);
-}
-
-static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
-                          float *const restrict high_data,
-                          const float *const restrict raw_data,
-                          const int width,
-                          const int height,
-                          const uint32_t filters,
-                          const uint8_t (*const xtrans)[6],
-                          const gboolean dual_mask,
-                          const float dual_threshold)
-{
-  if(width < 16 || height < 16) return;
-
-  // If the threshold is zero and we don't want to see the blend mask we don't do anything
-  if(dual_threshold <= 0.0f && !dual_mask) return;
-
-  const size_t msize = (size_t)width * height;
-  const float contrastf = _slider2contrast(dual_threshold);
-
-  float *mask = dt_masks_calc_scharr_mask(&piece->plan.format, high_data, width, height, TRUE);
-  float *tmp = dt_iop_image_alloc(width, height, 1);
-  if(!mask || !tmp)
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const float threshold = .005f * powf(d->dual_thrs, 1.1f);
+  const uint32_t *const xt = d->run.xtrans;
+  dt_halide_buffer_t *const edges = dt_halide_alloc_channels(backend, grid, 1);
+  dt_halide_buffer_t *const mask = dt_halide_alloc_channels(backend, grid, 1);
+  int err = halide_error_code_out_of_memory;
+  if(edges && mask)
   {
-    piece->process_failed = TRUE;
-    dt_free_align(mask);
-    dt_free_align(tmp);
-    return;
+    const dt_halide_call_t gradient = { backend, call->input, &edges->buffer };
+    err = dt_masks_calc_scharr_mask(&piece->plan.format, &gradient, TRUE);
+    if(!err) err = backend->detail_mask(&edges->buffer, threshold, TRUE, &mask->buffer);
   }
-  dt_masks_calc_detail_blend(mask, tmp, msize, contrastf, TRUE);
-  dt_gaussian_fast_blur(tmp, mask, width, height, 2.0f, 0.0f, 1.0f, 1);
+  dt_halide_free(edges);
 
-  if(dual_mask)
+  dt_halide_buffer_t *low = NULL;
+  if(!err && !show_mask)
   {
-    DT_OMP_FOR_SIMD(aligned(mask : 64))
-    for(size_t idx = 0; idx < msize; idx++)
-      high_data[idx * 4 + 3] = mask[idx];
+    low = dt_halide_alloc(backend, grid);
+    dt_halide_buffer_t *const tmp = dt_halide_alloc(backend, grid);
+    if(!low || !tmp) err = halide_error_code_out_of_memory;
+    if(!err) err = backend->demosaic_linear(raw, piece->dsc_in.filters, xt[0], xt[1], xt[2], &low->buffer);
+    if(!err) err = backend->demosaic_smooth(&low->buffer, &tmp->buffer);
+    if(!err) err = backend->demosaic_smooth(&tmp->buffer, &low->buffer);
+    dt_halide_free(tmp);
   }
-  else
-  {
-    float *vng_image = dt_iop_image_alloc(width, height, 4);
-    if(vng_image)
-    {
-      vng_interpolate(vng_image, raw_data, width, height, filters, xtrans, TRUE);
-      color_smoothing(vng_image, width, height, DT_DEMOSAIC_SMOOTH_2);
 
-      DT_OMP_FOR_SIMD(aligned(mask, vng_image : 64))
-      for(size_t idx = 0; idx < msize; idx++)
-      {
-        const size_t oidx = idx * 4;
-        for(int c = 0; c < 3; c++)
-          high_data[oidx + c] = mixf(vng_image[oidx + c], high_data[oidx + c], mask[idx]);
-        high_data[oidx + 3] = 0.0f;
-      }
-      dt_free_align(vng_image);
-    }
-    else
-      piece->process_failed = TRUE;
-  }
-  dt_free_align(mask);
-  dt_free_align(tmp);
-}
-
-#ifdef HAVE_OPENCL
-int dual_demosaic_cl(const dt_iop_module_t *self,
-                     const dt_dev_pixelpipe_iop_t *const piece,
-                     cl_mem high_image,
-                     cl_mem low_image,
-                     cl_mem out,
-                     const int width,
-                     const int height,
-                     const int dual_mask)
-{
-  dt_dev_pixelpipe_t *p = piece->pipe;
-  const int devid = p->devid;
-
-  dt_iop_demosaic_data_t *data = piece->data;
-  const dt_iop_demosaic_global_data_t *gd = self->global_data;
-
-  const float contrastf = 16.0f / MAX(1e-7f, _slider2contrast(data->dual_thrs));
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  const size_t bsize = sizeof(float) * width * height;
-
-  cl_mem tmp = dt_opencl_alloc_device_buffer(devid, bsize);
-  cl_mem mask = dt_opencl_alloc_device_buffer(devid, bsize);
-  if(!mask || !tmp) goto finish;
-
-  const gboolean wboff = !piece->dsc_in.temperature.enabled;
-  const float *const coeffs = piece->dsc_in.temperature.coeffs;
-  const dt_aligned_pixel_t wb =
-      { wboff ? 1.0f : 1.0f / coeffs[0],
-        wboff ? 1.0f : 1.0f / coeffs[1],
-        wboff ? 1.0f : 1.0f / coeffs[2], 1.0f };
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_calc_Y0_mask, width, height,
-     CLARG(mask), CLARG(high_image), CLARG(width), CLARG(height), CLARG(wb));
-  if(err != CL_SUCCESS) goto finish;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_calc_scharr_mask, width, height,
-     CLARG(mask), CLARG(tmp), CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS) goto finish;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_calc_blend, width, height,
-      CLARG(tmp), CLARG(mask), CLARG(width), CLARG(height), CLARG(contrastf), CLARGINT(1));
-  if(err != CL_SUCCESS) goto finish;
-
-  err = dt_gaussian_fast_blur_cl_buffer(devid, mask, tmp, width, height, 2.0f, 1, 0.0f, 1.0f);
-  if(err != CL_SUCCESS) goto finish;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_write_blended_dual, width, height,
-      CLARG(high_image), CLARG(low_image), CLARG(out), CLARG(width), CLARG(height), CLARG(tmp), CLARG(dual_mask));
-
-  finish:
-
-  if(err != CL_SUCCESS)
-    dt_print_pipe(DT_DEBUG_ALWAYS, "dual demosaic", p, self, devid, NULL, NULL, "Error: %s", cl_errstr(err));
-
-  dt_opencl_release_mem_object(mask);
-  dt_opencl_release_mem_object(tmp);
+  if(!err)
+    err = backend->demosaic_mix(call->input, low ? &low->buffer : call->input, &mask->buffer,
+                                show_mask, call->output);
+  dt_halide_free(low);
+  dt_halide_free(mask);
   return err;
 }
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

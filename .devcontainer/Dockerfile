@@ -28,19 +28,17 @@ RUN eatmydata apt-get update && eatmydata apt-get --yes install \
     g++-16 \
     clang-22 \
     libomp-22-dev \
-    llvm-22-dev \
     libc++-22-dev \
     libc++abi1 \
     lld-22 \
     clang-tools-22 \
-    mlir-22-tools \
-    libmlir-22-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install base dependencies — exact match with CI
 # (see "Install Base Dependencies" step in .github/workflows/ci.yml)
 RUN eatmydata apt-get update && eatmydata apt-get --yes install \
     build-essential \
+    ca-certificates \
     cmake \
     appstream-util \
     desktop-file-utils \
@@ -91,6 +89,7 @@ RUN eatmydata apt-get update && eatmydata apt-get --yes install \
     libsecret-1-dev \
     libsqlite3-dev \
     libtiff5-dev \
+    libvulkan1 \
     libwayland-bin \
     libwayland-dev \
     libwebp-dev \
@@ -110,11 +109,13 @@ RUN eatmydata apt-get update && eatmydata apt-get --yes install \
 RUN eatmydata apt-get update && eatmydata apt-get --yes install \
     # Required for building AppImages
     wget \
-    # OpenCL support (optional GPU acceleration)
-    ocl-icd-opencl-dev \
     # JXL image format
     libjxl-dev \
     && rm -rf /var/lib/apt/lists/*
+
+COPY .ci/build-halide.cmake /tmp/
+ENV Halide_ROOT=/opt/halide
+RUN cmake -P /tmp/build-halide.cmake "$Halide_ROOT" && rm -rf /opt/halide-build
 
 # Set the working directory
 WORKDIR /workspace

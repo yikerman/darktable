@@ -283,6 +283,9 @@ small enough to enumerate, so this script enumerates it:
     ./gen_raster_matrix.py raster_matrix.json
     darktable --verify-masks raster_matrix.json
 
+Pass `--conf compute_backend=Vulkan` to repeat the same comparisons on Vulkan and check how
+the CPU and GPU results differ before and after migration.
+
 288 edits (invert x opacity x feathering x blur x tone curve x signed details x
 colour space), all of which render a mask that genuinely varies. Contains no
 user data and needs no library.

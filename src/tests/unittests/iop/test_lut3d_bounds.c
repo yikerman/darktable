@@ -17,8 +17,7 @@
 */
 /*
  * cmocka unit tests for the checks iop/lut3d.c applies to stored params
- * before they reach G'MIC or the file system: the keypoint count, the
- * cache file name derived from the LUT name, and the relative LUT path.
+ * before passing keypoints to G'MIC or resolving the relative LUT path.
  */
 
 #include <setjmp.h>
@@ -38,20 +37,11 @@
 // lib_darktable; these stand-ins record whether the compressed path was taken
 static int decompress_calls = 0;
 
-void lut3d_decompress_clut(const unsigned char *const input_keypoints,
-                           const unsigned int nb_input_keypoints,
-                           const unsigned int output_resolution,
-                           float *const output_clut_data,
-                           const char *const filename)
+gboolean lut3d_decompress_clut(const unsigned char *keypoints, unsigned int count,
+                               unsigned int level, float *cube)
 {
   decompress_calls++;
-}
-
-unsigned int lut3d_get_cached_clut(float *const output_clut_data,
-                                   const unsigned int output_resolution,
-                                   const char *const filename)
-{
-  return 0;
+  return mock_type(gboolean);
 }
 
 gboolean lut3d_read_gmz(int *const nb_keypoints,
@@ -83,6 +73,7 @@ static void test_keypoint_count_bounds(void **state)
   assert_int_equal(decompress_calls, 0);
 
   p->nb_keypoints = DT_IOP_LUT3D_MAX_KEYPOINTS;
+  will_return(lut3d_decompress_clut, TRUE);
   assert_int_equal(_calculate_clut(p, &clut), DT_IOP_LUT3D_CLUT_LEVEL);
   assert_int_equal(decompress_calls, 1);
 
@@ -90,20 +81,13 @@ static void test_keypoint_count_bounds(void **state)
   free(p);
 }
 
-static void test_cache_filename_carries_no_command_syntax(void **state)
+static void test_decode_failure(void **state)
 {
-  char cache_filename[DT_IOP_LUT3D_MAX_PATHNAME];
-  gchar *cache_dir = g_build_filename(g_get_user_cache_dir(), "gmic", NULL);
-
-  // the file name is inserted into -o "%s" and -i "%s"
-  _get_cache_filename("x\" -exec \"sh -c id\" -o \"../../y", cache_filename);
-
-  assert_true(g_str_has_prefix(cache_filename, cache_dir));
-  const char *const basename = cache_filename + strlen(cache_dir) + 1;
-  assert_null(strpbrk(basename, "\"/\\"));
-  assert_true(g_str_has_suffix(basename, ".cimgz"));
-
-  g_free(cache_dir);
+  dt_iop_lut3d_params_t params = { .filepath = "sample.gmz", .nb_keypoints = 8 };
+  float *cube = NULL;
+  will_return(lut3d_decompress_clut, FALSE);
+  assert_int_equal(_calculate_clut(&params, &cube), 0);
+  assert_null(cube);
 }
 
 static void test_gmic_arg_rejects_command_syntax(void **state)
@@ -159,7 +143,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
 #ifdef HAVE_GMIC
     cmocka_unit_test(test_keypoint_count_bounds),
-    cmocka_unit_test(test_cache_filename_carries_no_command_syntax),
+    cmocka_unit_test(test_decode_failure),
     cmocka_unit_test(test_gmic_arg_rejects_command_syntax),
 #endif
     cmocka_unit_test(test_filepath_parent_components),

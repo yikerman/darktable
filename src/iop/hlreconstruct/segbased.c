@@ -27,9 +27,6 @@ It has been developed in collaboration by Iain and garagecoder from the gmic tea
 The original idea was presented by Iain in pixls.us in: https://discuss.pixls.us/t/highlight-recovery-teaser/17670
 and has been extensively discussed over the last year, a number of different approaches have been evaluated.
 
-No other external modules (like gmic …) are used, the current code has been tuned for performance using omp,
-no OpenCL codepath yet.
-
 ** Main ideas **
 
 The algorithm follows these basic ideas:
@@ -83,10 +80,13 @@ The chosen segmentation algorithm works like this:
   3. noise slider
 */
 
-#define HL_RGB_PLANES 3
-#define HL_SEGMENT_PLANES 4
-#define HL_FLOAT_PLANES 8
 #define HL_BORDER 8
+
+static int _segment_slots(const dt_dev_pixelpipe_t *pipe)
+{
+  const int limit = (pipe->iwidth * pipe->iheight) * sqrf(pipe->iscale) / 4000;
+  return CLAMP(limit, 256, DT_SEG_ID_MASK - 2);
+}
 
 static inline float _local_std_deviation(const float *p, const int w)
 {
@@ -127,12 +127,14 @@ static float _calc_weight(const float *s, const size_t loc, const int w, const f
   return sval * smoothness;
 }
 
-static void _calc_plane_candidates(const float *plane,
-                                   const float *refavg,
+static void _calc_plane_candidates(const float *planes,
+                                   const size_t stride,
+                                   const int channel,
                                    dt_iop_segmentation_t *seg,
                                    const float clipval,
                                    const float badlevel)
 {
+  const float *const plane = planes + channel * stride;
   DT_OMP_PRAGMA(parallel for num_threads(darktable.num_openmp_threads) default(firstprivate) schedule(dynamic))
   for(uint32_t id = 2; id < seg->nr; id++)
   {
@@ -185,68 +187,11 @@ static void _calc_plane_candidates(const float *plane,
         if(av > 0.125f * clipval)
         {
           seg->val1[id] = fminf(clipval, av);
-          seg->val2[id] = refavg[testref];
+          seg->val2[id] = .5f * (planes[((channel + 1) % 3) * stride + testref]
+                                + planes[((channel + 2) % 3) * stride + testref]);
           seg->data[testref] |= DT_SEG_ID_CANDIDATE;
         }
       }
-    }
-  }
-}
-
-static inline float _calc_refavg(const float *in,
-                                 const uint8_t(*const xtrans)[6],
-                                 const uint32_t filters,
-                                 const int row,
-                                 const int col,
-                                 const dt_iop_roi_t *const roi,
-                                 const dt_aligned_pixel_t correction,
-                                 const gboolean linear)
-{
-  const int color = fcol(row, col, filters, xtrans);
-  float mean[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-  int cnt[4] = { 0, 0, 0, 0 };
-
-  const int dymin = MAX(0, row - 1);
-  const int dxmin = MAX(0, col - 1);
-  const int dymax = MIN(roi->height - 1, row +2);
-  const int dxmax = MIN(roi->width - 1, col + 2);
-
-  for(int dy = dymin; dy < dymax; dy++)
-  {
-    for(int dx = dxmin; dx < dxmax; dx++)
-    {
-      const float val = fmaxf(0.0f, in[(size_t)dy * roi->width + dx]);
-      const int c = fcol(dy, dx, filters, xtrans);
-      mean[c] += val;
-      cnt[c] += 1;
-    }
-  }
-
-  for_each_channel(c)
-    mean[c] = (cnt[c] > 0) ? cbrtf((correction[c] * mean[c]) / (float)cnt[c]) : 0.0f;
-
-  const float croot_refavg[3] = { 0.5f * (mean[1] + mean[2]),
-                                  0.5f * (mean[0] + mean[2]),
-                                  0.5f * (mean[0] + mean[1])};
-  return (linear) ? fcube(croot_refavg[color]) : croot_refavg[color];
-}
-
-static void _initial_gradients(const size_t w,
-                               const size_t height,
-                               float *luminance,
-                               float *distance,
-                               float *gradient)
-{
-  DT_OMP_FOR(collapse(2))
-  for(int row = HL_BORDER + 2; row < height - HL_BORDER - 2; row++)
-  {
-    for(int col = HL_BORDER + 2; col < w - HL_BORDER - 2; col++)
-    {
-      const size_t v = (size_t)row * w + col;
-      float g = 0.0f;
-      if((distance[v] > 0.0f) && (distance[v] < 2.0f))
-        g = 4.0f * scharr_gradient(&luminance[v], w);
-      gradient[v] = g;
     }
   }
 }
@@ -337,13 +282,14 @@ static void _calc_distance_ring(const int xmin,
   }
 }
 
-static void _segment_gradients(float *distance,
-                               float *gradient,
-                               float *tmp,
-                               const int mode,
-                               dt_iop_segmentation_t *seg,
-                               const uint32_t id,
-                               const int recovery_close)
+static int _segment_gradients(const dt_halide_backend_t *backend,
+                              float *distance,
+                              float *gradient,
+                              float *tmp,
+                              const int mode,
+                              dt_iop_segmentation_t *seg,
+                              const uint32_t id,
+                              const int recovery_close)
 {
   const int xmin = MAX(seg->xmin[id]-1, seg->border);
   const int xmax = MIN(seg->xmax[id]+2, seg->width - seg->border);
@@ -359,38 +305,18 @@ static void _segment_gradients(float *distance,
     maxdist += 1.5f;
   }
 
-  if(maxdist > 4.0f)
-  {
-    DT_OMP_FOR()
-    for(size_t row = ymin; row < ymax; row++)
-    {
-      for(size_t col = xmin, s = (size_t)row*seg->width + col, d = (size_t)(row-ymin)*(xmax-xmin);
-                 col < xmax; col++, s++, d++)
-        tmp[d] = gradient[s];
-    }
-
-    dt_box_mean(tmp, ymax-ymin, xmax-xmin, 1, MIN((int)maxdist, 15), 2);
-    DT_OMP_FOR()
-    for(size_t row = ymin; row < ymax; row++)
-    {
-      for(size_t col = xmin, v = row * seg->width + col, s = (row-ymin)*(xmax-xmin);
-                 col < xmax; col++, v++, s++)
-      {
-        if(id == seg->data[v])
-          gradient[v] = tmp[s];
-      }
-    }
-  }
-  DT_OMP_FOR(collapse(2))
-  for(int row = ymin; row < ymax; row++)
-  {
-    for(int col = xmin; col < xmax; col++)
-    {
-      const size_t v = (size_t)row * seg->width + col;
-      if(id == seg->data[v])
-        gradient[v] *= strength;
-    }
-  }
+  const int radius = maxdist > 4.0f ? MIN((int)maxdist, 15) : 0;
+  const dt_iop_roi_t rect = { .width = xmax - xmin, .height = ymax - ymin };
+  const size_t start = (size_t)ymin * seg->width + xmin;
+  dt_halide_buffer_t window, labels, smoothed;
+  dt_halide_bind_channels(&window, &rect, gradient + start, 1);
+  dt_halide_bind_channels(&labels, &rect, seg->data + start, 1);
+  dt_halide_bind_channels(&smoothed, &rect, tmp, 1);
+  window.shape[1].stride = labels.shape[1].stride = seg->width;
+  labels.buffer.type.code = halide_type_uint;
+  const int err = backend->highlights_smooth(&window.buffer, &labels.buffer, id, radius, strength,
+                                              &smoothed.buffer);
+  return err ? err : backend->copy_window(&smoothed.buffer, 0, 0, &window.buffer);
 }
 
 static void _add_poisson_noise(float *lum,
@@ -421,357 +347,150 @@ static void _add_poisson_noise(float *lum,
   }
 }
 
-static inline size_t _raw_to_plane(const int width, const int row, const int col)
+static int _process_segmentation(const dt_dev_pixelpipe_iop_t *piece,
+                                 const dt_halide_call_t *call,
+                                 halide_buffer_t *opposed)
 {
-  return (HL_BORDER + (row / 3)) * width + (col / 3) + HL_BORDER;
-}
-
-static void _masks_extend_border(float *const mask,
-                                 const int width,
-                                 const int height,
-                                 const int border)
-{
-  if(border <= 0) return;
-  DT_OMP_FOR()
-  for(size_t row = border; row < height - border; row++)
+  const dt_iop_highlights_data_t *const data = piece->data;
+  const dt_iop_highlights_params_t *const d = &data->params;
+  const dt_highlights_input_t *const p = &data->input;
+  const dt_halide_backend_t *const backend = call->backend;
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  const float *const wb = piece->dsc_in.temperature.coeffs;
+  dt_aligned_pixel_t clips, roots;
+  for_three_channels(c)
   {
-    const size_t idx = row * width;
-    for(size_t i = 0; i < border; i++)
-    {
-      mask[idx + i] = mask[idx + border];
-      mask[idx + width - i - 1] = mask[idx + width - border -1];
-    }
-  }
-  DT_OMP_FOR()
-  for(size_t col = 0; col < width; col++)
-  {
-    const float top = mask[border * width + MIN(width - border - 1, MAX(col, border))];
-    const float bot = mask[(height - border - 1) * width
-                           + MIN(width - border - 1, MAX(col, border))];
-    for(size_t i = 0; i < border; i++)
-    {
-      mask[col + i * width] = top;
-      mask[col + (height - i - 1) * width] = bot;
-    }
-  }
-}
-
-static void _process_segmentation(dt_dev_pixelpipe_iop_t *piece,
-                                  const float *const input,
-                                  float *const output,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const dt_iop_roi_t *const roi_out,
-                                  const dt_iop_highlights_params_t *d,
-                                  const int vmode,
-                                  float *tmpout)
-{
-  const uint8_t(*const xtrans)[6] = (const uint8_t(*const)[6])piece->xtrans;
-  const uint32_t filters = piece->filters;
-  const dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const gboolean fullpipe = dt_pipe_is_full(pipe);
-  const float clipval = MAX(0.1f, highlights_clip_magics[DT_IOP_HIGHLIGHTS_SEGMENTS] * d->clip);
-
-  const float *const icoeffs = piece->dsc_in.temperature.coeffs;
-  const dt_aligned_pixel_t clips = { clipval * icoeffs[0], clipval * icoeffs[1], clipval * icoeffs[2]};
-
-  const dt_dev_wb_t *wb = &pipe->wb;
-  const gboolean late = dt_dev_wb_late_correction(wb, &piece->dsc_in);
-  dt_aligned_pixel_t correction;
-  dt_dev_wb_get_rgb_correction(wb, late, correction);
-  const dt_aligned_pixel_t cube_coeffs = { cbrtf(clips[0] * correction[0]),
-                                           cbrtf(clips[1] * correction[1]),
-                                           cbrtf(clips[2] * correction[2]),
-                                           0.0f};
-  const int recovery_mode = d->recovery;
-  const float strength = d->strength;
-
-  const int recovery_closing[NUM_RECOVERY_MODES] = { 0, 0, 0, 2, 2, 0, 2};
-  const int recovery_close = recovery_closing[recovery_mode];
-  const int segmentation_limit = (pipe->iwidth * pipe->iheight) * sqrf(pipe->iscale) / 4000; // 250 segments per mpix
-
-  const size_t pwidth  = dt_round_size(roi_in->width / 3, 2) + 2 * HL_BORDER;
-  const size_t pheight = dt_round_size(roi_in->height / 3, 2) + 2 * HL_BORDER;
-  const size_t p_size =  dt_round_size((size_t) pwidth * pheight, 64);
-
-  float *fbuffer = dt_alloc_align_float(HL_FLOAT_PLANES * p_size);
-  if(!fbuffer)
-  {
-    dt_print(DT_DEBUG_PIPE, "[process segmentation] can't allocate intermediate buffers");
-    return;
+    clips[c] = fmaxf(.1f, p->clip) * wb[c];
+    roots[c] = cbrtf(clips[c] * p->correction[c]);
   }
 
-  float *plane[HL_FLOAT_PLANES];
-  for(int i = 0; i < HL_FLOAT_PLANES; i++)
-    plane[i] = fbuffer + i * p_size;
+  const int closing[NUM_RECOVERY_MODES] = { 0, 0, 0, 2, 2, 0, 2 };
+  const int recovery_close = closing[d->recovery];
+  const int slots = _segment_slots(pipe);
+  const int width = call->input->dim[0].extent, height = call->input->dim[1].extent;
+  const dt_iop_roi_t grid = { .x = -HL_BORDER, .y = -HL_BORDER,
+                             .width = dt_round_size(width / 3, 2) + 2 * HL_BORDER,
+                             .height = dt_round_size(height / 3, 2) + 2 * HL_BORDER };
+  const size_t stride = dt_round_size((size_t)grid.width * grid.height, 64);
+  int err = halide_error_code_out_of_memory;
+  float *const work = dt_calloc_align_float(5 * stride);
+  uint32_t *ids = NULL;
+  int *bounds = NULL;
+  float *values = NULL;
+  if(!work) goto finish;
 
-  float *refavg[HL_RGB_PLANES];
-  for(int i = 0; i < HL_RGB_PLANES; i++)
-    refavg[i] = plane[HL_SEGMENT_PLANES + i];
-
-  gboolean segerror = FALSE;
-
-  dt_iop_segmentation_t isegments[HL_SEGMENT_PLANES];
-  for(int i = 0; i < HL_SEGMENT_PLANES; i++)
-    segerror |= dt_segmentation_init_struct(&isegments[i], pwidth, pheight, HL_BORDER+1, segmentation_limit);
-
-  if(segerror)
+  dt_halide_buffer_t planes, summary;
+  int32_t counts[2];
+  dt_halide_bind_channels(&planes, &grid, work, 1);
+  planes.shape[2] = (halide_dimension_t){ 0, 3, stride, 0 };
+  dt_halide_bind_channels(&summary, &(dt_iop_roi_t){ .width = 1, .height = 1 }, counts, 2);
+  summary.buffer.type.code = halide_type_int;
+  err = backend->highlights_planes(opposed, SENSOR_ARGS(p), RGB_ARGS(p->correction), RGB_ARGS(roots),
+                                    &planes.buffer, &summary.buffer);
+  if(err) goto finish;
+  if(counts[0] < 20 && piece->plan.display == DT_HIGHLIGHTS_MASK_OFF)
   {
-    dt_print(DT_DEBUG_PIPE, "[process segmentation] can't allocate segmentation buffers");
-    for(int i = 0; i < HL_SEGMENT_PLANES; i++)
-      dt_segmentation_free_struct(&isegments[i]);
-
-    dt_free_align(fbuffer);
-    return;
-  }
-
-  const gboolean is_bayer = filters != 0 && filters != 9u;
-  // populate the segmentation data, planes and refavg ...
-  int32_t cntclipped = 0;
-  gboolean has_allclipped = FALSE;
-  DT_OMP_FOR(reduction( | : has_allclipped) reduction( + : cntclipped))
-  for(int row = 0; row < roi_in->height; row += 3)
-  {
-    // Calc all color planes in a 3x3 area.
-    // For chroma noise stability in bayer sensors we align the box so
-    // we always have a 5:2:2 ratio
-    int col = is_bayer && fcol(row, 0, filters, xtrans) != GREEN ? 1 : 0;
-    for(; col < roi_in->width; col += 3)
-    {
-      dt_aligned_pixel_t mean = { 0.0f, 0.0f, 0.0f, 0.0f };
-      int cnt[4] = { 0, 0, 0, 0 };
-      for(int dy = row; dy < row + 3; dy++)
-      {
-        for(int dx = col; dx < col + 3; dx++)
-        {
-          if(dx < roi_in->width && dy < roi_in->height)
-          {
-            const size_t idx = (size_t)dy * roi_in->width + dx;
-            const float val = tmpout[idx];
-            const int c = fcol(dy, dx, filters, xtrans);
-            mean[c] += val;
-            cnt[c] += 1;
-          }
-        }
-      }
-
-      for_each_channel(c)
-        mean[c] = cnt[c] > 0 ? cbrtf((correction[c] * mean[c]) / (float)cnt[c]) : 0.0f;
-      const float cube_refavg[3] = { 0.5f * (mean[1] + mean[2]),
-                                     0.5f * (mean[0] + mean[2]),
-                                     0.5f * (mean[0] + mean[1]) };
-
-      const size_t o = _raw_to_plane(pwidth, row, col);
-      int allclipped = 0;
-      for_three_channels(c)
-      {
-        plane[c][o] = mean[c];
-        refavg[c][o] = cube_refavg[c];
-        if(mean[c] > cube_coeffs[c])
-        {
-          allclipped += 1;
-          isegments[c].data[o] = 1;
-        }
-      }
-      isegments[3].data[o] = (allclipped == 3) ? 1 : 0;
-      has_allclipped |= (allclipped == 3) ? TRUE : FALSE;
-      cntclipped += allclipped;
-    }
-  }
-
-  if((cntclipped < 20) && vmode == DT_HIGHLIGHTS_MASK_OFF)
+    err = backend->copy_window(opposed, 0, 0, call->output);
     goto finish;
-
-  for(int i = 0; i < HL_RGB_PLANES; i++)
-    _masks_extend_border(plane[i], pwidth, pheight, HL_BORDER);
-
-  for(int p = 0; p < HL_RGB_PLANES; p++)
-    dt_segments_combine(&isegments[p], d->combine);
-
-  if(dt_get_num_threads() >= HL_RGB_PLANES)
-  {
-    DT_OMP_PRAGMA(parallel num_threads(HL_RGB_PLANES))
-    {
-      dt_segmentize_plane(&isegments[dt_get_thread_num()]);
-    }
   }
+
+  // the host flood fill and the image kernels share planar labels and a pair
+  // of candidate values per component. The fourth plane covers all colors
+  ids = dt_alloc_align_type(uint32_t, 4 * stride);
+  bounds = dt_alloc_align_int(4 * 4 * slots);
+  values = dt_calloc_align_float(4 * 2 * slots);
+  if(!ids || !bounds || !values)
+  {
+    err = halide_error_code_out_of_memory;
+    goto finish;
+  }
+  dt_halide_buffer_t labels, candidates;
+  dt_halide_bind_channels(&labels, &grid, ids, 1);
+  labels.shape[2] = (halide_dimension_t){ 0, 4, stride, 0 };
+  labels.buffer.type.code = halide_type_uint;
+  dt_halide_bind_channels(&candidates, &(dt_iop_roi_t){ .width = slots, .height = 2 }, values, 1);
+  candidates.shape[2] = (halide_dimension_t){ 0, 4, 2 * slots, 0 };
+  err = backend->highlights_combine(&planes.buffer, RGB_ARGS(roots), d->combine, recovery_close,
+                                    &labels.buffer);
+  if(err) goto finish;
+
+  dt_iop_segmentation_t segments[4];
+  for(int k = 0; k < 4; k++)
+  {
+    int *const box = bounds + 4 * k * slots;
+    float *const pair = values + 2 * k * slots;
+    segments[k] = (dt_iop_segmentation_t){
+      .data = ids + k * stride, .nr = 2, .slots = slots, .border = HL_BORDER + 1,
+      .width = grid.width, .height = grid.height, .val1 = pair, .val2 = pair + slots,
+      .xmin = box, .xmax = box + slots, .ymin = box + 2 * slots, .ymax = box + 3 * slots
+    };
+  }
+  DT_OMP_FOR_CAP_THREADS(3, shared(segments))
+  for(int k = 0; k < 3; k++)
+    _segmentize_plane(&segments[k]);
+  for(int k = 0; k < 3; k++)
+    _calc_plane_candidates(work, stride, k, &segments[k], roots[k], d->candidating);
+
+  const gboolean display = piece->plan.display != DT_HIGHLIGHTS_MASK_OFF && dt_pipe_is_full(pipe);
+  const gboolean recover = d->recovery != DT_RECOVERY_MODE_OFF && d->strength > 0.f && counts[1];
+  dt_halide_buffer_t luminance, distance, gradient, initial;
+  dt_halide_bind_channels(&luminance, &grid, work + 3 * stride, 1);
+  dt_halide_bind_channels(&distance, &grid, work + 4 * stride, 1);
+  // gradient recovery reuses the three color planes in reverse order
+  dt_halide_bind_channels(&initial, &grid, work + 2 * stride, 1);
+  dt_halide_bind_channels(&gradient, &grid, work + stride, 1);
+  if(recover || display)
+  {
+    err = backend->highlights_luminance(call->input, SENSOR_ARGS(p), RGB_ARGS(clips), RGB_ARGS(p->correction),
+                                        &labels.buffer, &candidates.buffer, &planes.buffer, RGB_ARGS(wb),
+                                        DT_DISTANCE_TRANSFORM_MAX, &luminance.buffer, &distance.buffer);
+    if(err) goto finish;
+  }
+
+  float strength = 0.f;
+  dt_iop_segmentation_t *const all = &segments[3];
+  if(recover && dt_image_distance_transform(NULL, work + 4 * stride, grid.width, grid.height,
+                                            1.f, DT_DISTANCE_TRANSFORM_NONE) > 3.f)
+  {
+    _segmentize_plane(all);
+    planes.shape[2].extent = 2;
+    err = backend->highlights_initial(&luminance.buffer, &distance.buffer, &planes.buffer, &initial.buffer);
+    if(err) goto finish;
+    for(uint32_t id = 2; id < all->nr; id++)
+    {
+      all->val1[id] = _segment_maxdistance(work + 4 * stride, all, id);
+      if(all->val1[id] > 2.f)
+      {
+        err = _segment_gradients(backend, work + 4 * stride, work + 2 * stride, work,
+                                 d->recovery, all, id, recovery_close);
+        if(err) goto finish;
+      }
+    }
+    err = backend->highlights_blur(&initial.buffer, &gradient.buffer);
+    if(err) goto finish;
+    if(d->noise_level > 0.f)
+      for(uint32_t id = 2; id < all->nr; id++)
+        if(all->val1[id] > 3.f)
+          _add_poisson_noise(work + stride, all, id, d->noise_level);
+    strength = d->strength;
+  }
+
+  if(display)
+    err = backend->highlights_display(call->input, SENSOR_ARGS(p), &labels.buffer, &candidates.buffer,
+                                      &luminance.buffer, &gradient.buffer, piece->plan.display, strength, call->output);
   else
-  {
-    for(int p = 0; p < HL_RGB_PLANES; p++)
-      dt_segmentize_plane(&isegments[p]);
-  }
-
-  for(int p = 0; p < HL_RGB_PLANES; p++)
-    _calc_plane_candidates(plane[p], refavg[p], &isegments[p], cube_coeffs[p], d->candidating);
-
-  DT_OMP_FOR(collapse(2))
-  for(int row = 1; row < roi_in->height-1; row++)
-  {
-    for(int col = 1; col < roi_in->width-1; col++)
-    {
-      const size_t idx = (size_t)row * roi_in->width + col;
-      const float inval = fmaxf(0.0f, input[idx]);
-      const int color = fcol(row, col, filters, xtrans);
-      if(inval > clips[color])
-      {
-        const size_t o = _raw_to_plane(pwidth, row, col);
-        const uint32_t pid = _get_segment_id(&isegments[color], o);
-        if((pid > 1) && (pid < isegments[color].nr))
-        {
-          const float candidate = isegments[color].val1[pid];
-          if(candidate != 0.0f)
-          {
-            const float cand_reference = isegments[color].val2[pid];
-            const float refavg_here = _calc_refavg(input, xtrans, filters, row, col, roi_in, correction, FALSE);
-            const float oval = fcube(refavg_here + candidate - cand_reference);
-            tmpout[idx] = plane[color][o] = fmaxf(inval, oval);
-          }
-        }
-      }
-    }
-  }
-
-  float *distance  = plane[HL_RGB_PLANES];
-  float *gradient  = plane[HL_RGB_PLANES + 1];
-  float *luminance = plane[HL_RGB_PLANES + 2];
-  float *recout    = plane[HL_RGB_PLANES + 3];
-  float *tmp       = plane[HL_RGB_PLANES + 4];
-
-  dt_iop_segmentation_t *segall = &isegments[3];
-
-  const gboolean do_recovery = (recovery_mode != DT_RECOVERY_MODE_OFF) && has_allclipped && (strength > 0.0f);
-  const gboolean do_masking = (vmode != DT_HIGHLIGHTS_MASK_OFF) && fullpipe;
-
-  if(do_recovery || do_masking)
-  {
-    dt_segments_combine(segall, recovery_close);
-    dt_iop_image_fill(gradient, fminf(1.0f, 5.0f * strength), pwidth, pheight, 1);
-    dt_iop_image_fill(distance, 0.0f, pwidth, pheight, 1);
-    DT_OMP_FOR(collapse(2))
-    for(int row = segall->border; row < pheight - segall->border; row++)
-    {
-      for(int col = segall->border; col < pwidth - segall->border; col++)
-      {
-        const size_t i = (size_t)row * pwidth + col;
-        // prepare the temporary luminance for later blurring and also prefill the distance plane
-        tmp[i] = (plane[0][i] * icoeffs[0] + plane[1][i] * icoeffs[1] + plane[2][i] * icoeffs[2]) / 3.0f;
-        distance[i] = (segall->data[i] == 1) ? DT_DISTANCE_TRANSFORM_MAX : 0.0f;
-      }
-    }
-    _masks_extend_border(tmp, pwidth, pheight, segall->border);
-    dt_gaussian_fast_blur(tmp, luminance, pwidth, pheight, 1.2f, 0.0f, 20.0f, 1);
-  }
-
-  if(do_recovery)
-  {
-    const float max_distance = dt_image_distance_transform(NULL, distance, pwidth, pheight, 1.0f, DT_DISTANCE_TRANSFORM_NONE);
-    if(max_distance > 3.0f)
-    {
-      dt_segmentize_plane(segall);
-      _initial_gradients(pwidth, pheight, luminance, distance, recout);
-      _masks_extend_border(recout, pwidth, pheight, segall->border);
-
-      // now we check for significant all-clipped-segments and reconstruct data
-      for(uint32_t id = 2; id < segall->nr; id++)
-      {
-        segall->val1[id] = _segment_maxdistance(distance, segall, id);
-
-        if(segall->val1[id] > 2.0f)
-          _segment_gradients(distance, recout, tmp, recovery_mode, segall, id, recovery_close);
-      }
-
-      dt_gaussian_fast_blur(recout, gradient, pwidth, pheight, 1.2f, 0.0f, 20.0f, 1);
-      // possibly add some noise
-      const float noise_level = d->noise_level;
-      if(noise_level > 0.0f)
-      {
-        for(uint32_t id = 2; id < segall->nr; id++)
-        {
-          if(segall->val1[id] > 3.0f)
-            _add_poisson_noise(gradient, segall, id, noise_level);
-        }
-      }
-
-      const float dshift = 2.0f + (float)recovery_closing[recovery_mode];
-
-      DT_OMP_FOR(collapse(2))
-      for(int row = 1; row < roi_in->height - 1; row++)
-      {
-        for(int col = 1; col < roi_in->width - 1; col++)
-        {
-          const size_t idx = (size_t)row * roi_in->width + col;
-          const int color = fcol(row, col, filters, xtrans);
-          const float ival = fmaxf(0.0f, input[idx]);
-          if(ival > clips[color])
-          {
-            const size_t o = _raw_to_plane(pwidth, row, col);
-            const float effect = strength / (1.0f + expf(-(distance[o] - dshift)));
-            tmpout[idx]+= fmaxf(0.0f, gradient[o] * effect);
-          }
-        }
-      }
-    }
-  }
-
-  DT_OMP_FOR(collapse(2))
-  for(int row = 0; row < roi_out->height; row++)
-  {
-    for(int col = 0; col < roi_out->width; col++)
-    {
-      const int inrow = row + roi_out->y;
-      const int incol = col + roi_out->x;
-      const size_t odx = (size_t)row * roi_out->width + col;
-
-      if((inrow >= 0) && (inrow < roi_in->height) && (incol >= 0) && (incol < roi_in->width))
-      {
-        const size_t ppos = _raw_to_plane(pwidth, inrow, incol);
-        const size_t idx = (size_t)inrow * roi_in->width + incol;
-
-        output[odx] = do_masking ? fminf(0.2f, 0.2f * luminance[ppos]) : tmpout[idx];
-        if(do_masking && (inrow > 0) && (incol > 0) && (inrow < roi_in->height-1) && (incol < roi_in->width-1))
-        {
-          const int color = fcol(inrow, incol, filters, xtrans);
-          const uint32_t pid = _get_segment_id(&isegments[color], ppos);
-
-          if((vmode == DT_HIGHLIGHTS_MASK_COMBINE) && pid)
-          {
-            output[odx] += (isegments[color].data[ppos] & DT_SEG_ID_MASK) ? 1.0f : 0.6f;
-          }
-
-          else if(vmode == DT_HIGHLIGHTS_MASK_CANDIDATING)
-          {
-            const gboolean inside = col > 2 && row > 2 && col < roi_out->width-2 && row < roi_out->height-2;
-            if(inside && (isegments[color].data[ppos] & DT_SEG_ID_CANDIDATE))
-            {
-              for(int ry = row-1; ry <= row+1; ry++)
-                for(int rx = col-1; rx <= col+1; rx++)
-                  output[(size_t)ry * roi_out->width + rx] += 1.0f;
-            }
-            else if(pid && !feqf(isegments[color].val1[pid], 0.0f, 1e-9))
-              output[odx] += 0.6f;
-          }
-
-          else if(vmode == DT_HIGHLIGHTS_MASK_STRENGTH)
-          {
-            const uint32_t allid = _get_segment_id(segall, ppos);
-            const gboolean allseg = (allid > 1) && (allid < segall->nr);
-            output[odx] += allseg ? strength * gradient[ppos] : 0.0f;
-          }
-        }
-      }
-      else
-        output[odx] = 0.0f;
-    }
-  }
+    err = backend->highlights_render(call->input, SENSOR_ARGS(p), RGB_ARGS(clips), RGB_ARGS(p->correction),
+                                     &labels.buffer, &candidates.buffer, opposed, &distance.buffer,
+                                     &gradient.buffer, strength, 2.f + recovery_close, call->output);
 
   dt_print(DT_DEBUG_PIPE, "[segmentation report %-12s] %5.1fMpix, segments: %3i red, %3i green, %3i blue, %3i all, %4i allowed",
-      dt_dev_pixelpipe_type_to_str(piece->pipe->type),
-      (float) (roi_in->width * roi_in->height) / 1.0e6f, isegments[0].nr -2, isegments[1].nr-2, isegments[2].nr-2, isegments[3].nr-2,
-      segmentation_limit-2);
+           dt_dev_pixelpipe_type_to_str(pipe->type), (float)(width * height) / 1.0e6f,
+           segments[0].nr-2, segments[1].nr-2, segments[2].nr-2, all->nr-2, slots-2);
 
-  finish:
-
-  for(int i = 0; i < HL_SEGMENT_PLANES; i++)
-    dt_segmentation_free_struct(&isegments[i]);
-  dt_free_align(fbuffer);
+finish:
+  dt_free_align(values);
+  dt_free_align(bounds);
+  dt_free_align(ids);
+  dt_free_align(work);
+  return err;
 }
-

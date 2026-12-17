@@ -46,15 +46,6 @@ TERMINOLOGY:
 - max used pyramid level: last level filtered at the current preview scale.
 */
 
-/* Work around a compiler bug, see
-   https://github.com/darktable-org/darktable/issues/21801
-*/
-#if __GNUC__ == 16
-#pragma GCC optimize ("no-ipa-cp")
-#endif
-
-#include "common/extra_optimizations.h"
-
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -62,9 +53,7 @@ TERMINOLOGY:
 
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
-#include "common/fast_gaussian_guided_filter.h"
-#include "common/opencl.h"
-#include "common/gaussian.h"
+#include "halide/filters.h"
 #include "develop/tiling.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -83,10 +72,6 @@ TERMINOLOGY:
 #include "gui/presets.h"
 #include "iop/iop_api.h"
 #include "common/iop_group.h"
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 DT_MODULE_INTROSPECTION(3, dt_iop_contrastntexture_params_t)
 
@@ -126,28 +111,16 @@ typedef struct dt_iop_contrastntexture_data_t
 {
   float gain_details[DT_LC_MASK_LAST];
   // indexed by pyramid level
-  float size_details[MAX_ITERATIONS];
   float scale_details[MAX_ITERATIONS];
   float noise_bias[MAX_ITERATIONS];
   float max_pyramid_level;
-  int   max_used_pyramid_level;
   float feathering;
   float slope_shadows;
   float slope_highlights;
   float midtones_pivot;
   float midtones_width;
-  float midtones_polynomial[3];
+  float midtones_curvature;
 } dt_iop_contrastntexture_data_t;
-
-typedef struct dt_iop_contrastntexture_global_data_t
-{
-  int kernel_luminance;
-  int kernel_details;
-  int kernel_apply;
-  int kernel_display_details;
-  int kernel_display_lowpass;
-  int kernel_guided_filter_pack;
-} dt_iop_contrastntexture_global_data_t;
 
 typedef struct dt_iop_contrastntexture_gui_data_t
 {
@@ -256,60 +229,6 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-// Compute the greyscale log luminance from linear rgb input
-__DT_CLONE_TARGETS__
-static inline void compute_luminance(const float *const restrict linear_rgb,
-                                      float *const restrict log_luminance,
-                                      const dt_iop_roi_t *const roi_in,
-                                      const float noise_bias)
-{
-  const size_t width = (size_t)roi_in->width;
-  const size_t height = (size_t)roi_in->height;
-  const size_t npixels = width * height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    float rgb_square_sum = 0.0f;
-    for_three_channels(c)
-    {
-      const float channel_value = linear_rgb[4 * k + c];
-      rgb_square_sum += channel_value * channel_value;
-    }
-    const float rgb_norm = INVERSE_SQRT_3 * sqrtf(rgb_square_sum) + noise_bias;
-    log_luminance[k] = log2f(fmaxf(rgb_norm, NORM_MIN));
-  }
-}
-
-// Compute smoothed luminance mask using edge-aware filters
-__DT_CLONE_TARGETS__
-static inline void compute_mask(float *const restrict log_smoothed_luminance,
-                                const dt_iop_roi_t *const roi_in,
-                                const dt_iop_contrastntexture_data_t *const d,
-                                const int pyramid_level)
-{
-  const size_t width = (size_t)roi_in->width;
-  const size_t height = (size_t)roi_in->height;
-  const float sigma = SIZE_TO_SIGMA * d->size_details[pyramid_level];
-
-  fast_gaussian_guided_filter(log_smoothed_luminance, width, height,
-                              sigma, d->feathering, d->midtones_pivot);
-}
-
-// Extract logarithmic high pass detail in log space (EV):
-// How much brighter/darker is this pixel compared to the smooth version.
-// The caller supplies the smoothed luminance in linear space too, as it needs it as well.
-__DT_CLONE_TARGETS__
-static inline float extract_details(const float log_luminance_pixel,
-                                    const float log_luminance_smoothed,
-                                    const float smoothed_luminance,
-                                    const float noise_power)
-{
-  const float combined_power = smoothed_luminance * smoothed_luminance;
-  const float wiener_gain = fmaxf(combined_power - noise_power, 0.0f) / fmaxf(combined_power, NORM_MIN);
-  return wiener_gain * fmaxf(fminf(log_luminance_pixel - log_luminance_smoothed, 5.0f), -5.0f);
-}
-
 // Squared cosine/sine crossfade weight of a given band (coarse/medium/fine) at a pyramid level
 static inline float band_weight(const dt_iop_contrastntexture_details_display_t band,
                                 const float pyramid_level,
@@ -353,224 +272,45 @@ static inline float max_pyramid_level_for(const float max_image_size,
   return log2f(max_image_size) - log2f(MINIMUM_SIZE) - base_detail_level;
 }
 
-// Apply shadow and highlight enhancement
-// Different slopes for shadows and highlights, with a smooth transition in the midtones
-__DT_CLONE_TARGETS__
-static inline float apply_shadows_highlights(const float log_luminance_lowpass,
-                                             const dt_iop_contrastntexture_data_t *const d)
-{
-  const float slope_shadows = d->slope_shadows;
-  const float slope_highlights = d->slope_highlights;
-  const float midtones_width = d->midtones_width;
-  const float a0 = d->midtones_polynomial[0];
-  const float a1 = d->midtones_polynomial[1];
-  const float a2 = d->midtones_polynomial[2];
-  const float pivot_offset = d->midtones_pivot;
-
-  float correction_ev = 0.0f;
-  // Low pass correction for shadows and highlights
-  const float normalized_ev = log_luminance_lowpass - pivot_offset;
-  if(normalized_ev <= -midtones_width)
-    correction_ev += slope_shadows * normalized_ev;
-  else if(normalized_ev >= midtones_width)
-    correction_ev += slope_highlights * normalized_ev;
-  else
-  {
-    const float shifted_ev = normalized_ev + midtones_width; // Shift to [0, 2*midtones_width] for polynomial evaluation
-    correction_ev += (a0 + a1 * shifted_ev + a2 * shifted_ev * shifted_ev);
-  }
-  return correction_ev - normalized_ev; // It is the difference from the identity line that matters for correction
-}
-
-/*
- Display the detail mask (difference between pixel and smoothed luminance)
- Output is a grayscale image normalized to [0, 1] where:
- - 0.5 = no local detail (pixel matches neighborhood)
- - < 0.5 = pixel darker than neighborhood
- - > 0.5 = pixel brighter than neighborhood
- */
-__DT_CLONE_TARGETS__
-static inline void display_local_mask(const float *const restrict corrections,
-                                      float *const restrict out,
-                                      const dt_iop_roi_t *const roi_in)
-{
-  const size_t npixels = roi_in->width * roi_in->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float local_ev = corrections[k];
-
-    // Detail in log space, mapped to [0, 1] for display
-    // Detail range roughly [-2, +2] EV mapped to [0, 1]
-    const float intensity = local_ev / sqrtf(local_ev * local_ev + 1.0f) * 0.5f + 0.5f; // Smooth mapping to [0, 1]
-
-    // Set all RGB channels to the same intensity (grayscale)
-    for_three_channels(c)
-    {
-      out[4 * k + c] = intensity;
-    }
-    // Full opacity
-    out[4 * k + 3] = 1.0f;
-  }
-}
-
-/*
- Display the final low pass filter result with a tint, i.e. the value fed into the
- shadows (blue) and highlights (yellow) control, mapped to linear [0, 1].
- */
-__DT_CLONE_TARGETS__
-static inline void display_lowpass_mask(const float *const restrict log_luminance_lowpass,
-                                        float *const restrict out,
-                                        const dt_iop_roi_t *const roi_in,
-                                        const dt_iop_contrastntexture_data_t *const d)
-{
-  const size_t npixels = roi_in->width * roi_in->height;
-  const float pivot_offset = d->noise_bias[0] + MIDDLE_GREY;
-
-  const dt_aligned_pixel_t blue = {0.0f, 0.0f, 1.0f};
-  const dt_aligned_pixel_t yellow = {1.0f, 1.0f, 0.0f};
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // Low contrast sigmoid for the preview.
-    const float linear_luminance = exp2f(log_luminance_lowpass[k]);
-    const float display_intensity = linear_luminance / (pivot_offset + linear_luminance);
-    float display_saturation = (display_intensity - 0.5f) * 2.0f;
-    display_saturation *= display_saturation;
-
-    for_three_channels(c)
-    {
-      if(display_intensity < 0.5f)
-        out[4 * k + c] = display_intensity * ((1.0f - display_saturation) + display_saturation * blue[c]);
-      else
-        out[4 * k + c] = display_intensity * ((1.0f - display_saturation) + display_saturation * yellow[c]);
-    }
-    out[4 * k + 3] = 1.0f;
-  }
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const restrict ivoid,
-             void *const restrict ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_contrastntexture_data_t *const d = piece->data;
-
-  // Validate input format
-  if(!dt_iop_have_required_input_format(4, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const float *const restrict in = (float *const)ivoid;
-  float *const restrict out = (float *const)ovoid;
-
-  const size_t npixels = roi_in->width * roi_in->height;
-  float *restrict log_luminance_highpass = dt_alloc_align_float(npixels);
-  float *restrict log_luminance_lowpass = dt_alloc_align_float(npixels);
-  float *restrict corrections = dt_alloc_align_float(npixels);
-  if(!log_luminance_lowpass || !log_luminance_highpass || !corrections)
-  {
-    piece->process_failed = TRUE;
-    dt_control_log(_("contrast and texture failed to allocate memory, check your RAM settings"));
-    dt_free_align(log_luminance_highpass);
-    dt_free_align(log_luminance_lowpass);
-    dt_free_align(corrections);
-    return;
-  }
-
   const dt_iop_contrastntexture_details_display_t display = piece->plan.display - 1;
-  if(display != DT_LC_MASK_OFF)
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim;
+  const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
+  const float diameter = MAX(piece->iwidth, piece->iheight) * roi.scale;
+  int top = 0;
+  while(top + 1 < MAX_ITERATIONS && diameter * d->scale_details[top + 1] >= NYQUIST_SIZE)
+    top++;
 
-  const float max_noise_bias = d->noise_bias[d->max_used_pyramid_level];
-  compute_luminance(in, log_luminance_lowpass, roi_in, max_noise_bias);
-  memset(corrections, 0, npixels * sizeof(float));
-
-  for(int pyramid_level = d->max_used_pyramid_level; pyramid_level >= 0; pyramid_level--)
+  dt_halide_buffer_t *const scratch[] = { dt_halide_alloc_channels(backend, &roi, 2),
+                                         dt_halide_alloc_channels(backend, &roi, 2) };
+  int current = 0;
+  int err = scratch[0] && scratch[1]
+    ? backend->contrastntexture_luminance(call->input, d->noise_bias[top], &scratch[current]->buffer)
+    : halide_error_code_out_of_memory;
+  for(int level = top; !err && level >= 0; level--)
   {
-    memcpy(log_luminance_highpass, log_luminance_lowpass, npixels * sizeof(float));
-    compute_mask(log_luminance_lowpass, roi_in, d, pyramid_level);
-
-    const float level_gain = _level_gain(d->gain_details, display, pyramid_level, d->max_pyramid_level);
-    const float noise_power = d->noise_bias[pyramid_level] * d->noise_bias[pyramid_level];
-    const float bias_diff = pyramid_level > 0
-                            ? d->noise_bias[pyramid_level] - d->noise_bias[pyramid_level - 1]
-                            : 0.0f;
-
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-    {
-      const float smoothed_luminance = exp2f(log_luminance_lowpass[k]);
-
-      // Details as the bandpass difference
-      corrections[k] += level_gain * extract_details(log_luminance_highpass[k],
-                                                     log_luminance_lowpass[k],
-                                                     smoothed_luminance,
-                                                     noise_power);
-
-      // Reduce the noise bias to the next pyramid level
-      if(pyramid_level > 0)
-      {
-        const float linear_luminance = smoothed_luminance - bias_diff;
-        log_luminance_lowpass[k] = log2f(fmaxf(linear_luminance, NORM_MIN));
-      }
-    }
+    const float sigma = SIZE_TO_SIGMA * (diameter * d->scale_details[level]);
+    const dt_halide_gaussian_t gaussian = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ZERO);
+    const float gain = _level_gain(d->gain_details, display, level, d->max_pyramid_level);
+    const float bias = d->noise_bias[level];
+    const float diff = level > 0 ? bias - d->noise_bias[level - 1] : 0.f;
+    err = backend->contrastntexture_level(&scratch[current]->buffer, DT_HALIDE_GAUSSIAN(gaussian),
+                                          d->midtones_pivot, d->feathering, gain, bias * bias, diff,
+                                          &scratch[1 - current]->buffer);
+    current = 1 - current;
   }
-
-  if(display != DT_LC_MASK_OFF)
-  {
-    if(display == DT_LC_MASK_LAST)
-      display_lowpass_mask(log_luminance_lowpass, out, roi_in, d);
-    else
-      display_local_mask(corrections, out, roi_in);
-  }
-  else
-  {
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-    {
-      // Low pass correction for shadows and highlights
-      const float lowpass_correction = apply_shadows_highlights(log_luminance_lowpass[k], d);
-
-      // Apply correction in linear space
-      const float multiplier = exp2f(corrections[k] + lowpass_correction);
-      for_three_channels(c)
-        out[4 * k + c] = in[4 * k + c] * multiplier;
-      out[4 * k + 3] = in[4 * k + 3];
-    }
-  }
-
-  dt_free_align(log_luminance_highpass);
-  dt_free_align(log_luminance_lowpass);
-  dt_free_align(corrections);
-}
-
-void modify_roi_in(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out,
-                   dt_iop_roi_t *roi_in)
-{
-  dt_iop_contrastntexture_data_t *const d = piece->data;
-
-  // Detail size in pixels of each pyramid level at the current scale
-  const float max_size = (float)((piece->iwidth > piece->iheight) ? piece->iwidth : piece->iheight);
-  for(int pyramid_level = 0; pyramid_level < MAX_ITERATIONS; pyramid_level++)
-  {
-    const float base_diameter = max_size * roi_in->scale;
-    d->size_details[pyramid_level] = base_diameter * d->scale_details[pyramid_level];
-  }
-
-  // The last level, i.e. the top of the pyramid that still has a usable size, level 0 is always processed.
-  d->max_used_pyramid_level = 0;
-  for(int pyramid_level = 1; pyramid_level < MAX_ITERATIONS; pyramid_level++)
-  {
-    if(d->size_details[pyramid_level] < NYQUIST_SIZE) break;
-    d->max_used_pyramid_level = pyramid_level;
-  }
+  if(!err)
+    err = backend->contrastntexture(call->input, &scratch[current]->buffer, d->midtones_pivot,
+                                    d->midtones_width, d->midtones_curvature, d->slope_shadows,
+                                    d->slope_highlights, display != DT_LC_MASK_OFF,
+                                    display == DT_LC_MASK_LAST, call->output);
+  dt_halide_free(scratch[0]);
+  dt_halide_free(scratch[1]);
+  if(!err && display != DT_LC_MASK_OFF) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+  return err;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -581,6 +321,8 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_contrastntexture_params_t *p = (dt_iop_contrastntexture_params_t *)p1;
   dt_iop_contrastntexture_data_t *d = piece->data;
 
+  // each recursive Gaussian needs both endpoints of every row and column
+  piece->region = DT_DEV_REGION_WHOLE;
   d->gain_details[DT_LC_MASK_COARSE] = p->gain_coarse;
   d->gain_details[DT_LC_MASK_MEDIUM] = p->gain_medium;
   d->gain_details[DT_LC_MASK_FINE] = p->gain_fine;
@@ -589,12 +331,9 @@ void commit_params(dt_iop_module_t *self,
   d->slope_shadows = powf(2.0f, -p->gain_shadows);
   d->slope_highlights = powf(2.0f, p->gain_highlights);
 
-  // Quadratic polynomial for the midtones pivot transition.
-  // First order smooth with aligned slopes at [0, 2*width]
+  // match the shadow and highlight slopes at the ends of the quadratic transition
   d->midtones_width = 0.3f;
-  d->midtones_polynomial[0] = -d->slope_shadows * d->midtones_width;
-  d->midtones_polynomial[1] = d->slope_shadows;
-  d->midtones_polynomial[2] = (d->slope_highlights - d->slope_shadows) / (4.0f * d->midtones_width);
+  d->midtones_curvature = (d->slope_highlights - d->slope_shadows) / (4.0f * d->midtones_width);
 
   const float max_piece_size = (float)((piece->iwidth > piece->iheight) ? piece->iwidth : piece->iheight);
   const float max_image_size = max_piece_size * piece->iscale;
@@ -617,10 +356,6 @@ void commit_params(dt_iop_module_t *self,
   d->feathering = default_feathering * powf(2.0f, -p->halo_control);
 }
 
-// The default implementation sizes piece->data by params_size, which is only correct while the data struct
-// is no larger than the params struct. Ours is not: dt_iop_contrast_data_t carries contrast_scale, feathering and
-// radius_local in place of the params' detail_level and edge_protection, and one field more besides, so noise_bias
-// would land past the end of the allocation, written by commit_params and then read back by process().
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
@@ -642,157 +377,9 @@ void tiling_callback(dt_iop_module_t *self,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  // in and out plus the three grey full size buffers of process(). On the CPU,
-  // fast_eigf_surface_blur() adds a full size mask and 4 channel averages. On
-  // the GPU, the two grey buffers of process_cl() add the two channel moments
-  // and the two temporary two channel buffers of their gaussian
-  tiling->factor = 2.0f + 3.0f / 4.0f + 1.0f / 4.0f + 1.0f;
-  tiling->factor_cl = 2.0f + 2.0f / 4.0f + 2.0f / 4.0f + 4.0f / 4.0f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
-}
-
-#ifdef HAVE_OPENCL
-// fast_gaussian_guided_filter() of common/fast_gaussian_guided_filter.h, with
-// the centered value and its square blurred as the two channels of one gaussian. The
-// details kernel finishes the filter, so this leaves the blurred moments in
-// dev_moments and dev_image untouched
-static cl_int _gaussian_guided_filter_moments_cl(const int devid,
-                                                 const dt_iop_contrastntexture_global_data_t *const gd,
-                                                 cl_mem dev_image,
-                                                 cl_mem dev_moments,
-                                                 const int width,
-                                                 const int height,
-                                                 const float sigma,
-                                                 const float center)
-{
-  cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_guided_filter_pack, width, height,
-                 CLARG(dev_image), CLARG(dev_moments), CLARG(width), CLARG(height), CLARG(center));
-  if(err != CL_SUCCESS) return err;
-
-  // the CPU bounds the gaussian by the range of the values. A blur stays
-  // within that range up to rounding, so wide bounds save a min/max
-  // reduction here. The square keeps its lower bound of 0
-  const float range = 1.0e9f;
-  const float max[2] = { range, range };
-  const float min[2] = { -range, 0.0f };
-  dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, width, height, 2, max, min, sigma, 0);
-  if(!g) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  err = dt_gaussian_blur_cl_buffer(g, dev_moments, dev_moments);
-  dt_gaussian_free_cl(g);
-  return err;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_contrastntexture_data_t *const d = piece->data;
-  const dt_iop_contrastntexture_global_data_t *const gd = self->global_data;
-
-  if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const size_t bsize = (size_t)width * height * sizeof(float);
-
-  const dt_iop_contrastntexture_details_display_t display = piece->plan.display - 1;
-  if(display != DT_LC_MASK_OFF)
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_lowpass = dt_opencl_alloc_device_buffer(devid, bsize);
-  cl_mem dev_moments = dt_opencl_alloc_device_buffer(devid, 2 * bsize);
-  cl_mem dev_corrections = dt_opencl_alloc_device_buffer(devid, bsize);
-  if(!dev_lowpass || !dev_moments || !dev_corrections) goto error;
-
-  const float max_noise_bias = d->noise_bias[d->max_used_pyramid_level];
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_luminance, width, height,
-          CLARG(dev_in), CLARG(dev_lowpass), CLARG(width), CLARG(height), CLARG(max_noise_bias));
-  if(err != CL_SUCCESS) goto error;
-
-  for(int pyramid_level = d->max_used_pyramid_level; pyramid_level >= 0; pyramid_level--)
-  {
-    const float sigma = SIZE_TO_SIGMA * d->size_details[pyramid_level];
-    err = _gaussian_guided_filter_moments_cl(devid, gd, dev_lowpass, dev_moments, width, height, sigma,
-                                             d->midtones_pivot);
-    if(err != CL_SUCCESS) goto error;
-
-    const float gain = _level_gain(d->gain_details, display, pyramid_level, d->max_pyramid_level);
-    const float noise_bias = d->noise_bias[pyramid_level];
-    const float next_bias_step = pyramid_level > 0
-                                 ? d->noise_bias[pyramid_level] - d->noise_bias[pyramid_level - 1]
-                                 : 0.0f;
-    // the first level starts the sum, so the corrections need no clearing
-    const int accumulate = pyramid_level < d->max_used_pyramid_level;
-    const int last_level = pyramid_level == 0;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_details, width, height,
-            CLARG(dev_lowpass), CLARG(dev_moments), CLARG(dev_corrections),
-            CLARG(width), CLARG(height), CLARG(d->feathering), CLARG(gain), CLARG(noise_bias),
-            CLARG(next_bias_step), CLARG(accumulate), CLARG(last_level), CLARG(d->midtones_pivot));
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  if(display == DT_LC_MASK_LAST)
-  {
-    const float pivot_offset = d->noise_bias[0] + MIDDLE_GREY;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_display_lowpass, width, height,
-            CLARG(dev_out), CLARG(dev_lowpass), CLARG(width), CLARG(height), CLARG(pivot_offset));
-  }
-  else if(display != DT_LC_MASK_OFF)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_display_details, width, height,
-            CLARG(dev_out), CLARG(dev_corrections), CLARG(width), CLARG(height));
-  }
-  else
-  {
-    const float polynomial[4] = { d->midtones_polynomial[0], d->midtones_polynomial[1],
-                                  d->midtones_polynomial[2], 0.0f };
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_apply, width, height,
-            CLARG(dev_in), CLARG(dev_out), CLARG(dev_lowpass), CLARG(dev_corrections),
-            CLARG(width), CLARG(height), CLARG(d->slope_shadows), CLARG(d->slope_highlights),
-            CLARG(d->midtones_width), CLFLARRAY(4, polynomial), CLARG(d->midtones_pivot));
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_corrections);
-  dt_opencl_release_mem_object(dev_moments);
-  dt_opencl_release_mem_object(dev_lowpass);
-  return err;
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 46; // contrastntexture.cl, from programs.conf
-  dt_iop_contrastntexture_global_data_t *gd = malloc(sizeof(dt_iop_contrastntexture_global_data_t));
-  self->data = gd;
-  gd->kernel_luminance = dt_opencl_create_kernel(program, "contrastntexture_luminance");
-  gd->kernel_details = dt_opencl_create_kernel(program, "contrastntexture_details");
-  gd->kernel_apply = dt_opencl_create_kernel(program, "contrastntexture_apply");
-  gd->kernel_display_details = dt_opencl_create_kernel(program, "contrastntexture_display_details");
-  gd->kernel_display_lowpass = dt_opencl_create_kernel(program, "contrastntexture_display_lowpass");
-  gd->kernel_guided_filter_pack = dt_opencl_create_kernel(program, "contrastntexture_guided_filter_pack");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_contrastntexture_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_luminance);
-  dt_opencl_free_kernel(gd->kernel_details);
-  dt_opencl_free_kernel(gd->kernel_apply);
-  dt_opencl_free_kernel(gd->kernel_display_details);
-  dt_opencl_free_kernel(gd->kernel_display_lowpass);
-  dt_opencl_free_kernel(gd->kernel_guided_filter_pack);
-  free(self->data);
-  self->data = NULL;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  // two pairs of lowpass and correction, plus two directions per axis for both moments
+  tiling->factor += 3.f;
 }
 
 static void _set_display(dt_iop_module_t *self, const dt_iop_contrastntexture_details_display_t display)

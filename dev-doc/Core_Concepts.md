@@ -13,7 +13,7 @@ Editing never changes the source image file.
 | Term in code | Simple meaning |
 | --- | --- |
 | _Image operation_ (_IOP_), also called a _module_ or _processing module_ | One kind of image change, such as exposure. Its code lives in `src/iop/`. |
-| _Module type_ (`dt_iop_module_so_t`) | The loaded code and resources shared by all instances of one IOP, such as OpenCL kernels. `so` means "shared object": each IOP is built as a separate plugin library. |
+| _Module type_ (`dt_iop_module_so_t`) | The loaded code and resources shared by all instances of one IOP, such as shared lookup tables. `so` means "shared object": each IOP is built as a separate plugin library. |
 | _Module instance_ (`dt_iop_module_t`) | One use of an IOP in an edit, with its own settings. In the darkroom, an instance is usually shown as a module panel (some, like `finalscale`, never have a visible UI panel); export (including `darktable-cli`) uses instances without panels. Users can usually add, remove, enable, disable, or reset instances. |
 | _Pixelpipe_ (`dt_dev_pixelpipe_t`, often called a _pipe_) | The pipeline used to produce a particular output, such as the main darkroom view, its smaller preview or an exported image. Each pipe has its own sequence of pieces (next row), one per module instance. |
 | _Piece_ (`dt_dev_pixelpipe_iop_t`) | One module instance's processing state in one pipe. It holds prepared processing data; `piece->module` points back to the module instance. |
@@ -69,16 +69,15 @@ temporary dev.
 | _Module edit_ (`dt_dev_module_edit_t`) | The committed parameters, blending settings, enabled state, order and name for one instance. Disabling an instance preserves its settings. |
 | _History item_ (`dt_dev_history_item_t`) | A saved step in an image's edit history: a module instance's settings, whether it was enabled, and related blending settings. The user can select an earlier step in the history panel; the later items stay saved but are not applied. The applied items are the _active_ history. |
 | `piece->data` (often `data_t`) | The settings prepared for this pipe to use while processing. A simple IOP may keep a copy of `params_t` here; another may calculate a different `data_t`. |
-| `self->data` (module type level) in `init_global(dt_iop_module_so_t *self)` | Resources shared by all module instances of one type, often OpenCL kernels. Each instance accesses them through its `global_data` field. |
+| `self->data` (module type level) in `init_global(dt_iop_module_so_t *self)` | Resources shared by all module instances of one type. Each instance accesses them through its `global_data` field. |
 | `self->data` (module instance level) in functions using `dt_iop_module_t *self` | Optional data shared by one module instance's pipes. Pipes run in parallel threads, so access must be locked. For example, `rasterfile` caches a _mask_ (an image marking where an edit applies) loaded from a file, and protects it with a mutex. |
 | `self->gui_data` (often `gui_data_t`) | Widgets and other interface state. It is absent when there is no module GUI, such as during export. |
 
 When settings change, the editor updates the document, records the change in
 history and requests a render. `commit_params()` prepares each pipe's `piece->data`
-from the settings it is given. `process()` then reads that data and transforms
-input pixels into output pixels. Some IOPs can instead use `process_cl()` on an
-OpenCL device (usually a GPU); darktable falls back to `process()` if OpenCL
-fails.
+from the settings it is given. An IOP can apply those settings through
+[`process_halide()`](IOP_Module_API.md#halide-processing) on CPU or GPU.
+An operation that needs a host library can supply `process()` for that path.
 
 The pipe can reuse a cached result when its inputs and settings still match.
 This avoids repeating work when only part of the edit has changed.

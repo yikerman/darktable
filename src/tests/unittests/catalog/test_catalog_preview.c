@@ -23,12 +23,12 @@
 
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
 #include "develop/preview_data.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
 #include "libs/scopes.h"
@@ -45,7 +45,7 @@ static dt_lib_t lib;
 static dt_colorpicker_sample_t sample = { .point = { .5f, .5f }, .pick_output = TRUE };
 static dt_iop_color_picker_t picker;
 static float pixels[8 * 8 * 4] DT_ALIGNED_ARRAY;
-static gboolean interrupt, interrupt_scope;
+static gboolean interrupt, interrupt_scope, fail_device;
 static dt_colorpicker_sample_t live = { .id = 1, .point = { .5f, .5f } };
 static dt_colorpicker_sample_t replacement = { .id = 2, .point = { .5f, .5f } };
 static dt_histogram_roi_t measured;
@@ -74,32 +74,16 @@ static gboolean _publish(dt_lib_module_t *self, dt_scope_result_t *result)
   return TRUE;
 }
 
-static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const void *input, void *output,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   runs++;
-  self->process_plain(self, piece, input, output, roi_in, roi_out);
-  if(piece->plan.readout && piece->readout_source == DT_DEV_READOUT_PREVIEW)
-  {
-    const size_t count = (size_t)roi_in->width * roi_in->height;
-    float *const plane = dt_alloc_align_float(count);
-    for(size_t k = 0; k < count; k++) plane[k] = ((const float *)input)[4*k];
-    dt_preview_data_record(piece, plane, roi_in->width, roi_in->height, 1);
-  }
-  if(interrupt) dt_dev_invalidate_preview(self->dev);
+  if(fail_device && dt_halide_on_device(call->backend)) return halide_error_code_device_run_failed;
+  const int err = piece->module->process_halide(piece, call);
+  if(interrupt) dt_dev_invalidate_preview(piece->module->dev);
   if(lib.proxy.colorpicker.live_samples)
     lib.proxy.colorpicker.live_samples->data = &replacement;
+  return err;
 }
-
-#ifdef HAVE_OPENCL
-static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                       cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
-{
-  runs++;
-  return self->so->process_cl(self, piece, input, output, in, out);
-}
-#endif
 
 static int _setup(void **state)
 {
@@ -111,10 +95,6 @@ static int _setup(void **state)
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
   exposure->expanded = TRUE;
-  exposure->process = _process;
-#ifdef HAVE_OPENCL
-  exposure->process_cl = _process_cl;
-#endif
   dev.iop = g_list_append(NULL, exposure);
   dt_iop_module_t *const display = calloc(1, sizeof(*display));
   assert_false(dt_iop_load_module_by_so(display, dt_iop_get_module_so("gamma"), &dev));
@@ -138,6 +118,7 @@ static int _setup(void **state)
   pipe->output.device.profile = pipe->work_profile_info->profile;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   exposure->commit_params(exposure, exposure->default_params, pipe, piece);
+  piece->process_halide = _process;
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
   *state = pipe;
   return 0;
@@ -157,10 +138,11 @@ static void _render(dt_dev_pixelpipe_t *pipe, const gboolean cancel)
   interrupt = cancel;
   dt_dev_pixelpipe_capture_observations(&dev);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
+  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const gboolean superseded = cancel || interrupt_scope;
   assert_int_equal(stopped, superseded);
+  assert_ptr_equal(pipe->halide, fail_device ? dt_halide_backend(NULL) : darktable.compute_backend);
   assert_int_equal(dt_pipe_status(pipe), superseded ? DT_DEV_PIXELPIPE_DIRTY : DT_DEV_PIXELPIPE_VALID);
 }
 
@@ -356,16 +338,32 @@ static void _measurements(void **state)
   assert_null(display->preview_measurement);
 }
 
+static int _record_plane(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  assert_non_null(call->output);
+  const float *const input = (const float *)call->input->host;
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  const size_t count = (size_t)roi->width * roi->height;
+  float *const plane = dt_alloc_align_float(count);
+  for(size_t k = 0; k < count; k++) plane[k] = input[4*k];
+  dt_preview_data_record(piece, plane, roi->width, roi->height, 1);
+  return 0;
+}
+
 static void _preview_plane(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  // retaining the display input makes the same cached plane observable on either target
+  const dt_dev_pixelpipe_iop_t *const edit = pipe->edit;
+  pipe->edit = pipe->nodes->next->data;
   _attempt(pipe, .25f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   const int before = runs;
   dt_preview_data_alloc(&pd, exposure);
   pd.changed = _received;
   piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->record_readout = _record_plane;
 
   // a new readout needs its producer even if the frame is cached
   _render(pipe, FALSE);
@@ -406,6 +404,8 @@ static void _preview_plane(void **state)
   assert_false(dt_preview_data_get(&pd, 0, 0, 0, &sample_value));
   piece->enabled = TRUE;
   piece->readout_source = DT_DEV_READOUT_NONE;
+  piece->record_readout = NULL;
+  pipe->edit = edit;
   dt_preview_data_free(&pd);
 }
 
@@ -433,11 +433,9 @@ static void _input_plane(void **state)
   piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
 }
 
-static void _fail_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                          const void *input, void *output,
-                          const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _fail_process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  piece->process_failed = TRUE;
+  return halide_error_code_generic_error;
 }
 
 static void _failed_analysis(void **state)
@@ -450,12 +448,13 @@ static void _failed_analysis(void **state)
   dt_dev_pixelpipe_cache_flush(pipe);
   for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++) pixels[k] = .75f;
 
-  exposure->process = _fail_process;
+  dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
+  producer->process_halide = _fail_process;
   dt_dev_pixelpipe_capture_observations(&dev);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
+  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  exposure->process = _process;
+  producer->process_halide = _process;
   assert_true(stopped);
   assert_false(pipe->plan_complete);
   assert_int_equal(dt_frame_id(pipe->frame), previous);
@@ -508,6 +507,11 @@ static void _offset(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   in->x++;
 }
 
+static int _offset_pixels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return call->backend->copy_window(call->input, 1, 0, call->output);
+}
+
 static void _bound_coordinates(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -516,10 +520,12 @@ static void _bound_coordinates(void **state)
   dt_iop_module_t *const display = flip->module;
   dt_preview_data_alloc(&pd, exposure);
   producer->readout_source = DT_DEV_READOUT_PREVIEW;
+  producer->record_readout = _record_plane;
   producer->iop_order = 10;
   flip->iop_order = 20;
   display->distort_transform = display->distort_backtransform = _flip;
   display->modify_roi_in = _offset;
+  flip->process_halide = _offset_pixels;
   for(int k = 0; k < 64; k++)
     for_four_channels(c) pixels[4*k+c] = (k % 8) * .125f;
   _arm_picker();
@@ -542,11 +548,13 @@ static void _bound_coordinates(void **state)
   assert_false(dt_preview_data_position(&pd, 1.f, .5f, &x, &y));
   dt_preview_data_free(&pd);
   producer->readout_source = DT_DEV_READOUT_NONE;
+  producer->record_readout = NULL;
   producer->iop_order = exposure->iop_order = 0;
   flip->iop_order = display->iop_order;
   display->distort_transform = display->so->distort_transform;
   display->distort_backtransform = display->so->distort_backtransform;
   display->modify_roi_in = display->so->modify_roi_in;
+  flip->process_halide = display->process_halide;
 }
 
 static void _without_gamma(void **state)
@@ -560,6 +568,7 @@ static void _without_gamma(void **state)
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
     assert_false(dt_dev_pixelpipe_process_no_gamma(pipe, &dev, 0, 0, 8, 8, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
     assert_false(gamma->plan.active);
     assert_int_equal(gamma->enabled, enabled);
   }
@@ -750,20 +759,18 @@ static void _denoised_picker(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
   assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
-#ifdef HAVE_OPENCL
-  if(dt_opencl_running())
+  if(dt_halide_on_device(pipe->halide))
   {
-    assert_true(pipe->plan_device >= 0);
-    struct dt_color_picker_cl_global_t *const picker_cl = darktable.opencl->color_picker;
-    darktable.opencl->color_picker = NULL;
+    const int before = runs;
     dt_dev_pixelpipe_cache_flush(pipe);
+    fail_device = TRUE;
     _render(pipe, FALSE);
-    darktable.opencl->color_picker = picker_cl;
+    fail_device = FALSE;
     dt_dev_pixelpipe_apply_observations(&dev);
+    assert_int_equal(runs, before + 2);
     assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
     assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
   }
-#endif
   sample.denoise = FALSE;
 }
 
@@ -798,6 +805,29 @@ static void _warm_picker(void **state)
   assert_float_equal(exposure->picked_output_color[0], .75f, 1e-6f);
   assert_memory_equal(bins, exposure->histogram, sizeof(bins));
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
+}
+
+static void _picker_space(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_develop_blend_params_t blend;
+  dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_LAB);
+  blend.mask_mode = DEVELOP_MASK_ENABLED;
+  dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, pipe->nodes->data);
+  _arm_picker();
+  sample.pick_output = TRUE;
+  _attempt(pipe, .18f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(exposure->picked_color[0], .18f, 1e-5f);
+  assert_float_equal(exposure->picked_output_color[0], .18f, 1e-5f);
+
+  // the same unblended samples expressed in the mask picker's space
+  picker.picker_cst = IOP_CS_LCH;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const float lightness = 116.f * cbrtf(.18f) - 16.f;
+  assert_float_equal(exposure->picked_color[0], lightness, .01f);
+  assert_float_equal(exposure->picked_output_color[0], lightness, .01f);
 }
 
 static void _cached_input(void **state)
@@ -875,8 +905,8 @@ static void _cached_input(void **state)
 
 int main(int argc, char *argv[])
 {
-  const gboolean gpu = argc > 1 && !strcmp(argv[1], "--opencl");
-  if(dt_test_catalog_init(gpu)) return 1;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
@@ -897,10 +927,11 @@ int main(int argc, char *argv[])
   const struct CMUnitTest pickers[] = {
     cmocka_unit_test(_denoised_picker),
     cmocka_unit_test(_warm_picker),
+    cmocka_unit_test(_picker_space),
     cmocka_unit_test(_cached_input)
   };
-  int rc = gpu ? 0 : cmocka_run_group_tests(tests, _setup, _teardown);
-  if(!rc) rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(pickers, _setup, _teardown);
+  int rc = cmocka_run_group_tests(tests, _setup, _teardown);
+  if(!rc) rc = cmocka_run_group_tests(pickers, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

@@ -20,7 +20,6 @@
 #include "common/colorspaces_inline_conversions.h"
 #include "common/darktable.h"
 #include "common/debug.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -30,6 +29,7 @@
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include <inttypes.h>
 #include <math.h>
@@ -68,16 +68,10 @@ typedef struct dt_iop_lowlight_gui_data_t
 
 typedef struct dt_iop_lowlight_data_t
 {
-  float blueness;
+  dt_aligned_pixel_t white;
   dt_draw_curve_t *curve;
   float lut[DT_IOP_LOWLIGHT_LUT_RES];
 } dt_iop_lowlight_data_t;
-
-typedef struct dt_iop_lowlight_global_data_t
-{
-  int kernel_lowlight;
-} dt_iop_lowlight_global_data_t;
-
 
 const char *name()
 {
@@ -110,143 +104,30 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_LAB;
 }
 
-static float lookup(const float *lut, const float i)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int bin0 = MIN(0xffff, MAX(0, DT_IOP_LOWLIGHT_LUT_RES * i));
-  const int bin1 = MIN(0xffff, MAX(0, DT_IOP_LOWLIGHT_LUT_RES * i + 1));
-  const float f = DT_IOP_LOWLIGHT_LUT_RES * i - bin0;
-  return lut[bin1] * f + lut[bin0] * (1. - f);
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const restrict i,
-             void *const restrict o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         i, o, roi_in, roi_out))
-    return;
-  dt_iop_lowlight_data_t *d = piece->data;
-
-  // empiric coefficient
-  const float coeff = 0.5f;
-  const float threshold = 0.01f;
-
-  // scotopic white, blue saturated
-  dt_aligned_pixel_t Lab_sw = { 100.0f, 0, -d->blueness };
-  dt_aligned_pixel_t XYZ_sw;
-
-  dt_Lab_to_XYZ(Lab_sw, XYZ_sw);
-
-  const float *lut = d->lut;
-  const size_t npixels = (size_t)roi_out->height * roi_out->width;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)npixels; k++)
-  {
-    const float *const in = (float *)i + 4 * k;
-    float *const out = (float *)o + 4 * k;
-    dt_aligned_pixel_t XYZ, XYZ_s;
-    float V;
-
-    dt_Lab_to_XYZ(in, XYZ);
-
-    // calculate scotopic luminance
-    if(XYZ[0] > threshold)
-    {
-      // normal flow
-      V = XYZ[1] * (1.33f * (1.0f + (XYZ[1] + XYZ[2]) / XYZ[0]) - 1.68f);
-    }
-    else
-    {
-      // low red flow, avoids "snow" on dark noisy areas
-      V = XYZ[1] * (1.33f * (1.0f + (XYZ[1] + XYZ[2]) / threshold) - 1.68f);
-    }
-
-    // scale using empiric coefficient and fit inside limits
-//    V = fminf(1.0f, fmaxf(0.0f, coeff * V));
-    V = CLIP(coeff * V);
-
-    // blending coefficient from curve
-    const float w = lookup(lut, in[0] / 100.f);
-
-    for_each_channel(c)
-      XYZ_s[c] = V * XYZ_sw[c];
-
-    for_each_channel(c)
-      XYZ[c] = w * XYZ[c] + (1.0f - w) * XYZ_s[c];
-
-    dt_aligned_pixel_t res;
-    dt_XYZ_to_Lab(XYZ, res);
-    copy_pixel_nontemporal(out, res);
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_lowlight_data_t *d = piece->data;
-  dt_iop_lowlight_global_data_t *gd = self->global_data;
-
-  cl_mem dev_m = NULL;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  // scotopic white, blue saturated
-  dt_aligned_pixel_t Lab_sw = { 100.0f, 0.0f, -d->blueness };
-  dt_aligned_pixel_t XYZ_sw;
-
-  dt_Lab_to_XYZ(Lab_sw, XYZ_sw);
-
-  dev_m = dt_opencl_copy_host_to_image(devid, d->lut, 256, 256, sizeof(float));
-  if(dev_m == NULL) goto finish;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_lowlight, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(XYZ_sw), CLARG(dev_m));
-
-finish:
-  dt_opencl_release_mem_object(dev_m);
+  const dt_iop_lowlight_data_t *const d = piece->data;
+  dt_halide_buffer_t *const lut = dt_halide_table(d->lut, DT_IOP_LOWLIGHT_LUT_RES);
+  const int err = call->backend->lowlight(call->input, &lut->buffer,
+                                          d->white[0], d->white[1], d->white[2], call->output);
+  dt_halide_free(lut);
   return err;
 }
-#endif
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-  dt_iop_lowlight_global_data_t *gd = malloc(sizeof(dt_iop_lowlight_global_data_t));
-  self->data = gd;
-  gd->kernel_lowlight = dt_opencl_create_kernel(program, "lowlight");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_lowlight_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_lowlight);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   dt_iop_lowlight_data_t *d = piece->data;
-  dt_iop_lowlight_params_t *p = (dt_iop_lowlight_params_t *)p1;
+  const dt_iop_lowlight_params_t *const p = (const dt_iop_lowlight_params_t *)p1;
   dt_draw_curve_set_point(d->curve, 0, p->transition_x[DT_IOP_LOWLIGHT_BANDS - 2] - 1.0, p->transition_y[0]);
   for(int k = 0; k < DT_IOP_LOWLIGHT_BANDS; k++)
     dt_draw_curve_set_point(d->curve, k + 1, p->transition_x[k], p->transition_y[k]);
   dt_draw_curve_set_point(d->curve, DT_IOP_LOWLIGHT_BANDS + 1, p->transition_x[1] + 1.0,
                           p->transition_y[DT_IOP_LOWLIGHT_BANDS - 1]);
   dt_draw_curve_calc_values(d->curve, 0.0, 1.0, DT_IOP_LOWLIGHT_LUT_RES, NULL, d->lut);
-  d->blueness = p->blueness;
+  const dt_aligned_pixel_t scotopic_white = { 100.f, 0.f, -p->blueness };
+  dt_Lab_to_XYZ(scotopic_white, d->white);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

@@ -28,9 +28,6 @@
 #include <glib.h>
 #include <stdint.h>
 
-#ifdef HAVE_OPENCL
-#include <CL/cl.h>
-#endif
 
 #if defined(__cplusplus) && !defined(INCLUDE_API_FROM_MODULE_H)
 extern "C" {
@@ -40,6 +37,7 @@ struct dt_iop_module_so_t;
 struct dt_iop_module_t;
 struct dt_dev_pixelpipe_t;
 struct dt_dev_pixelpipe_iop_t;
+struct dt_halide_call_t;
 struct dt_iop_roi_t;
 struct dt_develop_tiling_t;
 struct dt_iop_buffer_dsc_t;
@@ -252,13 +250,10 @@ OPTIONAL(int, legacy_params, struct dt_iop_module_t *self,
 OPTIONAL(void, masks_selection_changed, struct dt_iop_module_t *self,
                                         const int form_selected_id);
 
-/** this is the temp homebrew callback to operations.
-  * x,y, and scale are just given for orientation in the framebuffer. i and o are
-  * scaled to the same size width*height and contain a max of 3 floats. other color
-  * formats may be filled by this callback, if the pipeline can handle it. */
-/** the simplest variant of process(). you can only use OpenMP SIMD here, no intrinsics */
-/** must be provided by each IOP. */
-REQUIRED(void, process, struct dt_iop_module_t *self,
+/** provide process_halide for all AOT targets or process for a host operation */
+OPTIONAL(int, process_halide, const struct dt_dev_pixelpipe_iop_t *piece,
+                             const struct dt_halide_call_t *call);
+OPTIONAL(void, process, struct dt_iop_module_t *self,
                         struct dt_dev_pixelpipe_iop_t *piece,
                         const void *const i,
                         void *const o,
@@ -273,27 +268,6 @@ DEFAULT(void, process_tiling, struct dt_iop_module_t *self,
                               const struct dt_iop_roi_t *const roi_out,
                               const int bpp);
 
-#ifdef HAVE_OPENCL
-/** the opencl equivalent of process().
- *   Both process_xx_cl() functions return a CL error code with CL_SUCCESS signalling ok.
- *   Please note: until 4.4 this int was in fact used as a gboolean
- *   with TRUE set if the function worked fine.
-*/
-OPTIONAL(int, process_cl, struct dt_iop_module_t *self,
-                          struct dt_dev_pixelpipe_iop_t *piece,
-                          cl_mem dev_in,
-                          cl_mem dev_out,
-                          const struct dt_iop_roi_t *const roi_in,
-                          const struct dt_iop_roi_t *const roi_out);
-/** a tiling variant of process_cl(). */
-DEFAULT(int, process_tiling_cl, struct dt_iop_module_t *self,
-                                struct dt_dev_pixelpipe_iop_t *piece,
-                                const void *const i,
-                                void *const o,
-                                const struct dt_iop_roi_t *const roi_in,
-                                const struct dt_iop_roi_t *const roi_out,
-                                const int bpp);
-#endif
 
 /** this functions are used for distort iop
  * points is an array of float {x1,y1,x2,y2,...}

@@ -8,7 +8,7 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
                     test_catalog_presets test_catalog_styles test_catalog_tags test_catalog_filter test_catalog_preview)
   list(APPEND catalog_tests test_catalog_raster test_catalog_conversion test_catalog_regions
                             test_catalog_chroma test_catalog_analysis test_catalog_delivery test_catalog_document
-                            test_catalog_overlay)
+                            test_catalog_overlay test_catalog_halide)
   if(TARGET watermark)
     list(APPEND catalog_tests test_catalog_watermark)
   endif()
@@ -32,17 +32,17 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
   add_dependencies(test_catalog_chroma channelmixerrgb temperature rawprepare highlights invert)
   add_dependencies(test_catalog_document exposure rawprepare lens colorout flip cacorrect
                     colortransfer denoiseprofile demosaic demosaicscale finalscale)
-  add_dependencies(test_catalog_analysis globaltonemap crop hazeremoval colorreconstruct filmicrgb
-                    denoiseprofile hotpixels atrous zonesystem highlights demosaic rasterfile borders enlargecanvas)
-  add_dependencies(test_catalog_delivery exposure agx sigmoid colorout colorzones colorbalancergb
-                    satcurvergb colorequal retouch)
-  if(USE_OPENCL)
-    foreach(suite IN ITEMS test_catalog_conversion test_catalog_regions test_catalog_analysis test_catalog_delivery
-                           test_catalog_overlay test_catalog_preview)
-      add_test(NAME ${suite}_opencl COMMAND ${suite} --opencl)
-      set_tests_properties(${suite}_opencl PROPERTIES SKIP_RETURN_CODE 77)
-    endforeach()
-  endif()
+  add_dependencies(test_catalog_analysis exposure globaltonemap flip scalepixels crop ashift lens lut3d
+                    hazeremoval colorreconstruct filmicrgb
+                    denoiseprofile hotpixels atrous zonesystem highlights demosaic rasterfile borders enlargecanvas spots)
+  add_dependencies(test_catalog_delivery colorin exposure agx sigmoid colorout colorzones colorbalancergb
+                    satcurvergb colorequal retouch rawoverexposed)
+  add_dependencies(test_catalog_halide exposure colorin channelmixerrgb sigmoid sharpen grain colorcontrast)
+  foreach(suite IN ITEMS test_catalog_halide test_catalog_overlay test_catalog_conversion test_catalog_regions
+                         test_catalog_analysis test_catalog_delivery test_catalog_preview)
+    add_test(NAME ${suite}_${DT_GPU} COMMAND ${suite} ${DT_GPU})
+    set_tests_properties(${suite}_${DT_GPU} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
   if(TARGET test_catalog_watermark)
     add_dependencies(test_catalog_watermark watermark)
   endif()

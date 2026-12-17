@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.28)
 
 cmake_policy(SET CMP0011 NEW)
 cmake_policy(SET CMP0025 NEW)
@@ -36,6 +36,18 @@ IF(DEFINED DT_FORCE_CXX_COMPILER)
 endif()
 
 include(DefineOptions.cmake)
+
+# the renderer and processing preferences expose the same platform backend
+if(APPLE)
+  set(DT_GPU metal)
+  set(DT_GPU_LABEL Metal)
+elseif(WIN32)
+  set(DT_GPU d3d12)
+  set(DT_GPU_LABEL D3D12)
+else()
+  set(DT_GPU vulkan)
+  set(DT_GPU_LABEL Vulkan)
+endif()
 
 # Include GNUInstallDirs, which sets sensible defaults for install directories.
 # See https://cmake.org/cmake/help/v3.0/module/GNUInstallDirs.html for further information.
@@ -145,7 +157,6 @@ if(WIN32)
   set(USE_COLORD OFF)
   set(USE_KWALLET OFF)
   set(BUILD_CMSTEST OFF)
-  set(TESTBUILD_OPENCL_PROGRAMS OFF)
   if(BUILD_MSYS2_INSTALL)
     add_definitions(-DMSYS2_INSTALL)
   endif()
@@ -282,59 +293,6 @@ if(VALIDATE_APPDATA_FILE)
   endif(${appstream_util_BIN} STREQUAL "appstream_util_BIN-NOTFOUND")
 endif(VALIDATE_APPDATA_FILE)
 
-if(TESTBUILD_OPENCL_PROGRAMS)
-  set(TESTBUILD_OPENCL_PROGRAMS OFF)
-
-  # LLVM's Findzstd.cmake defines only some of zstd's targets, which makes a
-  # later find_package(zstd CONFIG) (via OpenEXR) fail; define them all first
-  find_package(zstd CONFIG QUIET)
-  find_package(LLVM CONFIG)
-
-  if(LLVM_FOUND)
-    if(${LLVM_VERSION} VERSION_LESS 7)
-      set(LLVM_FOUND FALSE)
-    endif()
-  endif()
-
-  if (LLVM_FOUND)
-    message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
-
-    find_program(CLANG_OPENCL_COMPILER
-      NAMES clang-${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR} clang-${LLVM_PACKAGE_VERSION} clang${LLVM_VERSION_MAJOR}${LLVM_VERSION_MINOR} clang-${LLVM_VERSION_MAJOR} clang${LLVM_VERSION_MAJOR}
-    )
-
-    if (NOT ${CLANG_OPENCL_COMPILER} STREQUAL "CLANG_OPENCL_COMPILER-NOTFOUND")
-      message(STATUS "Found clang compiler - ${CLANG_OPENCL_COMPILER}")
-
-      find_path(CLANG_OPENCL_INCLUDE_DIR opencl-c.h
-        HINTS ${LLVM_INSTALL_PREFIX}/lib/clang ${LLVM_INSTALL_PREFIX}/lib64/clang
-        PATH_SUFFIXES include ${LLVM_PACKAGE_VERSION}/include ${LLVM_VERSION_MAJOR}/include
-        NO_DEFAULT_PATH
-      )
-
-      if (NOT ${CLANG_OPENCL_INCLUDE_DIR} STREQUAL "CLANG_OPENCL_INCLUDE_DIR-NOTFOUND")
-        message(STATUS "Found clang opencl-c.h header in ${CLANG_OPENCL_INCLUDE_DIR}")
-        set(TESTBUILD_OPENCL_PROGRAMS ON)
-      else()
-        message(WARNING "Could not find clang opencl-c.h header include dir")
-        message(WARNING "Test-compilation of OpenCL programs can not be done.")
-      endif()
-    else()
-      message(WARNING "Could not find appropriate clang compiler")
-      message(WARNING "Test-compilation of OpenCL programs can not be done.")
-    endif()
-  else()
-    message(WARNING "Could not find LLVM 7 or above")
-    message(WARNING "Test-compilation of OpenCL programs can not be done.")
-  endif()
-endif()
-
-if(USE_OPENCL AND TESTBUILD_OPENCL_PROGRAMS)
-  message(STATUS "Will be able to test-compile OpenCL programs. Nice.")
-elseif(USE_OPENCL)
-  message(STATUS "Test-compilation of OpenCL programs is disabled.")
-endif()
-
 # we need an XSLT interpreter to generate preferences_gen.h and darktablerc
 find_program(Xsltproc_BIN xsltproc)
 if(${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
@@ -371,13 +329,6 @@ if(GETTEXT_MSGFMT_EXECUTABLE)
 else()
     message(FATAL_ERROR "ERROR: Cannot find msgfmt to convert .po file")
 endif()
-
-# needed to generate file "preferences_gen.h" accordingly
-if(USE_OPENCL)
-	SET(HAVE_OPENCL 1)
-else()
-	SET(HAVE_OPENCL 0)
-endif(USE_OPENCL)
 
 if(NOT SOURCE_PACKAGE AND NOT (CMAKE_VERSION VERSION_LESS 3.3) AND DEFINED ENV{_DO_IWYU})
   find_program(iwyu_path NAMES include-what-you-use iwyu)

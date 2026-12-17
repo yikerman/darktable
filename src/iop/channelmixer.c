@@ -16,23 +16,17 @@
   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "bauhaus/bauhaus.h"
-#include "common/colorspaces.h"
-#include "common/debug.h"
-#include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
-#include "develop/openmp_maths.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
 #include <inttypes.h>
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -96,26 +90,11 @@ typedef struct dt_iop_channelmixer_gui_data_t
   GtkWidget *scale_red, *scale_green, *scale_blue;    // red, green, blue
 } dt_iop_channelmixer_gui_data_t;
 
-typedef enum _channelmixer_operation_mode_t
-{
-  OPERATION_MODE_RGB = 0,
-  OPERATION_MODE_GRAY = 1,
-  OPERATION_MODE_HSL_V1 = 2,
-  OPERATION_MODE_HSL_V2 = 3,
-} _channelmixer_operation_mode_t;
-
 typedef struct dt_iop_channelmixer_data_t
 {
-  float hsl_matrix[9];
-  float rgb_matrix[9];
-  _channelmixer_operation_mode_t operation_mode;
+  float hsl[3][3], rgb[3][3];
+  gboolean legacy;
 } dt_iop_channelmixer_data_t;
-
-typedef struct dt_iop_channelmixer_global_data_t
-{
-  int kernel_channelmixer;
-} dt_iop_channelmixer_global_data_t;
-
 
 const char *name()
 {
@@ -231,214 +210,11 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-static void process_hsl_v1(dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
-                           float *const restrict out, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_channelmixer_data_t *data = piece->data;
-  const float *const restrict hsl_matrix = data->hsl_matrix;
-  const float *const restrict rgb_matrix = data->rgb_matrix;
-  const int ch = piece->colors;
-  const size_t pixel_count = (size_t)ch * roi_out->width * roi_out->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixel_count; k += ch)
-  {
-    float h, s, l, hmix, smix, lmix;
-    dt_aligned_pixel_t rgb;
-
-    // Calculate the HSL mix
-    hmix = clamp_simd(in[k + 0] * hsl_matrix[0]) + (in[k + 1] * hsl_matrix[1]) + (in[k + 2] * hsl_matrix[2]);
-    smix = clamp_simd(in[k + 0] * hsl_matrix[3]) + (in[k + 1] * hsl_matrix[4]) + (in[k + 2] * hsl_matrix[5]);
-    lmix = clamp_simd(in[k + 0] * hsl_matrix[6]) + (in[k + 1] * hsl_matrix[7]) + (in[k + 2] * hsl_matrix[8]);
-
-    // If HSL mix is used apply to out[]
-    if(hmix != 0.0f || smix != 0.0f || lmix != 0.0f)
-    {
-      // mix into HSL output channels
-      rgb2hsl(&(in[k]), &h, &s, &l);
-      h = (hmix != 0.0f) ? hmix : h;
-      s = (smix != 0.0f) ? smix : s;
-      l = (lmix != 0.0f) ? lmix : l;
-      hsl2rgb(rgb, h, s, l);
-    }
-    else // no HSL copy in[] to out[]
-    {
-      for_each_channel(c,aligned(rgb,in)) rgb[c] = in[k + c];
-    }
-
-    // Calculate RGB mix
-    for(int i = 0, j = 0; i < 3; i++, j += 3)
-    {
-      out[k + i] = clamp_simd(rgb_matrix[j + 0] * rgb[0]
-                              + rgb_matrix[j + 1] * rgb[1]
-                              + rgb_matrix[j + 2] * rgb[2]);
-    }
-  }
-}
-
-static void process_hsl_v2(dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
-                           float *const restrict out, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_channelmixer_data_t *data = piece->data;
-  const float *const restrict hsl_matrix = data->hsl_matrix;
-  const float *const restrict rgb_matrix = data->rgb_matrix;
-  const int ch = piece->colors;
-  const size_t pixel_count = (size_t)ch * roi_out->width * roi_out->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixel_count; k += ch)
-  {
-    dt_aligned_pixel_t rgb = { in[k], in[k + 1], in[k + 2] };
-
-    dt_aligned_pixel_t hsl_mix;
-    for(int i = 0, j = 0; i < 3; i++, j += 3)
-    {
-      hsl_mix[i] = clamp_simd(hsl_matrix[j + 0] * rgb[0]
-                               + hsl_matrix[j + 1] * rgb[1]
-                               + hsl_matrix[j + 2] * rgb[2]);
-    }
-
-    // If HSL mix is used apply to out[]
-    if(hsl_mix[0] != 0.0 || hsl_mix[1] != 0.0 || hsl_mix[2] != 0.0)
-    {
-      dt_aligned_pixel_t hsl;
-      // rgb2hsl expects all values to be clipped
-      for_each_channel(c)
-      {
-        rgb[c] = clamp_simd(rgb[c]);
-      }
-      // mix into HSL output channels
-      rgb2hsl(rgb, &hsl[0], &hsl[1], &hsl[2]);
-      for(int i = 0; i < 3; i++)
-      {
-        hsl[i] = (hsl_mix[i] != 0.0f) ? hsl_mix[i] : hsl[i];
-      }
-      hsl2rgb(rgb, hsl[0], hsl[1], hsl[2]);
-    }
-
-    // Calculate RGB mix
-    for(int i = 0, j = 0; i < 3; i++, j += 3)
-    {
-      out[k + i] = fmaxf(rgb_matrix[j + 0] * rgb[0]
-                         + rgb_matrix[j + 1] * rgb[1]
-                         + rgb_matrix[j + 2] * rgb[2], 0.0f);
-    }
-  }
-}
-
-static void process_rgb(dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
-                        float *const restrict out, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_channelmixer_data_t *data = piece->data;
-  const float *const restrict rgb_matrix = data->rgb_matrix;
-  const int ch = piece->colors;
-  const size_t pixel_count = (size_t)ch * roi_out->width * roi_out->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixel_count; k += ch)
-  {
-    for(int i = 0, j = 0; i < 3; i++, j += 3)
-    {
-      out[k + i] = fmaxf(rgb_matrix[j + 0] * in[k + 0]
-                         + rgb_matrix[j + 1] * in[k + 1]
-                         + rgb_matrix[j + 2] * in[k + 2], 0.0f);
-    }
-  }
-}
-
-static void process_gray(dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
-                         float *const restrict out, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_channelmixer_data_t *data = piece->data;
-  const float *const restrict rgb_matrix = data->rgb_matrix;
-  const int ch = piece->colors;
-  const size_t pixel_count = (size_t)ch * roi_out->width * roi_out->height;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < pixel_count; k += ch)
-  {
-    float gray = fmaxf(rgb_matrix[0] * in[k + 0]
-                       + rgb_matrix[1] * in[k + 1]
-                       + rgb_matrix[2] * in[k + 2], 0.0f);
-    out[k + 0] = gray;
-    out[k + 1] = gray;
-    out[k + 2] = gray;
-  }
-}
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_channelmixer_data_t *data = piece->data;
-  switch(data->operation_mode)
-  {
-    case OPERATION_MODE_RGB:
-      process_rgb(piece, (const float *const restrict)ivoid, (float *const restrict)ovoid, roi_out);
-      break;
-    case OPERATION_MODE_GRAY:
-      process_gray(piece, (const float *const restrict)ivoid, (float *const restrict)ovoid, roi_out);
-      break;
-    case OPERATION_MODE_HSL_V1:
-      process_hsl_v1(piece, (const float *const restrict)ivoid, (float *const restrict)ovoid, roi_out);
-      break;
-    case OPERATION_MODE_HSL_V2:
-      process_hsl_v2(piece, (const float *const restrict)ivoid, (float *const restrict)ovoid, roi_out);
-      break;
-    default:
-      break;
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_channelmixer_data_t *data = piece->data;
-  dt_iop_channelmixer_global_data_t *gd = self->global_data;
-
-  cl_mem dev_hsl_matrix = NULL;
-  cl_mem dev_rgb_matrix = NULL;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const _channelmixer_operation_mode_t operation_mode = data->operation_mode;
-
-
-  dev_hsl_matrix = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->hsl_matrix), data->hsl_matrix);
-  if(dev_hsl_matrix == NULL) goto error;
-  dev_rgb_matrix = dt_opencl_copy_host_to_device_constant(devid, sizeof(data->rgb_matrix), data->rgb_matrix);
-  if(dev_rgb_matrix == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_channelmixer, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(operation_mode), CLARG(dev_hsl_matrix),
-    CLARG(dev_rgb_matrix));
-
-error:
-  dt_opencl_release_mem_object(dev_hsl_matrix);
-  dt_opencl_release_mem_object(dev_rgb_matrix);
-  return err;
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-
-  dt_iop_channelmixer_global_data_t *gd = malloc(sizeof(dt_iop_channelmixer_global_data_t));
-  self->data = gd;
-  gd->kernel_channelmixer = dt_opencl_create_kernel(program, "channelmixer");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_channelmixer_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_channelmixer);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_channelmixer_data_t *const d = piece->data;
+  return call->backend->channelmixer(call->input, DT_HALIDE_MATRIX(d->hsl), DT_HALIDE_MATRIX(d->rgb),
+                                     d->legacy, call->output);
 }
 
 static void red_callback(GtkWidget *slider, dt_iop_module_t *self)
@@ -504,77 +280,25 @@ static void output_callback(GtkComboBox *combo, dt_iop_module_t *self)
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_channelmixer_params_t *p = (dt_iop_channelmixer_params_t *)p1;
-  dt_iop_channelmixer_data_t *d = piece->data;
+  const dt_iop_channelmixer_params_t *const p = (const dt_iop_channelmixer_params_t *)p1;
+  dt_iop_channelmixer_data_t *const d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  d->legacy = p->algorithm_version == CHANNEL_MIXER_VERSION_1;
 
-  // HSL mixer matrix
-  gboolean hsl_mix_mode = FALSE;
-  for(int i = CHANNEL_HUE, k = 0; i <= CHANNEL_LIGHTNESS; i++, k += 3)
+  const float *const weights[] = { p->red, p->green, p->blue };
+  const gboolean mono = p->red[CHANNEL_GRAY] || p->green[CHANNEL_GRAY] || p->blue[CHANNEL_GRAY];
+  for(int i = 0; i < 3; i++)
   {
-    d->hsl_matrix[k + 0] = p->red[i];
-    d->hsl_matrix[k + 1] = p->green[i];
-    d->hsl_matrix[k + 2] = p->blue[i];
-    hsl_mix_mode |= p->red[i] != 0.0f || p->green[i] != 0.0f || p->blue[i] != 0.0f;
-  }
-
-  // RGB mixer matrix
-  for(int i = CHANNEL_RED, k = 0; i <= CHANNEL_BLUE; i++, k += 3)
-  {
-    d->rgb_matrix[k + 0] = p->red[i];
-    d->rgb_matrix[k + 1] = p->green[i];
-    d->rgb_matrix[k + 2] = p->blue[i];
-  }
-
-  // Gray
-  dt_aligned_pixel_t graymix = { p->red[CHANNEL_GRAY], p->green[CHANNEL_GRAY], p->blue[CHANNEL_GRAY] };
-  const gboolean gray_mix_mode = (graymix[0] != 0.0f || graymix[1] != 0.0f || graymix[2] != 0.0f) ? TRUE : FALSE;
-
-  // Recompute the 3x3 RGB matrix
-  if(gray_mix_mode)
-  {
-    dt_aligned_pixel_t mixed_gray;
-    for(int i = 0; i < 3; i++)
+    // a gray mix is a single row applied to the RGB result
+    const float gray = p->red[CHANNEL_GRAY] * weights[i][CHANNEL_RED]
+                     + p->green[CHANNEL_GRAY] * weights[i][CHANNEL_GREEN]
+                     + p->blue[CHANNEL_GRAY] * weights[i][CHANNEL_BLUE];
+    for(int j = 0; j < 3; j++)
     {
-      mixed_gray[i] = (graymix[0] * d->rgb_matrix[i]
-                       + graymix[1] * d->rgb_matrix[i + 3]
-                       + graymix[2] * d->rgb_matrix[i + 6]);
-    }
-    for(int i = 0; i < 9; i += 3)
-    {
-      for(int j = 0; j < 3; j++)
-      {
-        d->rgb_matrix[i + j] = mixed_gray[j];
-      }
+      d->hsl[i][j] = weights[i][CHANNEL_HUE + j];
+      d->rgb[i][j] = mono ? gray : weights[i][CHANNEL_RED + j];
     }
   }
-
-  if(p->algorithm_version == CHANNEL_MIXER_VERSION_1)
-  {
-    d->operation_mode = OPERATION_MODE_HSL_V1;
-  }
-  else if(hsl_mix_mode)
-  {
-    d->operation_mode = OPERATION_MODE_HSL_V2;
-  }
-  else if(gray_mix_mode)
-  {
-    d->operation_mode = OPERATION_MODE_GRAY;
-  }
-  else
-  {
-    d->operation_mode = OPERATION_MODE_RGB;
-  }
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_channelmixer_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)

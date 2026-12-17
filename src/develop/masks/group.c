@@ -23,6 +23,7 @@
 #include "develop/imageop.h"
 #include "develop/masks.h"
 #include "develop/masks/group_internal.h"
+#include "halide/kernels.h"
 
 static int _group_events_mouse_scrolled(dt_iop_module_t *module,
                                         const float pzx,
@@ -640,739 +641,178 @@ error:
   return 0;
 }
 
-void dt_masks_combine_maximum(float *const restrict dest,
-                              float *const restrict newmask,
-                              const size_t npixels,
-                              const float opacity,
-                              const int inverted)
+static dt_masks_combine_t _operator(const int state)
 {
-  if(inverted)
+  if(state & DT_MASKS_STATE_UNION) return DT_MASKS_COMBINE_MAXIMUM;
+  if(state & (DT_MASKS_STATE_INTERSECTION | DT_MASKS_STATE_FLEXI_MINIMUM)) return DT_MASKS_COMBINE_MINIMUM;
+  if(state & DT_MASKS_STATE_FLEXI_SCREEN) return DT_MASKS_COMBINE_SCREEN;
+  if(state & DT_MASKS_STATE_FLEXI_PRODUCT) return DT_MASKS_COMBINE_PRODUCT;
+  if(state & (DT_MASKS_STATE_SUM | DT_MASKS_STATE_FLEXI_SUM)) return DT_MASKS_COMBINE_SUM;
+  if(state & (DT_MASKS_STATE_DIFFERENCE | DT_MASKS_STATE_FLEXI_DIFFERENCE)) return DT_MASKS_COMBINE_DIFFERENCE;
+  if(state & (DT_MASKS_STATE_EXCLUSION | DT_MASKS_STATE_FLEXI_EXCLUSION)) return DT_MASKS_COMBINE_EXCLUSION;
+  return DT_MASKS_COMBINE_REPLACE;
+}
+
+static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                        dt_masks_form_t *group, const dt_iop_roi_t *roi,
+                                        gboolean *missing, const int depth);
+
+static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                         dt_masks_form_t *form, const dt_iop_roi_t *roi,
+                                         gboolean *missing, const int depth)
+{
+  if(form->type & DT_MASKS_GROUP)
+    return _group_plane(module, piece, form, roi, missing, depth + 1);
+
+  const dt_halide_call_t *const images = piece->blend_images;
+  const gboolean parametric = images && (form->type & DT_MASKS_PARAMETRIC);
+  const dt_halide_backend_t *const backend = parametric ? images->backend : dt_halide_backend(NULL);
+  dt_halide_buffer_t *const member = dt_halide_alloc_channels(backend, roi, 1);
+  if(!member)
   {
-    DT_OMP_FOR_SIMD(dt_omp_sharedconst(dest, newmask) aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      dest[index] = MAX(dest[index], mask);
-    }
+    piece->process_failed = TRUE;
+    return NULL;
+  }
+
+  if(parametric)
+  {
+    if(form->points && !dt_masks_parametric_plane(piece, form, roi, member)) return member;
+    if(form->points) piece->process_failed = TRUE;
   }
   else
   {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
+    // a shape may draw only part of its rectangle
+    memset(member->storage, 0, (size_t)roi->width * roi->height * sizeof(float));
+    if(dt_masks_get_mask_roi(module, piece, form, roi, member->storage, NULL))
     {
-      const float mask = opacity * newmask[index];
-      dest[index] = MAX(dest[index], mask);
+      member->buffer.flags = halide_buffer_flag_host_dirty;
+      return member;
     }
+    if(form->type & DT_MASKS_PIXEL_FORMS) *missing = TRUE;
   }
+  dt_halide_free(member);
+  return NULL;
 }
 
-void dt_masks_combine_minimum(float *const restrict dest,
-                              float *const restrict newmask,
-                              const size_t npixels,
-                              const float opacity,
-                              const int inverted)
+// consume the member and replace the accumulator. A flexi group starts
+// with its first member. Classic operators always start from an empty mask
+static int _fold(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,
+                 dt_halide_buffer_t **acc, dt_halide_buffer_t *member,
+                 const dt_masks_combine_t op, const float opacity, const gboolean invert)
 {
-  if(inverted)
+  if(op == DT_MASKS_COMBINE_REPLACE && !invert && opacity == 1.f)
   {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      dest[index] = MIN(MAX(dest[index], 0.0f), MAX(mask, 0.0f));
-    }
+    dt_halide_free(*acc);
+    *acc = member;
+    return 0;
   }
-  else
+  dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, roi, 1);
+  int err = halide_error_code_out_of_memory;
+  if(next)
   {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      dest[index] = MIN(MAX(dest[index], 0.0f), MAX(mask, 0.0f));
-    }
+    if(op == DT_MASKS_COMBINE_REPLACE)
+      err = backend->blend_opacity(&member->buffer, opacity, invert, &next->buffer);
+    else if(!*acc)
+      err = op == DT_MASKS_COMBINE_MINIMUM || op == DT_MASKS_COMBINE_DIFFERENCE
+        ? backend->blend_fill(0.f, &next->buffer)
+        : backend->blend_opacity(&member->buffer, opacity, invert, &next->buffer);
+    else
+      err = backend->mask_combine(&(*acc)->buffer, &member->buffer, op, opacity, invert, &next->buffer);
   }
+  dt_halide_free(*acc);
+  dt_halide_free(member);
+  *acc = next;
+  return err;
 }
 
-DT_OMP_DECLARE_SIMD()
-static inline int both_positive(const float val1, const float val2)
+static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                        dt_masks_form_t *group, const dt_iop_roi_t *roi,
+                                        gboolean *missing, const int depth)
 {
-  // this needs to be a separate inline function to convince the compiler to vectorize
-  return (val1 > 0.0f) && (val2 > 0.0f);
-}
+  if(depth > DT_MASKS_NESTING_MAX || !group->points) return NULL;
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  const gboolean flexi = bp && (bp->mask_mode & DEVELOP_MASK_FLEXI);
+  const dt_masks_point_group_t *const head = flexi ? dt_masks_group_marker(group) : NULL;
+  if(flexi && (!head || (head->state & DT_MASKS_STATE_OP_BYPASS))) return NULL;
 
-void dt_masks_combine_difference(float *const restrict dest,
-                                 float *const restrict newmask,
-                                 const size_t npixels,
-                                 const float opacity,
-                                 const int inverted)
-{
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      dest[index] *= (1.0f - mask * both_positive(dest[index],mask));
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      dest[index] *= (1.0f - mask * both_positive(dest[index],mask));
-    }
-  }
-}
-
-void dt_masks_combine_sum(float *const restrict dest,
-                          float *const restrict newmask,
-                          const size_t npixels,
-                          const float opacity,
-                          const int inverted)
-{
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      dest[index] = MIN(1.0f, dest[index] + mask);
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      dest[index] = MIN(1.0f, dest[index] + mask);
-    }
-  }
-}
-
-void dt_masks_combine_exclusion(float *const restrict dest,
-                                float *const restrict newmask,
-                                const size_t npixels,
-                                const float opacity,
-                                const int inverted)
-{
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      const float pos = both_positive(dest[index], mask);
-      const float neg = (1.0f - pos);
-      const float b1 = dest[index];
-      dest[index] = pos * MAX((1.0f - b1) * mask,
-                              b1 * (1.0f - mask)) + neg * MAX(b1, mask);
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      const float pos = both_positive(dest[index], mask);
-      const float neg = (1.0f - pos);
-      const float b1 = dest[index];
-      dest[index] = pos * MAX((1.0f - b1) * mask, b1 * (1.0f - mask)) + neg * MAX(b1, mask);
-    }
-  }
-}
-
-// set by a fold that failed on a pixel form whose stored mask could not be
-// read, so that its parent and dt_masks_group_render_roi tell it apart from a
-// flexi group with nothing to contribute, which renders 0 too. per thread, as
-// pipes render on threads of their own
-static __thread gboolean _pixels_missing = FALSE;
-
-// the shapes that take an extent (get_mask_roi in masks.h). A member group
-// seeds its whole buffer, and the other forms draw on a cleared one
-static gboolean _draws_extent(const dt_masks_form_t *const form)
-{
-  return (form->type & (DT_MASKS_CIRCLE | DT_MASKS_ELLIPSE | DT_MASKS_PATH | DT_MASKS_BRUSH
-                        | DT_MASKS_GRADIENT))
-         && !(form->type & DT_MASKS_GROUP);
-}
-
-// how a member drawn on part of the frame folds in, see _fold_extent()
-typedef enum _extent_fold_t
-{
-  _EXTENT_NONE,
-  _EXTENT_FIRST,      // the first member of a maximum or difference, in place
-  _EXTENT_MAXIMUM,
-  _EXTENT_DIFFERENCE,
-  _EXTENT_MINIMUM,
-  _EXTENT_PRODUCT,
-} _extent_fold_t;
-
-// _fold_first_maximum() and dt_masks_combine_maximum(), _difference(),
-// _minimum() and _product(), not inverted, inside the drawn rectangle only,
-// with the same expressions, so the result is bit for bit the same. Outside
-// it the member is 0: a maximum or a difference leaves the mask as it is
-// (it is never negative), and the others make it 0
-static void _fold_extent(float *const restrict buffer,
-                         const float *const restrict member,
-                         const int width,
-                         const int height,
-                         const float opacity,
-                         const _extent_fold_t fold,
-                         const int x0,
-                         const int y0,
-                         const int x1,
-                         const int y1)
-{
-  const gboolean clear = fold == _EXTENT_FIRST || fold == _EXTENT_MINIMUM || fold == _EXTENT_PRODUCT;
-  const int ys = clear ? 0 : y0;
-  const int ye = clear ? height : y1;
-  DT_OMP_FOR()
-  for(int y = ys; y < ye; y++)
-  {
-    float *const restrict row = buffer + (size_t)y * width;
-    const float *const restrict mrow = member + (size_t)y * width;
-    if(y < y0 || y >= y1)
-    {
-      memset(row, 0, sizeof(float) * width);
-      continue;
-    }
-    if(clear)
-    {
-      memset(row, 0, sizeof(float) * x0);
-      memset(row + x1, 0, sizeof(float) * (width - x1));
-    }
-    switch(fold)
-    {
-      case _EXTENT_FIRST:
-        for(int x = x0; x < x1; x++)
-        {
-          const float mask = opacity * row[x];
-          row[x] = MAX(0.0f, mask);
-        }
-        break;
-      case _EXTENT_MAXIMUM:
-        for(int x = x0; x < x1; x++)
-        {
-          const float mask = opacity * mrow[x];
-          row[x] = MAX(row[x], mask);
-        }
-        break;
-      case _EXTENT_DIFFERENCE:
-        for(int x = x0; x < x1; x++)
-        {
-          const float mask = opacity * mrow[x];
-          row[x] *= (1.0f - mask * both_positive(row[x], mask));
-        }
-        break;
-      case _EXTENT_MINIMUM:
-        for(int x = x0; x < x1; x++)
-        {
-          const float mask = opacity * mrow[x];
-          row[x] = MIN(MAX(row[x], 0.0f), MAX(mask, 0.0f));
-        }
-        break;
-      case _EXTENT_PRODUCT:
-        for(int x = x0; x < x1; x++)
-        {
-          const float mask = opacity * mrow[x];
-          row[x] *= mask;
-        }
-        break;
-      default:
-        break;
-    }
-  }
-}
-
-// a pixel form, or a group holding one: rendering nothing then means a stored
-// mask could not be read, not a shape with nothing to draw
-static gboolean _holds_pixels(GList *forms, const dt_masks_form_t *form)
-{
-  if(form->type & DT_MASKS_PIXEL_FORMS) return TRUE;
-  if(!(form->type & DT_MASKS_GROUP)) return FALSE;
-  for(const GList *l = form->points; l; l = g_list_next(l))
-  {
-    const dt_masks_point_group_t *pt = l->data;
-    const dt_masks_form_t *sel = dt_masks_get_from_id_ext(forms, pt->formid);
-    if(sel && _holds_pixels(forms, sel)) return TRUE;
-  }
-  return FALSE;
-}
-
-void dt_masks_combine_product(float *const restrict dest,
-                              float *const restrict newmask,
-                              const size_t npixels,
-                              const float opacity,
-                              const int inverted)
-{
-  // multiply the accumulator by this shape, as a classic multi-channel
-  // parametric mask combines its channels. Onto the empty base this gives 0,
-  // as intersection does
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      dest[index] *= mask;
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      dest[index] *= mask;
-    }
-  }
-}
-
-// soft union ("screen"): a + b - ab, a flexi group operator. Like union it is
-// associative and commutative, with the empty mask as identity, but not
-// idempotent, so feathered overlaps build up smoothly instead of leaving the
-// crease max() makes
-void dt_masks_combine_screen(float *const restrict dest,
-                             float *const restrict newmask,
-                             const size_t npixels,
-                             const float opacity,
-                             const int inverted)
-{
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - newmask[index]);
-      const float d = dest[index];
-      dest[index] = d + mask - d * mask;
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(dest, newmask : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * newmask[index];
-      const float d = dest[index];
-      dest[index] = d + mask - d * mask;
-    }
-  }
-}
-
-// dt_masks_combine_maximum() onto a zero seed, with the member already in
-// `buffer`: the same expression, so the result is bit for bit the same
-static void _fold_first_maximum(float *const restrict buffer,
-                                const size_t npixels,
-                                const float opacity,
-                                const int inverted)
-{
-  if(inverted)
-  {
-    DT_OMP_FOR_SIMD(aligned(buffer : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * (1.0f - buffer[index]);
-      buffer[index] = MAX(0.0f, mask);
-    }
-  }
-  else
-  {
-    DT_OMP_FOR_SIMD(aligned(buffer : 64))
-    for(size_t index = 0; index < npixels; index++)
-    {
-      const float mask = opacity * buffer[index];
-      buffer[index] = MAX(0.0f, mask);
-    }
-  }
-}
-
-// Flexi group fold (flexi masks only). A group's list starts with its marker,
-// which holds the group's settings, followed by its members. The members fold
-// into the mask in list order with the group's operator (see the list below);
-// the result is then refined once with the refinement the marker holds,
-// inverted and scaled. A nested group renders through here as a member of its
-// parent. A group with no visible member contributes nothing: the caller skips
-// it, so an empty intersection group never blanks the mask. Classic masks render
-// through the sequential fold below
-static int _group_get_mask_roi_flexi(const dt_iop_module_t *const restrict module,
-                                     dt_dev_pixelpipe_iop_t *const restrict piece,
-                                     dt_masks_form_t *const form,
-                                     const dt_iop_roi_t *const roi,
-                                     float *const restrict buffer)
-{
-  // the group's marker heads its list, holding the group's settings
-  // (dev-doc/masks_data_model.md)
-  const dt_masks_point_group_t *const head = dt_masks_group_marker(form);
-  if(!head) return 0;
-  GList *fpts = form->points->next;
-
-  const int width = roi->width;
-  const int height = roi->height;
-  const size_t npixels = (size_t)width * height;
-
-  // one raw member, allocated once a member needs it (see first_in_place)
-  float *bufs = NULL;
-
-  // the refinements previewed as off: the pipe's snapshot, committed with the
-  // params (dt_masks_refine_bypass_commit). Never read blend_data from this
-  // thread
+  const dt_halide_backend_t *const backend = piece->blend_images ? piece->blend_images->backend
+                                                                : dt_halide_backend(NULL);
   const dt_dev_refine_bypass_t *const bypass = &piece->refine_bypass;
-
-  // a bypassed group contributes nothing, exactly as if it were not there
-  const gboolean bypassed = (head->state & DT_MASKS_STATE_OP_BYPASS) != 0;
-  // the group's operator (how members fold together, in list order): maximum
-  // (default), screen (soft union), minimum, product (true per-pixel product),
-  // sum (min(1, a + b)), difference (the first member less the others) or
-  // exclusion
-  const gboolean screen = (head->state & DT_MASKS_STATE_FLEXI_SCREEN) != 0;
-  const gboolean flexi_minimum = (head->state & DT_MASKS_STATE_FLEXI_MINIMUM) != 0;
-  const gboolean flexi_product = (head->state & DT_MASKS_STATE_FLEXI_PRODUCT) != 0;
-  const gboolean flexi_sum = (head->state & DT_MASKS_STATE_FLEXI_SUM) != 0;
-  const gboolean flexi_difference = (head->state & DT_MASKS_STATE_FLEXI_DIFFERENCE) != 0;
-  const gboolean flexi_exclusion = (head->state & DT_MASKS_STATE_FLEXI_EXCLUSION) != 0;
-
-  // minimum and product seed at 1.0 (everything, then min/multiply each
-  // member in); maximum/screen/sum/exclusion seed at 0.0 (nothing, then
-  // max/soft-union/add/exclusion in, each of which copies its first member onto
-  // 0). Difference has no seed that copies, so its first member is copied
-  // explicitly below
-  //
-  // maximum onto the zero seed is max(0, op * member), so the first member of
-  // a maximum or a difference is drawn straight into `buffer` and folded in
-  // place. That spares a full-size scratch buffer, its clear and a combine
-  // pass for every group level, and a group of one member needs no scratch
-  const gboolean first_in_place = !(flexi_minimum || flexi_product || screen || flexi_sum || flexi_exclusion);
-  if(!first_in_place)
-    dt_iop_image_fill(buffer, flexi_minimum || flexi_product ? 1.0f : 0.0f, width, height, 1);
-
-  int nb_members = 0; // members whose mask actually folded into `buffer`
-  int nb_folded = 0;  // the same, counting no-op parametric channels too
-  for(; fpts && !bypassed; fpts = g_list_next(fpts))
+  const int flags = head ? head->state & DT_MASKS_STATE_FLEXI_OP : 0;
+  const dt_masks_combine_t combine = flags ? _operator(flags) : DT_MASKS_COMBINE_MAXIMUM;
+  dt_halide_buffer_t *acc = NULL;
+  gboolean active = FALSE;
+  for(GList *l = head ? group->points->next : group->points; l; l = l->next)
   {
-    dt_masks_point_group_t *const m = fpts->data;
+    const dt_masks_point_group_t *const m = l->data;
     if(m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
     dt_masks_form_t *const sel = dt_masks_get_from_id_ext(piece->pipe->forms, m->formid);
     if(!sel) continue;
-
-    const gboolean in_place = first_in_place && nb_folded == 0;
-    if(!in_place && !bufs)
+    dt_halide_buffer_t *member = _member_plane(module, piece, sel, roi, missing, depth);
+    if(piece->process_failed || *missing)
     {
-      bufs = dt_alloc_align_float(npixels);
-      if(!bufs)
-      {
-        piece->process_failed = TRUE;
-        return 0;
-      }
+      dt_halide_free(member);
+      goto discard;
     }
-    float *const restrict dest = in_place ? buffer : bufs;
+    if(!member) continue;
 
-    const gboolean elem_bypassed =
-      dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_element(m->formid));
-    const gboolean elem_refine = m->refinement.enabled == DT_MASKS_REFINE_ELEMENT && !elem_bypassed;
-
-    // a shape need only clear and fold the part of the frame it draws on,
-    // mostly far smaller than the frame, where the operator leaves the mask
-    // alone or zero outside it. Its own refinement, or an inversion, reaches
-    // the rest of the frame
-    _extent_fold_t fold = _EXTENT_MAXIMUM;
-    if(in_place)
-      fold = _EXTENT_FIRST;
-    else if(flexi_difference)
-      fold = _EXTENT_DIFFERENCE;
-    else if(flexi_minimum)
-      fold = _EXTENT_MINIMUM;
-    else if(flexi_product)
-      fold = _EXTENT_PRODUCT;
-    else if(screen || flexi_sum || flexi_exclusion)
-      fold = _EXTENT_NONE;
-    const gboolean use_extent = fold != _EXTENT_NONE && _draws_extent(sel) && !elem_refine
-                                && !(m->state & DT_MASKS_STATE_INVERSE);
-    // x1 < x0 until the shape sets it
-    dt_masks_extent_t extent = { 0, 0, -1, -1 };
-
-    // a shape draws only its own area, onto zeros. A member group seeds its
-    // whole buffer itself, and a full-size clear costs as much as a shape
-    if(!(sel->type & DT_MASKS_GROUP) && !use_extent)
-      dt_iop_image_fill(dest, 0.0f, width, height, 1);
-    _pixels_missing = FALSE;
-    const int rendered =
-      dt_masks_get_mask_roi(module, piece, sel, roi, dest, use_extent ? &extent : NULL);
-    if(piece->process_failed) break;
-    if(use_extent && rendered && extent.x1 < extent.x0)
-      dt_print(DT_DEBUG_ALWAYS, "[masks] %s drew without setting its extent", sel->name);
-    if(!rendered)
+    const gboolean refine = flexi
+      ? m->refinement.enabled == DT_MASKS_REFINE_ELEMENT
+        && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_element(m->formid))
+      : m->refinement.enabled != 0;
+    if(refine && dt_develop_blend_refine_form_mask(piece, &member, roi, &m->refinement))
     {
-      // a member left out in place leaves `buffer` to the next member, which
-      // clears or seeds it, or to the fallback below, which fills it.
-      // a stored mask that cannot be read fails the whole group, as in the
-      // classic fold below. any other member that renders nothing, a hidden
-      // group included, is left out
-      if(_pixels_missing || (sel->type & DT_MASKS_PIXEL_FORMS))
-      {
-        _pixels_missing = TRUE;
-        dt_free_align(bufs);
-        return 0;
-      }
-      continue;
+      dt_halide_free(member);
+      piece->process_failed = TRUE;
+      goto discard;
     }
 
-    // the member's own refinement, on its raw mask before inversion and
-    // combining, where the classic fold below applies it too
-    if(elem_refine)
-      dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, dest, roi, &m->refinement);
-    if(piece->process_failed) break;
-
-    const float op = m->opacity;
-    // a raster element that cannot obtain a mask renders 0. Inverted, it
-    // would select the whole frame and apply the module everywhere, so it is
-    // not inverted, as classic's raster branch fills 0 without inverting
-    // (blend.c). The panel badges its row
-    const int inverted = (m->state & DT_MASKS_STATE_INVERSE)
-                         && !dt_masks_raster_is_unresolved(module, piece, sel);
-    if(use_extent)
-      _fold_extent(buffer, dest, width, height, op, fold,
-                   CLAMP(extent.x0, 0, width), CLAMP(extent.y0, 0, height),
-                   CLAMP(MAX(extent.x0, extent.x1), 0, width),
-                   CLAMP(MAX(extent.y0, extent.y1), 0, height));
-    else if(in_place)
-      _fold_first_maximum(buffer, npixels, op, inverted);
-    else if(flexi_minimum)
-      dt_masks_combine_minimum(buffer, bufs, npixels, op, inverted);
-    else if(screen)
-      dt_masks_combine_screen(buffer, bufs, npixels, op, inverted);
-    else if(flexi_product)
-      dt_masks_combine_product(buffer, bufs, npixels, op, inverted);
-    else if(flexi_sum)
-      dt_masks_combine_sum(buffer, bufs, npixels, op, inverted);
-    else if(flexi_difference && nb_folded > 0)
-      dt_masks_combine_difference(buffer, bufs, npixels, op, inverted);
-    else if(flexi_exclusion)
-      dt_masks_combine_exclusion(buffer, bufs, npixels, op, inverted);
-    else
-      // union, and the base of a difference: max onto the zero seed is a copy
-      dt_masks_combine_maximum(buffer, bufs, npixels, op, inverted);
-    nb_folded++;
-    // a parametric channel at its full range renders all ones and restricts
-    // nothing, so a group of nothing else takes the "no active mask element"
-    // fallback below (opaque, no overlay) while a new channel is set up.
-    // Decide it from the form's ranges, as the panel's badge does, never from
-    // the pixels: a narrowed channel that happens to cover this image is a
-    // real element, and skipping it would drop the group's invert and opacity
-    if(!dt_masks_parametric_is_noop(sel, inverted)) nb_members++;
+    // an unresolved raster stays empty, including when its row requests inversion
+    const gboolean inverted = (m->state & DT_MASKS_STATE_INVERSE)
+                              && !dt_masks_raster_is_unresolved(module, piece, sel);
+    const dt_masks_combine_t op = head ? (acc ? combine : DT_MASKS_COMBINE_REPLACE)
+                                       : _operator(m->state & DT_MASKS_STATE_OP_COMBINE);
+    if(_fold(backend, roi, &acc, member, op, m->opacity, inverted))
+    {
+      piece->process_failed = TRUE;
+      goto discard;
+    }
+    // the neutral slider of a newly added channel alone is an empty group
+    active |= !flexi || !dt_masks_parametric_is_noop(sel, inverted);
   }
-  dt_free_align(bufs);
 
-  if(piece->process_failed) return 0;
-  if(bypassed || nb_members == 0)
+  if(!active) goto discard;
+  if(head)
   {
-    // nothing contributed (bypassed, or every member hidden, disabled or
-    // gone). As the mask, this renders as "no active mask element", which in
-    // dt is a fully opaque mask (the module stays 100% active), matching the
-    // `mode_drawn && !form` fallback in dt_develop_blend_process. As a nested group,
-    // returning 0 makes its parent skip it
-    dt_iop_image_fill(buffer, 1.0f, width, height, 1);
-    return 0;
+    if(head->refinement.enabled == DT_MASKS_REFINE_GROUP
+       && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_group(head->formid))
+       && dt_develop_blend_refine_form_mask(piece, &acc, roi, &head->refinement))
+    {
+      piece->process_failed = TRUE;
+      goto discard;
+    }
+    const gboolean invert = (head->state & DT_MASKS_STATE_OP_INVERT) != 0;
+    dt_halide_buffer_t *const group_result = acc;
+    acc = NULL;
+    if(_fold(backend, roi, &acc, group_result, DT_MASKS_COMBINE_REPLACE, head->group_opacity, invert))
+    {
+      piece->process_failed = TRUE;
+      goto discard;
+    }
   }
+  return acc;
 
-  // per-group refinement, applied once to the folded mask (skipped while this
-  // group is bypassed for preview). A group is keyed by its marker.
-  const gboolean group_bypassed =
-    dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_group(head->formid));
-  if(head->refinement.enabled == DT_MASKS_REFINE_GROUP && !group_bypassed)
-    dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, buffer, roi, &head->refinement);
-  if(piece->process_failed) return 0;
-
-  // invert-output (true group invert, see DT_MASKS_STATE_OP_INVERT): applied
-  // to the folded mask, after any group refinement
-  if(head->state & DT_MASKS_STATE_OP_INVERT)
-    dt_iop_image_invert(buffer, 1.0f, width, height, 1);
-
-  // group-level opacity (see dt_masks_point_group_t.group_opacity): a
-  // multiplicative gain on the group's finished mask, on top of each member's
-  // own opacity. Applied after invert-output, for the same reason element
-  // opacity multiplies a shape's already-inverted mask in dt_masks_combine_maximum
-  // et al: it scales the group's actual contribution
-  if(head->group_opacity != 1.0f)
-    dt_iop_image_mul_const(buffer, head->group_opacity, width, height, 1);
-
-  return 1;
+discard:
+  dt_halide_free(acc);
+  return NULL;
 }
 
-static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
-                               dt_dev_pixelpipe_iop_t *const restrict piece,
-                               dt_masks_form_t *const form,
-                               const dt_iop_roi_t *const roi,
-                               float *const restrict buffer)
+dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                              dt_masks_form_t *form, const dt_iop_roi_t *roi,
+                                              gboolean *pixels_missing)
 {
-  // flexi masks use the group-composition fold; legacy masks fall through to
-  // the classic sequential fold below, byte-identically.
-  const dt_develop_blend_params_t *const bp =
-    piece ? (const dt_develop_blend_params_t *)piece->blendop_data : NULL;
-  if(bp && (bp->mask_mode & DEVELOP_MASK_FLEXI))
-    return _group_get_mask_roi_flexi(module, piece, form, roi, buffer);
-
-  double start = dt_get_debug_wtime();
-  int nb_ok = 0;
-
-  const int width = roi->width;
-  const int height = roi->height;
-  const size_t npixels = (size_t)width * height;
-
-  // start from an empty result: an empty group renders an empty mask, and a
-  // hidden/absent base form does not leave the first composited shape reading
-  // uninitialized memory
-  memset(buffer, 0, npixels * sizeof(float));
-  if(!form->points) return 0;
-
-  // we need to allocate a zeroed temporary buffer for intermediate
-  // creation of individual shapes
-  float *const restrict bufs = dt_alloc_align_float(npixels);
-  if(!bufs)
-  {
-    piece->process_failed = TRUE;
-    return 0;
-  }
-
-  // and we get all masks
-  for(GList *fpts = form->points; fpts; fpts = g_list_next(fpts))
-  {
-    dt_masks_point_group_t *fpt = fpts->data;
-    // a hidden or disabled shape contributes nothing
-    if(fpt->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
-    dt_masks_form_t *sel = dt_masks_get_from_id_ext(piece->pipe->forms, fpt->formid);
-
-    if(sel)
-    {
-      // ensure that we start with a zeroed buffer regardless of what
-      // was previously written into 'bufs'
-      memset(bufs, 0, npixels*sizeof(float));
-      const int ok = dt_masks_get_mask_roi(module, piece, sel, roi, bufs, NULL);
-      if(piece->process_failed) break;
-      const float op = fpt->opacity;
-      const int state = fpt->state;
-
-      // a stored mask that cannot be read, e.g. an object whose pixels are
-      // missing from the sidecar, fails the whole group: left out, it would
-      // widen an intersection, and an emptied result counted as rendered
-      // would be inverted to "everywhere" (blend.c applies a failed mask
-      // nowhere). any other shape that renders nothing, a path of two
-      // points, is left out as it always was
-      if(!ok && _holds_pixels(piece->pipe->forms, sel))
-      {
-        _pixels_missing = TRUE;
-        nb_ok = 0;
-        break;
-      }
-
-      if(darktable.dump_pfm_module)
-      {
-        char *filename = g_strdup_printf("mask-%d", fpt->formid);
-        dt_dump_pfm(filename,
-                    bufs,
-                    width,
-                    height,
-                    sizeof(float),
-                    module->op);
-        g_free(filename);
-      }
-
-      if(ok)
-      {
-        // the shape's own refinement, on its raw mask before inversion and
-        // combining
-        if(fpt->refinement.enabled)
-          dt_develop_blend_refine_form_mask((dt_iop_module_t *)module, piece, bufs, roi, &fpt->refinement);
-        if(piece->process_failed) break;
-
-        // first see if we need to invert this shape, unless it is a raster
-        // element that renders 0 for want of a mask (see
-        // _group_get_mask_roi_flexi above)
-        const int inverted = (state & DT_MASKS_STATE_INVERSE)
-                             && !dt_masks_raster_is_unresolved(module, piece, sel);
-
-        // every shape applies its own operator, the bottom one included: onto
-        // the empty accumulator, intersection and difference leave nothing.
-        // Migration turns such shapes into zero-opacity unions
-        // (_zero_empty_base_members in migrate_legacy.c)
-        if(state & DT_MASKS_STATE_UNION)
-        {
-          dt_masks_combine_maximum(buffer, bufs, npixels, op, inverted);
-        }
-        else if(state & DT_MASKS_STATE_INTERSECTION)
-        {
-          dt_masks_combine_minimum(buffer, bufs, npixels, op, inverted);
-        }
-        else if(state & DT_MASKS_STATE_DIFFERENCE)
-        {
-          dt_masks_combine_difference(buffer, bufs, npixels, op, inverted);
-        }
-        else if(state & DT_MASKS_STATE_SUM)
-        {
-          dt_masks_combine_sum(buffer, bufs, npixels, op, inverted);
-        }
-        else if(state & DT_MASKS_STATE_EXCLUSION)
-        {
-          dt_masks_combine_exclusion(buffer, bufs, npixels, op, inverted);
-        }
-        else // if we are here, this mean that we just have to copy
-             // the shape and null other parts
-        {
-          DT_OMP_FOR_SIMD(aligned(buffer, bufs : 64))
-          for(size_t index = 0; index < npixels; index++)
-          {
-            buffer[index] = op * (inverted ? (1.0f - bufs[index]) : bufs[index]);
-          }
-        }
-
-        dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
-                 "[masks %d] combine took %0.04f sec",
-                 nb_ok, dt_get_lap_time(&start));
-
-        nb_ok++;
-      }
-    }
-
-    if(darktable.dump_pfm_module)
-    {
-      char *filename = g_strdup_printf("mask-combined-%d", fpt->formid);
-      dt_dump_pfm(filename,
-                  buffer,
-                  width,
-                  height,
-                  sizeof(float),
-                  module->op);
-      g_free(filename);
-    }
-  }
-  // and we free the intermediate buffer
-  dt_free_align(bufs);
-
-  return !piece->process_failed && nb_ok != 0;
-}
-
-int dt_masks_group_render_roi(dt_iop_module_t *module,
-                              dt_dev_pixelpipe_iop_t *piece,
-                              dt_masks_form_t *form,
-                              const dt_iop_roi_t *roi,
-                              float *buffer,
-                              gboolean *pixels_missing)
-{
-  if(pixels_missing) *pixels_missing = FALSE;
-  if(!form) return 0;
-
-  double start = dt_get_debug_wtime();
-  _pixels_missing = FALSE;
-  const int ok = dt_masks_get_mask_roi(module, piece, form, roi, buffer, NULL);
-  if(pixels_missing) *pixels_missing = !ok && _pixels_missing;
-
-  dt_print(DT_DEBUG_MASKS | DT_DEBUG_PERF,
-           "[masks] render all masks took %0.04f sec",
-           dt_get_lap_time(&start));
-  return ok;
+  *pixels_missing = FALSE;
+  return _group_plane(module, piece, form, roi, pixels_missing, 0);
 }
 
 static GSList *_group_setup_mouse_actions(const dt_masks_form_t *const form)
@@ -1446,18 +886,27 @@ static int _group_get_mask_guarded(const dt_iop_module_t *const module,
   return ok;
 }
 
-static int _group_get_mask_roi_guarded(const dt_iop_module_t *const restrict module,
+static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
                                        const dt_dev_pixelpipe_iop_t *const restrict piece,
                                        dt_masks_form_t *const form,
                                        const dt_iop_roi_t *const roi,
                                        float *const restrict buffer,
                                        dt_masks_extent_t *const extent)
 {
-  if(_render_depth > DT_MASKS_NESTING_MAX) return 0;
-  _render_depth++;
-  const int ok = _group_get_mask_roi(module, (dt_dev_pixelpipe_iop_t *)piece, form, roi, buffer);
-  _render_depth--;
-  return ok;
+  dt_dev_pixelpipe_iop_t *const pc = (dt_dev_pixelpipe_iop_t *)piece;
+  gboolean missing = FALSE;
+  dt_halide_buffer_t *const mask = _group_plane(module, pc, form, roi, &missing, 0);
+  if(!mask)
+  {
+    const dt_develop_blend_params_t *const bp = piece->blendop_data;
+    const gboolean opaque = !missing && bp && (bp->mask_mode & DEVELOP_MASK_FLEXI);
+    dt_iop_image_fill(buffer, opaque ? 1.f : 0.f, roi->width, roi->height, 1);
+    return 0;
+  }
+  if(mask->storage) dt_iop_image_copy_by_size(buffer, mask->storage, roi->width, roi->height, 1);
+  else if(dt_halide_download(mask, buffer)) pc->process_failed = TRUE;
+  dt_halide_free(mask);
+  return !piece->process_failed;
 }
 
 // The function table for groups.  This must be public, i.e. no "static" keyword.
@@ -1473,7 +922,7 @@ const dt_masks_functions_t dt_masks_functions_group = {
   .get_points = NULL,
   .get_points_border = NULL,
   .get_mask = _group_get_mask_guarded,
-  .get_mask_roi = _group_get_mask_roi_guarded,
+  .get_mask_roi = _group_get_mask_roi,
   .get_area = NULL,
   .get_source_area = NULL,
   .mouse_moved = _group_events_mouse_moved,

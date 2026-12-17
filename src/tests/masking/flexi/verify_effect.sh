@@ -103,7 +103,7 @@ baseline_pair()
 OUTDIR=$(mktemp -d)
 trap 'rm -rf "$OUTDIR"' EXIT
 
-CORE_OPTIONS=(--core --disable-opencl --library :memory:
+CORE_OPTIONS=(--core --library :memory:
     --conf host_memory_limit=8192
     --conf resourcelevel=reference
     --conf worker_threads=4 -t 4

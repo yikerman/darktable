@@ -20,13 +20,13 @@
  * This is a dummy module intended only to be used in history so hist->module is not NULL
  * when the entry correspond to the mask manager
  *
- * It is always disabled and do not show in module list, only in history
+ * old histories can enable this placeholder, so it must preserve the image
  *
  * We start at version 2 so previous version of dt can add records in history with NULL params
  */
 
-#include "common/imagebuf.h"
 #include "develop/develop.h"
+#include "halide/kernels.h"
 
 DT_MODULE_INTROSPECTION(2, dt_iop_mask_manager_params_t)
 
@@ -34,8 +34,6 @@ typedef struct dt_iop_mask_manager_params_t
 {
   int dummy;
 } dt_iop_mask_manager_params_t;
-
-typedef struct dt_iop_mask_manager_params_t dt_iop_mask_manager_data_t;
 
 const char *name()
 {
@@ -85,43 +83,16 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-void process(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const i, void *const o,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int ch = piece->colors;
-  dt_iop_image_copy_by_size(o, i, roi_out->width, roi_out->height, ch);
+  return call->backend->copy_window(call->input, 0, 0, call->output);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(struct dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const size_t region[2] = { width, height };
-  return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-}
-#endif
 
 void commit_params(struct dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  memcpy(piece->data, params, sizeof(dt_iop_mask_manager_params_t));
+  piece->region = DT_DEV_REGION_POINTWISE;
 }
-
-void init_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_mask_manager_data_t));
-}
-
-void cleanup_pipe(struct dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
-}
-
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

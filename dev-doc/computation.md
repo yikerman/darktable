@@ -68,13 +68,10 @@ A device failure can require a new attempt. Keep the plan, including
 any resolved file contents and measurement selections. Discard the
 failed attempt's work and bind storage for the new device.
 
-Exact pixel keys distinguish the CPU from each OpenCL device. For
-example, background OpenCL initialization can finish after a CPU preview.
-The next preview must compute the GPU result before it can reuse it.
-Releasing the device leaves the completed frame's identity intact. A
-query without a region still describes the same edit across devices.
-This distinction covers whole attempts. A CPU operation inside an OpenCL
-attempt still belongs to that attempt.
+Exact pixel keys include the target of the attempt that produced the
+frame. A CPU retry preserves its identity until the next render starts.
+A host-only operation inside a GPU attempt belongs to that attempt.
+A query without a region describes the same edit across targets.
 
 Exposure illustrates the split between resolving settings and applying them.
 
@@ -115,8 +112,8 @@ and mask controls before dispatch. A module can request its own display
 from Quick Access even when it lacks blend focus. The worker uses the resulting
 view for geometry, processing and blending. A suppression request changes
 the blend result while preserving the identity of the operation. A visible
-overlay also needs the blend step's empty-mask decision. CPU and OpenCL
-publish that decision through the same helper.
+overlay also needs the blend step's empty-mask decision, which both
+targets publish through the same helper.
 
 Planning links the active pieces and records each requested output id on
 its producer. Classic blends name the operation and instance directly.
@@ -230,16 +227,26 @@ host, on the device or on both. The source image and a cache hit are
 borrowed. A host conversion writes into temporary storage. A second
 conversion for blending can reuse that storage. Scaling the source on
 the device can feed the next kernel directly. Host consumers, selected
-retained results and the final output can request a readback. A tiled
-device kernel can return its assembled output on the host.
+retained results and the final output can request a readback.
 
-When the only input is on the device, its first conversion retains the
-original device image until the operation and its blend succeed. A CPU
-retry reads the original and restores the output descriptor and mask
-display state from before the failed call. If the original cannot be
-read back, the whole pipe restarts from the source. The
+A blend consumes both images in its requested color space and a separate
+one-channel coverage plane. The result has its own storage. A downstream
+operation receives only that result. The raster and shape interfaces can
+request host coverage independently of the images. The [Halide tests](../src/tests/unittests/catalog/test_catalog_halide.c)
+check device residency with a parametric mask and after a failed attempt.
+
+A [Halide buffer](pixelpipe_architecture.md#halide-kernels) stays alive
+until its last consumer. A host blend produces a new value, so a subsequent
+GPU operation uploads the blended pixels. A device failure discards the
+unpublished results and retries the same plan on CPU. The
 [conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
-repeat a Lab export and inject OpenCL errors before and after conversion.
+inject failures around a Lab conversion. The catalog tests use CPU by
+default. Pass `vulkan`, `metal` or `d3d12` for the GPU compiled on that platform.
+
+Halide device contexts outlive individual pipes. Release them once in
+`dt_cleanup()`, after the render workers finish and before driver teardown.
+The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
+requires explicit release with no active pipelines.
 
 ## Reading retained values
 
@@ -277,10 +284,12 @@ An export borrows its final buffer until the encoder has consumed it.
 
 An operation that declares `DT_DEV_REGION_WHOLE` consumes the complete
 frame at the requested scale and writes the requested window. The
-planner maps the complete delivery through the downstream transforms
-to find this domain. A scaled export can exclude a row that is present
-in the nominal sensor extent. A downstream crop can change the domain
-even while the visible rectangle stays the same. The domain therefore
+planner maps the complete delivery back through exact placements.
+A scaled export can exclude a row present in the nominal sensor extent.
+A downstream crop can change the domain even when the visible rectangle
+stays the same. At a warp the upstream frame is the complete source
+grid. The bounding box of the filter taps depends on the interpolation
+kernel and only determines which samples the warp needs. The domain
 enters the operation's key and every dependent result. Mask propagation
 uses the same window. Independent tiles cannot supply this domain.
 
@@ -300,21 +309,19 @@ the current image's accepted full pipe. A canceled attempt or mask
 visualization discards that result. In two-slot mode the result stays
 readable for GTK until the next attempt, which recomputes it.
 
-Drago computes its maximum luminance on the current pipe. The peak
-depends on the input and sampling domain, so a new bias or target can
-reuse it. Both the tone curve and the optional bilateral detail pass
-address the input relative to the requested window. The GUI can be
-absent, as in the [analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
+Drago reduces its full input to a peak luminance on the selected
+Halide target. The peak and optional bilateral grid belong to the
+invocation. The tone curve and detail pass produce only the requested
+window. The GUI can be absent, as in the
+[analysis tests](../src/tests/unittests/catalog/test_catalog_analysis.c).
 
-Haze removal keys atmospheric light and maximum distance on the input,
-dark channel radius and quantile algorithm. Both estimates survive a
-strength edit. The CPU reuses the two temporary planes used for the
-quantiles as transition maps. The compatibility path estimates ambient
-light on the host. A failed OpenCL analysis propagates its error to the
-normal retry path.
+Haze removal estimates atmospheric light and maximum depth from the
+whole input for each invocation. The two 95th percentiles, ambient
+average and guided filter run on the selected Halide target. Only the
+preview warning and verbose logging read the four estimates on the host.
 
 Color reconstruction builds one bilateral grid per invocation. The
-memory estimate, CPU and OpenCL use the same grid dimensions. Each
+memory estimate and both targets use the same grid dimensions. Each
 backend slices the window at its offset in that grid. The device
 alternates two allocations for the three blur passes, then slices
 directly from the last result. The preview retains no grid for another
@@ -322,8 +329,7 @@ pipe to copy or wait for.
 
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
-It uses the offset of the requested rectangle for both CPU and OpenCL
-output. The statistic belongs to the piece, so a full pipe no longer
+Both targets write the requested rectangle at its offset. The statistic belongs to the piece, so a full pipe no longer
 waits for a second worker to write levels into a widget's state. A new
 scale can change the distribution. A flat distribution has no range to
 stretch and uses the neutral curve.
@@ -333,9 +339,13 @@ stretch and uses the neutral curve.
 A module picker requests a sample at the operation's input and
 optionally its unblended output. Both come from the ordinary execution
 path, even when the input was retained. The image key stays independent
-of sample coordinates. A denoised point depends on surrounding pixels.
-If the device cannot perform the reduction, the host picker receives
-the same image and selection.
+of sample coordinates. A picker reads the requested representation before
+blending. Denoising uses two pixels of support on each side of the box,
+repeating the image edge. The [generated reduction](../src/halide/picker.cc)
+returns sums, counts and extrema by row. The host combines the row sums
+in double precision. A LittleCMS conversion needs the selected pixels
+on the host. A [module histogram](../src/halide/histogram.cc) returns only
+bin counts.
 
 ## Render completion
 
@@ -399,17 +409,20 @@ check the measured rectangle and the image key.
 A window identifies a rectangle on a sampling grid. Changing the
 storage origin must preserve sample locations. Resampling computes
 taps in image coordinates before translating them into buffer indices.
+RCD pairs and AMaZE blocks start at the origin of the prepared mosaic
+even when a downstream operation requests only part of the sensor.
+The preview carries the native input extent through the same geometry
+as its reduced buffers. Mirroring points needs the last native sample.
+An earlier stretch can round to different widths at the two scales.
 Borders and enlarged canvas use the same image placement for pixels,
 shapes and coordinates.
 
 The tiler partitions the output into disjoint rectangles. It adds
 overlap for neighborhood operations, maps the padded rectangle back
 through `modify_roi_in()` and checks the resulting input and output
-against the device limits. If either is too large it splits the
+against the host memory budget. If either is too large it splits the
 interior and repeats. Only the interior is copied to the destination.
-CPU buffers, host-backed OpenCL tiles and device-resident OpenCL tiles
-share this calculation. A piece that requires a whole-image statistic
-runs on its declared domain.
+A piece that requires a whole-image statistic runs on its declared domain.
 
 The [region tests](../src/tests/unittests/catalog/test_catalog_regions.c)
 check a transposed sensor window with an offset color filter array,

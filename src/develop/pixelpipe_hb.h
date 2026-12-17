@@ -27,6 +27,9 @@
 #include "develop/imageop.h"
 #include "develop/pixelpipe_cache.h"
 #include "imageio/imageio_common.h"
+#include "halide/runtime.h"
+#include <float.h>
+#include <math.h>
 
 G_BEGIN_DECLS
 
@@ -60,6 +63,7 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_EXACT,       // no guarantee beyond the requested rectangle
   DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
   DT_DEV_REGION_WINDOW,      // a window of a fixed input region
+  DT_DEV_REGION_WARP,        // filter support on a separate source grid
   DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
 } dt_dev_region_policy_t;
 
@@ -69,7 +73,7 @@ typedef struct dt_dev_pixelpipe_view_t
   const struct dt_iop_module_t *focus;
   const struct dt_iop_module_t *display_owner;
   int filter, filter_order;
-  gboolean fast, late_scaling;
+  gboolean fast, late_scaling, interactive;
   dt_dev_pixelpipe_display_mask_t display;
   int operation_display;
   float mask_mix;
@@ -93,6 +97,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   const struct dt_iop_order_iccprofile_info_t *profile;
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
+  dt_iop_roi_t domain; // full delivery on the output grid of this operation
   gboolean picker, preview_histogram, readout;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
@@ -133,6 +138,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
   dt_dev_readout_source_t readout_source;
+  // optional derived readout of the input alone or the unblended input and output pair
+  int (*record_readout)(struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   struct dt_dev_readout_t *readout;
 
   float iscale;                   // input actually just downscaled buffer? iscale*iwidth = actual width
@@ -142,15 +149,16 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_dev_region_policy_t region;
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
+  int (*process_halide)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   const void *resolved;
   size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
   int colors;                     // how many colors per pixel
   dt_iop_roi_t buf_in;            // theoretical full buffer regions of interest, as passed through modify_roi_out
   dt_iop_roi_t buf_out;
+  dt_iop_roi_t native_in;         // same input before preview rounding
   dt_iop_roi_t processed_roi_in;  // the actual roi that was used for processing the piece
   dt_iop_roi_t processed_roi_out;
-  gboolean process_cl_ready;      // set this to FALSE in commit_params to temporarily disable the use of process_cl
   gboolean process_tiling_ready;  // set this to FALSE in commit_params to temporarily disable tiling
   gboolean process_failed; // a void CPU callback could not produce valid output
 
@@ -166,14 +174,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
-  const float *blend_refine_guide_in;
-  const float *blend_refine_guide_out;
-  const dt_iop_roi_t *blend_refine_roi_in;
-  const dt_iop_roi_t *blend_refine_roi_out;
-  // the same images on the device while dt_develop_blend_process_cl runs,
-  // where the guides above are not read back; NULL otherwise
-  struct dt_develop_blend_cl_context_t *blend_refine_cl;
-
+  const dt_halide_call_t *blend_images;
   // the refinements previewed as off, copied at commit time so that the
   // renderer never reads the GUI's set from a worker thread
   dt_dev_refine_bypass_t refine_bypass;
@@ -181,6 +182,23 @@ typedef struct dt_dev_pixelpipe_iop_t
   // see dt_dev_pixelpipe_linear_t
   dt_dev_pixelpipe_linear_t linear;
 } dt_dev_pixelpipe_iop_t;
+
+// a scale requested as n / size must yield n samples even if the product
+// rounds down. Otherwise only the whole samples are available
+static inline int dt_dev_scaled_size(const int size, const float scale)
+{
+  const int n = (int)roundf(size * scale);
+  if(n > 0 && fabsf((float)n / size - scale) <= scale * FLT_EPSILON)
+    return n;
+  return MAX(1, (int)(size * scale * (1.f - 2.f * FLT_EPSILON)));
+}
+
+static inline dt_iop_roi_t dt_dev_piece_input_grid(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_roi_t grid = { 0, 0, dt_dev_scaled_size(piece->buf_in.width, scale),
+                              dt_dev_scaled_size(piece->buf_in.height, scale), scale };
+  return grid;
+}
 
 typedef enum dt_dev_pixelpipe_change_t
 {
@@ -288,6 +306,7 @@ typedef struct dt_dev_pixelpipe_t
 
   // instances of pixelpipe, stored in GList of dt_dev_pixelpipe_iop_t
   GList *nodes;
+  const struct dt_interpolation_t *scale_filter, *warp_filter;
   dt_hash_t source_key;
   gboolean plan_complete; // under busy_mutex, including the device completion check
   // event flag
@@ -296,7 +315,7 @@ typedef struct dt_dev_pixelpipe_t
   gint status; // atomic dt_dev_pixelpipe_status_t
   gboolean loading;
   gboolean input_changed;
-  int plan_device; // persists after the executor releases the OpenCL device
+  const dt_halide_backend_t *halide;
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
@@ -320,10 +339,7 @@ typedef struct dt_dev_pixelpipe_t
 
   dt_imgid_t output_imgid;
   dt_atomic_int shutdown;
-  // opencl enabled for this pixelpipe?
-  gboolean opencl_enabled;
-  // opencl error detected?
-  gboolean opencl_error;
+  gboolean device_error; // retry this plan on the host
   // running in a tiling context?
   gboolean tiling;
   dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex
@@ -338,8 +354,6 @@ typedef struct dt_dev_pixelpipe_t
   dt_dev_pixelpipe_type_t type;
   // the final output pixel format this pixelpipe will be converted to
   dt_imageio_levels_t levels;
-  // opencl device that has been locked for this pipe.
-  int devid;
   // image struct as it was when the pixelpipe was initialized. copied to avoid race conditions.
   dt_image_t image;
   // replaces the image's own output, unless its type is DT_COLORSPACE_NONE
@@ -463,7 +477,7 @@ const char *dt_dev_pixelpipe_shutdown_to_str(const dt_dev_pixelpipe_stopper_t st
 // sets pipe->shutdown in atomic CAS mode so only one mode is possible per pipe run
 void dt_dev_pixelpipe_set_shutdown(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_stopper_t stopper);
 // Is there a pending shutdown request for the piece's pipe?
-gboolean dt_dev_piece_shutdown(dt_dev_pixelpipe_iop_t *piece, const gboolean test);
+gboolean dt_dev_piece_shutdown(const dt_dev_pixelpipe_iop_t *piece, const gboolean test);
 
 // inits the pixelpipe with plain passthrough input/output and empty input and default caching settings.
 gboolean dt_dev_pixelpipe_init(dt_dev_pixelpipe_t *pipe);
@@ -544,15 +558,14 @@ typedef struct dt_dev_render_request_t
 
 // returns TRUE if the request could not be published
 gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev,
-                                 const dt_dev_render_request_t *request, int devid);
+                                 const dt_dev_render_request_t *request);
 gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
                              struct dt_develop_t *dev,
                              const int x,
                              const int y,
                              const int width,
                              const int height,
-                             const float scale,
-                             const int devid);
+                             const float scale);
 // convenience method that does not gamma-compress the image.
 gboolean dt_dev_pixelpipe_process_no_gamma(dt_dev_pixelpipe_t *pipe,
                                       struct dt_develop_t *dev,
@@ -580,28 +593,18 @@ float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 
-gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
-                                  float *const rgb,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const gboolean mode);
-#ifdef HAVE_OPENCL
-int dt_dev_write_scharr_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                const cl_mem in,
-                                const dt_iop_roi_t *const roi_in,
-                                const gboolean mode);
-#endif
-
+int dt_dev_write_scharr_mask_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                                     const dt_iop_roi_t *roi, const gboolean rawmode);
 void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi);
 
 /* specialized version of dt_print for pixelpipe debugging */
 void dt_print_pipe_ext(const char *title,
                        const dt_dev_pixelpipe_t *pipe,
                        const struct dt_iop_module_t *mod,
-                       const int device,
                        const dt_iop_roi_t *roi_in,
                        const dt_iop_roi_t *roi_out,
                        const char *msg, ...)
-  __attribute__((format(printf, 7, 8)));
+  __attribute__((format(printf, 6, 7)));
 
 // borrowed until the next mask lookup, like a raster plane
 const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);

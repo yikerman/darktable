@@ -20,17 +20,16 @@
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/masks.h"
+#include "halide/kernels.h"
 
 #include <float.h>
 
 /* A parametric (blendif) mask as an element of a group.
  *
  * The form carries its own blendif settings (dt_masks_point_parametric_t), so
- * a mask can hold several, combined with any operator, as shapes are. It
- * renders through the blend colorspace's make_mask function, against the
- * module's input and output images, which dt_develop_blend_process() lends the
- * group renderer through the piece's blend_refine_* context (read back from
- * the device in the OpenCL pipe). */
+ * a mask can hold several, combined with any operator, as shapes are.
+ * The group borrows the module's input and unblended output through
+ * piece->blend_images. */
 
 // the localized label of a parametric form: its channel's name, or a generic
 // one when its colorspace has no channel table. The panel's rename takes the
@@ -163,42 +162,11 @@ static void _parametric_duplicate_points(dt_develop_t *const dev,
   }
 }
 
-static int _parametric_get_mask_roi(const dt_iop_module_t *const module,
-                                    const dt_dev_pixelpipe_iop_t *const piece,
-                                    dt_masks_form_t *const form,
-                                    const dt_iop_roi_t *const roi,
-                                    float *const buffer,
-                                    dt_masks_extent_t *const extent)
+// the group supplies the opacity. Each leaf overrides only its own ranges
+static dt_develop_blend_params_t _parameters(const dt_dev_pixelpipe_iop_t *piece, const dt_masks_form_t *form)
 {
-  if(!form->points) return 0;
   const dt_masks_point_parametric_t *const p = form->points->data;
-
-  const size_t npix = (size_t)roi->width * roi->height;
-  // start fully opaque; make_mask multiplies the channel response into it
-  for(size_t k = 0; k < npix; k++) buffer[k] = 1.0f;
-
-  // guide images come from the transient blend context. The OpenCL pipe lends
-  // its device images instead, and the form is evaluated there
-  const float *const a = piece->blend_refine_guide_in;
-  const float *const b = piece->blend_refine_guide_out;
-  const gboolean on_device = piece->blend_refine_cl != NULL;
-  if(!on_device && (!a || !b))
-  {
-    dt_print(DT_DEBUG_MASKS,
-             "[masks] parametric form %d: no guide image available, mask = 1",
-             form->formid);
-    return 1;
-  }
-
-  // evaluate the form's own blendif settings at full opacity (the group applies
-  // the form's opacity), on a copy of the piece's params, so that what the
-  // form does not define, blend_cst above all, is the module's. The copy goes
-  // to make_mask as an argument: do not point piece->blendop_data at it, the
-  // piece is shared. The cast only matches make_mask's non-const piece, which
-  // blend.c needs; nothing here changes the piece
-  dt_dev_pixelpipe_iop_t *const pc = (dt_dev_pixelpipe_iop_t *)piece;
   const dt_develop_blend_params_t *const saved = piece->blendop_data;
-  if(!saved) return 1;
 
   // a form keeps the channel layout of the colorspace it was made in, but is
   // evaluated in the module's, which the pixels are in. Switching it in the
@@ -232,40 +200,34 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *const module,
   // opaque
   tmp.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL;
 
-  const dt_iop_roi_t *const rin =
-    piece->blend_refine_roi_in ? piece->blend_refine_roi_in : roi;
-  const dt_iop_roi_t *const rout =
-    piece->blend_refine_roi_out ? piece->blend_refine_roi_out : roi;
+  return tmp;
+}
 
-  dt_print(DT_DEBUG_MASKS, "[masks] parametric form %d: make_mask csp=%d blendif=0x%x%s",
-           form->formid, saved->blend_cst, p->blendif, on_device ? " (OpenCL)" : "");
+int dt_masks_parametric_plane(dt_dev_pixelpipe_iop_t *piece, const dt_masks_form_t *form,
+                              const dt_iop_roi_t *roi, dt_halide_buffer_t *mask)
+{
+  const dt_develop_blend_params_t params = _parameters(piece, form);
+  return dt_develop_blendif_make_mask(piece, &params, roi, mask);
+}
 
-#ifdef HAVE_OPENCL
-  if(on_device)
+static int _parametric_get_mask_roi(const dt_iop_module_t *module,
+                                    const dt_dev_pixelpipe_iop_t *piece, dt_masks_form_t *form,
+                                    const dt_iop_roi_t *roi, float *buffer, dt_masks_extent_t *extent)
+{
+  if(!form->points) return 0;
+  dt_dev_pixelpipe_iop_t *const pc = (dt_dev_pixelpipe_iop_t *)piece;
+  if(!piece->blend_images)
   {
-    dt_develop_blendif_make_mask_cl(pc, &tmp, buffer);
+    dt_iop_image_fill(buffer, 1.f, roi->width, roi->height, 1);
     return 1;
   }
-#endif
-
-  switch(saved->blend_cst)
-  {
-  case DEVELOP_BLEND_CS_LAB:
-    dt_develop_blendif_lab_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RGB_DISPLAY:
-    dt_develop_blendif_rgb_hsl_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RGB_SCENE:
-    dt_develop_blendif_rgb_jzczhz_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RAW:
-    dt_develop_blendif_raw_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  default: break;
-  }
-
-  return 1;
+  dt_halide_buffer_t result;
+  dt_halide_bind_channels(&result, roi, buffer, 1);
+  int err = dt_masks_parametric_plane(pc, form, roi, &result);
+  if(!err) err = halide_copy_to_host(NULL, &result.buffer);
+  halide_device_free(NULL, &result.buffer);
+  if(err) pc->process_failed = TRUE;
+  return !err;
 }
 
 // the function table for parametric forms: most geometric and mouse callbacks

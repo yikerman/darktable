@@ -18,17 +18,15 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/box_filters.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -36,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NUM_BUCKETS 4 /* OpenCL bucket chain size for tmp buffers; minimum 2 */
+#define MAX_RADIUS 256
 
 DT_MODULE_INTROSPECTION(1, dt_iop_bloom_params_t)
 
@@ -56,18 +54,9 @@ typedef struct dt_iop_bloom_gui_data_t
 
 typedef struct dt_iop_bloom_data_t
 {
-  float size;
-  float threshold;
-  float strength;
+  int radius;
+  float threshold, scale;
 } dt_iop_bloom_data_t;
-
-typedef struct dt_iop_bloom_global_data_t
-{
-  int kernel_bloom_threshold;
-  int kernel_bloom_hblur;
-  int kernel_bloom_vblur;
-  int kernel_bloom_mix;
-} dt_iop_bloom_global_data_t;
 
 const char *name()
 {
@@ -86,7 +75,7 @@ const char **description(dt_iop_module_t *self)
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
 }
 
 int default_group()
@@ -101,277 +90,42 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_LAB;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static int _radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)
 {
-  const dt_iop_bloom_data_t *const data = piece->data;
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self,
-                                        piece->colors,
-                                        ivoid,
-                                        ovoid,
-                                        roi_in,
-                                        roi_out))
-    // image has been copied through to output and module's trouble flag has been updated
-    return;
-
-  float *restrict blurlightness;
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 1, &blurlightness, 0))
-  {
-    // out of memory, so just copy image through to output
-    dt_iop_copy_image_roi(ovoid, ivoid, piece->colors, roi_in, roi_out);
-    return;
-  }
-
-  const float *const restrict in = DT_IS_ALIGNED((float *)ivoid);
-  float *const restrict out = DT_IS_ALIGNED((float *)ovoid);
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-
-  /* gather light by threshold */
-  const int rad = 256.0f * (fmin(100.0f, data->size + 1.0f) / 100.0f);
-  const float _r = ceilf(rad * roi_in->scale / piece->iscale);
-  const int radius = MIN(256.0f, _r);
-
-  const float scale = 1.0f / exp2f(-1.0f * (fmin(100.0f, data->strength + 1.0f) / 100.0f));
-
-  const float threshold = data->threshold;
-/* get the thresholded lights into buffer */
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    const float L = in[4*k] * scale;
-    blurlightness[k] = (L > threshold) ? L : 0.0f;
-  }
-
-  /* horizontal blur into memchannel lightness */
-  const int range = 2 * radius + 1;
-  const int hr = range / 2;
-
-  dt_box_mean(blurlightness, roi_out->height, roi_out->width, 1, hr, BOX_ITERATIONS);
-
-/* screen blend lightness with original */
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    out[4*k+0] = 100.0f - (((100.0f - in[4*k]) * (100.0f - blurlightness[k])) / 100.0f); // Screen blend
-    out[4*k+1] = in[4*k+1];
-    out[4*k+2] = in[4*k+2];
-    out[4*k+3] = in[4*k+3];
-  }
-  dt_free_align(blurlightness);
+  const dt_iop_bloom_data_t *const d = piece->data;
+  return MIN(MAX_RADIUS, (int)ceilf(d->radius * scale / piece->iscale));
 }
 
-#ifdef HAVE_OPENCL
-static int bucket_next(unsigned int *state, unsigned int max)
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
-  const unsigned int current = *state;
-  const unsigned int next = (current >= max - 1 ? 0 : current + 1);
-
-  *state = next;
-
-  return next;
+  *roi_in = dt_iop_window_input(piece, roi_out, BOX_ITERATIONS * _radius(piece, roi_out->scale));
 }
 
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_bloom_data_t *d = piece->data;
-  const dt_iop_bloom_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  cl_mem dev_tmp[NUM_BUCKETS] = { NULL };
-  cl_mem dev_tmp1;
-  cl_mem dev_tmp2;
-  unsigned int state = 0;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float threshold = d->threshold;
-
-  const int rad = 256.0f * (fmin(100.0f, d->size + 1.0f) / 100.0f);
-  const float _r = ceilf(rad * roi_in->scale / piece->iscale);
-  const int radius = MIN(256.0f, _r);
-  const float scale = 1.0f / exp2f(-1.0f * (fmin(100.0f, d->strength + 1.0f) / 100.0f));
-
-  int hblocksize;
-  dt_opencl_local_buffer_t hlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 2 * radius,
-                                  .xfactor = 1,
-                                  .yoffset = 0,
-                                  .yfactor = 1,
-                                  .cellsize = sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1 << 16,
-                                  .sizey = 1 };
-
-  if(dt_opencl_local_buffer_opt(devid, gd->kernel_bloom_hblur, &hlocopt) == CL_SUCCESS)
-    hblocksize = hlocopt.sizex;
-  else
-    hblocksize = 1;
-
-  int vblocksize;
-  dt_opencl_local_buffer_t vlocopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 1,
-                                  .xfactor = 1,
-                                  .yoffset = 2 * radius,
-                                  .yfactor = 1,
-                                  .cellsize = sizeof(float),
-                                  .overhead = 0,
-                                  .sizex = 1,
-                                  .sizey = 1 << 16 };
-
-  if(dt_opencl_local_buffer_opt(devid, gd->kernel_bloom_vblur, &vlocopt) == CL_SUCCESS)
-    vblocksize = vlocopt.sizey;
-  else
-    vblocksize = 1;
-
-
-  const size_t bwidth = ROUNDUP(width, hblocksize);
-  const size_t bheight = ROUNDUP(height, vblocksize);
-
-  size_t sizes[2];
-  size_t local[2];
-
-  for(int i = 0; i < NUM_BUCKETS; i++)
-  {
-    dev_tmp[i] = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-    if(dev_tmp[i] == NULL) goto error;
-  }
-
-  /* gather light by threshold */
-  dev_tmp1 = dev_tmp[bucket_next(&state, NUM_BUCKETS)];
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_bloom_threshold, width, height,
-                            CLARG(dev_in), CLARG(dev_tmp1),
-                            CLARG(width), CLARG(height),
-                            CLARG(scale), CLARG(threshold));
-  if(err != CL_SUCCESS) goto error;
-
-  if(radius != 0)
-    for(int i = 0; i < BOX_ITERATIONS; i++)
-    {
-      /* horizontal blur */
-      sizes[0] = bwidth;
-      sizes[1] = ROUNDUPDHT(height, devid);
-      local[0] = hblocksize;
-      local[1] = 1;
-      dev_tmp2 = dev_tmp[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_bloom_hblur, sizes, local,
-                                CLARG(dev_tmp1),
-                                CLARG(dev_tmp2),
-                                CLARG(radius),
-                                CLARG(width),
-                                CLARG(height),
-                                CLARG(hblocksize),
-                                CLLOCAL((hblocksize + 2 * radius) * sizeof(float)));
-      if(err != CL_SUCCESS) goto error;
-
-
-      /* vertical blur */
-      sizes[0] = ROUNDUPDWD(width, devid);
-      sizes[1] = bheight;
-      local[0] = 1;
-      local[1] = vblocksize;
-      dev_tmp1 = dev_tmp[bucket_next(&state, NUM_BUCKETS)];
-      err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_bloom_vblur, sizes, local,
-                                CLARG(dev_tmp2), CLARG(dev_tmp1),
-                                CLARG(radius), CLARG(width), CLARG(height),
-                                CLARG(vblocksize),
-                                CLLOCAL((vblocksize + 2 * radius) * sizeof(float)));
-      if(err != CL_SUCCESS) goto error;
-    }
-
-  /* mixing out and in -> out */
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_bloom_mix, width, height,
-                  CLARG(dev_in), CLARG(dev_tmp1), CLARG(dev_out), CLARG(width), CLARG(height));
-
-
-error:
-  for(int i = 0; i < NUM_BUCKETS; i++)
-    dt_opencl_release_mem_object(dev_tmp[i]);
-  return err;
-}
-#endif
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const dt_iop_bloom_data_t *d = piece->data;
-
-  const int rad = 256.0f * (fmin(100.0f, d->size + 1.0f) / 100.0f);
-  const float _r = ceilf(rad * roi_in->scale / piece->iscale);
-  const int radius = MIN(256.0f, _r);
-
-  tiling->factor = 2.0f + 0.25f + 0.05f; // in + out + blurlightness + slice for dt_box_mean
-  tiling->factor_cl = 2.0f + NUM_BUCKETS * 0.25f; // in + out + NUM_BUCKETS * 0.25 tmp
-  tiling->maxbuf = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 5 * radius; // This is a guess. TODO: check if that's sufficiently large
-  tiling->align = 1;
-  return;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  tiling->factor += .5f; // two single-channel scan buffers
 }
 
-void init_global(dt_iop_module_so_t *self)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int program = 12; // bloom.cl, from programs.conf
-  dt_iop_bloom_global_data_t *gd = malloc(sizeof(dt_iop_bloom_global_data_t));
-  self->data = gd;
-
-  gd->kernel_bloom_threshold = dt_opencl_create_kernel(program, "bloom_threshold");
-  gd->kernel_bloom_hblur = dt_opencl_create_kernel(program, "bloom_hblur");
-  gd->kernel_bloom_vblur = dt_opencl_create_kernel(program, "bloom_vblur");
-  gd->kernel_bloom_mix = dt_opencl_create_kernel(program, "bloom_mix");
+  const dt_iop_bloom_data_t *const d = piece->data;
+  return call->backend->bloom(call->input, _radius(piece, piece->processed_roi_out.scale),
+                              d->scale, d->threshold, call->output);
 }
 
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_bloom_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_bloom_threshold);
-  dt_opencl_free_kernel(gd->kernel_bloom_hblur);
-  dt_opencl_free_kernel(gd->kernel_bloom_vblur);
-  dt_opencl_free_kernel(gd->kernel_bloom_mix);
-  free(self->data);
-  self->data = NULL;
-}
-
-void commit_params(dt_iop_module_t *self,
-                   dt_iop_params_t *p1,
-                   dt_dev_pixelpipe_t *pipe,
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_bloom_params_t *p = (dt_iop_bloom_params_t *)p1;
-  dt_iop_bloom_data_t *d = piece->data;
-
-  d->strength = p->strength;
-  d->size = p->size;
+  const dt_iop_bloom_params_t *const p = (const dt_iop_bloom_params_t *)p1;
+  dt_iop_bloom_data_t *const d = piece->data;
+  piece->region = DT_DEV_REGION_WINDOW;
+  d->radius = (int)(MAX_RADIUS * (fmin(100.0, p->size + 1.f) / 100.0));
+  d->scale = 1.f / exp2f(-fminf(100.f, p->strength + 1.f) / 100.f);
   d->threshold = p->threshold;
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_bloom_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void gui_init(dt_iop_module_t *self)

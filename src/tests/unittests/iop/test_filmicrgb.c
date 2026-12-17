@@ -86,6 +86,16 @@ static void test_default_group(void **state)
   assert_int_equal(default_group(), IOP_GROUP_TONE | IOP_GROUP_TECHNICAL);
 }
 
+static void _render(const dt_dev_pixelpipe_iop_t *piece, const void *input, void *output,
+                    const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, roi_in, (void *)input);
+  dt_halide_bind(&dst, roi_out, output);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  assert_int_equal(process_halide(piece, &call), 0);
+}
+
 static void test_mask_without_reconstruction(void **state)
 {
   darktable.num_openmp_threads = 1;
@@ -98,8 +108,7 @@ static void test_mask_without_reconstruction(void **state)
   const dt_iop_roi_t roi = { 0, 0, 2, 1, 1.f };
   const float in[8] DT_ALIGNED_ARRAY = { 0.f, 0.f, 0.f, 1.f, 1.f, 0.f, 0.f, 1.f };
   float out[8] DT_ALIGNED_ARRAY;
-  process(&module, &piece, in, out, &roi, &roi);
-  assert_false(piece.process_failed);
+  _render(&piece, in, out, &roi, &roi);
   for(int c = 0; c < 3; c++)
   {
     assert_float_equal(out[c], 1.f / 3.f, E);
@@ -481,63 +490,77 @@ static void test_filmic_desaturate_v1(void **state)
 
 static void test_linear_saturation(void **state)
 {
-  Testimg *ti;
+  dt_iop_order_iccprofile_info_t profile = { .matrix_in[1] = { .2126f, .7152f, .0722f } };
+  dt_dev_pixelpipe_t pipe = { .work_profile_info = &profile };
+  dt_iop_filmicrgb_data_t data = {
+    .version = DT_FILMIC_COLORSCIENCE_V1, .preserve_color = DT_FILMIC_METHOD_NONE,
+    .grey_source = 1.f, .black_source = -16.f, .dynamic_range = 20.f, .output_power = 1.f,
+    .saturation = 1.f, .spline = { .latitude_max = 1.f, .M2[2] = 1.f }
+  };
+  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .data = &data };
+  Testimg *const ti = testimg_gen_rgb_space(TESTIMG_STD_WIDTH);
+  const dt_iop_roi_t roi = { 3, 9, ti->width, ti->height, 1.f };
+  Testimg *const output = testimg_alloc(ti->width, ti->height);
 
-  float luminance = 1.0f;
-  float saturation = 0.05f;
-  float ratios[] = { 0.2126, 0.7152, 0.0722 };
-
-  TR_STEP("verify that output is equal to value for greyscale values");
-  ti = testimg_gen_grey_space(TESTIMG_STD_WIDTH);
-  for_testimg_pixels_p_xy(ti)
+  // with an identity spline the output is the saturation adjustment in log space
+  // these samples span [.05, .8], well away from either end of the curve
+  for(int neutral = 0; neutral <= 1; neutral++)
   {
-    luminance = p[0];  // luminance := value, for greyscale values
-    float s0 = linear_saturation(p[0], luminance, saturation);
-    float s1 = linear_saturation(p[1], luminance, saturation);
-    float s2 = linear_saturation(p[2], luminance, saturation);
-    TR_DEBUG("pixel={%e, %e, %e) => linear_saturation={%e, %e, %e}",
-      p[0], p[1], p[2], s0, s1, s2);
-    assert_float_equal(s0, p[0], E);
-    assert_float_equal(s1, p[1], E);
-    assert_float_equal(s2, p[2], E);
+    data.sigma_toe = data.sigma_shoulder = neutral ? 1.f : 1e-6f;
+    _render(&piece, ti->pixels, output->pixels, &roi, &roi);
+    for_testimg_pixels_p_xy(ti)
+    {
+      float rgb[3];
+      for(int c = 0; c < 3; c++) rgb[c] = (log2f(p[c]) + 16.f) / 20.f;
+      const float y_value = .2126f * rgb[0] + .7152f * rgb[1] + .0722f * rgb[2];
+      const float *const actual = get_pixel(output, x, y);
+      for(int c = 0; c < 3; c++) assert_float_equal(actual[c], neutral ? y_value : rgb[c], E);
+    }
   }
-  testimg_free(ti);
+  data.version = DT_FILMIC_COLORSCIENCE_V3;
+  data.saturation = -.8f;
+  _render(&piece, ti->pixels, output->pixels, &roi, &roi);
+  for_testimg_pixels_p_xy(output)
+    for(int c = 0; c < 3; c++) assert_float_equal(p[c], 0.f, E);
 
-  TR_STEP("verify that output is equal to value for rgb values when saturation "
-    "is 1.0");
-  saturation = 1.0f;
-  ti = testimg_gen_rgb_space(TESTIMG_STD_WIDTH);
-  for_testimg_pixels_p_xy(ti)
-  {
-    luminance = p[0] * ratios[0] + p[1] * ratios[1] + p[2] * ratios[2];
-    float s0 = linear_saturation(p[0], luminance, saturation);
-    float s1 = linear_saturation(p[1], luminance, saturation);
-    float s2 = linear_saturation(p[2], luminance, saturation);
-    TR_DEBUG("pixel={%e, %e, %e) => linear_saturation={%e, %e, %e}",
-      p[0], p[1], p[2], s0, s1, s2);
-    assert_float_equal(s0, p[0], E);
-    assert_float_equal(s1, p[1], E);
-    assert_float_equal(s2, p[2], E);
-  }
+  testimg_free(output);
   testimg_free(ti);
+}
 
-  TR_STEP("verify that output is pure grey, equal to luminance, for rgb values "
-    "when saturation is 0.0");
-  saturation = 0.0f;
-  ti = testimg_gen_rgb_space(TESTIMG_STD_WIDTH);
-  for_testimg_pixels_p_xy(ti)
-  {
-    luminance = p[0] * ratios[0] + p[1] * ratios[1] + p[2] * ratios[2];
-    float s0 = linear_saturation(p[0], luminance, saturation);
-    float s1 = linear_saturation(p[1], luminance, saturation);
-    float s2 = linear_saturation(p[2], luminance, saturation);
-    TR_DEBUG("pixel={%e, %e, %e) => linear_saturation={%e, %e, %e}",
-      p[0], p[1], p[2], s0, s1, s2);
-    assert_float_equal(s0, s1, E);
-    assert_float_equal(s0, s2, E);
-    assert_float_equal(s0, luminance, E);
-  }
-  testimg_free(ti);
+static void test_reconstruction_window(void **state)
+{
+  const dt_iop_roi_t roi = { 3, 9, 11, 1, 1.f };
+  const dt_iop_roi_t window = { 3, 9, 1, 1, 1.f };
+  dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL };
+  dt_iop_filmicrgb_data_t data = {
+    .version = DT_FILMIC_COLORSCIENCE_V1, .preserve_color = DT_FILMIC_METHOD_NONE,
+    .grey_source = 1.f, .black_source = -16.f, .dynamic_range = 20.f, .output_power = 1.f,
+    .saturation = 1.f, .sigma_toe = 1e-6f, .sigma_shoulder = 1e-6f,
+    .spline = { .latitude_max = 1.f, .M2[2] = 1.f },
+    .enable_highlight_reconstruction = TRUE, .high_quality_reconstruction = 1,
+    .reconstruct_threshold = 1.5f, .normalize = 8.f, .reconstruct_feather = 12.f,
+    .reconstruct_bloom_vs_details = 1.f
+  };
+  dt_dev_pixelpipe_iop_t piece = {
+    .pipe = &pipe, .data = &data, .iscale = 1.f, .buf_in = roi, .processed_roi_in = roi
+  };
+  float in[11][4] = { 0 }, out[4];
+  in[0][3] = .375f;
+  for(int i = 0; i < 9; i++) in[i][0] = 2.f;
+  _render(&piece, in, out, &roi, &window);
+  assert_float_equal(out[0], .85f, E);
+  assert_float_equal(out[1], NORM_MIN, E);
+  assert_float_equal(out[2], NORM_MIN, E);
+  assert_float_equal(out[3], .375f, E);
+
+  // the tenth clipped pixel is outside the window. At the constant left edge
+  // the mask blends 16/17 of the RGB mean (2/3) into the source
+  in[9][0] = 2.f;
+  _render(&piece, in, out, &roi, &window);
+  assert_float_equal(out[0], (log2f(38.f / 51.f) + 16.f) / 20.f, E);
+  assert_float_equal(out[1], (log2f(32.f / 51.f) + 16.f) / 20.f, E);
+  assert_float_equal(out[2], out[1], E);
+  assert_float_equal(out[3], .375f, E);
 }
 
 /*
@@ -555,7 +578,8 @@ int main(int argc, char* argv[])
     cmocka_unit_test(test_log_tonemapping_v2),
     cmocka_unit_test(test_filmic_spline),
     cmocka_unit_test(test_filmic_desaturate_v1),
-    cmocka_unit_test(test_linear_saturation)
+    cmocka_unit_test(test_linear_saturation),
+    cmocka_unit_test(test_reconstruction_window)
   };
 
   TR_DEBUG("epsilon = %e", E);

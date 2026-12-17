@@ -127,7 +127,6 @@ static int _colorspaces_get_matrix_from_profile(cmsHPROFILE prof,
                                                 const int lutsize,
                                                 const int input)
 {
-  // create an OpenCL processable matrix + tone curves from an cmsHPROFILE:
   // NOTE: may be invoked with matrix and LUT pointers set to null to find
   // out if the profile can be created at all.
 

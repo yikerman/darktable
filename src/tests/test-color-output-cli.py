@@ -69,7 +69,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--workdir", required=True, type=Path)
-    parser.add_argument("--opencl", action="store_true")
+    parser.add_argument("--backend", choices=("CPU", "Vulkan", "Metal", "D3D12"), default="CPU")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.workdir) as tmp:
         root = Path(tmp).resolve()
@@ -85,18 +85,15 @@ def main():
                        "--cachedir", root / "cache", "--library", ":memory:", "-t", "4",
                        "--conf", "plugins/darkroom/workflow=none", "--conf", "write_sidecar_files=never",
                        "--conf", "plugins/imageio/format/tiff/bpp=32"]
-            if args.opencl:
-                command.extend(["-d", "pipe", "--conf", "opencl=TRUE",
-                                "--conf", "opencl_device_priority=+*/+*/+*/+*/+*"])
-            else:
-                command.append("--disable-opencl")
+            command.extend(["-d", "perf", "--conf", f"compute_backend={args.backend}"])
             return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         def render(name, profile, *options):
             # TIFF labels PQ with its ICC profile, PFM labels nothing
             output = root / (name + ".tif")
             result = export(output, profile, *options)
-            if result.returncode or (args.opencl and not re.search(rf"process\s+CL\d+ .*\b{op}\b", result.stdout)):
+            processed = re.search(rf"processed `{op}[^']*' on {args.backend}", result.stdout, re.IGNORECASE)
+            if result.returncode or not processed or "retrying on CPU" in result.stdout:
                 raise AssertionError(f"{name} did not render on the requested backend\n{result.stdout}")
             return cv2.imread(str(output), cv2.IMREAD_UNCHANGED)[32, 32::64, ::-1]
 

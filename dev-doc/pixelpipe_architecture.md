@@ -19,6 +19,13 @@ Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single inst
 - `dev->preview2.pipe`: Second darkroom window (via `dt_dev_viewport_t preview2`).
 - Export pipes are created on the fly.
 
+During a darkroom slider drag, the widget keeps the latest position until
+the main pipe can accept another change. The viewport requests one third
+of its normal sample density along each axis. This changes the sampling
+grid independently of the module's fast mode. The overview waits until
+release, which commits any pending value and requests both views at their
+normal resolution, even when the last motion already set the final value.
+
 Key members include:
 - `nodes` is the single ordered list of pieces used for processing and geometry.
   Each piece points to its module.
@@ -43,7 +50,7 @@ Key members:
 - `dsc_in` describes the upstream image. `plan.format` describes the unblended result.
 - `blendop_data`: Pointer to the blending parameters for this instance.
 - `histogram`: Histogram data for this module.
-- `process_cl_ready`: (boolean) Flag indicating if OpenCL processing is ready/possible.
+- `process_halide` binds the operation for the current settings. Host-only paths leave it unset.
 - `process_tiling_ready`: (boolean) Flag indicating if tiled processing is ready/possible.
 
 ## Processing Flow
@@ -113,6 +120,9 @@ buffer descriptor. An input with a different row stride or white balance
 requires a new result even if the requested rectangle is identical.
 Replacing pixels in place under the same id and layout still requires a
 source refresh. Input and working profiles are shared dependencies.
+The warp filter is bound before canvas sizing and the scaling filter before
+region planning. Both enter the source key. Geometry, image and mask sampling
+and device retry use these same filters through the end of the request.
 Output-dependent operations include the values they actually use.
 At colorout the key also includes the output profile, encoding, proof
 request and device encoding used for UI tones.
@@ -146,7 +156,7 @@ Exposure demonstrates the distinction. Manual compensation is resolved at
 commit. Automatic exposure uses the piece's raw histogram, keyed by
 image and sensor crop, and the raw levels from the preceding format.
 Both paths yield a linear
-transform. The same coefficients feed the CPU, OpenCL and descriptor
+transform. The same coefficients feed every Halide target and the descriptor
 calculation. The descriptor propagates the maximum once for the operation,
 regardless of the number of tiles or attempts. The effective EV exists
 even when a cache hit skips exposure's pixel processing.
@@ -242,21 +252,73 @@ How the two relate depends on what the module does:
 -   **Geometric operations** (lens correction, rotate): `roi_in` is a transformed version of `roi_out`.
 -   **Neighborhood operations** (blur, sharpen): `roi_in` is slightly larger than `roi_out` (padding).
 
-The [tiler](computation.md#geometry-and-tiling) uses this same mapping
-for CPU and OpenCL execution.
+The [host tiler](computation.md#geometry-and-tiling) uses this mapping for each subregion.
 
-## Threading and OpenCL
+For a finite filter, use `dt_iop_window_input()` in `modify_roi_in()`
+with the support of all passes combined. The planner maps the full frame
+and the requested window backward together. The full frame on this grid
+(`piece->plan.domain`) bounds the extra input. For example, export scaling
+can round away the last sensor row. A viewport and a tile must both stop
+at the resulting edge. The kernel writes only the requested output, so
+leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 
-The pixelpipe is designed to be threaded.
--   **CPU**: Modules use OpenMP (`DT_OMP_FOR`) within their `process()` function to parallelize loops.
--   **GPU**: If OpenCL is available and enabled, the pipe looks for `process_cl()` callbacks. The pipe handles data transfer to/from the GPU.
+Use `DT_DEV_REGION_WARP` when the input is sampled through a projection
+or lens map. Bound the filter taps by `dt_dev_piece_input_grid()`.
+The upstream analysis frame stays fixed when the filter radius changes.
+An exact crop propagates its placement through the same grid instead.
+
+## Halide kernels
+
+The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
+to compile the [registered operations](../src/halide/operations.cmake) ahead of time.
+Build Halide from its development branch. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
+reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
+The generated functions share one runtime in libdarktable.
+
+Each build includes CPU and one GPU backend. The default is Vulkan on Linux,
+Direct3D 12 on Windows and Metal on macOS. The processing preference
+`compute_backend` is read once at startup. Pass `--core --conf compute_backend=CPU`
+to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
+the same plan. The next request uses the configured backend again.
+
+A legacy edit can request Lab output from colorin. Color calibration then
+consumes a separate Lab-to-RGB conversion.
+Matrix profiles, including nonlinear curves and HDR transfer functions,
+can stay on the device. Working RGB can feed color calibration directly.
+DNG hue/saturation maps run on the same target as the input matrix.
+LittleCMS transforms still require host pixels.
+
+Keep related generators together in [src/halide](../src/halide). Register
+each family once in [operations.cmake](../src/halide/operations.cmake), e.g.
+`dt_halide_kernels(sigmoid.cc sigmoid_channels sigmoid_ratio)`. Families
+build independently and share a runtime. The build derives the target
+table from the generated C signatures. The
+[module callback](IOP_Module_API.md#halide-processing) chooses the operation
+and supplies the resolved parameters. Keep profile selection, fitting,
+pixel interpretation and readouts in the plan.
+
+Image kernels use interleaved float RGBA or a single plane on a mosaic
+or mask grid. The input descriptor also permits a 16-bit unsigned mosaic
+before raw preparation. The same descriptor binds a host tile and a
+device input. For several passes, allocate temporary float planes with
+`dt_halide_alloc_channels()` on the selected target and release them with
+`dt_halide_free()`. A borrowed input never owns its host pixels.
+
+Buffer coordinates begin at the planned region's origin. The host pointer
+addresses that first sample.
+For C channels the strides in elements for x, y and channel are C, C times
+the window width and 1. Exposure applies its linear transform to all four channels.
+Colorin writes zero in the fourth channel for matrix conversion to Lab and
+preserves it for RGB. Standalone color conversion, color calibration and
+sigmoid preserve the fourth channel. The schedule must support a single
+sample and partial vectors and blocks at either edge.
 
 ## Pipeline Ordering Asymmetry
 
 Full synchronization follows forward pipe order. A single-instance update
 can change white balance while leaving the color calibration piece untouched.
 Color calibration therefore resolves the affected illuminants from `pipe->wb`
-at processing time.
+when the plan is bound.
 
 On image load, `_dt_dev_load_pipeline_defaults()` walks in reverse pipe order.
 `dt_dev_reset_chroma()` clears the camera references before that walk so color

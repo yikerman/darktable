@@ -24,7 +24,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/histogram.h"
 #include "common/mipmap_cache.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -38,6 +37,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 // 'white' is the value that is mapped to 1.0 after exposure correction
@@ -113,11 +113,6 @@ typedef struct dt_iop_exposure_data_t
   uint32_t *deflicker_histogram;
   dt_dev_histogram_stats_t deflicker_histogram_stats;
 } dt_iop_exposure_data_t;
-
-typedef struct dt_iop_exposure_global_data_t
-{
-  int kernel_exposure;
-} dt_iop_exposure_global_data_t;
 
 const char *name()
 {
@@ -499,47 +494,6 @@ void output_format(dt_iop_module_t *self,
   for_three_channels(k) dsc->processed_maximum[k] *= piece->linear.scale;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_exposure_global_data_t *const gd = self->global_data;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  return dt_opencl_enqueue_kernel_2d_args(piece->pipe->devid, gd->kernel_exposure, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(piece->linear.offset), CLARG(piece->linear.scale));
-}
-#endif
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  const int ch = piece->colors;
-
-  const float *const restrict in = (float*)i;
-  float *const restrict out = (float*)o;
-  const float black = piece->linear.offset;
-  const float scale = piece->linear.scale;
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  DT_OMP_FOR_SIMD(aligned(in, out : 64))
-  for(size_t k = 0; k < ch * npixels; k++)
-  {
-    out[k] = (in[k] - black) * scale;
-  }
-}
-
-
 static float _get_exposure_bias(const dt_image_t *image)
 {
   const float bias = image->exif_exposure_bias;
@@ -599,6 +553,11 @@ void commit_params(dt_iop_module_t *self,
   if(!piece->resolve)
     _black_and_scale(p->exposure + piece->linear.compensation, p->black,
                      &piece->linear.offset, &piece->linear.scale);
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return call->backend->exposure(call->input, piece->linear.offset, piece->linear.scale, call->output);
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -709,22 +668,6 @@ void gui_update(dt_iop_module_t *self)
   dt_bauhaus_combobox_set(g->spot_mode, 0);
 
   dt_gui_update_collapsible_section(&g->cs);
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // from programs.conf: basic.cl
-  dt_iop_exposure_global_data_t *gd = calloc(1,sizeof(dt_iop_exposure_global_data_t));
-  self->data = gd;
-  gd->kernel_exposure = dt_opencl_create_kernel(program, "exposure");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_exposure_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_exposure);
-  free(self->data);
-  self->data = NULL;
 }
 
 // Set the exposure parameter (slider value) such that 'white' is mapped to 1.0 after

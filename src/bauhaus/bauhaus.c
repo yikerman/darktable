@@ -186,6 +186,7 @@ static void _combobox_set(dt_bauhaus_widget_t *w,
                           const gboolean mute);
 static void _slider_set_normalized(dt_bauhaus_widget_t *w,
                                    const float pos);
+static void _slider_end_interaction(dt_bauhaus_widget_t *w, gboolean commit);
 static float _slider_normalized_to_value(const dt_bauhaus_slider_data_t *d,
                                          float pos);
 static void _toggle_set(dt_bauhaus_widget_t *w,
@@ -870,6 +871,7 @@ static void _widget_enter(GtkEventControllerMotion *controller,
 
 static void _widget_destroy(GtkWidget *widget)
 {
+  _slider_end_interaction(DT_BAUHAUS_WIDGET(widget), FALSE);
   // the shared popup reads bh->current each time it draws: left open on a
   // widget that is going away, it draws from freed memory (garbage label, then
   // a crash). The edit is over, so a pending combobox change is not emitted
@@ -3896,6 +3898,43 @@ void dt_bauhaus_slider_set_log_curve(GtkWidget *widget)
 }
 
 static gboolean _slider_value_change_dragging(gpointer data);
+static void _slider_value_change(dt_bauhaus_widget_t *w);
+
+static void _slider_frame_ready(gpointer instance, dt_bauhaus_widget_t *w)
+{
+  _slider_value_change(w);
+}
+
+static void _slider_begin_interaction(dt_bauhaus_widget_t *w)
+{
+  if(!w->module || w->module->type != DT_ACTION_TYPE_IOP_INSTANCE) return;
+  dt_develop_t *const dev = ((dt_iop_module_t *)w->module)->dev;
+  if(!dev || dev != darktable.develop || !dev->gui_attached
+     || dev->history_postpone_invalidate || dev->full.interaction)
+    return;
+
+  dev->full.interaction = w;
+  DT_CONTROL_SIGNAL_CONNECT(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _slider_frame_ready, w);
+}
+
+static void _slider_end_interaction(dt_bauhaus_widget_t *w, const gboolean commit)
+{
+  dt_develop_t *const dev = darktable.develop;
+  if(!dev || dev->full.interaction != w) return;
+
+  DT_CONTROL_SIGNAL_DISCONNECT(_slider_frame_ready, w);
+  dev->full.interaction = NULL;
+  dt_bauhaus_slider_data_t *const d = &w->slider;
+  if(d->timeout_handle && d->timeout_handle != G_MAXUINT) g_source_remove(d->timeout_handle);
+  d->timeout_handle = 0;
+  if(commit) _slider_value_change(w);
+  if(!dev->gui_leaving)
+  {
+    // the last motion may already have published the final value at reduced resolution
+    dt_dev_invalidate_all(dev);
+    dt_control_queue_redraw_center();
+  }
+}
 
 static void _slider_value_change(dt_bauhaus_widget_t *w)
 {
@@ -3904,6 +3943,13 @@ static void _slider_value_change(dt_bauhaus_widget_t *w)
   dt_bauhaus_slider_data_t *d = &w->slider;
   if(d->is_changed && !d->timeout_handle)
   {
+    // leave the latest position in the widget until the previous frame is ready
+    dt_develop_t *const dev = darktable.develop;
+    if(dev && dev->full.interaction == w)
+    {
+      const dt_dev_pixelpipe_status_t status = dt_pipe_status(dev->full.pipe);
+      if(status == DT_DEV_PIXELPIPE_DIRTY || status == DT_DEV_PIXELPIPE_RUNNING) return;
+    }
     if(w->field)
     {
       const float val = dt_bauhaus_slider_get(GTK_WIDGET(w));
@@ -4200,7 +4246,10 @@ static void _widget_button_release(GtkGestureSingle *gesture,
 
   dt_bauhaus_slider_data_t *d = &w->slider;
   if(gtk_gesture_single_get_current_button(gesture) == GDK_BUTTON_PRIMARY)
+  {
     d->is_dragging = 0;
+    _slider_end_interaction(w, TRUE);
+  }
 }
 
 static void _widget_button_stopped(GtkGestureSingle *gesture,
@@ -4238,6 +4287,7 @@ static void _widget_motion(GtkEventControllerMotion *controller,
   }
   else if(d->is_dragging)
   {
+    _slider_begin_interaction(w);
     if(dt_isnan(bh->mouse_x))
     {
       if(dt_modifier_eq(controller, 0))

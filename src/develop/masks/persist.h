@@ -84,10 +84,6 @@
 // bypassed group contributes nothing whatever else it holds. They stay
 // because a bypass that did not survive a save at all shows against the
 // un-poked baseline, which nothing else here would see.
-//
-// CPU ONLY: group folding happens on the CPU for the GPU path too, so the
-// OpenCL blend consumes a mask the CPU built, and a GPU replay would exercise
-// the same fold twice.
 
 #include <glib.h>
 #include <stdio.h>

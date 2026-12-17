@@ -19,11 +19,11 @@
 #include "bauhaus/bauhaus.h"
 #include "common/interpolation.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/tiling.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <stdlib.h>
@@ -45,11 +45,6 @@ typedef struct dt_iop_rotatepixels_data_t
   uint32_t rx, ry; // rotation center
   float m[4];      // rotation matrix
 } dt_iop_rotatepixels_data_t;
-
-typedef struct dt_iop_rotatepixels_global_data_t
-{
-  int kernel_rotatepixels;
-} dt_iop_rotatepixels_global_data_t;
 
 dt_iop_rotatepixels_gui_data_t dummy;
 
@@ -189,9 +184,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  // TODO
-  memset(out, 0, sizeof(float) * roi_out->width * roi_out->height);
-  dt_print(DT_DEBUG_ALWAYS, "TODO: implement %s() in %s", __FUNCTION__, __FILE__);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop_roi_t *roi_out,
@@ -226,7 +219,7 @@ void modify_roi_out(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, dt_iop
   const float y = sqrtf(2.0f * T * T),
               x = sqrtf(2.0f * ((float)roi_in->width - T) * ((float)roi_in->width - T));
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
   const float IW = (float)interpolation->width * scale;
 
   roi_out->width = y - IW;
@@ -243,7 +236,8 @@ void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const d
 
   const float scale = roi_in->scale / piece->iscale;
 
-  const dt_boundingbox_t aabb = { roi_out->x, roi_out->y, roi_out->x + roi_out->width, roi_out->y + roi_out->height };
+  const dt_boundingbox_t aabb = { roi_out->x, roi_out->y, roi_out->x + roi_out->width - 1,
+                                  roi_out->y + roi_out->height - 1 };
 
   dt_boundingbox_t aabb_in = { FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
 
@@ -260,108 +254,25 @@ void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const d
     adjust_aabb(o, aabb_in);
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-  const float IW = (float)interpolation->width * scale;
-
-  const float orig_w = roi_in->scale * piece->buf_in.width, orig_h = roi_in->scale * piece->buf_in.height;
-
-  // adjust roi_in to minimally needed region
-  roi_in->x = fmaxf(0.0f, aabb_in[0] - IW);
-  roi_in->y = fmaxf(0.0f, aabb_in[1] - IW);
-  roi_in->width = fminf(orig_w - roi_in->x, aabb_in[2] - roi_in->x + IW);
-  roi_in->height = fminf(orig_h - roi_in->y, aabb_in[3] - roi_in->y + IW);
-
-  // sanity check.
-  roi_in->x = CLAMP(roi_in->x, 0, (int)floorf(orig_w));
-  roi_in->y = CLAMP(roi_in->y, 0, (int)floorf(orig_h));
-  roi_in->width = CLAMP(roi_in->width, 1, (int)ceilf(orig_w) - roi_in->x);
-  roi_in->height = CLAMP(roi_in->height, 1, (int)ceilf(orig_h) - roi_in->y);
+  // the filter radius is in input samples at every zoom level
+  const int radius = piece->pipe->warp_filter->width;
+  const dt_iop_roi_t grid = dt_dev_piece_input_grid(piece, roi_in->scale);
+  const int width = grid.width, height = grid.height;
+  roi_in->x = CLAMP(floorf(aabb_in[0]) - radius, 0, MAX(0, width - radius - 1));
+  roi_in->y = CLAMP(floorf(aabb_in[1]) - radius, 0, MAX(0, height - radius - 1));
+  roi_in->width = CLAMP(ceilf(aabb_in[2]) + radius + 1, MIN(width, radius + 1), width) - roi_in->x;
+  roi_in->height = CLAMP(ceilf(aabb_in[3]) + radius + 1, MIN(height, radius + 1), height) - roi_in->y;
 }
 
-// 3rd (final) pass: you get this input region (may be different from what was requested above),
-// do your best to fill the output region!
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid, void *const ovoid,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const int ch = piece->colors;
-  const int ch_width = ch * roi_in->width;
-
-  const float scale = roi_in->scale / piece->iscale;
-
-  assert(ch == 4);
-
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  DT_OMP_FOR()
-  // (slow) point-by-point transformation.
-  // TODO: optimize with scanlines and linear steps between?
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *out = ((float *)ovoid) + (size_t)ch * j * roi_out->width;
-    for(int i = 0; i < roi_out->width; i++, out += ch)
-    {
-      float pi[2], po[2];
-
-      pi[0] = roi_out->x + i;
-      pi[1] = roi_out->y + j;
-
-      backtransform(piece, scale, pi, po);
-
-      po[0] -= roi_in->x;
-      po[1] -= roi_in->y;
-
-      dt_interpolation_compute_pixel4c(interpolation, (float *)ivoid, out, po[0], po[1], roi_in->width,
-                                       roi_in->height, ch_width);
-    }
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_rotatepixels_data_t *d = piece->data;
-  const dt_iop_rotatepixels_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-
-  const float scale = roi_in->scale / piece->iscale;
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-
-  // backtransform() as one matrix and offset
-  const float m[4] = { d->m[0], -d->m[1], -d->m[2], d->m[3] };
-  const float center[2] = { d->rx * scale, d->ry * scale };
-  const int roo[2] = { roi_out->x, roi_out->y };
-  const int roi[2] = { roi_in->x, roi_in->y };
-  const int itype = interpolation->id;
-  const int iwidth = interpolation->width;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_rotatepixels, roi_out->width, roi_out->height,
-                                          CLARG(dev_in), CLARG(dev_out),
-                                          CLARG(roi_out->width), CLARG(roi_out->height),
-                                          CLARG(roi_in->width), CLARG(roi_in->height),
-                                          CLARG(roo), CLARG(roi), CLARG(m), CLARG(center),
-                                          CLARG(itype), CLARG(iwidth));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_rotatepixels_global_data_t *gd = malloc(sizeof(dt_iop_rotatepixels_global_data_t));
-  self->data = gd;
-  gd->kernel_rotatepixels = dt_opencl_create_kernel(program, "rotatepixels");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rotatepixels_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_rotatepixels);
-  free(self->data);
-  self->data = NULL;
+  const float scale = piece->processed_roi_in.scale / piece->iscale;
+  const float inverse[3][3] = { { d->m[0], -d->m[1], d->rx * scale },
+                                { -d->m[2], d->m[3], d->ry * scale },
+                                { 0.f, 0.f, 1.f } };
+  const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+  return dt_interpolation_projective_halide(filter, call, inverse, 0.f, 0.f, 1.f);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -370,6 +281,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   const dt_iop_rotatepixels_params_t *p = (dt_iop_rotatepixels_params_t *)p1;
   dt_iop_rotatepixels_data_t *d = piece->data;
 
+  piece->region = DT_DEV_REGION_WARP;
   d->rx = p->rx;
   d->ry = p->ry;
 

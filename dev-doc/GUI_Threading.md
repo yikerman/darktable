@@ -31,7 +31,7 @@ order decide what the user sees.
 | Always the GTK main thread | Pipeline callbacks — no thread guarantee |
 | --- | --- |
 | `gui_init()`, `gui_cleanup()` | `commit_params()` |
-| `gui_update()`, `gui_changed()` | `process()`, `process_cl()` |
+| `gui_update()`, `gui_changed()` | `process()`, `process_halide()` |
 | widget callbacks (sliders, buttons, combos) | `process_tiling()`, `process_tiling_cl()` |
 | draw / expose callbacks, `gui_post_expose()` | `modify_roi_in()`, `modify_roi_out()`, `tiling_callback()` |
 | mouse and scroll handlers | `init_pipe()`, `cleanup_pipe()` |

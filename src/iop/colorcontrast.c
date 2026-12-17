@@ -18,12 +18,12 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -48,24 +48,6 @@ typedef struct dt_iop_colorcontrast_gui_data_t
   GtkWidget *a_scale; // this is needed by gui_update
   GtkWidget *b_scale;
 } dt_iop_colorcontrast_gui_data_t;
-
-typedef struct dt_iop_colorcontrast_data_t
-{
-  // this is stored in the pixelpipeline after a commit (not the db),
-  // you can do some precomputation and get this data in process().
-  // stored in piece->data
-  float a_steepness;
-  float a_offset;
-  float b_steepness;
-  float b_offset;
-  int unbound;
-} dt_iop_colorcontrast_data_t;
-
-typedef struct dt_iop_colorcontrast_global_data_t
-{
-  int kernel_colorcontrast;
-} dt_iop_colorcontrast_global_data_t;
-
 
 const char *name()
 {
@@ -147,149 +129,21 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-DT_OMP_DECLARE_SIMD(aligned(in,out:64) aligned(slope,offset,low,high))
-static inline void clamped_scaling(float *const restrict out,
-                                   const float *const restrict in,
-                                   const dt_aligned_pixel_t slope,
-                                   const dt_aligned_pixel_t offset,
-                                   const dt_aligned_pixel_t low,
-                                   const dt_aligned_pixel_t high)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_aligned_pixel_t res;
-  for_each_channel(c)
-    res[c] = CLAMPS(in[c] * slope[c] + offset[c], low[c], high[c]);
-  copy_pixel_nontemporal(out, res);
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  // this is called for preview and full pipe separately, each with its own pixelpipe piece.
-
-  // get our data struct:
   const dt_iop_colorcontrast_params_t *const d = piece->data;
-
-  // how many colors in our buffer?
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self,
-                                        piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
-
-  const float *const restrict in = DT_IS_ALIGNED((const float *const)ivoid);
-  float *const restrict out = DT_IS_ALIGNED((float *const)ovoid);
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-
-  const dt_aligned_pixel_t slope = { 1.0f, d->a_steepness, d->b_steepness, 1.0f };
-  const dt_aligned_pixel_t offset = { 0.0f, d->a_offset, d->b_offset, 0.0f };
-  const dt_aligned_pixel_t lowlimit = { -FLT_MAX, -128.0f, -128.0f, -FLT_MAX };
-  const dt_aligned_pixel_t highlimit = { FLT_MAX, 128.0f, 128.0f, FLT_MAX };
-
-  if(d->unbound)
-  {
-    DT_OMP_FOR()
-    for(size_t k = 0; k < (size_t)4 * npixels; k += 4)
-    {
-      dt_aligned_pixel_t res;
-      for_each_channel(c)
-      {
-        res[c] = (in[k + c] * slope[c]) + offset[c];
-      }
-      copy_pixel_nontemporal(out + k, res);
-    }
-  }
-  else
-  {
-
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k ++)
-    {
-      // the inner per-pixel loop needs to be declared in a separate
-      // vectorizable function to convince the compiler that it
-      // doesn't need to check for overlap or misalignment of the
-      // buffers for *every* pixel, which actually makes the code
-      // slower than not vectorizing....
-      clamped_scaling(out + 4*k, in + 4*k, slope, offset, lowlimit, highlimit);
-    }
-  }
+  return call->backend->colorcontrast(call->input, d->a_steepness, d->a_offset,
+                                      d->b_steepness, d->b_offset, d->unbound, call->output);
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorcontrast_data_t *data = piece->data;
-  dt_iop_colorcontrast_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float scale[4] = { 1.0f, data->a_steepness, data->b_steepness, 1.0f };
-  const float offset[4] = { 0.0f, data->a_offset, data->b_offset, 0.0f };
-  const int unbound = data->unbound;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorcontrast, width, height,
-                                     CLARG(dev_in), CLARG(dev_out),
-                                     CLARG(width), CLARG(height),
-                                     CLARG(scale), CLARG(offset), CLARG(unbound));
-}
-#endif
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_colorcontrast_global_data_t *gd = malloc(sizeof(dt_iop_colorcontrast_global_data_t));
-  self->data = gd;
-  gd->kernel_colorcontrast = dt_opencl_create_kernel(program, "colorcontrast");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorcontrast_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorcontrast);
-  free(self->data);
-  self->data = NULL;
-}
-
-
-/** commit is the synch point between core and gui, so it copies params to pipe data. */
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *params,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colorcontrast_params_t *p = (dt_iop_colorcontrast_params_t *)params;
-  dt_iop_colorcontrast_data_t *d = piece->data;
-  d->a_steepness = p->a_steepness;
-  d->a_offset = p->a_offset;
-  d->b_steepness = p->b_steepness;
-  d->b_offset = p->b_offset;
-  d->unbound = p->unbound;
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_colorcontrast_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  dt_iop_colorcontrast_params_t *const d = piece->data;
+  *d = *(const dt_iop_colorcontrast_params_t *)params;
 }
 
 void gui_update(dt_iop_module_t *self)

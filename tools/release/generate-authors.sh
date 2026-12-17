@@ -146,8 +146,7 @@ if [ -f .gitmodules ]; then
         while read x c module; do
             MODULE_NAME=$(basename $module)
 
-            [[ ${MODULE_NAME} == "OpenCL" ]] ||
-                [[ ${MODULE_NAME} == "libxcf" ]] ||
+            [[ ${MODULE_NAME} == "libxcf" ]] ||
                 [[ ${MODULE_NAME} == "whereami" ]] ||
                 [[ ${MODULE_NAME} == "LibRaw" ]] && continue
 

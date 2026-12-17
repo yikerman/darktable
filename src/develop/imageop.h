@@ -25,7 +25,6 @@
 
 #include "common/darktable.h"
 #include "common/introspection.h"
-#include "common/opencl.h"
 #include "common/action.h"
 #include "control/settings.h"
 
@@ -75,11 +74,10 @@ typedef enum dt_iop_flags_t
   IOP_FLAGS_INCLUDE_IN_STYLES = 1 << 0,
   IOP_FLAGS_SUPPORTS_BLENDING = 1 << 1, // Does provide blending modes
   IOP_FLAGS_DEPRECATED = 1 << 2,
-  IOP_FLAGS_ALLOW_TILING = 1 << 4,       // Does allow tile-wise processing (valid for CPU and GPU processing)
+  IOP_FLAGS_ALLOW_TILING = 1 << 4,       // allows host tiling
   IOP_FLAGS_HIDDEN = 1 << 5,             // Hide the iop from userinterface
   IOP_FLAGS_TILING_FULL_ROI = 1 << 6,    // Tiling code has to expect arbitrary roi's for this module (incl. flipping, mirroring etc.)
   IOP_FLAGS_ONE_INSTANCE = 1 << 7,       // The module doesn't support multiple instances
-  IOP_FLAGS_PREVIEW_NON_OPENCL = 1 << 8, // Preview pixelpipe of this module must not run on GPU but always on CPU
   IOP_FLAGS_NO_HISTORY_STACK = 1 << 9,   // This iop will never show up in the history stack
   IOP_FLAGS_NO_MASKS = 1 << 10,          // The module doesn't support masks (used with SUPPORT_BLENDING)
   IOP_FLAGS_FENCE = 1 << 11,             // No module can be moved pass this one
@@ -121,6 +119,8 @@ enum
   DT_ACTION_ELEMENT_FOCUS = 4,
   DT_ACTION_ELEMENT_INSTANCE = 5,
 };
+
+struct dt_halide_call_t;
 
 /** part of the module which only contains the cached dlopen stuff. */
 typedef struct dt_iop_module_so_t
@@ -298,6 +298,11 @@ int dt_iop_legacy_params(dt_iop_module_t *module,
 void dt_iop_init_pipe(dt_iop_module_t *module,
                       struct dt_dev_pixelpipe_t *pipe,
                       struct dt_dev_pixelpipe_iop_t *piece);
+void dt_iop_process_halide_cpu(dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
+                               const void *input, void *output,
+                               const dt_iop_roi_t *in, const dt_iop_roi_t *out);
+void dt_iop_process_halide_mask(struct dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,
+                                const dt_iop_roi_t *in, const dt_iop_roi_t *out);
 /** checks if iop do have an ui */
 gboolean dt_iop_so_is_hidden(const dt_iop_module_so_t *module);
 gboolean dt_iop_is_hidden(const dt_iop_module_t *module);
@@ -476,11 +481,11 @@ gboolean dt_iop_is_raster_mask_stored(const struct dt_dev_pixelpipe_iop_t *piece
                                           const dt_mask_id_t id);
 
 /** transfer ownership of the blend mask to the current render */
-void dt_iop_piece_set_raster(struct dt_dev_pixelpipe_iop_t *piece,
+void dt_iop_piece_set_raster(const struct dt_dev_pixelpipe_iop_t *piece,
                              float *mask,
                              const dt_iop_roi_t *const roi_in,
                              const dt_iop_roi_t *const roi_out);
-void dt_iop_piece_clear_raster(struct dt_dev_pixelpipe_iop_t *piece, float *mask);
+void dt_iop_piece_clear_raster(const struct dt_dev_pixelpipe_iop_t *piece, float *mask);
 
 /** returns the previous visible module on the module list */
 dt_iop_module_t *dt_iop_gui_get_previous_visible_module(const dt_iop_module_t *module);

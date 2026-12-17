@@ -26,6 +26,7 @@
 #include "common/debug.h"
 #include "common/history.h"
 #include "common/image_cache.h"
+#include "common/interpolation.h"
 #include "develop/blend.h"
 #include "develop/pixelpipe.h"
 
@@ -465,6 +466,8 @@ static void _legacy_acquire(void **state)
   int *const flag = transfer->get_p(transfer->params, "flag");
   *flag = 0; // a saved acquire request from the retired UI
   dt_iop_commit_params(transfer, transfer->params, transfer->blend_params, &pipe_data, piece);
+  piece->dsc_in = piece->plan.format =
+    (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_LAB };
   const dt_iop_roi_t roi = { .width = 2, .height = 2, .scale = 1.f };
   const float in[16] DT_ALIGNED_ARRAY = { 19.f, 2.f, 3.f, 1.f };
   float out[16] DT_ALIGNED_ARRAY;
@@ -504,23 +507,45 @@ static void _scaled_tile(void **state)
 {
   dt_iop_module_t *const scale = dt_iop_get_module_by_op_priority(dev.iop, "finalscale", 0);
   pipe_data.type = DT_DEV_PIXELPIPE_EXPORT;
+  pipe_data.image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   dt_dev_pixelpipe_create_nodes(&pipe_data, &dev);
   dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, scale);
   piece->buf_in = (dt_iop_roi_t){ .width = 48, .height = 128, .scale = 1.f };
   float input[48 * 128 * 4] DT_ALIGNED_ARRAY;
   float whole[16 * 48 * 4] DT_ALIGNED_ARRAY;
   float tile[16 * 24 * 4] DT_ALIGNED_ARRAY;
+  float mask[48 * 128] DT_ALIGNED_ARRAY, sampled[16 * 48] DT_ALIGNED_ARRAY;
   for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = (k * 37 % 503) / 503.f;
+  for(size_t k = 0; k < G_N_ELEMENTS(mask); k++) mask[k] = input[4*k];
 
-  const float scales[] = { .43f, 1.f, 1.3f };
-  for(size_t i = 0; i < G_N_ELEMENTS(scales); i++)
+  for(GList *n = pipe_data.nodes; n; n = n->next)
+    ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = n->data == piece;
+  const char *const pref = "plugins/lighttable/export/pixel_interpolator";
+  g_autofree char *original = dt_conf_get_string(pref);
+  const char *const modes[] = { "bilinear", "bicubic", "lanczos2", "lanczos3" };
+  const float scales[] = { 1.f, .43f, 1.3f, .43f };
+  dt_hash_t previous = DT_INVALID_HASH;
+  for(size_t i = 0; i < G_N_ELEMENTS(modes); i++)
   {
+    dt_conf_set_string(pref, modes[i]);
+    pipe_data.scale_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+    dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+    assert_int_not_equal(piece->plan.operation, previous);
+    previous = piece->plan.operation;
     const dt_iop_roi_t out = { 7, 5, 16, 48, scales[i] };
     dt_iop_roi_t in;
     piece->processed_roi_out = out;
     scale->modify_roi_in(scale, piece, &out, &in);
     piece->processed_roi_in = in;
     scale->process(scale, piece, input, whole, &in, &out);
+    assert_false(piece->process_failed);
+
+    // both the mask and a later tile must keep the original filter and origin
+    dt_conf_set_string(pref, modes[(i + 1) % G_N_ELEMENTS(modes)]);
+    scale->distort_mask(scale, piece, mask, sampled, &in, &out);
+    assert_false(piece->process_failed);
+    for(size_t k = 0; k < G_N_ELEMENTS(sampled); k++)
+      assert_float_equal(sampled[k], CLIP(whole[4*k]), 1e-5f);
 
     // the bottom half has all its filter support even without the first 13 input rows
     const dt_iop_roi_t rows = { in.x, in.y + 13, in.width, in.height - 13, in.scale };
@@ -528,8 +553,10 @@ static void _scaled_tile(void **state)
     pipe_data.tiling = TRUE;
     scale->process(scale, piece, input + 13 * in.width * 4, tile, &rows, &bottom);
     pipe_data.tiling = FALSE;
+    assert_false(piece->process_failed);
     assert_memory_equal(tile, whole + 24 * out.width * 4, sizeof(tile));
   }
+  dt_conf_set_string(pref, original);
 }
 
 static void _branch_from_defaults(void **state)

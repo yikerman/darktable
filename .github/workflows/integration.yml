@@ -181,6 +181,7 @@ jobs:
         run: |
           cd src
           git submodule update --init --depth 1
+      - uses: ./src/.github/actions/halide
       - name: Build and Install
         run: |
           cmake -E make_directory "${BUILD_DIR}"

@@ -123,6 +123,7 @@ struct dt_develop_t;
 typedef struct dt_dev_viewport_t
 {
   GtkWidget *widget; // TODO (#18559): remove gtk stuff from here
+  gconstpointer interaction; // gesture owner on GTK. Workers see only the sampling request
   int32_t orig_width, orig_height;
 
   // dimensions of window
@@ -435,8 +436,7 @@ void dt_dev_cleanup(dt_develop_t *dev);
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,
                               struct dt_dev_pixelpipe_t *pipe,
-                              const dt_signal_t signal,
-                              const int devid);
+                              const dt_signal_t signal);
 
 /** Stop and lock all three screen pixelpipes before changing module lifetime
  * or topology. Locks are acquired preview -> preview2 -> full and must be
@@ -720,7 +720,6 @@ void dt_dev_undo_end_record(dt_develop_t *dev);
  * encoding says what its values are: output's profile, the sRGB colorout
  * replaced it with, or the working RGB.
  * proof is the soft proof to show, or NULL.
- * if called with a valid CL devid that device is used without locking/unlocking as the caller is doing that
  */
 struct dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
                                 const size_t width,
@@ -729,7 +728,6 @@ struct dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
                                 const int history_end,
                                 const int32_t snapshot_id,
                                 GList *module_filter_out,
-                                const int devid,
                                 const gboolean finalscale,
                                 const dt_display_output_t *output,
                                 const dt_proof_settings_t *proof);

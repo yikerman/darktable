@@ -19,14 +19,13 @@
 #pragma once
 
 #include "common/iop_profile.h"
-#include "common/opencl.h"
+#include "develop/blend_mode.h"
 #include "develop/pixelpipe.h"
 #include "develop/masks.h"
 #include "dtgtk/button.h"
 #include "dtgtk/gradientslider.h"
 #include "gui/color_picker_proxy.h"
 #include "common/imagebuf.h"
-#include "common/gaussian.h"
 
 #define DEVELOP_BLEND_VERSION (15)
 
@@ -46,55 +45,6 @@ typedef enum dt_develop_blend_colorspace_t
   DEVELOP_BLEND_CS_RGB_DISPLAY = 3,
   DEVELOP_BLEND_CS_RGB_SCENE = 4,
 } dt_develop_blend_colorspace_t;
-
-typedef enum dt_develop_blend_mode_t
-{
-  DEVELOP_BLEND_DISABLED_OBSOLETE = 0x00, /* same as the new normal */
-  DEVELOP_BLEND_NORMAL_OBSOLETE = 0x01, /* obsolete as it did clamping */
-  DEVELOP_BLEND_LIGHTEN = 0x02,
-  DEVELOP_BLEND_DARKEN = 0x03,
-  DEVELOP_BLEND_MULTIPLY = 0x04,
-  DEVELOP_BLEND_AVERAGE = 0x05,
-  DEVELOP_BLEND_ADD = 0x06,
-  DEVELOP_BLEND_SUBTRACT = 0x07,
-  DEVELOP_BLEND_DIFFERENCE = 0x08, /* deprecated */
-  DEVELOP_BLEND_SCREEN = 0x09,
-  DEVELOP_BLEND_OVERLAY = 0x0A,
-  DEVELOP_BLEND_SOFTLIGHT = 0x0B,
-  DEVELOP_BLEND_HARDLIGHT = 0x0C,
-  DEVELOP_BLEND_VIVIDLIGHT = 0x0D,
-  DEVELOP_BLEND_LINEARLIGHT = 0x0E,
-  DEVELOP_BLEND_PINLIGHT = 0x0F,
-  DEVELOP_BLEND_LIGHTNESS = 0x10,
-  DEVELOP_BLEND_CHROMATICITY = 0x11,
-  DEVELOP_BLEND_HUE = 0x12,
-  DEVELOP_BLEND_COLOR = 0x13,
-  DEVELOP_BLEND_INVERSE_OBSOLETE = 0x14, /* obsolete */
-  DEVELOP_BLEND_UNBOUNDED_OBSOLETE = 0x15, /* obsolete as new normal takes over */
-  DEVELOP_BLEND_COLORADJUST = 0x16,
-  DEVELOP_BLEND_DIFFERENCE2 = 0x17,
-  DEVELOP_BLEND_NORMAL2 = 0x18,
-  DEVELOP_BLEND_BOUNDED = 0x19,
-  DEVELOP_BLEND_LAB_LIGHTNESS = 0x1A,
-  DEVELOP_BLEND_LAB_COLOR = 0x1B,
-  DEVELOP_BLEND_HSV_VALUE = 0x1C,
-  DEVELOP_BLEND_HSV_COLOR = 0x1D,
-  DEVELOP_BLEND_LAB_L = 0x1E,
-  DEVELOP_BLEND_LAB_A = 0x1F,
-  DEVELOP_BLEND_LAB_B = 0x20,
-  DEVELOP_BLEND_RGB_R = 0x21,
-  DEVELOP_BLEND_RGB_G = 0x22,
-  DEVELOP_BLEND_RGB_B = 0x23,
-  DEVELOP_BLEND_MULTIPLY_REVERSE_OBSOLETE = 0x24, /* obsoleted by MULTIPLY + REVERSE */
-  DEVELOP_BLEND_SUBTRACT_INVERSE = 0x25,
-  DEVELOP_BLEND_DIVIDE = 0x26,
-  DEVELOP_BLEND_DIVIDE_INVERSE = 0x27,
-  DEVELOP_BLEND_GEOMETRIC_MEAN = 0x28,
-  DEVELOP_BLEND_HARMONIC_MEAN = 0x29,
-
-  DEVELOP_BLEND_REVERSE = 0x80000000,
-  DEVELOP_BLEND_MODE_MASK = 0xFF,
-} dt_develop_blend_mode_t;
 
 typedef enum dt_develop_mask_mode_t
 {
@@ -127,61 +77,6 @@ typedef enum dt_develop_mask_feathering_guide_t
   DEVELOP_MASK_GUIDE_IN_AFTER_BLUR = 0x05,
   DEVELOP_MASK_GUIDE_OUT_AFTER_BLUR = 0x06,
 } dt_develop_mask_feathering_guide_t;
-
-typedef enum dt_develop_blendif_channels_t
-{
-  DEVELOP_BLENDIF_L_in = 0,
-  DEVELOP_BLENDIF_A_in = 1,
-  DEVELOP_BLENDIF_B_in = 2,
-
-  DEVELOP_BLENDIF_L_out = 4,
-  DEVELOP_BLENDIF_A_out = 5,
-  DEVELOP_BLENDIF_B_out = 6,
-
-  DEVELOP_BLENDIF_GRAY_in = 0,
-  DEVELOP_BLENDIF_RED_in = 1,
-  DEVELOP_BLENDIF_GREEN_in = 2,
-  DEVELOP_BLENDIF_BLUE_in = 3,
-
-  DEVELOP_BLENDIF_GRAY_out = 4,
-  DEVELOP_BLENDIF_RED_out = 5,
-  DEVELOP_BLENDIF_GREEN_out = 6,
-  DEVELOP_BLENDIF_BLUE_out = 7,
-
-  DEVELOP_BLENDIF_C_in = 8,
-  DEVELOP_BLENDIF_h_in = 9,
-
-  DEVELOP_BLENDIF_C_out = 12,
-  DEVELOP_BLENDIF_h_out = 13,
-
-  DEVELOP_BLENDIF_H_in = 8,
-  DEVELOP_BLENDIF_S_in = 9,
-  DEVELOP_BLENDIF_l_in = 10,
-
-  DEVELOP_BLENDIF_H_out = 12,
-  DEVELOP_BLENDIF_S_out = 13,
-  DEVELOP_BLENDIF_l_out = 14,
-
-  DEVELOP_BLENDIF_Jz_in = 8,
-  DEVELOP_BLENDIF_Cz_in = 9,
-  DEVELOP_BLENDIF_hz_in = 10,
-
-  DEVELOP_BLENDIF_Jz_out = 12,
-  DEVELOP_BLENDIF_Cz_out = 13,
-  DEVELOP_BLENDIF_hz_out = 14,
-
-  DEVELOP_BLENDIF_MAX = 14,
-  DEVELOP_BLENDIF_unused = 15,
-
-  DEVELOP_BLENDIF_active = 31,
-
-  DEVELOP_BLENDIF_SIZE = 16,
-
-  DEVELOP_BLENDIF_Lab_MASK = 0x3377,
-  DEVELOP_BLENDIF_RGB_MASK = 0x77FF,
-  DEVELOP_BLENDIF_OUTPUT_MASK = 0xF0F0
-} dt_develop_blendif_channels_t;
-
 
 /** blend parameters current version */
 typedef struct dt_develop_blend_params_t
@@ -285,26 +180,6 @@ typedef struct dt_masks_point_raster_t
   int instance;                                // multi_priority of that module instance
   dt_mask_id_t id;                             // which mask of the source module
 } dt_masks_point_raster_t;
-
-
-typedef struct dt_blendop_cl_global_t
-{
-  int kernel_blendop_mask_Lab;
-  int kernel_blendop_mask_RAW;
-  int kernel_blendop_mask_rgb_hsl;
-  int kernel_blendop_mask_rgb_jzczhz;
-  int kernel_blendop_Lab;
-  int kernel_blendop_RAW;
-  int kernel_blendop_RAW4;
-  int kernel_blendop_rgb_hsl;
-  int kernel_blendop_rgb_jzczhz;
-  int kernel_blendop_mask_tone_curve;
-  int kernel_blendop_display_channel;
-  int kernel_calc_Y0_mask;
-  int kernel_calc_scharr_mask;
-  int kernel_calc_blend;
-} dt_blendop_cl_global_t;
-
 
 typedef struct dt_iop_gui_blendif_colorstop_t
 {
@@ -754,11 +629,8 @@ gboolean dt_masks_refine_bypass_lookup(const dt_dev_refine_bypass_t *const bypas
 /** hash of a snapshot, for mask cache invalidation */
 dt_hash_t dt_masks_refine_bypass_hash(const dt_dev_refine_bypass_t *const bypass);
 
-
-/** global init of blendops */
-dt_blendop_cl_global_t *dt_develop_blend_init_cl_global(void);
-/** global cleanup of blendops */
-void dt_develop_blend_free_cl_global(dt_blendop_cl_global_t *b);
+int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *images,
+                            dt_halide_buffer_t *result, const dt_iop_roi_t *in, const dt_iop_roi_t *out);
 
 /** apply blend, setting piece->process_failed if the mask or blend cannot be computed */
 void dt_develop_blend_process(dt_iop_module_t *self,
@@ -883,8 +755,6 @@ gboolean dt_develop_blend_migrate_classic_mask(dt_iop_module_t *module,
 
 /** color blending utility functions */
 
-#define DEVELOP_BLENDIF_PARAMETER_ITEMS 6
-
 /** initializes the parameter array (of size
  * DEVELOP_BLENDIF_PARAMETER_ITEMS * DEVELOP_BLENDIF_SIZE) */
 void dt_develop_blendif_process_parameters(float *const parameters,
@@ -908,89 +778,12 @@ gboolean dt_develop_blendif_init_masking_profile(dt_dev_pixelpipe_iop_t *piece,
                                                  dt_iop_order_iccprofile_info_t *blending_profile,
                                                  const dt_develop_blend_colorspace_t cst);
 
-/** refine one element's mask (details, feathering, blur, contrast and
- * brightness) in the group renderer, before it is combined. Does nothing when
- * the refinement is off. The feathering guide comes from the piece's
- * blend_refine_* context */
-void dt_develop_blend_refine_form_mask(struct dt_iop_module_t *self,
-                                       dt_dev_pixelpipe_iop_t *piece,
-                                       float *const mask,
-                                       const dt_iop_roi_t *const roi,
-                                       const dt_masks_refinement_t *const r);
-
-/** color blending mask generation functions.
-
-    `d` is the blend configuration to evaluate. It is not always the piece's
-    own: a parametric form (masks/parametric.c) evaluates its own blendif
-    settings. The piece still provides the channel count and the mask display
-    state. The module's own mask passes piece->blendop_data */
-
-void dt_develop_blendif_raw_make_mask(dt_dev_pixelpipe_iop_t *piece,
-                                      const dt_develop_blend_params_t *const d,
-                                      const float *const a,
-                                      const float *const b,
-                                      const dt_iop_roi_t *const roi_in,
-                                      const dt_iop_roi_t *const roi_out,
-                                      float *const mask);
-
-void dt_develop_blendif_lab_make_mask(dt_dev_pixelpipe_iop_t *piece,
-                                      const dt_develop_blend_params_t *const d,
-                                      const float *const a,
-                                      const float *const b,
-                                      const dt_iop_roi_t *const roi_in,
-                                      const dt_iop_roi_t *const roi_out,
-                                      float *const mask);
-
-void dt_develop_blendif_rgb_hsl_make_mask(dt_dev_pixelpipe_iop_t *piece,
-                                          const dt_develop_blend_params_t *const d,
-                                          const float *const a,
-                                          const float *const b,
-                                          const dt_iop_roi_t *const roi_in,
-                                          const dt_iop_roi_t *const roi_out,
-                                          float *const mask);
-
-void dt_develop_blendif_rgb_jzczhz_make_mask(dt_dev_pixelpipe_iop_t *piece,
-                                             const dt_develop_blend_params_t *const d,
-                                             const float *const a,
-                                             const float *const b,
-                                             const dt_iop_roi_t *const roi_in,
-                                             const dt_iop_roi_t *const roi_out,
-                                             float *const mask);
-
-/** color blending operators */
-
-void dt_develop_blendif_raw_blend(dt_dev_pixelpipe_iop_t *piece,
-                                  const float *const a,
-                                  float *const b,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const dt_iop_roi_t *const roi_out,
-                                  const float *const mask,
-                                  const dt_dev_pixelpipe_display_mask_t request_mask_display);
-
-void dt_develop_blendif_lab_blend(dt_dev_pixelpipe_iop_t *piece,
-                                  const float *const a,
-                                  float *const b,
-                                  const dt_iop_roi_t *const roi_in,
-                                  const dt_iop_roi_t *const roi_out,
-                                  const float *const mask,
-                                  const dt_dev_pixelpipe_display_mask_t request_mask_display);
-
-void dt_develop_blendif_rgb_hsl_blend(dt_dev_pixelpipe_iop_t *piece,
-                                      const float *const a,
-                                      float *const b,
-                                      const dt_iop_roi_t *const roi_in,
-                                      const dt_iop_roi_t *const roi_out,
-                                      const float *const mask,
-                                      const dt_dev_pixelpipe_display_mask_t request_mask_display);
-
-void dt_develop_blendif_rgb_jzczhz_blend(dt_dev_pixelpipe_iop_t *piece,
-                                         const float *const a,
-                                         float *const b,
-                                         const dt_iop_roi_t *const roi_in,
-                                         const dt_iop_roi_t *const roi_out,
-                                         const float *const mask,
-                                         const dt_dev_pixelpipe_display_mask_t request_mask_display);
-
+int dt_develop_blend_refine_form_mask(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **plane,
+                                       const dt_iop_roi_t *roi, const dt_masks_refinement_t *r);
+int dt_develop_blendif_make_mask(dt_dev_pixelpipe_iop_t *piece, const dt_develop_blend_params_t *d,
+                                 const dt_iop_roi_t *roi, dt_halide_buffer_t *mask);
+int dt_masks_parametric_plane(dt_dev_pixelpipe_iop_t *piece, const dt_masks_form_t *form,
+                              const dt_iop_roi_t *roi, dt_halide_buffer_t *mask);
 
 /** May the blend render mask_id's group as this module's blend mask?
 
@@ -1143,42 +936,6 @@ gboolean dt_iop_gui_blend_unusable(dt_iop_module_t *module);
 gboolean blend_color_picker_apply(dt_iop_module_t *module,
                                   GtkWidget *picker,
                                   dt_dev_pixelpipe_t *pipe);
-
-#ifdef HAVE_OPENCL
-/** apply blend for opencl modules*/
-gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
-                                     cl_mem dev_in,
-                                     cl_mem dev_out,
-                                     const dt_iop_roi_t *roi_in,
-                                     const dt_iop_roi_t *roi_out);
-
-/** the OpenCL blend's device images and masking profile, lent to the group
- * renderer as piece->blend_refine_cl */
-typedef struct dt_develop_blend_cl_context_t
-{
-  int devid;
-  cl_mem dev_in;
-  cl_mem dev_out;
-  cl_mem dev_profile_info;
-  cl_mem dev_profile_lut;
-  int use_profile;
-  int offs[2];
-  // the parametric elements' buffers, allocated by the first of them and
-  // released by the blend
-  cl_mem dev_ones;
-  cl_mem dev_mask;
-} dt_develop_blend_cl_context_t;
-
-/** evaluate blendif settings `d` on the device into `mask`, sized by
- * piece->blend_refine_roi_out, as the make_mask functions do on the host for a
- * mask of ones. Sets piece->process_failed on an OpenCL error */
-void dt_develop_blendif_make_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_develop_blend_params_t *const d,
-                                     float *const mask);
-#endif
-
-#define _BLEND_FUNC_PROTO(align, uni) DT_OMP_DECLARE_SIMD(aligned align uniform uni) static void
 
 G_END_DECLS
 

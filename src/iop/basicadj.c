@@ -29,11 +29,9 @@
 #include "develop/preview_data.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
-#include "develop/tiling.h"
+#include "halide/trc.h"
 
 DT_MODULE_INTROSPECTION(2, dt_iop_basicadj_params_t)
-
-#define exposure2white(x) exp2f(-(x))
 
 typedef struct dt_iop_basicadj_params_t
 {
@@ -76,15 +74,10 @@ typedef struct dt_iop_basicadj_gui_data_t
 
 typedef struct dt_iop_basicadj_data_t
 {
-  dt_iop_basicadj_params_t params;
-  float lut_gamma[0x10000];
-  float lut_contrast[0x10000];
+  float black, scale, compression, range;
+  float gamma, contrast, grey, saturation, vibrance;
+  dt_iop_rgb_norms_t norm;
 } dt_iop_basicadj_data_t;
-
-typedef struct dt_iop_basicadj_global_data_t
-{
-  int kernel_basicadj;
-} dt_iop_basicadj_global_data_t;
 
 int legacy_params(dt_iop_module_t *self,
                   const void *const old_params,
@@ -391,23 +384,6 @@ void gui_post_expose(dt_iop_module_t *self,
   cairo_stroke(cr);
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 24; // basicadj.cl, from programs.conf
-  dt_iop_basicadj_global_data_t *gd = malloc(sizeof(dt_iop_basicadj_global_data_t));
-  self->data = gd;
-
-  gd->kernel_basicadj = dt_opencl_create_kernel(program, "basicadj");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_basicadj_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_basicadj);
-  free(self->data);
-  self->data = NULL;
-}
-
 void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
                         dt_dev_pixelpipe_t *pipe)
 {
@@ -431,72 +407,25 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-static inline float get_gamma(const float x, const float gamma)
-{
-  return powf(x, gamma);
-}
-
-static inline float get_lut_gamma(const float x, const float gamma, const float *const lut)
-{
-  return (x > 1.f) ? get_gamma(x, gamma) : lut[CLAMP((int)(x * 0x10000ul), 0, 0xffff)];
-}
-
-static inline float get_contrast(const float x, const float contrast, const float middle_grey,
-                                 const float inv_middle_grey)
-{
-  return powf(x * inv_middle_grey, contrast) * middle_grey;
-}
-
-static inline float get_lut_contrast(const float x, const float contrast, const float middle_grey,
-                                     const float inv_middle_grey, const float *const lut)
-{
-  return (x > 1.f) ? get_contrast(x, contrast, middle_grey, inv_middle_grey)
-                   : lut[CLAMP((int)(x * 0x10000ul), 0, 0xffff)];
-}
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  tiling->factor = 2.0f;
-  tiling->factor_cl = 3.0f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
-}
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *params,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_basicadj_data_t *d = piece->data;
-  dt_iop_basicadj_params_t *p = (dt_iop_basicadj_params_t *)params;
-
-  memcpy(&d->params, params, sizeof(dt_iop_basicadj_params_t));
-
+  const dt_iop_basicadj_params_t *const p = (const dt_iop_basicadj_params_t *)params;
+  dt_iop_basicadj_data_t *const d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  d->black = p->black_point;
+  d->scale = 1.f / (exp2f(-p->exposure) - p->black_point);
+  d->compression = p->hlcompr / 100.f;
+  d->range = 1.f - (p->hlcomprthresh / 800.f + .1f);
   const float brightness = p->brightness * 2.f;
-  const float gamma = (brightness >= 0.0f) ? 1.0f / (1.0f + brightness) : (1.0f - brightness);
-  const float contrast = p->contrast + 1.0f;
-  const float middle_grey = (p->middle_grey > 0.f) ? (p->middle_grey / 100.f) : 0.1842f;
-  const float inv_middle_grey = 1.f / middle_grey;
-
-  const int process_gamma = (p->brightness != 0.f);
-  const int plain_contrast = (!p->preserve_colors && p->contrast != 0.f);
-
-  // Building the lut for values in the [0,1] range
-  if(process_gamma || plain_contrast)
-  {
-    for(unsigned int i = 0; i < 0x10000; i++)
-    {
-      const float percentage = (float)i / (float)0x10000ul;
-      if(process_gamma) d->lut_gamma[i] = get_gamma(percentage, gamma);
-      if(plain_contrast) d->lut_contrast[i] = get_contrast(percentage, contrast, middle_grey, inv_middle_grey);
-    }
-  }
+  d->gamma = brightness >= 0.f ? 1.f / (1.f + brightness) : 1.f - brightness;
+  d->contrast = p->contrast + 1.f;
+  d->grey = p->middle_grey > 0.f ? p->middle_grey / 100.f : .1842f;
+  d->saturation = p->saturation + 1.f;
+  d->vibrance = p->vibrance / 1.4f;
+  d->norm = p->contrast != 0.f ? p->preserve_colors : DT_RGB_NORM_NONE;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -695,36 +624,6 @@ static void _get_sum_and_average(const uint32_t *const histogram, const int hist
 
   *_sum = sum;
   *_avg = avg;
-}
-
-static inline float hlcurve(const float level, const float hlcomp, const float hlrange)
-{
-  if(hlcomp > 0.0f)
-  {
-    float val = level + (hlrange - 1.f);
-
-    // to avoid division by zero
-    if(val == 0.0f)
-    {
-      val = 0.000001f;
-    }
-
-    float Y = val / hlrange;
-    Y *= hlcomp;
-
-    // to avoid log(<=0)
-    if(Y <= -1.0f)
-    {
-      Y = -.999999f;
-    }
-
-    float R = hlrange / (val * hlcomp);
-    return log1pf(Y) * R;
-  }
-  else
-  {
-    return 1.f;
-  }
 }
 
 static void _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
@@ -1019,202 +918,26 @@ cleanup:
   p->hlcomprthresh = hlcomprthresh;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  dt_iop_basicadj_data_t *const d = piece->data;
-  const dt_iop_basicadj_params_t *const p = &d->params;
-  const dt_iop_basicadj_global_data_t *const gd = self->global_data;
-
-  cl_int err = CL_SUCCESS;
-
-  cl_mem dev_gamma = NULL;
-  cl_mem dev_contrast = NULL;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
-  cl_float *profile_lut_cl = NULL;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const int use_work_profile = (work_profile == NULL) ? 0 : 1;
-
-  const int plain_contrast = (!p->preserve_colors && p->contrast != 0.f);
-  const int preserve_colors = (p->contrast != 0.f) ? p->preserve_colors : 0;
-  const int process_gamma = (p->brightness != 0.f);
-  const int process_saturation_vibrance = (p->saturation != 0.f)||(p->vibrance != 0.f);
-  const int process_hlcompr = (p->hlcompr > 0.f);
-
-  const float black_point = p->black_point;
-  const float hlcompr = p->hlcompr;
-  const float hlcomprthresh = p->hlcomprthresh;
-  const float saturation = p->saturation + 1.0f;
-  const float vibrance = p->vibrance / 1.4f;
-  const float contrast = p->contrast + 1.0f;
-  const float white = exposure2white(p->exposure);
-  const float scale = 1.0f / (white - p->black_point);
-  const float middle_grey = (p->middle_grey > 0.f) ? (p->middle_grey / 100.f) : 0.1842f;
-  const float inv_middle_grey = 1.f / middle_grey;
-  const float brightness = p->brightness * 2.f;
-  const float gamma = (brightness >= 0.0f) ? 1.0f / (1.0f + brightness) : (1.0f - brightness);
-
-  const float hlcomp = hlcompr / 100.0f;
-  const float shoulder = ((hlcomprthresh / 100.f) / 8.0f) + 0.1f;
-  const float hlrange = 1.0f - shoulder;
-
-  err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid, &profile_info_cl, &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS) goto cleanup;
-
-  dev_gamma = dt_opencl_copy_host_to_image(devid, d->lut_gamma, 256, 256, sizeof(float));
-  if(dev_gamma == NULL)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[basicadj process_cl] error allocating memory 3");
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  dev_contrast = dt_opencl_copy_host_to_image(devid, d->lut_contrast, 256, 256, sizeof(float));
-  if(dev_contrast == NULL)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[basicadj process_cl] error allocating memory 4");
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_basicadj, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_gamma), CLARG(dev_contrast),
-    CLARG(black_point), CLARG(scale), CLARG(process_gamma), CLARG(gamma), CLARG(plain_contrast), CLARG(preserve_colors),
-    CLARG(contrast), CLARG(process_saturation_vibrance), CLARG(saturation), CLARG(vibrance), CLARG(process_hlcompr),
-    CLARG(hlcomp), CLARG(hlrange), CLARG(middle_grey), CLARG(inv_middle_grey), CLARG(dev_profile_info),
-    CLARG(dev_profile_lut), CLARG(use_work_profile));
-
-cleanup:
-  dt_opencl_release_mem_object(dev_gamma);
-  dt_opencl_release_mem_object(dev_contrast);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-
-  return err;
-}
-#endif
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-
-  const int ch = piece->colors;
   const dt_iop_basicadj_data_t *const d = piece->data;
-  const dt_iop_basicadj_params_t *const p = &d->params;
-
-  const float black_point = p->black_point;
-  const float hlcompr = p->hlcompr;
-  const float hlcomprthresh = p->hlcomprthresh;
-  const float saturation = p->saturation + 1.0f;
-  const float vibrance = p->vibrance / 1.4f;
-  const float contrast = p->contrast + 1.0f;
-  const float white = exposure2white(p->exposure);
-  const float scale = 1.0f / (white - p->black_point);
-  const float middle_grey = (p->middle_grey > 0.f) ? (p->middle_grey / 100.f) : 0.1842f;
-  const float inv_middle_grey = 1.f / middle_grey;
-  const float brightness = p->brightness * 2.f;
-  const float gamma = (brightness >= 0.0f) ? 1.0f / (1.0f + brightness) : (1.0f - brightness);
-
-  const float hlcomp = hlcompr / 100.0f;
-  const float shoulder = ((hlcomprthresh / 100.f) / 8.0f) + 0.1f;
-  const float hlrange = 1.0f - shoulder;
-
-  const int plain_contrast = (!p->preserve_colors && p->contrast != 0.f);
-  const int preserve_colors = (p->contrast != 0.f) ? p->preserve_colors : 0;
-  const int process_gamma = (p->brightness != 0.f);
-  const int process_saturation_vibrance = (p->saturation != 0.f)||(p->vibrance != 0.f);
-  const int process_hlcompr = (p->hlcompr > 0.f);
-
-  const float *const in = (const float *const)ivoid;
-  float *const out = (float *const)ovoid;
-  const size_t stride = (size_t)roi_out->height * roi_out->width * ch;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < stride; k += ch)
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.work_profile;
+  const float *const weights = dt_halide_luma_weights(profile);
+  if((d->compression > 0.f || d->norm == DT_RGB_NORM_LUMINANCE) && profile && profile->nonlinearlut)
   {
-    for(size_t c = 0; c < 3; c++)
-    {
-      // exposure
-      out[k + c] = (in[k + c] - black_point) * scale;
-    }
-
-    // highlight compression
-    if(process_hlcompr)
-    {
-      const float lum = (work_profile) ? dt_ioppr_get_rgb_matrix_luminance(out + k,
-                                                                           work_profile->matrix_in,
-                                                                           work_profile->lut_in,
-                                                                           work_profile->unbounded_coeffs_in,
-                                                                           work_profile->lutsize,
-                                                                           work_profile->nonlinearlut)
-                                       : dt_camera_rgb_luminance(out + k);
-      if(lum > 0.f)
-      {
-        const float ratio = hlcurve(lum, hlcomp, hlrange);
-
-        for(size_t c = 0; c < 3; c++)
-        {
-          out[k + c] = (ratio * out[k + c]);
-        }
-      }
-    }
-
-    for(size_t c = 0; c < 3; c++)
-    {
-      // gamma
-      if(process_gamma && out[k + c] > 0.f) out[k + c] = get_lut_gamma(out[k + c], gamma, d->lut_gamma);
-
-      // contrast
-      if(plain_contrast && out[k + c] > 0.f)
-        out[k + c] = get_lut_contrast(out[k + c], contrast, middle_grey, inv_middle_grey, d->lut_contrast);
-    }
-
-    // contrast (with preserve colors)
-    if(preserve_colors != DT_RGB_NORM_NONE)
-    {
-      float ratio = 1.f;
-      const float lum = dt_rgb_norm(out + k, preserve_colors, work_profile);
-      if(lum > 0.f)
-      {
-        const float contrast_lum = powf(lum * inv_middle_grey, contrast) * middle_grey;
-        ratio = contrast_lum / lum;
-      }
-
-      for(size_t c = 0; c < 3; c++)
-      {
-        out[k + c] = (ratio * out[k + c]);
-      }
-    }
-
-    // saturation
-    if(process_saturation_vibrance)
-    {
-      const float average = mean3f(out + k);
-      const float delta = sqrtf( (average-out[k])*(average-out[k])+(average-out[k+1])*(average-out[k+1])+(average-out[k+2])*(average-out[k+2]));
-      const float P = vibrance * (1 - powf(delta, fabsf(vibrance)));
-
-      for(size_t c = 0; c < 3; c++)
-      {
-        out[k + c] = average + (saturation + P) * (out[k+c] - average);
-      }
-    }
-
-    out[k + 3] = in[k + 3];
+    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
+                                              profile->lut_in[2], profile->lutsize);
+    const int err = call->backend->basicadj_trc(
+      call->input, d->black, d->scale, d->compression, d->range, d->gamma, d->contrast, d->grey,
+      d->saturation, d->vibrance, d->norm, DT_HALIDE_RGB(weights),
+      DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
+    dt_halide_trc_free(trc);
+    return err;
   }
+  return call->backend->basicadj(
+    call->input, d->black, d->scale, d->compression, d->range, d->gamma, d->contrast, d->grey,
+    d->saturation, d->vibrance, d->norm, DT_HALIDE_RGB(weights), call->output);
 }
-
-#undef exposure2white
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

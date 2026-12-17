@@ -18,7 +18,6 @@
 
 #pragma once
 
-#include "common/opencl.h"
 #include <math.h>
 
 typedef enum dt_gaussian_order_t
@@ -29,31 +28,66 @@ typedef enum dt_gaussian_order_t
 } dt_gaussian_order_t;
 
 
-typedef struct dt_gaussian_t
+static inline void dt_gaussian_params(const float sigma,
+                                      dt_gaussian_order_t order,
+                                      float *a0,
+                                      float *a1,
+                                      float *a2,
+                                      float *a3,
+                                      float *b1,
+                                      float *b2,
+                                      float *coefp,
+                                      float *coefn)
 {
-  int width, height, channels;
-  float sigma;
-  int order;
-  float *max;
-  float *min;
-  float *buf;
-} dt_gaussian_t;
+  const float alpha = 1.695f / sigma;
+  const float ema = expf(-alpha);
+  const float ema2 = expf(-2.0f * alpha);
+  *b1 = -2.0f * ema;
+  *b2 = ema2;
+  *a0 = 0.0f;
+  *a1 = 0.0f;
+  *a2 = 0.0f;
+  *a3 = 0.0f;
+  *coefp = 0.0f;
+  *coefn = 0.0f;
 
-dt_gaussian_t *dt_gaussian_init(const int width, const int height, const int channels, const float *max,
-                                const float *min, const float sigma, const int order);
+  switch(order)
+  {
+    default:
+    case DT_IOP_GAUSSIAN_ZERO:
+    {
+      const float k = (1.0f - ema) * (1.0f - ema) / (1.0f + (2.0f * alpha * ema) - ema2);
+      *a0 = k;
+      *a1 = k * (alpha - 1.0f) * ema;
+      *a2 = k * (alpha + 1.0f) * ema;
+      *a3 = -k * ema2;
+    }
+    break;
 
-size_t dt_gaussian_memory_use(const int width, const int height, const int channels);
-#ifdef HAVE_OPENCL
-size_t dt_gaussian_memory_use_cl(const int width, const int height, const int channels);
-#endif
+    case DT_IOP_GAUSSIAN_ONE:
+    {
+      *a0 = (1.0f - ema) * (1.0f - ema);
+      *a1 = 0.0f;
+      *a2 = -*a0;
+      *a3 = 0.0f;
+    }
+    break;
 
-size_t dt_gaussian_singlebuffer_size(const int width, const int height, const int channels);
+    case DT_IOP_GAUSSIAN_TWO:
+    {
+      const float k = -(ema2 - 1.0f) / (2.0f * alpha * ema);
+      float kn = -2.0f * (-1.0f + (3.0f * ema) - (3.0f * ema * ema) + (ema * ema * ema));
+      kn /= ((3.0f * ema) + 1.0f + (3.0f * ema * ema) + (ema * ema * ema));
+      *a0 = kn;
+      *a1 = -kn * (1.0f + (k * alpha)) * ema;
+      *a2 = kn * (1.0f - (k * alpha)) * ema;
+      *a3 = -kn * ema2;
+    }
+  }
 
-void dt_gaussian_blur(dt_gaussian_t *g, const float *const in, float *const out);
-
-void dt_gaussian_blur_4c(dt_gaussian_t *g, const float *const in, float *const out);
-
-void dt_gaussian_free(dt_gaussian_t *g);
+  *coefp = (*a0 + *a1) / (1.0f + *b1 + *b2);
+  *coefn = (*a2 + *a3) / (1.0f + *b1 + *b2);
+}
 
 /** Young-van Vliet order-3 recursive Gaussian coefficients for `sigma`.
  *
@@ -77,85 +111,6 @@ void dt_gaussian_yvv_coeffs(const float sigma,
 int dt_gaussian_kernel_1d(const float sigma,
                           float *const kernel,
                           const int max_radius);
-void dt_gaussian_fast_blur(float *in, float *out, const int width, const int height, const float sigma, const float min, const float max, const int channels);
-
-// Convenience in-place Gaussian blur for IOP processing buffers.
-// Uses unbounded signal range; works for arbitrary channel counts (1, 2, or 4).
-static inline void dt_gaussian_mean_blur(float *const buf,
-                                         const int width,
-                                         const int height,
-                                         const int ch,
-                                         const float sigma)
-{
-  const float range = 1.0e9f;
-  const dt_aligned_pixel_t max = { range, range, range, range };
-  const dt_aligned_pixel_t min = { -range, -range, -range, -range };
-  dt_gaussian_t *g = dt_gaussian_init(width, height, ch, max, min, sigma, DT_IOP_GAUSSIAN_ZERO);
-  if(!g) return;
-  if(ch == 4)
-    dt_gaussian_blur_4c(g, buf, buf);
-  else
-    dt_gaussian_blur(g, buf, buf);
-  dt_gaussian_free(g);
-}
-
-#ifdef HAVE_OPENCL
-typedef struct dt_gaussian_cl_global_t
-{
-  int kernel_gaussian_column_4c, kernel_gaussian_transpose_4c;
-  int kernel_gaussian_column_2c, kernel_gaussian_transpose_2c;
-  int kernel_gaussian_column_1c, kernel_gaussian_transpose_1c;
-  int kernel_gaussian_9x9;
-} dt_gaussian_cl_global_t;
-
-
-typedef struct dt_gaussian_cl_t
-{
-  dt_gaussian_cl_global_t *global;
-  int devid;
-  int width, height, channels;
-  int blocksize;
-  size_t bwidth, bheight;
-  float sigma;
-  int order;
-  float *min;
-  float *max;
-  cl_mem dev_temp1;
-  cl_mem dev_temp2;
-} dt_gaussian_cl_t;
-
-dt_gaussian_cl_global_t *dt_gaussian_init_cl_global(void);
-
-void dt_gaussian_free_cl_global(dt_gaussian_cl_global_t *g);
-
-dt_gaussian_cl_t *dt_gaussian_init_cl(const int devid, const int width, const int height, const int channels,
-                                      const float *max, const float *min, const float sigma, const int order);
-
-cl_int dt_gaussian_blur_cl(dt_gaussian_cl_t *g, cl_mem dev_in, cl_mem dev_out);
-cl_int dt_gaussian_blur_cl_buffer(dt_gaussian_cl_t *g, cl_mem dev_in, cl_mem dev_out);
-cl_int dt_gaussian_fast_blur_cl_buffer(const int devid, cl_mem dev_in, cl_mem dev_out, const int width, const int height, const float sigma, const int ch, const float min, const float max);
-
-void dt_gaussian_free_cl(dt_gaussian_cl_t *g);
-
-// OpenCL counterpart of dt_gaussian_mean_blur for GPU buffers.
-static inline int dt_gaussian_mean_blur_cl(const int devid,
-                                           cl_mem buf,
-                                           const int width,
-                                           const int height,
-                                           const int ch,
-                                           const float sigma)
-{
-  const float range = 1.0e9f;
-  const dt_aligned_pixel_t max = { range, range, range, range };
-  const dt_aligned_pixel_t min = { -range, -range, -range, -range };
-  dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, width, height, ch, max, min, sigma,
-                                            DT_IOP_GAUSSIAN_ZERO);
-  if(!g) return DT_OPENCL_PROCESS_CL;
-  const cl_int err = dt_gaussian_blur_cl_buffer(g, buf, buf);
-  dt_gaussian_free_cl(g);
-  return err;
-}
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

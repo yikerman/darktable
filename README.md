@@ -76,7 +76,7 @@ So, if you have the option to choose a platform, we recommend darktable on Linux
 (workable minimum / **recommended minimum**):
 * RAM: 4 GB / **8 GB**
 * CPU: Intel Pentium 4 (Core 2 for Windows) / **Intel Core i5 4×2.4 GHz**
-* GPU: none / **Nvidia with 1024 CUDA cores, 4 GB, OpenCL 1.2 compatible**
+* GPU: optional / **Vulkan on Linux, Direct3D 12 on Windows or Metal on macOS**
 * free disk space: 250 MB / **1 GB**
 
 *darktable can run on lightweight configurations (even on a Raspberry Pi), but expect modules like denoise, local contrast,
@@ -115,7 +115,7 @@ you can build the software yourself following the instructions [below](#building
 * [Install Flatpak package for Linux](https://flathub.org/apps/details/org.darktable.Darktable)
 * [More information about installing darktable on any system](https://www.darktable.org/install/)
 
-*When using a pre-built package, ensure that it has been built with Lua, OpenCL, OpenMP and Colord support.
+*When using a pre-built package, ensure that it has been built with Lua, OpenMP and Colord support.
 These are optional and will not prevent darktable from running if missing,
 but their absence will degrade the user experience.
 You can check for them by running darktable with the `--version` command line option.*
@@ -179,7 +179,9 @@ Compatible compilers/toolchains:
 * XCode: 15.2 and later
 
 Required dependencies (minimum version):
-* CMake 3.18
+* CMake 3.28
+* [Halide 23 development branch](https://github.com/halide/Halide/tree/main) with its CMake package and generators
+  *(build time only, see [AOT kernels](dev-doc/pixelpipe_architecture.md#halide-kernels))*
 * GTK 3.24.15
 * GLib 2.56
 * SQLite 3.26
@@ -198,8 +200,6 @@ Required dependencies (no version requirement):
 
 Optional dependencies (minimum version):
 * OpenMP 4.5 *(for CPU multi-threading and SIMD vectorization)*
-* LLVM 7 *(for OpenCL checks at compilation time)*
-* OpenCL 1.2 *(for GPU-accelerated computing)*
 * Lua 5.4 *(for plugins and extension scripting)*
 * G'MIC 2.7.0 *(for .gmz compressed LUT files support)*
 * libgphoto2 2.5 *(for camera tethering)*
@@ -304,6 +304,17 @@ If you cloned without `--recurse-submodules`, fetch the submodules with `git sub
 
 ### Compile
 
+On Linux and macOS, the [CI setup script](.ci/build-halide.cmake) downloads
+the pinned LLVM toolchain and builds Halide 23 in a local directory.
+It needs CMake, Ninja, Git and a C++ compiler. Skip this step if you already
+have the Halide development package for this revision.
+On Windows, follow the [MSVC and MSYS2 instructions](packaging/windows/README.md).
+
+```bash
+export Halide_ROOT="$PWD/build-halide"
+cmake -P .ci/build-halide.cmake "$Halide_ROOT"
+```
+
 #### Easy way
 
 WARNING: If you have previously built darktable, don't forget to first completely remove (`rm -R`) the `build`
@@ -328,7 +339,7 @@ This builds the software for your architecture only, with:
 * `-O3` optimization level,
 * SSE/AVX support if detected,
 * OpenMP support (multi-threading and vectorization) if detected,
-* OpenCL support (GPU offloading) if detected,
+* CPU and native GPU processing compiled ahead of time with Halide,
 * Lua scripting support if detected.
 
 #### System Integration / fixing missing icon on wayland
@@ -383,7 +394,10 @@ Simply launch it from your desktop application menu or, for Linux, from a termin
 
 You may find darktable configuration files in the [configuration directory](https://docs.darktable.org/usermanual/stable/en/preferences-settings/config-directory/) specific to your OS.
 
-If you experience crashes at startup, try launching darktable from a terminal with OpenCL disabled using `darktable --disable-opencl`.
+By default darktable uses the native GPU backend and retries a failed GPU render on the CPU.
+Select **CPU** in **preferences > processing > image processing backend** and restart to use it for all renders.
+For a single session, use `darktable --conf compute_backend=CPU`.
+For an export, append `--core --conf compute_backend=CPU` to the `darktable-cli` command.
 
 Contributing
 ------------

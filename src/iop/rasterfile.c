@@ -30,9 +30,8 @@
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
-#include "develop/imageop_math.h"
+#include "common/imagebuf.h"
 #include "common/interpolation.h"
-#include "common/fast_guided_filter.h"
 #include "common/dtdata.h"
 #include "common/pfm.h"
 #include "common/ras2vect.h"
@@ -40,10 +39,7 @@
 #include "imageio/imageio_png.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
+#include "halide/kernels.h"
 
 #define SET_THRESHOLD 0.6f
 
@@ -255,6 +251,8 @@ static float *_read_rasterfile(const char *filename,
   const char *extension = g_strrstr(filename, ".");
   const gboolean is_png = extension && !g_ascii_strcasecmp(extension, ".png");
 
+  int width, height, bpc = 16;
+  void *image;
   if(is_png)
   {
     dt_imageio_png_t png;
@@ -266,8 +264,8 @@ static float *_read_rasterfile(const char *filename,
     }
 
     const size_t rowbytes = png_get_rowbytes(png.png_ptr, png.info_ptr);
-    uint8_t *buf = dt_alloc_aligned((size_t)png.height * rowbytes);
-    if(!buf)
+    image = dt_alloc_aligned((size_t)png.height * rowbytes);
+    if(!image)
     {
       fclose(png.f);
       png_destroy_read_struct(&png.png_ptr, &png.info_ptr, NULL);
@@ -276,92 +274,46 @@ static float *_read_rasterfile(const char *filename,
       return NULL;
     }
 
-    if(!dt_imageio_png_read_image(&png, buf))
+    if(!dt_imageio_png_read_image(&png, image))
     {
-      dt_free_align(buf);
-      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
-      dt_control_log(_("can't read raster mask file '%s'"), filename);
-      return NULL;
+      dt_free_align(image);
+      image = NULL;
     }
-
-    const int width = png.width;
-    const int height = png.height;
-    float *mask = dt_iop_image_alloc(width, height, 1);
-    if(!mask)
-    {
-      dt_free_align(buf);
-      dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
-      dt_control_log(_("can't read raster mask file '%s'"), filename);
-      return NULL;
-    }
-
-    if(png.bit_depth < 16)
-    {
-      const float normalizer = 1.0f / 255.0f;
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-      {
-        const size_t base = 3 * k;
-        float val = 0.0f;
-        if(mode & DT_RASTERFILE_MODE_RED)   val = MAX(val, buf[base] * normalizer);
-        if(mode & DT_RASTERFILE_MODE_GREEN) val = MAX(val, buf[base + 1] * normalizer);
-        if(mode & DT_RASTERFILE_MODE_BLUE)  val = MAX(val, buf[base + 2] * normalizer);
-        mask[k] = CLIP(val);
-      }
-    }
-    else
-    {
-      const float normalizer = 1.0f / 65535.0f;
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)width * height; k++)
-      {
-        const size_t base = 6 * k;
-        const float red = (buf[base] * 256.0f + buf[base + 1]) * normalizer;
-        const float green = (buf[base + 2] * 256.0f + buf[base + 3]) * normalizer;
-        const float blue = (buf[base + 4] * 256.0f + buf[base + 5]) * normalizer;
-        float val = 0.0f;
-        if(mode & DT_RASTERFILE_MODE_RED)   val = MAX(val, red);
-        if(mode & DT_RASTERFILE_MODE_GREEN) val = MAX(val, green);
-        if(mode & DT_RASTERFILE_MODE_BLUE)  val = MAX(val, blue);
-        mask[k] = CLIP(val);
-      }
-    }
-
-    dt_free_align(buf);
-    *swidth = width;
-    *sheight = height;
-    if(sbpc) *sbpc = png.bit_depth == 16 ? 16 : 8;
-    return mask;
+    width = png.width;
+    height = png.height;
+    bpc = png.bit_depth == 16 ? 16 : 8;
   }
-
-  int width, height, channels, error = 0;
-  float *image = dt_read_pfm(filename, &error, &width, &height, &channels, 3);
-  float *mask = image ? dt_iop_image_alloc(width, height, 1) : NULL;
-  if(!mask)
+  else
   {
-    dt_print(DT_DEBUG_ALWAYS,
-             "can't read raster mask file '%s'", filename);
-    dt_control_log(_("can't read raster mask file '%s'"), filename);
-
-    dt_free_align(image);
-    return NULL;
+    int channels, error = 0;
+    image = dt_read_pfm(filename, &error, &width, &height, &channels, 3);
   }
 
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)width * height; k++)
+  float *const mask = image ? dt_iop_image_alloc(width, height, 1) : NULL;
+  if(mask)
   {
-    float val = 0.0f;
-    if(mode & DT_RASTERFILE_MODE_RED)   val = MAX(val, image[k*3]);
-    if(mode & DT_RASTERFILE_MODE_GREEN) val = MAX(val, image[k*3+1]);
-    if(mode & DT_RASTERFILE_MODE_BLUE)  val = MAX(val, image[k*3+2]);
-    mask[k] = CLIP(val);
+    const dt_iop_roi_t roi = { .width = width, .height = height };
+    const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind_channels(&src, &roi, image, is_png && bpc == 16 ? 6 : 3);
+    if(is_png) src.buffer.type = (struct halide_type_t){ .code = halide_type_uint, .bits = 8 };
+    dt_halide_bind_channels(&dst, &roi, mask, 1);
+    const __typeof__(cpu->rasterfile_pfm) extract = !is_png ? cpu->rasterfile_pfm
+      : bpc == 16 ? cpu->rasterfile_png16 : cpu->rasterfile_png8;
+    if(!extract(&src.buffer, mode, &dst.buffer))
+    {
+      dt_free_align(image);
+      *swidth = width;
+      *sheight = height;
+      if(sbpc) *sbpc = bpc;
+      return mask;
+    }
   }
-
-  *swidth = width;
-  *sheight = height;
-  if(sbpc) *sbpc = 16;
   dt_free_align(image);
-  return mask;
+  dt_free_align(mask);
+  dt_print(DT_DEBUG_ALWAYS, "can't read raster mask file '%s'", filename);
+  dt_control_log(_("can't read raster mask file '%s'"), filename);
+  return NULL;
 }
 
 // what this instance references: its sidecar entry, the folder file of a
@@ -652,9 +604,6 @@ static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
   piece->plan.display = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
-#ifdef HAVE_OPENCL
-  piece->process_cl_ready = piece->module->process_cl && !piece->plan.display;
-#endif
   d->requested = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
   g_clear_pointer(&d->mask.pixels, g_bytes_unref);
   d->mask = piece->plan.display || d->requested
@@ -662,73 +611,13 @@ static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc
     : (dt_rasterfile_mask_t){ 0 };
 }
 
-static float *_get_rasterfile_mask(dt_dev_pixelpipe_iop_t *piece,
-                                   const dt_iop_roi_t *const roi,
-                                   const dt_iop_roi_t *const roo)
-{
-  const dt_iop_rasterfile_data_t *const d = piece->data;
-  const dt_rasterfile_mask_t *const mask = &d->mask;
-  if(!mask->pixels) return NULL;
-  const float *pixels = g_bytes_get_data(mask->pixels, NULL);
-  float *scaled = NULL;
-  if(mask->width != roi->width || mask->height != roi->height)
-  {
-    scaled = dt_iop_image_alloc(roi->width, roi->height, 1);
-    if(!scaled) return NULL;
-    interpolate_bilinear(pixels, mask->width, mask->height, scaled, roi->width, roi->height, 1);
-    pixels = scaled;
-  }
-  float *res = dt_iop_image_alloc(roo->width, roo->height, 1);
-  if(res) piece->module->distort_mask(piece->module, piece, pixels, res, roi, roo);
-  dt_free_align(scaled);
-  return res;
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const ssize_t ch = piece->dsc_in.channels;
-  const dt_iop_rasterfile_data_t *const d = piece->data;
-
-  const int devid = pipe->devid;
-  cl_int err;
-
-  if(roi_out->scale != roi_in->scale && ch == 4)
-    err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
-  else
-  {
-    const size_t iorigin[2] = { roi_out->x, roi_out->y };
-    const size_t region[2] = { roi_out->width, roi_out->height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
-  }
-
-  if(d->requested && err == CL_SUCCESS)
-  {
-    float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
-    if(mask)
-      dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
-    else
-      dt_iop_piece_clear_raster(piece, NULL);
-  }
-  else
-    dt_iop_piece_clear_raster(piece, NULL);
-
-  return err;
-}
-#endif  // OpenCL
-
 void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_rasterfile_data_t *const d = calloc(1, sizeof(*d));
   piece->data = d;
+  piece->region = DT_DEV_REGION_WINDOW;
   piece->resolve = _resolve_mask;
   piece->resolved = &d->mask.content;
   piece->resolved_size = sizeof(d->mask.content);
@@ -744,61 +633,104 @@ void cleanup_pipe(dt_iop_module_t *self,
   piece->data = NULL;
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static int _resample(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                     const float scale)
 {
-  const float *const in = (float *)ivoid;
-  float *const out = (float *)ovoid;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const ssize_t ch = piece->dsc_in.channels;
+  const dt_iop_roi_t grid = { .scale = scale };
+  return dt_interpolation_resample_halide(piece->pipe->warp_filter, call, &grid, &grid);
+}
 
-  if(roi_out->scale != roi_in->scale && ch == 4)
-  {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    dt_interpolation_resample(itor, out, roi_out, in, roi_in);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, ch, roi_in, roi_out);
-
+static int _coverage(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
+                     dt_halide_buffer_t *plane)
+{
   const dt_iop_rasterfile_data_t *const d = piece->data;
-  float *mask = _get_rasterfile_mask(piece, roi_in, roi_out);
+  const dt_rasterfile_mask_t *const mask = &d->mask;
+  if(!mask->pixels) return backend->blend_fill(0.f, &plane->buffer);
 
-  if(piece->plan.display)
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t file = { .width = mask->width, .height = mask->height };
+  dt_halide_buffer_t source;
+  dt_halide_bind_channels(&source, &file, (void *)g_bytes_get_data(mask->pixels, NULL), 1);
+  source.buffer.flags = halide_buffer_flag_host_dirty;
+
+  // the external file spans the entire input, independently of the requested crop
+  dt_halide_buffer_t *full = NULL;
+  int err = 0;
+  if(file.width != in->width || file.height != in->height)
   {
-    pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(ch == 1)
+    full = dt_halide_alloc_channels(backend, in, 1);
+    err = full ? backend->rasterfile_fit(&source.buffer, &full->buffer) : halide_error_code_out_of_memory;
+  }
+  if(!err)
+  {
+    const dt_halide_call_t map = { backend, full ? &full->buffer : &source.buffer, &plane->buffer };
+    err = _resample(piece, &map, piece->processed_roi_out.scale);
+  }
+  dt_halide_free(full);
+  halide_device_free(NULL, &source.buffer);
+  return err;
+}
+
+static int _display(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                    halide_buffer_t *mask)
+{
+  const dt_halide_backend_t *const backend = call->backend;
+  if(piece->dsc_in.channels == 1)
+    return backend->rasterfile_raw(call->input, mask, call->output);
+
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  if(out->scale == 1.f)
+    return backend->rasterfile_rgb(call->input, mask, call->output);
+
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, out);
+  if(!image) return halide_error_code_out_of_memory;
+  const dt_halide_call_t map = { backend, call->input, &image->buffer };
+  int err = _resample(piece, &map, out->scale);
+  if(!err) err = backend->rasterfile_rgb(&image->buffer, mask, call->output);
+  dt_halide_free(image);
+  return err;
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_rasterfile_data_t *const d = piece->data;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  dt_halide_buffer_t *plane = NULL;
+  int err = 0;
+  if(d->mask.pixels || piece->plan.display)
+  {
+    plane = dt_halide_alloc_channels(call->backend, out, 1);
+    err = plane ? _coverage(piece, call->backend, plane) : halide_error_code_out_of_memory;
+  }
+  if(!err)
+  {
+    if(piece->plan.display)
     {
-      // simple blur to remove CFA colors:
-      dt_box_mean(out, roi_out->height, roi_out->width, 1, 3, 2);
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-        out[k] =
-          0.2f
-          * CLAMPF(sqrtf(out[k]), 0.0f, 0.5f)
-          + (mask ? mask[k] : 0.0f);
+      err = _display(piece, call, &plane->buffer);
+      if(!err) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
     }
+    else if(piece->dsc_in.channels == 1)
+      err = call->backend->copy_window(call->input, 0, 0, call->output);
     else
-    {
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-      {
-        const float val =
-          0.2f
-          * CLAMPF(sqrtf(0.33f * (out[4*k] + out[4*k+1]+ out[4*k+2])), 0.0f, 0.5f)
-          + (mask ? mask[k] : 0.0f);
-        for_three_channels(m) out[4*k+m] = val;
-      }
-    }
+      err = _resample(piece, call, out->scale);
   }
 
-  if(d->requested && mask)
-    dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
+  float *mask = NULL;
+  if(!err && d->requested && d->mask.pixels)
+  {
+    mask = g_steal_pointer(&plane->storage);
+    if(!mask)
+    {
+      mask = dt_iop_image_alloc(out->width, out->height, 1);
+      err = mask ? dt_halide_download(plane, mask) : halide_error_code_out_of_memory;
+    }
+  }
+  dt_halide_free(plane);
+  if(!err && mask)
+    dt_iop_piece_set_raster(piece, mask, &piece->processed_roi_in, out);
   else
     dt_iop_piece_clear_raster(piece, mask);
+  return err;
 }
 
 // lets the sidecar sweep see which entry a stored params blob references
@@ -865,13 +797,11 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  if(roi_out->scale != roi_in->scale)
-  {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
-    dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, roi_in, (void *)in, 1);
+  dt_halide_bind_channels(&dst, roi_out, out, 1);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = _resample(piece, &call, roi_out->scale) != 0;
 }
 
 void gui_changed(dt_iop_module_t *self,

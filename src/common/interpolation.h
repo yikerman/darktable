@@ -18,7 +18,7 @@
 
 #pragma once
 
-#include "common/opencl.h"
+#include "halide/runtime.h"
 #include "develop/pixelpipe.h"
 
 G_BEGIN_DECLS
@@ -32,14 +32,14 @@ enum dt_interpolation_type
   DT_INTERPOLATION_LANCZOS2,                          /**< Lanczos interpolation (with 2 lobes) */
   DT_INTERPOLATION_LANCZOS3,                          /**< Lanczos interpolation (with 3 lobes) */
   DT_INTERPOLATION_LAST,                              /**< Helper for easy iteration on interpolators */
+  DT_INTERPOLATION_USERPREF,
+  DT_INTERPOLATION_USERPREF_WARP,
   DT_INTERPOLATION_DEFAULT = DT_INTERPOLATION_BILINEAR,
   DT_INTERPOLATION_DEFAULT_WARP = DT_INTERPOLATION_BICUBIC,
-  DT_INTERPOLATION_USERPREF,  /**< can be specified so that user setting is chosen */
-  DT_INTERPOLATION_USERPREF_WARP  /**< can be specified so that user setting is chosen */
 };
 
 /** Interpolation function */
-typedef float (*dt_interpolation_func)(float *taps,
+typedef void (*dt_interpolation_func)(float *taps,
                                        size_t num_taps,
                                        float width,
                                        float first_tap,
@@ -54,147 +54,22 @@ typedef struct dt_interpolation_t
   dt_interpolation_func maketaps;    /**< Kernel function */
 } dt_interpolation_t;
 
-/** Compute a single interpolated sample.
- *
- * This function computes a single interpolated sample. Implied costs are:
- * <ul>
- * <li>Horizontal filtering kernel computation</li>
- * <li>Vertical filtering kernel computation</li>
- * <li>Sample computation</li>
- * </ul>
- *
- * @param in Input image
- * @param itor interpolator to be used
- * @param x X-Coordinate of the requested sample
- * @param y Y-Coordinate of the requested sample
- * @param width Width of the input image
- * @param height Width of the input image
- * @param samplestride Stride in bytes for a sample
- * @param linestride Stride in bytes for complete line
- *
- * @return computed sample
- */
-float dt_interpolation_compute_sample(const dt_interpolation_t *itor, const float *in, const float x,
-                                      const float y, const int width, const int height,
-                                      const int samplestride, const int linestride);
-
-/** Compute an interpolated 4 component pixel.
- *
- * This function computes a full 4 component pixel. This helps a bit speedwise
- * as interpolation coordinates are supposed to be the same for all components.
- * Thus we can share horizontal and vertical interpolation kernels across all
- * components
- *
- * NB: a pixel is to be four floats big in stride
- *
- * @param in Pointer to the input image
- * @param out Pointer to the output sample
- * @param itor interpolator to be used
- * @param x X-Coordinate of the requested sample
- * @param y Y-Coordinate of the requested sample
- * @param width Width of the input image
- * @param height Width of the input image
- * @param linestride Stride in bytes for complete line
- *
- */
-void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor, const float *in, float *out,
-                                      const float x, const float y, const int width, const int height,
-                                      const int linestride);
-
 /** Get an interpolator from type
  * @param type Interpolator to search for
  * @return requested interpolator or default if not found (this function can't fail)
  */
 const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type);
 
-/** Image resampler.
- *
- * Resamples the image "in" to "out" according to roi values. Here is the
- * exact contract:
- * <ul>
- * <li>The resampling is isotropic (same for both x and y directions),
- * represented by roi_out->scale</li>
- * <li>It generates roi_out->width samples horizontally whose positions span
- * from roi_out->x to roi_out->x + roi_out->width - 1</li>
- * <li>It generates roi_out->height samples vertically whose positions span
- * from roi_out->y to roi_out->y + roi_out->height - 1</li>
- * </ul>
- *
- * @param itor [in] Interpolator to use
- * @param out [out] Will hold the resampled image
- * @param roi_out [in] Region of interest of the resampled image
- * @param out_stride [in] Output line stride in <strong>bytes</strong>
- * @param in [in] Will hold the resampled image
- * @param roi_in [in] Region of interest of the original image
- * @param in_stride [in] Input line stride in <strong>bytes</strong>
- */
-void dt_interpolation_resample(const dt_interpolation_t *itor, float *out,
-                               const dt_iop_roi_t *const roi_out,
-                               const float *const in, const dt_iop_roi_t *const roi_in);
+int dt_interpolation_projective_halide(const dt_interpolation_t *filter, const dt_halide_call_t *call,
+                                       const float inverse[3][3], float cx, float cy, float scale);
 
-void dt_interpolation_resample_roi(const dt_interpolation_t *itor, float *out,
-                                   const dt_iop_roi_t *const roi_out,
-                                   const float *const in, const dt_iop_roi_t *const roi_in);
+// the grids fix the sampling origins and output scale, even for a tile of a larger image
+int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_halide_call_t *call,
+                                     const dt_iop_roi_t *input_grid, const dt_iop_roi_t *output_grid);
 
-/** As dt_interpolation_resample_roi(), for a tile of a larger resampling:
- *  the roi offsets place the tile in the full input and output image, and
- *  the tile is sampled where the full image is, also when roi_out->x is not
- *  exactly roi_in->x * scale.
- */
-void dt_interpolation_resample_tile(const dt_interpolation_t *itor, float *out,
-                                    const dt_iop_roi_t *const roi_out,
-                                    const float *const in, const dt_iop_roi_t *const roi_in);
-
-#ifdef HAVE_OPENCL
-typedef struct dt_interpolation_cl_global_t
-{
-  int kernel_interpolation_resample;
-  int kernel_copy_resample;
-} dt_interpolation_cl_global_t;
-
-dt_interpolation_cl_global_t *dt_interpolation_init_cl_global(void);
-
-void dt_interpolation_free_cl_global(dt_interpolation_cl_global_t *g);
-
-
-/** Image resampler OpenCL version.
- *
- * Resamples the image "in" to "out" according to roi values. Here is the
- * exact contract:
- * <ul>
- * <li>The resampling is isotropic (same for both x and y directions),
- * represented by roi_out->scale</li>
- * <li>It generates roi_out->width samples horizontally whose positions span
- * from roi_out->x to roi_out->x + roi_out->width - 1</li>
- * <li>It generates roi_out->height samples vertically whose positions span
- * from roi_out->y to roi_out->y + roi_out->height - 1</li>
- * </ul>
- *
- * @param itor [in] Interpolator to use
- * @param devid [in] The device to run on
- * @param dev_out [out] Will hold the resampled image
- * @param roi_out [in] Region of interest of the resampled image
- * @param out_stride [in] Output line stride in <strong>bytes</strong>
- * @param dev_in [in] Will hold the resampled image
- * @param roi_in [in] Region of interest of the original image
- * @param in_stride [in] Input line stride in <strong>bytes</strong>
- */
-int dt_interpolation_resample_cl(const dt_interpolation_t *itor, int devid, cl_mem dev_out,
-                                 const dt_iop_roi_t *const roi_out, cl_mem dev_in,
-                                 const dt_iop_roi_t *const roi_in);
-
-int dt_interpolation_resample_roi_cl(const dt_interpolation_t *itor, int devid, cl_mem dev_out,
-                                     const dt_iop_roi_t *const roi_out, cl_mem dev_in,
-                                     const dt_iop_roi_t *const roi_in);
-
-int dt_interpolation_resample_tile_cl(const dt_interpolation_t *itor, int devid, cl_mem dev_out,
-                                      const dt_iop_roi_t *const roi_out, cl_mem dev_in,
-                                      const dt_iop_roi_t *const roi_in);
-#endif
-
-void dt_interpolation_resample_mask(const dt_interpolation_t *itor,
-                                  float *out, const dt_iop_roi_t *const roi_out,
-                                  const float *const in, const dt_iop_roi_t *const roi_in);
+// decoded sources use the full image grid and may need linearization before filtering
+int dt_interpolation_resample_source(const dt_interpolation_t *itor, const dt_halide_call_t *call,
+                                     float scale, gboolean gamma);
 
 void dt_interpolation_resample_roi_mask(const dt_interpolation_t *itor,
                                       float *out, const dt_iop_roi_t *const roi_out,

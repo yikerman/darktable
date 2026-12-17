@@ -56,7 +56,6 @@
 #include "common/l10n.h"
 #include "common/mipmap_cache.h"
 #include "common/noiseprofiles.h"
-#include "common/opencl.h"
 #include "common/points.h"
 #include "common/resource_limits.h"
 #include "common/undo.h"
@@ -83,6 +82,7 @@
 #include "gui/styles.h"
 #include "gui/splash.h"
 #include "gui/welcome.h"
+#include "halide/runtime.h"
 #include "imageio/imageio_module.h"
 #include "libs/lib.h"
 #include "lua/init.h"
@@ -274,8 +274,7 @@ static int usage(const char *argv0)
          "Options:\n"
          "\n"
          "--cachedir DIR\n"
-         "    darktable keeps a cache of image thumbnails for fast image preview\n"
-         "    and precompiled OpenCL binaries for fast startup. By default the\n"
+         "    darktable caches thumbnails for fast image previews. By default the\n"
          "    cache is located in $HOME/.cache/darktable/. Multiple thumbnail\n"
          "    caches may exist in parallel, one for each library file.\n"
          "\n"
@@ -454,23 +453,6 @@ static int usage(const char *argv0)
          "Debugging:\n\n"
          "--bench-module MODULE_A,MODULE_B\n"
          "\n"
-#ifdef HAVE_OPENCL
-         "--disable-opencl\n"
-         "    Prevent darktable from initializing the OpenCL subsystem.\n"
-         "\n"
-         "--opencl-tiling --opencl-no-tiling\n"
-         "    Enforce or disable fast opencl tiling even if not required.\n"
-         "    Use for performance/debugging sessions only.\n"
-         "\n"
-         "--opencl-migrate\n"
-         "    Enforce safe on-device cl_mem allocation.\n"
-         "    Use for debugging sessions analysing cl_mem usage because of a performance penalty.\n"
-         "\n"
-         "--opencl-diffstat\n"
-         "    Report statistics about OpenCL vs CPU module processing.\n"
-         "    Use for debugging sessions only.\n"
-         "\n"
-#endif
          "--disable-pipecache\n"
          "    Disable the pixelpipe cache. This option allows only\n"
          "    two cachelines per pipe, and should be used for debugging\n"
@@ -480,10 +462,6 @@ static int usage(const char *argv0)
          "\n"
          "--dump-pipe MODULE_A,MODULE_B\n"
          "\n"
-#ifdef HAVE_OPENCL
-         "--dump-diff-pipe MODULE_A,MODULE_B\n"
-         "\n"
-#endif
          "--dumpdir DIR\n"
          "\n"
          "-d CHANNEL\n"
@@ -491,14 +469,14 @@ static int usage(const char *argv0)
          "    Valid channels are:\n\n"
          "    act_on, ai, cache, camctl, camsupport, control, dev, expose,\n"
          "    hdr_merge, imageio, input, ioporder, lighttable, lua, masks,\n"
-         "    memory, nan, opencl, params, perf, pipe, print, pwstorage,\n"
+         "    memory, nan, params, perf, pipe, print, pwstorage,\n"
          "    signal, sql, tiling, picker, undo\n"
          "\n"
          "    It is also possible to specify names that activate all channels\n"
          "    or a certain subset, as well as increase verbosity:\n"
          "    all     -> to debug all channels\n"
-         "    common  -> to debug imageio, opencl, params, pipe, lua and ai\n"
-         "    verbose -> when combined with debug options like '-d opencl'\n"
+         "    common  -> to debug imageio, params, pipe, lua and ai\n"
+         "    verbose -> when combined with debug options like '-d pipe'\n"
          "               provides more detailed output. To activate verbosity,\n"
          "               use the additional option '-d verbose'\n"
          "               even when using '-d all'.\n"
@@ -507,7 +485,7 @@ static int usage(const char *argv0)
          "    activated separately. You can use this option multiple times if you\n"
          "    want to debug more than one channel.\n"
          "\n"
-         "    E.g. darktable -d opencl -d camctl -d perf\n"
+         "    E.g. darktable -d pipe -d camctl -d perf\n"
          "\n"
          "--d-signal SIGNAL\n"
          "    if -d signal or -d all is specified, specify the signal to debug\n"
@@ -780,28 +758,22 @@ static size_t _get_mipmap_size()
   dt_sys_resources_t *res = &darktable.dtresources;
   const int level = res->level;
   if(level < 0)
-    return res->refresource[4*(-level-1) + 2] * DT_MEGA;
-  const int fraction = res->fractions[4*level + 2];
+    return res->refresource[-level-1].mipmap * DT_MEGA;
+  const int fraction = res->fractions[level].mipmap;
   return res->total_memory / 1024lu * fraction;
 }
 
-static void _check_resourcelevel(const char *key,
-                                 int *fractions,
-                                 const int level)
+static void _check_resourcelevel(const char *key, dt_resource_limits_t *limits)
 {
-  const int g = level * 4;
-  gchar out[128] = { 0 };
   if(!dt_conf_key_exists(key))
   {
-    g_snprintf(out, 126, "%i %i %i %i",
-               fractions[g], fractions[g+1], fractions[g+2], fractions[g+3]);
+    gchar out[128];
+    g_snprintf(out, sizeof(out), "%i %i %i", limits->available, limits->singlebuffer, limits->mipmap);
     dt_conf_set_string(key, out);
   }
   else
-  {
-    const gchar *in = dt_conf_get_string_const(key);
-    sscanf(in, "%i %i %i %i", &fractions[g], &fractions[g+1], &fractions[g+2], &fractions[g+3]);
-  }
+    sscanf(dt_conf_get_string_const(key), "%i %i %i",
+           &limits->available, &limits->singlebuffer, &limits->mipmap);
 }
 
 void dt_dump_pfm_file(
@@ -881,82 +853,6 @@ void dt_dump_pipe_pfm(
   if(!dt_str_commasubstring(darktable.dump_pfm_pipe, mod)) return;
 
   dt_dump_pfm_file(pipe, data, width, height, bpp, mod, "[dt_dump_pipe_pfm]", input, !input, TRUE);
-}
-
-void dt_dump_pipe_diff_pfm(
-        const char *mod,
-        const float *a,
-        const float *b,
-        const int width,
-        const int height,
-        const int ch,
-        const char *pipe)
-{
-  if(!darktable.dump_diff_pipe) return;
-  if(!mod) return;
-
-  const size_t lfloats = (size_t)ch * width;
-  const size_t pk = lfloats * (height + 10);
-  const size_t border = lfloats * 5;
-  const size_t pixels = (size_t)width * height * ch;
-  float *o = dt_calloc_align_float(3 * pk);
-  if(!o) return;
-
-  float scale = 0.0f;
-  DT_OMP_FOR(reduction(max:scale))
-  for(size_t k = 0; k < pixels; k++)
-  {
-    if(!dt_isnan(b[k]) && fabsf(b[k]) < 1e9)
-      scale = MAX(scale, b[k]);
-  }
-  scale = 1.0f / scale;
-
-  int invalids = 0;
-  DT_OMP_FOR(reduction(+:invalids))
-  for(size_t k = 0; k < pixels; k++)
-  {
-    const gboolean any_nan = dt_isnan(a[k]) || dt_isnan(b[k]);
-    const gboolean good = !any_nan && a[k]>-FLT_MAX && a[k]<FLT_MAX && b[k]>-FLT_MAX && b[k]<FLT_MAX;
-    const size_t o1 = k + border;
-    const size_t o2 = k + pk;
-    /* we show a shaded image as background but mark NAN and inf locations */
-    const float shade = good ? 0.02f * sqrtf(CLIP(scale * fmaxf(0.0f, b[k]))) : 0.0f;
-    o[o1] = o[o2] = shade;
-    o[o2 + pk-border] = good ? shade : 1.0f;
-    /* diffs and ratios are only shown if signal is good */
-    if(good)
-    {
-      const float diff = scale * fabsf(a[k] - b[k]);
-      const float cval = scale * fabsf(b[k]);
-      const float gval = scale * fabsf(a[k]);
-      const float quot = cval > 1e-7 && gval > 1e-7
-                          ? ((cval > gval ? cval / gval : gval / cval) - 1.0f)
-                          : 0.0f;
-      if(diff > 1e-7)
-        o[o1] = 0.2f + CLIP(100.0f * sqrtf(diff));
-      if(quot > 1e-5)
-        o[o2] = 0.2f + CLIP(10.0f * sqrtf(quot));
-    }
-    else
-      invalids += 1;
-  }
-  const int out_lines = invalids ? 3 * height + 20 : 2 * height + 15;
-  dt_dump_pfm_file(pipe, o, width, out_lines, ch * sizeof(float), mod, "[dt_dump_CPU/GPU_diff_pfm]", TRUE, TRUE, FALSE);
-  dt_free_align(o);
-}
-
-static int32_t _detect_opencl_job_run(dt_job_t *job)
-{
-  dt_opencl_init(darktable.opencl, GPOINTER_TO_INT(dt_control_job_get_params(job)), TRUE);
-  return 0;
-}
-
-static dt_job_t *_detect_opencl_job_create(int options)
-{
-  dt_job_t *job = dt_control_job_create(&_detect_opencl_job_run, "detect opencl devices");
-  if(!job) return NULL;
-  dt_control_job_set_params(job, GINT_TO_POINTER(options), NULL);
-  return job;
 }
 
 static int32_t _backthumbs_job_run(dt_job_t *job)
@@ -1053,11 +949,7 @@ char *version = g_strdup_printf(
                "  OpenMP                 -> DISABLED\n"
 #endif
 
-#ifdef HAVE_OPENCL
-               "  OpenCL                 -> ENABLED\n"
-#else
-               "  OpenCL                 -> DISABLED - GPU acceleration is NOT available\n"
-#endif
+               "  Halide                 -> CPU and " DT_GPU_LABEL "\n"
 
 #ifdef HAVE_OPENCV
                "  OpenCV                 -> ENABLED  - HDR bracket auto-alignment is available\n"
@@ -1244,17 +1136,10 @@ int dt_init(int argc,
 
   darktable.dump_pfm_module = NULL;
   darktable.dump_pfm_pipe = NULL;
-  darktable.dump_diff_pipe = NULL;
   darktable.tmp_directory = NULL;
   darktable.bench_module = NULL;
-  darktable.cldiff_stats = FALSE;
 
-  int options = DT_OPENCL_OPTION_EXCLUDE;
-  gboolean print_statistics = FALSE;
-#ifdef HAVE_OPENCL
-  options = DT_OPENCL_OPTION_NONE;
-  print_statistics = (strstr(argv[0], "darktable-cltest") == NULL);
-#endif
+  gboolean force_cpu = FALSE;
 
 #ifdef USE_LUA
   char *lua_command = NULL;
@@ -1348,12 +1233,6 @@ int dt_init(int argc,
       else if(!strcmp(argv[k], "--dump-pipe") && argc > k + 1)
       {
         darktable.dump_pfm_pipe = argv[++k];
-        argv[k-1] = NULL;
-        argv[k] = NULL;
-      }
-      else if(!strcmp(argv[k], "--dump-diff-pipe") && argc > k + 1)
-      {
-        darktable.dump_diff_pipe = argv[++k];
         argv[k-1] = NULL;
         argv[k] = NULL;
       }
@@ -1527,7 +1406,6 @@ int dt_init(int argc,
           !strcmp(darg, "camctl") ? DT_DEBUG_CAMCTL : // camera control module
           !strcmp(darg, "perf") ? DT_DEBUG_PERF : // performance measurements
           !strcmp(darg, "pwstorage") ? DT_DEBUG_PWSTORAGE : // pwstorage module
-          !strcmp(darg, "opencl") ? DT_DEBUG_OPENCL : // gpu accel via opencl
           !strcmp(darg, "sql") ? DT_DEBUG_SQL : // SQLite3 queries
           !strcmp(darg, "memory") ? DT_DEBUG_MEMORY : // some stats on mem usage now and then.
           !strcmp(darg, "lighttable") ? DT_DEBUG_LIGHTTABLE : // lighttable related stuff.
@@ -1708,40 +1586,13 @@ int dt_init(int argc,
       }
       else if(!strcmp(argv[k], "--disable-opencl"))
       {
-#ifdef HAVE_OPENCL
-        options |= DT_OPENCL_OPTION_EXCLUDE;
-#endif
-        argv[k] = NULL;
-      }
-      else if(!strcmp(argv[k], "--opencl-tiling"))
-      {
-#ifdef HAVE_OPENCL
-        options |= DT_OPENCL_OPTION_FAST_TILE;
-#endif
-        argv[k] = NULL;
-      }
-      else if(!strcmp(argv[k], "--opencl-no-tiling"))
-      {
-#ifdef HAVE_OPENCL
-        options |= DT_OPENCL_OPTION_NOFAST_TILE;
-#endif
-        argv[k] = NULL;
-      }
-      else if(!strcmp(argv[k], "--opencl-migrate"))
-      {
-#ifdef HAVE_OPENCL
-        options |= DT_OPENCL_OPTION_MIGRATE;
-#endif
+        // older clients use this flag to request the CPU reference
+        force_cpu = TRUE;
         argv[k] = NULL;
       }
       else if(!strcmp(argv[k], "--disable-pipecache"))
       {
         darktable.pipe_cache = FALSE;
-        argv[k] = NULL;
-      }
-      else if(!strcmp(argv[k], "--opencl-diffstat"))
-      {
-        darktable.cldiff_stats = TRUE;
         argv[k] = NULL;
       }
       else if(!strcmp(argv[k], "--gimp"))
@@ -1858,10 +1709,7 @@ int dt_init(int argc,
   if(myoptions)
     g_strfreev(myoptions);
 
-  if(darktable.dump_pfm_module
-     || darktable.dump_pfm_pipe
-     || darktable.dump_pfm_pipe
-     || darktable.dump_diff_pipe)
+  if(darktable.dump_pfm_module || darktable.dump_pfm_pipe)
   {
     if(darktable.tmp_directory == NULL)
       darktable.tmp_directory = g_dir_make_tmp("darktable_XXXXXX", NULL);
@@ -2152,6 +2000,10 @@ int dt_init(int argc,
 
   dt_conf_init(darktable.conf, darktablerc, FALSE, config_override);
 
+  darktable.compute_backend = dt_halide_backend(force_cpu ? NULL : dt_conf_get_string_const("compute_backend"));
+  if(!darktable.compute_backend) darktable.compute_backend = dt_halide_backend(NULL);
+  dt_print(DT_DEBUG_PIPE, "[halide] processing backend %s", dt_halide_name(darktable.compute_backend));
+
   g_slist_free_full(config_override, dt_conf_string_entry_free);
 
   if(has_workspace)
@@ -2306,50 +2158,29 @@ int dt_init(int argc,
     }
   }
 
-  /* for every resourcelevel we have 4 ints defined, either absolute or a fraction
-     0 cpu available
-     1 cpu singlebuffer
-     2 mipmap size
-     3 opencl available
-  */
-  /* special modes are meant to be used for debugging & testing, they
-     are hidden in the ui menu and must be activated via --conf
-     resourcelevel="xxx" here all values are absolutes in MB as we
-     require fixed settings.  reference, mini and notebook require a
-     cl capable system with 16GB of ram and 2GB of free video ram
-  */
-  static int ref_resources[16] = {
-      8192,  32,  512, 2048,   // reference
-      1024,   2,  128,  200,   // mini system
-      4096,  32,  512, 1024,   // simple notebook with integrated graphics
-     16384,  64, 1024, 5500,   // common2026
+  // negative resource levels select fixed budgets in MiB
+  static const dt_resource_limits_t ref_resources[] = {
+    { 8192, 32, 512 },    // reference
+    { 1024,  2, 128 },    // mini
+    { 4096, 32, 512 },    // notebook
+    { 16384, 64, 1024 },  // common2026
   };
-
-  /* This is where the sync is to be done if the enum for pref
-     resourcelevel in darktableconfig.xml.in is changed.  all values
-     are fractions val/1024 of total memory (0-2) or available OpenCL
-     memory
-  */
-  static int fractions[16] = {
-      128,    4,  64,  400, // small
-      512,    8, 128,  700, // default
-      700,   16, 128,  900, // large
-    16384, 1024, 128,  900, // unrestricted
+  static dt_resource_limits_t fractions[] = {
+    { 128, 4, 64 },
+    { 512, 8, 128 },
+    { 700, 16, 128 },
+    { 16384, 1024, 128 },
   };
-
-  // Allow the settings for each UI performance level to be changed via darktablerc
-  _check_resourcelevel("resource_small", fractions, 0);
-  _check_resourcelevel("resource_default", fractions, 1);
-  _check_resourcelevel("resource_large", fractions, 2);
-  _check_resourcelevel("resource_unrestricted", fractions, 3);
-
+  _check_resourcelevel("resource_small", &fractions[0]);
+  _check_resourcelevel("resource_default", &fractions[1]);
+  _check_resourcelevel("resource_large", &fractions[2]);
+  _check_resourcelevel("resource_unrestricted", &fractions[3]);
   dt_sys_resources_t *res = &darktable.dtresources;
   res->fractions = fractions;
   res->refresource = ref_resources;
   size_t total_mb = _get_total_memory() / 1024lu;
   if(total_mb < 8192) total_mb -= 1024;
   res->total_memory = total_mb * DT_MEGA;
-  res->cl_uni_memory = 0;
 
   char *config_info = calloc(1, DT_PERF_INFOSIZE);
   if(last_configure_version != DT_CURRENT_PERFORMANCE_CONFIGURE_VERSION
@@ -2405,16 +2236,8 @@ int dt_init(int argc,
   dt_splash_screen_set_progress(_("loading noise profiles"));
   darktable.noiseprofile_parser = dt_noiseprofile_init(noiseprofiles_from_command);
 
-  dt_splash_screen_set_progress(_("starting OpenCL"));
-  darktable.opencl = (dt_opencl_t *)calloc(1, sizeof(dt_opencl_t));
   darktable.points = (dt_points_t *)calloc(1, sizeof(dt_points_t));
   dt_points_init(darktable.points, dt_get_num_threads());
-
-  // Only then kick off the OpenCL background job
-  if(init_gui)
-    dt_control_add_job(DT_JOB_QUEUE_SYSTEM_BG, _detect_opencl_job_create(options));
-  else
-    dt_opencl_init(darktable.opencl, options, print_statistics);
 
   // must come before mipmap_cache, because that one will need to access image dimensions stored in here:
   dt_image_cache_init();
@@ -2572,11 +2395,6 @@ int dt_init(int argc,
              "[dt_init] writing pfm files for module '%s' processing the pipeline",
       darktable.dump_pfm_pipe);
 
-  if(darktable.dump_diff_pipe)
-    dt_print(DT_DEBUG_ALWAYS,
-             "[dt_init] writing CPU/GPU diff pfm files for module '%s' processing the pipeline",
-      darktable.dump_diff_pipe);
-
   if(init_gui)
   {
     dt_splash_screen_set_progress(_("loading views"));
@@ -2681,12 +2499,10 @@ int dt_init(int argc,
 
 #if defined(WIN32)
   dt_capabilities_add("windows");
-  dt_capabilities_add("nonapple");
 #elif defined(__APPLE__)
   dt_capabilities_add("apple");
 #else
   dt_capabilities_add("linux");
-  dt_capabilities_add("nonapple");
 #endif
 
 #ifdef HAVE_OPENCV
@@ -2715,7 +2531,7 @@ void dt_get_sysresource_level()
       modes available for debugging / reference have negative levels and **and** ref_resources
       If we want a new setting here, we must
         - add a string->level conversion here
-        - add a line of fraction in int fractions[] or ref_resources[] above
+        - add a line of fraction in fractions[] or ref_resources[] above
         - add a line in darktableconfig.xml.in if available via UI
   */
   if(config && !dt_gimpmode())
@@ -2733,13 +2549,13 @@ void dt_get_sysresource_level()
   if(level != oldlevel)
   {
     oldlevel = res->level = level;
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
+    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
              "[dt_get_sysresource_level] switched to `%s'\n", config);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
+    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
              "  total mem:       %luMB\n", res->total_memory / DT_MEGA);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
+    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
              "  available mem:   %luMB\n", dt_get_available_mem() / DT_MEGA);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE | DT_DEBUG_OPENCL,
+    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
              "  singlebuff:      %luMB\n", dt_get_singlebuffer_mem() / DT_MEGA);
   }
 }
@@ -2838,6 +2654,8 @@ void dt_cleanup()
   dt_mipmap_cache_cleanup();
 
   dt_frame_cleanup();
+  dt_halide_cleanup();
+  darktable.compute_backend = NULL;
   dt_colorspaces_cleanup(darktable.color_profiles);
 #ifdef HAVE_AI
   dt_ai_models_cleanup();
@@ -2854,9 +2672,6 @@ void dt_cleanup()
   darktable.iop_order_list = NULL;
   g_list_free_full(darktable.iop_order_rules, free);
   darktable.iop_order_rules = NULL;
-  dt_opencl_cleanup(darktable.opencl);
-  free(darktable.opencl);
-  darktable.opencl = NULL;
 #ifdef HAVE_GPHOTO2
   dt_camctl_destroy((dt_camctl_t *)darktable.camctl);
   darktable.camctl = NULL;
@@ -3073,10 +2888,10 @@ size_t dt_get_available_mem()
   dt_sys_resources_t *res = &darktable.dtresources;
   const int level = res->level;
   if(level < 0)
-    return res->refresource[4*(-level-1)] * DT_MEGA;
+    return res->refresource[-level-1].available * DT_MEGA;
 
-  const int fraction = res->fractions[4*level];
-  return MAX(512lu * DT_MEGA, (res->total_memory - res->cl_uni_memory) / 1024lu * fraction);
+  const int fraction = res->fractions[level].available;
+  return MAX(512lu * DT_MEGA, res->total_memory / 1024lu * fraction);
 }
 
 size_t dt_get_singlebuffer_mem()
@@ -3084,9 +2899,9 @@ size_t dt_get_singlebuffer_mem()
   dt_sys_resources_t *res = &darktable.dtresources;
   const int level = res->level;
   if(level < 0)
-    return res->refresource[4*(-level-1) + 1] * DT_MEGA;
+    return res->refresource[-level-1].singlebuffer * DT_MEGA;
 
-  const int fraction = res->fractions[4*level + 1];
+  const int fraction = res->fractions[level].singlebuffer;
   return MAX(2lu * DT_MEGA, res->total_memory / 1024lu * fraction);
 }
 
@@ -3135,17 +2950,6 @@ void dt_configure_runtime_performance(const int old, char *info)
              STR_TRUEFALSE(largedisk));
   }
 
-  gboolean updated_mandatory = FALSE;
-  if(!dt_conf_key_not_empty("opencl_mandatory_timeout"))
-  {
-    const int timeout = dt_conf_get_int("opencl_mandatory_timeout");
-    if(timeout < 1000)
-    {
-      dt_conf_set_int("opencl_mandatory_timeout", 1000);
-      updated_mandatory = TRUE;
-    }
-  }
-
   // we might add some info now but only for non-fresh installs
   if(old == 0) return;
 
@@ -3159,85 +2963,6 @@ void dt_configure_runtime_performance(const int old, char *info)
     g_strlcat(info, _("see preferences/darkroom/demosaicing for zoomed out darkroom mode"), DT_PERF_INFOSIZE);
     g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
   }
-  if(old < 5)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("the user interface and the underlying internals for tuning darktable performance have changed."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you won't find headroom and friends any longer, instead in preferences/processing use:"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("1) darktable resources"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("2) tune OpenCL performance"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-
-  if(old < 11)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("some global config parameters relevant for OpenCL performance are not used any longer."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("instead you will find 'per device' data in 'cldevice_v5_canonical-name'. content is:"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _(" 'avoid_atomics' 'micro_nap' 'pinned_memory' 'roundupwd' 'roundupht' 'eventhandles' 'async' 'disable' 'magic' 'advantage' 'unified'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you may tune as before except 'magic'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-  else if(old < 13)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("your OpenCL compiler settings for all devices have been reset to default."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-
-  else if(old < 14)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("OpenCL global config parameters 'per device' data has been recreated with an updated name."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you will find 'per device' data in 'cldevice_v5_canonical-name'. content is:"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _(" 'avoid_atomics' 'micro_nap' 'pinned_memory' 'roundupwd' 'roundupht' 'eventhandles' 'async' 'disable' 'magic' 'advantage' 'unified'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you may tune as before except 'magic'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("If you're using device names in 'opencl_device_priority' you should update them to the new names."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-
-  else if(old < 15)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("OpenCL 'per device' config data have been automatically extended by 'unified-fraction'."), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n", DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you will find 'per device' data in 'cldevice_v5_canonical-name'. content is:"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _(" 'avoid_atomics' 'micro_nap' 'pinned_memory' 'roundupwd' 'roundupht' 'eventhandles' 'async' 'disable' 'magic' 'advantage' 'unified'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-
-  else if(old < 16 || old == 17)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("OpenCL 'per device' compiler settings might have been updated.\n\n"), DT_PERF_INFOSIZE);
-  }
-  else if(old < 17 && updated_mandatory)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("OpenCL mandatory timeout has been updated to 1000.\n\n"), DT_PERF_INFOSIZE);
-  }
-
-  if(old == 18)
-  {
-    g_strlcat(info, INFO_HEADER, DT_PERF_INFOSIZE);
-    g_strlcat(info, _("OpenCL 'per device' settings have changed.\n\n"), DT_PERF_INFOSIZE);
-    g_strlcat(info, _("you will find 'per device' data in 'cldevice_v6_canonical-name'. content is:"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n  ", DT_PERF_INFOSIZE);
-    g_strlcat(info, _(" 'micro_nap' 'pinned_memory' 'eventhandles' 'async' 'disabled' 'advantage' 'unified_fraction'"), DT_PERF_INFOSIZE);
-    g_strlcat(info, "\n\n", DT_PERF_INFOSIZE);
-  }
-
   #undef INFO_HEADER
 }
 

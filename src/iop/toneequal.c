@@ -95,12 +95,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/darktable.h"
-#include "common/bilinear.h"
-#include "common/fast_guided_filter.h"
-#include "common/eigf.h"
-#include "common/interpolation.h"
-#include "common/luminance_mask.h"
-#include "common/opencl.h"
+#include "halide/filters.h"
 #include "common/collection.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -141,7 +136,6 @@ DT_MODULE_INTROSPECTION(2, dt_iop_toneequalizer_params_t)
 
 #define CHANNELS 9
 #define PIXEL_CHAN 8
-#define LUT_RESOLUTION 10000
 
 // radial distances used for pixel ops
 static const float centers_ops[PIXEL_CHAN] DT_ALIGNED_ARRAY =
@@ -158,6 +152,18 @@ static const float centers_params[CHANNELS] DT_ALIGNED_ARRAY =
   { -8.0f, -7.0f, -6.0f, -5.0f,
     -4.0f, -3.0f, -2.0f, -1.0f, 0.0f};
 
+
+typedef enum dt_iop_luminance_mask_method_t
+{
+  DT_TONEEQ_MEAN = 0,   // $DESCRIPTION: "RGB average"
+  DT_TONEEQ_LIGHTNESS,  // $DESCRIPTION: "HSL lightness"
+  DT_TONEEQ_VALUE,      // $DESCRIPTION: "HSV value / RGB max"
+  DT_TONEEQ_NORM_1,     // $DESCRIPTION: "RGB sum"
+  DT_TONEEQ_NORM_2,     // $DESCRIPTION: "RGB euclidean norm")
+  DT_TONEEQ_NORM_POWER, // $DESCRIPTION: "RGB power norm"
+  DT_TONEEQ_GEOMEAN,    // $DESCRIPTION: "RGB geometric mean"
+  DT_TONEEQ_LAST
+} dt_iop_luminance_mask_method_t;
 
 typedef enum dt_iop_toneequalizer_filter_t
 {
@@ -195,37 +201,11 @@ typedef struct dt_iop_toneequalizer_params_t
 typedef struct dt_iop_toneequalizer_data_t
 {
   float factors[PIXEL_CHAN] DT_ALIGNED_ARRAY;
-  float correction_lut[PIXEL_CHAN * LUT_RESOLUTION + 1] DT_ALIGNED_ARRAY;
   float blending, feathering, contrast_boost, exposure_boost, quantization, smoothing;
-  float scale;
-  int radius;
   int iterations;
   dt_iop_luminance_mask_method_t method;
-  dt_iop_toneequalizer_filter_t details;
+  gboolean guided, average;
 } dt_iop_toneequalizer_data_t;
-
-
-typedef struct dt_iop_toneequalizer_global_data_t
-{
-  int kernel_toneequal_luminance_mask;
-  int kernel_toneequal_apply;
-  int kernel_toneequal_display_mask;
-  int kernel_toneequal_quantize;
-  int kernel_toneequal_box_mean_x_2c;
-  int kernel_toneequal_box_mean_y_2c;
-  int kernel_toneequal_box_mean_x_4c;
-  int kernel_toneequal_box_mean_y_4c;
-  int kernel_toneequal_gf_pack;
-  int kernel_toneequal_gf_ab;
-  int kernel_toneequal_gf_blend;
-  int kernel_toneequal_gf_blend_upsample;
-  int kernel_toneequal_eigf_pack_4c;
-  int kernel_toneequal_eigf_finish_4c;
-  int kernel_toneequal_eigf_pack_2c;
-  int kernel_toneequal_eigf_finish_2c;
-  int kernel_toneequal_eigf_blend;
-  int kernel_toneequal_eigf_blend_no_mask;
-} dt_iop_toneequalizer_global_data_t;
 
 
 typedef struct dt_iop_toneequalizer_gui_data_t
@@ -706,78 +686,6 @@ static float gaussian_func(const float radius, const float denominator)
 #define DT_TONEEQ_MIN_EV (-8.0f)
 #define DT_TONEEQ_MAX_EV (0.0f)
 
-#ifdef _DARKTABLE_RELEASE
-// this is currently used for release version, as using a lut gives a
-// big performance speedup on some cpus
-__DT_CLONE_TARGETS__
-static inline void apply_toneequalizer(const float *const restrict in,
-                                       const float *const restrict luminance,
-                                       float *const restrict out,
-                                       const dt_iop_roi_t *const roi_in,
-                                       const dt_iop_roi_t *const roi_out,
-                                       const dt_iop_toneequalizer_data_t *const d)
-{
-  const size_t npixels = (size_t)roi_in->width * roi_in->height;
-  const float* restrict lut = d->correction_lut;
-  const float lutres = LUT_RESOLUTION;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // The radial-basis interpolation is valid in [-8; 0] EV and can quickly diverge outside.
-    // Note: not doing an explicit lut[index] check is safe as long we take care of proper
-    // DT_TONEEQ_MIN_EV and DT_TONEEQ_MAX_EV and allocated lut size LUT_RESOLUTION+1
-    const float exposure = fast_clamp(log2f(luminance[k]), DT_TONEEQ_MIN_EV, DT_TONEEQ_MAX_EV);
-    const float correction = lut[(unsigned)roundf((exposure - DT_TONEEQ_MIN_EV) * lutres)];
-    // apply correction
-    for_each_channel(c)
-      out[4 * k + c] = correction * in[4 * k + c];
-  }
-}
-
-#else
-
-// we keep this version for further reference; it is the one the OpenCL
-// path implements, as evaluating the gaussians is cheaper on a GPU than
-// uploading the correction lut
-__DT_CLONE_TARGETS__
-static inline void apply_toneequalizer(const float *const restrict in,
-                                       const float *const restrict luminance,
-                                       float *const restrict out,
-                                       const dt_iop_roi_t *const roi_in,
-                                       const dt_iop_roi_t *const roi_out,
-                                       const dt_iop_toneequalizer_data_t *const d)
-{
-  const size_t num_elem = roi_in->width * roi_in->height;
-  const float *const restrict factors = d->factors;
-  const float sigma = d->smoothing;
-  const float gauss_denom = gaussian_denom(sigma);
-
-  DT_OMP_FOR(shared(centers_ops))
-  for(size_t k = 0; k < num_elem; ++k)
-  {
-    // build the correction for the current pixel
-    // as the sum of the contribution of each luminance channelcorrection
-    float result = 0.0f;
-
-    // The radial-basis interpolation is valid in [-8; 0] EV and can
-    // quickely diverge outside
-    const float exposure = fast_clamp(log2f(luminance[k]), DT_TONEEQ_MIN_EV, DT_TONEEQ_MAX_EV);
-
-    DT_OMP_SIMD(aligned(luminance, centers_ops, factors:64) safelen(PIXEL_CHAN) reduction(+:result))
-    for(int i = 0; i < PIXEL_CHAN; ++i)
-      result += gaussian_func(exposure - centers_ops[i], gauss_denom) * factors[i];
-
-    // the user-set correction is expected in [-2;+2] EV, so is the interpolated one
-    const float correction = fast_clamp(result, 0.25f, 4.0f);
-
-    // apply correction
-    for_each_channel(c)
-      out[4 * k + c] = correction * in[4 * k + c];
-  }
-}
-#endif // USE_LUT
-
 __DT_CLONE_TARGETS__
 static inline float pixel_correction(const float exposure,
                                      const float *const restrict factors,
@@ -787,698 +695,137 @@ static inline float pixel_correction(const float exposure,
   // as the sum of the contribution of each luminance channel
   float result = 0.0f;
   const float gauss_denom = gaussian_denom(sigma);
-  const float expo = fast_clamp(exposure, DT_TONEEQ_MIN_EV, DT_TONEEQ_MAX_EV);
+  const float expo = CLAMP(exposure, DT_TONEEQ_MIN_EV, DT_TONEEQ_MAX_EV);
 
   DT_OMP_SIMD(aligned(centers_ops, factors:64) safelen(PIXEL_CHAN) reduction(+:result))
   for(int i = 0; i < PIXEL_CHAN; ++i)
     result += gaussian_func(expo - centers_ops[i], gauss_denom) * factors[i];
 
-  return fast_clamp(result, 0.25f, 4.0f);
+  return CLAMP(result, 0.25f, 4.0f);
 }
 
 
-__DT_CLONE_TARGETS__
-static inline void compute_luminance_mask(const float *const restrict in,
-                                          float *const restrict luminance,
-                                          const size_t width,
-                                          const size_t height,
-                                          const dt_iop_toneequalizer_data_t *const d)
+static float _model_grid(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
+                         dt_iop_roi_t *grid)
 {
-  switch(d->details)
+  const dt_iop_toneequalizer_data_t *const d = piece->data;
+  const float diameter = d->blending * MAX(piece->iwidth, piece->iheight) * roi->scale;
+  const int radius = (int)((diameter - 1.f) * .5f);
+  const int scale = d->guided ? 4 : CLAMP(radius, 1, 4);
+  *grid = (dt_iop_roi_t){ .width = MAX(roi->width / scale, 1), .height = MAX(roi->height / scale, 1),
+                          .scale = roi->scale / scale };
+  return fmaxf((float)radius / scale, 1.f);
+}
+
+static int _luminance(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                      const dt_iop_roi_t *roi, halide_buffer_t *output)
+{
+  const dt_iop_toneequalizer_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  if(!d->iterations)
+    return backend->toneequal_mask(call->input, d->method, d->exposure_boost, 0.f, 1.f, output);
+
+  dt_iop_roi_t grid;
+  const float radius = _model_grid(piece, roi, &grid);
+  dt_halide_buffer_t *const full = dt_halide_alloc_channels(backend, roi, 1);
+  if(!full) return halide_error_code_out_of_memory;
+
+  // EIGF alternates two full planes. The guided filter keeps the original for its final blend
+  halide_buffer_t *current = d->guided || d->iterations % 2 ? &full->buffer : output;
+  int err = backend->toneequal_mask(call->input, d->method, d->exposure_boost,
+                                   d->average ? 0.f : CONTRAST_FULCRUM,
+                                   d->average ? 1.f : d->contrast_boost, current);
+  if(d->guided)
   {
-    case(DT_TONEEQ_NONE):
+    dt_halide_buffer_t *low[2] = { NULL };
+    for(int i = 0; !err && i < d->iterations; i++)
     {
-      // No contrast boost here
-      luminance_mask(in, luminance, width, height,
-                     d->method, d->exposure_boost, 0.0f, 1.0f);
-      break;
-    }
-
-    case(DT_TONEEQ_AVG_GUIDED):
-    {
-      // Still no contrast boost
-      luminance_mask(in, luminance, width, height,
-                     d->method, d->exposure_boost, 0.0f, 1.0f);
-      fast_surface_blur(luminance, width, height, d->radius, d->feathering, d->iterations,
-                        DT_GF_BLENDING_GEOMEAN, d->scale, d->quantization,
-                        exp2f(-14.0f), 4.0f);
-      break;
-    }
-
-    case(DT_TONEEQ_GUIDED):
-    {
-      // Contrast boosting is done around the average luminance of the mask.
-      // This is to make exposure corrections easier to control for users, by spreading
-      // the dynamic range along all exposure channels, because guided filters
-      // tend to flatten the luminance mask a lot around an average ± 2 EV
-      // which makes only 2-3 channels usable.
-      // we assume the distribution is centered around -4EV, e.g. the center of the nodes
-      // the exposure boost should be used to make this assumption true
-      luminance_mask(in, luminance, width, height, d->method, d->exposure_boost,
-                     CONTRAST_FULCRUM, d->contrast_boost);
-      fast_surface_blur(luminance, width, height, d->radius, d->feathering, d->iterations,
-                        DT_GF_BLENDING_LINEAR, d->scale, d->quantization,
-                        exp2f(-14.0f), 4.0f);
-      break;
-    }
-
-    case(DT_TONEEQ_AVG_EIGF):
-    {
-      // Still no contrast boost
-      luminance_mask(in, luminance, width, height,
-                     d->method, d->exposure_boost, 0.0f, 1.0f);
-      fast_eigf_surface_blur(luminance, width, height,
-                             d->radius, d->feathering, d->iterations,
-                             DT_GF_BLENDING_GEOMEAN, d->scale,
-                             d->quantization, exp2f(-14.0f), 4.0f);
-      break;
-    }
-
-    case(DT_TONEEQ_EIGF):
-    {
-      luminance_mask(in, luminance, width, height, d->method, d->exposure_boost,
-                     CONTRAST_FULCRUM, d->contrast_boost);
-      fast_eigf_surface_blur(luminance, width, height,
-                             d->radius, d->feathering, d->iterations,
-                             DT_GF_BLENDING_LINEAR, d->scale,
-                             d->quantization, exp2f(-14.0f), 4.0f);
-      break;
-    }
-
-    default:
-    {
-      luminance_mask(in, luminance, width, height,
-                     d->method, d->exposure_boost, 0.0f, 1.0f);
-      break;
-    }
-  }
-}
-
-/***
- * Actual transfer functions
- **/
-
-__DT_CLONE_TARGETS__
-static inline void display_luminance_mask(const float *const restrict in,
-                                          const float *const restrict luminance,
-                                          float *const restrict out,
-                                          const dt_iop_roi_t *const roi_in,
-                                          const dt_iop_roi_t *const roi_out)
-{
-  const size_t offset_x = (roi_in->x < roi_out->x) ? -roi_in->x + roi_out->x : 0;
-  const size_t offset_y = (roi_in->y < roi_out->y) ? -roi_in->y + roi_out->y : 0;
-
-  // The output dimensions need to be smaller or equal to the input ones
-  // there is no logical reason they shouldn't, except some weird bug in the pipe
-  // in this case, ensure we don't segfault
-  const size_t in_width = roi_in->width;
-  const size_t out_width = (roi_in->width > roi_out->width)
-    ? roi_out->width
-    : roi_in->width;
-
-  const size_t out_height = (roi_in->height > roi_out->height)
-    ? roi_out->height
-    : roi_in->height;
-
-  DT_OMP_FOR(collapse(2))
-  for(size_t i = 0 ; i < out_height; ++i)
-    for(size_t j = 0; j < out_width; ++j)
-    {
-      // normalize the mask intensity between -8 EV and 0 EV for clarity,
-      // and add a "gamma" 2.0 for better legibility in shadows
-      const float intensity =
-        sqrtf(fminf(
-                fmaxf(luminance[(i + offset_y) * in_width  + (j + offset_x)] - 0.00390625f,
-                      0.f) / 0.99609375f,
-                1.f));
-      const size_t index = (i * out_width + j) * 4;
-      // set gray level for the mask
-      for_each_channel(c,aligned(out))
+      const gboolean last = i + 1 == d->iterations;
+      if(!last && !low[i % 2])
       {
-        out[index + c] = intensity;
+        low[i % 2] = dt_halide_alloc_channels(backend, &grid, 1);
+        if(!low[i % 2])
+        {
+          err = halide_error_code_out_of_memory;
+          break;
+        }
       }
-      // copy alpha channel
-      out[index + 3] = in[((i + offset_y) * in_width + (j + offset_x)) * 4 + 3];
+      halide_buffer_t *const next = last ? output : &low[i % 2]->buffer;
+      err = backend->toneequal_guided(current, last ? &full->buffer : current, grid.width, grid.height,
+                                     (int)radius, d->feathering, d->quantization, last && d->average, next);
+      current = next;
     }
-}
-
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const restrict ivoid,
-             void *const restrict ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4, self, piece->colors, ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const dt_iop_toneequalizer_data_t *const d = piece->data;
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-  float *const luminance = dt_alloc_align_float(width * height);
-  if(!luminance)
-  {
-    dt_control_log(_("tone equalizer failed to allocate memory, check your RAM settings"));
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  compute_luminance_mask(ivoid, luminance, width, height, d);
-  if(piece->plan.display)
-  {
-    display_luminance_mask(ivoid, luminance, ovoid, roi_in, roi_out);
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    dt_halide_free(low[0]);
+    dt_halide_free(low[1]);
   }
   else
-    apply_toneequalizer(ivoid, luminance, ovoid, roi_in, roi_out, d);
-
-  if(piece->plan.readout)
-    dt_preview_data_record(piece, luminance, width, height, 1);
-  else
-    dt_free_align(luminance);
-}
-
-
-#ifdef HAVE_OPENCL
-
-/***
- * OpenCL implementation
- *
- * The GPU path mirrors the CPU code above: extract the luminance mask from the
- * input, optionally refine it with the (exposure independent) guided filter,
- * then correct each pixel exposure from its masked luminance.
- *
- * Every intermediate buffer is a grey image, so we use device buffers rather
- * than images and keep the packing conventions of the CPU code (arrays of 2 or
- * 4 channel structs) to average several terms in a single pass.
- ***/
-
-static cl_int _box_mean_cl(const int devid,
-                           const dt_iop_toneequalizer_global_data_t *const gd,
-                           cl_mem dev_buf,
-                           cl_mem dev_tmp,
-                           const int width,
-                           const int height,
-                           const int ch,
-                           const int radius)
-{
-  // The moving average of the separable box filter reads samples that a
-  // parallel in-place pass would already have overwritten, so we bounce
-  // through dev_tmp and land back in dev_buf.
-  const int kernel_x = (ch == 4)
-    ? gd->kernel_toneequal_box_mean_x_4c
-    : gd->kernel_toneequal_box_mean_x_2c;
-  const int kernel_y = (ch == 4)
-    ? gd->kernel_toneequal_box_mean_y_4c
-    : gd->kernel_toneequal_box_mean_y_2c;
-
-  const cl_int err = dt_opencl_enqueue_kernel_1d_args(devid, kernel_x, height,
-            CLARG(dev_buf), CLARG(dev_tmp),
-            CLARG(width), CLARG(height), CLARG(radius));
-  if(err != CL_SUCCESS) return err;
-
-  return dt_opencl_enqueue_kernel_1d_args(devid, kernel_y, width,
-            CLARG(dev_tmp), CLARG(dev_buf),
-            CLARG(width), CLARG(height), CLARG(radius));
-}
-
-
-static cl_int _quantize_cl(const int devid,
-                           const dt_iop_toneequalizer_global_data_t *const gd,
-                           cl_mem dev_in,
-                           cl_mem dev_out,
-                           const int width,
-                           const int height,
-                           const float sampling,
-                           const float clip_min,
-                           const float clip_max)
-{
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_quantize,
-            width, height,
-            CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-            CLARG(sampling), CLARG(clip_min), CLARG(clip_max));
-}
-
-
-static cl_int _fast_surface_blur_cl(const int devid,
-                                    const dt_iop_toneequalizer_global_data_t *const gd,
-                                    cl_mem dev_image,
-                                    const int width,
-                                    const int height,
-                                    const int radius,
-                                    const float feathering,
-                                    const int iterations,
-                                    const dt_iop_guided_filter_blending_t filter,
-                                    const float quantization,
-                                    const float quantize_min,
-                                    const float quantize_max)
-{
-  // Works in-place on a grey image, see fast_surface_blur()
-  // in common/fast_guided_filter.h
-
-  // A down-scaling of 4 seems empirically safe and consistent no matter the
-  // image zoom level
-  const float scaling = 4.0f;
-  const int ds_radius = (radius < 4) ? 1 : (int)((float)radius / scaling);
-
-  // the downscaled dimensions can round down to zero on thumbnails
-  const int ds_width = MAX(1, (int)((float)width / scaling));
-  const int ds_height = MAX(1, (int)((float)height / scaling));
-
-  const size_t ds_bsize = (size_t)ds_width * ds_height * sizeof(float);
-
-  // without quantization the guide is the image itself: skip the copy
-  // quantize() would make and pack the image twice instead
-  const gboolean use_mask = (quantization != 0.0f);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  cl_mem dev_ds_image = dt_opencl_alloc_device_buffer(devid, ds_bsize);
-  cl_mem dev_ds_mask = use_mask
-    ? dt_opencl_alloc_device_buffer(devid, ds_bsize)
-    : NULL;
-  cl_mem dev_ds_ab = dt_opencl_alloc_device_buffer(devid, 2 * ds_bsize);
-  // array of struct : { { guide, mask, guide * guide, guide * mask } }
-  cl_mem dev_packed = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-  // scratch space of the box average, large enough for both channel counts
-  cl_mem dev_tmp = dt_opencl_alloc_device_buffer(devid, 4 * ds_bsize);
-
-  if(!dev_ds_image || !dev_ds_ab || !dev_packed || !dev_tmp
-     || (use_mask && !dev_ds_mask))
-    goto error;
-  err = CL_SUCCESS;
-
-  // the quantized guide of the variance analysis, see variance_analyse()
-  cl_mem dev_guide = use_mask ? dev_ds_mask : dev_ds_image;
-
-  // Downsample the image for speed-up
-  err = dt_interpolate_bilinear_cl(devid, dev_image, width, height,
-                                   dev_ds_image, ds_width, ds_height, 1);
-  if(err != CL_SUCCESS) goto error;
-
-  // Iterations of filter models the diffusion, sort of
-  for(int i = 0; i < iterations; ++i)
   {
-    if(use_mask)
+    const dt_halide_gaussian_t gaussian = dt_halide_gaussian(radius, DT_IOP_GAUSSIAN_ZERO);
+    const __typeof__(backend->toneequal_eigf) filter = d->quantization != 0.f
+      ? backend->toneequal_eigf_quantized : backend->toneequal_eigf;
+    for(int i = 0; !err && i < d->iterations; i++)
     {
-      // (Re)build the mask from the quantized image to help guiding
-      err = _quantize_cl(devid, gd, dev_ds_image, dev_ds_mask, ds_width, ds_height,
-                         quantization, quantize_min, quantize_max);
-      if(err != CL_SUCCESS) goto error;
-    }
-
-    // Perform the patch-wise variance analyse to get the a and b parameters
-    // for the linear blending s.t. mask = a * I + b
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_gf_pack,
-            ds_width, ds_height,
-            CLARG(dev_guide), CLARG(dev_ds_image), CLARG(dev_packed),
-            CLARG(ds_width), CLARG(ds_height));
-    if(err != CL_SUCCESS) goto error;
-
-    err = _box_mean_cl(devid, gd, dev_packed, dev_tmp,
-                       ds_width, ds_height, 4, ds_radius);
-    if(err != CL_SUCCESS) goto error;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_gf_ab,
-            ds_width, ds_height,
-            CLARG(dev_packed), CLARG(dev_ds_ab),
-            CLARG(ds_width), CLARG(ds_height), CLARG(feathering));
-    if(err != CL_SUCCESS) goto error;
-
-    // Compute the patch-wise average of parameters a and b
-    err = _box_mean_cl(devid, gd, dev_ds_ab, dev_tmp,
-                       ds_width, ds_height, 2, ds_radius);
-    if(err != CL_SUCCESS) goto error;
-
-    if(i != iterations - 1)
-    {
-      // Process the intermediate filtered image
-      const int blending = DT_GF_BLENDING_LINEAR;
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_gf_blend,
-              ds_width, ds_height,
-              CLARG(dev_ds_image), CLARG(dev_ds_ab),
-              CLARG(ds_width), CLARG(ds_height), CLARG(blending));
-      if(err != CL_SUCCESS) goto error;
+      halide_buffer_t *const next = current == output ? &full->buffer : output;
+      err = filter(current, grid.width, grid.height, d->feathering, d->quantization,
+                   i + 1 == d->iterations && d->average, DT_HALIDE_GAUSSIAN(gaussian), next);
+      current = next;
     }
   }
-
-  // Finally, blend the guided image, sampling the blending parameters a and b
-  // at the downscaled size: this spares the full size buffer their upsampled
-  // copy took, and a full size pass to write and read it
-  {
-    const int blending = filter;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_gf_blend_upsample,
-            width, height,
-            CLARG(dev_image), CLARG(width), CLARG(height),
-            CLARG(dev_ds_ab), CLARG(ds_width), CLARG(ds_height),
-            CLARG(blending));
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_packed);
-  dt_opencl_release_mem_object(dev_ds_ab);
-  dt_opencl_release_mem_object(dev_ds_mask);
-  dt_opencl_release_mem_object(dev_ds_image);
+  dt_halide_free(full);
   return err;
 }
 
-
-static cl_int _fast_eigf_surface_blur_cl(const int devid,
-                                         const dt_iop_toneequalizer_global_data_t *const gd,
-                                         cl_mem dev_image,
-                                         const int width,
-                                         const int height,
-                                         const float sigma,
-                                         const float feathering,
-                                         const int iterations,
-                                         const dt_iop_guided_filter_blending_t filter,
-                                         const float quantization,
-                                         const float quantize_min,
-                                         const float quantize_max)
+static int _record_luminance(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  // Works in-place on a grey image, see fast_eigf_surface_blur()
-  // in common/eigf.h
-  const float scaling = fmaxf(fminf(sigma, 4.0f), 1.0f);
-  const float ds_sigma = fmaxf(sigma / scaling, 1.0f);
-
-  // the downscaled dimensions can round down to zero on thumbnails
-  const int ds_width = MAX(1, (int)((float)width / scaling));
-  const int ds_height = MAX(1, (int)((float)height / scaling));
-
-  const size_t bsize = (size_t)width * height * sizeof(float);
-  const size_t ds_bsize = (size_t)ds_width * ds_height * sizeof(float);
-
-  // without quantization the guide is the image itself, which halves the
-  // number of terms to blur
-  const gboolean use_mask = (quantization != 0.0f);
-  const int ch = use_mask ? 4 : 2;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  cl_mem dev_mask = use_mask
-    ? dt_opencl_alloc_device_buffer(devid, bsize)
-    : NULL;
-  cl_mem dev_ds_mask = use_mask
-    ? dt_opencl_alloc_device_buffer(devid, ds_bsize)
-    : NULL;
-  cl_mem dev_ds_image = dt_opencl_alloc_device_buffer(devid, ds_bsize);
-  // average - variance arrays: store the guide and mask averages and variances.
-  // they stay at the downscaled size, the blend kernels sample them bilinearly
-  cl_mem dev_ds_av = dt_opencl_alloc_device_buffer(devid, ch * ds_bsize);
-
-  if(!dev_ds_image || !dev_ds_av
-     || (use_mask && (!dev_mask || !dev_ds_mask)))
-    goto error;
-  err = CL_SUCCESS;
-
-  // Iterations of filter models the diffusion, sort of
-  for(int i = 0; i < iterations; i++)
-  {
-    // blend linear for all intermediate images, use filter for last iteration
-    const int blending = (i == iterations - 1) ? (int)filter : DT_GF_BLENDING_LINEAR;
-
-    err = dt_interpolate_bilinear_cl(devid, dev_image, width, height,
-                                     dev_ds_image, ds_width, ds_height, 1);
-    if(err != CL_SUCCESS) goto error;
-
-    if(use_mask)
-    {
-      // (Re)build the mask from the quantized image to help guiding
-      err = _quantize_cl(devid, gd, dev_image, dev_mask, width, height,
-                         quantization, quantize_min, quantize_max);
-      if(err != CL_SUCCESS) goto error;
-
-      // Downsample the mask for speed-up
-      err = dt_interpolate_bilinear_cl(devid, dev_mask, width, height,
-                                       dev_ds_mask, ds_width, ds_height, 1);
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_eigf_pack_4c,
-              ds_width, ds_height,
-              CLARG(dev_ds_mask), CLARG(dev_ds_image), CLARG(dev_ds_av),
-              CLARG(ds_width), CLARG(ds_height));
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_gaussian_mean_blur_cl(devid, dev_ds_av,
-                                     ds_width, ds_height, 4, ds_sigma);
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_eigf_finish_4c,
-              ds_width, ds_height,
-              CLARG(dev_ds_av), CLARG(ds_width), CLARG(ds_height));
-      if(err != CL_SUCCESS) goto error;
-
-      // Blend the guided image
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_eigf_blend,
-              width, height,
-              CLARG(dev_image), CLARG(dev_mask), CLARG(width), CLARG(height),
-              CLARG(dev_ds_av), CLARG(ds_width), CLARG(ds_height),
-              CLARG(blending), CLARG(feathering));
-      if(err != CL_SUCCESS) goto error;
-    }
-    else
-    {
-      // no need to build a mask
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_eigf_pack_2c,
-              ds_width, ds_height,
-              CLARG(dev_ds_image), CLARG(dev_ds_av),
-              CLARG(ds_width), CLARG(ds_height));
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_gaussian_mean_blur_cl(devid, dev_ds_av,
-                                     ds_width, ds_height, 2, ds_sigma);
-      if(err != CL_SUCCESS) goto error;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_eigf_finish_2c,
-              ds_width, ds_height,
-              CLARG(dev_ds_av), CLARG(ds_width), CLARG(ds_height));
-      if(err != CL_SUCCESS) goto error;
-
-      // Blend the guided image
-      err = dt_opencl_enqueue_kernel_2d_args
-        (devid, gd->kernel_toneequal_eigf_blend_no_mask, width, height,
-         CLARG(dev_image), CLARG(width), CLARG(height),
-         CLARG(dev_ds_av), CLARG(ds_width), CLARG(ds_height),
-         CLARG(blending), CLARG(feathering));
-      if(err != CL_SUCCESS) goto error;
-    }
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_ds_av);
-  dt_opencl_release_mem_object(dev_ds_image);
-  dt_opencl_release_mem_object(dev_ds_mask);
-  dt_opencl_release_mem_object(dev_mask);
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  float *const pixels = dt_alloc_align_float((size_t)roi->width * roi->height);
+  if(!pixels) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t mask;
+  dt_halide_bind_channels(&mask, roi, pixels, 1);
+  int err = _luminance(piece, call, roi, &mask.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &mask.buffer);
+  halide_device_free(NULL, &mask.buffer);
+  if(err) dt_free_align(pixels);
+  else dt_preview_data_record(piece, pixels, roi->width, roi->height, 1);
   return err;
 }
 
-
-static cl_int _compute_luminance_mask_cl(const int devid,
-                                         const dt_iop_toneequalizer_global_data_t *const gd,
-                                         cl_mem dev_in,
-                                         cl_mem dev_luminance,
-                                         const int width,
-                                         const int height,
-                                         const dt_iop_toneequalizer_data_t *const d)
-{
-  // Contrast boosting is done around the average luminance of the mask for the
-  // plain filters only, see compute_luminance_mask() above
-  const gboolean boost_contrast = (d->details == DT_TONEEQ_GUIDED)
-                               || (d->details == DT_TONEEQ_EIGF);
-  const int method = d->method;
-  const float exposure_boost = d->exposure_boost;
-  const float fulcrum = boost_contrast ? CONTRAST_FULCRUM : 0.0f;
-  const float contrast_boost = boost_contrast ? d->contrast_boost : 1.0f;
-
-  const cl_int err =
-    dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_luminance_mask,
-            width, height,
-            CLARG(dev_in), CLARG(dev_luminance), CLARG(width), CLARG(height),
-            CLARG(method), CLARG(exposure_boost),
-            CLARG(fulcrum), CLARG(contrast_boost));
-  if(err != CL_SUCCESS) return err;
-
-  switch(d->details)
-  {
-    case DT_TONEEQ_AVG_GUIDED:
-      return _fast_surface_blur_cl(devid, gd, dev_luminance, width, height,
-                                   d->radius, d->feathering, d->iterations,
-                                   DT_GF_BLENDING_GEOMEAN, d->quantization,
-                                   exp2f(-14.0f), 4.0f);
-
-    case DT_TONEEQ_GUIDED:
-      return _fast_surface_blur_cl(devid, gd, dev_luminance, width, height,
-                                   d->radius, d->feathering, d->iterations,
-                                   DT_GF_BLENDING_LINEAR, d->quantization,
-                                   exp2f(-14.0f), 4.0f);
-
-    case DT_TONEEQ_AVG_EIGF:
-      return _fast_eigf_surface_blur_cl(devid, gd, dev_luminance, width, height,
-                                        d->radius, d->feathering, d->iterations,
-                                        DT_GF_BLENDING_GEOMEAN, d->quantization,
-                                        exp2f(-14.0f), 4.0f);
-
-    case DT_TONEEQ_EIGF:
-      return _fast_eigf_surface_blur_cl(devid, gd, dev_luminance, width, height,
-                                        d->radius, d->feathering, d->iterations,
-                                        DT_GF_BLENDING_LINEAR, d->quantization,
-                                        exp2f(-14.0f), 4.0f);
-
-    case DT_TONEEQ_NONE:
-    default:
-      return CL_SUCCESS;
-  }
-}
-
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_toneequalizer_data_t *const d = piece->data;
-  const dt_iop_toneequalizer_global_data_t *const gd = self->global_data;
-
-  if(piece->colors != 4) return DT_OPENCL_PROCESS_CL;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const size_t num_elem = (size_t)width * height;
-  const size_t bsize = num_elem * sizeof(float);
-  cl_mem dev_luminance = dt_opencl_alloc_device_buffer(devid, bsize);
-  if(!dev_luminance) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  cl_int err = _compute_luminance_mask_cl(devid, gd, dev_in, dev_luminance, width, height, d);
-  if(err != CL_SUCCESS) goto error;
-
-  // The output dimensions need to be smaller or equal to the input ones
-  const int out_width = MIN(width, roi_out->width);
-  const int out_height = MIN(height, roi_out->height);
-  const int offset_x = (roi_in->x < roi_out->x) ? roi_out->x - roi_in->x : 0;
-  const int offset_y = (roi_in->y < roi_out->y) ? roi_out->y - roi_in->y : 0;
-
-  if(piece->plan.display)
+  const halide_dimension_t *const in = call->input->dim;
+  const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
+  dt_halide_buffer_t *const mask = dt_halide_alloc_channels(call->backend, &roi, 1);
+  if(!mask) return halide_error_code_out_of_memory;
+  int err = _luminance(piece, call, &roi, &mask->buffer);
+  if(!err)
   {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_display_mask,
-            out_width, out_height,
-            CLARG(dev_in), CLARG(dev_luminance), CLARG(dev_out),
-            CLARG(out_width), CLARG(out_height), CLARG(width),
-            CLARG(offset_x), CLARG(offset_y));
-    if(err != CL_SUCCESS) goto error;
-
-    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+    const float *const f = d->factors;
+    err = call->backend->toneequal(call->input, &mask->buffer, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                                   gaussian_denom(d->smoothing), piece->plan.display, call->output);
   }
-  else
-  {
-    // the correction is interpolated by a series of gaussians, which is
-    // cheaper on a GPU than uploading the correction LUT used by the CPU code
-    const float gauss_denom = gaussian_denom(d->smoothing);
-
-    // the 8 octave factors are passed as two float4, so keep the halves in
-    // their own pointers : CLFLARRAY() casts before it adds an offset
-    const float *const restrict factors_low = d->factors;
-    const float *const restrict factors_high = d->factors + PIXEL_CHAN / 2;
-
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_toneequal_apply,
-            out_width, out_height,
-            CLARG(dev_in), CLARG(dev_luminance), CLARG(dev_out),
-            CLARG(out_width), CLARG(out_height), CLARG(width),
-            CLARG(offset_x), CLARG(offset_y),
-            CLFLARRAY(4, factors_low), CLFLARRAY(4, factors_high),
-            CLARG(gauss_denom));
-  }
-
-  if(err == CL_SUCCESS && piece->plan.readout)
-  {
-    float *const luminance = dt_alloc_align_float(num_elem);
-    if(!luminance)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto error;
-    }
-    err = dt_opencl_read_buffer_from_device(devid, luminance, dev_luminance, 0, bsize, TRUE);
-    if(err == CL_SUCCESS)
-      dt_preview_data_record(piece, luminance, width, height, 1);
-    else
-      dt_free_align(luminance);
-  }
-
-error:
-  dt_opencl_release_mem_object(dev_luminance);
+  dt_halide_free(mask);
+  if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
 }
 
-#endif // HAVE_OPENCL
-
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_toneequalizer_data_t *const d = piece->data;
-
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
-
-  // in and out buffers plus the full size luminance mask, expressed as a
-  // multiple of a 4 channel image buffer
-  float factor = 2.25f;
-
-  switch(d->details)
+  tiling->factor += .25f;
+  if(d->iterations)
   {
-    case DT_TONEEQ_AVG_GUIDED:
-    case DT_TONEEQ_GUIDED:
-      // the sixteenth-sized working set of the guided filter
-      factor += 0.25f;
-      break;
-
-    case DT_TONEEQ_AVG_EIGF:
-    case DT_TONEEQ_EIGF:
-    {
-      // the downscaling factor of the EIGF depends on the filter radius
-      const float scaling = fmaxf(fminf((float)d->radius, 4.0f), 1.0f);
-      const float ds = 1.0f / (scaling * scaling);
-      factor += (d->quantization != 0.0f)
-        ? 0.25f + 3.5f * ds  // full size mask, downscaled averages and gaussian buffers
-        : 1.75f * ds;
-      break;
-    }
-
-    case DT_TONEEQ_NONE:
-    default:
-      break;
+    dt_iop_roi_t grid;
+    _model_grid(piece, roi_in, &grid);
+    // both scan directions of each Gaussian axis can coexist
+    const int planes = d->guided ? 10 : d->quantization == 0.f ? 8 : 16;
+    const float ratio = ((float)grid.width * grid.height) / ((float)roi_in->width * roi_in->height);
+    tiling->factor += .25f + .25f * planes * ratio;
   }
-
-  tiling->factor = factor;
-  tiling->factor_cl = factor;
 }
-
-void modify_roi_in(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out,
-                   dt_iop_roi_t *roi_in)
-{
-  // Pad the zoomed-in view to avoid weird stuff with local averages
-  // at the borders of the preview
-
-  dt_iop_toneequalizer_data_t *const d = piece->data;
-
-  // Get the scaled window radius for the box average
-  const int max_size = (piece->iwidth > piece->iheight) ? piece->iwidth : piece->iheight;
-  const float diameter = d->blending * max_size * roi_in->scale;
-  const int radius = (int)((diameter - 1.0f) / ( 2.0f));
-  d->radius = radius;
-}
-
 
 /***
  * Setters and Getters for parameters
@@ -1507,27 +854,6 @@ void modify_roi_in(dt_iop_module_t *self,
  * should be used in combination with a tone curve or filmic.
  *
  ***/
-
-static void compute_correction_lut(float* restrict lut,
-                                   const float sigma,
-                                   const float *const restrict factors)
-{
-  const float gauss_denom = gaussian_denom(sigma);
-  assert(PIXEL_CHAN == 8);
-
-  DT_OMP_FOR(shared(centers_ops))
-  for(int j = 0; j <= LUT_RESOLUTION * PIXEL_CHAN; j++)
-  {
-    // build the correction for each pixel
-    // as the sum of the contribution of each luminance channelcorrection
-    const float exposure = (float)j / (float)LUT_RESOLUTION + DT_TONEEQ_MIN_EV;
-    float result = 0.0f;
-    for(int i = 0; i < PIXEL_CHAN; i++)
-      result += gaussian_func(exposure - centers_ops[i], gauss_denom) * factors[i];
-    // the user-set correction is expected in [-2;+2] EV, so is the interpolated one
-    lut[j] = fast_clamp(result, 0.25f, 4.0f);
-  }
-}
 
 static void get_channels_gains(float factors[CHANNELS],
                                const dt_iop_toneequalizer_params_t *p)
@@ -1778,81 +1104,6 @@ static inline gboolean update_curve_lut(dt_iop_module_t *self)
 }
 
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 45; // toneequal.cl, from programs.conf
-
-  dt_iop_toneequalizer_global_data_t *gd = malloc(sizeof(dt_iop_toneequalizer_global_data_t));
-
-  self->data = gd;
-
-  gd->kernel_toneequal_luminance_mask =
-    dt_opencl_create_kernel(program, "toneequal_luminance_mask");
-  gd->kernel_toneequal_apply =
-    dt_opencl_create_kernel(program, "toneequal_apply");
-  gd->kernel_toneequal_display_mask =
-    dt_opencl_create_kernel(program, "toneequal_display_mask");
-  gd->kernel_toneequal_quantize =
-    dt_opencl_create_kernel(program, "toneequal_quantize");
-  gd->kernel_toneequal_box_mean_x_2c =
-    dt_opencl_create_kernel(program, "toneequal_box_mean_x_2c");
-  gd->kernel_toneequal_box_mean_y_2c =
-    dt_opencl_create_kernel(program, "toneequal_box_mean_y_2c");
-  gd->kernel_toneequal_box_mean_x_4c =
-    dt_opencl_create_kernel(program, "toneequal_box_mean_x_4c");
-  gd->kernel_toneequal_box_mean_y_4c =
-    dt_opencl_create_kernel(program, "toneequal_box_mean_y_4c");
-  gd->kernel_toneequal_gf_pack =
-    dt_opencl_create_kernel(program, "toneequal_gf_pack");
-  gd->kernel_toneequal_gf_ab =
-    dt_opencl_create_kernel(program, "toneequal_gf_ab");
-  gd->kernel_toneequal_gf_blend =
-    dt_opencl_create_kernel(program, "toneequal_gf_blend");
-  gd->kernel_toneequal_gf_blend_upsample =
-    dt_opencl_create_kernel(program, "toneequal_gf_blend_upsample");
-  gd->kernel_toneequal_eigf_pack_4c =
-    dt_opencl_create_kernel(program, "toneequal_eigf_pack_4c");
-  gd->kernel_toneequal_eigf_finish_4c =
-    dt_opencl_create_kernel(program, "toneequal_eigf_finish_4c");
-  gd->kernel_toneequal_eigf_pack_2c =
-    dt_opencl_create_kernel(program, "toneequal_eigf_pack_2c");
-  gd->kernel_toneequal_eigf_finish_2c =
-    dt_opencl_create_kernel(program, "toneequal_eigf_finish_2c");
-  gd->kernel_toneequal_eigf_blend =
-    dt_opencl_create_kernel(program, "toneequal_eigf_blend");
-  gd->kernel_toneequal_eigf_blend_no_mask =
-    dt_opencl_create_kernel(program, "toneequal_eigf_blend_no_mask");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_toneequalizer_global_data_t *gd = self->data;
-
-  dt_opencl_free_kernel(gd->kernel_toneequal_luminance_mask);
-  dt_opencl_free_kernel(gd->kernel_toneequal_apply);
-  dt_opencl_free_kernel(gd->kernel_toneequal_display_mask);
-  dt_opencl_free_kernel(gd->kernel_toneequal_quantize);
-  dt_opencl_free_kernel(gd->kernel_toneequal_box_mean_x_2c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_box_mean_y_2c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_box_mean_x_4c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_box_mean_y_4c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_gf_pack);
-  dt_opencl_free_kernel(gd->kernel_toneequal_gf_ab);
-  dt_opencl_free_kernel(gd->kernel_toneequal_gf_blend);
-  dt_opencl_free_kernel(gd->kernel_toneequal_gf_blend_upsample);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_pack_4c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_finish_4c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_pack_2c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_finish_2c);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_blend);
-  dt_opencl_free_kernel(gd->kernel_toneequal_eigf_blend_no_mask);
-
-  free(self->data);
-  self->data = NULL;
-}
-
-
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
                    dt_dev_pixelpipe_t *pipe,
@@ -1863,8 +1114,9 @@ void commit_params(dt_iop_module_t *self,
 
   // Trivial params passing
   d->method = p->method;
-  d->details = p->details;
-  d->iterations = p->iterations;
+  d->guided = p->details == DT_TONEEQ_GUIDED || p->details == DT_TONEEQ_AVG_GUIDED;
+  d->average = p->details == DT_TONEEQ_AVG_GUIDED || p->details == DT_TONEEQ_AVG_EIGF;
+  d->iterations = p->details == DT_TONEEQ_NONE ? 0 : p->iterations;
   d->smoothing = p->smoothing;
   d->quantization = p->quantization;
 
@@ -1883,9 +1135,8 @@ void commit_params(dt_iop_module_t *self,
   float samples[CHANNELS] DT_ALIGNED_ARRAY;
   _solve_curve(p, matrix, samples, d->factors, TRUE);
 
-  // compute the correction LUT here to spare some time in process
-  // when computing several times toneequalizer with same parameters
-  compute_correction_lut(d->correction_lut, d->smoothing, d->factors);
+  // the reduced grid and the recursive Gaussian use the full image boundaries
+  piece->region = d->iterations ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
 }
 
 
@@ -1894,7 +1145,8 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_toneequalizer_data_t);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->record_readout = _record_luminance;
 }
 
 

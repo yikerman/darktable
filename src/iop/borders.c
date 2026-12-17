@@ -17,8 +17,6 @@
 */
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
-#include "common/imagebuf.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -293,15 +291,6 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-typedef struct dt_iop_borders_global_data_t
-{
-  int kernel_borders_fill;
-} dt_iop_borders_global_data_t;
-
-
-typedef struct dt_iop_borders_params_t dt_iop_borders_data_t;
-
-
 const char *name()
 {
   return _("framing");
@@ -350,7 +339,7 @@ void modify_roi_out(dt_iop_module_t *self,
                     const dt_iop_roi_t *roi_in)
 {
   *roi_out = *roi_in;
-  dt_iop_borders_data_t *d = piece->data;
+  dt_iop_borders_params_t *d = piece->data;
 
   const float size = fabsf(d->size);
 
@@ -451,9 +440,8 @@ void modify_roi_out(dt_iop_module_t *self,
 
 static dt_iop_border_positions_t _layout(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
 {
-  const dt_iop_borders_data_t *const d = piece->data;
-  return dt_iop_border_layout(piece, out, d->pos_h, d->pos_v, d->color, d->frame_color,
-                              d->frame_size, d->frame_offset);
+  const dt_iop_borders_params_t *const d = piece->data;
+  return dt_iop_border_layout(piece, out, d->pos_h, d->pos_v, d->frame_size, d->frame_offset);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -491,53 +479,15 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  dt_iop_copy_mask_with_border(out, in, roi_in->width, &binfo);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  dt_iop_copy_image_with_border(ovoid, ivoid, roi_in->width, &binfo);
+  const dt_iop_borders_params_t *const p = piece->data;
+  const dt_iop_border_positions_t layout = _layout(piece, &piece->processed_roi_out);
+  return dt_iop_border_process(call, &layout, p->color, p->frame_color);
 }
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_borders_global_data_t *const gd = self->global_data;
-  const dt_iop_border_positions_t binfo = _layout(piece, roi_out);
-  return dt_iop_copy_image_with_border_cl(piece->pipe->devid, gd->kernel_borders_fill,
-                                           dev_in, dev_out, &binfo);
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-
-  dt_iop_borders_global_data_t *gd = malloc(sizeof(dt_iop_borders_global_data_t));
-  self->data = gd;
-  gd->kernel_borders_fill = dt_opencl_create_kernel(program, "borders_fill");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_borders_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_borders_fill);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
@@ -545,24 +495,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   piece->region = DT_DEV_REGION_POINTWISE;
-  dt_iop_borders_params_t *p = (dt_iop_borders_params_t *)p1;
-  dt_iop_borders_data_t *d = piece->data;
-  memcpy(d, p, sizeof(dt_iop_borders_params_t));
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = malloc(sizeof(dt_iop_borders_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  memcpy(piece->data, p1, self->params_size);
 }
 
 void init_presets(dt_iop_module_so_t *self)

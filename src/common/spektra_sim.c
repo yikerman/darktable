@@ -32,16 +32,6 @@
  *   [st]  runtime stage modules (stages dir)             stage orchestration & constants
  */
 
-/* -fno-math-errno, as a source pragma, not a CMake compile option: the
-   option is GCC and Clang spelling and would have to be guarded by compiler id
-   in CMakeLists, and a guard there silently drops the optimisation for any
-   compiler the condition does not name. __GNUC__ answers the same question at
-   the point where it matters, and matches how the rest of the tree does it
-   (see common/box_filters.cc).
-
-   The gain is around the powf/exp2f/log10f calls in the per-pixel paths: told
-   that they never set errno, the compiler is free to inline and vectorise them
-   instead of treating each as a call with side effects. */
 #ifdef __GNUC__
 #pragma GCC optimize("no-math-errno")
 #endif
@@ -65,21 +55,7 @@
 #include <string.h>
 
 #define SF_LOG_EPS 1e-10
-/* float twin, for the per-pixel float paths. spektrafilm.cl adds 1e-10f in
-   float; adding the double constant here instead promotes the sum to double
-   and rounds it back, which lands one ULP away from the kernel on roughly one
-   deep-shadow value in a thousand -- upstream of the grain sampler. */
 #define SF_LOG_EPS_F 1e-10f
-
-/* pow10 / log10 through spektra_core.h's own exp2/log2, NOT the platform
-   exp2f/log2f. The kernel has to compute the same thing, and OpenCL specifies
-   exp2/log2 only to <=3 ULP where glibc rounds correctly, so a library call
-   here is a library call the GPU cannot match. grain_exp2f/grain_log2f are built
-   from correctly-rounded operations alone and agree bit-for-bit on both
-   sides; see their comment for why a ULP here is not a ULP by the time it
-   reaches the grain sampler. */
-#define SF_POW10F(x) grain_exp2f((x) * 3.321928094887362f)  /* x * log2f(10) */
-#define SF_LOG10F(x) (grain_log2f(x) * 0.3010299956639812f)  /* log2f(x) * log10(2) */
 #define SF_TC_KNEE_T 0.0 /* [gc] InputGamutCompressSpec.knee */
 #define SF_TC_KNEE_L 1.0
 #define SF_TC_KNEE_P 6.0
@@ -105,7 +81,7 @@
 
 /* Generic (still film, strong-antihalation) halation baseline. Used when a
  * pack/stock has no film_render_defaults[stock].halation entry
- * (see sf_sim_build() and sf_sim_halation_params() below). Mirrors
+ * (see sf_sim_build() below). Mirrors
  * upstream's ('still', 'strong') entry in params_builder.py's
  * _HALATION_PRESETS. */
 #define SF_HALATION_STRENGTH_DEFAULT_R 0.05
@@ -154,22 +130,6 @@ static void mat3_mulv(double out[3],
   out[2] = r2;
 }
 
-/* float sibling, matching spektrafilm.cl's sf_mat3 exactly (same operand
-   order) -- used by the scan-stage fast path so it accumulates in the same
-   precision as the GPU kernel. */
-/* ---- fma parity with spektrafilm.cl -------------------------------------
-   The dot products and polynomials below use explicit fmaf() in the same
-   nesting as their kernel twins (sf_mat3, dt_mitchell_weight, sf_cubic2d).
-
-   Not cosmetic. The host honours -ffp-contract=off, so a bare a*b + c*d + e*f
-   compiles to separate multiplies and adds; the device compiler ignores
-   #pragma OPENCL FP_CONTRACT OFF and fuses anyway -- which is why pinning the
-   YvV recursion with fma() moved the CPU/GPU divergence where the pragma
-   alone did nothing. Left bare, every matrix multiply and every Mitchell
-   weight in the expose stage lands a fraction of an ULP from its twin, and
-   expose is stage one, so nothing downstream can agree afterwards. An
-   explicit fma is IEEE-defined and correctly rounded, so pinning both sides
-   makes them agree by construction rather than by compiler flag. */
 
 static inline void mat3_mulv_f(float out[3],
                                const float m[9],
@@ -255,9 +215,6 @@ static const double SF_OKLAB_M1[9]
 static const double SF_OKLAB_M2[9]
     = { 0.2104542553, 0.7936177850, -0.0040720468, 1.9779984951, -2.4285922050,
         0.4505937099, 0.0259040371, 0.7827717662, -0.8086757660 };
-/* float mirrors of the two constants above, for sf_sim_scan's fast path --
-   see the *_f functions near xyz_to_oklab/oklab_to_xyz for why this needs to
-   be a float32 constant, not just SF_OKLAB_M1/M2 cast on the fly. */
 static const float SF_OKLAB_M1_F[9]
     = { 0.8189330101f, 0.3618667424f, -0.1288597137f, 0.0329845436f, 0.9293118715f,
         0.0361456387f, 0.0482003018f, 0.2643662691f, 0.6338517070f };
@@ -265,10 +222,6 @@ static const float SF_OKLAB_M2_F[9]
     = { 0.2104542553f, 0.7936177850f, -0.0040720468f, 1.9779984951f, -2.4285922050f,
         0.4505937099f, 0.0259040371f, 0.7827717662f, -0.8086757660f };
 
-/* forward decl: defined near the other cpNf GPU-export helpers below, needed
-   here already to populate the *_f mirror matrices at build time (see
-   sf_sim_build) so sf_sim_scan's fast path can match spektrafilm.cl's
-   float32 arithmetic instead of running the scan/gamut stage in double. */
 static void cp9f(float dst[9], const double src[9]);
 
 /* ------------------------------------------------------------------------ */
@@ -359,7 +312,7 @@ struct sf_sim_t
 
   /* filming */
   double m_in[9];    /* input linear RGB -> XYZ adapted to film ref illuminant */
-  float m_in_f[9];   /* float copy for fast per-pixel path */
+  float m_in_f[9];
   float ev_scale_f;
   double ev_scale;
   /* [cr] black_white_filming_exposure_correction: the exposure factor a
@@ -369,7 +322,7 @@ struct sf_sim_t
   float raw_scale_f;
   int tc_n;
   double *tc_lut;    /* tc_n*tc_n*3 raw CMY exposure (double) */
-  float *tc_lut_f;   /* float copy — halves cache footprint, enables fast path */
+  float *tc_lut_f;
 
   /* precomputed float inverses (avoid div per pixel in hot loops) */
   float inv_le_step;
@@ -381,7 +334,7 @@ struct sf_sim_t
   double le0, le_step; /* uniform log exposure grid */
   double curves_norm[SF_NLE][3];
   double curves_before[SF_NLE][3];
-  float curves_norm_f[SF_NLE][3];   /* float copies for fast per-pixel path */
+  float curves_norm_f[SF_NLE][3];
   float curves_before_f[SF_NLE][3];
   /* per-sublayer, post-chemistry-morph raw (un-floored) curve values, valid
    * only when film->curves_model.n_layers > 0 -- the layer-resolved sibling
@@ -440,7 +393,7 @@ struct sf_sim_t
   double grain_layer_npart[SF_GRAIN_MAX_SUBLAYERS][3];
   /* per-sublayer density floor (density_max_fractions[sl] * grain_density_min),
      needed to convert the interpolated net sub-layer density back to the
-     absolute value grain_layer_particle() expects. */
+     absolute value the grain sampler expects. */
   double grain_layer_dmin[SF_GRAIN_MAX_SUBLAYERS][3];
   /* raw (un-summed) per-sub-layer curve terms across the exposure grid, and
      their sum (self-consistent by construction, used as the lookup axis to
@@ -488,9 +441,7 @@ struct sf_sim_t
   float glare_xyz_f[3]; /* illum_view_xyz in float, for the glare veil */
   double scan_lo[3], scan_hi[3];
   double m_out[9]; /* XYZ (viewing illum) -> linear output RGB (CAT02) */
-  float m_out_f[9]; /* float mirror, so the scan fast path (sf_sim_scan) runs
-                        this matrix multiply at the same precision as
-                        spektrafilm.cl's spektrafilm_scan kernel */
+  float m_out_f[9];
   /* scanner black/white point correction (positive film scans only):
      xyz *= clip(bw_m*Y + bw_q, 0, 1)/Y after xyz = 10^log_xyz.
      Mirrors color_reference.black_white_xyz_correction with
@@ -502,11 +453,8 @@ struct sf_sim_t
   int lut_steps;
   double *enl_lut, *enl_sx, *enl_sy, *enl_sz, *enl_cmin, *enl_cmax;
   double *scan_lut, *scan_sx, *scan_sy, *scan_sz, *scan_cmin, *scan_cmax;
-  float *enl_lut_f;   /* float copies for the fast per-pixel path */
+  float *enl_lut_f;
   float *scan_lut_f;
-  /* float copies of the slope/bound tables, so the fast path runs the same
-     monotone-PCHIP evaluator as sf_pchip3d() in spektrafilm.cl instead of
-     silently degrading to trilinear (see sf_sim_print_expose/sf_sim_scan). */
   float *enl_sx_f, *enl_sy_f, *enl_sz_f, *enl_cmin_f, *enl_cmax_f;
   float *scan_sx_f, *scan_sy_f, *scan_sz_f, *scan_cmin_f, *scan_cmax_f;
 
@@ -516,12 +464,6 @@ struct sf_sim_t
   double out_scale;
   double out_rgb2xyz[9], out_xyz2rgb[9];
   double oklab_m1inv[9], oklab_m2inv[9];
-  /* float mirrors of the five matrices above (plus SF_OKLAB_M1/M2 themselves),
-     for the same reason as m_out_f: sf_sim_scan's OkLCh compression must run
-     in float, matching spektrafilm.cl's sf_xyz_to_oklab/sf_oklab_to_xyz, or
-     it silently diverges from the GPU path on every pixel that goes through
-     gamut compression -- not just on rounding at the edges of some branch,
-     the way most CPU/GPU drift in this module works. */
   float out_rgb2xyz_f[9], out_xyz2rgb_f[9];
   float oklab_m1inv_f[9], oklab_m2inv_f[9];
   float *cmax; /* SF_CMAX_NL × SF_CMAX_NH */
@@ -1840,10 +1782,6 @@ static inline double reinhard_knee(double d,
   return threshold + scale * y;
 }
 
-/* float sibling -- matches spektrafilm.cl's sf_knee exactly. Used only by
-   the scan-stage fast path (compress_rgb_oklch_f/compress_rgb_aces_f); the
-   double version above stays for the tone curve knee, which runs once per
-   build_film_curves entry and has no GPU counterpart to match. */
 static inline float reinhard_knee_f(float d,
                                     float threshold,
                                     float limit,
@@ -1853,7 +1791,7 @@ static inline float reinhard_knee_f(float d,
   const float scale = limit - threshold;
   const float x = (d - threshold) / scale;
   const float y = x / powf(1.0f + powf(x, power), 1.0f / power);
-  return fmaf(scale, y, threshold); /* matching sf_knee() in spektrafilm.cl */
+  return fmaf(scale, y, threshold);
 }
 
 /* distance from origin along unit direction to the first polygon crossing */
@@ -1918,10 +1856,6 @@ static inline double mitchell_weight(double t)
   return 0.0;
 }
 
-/* the float weights are dt_mitchell_weight() of common/math.h, shared with
-   the OpenCL kernels. The double version above stays for cubic_interp_2d(),
-   which only runs at sim-build time and has no GPU counterpart to agree
-   with. */
 
 static inline int safe_index(int idx,
                              int L)
@@ -1936,17 +1870,7 @@ static inline void cubic_base_fraction(double coord,
                                        int *base,
                                        double *frac)
 {
-  /* Ordered so that a non-finite coordinate lands on the low branch. A NaN
-     fails every comparison, so an ordinary clamp returns it unchanged, and
-     (int)floor(NaN) is undefined and in practice yields INT_MIN, which
-     safe_index() negates into a large positive index and the caller turns into
-     an offset far outside the table.
-
-     NaN reaches here from an ordinary pixel: a non-finite input channel makes
-     the chromaticity divide evaluate to NaN, and the triangle-to-square map
-     clamps with a form that passes NaN through. Sampling index 0 for such a
-     pixel matches what the OpenCL twin already does, where fmin/fmax map NaN
-     to the low bound. */
+  // converting a NaN to an integer could index outside the table
   if(!(coord > 0.0))
   {
     *base = 0;
@@ -1963,10 +1887,6 @@ static inline void cubic_base_fraction(double coord,
   *frac = coord - *base;
 }
 
-/* float counterpart of cubic_base_fraction() (see above): same clamp-to-top
-   and NaN-hardening behaviour, just in single precision, so the fast path's
-   cell selection matches the double path and spektrafilm.cl's sf_base_frac()
-   bit-for-bit in intent. */
 static inline void cubic_base_fraction_f(float coord,
                                          int L,
                                          int *base,
@@ -2072,9 +1992,6 @@ static void cubic_interp_2d_nf(double *out,
     for(int c = 0; c < nch; c++) out[c] /= wsum;
 }
 
-/* Float variants of cubic_interp_2d / expose_pixel — halves LUT cache footprint
-   and avoids double conversion overhead in the hot per-pixel expose loop. */
-
 /* bilinear sampling on the same layout with clamped ("nearest") bounds —
  * used only for the tc_lut compression remap at build time */
 static void bilinear_2d_clamped(double out[3],
@@ -2098,25 +2015,7 @@ static void bilinear_2d_clamped(double out[3],
   }
 }
 
-/* [fi] Mitchell-Netravali 2D cubic on a float LUT with reflected bounds -- the
-   float twin of cubic_interp_2d() above, sharing its weights and its
-   safe_index() reflection.
-
-   The reflection is the part that matters. tri2quad maps the spectral locus to
-   the edge of the tc table, so every saturated or out-of-locus chromaticity
-   samples outside it, and reflecting continues the gradient there where
-   clamping flattens it -- which is exactly where the film response is steepest.
-   The OpenCL kernel (sf_cubic2d) and the reference (apply_lut_cubic_2d in
-   spectral_upsampling.py) both use this kernel, so anything else here renders
-   differently depending on which device ran.
-
-   Every step here is float32 -- base/fraction, the Mitchell weights, the
-   accumulator and the normalising divide -- because sf_cubic2d is. The _f is
-   not just the name and the LUT type: doing the arithmetic in double instead
-   makes the very first pipeline stage disagree with the GPU on essentially
-   every pixel, and the grain sampler downstream turns a sub-ULP input
-   difference into a whole-integer Poisson draw difference, so nothing further
-   down the pipe can agree either. Keep this in float. */
+// reflecting preserves the gradient where saturated chromaticities reach the table edge
 static void cubic_interp_2d_f(float out[3],
                               const float *lut,
                               int L,
@@ -2143,7 +2042,6 @@ static void cubic_interp_2d_f(float out[3],
       const float w = wx[i] * wy[j];
       wsum += w;
       const float *px = lut + ((size_t)xi * L + yj) * 3;
-      /* fma, matching sf_cubic2d's accumulator */
       acc[0] = fmaf(w, px[0], acc[0]);
       acc[1] = fmaf(w, px[1], acc[1]);
       acc[2] = fmaf(w, px[2], acc[2]);
@@ -2162,7 +2060,6 @@ static inline float hermite_value_f(float y0,
                                     float m1,
                                     float t)
 {
-  /* fma-pinned, matching sf_hermite() / sf_lerp() in spektrafilm.cl */
   const float t2 = t * t, t3 = t2 * t;
   const float h00 = fmaf(2.0f, t3, fmaf(-3.0f, t2, 1.0f));
   const float h10 = fmaf(-2.0f, t2, t3) + t;
@@ -2175,13 +2072,6 @@ static inline float linear_mix_f(float v0,
                                  float v1,
                                  float t) { return fmaf(t, v1 - v0, v0); }
 
-/* float, single-precision twin of pchip3d_interp() below -- same monotone
-   cubic Hermite blend over the same slope/bound tables, term for term the
-   same as sf_pchip3d() in spektrafilm.cl. This is what the fast per-pixel
-   path must call: falling back to plain trilinear here (as the old
-   trilinear_interp_3d_f() did) silently drops the PCHIP correction that the
-   OpenCL path always applies, which is a real CPU/GPU divergence, not a
-   rounding difference. r, g, b are in [0, n-1] index units. */
 static void pchip3d_interp_f(float out[3],
                              const float *lut,
                              const float *sx,
@@ -2457,7 +2347,6 @@ static inline float interp_curve_uniform_f(float x,
   if(t >= (float)(SF_NLE - 1)) return curves[SF_NLE - 1][c];
   const int i = (int)t;
   const float f = t - i;
-  /* fma-pinned, matching sf_curve() in spektrafilm.cl */
   return fmaf(f, curves[i + 1][c] - curves[i][c], curves[i][c]);
 }
 
@@ -3057,7 +2946,7 @@ static void apply_dichroic_cc(double *out,
 }
 
 /* ------------------------------------------------------------------------ */
-/* exact spectral kernels shared by build (LUT fill) and per-pixel paths    */
+/* spectral integrals for the LUTs and exact single-sample probes           */
 /* ------------------------------------------------------------------------ */
 
 /* [st] printing._film_cmy_to_print_log_raw — WITHOUT the print_exposure and
@@ -3176,12 +3065,6 @@ static inline void oklab_to_xyz(const sf_sim_t *s,
   mat3_mulv(xyz, s->oklab_m1inv, lms);
 }
 
-/* float siblings, matching spektrafilm.cl's sf_xyz_to_oklab/sf_oklab_to_xyz
-   (same cbrt-in-float and cube-by-multiplication, not pow()). Used only by
-   the scan-stage fast path (compress_rgb_oklch_f below); build_cmax_table
-   above keeps using the double versions since it runs once at sim-build
-   time, not per pixel, and both sides read the resulting table as the same
-   float array regardless. */
 static inline void xyz_to_oklab_f(const float xyz[3],
                                   float lab[3])
 {
@@ -3245,12 +3128,6 @@ static bool build_cmax_table(sf_sim_t *s)
   return true;
 }
 
-/* [gc] _c_max_lookup -- bilinear, L clamped, hue wrapped. Matches
-   spektrafilm.cl's sf_cmax_lookup (same clamp/wrap arithmetic, in float
-   throughout -- s->cmax is already a float table on both sides, so there is
-   no double step left in the lookup at all). Replaces the double
-   cmax_lookup this patch removes: compress_rgb_oklch_f was its only
-   caller. */
 static inline float cmax_lookup_f(const sf_sim_t *s,
                                   float L,
                                   float h)
@@ -3276,20 +3153,10 @@ static inline float cmax_lookup_f(const sf_sim_t *s,
   const float v01 = T[(size_t)L_lo * SF_CMAX_NH + h_hi];
   const float v10 = T[(size_t)L_hi * SF_CMAX_NH + h_lo];
   const float v11 = T[(size_t)L_hi * SF_CMAX_NH + h_hi];
-  /* fma-pinned, matching sf_cmax_lookup() in spektrafilm.cl */
   const float l0 = 1.0f - L_frac, hh0 = 1.0f - h_frac;
   return fmaf(v00 * l0, hh0, fmaf(v01 * l0, h_frac, fmaf(v10 * L_frac, hh0, (v11 * L_frac) * h_frac)));
 }
 
-/* [gc] compress_rgb_oklch_chroma with lightness_compression (0.7, 1, 2.2),
-   in float, matching spektrafilm.cl's compress_mode == 1 branch term for term
-   (same hypot/atan2 operand order, same knee constants). sf_sim_scan is the
-   only caller, so this is the only compress_rgb_oklch there is -- a double
-   twin alongside it would be unused and trip -Werror=unused-function.
-
-   The double xyz_to_oklab/oklab_to_xyz do survive, on their own merits:
-   oklab_to_xyz for build_cmax_table and xyz_to_oklab for the colour picker's
-   _probe_lightness_run. Neither has a GPU counterpart to agree with. */
 static void compress_rgb_oklch_f(const sf_sim_t *s,
                                  float rgb[3])
 {
@@ -3311,9 +3178,6 @@ static void compress_rgb_oklch_f(const sf_sim_t *s,
   mat3_mulv_f(rgb, s->out_xyz2rgb_f, xyz);
 }
 
-/* [gc] compress_rgb_aces_rgc -- per-channel knee on achromatic distance, in
-   float, matching spektrafilm.cl's compress_mode == 2 branch (same 1e-12f
-   achromatic guard). */
 static void compress_rgb_aces_f(float rgb[3])
 {
   const float ach = fmaxf(rgb[0], fmaxf(rgb[1], rgb[2]));
@@ -3327,26 +3191,155 @@ static void compress_rgb_aces_f(float rgb[3])
   }
 }
 
+
+static void _probe_inhibitor(const sf_sim_t *sim, const float in[3], float out[3])
+{
+  if(!sim->couplers_active)
+  {
+    memset(out, 0, 3 * sizeof(float));
+    return;
+  }
+  float silver[3];
+  for(int c = 0; c < 3; c++)
+  {
+    const float d = interp_curve_uniform_f(in[c], (float)sim->le0,
+                                           sim->inv_le_step, sim->curves_norm_f, c);
+    silver[c] = sim->film_positive ? (float)sim->film_dmax[c] - d : d;
+    if(sim->couplers_donor_lm)
+      silver[c] = silver[c] * ((float)sim->couplers_donor_K[c] + (float)sim->couplers_donor_Dref[c])
+                  / ((float)sim->couplers_donor_K[c] + silver[c]);
+  }
+  for(int m = 0; m < 3; m++)
+    out[m] = fmaf(silver[0], (float)sim->couplers_M[0][m],
+                  fmaf(silver[1], (float)sim->couplers_M[1][m],
+                       silver[2] * (float)sim->couplers_M[2][m]));
+}
+
+static void _probe_develop(const sf_sim_t *sim, const float in[3], const float corr[3], float out[3])
+{
+  const int use_corr = sim->couplers_active;
+  const float(*curves)[3] = use_corr ? sim->curves_before_f : sim->curves_norm_f;
+  for(int c = 0; c < 3; c++)
+  {
+    float crv = use_corr ? corr[c] : 0.0f;
+    /* receiver-side Langmuir applies to the inhibitor that ARRIVES, i.e.
+       after the spatial diffusion blur, hence here and not in _corr */
+    if(use_corr && sim->couplers_recv_lm)
+      crv = crv * ((float)sim->couplers_recv_Kr[c] + (float)sim->couplers_recv_cref[c])
+            / ((float)sim->couplers_recv_Kr[c] + crv);
+    const float x = in[c] - crv;
+    out[c] = interp_curve_uniform_f(x, (float)sim->le0,
+                                    sim->inv_le_step, curves, c);
+  }
+}
+
+static void _probe_print(const sf_sim_t *sim, const float in[3], float out[3])
+{
+  const int steps = sim->lut_steps;
+  float l1[3];
+  if(steps >= 2 && sim->enl_lut_f)
+  {
+    const float scale = (float)(steps - 1);
+    const float r = (in[0] - (float)sim->enl_lo[0]) * sim->enl_inv_range[0] * scale;
+    const float g = (in[1] - (float)sim->enl_lo[1]) * sim->enl_inv_range[1] * scale;
+    const float b = (in[2] - (float)sim->enl_lo[2]) * sim->enl_inv_range[2] * scale;
+    pchip3d_interp_f(l1, sim->enl_lut_f, sim->enl_sx_f, sim->enl_sy_f, sim->enl_sz_f,
+                     sim->enl_cmin_f, sim->enl_cmax_f, steps, r, g, b);
+  }
+  else if(steps >= 2)
+  {
+    const sf_pchip3d_t P = { steps, sim->enl_lut, sim->enl_sx, sim->enl_sy, sim->enl_sz,
+                             sim->enl_cmin, sim->enl_cmax };
+    const double scale = (double)(steps - 1);
+    const double r = (in[0] - sim->enl_lo[0]) * sim->enl_inv_range[0] * scale;
+    const double g = (in[1] - sim->enl_lo[1]) * sim->enl_inv_range[1] * scale;
+    const double b = (in[2] - sim->enl_lo[2]) * sim->enl_inv_range[2] * scale;
+    double l1d[3];
+    pchip3d_interp(&P, r, g, b, l1d);
+    l1[0] = (float)l1d[0]; l1[1] = (float)l1d[1]; l1[2] = (float)l1d[2];
+  }
+  else
+  {
+    double l1d[3];
+    const double c[3] = { in[0], in[1], in[2] };
+    cmy_to_print_lograw(sim, c, l1d);
+    l1[0] = (float)l1d[0]; l1[1] = (float)l1d[1]; l1[2] = (float)l1d[2];
+  }
+  /* [st] 10^l1 * print_exposure -> log domain: out = l1 + log10(print_exposure) */
+  for(int m = 0; m < 3; m++)
+  {
+    const float v = l1[m] + sim->log10_print_exposure;
+    out[m] = interp_curve_uniform_f(fmaxf(v, -30.f), (float)sim->le0, sim->inv_le_step,
+                                    sim->print_curves_f, m);
+  }
+}
+
+static void _probe_scan(const sf_sim_t *sim, const float in[3], float out[3])
+{
+  const int steps = sim->lut_steps;
+  float lx[3];
+  if(steps >= 2 && sim->scan_lut_f)
+  {
+    const float scale = (float)(steps - 1);
+    const float r = (in[0] - (float)sim->scan_lo[0]) * sim->scan_inv_range[0] * scale;
+    const float g = (in[1] - (float)sim->scan_lo[1]) * sim->scan_inv_range[1] * scale;
+    const float b = (in[2] - (float)sim->scan_lo[2]) * sim->scan_inv_range[2] * scale;
+    pchip3d_interp_f(lx, sim->scan_lut_f, sim->scan_sx_f, sim->scan_sy_f, sim->scan_sz_f,
+                     sim->scan_cmin_f, sim->scan_cmax_f, steps, r, g, b);
+  }
+  else if(steps >= 2)
+  {
+    const sf_pchip3d_t P = { steps, sim->scan_lut, sim->scan_sx, sim->scan_sy, sim->scan_sz,
+                             sim->scan_cmin, sim->scan_cmax };
+    const double scale = (double)(steps - 1);
+    const double r = (in[0] - sim->scan_lo[0]) * sim->scan_inv_range[0] * scale;
+    const double g = (in[1] - sim->scan_lo[1]) * sim->scan_inv_range[1] * scale;
+    const double b = (in[2] - sim->scan_lo[2]) * sim->scan_inv_range[2] * scale;
+    double lxd[3];
+    pchip3d_interp(&P, r, g, b, lxd);
+    lx[0] = (float)lxd[0]; lx[1] = (float)lxd[1]; lx[2] = (float)lxd[2];
+  }
+  else
+  {
+    double lxd[3];
+    const double c[3] = { in[0], in[1], in[2] };
+    cmy_to_log_xyz(sim, c, lxd);
+    lx[0] = (float)lxd[0]; lx[1] = (float)lxd[1]; lx[2] = (float)lxd[2];
+  }
+  float xyz[3]; float rgb[3];
+  for(int m = 0; m < 3; m++) xyz[m] = powf(10.f, lx[m]);
+  if(sim->out_luminance_boost != 1.0)
+    for(int m = 0; m < 3; m++) xyz[m] *= (float)sim->out_luminance_boost;
+  if(sim->scan_bw_on)
+  {
+    const float y = xyz[1];
+    float yc = fmaf((float)sim->scan_bw_m, y, (float)sim->scan_bw_q);
+    yc = yc < 0.0f ? 0.0f : (yc > 1.0f ? 1.0f : yc);
+    const float sc = yc / (y + 1e-10f);
+    for(int m = 0; m < 3; m++) xyz[m] *= sc;
+  }
+  mat3_mulv_f(rgb, sim->m_out_f, xyz);
+  if(sim->out_compress == SF_OUTPUT_COMPRESS_OKLCH)
+    compress_rgb_oklch_f(sim, rgb);
+  else if(sim->out_compress == SF_OUTPUT_COMPRESS_ACES_RGC)
+    compress_rgb_aces_f(rgb);
+  /* after the compressor, so it scales the finished colour instead of driving more of it into the
+     compressor -- see out_scale in the header */
+  if(sim->out_scale != 1.0)
+    for(int m = 0; m < 3; m++) rgb[m] *= (float)sim->out_scale;
+  for(int c = 0; c < 3; c++) out[c] = rgb[c];
+}
+
+static void _probe_rgb(const sf_sim_t *sim, const float rgb_in[3], float rgb_out[3]);
+
 /* One RGB triple through the whole simulation, returning the OkLab lightness
    of the result. Both pickers measure through this; each sets up its own
    modified copy of the simulation first. */
 static float _probe_lightness_run(const sf_sim_t *tmp_sim,
                                   const float rgb_in[3])
 {
-  float raw[3];
-  sf_sim_expose(tmp_sim, rgb_in, raw, 1, 3, 3);
-  sf_sim_lograw(tmp_sim, raw, 1, 3);
-  float corr[3] = { 0.0f, 0.0f, 0.0f };
-  if(tmp_sim->couplers_active) sf_sim_develop_corr(tmp_sim, raw, corr, 1, 3);
-  float cmy[3];
-  sf_sim_develop(tmp_sim, raw, corr, cmy, 1, 3, 3);
-  if(tmp_sim->has_print)
-  {
-    sf_sim_print_expose(tmp_sim, cmy, cmy, 1, 3, 3);
-    sf_sim_print_develop(tmp_sim, cmy, cmy, 1, 3, 3);
-  }
   float rgb_out[3];
-  sf_sim_scan(tmp_sim, cmy, NULL, rgb_out, 1, 3, 3);
+  _probe_rgb(tmp_sim, rgb_in, rgb_out);
 
   const double rgb_d[3] = { rgb_out[0], rgb_out[1], rgb_out[2] };
   double xyz[3], lab[3];
@@ -3448,8 +3441,6 @@ static void expose_pixel(const double m_in[9],
   for(int c = 0; c < 3; c++) raw[c] *= bb;
 }
 
-/* Float per-pixel expose using float LUT/input. The linear color matrix
-   product is the same as expose_pixel but stored/operated in float. */
 static void expose_pixel_f(const float m_in[9],
                            const float *tc_lut,
                            int tc_n,
@@ -3457,14 +3448,10 @@ static void expose_pixel_f(const float m_in[9],
                            float raw[3])
 {
   float xyz[3];
-  /* fma-pinned, matching sf_mat3 in spektrafilm.cl -- see mat3_mulv_f */
   for(int i = 0; i < 3; i++)
     xyz[i] = fmaf(m_in[i * 3], rgb[0],
                   fmaf(m_in[i * 3 + 1], rgb[1], m_in[i * 3 + 2] * rgb[2]));
   const float b = sum3f(xyz);
-  /* one reciprocal then two multiplies, not two divides -- spektrafilm_expose
-     does exactly this, and the two forms differ by up to an ULP each, which
-     is enough to move the tc index across a cell boundary. */
   const float inv_b = 1.0f / fmaxf(b, 1e-10f);
   const float xy[2] = { xyz[0] * inv_b, xyz[1] * inv_b };
   float tc[2];
@@ -3588,23 +3575,6 @@ void sf_sim_free(sf_sim_t *s)
   free(s->scan_cmin_f); free(s->scan_cmax_f);
   free(s->cmax);
   g_free(s);
-}
-
-void sf_sim_set_output_gain(sf_sim_t *sim,
-                            const float out_luminance_boost,
-                            const float out_scale)
-{
-  if(!sim) return;
-  /* widened from float exactly as sf_sim_build() receives them, so a sim
-     updated here is the sim a rebuild with these values would produce */
-  sim->out_luminance_boost = sim->p.out_luminance_boost = (double)out_luminance_boost;
-  sim->out_scale = sim->p.out_scale = (double)out_scale;
-}
-
-double sf_sim_film_dmax(const sf_sim_t *sim,
-                        int ch)
-{
-  return sim->film_dmax[CLAMP(ch, 0, 2)];
 }
 
 sf_sim_t *sf_sim_build(const sf_pack_t *pack,
@@ -3872,8 +3842,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
        remap below, matching upstream's order: the remap resamples this LUT, so
        it has to see the corrected values.
 
-       Build-time, once per sim. The GPU path uploads the corrected table and
-       needs no kernel of its own. Skipped for a profile that carries no
+       Skipped for a profile that carries no
        surface parameters, as upstream skips it on an empty array.
 
        Off unless the caller asks for it (params->adaptation_surface, default
@@ -3947,7 +3916,6 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
     s->tc_lut_f = malloc((size_t)n * n * 3 * sizeof(float));
     if(!s->tc_lut_f)
     {
-      /* sf_sim_expose() reads this table unconditionally */
       set_error(errmsg, "spektra_sim: out of memory for the spectral exposure table");
       sf_sim_free(s);
       return NULL;
@@ -4237,7 +4205,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
       {
         /* couplers_M is already amount-scaled, so scale it again by the surviving
            fraction and keep every downstream consumer -- inversion, forward
-           correction, GPU export -- on one matrix. */
+           correction, table export -- on one matrix. */
         for(int i = 0; i < 3; i++)
           for(int j = 0; j < 3; j++) s->couplers_M[i][j] *= lo;
         /* Only when the reduction is large enough to show at three decimals.
@@ -4526,7 +4494,7 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
          fit ([cr] black_white_printing_exposure_correction). The paper mirror
          of the scan case below: its density rises with exposure, so the curve
          is read ascending and the factor multiplies the exposure. Folded into
-         the print exposure the per-pixel path and the GPU export both read;
+         the print exposure before taking its logarithm,
          the endpoints above are taken without it, as upstream's are */
       const double midgray_corrected = (0.184 - s->scan_bw_q) / s->scan_bw_m;
       if(midgray_corrected > 0.0)
@@ -4636,8 +4604,6 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
     }
   }
 
-  /* the per-pixel paths read these float copies and sf_sim_gpu_export()
-     converts from the doubles, so both are taken after their last write */
   s->ev_scale_f = (float)s->ev_scale;
   s->raw_scale_f = (float)s->raw_scale;
 
@@ -4765,289 +4731,16 @@ sf_sim_t *sf_sim_build(const sf_pack_t *pack,
   return s;
 }
 
-/* ------------------------------------------------------------------------ */
-/* per-pixel stages                                                         */
-/* ------------------------------------------------------------------------ */
-
-void sf_sim_expose(const sf_sim_t *sim,
-                   const float *rgb_in,
-                   float *raw,
-                   size_t npix,
-                   int nch_in,
-                   int nch_out)
+static void _probe_rgb(const sf_sim_t *sim, const float rgb_in[3], float rgb_out[3])
 {
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = rgb_in + px * nch_in;
-    float *out = raw + px * nch_out;
-    float r[3];
-    expose_pixel_f(sim->m_in_f, sim->tc_lut_f, sim->tc_n, in, r);
-    /* negative exposure is not light: the pre-film blurs would spread it as a
-       dark halo over its neighbours, so a single outlier from upstream
-       becomes a black disc the size of the diffusion or halation kernel.
-       Development floors exposure at 0 per pixel anyway (sf_sim_lograw), so
-       pixels no blur reaches are unchanged. Twin of the clamp in
-       spektrafilm_expose. */
-    for(int c = 0; c < 3; c++) out[c] = fmaxf(r[c] * sim->ev_scale_f, 0.0f);
-  }
-}
-
-void sf_sim_lograw(const sf_sim_t *sim,
-                   float *raw,
-                   size_t npix,
-                   int nch)
-{
-  const float k = sim->raw_scale_f;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    float *v = raw + px * nch;
-    for(int c = 0; c < 3; c++)
-      v[c] = SF_LOG10F(fmaxf(v[c] * k, 0.0f) + SF_LOG_EPS_F);
-  }
-}
-
-void sf_sim_develop_corr(const sf_sim_t *sim,
-                         const float *lograw,
-                         float *corr,
-                         size_t npix,
-                         int nch_in)
-{
-  if(!sim->couplers_active)
-  {
-    memset(corr, 0, npix * 3 * sizeof(float));
-    return;
-  }
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = lograw + px * nch_in;
-    float *out = corr + px * 3;
-    float silver[3];
-    for(int c = 0; c < 3; c++)
-    {
-      const float d = interp_curve_uniform_f(in[c], (float)sim->le0,
-                                             sim->inv_le_step, sim->curves_norm_f, c);
-      silver[c] = sim->film_positive ? (float)sim->film_dmax[c] - d : d;
-      if(sim->couplers_donor_lm)
-        silver[c] = silver[c] * ((float)sim->couplers_donor_K[c] + (float)sim->couplers_donor_Dref[c])
-                    / ((float)sim->couplers_donor_K[c] + silver[c]);
-    }
-    /* fma-pinned, matching spektrafilm_develop_corr */
-    for(int m = 0; m < 3; m++)
-      out[m] = fmaf(silver[0], (float)sim->couplers_M[0][m],
-                    fmaf(silver[1], (float)sim->couplers_M[1][m],
-                         silver[2] * (float)sim->couplers_M[2][m]));
-  }
-}
-
-void sf_sim_develop(const sf_sim_t *sim,
-                    const float *lograw,
-                    const float *corr,
-                    float *cmy,
-                    size_t npix,
-                    int nch_in,
-                    int nch_out)
-{
-  const int use_corr = sim->couplers_active && corr != NULL;
-  const float(*curves)[3] = use_corr ? sim->curves_before_f : sim->curves_norm_f;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = lograw + px * nch_in;
-    const float *cr = use_corr ? corr + px * 3 : NULL;
-    float *out = cmy + px * nch_out;
-    for(int c = 0; c < 3; c++)
-    {
-      float crv = cr ? cr[c] : 0.0f;
-      /* receiver-side Langmuir applies to the inhibitor that ARRIVES, i.e.
-         after the spatial diffusion blur, hence here and not in _corr */
-      if(cr && sim->couplers_recv_lm)
-        crv = crv * ((float)sim->couplers_recv_Kr[c] + (float)sim->couplers_recv_cref[c])
-              / ((float)sim->couplers_recv_Kr[c] + crv);
-      const float x = in[c] - crv;
-      out[c] = interp_curve_uniform_f(x, (float)sim->le0,
-                                      sim->inv_le_step, curves, c);
-    }
-  }
-}
-
-void sf_sim_print_expose(const sf_sim_t *sim,
-                         const float *cmy,
-                         float *lograw,
-                         size_t npix,
-                         int nch_in,
-                         int nch_out)
-{
-  const int steps = sim->lut_steps;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = cmy + px * nch_in;
-    float *out = lograw + px * nch_out;
-    float l1[3];
-    if(steps >= 2 && sim->enl_lut_f)
-    {
-      const float scale = (float)(steps - 1);
-      const float r = (in[0] - (float)sim->enl_lo[0]) * sim->enl_inv_range[0] * scale;
-      const float g = (in[1] - (float)sim->enl_lo[1]) * sim->enl_inv_range[1] * scale;
-      const float b = (in[2] - (float)sim->enl_lo[2]) * sim->enl_inv_range[2] * scale;
-      pchip3d_interp_f(l1, sim->enl_lut_f, sim->enl_sx_f, sim->enl_sy_f, sim->enl_sz_f,
-                       sim->enl_cmin_f, sim->enl_cmax_f, steps, r, g, b);
-    }
-    else if(steps >= 2)
-    {
-      const sf_pchip3d_t P = { steps, sim->enl_lut, sim->enl_sx, sim->enl_sy, sim->enl_sz,
-                               sim->enl_cmin, sim->enl_cmax };
-      const double scale = (double)(steps - 1);
-      const double r = (in[0] - sim->enl_lo[0]) * sim->enl_inv_range[0] * scale;
-      const double g = (in[1] - sim->enl_lo[1]) * sim->enl_inv_range[1] * scale;
-      const double b = (in[2] - sim->enl_lo[2]) * sim->enl_inv_range[2] * scale;
-      double l1d[3];
-      pchip3d_interp(&P, r, g, b, l1d);
-      l1[0] = (float)l1d[0]; l1[1] = (float)l1d[1]; l1[2] = (float)l1d[2];
-    }
-    else
-    {
-      double l1d[3];
-      const double c[3] = { in[0], in[1], in[2] };
-      cmy_to_print_lograw(sim, c, l1d);
-      l1[0] = (float)l1d[0]; l1[1] = (float)l1d[1]; l1[2] = (float)l1d[2];
-    }
-    /* [st] 10^l1 * print_exposure -> log domain: out = l1 + log10(print_exposure) */
-    for(int m = 0; m < 3; m++)
-    {
-      const float v = l1[m] + sim->log10_print_exposure;
-      out[m] = (v < -30.0f) ? -30.0f : v; /* prevent -inf from degenerate inputs */
-    }
-  }
-}
-
-void sf_sim_print_develop(const sf_sim_t *sim,
-                          const float *lograw,
-                          float *cmy,
-                          size_t npix,
-                          int nch_in,
-                          int nch_out)
-{
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = lograw + px * nch_in;
-    float *out = cmy + px * nch_out;
-    for(int c = 0; c < 3; c++)
-      out[c] = interp_curve_uniform_f(in[c], (float)sim->le0,
-                                      sim->inv_le_step, sim->print_curves_f, c);
-  }
-}
-
-void sf_sim_scan(const sf_sim_t *sim,
-                 const float *cmy,
-                 const float *glare,
-                 float *rgb_out,
-                 size_t npix,
-                 int nch_in,
-                 int nch_out)
-{
-  const int steps = sim->lut_steps;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(darktable.num_openmp_threads) schedule(static)
-#endif
-  for(size_t px = 0; px < npix; px++)
-  {
-    const float *in = cmy + px * nch_in;
-    float *out = rgb_out + px * nch_out;
-    float lx[3];
-    if(steps >= 2 && sim->scan_lut_f)
-    {
-      const float scale = (float)(steps - 1);
-      const float r = (in[0] - (float)sim->scan_lo[0]) * sim->scan_inv_range[0] * scale;
-      const float g = (in[1] - (float)sim->scan_lo[1]) * sim->scan_inv_range[1] * scale;
-      const float b = (in[2] - (float)sim->scan_lo[2]) * sim->scan_inv_range[2] * scale;
-      pchip3d_interp_f(lx, sim->scan_lut_f, sim->scan_sx_f, sim->scan_sy_f, sim->scan_sz_f,
-                       sim->scan_cmin_f, sim->scan_cmax_f, steps, r, g, b);
-    }
-    else if(steps >= 2)
-    {
-      const sf_pchip3d_t P = { steps, sim->scan_lut, sim->scan_sx, sim->scan_sy, sim->scan_sz,
-                               sim->scan_cmin, sim->scan_cmax };
-      const double scale = (double)(steps - 1);
-      const double r = (in[0] - sim->scan_lo[0]) * sim->scan_inv_range[0] * scale;
-      const double g = (in[1] - sim->scan_lo[1]) * sim->scan_inv_range[1] * scale;
-      const double b = (in[2] - sim->scan_lo[2]) * sim->scan_inv_range[2] * scale;
-      double lxd[3];
-      pchip3d_interp(&P, r, g, b, lxd);
-      lx[0] = (float)lxd[0]; lx[1] = (float)lxd[1]; lx[2] = (float)lxd[2];
-    }
-    else
-    {
-      double lxd[3];
-      const double c[3] = { in[0], in[1], in[2] };
-      cmy_to_log_xyz(sim, c, lxd);
-      lx[0] = (float)lxd[0]; lx[1] = (float)lxd[1]; lx[2] = (float)lxd[2];
-    }
-    /* float from here on, matching spektrafilm_scan in spektrafilm.cl term
-       for term (POW10F is already float, and lx above is float in every branch
-       too). Switching to double here would buy no accuracy and would make
-       every pixel's gamut compression disagree with the GPU path. See
-       compress_rgb_oklch_f's comment for what legitimately stays in double
-       (build_cmax_table). */
-    float xyz[3]; float rgb[3];
-    for(int m = 0; m < 3; m++) xyz[m] = SF_POW10F(lx[m]);
-    if(sim->out_luminance_boost != 1.0)
-      for(int m = 0; m < 3; m++) xyz[m] *= (float)sim->out_luminance_boost;
-    if(sim->scan_bw_on)
-    {
-      const float y = xyz[1];
-      float yc = fmaf((float)sim->scan_bw_m, y, (float)sim->scan_bw_q);
-      yc = yc < 0.0f ? 0.0f : (yc > 1.0f ? 1.0f : yc);
-      const float sc = yc / (y + 1e-10f);
-      for(int m = 0; m < 3; m++) xyz[m] *= sc;
-    }
-    /* [gl] add_glare: the veil is the viewing illuminant (Y = 1) scaled by the
-       glare field, added in XYZ before the output matrix and the compressor */
-    if(glare)
-    {
-      const float gv = glare[px];
-      for(int m = 0; m < 3; m++) xyz[m] = fmaf(gv, sim->glare_xyz_f[m], xyz[m]);
-    }
-    mat3_mulv_f(rgb, sim->m_out_f, xyz);
-    if(sim->out_compress == SF_OUTPUT_COMPRESS_OKLCH)
-      compress_rgb_oklch_f(sim, rgb);
-    else if(sim->out_compress == SF_OUTPUT_COMPRESS_ACES_RGC)
-      compress_rgb_aces_f(rgb);
-    /* after the compressor, so it scales the finished colour instead of driving more of it into the
-       compressor -- see out_scale in the header */
-    if(sim->out_scale != 1.0)
-      for(int m = 0; m < 3; m++) rgb[m] *= (float)sim->out_scale;
-    for(int c = 0; c < 3; c++) out[c] = rgb[c];
-  }
-}
-
-/* ------------------------------------------------------------------------ */
-/* GPU export: float copies of the per-pixel tables                         */
-/* ------------------------------------------------------------------------ */
-
-static float *dup_f(const double *src,
-                    size_t n)
-{
-  float *dst = malloc(n * sizeof(float));
-  if(dst)
-    for(size_t i = 0; i < n; i++) dst[i] = (float)src[i];
-  return dst;
+  float raw[3], corr[3], cmy[3];
+  expose_pixel_f(sim->m_in_f, sim->tc_lut_f, sim->tc_n, rgb_in, raw);
+  for(int c = 0; c < 3; ++c)
+    raw[c] = log10f(fmaxf(raw[c] * sim->ev_scale_f, 0.f) * sim->raw_scale_f + SF_LOG_EPS_F);
+  _probe_inhibitor(sim, raw, corr);
+  _probe_develop(sim, raw, corr, cmy);
+  if(sim->has_print) _probe_print(sim, cmy, cmy);
+  _probe_scan(sim, cmy, rgb_out);
 }
 
 static void cp9f(float dst[9],
@@ -5056,431 +4749,96 @@ static void cp9f(float dst[9],
   for(int i = 0; i < 9; i++) dst[i] = (float)src[i];
 }
 
-/* variants that keep the 2D array type so the compiler sees the full extent
-   (a plain &a[0][0] decay trips -Werror=stringop-overread on gcc) */
-static void cp33f(float dst[9],
-                  const double src[3][3])
+static void _export_matrix(float dst[3][3], const double src[9])
 {
-  for(int i = 0; i < 3; i++)
-    for(int j = 0; j < 3; j++) dst[i * 3 + j] = (float)src[i][j];
+  for(int i = 0; i < 3; ++i)
+    for(int j = 0; j < 3; ++j)
+      dst[i][j] = (float)src[3 * j + i];
 }
 
-static float *dup_f3(const double (*src)[3],
-                     size_t rows)
+bool sf_sim_export(const sf_sim_t *s, sf_sim_tables_t *g)
 {
-  float *dst = malloc(rows * 3 * sizeof(float));
-  if(dst)
-    for(size_t i = 0; i < rows; i++)
-      for(int c = 0; c < 3; c++) dst[i * 3 + c] = (float)src[i][c];
-  return dst;
-}
+  if(!s->scan_lut_f || (s->has_print && !s->enl_lut_f)) return false;
 
-sf_sim_gpu_t *sf_sim_gpu_export(const sf_sim_t *s)
-{
-  if(!s || s->lut_steps < 2) return NULL; /* exact spectral: no GPU path */
-  sf_sim_gpu_t *g = calloc(1, sizeof(sf_sim_gpu_t));
-  if(!g) return NULL;
-
-  cp9f(g->m_in, s->m_in);
-  g->ev_scale = (float)s->ev_scale;
-  g->raw_scale = (float)s->raw_scale;
-  for(int c = 0; c < 3; c++) g->glare_xyz[c] = s->glare_xyz_f[c];
+  _export_matrix(g->m_in, s->m_in);
+  _export_matrix(g->m_out, s->m_out);
+  g->ev_scale = s->ev_scale_f;
+  g->raw_scale = s->raw_scale_f;
   g->tc_n = s->tc_n;
-  g->tc_lut = dup_f(s->tc_lut, (size_t)s->tc_n * s->tc_n * 3);
+  g->tc_lut = s->tc_lut_f;
 
   g->le0 = (float)s->le0;
-  /* already the correctly-rounded reciprocal the CPU path itself uses; see
-     the inv_le_step comment in spektra_sim.h */
   g->inv_le_step = s->inv_le_step;
-  g->curves_norm = dup_f3(s->curves_norm, SF_NLE);
-  g->curves_before = dup_f3(s->curves_before, SF_NLE);
-  cp33f(g->couplers_M, (const double (*)[3])s->couplers_M);
-  for(int c = 0; c < 3; c++) g->film_dmax[c] = (float)s->film_dmax[c];
-  for(int c = 0; c < 3; c++)
-  {
-    g->grain_rms[c] = (float)s->grain_rms[c];
-    g->grain_uniformity[c] = (float)s->grain_uniformity[c];
-    g->halation_strength[c] = (float)s->halation_strength[c];
-  }
-  g->halation_first_sigma_um = (float)s->halation_sigma_um;
-  for(int c = 0; c < 3; c++)
-  {
-    g->scatter_core_um[c] = (float)s->scatter_core_um[c];
-    g->scatter_tail_um[c] = (float)s->scatter_tail_um[c];
-    g->scatter_tail_weight[c] = (float)s->scatter_tail_weight[c];
-  }
+  g->curves_norm = &s->curves_norm_f[0][0];
+  g->curves_before = &s->curves_before_f[0][0];
   g->film_positive = s->film_positive;
-  g->couplers_active = s->couplers_active;
-
-  g->grain_n_sublayers = s->grain_n_sublayers;
-  /* What the sampler adds: the sum of the per-sub-layer floors. Both the GPU
-     and the CPU combine subtract exactly this. Any other value (film_dmin,
-     grain_density_min) leaves a brightness offset, and a different one per
-     path. */
-  sf_sim_grain_dmin_total(s, g->grain_dmin);
-  for(int l = 0; l < SF_GRAIN_MAX_SUBLAYERS; l++)
-  {
-    g->grain_particle_scale[l] = (float)s->grain_particle_scale[l];
-    for(int c = 0; c < 3; c++)
-    {
-      g->grain_layer_dmax[l][c] = (float)s->grain_layer_dmax[l][c];
-      g->grain_layer_npart[l][c] = (float)s->grain_layer_npart[l][c];
-      g->grain_layer_dmin[l][c] = (float)s->grain_layer_dmin[l][c];
-    }
-  }
-  g->grain_layer_curve = &s->grain_layer_curve[0][0][0];             /* borrowed */
-  g->grain_layer_curve_total = &s->grain_layer_curve_total[0][0];    /* borrowed */
-
-  g->has_print = s->has_print;
-  g->steps = s->lut_steps;
-  const size_t n3 = (size_t)s->lut_steps * s->lut_steps * s->lut_steps * 3;
-  const size_t m3 = (size_t)(s->lut_steps - 1) * (s->lut_steps - 1) * (s->lut_steps - 1) * 3;
-  if(s->has_print)
-  {
-    for(int c = 0; c < 3; c++)
-    {
-      g->enl_lo[c] = (float)s->enl_lo[c];
-      /* The reciprocal, not (float)s->enl_hi[c]: the kernel takes no hi at
-         all. See spektrafilm.cl's spektrafilm_print_expose for why re-deriving
-         hi-lo on-device is the wrong thing to upload. This is the same
-         correctly-rounded reciprocal the CPU fast path uses
-         (sf_sim_print_expose above), so both paths run byte-identical range
-         math rather than two roundings of the same range. */
-      g->enl_inv_range[c] = s->enl_inv_range[c];
-    }
-    g->enl_lut = dup_f(s->enl_lut, n3);
-    g->enl_sx = dup_f(s->enl_sx, n3);
-    g->enl_sy = dup_f(s->enl_sy, n3);
-    g->enl_sz = dup_f(s->enl_sz, n3);
-    g->enl_cmin = dup_f(s->enl_cmin, m3);
-    g->enl_cmax = dup_f(s->enl_cmax, m3);
-    g->log10_print_exposure = s->log10_print_exposure;
-    g->print_curves = dup_f3(s->print_curves, SF_NLE);
-  }
-  for(int c = 0; c < 3; c++)
-  {
-    g->scan_lo[c] = (float)s->scan_lo[c];
-    /* see the enl_inv_range comment above */
-    g->scan_inv_range[c] = s->scan_inv_range[c];
-  }
-  g->scan_lut = dup_f(s->scan_lut, n3);
-  g->scan_sx = dup_f(s->scan_sx, n3);
-  g->scan_sy = dup_f(s->scan_sy, n3);
-  g->scan_sz = dup_f(s->scan_sz, n3);
-  g->scan_cmin = dup_f(s->scan_cmin, m3);
-  g->scan_cmax = dup_f(s->scan_cmax, m3);
-  cp9f(g->m_out, s->m_out);
-  g->scan_bw_on = s->scan_bw_on;
-  g->scan_bw_m = (float)s->scan_bw_m;
-  g->scan_bw_q = (float)s->scan_bw_q;
   g->film_bw = s->film_bw;
+  g->couplers_active = s->couplers_active;
   g->coupler_diff_um = (float)s->coupler_diff_um;
   g->coupler_tail_um = (float)s->coupler_tail_um;
   g->coupler_tail_w = (float)s->coupler_tail_w;
   g->couplers_donor_lm = s->couplers_donor_lm;
   g->couplers_recv_lm = s->couplers_recv_lm;
-  for(int c = 0; c < 3; c++)
+  g->halation_first_sigma_um = s->halation_sigma_um;
+  g->grain_n_sublayers = s->grain_n_sublayers;
+  g->grain_layer_curve = &s->grain_layer_curve[0][0][0];
+  g->grain_layer_curve_total = &s->grain_layer_curve_total[0][0];
+  for(int c = 0; c < 3; ++c)
   {
-    /* INFINITY-safe: when linear, ship K large enough that the float
-       formula degenerates to identity even without isinf checks */
-    g->couplers_donor_K[c] = s->couplers_donor_lm ? (float)s->couplers_donor_K[c] : 1e30f;
+    g->film_dmax[c] = (float)s->film_dmax[c];
+    for(int j = 0; j < 3; ++j) g->couplers_M[c][j] = (float)s->couplers_M[c][j];
+    g->couplers_donor_K[c] = s->couplers_donor_lm ? (float)s->couplers_donor_K[c] : 1.f;
     g->couplers_donor_Dref[c] = (float)s->couplers_donor_Dref[c];
-    g->couplers_recv_Kr[c] = s->couplers_recv_lm ? (float)s->couplers_recv_Kr[c] : 1e30f;
+    g->couplers_recv_Kr[c] = s->couplers_recv_lm ? (float)s->couplers_recv_Kr[c] : 1.f;
     g->couplers_recv_cref[c] = (float)s->couplers_recv_cref[c];
+    g->halation_strength[c] = s->halation_strength[c];
+    g->scatter_core_um[c] = s->scatter_core_um[c];
+    g->scatter_tail_um[c] = s->scatter_tail_um[c];
+    g->scatter_tail_weight[c] = s->scatter_tail_weight[c];
+    g->grain_uniformity[c] = (float)s->grain_uniformity[c];
+    double floor_d = 0.;
+    for(int l = 0; l < s->grain_n_sublayers; ++l)
+    {
+      g->grain_layer_dmax[l][c] = (float)s->grain_layer_dmax[l][c];
+      g->grain_layer_npart[l][c] = (float)s->grain_layer_npart[l][c];
+      g->grain_layer_dmin[l][c] = (float)s->grain_layer_dmin[l][c];
+      floor_d += s->grain_layer_dmin[l][c];
+    }
+    g->grain_dmin[c] = (float)floor_d;
+    g->glare_xyz[c] = s->glare_xyz_f[c];
   }
 
-  g->out_compress = s->out_compress;
-  g->out_luminance_boost = (float)s->out_luminance_boost;
-  g->out_scale = (float)s->out_scale;
-  cp9f(g->out_rgb2xyz, s->out_rgb2xyz);
-  cp9f(g->out_xyz2rgb, s->out_xyz2rgb);
-  cp9f(g->oklab_m1, SF_OKLAB_M1);
-  cp9f(g->oklab_m2, SF_OKLAB_M2);
-  cp9f(g->oklab_m1inv, s->oklab_m1inv);
-  cp9f(g->oklab_m2inv, s->oklab_m2inv);
-  g->cmax_table = s->cmax; /* borrowed; may be NULL when compression != oklch */
+  g->steps = s->lut_steps;
+  g->log10_print_exposure = s->log10_print_exposure;
+  g->print_curves = &s->print_curves_f[0][0];
+  g->enlarger = (sf_spectral_lut_t){ .values = s->enl_lut_f, .sx = s->enl_sx_f, .sy = s->enl_sy_f,
+                                     .sz = s->enl_sz_f, .low = s->enl_cmin_f, .high = s->enl_cmax_f };
+  g->scanner = (sf_spectral_lut_t){ .values = s->scan_lut_f, .sx = s->scan_sx_f, .sy = s->scan_sy_f,
+                                    .sz = s->scan_sz_f, .low = s->scan_cmin_f, .high = s->scan_cmax_f };
+  for(int c = 0; c < 3; ++c)
+  {
+    g->enlarger.base[c] = (float)s->enl_lo[c];
+    g->enlarger.inverse[c] = s->enl_inv_range[c];
+    g->scanner.base[c] = (float)s->scan_lo[c];
+    g->scanner.inverse[c] = s->scan_inv_range[c];
+  }
+  g->scan_bw_on = s->scan_bw_on;
+  g->scan_bw_m = (float)s->scan_bw_m;
+  g->scan_bw_q = (float)s->scan_bw_q;
+  double forward[9], inverse[9];
+  mat3_mul(forward, SF_OKLAB_M1, s->out_rgb2xyz);
+  mat3_mul(inverse, s->out_xyz2rgb, s->oklab_m1inv);
+  _export_matrix(g->rgb_to_lms, forward);
+  _export_matrix(g->lms_to_rgb, inverse);
+  _export_matrix(g->oklab_m2, SF_OKLAB_M2);
+  _export_matrix(g->oklab_m2inv, s->oklab_m2inv);
+  g->cmax_table = s->cmax;
   g->cmax_nl = SF_CMAX_NL;
   g->cmax_nh = SF_CMAX_NH;
-  return g;
+  return true;
 }
-
-void sf_sim_gpu_free(sf_sim_gpu_t *g)
-{
-  if(!g) return;
-  free(g->tc_lut);
-  free(g->curves_norm);
-  free(g->curves_before);
-  free(g->enl_lut); free(g->enl_sx); free(g->enl_sy); free(g->enl_sz);
-  free(g->enl_cmin); free(g->enl_cmax);
-  free(g->print_curves);
-  free(g->scan_lut); free(g->scan_sx); free(g->scan_sy); free(g->scan_sz);
-  free(g->scan_cmin); free(g->scan_cmax);
-  free(g);
-}
-
-int sf_sim_film_bw(const sf_sim_t *sim) { return sim ? sim->film_bw : 0; }
-
-void sf_sim_coupler_diffusion(const sf_sim_t *sim,
-                              double *size_um,
-                              double *tail_um,
-                              double *tail_w)
-{
-  *size_um = sim ? sim->coupler_diff_um : SF_COUPLER_BLUR_UM;
-  *tail_um = sim ? sim->coupler_tail_um : 0.0;
-  *tail_w = sim ? sim->coupler_tail_w : 0.0;
-}
-
-void sf_sim_halation_params(const sf_sim_t *sim,
-                            double strength[3],
-                            double *first_sigma_um)
-{
-  const double dflt[3] = { SF_HALATION_STRENGTH_DEFAULT_R, SF_HALATION_STRENGTH_DEFAULT_G,
-                           SF_HALATION_STRENGTH_DEFAULT_B };
-  if(strength)
-  {
-    for(int c = 0; c < 3; c++) strength[c] = sim ? sim->halation_strength[c] : dflt[c];
-  }
-  if(first_sigma_um) *first_sigma_um = sim ? sim->halation_sigma_um : SF_HALATION_SIGMA_DEFAULT_UM;
-}
-
-void sf_sim_scatter_params(const sf_sim_t *sim,
-                           double core_um[3],
-                           double tail_um[3],
-                           double tail_weight[3])
-{
-  static const double core_d[3] = { SF_SCATTER_CORE_DEFAULT_R, SF_SCATTER_CORE_DEFAULT_G,
-                                    SF_SCATTER_CORE_DEFAULT_B };
-  static const double tail_d[3] = { SF_SCATTER_TAIL_DEFAULT_R, SF_SCATTER_TAIL_DEFAULT_G,
-                                    SF_SCATTER_TAIL_DEFAULT_B };
-  static const double tw_d[3] = { SF_SCATTER_TAILW_DEFAULT_R, SF_SCATTER_TAILW_DEFAULT_G,
-                                  SF_SCATTER_TAILW_DEFAULT_B };
-  for(int c = 0; c < 3; c++)
-  {
-    if(core_um) core_um[c] = sim ? sim->scatter_core_um[c] : core_d[c];
-    if(tail_um) tail_um[c] = sim ? sim->scatter_tail_um[c] : tail_d[c];
-    if(tail_weight) tail_weight[c] = sim ? sim->scatter_tail_weight[c] : tw_d[c];
-  }
-}
-
-void sf_sim_grain_dmin_total(const sf_sim_t *sim,
-                             float dmin_total[3])
-{
-  for(int c = 0; c < 3; c++) dmin_total[c] = 0.0f;
-  if(!sim) return;
-  const int nl = sim->grain_n_sublayers > 0 ? sim->grain_n_sublayers : 1;
-  for(int c = 0; c < 3; c++)
-  {
-    double t = 0.0;
-    for(int l = 0; l < nl; l++) t += sim->grain_layer_dmin[l][c];
-    dmin_total[c] = (float)t;
-  }
-}
-
-void sf_sim_film_grain3(const sf_sim_t *sim,
-                        float rms[3],
-                        float uniformity[3],
-                        float dmin[3])
-{
-  /* spektrafilm's original single fixed profile, for a sim-less caller */
-  static const float legacy_rms[3] = { 6.0f, 8.0f, 10.0f };
-  static const float legacy_unif[3] = { 0.97f, 0.97f, 0.97f };
-  static const float legacy_dmin[3] = { 0.03f, 0.03f, 0.03f };
-  for(int c = 0; c < 3; c++)
-  {
-    rms[c] = sim ? (float)sim->grain_rms[c] : legacy_rms[c];
-    uniformity[c] = sim ? (float)sim->grain_uniformity[c] : legacy_unif[c];
-    /* film_dmin (this module's own curve floor), NOT p.grain_density_min:
-       the grain formula reconstructs dmax_abs = dmax_c + dmin, which is only
-       the film's real absolute D-max when dmin is the SAME floor that
-       produced dmax_c. An independently-sourced density_min (e.g. from a
-       separate curve-fit pass upstream) breaks that identity and silently
-       biases the particle count. */
-    dmin[c] = sim ? (float)sim->film_dmin[c] : legacy_dmin[c];
-  }
-}
-
-void sf_sim_grain_layers(const sf_sim_t *sim,
-                         sf_grain_layers_t *out)
-{
-  if(!sim)
-  {
-    /* no sim: single trivial layer, empty lookup table (caller must guard
-       n==1 && layer_curve==NULL by using its own legacy single-layer path,
-       exactly as sf_sim_film_grain3's callers already do without a sim). */
-    out->n = 1;
-    out->particle_scale[0] = 1.0;
-    out->layer_curve = NULL;
-    out->layer_curve_total = NULL;
-    return;
-  }
-  out->n = sim->grain_n_sublayers;
-  for(int l = 0; l < SF_GRAIN_MAX_SUBLAYERS; l++)
-  {
-    out->particle_scale[l] = sim->grain_particle_scale[l];
-    for(int c = 0; c < 3; c++)
-    {
-      out->layer_dmax[l][c] = sim->grain_layer_dmax[l][c];
-      out->layer_npart[l][c] = sim->grain_layer_npart[l][c];
-      out->layer_dmin[l][c] = sim->grain_layer_dmin[l][c];
-    }
-  }
-  out->layer_curve = sim->grain_layer_curve;
-  out->layer_curve_total = sim->grain_layer_curve_total;
-}
-
-/* Given the already-computed NET total density `target` for one channel,
- * find its fractional position on the [0, SF_NLE) exposure-grid axis by
- * searching `arr` (assumed monotonic -- guaranteed here, since it's a sum of
- * same-signed-CDF terms that all move the same direction over the grid) via
- * binary search plus linear interpolation between the two straddling grid
- * points. `stride` lets this walk a non-contiguous column of a [SF_NLE][..]
- * array (e.g. one channel of grain_layer_curve_total) without copying it
- * out first. This is the same "find where the total curve reads D" step
- * spektrafilm's own interp_density_cmy_layers_channel performs (there, via
- * a table built ad hoc each call; here, against grain_layer_curve_total,
- * built once at sim-build time). */
-static float _sf_grain_curve_inverse(const float *arr,
-                                     int n,
-                                     int stride,
-                                     float target)
-{
-  const int increasing = arr[(n - 1) * stride] >= arr[0];
-  int lo = 0, hi = n - 1;
-  while(hi - lo > 1)
-  {
-    const int mid = (lo + hi) / 2;
-    const float v = arr[mid * stride];
-    if((increasing && v <= target) || (!increasing && v >= target)) lo = mid;
-    else hi = mid;
-  }
-  const float v0 = arr[lo * stride], v1 = arr[hi * stride];
-  const float denom = v1 - v0;
-  float frac = (fabsf(denom) > 1e-9f) ? (target - v0) / denom : 0.0f;
-  if(frac < 0.0f) frac = 0.0f;
-  if(frac > 1.0f) frac = 1.0f;
-  return (float)lo + frac;
-}
-
-/* Linearly interpolate a (possibly strided) per-index array at the
- * continuous index `pos` produced by _sf_grain_curve_inverse above. */
-static float _sf_grain_curve_sample(const float *arr,
-                                    int n,
-                                    int stride,
-                                    float pos)
-{
-  int i0 = (int)pos;
-  if(i0 < 0) i0 = 0;
-  if(i0 > n - 2) i0 = (n - 2 < 0) ? 0 : n - 2;
-  const float frac = pos - (float)i0;
-  /* fma-pinned, matching sf_cl_grain_curve_sample() */
-  return fmaf(arr[(i0 + 1) * stride], frac, arr[i0 * stride] * (1.0f - frac));
-}
-
-/* Multi-sublayer grain delta, for a film whose fitted density-curve model has
- * more than one emulsion sub-layer (sf_sim_grain_layers().n > 1; n == 1 is the
- * trivial case of the same model). Each sub-layer is drawn
- * independently at its own precomputed dmax/npart, using its own density
- * recovered by inverse-interpolating the self-consistent summed sub-layer
- * curve at the exposure position the already-computed total density
- * corresponds to -- exactly what spektrafilm's own
- * interp_density_cmy_layers_channel does, just against a table built once
- * at sim-build time instead of a per-pixel scipy call. The per-sublayer
- * draws are SUMMED (not averaged) before taking the delta, matching
- * upstream's _channel_sublayer_grain -- each draw already carries its own
- * (smaller, for finer sub-layers) share of the total variance, so summing
- * them reproduces the combined multilayer noise the catalogue RMS was
- * calibrated against; an average would dilute it. */
-void sf_grain_delta_ml(const sf_grain_layers_t *layers,
-                       const float dens[3],
-                       float amount,
-                       float out_delta[3],
-                       uint32_t xi,
-                       uint32_t yi,
-                       int mono,
-                       const float dmin_c[3],
-                       const float unif_c[3],
-                       float npart_scale,
-                       uint32_t salt)
-{
-  const int nsub = layers->n;
-  const int nle = SF_NLE;
-  const int lstride = SF_GRAIN_MAX_SUBLAYERS * 3;
-
-  if(mono)
-  {
-    const float dm = mean3f(dens);
-    const float pos = _sf_grain_curve_inverse(&layers->layer_curve_total[0][1], nle, 3, dm);
-    float total_abs = 0.0f;
-    for(int sl = 0; sl < nsub; sl++)
-    {
-      const float raw = _sf_grain_curve_sample(&layers->layer_curve[0][sl][1], nle, lstride, pos);
-      const float d_abs = raw + (float)layers->layer_dmin[sl][1];
-      total_abs += grain_layer_particle(d_abs, (float)layers->layer_dmax[sl][1],
-                                     (float)layers->layer_npart[sl][1] * npart_scale,
-                                     unif_c[1], grain_pixel_seed(xi, yi, (uint32_t)(sl * 10), salt));
-    }
-    const float g = total_abs - dmin_c[1];
-    const float d = (g - dm) * amount;
-    out_delta[0] = out_delta[1] = out_delta[2] = d;
-    return;
-  }
-
-  for(int c = 0; c < 3; c++)
-  {
-    const float pos = _sf_grain_curve_inverse(&layers->layer_curve_total[0][c], nle, 3, dens[c]);
-    float total_abs = 0.0f;
-    for(int sl = 0; sl < nsub; sl++)
-    {
-      const float raw = _sf_grain_curve_sample(&layers->layer_curve[0][sl][c], nle, lstride, pos);
-      const float d_abs = raw + (float)layers->layer_dmin[sl][c];
-      total_abs += grain_layer_particle(d_abs, (float)layers->layer_dmax[sl][c],
-                                     (float)layers->layer_npart[sl][c] * npart_scale,
-                                     unif_c[c], grain_pixel_seed(xi, yi, (uint32_t)(c + sl * 10), salt));
-    }
-    const float g = total_abs - dmin_c[c];
-    out_delta[c] = (g - dens[c]) * amount;
-  }
-}
-
-/* Same per-sub-layer sampling as sf_grain_delta_ml, split in two so the
- * caller can run the per-sub-layer dye-cloud blur (upstream's
- * layer_particle_model blur_particle) on each sub-layer independently before
- * combining -- a spatial blur needs a whole-image buffer of a sub-layer's
- * samples, which a single-pixel function can't hold itself.
- * sf_grain_curve_pos() is the position of `density` on the channel's total
- * curve, which all sub-layers of a pixel share; sf_grain_raw_sample_sl() is
- * sub-layer sl's RAW absolute sample at that position (before dmin
- * subtraction, before summing across sub-layers).
- * channel_idx is 1 for mono (matching sf_grain_delta_ml's own convention of
- * using channel 1's curve/params for the achromatic draw) or 0/1/2 for
- * color; seed_ch is the seed component sf_grain_delta_ml adds on top of
- * sl*10 (0 for mono, the real channel index for color) -- kept as a separate
- * parameter rather than reusing channel_idx so the mono case still seeds
- * like sl*10, not (1 + sl*10), matching sf_grain_delta_ml exactly. */
-float sf_grain_curve_pos(const sf_grain_layers_t *layers,
-                         float density,
-                         int channel_idx)
-{
-  return _sf_grain_curve_inverse(&layers->layer_curve_total[0][channel_idx], SF_NLE, 3, density);
-}
-
-float sf_grain_raw_sample_sl(const sf_grain_layers_t *layers,
-                             float pos,
-                             int channel_idx,
-                             int seed_ch,
-                             int sl,
-                             uint32_t xi,
-                             uint32_t yi,
-                             float unif_c,
-                             float npart_scale,
-                             uint32_t salt)
-{
-  const int nle = SF_NLE;
-  const int lstride = SF_GRAIN_MAX_SUBLAYERS * 3;
-  const float raw = _sf_grain_curve_sample(&layers->layer_curve[0][sl][channel_idx], nle,
-                                           lstride, pos);
-  const float d_abs = raw + (float)layers->layer_dmin[sl][channel_idx];
-  return grain_layer_particle(d_abs, (float)layers->layer_dmax[sl][channel_idx],
-                              (float)layers->layer_npart[sl][channel_idx] * npart_scale,
-                              unif_c, grain_pixel_seed(xi, yi, (uint32_t)(seed_ch + sl * 10), salt));
-}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

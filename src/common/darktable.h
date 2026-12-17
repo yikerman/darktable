@@ -203,18 +203,6 @@ typedef int32_t dt_filmid_t;
   INVALID_MASKID is used while testing in mask manager
 */
 
-#define DT_DEVICE_CPU -1
-#define DT_DEVICE_NONE -2
-
-// We have several bitmask opencl start options passed to dt_opencl_init()
-#define DT_OPENCL_OPTION_NONE 0         // default
-#define DT_OPENCL_OPTION_EXCLUDE 1      // --disable-opencl:  disables OpenCL for the session
-// some reserved options, mentioned cli options might not be available depending on build
-#define DT_OPENCL_OPTION_FAST_TILE 2    // --opencl-tiling:   use OpenCL tiling mode (debugging session)
-#define DT_OPENCL_OPTION_SPURIOS 4      // --opencl-spurious: insert random OpenCL errors while processing modules (debugging session)
-#define DT_OPENCL_OPTION_MIGRATE 8      // --opencl-migrate:  enforce cl_mem migration while allocating cl_mem (debugging session)
-#define DT_OPENCL_OPTION_NOFAST_TILE 16 // --opencl-notiling: disable OpenCL fast tiling mode (debugging session)
-
 typedef int32_t dt_mask_id_t;
 #define INVALID_MASKID (-1)
 #define NO_MASKID (0)
@@ -228,7 +216,7 @@ typedef int32_t dt_mask_id_t;
 /* Helper for 4-float pixel vectors */
 #define DT_IS_ALIGNED_PIXEL(x) __builtin_assume_aligned(x, 16)
 
-#define DT_MODULE_VERSION 46 // version of dt's module interface
+#define DT_MODULE_VERSION 47 // version of dt's module interface
 
 // version of current performance configuration version
 // if you want to run an updated version of the performance configuration later
@@ -286,37 +274,6 @@ char *dt_version_major_minor();
 #define INVPHI 0.61803398874989479F
 #endif
 
-
-/* Some CPU demosaicers do internal tiling, this decreases mem pressure while
-   increasing performance as processed data is available in cpu cache.
-   The default values have been calculated for a cachesize of 1MB per thread,
-   this is mostly still valid in 2026 but you may tune for performance.
-
-   Due to internal code AMAZETS should be a multiple of 32, for RCD and LMMSE
-   a multiple of 8.
-
-   Note: for the curious, if we calculate the tilesizes at runtime we loose the
-   performance gain as the compiler can't optimize that much.
-*/
-#ifndef DT_RCD_TILESIZE
-#define DT_RCD_TILESIZE 112
-#endif
-
-#ifndef DT_LMMSE_TILESIZE
-#define DT_LMMSE_TILESIZE 136
-#endif
-
-#ifndef AMAZETS
-#define AMAZETS 160
-#endif
-
-#ifndef DT_MARKESTEIJN_TS
-#define DT_MARKESTEIJN_TS 122
-#endif
-
-#ifndef DT_FDC_TS
-#define DT_FDC_TS 122
-#endif
 
 // NaN-safe clamping (NaN compares false, and will thus result in H)
 #define CLAMPS(A, L, H) ((A) > (L) ? ((A) < (H) ? (A) : (H)) : (L))
@@ -388,7 +345,6 @@ typedef enum dt_debug_thread_t
   DT_DEBUG_PERF           = 1 <<  4,
   DT_DEBUG_CAMCTL         = 1 <<  5,
   DT_DEBUG_PWSTORAGE      = 1 <<  6,
-  DT_DEBUG_OPENCL         = 1 <<  7,
   DT_DEBUG_SQL            = 1 <<  8,
   DT_DEBUG_MEMORY         = 1 <<  9,
   DT_DEBUG_LIGHTTABLE     = 1 << 10,
@@ -412,7 +368,7 @@ typedef enum dt_debug_thread_t
   DT_DEBUG_AI             = 1 << 28,
   DT_DEBUG_HDR_MERGE      = 1 << 29,  // HDR exposure-bracket merge + auto-alignment
   DT_DEBUG_ALL            = 0xffffffff & ~DT_DEBUG_VERBOSE,
-  DT_DEBUG_COMMON         = DT_DEBUG_OPENCL | DT_DEBUG_PARAMS | DT_DEBUG_IMAGEIO | DT_DEBUG_PIPE | DT_DEBUG_LUA | DT_DEBUG_AI,
+  DT_DEBUG_COMMON         = DT_DEBUG_PARAMS | DT_DEBUG_IMAGEIO | DT_DEBUG_PIPE | DT_DEBUG_LUA | DT_DEBUG_AI,
   DT_DEBUG_RESTRICT       = DT_DEBUG_VERBOSE | DT_DEBUG_PERF,
 } dt_debug_thread_t;
 
@@ -421,13 +377,17 @@ typedef struct dt_codepath_t
   unsigned int _no_intrinsics : 1;
 } dt_codepath_t;
 
+typedef struct dt_resource_limits_t
+{
+  int available, singlebuffer, mipmap;
+} dt_resource_limits_t;
+
 typedef struct dt_sys_resources_t
 {
   size_t total_memory;
   size_t mipmap_memory;
-  size_t cl_uni_memory;
-  int *fractions;   // fractions are calculated as res=input / 1024  * fraction
-  int *refresource; // for the debug resource modes we use fixed settings
+  dt_resource_limits_t *fractions; // in units of 1/1024 of total memory
+  const dt_resource_limits_t *refresource; // fixed MiB budgets for debug levels
   int level;
 } dt_sys_resources_t;
 
@@ -486,7 +446,7 @@ typedef struct darktable_t
   struct dt_selection_t *selection;
   struct dt_points_t *points;
   struct dt_imageio_t *imageio;
-  struct dt_opencl_t *opencl;
+  const struct dt_halide_backend_t *compute_backend;
   struct dt_dbus_t *dbus;
   struct dt_undo_t *undo;
   struct dt_colorspaces_t *color_profiles;
@@ -510,7 +470,6 @@ typedef struct darktable_t
   char *cachedir;
   char *dump_pfm_module;
   char *dump_pfm_pipe;
-  char *dump_diff_pipe;
   char *tmp_directory;
   char *bench_module;
   dt_lua_state_t lua_state;
@@ -520,7 +479,6 @@ typedef struct darktable_t
   int32_t unmuted_signal_dbg_acts;
   gboolean unmuted_signal_dbg[DT_SIGNAL_COUNT];
   gboolean pipe_cache;
-  gboolean cldiff_stats;
   // Keep database history for known images rather than replacing it from XMP.
   // Set by darktable-cli with explicit --library <db>; GUI and CLI use XMP by default.
   gboolean prefer_library_history;
@@ -570,8 +528,8 @@ void dt_cleanup();
 
 #define dt_print(thread, ...) dt_debug_if(thread, dt_print_ext, __VA_ARGS__)
 #define dt_print_nts(thread, ...) dt_debug_if(thread, dt_print_nts_ext, __VA_ARGS__)
-#define dt_print_pipe(thread, title, pipe, module, device, roi_in, roi_out, ...) \
-  dt_debug_if(thread, dt_print_pipe_ext, title, pipe, module, device, roi_in, roi_out, " " __VA_ARGS__)
+#define dt_print_pipe(thread, title, pipe, module, roi_in, roi_out, ...) \
+  dt_debug_if(thread, dt_print_pipe_ext, title, pipe, module, roi_in, roi_out, " " __VA_ARGS__)
 
 void dt_print_ext(const char *msg, ...)
   __attribute__((format(printf, 1, 2)));
@@ -609,14 +567,6 @@ void dt_dump_pipe_pfm(const char *mod,
                       const int bpp,
                       const gboolean input,
                       const char *pipe);
-
-void dt_dump_pipe_diff_pfm(const char *mod,
-                          const float *a,
-                          const float *b,
-                          const int width,
-                          const int height,
-                          const int ch,
-                          const char *pipe);
 
 void *dt_alloc_aligned(const size_t size);
 

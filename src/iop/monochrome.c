@@ -20,20 +20,18 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/bilateral.h"
-#include "common/bilateralcl.h"
 #include "common/colorspaces.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "dtgtk/drawingarea.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/accelerators.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <stdlib.h>
@@ -56,7 +54,7 @@ typedef struct dt_iop_monochrome_params_t
 
 typedef struct dt_iop_monochrome_data_t
 {
-  float a, b, size, highlights;
+  float a, b, variance, highlights;
 } dt_iop_monochrome_data_t;
 
 typedef struct dt_iop_monochrome_gui_data_t
@@ -66,12 +64,6 @@ typedef struct dt_iop_monochrome_gui_data_t
   int dragging;
   cmsHTRANSFORM xform;
 } dt_iop_monochrome_gui_data_t;
-
-typedef struct dt_iop_monochrome_global_data_t
-{
-  int kernel_monochrome_filter, kernel_monochrome;
-} dt_iop_monochrome_global_data_t;
-
 
 const char *name()
 {
@@ -85,7 +77,7 @@ int default_group()
 
 int flags()
 {
-  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_SUPPORTS_BLENDING;
 }
 
 dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
@@ -176,209 +168,36 @@ static float _color_filter(const float ai,
   return dt_fast_expf(-CLAMPS(((ai - a) * (ai - a) + (bi - b) * (bi - b)) / dbl_size, 0.0f, 1.0f));
 }
 
-static float _envelope(const float L)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const float x = CLAMPS(L / 100.0f, 0.0f, 1.0f);
-  // const float alpha = 2.0f;
-  const float beta = 0.6f;
-  if(x < beta)
-  {
-    // return 1.0f-fabsf(x/beta-1.0f)^2
-    const float tmp = (x / beta - 1.0f); // no need for fabsf since we square the value
-    return 1.0f - tmp * tmp;
-  }
-  else
-  {
-    const float tmp1 = (1.0f - x) / (1.0f - beta);
-    const float tmp2 = tmp1 * tmp1;
-    const float tmp3 = tmp2 * tmp1;
-    return 3.0f * tmp2 - 2.0f * tmp3;
-  }
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_monochrome_data_t *d = piece->data;
-  const float sigma2 = 2.0f * (d->size * 128.0f) * (d->size * 128.0f);
-// first pass: evaluate color filter:
-  const size_t npixels = (size_t)roi_out->height * roi_out->width;
-  const float *const restrict in = (const float *)i;
-  float *const restrict out = (float *)o;
-  const float d_a = d->a;
-  const float d_b = d->b;
-  DT_OMP_FOR_SIMD(aligned(in, out:64))
-  for(size_t k = 0; k < 4*npixels; k += 4)
-  {
-    out[k+0] = 100.0f * _color_filter(in[k+1], in[k+2], d_a, d_b, sigma2);
-    out[k+1] = out[k+2] = 0.0f;
-  }
-
-  // second step: blur filter contribution:
-  const float scale = fmaxf(piece->iscale / roi_in->scale, 1.f);
-  const float sigma_r = 250.0f; // does not depend on scale
-  const float sigma_s = 20.0f / scale;
-  const float detail = -1.0f; // bilateral base layer
-
-  dt_bilateral_t *b = dt_bilateral_init(roi_in->width, roi_in->height, sigma_s, sigma_r);
-  if(!b)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[monochrome] error: memory allocation failed for bilateral filter, the module does nothing");
-    dt_control_log(_("error: bilateral filter failed to allocate memory, check your RAM usage!"));
-    // Copy the input buffer to the output buffer, making the processing no-op
-    // Another possible option is to not copy the buffer so that the garbage
-    // output will be more likely to draw the user's attention to the warning
-    // that the operation cannot be performed
-    dt_iop_copy_image_roi(o, i, piece->colors, roi_in, roi_out);
-    return;
-  }
-  dt_bilateral_splat(b, (float *)o);
-  dt_bilateral_blur(b);
-  dt_bilateral_slice(b, (float *)o, (float *)o, detail);
-  dt_bilateral_free(b);
-
-  const float highlights = d->highlights;
-  DT_OMP_FOR_SIMD(aligned(in, out:64))
-  for(size_t k = 0; k < 4*npixels; k += 4)
-  {
-    const float tt = _envelope(in[k]);
-    const float t = tt + (1.0f - tt) * (1.0f - highlights);
-    out[k] = mixf(in[k], out[k] * (1.0f / 100.0f) * in[k], t); // normalized filter * input brightness
-  }
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_monochrome_data_t *d = piece->data;
-  dt_iop_monochrome_global_data_t *gd = self->global_data;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const float sigma2 = (d->size * 128.0) * (d->size * 128.0f);
-
-  // TODO: alloc new buffer, bilat filter, and go on with that
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_r = 250.0f; // does not depend on scale
-  const float sigma_s = 20.0f / scale;
-  const float detail = -1.0f; // bilateral base layer
-
-  cl_mem dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, sizeof(float) * 4);
-
-  dt_bilateral_cl_t *b = dt_bilateral_init_cl(devid, roi_in->width, roi_in->height, sigma_s, sigma_r);
-  if(!b || dev_tmp == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_monochrome_filter, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->a), CLARG(d->b), CLARG(sigma2));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_bilateral_splat_cl(b, dev_out);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_bilateral_blur_cl(b);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_bilateral_slice_cl(b, dev_out, dev_tmp, detail);
-  if(err != CL_SUCCESS) goto error;
-  dt_bilateral_free_cl(b);
-  b = NULL; // make sure we don't do double cleanup in case the next few lines err out
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_monochrome, width, height,
-    CLARG(dev_in), CLARG(dev_tmp), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(d->a), CLARG(d->b),
-    CLARG(sigma2), CLARG(d->highlights));
-
-error:
-  dt_opencl_release_mem_object(dev_tmp);
-  if(b) dt_bilateral_free_cl(b);
-  return err;
-}
-#endif
-
-void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  const float scale = piece->iscale / roi_in->scale;
-  const float sigma_s = 20.0f / scale;
-  const float sigma_r = 250.0f;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int channels = piece->colors;
-
-  const size_t basebuffer = sizeof(float) * channels * width * height;
-  const size_t bilat_mem = dt_bilateral_memory_use(width, height, sigma_s, sigma_r);
-
-  tiling->factor = 2.0f + (float)bilat_mem / basebuffer;
-  tiling->factor_cl = 3.0f + (float)bilat_mem / basebuffer;
-  tiling->maxbuf
-      = fmax(1.0f, (float)dt_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r) / basebuffer);
-  tiling->maxbuf_cl = tiling->maxbuf;
-  tiling->overhead = 0;
-  tiling->overlap = ceilf(4 * sigma_s);
-  tiling->align = 1;
+  const dt_iop_monochrome_data_t *const d = piece->data;
+  const float scale = fmaxf(piece->iscale / piece->processed_roi_in.scale, 1.f);
+  dt_bilateral_t grid;
+  dt_bilateral_grid_size(&grid, call->input->dim[0].extent, call->input->dim[1].extent,
+                         100.f, 20.f / scale, 250.f);
+  return call->backend->monochrome(call->input, d->a, d->b, d->variance, d->highlights,
+                                   grid.size_x, grid.size_y, grid.size_z, grid.sigma_s,
+                                   grid.sigma_s_inv, grid.sigma_r_inv, .04f * grid.sigma_r,
+                                   call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_monochrome_params_t *p = (dt_iop_monochrome_params_t *)p1;
-  dt_iop_monochrome_data_t *d = piece->data;
+  // the bilateral grid spacing depends on both dimensions of the complete image
+  piece->region = DT_DEV_REGION_WHOLE;
+  const dt_iop_monochrome_params_t *const p = p1;
+  dt_iop_monochrome_data_t *const d = piece->data;
   d->a = p->a;
   d->b = p->b;
-  d->size = p->size;
+  d->variance = 2.f * (p->size * 128.f) * (p->size * 128.f);
   d->highlights = p->highlights;
-
-#ifdef HAVE_OPENCL
-  piece->process_cl_ready = (piece->process_cl_ready && !dt_opencl_avoid_atomics(pipe->devid));
-#endif
-}
-
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-  dt_iop_monochrome_global_data_t *gd = malloc(sizeof(dt_iop_monochrome_global_data_t));
-  self->data = gd;
-  gd->kernel_monochrome_filter = dt_opencl_create_kernel(program, "monochrome_filter");
-  gd->kernel_monochrome = dt_opencl_create_kernel(program, "monochrome");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_monochrome_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_monochrome_filter);
-  dt_opencl_free_kernel(gd->kernel_monochrome);
-  free(self->data);
-  self->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)
 {
   dt_iop_monochrome_gui_data_t *g = self->gui_data;
   g->dragging = FALSE;
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_monochrome_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 static gboolean _monochrome_draw(GtkWidget *widget, cairo_t *crf, dt_iop_module_t *self)

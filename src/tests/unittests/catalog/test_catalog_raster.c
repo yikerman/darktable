@@ -139,7 +139,7 @@ static gpointer _process(gpointer data)
 {
   dt_dev_pixelpipe_t *const pipe = data;
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE);
+  const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   return GINT_TO_POINTER(failed);
 }
@@ -288,7 +288,7 @@ static void _pan(void **state)
   {
     const int x = i == 1 ? 4 : 0;
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, 0, 4, 8, 1.f, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, 0, 4, 8, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     const float *const mask = dt_dev_get_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, sink);
     assert_non_null(mask);
@@ -541,7 +541,7 @@ static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .25f, 1.f, 0, NO_MASKID);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 4, 3, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 4, 3, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const dt_dev_pixelpipe_iop_t *const last = g_list_last(pipe->nodes)->data;
   assert_int_equal(last->processed_roi_in.width, 8);
