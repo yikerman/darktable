@@ -1325,7 +1325,7 @@ if(Halide_VERSION VERSION_LESS 22)
   message(FATAL_ERROR "The AOT kernels require the Halide 22 buffer ABI or newer")
 endif()
 add_subdirectory(halide)
-target_link_libraries(lib_darktable PRIVATE dt_halide)
+target_link_libraries(lib_darktable PRIVATE dt_halide PUBLIC Halide::Runtime)
 
 unset(LIBS)
 unset(STATIC_LIBS)

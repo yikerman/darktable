@@ -27,7 +27,6 @@
 #include "develop/blend.h"
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
-#include <HalideRuntime.h>
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -44,6 +43,17 @@ static gboolean fail_device;
 static uint64_t exposure_device;
 static int (*exposure_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
 static int (*tone_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
+
+static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  assert_false(dt_halide_on_device(call->backend));
+  assert_int_equal(call->input->dim[0].min, 17);
+  assert_int_equal(call->input->dim[1].min, 11);
+  assert_int_equal(call->input->dim[0].extent, 2);
+  assert_int_equal(call->output->dim[0].min, 18);
+  assert_int_equal(call->output->dim[0].extent, 1);
+  return exposure_kernel(piece, call);
+}
 
 static int _trace_exposure(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
@@ -226,6 +236,15 @@ static void _chain(void **state)
   *(float *)exposure->get_p(exposure->params, "exposure") = 2.f;
   *(float *)exposure->get_p(exposure->params, "black") = .125f;
   _compare(pipe, exposure, sigmoid);
+
+  // the host tiler can pass a smaller region than the full piece, even on a GPU pipe
+  const dt_iop_roi_t in = { 17, 11, 2, 1, 1.f }, out = { 18, 11, 1, 1, 1.f };
+  float value[4] DT_ALIGNED_ARRAY;
+  gain->process_halide = _host_tile;
+  exposure->process(exposure, gain, input, value, &in, &out);
+  assert_false(gain->process_failed);
+  for_four_channels(c) assert_float_equal(value[c], (input[4+c] - .125f) * 8.f, 0.f);
+  gain->process_halide = _trace_exposure;
 
   *(int *)sigmoid->get_p(sigmoid->params, "base_primaries") = 2; // Display P3
   *(float *)sigmoid->get_p(sigmoid->params, "red_inset") = .12f;

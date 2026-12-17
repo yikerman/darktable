@@ -30,6 +30,7 @@
 #include "develop/masks.h"
 #include "develop/pixelpipe.h"
 #include "develop/preview_data.h"
+#include "halide/kernels.h"
 #include "libs/lib.h"
 #include "libs/modulegroups.h"
 
@@ -305,10 +306,15 @@ static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
     dt_dev_pixelpipe_t *const pipe = piece->pipe;
     if(piece->process_halide)
     {
-      const dt_halide_backend_t *const saved_backend = pipe->halide;
-      pipe->halide = dt_halide_backend("opencl");
-      assert_int_equal(dt_halide_run(piece, NULL, input, out, NULL), 0);
-      pipe->halide = saved_backend;
+      const dt_halide_backend_t *const backend = dt_halide_backend("opencl");
+      dt_halide_buffer_t *const src = dt_halide_wrap(&roi, input);
+      dt_halide_buffer_t *const dst = dt_halide_alloc(backend, &roi);
+      assert_non_null(dst);
+      const dt_halide_call_t call = { backend, &src->buffer, &dst->buffer };
+      assert_int_equal(piece->process_halide(piece, &call), 0);
+      assert_int_equal(dt_halide_download(dst, out), 0);
+      dt_halide_free(dst);
+      dt_halide_free(src);
       return;
     }
     pipe->devid = dt_opencl_lock_device(pipe->type);

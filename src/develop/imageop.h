@@ -122,6 +122,8 @@ enum
   DT_ACTION_ELEMENT_INSTANCE = 5,
 };
 
+struct dt_halide_call_t;
+
 /** part of the module which only contains the cached dlopen stuff. */
 typedef struct dt_iop_module_so_t
 {
@@ -298,6 +300,9 @@ int dt_iop_legacy_params(dt_iop_module_t *module,
 void dt_iop_init_pipe(dt_iop_module_t *module,
                       struct dt_dev_pixelpipe_t *pipe,
                       struct dt_dev_pixelpipe_iop_t *piece);
+void dt_iop_process_halide_cpu(dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
+                               const void *input, void *output,
+                               const dt_iop_roi_t *in, const dt_iop_roi_t *out);
 /** checks if iop do have an ui */
 gboolean dt_iop_so_is_hidden(const dt_iop_module_so_t *module);
 gboolean dt_iop_is_hidden(const dt_iop_module_t *module);

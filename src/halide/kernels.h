@@ -9,8 +9,14 @@
 
 #include "halide/runtime.h"
 #include "halide/dt_halide_generated.h"
+#include <HalideRuntime.h>
 
-struct halide_device_interface_t;
+// buffer.dim borrows shape, so pass a bound image by address
+struct dt_halide_buffer_t
+{
+  halide_buffer_t buffer;
+  halide_dimension_t shape[3];
+};
 
 struct dt_halide_backend_t
 {

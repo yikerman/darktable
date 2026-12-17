@@ -50,6 +50,7 @@
 #include "gui/guides.h"
 #include "gui/presets.h"
 #include "gui/splash.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_rawspeed.h"
 #include "libs/modulegroups.h"
 
@@ -195,6 +196,17 @@ static void default_cleanup(dt_iop_module_t *module)
   module->default_params = NULL;
 }
 
+void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                               const void *input, void *output,
+                               const dt_iop_roi_t *in, const dt_iop_roi_t *out)
+{
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, in, (void *)input);
+  dt_halide_bind(&dst, out, output);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = piece->process_halide(piece, &call) != 0;
+}
+
 static void default_process(dt_iop_module_t *self,
                             dt_dev_pixelpipe_iop_t *piece,
                             const void *const i,
@@ -215,10 +227,7 @@ static void default_process(dt_iop_module_t *self,
     return;
   }
 
-  if(self->process_plain)
-    self->process_plain(self, piece, i, o, roi_in, roi_out);
-  else
-    dt_unreachable_codepath_with_desc(self->op);
+  self->process_plain(self, piece, i, o, roi_in, roi_out);
 }
 
 static dt_introspection_field_t *default_get_introspection_linear(void)
@@ -347,7 +356,9 @@ int dt_iop_load_module_so(void *m, const char *libname, const char *module_name)
   if(!module->modify_roi_out)
     module->modify_roi_out = _iop_modify_roi_out;
 
-  module->process_plain = module->process;
+  if(!module->process_halide && !module->process)
+    goto api_h_error;
+  module->process_plain = module->process ? module->process : dt_iop_process_halide_cpu;
   module->process = default_process;
 
   module->data = NULL;
@@ -471,6 +482,7 @@ void dt_iop_init_pipe(dt_iop_module_t *module,
                       dt_dev_pixelpipe_t *pipe,
                       dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->process_halide = module->process_halide;
   module->init_pipe(module, pipe, piece);
   piece->blendop_data = calloc(1, sizeof(dt_develop_blend_params_t));
 }

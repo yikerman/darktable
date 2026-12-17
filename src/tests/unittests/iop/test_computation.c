@@ -51,7 +51,7 @@ static int _setup(void **state)
   module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &params,
                               .output_format = output_format, .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
   piece = (dt_dev_pixelpipe_iop_t){ .module = &module, .pipe = pipe, .enabled = TRUE,
-                                    .colors = 4, .hash = 42 };
+                                    .colors = 4, .hash = 42, .process_halide = process_halide };
   init_pipe(&module, pipe, &piece);
   pipe->nodes = g_list_append(NULL, &piece);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
@@ -85,7 +85,7 @@ static void _retry(void **state)
   params.exposure = 3.f;
   for(int attempt = 0; attempt < 2; attempt++)
   {
-    process(&module, &piece, in, out, &roi, &roi);
+    dt_iop_process_halide_cpu(&module, &piece, in, out, &roi, &roi);
     assert_memory_equal(out, expected, sizeof(expected));
     assert_memory_equal(piece.plan.format.processed_maximum, maximum, sizeof(maximum));
   }

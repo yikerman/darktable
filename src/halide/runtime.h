@@ -11,7 +11,6 @@
 
 G_BEGIN_DECLS
 
-struct dt_dev_pixelpipe_iop_t;
 struct dt_iop_roi_t;
 typedef struct dt_halide_backend_t dt_halide_backend_t;
 typedef struct dt_halide_buffer_t dt_halide_buffer_t;
@@ -20,13 +19,9 @@ typedef struct dt_halide_call_t dt_halide_call_t;
 const dt_halide_backend_t *dt_halide_backend(const char *name);
 const char *dt_halide_name(const dt_halide_backend_t *backend);
 gboolean dt_halide_on_device(const dt_halide_backend_t *backend);
-void dt_halide_process_cpu(struct dt_dev_pixelpipe_iop_t *piece, const void *input, void *output,
-                           const struct dt_iop_roi_t *in, const struct dt_iop_roi_t *out);
-
-// inputs are borrowed. A host destination completes the transfer, otherwise
-// the next consumer owns the returned device buffer
-int dt_halide_run(const struct dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *resident,
-                  const void *input, void *output, dt_halide_buffer_t **result);
+void dt_halide_bind(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi, void *host);
+dt_halide_buffer_t *dt_halide_wrap(const struct dt_iop_roi_t *roi, void *host);
+dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi);
 int dt_halide_download(const dt_halide_buffer_t *image, void *host);
 void dt_halide_free(dt_halide_buffer_t *image);
 

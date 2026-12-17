@@ -40,6 +40,7 @@ struct dt_iop_module_so_t;
 struct dt_iop_module_t;
 struct dt_dev_pixelpipe_t;
 struct dt_dev_pixelpipe_iop_t;
+struct dt_halide_call_t;
 struct dt_iop_roi_t;
 struct dt_develop_tiling_t;
 struct dt_iop_buffer_dsc_t;
@@ -252,13 +253,10 @@ OPTIONAL(int, legacy_params, struct dt_iop_module_t *self,
 OPTIONAL(void, masks_selection_changed, struct dt_iop_module_t *self,
                                         const int form_selected_id);
 
-/** this is the temp homebrew callback to operations.
-  * x,y, and scale are just given for orientation in the framebuffer. i and o are
-  * scaled to the same size width*height and contain a max of 3 floats. other color
-  * formats may be filled by this callback, if the pipeline can handle it. */
-/** the simplest variant of process(). you can only use OpenMP SIMD here, no intrinsics */
-/** must be provided by each IOP. */
-REQUIRED(void, process, struct dt_iop_module_t *self,
+/** provide process_halide for all AOT targets or process for a host operation */
+OPTIONAL(int, process_halide, const struct dt_dev_pixelpipe_iop_t *piece,
+                             const struct dt_halide_call_t *call);
+OPTIONAL(void, process, struct dt_iop_module_t *self,
                         struct dt_dev_pixelpipe_iop_t *piece,
                         const void *const i,
                         void *const o,

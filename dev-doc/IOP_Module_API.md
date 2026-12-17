@@ -15,7 +15,7 @@ See also:
 
 **Required — every IOP module has these:**
 1. **Parameter struct** (`dt_iop_modulename_params_t`) - the user-facing parameters, serialized to the database, controlled via UI widgets in `self->params`
-2. **Core functions** - `name()`, `default_colorspace()`, `process()`
+2. **Core functions** - `name()`, `default_colorspace()` and either [`process_halide()`](#halide-processing) or `process()`
 
 **Conditional — present when the module's shape calls for them:**
 
@@ -273,7 +273,7 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 }
 ```
 
-### `process()` - Image Processing
+### `process()` - Host processing
 
 ```c
 void process(dt_iop_module_t *self,
@@ -681,11 +681,19 @@ int legacy_params(dt_iop_module_t *self,
 
 ## Halide processing
 
-See [Halide kernels](pixelpipe_architecture.md#halide-kernels) for the build and
-execution contract. Set `piece->process_halide` in `init_pipe()`. The callback binds
-the resolved values and returns the generated function's status. The required
-`process()` entry calls `dt_halide_process_cpu()` with the actual input and
-output regions, including when the host tiler supplies a smaller window.
+Export one callback for all [Halide targets](pixelpipe_architecture.md#halide-kernels).
+
+```c
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  return call->backend->exposure(call->input, piece->linear.offset, piece->linear.scale, call->output);
+}
+```
+
+The executor lends the callback its buffers. Return the generated function's
+status. The loader supplies a shared CPU adapter for host calls when the
+module omits `process()`. Use the bounds of the supplied buffers, since
+the host tiler can request a smaller window than the piece.
 See [exposure](../src/iop/exposure.c) for a single kernel and
 [sigmoid](../src/iop/sigmoid.c) for a choice between two kernels.
 

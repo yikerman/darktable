@@ -33,6 +33,7 @@
 #include "develop/tiling.h"
 #include "develop/masks.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_common.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
@@ -774,6 +775,12 @@ static void _release_device(dt_pipe_pixels_t *image)
 {
   dt_opencl_release_mem_object(image->device);
   dt_halide_free(image->halide);
+}
+
+static halide_buffer_t *_halide_input(dt_pipe_pixels_t *image, const dt_iop_roi_t *roi)
+{
+  if(!image->halide) image->halide = dt_halide_wrap(roi, image->host);
+  return &image->halide->buffer;
 }
 
 static gboolean _download(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *image,
@@ -2342,7 +2349,7 @@ cleanup:
 #endif
 
 static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t kernel,
-                            const dt_develop_tiling_t *tiling, const dt_pipe_pixels_t *input,
+                            const dt_develop_tiling_t *tiling, dt_pipe_pixels_t *input,
                             dt_pipe_pixels_t *output)
 {
   dt_iop_module_t *const module = piece->module;
@@ -2356,9 +2363,20 @@ static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_
     dt_print_pipe(DT_DEBUG_PIPE, "process Halide", pipe, module, DT_DEVICE_NONE, in, out,
                   "%s, %s -> %s", dt_halide_name(pipe->halide), input->halide ? "device" : "host",
                   output->host ? "host" : "device");
-    const int err = dt_halide_run(piece, input->halide, input->host, output->host, &output->halide);
-    if(err) pipe->device_error = TRUE;
-    return !err;
+    output->halide = dt_halide_alloc(pipe->halide, out);
+    if(output->halide)
+    {
+      const dt_halide_call_t call = { pipe->halide, _halide_input(input, in), &output->halide->buffer };
+      if(!piece->process_halide(piece, &call))
+      {
+        if(!output->host) return TRUE;
+        const gboolean success = _download(pipe, output, out, output->host);
+        g_clear_pointer(&output->halide, dt_halide_free);
+        return success;
+      }
+    }
+    pipe->device_error = TRUE;
+    return FALSE;
   }
   const gboolean benchmark = darktable.bench_module && _is_debug_pipe(pipe)
     && dt_str_commasubstring(darktable.bench_module, module->op);
@@ -2475,6 +2493,7 @@ static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t 
     && _finish_operation(piece, source, &input, output, obs);
   if(input.host != source->host) dt_free_align(input.host);
   if(input.device != source->device) dt_opencl_release_mem_object(input.device);
+  if(input.halide != source->halide) dt_halide_free(input.halide);
   return success;
 }
 

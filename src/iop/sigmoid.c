@@ -532,14 +532,7 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
   }
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-             const void *const input, void *const output,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_halide_process_cpu(piece, input, output, roi_in, roi_out);
-}
-
-static int _process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_sigmoid_data_t *const d = piece->data;
   if(d->color_processing == DT_SIGMOID_METHOD_PER_CHANNEL)
@@ -555,7 +548,6 @@ static int _process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->process_halide = _process_halide;
   piece->data = dt_calloc1_align_type(dt_iop_sigmoid_data_t);
   piece->resolve = _resolve;
 }

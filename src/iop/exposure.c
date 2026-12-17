@@ -494,14 +494,6 @@ void output_format(dt_iop_module_t *self,
   for_three_channels(k) dsc->processed_maximum[k] *= piece->linear.scale;
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-             const void *const input, void *const output,
-             const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_halide_process_cpu(piece, input, output, roi_in, roi_out);
-}
-
-
 static float _get_exposure_bias(const dt_image_t *image)
 {
   const float bias = image->exif_exposure_bias;
@@ -563,7 +555,7 @@ void commit_params(dt_iop_module_t *self,
                      &piece->linear.offset, &piece->linear.scale);
 }
 
-static int _process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   return call->backend->exposure(call->input, piece->linear.offset, piece->linear.scale, call->output);
 }
@@ -573,7 +565,6 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1,sizeof(dt_iop_exposure_data_t));
-  piece->process_halide = _process_halide;
   piece->resolved = &piece->linear;
   piece->resolved_size = sizeof(piece->linear);
 }

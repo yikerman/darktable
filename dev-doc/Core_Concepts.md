@@ -75,10 +75,10 @@ temporary dev.
 
 When settings change, the editor updates the document, records the change in
 history and requests a render. `commit_params()` prepares each pipe's `piece->data`
-from the settings it is given. `process()` then reads that data and transforms
-input pixels into output pixels. Some IOPs can instead use `process_cl()` on an
-OpenCL device (usually a GPU); darktable falls back to `process()` if OpenCL
-fails.
+from the settings it is given. An IOP can apply those settings through
+[`process_halide()`](IOP_Module_API.md#halide-processing) on CPU or GPU.
+Legacy IOPs use `process()` on the host and can also supply `process_cl()`
+for OpenCL.
 
 The pipe can reuse a cached result when its inputs and settings still match.
 This avoids repeating work when only part of the edit has changed.

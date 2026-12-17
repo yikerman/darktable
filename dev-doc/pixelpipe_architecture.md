@@ -255,9 +255,11 @@ Halide buffers. The legacy `USE_OPENCL` option controls the separate
 OpenCL image path for unmigrated modules. When testing a Halide GPU target,
 unmigrated operations run on the host.
 
-Keep the generator for each module in [src/halide](../src/halide).
-Register each operation there in [CMakeLists.txt](../src/halide/CMakeLists.txt).
-The build derives the target table from the generated C signatures. The
+Keep related generators together in [src/halide](../src/halide). Register
+each family once in [CMakeLists.txt](../src/halide/CMakeLists.txt), e.g.
+`dt_halide_kernels(sigmoid.cc sigmoid_channels sigmoid_ratio)`. Families
+build independently and share a runtime. The build derives the target
+table from the generated C signatures. The
 [module callback](IOP_Module_API.md#halide-processing) chooses the operation
 and supplies the resolved parameters. Keep profile selection, fitting,
 pixel interpretation and readouts in the plan.
