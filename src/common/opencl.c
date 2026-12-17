@@ -1079,7 +1079,6 @@ static gboolean _opencl_device_init(dt_opencl_t *cl,
                                                      "guided_filter.cl",
                                                      "grain.h",
                                                      "bilinear.h",
-                                                     "lut3d.h",
                                                      "hdr_transfer.h" };
 
   char *includemd5[DT_OPENCL_MAX_INCLUDES] = { NULL };

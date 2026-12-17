@@ -21,9 +21,7 @@
 #include "common/hdr-transfer.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/dttypes.h"
-#include "common/imagebuf.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "common/utility.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -33,6 +31,7 @@
 #include "develop/imageop_math.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 
 #include <gdk/gdkkeysyms.h>
@@ -44,8 +43,6 @@
 // must be in synch with dt_colorspaces_color_profile_t
 #define DT_IOP_COLOR_ICC_LEN 512
 #define LUT_SAMPLES 0x10000
-// grid of the LittleCMS transform baked for the GPU, see _bake_clut()
-#define CLUT_LEVEL 65
 
 DT_MODULE_INTROSPECTION(6, dt_iop_colorout_params_t)
 
@@ -56,8 +53,8 @@ typedef struct dt_iop_colorout_data_t
   int hdr_transfer;
   float lut[3][LUT_SAMPLES];
   dt_colormatrix_t cmatrix;
-  cmsHTRANSFORM *xform;
-  float *clut;       // xform baked into a CLUT_LEVEL^3 LUT for the GPU, built on first use
+  cmsHTRANSFORM xform;
+  gboolean shaper;
   float unbounded_coeffs[3][3]; // for extrapolation of shaper curves
   // a presented pipe renders as an export to its target, and its output
   // clips where an integer export clips (output_clip of the pipe, which
@@ -76,12 +73,6 @@ typedef struct dt_iop_colorout_data_t
   cmsContext gamut_context;
   cmsHTRANSFORM gamut_xform;
 } dt_iop_colorout_data_t;
-
-typedef struct dt_iop_colorout_global_data_t
-{
-  int kernel_colorout;
-  int kernel_colorout_clut;
-} dt_iop_colorout_global_data_t;
 
 typedef struct dt_iop_colorout_params_t
 {
@@ -276,24 +267,6 @@ int legacy_params(dt_iop_module_t *self,
 #undef DT_IOP_COLOR_ICC_LEN_V4
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_colorout_global_data_t *gd = malloc(sizeof(dt_iop_colorout_global_data_t));
-  self->data = gd;
-  gd->kernel_colorout = dt_opencl_create_kernel(program, "colorout");
-  gd->kernel_colorout_clut = dt_opencl_create_kernel(program, "colorout_clut");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorout_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorout);
-  dt_opencl_free_kernel(gd->kernel_colorout_clut);
-  free(self->data);
-  self->data = NULL;
-}
-
 static void _intent_changed(GtkWidget *widget, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
@@ -338,7 +311,6 @@ static void _output_profile_changed(GtkWidget *widget, dt_iop_module_t *self)
 
 static float _lerp_u_lut(const float *const lut, const float v)
 {
-  // TODO: check if optimization is worthwhile!
   const float ft = CLAMPS(v * (LUT_SAMPLES - 1), 0, LUT_SAMPLES - 1);
   const int t = ft < LUT_SAMPLES - 2 ? ft : LUT_SAMPLES - 2;
   const float f = ft - t;
@@ -347,324 +319,39 @@ static float _lerp_u_lut(const float *const lut, const float v)
   return mixf(l1, l2, f);
 }
 
-// call only if sure that v<1.0
-static float _lerp_lut(const float *const lut, const float v)
+// the matrix proof is tested before its tone curves clip. LittleCMS instead supplies
+// its own gamut alarm for a non-matrix SDR proof
+#define OUTPUT_ARGS(d, check) (d)->hdr_transfer, (check), DT_HALIDE_RGB((d)->gamut_scale), \
+  DT_HALIDE_RGB((d)->gamut_mark), (d)->gamut_tolerance, (d)->gamut_black
+
+static int _matrix_output(const dt_iop_colorout_data_t *d, const dt_halide_call_t *call,
+                          const gboolean check)
 {
-  const float z = MAX(v,0.0f);  // clip away negatives
-  const float ft = z * (LUT_SAMPLES - 1);
-  // because v<1.0, ft must be less than (LUT_SAMPLES-1), so truncating
-  // will set t <= (LUT_SAMPLES-2) and thus we don't need to clamp it
-  // to avoid an array overrun
-  const int t = (int)ft;
-  const float f = ft - t;
-  const float l1 = lut[t];
-  const float l2 = lut[t + 1];
-  return mixf(l1, l2, f);
-}
-
-#ifdef HAVE_OPENCL
-// sample xform on a CLUT_LEVEL^3 grid over the Lab range LittleCMS encodes
-// floats in (L 0..100, a and b -128..127), the first channel varying fastest
-// as in the lut3d module.
-static float *_bake_clut(cmsHTRANSFORM xform)
-{
-  const size_t level = CLUT_LEVEL;
-  const size_t nodes = level * level * level;
-  float *const lab = dt_alloc_align_float(4 * nodes);
-  float *const rgb = dt_alloc_align_float(4 * nodes);
-  float *const clut = dt_alloc_align_float(3 * nodes);
-  if(!lab || !rgb || !clut)
-  {
-    dt_free_align(lab);
-    dt_free_align(rgb);
-    dt_free_align(clut);
-    return NULL;
-  }
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < nodes; k++)
-  {
-    lab[4 * k + 0] = 100.0f * (float)(k % level) / (float)(level - 1);
-    lab[4 * k + 1] = 255.0f * (float)((k / level) % level) / (float)(level - 1) - 128.0f;
-    lab[4 * k + 2] = 255.0f * (float)(k / (level * level)) / (float)(level - 1) - 128.0f;
-    lab[4 * k + 3] = 0.0f;
-  }
-
-  // the same chunking as _transform_lcms()
-  const size_t chunksize = dt_cacheline_chunks(nodes, dt_get_num_threads());
-  DT_OMP_FOR()
-  for(size_t chunkstart = 0; chunkstart < nodes; chunkstart += chunksize)
-    cmsDoTransform(xform, lab + 4 * chunkstart, rgb + 4 * chunkstart,
-                   MIN(chunkstart + chunksize, nodes) - chunkstart);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < nodes; k++)
-    for(int c = 0; c < 3; c++) clut[3 * k + c] = rgb[4 * k + c];
-
-  dt_free_align(lab);
-  dt_free_align(rgb);
-  return clut;
-}
-#endif
-
-#ifdef HAVE_OPENCL
-// the LittleCMS path as a 3D LUT
-static int _process_cl_clut(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in,
-                            cl_mem dev_out, const int width, const int height)
-{
-  dt_iop_colorout_data_t *d = piece->data;
-  const dt_iop_colorout_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-
-  if(!d->clut) d->clut = _bake_clut(d->xform);
-  if(!d->clut) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const int level = CLUT_LEVEL;
-  const size_t size = sizeof(float) * 3 * level * level * level;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_clut = dt_opencl_copy_host_to_device_constant(devid, size, d->clut);
-  if(dev_clut)
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorout_clut, width, height,
-      CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_clut), CLARG(level),
-      CLARG(d->hdr_transfer));
-
-  dt_opencl_release_mem_object(dev_clut);
-  return err;
-}
-
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorout_data_t *d = piece->data;
-  dt_iop_colorout_global_data_t *gd = self->global_data;
-  cl_mem dev_m = NULL, dev_r = NULL, dev_g = NULL, dev_b = NULL, dev_coeffs = NULL;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
   if(d->type == DT_COLORSPACE_LAB)
-  {
-    const size_t region[2] = { roi_in->width, roi_in->height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-    if(err != CL_SUCCESS) goto error;
-    return CL_SUCCESS;
-  }
+    return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
 
-  if(!dt_is_valid_colormatrix(d->cmatrix[0][0]))
-    return _process_cl_clut(self, piece, dev_in, dev_out, width, height);
+  if(!d->shaper)
+    return call->backend->colorout_linear(call->input, DT_HALIDE_MATRIX(d->cmatrix),
+                                          OUTPUT_ARGS(d, check), call->output);
 
-  const int gamutcheck = d->mode == DT_PROFILE_GAMUTCHECK;
-
-  float cmatrix[9];
-  pack_3xSSE_to_3x3(d->cmatrix, cmatrix);
-  dev_m = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, cmatrix);
-  if(dev_m == NULL) goto error;
-  dev_r = dt_opencl_copy_host_to_image(devid, d->lut[0], 256, 256, sizeof(float));
-  if(dev_r == NULL) goto error;
-  dev_g = dt_opencl_copy_host_to_image(devid, d->lut[1], 256, 256, sizeof(float));
-  if(dev_g == NULL) goto error;
-  dev_b = dt_opencl_copy_host_to_image(devid, d->lut[2], 256, 256, sizeof(float));
-  if(dev_b == NULL) goto error;
-  dev_coeffs
-      = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3 * 3, (float *)d->unbounded_coeffs);
-  if(dev_coeffs == NULL) goto error;
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorout, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_m), CLARG(dev_r), CLARG(dev_g),
-    CLARG(dev_b), CLARG(dev_coeffs), CLARG(d->hdr_transfer), CLARG(gamutcheck),
-    CLARRAY(4, d->gamut_scale), CLARG(d->gamut_tolerance), CLARG(d->gamut_black),
-    CLARRAY(4, d->gamut_mark));
-
-error:
-  dt_opencl_release_mem_object(dev_m);
-  dt_opencl_release_mem_object(dev_r);
-  dt_opencl_release_mem_object(dev_g);
-  dt_opencl_release_mem_object(dev_b);
-  dt_opencl_release_mem_object(dev_coeffs);
+  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
+  const int err = call->backend->colorout_shaper(
+    call->input, DT_HALIDE_MATRIX(d->cmatrix), DT_HALIDE_TRC(trc, d->unbounded_coeffs),
+    OUTPUT_ARGS(d, check), call->output);
+  dt_halide_trc_free(trc);
   return err;
 }
-#endif
 
-static void _process_fastpath_apply_tonecurves(const dt_iop_colorout_data_t *const d,
-                                              float *const restrict out,
-                                              const size_t npixels)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(dt_is_valid_colormatrix(d->cmatrix[0][0]))
-  {
-    // out is already converted to RGB from Lab.
-
-    // do we have any lut to apply, or is this a linear profile?
-    if((d->lut[0][0] >= 0.0f) && (d->lut[1][0] >= 0.0f) && (d->lut[2][0] >= 0.0f))
-    { // apply profile
-      DT_OMP_FOR()
-      for(size_t k = 0; k < 4 * npixels; k += 4)
-      {
-        for(int c = 0; c < 3; c++)
-        {
-          out[k + c] = (out[k + c] < 1.0f) ? _lerp_lut(d->lut[c], out[k + c])
-                                           : dt_iop_eval_exp(d->unbounded_coeffs[c], out[k + c]);
-        }
-      }
-    }
-    else if((d->lut[0][0] >= 0.0f) || (d->lut[1][0] >= 0.0f) || (d->lut[2][0] >= 0.0f))
-    { // apply profile
-      DT_OMP_FOR()
-      for(size_t k = 0; k < 4 * npixels; k += 4)
-      {
-        for(int c = 0; c < 3; c++)
-        {
-          if(d->lut[c][0] >= 0.0f)
-          {
-            out[k + c] = (out[k + c] < 1.0f) ? _lerp_lut(d->lut[c], out[k + c])
-                                             : dt_iop_eval_exp(d->unbounded_coeffs[c], out[k + c]);
-          }
-        }
-      }
-    }
-  }
+  const dt_iop_colorout_data_t *const d = piece->data;
+  return _matrix_output(d, call, d->mode == DT_PROFILE_GAMUTCHECK);
 }
 
-static void _transform_cmatrix_linear(const dt_iop_colorout_data_t *const d,
-                               float *restrict out,
-                               const float *restrict in,
-                               const size_t npixels)
-{
-  dt_colormatrix_t cmatrix;
-  transpose_3xSSE(d->cmatrix, cmatrix);
-  dt_aligned_pixel_t cmatrix_0, cmatrix_1, cmatrix_2;
-  copy_pixel(cmatrix_0,cmatrix[0]);
-  copy_pixel(cmatrix_1,cmatrix[1]);
-  copy_pixel(cmatrix_2,cmatrix[2]);
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    // oddly, calling dt_Lab_to_linearRGB instead of doing the
-    // matrix multiplication here is about 10% slower even though it
-    // generates virtually the same instructions and fewer memory
-    // loads.
-    dt_aligned_pixel_t XYZ;
-    dt_Lab_to_XYZ(in + 4*k, XYZ);
-    dt_aligned_pixel_t rgb;
-    for_each_channel(r)
-      rgb[r] = cmatrix_0[r] * XYZ[0] + cmatrix_1[r] * XYZ[1] + cmatrix_2[r] * XYZ[2];
-    copy_pixel_nontemporal(out + 4*k, rgb);
-  }
-  dt_omploop_sfence();
-}
-
-static void _transform_cmatrix_tonecurve(const dt_iop_colorout_data_t *const d,
-                                         float *restrict out,
-                                         const float *restrict in,
-                                         const size_t npixels)
-{
-  dt_colormatrix_t cmatrix;
-  transpose_3xSSE(d->cmatrix, cmatrix);
-  dt_aligned_pixel_t cmatrix_0, cmatrix_1, cmatrix_2;
-  copy_pixel(cmatrix_0,cmatrix[0]);
-  copy_pixel(cmatrix_1,cmatrix[1]);
-  copy_pixel(cmatrix_2,cmatrix[2]);
-  const float *const lut = &d->lut[0][0];
-  const float *coeffs = &d->unbounded_coeffs[0][0];
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t rgb; // using an aligned temporary variable lets the compiler optimize away interm. writes
-    dt_Lab_to_linearRGB(in + 4*k, cmatrix_0, cmatrix_1, cmatrix_2, rgb);
-    if(lut[0] >= 0.0f)
-    {
-      rgb[0] = (rgb[0] < 1.0f) ? _lerp_lut(lut, rgb[0])
-        : dt_iop_eval_exp(coeffs, rgb[0]);
-    }
-    if(lut[LUT_SAMPLES] >= 0.0f)
-    {
-      rgb[1] = (rgb[1] < 1.0f) ? _lerp_lut(lut+LUT_SAMPLES, rgb[1])
-        : dt_iop_eval_exp(coeffs+3, rgb[1]);
-    }
-    if(lut[2*LUT_SAMPLES] >= 0.0f)
-    {
-      rgb[2] = (rgb[2] < 1.0f) ? _lerp_lut(lut+2*LUT_SAMPLES, rgb[2])
-        : dt_iop_eval_exp(coeffs+6, rgb[2]);
-    }
-    copy_pixel_nontemporal(out + 4*k, rgb);
-  }
-  dt_omploop_sfence();
-}
-
-static int _transform_cmatrix(const dt_iop_colorout_data_t *const d,
-                               float *restrict out,
-                               const float *restrict in,
-                               const size_t npixels)
-{
-  const gboolean is_linear = (d->lut[0][0] < 0.0f) || (d->lut[1][0] < 0.0f) || (d->lut[2][0] < 0.0f);
-//  const gboolean all_nonlin = (d->lut[0][0] >= 0.0f) || (d->lut[1][0] >= 0.0f) || (d->lut[2][0] >= 0.0f);
-  if(is_linear || 1) //TODO: integrate tonecurve in same pass as color matrix without major speed penalty
-  {
-    _transform_cmatrix_linear(d, out, in, npixels);
-  }
-  else
-  {
-    _transform_cmatrix_tonecurve(d, out, in, npixels);
-  }
-  return is_linear != 0; // not done if nonlinear, need to apply tonecurve
-}
-
-static void _transform_lcms(const dt_iop_colorout_data_t *const d,
-                            float *restrict out,
-                            const float *restrict in,
-                            const size_t npixels)
-{
-  // figure out the number of pixels each thread needs to process,
-  // rounded up to a multiple of the CPU's cache line size
-  const size_t nthreads = dt_get_num_threads();
-  const size_t chunksize = dt_cacheline_chunks(npixels, nthreads);
-  DT_OMP_FOR()
-  for(size_t chunkstart = 0; chunkstart < npixels; chunkstart += chunksize)
-  {
-    size_t count = MIN(chunkstart + chunksize, npixels) - chunkstart;
-    cmsDoTransform(d->xform, in + 4*chunkstart, out + 4*chunkstart, count);
-  }
-}
-
-// pixels per block of the littlecms gamut check, whose buffers are on the stack
 #define PROOF_BLOCK 256
 
-// a soft proof's export clips the linear value v: below 0, or above the
-// range its encoding stores, by more than the tolerance. the range: up
-// to 1 / gamut_scale for an SDR proof, light up to PQ's 10000 nits and
-// scene light up to 1 for HLG, what dt_hdr_encode() clamps
-static inline gboolean _out_of_gamut(const float *const v,
-                                     const dt_iop_colorout_data_t *const d)
+static void _gamut_alarm(const dt_iop_colorout_data_t *d, const float *in, float *out, const size_t count)
 {
-  float scale[3] = { d->gamut_scale[0], d->gamut_scale[1], d->gamut_scale[2] };
-  if(d->hdr_transfer == DT_HDR_PQ)
-  {
-    for(int c = 0; c < 3; c++) scale[c] = DT_HDR_PQ_WHITE_SCALE;
-  }
-  else if(d->hdr_transfer != DT_HDR_NONE)
-  {
-    const float positive[3] = { MAX(v[0], 0.0f), MAX(v[1], 0.0f), MAX(v[2], 0.0f) };
-    const float hlg = dt_hdr_hlg_scene_scale(dt_hdr_hlg_luminance(positive, d->hdr_transfer));
-    for(int c = 0; c < 3; c++) scale[c] = hlg;
-  }
-  const float tolerance = d->gamut_tolerance;
-  const float below = -tolerance * MAX(MAX(MAX(v[0], v[1]), v[2]), 0.0f) - d->gamut_black;
-  for(int c = 0; c < 3; c++)
-    if(v[c] < below || v[c] * scale[c] > 1.0f + tolerance) return TRUE;
-  return FALSE;
-}
-
-// marks the colors of a block of Lab pixels that are out of the proof's
-// gamut, by littlecms' gamut check
-static void _gamut_alarm(const dt_iop_colorout_data_t *const d,
-                         const float *const in,
-                         uint8_t *const marked,
-                         const size_t count)
-{
-  // gamut_xform gives its alarm codes, zero, for a color out of the
-  // proof's gamut: Lab 0, -128, -128, the corner of the encoding, which
-  // an in-gamut color only comes back as through an identity Lab proof,
-  // as the hidden Lab output is, for an input that encodes there
   cmsUInt16Number lab[3 * PROOF_BLOCK] = { 0 }, gamut[3 * PROOF_BLOCK];
   for(size_t j = 0; j < count; j++)
   {
@@ -676,118 +363,52 @@ static void _gamut_alarm(const dt_iop_colorout_data_t *const d,
   for(size_t j = 0; j < count; j++)
   {
     const cmsUInt16Number *const g = gamut + 3 * j;
-    marked[j] = !(g[0] | g[1] | g[2]);
+    if(!(g[0] | g[1] | g[2]))
+      for(int c = 0; c < 3; c++) out[4 * j + c] = d->gamut_mark[c];
   }
 }
 
-// the gamut check's marks of npixels pixels, from the Lab input through
-// gamut_xform or else from the linear values the transform wrote; NULL
-// without memory, which leaves the proof unmarked
-static uint8_t *_gamut_marks(const dt_iop_colorout_data_t *const d,
-                             const float *const lab,
-                             const float *const linear,
-                             const size_t npixels)
+static int _lcms_output(const dt_iop_colorout_data_t *d, const float *in, float *out,
+                        const dt_iop_roi_t *roi, const gboolean check)
 {
-  uint8_t *const marked = dt_alloc_aligned(npixels);
-  if(!marked) return NULL;
-  if(d->gamut_xform)
-  {
-    DT_OMP_FOR()
-    for(size_t start = 0; start < npixels; start += PROOF_BLOCK)
-      _gamut_alarm(d, lab + 4 * start, marked + start, MIN(start + PROOF_BLOCK, npixels) - start);
-  }
-  else
-  {
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-      marked[k] = _out_of_gamut(linear + 4 * k, d);
-  }
-  return marked;
-}
-
-static void _paint_gamut_marks(const dt_iop_colorout_data_t *const d,
-                               float *const out,
-                               const uint8_t *const marked,
-                               const size_t npixels)
-{
-  const float *const mark = d->gamut_mark;
+  const size_t count = (size_t)roi->width * roi->height;
+  float *const linear = d->hdr_transfer ? dt_alloc_align_float(4 * count) : out;
+  if(!linear) return -1;
+  const size_t block = dt_cacheline_chunks(count, dt_get_num_threads());
   DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-    if(marked[k])
-      for(int c = 0; c < 3; c++) out[4 * k + c] = mark[c];
-}
+  for(size_t k = 0; k < count; k += block)
+    cmsDoTransform(d->xform, in + 4*k, linear + 4*k, MIN(block, count - k));
 
-// what an export writes after its transform: the HDR transfer function,
-// which already clamps the signal. an integer file clips the rest when it
-// is written, after the modules that follow colorout
-static void _encode(const dt_iop_colorout_data_t *const d,
-                    float *const restrict out,
-                    const size_t npixels)
-{
   if(d->hdr_transfer)
   {
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind(&src, roi, linear);
+    dt_halide_bind(&dst, roi, out);
+    const int err = dt_halide_backend(NULL)->colorout_hdr(&src.buffer, OUTPUT_ARGS(d, check), &dst.buffer);
+    dt_free_align(linear);
+    return err;
+  }
+  if(check)
+  {
     DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-      dt_hdr_encode(out + 4*k, d->hdr_transfer);
+    for(size_t k = 0; k < count; k += PROOF_BLOCK)
+      _gamut_alarm(d, in + 4*k, out + 4*k, MIN(PROOF_BLOCK, count - k));
   }
+  return 0;
 }
-
-// Lab to the output's values, as an export writes them. marked, if not
-// NULL, takes the gamut check's marks, NULL without memory or for a Lab
-// output. FALSE without a transform
-static gboolean _to_output(const dt_iop_colorout_data_t *const d,
-                           float *const restrict out,
-                           const float *const restrict in,
-                           const size_t npixels,
-                           uint8_t **const marked)
-{
-  if(marked) *marked = NULL;
-  if(d->type == DT_COLORSPACE_LAB)
-  {
-    dt_iop_image_copy(out, in, 4 * npixels);
-  }
-  else if(dt_is_valid_colormatrix(d->cmatrix[0][0]))
-  {
-    const gboolean linear = _transform_cmatrix(d, out, in, npixels);
-    if(marked) *marked = _gamut_marks(d, in, out, npixels);
-    if(!linear) _process_fastpath_apply_tonecurves(d, out, npixels);
-  }
-  else if(d->xform)
-  {
-    _transform_lcms(d, out, in, npixels);
-    if(marked) *marked = _gamut_marks(d, in, out, npixels);
-  }
-  else
-    return FALSE;
-  _encode(d, out, npixels);
-  return TRUE;
-}
+#undef OUTPUT_ARGS
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
              void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
+  if(piece->process_halide)
+  {
+    dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
     return;
-  const dt_iop_colorout_data_t *const d = piece->data;
-  const size_t width = roi_out->width;
-  const size_t height = roi_out->height;
-  const size_t npixels = width * height;
-  float *const restrict out = (float *)ovoid;
-  const float *const restrict in = (const float *)ivoid;
-  const gboolean gamutcheck = d->mode == DT_PROFILE_GAMUTCHECK;
-  uint8_t *marked = NULL;
+  }
 
-  if(!_to_output(d, out, in, npixels, gamutcheck ? &marked : NULL))
-  {
-    piece->process_failed = TRUE;
-    return;
-  }
-  if(marked)
-  {
-    _paint_gamut_marks(d, out, marked, npixels);
-    dt_free_align(marked);
-  }
+  const dt_iop_colorout_data_t *const d = piece->data;
+  piece->process_failed = !d->xform || _lcms_output(d, ivoid, ovoid, roi_out, d->mode == DT_PROFILE_GAMUTCHECK);
 }
 
 // littlecms takes Lab to an RGB matrix profile as the matrix path does,
@@ -817,8 +438,14 @@ static gboolean _matrix_path(dt_iop_colorout_data_t *d,
                              const gboolean force_lcms2)
 {
   if(force_lcms2 || !_matrix_like_lcms(output, intent, bpc)) return FALSE;
-  return !dt_colorspaces_get_matrix_from_output_profile(output, d->cmatrix,
-                                                        d->lut[0], d->lut[1], d->lut[2], LUT_SAMPLES);
+  dt_colormatrix_t matrix;
+  if(dt_colorspaces_get_matrix_from_output_profile(output, matrix, d->lut[0], d->lut[1], d->lut[2],
+                                                   LUT_SAMPLES))
+    return FALSE;
+  dt_colormatrix_transpose(d->cmatrix, matrix);
+  // preserve the linear path for profiles with a mix of linear and nonlinear channels
+  d->shaper = d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f;
+  return TRUE;
 }
 
 // 1 over the linear value at which channel c of the matrix path's encoding
@@ -853,11 +480,9 @@ static void _delete_transforms(dt_iop_colorout_data_t *d)
   if(d->xform) cmsDeleteTransform(d->xform);
   if(d->gamut_xform) cmsDeleteTransform(d->gamut_xform);
   if(d->gamut_context) cmsDeleteContext(d->gamut_context);
-  dt_free_align(d->clut);
   d->xform = NULL;
   d->gamut_xform = NULL;
   d->gamut_context = NULL;
-  d->clut = NULL;
 }
 
 // Lab to output, with the intent and black point compensation of the
@@ -871,7 +496,8 @@ static void _create_transforms(dt_iop_colorout_data_t *d,
                                const gboolean alarm)
 {
   const uint32_t flags = bpc ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0;
-  d->xform = cmsCreateTransform(Lab, TYPE_LabA_FLT, output, output_format, intent, flags);
+  d->xform = cmsCreateTransform(Lab, TYPE_LabA_FLT, output, output_format, intent,
+                                flags | cmsFLAGS_COPY_ALPHA);
 
   // littlecms' own gamut check, from its proofing transform: it rates a
   // LUT profile, a printer's, by a relative colorimetric round trip, which
@@ -914,7 +540,19 @@ static void _gamut_mark(dt_iop_colorout_data_t *d,
   cmsDoTransform(to_lab, cyan, lab, 1);
   cmsDeleteTransform(to_lab);
 
-  if(!_to_output(d, mark, lab, 1, NULL)) return;
+  const dt_iop_roi_t sample = { .width = 1, .height = 1, .scale = 1.f };
+  if(d->xform)
+  {
+    if(_lcms_output(d, lab, mark, &sample, FALSE)) return;
+  }
+  else
+  {
+    dt_halide_buffer_t src, dst;
+    dt_halide_bind(&src, &sample, lab);
+    dt_halide_bind(&dst, &sample, mark);
+    const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+    if(_matrix_output(d, &call, FALSE)) return;
+  }
   for(int c = 0; c < 3; c++) d->gamut_mark[c] = mark[c];
 }
 
@@ -963,7 +601,6 @@ typedef struct dt_iop_colorout_built_t
   // process() has what it writes the output with: a transform or matrix,
   // or a Lab output, which it passes on unconverted
   gboolean built;
-  gboolean cl_ready;
 } dt_iop_colorout_built_t;
 
 // the image's target: colorout's params, which an override then
@@ -1048,8 +685,7 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
   d->gamut_mark[3] = 0.0f;
 
   *b = (dt_iop_colorout_built_t){ .type = req->target.type,
-                                  .filename = req->target.filename,
-                                  .cl_ready = TRUE };
+                                  .filename = req->target.filename };
 
   const cmsHPROFILE Lab = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
 
@@ -1117,14 +753,13 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
     output = hdr_linear;
   }
 
-  // the export of a PQ or HLG proof clips in dt_hdr_encode(), past what
+  // the transfer function of a PQ or HLG proof clips past what
   // littlecms' gamut check sees: its linear values tell
   const gboolean alarm = gamutcheck && !d->hdr_transfer;
 
   if(!_matrix_path(d, output, intent, bpc, force_lcms2))
   {
     dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
-    b->cl_ready = FALSE;
     _create_transforms(d, Lab, output, output_format, intent, bpc, alarm);
   }
 
@@ -1144,18 +779,10 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
     if(!_matrix_path(d, output, intent, bpc, force_lcms2))
     {
       dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
-      b->cl_ready = FALSE;
 
       _create_transforms(d, Lab, output, output_format, intent, bpc, alarm);
     }
   }
-
-  // the GPU runs xform as a 3D LUT over Lab L 0..100 (_bake_clut()), only
-  // where that domain covers the input: not for a PQ or HLG output, which
-  // keeps light above reference white. "always use LittleCMS 2" asks for
-  // the exact transform, which only the CPU has. An off-matrix gamut check also needs the CPU
-  if(d->xform && !force_lcms2 && !gamutcheck && !d->hdr_transfer)
-    b->cl_ready = TRUE;
 
   // the gamut check on linear values: a matrix path's, or littlecms' for
   // PQ and HLG. profiles store their primaries as s15Fixed16 numbers,
@@ -1170,7 +797,7 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
   {
     dt_colormatrix_t to_rgb;
     const gboolean matrix = dt_is_valid_colormatrix(d->cmatrix[0][0]);
-    if(matrix) memcpy(to_rgb, d->cmatrix, sizeof(to_rgb));
+    if(matrix) dt_colormatrix_transpose(to_rgb, d->cmatrix);
     if(matrix || !dt_colorspaces_get_matrix_from_output_profile(output, to_rgb, NULL, NULL, NULL, 0))
     {
       float rows = 0.0f;
@@ -1218,7 +845,7 @@ done:
 
 // the one place that tells the pipe what colorout renders: the profile
 // info and headroom the modules after it read, the encoding of its
-// output, and whether colorout runs, and on the GPU
+// output, and whether colorout runs
 static void _publish_output(dt_iop_module_t *self,
                             dt_dev_pixelpipe_iop_t *piece,
                             const dt_iop_color_intent_t info_intent,
@@ -1227,11 +854,10 @@ static void _publish_output(dt_iop_module_t *self,
 {
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
 
-  // a failure records nothing: no profile describes what process() then writes
+  // without a transform there is no output encoding to publish
   dt_color_encoding_t *const encoding = &pipe->colorout_encoding;
   memset(encoding, 0, sizeof(*encoding));
   encoding->type = DT_COLORSPACE_NONE;
-  piece->process_cl_ready = b->cl_ready;
 
   // with no transform process() has nothing to convert with. a presented
   // pipe's frame says what its pixels are; an export's file would claim
@@ -1246,7 +872,6 @@ static void _publish_output(dt_iop_module_t *self,
       _leave_out(self, piece);
       return;
     }
-    piece->process_cl_ready = FALSE;
   }
 
   dt_ioppr_set_pipe_output_profile_info(self->dev, pipe, req->target.type, req->target.filename,
@@ -1255,7 +880,7 @@ static void _publish_output(dt_iop_module_t *self,
   pipe->output_headroom = b->type == req->target.type ? req->target.headroom : 1.0f;
   pipe->output_clip = req->clip;
 
-  // process() encodes for the requested type's HDR transfer function,
+  // the requested HDR transfer still applies after profile fallback,
   // which no profile describes once sRGB has replaced its profile
   if(b->built && !(dt_colorspaces_hdr_transfer(req->target.type) && b->type != req->target.type))
   {
@@ -1306,21 +931,20 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   pipe->colorout_request = request;
   dt_iop_colorout_built_t built;
   _build_transforms(d, pipe, &req, &built);
+  piece->process_halide = built.built && !d->xform ? process_halide : NULL;
   _publish_output(self, piece, req.target.intent, &req, &built);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_colorout_data_t));
-  dt_iop_colorout_data_t *d = piece->data;
-  d->xform = NULL;
+  piece->data = dt_calloc1_align_type(dt_iop_colorout_data_t);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   _delete_transforms(piece->data);
 
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 

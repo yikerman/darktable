@@ -75,6 +75,7 @@ dt_halide_kernels(basicadj.cc basicadj basicadj_trc)
 dt_halide_kernels(lut3d.cc lut3d lut3d_trc)
 dt_halide_kernels(monochrome.cc monochrome)
 dt_halide_kernels(globaltonemap.cc globaltonemap globaltonemap_detail drago drago_detail)
+dt_halide_kernels(colorout.cc colorout_linear colorout_shaper colorout_hdr)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

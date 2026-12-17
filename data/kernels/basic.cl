@@ -19,7 +19,6 @@
 #include "colorspace.h"
 #include "color_conversion.h"
 #include "common.h"
-#include "lut3d.h"
 
 #include "diffuse.cl"
 
@@ -1254,29 +1253,6 @@ diffuse_color(read_only image2d_t HF,
   write_imagef(output_w, (int2)(x, y), out);
 }
 
-float
-lerp_lookup_unbounded0(read_only image2d_t lut, const float x, global const float *a)
-{
-  // in case the tone curve is marked as linear, return the fast
-  // path to linear unbounded (does not clip x at 1)
-  if(a[0] >= 0.0f)
-  {
-    if(x < 1.0f)
-    {
-      const float ft = clamp(x * (float)0xffff, 0.0f, (float)0xffff);
-      const int t = ft < 0xfffe ? ft : 0xfffe;
-      const float f = ft - t;
-      const int2 p1 = (int2)((t & 0xff), (t >> 8));
-      const int2 p2 = (int2)(((t + 1) & 0xff), ((t + 1) >> 8));
-      const float l1 = Areadsingle(lut, p1.x, p1.y);
-      const float l2 = Areadsingle(lut, p2.x, p2.y);
-      return dt_mix(l1, l2, f);
-    }
-    else return a[1] * dtcl_pow(x*a[0], a[2]);
-  }
-  else return x;
-}
-
 void
 mul_mat_vec_2(const float4 m, const float2 *p, float2 *o)
 {
@@ -2428,110 +2404,6 @@ kernel void md_lens_correction(read_only image2d_t in,
   write_ipixel(out, (int2)(x, y), pixel);
 }
 #undef MAXKNOTS
-
-/* a soft proof's export clips the linear value rgb, see _out_of_gamut() in
-   colorout.c */
-static inline int
-colorout_out_of_gamut(const float rgb[3],
-                      const int hdr_transfer,
-                      const float4 gamut_scale,
-                      const float tolerance,
-                      const float black)
-{
-  float scale[3] = { gamut_scale.x, gamut_scale.y, gamut_scale.z };
-  if(hdr_transfer == DT_HDR_PQ)
-  {
-    for(int c = 0; c < 3; c++) scale[c] = DT_HDR_PQ_WHITE_SCALE;
-  }
-  else if(hdr_transfer != DT_HDR_NONE)
-  {
-    const float positive[3] = { fmax(rgb[0], 0.0f), fmax(rgb[1], 0.0f), fmax(rgb[2], 0.0f) };
-    const float hlg = dt_hdr_hlg_scene_scale(dt_hdr_hlg_luminance(positive, hdr_transfer));
-    for(int c = 0; c < 3; c++) scale[c] = hlg;
-  }
-  const float below = -tolerance * fmax(fmax(fmax(rgb[0], rgb[1]), rgb[2]), 0.0f) - black;
-  for(int c = 0; c < 3; c++)
-    if(rgb[c] < below || rgb[c] * scale[c] > 1.0f + tolerance) return 1;
-  return 0;
-}
-
-/* kernel for the plugin colorout, fast matrix + shaper path only */
-kernel void
-colorout (read_only image2d_t in,
-          write_only image2d_t out,
-          const int width,
-          const int height,
-          global float *mat,
-          read_only image2d_t lutr,
-          read_only image2d_t lutg,
-          read_only image2d_t lutb,
-          global const float (*const a)[3], const int hdr_transfer,
-          const int gamutcheck,
-          const float4 gamut_scale,
-          const float gamut_tolerance,
-          const float gamut_black,
-          const float4 gamut_mark)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-  float XYZ[3], rgb[3];
-  float4 xyz = Lab_to_XYZ(pixel);
-  XYZ[0] = xyz.x;
-  XYZ[1] = xyz.y;
-  XYZ[2] = xyz.z;
-  for(int i=0;i<3;i++)
-  {
-    rgb[i] = 0.0f;
-    for(int j=0;j<3;j++) rgb[i] += mat[3*i+j]*XYZ[j];
-  }
-  const int marked = gamutcheck && colorout_out_of_gamut(rgb, hdr_transfer, gamut_scale, gamut_tolerance,
-                                                             gamut_black);
-  dt_hdr_encode(rgb, hdr_transfer);
-  pixel.x = lerp_lookup_unbounded0(lutr, rgb[0], a[0]);
-  pixel.y = lerp_lookup_unbounded0(lutg, rgb[1], a[1]);
-  pixel.z = lerp_lookup_unbounded0(lutb, rgb[2], a[2]);
-  if(marked)
-  {
-    pixel.x = gamut_mark.x;
-    pixel.y = gamut_mark.y;
-    pixel.z = gamut_mark.z;
-  }
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
-
-/* kernel for the plugin colorout: the LittleCMS transform baked into a 3D LUT
-   over the Lab range LittleCMS encodes floats in, see _bake_clut() */
-kernel void
-colorout_clut(read_only image2d_t in,
-              write_only image2d_t out,
-              const int width,
-              const int height,
-              global const float *clut,
-              const int level,
-              const int hdr_transfer)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  const float4 Lab = Areadpixel(in, x, y);
-  const float4 coord = clip4((float4)(fp32_div(Lab.x, 100.0f), fp32_div(Lab.y + 128.0f, 255.0f), fp32_div(Lab.z + 128.0f, 255.0f), 0.0f));
-  float4 pixel = dt_lut3d_tetrahedral(coord, clut, level);
-  pixel.w = Lab.w;
-
-  float rgb[3] = { pixel.x, pixel.y, pixel.z };
-  dt_hdr_encode(rgb, hdr_transfer);
-  pixel.x = rgb[0];
-  pixel.y = rgb[1];
-  pixel.z = rgb[2];
-  write_imagef(out, (int2)(x, y), pixel);
-}
 
 /* kernel for the overexposed plugin. */
 typedef enum dt_clipping_preview_mode_t
