@@ -49,11 +49,17 @@ static gboolean gpu;
 static int gpu_runs;
 
 #ifdef HAVE_OPENCL
+static int _count_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const int err = piece->module->process_halide(piece, call);
+  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
+  return err;
+}
+
 static int _count_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                    cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
 {
-  const int err = self == exposure ? dt_test_gain_cl(self, piece, in, out, roi_in, roi_out)
-    : self->so->process_cl(self, piece, in, out, roi_in, roi_out);
+  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
   if(err == CL_SUCCESS) gpu_runs++;
   return err;
 }
@@ -87,9 +93,6 @@ static int _setup(void **state)
   curve = _add("satcurvergb", 130);
   balance->enabled = curve->enabled = FALSE;
   colorout = _add("colorout", 200);
-#ifdef HAVE_OPENCL
-  if(gpu) agx->process_cl = _count_cl;
-#endif
   for(int i = 0; i < 8 * 8 * 4; i++) input[i] = (i % 31 + 1) / 32.f;
   input[0] = 1.65f;
   input[1] = .003f;
@@ -131,8 +134,19 @@ static void _commit_agx(dt_dev_pixelpipe_t *pipe, const gboolean follow)
                        pipe, dt_dev_distort_get_iop_pipe(&dev, pipe, agx));
 }
 
-static void _render(dt_dev_pixelpipe_t *pipe)
+static void _render(dt_dev_pixelpipe_iop_t *piece)
 {
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+#ifdef HAVE_OPENCL
+  if(gpu)
+  {
+    pipe->halide = dt_halide_backend(piece->process_halide ? "opencl" : NULL);
+    if(piece->process_halide)
+      piece->process_halide = _count_halide;
+    else
+      piece->module->process_cl = _count_cl;
+  }
+#endif
   const int before = gpu_runs;
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE));
@@ -143,20 +157,20 @@ static void _render(dt_dev_pixelpipe_t *pipe)
 static void _live_profile(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  const dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
+  dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
   _commit_agx(pipe, FALSE);
   _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
-  _render(pipe);
+  _render(tone);
   const dt_hash_t key = tone->plan.output;
   memcpy(reference, pipe->backbuf, sizeof(reference));
 
   // the GUI can advance while the pipe still renders its previous commit
   *(dt_colorspaces_color_profile_type_t *)colorout->get_p(colorout->params, "type") = DT_COLORSPACE_LIN_REC2020;
-  _render(pipe);
+  _render(tone);
   assert_int_equal(key, tone->plan.output);
   assert_memory_equal(reference, pipe->backbuf, sizeof(reference));
   _commit_output(pipe, DT_COLORSPACE_LIN_REC2020, 1.f);
-  _render(pipe);
+  _render(tone);
   assert_int_not_equal(key, tone->plan.output);
   assert_memory_not_equal(reference, pipe->backbuf, sizeof(reference));
 }
@@ -164,19 +178,19 @@ static void _live_profile(void **state)
 static void _override(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  const dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
+  dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
   const dt_color_target_t override = { .type = DT_COLORSPACE_SRGB, .intent = DT_INTENT_PERCEPTUAL };
   dt_dev_pixelpipe_set_icc(pipe, &override);
   _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
   _commit_agx(pipe, FALSE);
-  _render(pipe);
+  _render(tone);
   const dt_hash_t key = tone->plan.output;
   const dt_hash_t upstream = tone->plan.input;
   memcpy(reference, pipe->backbuf, sizeof(reference));
 
   // holding delivery fixed must not hide a change in the authored primaries
   _commit_output(pipe, DT_COLORSPACE_LIN_REC2020, 1.f);
-  _render(pipe);
+  _render(tone);
   assert_int_equal(pipe->delivery.target.type, DT_COLORSPACE_SRGB);
   assert_int_equal(tone->plan.input, upstream);
   assert_int_not_equal(tone->plan.output, key);
@@ -186,19 +200,19 @@ static void _override(void **state)
 static void _headroom(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  const dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
+  dt_dev_pixelpipe_iop_t *const tone = dt_dev_distort_get_iop_pipe(&dev, pipe, agx);
   const dt_color_target_t inherit = DT_COLOR_TARGET_KEEP;
   dt_dev_pixelpipe_set_icc(pipe, &inherit);
   for(int follow = 0; follow <= 1; follow++)
   {
     _commit_output(pipe, DT_COLORSPACE_PQ_REC2020, 2.f);
     _commit_agx(pipe, follow);
-    _render(pipe);
+    _render(tone);
     const dt_hash_t upstream = tone->plan.input;
     const dt_hash_t key = tone->plan.output;
     const dt_hash_t delivered = pipe->backbuf_hash;
     _commit_output(pipe, DT_COLORSPACE_PQ_REC2020, 5.f);
-    _render(pipe);
+    _render(tone);
     assert_float_equal(pipe->output_headroom, 5.f, 1e-6f);
     assert_int_equal(tone->plan.input, upstream);
     assert_int_equal(tone->plan.output != key, follow);
@@ -212,9 +226,6 @@ static void _mask_profile(void **state)
   dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, exposure);
   dt_dev_distort_get_iop_pipe(&dev, pipe, agx)->enabled = FALSE;
   dt_dev_distort_get_iop_pipe(&dev, pipe, colorout)->enabled = FALSE;
-#ifdef HAVE_OPENCL
-  if(gpu) exposure->process_cl = _count_cl;
-#endif
   // the red sample crosses the luminance ramp when the committed primaries change
   dt_develop_blend_params_t blend;
   dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_DISPLAY);
@@ -227,16 +238,16 @@ static void _mask_profile(void **state)
   int *const live = colorin->get_p(colorin->params, "type_work");
   *live = DT_COLORSPACE_LIN_REC2020;
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, *live, "", INTENT_RELATIVE_COLORIMETRIC);
-  _render(pipe);
+  _render(piece);
   const dt_hash_t key = piece->plan.output;
   memcpy(reference, pipe->backbuf, sizeof(reference));
   assert_float_equal(reference[0], 3.3f, 1e-5f);
   *live = DT_COLORSPACE_LIN_REC709;
-  _render(pipe);
+  _render(piece);
   assert_int_equal(piece->plan.output, key);
   assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, *live, "", INTENT_RELATIVE_COLORIMETRIC);
-  _render(pipe);
+  _render(piece);
   assert_int_not_equal(piece->plan.output, key);
   assert_float_equal(((float *)pipe->backbuf)[0], input[0], 1e-5f);
 
@@ -273,22 +284,19 @@ static void _gamut_profile(void **state)
     dt_iop_module_t *const m = modules[i];
     dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, m);
     piece->enabled = TRUE;
-#ifdef HAVE_OPENCL
-    if(gpu) m->process_cl = _count_cl;
-#endif
     dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
-    _render(pipe);
+    _render(piece);
     memcpy(reference, pipe->backbuf, sizeof(reference));
 
     // replay may commit colorin after this module, or change only colorin
     dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC709, "", INTENT_RELATIVE_COLORIMETRIC);
-    _render(pipe);
+    _render(piece);
     assert_memory_not_equal(pipe->backbuf, reference, sizeof(reference));
     const dt_hash_t key = piece->plan.output;
     memcpy(reference, pipe->backbuf, sizeof(reference));
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
-    _render(pipe);
+    _render(piece);
     assert_int_equal(piece->plan.output, key);
     for(int k = 0; k < G_N_ELEMENTS(reference); k++)
       assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
@@ -336,17 +344,12 @@ static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
   assert_false(piece->process_failed);
 }
 
-static void _sigmoid_inputs(void **state)
+static void _check_tone_inputs(dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_dev_pixelpipe_t *const pipe = *state;
-  dt_dev_pixelpipe_cleanup_nodes(pipe);
-  dt_iop_module_t *const sigmoid = _add("sigmoid", 150);
-  _create_disabled_nodes(pipe);
-  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, sigmoid);
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_iop_module_t *const module = piece->module;
   piece->enabled = TRUE;
-  *(int *)sigmoid->get_p(sigmoid->default_params, "base_primaries") = 1; // Rec2020
-  *(gboolean *)sigmoid->get_p(sigmoid->default_params, "white_target_from_output") = TRUE;
-  dt_iop_commit_params(sigmoid, sigmoid->default_params, sigmoid->default_blendop_params, pipe, piece);
+  dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->output_headroom = 2.f;
@@ -371,6 +374,28 @@ static void _sigmoid_inputs(void **state)
   assert_int_equal(piece->plan.output, key);
   _run_operation(piece, out);
   assert_memory_equal(out, reference, sizeof(out));
+}
+
+static void _sigmoid_inputs(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  dt_iop_module_t *const sigmoid = _add("sigmoid", 150);
+  _create_disabled_nodes(pipe);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, sigmoid);
+  *(int *)sigmoid->get_p(sigmoid->default_params, "base_primaries") = 1; // Rec2020
+  *(gboolean *)sigmoid->get_p(sigmoid->default_params, "white_target_from_output") = TRUE;
+  _check_tone_inputs(piece);
+}
+
+static void _agx_inputs(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+  _create_disabled_nodes(pipe);
+  *(int *)agx->get_p(agx->default_params, "base_primaries") = 2; // Rec2020
+  *(gboolean *)agx->get_p(agx->default_params, "target_white_from_output") = TRUE;
+  _check_tone_inputs(dt_dev_distort_get_iop_pipe(&dev, pipe, agx));
 }
 
 static void _saturation_histogram(void **state)
@@ -613,6 +638,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_retouch_preview),
     cmocka_unit_test(_gamut_profile),
     cmocka_unit_test(_sigmoid_inputs),
+    cmocka_unit_test(_agx_inputs),
     cmocka_unit_test(_raw_clipping)
   };
   const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);

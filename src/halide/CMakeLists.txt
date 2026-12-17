@@ -52,6 +52,7 @@ dt_halide_kernels(lowlight.cc lowlight)
 dt_halide_kernels(levels.cc levels)
 dt_halide_kernels(colisa.cc colisa)
 dt_halide_kernels(profile_gamma.cc profile_gamma profile_log)
+dt_halide_kernels(agx.cc agx)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

@@ -90,6 +90,21 @@ inline RGB rgb_to_hsl(const RGB &v)
   const Expr span = select(l < .5f, high + low, 2.f - high - low);
   return { hue(v, high, delta), delta / max(span, 0x1p-16f), l };
 }
+
+inline RGB rgb_to_hsv(const RGB &v)
+{
+  using namespace Halide;
+  const Expr high = max(v[0], max(v[1], v[2]));
+  const Expr delta = high - min(v[0], min(v[1], v[2]));
+  const Expr chromatic = abs(high) > 1e-6f && delta > 1e-6f;
+  const Expr h = hue(v, high, delta);
+  return { select(chromatic && h < 1.f, h, 0.f), select(chromatic, delta / high, 0.f), high };
+}
+
+inline RGB hsv_to_rgb(const RGB &v)
+{
+  return hue_to_rgb(v[0], v[2] - v[1] * v[2], v[2]);
+}
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
