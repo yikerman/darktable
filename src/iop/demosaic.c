@@ -220,20 +220,6 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_color_smoothing;
   int kernel_zoom_passthrough_monochrome;
   int kernel_zoom_third_size;
-  int kernel_lmmse_init;
-  int kernel_lmmse_diff;
-  int kernel_lmmse_lowpass;
-  int kernel_lmmse_interp;
-  int kernel_lmmse_planes;
-  int kernel_lmmse_rb_at_g;
-  int kernel_lmmse_rb_at_rb;
-  int kernel_lmmse_median;
-  int kernel_lmmse_median_apply;
-  int kernel_lmmse_fill;
-  int kernel_lmmse_refine_g;
-  int kernel_lmmse_refine_rb_at_g;
-  int kernel_lmmse_refine_rb_at_rb;
-  int kernel_lmmse_output;
   int kernel_demosaic_box3;
   int gaussian_9x9_mul;
   int gaussian_9x9_div;
@@ -294,10 +280,8 @@ static gboolean _get_thumb_quality(const int width, const int height)
 #include "iop/demosaicing/xtrans.c"
 #include "iop/demosaicing/passthrough.c"
 #include "iop/demosaicing/ppg.c"
-#include "iop/demosaicing/lmmse.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
-#include "iop/demosaicing/lmmse_cl.c"
 
 const char *name()
 {
@@ -587,6 +571,8 @@ static int _reconstruction_radius(const int method)
     // RCD reaches three pixels beyond its seven-pixel diagonal estimate
     case DT_IOP_DEMOSAIC_RCD: return 10;
     case DT_IOP_DEMOSAIC_AMAZE: return 16;
+    // LMMSE reaches 11 pixels plus three median passes and two three-step refinements
+    case DT_IOP_DEMOSAIC_LMMSE: return 20;
     // Markesteijn uses VNG linear interpolation inside these margins
     case DT_IOP_DEMOSAIC_MARKESTEIJN: return 12;
     case DT_IOP_DEMOSAIC_MARKESTEIJN_3: return 17;
@@ -704,10 +690,8 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       border = 10;
       break;
     case DT_IOP_DEMOSAIC_LMMSE:
-      // the OpenCL code keeps 6 planes with the 4 pixel border of the CPU
-      // tiles, and its passes reach 25 pixels from a tile edge in refine mode
-      perpix = gpu ? 8 : 2;
-      border = gpu ? 26 : 10;
+      perpix = 2;
+      border = _reconstruction_radius(method);
       break;
     case DT_IOP_DEMOSAIC_PPG:
       perpix = 4;
@@ -841,6 +825,9 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
   if(method == DT_IOP_DEMOSAIC_AMAZE)
     return call->backend->demosaic_amaze(call->input, filters, dt_iop_get_processed_minimum(piece),
                                         d->run.origin_x, d->run.origin_y, call->output);
+  if(method == DT_IOP_DEMOSAIC_LMMSE)
+    return call->backend->demosaic_lmmse(call->input, filters, dt_iop_get_processed_maximum(piece),
+                                        d->lmmse_refine, call->output);
   if(method == DT_IOP_DEMOSAIC_RCD)
     return call->backend->demosaic_rcd(call->input, filters, dt_iop_get_processed_maximum(piece),
                                       d->run.origin_x, call->output);
@@ -1013,7 +1000,6 @@ void process(dt_iop_module_t *self,
   const gboolean do_capture = d->run.sharpen;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
-  const float procmax = dt_iop_get_processed_maximum(piece);
   const float exif_iso = img->exif_iso;
 
   dt_capture_settings_t capture = d->run.capture;
@@ -1156,8 +1142,6 @@ void process(dt_iop_module_t *self,
       }
       else if(method == DT_IOP_DEMOSAIC_FDC)
         xtrans_fdc_interpolate(t_out, t_in, width, t_rows, xtrans, exif_iso);
-      else if(method == DT_IOP_DEMOSAIC_LMMSE)
-        lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
       else
         demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000);
 
@@ -1433,8 +1417,6 @@ int process_cl(dt_iop_module_t *self,
       }
       else if(passthru || method == DT_IOP_DEMOSAIC_PPG)
         err = process_default_cl(self, piece, t_in, t_out, dev_xtrans, iwidth, t_rows, method, filters);
-      else if(method == DT_IOP_DEMOSAIC_LMMSE)
-        err = process_lmmse_cl(self, piece, t_in, t_out, iwidth, t_rows, filters, d->lmmse_refine);
 
       if(err != CL_SUCCESS) goto finish;
 
@@ -1554,22 +1536,6 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_zoom_third_size = dt_opencl_create_kernel(vng, "clip_and_zoom_demosaic_third_size_xtrans");
 
   const int rcd = 31; // from programs.conf
-
-  const int lmmse = 52; // from programs.conf
-  gd->kernel_lmmse_init = dt_opencl_create_kernel(lmmse, "lmmse_init");
-  gd->kernel_lmmse_diff = dt_opencl_create_kernel(lmmse, "lmmse_diff");
-  gd->kernel_lmmse_lowpass = dt_opencl_create_kernel(lmmse, "lmmse_lowpass");
-  gd->kernel_lmmse_interp = dt_opencl_create_kernel(lmmse, "lmmse_interp");
-  gd->kernel_lmmse_planes = dt_opencl_create_kernel(lmmse, "lmmse_planes");
-  gd->kernel_lmmse_rb_at_g = dt_opencl_create_kernel(lmmse, "lmmse_rb_at_g");
-  gd->kernel_lmmse_rb_at_rb = dt_opencl_create_kernel(lmmse, "lmmse_rb_at_rb");
-  gd->kernel_lmmse_median = dt_opencl_create_kernel(lmmse, "lmmse_median");
-  gd->kernel_lmmse_median_apply = dt_opencl_create_kernel(lmmse, "lmmse_median_apply");
-  gd->kernel_lmmse_fill = dt_opencl_create_kernel(lmmse, "lmmse_fill");
-  gd->kernel_lmmse_refine_g = dt_opencl_create_kernel(lmmse, "lmmse_refine_g");
-  gd->kernel_lmmse_refine_rb_at_g = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_g");
-  gd->kernel_lmmse_refine_rb_at_rb = dt_opencl_create_kernel(lmmse, "lmmse_refine_rb_at_rb");
-  gd->kernel_lmmse_output = dt_opencl_create_kernel(lmmse, "lmmse_output");
   gd->kernel_demosaic_box3 = dt_opencl_create_kernel(rcd, "demosaic_box3");
 
   const int capt = 38; // capture.cl, from programs.conf
@@ -1605,20 +1571,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_passthrough_color);
   dt_opencl_free_kernel(gd->kernel_zoom_passthrough_monochrome);
   dt_opencl_free_kernel(gd->kernel_zoom_third_size);
-  dt_opencl_free_kernel(gd->kernel_lmmse_init);
-  dt_opencl_free_kernel(gd->kernel_lmmse_diff);
-  dt_opencl_free_kernel(gd->kernel_lmmse_lowpass);
-  dt_opencl_free_kernel(gd->kernel_lmmse_interp);
-  dt_opencl_free_kernel(gd->kernel_lmmse_planes);
-  dt_opencl_free_kernel(gd->kernel_lmmse_rb_at_g);
-  dt_opencl_free_kernel(gd->kernel_lmmse_rb_at_rb);
-  dt_opencl_free_kernel(gd->kernel_lmmse_median);
-  dt_opencl_free_kernel(gd->kernel_lmmse_median_apply);
-  dt_opencl_free_kernel(gd->kernel_lmmse_fill);
-  dt_opencl_free_kernel(gd->kernel_lmmse_refine_g);
-  dt_opencl_free_kernel(gd->kernel_lmmse_refine_rb_at_g);
-  dt_opencl_free_kernel(gd->kernel_lmmse_refine_rb_at_rb);
-  dt_opencl_free_kernel(gd->kernel_lmmse_output);
   dt_opencl_free_kernel(gd->kernel_demosaic_box3);
   dt_opencl_free_kernel(gd->gaussian_9x9_mul);
   dt_opencl_free_kernel(gd->gaussian_9x9_div);
@@ -1632,7 +1584,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_free_align(gd->gauss_coeffs);
   free(self->data);
   self->data = NULL;
-  _cleanup_lmmse_gamma();
 }
 
 void commit_params(dt_iop_module_t *self,
