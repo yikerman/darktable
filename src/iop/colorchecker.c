@@ -21,7 +21,6 @@
 #include "bauhaus/bauhaus.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "common/exif.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -33,6 +32,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 #include "iop/gaussian_elimination.h"
 
@@ -103,16 +103,9 @@ typedef struct dt_iop_colorchecker_gui_data_t
 typedef struct dt_iop_colorchecker_data_t
 {
   int32_t num_patches;
-  float source_Lab[3*MAX_PATCHES];
-  float coeff_L[MAX_PATCHES+4];
-  float coeff_a[MAX_PATCHES+4];
-  float coeff_b[MAX_PATCHES+4];
+  // N Lab triples followed by N + 4 spline coefficients per output channel
+  float table[3 * (2 * MAX_PATCHES + 4)];
 } dt_iop_colorchecker_data_t;
-
-typedef struct dt_iop_colorchecker_global_data_t
-{
-  int kernel_colorchecker;
-} dt_iop_colorchecker_global_data_t;
 
 
 const char *name()
@@ -566,161 +559,22 @@ void init_presets(dt_iop_module_so_t *self)
   free(velvia_params);
 }
 
-// thinplate spline kernel \phi(r) = 2 r^2 ln(r)
-DT_OMP_DECLARE_SIMD(aligned(x, y))
-static inline float kernel(const dt_aligned_pixel_t x,
-                           const dt_aligned_pixel_t y)
+// use the same thin-plate basis to fit the patches and evaluate them in Halide
+static float _kernel(const float x[3], const float y[3])
 {
-  dt_aligned_pixel_t diff2;
-  for_each_channel(c)
-  {
-    diff2[c] = (x[c] - y[c]);
-    diff2[c] *= diff2[c];
-  }
-  const float r2 = diff2[0] + diff2[1] + diff2[2];
-  return r2*fastlog(MAX(1e-8f,r2));
+  const float L = x[0] - y[0], a = x[1] - y[1], b = x[2] - y[2];
+  const float r2 = L * L + a * a + b * b;
+  return r2 * logf(MAX(1e-8f, r2));
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  const dt_iop_colorchecker_data_t *const data = piece->data;
-  const size_t npixels = (size_t)roi_out->height * (size_t)roi_out->width;
-  float *const restrict out = (float*)DT_IS_ALIGNED(ovoid);
-
-  // convert patch data from struct of arrays to array of structs so
-  // we can vectorize operations
-  const int num_patches = data->num_patches;
-  dt_aligned_pixel_t *sources = dt_alloc_align_type(dt_aligned_pixel_t, num_patches);
-  for(int i = 0; i < num_patches; i++)
-  {
-    sources[i][0] = data->source_Lab[3 * i];
-    sources[i][1] = data->source_Lab[3 * i + 1];
-    sources[i][2] = data->source_Lab[3 * i + 2];
-    sources[i][3] = 0.0f;
-  }
-  dt_aligned_pixel_t *patches = dt_alloc_align_type(dt_aligned_pixel_t, (num_patches + 1));
-  for(int i = 0; i <= num_patches; i++)
-  {
-    patches[i][0] = data->coeff_L[i];
-    patches[i][1] = data->coeff_a[i];
-    patches[i][2] = data->coeff_b[i];
-    patches[i][3] = 0.0f;
-  }
-  const dt_aligned_pixel_t polynomial_L =
-    { data->coeff_L[num_patches+1],
-      data->coeff_L[num_patches+2],
-      data->coeff_L[num_patches+3], 0.0f };
-  const dt_aligned_pixel_t polynomial_a =
-    { data->coeff_a[num_patches+1],
-      data->coeff_a[num_patches+2],
-      data->coeff_a[num_patches+3], 0.0f };
-  const dt_aligned_pixel_t polynomial_b =
-    { data->coeff_b[num_patches+1],
-      data->coeff_b[num_patches+2],
-      data->coeff_b[num_patches+3], 0.0f };
-
-  DT_OMP_FOR()
-  for(size_t k=0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t inpx;
-    copy_pixel(inpx, ((float *)ivoid) + 4*k);
-
-    // polynomial part:
-    dt_aligned_pixel_t poly_L, poly_a, poly_b;
-    for_each_channel(c)
-    {
-      poly_L[c] = (polynomial_L[c] * inpx[c]);
-      poly_a[c] = (polynomial_a[c] * inpx[c]);
-      poly_b[c] = (polynomial_b[c] * inpx[c]);
-    }
-    dt_aligned_pixel_t sums = { sum3f(poly_L), sum3f(poly_a), sum3f(poly_b), 0.0f };
-    dt_aligned_pixel_t res;
-    for_each_channel(c)
-      res[c] = patches[num_patches][c] + sums[c];
-    for(int p=0; p < num_patches; p++)
-    {
-      // rbf from thin plate spline
-      const float phi = kernel(inpx, sources[p]);
-      for_each_channel(c)
-        res[c] += patches[p][c] * phi;
-    }
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-  dt_omploop_sfence();
-  dt_free_align(patches);
-  dt_free_align(sources);
-}
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorchecker_data_t *d = piece->data;
-  dt_iop_colorchecker_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const int num_patches = d->num_patches;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  cl_mem dev_params = NULL;
-
-  const size_t params_size =
-    (size_t)(4 * (2 * num_patches + 4)) * sizeof(float);
-  float *params = malloc(params_size);
-  float *idx = params;
-
-  // re-arrange data->source_Lab and data->coeff_{L,a,b} into float4
-  for(int n = 0; n < num_patches; n++, idx += 4)
-  {
-    idx[0] = d->source_Lab[3 * n];
-    idx[1] = d->source_Lab[3 * n + 1];
-    idx[2] = d->source_Lab[3 * n + 2];
-    idx[3] = 0.0f;
-  }
-
-  for(int n = 0; n < num_patches + 4; n++, idx += 4)
-  {
-    idx[0] = d->coeff_L[n];
-    idx[1] = d->coeff_a[n];
-    idx[2] = d->coeff_b[n];
-    idx[3] = 0.0f;
-  }
-
-  dev_params = dt_opencl_copy_host_to_device_constant(devid, params_size,
-                                                      params);
-  if(dev_params == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid,
-                                         gd->kernel_colorchecker,
-                                         width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(num_patches),
-                                         CLARG(dev_params));
-error:
-  free(params);
-  dt_opencl_release_mem_object(dev_params);
+  const dt_iop_colorchecker_data_t *const d = piece->data;
+  dt_halide_buffer_t *const table = dt_halide_table(d->table, 3 * (2 * d->num_patches + 4));
+  const int err = call->backend->colorchecker(call->input, &table->buffer, d->num_patches, call->output);
+  dt_halide_free(table);
   return err;
 }
-#endif
-
 
 void commit_params(dt_iop_module_t *self,
                    dt_iop_params_t *p1,
@@ -730,29 +584,34 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_colorchecker_params_t *p = (dt_iop_colorchecker_params_t *)p1;
   dt_iop_colorchecker_data_t *d = piece->data;
 
+  piece->region = DT_DEV_REGION_POINTWISE;
   // the stored count indexes the fixed patch arrays and sizes the processing buffers
   d->num_patches = CLAMP(p->num_patches, 0, MAX_PATCHES);
-  const unsigned N = MAX(0, d->num_patches);
+  const unsigned N = d->num_patches;
   const unsigned N4 = N + 4;
+  float *const source_Lab = d->table;
+  float *const coeff_L = source_Lab + 3 * N;
+  float *const coeff_a = coeff_L + N4;
+  float *const coeff_b = coeff_a + N4;
 
   for(unsigned k = 0; k < N; ++k)
   {
-    d->source_Lab[3*k+0] = p->source_L[k];
-    d->source_Lab[3*k+1] = p->source_a[k];
-    d->source_Lab[3*k+2] = p->source_b[k];
+    source_Lab[3*k+0] = p->source_L[k];
+    source_Lab[3*k+1] = p->source_a[k];
+    source_Lab[3*k+2] = p->source_b[k];
   }
 
   // initialize coefficients with default values that will be
   // used for N<=4 and if coefficient matrix A is singular
   for(unsigned i = 0; i < N4; ++i)
   {
-    d->coeff_L[i] = 0;
-    d->coeff_a[i] = 0;
-    d->coeff_b[i] = 0;
+    coeff_L[i] = 0;
+    coeff_a[i] = 0;
+    coeff_b[i] = 0;
   }
-  d->coeff_L[N + 1] = 1;
-  d->coeff_a[N + 2] = 1;
-  d->coeff_b[N + 3] = 1;
+  coeff_L[N + 1] = 1;
+  coeff_a[N + 2] = 1;
+  coeff_b[N + 3] = 1;
 
   /*
       Following
@@ -786,9 +645,9 @@ void commit_params(dt_iop_module_t *self,
     break;
   case 1:
     // interpolation via constant function
-    d->coeff_L[N + 1] = p->target_L[0] / p->source_L[0];
-    d->coeff_a[N + 2] = p->target_a[0] / p->source_a[0];
-    d->coeff_b[N + 3] = p->target_b[0] / p->source_b[0];
+    coeff_L[N + 1] = p->target_L[0] / p->source_L[0];
+    coeff_a[N + 2] = p->target_a[0] / p->source_a[0];
+    coeff_b[N + 3] = p->target_b[0] / p->source_b[0];
     break;
   case 2:
     // interpolation via single constant function and the linear
@@ -798,24 +657,24 @@ void commit_params(dt_iop_module_t *self,
                           1, p->source_L[1] };
       double b[2] = { p->target_L[0], p->target_L[1] };
       if(!gauss_solve(A, b, 2)) break;
-      d->coeff_L[N + 0] = b[0];
-      d->coeff_L[N + 1] = b[1];
+      coeff_L[N + 0] = b[0];
+      coeff_L[N + 1] = b[1];
     }
     {
       double A[2 * 2] = { 1, p->source_a[0],
                           1, p->source_a[1] };
       double b[2] = { p->target_a[0], p->target_a[1] };
       if(!gauss_solve(A, b, 2)) break;
-      d->coeff_a[N + 0] = b[0];
-      d->coeff_a[N + 2] = b[1];
+      coeff_a[N + 0] = b[0];
+      coeff_a[N + 2] = b[1];
     }
     {
       double A[2 * 2] = { 1, p->source_b[0],
                           1, p->source_b[1] };
       double b[2] = { p->target_b[0], p->target_b[1] };
       if(!gauss_solve(A, b, 2)) break;
-      d->coeff_b[N + 0] = b[0];
-      d->coeff_b[N + 3] = b[1];
+      coeff_b[N + 0] = b[0];
+      coeff_b[N + 3] = b[1];
     }
     break;
   case 3:
@@ -828,10 +687,10 @@ void commit_params(dt_iop_module_t *self,
                           1, p->source_L[2], p->source_a[2] + p->source_b[2] };
       double b[3] = { p->target_L[0], p->target_L[1], p->target_L[2] };
       if(!gauss_solve(A, b, 3)) break;
-      d->coeff_L[N + 0] = b[0];
-      d->coeff_L[N + 1] = b[1];
-      d->coeff_L[N + 2] = b[2];
-      d->coeff_L[N + 3] = b[2];
+      coeff_L[N + 0] = b[0];
+      coeff_L[N + 1] = b[1];
+      coeff_L[N + 2] = b[2];
+      coeff_L[N + 3] = b[2];
     }
     {
       double A[3 * 3] = { 1, p->source_a[0], p->source_L[0] + p->source_b[0],
@@ -839,10 +698,10 @@ void commit_params(dt_iop_module_t *self,
                           1, p->source_a[2], p->source_L[2] + p->source_b[2] };
       double b[3] = { p->target_a[0], p->target_a[1], p->target_a[2] };
       if(!gauss_solve(A, b, 3)) break;
-      d->coeff_a[N + 0] = b[0];
-      d->coeff_a[N + 1] = b[2];
-      d->coeff_a[N + 2] = b[1];
-      d->coeff_a[N + 3] = b[2];
+      coeff_a[N + 0] = b[0];
+      coeff_a[N + 1] = b[2];
+      coeff_a[N + 2] = b[1];
+      coeff_a[N + 3] = b[2];
     }
     {
       double A[3 * 3] = { 1, p->source_b[0], p->source_L[0] + p->source_a[0],
@@ -850,10 +709,10 @@ void commit_params(dt_iop_module_t *self,
                           1, p->source_b[2], p->source_L[2] + p->source_a[2] };
       double b[3] = { p->target_b[0], p->target_b[1], p->target_b[2] };
       if(!gauss_solve(A, b, 3)) break;
-      d->coeff_b[N + 0] = b[0];
-      d->coeff_b[N + 1] = b[2];
-      d->coeff_b[N + 2] = b[2];
-      d->coeff_b[N + 3] = b[1];
+      coeff_b[N + 0] = b[0];
+      coeff_b[N + 1] = b[2];
+      coeff_b[N + 2] = b[2];
+      coeff_b[N + 3] = b[1];
     }
     break;
   case 4:
@@ -871,10 +730,10 @@ void commit_params(dt_iop_module_t *self,
                       p->target_L[2],
                       p->target_L[3] };
       gauss_solve_triangular(A, pivot, b, 4);
-      d->coeff_L[N + 0] = b[0];
-      d->coeff_L[N + 1] = b[1];
-      d->coeff_L[N + 2] = b[2];
-      d->coeff_L[N + 3] = b[3];
+      coeff_L[N + 0] = b[0];
+      coeff_L[N + 1] = b[1];
+      coeff_L[N + 2] = b[2];
+      coeff_L[N + 3] = b[3];
     }
     {
       double b[4] = { p->target_a[0],
@@ -882,10 +741,10 @@ void commit_params(dt_iop_module_t *self,
                       p->target_a[2],
                       p->target_a[3] };
       gauss_solve_triangular(A, pivot, b, 4);
-      d->coeff_a[N + 0] = b[0];
-      d->coeff_a[N + 1] = b[1];
-      d->coeff_a[N + 2] = b[2];
-      d->coeff_a[N + 3] = b[3];
+      coeff_a[N + 0] = b[0];
+      coeff_a[N + 1] = b[1];
+      coeff_a[N + 2] = b[2];
+      coeff_a[N + 3] = b[3];
     }
     {
       double b[4] = { p->target_b[0],
@@ -893,10 +752,10 @@ void commit_params(dt_iop_module_t *self,
                       p->target_b[2],
                       p->target_b[3] };
       gauss_solve_triangular(A, pivot, b, 4);
-      d->coeff_b[N + 0] = b[0];
-      d->coeff_b[N + 1] = b[1];
-      d->coeff_b[N + 2] = b[2];
-      d->coeff_b[N + 3] = b[3];
+      coeff_b[N + 0] = b[0];
+      coeff_b[N + 1] = b[1];
+      coeff_b[N + 2] = b[2];
+      coeff_b[N + 3] = b[3];
     }
     break;
   }
@@ -909,16 +768,16 @@ void commit_params(dt_iop_module_t *self,
     for(unsigned j = 0; j < N; ++j)
       for(unsigned i = j; i < N; ++i)
         A[j * N4 + i] = A[i * N4 + j] =
-          kernel(d->source_Lab + 3 * i, d->source_Lab + 3 * j);
+          _kernel(source_Lab + 3 * i, source_Lab + 3 * j);
     // coefficients from constant and linear functions
     for(unsigned i = 0; i < N; ++i)
       A[i * N4 + N + 0] = A[(N + 0) * N4 + i] = 1;
     for(unsigned i = 0; i < N; ++i)
-      A[i * N4 + N + 1] = A[(N + 1) * N4 + i] = d->source_Lab[3 * i + 0];
+      A[i * N4 + N + 1] = A[(N + 1) * N4 + i] = source_Lab[3 * i + 0];
     for(unsigned i = 0; i < N; ++i)
-      A[i * N4 + N + 2] = A[(N + 2) * N4 + i] = d->source_Lab[3 * i + 1];
+      A[i * N4 + N + 2] = A[(N + 2) * N4 + i] = source_Lab[3 * i + 1];
     for(unsigned i = 0; i < N; ++i)
-      A[i * N4 + N + 3] = A[(N + 3) * N4 + i] = d->source_Lab[3 * i + 2];
+      A[i * N4 + N + 3] = A[(N + 3) * N4 + i] = source_Lab[3 * i + 2];
     // lower-right zero block
     for(unsigned j = N; j < N4; ++j)
       for(unsigned i = N; i < N4; ++i) A[j * N4 + i] = 0;
@@ -933,7 +792,7 @@ void commit_params(dt_iop_module_t *self,
         b[i] = 0;
       gauss_solve_triangular(A, pivot, b, N4);
       for(unsigned i = 0; i < N4; ++i)
-        d->coeff_L[i] = b[i];
+        coeff_L[i] = b[i];
       // calculate coefficients for a channel
       for(unsigned i = 0; i < N; ++i)
         b[i] = p->target_a[i];
@@ -941,7 +800,7 @@ void commit_params(dt_iop_module_t *self,
         b[i] = 0;
       gauss_solve_triangular(A, pivot, b, N4);
       for(unsigned i = 0; i < N4; ++i)
-        d->coeff_a[i] = b[i];
+        coeff_a[i] = b[i];
       // calculate coefficients for b channel
       for(unsigned i = 0; i < N; ++i)
         b[i] = p->target_b[i];
@@ -949,7 +808,7 @@ void commit_params(dt_iop_module_t *self,
         b[i] = 0;
       gauss_solve_triangular(A, pivot, b, N4);
       for(unsigned i = 0; i < N4; ++i)
-        d->coeff_b[i] = b[i];
+        coeff_b[i] = b[i];
     }
     // free resources
     free(pivot);
@@ -1073,23 +932,6 @@ void init(dt_iop_module_t *self)
     d->source_a[k] = d->target_a[k] = colorchecker_Lab[3*k+1];
     d->source_b[k] = d->target_b[k] = colorchecker_Lab[3*k+2];
   }
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorchecker_global_data_t *gd = malloc(sizeof(dt_iop_colorchecker_global_data_t));
-  self->data = gd;
-
-  const int program = 8; // extended.cl, from programs.conf
-  gd->kernel_colorchecker = dt_opencl_create_kernel(program, "colorchecker");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorchecker_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorchecker);
-  free(self->data);
-  self->data = NULL;
 }
 
 void color_picker_apply(dt_iop_module_t *self,
