@@ -89,6 +89,24 @@ static int _teardown(void **state)
 }
 
 static uint64_t layer_device;
+static int canvas_uploads;
+
+static int _trace_cairo(halide_buffer_t *base, halide_buffer_t *layer, float opacity,
+                        halide_buffer_t *out)
+{
+  if(layer->device)
+  {
+    assert_null(layer->host);
+    assert_true(layer->flags & halide_buffer_flag_device_dirty);
+  }
+  else
+  {
+    assert_non_null(layer->host);
+    assert_true(layer->flags & halide_buffer_flag_host_dirty);
+    canvas_uploads++;
+  }
+  return darktable.compute_backend->cairo_over(base, layer, opacity, out);
+}
 
 static int _trace_overlay(halide_buffer_t *base, halide_buffer_t *layer, float tx, float ty,
                           float cx, float cy, float ca, float sa, float sx, float sy,
@@ -116,6 +134,7 @@ static void _render_window(float *out, const dt_iop_roi_t *window)
   src.buffer.flags = halide_buffer_flag_host_dirty;
   dt_halide_backend_t backend = *pipe_data.halide;
   backend.overlay = _trace_overlay;
+  backend.cairo_over = _trace_cairo;
   const dt_halide_call_t call = { &backend, &src.buffer, &dst.buffer };
   assert_int_equal(piece.process_halide(&piece, &call), 0);
   assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
@@ -160,9 +179,12 @@ static void _check(const int mode)
     assert_float_equal(out[c], reference[center + c], 1e-6f);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.output, original.output);
+  _render(out);
+  assert_memory_equal(out, reference, sizeof(out));
 
   // changing opacity retains the independently resolved layer
   const uint64_t original_device = layer_device;
+  const int uploads = canvas_uploads;
   float *const opacity = module.get_p(module.params, "opacity");
   const float visible = *opacity;
   *opacity = .5f * visible;
@@ -176,6 +198,17 @@ static void _check(const int mode)
     assert_int_equal(layer_device, original_device);
   }
 
+  if(mode && dt_halide_on_device(pipe_data.halide))
+  {
+    assert_true(uploads > 0);
+    assert_int_equal(canvas_uploads, uploads);
+    input[center] = .25f;
+    _render(out);
+    assert_float_equal(out[center], .125f + .5f * reference[center], 1e-6f);
+    assert_int_equal(canvas_uploads, uploads);
+    input[center] = 0.f;
+  }
+
   // the same samples after a new decode still have a new lifetime
   const dt_hash_t before_reload = piece.plan.operation;
   dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
@@ -183,6 +216,20 @@ static void _check(const int mode)
   assert_int_not_equal(piece.plan.operation, before_reload);
   _render(out);
   assert_float_equal(out[center], .5f * reference[center], 1e-6f);
+
+  if(mode)
+  {
+    if(dt_halide_on_device(pipe_data.halide)) assert_int_equal(canvas_uploads, uploads + 1);
+    float *const x = module.get_p(module.params, "xoffset");
+    *x = .5f;
+    module.commit_params(&module, module.params, &pipe_data, &piece);
+    dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+    _render(out);
+    assert_float_equal(out[(16 * 32 + 3) * 4], 0.f, 0.f);
+    assert_float_equal(out[(16 * 32 + 24) * 4], .5f * reference[center], 1e-6f);
+    *x = 0.f;
+    if(dt_halide_on_device(pipe_data.halide)) assert_int_equal(canvas_uploads, uploads + 2);
+  }
 
   // an invisible overlay has no pixel dependency on its source
   *opacity = 0.f;
@@ -207,6 +254,7 @@ static void _check(const int mode)
   _render(out);
   assert_memory_equal(out, reference, sizeof(out));
   // a CPU retry must use the same layer even after the file has changed
+  if(mode) piece.release_device(&piece);
   module.process(&module, &piece, input, out, &roi, &roi);
   assert_false(piece.process_failed);
   for_four_channels(c)

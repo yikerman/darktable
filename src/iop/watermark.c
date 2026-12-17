@@ -105,6 +105,8 @@ typedef struct dt_iop_watermark_data_t
   dt_iop_watermark_params_t params;
   gchar *document;
   gboolean svg;
+  int width, height;
+  dt_halide_cairo_t canvas;
 } dt_iop_watermark_data_t;
 
 typedef struct dt_iop_watermark_gui_data_t
@@ -578,11 +580,17 @@ static gchar *_expand_svg(const dt_iop_watermark_params_t *p,
   return expanded;
 }
 
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_watermark_data_t *const d = piece->data;
+  dt_halide_cairo_clear(&d->canvas);
+}
+
 static void _resolve_watermark(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_watermark_data_t *const d = piece->data;
   const char *const filename = d->params.filename;
-  g_clear_pointer(&d->document, g_free);
+  gchar *document = NULL;
   gsize length = 0;
   if(d->svg || dt_util_strcase_ends_with_extension(filename, "png"))
   {
@@ -592,29 +600,31 @@ static void _resolve_watermark(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffe
       g_free(path);
       path = g_build_filename(darktable.datadir, "watermarks", filename, NULL);
     }
-    if(g_file_get_contents(path, &d->document, &length, NULL) && d->svg)
+    if(g_file_get_contents(path, &document, &length, NULL) && d->svg)
     {
-      d->document = _expand_svg(&d->params, piece->pipe->image.id, d->document);
-      length = strlen(d->document);
+      document = _expand_svg(&d->params, piece->pipe->image.id, document);
+      length = strlen(document);
     }
     g_free(path);
   }
 
+  if(piece->pipe->nocache || !length || length != piece->resolved_size
+     || memcmp(document, d->document, length))
+    _release_device(piece);
+  g_free(d->document);
+  d->document = document;
   piece->resolved = d->document;
   piece->resolved_size = length;
 }
 
-typedef struct dt_watermark_layout_t
+static dt_halide_cairo_layout_t _layout(const dt_dev_pixelpipe_iop_t *piece)
 {
-  float scale, width, height;
-  float x, y;
-} dt_watermark_layout_t;
-
-static dt_watermark_layout_t _layout(const dt_iop_watermark_params_t *p,
-                                      const float iw, const float ih,
-                                      const float mw, const float mh,
-                                      const float roi_scale, const float angle)
-{
+  const dt_iop_watermark_data_t *const d = piece->data;
+  const dt_iop_watermark_params_t *const p = &d->params;
+  const float iw = piece->buf_in.width, ih = piece->buf_in.height;
+  const float mw = d->width, mh = d->height;
+  const float roi_scale = piece->processed_roi_out.scale;
+  const float angle = deg2radf(-p->rotate);
   // choose the reference edges once for both rasterization and placement
   gboolean by_width = mw > mh;
   float base = by_width ? iw : ih;
@@ -654,11 +664,12 @@ static dt_watermark_layout_t _layout(const dt_iop_watermark_params_t *p,
   const float x[] = { dx, (iw - width) / 2.f, iw - width - dx };
   const float y[] = { dy, (ih - height) / 2.f, ih - height - dy };
   const gboolean aligned = p->alignment >= 0 && p->alignment < 9;
-  return (dt_watermark_layout_t){
+  return (dt_halide_cairo_layout_t){
     .scale = base / (by_width ? mw : mh) * roi_scale * fraction,
-    .width = width, .height = height,
-    .x = (aligned ? x[p->alignment % 3] : 0.f) + p->xoffset * wbase,
-    .y = (aligned ? y[p->alignment / 3] : 0.f) + p->yoffset * hbase
+    .grid_scale = roi_scale, .angle = angle,
+    .cx = width / 2.f * roi_scale, .cy = height / 2.f * roi_scale,
+    .x = ((aligned ? x[p->alignment % 3] : 0.f) + p->xoffset * wbase) * roi_scale,
+    .y = ((aligned ? y[p->alignment / 3] : 0.f) + p->yoffset * hbase) * roi_scale
   };
 }
 
@@ -669,10 +680,9 @@ static cairo_status_t _read_png(void *stream, unsigned char *data, unsigned int 
     ? CAIRO_STATUS_SUCCESS : CAIRO_STATUS_READ_ERROR;
 }
 
-static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
-                                          const halide_dimension_t *out)
+static gboolean _render_watermark(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_watermark_data_t *const d = piece->data;
+  dt_iop_watermark_data_t *const d = piece->data;
   RsvgHandle *svg = NULL;
   cairo_surface_t *marker = NULL;
   int width, height;
@@ -684,7 +694,7 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
     {
       dt_print(DT_DEBUG_ALWAYS, "[watermark] error processing svg file: %s", error->message);
       g_error_free(error);
-      return NULL;
+      return FALSE;
     }
     const RsvgDimensionData size = dt_get_svg_dimension(svg);
     width = MAX(size.width, 1);
@@ -700,16 +710,15 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
       dt_print(DT_DEBUG_ALWAYS, "[watermark] error processing png file: %s",
                cairo_status_to_string(cairo_surface_status(marker)));
       cairo_surface_destroy(marker);
-      return NULL;
+      return FALSE;
     }
     width = cairo_image_surface_get_width(marker);
     height = cairo_image_surface_get_height(marker);
   }
 
-  const float angle = deg2radf(-d->params.rotate);
-  const float scale = piece->processed_roi_out.scale;
-  const dt_watermark_layout_t layout =
-    _layout(&d->params, piece->buf_in.width, piece->buf_in.height, width, height, scale, angle);
+  d->width = width;
+  d->height = height;
+  const dt_halide_cairo_layout_t layout = _layout(piece);
   const float margin = d->svg ? ceilf(3.f * layout.scale) : 0.f;
   if(svg)
   {
@@ -726,48 +735,29 @@ static cairo_surface_t *_render_watermark(const dt_dev_pixelpipe_iop_t *piece,
     g_object_unref(svg);
   }
 
-  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out[0].extent, out[1].extent);
-  cairo_t *cr = cairo_create(surface);
-  const float cx = layout.width / 2.f * scale;
-  const float cy = layout.height / 2.f * scale;
-  cairo_translate(cr, -out[0].min, -out[1].min);
-  cairo_translate(cr, layout.x * scale, layout.y * scale);
-  cairo_translate(cr, cx, cy);
-  cairo_rotate(cr, angle);
-  cairo_translate(cr, -cx, -cy);
-  if(!d->svg) cairo_scale(cr, layout.scale, layout.scale);
-  cairo_set_source_surface(cr, marker, -margin, -margin);
-  cairo_paint(cr);
-  const cairo_status_t status = cairo_status(cr);
-  cairo_destroy(cr);
+  const cairo_status_t status = dt_halide_cairo_draw(&d->canvas, call, layout, marker, margin, d->svg);
   cairo_surface_destroy(marker);
   if(status != CAIRO_STATUS_SUCCESS)
-  {
     dt_print(DT_DEBUG_ALWAYS, "[watermark] cairo error: %s", cairo_status_to_string(status));
-    cairo_surface_destroy(surface);
-    return NULL;
-  }
-  return surface;
+  return status == CAIRO_STATUS_SUCCESS;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_watermark_data_t *const d = piece->data;
+  dt_iop_watermark_data_t *const d = piece->data;
   const float opacity = d->params.opacity / 100.f;
-  cairo_surface_t *surface = NULL;
-  if(piece->resolved_size && opacity != 0.f)
+  if(!piece->resolved_size || opacity == 0.f)
+    return call->backend->copy_window(call->input, 0, 0, call->output);
+
+  if(!d->canvas.layer.dim || !dt_halide_cairo_matches(&d->canvas, call, _layout(piece)))
   {
     // font rendering in librsvg and cairo requires serialization
     dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-    surface = _render_watermark(piece, call->output->dim);
+    const gboolean ready = _render_watermark(piece, call);
     dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+    if(!ready) return call->backend->copy_window(call->input, 0, 0, call->output);
   }
-  if(!surface)
-    return call->backend->copy_window(call->input, 0, 0, call->output);
-
-  const int err = dt_halide_cairo_over(call, surface, opacity);
-  cairo_surface_destroy(surface);
-  return err;
+  return dt_halide_cairo_over(call, &d->canvas, opacity);
 }
 
 static void _watermark_callback(GtkWidget *tb,
@@ -975,7 +965,9 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_watermark_data_t *const d = piece->data;
   d->params = *(const dt_iop_watermark_params_t *)p1;
   _terminate_strings(&d->params);
-  d->svg = dt_util_strcase_ends_with_extension(d->params.filename, "svg");
+  const gboolean svg = dt_util_strcase_ends_with_extension(d->params.filename, "svg");
+  if(!piece->enabled || d->svg != svg || d->params.opacity == 0.f) _release_device(piece);
+  d->svg = svg;
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -985,6 +977,7 @@ void init_pipe(dt_iop_module_t *self,
   piece->data = calloc(1, sizeof(dt_iop_watermark_data_t));
   piece->region = DT_DEV_REGION_POINTWISE;
   piece->resolve = _resolve_watermark;
+  piece->release_device = _release_device;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -992,6 +985,7 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_watermark_data_t *const d = piece->data;
+  _release_device(piece);
   g_free(d->document);
   free(d);
   piece->data = NULL;

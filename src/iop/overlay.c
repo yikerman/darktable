@@ -109,6 +109,7 @@ typedef struct dt_iop_overlay_data_t
   dt_dev_nested_image_t layer;
   dt_imgid_t imgid;
   dt_iop_roi_t source;
+  dt_halide_cairo_t canvas;
 } dt_iop_overlay_data_t;
 
 typedef struct dt_iop_overlay_gui_data_t
@@ -215,8 +216,15 @@ static void _module_remove_callback(gpointer instance,
     dt_overlay_remove(self->dev->image_storage.id, p->imgid);
 }
 
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_overlay_data_t *const d = piece->data;
+  dt_halide_cairo_clear(&d->canvas);
+}
+
 static void _clear_layer(dt_iop_overlay_data_t *d)
 {
+  dt_halide_cairo_clear(&d->canvas);
   dt_halide_free(d->layer.pixels);
   d->layer = (dt_dev_nested_image_t){ 0 };
 }
@@ -270,8 +278,11 @@ static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_
 
   if(piece->pipe->nocache) _clear_layer(d);
   d->imgid = imgid;
+  const dt_hash_t previous = d->layer.key;
   d->layer.target = piece->pipe->halide;
   if(!_render_layer(piece, imgid, &d->layer)) goto unavailable;
+  if(!d->layer.key || previous != d->layer.key || p->compositing != DT_OVERLAY_COMPOSITE_LEGACY)
+    _release_device(piece);
   if(!d->layer.key) piece->pipe->missing_input = TRUE;
   const halide_dimension_t *const shape = d->layer.pixels->shape;
   d->source = (dt_iop_roi_t){ 0, 0, shape[0].extent, shape[1].extent, 1.f };
@@ -542,40 +553,29 @@ static gboolean _host_layer(const dt_dev_pixelpipe_iop_t *piece)
 static int _process_legacy(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
                            const _overlay_geometry_t geo, const float angle, const float opacity)
 {
-  const dt_iop_overlay_data_t *const d = piece->data;
-  const float *const host = (const float *)d->layer.pixels->buffer.host;
-  cairo_surface_t *const packed = dt_frame_pack(host, d->source.width, d->source.height);
-  if(!packed) return halide_error_code_out_of_memory;
-  const halide_dimension_t *const out = call->output->dim;
-  cairo_surface_t *const surface =
-    cairo_image_surface_create(CAIRO_FORMAT_ARGB32, out[0].extent, out[1].extent);
-  if(cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS)
-  {
-    dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo surface error: %s",
-             cairo_status_to_string(cairo_surface_status(surface)));
-    cairo_surface_destroy(surface);
-    cairo_surface_destroy(packed);
-    return call->backend->copy_window(call->input, 0, 0, call->output);
-  }
-
+  dt_iop_overlay_data_t *const d = piece->data;
   const float scale = piece->processed_roi_out.scale;
-  dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
-  cairo_t *cr = cairo_create(surface);
-  cairo_translate(cr, -out[0].min, -out[1].min);
-  cairo_translate(cr, geo.tx * scale, geo.ty * scale);
-  cairo_translate(cr, geo.cX, geo.cY);
-  cairo_rotate(cr, angle);
-  cairo_translate(cr, -geo.cX, -geo.cY);
-  cairo_scale(cr, geo.scale, geo.scale);
-  cairo_set_source_surface(cr, packed, 0.0, 0.0);
-  cairo_paint(cr);
-  cairo_destroy(cr);
-  dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
-
-  cairo_surface_destroy(packed);
-  const int err = dt_halide_cairo_over(call, surface, opacity);
-  cairo_surface_destroy(surface);
-  return err;
+  const dt_halide_cairo_layout_t layout = {
+    .x = geo.tx * scale, .y = geo.ty * scale, .cx = geo.cX, .cy = geo.cY,
+    .angle = angle, .scale = geo.scale, .grid_scale = scale
+  };
+  if(!dt_halide_cairo_matches(&d->canvas, call, layout))
+  {
+    if(!_host_layer(piece)) return halide_error_code_copy_to_host_failed;
+    const float *const host = (const float *)d->layer.pixels->buffer.host;
+    cairo_surface_t *const packed = dt_frame_pack(host, d->source.width, d->source.height);
+    if(!packed) return halide_error_code_out_of_memory;
+    dt_pthread_mutex_lock(&darktable.plugin_threadsafe);
+    const cairo_status_t status = dt_halide_cairo_draw(&d->canvas, call, layout, packed, 0.f, FALSE);
+    dt_pthread_mutex_unlock(&darktable.plugin_threadsafe);
+    cairo_surface_destroy(packed);
+    if(status != CAIRO_STATUS_SUCCESS)
+    {
+      dt_print(DT_DEBUG_ALWAYS, "[overlay] cairo surface error: %s", cairo_status_to_string(status));
+      return call->backend->copy_window(call->input, 0, 0, call->output);
+    }
+  }
+  return dt_halide_cairo_over(call, &d->canvas, opacity);
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -588,11 +588,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_roi_t *const roi = &piece->processed_roi_out;
   const float angle = deg2radf(-d->params.rotate);
   const _overlay_geometry_t geo = _overlay_compute_geometry(piece, roi, angle);
-  const gboolean legacy = d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY;
-  if((legacy || !dt_halide_on_device(call->backend)) && !_host_layer(piece))
-    return halide_error_code_copy_to_host_failed;
-  if(legacy)
+  if(d->params.compositing == DT_OVERLAY_COMPOSITE_LEGACY)
     return _process_legacy(piece, call, geo, angle, opacity);
+  if(!dt_halide_on_device(call->backend) && !_host_layer(piece))
+    return halide_error_code_copy_to_host_failed;
 
   const int w = d->source.width, h = d->source.height;
   const float scale = fminf(geo.scale, 1.f);
@@ -809,6 +808,7 @@ void init_pipe(dt_iop_module_t *self,
   piece->data = d;
   piece->region = DT_DEV_REGION_POINTWISE;
   piece->resolve = _resolve_overlay;
+  piece->release_device = _release_device;
   piece->resolved = &d->layer.key;
   piece->resolved_size = sizeof(d->layer.key);
 }
