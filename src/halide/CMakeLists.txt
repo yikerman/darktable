@@ -143,6 +143,7 @@ dt_halide_kernels(gaussian.cc gaussian_lab)
 dt_halide_kernels(shadhi.cc shadhi)
 dt_halide_kernels(lowpass.cc lowpass)
 dt_halide_kernels(spots.cc spots_circle spots_drawn)
+dt_halide_kernels(censorize.cc censorize censorize_blur)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
