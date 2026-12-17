@@ -37,24 +37,14 @@ void _plane(Image &image)
   image.dim(2).set_bounds(0, 1).set_stride(1);
 }
 
-// the original corner padding samples eight sites farther in on the top and left
-Expr _mirror(Expr x, Expr extent, Expr corner)
-{
-  return clamp(select(x < 0, select(corner, 8, 0) - x, x >= extent, 2*extent - 2 - x, x),
-               0, extent - 1);
-}
-
 template<typename Image>
-Func _mosaic(const Image &input, Expr filters, Expr scale, Var x, Var y)
+Func _mosaic(const Image &input, Expr scale, Var x, Var y)
 {
-  const Expr width = input.dim(0).extent(), height = input.dim(1).extent();
-  const Expr u = _mirror(x, width, y < 0 || y >= height);
-  const Expr v = _mirror(y, height, x < 0 || x >= width);
-  // the bottom and right strips start with CFA phase zero, even on an odd sensor
-  const Expr phase = dt::bayer_color(select(x >= width, x - width, x),
-                                     select(y >= height, y - height, y), filters);
+  // reflection about a sensor site preserves Bayer parity, including on odd extents
+  const Func src = BoundaryConditions::mirror_interior(input,
+    { { 0, input.dim(0).extent() }, { 0, input.dim(1).extent() } });
   Func raw;
-  raw(x, y) = select(phase == dt::bayer_color(x, y, filters), input(u, v, 0) * scale, 0.f);
+  raw(x, y) = src(x, y, 0) * scale;
   return raw;
 }
 
@@ -70,7 +60,7 @@ public:
   {
     Var x, y, c;
     const Expr width = input.dim(0).extent(), height = input.dim(1).extent();
-    Func raw = _mosaic(input, filters, scale, x, y);
+    Func raw = _mosaic(input, scale, x, y);
     Expr weighted = 0.f, weights = 0.f;
     for(auto [dx, dy] : { std::pair{0, -1}, {0, 1}, {-1, 0}, {1, 0} })
     {
@@ -159,40 +149,40 @@ public:
   void generate()
   {
     Var x, y, c;
-    const Expr width = input.dim(0).extent(), height = input.dim(1).extent();
     const Expr color = dt::bayer_color(x, y, filters);
     const Expr channel = color & 2;
-    const Expr dx = shifts(x/block_size, y/block_size, channel+1);
-    const Expr dy = shifts(x/block_size, y/block_size, channel);
-    const Expr sx = select(dx > 0.f, 1, -1), sy = select(dy > 0.f, 1, -1);
-    const Expr tx = cast<int>(dx), ty = cast<int>(dy);
-    const Expr fx = abs(dx - tx), fy = abs(dy - ty);
-    Func raw = _mosaic(input, filters, 1.f/scale, x, y);
+
+    // express the fitted shift in two-pixel Bayer cells. The fit is bounded by 3.99 pixels
+    const Expr dx = .5f * shifts(x/block_size, y/block_size, channel+1);
+    const Expr dy = .5f * shifts(x/block_size, y/block_size, channel);
+    const Expr ix = clamp(cast<int>(floor(dx)), -2, 1), iy = clamp(cast<int>(floor(dy)), -2, 1);
+    const Expr fx = dx - ix, fy = dy - iy;
+    const Expr tx = select(fx >= .5f, 1, 0), ty = select(fy >= .5f, 1, 0);
+    const Expr gx = 2.f*fx - tx, gy = 2.f*fy - ty;
+    Func raw = _mosaic(input, 1.f/scale, x, y);
     const Expr old = raw(x, y), before = residual(x, y, 0);
     const Expr center = old + before;
-    auto at = [&](Expr u, Expr v) {
-      const Expr px = _mirror(u, width, v < 0 || v >= height);
-      const Expr py = _mirror(v, height, u < 0 || u >= width);
-      return raw(px, py) + residual(px, py, 0);
-    };
+    Func green;
+    green(x, y) = raw(x, y) + residual(x, y, 0);
 
     // all four optical samples use the central block's shift, including
     // those across an internal block boundary
     Expr differences[4], weighted = 0.f, weights = 0.f;
     for(int k = 0; k < 4; ++k)
     {
-      const Expr u = x - 2*sx*(k&1), v = y - 2*sy*(k>>1);
+      const Expr u = x - 2*(k&1), v = y - 2*(k>>1);
+      // the whole-cell displacement cancels when locating the shifted green sample
       const Expr a = u + tx, b = v + ty;
-      const Expr g = lerp(lerp(at(a, b), at(a+sx, b), fx),
-                          lerp(at(a, b+sy), at(a+sx, b+sy), fx), fy);
-      differences[k] = g - raw(u, v);
+      const Expr g = lerp(lerp(green(a, b), green(a+1, b), gx),
+                          lerp(green(a, b+1), green(a+1, b+1), gx), gy);
+      differences[k] = g - raw(u - 2*ix, v - 2*iy);
       const Expr w = 1.f / (epsilon + abs(center - g));
       weighted += w * differences[k];
       weights += w;
     }
 
-    const Expr linear = lerp(lerp(differences[0], differences[1], .5f*fx),
-                             lerp(differences[2], differences[3], .5f*fx), .5f*fy);
+    const Expr linear = lerp(lerp(differences[0], differences[1], fx),
+                             lerp(differences[2], differences[3], fx), fy);
     const Expr candidate = center - linear;
     const Expr after = select(abs(candidate - old) < .25f * (candidate + old), linear, weighted/weights);
     const Expr result = select(before * after < 0.f, center - .5f * (before + after),

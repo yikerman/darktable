@@ -336,7 +336,10 @@ static void _raw_correction(void **state)
   float raw[N][N], residual[N+8][N+8], stats[12];
   for(int y = 0; y < N; y++)
     for(int x = 0; x < N; x++)
-      raw[y][x] = 1.f;
+    {
+      const float rb = .5f + ((x & 1) ? x-y : y-x) / 128.f;
+      raw[y][x] = x >= 17 && y >= 17 ? 1.f : ((x+y) & 1) ? .75f : rb;
+    }
   // one darker neighbor gives strictly negative green minus red, even when green rounds to 1
   raw[20][19] = .5f;
   dt_halide_buffer_t src, diff, sums;
@@ -347,6 +350,22 @@ static void _raw_correction(void **state)
   assert_int_equal(backend->cacorrect_analyze(&src.buffer, filters, 1.f, &diff.buffer, &sums.buffer), 0);
   assert_int_equal(halide_copy_to_host(NULL, &diff.buffer), 0);
   assert_true(residual[20+4][20+4] < 0.f);
+
+  // opposite shifts of two affine ramps both raise the diagonal by 6/128
+  float shifts[] = { -2.5f, 3.5f, 2.5f, -3.5f }, result[N][N];
+  dt_halide_buffer_t field, dst;
+  dt_halide_bind(&field, &grid, shifts);
+  dt_halide_bind_channels(&dst, &sensor, result, 1);
+  field.buffer.flags = halide_buffer_flag_host_dirty;
+  assert_int_equal(backend->cacorrect_apply(&src.buffer, &diff.buffer, &field.buffer, filters, 1.f,
+                                           &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_float_equal(result[8][8], .5f + 6.f/128.f, 1e-6f);
+  assert_float_equal(result[9][9], .5f + 6.f/128.f, 1e-6f);
+  // the bottom row maps to (4.5, 26.5), reflected to (4.5, 21.5)
+  assert_float_equal(result[24][8], .5f + 17.f/128.f, 1e-6f);
+  halide_device_free(NULL, &dst.buffer);
+  halide_device_free(NULL, &field.buffer);
   halide_device_free(NULL, &sums.buffer);
   halide_device_free(NULL, &diff.buffer);
   halide_device_free(NULL, &src.buffer);
