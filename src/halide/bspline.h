@@ -11,13 +11,15 @@
 
 namespace dt
 {
+constexpr float binomial5_taps[] = { 1.f / 16.f, 4.f / 16.f, 6.f / 16.f, 4.f / 16.f, 1.f / 16.f };
+
 inline Halide::Expr binomial5(const Halide::Func &src, Halide::Expr x, Halide::Expr y,
                               Halide::Expr c, Halide::Expr dx, Halide::Expr dy)
 {
-  const auto sample = [&](int k) { return src(x + k * dx, y + k * dy, c); };
-  return (1.f / 16.f) * sample(-2) + (4.f / 16.f) * sample(-1)
-       + (6.f / 16.f) * sample(0)
-       + (4.f / 16.f) * sample(1) + (1.f / 16.f) * sample(2);
+  Halide::Expr sum = 0.f;
+  for(int k = -2; k <= 2; ++k)
+    sum += binomial5_taps[k + 2] * src(x + k * dx, y + k * dy, c);
+  return sum;
 }
 
 // each pass of the a trous decomposition clips its own negative values

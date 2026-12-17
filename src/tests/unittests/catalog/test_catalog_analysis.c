@@ -413,6 +413,32 @@ static void _zone_pair(void **state)
   }
 }
 
+static void _wavelet_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "atrous");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  memset(module->get_p(module->params, "y"), 0, module->get_f("y")->header.size);
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // with no boost or edge weights only the residual remains. The four
+  // outer taps reach a stripe 2 + 4 + 8 + 16 pixels away with weight 16^-4
+  const float stripe[] = { 128.f, -64.f, 32.f, 1.f };
+  const int x = 37, y = 23;
+  memset(pixels, 0, sizeof(pixels));
+  for(int j = 0; j < H; j++)
+    memcpy(pixels + 4 * (j * W + x + 30), stripe, sizeof(stripe));
+
+  memcpy(reference, _render(pipe, 0, 0, W, H), sizeof(reference));
+  const float *const point = _render(pipe, x, y, 1, 1);
+  for_four_channels(c)
+  {
+    assert_float_equal(point[c], stripe[c] / 65536.f, 1e-7f);
+    assert_float_equal(point[c], reference[4 * (y * W + x) + c], 1e-7f);
+  }
+}
+
 static void _wavelet_scales(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -825,6 +851,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_denoise_modes, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_variance, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_wavelet_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),

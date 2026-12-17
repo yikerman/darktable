@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "bspline.h"
 #include "color.h"
 #include "denoise.h"
 #include "pointwise.h"
@@ -113,7 +114,6 @@ public:
     Var x, y, c;
     const Func src = BoundaryConditions::repeat_edge(input);
     // the color-distance weight couples the two axes of the five-tap spline
-    constexpr float tap[] = { 1.f, 4.f, 6.f, 4.f, 1.f };
     dt::RGB sum = { 0.f, 0.f, 0.f };
     Expr norm = 0.f;
     for(int j = -2; j <= 2; ++j)
@@ -127,7 +127,8 @@ public:
           const Expr delta = sample[k] - input(x, y, k);
           distance += delta * delta;
         }
-        const Expr w = tap[i+2] * tap[j+2] / 256.f * dt::denoise_weight(max(0.f, distance * (.02f / variance) - 9.f));
+        const float spatial = dt::binomial5_taps[i+2] * dt::binomial5_taps[j+2];
+        const Expr w = spatial * dt::denoise_weight(max(0.f, distance * (.02f / variance) - 9.f));
         for(int k = 0; k < 3; ++k) sum[k] += w * sample[k];
         norm += w;
       }

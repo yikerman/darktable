@@ -46,7 +46,6 @@ FILE(GLOB SOURCE_FILES
   "common/dtpthread.c"
   "common/dwt.c"
   "common/dynload.c"
-  "common/eaw.c"
   "common/exif.cc"
   "common/file_location.c"
   "common/film.c"

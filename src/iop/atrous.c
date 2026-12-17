@@ -18,9 +18,7 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
-#include "common/eaw.h"
-#include "common/imagebuf.h"
-#include "common/opencl.h"
+#include "common/math.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/imageop.h"
@@ -32,13 +30,12 @@
 #include "gui/draw.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <math.h>
 #include <memory.h>
 #include <stdlib.h>
-
-//#define USE_NEW_CL  //uncomment to use the new, more memory-efficient OpenCL code (not yet finished)
 
 #define INSET DT_PIXEL_APPLY_DPI(5)
 
@@ -98,13 +95,6 @@ typedef struct dt_iop_atrous_gui_data_t
   gboolean in_curve;
 } dt_iop_atrous_gui_data_t;
 
-typedef struct dt_iop_atrous_global_data_t
-{
-  int kernel_decompose;
-  int kernel_synthesize;
-  int kernel_addbuffers;
-} dt_iop_atrous_global_data_t;
-
 typedef struct dt_iop_atrous_scales_t
 {
   int count;
@@ -115,8 +105,8 @@ typedef struct dt_iop_atrous_data_t
 {
   dt_draw_curve_t *curve[atrous_none];
   dt_iop_atrous_scales_t scales;
-  dt_aligned_pixel_t thrs[MAX_NUM_SCALES];
-  dt_aligned_pixel_t boost[MAX_NUM_SCALES];
+  float thrs[MAX_NUM_SCALES][2];
+  float boost[MAX_NUM_SCALES][2];
   float sharp[MAX_NUM_SCALES];
 } dt_iop_atrous_data_t;
 
@@ -196,22 +186,13 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-// a filter of radius 2 * (1 << count) must fit even on a partial tile
-static int _scale_limit(const dt_iop_roi_t *roi)
+static dt_iop_atrous_scales_t _scales(const dt_dev_pixelpipe_iop_t *piece)
 {
+  // the full grid fixes the bands even when a tile is smaller than a filter
+  const dt_iop_roi_t *const roi = &piece->plan.domain;
   const int side = MIN(roi->width, roi->height);
-  int count = 0;
-  while(count < MAX_NUM_SCALES && (8 << count) <= side) count++;
-  return count;
-}
-
-static void _resolve_scales(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
-{
-  dt_iop_atrous_data_t *const d = piece->data;
-  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
-  const int limit = _scale_limit(roi);
-  d->scales = (dt_iop_atrous_scales_t){ 0 };
-  if(!limit) return;
+  dt_iop_atrous_scales_t scales = { 0 };
+  if(side < 8) return scales;
 
   // the finest filter is 5x5, the largest spans at most 20% of the input
   const float scale = roi->scale / piece->iscale;
@@ -219,318 +200,94 @@ static void _resolve_scales(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_d
                           MAX(piece->buf_in.height * piece->iscale,
                               piece->buf_in.width * piece->iscale) * 0.2f);
   const float i0 = dt_log2f((supp0 - 1.0f) * .5f);
-  for(int i = 0; i < limit; i++)
+  for(int i = 0; i < MAX_NUM_SCALES && (8 << i) <= side; i++)
   {
     const float supp = 2 * (2 << i) + 1;
     const float supp_in = supp * (1.0f / scale);
     const float i_in = dt_log2f((supp_in - 1) * .5f) - 1.0f;
     const float t = 1.0f - (i_in + .5f) / i0;
     if(t < 0.f) break;
-    d->scales.position[i] = t;
-    d->scales.count++;
-    d->boost[i][3] = d->boost[i][0] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_L], t);
-    d->boost[i][1] = d->boost[i][2] = 2.0f * dt_draw_curve_calc_value(d->curve[atrous_c], t);
-    for(int k = 0; k < 4; k++) d->boost[i][k] *= d->boost[i][k];
-    d->thrs[i][0] = d->thrs[i][3] = powf(2.0f, -7.0f * (1.0f - t)) * 10.0f
-                                    * dt_draw_curve_calc_value(d->curve[atrous_Lt], t);
-    d->thrs[i][1] = d->thrs[i][2] = powf(2.0f, -7.0f * (1.0f - t)) * 20.0f
-                                    * dt_draw_curve_calc_value(d->curve[atrous_ct], t);
+    scales.position[scales.count++] = t;
+  }
+  return scales;
+}
+
+void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                   const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
+{
+  const int scales = _scales(piece).count;
+  *roi_in = dt_iop_window_input(piece, roi_out, 2 * ((1 << scales) - 1));
+}
+
+static void _resolve_scales(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_atrous_data_t *const d = piece->data;
+  d->scales = _scales(piece);
+  for(int i = 0; i < d->scales.count; i++)
+  {
+    const float t = d->scales.position[i];
+    const float threshold = powf(2.0f, -7.0f * (1.0f - t));
+    d->boost[i][0] = sqf(2.0f * dt_draw_curve_calc_value(d->curve[atrous_L], t));
+    d->boost[i][1] = sqf(2.0f * dt_draw_curve_calc_value(d->curve[atrous_c], t));
+    d->thrs[i][0] = threshold * 10.0f * dt_draw_curve_calc_value(d->curve[atrous_Lt], t);
+    d->thrs[i][1] = threshold * 20.0f * dt_draw_curve_calc_value(d->curve[atrous_ct], t);
     d->sharp[i] = 0.0025f * dt_draw_curve_calc_value(d->curve[atrous_s], t);
   }
   if(dt_pipe_is_full(piece->pipe))
     piece->plan.info = g_bytes_new(&d->scales, sizeof(d->scales));
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const i,
-             void *const o,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_atrous_data_t *const d = piece->data;
-  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  if(!max_scale)
+  const dt_halide_backend_t *const backend = call->backend;
+  const int scales = d->scales.count;
+  if(!scales) return backend->copy_window(call->input, 0, 0, call->output);
+
+  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
+  const float scale = piece->processed_roi_in.scale;
+  const dt_iop_roi_t input = { in[0].min, in[1].min, in[0].extent, in[1].extent, scale };
+  const dt_iop_roi_t output = { out[0].min, out[1].min, out[0].extent, out[1].extent, scale };
+
+  // only the coarse images need the surrounding support
+  dt_halide_buffer_t *const low[] = { dt_halide_alloc(backend, &input), dt_halide_alloc(backend, &input) };
+  dt_halide_buffer_t *const tmp = dt_halide_alloc(backend, &output);
+  int err = halide_error_code_out_of_memory;
+  if(!low[0] || !low[1] || !tmp) goto cleanup;
+
+  halide_buffer_t *const results[] = { call->output, &tmp->buffer };
+  halide_buffer_t *current = call->input, *accumulated = call->input;
+  for(int s = 0; s < scales; ++s)
   {
-    dt_iop_image_copy_by_size(o, i, width, height, 4);
-    return;
-  }
-
-  float *const restrict out = (float*)o;
-  float *restrict tmp = NULL;
-  float *restrict tmp2 = NULL;
-
-  if(!dt_iop_alloc_image_buffers(self, roi_in, roi_out, 4, &tmp, 4, &tmp2, 0, NULL))
-  {
-    piece->process_failed = TRUE;
-    return;
-  }
-
-  float *buf1 = (float *)i;
-  float *buf2 = tmp;
-
-  // clear the output buffer, which will be accumulating all of the detail scales
-  dt_iop_image_fill(out, 0.0f, width, height, 4);
-
-  // now do the wavelet decomposition, immediately synthesizing the
-  // detail scale into the final output so that we don't need to store
-  // it past the current scale's iteration
-  for(int scale = 0; scale < max_scale; scale++)
-  {
-    eaw_decompose_and_synthesize(buf2, buf1, out, scale, d->sharp[scale], d->thrs[scale],
-                                 d->boost[scale], width, height);
-    if(scale == 0) buf1 = (float *)tmp2; // now switch to second
-                                         // scratch for buffer
-                                         // ping-pong between buf1 and
-                                         // buf2
-    float *buf3 = buf2;
-    buf2 = buf1;
-    buf1 = buf3;
-  }
-
-  // add in the final residue
-  DT_OMP_FOR_SIMD_CAP_THREADS(MIN(dt_get_num_threads(),16), aligned(buf1, out : 64))
-  for(size_t k = 0; k < (size_t)4 * width * height; k++)
-    out[k] += buf1[k];
-
-  dt_free_align(tmp);
-  dt_free_align(tmp2);
-}
-
-#ifdef HAVE_OPENCL
-
-#ifdef USE_NEW_CL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_atrous_data_t *d = piece->data;
-  const dt_iop_atrous_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-
-  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
-
-  if(!max_scale)
-  {
-    const size_t size[2] = { roi_out->width, roi_out->height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, size);
-  }
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_filter = NULL;
-  cl_mem dev_tmp = NULL;
-  cl_mem dev_tmp2 = NULL;
-  cl_mem dev_detail = NULL;
-
-  const float m[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f }; // 1/16, 4/16, 6/16, 4/16, 1/16
-  float mm[5][5];
-  for(int j = 0; j < 5; j++)
-    for(int i = 0; i < 5; i++) mm[j][i] = m[i] * m[j];
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  dev_filter = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 25, mm);
-
-  /* allocate space for two temporary buffer to participate_in in the
-     buffer ping-pong below.
-     We need dev_out to accumulate the result
-     and dev_in must stay unchanged
-  */
-  dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  dev_tmp2 = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  /* allocate a buffer for storing the detail information. */
-  dev_detail = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  if(!dev_detail || !dev_tmp || !dev_tmp2 || !dev_filter) goto error;
-
-  // clear dev_out to zeros, as we will be incrementally accumulating results there
-  const size_t area[2] = { width, height };
-  err = dt_opencl_fill_image(devid, dev_out, CLIMG_ORIGIN, area, 0.0f);
-  if(err != CL_SUCCESS) goto error;
-
-  // the buffers for the buffer ping-pong.  We start with dev_in as
-  // the input half for the first scale, then switch to using dev_tmp
-  // and dev_tmp2 as the two scratch buffers at the end of scaling loop
-  cl_mem pp_in = dev_in;
-  cl_mem pp_coarse = dev_tmp;
-
-  /* decompose image into detail scales and coarse (the latter is left
-     in dev_tmp or dev_out)
-  */
-  for(int s = 0; s < max_scale; s++)
-  {
-    const int scale = s;
-
-    // run the decomposition
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
-                              CLARG(pp_in), CLARG(pp_coarse), CLARG(dev_detail),
-                              CLARG(width), CLARG(height),
-                              CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
-    if(err != CL_SUCCESS) goto error;
-
-    // now immediately run the synthesis for the current scale, accumulating the details into dev_out
-    // dev_out as the accumulator must be given twice as an OpenCL 1.2 workaround
-    // Is this safe here? or would we need another temp buff and accumalate?
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_synthesize, width, height,
-                              CLARG(dev_out), CLARG(pp_coarse), CLARG(dev_detail),
-                              CLARG(width), CLARG(height),
-                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
-    if(err != CL_SUCCESS) goto error;
-
-    // swap scratch buffers but leave as is for the final round to keep pp_coarse correct
-    if(s != max_scale -1)
+    if(dt_dev_piece_shutdown(piece, TRUE))
     {
-      cl_mem tmp = (s == 0) ? dev_tmp2 : pp_in;
-      pp_in = pp_coarse;
-      pp_coarse = tmp;
+      err = halide_error_code_generic_error;
+      break;
     }
+    halide_buffer_t *const coarse = &low[s % 2]->buffer;
+    halide_buffer_t *const next = results[(scales - 1 - s) % 2];
+    err = backend->atrous(current, accumulated, 1 << s, d->sharp[s], d->thrs[s][0], d->thrs[s][1],
+                          d->boost[s][0], d->boost[s][1], coarse, next);
+    if(err) break;
+    current = coarse;
+    accumulated = next;
   }
 
-  /* Add the residue, the coarse scale from the final decomposition, to the accumulated
-     details. The kernel reads its accumulator and writes the sum, so the two cannot be
-     the same image: clSetKernelArg leaves the result undefined when one image object is
-     bound as both a read_only and a write_only argument.
-
-     After the loop pp_coarse holds the residue and is one of the two scratch buffers,
-     which leaves the other free to receive the sum before it is copied out. */
-  cl_mem residue_dst = (pp_coarse == dev_tmp) ? dev_tmp2 : dev_tmp;
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_addbuffers, width, height,
-          CLARG(residue_dst), CLARG(dev_out), CLARG(pp_coarse),
-          CLARG(width), CLARG(height));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_enqueue_copy_image(devid, residue_dst, dev_out,
-                                     CLIMG_ORIGIN, CLIMG_ORIGIN, area);
-error:
-  dt_opencl_release_mem_object(dev_filter);
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_opencl_release_mem_object(dev_tmp2);
-  dt_opencl_release_mem_object(dev_detail);
+cleanup:
+  dt_halide_free(low[0]);
+  dt_halide_free(low[1]);
+  dt_halide_free(tmp);
   return err;
 }
 
-#else // ======== old, memory-hungry implementation ========================================================
-
-/* this version is adapted to the new global tiling mechanism. it no longer does tiling by itself. */
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_atrous_data_t *d = piece->data;
-  const dt_iop_atrous_global_data_t *gd = self->global_data;
-  const int devid = piece->pipe->devid;
-
-  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  cl_mem dev_filter = NULL;
-  cl_mem dev_tmp = NULL;
-  cl_mem *dev_detail = calloc(max_scale, sizeof(cl_mem));
-
-  const float m[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f }; // 1/16, 4/16, 6/16, 4/16, 1/16
-  float mm[5][5];
-  for(int j = 0; j < 5; j++)
-    for(int i = 0; i < 5; i++)
-      mm[j][i] = m[i] * m[j];
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  dev_filter = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 25, mm);
-
-  /* allocate space for a temporary buffer. we don't want to use
-     dev_in in the buffer ping-pong below, as we need to keep it for
-     blendops */
-  dev_tmp = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-  if(!dev_tmp || !dev_filter) goto error;
-
-  /* allocate space to store detail information. Requires a number of
-   * additional buffers, each with full image size */
-  for(int k = 0; k < max_scale; k++)
-  {
-    dev_detail[k] = dt_opencl_alloc_device(devid, width, height, sizeof(float) * 4);
-    if(dev_detail[k] == NULL) goto error;
-  }
-
-  const size_t region[2] = { width, height };
-  // copy original input from dev_in -> dev_out as starting point
-  err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  if(err != CL_SUCCESS) goto error;
-
-  /* decompose image into detail scales and coarse (the latter is left
-   * in dev_tmp or dev_out) */
-  for(int s = 0; s < max_scale; s++)
-  {
-    const int scale = s;
-
-    if(s & 1)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
-                                CLARG(dev_tmp), CLARG(dev_out),
-                                CLARG(dev_detail[s]), CLARG(width), CLARG(height),
-                                CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
-    else
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_decompose, width, height,
-                                CLARG(dev_out), CLARG(dev_tmp),
-                                CLARG(dev_detail[s]), CLARG(width), CLARG(height),
-                                CLARG(scale), CLARG(d->sharp[s]), CLARG(dev_filter));
-    if(err != CL_SUCCESS) goto error;
-  }
-
-  /* now synthesize again */
-  for(int scale = max_scale - 1; scale >= 0; scale--)
-  {
-    if(scale & 1)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_synthesize, width, height,
-                              CLARG(dev_tmp), CLARG(dev_out),
-                              CLARG(dev_detail[scale]),
-                              CLARG(width), CLARG(height),
-                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
-
-    else
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_synthesize, width, height,
-                              CLARG(dev_out), CLARG(dev_tmp),
-                              CLARG(dev_detail[scale]),
-                              CLARG(width), CLARG(height),
-                              CLARG(d->thrs[scale]), CLARG(d->boost[scale]));
-    if(err != CL_SUCCESS) goto error;
-  }
-  dt_opencl_finish_sync_pipe(devid, piece->pipe->type);
-
-error:
-  dt_opencl_release_mem_object(dev_filter);
-  dt_opencl_release_mem_object(dev_tmp);
-  for(int k = 0; k < max_scale; k++)
-    dt_opencl_release_mem_object(dev_detail[k]);
-  free(dev_detail);
-  return err;
-}
-#endif // USE_NEW_CL
-
-#endif // HAVE_OPENCL
-
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_atrous_data_t *const d = piece->data;
-  const int max_scale = MIN(d->scales.count, _scale_limit(roi_in));
-
-  tiling->factor = 4.0f;                // in + out + 2*tmp
-  //  tiling->factor_cl = 5.0f; // in + out + details + 2*tmp - new flipping code
-  tiling->factor_cl = 3.0f + max_scale; // in + out + tmp + scale buffers
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 2 * (1 << max_scale);
-  tiling->align = 1;
-  return;
+  if(d->scales.count)
+    tiling->factor = tiling->factor_cl = 1.f + 2.f * tiling->factor;
 }
 
 void init(dt_iop_module_t *self)
@@ -545,30 +302,6 @@ void init(dt_iop_module_t *self)
     for(int c = atrous_L; c <= atrous_ct; c++)
       d->x[c][k] = k / (BANDS - 1.0f);
   }
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 1; // from programs.conf
-  dt_iop_atrous_global_data_t *gd = malloc(sizeof(dt_iop_atrous_global_data_t));
-  self->data = gd;
-  gd->kernel_decompose = dt_opencl_create_kernel(program, "eaw_decompose");
-  gd->kernel_synthesize = dt_opencl_create_kernel(program, "eaw_synthesize");
-#ifdef USE_NEW_CL
-  gd->kernel_addbuffers = dt_opencl_create_kernel(program, "eaw_addbuffers");
-#endif
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_atrous_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_decompose);
-  dt_opencl_free_kernel(gd->kernel_synthesize);
-#ifdef USE_NEW_CL
-  dt_opencl_free_kernel(gd->kernel_addbuffers);
-#endif
-  free(self->data);
-  self->data = NULL;
 }
 
 static inline void _apply_mix(dt_iop_module_t *self,
@@ -592,6 +325,7 @@ void commit_params(dt_iop_module_t *self,
 {
   dt_iop_atrous_params_t *p = (dt_iop_atrous_params_t *)params;
   dt_iop_atrous_data_t *d = piece->data;
+  piece->region = DT_DEV_REGION_WINDOW;
 
   for(int ch = 0; ch < atrous_none; ch++)
     for(int k = 0; k < BANDS; k++)
