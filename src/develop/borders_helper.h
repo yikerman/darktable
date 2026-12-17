@@ -16,53 +16,29 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#pragma once
+
 #include "common/dttypes.h"
 #include "develop/imageop.h"
+#include "halide/runtime.h"
 
 typedef struct dt_iop_border_positions_t
 {
-  dt_aligned_pixel_t bcolor;
-  dt_aligned_pixel_t flcolor;
-  int border_top;		// 0..bt is rows of top border outside the frameline
-  int fl_top;			//bt..ft is the top frameline
-  int image_top;		//ft..it is the top border inside the frameline
-  int border_left;		// 0..bl is columns of left border outside the frameline
-  int fl_left;			//bl..fl is the left frameline
-  int image_left;		//fl..il is the left border inside the frameline
-  int image_right;		//il..ir is the actual image area
-  int fl_right;			//ir..fr is the right border inside the frameline
-  int border_right;		//fr..br is the right frameeline
-  int width;			//br..width is the right border outside the frameline
-  int image_bot;		//it..ib is the actual image area
-  int fl_bot;			//ib..fb is the bottom border inside the frameline
-  int border_bot;		//fb..bt is the frameline
-  int height;			//bt..height is the bottom border outside the frameline
-  dt_iop_roi_t input;
-  int src_x, src_y; // first visible pixel within input
-  int frame_size;
+  dt_iop_roi_t image; // placed image on the canvas, independent of the requested window
+  dt_iop_roi_t input; // upstream window in image coordinates
+  int gap, outer, right, bottom;
 } dt_iop_border_positions_t;
 
 dt_iop_border_positions_t dt_iop_border_layout(const dt_dev_pixelpipe_iop_t *piece,
                                                const dt_iop_roi_t *out,
                                                float pos_h, float pos_v,
-                                               const float *color, const float *frame_color,
                                                float frame_size, float frame_offset);
 
 void dt_iop_border_transform(const dt_iop_border_positions_t *binfo, gboolean back,
                              float *points, size_t count);
 
-void dt_iop_copy_mask_with_border(float *out, const float *in,
-                                  int stride, const dt_iop_border_positions_t *binfo);
-
-void dt_iop_copy_image_with_border(float *out,
-                                   const float *const in,
-                                   const int stride,
-                                   const dt_iop_border_positions_t *binfo);
-
-#ifdef HAVE_OPENCL
-int dt_iop_copy_image_with_border_cl(int devid, int kernel, cl_mem in, cl_mem out,
-                                     const dt_iop_border_positions_t *binfo);
-#endif
+int dt_iop_border_process(const dt_halide_call_t *call, const dt_iop_border_positions_t *binfo,
+                          const float *color, const float *frame_color);
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

@@ -99,6 +99,13 @@ static dt_iop_module_t *_add(const char *op, const int order)
   return m;
 }
 
+static int _trace_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const int err = piece->module->process_halide(piece, call);
+  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
+  return err;
+}
+
 static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
 {
   module = _add(op, 100);
@@ -110,6 +117,12 @@ static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
   };
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, W, H, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
+  if(gpu && module->process_halide)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
+    pipe->halide = dt_halide_backend("opencl");
+    piece->process_halide = _trace_halide;
+  }
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->input_profile_info = pipe->work_profile_info;
 }
@@ -147,9 +160,13 @@ static void _border_windows(dt_dev_pixelpipe_t *pipe)
   assert_float_equal(origin[1], 8.f, 0.f);
   assert_memory_equal(whole + 4 * (8 * w + 8), pixels, 4 * sizeof(float));
 
+  // a solid input mask must end exactly where the opaque frame begins
+  float mask[W * H] DT_ALIGNED_ARRAY;
+  for(int i = 0; i < W * H; i++) mask[i] = 1.f;
   // interior, frame line, border alone and the last image pixel
   const dt_iop_roi_t windows[] = {
-    { 19, 11, 13, 7, 1.f }, { 0, 0, 5, 5, 1.f }, { w-4, h-4, 4, 4, 1.f }, { W+7, H+7, 1, 1, 1.f }
+    { 19, 11, 13, 7, 1.f }, { 0, 0, 5, 5, 1.f }, { 3, 2, 11, 13, 1.f },
+    { w-4, h-4, 4, 4, 1.f }, { W+7, H+7, 1, 1, 1.f }
   };
   for(size_t k = 0; k < G_N_ELEMENTS(windows); k++)
   {
@@ -158,6 +175,10 @@ static void _border_windows(dt_dev_pixelpipe_t *pipe)
     for(int y = 0; y < r.height; y++)
       assert_memory_equal(out + 4 * y * r.width, whole + 4 * ((y + r.y) * w + r.x),
                           4 * r.width * sizeof(float));
+    module->distort_mask(module, piece, mask, reference, &piece->processed_roi_in, &r);
+    assert_false(piece->process_failed);
+    for(int i = 0; i < r.width * r.height; i++)
+      assert_float_equal(reference[i], (out[4*i+3] < 1.f ? 1.f : 0.f), 0.f);
   }
 }
 
@@ -177,6 +198,32 @@ static void _enlarge(void **state)
   *(float *)module->get_p(module->params, "percent_top") = 810.f / H;
   *(float *)module->get_p(module->params, "percent_bottom") = 710.f / H;
   _border_windows(*state);
+}
+
+static void _framed_crop(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_iop_module_t *const crop = _add("crop", 50);
+  *(float *)crop->get_p(crop->params, "cx") = .25f;
+  *(float *)crop->get_p(crop->params, "cy") = .125f;
+  *(float *)crop->get_p(crop->params, "cw") = 1.f;
+  *(float *)crop->get_p(crop->params, "ch") = 1.f;
+  *(int *)crop->get_p(crop->params, "ratio_d") = 0;
+  *(int *)crop->get_p(crop->params, "ratio_n") = 0;
+  _load(pipe, "borders");
+  *(float *)module->get_p(module->params, "size") = .2f;
+  dt_iop_commit_params(crop, crop->params, crop->blend_params, pipe, pipe->nodes->data);
+  dt_iop_commit_params(module, module->params, module->blend_params, pipe, pipe->nodes->next->data);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // the crop already subtracted its origin before the border adds twelve pixels
+  float point[2] DT_ALIGNED_ARRAY = { W/4, H/8 };
+  assert_true(dt_dev_pixelpipe_transform(pipe, FALSE, 0, DT_DEV_TRANSFORM_DIR_ALL, point, 1));
+  assert_float_equal(point[0], 12.f, 0.f);
+  assert_float_equal(point[1], 12.f, 0.f);
+  memset(pixels, 0, sizeof(pixels));
+  pixels[4 * (W * (H/8) + W/4)] = .5f;
+  assert_float_equal(_render(pipe, 12, 12, 1, 1)[0], .5f, 0.f);
 }
 
 static void _compare(dt_dev_pixelpipe_t *pipe, const float tolerance)
@@ -303,13 +350,6 @@ static void _hot_pixels(void **state)
   assert_int_equal(count, 0);
 }
 
-static int _trace_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  const int err = piece->module->process_halide(piece, call);
-  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
-  return err;
-}
-
 static void _zone_pair(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -323,12 +363,6 @@ static void _zone_pair(void **state)
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
   memset(pixels, 0, sizeof(pixels));
   for(int k = 0; k < W * H; k++) pixels[4*k] = 20.f;
-
-  if(gpu)
-  {
-    pipe->halide = dt_halide_backend("opencl");
-    piece->process_halide = _trace_halide;
-  }
 
   // doubling the first interval maps L=20 to L=40, crossing one zone
   const float *const result = _render(pipe, 0, 0, W, H);
@@ -716,6 +750,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(_framing, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_enlarge, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),
