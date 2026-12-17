@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "noise.h"
 #include "pointwise.h"
 
 #include <array>
@@ -12,21 +13,6 @@
 namespace
 {
 using namespace Halide;
-
-// seed TEA from image coordinates so a window has the same noise as a full render
-static Expr _noise(Expr x, Expr y)
-{
-  Expr a = cast<uint32_t>(x), b = cast<uint32_t>(y);
-  uint32_t sum = 0;
-  for(int i = 0; i < 8; i++)
-  {
-    sum += 0x9e3779b9u;
-    a += ((b << 4) + Expr(0xa341316cu)) ^ (b + Expr(sum)) ^ ((b >> 5) + Expr(0xc8013ea4u));
-    b += ((a << 4) + Expr(0xad90777du)) ^ (a + Expr(sum)) ^ ((a >> 5) + Expr(0x7e95761eu));
-  }
-  const Expr u = cast<float>(a) * 0x1p-32f;
-  return select(u < .5f, sqrt(2.f * u) - 1.f, 1.f - sqrt(2.f * (1.f - u)));
-}
 
 class Vignette : public Generator<Vignette>
 {
@@ -45,7 +31,7 @@ public:
     const Expr distance = pow(pow(dx, exponent) + pow(dy, exponent), inverse);
     const Expr t = (distance - radius) / falloff;
     const Expr weight = select(t >= 1.f, 1.f, t <= 0.f, 0.f, .5f - .5f * cos(3.14159265f * t));
-    const Expr noise = select(dither != 0.f && t > 0.f && t < 1.f, dither * _noise(x, y), 0.f);
+    const Expr noise = select(dither != 0.f && t > 0.f && t < 1.f, dither * dt::tea_noise(x, y), 0.f);
 
     const Expr change = weight * brightness;
     std::array<Expr, 4> adjusted;

@@ -13,6 +13,21 @@
 
 namespace dt
 {
+inline Halide::Expr tea_noise(Halide::Expr x, Halide::Expr y)
+{
+  using namespace Halide;
+  Expr a = cast<uint32_t>(x), b = cast<uint32_t>(y);
+  uint32_t sum = 0;
+  for(int i = 0; i < 8; i++)
+  {
+    sum += 0x9e3779b9u;
+    a += ((b << 4) + Expr(0xa341316cu)) ^ (b + Expr(sum)) ^ ((b >> 5) + Expr(0xc8013ea4u));
+    b += ((a << 4) + Expr(0xad90777du)) ^ (a + Expr(sum)) ^ ((a >> 5) + Expr(0x7e95761eu));
+  }
+  const Expr u = cast<float>(a) * 0x1p-32f;
+  return select(u < .5f, sqrt(2.f * u) - 1.f, 1.f - sqrt(2.f * (1.f - u)));
+}
+
 using NoiseState = std::array<Halide::Expr, 4>;
 
 // splitmix32 takes a 64-bit seed in develop/noise_generator.h. Keep the

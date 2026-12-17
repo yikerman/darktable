@@ -29,7 +29,6 @@
 #include "common/histogram.h"
 #include "common/interpolation.h"
 #include "common/opencl_drivers_blacklist.h"
-#include "common/tea.h"
 #include "control/conf.h"
 #include "control/control.h"
 #include "develop/blend.h"

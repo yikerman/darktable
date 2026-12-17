@@ -17,23 +17,18 @@
 */
 
 #include "bauhaus/bauhaus.h"
-#include "common/imagebuf.h"
 #include "common/math.h"
-#include "common/opencl.h"
-#include "common/tea.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
 #include "dtgtk/gradientslider.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_common.h"
 #include "iop/iop_api.h"
-#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,19 +85,14 @@ typedef struct dt_iop_dither_gui_data_t
 typedef struct dt_iop_dither_data_t
 {
   dt_iop_dither_type_t dither_type;
+  float amplitude;
   struct
   {
-    float radius;
-    float range[4];
-    float damping;
-  } random;
+    int left, top, width;
+    int graymode, paired_rows;
+    float steps;
+  } resolved;
 } dt_iop_dither_data_t;
-
-typedef struct dt_iop_dither_global_data_t
-{
-  int kernel_dither_random;
-} dt_iop_dither_global_data_t;
-
 
 const char *name()
 {
@@ -183,119 +173,6 @@ void init_presets(dt_iop_module_so_t *self)
   // dt_gui_presets_update_autoapply(BUILTIN_PRESET("dither"), self->op, self->version(), 1);
 
   dt_database_release_transaction(darktable.db);
-}
-
-DT_OMP_DECLARE_SIMD(simdlen(4))
-static inline float _quantize(const float val, const float f, const float rf)
-{
-  return rf * ceilf((val * f) - 0.5f); // round up only if frac(x) strictly greater than 0.5
-  //originally (and more slowly):
-  //const float tmp = val * f;
-  //const float itmp = floorf(tmp);
-  //return rf * (itmp + ((tmp - itmp > 0.5f) ? 1.0f : 0.0f));
-}
-
-DT_OMP_DECLARE_SIMD()
-static inline float _rgb_to_gray(const float *const restrict val)
-{
-  return 0.30f * val[0] + 0.59f * val[1] + 0.11f * val[2]; // RGB -> GRAY
-}
-
-DT_OMP_DECLARE_SIMD()
-static inline void _nearest_color(
-        float *const restrict val,
-        float *const restrict err,
-        const int graymode,
-        const float f,
-        const float rf)
-{
-  if(graymode)
-  {
-    // dither pixel into gray, with f=levels-1 and rf=1/f, return err=old-new
-    const float in = _rgb_to_gray(val);
-    const float new = _quantize(in,f,rf);
-
-    for_each_channel(c, aligned(val,err))
-    {
-      err[c] = val[c] - new;
-      val[c] = new;
-    }
-  }
-  else
-  {
-    // dither pixel into RGB, with f=levels-1 and rf=1/f, return err=old-new
-    for_each_channel(c, aligned(val, err))
-    {
-      const float old = val[c];
-      const float new = _quantize(old, f, rf);
-      err[c] = old - new;
-      val[c] = new;
-    }
-  }
-}
-
-static inline void _diffuse_error(
-        float *const restrict val,
-        const float *const restrict err,
-        const float factor)
-{
-  for_each_channel(c, aligned(val,err))
-  {
-    val[c] += err[c] * factor;
-  }
-}
-
-DT_OMP_DECLARE_SIMD()
-static inline float _clipnan(const float x)
-{
-  // convert NaN to 0.5, otherwise clamp to between 0.0 and 1.0
-  return (x >= 0.0f) ? ((x < 1.0f) ? x    // 0 <= x < 1
-                                   : 1.0f // x >= 1
-                       )
-         : dt_isnan(x) ? 0.5f  // x is NaN
-                       : 0.0f; // x <= 0
-}
-
-static inline void _clipnan_pixel(
-        float *const restrict out,
-        const float *const restrict in)
-{
-  for_each_channel(c, aligned(in,out))
-    out[c] = _clipnan(in[c]);
-}
-
-static int _get_posterize_levels(const dt_iop_dither_data_t *const data)
-{
-  int levels = 65536;
-  switch(data->dither_type)
-  {
-    case POSTER_2:
-      levels = 2;
-      break;
-    case POSTER_3:
-      levels = 3;
-      break;
-    case POSTER_4:
-      levels = 4;
-      break;
-    case POSTER_5:
-      levels = 5;
-      break;
-    case POSTER_6:
-      levels = 6;
-      break;
-    case POSTER_7:
-      levels = 7;
-      break;
-    case POSTER_8:
-      levels = 8;
-      break;
-    default:
-      // this function won't ever be called for FS or random-noise dithering
-      __builtin_unreachable();
-      break;
-  }
-  return levels;
 }
 
 static int _get_dither_parameters(
@@ -387,332 +264,49 @@ static int _get_dither_parameters(
       }
       break;
     default:
-      // this function won't ever be called for that type
-      // instead, process_random() or process_posterize() will be called
       __builtin_unreachable();
       break;
   }
   return graymode;
 }
 
-// what fraction of the error to spread to each neighbor pixel
-#define RIGHT_WT      (7.0f/16.0f)
-#define DOWNRIGHT_WT  (1.0f/16.0f)
-#define DOWN_WT       (5.0f/16.0f)
-#define DOWNLEFT_WT   (3.0f/16.0f)
-
-DT_OMP_DECLARE_SIMD(aligned(ivoid, ovoid : 64))
-static void _process_floyd_steinberg(
-        dt_iop_module_t *self,
-        dt_dev_pixelpipe_iop_t *piece,
-        const void *const ivoid,
-        void *const ovoid,
-        const dt_iop_roi_t *const roi_in,
-        const dt_iop_roi_t *const roi_out,
-        const gboolean fast_mode)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  const dt_iop_dither_data_t *const restrict data = piece->data;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const float scale = roi_in->scale / piece->iscale;
-
-  const float *const restrict in = (const float *)ivoid;
-  float *const restrict out = (float *)ovoid;
-
-  unsigned int levels = 1;
-  const int graymode = _get_dither_parameters(data,piece,scale,&levels);
-  if(graymode < 0)
+  dt_iop_dither_data_t *const d = piece->data;
+  if(d->dither_type == DITHER_RANDOM)
   {
-    for(size_t j = 0; j < (size_t)height * width; j++)
-      _clipnan_pixel(out + 4*j, in + 4*j);
-    return;
+    // index the full frame so the same pixel gets the same noise in every window
+    d->resolved.left = piece->plan.domain.x;
+    d->resolved.top = piece->plan.domain.y;
+    d->resolved.width = piece->plan.domain.width;
   }
-
-  const float f = levels - 1;
-  const float rf = 1.0f / f;
-  dt_aligned_pixel_t err;
-
-  // dither without error diffusion on very tiny images
-  if(width < 3 || height < 3)
-  {
-    for(size_t j = 0; j < (size_t)height * width; j++)
-    {
-      _clipnan_pixel(out + 4 * j, in + 4 * j);
-      _nearest_color(out + 4 * j, err, graymode, f, rf);
-    }
-    return;
-  }
-
-  // offsets to neighboring pixels
-  const size_t right = 4;
-  const size_t downleft = 4 * (width-1);
-  const size_t down = 4 * width;
-  const size_t downright = 4 * (width+1);
-
-#define PROCESS_PIXEL_FULL(_pixel, inpix)                               \
-  {                                                                     \
-    float *const pixel_ = (_pixel);                                     \
-    _nearest_color(pixel_, err, graymode, f, rf);              /* quantize pixel */ \
-    _clipnan_pixel(pixel_ + downright,(inpix) + downright);    /* prepare downright for first access */ \
-    _diffuse_error(pixel_ + right, err, RIGHT_WT);            /* diffuse quantization error to neighbors */ \
-    _diffuse_error(pixel_ + downleft, err, DOWNLEFT_WT);                \
-    _diffuse_error(pixel_ + down, err, DOWN_WT);                        \
-    _diffuse_error(pixel_ + downright, err, DOWNRIGHT_WT);              \
-  }
-
-#define PROCESS_PIXEL_LEFT(_pixel, inpix)                               \
-  {                                                                     \
-    float *const pixel_ = (_pixel);                                     \
-    _nearest_color(pixel_, err, graymode, f, rf);              /* quantize pixel */ \
-    _clipnan_pixel(pixel_ + down,(inpix) + down);              /* prepare down for first access */ \
-    _clipnan_pixel(pixel_ + downright,(inpix) + downright);    /* prepare downright for first access */ \
-    _diffuse_error(pixel_ + right, err, RIGHT_WT);            /* diffuse quantization error to neighbors */ \
-    _diffuse_error(pixel_ + down, err, DOWN_WT);                        \
-    _diffuse_error(pixel_ + downright, err, DOWNRIGHT_WT);              \
-  }
-
-#define PROCESS_PIXEL_RIGHT(pixel)                                      \
-  _nearest_color(pixel, err, graymode, f, rf);             /* quantize pixel */ \
-  _diffuse_error(pixel + downleft, err, DOWNLEFT_WT);     /* diffuse quantization error to neighbors */ \
-  _diffuse_error(pixel + down, err, DOWN_WT);
-
-  // once the FS dithering gets started, we can copy&clip the downright pixel, as that will be the first time
-  // it will be accessed.  But to get the process started, we need to prepare the top row of pixels
-  DT_OMP_SIMD(aligned(in, out : 64))
-  for(int j = 0; j < width; j++)
-  {
-    _clipnan_pixel(out + 4*j, in + 4*j);
-  }
-
-  // floyd-steinberg dithering follows here
-
-  if(fast_mode)
-  {
-    // do the bulk of the image (all except the last one or two rows)
-    for(int j = 0; j < height - 2; j += 2)
-    {
-      const float *const restrict inrow = in + (size_t)4 * j * width;
-      float *const restrict outrow = out + (size_t)4 * j * width;
-
-      // first two columns
-      PROCESS_PIXEL_LEFT(outrow, inrow);                          // leftmost pixel in first (upper) row
-      PROCESS_PIXEL_FULL(outrow + right, inrow + right);          // second pixel in first (upper) row
-      PROCESS_PIXEL_LEFT(outrow + down, inrow + down);            // leftmost in second (lower) row
-
-      // main part of the current pair of rows
-      for(int i = 1; i < width - 1; i++)
-      {
-        float *const restrict pixel = outrow + 4 * i;
-        PROCESS_PIXEL_FULL(pixel, inrow + 4 * i);
-        PROCESS_PIXEL_FULL(pixel + downleft, inrow + 4 * i + downleft);
-      }
-
-      // last column of upper row
-      float *const restrict lastpixel = outrow + 4 * (width-1);
-      PROCESS_PIXEL_RIGHT(lastpixel);
-      // we have two pixels left over in the lower row
-      const float *const restrict lower_in = inrow + 4 * (width-1) + downleft;
-      PROCESS_PIXEL_FULL(lastpixel + downleft, lower_in);
-      // and now process the final pixel in the lower row
-      PROCESS_PIXEL_RIGHT(lastpixel + down);
-    }
-
-    // next-to-last row, if the total number of rows is even
-    if((height & 1) == 0)
-    {
-      const float *const restrict inrow = in + (size_t)4 * (height - 2) * width;
-      float *const restrict outrow = out + (size_t)4 * (height - 2) * width;
-
-      // first column
-      PROCESS_PIXEL_LEFT(outrow, inrow);
-
-      // main part of image
-      for(int i = 1; i < width - 1; i++)
-      {
-        PROCESS_PIXEL_FULL(outrow + 4 * i, inrow + 4 * i);
-      }
-
-      // last column
-      PROCESS_PIXEL_RIGHT(outrow + 4 * (width-1));
-    }
-  }
-  else // use slower version which generates output identical to previous releases
-  {
-    // do the bulk of the image (all except the last row)
-    for(int j = 0; j < height - 1; j++)
-    {
-      const float *const restrict inrow = in + (size_t)4 * j * width;
-      float *const restrict outrow = out + (size_t)4 * j * width;
-
-      // first two columns
-      PROCESS_PIXEL_LEFT(outrow, inrow);                          // leftmost pixel in first (upper) row
-
-      // main part of the current row
-      for(int i = 1; i < width - 1; i++)
-      {
-        PROCESS_PIXEL_FULL(outrow + 4 * i, inrow + 4 * i);
-      }
-
-      // last column of upper row
-      PROCESS_PIXEL_RIGHT(outrow + 4 * (width-1));
-    }
-  }
-
-  // final row
-  {
-    float *const restrict outrow = out + (size_t)4 * (height - 1) * width;
-
-    // last row except for the right-most pixel
-    for(int i = 0; i < width - 1; i++)
-    {
-      float *const restrict pixel = outrow + 4 * i;
-      _nearest_color(pixel, err, graymode, f, rf);              // quantize the pixel
-      _diffuse_error(pixel + right, err, RIGHT_WT);            // spread error to only remaining neighbor
-    }
-
-    // lower right pixel
-    _nearest_color(outrow + 4 * (width - 1), err, graymode, f, rf);  // quantize the last pixel, no neighbors left
-  }
-}
-
-static void _process_random(
-        dt_iop_module_t *self,
-        dt_dev_pixelpipe_iop_t *piece,
-        const void *const ivoid,
-        void *const ovoid,
-        const dt_iop_roi_t *const roi_in,
-        const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_dither_data_t *const data = piece->data;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  assert(piece->colors == 4);
-
-  const float dither = powf(2.0f, data->random.damping / 10.0f);
-
-  DT_OMP_FOR()
-  for(int j = 0; j < height; j++)
-  {
-    const size_t k = (size_t)4 * width * j;
-    const float *const in = (const float *)ivoid + k;
-    float *const out = (float *)ovoid + k;
-    for(int i = 0; i < width; i++)
-    {
-      // seeded per pixel: the state that each thread carried from row to row
-      // made the noise depend on the number of threads
-      unsigned int tea_state[2] = { (unsigned int)(j * width + i), 0 };
-      encrypt_tea(tea_state);
-      const float dith = dither * tpdf(tea_state[0]);
-
-      for_each_channel(c,aligned(in,out:64))
-      {
-        out[4*i+c] = CLIP(in[4*i+c] + dith);
-      }
-    }
-  }
-}
-
-static void _process_posterize(
-        dt_iop_module_t *self,
-        dt_dev_pixelpipe_iop_t *piece,
-        const void *const ivoid,
-        void *const ovoid,
-        const dt_iop_roi_t *const roi_in,
-        const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_dither_data_t *const data = piece->data;
-
-  const size_t width = roi_in->width;
-  const size_t height = roi_in->height;
-  assert(piece->colors == 4);
-
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-  const size_t npixels = width * height;
-
-  const int levels = _get_posterize_levels(data);
-  const float f = levels - 1;
-  const float rf = 1.0f / f;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t pixel;
-    // quantize the pixel into the desired number of levels per color channel
-    for_each_channel(c)
-      pixel[c] = _quantize(in[4*k + c], f, rf);
-    // and write the quantized result to the output buffer
-    copy_pixel_nontemporal(out + 4*k, pixel);
-  }
-  dt_omploop_sfence(); // ensure that all nontemporal write complete before proceeding
-}
-
-
-void process(
-        dt_iop_module_t *self,
-        dt_dev_pixelpipe_iop_t *piece,
-        const void *const ivoid,
-        void *const ovoid,
-        const dt_iop_roi_t *const roi_in,
-        const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  dt_iop_dither_data_t *data = piece->data;
-
-  if(data->dither_type == DITHER_RANDOM)
-    _process_random(self, piece, ivoid, ovoid, roi_in, roi_out);
-  else if(data->dither_type & POSTERIZE_FLAG)
-    _process_posterize(self, piece, ivoid, ovoid, roi_in, roi_out);
+  else if(d->dither_type & POSTERIZE_FLAG)
+    d->resolved.steps = d->dither_type - POSTERIZE_FLAG;
   else
   {
-    const gboolean fastmode = dt_pipe_is_fast(piece->pipe);
-    _process_floyd_steinberg(self, piece, ivoid, ovoid, roi_in, roi_out, fastmode);
+    const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+    unsigned int levels;
+    d->resolved.graymode = _get_dither_parameters(d, piece, roi->scale / piece->iscale, &levels);
+    d->resolved.steps = levels - 1;
+    d->resolved.paired_rows = dt_pipe_is_fast(piece->pipe) ? (roi->height - 1) & ~1 : 0;
   }
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_dither_data_t *const data = piece->data;
-  const dt_iop_dither_global_data_t *const gd = self->global_data;
+  const dt_iop_dither_data_t *const d = piece->data;
+  if(d->dither_type == DITHER_RANDOM)
+    return call->backend->dither_random(call->input, d->resolved.left, d->resolved.top,
+                                        d->resolved.width, d->amplitude, call->output);
 
-  // Floyd-Steinberg runs pixel after pixel, and posterize has no kernel yet
-  if(data->dither_type != DITHER_RANDOM) return DT_OPENCL_PROCESS_CL;
+  const float steps = d->resolved.steps;
+  const int gray = d->resolved.graymode;
+  const gboolean posterize = d->dither_type & POSTERIZE_FLAG;
+  if(posterize || gray < 0 || call->input->dim[0].extent < 3 || call->input->dim[1].extent < 3)
+    return call->backend->dither_quantize(call->input, steps, 1.f / steps, !posterize, gray, call->output);
 
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const float dither = powf(2.0f, data->random.damping / 10.0f);
-
-  return dt_opencl_enqueue_kernel_2d_args(piece->pipe->devid, gd->kernel_dither_random, width, height,
-                                          CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-                                          CLARG(dither));
-}
-#endif
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_dither_global_data_t *gd = malloc(sizeof(dt_iop_dither_global_data_t));
-  self->data = gd;
-  gd->kernel_dither_random = dt_opencl_create_kernel(program, "dither_random");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_dither_global_data_t *gd = self->data;
-  if(gd) dt_opencl_free_kernel(gd->kernel_dither_random);
-  free(self->data);
-  self->data = NULL;
+  return call->backend->dither_diffuse(call->input, steps, 1.f / steps, gray,
+                                       d->resolved.paired_rows, call->output);
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -732,28 +326,26 @@ void commit_params(
         dt_dev_pixelpipe_t *pipe,
         dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_dither_params_t *p = (dt_iop_dither_params_t *)p1;
-  dt_iop_dither_data_t *d = piece->data;
+  const dt_iop_dither_params_t *const p = p1;
+  dt_iop_dither_data_t *const d = piece->data;
+  *d = (dt_iop_dither_data_t){ .dither_type = p->dither_type };
+  if(d->dither_type == DITHER_RANDOM)
+    d->amplitude = powf(2.f, p->random.damping / 10.f);
 
-  d->dither_type = p->dither_type;
-  if(d->dither_type != DITHER_RANDOM)
-    piece->process_cl_ready = FALSE;
-  memcpy(&(d->random.range), &(p->random.range), sizeof(p->random.range));
-  d->random.radius = p->random.radius;
-  d->random.damping = p->random.damping;
+  // error diffusion depends on preceding rows and columns outside a viewport
+  piece->region = d->dither_type == DITHER_RANDOM || (d->dither_type & POSTERIZE_FLAG)
+                  || (d->dither_type == DITHER_FSAUTO && (dt_pipe_is_preview(pipe) || dt_pipe_is_thumb(pipe)))
+                    ? DT_DEV_REGION_POINTWISE : DT_DEV_REGION_WHOLE;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = malloc(sizeof(dt_iop_dither_data_t));
+  dt_iop_dither_data_t *const d = calloc(1, sizeof(*d));
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
-}
-
 
 void gui_update(dt_iop_module_t *self)
 {

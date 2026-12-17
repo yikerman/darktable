@@ -20,59 +20,6 @@
 #include "colorspace.h"
 #include "color_conversion.h"
 
-
-#define TEA_ROUNDS 8
-
-void
-encrypt_tea(unsigned int *arg)
-{
-  const unsigned int key[] = {0xa341316c, 0xc8013ea4, 0xad90777d, 0x7e95761e};
-  const unsigned int delta = 0x9e3779b9;
-  unsigned int v0 = arg[0], v1 = arg[1];
-  unsigned int sum = 0;
-  for(int i = 0; i < TEA_ROUNDS; i++)
-  {
-    sum += delta;
-    v0 += ((v1 << 4) + key[0]) ^ (v1 + sum) ^ ((v1 >> 5) + key[1]);
-    v1 += ((v0 << 4) + key[2]) ^ (v0 + sum) ^ ((v0 >> 5) + key[3]);
-  }
-  arg[0] = v0;
-  arg[1] = v1;
-}
-
-float
-tpdf(unsigned int urandom)
-{
-  float frandom = (float)urandom / (float)0xFFFFFFFFu;
-
-  return (frandom < 0.5f ? (sqrt(2.0f*frandom) - 1.0f) : (1.0f - sqrt(2.0f*(1.0f - frandom))));
-}
-
-
-// random dither of the dither module, with the noise of each pixel seeded by
-// its position as in _process_random()
-__kernel void
-dither_random(read_only image2d_t in, write_only image2d_t out, const int width, const int height,
-              const float dither)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  unsigned int tea_state[2] = { mad24(y, width, x), 0 };
-  encrypt_tea(tea_state);
-  const float dith = dither * tpdf(tea_state[0]);
-
-  // CLIP() of the CPU code, which also maps NaN to 0
-  const float4 v = readpixel(in, x, y) + dith;
-  const float4 pixel = (float4)(v.x >= 0.0f ? fmin(v.x, 1.0f) : 0.0f,
-                                v.y >= 0.0f ? fmin(v.y, 1.0f) : 0.0f,
-                                v.z >= 0.0f ? fmin(v.z, 1.0f) : 0.0f,
-                                v.w >= 0.0f ? fmin(v.w, 1.0f) : 0.0f);
-  write_imagef(out, (int2)(x, y), pixel);
-}
-
 /* kernels for the colormapping module */
 #define HISTN (1<<11)
 #define MAXN 5
