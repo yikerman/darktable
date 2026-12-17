@@ -769,20 +769,6 @@ static void _denoised_picker(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
   assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
-#ifdef HAVE_OPENCL
-  if(dt_opencl_running())
-  {
-    assert_true(pipe->plan_device >= 0);
-    struct dt_color_picker_cl_global_t *const picker_cl = darktable.opencl->color_picker;
-    darktable.opencl->color_picker = NULL;
-    dt_dev_pixelpipe_cache_flush(pipe);
-    _render(pipe, FALSE);
-    darktable.opencl->color_picker = picker_cl;
-    dt_dev_pixelpipe_apply_observations(&dev);
-    assert_float_equal(exposure->picked_color[0], expected, 1e-6f);
-    assert_float_equal(exposure->picked_output_color[0], expected, 1e-6f);
-  }
-#endif
   sample.denoise = FALSE;
 }
 

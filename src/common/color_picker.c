@@ -17,304 +17,13 @@
 */
 
 #include "common/color_picker.h"
-#include "common/bspline.h"
 #include "common/darktable.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "develop/format.h"
 #include "develop/imageop.h"
 #include "develop/imageop_math.h"
-
-typedef DT_ALIGNED_PIXEL uint32_t dt_aligned_weights_t[4];
-
-// each row is summed in float and the rows are added up in double: a single
-// float sum over a large box stops taking in small values once it has grown,
-// which pulled the mean of a box of hues near 0 and 1 off by 0.08
-typedef double dt_picker_sum_t[4];
-
-static inline size_t _box_size(const int *const box)
-{
-  return (size_t)((box[3] - box[1]) * (box[2] - box[0]));
-}
-
-static inline void _update_stats_by_ch(dt_aligned_pixel_t acc,
-                                       dt_aligned_pixel_t low,
-                                       dt_aligned_pixel_t high,
-                                       const int ch,
-                                       const float pick)
-{
-  acc[ch] += pick;
-  low[ch] = MIN(low[ch], pick);
-  high[ch] = MAX(high[ch], pick);
-}
-
-static inline void _update_stats_4ch(dt_aligned_pixel_t acc,
-                                     dt_aligned_pixel_t low,
-                                     dt_aligned_pixel_t high,
-                                     dt_aligned_pixel_t pick)
-{
-  // allow for determining sensible max/min values
-  // FIXME: the mean calculation of hue isn't always right, use circular mean calc instead?
-  pick[3] = pick[2] < 0.5f ? pick[2] + 0.5f : pick[2] - 0.5f;
-  // need all channels as blend pickers may use 4th to reverse hues
-  for_four_channels(k,aligned(acc,low,high,pick:16))
-    _update_stats_by_ch(acc, low, high, k, pick[k]);
-}
-
-DT_OMP_DECLARE_SIMD(aligned(rgb, JzCzhz: 16) uniform(profile))
-static inline void rgb_to_JzCzhz(const dt_aligned_pixel_t rgb,
-                                 dt_aligned_pixel_t JzCzhz,
-                                 const dt_iop_order_iccprofile_info_t *const profile)
-{
-  dt_aligned_pixel_t XYZ_D65 = { 0.0f, 0.0f, 0.0f };
-  dt_aligned_pixel_t JzAzBz = { 0.0f, 0.0f, 0.0f };
-
-  if(profile)
-  {
-    dt_aligned_pixel_t XYZ_D50 = { 0.0f, 0.0f, 0.0f };
-    dt_ioppr_rgb_matrix_to_xyz(rgb, XYZ_D50, profile->matrix_in_transposed, profile->lut_in, profile->unbounded_coeffs_in,
-                               profile->lutsize, profile->nonlinearlut);
-    dt_XYZ_D50_2_XYZ_D65(XYZ_D50, XYZ_D65);
-  }
-  else
-  {
-    // This should not happen (we don't know what RGB is), but use this when profile is not defined
-    dt_XYZ_D50_2_XYZ_D65(rgb, XYZ_D65);
-  }
-
-  dt_XYZ_2_JzAzBz(XYZ_D65, JzAzBz);
-  dt_JzAzBz_2_JzCzhz(JzAzBz, JzCzhz);
-}
-
-typedef void((*picker_worker_4ch)(dt_aligned_pixel_t acc,
-                                  dt_aligned_pixel_t low,
-                                  dt_aligned_pixel_t high,
-                                  const float *const pixels,
-                                  const size_t width,
-                                  const dt_iop_order_iccprofile_info_t *const profile));
-
-typedef void((*picker_worker_1ch)(dt_aligned_pixel_t acc,
-                                  dt_aligned_pixel_t low,
-                                  dt_aligned_pixel_t high,
-                                  dt_aligned_weights_t weights,
-                                  const float *const pixels,
-                                  const size_t j,
-                                  const dt_iop_roi_t *const roi,
-                                  const int *const box,
-                                  const void *const data));
-
-static inline void _color_picker_rgb_or_lab(dt_aligned_pixel_t acc,
-                                            dt_aligned_pixel_t low,
-                                            dt_aligned_pixel_t high,
-                                            const float *const pixels,
-                                            const size_t width,
-                                            const dt_iop_order_iccprofile_info_t *const profile)
-{
-  for(size_t i = 0; i < width; i += 4)
-    for_each_channel(k, aligned(acc,low,high,pixels:16))
-      _update_stats_by_ch(acc, low, high, k, pixels[i + k]);
-}
-
-static inline void _color_picker_lch(dt_aligned_pixel_t acc,
-                                     dt_aligned_pixel_t low,
-                                     dt_aligned_pixel_t high,
-                                     const float *const pixels,
-                                     const size_t width,
-                                     const dt_iop_order_iccprofile_info_t *const profile)
-{
-  for(size_t i = 0; i < width; i += 4)
-  {
-    dt_aligned_pixel_t pick;
-    dt_Lab_2_LCH(pixels + i, pick);
-    _update_stats_4ch(acc, low, high, pick);
-  }
-}
-
-static inline void _color_picker_hsl(dt_aligned_pixel_t acc,
-                                     dt_aligned_pixel_t low,
-                                     dt_aligned_pixel_t high,
-                                     const float *const pixels,
-                                     const size_t width,
-                                     const dt_iop_order_iccprofile_info_t *const profile)
-{
-  for(size_t i = 0; i < width; i += 4)
-  {
-    dt_aligned_pixel_t pick;
-    dt_RGB_2_HSL(pixels + i, pick);
-    _update_stats_4ch(acc, low, high, pick);
-  }
-}
-
-static inline void _color_picker_jzczhz(dt_aligned_pixel_t acc,
-                                        dt_aligned_pixel_t low,
-                                        dt_aligned_pixel_t high,
-                                        const float *const pixels,
-                                        const size_t width,
-                                        const dt_iop_order_iccprofile_info_t *const profile)
-{
-  for(size_t i = 0; i < width; i += 4)
-  {
-    dt_aligned_pixel_t pick;
-    rgb_to_JzCzhz(pixels + i, pick, profile);
-    _update_stats_4ch(acc, low, high, pick);
-  }
-}
-
-static inline void _color_picker_bayer(dt_aligned_pixel_t acc,
-                                       dt_aligned_pixel_t low,
-                                       dt_aligned_pixel_t high,
-                                       dt_aligned_weights_t weights,
-                                       const float *const pixels,
-                                       const size_t j,
-                                       const dt_iop_roi_t *const roi,
-                                       const int *const box,
-                                       const void *const data)
-{
-  const uint32_t filters = GPOINTER_TO_UINT(data);
-  for(size_t i = box[0]; i < box[2]; i++)
-  {
-    const int c = FC(j + roi->y, i + roi->x, filters);
-    _update_stats_by_ch(acc, low, high, c, pixels[i]);
-    weights[c]++;
-  }
-}
-
-static inline void _color_picker_xtrans(dt_aligned_pixel_t acc,
-                                        dt_aligned_pixel_t low,
-                                        dt_aligned_pixel_t high,
-                                        dt_aligned_weights_t weights,
-                                        const float *const pixels,
-                                        const size_t j,
-                                        const dt_iop_roi_t *const roi,
-                                        const int *const box,
-                                        const void *const data)
-{
-  const uint8_t(*const xtrans)[6] = (const uint8_t(*const)[6])data;
-  for(size_t i = box[0]; i < box[2]; i++)
-  {
-    const int c = FCxtrans(j, i, roi, xtrans);
-    _update_stats_by_ch(acc, low, high, c, pixels[i]);
-    weights[c]++;
-  }
-}
-
-static void _color_picker_work_4ch(const float *const source,
-                                   const dt_iop_roi_t *const roi,
-                                   const int *const box,
-                                   lib_colorpicker_stats pick,
-                                   const dt_iop_order_iccprofile_info_t *const profile,
-                                   const picker_worker_4ch worker,
-                                   const size_t min_for_threads)
-{
-  const int width = roi->width;
-  const size_t size = _box_size(box);
-  const size_t stride = 4 * (size_t)(box[2] - box[0]);
-  const size_t off_mul = 4 * width;
-  const size_t off_add = 4 * box[0];
-
-  dt_picker_sum_t acc = { 0.0, 0.0, 0.0, 0.0 };
-  dt_aligned_pixel_t low = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-  dt_aligned_pixel_t high = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-
-  // min_for_threads depends on # of samples and complexity of the
-  // colorspace conversion
-  DT_OMP_FOR(if (size > min_for_threads) reduction(+ : acc[:4]) reduction(min : low[:4]) reduction(max : high[:4]))
-  for(size_t j = box[1]; j < box[3]; j++)
-  {
-    const size_t offset = j * off_mul + off_add;
-    dt_aligned_pixel_t row = { 0.0f, 0.0f, 0.0f, 0.0f };
-    worker(row, low, high, source + offset, stride, profile);
-    for_four_channels(c) acc[c] += row[c];
-  }
-
-  // copy all four channels, as four some colorspaces there may be
-  // meaningful data in the fourth channel
-  for_four_channels(c)
-  {
-    pick[DT_PICK_MEAN][c] = acc[c] / (double)size;
-    pick[DT_PICK_MIN][c] = low[c];
-    pick[DT_PICK_MAX][c] = high[c];
-  }
-}
-
-static void _color_picker_nomat(const float *const source,
-                                const dt_iop_roi_t *const roi,
-                                const int *const box,
-                                lib_colorpicker_stats pick,
-                                const dt_iop_order_iccprofile_info_t *const profile)
-{
-  cmsHPROFILE *input = dt_colorspaces_get_profile(profile->type, profile->filename, DT_PROFILE_DIRECTION_IN)->profile;
-  cmsHPROFILE *Lab = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
-  cmsHTRANSFORM *xform = cmsCreateTransform(input, TYPE_RGBA_FLT, Lab, TYPE_LabA_FLT, profile->intent, 0);
- 
-  dt_picker_sum_t acc = { 0.0, 0.0, 0.0, 0.0 };
-  dt_aligned_pixel_t low = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-  dt_aligned_pixel_t high = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-
-  const size_t bsize = _box_size(box);
-  DT_OMP_FOR(if (bsize > 10) reduction(+ : acc[:4]) reduction(min : low[:4]) reduction(max : high[:4]))
-  for(size_t y = box[1]; y < box[3]; y++)
-  {
-    dt_aligned_pixel_t row = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for(size_t x = box[0]; x < box[2]; x++)
-    {
-      dt_aligned_pixel_t JzAzBz = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_aligned_pixel_t JzCzhz = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_aligned_pixel_t pLAB = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_aligned_pixel_t XYZ_D50 = { 0.0f, 0.0f, 0.0f, 0.0f };
-      dt_aligned_pixel_t XYZ_D65 = { 0.0f, 0.0f, 0.0f, 0.0f };
-
-      cmsDoTransform(xform, source + (y * roi->width + x) * 4, pLAB, 1);
-      dt_Lab_to_XYZ(pLAB, XYZ_D50);
-      dt_XYZ_D50_2_XYZ_D65(XYZ_D50, XYZ_D65);
-      dt_XYZ_2_JzAzBz(XYZ_D65, JzAzBz);
-      dt_JzAzBz_2_JzCzhz(JzAzBz, JzCzhz);
-      _update_stats_4ch(row, low, high, JzCzhz);
-    }
-    for_four_channels(c) acc[c] += row[c];
-  }
-
-  cmsDeleteTransform(xform);
-  for_four_channels(c)
-  {
-    pick[DT_PICK_MEAN][c] = acc[c] / (double)bsize;
-    pick[DT_PICK_MIN][c] = low[c];
-    pick[DT_PICK_MAX][c] = high[c];
-  }
-}
-
-static void _color_picker_work_1ch(const float *const pixel,
-                                   const dt_iop_roi_t *const roi,
-                                   const int *const box,
-                                   lib_colorpicker_stats pick,
-                                   const void *const data,
-                                   const picker_worker_1ch worker,
-                                   const size_t min_for_threads)
-{
-  const int width = roi->width;
-  dt_picker_sum_t acc = { 0.0, 0.0, 0.0, 0.0 };
-  dt_aligned_pixel_t low = { FLT_MAX, FLT_MAX, FLT_MAX, FLT_MAX };
-  dt_aligned_pixel_t high = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
-  dt_aligned_weights_t weights = { 0u, 0u, 0u, 0u };
-
-  // worker logic is slightly different from 4-channel as we need to
-  // keep track of position in the mosiac
-  DT_OMP_FOR(if (_box_size(box) > min_for_threads) reduction(+ : acc[:4], weights[:4]) reduction(min : low[:4]) reduction(max : high[:4]))
-  for(size_t j = box[1]; j < box[3]; j++)
-  {
-    dt_aligned_pixel_t row = { 0.0f, 0.0f, 0.0f, 0.0f };
-    worker(row, low, high, weights, pixel + width * j, j, roi, box, data);
-    for_four_channels(c) acc[c] += row[c];
-  }
-
-  copy_pixel(pick[DT_PICK_MIN], low);
-  copy_pixel(pick[DT_PICK_MAX], high);
-  // and finally normalize data. For bayer, there is twice as much green.
-  // X-Trans RGB weighting averages to 2:5:2 for each 3x3 cell
-  for_each_channel(c)
-    pick[DT_PICK_MEAN][c] = weights[c] ? (acc[c] / (double)weights[c]) : 0.0f;
-}
+#include "halide/trc.h"
 
 void dt_color_picker_backtransform_box(dt_develop_t *dev,
                                        const int num,
@@ -464,115 +173,120 @@ gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
   return (box[2] - box[0] < 1) || (box[3] - box[1] < 1);
 }
 
-void dt_color_picker_helper(const dt_iop_buffer_dsc_t *dsc,
-                            const float *const pixel,
-                            const dt_iop_roi_t *roi,
-                            const int *const box,
-                            const gboolean denoise,
-                            lib_colorpicker_stats pick,
-                            const dt_iop_colorspace_type_t image_cst,
-                            const dt_iop_colorspace_type_t picker_cst,
-                            const dt_iop_order_iccprofile_info_t *const profile)
+// a row contributes its sum, extrema and sample count for each channel.
+// the host adds row sums in double so a large selection retains small values
+typedef struct dt_picker_row_t
 {
-  dt_times_t start_time = { 0 };
-  dt_get_perf_times(&start_time);
+  dt_aligned_pixel_t sum, low, high, count;
+} dt_picker_row_t;
 
-  for_four_channels(k)
+static const dt_colormatrix_t _identity = { { 1.f }, { 0.f, 1.f }, { 0.f, 0.f, 1.f } };
+
+static int _measure(const dt_halide_call_t *call, const dt_iop_roi_t *area,
+                    const dt_iop_buffer_dsc_t *dsc, const dt_iop_colorspace_type_t cst,
+                    const dt_iop_order_iccprofile_info_t *profile)
+{
+  const dt_halide_backend_t *const backend = call->backend;
+  halide_buffer_t *const rows = call->output;
+#define WINDOW call->input, area->x, area->width
+  if(dsc->channels == 1)
   {
-    pick[DT_PICK_MEAN][k] = 0.0f;
-    pick[DT_PICK_MIN][k] = FLT_MAX;
-    pick[DT_PICK_MAX][k] = -FLT_MAX;
+    uint32_t pattern[3] = { 0 };
+    if(dsc->filters == 9) dt_halide_pack_xtrans(pattern, dsc->xtrans);
+    return backend->picker_mosaic(WINDOW, dsc->filters, DT_HALIDE_RGB(pattern), rows);
   }
+  if(cst == IOP_CS_LCH) return backend->picker_lch(WINDOW, rows);
+  if(cst == IOP_CS_HSL) return backend->picker_hsl(WINDOW, rows);
+  if(cst != IOP_CS_JZCZHZ) return backend->picker_values(WINDOW, rows);
 
-  if(dsc->channels == 4u)
+  // without a profile the samples are treated as XYZ D50
+  const float (*matrix)[4] = profile ? profile->matrix_in_transposed : _identity;
+  if(!profile || !profile->nonlinearlut)
+    return backend->picker_jz(WINDOW, DT_HALIDE_MATRIX(matrix), rows);
+  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  const int err = backend->picker_jz_trc(WINDOW, DT_HALIDE_MATRIX(matrix),
+                                         DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), rows);
+  dt_halide_trc_free(trc);
+  return err;
+#undef WINDOW
+}
+
+static int _icc_pick(halide_buffer_t *image, const dt_iop_roi_t *area,
+                     const dt_iop_order_iccprofile_info_t *profile, halide_buffer_t *rows)
+{
+  const int err = halide_copy_to_host(NULL, image);
+  if(err) return err;
+
+  const cmsHPROFILE src = dt_colorspaces_get_profile(profile->type, profile->filename,
+                                                      DT_PROFILE_DIRECTION_IN)->profile;
+  const cmsHPROFILE lab = dt_colorspaces_get_profile(DT_COLORSPACE_LAB, "", DT_PROFILE_DIRECTION_ANY)->profile;
+  const cmsHTRANSFORM transform = cmsCreateTransform(src, TYPE_RGBA_FLT, lab, TYPE_LabA_FLT, profile->intent, 0);
+  if(!transform) return halide_error_code_generic_error;
+  cmsDoTransform(transform, image->host, image->host, area->width * area->height);
+  cmsDeleteTransform(transform);
+  return dt_halide_backend(NULL)->picker_jz_lab(image, area->x, area->width, rows);
+}
+
+int dt_color_picker_collect(const dt_halide_backend_t *backend, halide_buffer_t *input,
+                            const dt_iop_buffer_dsc_t *dsc, const int *box, const gboolean denoise,
+                            lib_colorpicker_stats pick, const dt_iop_colorspace_type_t cst,
+                            const dt_iop_order_iccprofile_info_t *profile)
+{
+  const dt_iop_roi_t area = { .x = input->dim[0].min + box[0], .y = input->dim[1].min + box[1],
+                              .width = box[2] - box[0], .height = box[3] - box[1] };
+  dt_picker_row_t *const stats = dt_alloc_aligned(sizeof(*stats) * area.height);
+  if(!stats) return halide_error_code_out_of_memory;
+  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, 4, 4, 0 }, { area.y, area.height, 16, 0 } };
+  halide_buffer_t rows = { .host = (uint8_t *)stats, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 3, .dim = shape };
+
+  const gboolean blur = denoise && dsc->channels == 4;
+  const gboolean icc = cst == IOP_CS_JZCZHZ && profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0]);
+  dt_halide_buffer_t *window = NULL;
+  int err = 0;
+  if(blur || icc)
   {
-    float *restrict denoised = NULL;
-    const float *source = pixel;
-    if(denoise)
+    // only LittleCMS needs the selected pixels on the host
+    window = dt_halide_alloc(icc ? dt_halide_backend(NULL) : backend, &area);
+    if(!window) err = halide_error_code_out_of_memory;
+    else if(blur) err = backend->picker_blur(input, &window->buffer);
+    else err = backend->copy_window(input, 0, 0, &window->buffer);
+  }
+  if(!err)
+  {
+    const dt_halide_call_t call = { backend, window ? &window->buffer : input, &rows };
+    err = icc ? _icc_pick(call.input, &area, profile, &rows) : _measure(&call, &area, dsc, cst, profile);
+  }
+  if(!err) err = halide_copy_to_host(NULL, &rows);
+  halide_device_free(NULL, &rows);
+  dt_halide_free(window);
+  if(!err)
+    for(int c = 0; c < 4; c++)
     {
-      // Denoise the image
-      size_t padded_size;
-      denoised = dt_alloc_align_float(4 * roi->width * roi->height);
-      if(denoised)
+      double sum = 0.0, count = 0.0;
+      float low = FLT_MAX, high = -FLT_MAX;
+      for(int y = 0; y < area.height; y++)
       {
-        float *const tempbuf =
-          dt_alloc_perthread_float(4 * roi->width, &padded_size); //TODO: alloc in caller
-
-        // blur without clipping negatives because Lab a and b channels can be
-        // legitimately negative
-        // FIXME: this blurs whole image even when just a bit is sampled in the
-        // case of CPU path
-        blur_2D_Bspline(pixel, denoised, tempbuf, padded_size,
-                        roi->width, roi->height, 1, FALSE);
-        dt_free_align(tempbuf);
-        source = denoised;
+        sum += stats[y].sum[c];
+        low = MIN(low, stats[y].low[c]);
+        high = MAX(high, stats[y].high[c]);
+        count += stats[y].count[c];
       }
-      else
-        dt_print(DT_DEBUG_ALWAYS,
-                 "[color picker] unable to alloc working memory, denoising skipped");
+      pick[DT_PICK_MEAN][c] = count ? sum / count : 0.f;
+      pick[DT_PICK_MIN][c] = low;
+      pick[DT_PICK_MAX][c] = high;
     }
+  dt_free_align(stats);
+  return err;
+}
 
-    // 4-channel raw images are monochrome, can be read as RGB
-    const dt_iop_colorspace_type_t effective_cst =
-      image_cst == IOP_CS_RAW ? IOP_CS_RGB : image_cst;
-
-    if(effective_cst == IOP_CS_LAB && picker_cst == IOP_CS_LCH)
-    {
-      // blending for Lab modules (e.g. color zones and tone curve)
-      _color_picker_work_4ch(source, roi, box, pick, NULL, _color_picker_lch, 10);
-    }
-    else if(effective_cst == IOP_CS_RGB && picker_cst == IOP_CS_HSL)
-    {
-      // display-referred blending for RGB modules
-      _color_picker_work_4ch(source, roi, box, pick, NULL, _color_picker_hsl, 10);
-    }
-    else if(effective_cst == IOP_CS_RGB && picker_cst == IOP_CS_JZCZHZ)
-    {
-      // scene-referred blending for RGB modules
-      if(profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0]))
-        _color_picker_nomat(source, roi, box, pick, profile);
-      else
-        _color_picker_work_4ch(source, roi, box, pick, profile, _color_picker_jzczhz, 10);
-    }
-    else if(effective_cst == picker_cst)
-    {
-      // most iop pickers and the global picker
-      _color_picker_work_4ch(source, roi, box, pick, NULL, _color_picker_rgb_or_lab, 100);
-    }
-    else if(picker_cst == IOP_CS_NONE)
-    {
-      // temperature IOP when correcting non-RAW
-      _color_picker_work_4ch(source, roi, box, pick, NULL, _color_picker_rgb_or_lab, 100);
-    }
-    else
-    {
-      // fallback, but this shouldn't happen
-      dt_print(DT_DEBUG_ALWAYS,
-               "[colorpicker] unknown colorspace conversion from %s to %s",
-               dt_iop_colorspace_to_name(image_cst), dt_iop_colorspace_to_name(picker_cst));
-      _color_picker_work_4ch(source, roi, box, pick, NULL, _color_picker_rgb_or_lab, 100);
-    }
-
-    dt_free_align(denoised);
-  }
-  else if(dsc->channels == 1u && dsc->filters != 0u && dsc->filters != 9u)
-  {
-    _color_picker_work_1ch(pixel, roi, box, pick, GUINT_TO_POINTER(dsc->filters),
-                           _color_picker_bayer, 100);
-  }
-  else if(dsc->channels == 1u && dsc->filters == 9u)
-  {
-    _color_picker_work_1ch(pixel, roi, box, pick, dsc->xtrans,
-                           _color_picker_xtrans, 100);
-  }
-  else
-    dt_unreachable_codepath();
-
-  dt_print(DT_DEBUG_PERF,
-           "dt_color_picker_helper stats reading %u channels (filters %u) cst %d -> %d "
-           "size %zu denoised %d took %.3f secs (%.3f CPU)",
-           dsc->channels, dsc->filters, image_cst, picker_cst, _box_size(box), denoise,
-           dt_get_lap_time(&start_time.clock), dt_get_lap_utime(&start_time.user));
+gboolean dt_color_picker_values(const dt_iop_buffer_dsc_t *dsc, const float *pixels, const dt_iop_roi_t *roi,
+                                const int *box, const gboolean denoise, lib_colorpicker_stats pick)
+{
+  dt_halide_buffer_t image;
+  dt_halide_bind(&image, roi, (void *)pixels);
+  return !dt_color_picker_collect(dt_halide_backend(NULL), &image.buffer, dsc, box, denoise, pick,
+                                   IOP_CS_NONE, NULL);
 }
 
 // reduce each representation after converting the pixels. the two-pixel
@@ -599,8 +313,7 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
     memcpy(pixels + (size_t)4 * y * roi.width,
            input + (size_t)4 * ((size_t)(y0 + y) * roi_in->width + x0),
            sizeof(float) * 4 * roi.width);
-  dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->display,
-                         IOP_CS_RGB, IOP_CS_RGB, display_profile);
+  if(!dt_color_picker_values(dsc, pixels, &roi, crop, denoise, sample->display)) goto error;
   if(display_profile && scope_profile)
   {
     if(display_profile == scope_profile)
@@ -609,187 +322,40 @@ gboolean dt_color_picker_rgb_stats(const dt_iop_buffer_dsc_t *dsc,
     {
       dt_ioppr_transform_image_colorspace_rgb(pixels, pixels, roi.width, roi.height,
                                               display_profile, scope_profile, "picker scope");
-      dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->scope,
-                             IOP_CS_RGB, IOP_CS_RGB, scope_profile);
+      if(!dt_color_picker_values(dsc, pixels, &roi, crop, denoise, sample->scope)) goto error;
     }
     sample->scope_profile = scope_profile;
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4 * npixels; k += 4)
-      dt_ioppr_decode_rgb(pixels + k, pixels + k, scope_profile);
-    dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->light,
-                           IOP_CS_RGB, IOP_CS_RGB, scope_profile);
-    DT_OMP_FOR()
-    for(size_t k = 0; k < 4 * npixels; k += 4)
+    const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+    dt_halide_buffer_t rgb;
+    dt_halide_bind(&rgb, &roi, pixels);
+    dt_halide_buffer_t *const linear = dt_halide_alloc(cpu, &roi);
+    if(!linear) goto error;
+    const int hdr = dt_colorspaces_hdr_transfer(scope_profile->type);
+    int err;
+    if(hdr || !dt_halide_has_trc(scope_profile->lut_in))
+      err = cpu->hdr_to_hdr(&rgb.buffer, DT_HALIDE_MATRIX(_identity), hdr, DT_HDR_NONE, &linear->buffer);
+    else
     {
-      dt_aligned_pixel_t xyz;
-      dt_apply_transposed_color_matrix(pixels + k, scope_profile->matrix_in_transposed, xyz);
-      dt_XYZ_to_Lab(xyz, pixels + k);
+      const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(scope_profile->lut_in), scope_profile->lutsize);
+      err = cpu->trc_to_hdr(&rgb.buffer, DT_HALIDE_MATRIX(_identity),
+                            DT_HALIDE_TRC(trc, scope_profile->unbounded_coeffs_in), DT_HDR_NONE, &linear->buffer);
+      dt_halide_trc_free(trc);
     }
-    dt_color_picker_helper(dsc, pixels, &roi, crop, denoise, sample->lab,
-                           IOP_CS_LAB, IOP_CS_LAB, NULL);
+    if(!err) err = dt_color_picker_collect(cpu, &linear->buffer, dsc, crop, denoise, sample->light,
+                                            IOP_CS_NONE, NULL);
+    if(!err) err = cpu->rgb_to_lab(&linear->buffer, DT_HALIDE_MATRIX(scope_profile->matrix_in_transposed),
+                                    &rgb.buffer);
+    dt_halide_free(linear);
+    if(err) goto error;
+    if(!dt_color_picker_values(dsc, pixels, &roi, crop, denoise, sample->lab)) goto error;
   }
   dt_free_align(pixels);
   return TRUE;
+
+error:
+  dt_free_align(pixels);
+  return FALSE;
 }
-
-#ifdef HAVE_OPENCL
-dt_color_picker_cl_global_t *dt_color_picker_init_cl_global(void)
-{
-  dt_color_picker_cl_global_t *g = malloc(sizeof(dt_color_picker_cl_global_t));
-  if(!g) return NULL;
-  const int program = 2; // basic.cl, from programs.conf
-  g->kernel_stats_4ch = dt_opencl_create_kernel(program, "color_picker_stats_4ch");
-  g->kernel_stats_mosaic = dt_opencl_create_kernel(program, "color_picker_stats_mosaic");
-  return g;
-}
-
-void dt_color_picker_free_cl_global(dt_color_picker_cl_global_t *g)
-{
-  if(!g) return;
-  dt_opencl_free_kernel(g->kernel_stats_4ch);
-  dt_opencl_free_kernel(g->kernel_stats_mosaic);
-  free(g);
-}
-
-gboolean dt_color_picker_helper_cl(const int devid,
-                                   const dt_iop_buffer_dsc_t *dsc,
-                                   cl_mem img,
-                                   const dt_iop_roi_t *roi,
-                                   const int *const box,
-                                   const gboolean denoise,
-                                   lib_colorpicker_stats pick,
-                                   const dt_iop_colorspace_type_t image_cst,
-                                   const dt_iop_colorspace_type_t picker_cst,
-                                   const dt_iop_order_iccprofile_info_t *const profile)
-{
-  const dt_color_picker_cl_global_t *gd = darktable.opencl->color_picker;
-  if(!gd) return FALSE;
-
-  const gboolean mosaic = dsc->channels == 1u && dsc->filters != 0u;
-  int mode = 0;
-  if(dsc->channels == 4u)
-  {
-    const dt_iop_colorspace_type_t effective_cst =
-      image_cst == IOP_CS_RAW ? IOP_CS_RGB : image_cst;
-    if(effective_cst == IOP_CS_LAB && picker_cst == IOP_CS_LCH)
-      mode = 1;
-    else if(effective_cst == IOP_CS_RGB && picker_cst == IOP_CS_HSL)
-      mode = 2;
-    else if(effective_cst == IOP_CS_RGB && picker_cst == IOP_CS_JZCZHZ)
-    {
-      // a profile without a matrix needs LittleCMS
-      if(profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0])) return FALSE;
-      mode = 3;
-    }
-    // the CPU code reports any other conversion
-    else if(effective_cst != picker_cst && picker_cst != IOP_CS_NONE)
-      return FALSE;
-  }
-  else if(!mosaic)
-    return FALSE;
-
-  dt_times_t start_time = { 0 };
-  dt_get_perf_times(&start_time);
-
-  // about 4096 tiles, so that the device has enough work items and the
-  // statistics read back stay small
-  const int bw = box[2] - box[0];
-  const int bh = box[3] - box[1];
-  const int side = MAX(1, (int)ceil(sqrt((double)bw * bh / 4096.0)));
-  const int tile_w = MIN(side, bw);
-  const int tile_h = MIN(side, bh);
-  const int tiles_x = (bw + tile_w - 1) / tile_w;
-  const int tiles_y = (bh + tile_h - 1) / tile_h;
-  const size_t n = (size_t)tiles_x * tiles_y;
-
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
-  cl_float *profile_lut_cl = NULL;
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  cl_mem dev_xtrans = NULL;
-  cl_mem dev_stats = dt_opencl_alloc_device_buffer(devid, n * 16 * sizeof(float));
-  float *stats = dt_alloc_align_float(n * 16);
-  cl_int err = dev_stats && stats ? CL_SUCCESS : CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  if(err == CL_SUCCESS && mosaic)
-  {
-    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(dsc->xtrans), (void *)dsc->xtrans);
-    const unsigned int filters = dsc->filters;
-    err = dev_xtrans == NULL
-      ? CL_MEM_OBJECT_ALLOCATION_FAILURE
-      : dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_stats_mosaic, tiles_x, tiles_y,
-          CLARG(img), CLARG(dev_stats), CLARG(box[0]), CLARG(box[1]), CLARG(box[2]), CLARG(box[3]),
-          CLARG(tile_w), CLARG(tile_h), CLARG(tiles_x), CLARG(tiles_y), CLARG(roi->x), CLARG(roi->y),
-          CLARG(filters), CLARG(dev_xtrans));
-  }
-  else if(err == CL_SUCCESS)
-  {
-    // without a profile the pixels are taken as XYZ D50, as in rgb_to_JzCzhz()
-    dt_iop_order_iccprofile_info_t xyz_profile;
-    const dt_iop_order_iccprofile_info_t *p = profile;
-    if(mode == 3 && !profile)
-    {
-      memset(&xyz_profile, 0, sizeof(xyz_profile));
-      for(int k = 0; k < 3; k++) xyz_profile.matrix_in[k][k] = 1.0f;
-      p = &xyz_profile;
-    }
-    err = dt_ioppr_build_iccprofile_params_cl(mode == 3 ? p : NULL, devid,
-                                              &profile_info_cl, &profile_lut_cl,
-                                              &dev_profile_info, &dev_profile_lut);
-    const int dn = denoise ? 1 : 0;
-    if(err == CL_SUCCESS)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_stats_4ch, tiles_x, tiles_y,
-              CLARG(img), CLARG(dev_stats), CLARG(roi->width), CLARG(roi->height),
-              CLARG(box[0]), CLARG(box[1]), CLARG(box[2]), CLARG(box[3]),
-              CLARG(tile_w), CLARG(tile_h), CLARG(tiles_x), CLARG(tiles_y), CLARG(mode), CLARG(dn),
-              CLARG(dev_profile_info), CLARG(dev_profile_lut));
-  }
-  if(err == CL_SUCCESS)
-    err = dt_opencl_read_buffer_from_device(devid, stats, dev_stats, 0, n * 16 * sizeof(float), TRUE);
-
-  dt_opencl_release_mem_object(dev_stats);
-  dt_opencl_release_mem_object(dev_xtrans);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl, &dev_profile_info, &dev_profile_lut);
-
-  if(err == CL_SUCCESS)
-  {
-    double sum[4] = { 0.0 };
-    double count[4] = { 0.0 };
-    for_four_channels(c)
-    {
-      pick[DT_PICK_MIN][c] = FLT_MAX;
-      pick[DT_PICK_MAX][c] = -FLT_MAX;
-    }
-    for(size_t i = 0; i < n; i++)
-    {
-      const float *const s = stats + 16 * i;
-      for_four_channels(c)
-      {
-        sum[c] += s[c];
-        pick[DT_PICK_MIN][c] = MIN(pick[DT_PICK_MIN][c], s[4 + c]);
-        pick[DT_PICK_MAX][c] = MAX(pick[DT_PICK_MAX][c], s[8 + c]);
-        count[c] += s[12 + c];
-      }
-    }
-    // a mosaic averages each color over its own pixels
-    for_four_channels(c)
-      pick[DT_PICK_MEAN][c] = mosaic ? (count[c] > 0.0 ? sum[c] / count[c] : 0.0f)
-                                     : sum[c] / ((double)bw * bh);
-
-    dt_print(DT_DEBUG_PERF,
-             "dt_color_picker_helper_cl stats reading %u channels (filters %u) cst %d -> %d "
-             "size %d denoised %d took %.3f secs",
-             dsc->channels, dsc->filters, image_cst, picker_cst, bw * bh, denoise,
-             dt_get_lap_time(&start_time.clock));
-  }
-  else
-    dt_print(DT_DEBUG_OPENCL, "[dt_color_picker_helper_cl] couldn't reduce on the device: %s",
-             cl_errstr(err));
-
-  dt_free_align(stats);
-  return err == CL_SUCCESS;
-}
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

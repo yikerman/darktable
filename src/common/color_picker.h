@@ -45,16 +45,14 @@ gboolean dt_color_picker_box(const dt_dev_pixelpipe_iop_t *piece,
                              const dt_picker_selection_t *const sample,
                              dt_pixelpipe_picker_source_t picker_source,
                              int *box);
-void dt_color_picker_helper(const struct dt_iop_buffer_dsc_t *dsc,
-                            const float *const pixel,
-                            const struct dt_iop_roi_t *roi,
-                            const int *const box,
-                            const gboolean denoise,
-                            lib_colorpicker_stats pick,
-                            const enum dt_iop_colorspace_type_t image_cst,
-                            const enum dt_iop_colorspace_type_t picker_cst,
-                            const dt_iop_order_iccprofile_info_t *const profile);
-
+struct halide_buffer_t;
+int dt_color_picker_collect(const dt_halide_backend_t *backend, struct halide_buffer_t *input,
+                            const struct dt_iop_buffer_dsc_t *dsc, const int *box, const gboolean denoise,
+                            lib_colorpicker_stats pick, const enum dt_iop_colorspace_type_t cst,
+                            const dt_iop_order_iccprofile_info_t *profile);
+gboolean dt_color_picker_values(const struct dt_iop_buffer_dsc_t *dsc, const float *pixels,
+                                const dt_iop_roi_t *roi, const int *box, const gboolean denoise,
+                                lib_colorpicker_stats pick);
 gboolean dt_color_picker_rgb_stats(const struct dt_iop_buffer_dsc_t *dsc,
                                    const float *const input,
                                    const dt_iop_roi_t *roi_in,
@@ -63,31 +61,6 @@ gboolean dt_color_picker_rgb_stats(const struct dt_iop_buffer_dsc_t *dsc,
                                    dt_picker_result_t *sample,
                                    const dt_iop_order_iccprofile_info_t *const display_profile,
                                    const dt_iop_order_iccprofile_info_t *const scope_profile);
-
-#ifdef HAVE_OPENCL
-typedef struct dt_color_picker_cl_global_t
-{
-  int kernel_stats_4ch;
-  int kernel_stats_mosaic;
-} dt_color_picker_cl_global_t;
-
-dt_color_picker_cl_global_t *dt_color_picker_init_cl_global(void);
-void dt_color_picker_free_cl_global(dt_color_picker_cl_global_t *g);
-
-// dt_color_picker_helper() for an image on the OpenCL device: the statistics
-// are reduced there, and only they are read back. Returns FALSE, having set
-// nothing, where it has no kernel for the conversion or the device fails.
-gboolean dt_color_picker_helper_cl(const int devid,
-                                   const struct dt_iop_buffer_dsc_t *dsc,
-                                   cl_mem img,
-                                   const struct dt_iop_roi_t *roi,
-                                   const int *const box,
-                                   const gboolean denoise,
-                                   lib_colorpicker_stats pick,
-                                   const enum dt_iop_colorspace_type_t image_cst,
-                                   const enum dt_iop_colorspace_type_t picker_cst,
-                                   const dt_iop_order_iccprofile_info_t *const profile);
-#endif
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

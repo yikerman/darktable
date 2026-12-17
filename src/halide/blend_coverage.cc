@@ -108,13 +108,6 @@ struct LabDisplay : Lab
   }
 };
 
-RGB _jzczhz(const RGB &xyz)
-{
-  const RGB jab = dt::xyz_to_jzazbz(xyz);
-  const Expr a = jab[1], b = jab[2], h = atan2(b, a) / 6.283185307179586f;
-  return { jab[0], sqrt(a * a + b * b), select(a == 0.f && b == 0.f, 0.f, h < 0.f, 1.f + h, h) };
-}
-
 Channels _rgb(const RGB &rgb, Expr gray, const RGB &polar)
 {
   Channels result;
@@ -137,7 +130,7 @@ struct RGBChannels
   Channels operator()(const RGB &rgb, Var, Var, int) const
   {
     const RGB linear = decode(rgb);
-    const RGB jch = _jzczhz(dt::transform(matrix, linear));
+    const RGB jch = dt::xyz_to_jzczhz(dt::transform(matrix, linear));
     RGB polar = dt::blend_hsl(rgb);
     for(int i = 0; i < 3; i++) polar[i] = select(scene != 0, jch[i], polar[i]);
     return _rgb(rgb, dt::luminance(linear, weights), polar);
@@ -153,13 +146,9 @@ struct ICCChannels
 
   Channels operator()(const RGB &rgb, Var x, Var y, int side) const
   {
-    // Bradford adaptation from dt_XYZ_D50_2_XYZ_D65
-    constexpr float to_d65[] = { .9555766f, -.0282895f, .0122982f,
-                                 -.0230393f, 1.0099416f, -.0204830f,
-                                  .0631636f, .0210077f, 1.3299098f };
     const RGB lab = _pixel(side ? lab_out : lab_in, x, y);
-    const RGB xyz = dt::transform(to_d65, dt::lab_to_xyz(lab));
-    return _rgb(rgb, dt::luminance(rgb, weights), _jzczhz(xyz));
+    const RGB xyz = dt::xyz_d50_to_d65(dt::lab_to_xyz(lab));
+    return _rgb(rgb, dt::luminance(rgb, weights), dt::xyz_to_jzczhz(xyz));
   }
 };
 

@@ -19,6 +19,8 @@ dt_halide_kernels(lowlight.cc lowlight)
 dt_halide_kernels(levels.cc levels)
 dt_halide_kernels(histogram.cc histogram_raw histogram_rgb histogram_lab histogram_lch
                   histogram_grey histogram_grey_trc histogram_grey_hdr)
+dt_halide_kernels(picker.cc picker_blur picker_values picker_hsl picker_lch picker_mosaic
+                  picker_jz picker_jz_trc picker_jz_lab)
 dt_halide_kernels(colisa.cc colisa)
 dt_halide_kernels(profile_gamma.cc profile_gamma profile_log)
 dt_halide_kernels(agx.cc agx)

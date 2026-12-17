@@ -20,7 +20,6 @@
 
 #include "common/opencl.h"
 #include "common/bilateralcl.h"
-#include "common/color_picker.h"
 #include "common/darktable.h"
 #include "common/dlopencl.h"
 #include "common/file_location.h"
@@ -1660,7 +1659,6 @@ finally:
     cl->blendop = dt_develop_blend_init_cl_global();
     cl->bilateral = dt_bilateral_init_cl_global();
     cl->gaussian = dt_gaussian_init_cl_global();
-    cl->color_picker = dt_color_picker_init_cl_global();
     cl->colorspaces = dt_colorspaces_init_cl_global();
     cl->guided_filter = dt_guided_filter_init_cl_global();
 
@@ -1710,7 +1708,6 @@ void dt_opencl_cleanup(dt_opencl_t *cl)
     dt_develop_blend_free_cl_global(cl->blendop);
     dt_bilateral_free_cl_global(cl->bilateral);
     dt_gaussian_free_cl_global(cl->gaussian);
-    dt_color_picker_free_cl_global(cl->color_picker);
     dt_colorspaces_free_cl_global(cl->colorspaces);
     dt_guided_filter_free_cl_global(cl->guided_filter);
     for(int i = 0; i < cl->num_devs; i++)

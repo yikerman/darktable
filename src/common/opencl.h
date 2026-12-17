@@ -266,9 +266,6 @@ typedef struct dt_opencl_t
   // global kernels for gaussian filtering, to be reused by a few plugins.
   struct dt_gaussian_cl_global_t *gaussian;
 
-  // global kernels for the color picker statistics.
-  struct dt_color_picker_cl_global_t *color_picker;
-
   // global kernels for colorspaces filter.
   struct dt_colorspaces_cl_global_t *colorspaces;
 

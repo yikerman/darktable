@@ -41,6 +41,23 @@ inline RGB xyz_to_jzazbz(const RGB &xyz)
            .199076f * (lms[0] - lms[2]) + 1.096799f * (lms[1] - lms[2]) };
 }
 
+inline RGB xyz_to_jzczhz(const RGB &xyz)
+{
+  using namespace Halide;
+  const RGB jab = xyz_to_jzazbz(xyz);
+  const Expr a = jab[1], b = jab[2], h = atan2(b, a) / 6.283185307179586f;
+  return { jab[0], sqrt(a * a + b * b), select(a == 0.f && b == 0.f, 0.f, h < 0.f, 1.f + h, h) };
+}
+
+inline RGB xyz_d50_to_d65(const RGB &xyz)
+{
+  // Bradford adaptation from dt_XYZ_D50_2_XYZ_D65
+  constexpr float to_d65[] = { .9555766f, -.0282895f, .0122982f,
+                               -.0230393f, 1.0099416f, -.0204830f,
+                                .0631636f, .0210077f, 1.3299098f };
+  return transform(to_d65, xyz);
+}
+
 inline Halide::Expr jz_to_iz(Halide::Expr jz)
 {
   const Halide::Expr j = jz + jz_d0;

@@ -22,6 +22,7 @@
 #include <cmocka.h>
 
 #include "catalog_fixture.h"
+#include "common/color_picker.h"
 #include "common/histogram.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
@@ -365,6 +366,45 @@ static void _raw_sites(void **state)
   halide_device_free(NULL, &result.buffer);
   dt_halide_free(normalized);
   dt_halide_free(src);
+}
+
+static void _picker(void **state)
+{
+  const dt_iop_roi_t roi = { 7, 11, 3, 2, 1.f };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  dt_aligned_pixel_t pixels[6] = { { 0.f, -1.f, 0.f }, { 1.f, 0.f, 0.f }, { 0.f, 0.f, 1.f } };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels, &rgba);
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  assert_non_null(image);
+  assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
+  lib_colorpicker_stats pick;
+  const int corner[] = { 0, 0, 1, 1 };
+  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, corner, TRUE,
+                                           pick, IOP_CS_LAB, NULL), 0);
+  // the repeated corner contributes 11/16 in each pass, its right neighbor 4/16 in x
+  assert_float_equal(pick[DT_PICK_MEAN][1], -121.f / 256.f, 1e-6f);
+  assert_float_equal(pick[DT_PICK_MEAN][0], 44.f / 256.f, 1e-6f);
+  const int colors[] = { 1, 0, 3, 1 };
+  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, colors, FALSE,
+                                           pick, IOP_CS_HSL, NULL), 0);
+  assert_float_equal(pick[DT_PICK_MEAN][0], 1.f / 3.f, 1e-6f);
+  assert_float_equal(pick[DT_PICK_MIN][1], 1.f, 1e-6f);
+  assert_float_equal(pick[DT_PICK_MAX][2], .5f, 1e-6f);
+  if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  dt_halide_free(image);
+  dt_halide_free(src);
+
+  // RGGB at an odd origin starts with a blue pixel
+  const dt_iop_buffer_dsc_t mosaic = { .channels = 1, .datatype = TYPE_FLOAT, .filters = 0x94949494 };
+  float raw[] = { 1.f, 2.f, 3.f, 4.f, 5.f, 6.f };
+  dt_halide_buffer_t *const plane = dt_halide_wrap(&roi, raw, &mosaic);
+  const int whole[] = { 0, 0, 3, 2 };
+  assert_int_equal(dt_color_picker_collect(backend, &plane->buffer, &mosaic, whole, FALSE,
+                                           pick, IOP_CS_RAW, NULL), 0);
+  assert_float_equal(pick[DT_PICK_MEAN][0], 5.f, 1e-6f);
+  assert_float_equal(pick[DT_PICK_MEAN][1], 4.f, 1e-6f);
+  assert_float_equal(pick[DT_PICK_MEAN][2], 2.f, 1e-6f);
+  dt_halide_free(plane);
 }
 
 static void _histogram(void **state)
@@ -870,6 +910,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_sites),
     cmocka_unit_test(_raw_markers),
+    cmocka_unit_test(_picker),
     cmocka_unit_test(_histogram),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),

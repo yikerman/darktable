@@ -804,8 +804,6 @@ static gboolean _download(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *imag
   return FALSE;
 }
 
-// a denoised sample can depend on pixels outside the selection. Host
-// observers see the same image whether it came from a kernel or a slot
 static void *_host_pixels(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *image,
                           const dt_iop_roi_t *roi, const gboolean owned)
 {
@@ -1240,17 +1238,22 @@ static gboolean _pick(const dt_dev_observations_t *obs, const dt_dev_pixelpipe_i
                 dt_iop_colorspace_to_name(obs->request->cst), sample->denoise ? "denoised " : "",
                 box[0], box[1], box[2], box[3]);
 
-#ifdef HAVE_OPENCL
-  if(image->device && dt_color_picker_helper_cl(devid, &image->format, image->device, roi, box,
-       sample->denoise, result, cst, obs->request->cst, profile))
-    return TRUE;
-#endif
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if(image->halide)
+  {
+    const int err = dt_color_picker_collect(pipe->halide, &image->halide->buffer, &image->format,
+                                            box, sample->denoise, result, obs->request->cst, profile);
+    if(err) pipe->device_error = TRUE;
+    return !err;
+  }
   float *const pixels = _host_pixels(piece, image, roi, FALSE);
   if(!pixels) return FALSE;
-  dt_color_picker_helper(&image->format, pixels, roi, box, sample->denoise, result, cst,
-                         obs->request->cst, profile);
+  dt_halide_buffer_t host;
+  dt_halide_bind_image(&host, roi, pixels, &image->format);
+  const int err = dt_color_picker_collect(dt_halide_backend(NULL), &host.buffer, &image->format,
+                                          box, sample->denoise, result, obs->request->cst, profile);
   if(pixels != image->host) dt_free_align(pixels);
-  return TRUE;
+  return !err;
 }
 
 static gboolean _pick_module(dt_dev_observations_t *obs, const dt_dev_pixelpipe_iop_t *piece,
@@ -1309,10 +1312,8 @@ static void _measure_preview(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
     dt_picker_result_t *const result = &obs->colors[i];
     if(!dt_color_picker_rgb_stats(dsc, readout->pixels, roi, box, sample->denoise, result,
                                   profile, scope)) continue;
-    result->has_ink = readout->inks != NULL;
-    if(readout->inks)
-      dt_color_picker_helper(dsc, readout->inks, roi, box, sample->denoise, result->ink,
-                             IOP_CS_RGB, IOP_CS_RGB, NULL);
+    result->has_ink = readout->inks && dt_color_picker_values(dsc, readout->inks, roi, box,
+                                                               sample->denoise, result->ink);
     if(profile && gtk_profile && gtk_profile != profile)
       dt_ioppr_transform_image_colorspace_rgb(result->display[0], result->display[0], DT_PICK_N, 1,
                                               profile, gtk_profile, "picker swatch");
