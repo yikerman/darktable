@@ -222,17 +222,6 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_vng_lin_interpolate;
   int kernel_zoom_third_size;
   int kernel_vng_interpolate;
-  int kernel_markesteijn_initial_copy;
-  int kernel_markesteijn_green_minmax;
-  int kernel_markesteijn_interpolate_green;
-  int kernel_markesteijn_solitary_green;
-  int kernel_markesteijn_recalculate_green;
-  int kernel_markesteijn_red_and_blue;
-  int kernel_markesteijn_interpolate_twoxtwo;
-  int kernel_markesteijn_differentiate;
-  int kernel_markesteijn_homo_threshold;
-  int kernel_markesteijn_homo_sum;
-  int kernel_markesteijn_accu;
   int kernel_amaze_init;
   int kernel_amaze_grad;
   int kernel_amaze_cd;
@@ -295,6 +284,8 @@ typedef struct dt_iop_demosaic_data_t
   {
     gboolean fullscale;
     int origin_x;
+    uint32_t xtrans[3];
+    int sgx, sgy;
     gboolean sharpen;
     gboolean automatic;
     dt_capture_settings_t capture;
@@ -615,12 +606,24 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->y = 0;
 }
 
-static gboolean _rcd_ready(const dt_dev_pixelpipe_iop_t *piece)
+static int _reconstruction_radius(const int method)
+{
+  switch(method & ~DT_DEMOSAIC_DUAL)
+  {
+    // RCD reaches three pixels beyond its seven-pixel diagonal estimate
+    case DT_IOP_DEMOSAIC_RCD: return 10;
+    // Markesteijn uses VNG linear interpolation inside these margins
+    case DT_IOP_DEMOSAIC_MARKESTEIJN: return 12;
+    case DT_IOP_DEMOSAIC_MARKESTEIJN_3: return 17;
+    default: return 0;
+  }
+}
+
+static gboolean _reconstruction_ready(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
-  if((d->demosaicing_method & ~DT_DEMOSAIC_DUAL) != DT_IOP_DEMOSAIC_RCD
-     || pipe->view.operation_display)
+  if(!_reconstruction_radius(d->demosaicing_method) || pipe->view.operation_display)
     return FALSE;
 
   // preview skips the optional passes, including the second demosaicer
@@ -630,10 +633,10 @@ static gboolean _rcd_ready(const dt_dev_pixelpipe_iop_t *piece)
         && (!(d->demosaicing_method & DT_DEMOSAIC_DUAL) || d->dual_thrs <= 0.f));
 }
 
-static gboolean _rcd_window(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
+static gboolean _reconstruction_window(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out)
 {
   return out->scale == 1.f && !dt_pipe_is_thumb(piece->pipe)
-      && piece->plan.domain.width >= 16 && piece->plan.domain.height >= 16 && _rcd_ready(piece);
+      && piece->plan.domain.width >= 16 && piece->plan.domain.height >= 16 && _reconstruction_ready(piece);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -641,11 +644,11 @@ void modify_roi_in(dt_iop_module_t *self,
                    const dt_iop_roi_t *roi_out,
                    dt_iop_roi_t *roi_in)
 {
-  if(_rcd_window(piece, roi_out))
+  if(_reconstruction_window(piece, roi_out))
   {
-    // the last color interpolation reaches three pixels beyond the diagonal
-    // estimate (seven pixels of support). Scharr adds one more sample
-    *roi_in = dt_iop_window_input(piece, roi_out, 10 + (piece == piece->pipe->detail_source));
+    const dt_iop_demosaic_data_t *const d = piece->data;
+    const int radius = _reconstruction_radius(d->demosaicing_method);
+    *roi_in = dt_iop_window_input(piece, roi_out, radius + (piece == piece->pipe->detail_source));
     return;
   }
   *roi_in = *roi_out;
@@ -687,10 +690,6 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   // green equilibration
   if(greens) avail -= psize;
 
-  // the OpenCL Markesteijn code works in internal bands using about this much for its buffers
-  if(gpu && (method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3))
-    avail -= (int64_t)256 * DT_MEGA;
-
   int64_t untiled_avail = avail;
   if(dual) untiled_avail -= psize * 5;
 
@@ -699,12 +698,11 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   switch(method)
   {
     case DT_IOP_DEMOSAIC_MARKESTEIJN_3:
-      // the OpenCL code bands internally, see process_markesteijn_cl()
-      perpix = gpu ? 4 : 48;
+      perpix = 48;
       border = 18;
       break;
     case DT_IOP_DEMOSAIC_MARKESTEIJN:
-      perpix = gpu ? 4 : 25;
+      perpix = 25;
       border = 12;
       break;
     case DT_IOP_DEMOSAIC_FDC:
@@ -846,6 +844,21 @@ static int _apply_gain_map_cl(dt_iop_module_t *self,
 }
 #endif
 
+static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const int method = d->demosaicing_method & ~DT_DEMOSAIC_DUAL;
+  const uint32_t filters = piece->dsc_in.filters;
+  if(method == DT_IOP_DEMOSAIC_RCD)
+    return call->backend->demosaic_rcd(call->input, filters, dt_iop_get_processed_maximum(piece),
+                                      d->run.origin_x, call->output);
+
+  const uint32_t *const xt = d->run.xtrans;
+  return (method == DT_IOP_DEMOSAIC_MARKESTEIJN_3
+            ? call->backend->demosaic_markesteijn3 : call->backend->demosaic_markesteijn)
+    (call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy, call->output);
+}
+
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
@@ -867,8 +880,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return halide_error_code_out_of_memory;
   }
 
-  int err = backend->demosaic_rcd(call->input, piece->dsc_in.filters, dt_iop_get_processed_maximum(piece),
-                                  d->run.origin_x, uncorrected ? &uncorrected->buffer : rgb);
+  const dt_halide_call_t reconstruct = { backend, call->input, uncorrected ? &uncorrected->buffer : rgb };
+  int err = _reconstruct(piece, &reconstruct);
   if(!err && uncorrected)
   {
     const dt_halide_call_t gain = { backend, &uncorrected->buffer, rgb };
@@ -900,9 +913,22 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   d->gain_map = d->dng_gainmap && input->filters ? dt_dng_gain_map_opcode3(&pipe->image) : NULL;
   const dt_iop_roi_t *const in = &piece->processed_roi_in;
   const gboolean large_enough = in->width >= 16 && in->height >= 16;
-  d->run.origin_x = _rcd_window(piece, &piece->processed_roi_out) ? piece->plan.domain.x : in->x;
-  piece->process_halide = d->run.fullscale && _rcd_ready(piece)
-    && (large_enough || _rcd_window(piece, &piece->processed_roi_out)) ? process_halide : NULL;
+  d->run.origin_x = _reconstruction_window(piece, &piece->processed_roi_out) ? piece->plan.domain.x : in->x;
+  if(input->filters == 9)
+  {
+    const uint8_t (*const xt)[6] = input->xtrans;
+    dt_halide_pack_xtrans(d->run.xtrans, xt);
+    // the solitary green is the only green in its three-pixel row
+    for(int y = 0; y < 3; y++)
+      for(int x = 0; x < 3; x++)
+        if(xt[y][x] == 1 && xt[y][x+1] != 1 && xt[y][x+2] != 1)
+        {
+          d->run.sgx = x;
+          d->run.sgy = y;
+        }
+  }
+  piece->process_halide = d->run.fullscale && _reconstruction_ready(piece)
+    && (large_enough || _reconstruction_window(piece, &piece->processed_roi_out)) ? process_halide : NULL;
   piece->readout_source = d->run.sharpen && d->run.automatic ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
 }
 
@@ -1080,7 +1106,7 @@ void process(dt_iop_module_t *self,
   }
 
   const int ch = true_monochrome ? 4 : 1;
-  const dt_halide_backend_t *const cpu = method == DT_IOP_DEMOSAIC_RCD ? dt_halide_backend("cpu") : NULL;
+  const dt_halide_backend_t *const cpu = _reconstruction_radius(method) ? dt_halide_backend("cpu") : NULL;
 
   for(int tile_nr = 0; tile_nr < num_tiles; tile_nr++)
   {
@@ -1110,13 +1136,24 @@ void process(dt_iop_module_t *self,
         passthrough_monochrome(t_out, t_in, width, t_rows);
       else if(method == DT_IOP_DEMOSAIC_PASSTHROUGH_COLOR)
         passthrough_color(t_out, t_in, width, t_rows, filters, xtrans);
+      else if(cpu)
+      {
+        // optional host passes consume the same reconstruction on their own bands
+        const dt_iop_roi_t band = { roi_in->x, roi_in->y + first_in, width, t_rows, 1.f };
+        dt_halide_buffer_t src, dst;
+        dt_halide_bind_channels(&src, &band, t_in, 1);
+        dt_halide_bind(&dst, &band, t_out);
+        const dt_halide_call_t call = { cpu, &src.buffer, &dst.buffer };
+        if(_reconstruct(piece, &call))
+        {
+          piece->process_failed = TRUE;
+          break;
+        }
+      }
       else if(is_xtrans)
       {
-        const int passes = method == DT_IOP_DEMOSAIC_MARKESTEIJN_3 ? 3 : 1;
         if(method == DT_IOP_DEMOSAIC_FDC)
           xtrans_fdc_interpolate(t_out, t_in, width, t_rows, xtrans, exif_iso);
-        else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
-          xtrans_markesteijn_interpolate(t_out, t_in, width, t_rows, xtrans, passes, filters);
         else
           vng_interpolate(t_out, t_in, width, t_rows, filters, xtrans, FALSE);
       }
@@ -1127,19 +1164,6 @@ void process(dt_iop_module_t *self,
           vng_interpolate(t_out, t_in, width, t_rows, filters, xtrans, FALSE);
           if(is_4bayer)
             dt_colorspaces_cygm_to_rgb(t_out, width * t_rows, d->CAM_to_RGB);
-        }
-        else if(method == DT_IOP_DEMOSAIC_RCD)
-        {
-          // optional host passes consume the same reconstruction on their own bands
-          const dt_iop_roi_t band = { roi_in->x, roi_in->y + first_in, width, t_rows, 1.f };
-          dt_halide_buffer_t src, dst;
-          dt_halide_bind_channels(&src, &band, t_in, 1);
-          dt_halide_bind(&dst, &band, t_out);
-          if(cpu->demosaic_rcd(&src.buffer, piece->dsc_in.filters, procmax, d->run.origin_x, &dst.buffer))
-          {
-            piece->process_failed = TRUE;
-            break;
-          }
         }
         else if(method == DT_IOP_DEMOSAIC_LMMSE)
           lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
@@ -1433,8 +1457,6 @@ int process_cl(dt_iop_module_t *self,
         err = process_lmmse_cl(self, piece, t_in, t_high, iwidth, t_rows, filters, d->lmmse_refine);
       else if(method == DT_IOP_DEMOSAIC_VNG4 || method == DT_IOP_DEMOSAIC_VNG)
         err = process_vng_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows, filters, 0, FALSE);
-      else if(method == DT_IOP_DEMOSAIC_MARKESTEIJN || method == DT_IOP_DEMOSAIC_MARKESTEIJN_3)
-        err = process_markesteijn_cl(self, piece, t_in, t_high, dev_xtrans, xtrans, iwidth, t_rows);
 
       if(err != CL_SUCCESS) goto finish;
 
@@ -1578,19 +1600,6 @@ void init_global(dt_iop_module_so_t *self)
   gd->kernel_zoom_third_size = dt_opencl_create_kernel(vng, "clip_and_zoom_demosaic_third_size_xtrans");
   gd->kernel_vng_interpolate = dt_opencl_create_kernel(vng, "vng_interpolate");
 
-  const int markesteijn = 16; // from programs.conf
-  gd->kernel_markesteijn_initial_copy = dt_opencl_create_kernel(markesteijn, "markesteijn_initial_copy");
-  gd->kernel_markesteijn_green_minmax = dt_opencl_create_kernel(markesteijn, "markesteijn_green_minmax");
-  gd->kernel_markesteijn_interpolate_green = dt_opencl_create_kernel(markesteijn, "markesteijn_interpolate_green");
-  gd->kernel_markesteijn_solitary_green = dt_opencl_create_kernel(markesteijn, "markesteijn_solitary_green");
-  gd->kernel_markesteijn_recalculate_green = dt_opencl_create_kernel(markesteijn, "markesteijn_recalculate_green");
-  gd->kernel_markesteijn_red_and_blue = dt_opencl_create_kernel(markesteijn, "markesteijn_red_and_blue");
-  gd->kernel_markesteijn_interpolate_twoxtwo = dt_opencl_create_kernel(markesteijn, "markesteijn_interpolate_twoxtwo");
-  gd->kernel_markesteijn_differentiate = dt_opencl_create_kernel(markesteijn, "markesteijn_differentiate");
-  gd->kernel_markesteijn_homo_threshold = dt_opencl_create_kernel(markesteijn, "markesteijn_homo_threshold");
-  gd->kernel_markesteijn_homo_sum = dt_opencl_create_kernel(markesteijn, "markesteijn_homo_sum");
-  gd->kernel_markesteijn_accu = dt_opencl_create_kernel(markesteijn, "markesteijn_accu");
-
   const int rcd = 31; // from programs.conf
 
   const int amaze = 51; // from programs.conf
@@ -1663,17 +1672,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_vng_lin_interpolate);
   dt_opencl_free_kernel(gd->kernel_zoom_third_size);
   dt_opencl_free_kernel(gd->kernel_vng_interpolate);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_initial_copy);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_green_minmax);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_interpolate_green);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_solitary_green);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_recalculate_green);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_red_and_blue);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_interpolate_twoxtwo);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_differentiate);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_homo_threshold);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_homo_sum);
-  dt_opencl_free_kernel(gd->kernel_markesteijn_accu);
   dt_opencl_free_kernel(gd->kernel_amaze_init);
   dt_opencl_free_kernel(gd->kernel_amaze_grad);
   dt_opencl_free_kernel(gd->kernel_amaze_cd);
@@ -1795,20 +1793,9 @@ void commit_params(dt_iop_module_t *self,
     d->color_smoothing = DT_DEMOSAIC_SMOOTH_OFF;
 
   d->demosaicing_method = use_method;
-  piece->region = (use_method & ~DT_DEMOSAIC_DUAL) == DT_IOP_DEMOSAIC_RCD
-    ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
-
-  // as some demosaicers don't have OpenCL implementations
-  switch(d->demosaicing_method)
-  {
-    case DT_IOP_DEMOSAIC_RCD:
-    case DT_IOP_DEMOSAIC_RCD_DUAL:
-    case DT_IOP_DEMOSAIC_FDC:
-      piece->process_cl_ready = FALSE;
-      break;
-    default:
-      piece->process_cl_ready = TRUE;
-  }
+  const gboolean reconstructed = _reconstruction_radius(use_method) != 0;
+  piece->region = reconstructed ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
+  piece->process_cl_ready = !reconstructed && use_method != DT_IOP_DEMOSAIC_FDC;
 
   if(bayer4)
   {

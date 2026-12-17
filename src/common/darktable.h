@@ -305,10 +305,6 @@ char *dt_version_major_minor();
 #define AMAZETS 160
 #endif
 
-#ifndef DT_MARKESTEIJN_TS
-#define DT_MARKESTEIJN_TS 122
-#endif
-
 #ifndef DT_FDC_TS
 #define DT_FDC_TS 122
 #endif
