@@ -20,11 +20,8 @@
 #include "common/colorspaces_inline_conversions.h"
 #include "common/darktable.h"
 #include "common/math.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
-#include "develop/imageop_math.h"
-#include "develop/openmp_maths.h"
 #include "dtgtk/button.h"
 #include "dtgtk/drawingarea.h"
 #include "dtgtk/expander.h"
@@ -33,6 +30,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "gui/color_picker_proxy.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 
@@ -125,15 +123,12 @@ typedef struct dt_iop_filmic_data_t
 {
   float table[0x10000];      // precomputed look-up table
   float table_temp[0x10000]; // precomputed look-up for the optimized interpolation
-  float grad_2[0x10000];
-  float max_grad;
   float grey_source;
   float black_source;
   float dynamic_range;
   float saturation;
   float global_saturation;
   float output_power;
-  float contrast;
   int preserve_color;
   float latitude_min;
   float latitude_max;
@@ -145,13 +140,6 @@ typedef struct dt_iop_filmic_nodes_t
   float y[5];
   float x[5];
 } dt_iop_filmic_nodes_t;
-
-typedef struct dt_iop_filmic_global_data_t
-{
-  int kernel_filmic;
-  int kernel_filmic_log;
-} dt_iop_filmic_global_data_t;
-
 
 const char *name()
 {
@@ -392,202 +380,19 @@ void init_presets(dt_iop_module_so_t *self)
                              self->version(), &p, sizeof(p), TRUE, DEVELOP_BLEND_CS_RGB_DISPLAY);
 }
 
-// we need to move the actual processing of each pixel into a separate
-// function to help the optimizer.  This will get inlined, but actually
-// having the code inside the loop costs us 30% extra time with GCC10.
-static void _process_pixel(const dt_aligned_pixel_t in,
-                           dt_aligned_pixel_t out,
-                           const float grey_source,
-                           const float black_source,
-                           const float inv_dynamic_range,
-                           const dt_aligned_pixel_t output_power,
-                           const float saturation,
-                           const float EPS,
-                           const int desaturate,
-                           const int preserve_color,
-                           const dt_iop_filmic_data_t *const data)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-    dt_aligned_pixel_t XYZ;
-    dt_Lab_to_XYZ(in, XYZ);
-
-    dt_aligned_pixel_t input_rgb;
-    dt_XYZ_to_prophotorgb(XYZ, input_rgb);
-
-    float concavity, luma;
-
-    // Global desaturation
-    if(desaturate)
-    {
-      luma = XYZ[1];
-
-      for_each_channel(c)
-      {
-        input_rgb[c] = luma + saturation * (input_rgb[c] - luma);
-      }
-    }
-
-    dt_aligned_pixel_t rgb;
-    if(preserve_color)
-    {
-      dt_aligned_pixel_t ratios;
-      float max = dt_vector_channel_max(input_rgb);
-
-      // Save the ratios
-      for_each_channel(c)
-        ratios[c] = input_rgb[c] / max;
-
-      // Log tone-mapping
-      max = max / grey_source;
-      max = (max > EPS) ? (fastlog2(max) - black_source) * inv_dynamic_range : EPS;
-      max = CLAMP(max, 0.0f, 1.0f);
-
-      // Filmic S curve on the max RGB
-      size_t index = CLAMP(max * 0x10000ul, 0, 0xffff);
-      max = data->table[index];
-      concavity = data->grad_2[index];
-
-      // Re-apply ratios
-      for_each_channel(c)
-        rgb[c] = ratios[c] * max;
-
-      luma = max;
-    }
-    else
-    {
-      size_t DT_ALIGNED_ARRAY index[4];
-
-      for_each_channel(c)
-        input_rgb[c] /= grey_source;
-      dt_aligned_pixel_t log_rgb;
-      dt_vector_log2(input_rgb, log_rgb);
-      for_each_channel(c)
-      {
-        // Log tone-mapping on RGB
-        rgb[c] = (input_rgb[c] > EPS) ? (log_rgb[c] - black_source) * inv_dynamic_range : EPS;
-      }
-      for_each_channel(c)
-      {
-        rgb[c] = CLAMP(rgb[c], 0.0f, 1.0f);
-        // Store the index of the LUT
-        index[c] = CLAMP(rgb[c] * 0x10000ul, 0, 0xffff);
-      }
-
-      // Concavity
-      const float XYZ_luma = dt_prophotorgb_to_XYZ_luma(rgb);
-      concavity = data->grad_2[(int)CLAMP(XYZ_luma * 0x10000ul, 0, 0xffff)];
-
-      // Filmic S curve
-      for_each_channel(c)
-        rgb[c] = data->table[index[c]];
-
-      luma = dt_prophotorgb_to_XYZ_luma(rgb);
-    }
-
-    // Desaturate on the non-linear parts of the curve
-    for_each_channel(c)
-    {
-      // Desaturate on the non-linear parts of the curve
-      rgb[c] = luma + concavity * (rgb[c] - luma);
-      rgb[c] = CLAMP(rgb[c], 0.0f, 1.0f);
-    }
-    dt_aligned_pixel_t output_rgb;
-    dt_vector_powf(rgb, output_power, output_rgb);
-    // transform the result back to Lab
-    // sRGB -> XYZ -> Lab
-    dt_aligned_pixel_t res;
-    dt_prophotorgb_to_Lab(output_rgb, res);
-    copy_pixel_nontemporal(out, res);
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return;
-
-  dt_iop_filmic_data_t *const data = piece->data;
-
-  /** The log2(x) -> -INF when x -> 0
-  * thus very low values (noise) will get even lower, resulting in noise negative amplification,
-  * which leads to pepper noise in shadows. To avoid that, we need to clip values that are noise for sure.
-  * Using 16 bits RAW data, the black value (known by rawspeed for every manufacturer) could be used as a threshold.
-  * However, at this point of the pixelpipe, the RAW levels have already been corrected and everything can happen with black levels
-  * in the exposure module. So we define the threshold as the first non-null 16 bit integer
-  */
-  const float EPS = powf(2.0f, -16);
-  const int preserve_color = data->preserve_color;
-
-  // If saturation == 100, we have a no-op. Disable the op then.
-  const int desaturate = (data->global_saturation == 100.0f) ? FALSE : TRUE;
-  const float saturation = data->global_saturation / 100.0f;
-
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict out = (float*)ovoid;
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-
-  const float grey_source = data->grey_source;
-  const float black_source = data->black_source;
-  const float inv_dynamic_range = 1.0f / data->dynamic_range;
-  const dt_aligned_pixel_t output_power = {
-    data->output_power, data->output_power,
-    data->output_power, data->output_power
-  };
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)4 * npixels; k += 4)
-  {
-    _process_pixel(in + k, out +k, grey_source, black_source, inv_dynamic_range, output_power,
-                   saturation, EPS, desaturate, preserve_color, data);
-  }
-  dt_omploop_sfence();
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_filmic_data_t *d = piece->data;
-  dt_iop_filmic_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-
-  cl_mem dev_table = NULL;
-  cl_mem diff_table = NULL;
-
-  dev_table = dt_opencl_copy_host_to_image(devid, d->table, 256, 256, sizeof(float));
-  if(dev_table == NULL) goto error;
-
-  diff_table = dt_opencl_copy_host_to_image(devid, d->grad_2, 256, 256, sizeof(float));
-  if(diff_table == NULL) goto error;
-
-  const float dynamic_range = d->dynamic_range;
-  const float shadows_range = d->black_source;
-  const float grey = d->grey_source;
-  const float contrast = d->contrast;
-  const float power = d->output_power;
-  const int preserve_color = d->preserve_color;
-  const float saturation = d->global_saturation / 100.0f;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_filmic, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dynamic_range), CLARG(shadows_range),
-    CLARG(grey), CLARG(dev_table), CLARG(diff_table), CLARG(contrast), CLARG(power), CLARG(preserve_color),
-    CLARG(saturation));
-
-error:
-  dt_opencl_release_mem_object(dev_table);
-  dt_opencl_release_mem_object(diff_table);
+  const dt_iop_filmic_data_t *const d = piece->data;
+  const float center = (d->latitude_max + d->latitude_min) * .5f;
+  const float width = d->saturation * (d->latitude_max - d->latitude_min);
+  dt_halide_buffer_t *const table = dt_halide_table(d->table, 65536);
+  const int err = (d->preserve_color ? call->backend->filmic_ratio : call->backend->filmic_channels)(
+    call->input, &table->buffer, DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
+    DT_HALIDE_MATRIX(prophotorgb_to_xyz_transpose), d->grey_source, d->black_source, d->dynamic_range,
+    d->global_saturation, d->output_power, center, width * width, call->output);
+  dt_halide_free(table);
   return err;
 }
-#endif
 
 static void sanitize_latitude(dt_iop_filmic_params_t *p, dt_iop_filmic_gui_data_t *g)
 {
@@ -965,7 +770,7 @@ static void preserve_color_callback(GtkWidget *widget, dt_iop_module_t *self)
   dt_dev_add_history_item(darktable.develop, self, TRUE);
 }
 
-void compute_curve_lut(dt_iop_filmic_params_t *p, float *table, float *table_temp, int res,
+void compute_curve_lut(const dt_iop_filmic_params_t *p, float *table, float *table_temp, int res,
   dt_iop_filmic_data_t *d, dt_iop_filmic_nodes_t *nodes_data)
 {
   dt_draw_curve_t *curve;
@@ -1179,68 +984,19 @@ void compute_curve_lut(dt_iop_filmic_params_t *p, float *table, float *table_tem
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_filmic_params_t *p = (dt_iop_filmic_params_t *)p1;
-  dt_iop_filmic_data_t *d = piece->data;
-
+  const dt_iop_filmic_params_t *const p = (const dt_iop_filmic_params_t *)p1;
+  dt_iop_filmic_data_t *const d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
   d->preserve_color = p->preserve_color;
-
-  // source luminance - Used only in the log encoding
-  const float white_source = p->white_point_source;
-  const float grey_source = p->grey_point_source / 100.0f; // in %
-  const float black_source = p->black_point_source;
-  const float dynamic_range = white_source - black_source;
-
-  // luminance after log encoding
-  const float grey_log = fabsf(p->black_point_source) / dynamic_range;
-
-  // target luminance desired after filmic curve
-  const float grey_display = powf(p->grey_point_target / 100.0f, 1.0f / (p->output_power));
-
-  float contrast = p->contrast;
-  if(contrast < grey_display / grey_log)
-  {
-    // We need grey_display - (contrast * grey_log) <= 0.0
-    contrast = 1.0001f * grey_display / grey_log;
-  }
-
-  // commitproducts with no low-pass filter, you will increase the contrast of nois
-  d->dynamic_range = dynamic_range;
-  d->black_source = black_source;
-  d->grey_source = grey_source;
+  d->dynamic_range = p->white_point_source - p->black_point_source;
+  d->black_source = p->black_point_source;
+  d->grey_source = p->grey_point_source / 100.f;
   d->output_power = p->output_power;
-  d->saturation = p->saturation;
-  d->global_saturation = p->global_saturation;
-  d->contrast = contrast;
+  d->saturation = p->saturation / 100.f;
+  d->global_saturation = p->global_saturation / 100.f;
 
-  // compute the curves and their LUT
-  dt_iop_filmic_nodes_t *nodes_data = malloc(sizeof(dt_iop_filmic_nodes_t));
-  compute_curve_lut(p, d->table, d->table_temp, 0x10000, d, nodes_data);
-  free(nodes_data);
-  nodes_data = NULL;
-
-  // Build a window function based on the log.
-  // This will be used to selectively desaturate the non-linear parts
-  // to avoid over-saturation in the toe and shoulder.
-
-  const float latitude = d->latitude_max - d->latitude_min;
-  const float center = (d->latitude_max + d->latitude_min)/2.0f;
-  const float saturation = d->saturation / 100.0f;
-  const float sigma = saturation * saturation * latitude * latitude;
-
-  DT_OMP_FOR()
-  for(int k = 0; k < 65536; k++)
-  {
-    const float x = ((float)k) / 65536.0f;
-    if(sigma != 0.0f)
-    {
-      d->grad_2[k] = expf(-0.5f * (center - x) * (center - x) / sigma);
-    }
-    else
-    {
-      d->grad_2[k] = 0.0f;
-    }
-  }
-
+  dt_iop_filmic_nodes_t nodes;
+  compute_curve_lut(p, d->table, d->table_temp, 0x10000, d, &nodes);
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
@@ -1311,23 +1067,6 @@ void init(dt_iop_module_t *self)
                                  .interpolator        = CUBIC_SPLINE, //interpolator
                                  .preserve_color      = 0, // run the saturated variant
                               };
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 22; // filmic.cl, from programs.conf
-  dt_iop_filmic_global_data_t *gd = malloc(sizeof(dt_iop_filmic_global_data_t));
-
-  self->data = gd;
-  gd->kernel_filmic = dt_opencl_create_kernel(program, "filmic");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_filmic_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_filmic);
-  free(self->data);
-  self->data = NULL;
 }
 
 void gui_reset(dt_iop_module_t *self)
