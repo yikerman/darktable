@@ -94,6 +94,7 @@ typedef struct dt_iop_rasterfile_data_t
 {
   dt_rasterfile_source_t source;
   dt_rasterfile_mask_t mask;
+  dt_halide_buffer_t *samples;
 } dt_iop_rasterfile_data_t;
 
 typedef struct dt_rasterfile_cache_t
@@ -599,14 +600,38 @@ static void _vectorize_button_clicked(GtkWidget *widget,
   }
 }
 
+static void _clear_samples(dt_iop_rasterfile_data_t *d)
+{
+  g_clear_pointer(&d->samples, dt_halide_free);
+  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+}
+
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_rasterfile_data_t *const d = piece->data;
+  dt_halide_release_device(d->samples);
+}
+
 static void _resolve_mask(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
   piece->plan.display = dt_pipe_is_full(piece->pipe) && dt_pipe_has_focus(piece);
-  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
-  d->mask = piece->plan.display || dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID)
+  dt_rasterfile_mask_t mask = piece->plan.display || dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID)
     ? _acquire_mask(piece->module->data, &d->source, piece->pipe->image.id)
     : (dt_rasterfile_mask_t){ 0 };
+  if(mask.pixels && d->mask.pixels && mask.content == d->mask.content)
+  {
+    g_bytes_unref(mask.pixels);
+    return;
+  }
+  _clear_samples(d);
+  d->mask = mask;
+  if(mask.pixels)
+  {
+    const dt_iop_roi_t roi = { .width = mask.width, .height = mask.height };
+    const dt_iop_buffer_dsc_t format = { .channels = 1, .datatype = TYPE_FLOAT };
+    d->samples = dt_halide_wrap(&roi, (void *)g_bytes_get_data(mask.pixels, NULL), &format);
+  }
 }
 
 static int _resample(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
@@ -630,6 +655,7 @@ void init_pipe(dt_iop_module_t *self,
   piece->region = DT_DEV_REGION_WINDOW;
   piece->process_mask = _map_mask;
   piece->resolve = _resolve_mask;
+  piece->release_device = _release_device;
   piece->resolved = &d->mask.content;
   piece->resolved_size = sizeof(d->mask.content);
 }
@@ -639,7 +665,7 @@ void cleanup_pipe(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_rasterfile_data_t *const d = piece->data;
-  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+  _clear_samples(d);
   free(d);
   piece->data = NULL;
 }
@@ -653,25 +679,20 @@ static int _coverage(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backen
 
   const dt_iop_roi_t *const in = &piece->processed_roi_in;
   const dt_iop_roi_t file = { .width = mask->width, .height = mask->height };
-  dt_halide_buffer_t source;
-  dt_halide_bind_channels(&source, &file, (void *)g_bytes_get_data(mask->pixels, NULL), 1);
-  source.buffer.flags = halide_buffer_flag_host_dirty;
-
   // the external file spans the entire input, independently of the requested crop
   dt_halide_buffer_t *full = NULL;
   int err = 0;
   if(file.width != in->width || file.height != in->height)
   {
     full = dt_halide_alloc_channels(backend, in, 1);
-    err = full ? backend->rasterfile_fit(&source.buffer, &full->buffer) : halide_error_code_out_of_memory;
+    err = full ? backend->rasterfile_fit(&d->samples->buffer, &full->buffer) : halide_error_code_out_of_memory;
   }
   if(!err)
   {
-    const dt_halide_call_t map = { backend, full ? &full->buffer : &source.buffer, &plane->buffer };
+    const dt_halide_call_t map = { backend, full ? &full->buffer : &d->samples->buffer, &plane->buffer };
     err = _resample(piece, &map, piece->processed_roi_out.scale);
   }
   dt_halide_free(full);
-  halide_device_free(NULL, &source.buffer);
   return err;
 }
 
@@ -752,7 +773,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_rasterfile_params_t *p = (dt_iop_rasterfile_params_t *)p1;
   dt_iop_rasterfile_data_t *d = piece->data;
 
-  g_clear_pointer(&d->mask.pixels, g_bytes_unref);
+  if(!piece->enabled) _clear_samples(d);
   _source_from_params(&d->source, p);
 }
 

@@ -257,6 +257,13 @@ typedef struct
   dt_liquify_path_data_t nodes[MAX_NODES];
 } dt_iop_liquify_params_t;
 
+typedef struct dt_iop_liquify_data_t
+{
+  dt_iop_liquify_params_t params;
+  dt_hash_t key;
+  dt_halide_buffer_t *map;
+} dt_iop_liquify_data_t;
+
 typedef struct
 {
   int node_index; // last node index inserted
@@ -781,7 +788,8 @@ static GList *_stamps(const dt_dev_pixelpipe_iop_t *piece,
                       const dt_iop_roi_t *roi,
                       GdkRectangle *extent)
 {
-  dt_iop_liquify_params_t params = *(const dt_iop_liquify_params_t *)piece->data;
+  const dt_iop_liquify_data_t *const d = piece->data;
+  dt_iop_liquify_params_t params = d->params;
   _distort_paths(&params, piece->pipe, piece->iop_order, roi->scale, FALSE);
 
   const GdkRectangle window = { roi->x, roi->y, roi->width, roi->height };
@@ -973,11 +981,31 @@ static float complex *_point_map(const dt_dev_pixelpipe_iop_t *piece,
   return map;
 }
 
+static void _clear_map(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_liquify_data_t *const d = piece->data;
+  g_clear_pointer(&d->map, dt_halide_free);
+}
+
+void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->data = calloc(1, sizeof(dt_iop_liquify_data_t));
+  piece->release_device = _clear_map;
+}
+
+void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  _clear_map(piece);
+  free(piece->data);
+}
+
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *params,
                    dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   piece->region = DT_DEV_REGION_WINDOW;
-  memcpy(piece->data, params, sizeof(dt_iop_liquify_params_t));
+  dt_iop_liquify_data_t *const d = piece->data;
+  memcpy(&d->params, params, sizeof(d->params));
+  if(!piece->enabled) _clear_map(piece);
 }
 
 void modify_roi_in(dt_iop_module_t *self,
@@ -1136,24 +1164,35 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const halide_dimension_t *const dim = call->output->dim;
   const dt_iop_roi_t out = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
                              piece->processed_roi_out.scale };
-  GdkRectangle extent;
-  GList *const stamps = _stamps(piece, &out, &extent);
-  if(!stamps) return call->backend->copy_window(call->input, 0, 0, call->output);
-
-  const GdkRectangle window = { out.x, out.y, out.width, out.height };
-  gdk_rectangle_intersect(&window, &extent, &extent);
-  const dt_iop_roi_t area = { extent.x, extent.y, extent.width, extent.height, out.scale };
-  dt_halide_buffer_t *const map = dt_halide_alloc_channels(call->backend, &area, 2);
-  int err = map ? _render_map(call->backend, stamps, &area, map) : halide_error_code_out_of_memory;
-  g_list_free_full(stamps, free);
-  if(!err)
+  // the displacement field follows the path and grid, independently of
+  // the image or any mask sampled through the same transform
+  dt_iop_liquify_data_t *const d = piece->data;
+  dt_hash_t key = dt_hash(piece->plan.geometry, &piece->hash, sizeof(piece->hash));
+  key = dt_hash(key, &out, sizeof(out));
+  key = dt_hash(key, &call->backend, sizeof(call->backend));
+  if(!d->map || key != d->key)
   {
-    const dt_interpolation_t *const filter = piece->pipe->warp_filter;
-    const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
-    err = call->backend->liquify(call->input, &map->buffer, filter->width, lanczos, call->output);
+    g_clear_pointer(&d->map, dt_halide_free);
+    GdkRectangle extent;
+    GList *const stamps = _stamps(piece, &out, &extent);
+    if(!stamps) return call->backend->copy_window(call->input, 0, 0, call->output);
+
+    const GdkRectangle window = { out.x, out.y, out.width, out.height };
+    gdk_rectangle_intersect(&window, &extent, &extent);
+    const dt_iop_roi_t area = { extent.x, extent.y, extent.width, extent.height, out.scale };
+    d->map = dt_halide_alloc_channels(call->backend, &area, 2);
+    const int err = d->map ? _render_map(call->backend, stamps, &area, d->map) : halide_error_code_out_of_memory;
+    g_list_free_full(stamps, free);
+    if(err)
+    {
+      g_clear_pointer(&d->map, dt_halide_free);
+      return err;
+    }
+    d->key = key;
   }
-  dt_halide_free(map);
-  return err;
+  const dt_interpolation_t *const filter = piece->pipe->warp_filter;
+  const gboolean lanczos = filter->id == DT_INTERPOLATION_LANCZOS2 || filter->id == DT_INTERPOLATION_LANCZOS3;
+  return call->backend->liquify(call->input, &d->map->buffer, filter->width, lanczos, call->output);
 }
 
 // calculate the dot product of 2 vectors.
