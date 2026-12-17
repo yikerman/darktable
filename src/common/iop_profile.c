@@ -28,6 +28,7 @@
 #include "develop/imageop_math.h"
 #include "develop/develop.h"
 #include "develop/pixelpipe.h"
+#include "halide/trc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -360,40 +361,30 @@ static inline int _init_unbounded_coeffs(float *const lutr,
 }
 
 
-static inline void _transform_rgb_to_lab_matrix
-  (const float *const image_in, float *const image_out,
-   const int width, const int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info)
+// legacy callers also convert in place. Keep Halide inputs separate and limit scratch to a strip
+static gboolean _transform_matrix(const float *image_in, float *image_out, int width, int height,
+                                   const dt_iop_order_iccprofile_info_t *profile, gboolean to_lab)
 {
-  const size_t npixels = (size_t)width * height;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t rgb, xyz;
-    const float alpha = image_in[4*k+3];
-    dt_ioppr_decode_rgb(image_in + 4*k, rgb, profile_info);
-    dt_apply_transposed_color_matrix(rgb, profile_info->matrix_in_transposed, xyz);
-    dt_XYZ_to_Lab(xyz, image_out + 4*k);
-    image_out[4*k+3] = alpha;
-  }
-}
+  const gboolean inplace = image_in == image_out;
+  const int rows = inplace ? MIN(height, 64) : height;
+  float *const result = inplace ? dt_iop_image_alloc(width, rows, 4) : image_out;
+  if(!result) return FALSE;
 
-static inline void _transform_lab_to_rgb_matrix
-  (const float *const image_in, float *const image_out,
-   const int width, const int height,
-   const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  const size_t npixels = (size_t)width * height;
-  DT_OMP_FOR()
-  for(size_t k = 0; k < npixels; k++)
+  dt_halide_buffer_t src, dst;
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  int err = 0;
+  for(int y = 0; y < height; y += rows)
   {
-    dt_aligned_pixel_t xyz, rgb;
-    const float alpha = image_in[4*k+3];
-    dt_Lab_to_XYZ(image_in + 4*k, xyz);
-    dt_apply_transposed_color_matrix(xyz, profile_info->matrix_out_transposed, rgb);
-    rgb[3] = alpha;
-    dt_ioppr_encode_rgb(rgb, image_out + 4*k, profile_info);
+    const size_t offset = (size_t)4 * y * width;
+    const dt_iop_roi_t roi = { .width = width, .height = MIN(height - y, rows), .scale = 1.f };
+    dt_halide_bind(&src, &roi, (void *)(image_in + offset));
+    dt_halide_bind(&dst, &roi, result);
+    err = dt_halide_lab(&call, profile, to_lab);
+    if(err) break;
+    if(inplace) dt_iop_image_copy_by_size(image_out + offset, result, width, roi.height, 4);
   }
+  if(inplace) dt_free_align(result);
+  return !err;
 }
 
 static inline void _transform_matrix_rgb
@@ -415,35 +406,6 @@ static inline void _transform_matrix_rgb
     converted[3] = rgb[3];
     dt_ioppr_encode_rgb(converted, image_out + 4*k, profile_info_to);
   }
-}
-
-
-static inline void _transform_matrix(struct dt_iop_module_t *self,
-                                     const float *const restrict image_in,
-                                     float *const restrict image_out,
-                                     const int width,
-                                     const int height,
-                                     const dt_iop_colorspace_type_t cst_from,
-                                     const dt_iop_colorspace_type_t cst_to,
-                                     dt_iop_colorspace_type_t *converted_cst,
-                                     const dt_iop_order_iccprofile_info_t *const profile_info)
-{
-  *converted_cst = cst_to;
-  if(cst_from == IOP_CS_RGB && cst_to == IOP_CS_LAB)
-  {
-    _transform_rgb_to_lab_matrix(image_in, image_out, width, height, profile_info);
-    return;
-  }
-  else if(cst_from == IOP_CS_LAB && cst_to == IOP_CS_RGB)
-  {
-    _transform_lab_to_rgb_matrix(image_in, image_out, width, height, profile_info);
-    return;
-  }
-
-  *converted_cst = cst_from;
-  dt_print(DT_DEBUG_ALWAYS,
-             "[_transform_matrix] invalid conversion from %s to %s",
-             dt_iop_colorspace_to_name(cst_from), dt_iop_colorspace_to_name(cst_to));
 }
 
 
@@ -1103,13 +1065,13 @@ void dt_ioppr_transform_image_colorspace(struct dt_iop_module_t *self,
   dt_times_t start_time = { 0 };
   dt_get_perf_times(&start_time);
 
-  // matrix should never be invalid, this is only to test it against lcms2!
-  const gboolean no_lcms = dt_is_valid_colormatrix(profile_info->matrix_in[0][0])
-                        && dt_is_valid_colormatrix(profile_info->matrix_out[0][0]);
-
+  const gboolean no_lcms = dt_halide_matrix_profile(profile_info);
   if(no_lcms)
-    _transform_matrix(self, image_in, image_out, width, height,
-                      cst_from, cst_to, converted_cst, profile_info);
+  {
+    const gboolean ok = dt_halide_lab_pair(cst_from, cst_to)
+      && _transform_matrix(image_in, image_out, width, height, profile_info, cst_to == IOP_CS_LAB);
+    *converted_cst = ok ? cst_to : cst_from;
+  }
   else
     _transform_lcms2(self, image_in, image_out, width, height,
                      cst_from, cst_to, converted_cst, profile_info);

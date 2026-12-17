@@ -34,7 +34,7 @@
 #include "develop/tiling.h"
 #include "develop/masks.h"
 #include "gui/gtk.h"
-#include "halide/kernels.h"
+#include "halide/trc.h"
 #include "imageio/imageio_common.h"
 #include "libs/colorpicker.h"
 #include "libs/lib.h"
@@ -1955,20 +1955,6 @@ static gboolean _convert(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *
   return TRUE;
 }
 
-static gboolean _linear_conversion(const dt_iop_order_iccprofile_info_t *profile,
-                                   const dt_iop_colorspace_type_t from,
-                                   const dt_iop_colorspace_type_t to)
-{
-  if(!((from == IOP_CS_RGB && to == IOP_CS_LAB) || (from == IOP_CS_LAB && to == IOP_CS_RGB)))
-    return FALSE;
-  if(!profile || profile->type == DT_COLORSPACE_NONE || dt_colorspaces_hdr_transfer(profile->type)
-     || !dt_is_valid_colormatrix(profile->matrix_in[0][0])
-     || !dt_is_valid_colormatrix(profile->matrix_out[0][0]))
-    return FALSE;
-  float *const *lut = from == IOP_CS_RGB ? profile->lut_in : profile->lut_out;
-  return lut[0][0] < 0.f && lut[1][0] < 0.f && lut[2][0] < 0.f;
-}
-
 static gboolean _convert_input(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *source,
                                dt_pipe_pixels_t *input, const gboolean gpu)
 {
@@ -1977,7 +1963,7 @@ static gboolean _convert_input(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *
   const dt_iop_colorspace_type_t target = piece->plan.input_cst;
   const dt_iop_order_iccprofile_info_t *const profile = pipe->work_profile_info;
   if(input->format.cst == target) return TRUE;
-  if(input->device || !_linear_conversion(profile, input->format.cst, target))
+  if(input->device || !dt_halide_matrix_profile(profile) || !dt_halide_lab_pair(input->format.cst, target))
   {
     if(input->halide)
     {
@@ -2007,12 +1993,14 @@ static gboolean _convert_input(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *
   dt_print_pipe(DT_DEBUG_PIPE, "convert Halide", pipe, piece->module, DT_DEVICE_NONE, roi, roi,
                 "%s, %s -> %s", dt_halide_name(backend), dt_iop_colorspace_to_name(input->format.cst),
                 dt_iop_colorspace_to_name(target));
-  const int err = target == IOP_CS_LAB
-    ? backend->rgb_to_lab(in, DT_HALIDE_MATRIX(profile->matrix_in_transposed), out)
-    : backend->lab_to_rgb(in, DT_HALIDE_MATRIX(profile->matrix_out_transposed), out);
-  if(err && gpu) pipe->device_error = TRUE;
+  const dt_halide_call_t call = { backend, in, out };
+  if(dt_halide_lab(&call, profile, target == IOP_CS_LAB))
+  {
+    if(gpu) pipe->device_error = TRUE;
+    return FALSE;
+  }
   input->format.cst = target;
-  return !err;
+  return TRUE;
 }
 
 // look up a value without reserving a cache line. Both picker inputs

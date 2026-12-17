@@ -588,6 +588,80 @@ static void _grain_window(void **state)
   }
 }
 
+static int _trace_conversion(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  if(dt_halide_on_device(call->backend))
+  {
+    assert_null(call->input->host);
+    assert_true(call->input->device);
+    assert_true(call->input->flags & halide_buffer_flag_device_dirty);
+    device_calls++;
+  }
+  return piece->module->process_halide(piece, call);
+}
+
+static void _profile_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_iop_module_t *const contrast = _add("colorcontrast", 100);
+  *(float *)contrast->get_p(contrast->params, "a_steepness") = .8f;
+  *(float *)contrast->get_p(contrast->params, "b_steepness") = .7f;
+  _add("exposure", 200);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  for(GList *it = pipe->nodes; it; it = it->next)
+    ((dt_dev_pixelpipe_iop_t *)it->data)->process_halide = _trace_conversion;
+  pipe->halide = backend;
+
+  const dt_colorspaces_color_profile_type_t types[] = {
+    DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_SRGB, DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_HLG_REC2020
+  };
+  const dt_iop_roi_t r = { 5, 3, 17, 9, 1.f };
+  for(int i = 0; i < 4 * W * H; i++) input[i] = .15f + (i % 13) * .025f;
+  for(size_t t = 0; t < G_N_ELEMENTS(types); t++)
+  {
+    const dt_iop_order_iccprofile_info_t *const profile =
+      dt_ioppr_set_pipe_work_profile_info(&dev, pipe, types[t], "", INTENT_RELATIVE_COLORIMETRIC);
+    assert_int_equal(profile->type, types[t]);
+    // the public host API also accepts aliased storage across multiple strips
+    dt_iop_colorspace_type_t space = IOP_CS_RGB;
+    memcpy(reference, input, sizeof(input));
+    dt_ioppr_transform_image_colorspace(contrast, reference, reference, 1, W * H,
+                                        space, IOP_CS_LAB, &space, profile);
+    assert_int_equal(space, IOP_CS_LAB);
+    dt_ioppr_transform_image_colorspace(contrast, reference, reference, 1, W * H,
+                                        space, IOP_CS_RGB, &space, profile);
+    assert_int_equal(space, IOP_CS_RGB);
+    for(size_t i = 0; i < G_N_ELEMENTS(input); i++)
+      assert_float_equal(reference[i], input[i], 1e-3f);
+
+    device_calls = 0;
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+    assert_int_equal(device_calls, dt_halide_on_device(backend) ? 2 : 0);
+
+    // the Lab operation sits between two profile conversions on the same image grid
+    const float *const result = pipe->backbuf;
+    for(int y = 0; y < r.height; y++)
+      for(int x = 0; x < r.width; x++)
+      {
+        const float *const pixel = input + 4 * ((r.y + y) * W + r.x + x);
+        dt_aligned_pixel_t xyz, lab, linear, expected;
+        dt_ioppr_rgb_to_xyz(pixel, xyz, profile);
+        dt_XYZ_to_Lab(xyz, lab);
+        lab[1] *= .8f;
+        lab[2] *= .7f;
+        dt_Lab_to_XYZ(lab, xyz);
+        dt_apply_transposed_color_matrix(xyz, profile->matrix_out_transposed, linear);
+        linear[3] = pixel[3];
+        dt_ioppr_encode_rgb(linear, expected, profile);
+        for_four_channels(c)
+          assert_float_equal(result[4 * (y * r.width + x) + c], expected[c], c == 3 ? 0.f : 1e-3f);
+      }
+  }
+}
+
 static void _color_path(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -643,6 +717,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
   rc = cmocka_run_group_tests(tests, NULL, NULL);

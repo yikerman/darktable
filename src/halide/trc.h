@@ -36,6 +36,44 @@ static inline const float *dt_halide_luma_weights(const dt_iop_order_iccprofile_
 #define DT_HALIDE_RGB(v) (v)[0], (v)[1], (v)[2]
 #define DT_HALIDE_TRC(t, coeff) &(t).lut[0]->buffer, &(t).lut[1]->buffer, &(t).lut[2]->buffer, \
                                 DT_HALIDE_MATRIX(coeff)
+
+static inline gboolean dt_halide_matrix_profile(const dt_iop_order_iccprofile_info_t *profile)
+{
+  return profile && profile->type != DT_COLORSPACE_NONE
+    && dt_is_valid_colormatrix(profile->matrix_in[0][0])
+    && dt_is_valid_colormatrix(profile->matrix_out[0][0]);
+}
+
+static inline gboolean dt_halide_lab_pair(const dt_iop_colorspace_type_t from,
+                                           const dt_iop_colorspace_type_t to)
+{
+  return (from == IOP_CS_RGB && to == IOP_CS_LAB) || (from == IOP_CS_LAB && to == IOP_CS_RGB);
+}
+
+static inline int dt_halide_lab(const dt_halide_call_t *call,
+                                const dt_iop_order_iccprofile_info_t *profile,
+                                const gboolean to_lab)
+{
+  const dt_halide_backend_t *const backend = call->backend;
+  const dt_colormatrix_t *const matrix = to_lab ? &profile->matrix_in_transposed
+                                               : &profile->matrix_out_transposed;
+  const int hdr = dt_colorspaces_hdr_transfer(profile->type);
+  if(hdr)
+    return (to_lab ? backend->hdr_to_lab : backend->lab_to_hdr)(
+      call->input, DT_HALIDE_MATRIX(*matrix), hdr, call->output);
+
+  float *const *const lut = to_lab ? profile->lut_in : profile->lut_out;
+  if(lut[0][0] < 0.f && lut[1][0] < 0.f && lut[2][0] < 0.f)
+    return (to_lab ? backend->rgb_to_lab : backend->lab_to_rgb)(
+      call->input, DT_HALIDE_MATRIX(*matrix), call->output);
+
+  const float (*const coeff)[3] = to_lab ? profile->unbounded_coeffs_in : profile->unbounded_coeffs_out;
+  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(lut), profile->lutsize);
+  const int err = (to_lab ? backend->trc_to_lab : backend->lab_to_trc)(
+    call->input, DT_HALIDE_MATRIX(*matrix), DT_HALIDE_TRC(trc, coeff), call->output);
+  dt_halide_trc_free(trc);
+  return err;
+}
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
