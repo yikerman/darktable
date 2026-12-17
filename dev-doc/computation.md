@@ -276,8 +276,11 @@ A screen pipe with reuse enabled has one extra slot for the input
 to the current edit. A module picker selects that edit while sampling.
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
-The mipmap pointer is borrowed again on each request. A source refresh
-or a device failure discards the device copy.
+Workers borrowing the same full-resolution decode share its device
+allocation. Each worker borrows its own host view from the mipmap for
+the duration of its job. The first device consumer uploads the samples.
+The last reader to release the decode frees the allocation. A new
+decode under the same image id has its own identity.
 The working slots can also supply an exact result until they are reused.
 A writer always skips the live input, even if focus moved. A device-only
 intermediate needs no host slot.

@@ -269,6 +269,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->backbuf_dsc = (dt_iop_buffer_dsc_t){ 0 };
   pipe->frame = NULL;
   pipe->nested = NULL;
+  pipe->decode_id = 0;
   pipe->measurements = NULL;
   pipe->observations = NULL;
   pipe->output_imgid = NO_IMGID;
@@ -400,6 +401,7 @@ void dt_dev_pixelpipe_set_input(dt_dev_pixelpipe_t *pipe,
       _piece_input_grid(n->data);
   }
   pipe->input = input;
+  pipe->decode_id = 0;
   dt_pthread_mutex_lock(&dev->history_mutex);
   pipe->image = dev->image_storage;
   dt_pthread_mutex_unlock(&dev->history_mutex);
@@ -1507,7 +1509,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   hash = dt_hash(hash, &input, sizeof(input));
   hash = dt_hash(hash, &work, sizeof(work));
   // a new decode can replace the source under the same image id and layout
-  if(pipe->nested) hash = dt_hash(hash, &pipe->decode_id, sizeof(pipe->decode_id));
+  hash = dt_hash(hash, &pipe->decode_id, sizeof(pipe->decode_id));
 
   // source resolution can depend on downstream requests, so establish
   // the entire active chain before resolving any piece
@@ -1890,23 +1892,51 @@ static void _store_pixels(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t
     _stage(pipe, piece, key, size, &image->format, dt_halide_ref(image->pixels));
 }
 
+static gboolean _retain_source(const dt_dev_pixelpipe_t *pipe, const dt_iop_buffer_dsc_t *format)
+{
+  const size_t bytes = dt_iop_buffer_dsc_to_bpp(format) * pipe->iwidth * pipe->iheight;
+  return !pipe->nocache && bytes <= _cache_limit(pipe);
+}
+
 static dt_halide_buffer_t *_source_pixels(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
-                                           const dt_iop_buffer_dsc_t *format)
+                                           const dt_iop_buffer_dsc_t *format, const gboolean device)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  const size_t size = dt_iop_buffer_dsc_to_bpp(format) * roi->width * roi->height;
-  if(pipe->nocache || !dt_halide_on_device(pipe->halide) || size > _cache_limit(pipe))
-    return dt_halide_wrap(roi, pipe->input, format);
+  dt_dev_decode_t *const d = cache->decode;
+  if(!device || (!d && !_retain_source(pipe, format))) return dt_halide_wrap(roi, pipe->input, format);
 
   const dt_hash_t key = dt_hash(_source_key(pipe, format), &pipe->halide, sizeof(pipe->halide));
-  if(!cache->source || cache->source_key != key)
+  if(!d && cache->source_key != key) _release_source(cache);
+  if(!cache->source)
   {
-    _release_source(cache);
+    if(d)
+    {
+      g_mutex_lock(&d->upload);
+      if(!d->pixels)
+      {
+        dt_halide_buffer_t *const src = dt_halide_wrap(roi, pipe->input, format);
+        if(halide_copy_to_device(NULL, &src->buffer, d->target->device()))
+        {
+          g_mutex_unlock(&d->upload);
+          dt_halide_free(src);
+          pipe->device_error = TRUE;
+          return NULL;
+        }
+        src->buffer.host = NULL;
+        d->pixels = src;
+      }
+      g_mutex_unlock(&d->upload);
+    }
     cache->source = dt_halide_wrap(roi, pipe->input, format);
+    if(d)
+    {
+      cache->source->buffer.device = d->pixels->buffer.device;
+      cache->source->buffer.device_interface = d->pixels->buffer.device_interface;
+      cache->source->buffer.flags = 0;
+    }
     cache->source_key = key;
-    cache->source_bytes = size;
+    cache->source_bytes = dt_iop_buffer_dsc_to_bpp(format) * roi->width * roi->height;
   }
-  // the same decoded image may be loaned at another address on a later job
   cache->source->buffer.host = (uint8_t *)pipe->input;
   return dt_halide_ref(cache->source);
 }
@@ -1917,8 +1947,8 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
   _source_format(pipe, &image->format);
   if(_whole_source(pipe, roi))
   {
-    image->pixels = _source_pixels(pipe, roi, &image->format);
-    return TRUE;
+    image->pixels = _source_pixels(pipe, roi, &image->format, device);
+    return image->pixels != NULL;
   }
 
   const size_t bpp = dt_iop_buffer_dsc_to_bpp(&image->format);
@@ -1930,10 +1960,11 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi,
   if(scaled && (image->format.datatype != TYPE_FLOAT || image->format.channels != 4)) return FALSE;
 
   const dt_iop_roi_t in = { 0, 0, pipe->iwidth, pipe->iheight, 1.f };
-  dt_halide_buffer_t *const src = _source_pixels(pipe, &in, &image->format);
   // use the resident sensor for each window. A single-use native crop
   // can take its rows directly from the decoder's host buffer
-  const gboolean gpu = device && (scaled || src == pipe->cache.source);
+  const gboolean gpu = device && (scaled || _retain_source(pipe, &image->format));
+  dt_halide_buffer_t *const src = _source_pixels(pipe, &in, &image->format, gpu);
+  if(!src) return FALSE;
   if(!(gpu ? _halide_output(pipe, image, roi) : _reserve_host(pipe, NULL, roi, image)))
   {
     dt_halide_free(src);
@@ -2386,7 +2417,8 @@ static gboolean _execute_range(dt_dev_pixelpipe_t *pipe, dt_pipe_range_t range,
 
   if(!image->pixels)
   {
-    const gboolean device = range.first && range.first->process_halide && dt_halide_on_device(pipe->halide);
+    const gboolean device = range.first && range.first->process_halide && dt_halide_on_device(pipe->halide)
+                            && (range.first != range.last || range.stage != DT_PIPE_INPUT);
     if(!_read_source(pipe, range.first ? &range.first->processed_roi_in : roi, device, image)) return FALSE;
   }
   for(dt_dev_pixelpipe_iop_t *p = range.first; p; p = p->plan.next)

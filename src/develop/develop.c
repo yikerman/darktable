@@ -896,7 +896,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
                              port ? 1.0 : buf.iscale);
 
-  if(pipe->nested) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
+  if(buf.size == DT_MIPMAP_FULL) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
 
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 

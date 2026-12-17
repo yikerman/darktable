@@ -882,6 +882,53 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _shared_decode(void **state)
+{
+  dt_dev_pixelpipe_t second = { 0 };
+  assert_true(dt_dev_pixelpipe_init_export(&second, W, H, IMAGEIO_FLOAT, FALSE));
+  dt_dev_pixelpipe_t *pipes[] = { &pipe_data, &second };
+  darktable.compute_backend = backend;
+  _add("exposure", 100);
+
+  for(int i = 0; i < 2; i++)
+  {
+    dt_dev_pixelpipe_t *const pipe = pipes[i];
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
+    dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
+    pipe->decode_id = 1;
+    dt_test_catalog_create_nodes(pipe, &dev);
+    dt_dev_pixelpipe_change(pipe, &dev);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+  }
+  assert_memory_equal(pipe_data.backbuf, second.backbuf, sizeof(input));
+  if(dt_halide_on_device(backend))
+  {
+    assert_ptr_not_equal(pipe_data.cache.source, second.cache.source);
+    assert_null(second.cache.source->buffer.host);
+    assert_true(second.cache.source->buffer.device);
+    assert_int_equal(pipe_data.cache.source->buffer.device, second.cache.source->buffer.device);
+  }
+
+  // a different decode of the same file must leave the first reader intact
+  float replacement[4 * W * H] DT_ALIGNED_ARRAY = { 0 };
+  dt_dev_pixelpipe_set_input(&second, &dev, replacement, W, H, 1.f);
+  second.decode_id = 2;
+  assert_false(dt_dev_pixelpipe_process(&second, &dev, 0, 0, W, H, 1.f));
+  dt_atomic_set_int(&second.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_memory_not_equal(pipe_data.backbuf, second.backbuf, sizeof(input));
+  if(dt_halide_on_device(backend))
+    assert_int_not_equal(pipe_data.cache.source->buffer.device, second.cache.source->buffer.device);
+  dt_dev_pixelpipe_cleanup(&second);
+  const float west = ((float *)pipe_data.backbuf)[4 * (W + 1)];
+  assert_false(dt_dev_pixelpipe_process(&pipe_data, &dev, 1, 1, W - 2, H - 2, 1.f));
+  dt_atomic_set_int(&pipe_data.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_float_equal(((float *)pipe_data.backbuf)[0], west, 1e-6f);
+  assert_ptr_equal(pipe_data.halide, backend);
+}
+
 static void _retained_input(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -1216,6 +1263,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_shared_decode, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test(_particle_tail),

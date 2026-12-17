@@ -35,6 +35,7 @@ typedef struct dt_dev_pixelpipe_cache_t
   size_t mem_fraction;
   struct dt_dev_pixelpipe_cacheline_t *lines;
   struct dt_halide_buffer_t *source;
+  struct dt_dev_decode_t *decode;
   dt_hash_t source_key;
   size_t source_bytes;
   dt_hash_t retain;

@@ -45,8 +45,64 @@ static size_t _cache_limit(const dt_dev_pixelpipe_t *pipe)
   return fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
 }
 
+// only live readers own a decode. The list holds no reference of its own
+typedef struct dt_dev_decode_t
+{
+  uint32_t id;
+  const dt_halide_backend_t *target;
+  guint users;
+  GMutex upload;
+  dt_halide_buffer_t *pixels;
+} dt_dev_decode_t;
+
+static GSList *_decodes;
+G_LOCK_DEFINE_STATIC(decodes);
+
+static dt_dev_decode_t *_acquire_decode(uint32_t id, const dt_halide_backend_t *target)
+{
+  G_LOCK(decodes);
+  for(GSList *n = _decodes; n; n = n->next)
+  {
+    dt_dev_decode_t *const d = n->data;
+    if(d->id == id && d->target == target)
+    {
+      d->users++;
+      G_UNLOCK(decodes);
+      return d;
+    }
+  }
+  dt_dev_decode_t *const d = g_new0(dt_dev_decode_t, 1);
+  d->id = id;
+  d->target = target;
+  d->users = 1;
+  g_mutex_init(&d->upload);
+  _decodes = g_slist_prepend(_decodes, d);
+  G_UNLOCK(decodes);
+  return d;
+}
+
 static void _release_source(dt_dev_pixelpipe_cache_t *cache)
 {
+  dt_dev_decode_t *const d = g_steal_pointer(&cache->decode);
+  if(d)
+  {
+    // each worker owns its host view. Only the decode owns the device allocation
+    if(cache->source)
+    {
+      cache->source->buffer.device = 0;
+      cache->source->buffer.device_interface = NULL;
+    }
+    G_LOCK(decodes);
+    const gboolean last = --d->users == 0;
+    if(last) _decodes = g_slist_remove(_decodes, d);
+    G_UNLOCK(decodes);
+    if(last)
+    {
+      dt_halide_free(d->pixels);
+      g_mutex_clear(&d->upload);
+      g_free(d);
+    }
+  }
   g_clear_pointer(&cache->source, dt_halide_free);
   cache->source_bytes = 0;
   cache->source_key = DT_INVALID_HASH;
@@ -116,10 +172,18 @@ void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
   do
   {
     order = g_atomic_int_get(pending);
-    if(order == INT_MAX) return;
   } while(!g_atomic_int_compare_and_exchange(pending, order, INT_MAX));
+  if(order != INT_MAX) dt_dev_pixelpipe_cache_invalidate_later(pipe, order, "refresh");
 
-  dt_dev_pixelpipe_cache_invalidate_later(pipe, order, "refresh");
+  // join before resolving a nested image. It can read the parent's decode first
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  if(cache->decode && (cache->decode->id != pipe->decode_id || cache->decode->target != pipe->halide))
+    _release_source(cache);
+  if(pipe->decode_id && !cache->decode && dt_halide_on_device(pipe->halide))
+  {
+    _release_source(cache);
+    cache->decode = _acquire_decode(pipe->decode_id, pipe->halide);
+  }
 }
 
 void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean success)
@@ -127,13 +191,11 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
   pipe->plan_complete = success;
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   // the mipmap lease ends with the job. Only an actual device copy can outlive it
-  if(cache->source)
-  {
-    if(!success || !cache->source->buffer.device)
-      _release_source(cache);
-    else
-      cache->source->buffer.host = NULL;
-  }
+  if(!success || pipe->nocache || !cache->source || !cache->source->buffer.device
+     || cache->source_bytes > _cache_limit(pipe))
+    _release_source(cache);
+  else
+    cache->source->buffer.host = NULL;
   for(int k = 0; k < cache->entries; k++)
   {
     if(!cache->lines[k].pending) continue;
