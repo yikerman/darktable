@@ -23,12 +23,11 @@
 #include <string.h>
 
 #include "bauhaus/bauhaus.h"
-#include "common/bilinear.h"
 #include "common/box_filters.h"
 #include "common/bspline.h"
-#include "common/opencl.h"
+#include "common/gaussian.h"
+#include "halide/kernels.h"
 #include "common/imagebuf.h"
-#include "common/fast_guided_filter.h"
 #include "common/distance_transform.h"
 #include "common/interpolation.h"
 #include "control/control.h"
@@ -131,39 +130,21 @@ typedef struct dt_iop_highlights_gui_data_t
   gboolean check_clipping;
 } dt_iop_highlights_gui_data_t;
 
+typedef struct dt_highlights_input_t
+{
+  dt_aligned_pixel_t clips, correction;
+  dt_iop_roi_t domain;
+  dt_iop_highlights_mode_t mode;
+  uint32_t filters, xtrans[3];
+  float clip;
+} dt_highlights_input_t;
+
 typedef struct dt_iop_highlights_data_t
 {
   dt_iop_highlights_params_t params;
-  dt_aligned_pixel_t chroma;
+  dt_highlights_input_t input;
   gboolean clipped;
 } dt_iop_highlights_data_t;
-
-typedef struct dt_iop_highlights_global_data_t
-{
-  int kernel_highlights_1f_clip;
-  int kernel_highlights_1f_lch_bayer;
-  int kernel_highlights_1f_lch_xtrans;
-  int kernel_highlights_4f_clip;
-  int kernel_highlights_bilinear_and_mask;
-  int kernel_highlights_remosaic_and_replace;
-  int kernel_highlights_guide_laplacians;
-  int kernel_highlights_diffuse_color;
-  int kernel_highlights_box_blur;
-
-  int kernel_highlights_opposed;
-  int kernel_highlights_initmask;
-  int kernel_highlights_dilatemask;
-  int kernel_highlights_initmask_linear;
-  int kernel_highlights_opposed_linear;
-
-  int kernel_highlights_false_color;
-
-  int kernel_filmic_bspline_vertical;
-  int kernel_filmic_bspline_horizontal;
-  int kernel_filmic_wavelets_detail;
-
-} dt_iop_highlights_global_data_t;
-
 
 const char *name()
 {
@@ -366,10 +347,6 @@ int legacy_params(dt_iop_module_t *self,
 
 #include "hlreconstruct/segmentation.c"
 #include "hlreconstruct/segbased.c"
-#include "hlreconstruct/opposed.c"
-#include "hlreconstruct/laplacian.c"
-#include "hlreconstruct/inpaint.c"
-#include "hlreconstruct/lch.c"
 
 void distort_mask(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece,
@@ -378,13 +355,14 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  if(roi_out->scale != roi_in->scale)
-  {
-    const dt_interpolation_t *itor = piece->pipe->warp_filter;
-    dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, roi_in, (void *)in, 1);
+  dt_halide_bind_channels(&dst, roi_out, out, 1);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  const dt_iop_roi_t grid = { .scale = roi_out->scale };
+  piece->process_failed = (roi_out->scale == roi_in->scale
+    ? call.backend->copy_window(call.input, 0, 0, call.output)
+    : dt_interpolation_resample_halide(piece->pipe->warp_filter, &call, &(dt_iop_roi_t){ .scale = 1.f }, &grid)) != 0;
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -396,6 +374,33 @@ void modify_roi_out(dt_iop_module_t *self,
   // it can never hurt to make sure
   roi_out->x = MAX(0, roi_in->x);
   roi_out->y = MAX(0, roi_in->y);
+}
+
+static int _laplacian_scales(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const float zoom = fmaxf(DS_FACTOR * piece->iscale / scale, 1.f);
+  return CLAMP((int)ceilf(log2f((1 << d->params.scales) / zoom)), 1, MAX_NUM_SCALES);
+}
+
+static dt_iop_roi_t _reduced_grid(const dt_iop_roi_t *domain)
+{
+  return (dt_iop_roi_t){ .width = MAX(1, domain->width / DS_FACTOR),
+                         .height = MAX(1, domain->height / DS_FACTOR) };
+}
+
+static int _laplacian_radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)
+{
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_iop_roi_t *const domain = &piece->plan.domain;
+  const dt_iop_roi_t small = _reduced_grid(domain);
+  const int stride = MAX((domain->width + small.width - 1) / small.width,
+                         (domain->height + small.height - 1) / small.height);
+  const int scales = _laplacian_scales(piece, scale);
+  // both passes visit two spline taps per scale and one more neighbor at the coarsest scale
+  const int support = 2 * ((1 << scales) - 1) + (1 << (scales - 1));
+  // bilinear sampling in each direction, a 5x5 mask and the demosaic stencil
+  return (2 * MAX(1, d->params.iterations) * support + 2) * stride + 3;
 }
 
 /* inpaint opposed and segmentation based algorithms want the whole image for proper calculation
@@ -410,8 +415,14 @@ void modify_roi_in(dt_iop_module_t *self,
 
   const dt_iop_highlights_data_t *const data = piece->data;
   const dt_iop_highlights_params_t *const d = &data->params;
-  if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+  const uint32_t filters = piece->pipe->image.buf_dsc.filters;
+  if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS
+     || (!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP))
     *roi_in = (dt_iop_roi_t){ .width = piece->buf_in.width, .height = piece->buf_in.height, .scale = 1.f };
+  else if(d->mode == DT_IOP_HIGHLIGHTS_LCH)
+    *roi_in = dt_iop_window_input(piece, roi_out, filters == 9 ? 2 : 1);
+  else if(d->mode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
+    *roi_in = dt_iop_window_input(piece, roi_out, _laplacian_radius(piece, roi_out->scale));
 }
 
 void tiling_callback(dt_iop_module_t *self,
@@ -422,431 +433,249 @@ void tiling_callback(dt_iop_module_t *self,
 {
   const dt_iop_highlights_data_t *const data = piece->data;
   const dt_iop_highlights_params_t *const d = &data->params;
-  const uint32_t filters = piece->dsc_in.filters;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
+    tiling->factor += 2.f;
 
-  const gboolean is_bayer = filters && (filters != 9u);
-  const gboolean is_xtrans = filters && (filters == 9u);
-
-  tiling->align = 1;
-  tiling->overlap = 0;
-  tiling->factor = 2.0f;
-  tiling->factor_cl = 2.0f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-
-  dt_develop_blend_params_t *const bldata = piece->blendop_data;
-  if(bldata && dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
+  if(d->mode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
   {
-    tiling->factor += 0.5f;
-    tiling->factor_cl += 0.5f;
+    // two full-size RGBA values, two box-filter passes, and six reduced RGBA values
+    tiling->factor += 4.f * (4.f + 6.f / (DS_FACTOR * DS_FACTOR));
+    tiling->maxbuf = 4.f;
   }
-
-  if(d->mode == DT_IOP_HIGHLIGHTS_LAPLACIAN && is_bayer)
-  {
-    // Bayer CFA and guided laplacian method : prepare for wavelets decomposition.
-    const float scale = fmaxf(DS_FACTOR * piece->iscale / roi_in->scale, 1.f);
-    const float final_radius = (float)((int)(1 << d->scales)) / scale;
-    const int scales = CLAMP((int)ceilf(log2f(final_radius)), 1, MAX_NUM_SCALES);
-    const int max_filter_radius = (1 << scales);
-
-    tiling->factor += 2.f * 4 + 6.f * 4 / (DS_FACTOR * DS_FACTOR);
-    tiling->factor_cl += 3.f * 4 + 7.f * 4 / (DS_FACTOR * DS_FACTOR);
-
-    // The wavelets decomposition uses a temp buffer of size 4 × ds_width
-    tiling->maxbuf = 1.f / roi_in->height * dt_get_num_threads() * 4.f / DS_FACTOR;
-
-    // Note : if we were not doing anything iterative,
-    // max_filter_radius would not need to be factored more.
-    // Since we are iterating within tiles, we need more padding.
-    // The clean way of doing it would be an internal tiling mechanism
-    // where we restitch the tiles between each new iteration.
-    tiling->overlap = max_filter_radius * 1.5f / DS_FACTOR;
-    return;
-  }
-
-  if(d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+  else if(d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
   {
     // even if the algorithm can't tile we want to calculate memory for pixelpipe checks and a possible warning
     const int segments = roi_out->width * roi_out->height / 4000; // segments per mpix
     tiling->overhead = segments * 5 * 5 * sizeof(int); // segmentation stuff
-    tiling->factor += 1.0f;
-    return;
+    tiling->factor += 1.f;
   }
-
-  if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED)
-  {
-    // linear raws need a reconstructed image before downsampling
-    const float extra = roi_out->scale == roi_in->scale ? 0.5f : 1.5f;
-    tiling->factor += extra;
-    tiling->factor_cl += extra;
-    return;
-  }
-
-  if(d->mode == DT_IOP_HIGHLIGHTS_LCH)
-  {
-    tiling->overlap = is_xtrans ? 2 : 1;
-  }
+  else if(d->mode == DT_IOP_HIGHLIGHTS_OPPOSED)
+    tiling->factor += roi_out->scale == roi_in->scale ? .5f : 1.5f;
+  else if(d->mode == DT_IOP_HIGHLIGHTS_INPAINT)
+    tiling->factor += 8.f;
+  tiling->factor_cl = tiling->factor;
+  tiling->maxbuf_cl = tiling->maxbuf;
 }
 
-static float *_provide_raster_mask(const dt_iop_roi_t *const roi_in,
-                                   const dt_iop_roi_t *const roi_out,
-                                   const float *in,
-                                   const float clip,
-                                   dt_dev_pixelpipe_iop_t *piece)
+#define SENSOR_ARGS(p) (p)->filters, (p)->xtrans[0], (p)->xtrans[1], (p)->xtrans[2]
+#define RGB_ARGS(v) (v)[0], (v)[1], (v)[2]
+
+static int _opposed(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const size_t opix = (size_t)roi_out->width * roi_out->height;
-  float *out = dt_alloc_align_float(opix);
-  float *tmp = dt_alloc_align_float(opix);
-  if(!out || !tmp)
+  dt_iop_highlights_data_t *const d = piece->data;
+  const dt_highlights_input_t *const p = &d->input;
+  const dt_halide_backend_t *const backend = call->backend;
+  const dt_iop_roi_t point = { 0, 0, 1, 1, 1.f };
+  dt_aligned_pixel_t result;
+  dt_halide_buffer_t analysis;
+  dt_halide_bind(&analysis, &point, result);
+
+  const __typeof__(backend->highlights_analyze) analyze =
+    p->filters ? backend->highlights_analyze : backend->highlights_analyze_linear;
+  const __typeof__(backend->highlights_opposed) reconstruct =
+    p->filters ? backend->highlights_opposed : backend->highlights_opposed_linear;
+  int err = analyze(call->input, SENSOR_ARGS(p), RGB_ARGS(p->clips), RGB_ARGS(p->correction), &analysis.buffer);
+  if(!err)
+    err = reconstruct(call->input, SENSOR_ARGS(p), RGB_ARGS(p->clips), RGB_ARGS(p->correction),
+                      &analysis.buffer, call->output);
+  if(!err && piece->plan.readout)
   {
-    dt_free_align(tmp);
-    dt_free_align(out);
-    return NULL;
+    err = halide_copy_to_host(NULL, &analysis.buffer);
+    if(!err) d->clipped = result[3] != 0.f;
   }
-
-  const uint32_t filters = piece->filters;
-  // a mosaic retains the per-photosite thresholds for its clipping mask
-  const float *const levels = filters ? piece->dsc_in.processed_maximum : piece->plan.format.processed_maximum;
-  const float clips[4] = { clip * levels[0], clip * levels[1], clip * levels[2], clip };
-
-  if(filters == 0)  // sraw
-  {
-    DT_OMP_FOR()
-    for(int row = 0; row < roi_out->height; row++)
-    {
-      for(int col = 0; col < roi_out->width; col++)
-      {
-        const size_t ox = (size_t)row * roi_out->width + col;
-        const size_t ix = ox * 4;
-        float mval = 0.0f;
-        for(int c = 0; c < 3; c++)
-        {
-          const float ref = MAX(0.5, 0.95f * clips[c]);
-          mval = MAX(mval, (in[ix+c] - ref) / ref);
-        }
-        tmp[ox] = MAX(0.0f, mval);
-      }
-    }
-  }
-  else
-  {
-    const uint8_t(*const xtrans)[6] = piece->xtrans;
-    DT_OMP_FOR()
-    for(int row = 0; row < roi_out->height; row++)
-    {
-      for(int col = 0; col < roi_out->width; col++)
-      {
-        const size_t ox = (size_t)row * roi_out->width + col;
-        const int irow = row + roi_out->y - roi_in->y;
-        const int icol = col + roi_out->x - roi_in->x;
-        const int c = fcol(irow, icol, filters, xtrans);
-        const float ref = MAX(0.5, 0.95f * clips[c]);
-        tmp[ox] = MAX(0.0f, (in[ox] - ref) / ref);
-      }
-    }
-  }
-  dt_gaussian_fast_blur(tmp, out, roi_out->width, roi_out->height, 1.0f, 0.0f, 1.0f, 1);
-  dt_free_align(tmp);
-  return out;
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_highlights_data_t *const data = piece->data;
-  const dt_iop_highlights_params_t *const d = &data->params;
-  dt_iop_highlights_global_data_t *gd = self->global_data;
-
-  const uint32_t filters = piece->filters;
-  const int devid = pipe->devid;
-
-  if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
-  {
-    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
-      return dt_interpolation_resample_cl(piece->pipe->scale_filter, devid, dev_out, roi_out, dev_in, roi_in);
-    else
-    {
-      const size_t iorigin[2] = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
-      const size_t region[2] = { roi_out->width, roi_out->height };
-      return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
-    }
-  }
-
-  const dt_iop_highlights_mode_t dmode = d->mode;
-  const float clipper = d->clip * highlights_clip_magics[dmode];
-
-  gboolean announce = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_xtrans = NULL;
-  cl_mem dev_tmp = NULL;
-
-  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
-  {
-    pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
-    {
-      const float *c = piece->dsc_in.temperature.coeffs;
-      float clips[4] = { clipper * (c[RED]   <= 0.0f ? 1.0f : c[RED]),
-                         clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]),
-                         clipper * (c[BLUE]  <= 0.0f ? 1.0f : c[BLUE]),
-                         clipper * (c[GREEN] <= 0.0f ? 1.0f : c[GREEN]) };
-
-      dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-      if(!dev_xtrans) goto finish;
-
-      const int dy = roi_out->y - roi_in->y;
-      const int dx = roi_out->x - roi_in->x;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_false_color, roi_out->width, roi_out->height,
-        CLARG(dev_in), CLARG(dev_out),
-        CLARG(roi_out->width), CLARG(roi_out->height),
-        CLARG(roi_in->width), CLARG(roi_in->height),
-        CLARG(dx), CLARG(dy),
-        CLARG(filters), CLARG(dev_xtrans),
-        CLARG(clips));
-      announce = FALSE;
-      goto finish;
-    }
-  }
-
-  if(!filters && dmode == DT_IOP_HIGHLIGHTS_OPPOSED)
-  {
-    const gboolean scale = roi_in->scale != roi_out->scale;
-    if(scale)
-    {
-      dev_tmp = dt_opencl_alloc_device(devid, roi_in->width, roi_in->height, 4 * sizeof(float));
-      if(!dev_tmp) goto finish;
-    }
-    err = _process_opposed_cl(piece, dev_in, scale ? dev_tmp : dev_out, roi_in,
-                              scale ? roi_in : roi_out, clipper);
-    if(err == CL_SUCCESS && scale)
-      err = dt_interpolation_resample_cl(piece->pipe->scale_filter, devid, dev_out, roi_out, dev_tmp, roi_in);
-  }
-  else if(!filters)
-  {
-    // non-raw images use dedicated kernel which just clips
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_4f_clip, roi_in->width, roi_in->height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(roi_in->width), CLARG(roi_in->height), CLARG(clipper));
-  }
-  else if(dmode == DT_IOP_HIGHLIGHTS_OPPOSED)
-  {
-    err = _process_opposed_cl(piece, dev_in, dev_out, roi_in, roi_out, clipper);
-  }
-  else if(dmode == DT_IOP_HIGHLIGHTS_LCH && filters != 9u)
-  {
-    // bayer sensor raws with LCH mode
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_1f_lch_bayer, roi_in->width, roi_in->height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(roi_in->width), CLARG(roi_in->height),
-      CLARG(clipper), CLARG(filters));
-  }
-  else if(dmode == DT_IOP_HIGHLIGHTS_LCH && filters == 9u)
-  {
-    // xtrans sensor raws with LCH mode
-    int blocksizex, blocksizey;
-
-    dt_opencl_local_buffer_t locopt
-      = (dt_opencl_local_buffer_t){ .xoffset = 2 * 2, .xfactor = 1, .yoffset = 2 * 2, .yfactor = 1,
-                                    .cellsize = sizeof(float), .overhead = 0,
-                                    .sizex = 1 << 8, .sizey = 1 << 8 };
-
-    if(dt_opencl_local_buffer_opt(devid, gd->kernel_highlights_1f_lch_xtrans, &locopt) == CL_SUCCESS)
-    {
-      blocksizex = locopt.sizex;
-      blocksizey = locopt.sizey;
-    }
-    else
-      blocksizex = blocksizey = 1;
-
-    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-    if(dev_xtrans == NULL) goto finish;
-
-    const size_t sizes[2] = { ROUNDUP(roi_in->width, blocksizex), ROUNDUP(roi_in->height, blocksizey) };
-    const size_t local[2] = { blocksizex, blocksizey };
-    err = dt_opencl_enqueue_kernel_2d_local_args(devid, gd->kernel_highlights_1f_lch_xtrans, sizes, local,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(roi_in->width), CLARG(roi_in->height),
-      CLARG(clipper), CLARG(dev_xtrans),
-      CLLOCAL(sizeof(float) * (blocksizex + 4) * (blocksizey + 4)));
-  }
-  else if(dmode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
-  {
-    const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
-                                       clipper * piece->dsc_in.processed_maximum[1],
-                                       clipper * piece->dsc_in.processed_maximum[2], 1.0f };
-    err = process_laplacian_bayer_cl(self, piece, dev_in, dev_out, roi_in, roi_out, clips);
-  }
-  else // (dmode == DT_IOP_HIGHLIGHTS_CLIP)
-  {
-    dt_aligned_pixel_t clips = { clipper, clipper, clipper, clipper};
-    const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
-    {
-      clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
-      clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
-      clips[2] *= wb->coeffs[2] / wb->D65coeffs[2];
-    }
-
-    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(piece->xtrans), piece->xtrans);
-    if(!dev_xtrans) goto finish;
-
-    // raw images with clip mode (both bayer and xtrans)
-    const int dy = roi_out->y - roi_in->y;
-    const int dx = roi_out->x - roi_in->x;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_highlights_1f_clip, roi_out->width, roi_out->height,
-      CLARG(dev_in), CLARG(dev_out),
-      CLARG(roi_in->width), CLARG(roi_in->height),
-      CLARG(roi_out->width), CLARG(roi_out->height),
-      CLARG(clips), CLARG(dx), CLARG(dy),
-      CLARG(filters), CLARG(dev_xtrans));
-  }
-  if(err != CL_SUCCESS) goto finish;
-  if(piece->plan.readout)
-    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
-
-  float *mask = NULL;
-  if(announce)
-  {
-    const size_t ch = filters ? 1 : 4;
-    float *cpdata = dt_alloc_align_float(ch * roi_out->width * roi_out->height);
-    if(cpdata)
-    {
-      if(dt_opencl_copy_image_to_host(devid, cpdata, dev_out, roi_out->width, roi_out->height, ch * sizeof(float)) == CL_SUCCESS)
-        mask = _provide_raster_mask(roi_in, roi_out, cpdata, clipper, piece);
-      dt_free_align(cpdata);
-    }
-  }
-  if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
-  else      dt_iop_piece_clear_raster(piece, NULL);
-
-  finish:
-  if(err != CL_SUCCESS) dt_iop_piece_clear_raster(piece, NULL);
-
-  dt_opencl_release_mem_object(dev_xtrans);
-  dt_opencl_release_mem_object(dev_tmp);
+  halide_device_free(NULL, &analysis.buffer);
   return err;
 }
-#endif
 
-static void process_clip(dt_iop_module_t *self,
-                         dt_dev_pixelpipe_iop_t *piece,
-                         const void *const ivoid,
-                         void *const ovoid,
-                         const dt_iop_roi_t *const roi_in,
-                         const dt_iop_roi_t *const roi_out,
-                         const float clip)
+static int _record_clipping(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const float *const in = (const float *const)ivoid;
-  float *const out = (float *const)ovoid;
-
-  const uint32_t filters = piece->filters;
-  const int ch = filters ? 1 : 4;
-  if(ch == 4)
-  {
-    const size_t msize = (size_t)roi_out->width * roi_out->height * ch;
-    DT_OMP_FOR()
-    for(size_t k = 0; k < msize; k++)
-      out[k] = fminf(clip, in[k]);
-  }
-  else
-  {
-    const uint8_t(*const xtrans)[6] = piece->xtrans;
-    dt_aligned_pixel_t clips = { clip, clip, clip, clip};
-    dt_dev_pixelpipe_t *pipe = piece->pipe;
-    const dt_dev_wb_t *wb = &pipe->wb;
-    if(dt_dev_wb_late_correction(wb, &piece->dsc_in))
-    {
-      clips[0] *= wb->coeffs[0] / wb->D65coeffs[0];
-      clips[1] *= wb->coeffs[1] / wb->D65coeffs[1];
-      clips[2] *= wb->coeffs[2] / wb->D65coeffs[2];
-    }
-    for(int row = 0; row < roi_out->height; row++)
-    {
-      for(int col = 0; col < roi_out->width; col++)
-      {
-        const size_t ox = (size_t)row * roi_out->width + col;
-        const int irow = row + roi_out->y - roi_in->y;
-        const int icol = col + roi_out->x - roi_in->x;
-        const size_t ix = (size_t)irow * roi_in->width + icol;
-
-        if((icol >= 0) && (irow >= 0) && (irow < roi_in->height) && (icol < roi_in->width))
-        {
-          const int c = fcol(irow, icol, filters, xtrans);
-          out[ox] = fminf(in[ix], clips[c]);
-        }
-        else
-          out[ox] = 0.0f;
-      }
-    }
-  }
+  const dt_iop_highlights_data_t *const d = piece->data;
+  dt_dev_pixelpipe_record_result(piece, &d->clipped, sizeof(d->clipped));
+  return 0;
 }
 
-static void process_visualize(dt_dev_pixelpipe_iop_t *piece,
-                              const void *const ivoid,
-                              void *const ovoid,
-                              const dt_iop_roi_t *const roi_in,
-                              const dt_iop_roi_t *const roi_out,
-                              const dt_iop_highlights_params_t *d)
+static int _raster(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const uint8_t(*const xtrans)[6] = piece->xtrans;
-  const uint32_t filters = piece->filters;
-  const float *const in = (const float *const)ivoid;
-  float *const out = (float *const)ovoid;
-
-  const float mclip = d->clip * highlights_clip_magics[d->mode];
-  const float *cf = piece->dsc_in.temperature.coeffs;
-  const float clips[4] = { mclip * (cf[RED]   <= 0.0f ? 1.0f : cf[RED]),
-                           mclip * (cf[GREEN] <= 0.0f ? 1.0f : cf[GREEN]),
-                           mclip * (cf[BLUE]  <= 0.0f ? 1.0f : cf[BLUE]),
-                           mclip * (cf[GREEN] <= 0.0f ? 1.0f : cf[GREEN]) };
-
-  if(filters == 0)
+  if(!dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
   {
-    const dt_iop_roi_t window = dt_iop_roi_relative(roi_in, roi_out);
-    DT_OMP_FOR()
-    for(int y = 0; y < window.height; y++)
-      for(int x = 0; x < window.width; x++)
-      {
-        const size_t src = 4 * ((size_t)(y + window.y) * roi_in->width + x + window.x);
-        const size_t dst = 4 * ((size_t)y * window.width + x);
-        for_three_channels(c)
-          out[dst+c] = (in[src+c] < clips[c]) ? 0.2f * in[src+c] : 1.0f;
-        out[dst+3] = 0.0f;
-      }
+    dt_iop_piece_clear_raster(piece, NULL);
+    return 0;
   }
-  else
-  {
-    DT_OMP_FOR()
-    for(int row = 0; row < roi_out->height; row++)
-    {
-      for(int col = 0; col < roi_out->width; col++)
-      {
-        const size_t ox = (size_t)row * roi_out->width + col;
-        const int irow = row + roi_out->y - roi_in->y;
-        const int icol = col + roi_out->x - roi_in->x;
-        const size_t ix = (size_t)irow * roi_in->width + icol;
 
-        if((icol >= 0) && (irow >= 0) && (irow < roi_in->height) && (icol < roi_in->width))
-        {
-          const int c = fcol(irow, icol, filters, xtrans);
-          const float ival = in[ix];
-          out[ox] = (ival < clips[c]) ? 0.2f * ival : 1.0f;
-        }
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_highlights_input_t *const p = &d->input;
+  const dt_iop_roi_t *const roi = &piece->processed_roi_out;
+  const float *const levels = p->filters ? piece->dsc_in.processed_maximum : piece->plan.format.processed_maximum;
+  float *const mask = dt_alloc_align_float((size_t)roi->width * roi->height);
+  if(!mask) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t plane;
+  dt_halide_bind_channels(&plane, roi, mask, 1);
+  int err = call->backend->highlights_raster(call->output, SENSOR_ARGS(p), p->clip * levels[0],
+                                             p->clip * levels[1], p->clip * levels[2], p->clip, &plane.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &plane.buffer);
+  halide_device_free(NULL, &plane.buffer);
+  if(err) dt_free_align(mask);
+  else dt_iop_piece_set_raster(piece, mask, &piece->processed_roi_in, roi);
+  return err;
+}
+
+static int _bilinear(const dt_halide_backend_t *backend, dt_halide_buffer_t *input,
+                     const dt_iop_roi_t *from, dt_halide_buffer_t *output, const dt_iop_roi_t *to)
+{
+  return backend->highlights_bilinear(&input->buffer, from->x, from->y, from->width, from->height,
+                                      to->x, to->y, to->width, to->height, &output->buffer);
+}
+
+static int _laplacian(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_highlights_input_t *const p = &d->input;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const in = call->input->dim;
+  const dt_iop_roi_t full = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
+  const dt_iop_roi_t *const domain = &p->domain;
+  const dt_iop_roi_t grid = _reduced_grid(domain);
+  const float sx = (float)grid.width / domain->width;
+  const float sy = (float)grid.height / domain->height;
+  const int left = (int)floorf((full.x - domain->x) * sx);
+  const int top = (int)floorf((full.y - domain->y) * sy);
+  const int right = (int)ceilf((full.x + full.width - domain->x) * sx);
+  const int bottom = (int)ceilf((full.y + full.height - domain->y) * sy);
+  const dt_iop_roi_t small = { left, top, MIN(right, grid.width) - left,
+                               MIN(bottom, grid.height) - top, full.scale / DS_FACTOR };
+  const int scales = _laplacian_scales(piece, full.scale);
+  const int iterations = MAX(1, d->params.iterations);
+  const float zoom = fmaxf(DS_FACTOR * piece->iscale / full.scale, 1.f);
+  const float noise = d->params.noise_level / zoom;
+  const float *const coeffs = piece->dsc_in.temperature.coeffs;
+  const float *const wb = coeffs[0] != 0.f ? coeffs : (const float[]){ 1.f, 1.f, 1.f };
+  float weight[MAX_NUM_SCALES];
+  for(int s = 0; s < scales; ++s)
+    weight[s] = 1.f / sqf(equivalent_sigma_at_step(B_SPLINE_SIGMA, s * DS_FACTOR));
+
+  // the two accumulators alternate between scales, RGB and chroma, and iterations
+  dt_halide_buffer_t *scratch[8] = { NULL };
+  int err = halide_error_code_out_of_memory;
+  for(int i = 0; i < 8; ++i)
+  {
+    scratch[i] = dt_halide_alloc(backend, i < 2 ? &full : &small);
+    if(!scratch[i]) goto cleanup;
+  }
+  dt_halide_buffer_t *const rgb = scratch[0], *const coverage = scratch[1];
+  dt_halide_buffer_t *const mask = scratch[2], *const high = scratch[3];
+  dt_halide_buffer_t **const low = scratch + 4, **const sum = scratch + 6;
+  err = backend->highlights_interpolate(call->input, p->filters, RGB_ARGS(p->clips), RGB_ARGS(wb),
+                                        &rgb->buffer, &coverage->buffer);
+  if(err) goto cleanup;
+  err = _bilinear(backend, coverage, domain, mask, &grid);
+  if(err) goto cleanup;
+  err = _bilinear(backend, rgb, domain, sum[0], &grid);
+  if(err) goto cleanup;
+
+  int index = 0;
+  for(int it = 0; it < iterations; ++it)
+  {
+    if(dt_dev_piece_shutdown(piece, iterations - it > 5))
+    {
+      err = halide_error_code_generic_error;
+      goto cleanup;
+    }
+    for(int pass = 0; pass < 2; ++pass)
+    {
+      struct halide_buffer_t *current = &sum[index]->buffer;
+      for(int s = 0; s < scales; ++s)
+      {
+        const int step = 1 << s;
+        const gboolean last = s == scales - 1;
+        struct halide_buffer_t *const blur = &low[s % 2]->buffer;
+        struct halide_buffer_t *const previous = &sum[index]->buffer;
+        struct halide_buffer_t *const next = &sum[1-index]->buffer;
+        err = backend->diffuse_decompose(current, step, blur, &high->buffer);
+        if(err) goto cleanup;
+        if(pass == 0)
+          err = backend->highlights_guide(&high->buffer, blur, &mask->buffer, previous, step, last,
+                                          weight[s], noise, it == iterations - 1, next);
         else
-          out[ox] = 0.0f;
+          err = backend->highlights_heat(&high->buffer, blur, &mask->buffer, previous, step, last,
+                                         1.f / B_SPLINE_TO_LAPLACIAN, d->params.solid_color, next);
+        if(err) goto cleanup;
+        current = blur;
+        index = 1 - index;
       }
     }
   }
+  err = _bilinear(backend, sum[index], &grid, rgb, domain);
+  if(!err)
+    err = backend->highlights_remosaic(call->input, &rgb->buffer, &coverage->buffer,
+                                       p->filters, RGB_ARGS(wb), call->output);
+
+cleanup:
+  for(int i = 0; i < 8; ++i) dt_halide_free(scratch[i]);
+  return err;
+}
+
+static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_highlights_input_t *const p = &d->input;
+  const dt_halide_backend_t *const backend = call->backend;
+  const gboolean visualize = piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED;
+  if(visualize || p->mode == DT_IOP_HIGHLIGHTS_CLIP)
+    return backend->highlights_clip(call->input, SENSOR_ARGS(p), RGB_ARGS(p->clips), p->clips[3],
+                                    visualize, call->output);
+
+  if(p->mode == DT_IOP_HIGHLIGHTS_LAPLACIAN)
+    return _laplacian(piece, call);
+  if(p->mode == DT_IOP_HIGHLIGHTS_LCH)
+    return (p->filters == 9 ? backend->highlights_lch_xtrans : backend->highlights_lch)
+      (call->input, SENSOR_ARGS(p), p->clip, call->output);
+  if(p->mode == DT_IOP_HIGHLIGHTS_INPAINT)
+    return backend->highlights_inpaint(call->input, SENSOR_ARGS(p), RGB_ARGS(p->clips), call->output);
+  return _opposed(piece, call);
+}
+
+#undef SENSOR_ARGS
+#undef RGB_ARGS
+
+static int _resample(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_roi_t sensor = { .scale = 1.f };
+  const dt_iop_roi_t grid = { .scale = piece->processed_roi_out.scale };
+  return dt_interpolation_resample_halide(piece->pipe->scale_filter, call, &sensor, &grid);
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const gboolean scaled = !d->input.filters && piece->processed_roi_out.scale != in->scale;
+  if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+    return scaled ? _resample(piece, call) : call->backend->copy_window(call->input, 0, 0, call->output);
+
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
+    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
+
+  int err;
+  if(scaled)
+  {
+    dt_halide_buffer_t *const image = dt_halide_alloc(call->backend, in);
+    if(!image) return halide_error_code_out_of_memory;
+    const dt_halide_call_t reconstruct = { call->backend, call->input, &image->buffer };
+    const dt_halide_call_t resample = { call->backend, &image->buffer, call->output };
+    err = _reconstruct(piece, &reconstruct);
+    if(!err) err = _resample(piece, &resample);
+    dt_halide_free(image);
+  }
+  else
+    err = _reconstruct(piece, call);
+  if(err) return err;
+  if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
+  {
+    dt_iop_piece_clear_raster(piece, NULL);
+    return 0;
+  }
+  return _raster(piece, call);
 }
 
 void process(dt_iop_module_t *self,
@@ -856,170 +685,78 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const uint32_t filters = piece->filters;
-  const dt_iop_highlights_data_t *const data = piece->data;
-  const dt_iop_highlights_params_t *const d = &data->params;
-
-  if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+  if(piece->process_halide)
   {
-    if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
-      dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, ivoid, roi_in);
-    else
-      dt_iop_copy_image_roi(ovoid, ivoid, filters ? 1 : 4, roi_in, roi_out);
+    dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
     return;
   }
 
-  const gboolean fastmode = dt_pipe_is_fast(pipe);
-  const dt_iop_highlights_mode_t dmode = fastmode && (d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
-                                        ? DT_IOP_HIGHLIGHTS_OPPOSED
-                                        : d->mode;
-  const gboolean scaled = !filters && roi_out->scale != roi_in->scale;
+  const dt_iop_highlights_data_t *const d = piece->data;
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, roi_in, (void *)ivoid, 1);
+  dt_halide_bind_channels(&dst, roi_out, ovoid, 1);
+  const dt_halide_call_t call = { cpu, &src.buffer, &dst.buffer };
+  if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+  {
+    piece->process_failed = cpu->copy_window(call.input, 0, 0, call.output) != 0;
+    return;
+  }
+  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
+    piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
 
-  float *out = scaled ? dt_alloc_align_float((size_t)roi_in->width * roi_in->height * 4) : NULL;
-  const gboolean announce = dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID);
-
-  if(!out && scaled)
+  // flood fill consumes the reconstructed sensor before cropping and may leave it unchanged
+  dt_halide_buffer_t *const sensor = dt_halide_alloc_channels(cpu, roi_in, 1);
+  if(!sensor)
   {
     piece->process_failed = TRUE;
-    dt_iop_piece_clear_raster(piece, NULL);
     return;
   }
+  const dt_halide_call_t reconstruct = { cpu, &src.buffer, &sensor->buffer };
+  piece->process_failed = _opposed(piece, &reconstruct)
+                          || cpu->copy_window(&sensor->buffer, 0, 0, &dst.buffer);
+  if(!piece->process_failed)
+    _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, &d->params, piece->plan.display, sensor->storage);
+  dt_halide_free(sensor);
+  if(!piece->process_failed) piece->process_failed = _raster(piece, &call) != 0;
+}
 
-  if(piece->plan.display != DT_HIGHLIGHTS_MASK_OFF)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_highlights_data_t *const d = piece->data;
+  dt_highlights_input_t *const p = &d->input;
+  const dt_dev_wb_t *const wb = &piece->pipe->wb;
+  const gboolean late = dt_dev_wb_late_correction(wb, input);
+  const gboolean visualize = piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED;
+  *p = (dt_highlights_input_t){ .mode = d->params.mode, .filters = input->filters };
+  if(p->mode == DT_IOP_HIGHLIGHTS_SEGMENTS && dt_pipe_is_fast(piece->pipe))
+    p->mode = DT_IOP_HIGHLIGHTS_OPPOSED;
+  p->clip = d->params.clip * highlights_clip_magics[visualize ? d->params.mode : p->mode];
+  if(!p->filters && p->mode != DT_IOP_HIGHLIGHTS_CLIP) p->mode = DT_IOP_HIGHLIGHTS_OPPOSED;
+  if(p->filters == 9)
+    for(int y = 0; y < 6; ++y)
+      for(int x = 0; x < 6; ++x)
+        p->xtrans[y/2] |= (uint32_t)input->xtrans[y][x] << (2 * (6 * (y & 1) + x));
+
+  dt_dev_wb_get_rgb_correction(wb, late, p->correction);
+  for_three_channels(c)
   {
-    pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
-    if(piece->plan.display == DT_HIGHLIGHTS_MASK_CLIPPED)
-    {
-      if(scaled)
-      {
-        process_visualize(piece, ivoid, out, roi_in, roi_in, d);
-        dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, out, roi_in);
-        dt_free_align(out);
-      }
-      else
-        process_visualize(piece, ivoid, ovoid, roi_in, roi_out, d);
-
-      dt_iop_piece_clear_raster(piece, NULL);
-      return;
-    }
-  }
-
-  const float clipper = d->clip * highlights_clip_magics[dmode];
-
-  if(filters == 0)
-  {
-    if(dmode == DT_IOP_HIGHLIGHTS_CLIP)
-      process_clip(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
+    const float coefficient = input->temperature.coeffs[c];
+    if(visualize)
+      p->clips[c] = p->clip * (coefficient > 0.f ? coefficient : 1.f);
+    else if(p->mode == DT_IOP_HIGHLIGHTS_CLIP)
+      p->clips[c] = p->clip * (p->filters && late ? wb->coeffs[c] / wb->D65coeffs[c] : 1.f);
+    else if(p->mode == DT_IOP_HIGHLIGHTS_OPPOSED || p->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+      p->clips[c] = p->clip * (input->temperature.enabled ? coefficient : 1.f);
     else
-    {
-      _process_linear_opposed(piece, ivoid, scaled ? out : ovoid, roi_in, scaled ? roi_in : roi_out, clipper);
-      if(scaled)
-      {
-        if(!piece->process_failed)
-          dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, out, roi_in);
-        dt_free_align(out);
-      }
-      if(piece->process_failed) return;
-    }
-
-    float *mask = announce ? _provide_raster_mask(roi_in, roi_out, (float *)ovoid, clipper, piece) : NULL;
-    if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
-    else      dt_iop_piece_clear_raster(piece, NULL);
-
-    return;
+      p->clips[c] = p->clip * input->processed_maximum[c];
   }
-
-  switch(dmode)
-  {
-    case DT_IOP_HIGHLIGHTS_INPAINT: // a1ex's (magiclantern) idea of color inpainting:
-    {
-      const float clips[4] = { clipper * piece->dsc_in.processed_maximum[0],
-                               clipper * piece->dsc_in.processed_maximum[1],
-                               clipper * piece->dsc_in.processed_maximum[2], 1.0f };
-
-      if(filters == 9u)
-      {
-        const uint8_t(*const xtrans)[6] = piece->xtrans;
-        DT_OMP_FOR()
-        for(int j = 0; j < roi_out->height; j++)
-        {
-          interpolate_color_xtrans(ivoid, ovoid, roi_in, roi_out, 0, 1, j, clips, xtrans, 0);
-          interpolate_color_xtrans(ivoid, ovoid, roi_in, roi_out, 0, -1, j, clips, xtrans, 1);
-        }
-        DT_OMP_FOR()
-        for(int i = 0; i < roi_out->width; i++)
-        {
-          interpolate_color_xtrans(ivoid, ovoid, roi_in, roi_out, 1, 1, i, clips, xtrans, 2);
-          interpolate_color_xtrans(ivoid, ovoid, roi_in, roi_out, 1, -1, i, clips, xtrans, 3);
-        }
-      }
-      else
-      {
-        DT_OMP_FOR()
-        for(int j = 0; j < roi_out->height; j++)
-        {
-          interpolate_color(ivoid, ovoid, roi_out, 0, 1, j, clips, filters, 0);
-          interpolate_color(ivoid, ovoid, roi_out, 0, -1, j, clips, filters, 1);
-        }
-
-// up/down directions
-        DT_OMP_FOR()
-        for(int i = 0; i < roi_out->width; i++)
-        {
-          interpolate_color(ivoid, ovoid, roi_out, 1, 1, i, clips, filters, 2);
-          interpolate_color(ivoid, ovoid, roi_out, 1, -1, i, clips, filters, 3);
-        }
-      }
-      break;
-    }
-
-    case DT_IOP_HIGHLIGHTS_LCH:
-    {
-      if(filters == 9u)
-        process_lch_xtrans(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
-      else
-        process_lch_bayer(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
-      break;
-    }
-
-    case DT_IOP_HIGHLIGHTS_SEGMENTS:
-    {
-      float *tmp = _process_opposed(piece, ivoid, ovoid, roi_in, roi_out, TRUE, clipper);
-      if(tmp)
-        _process_segmentation(piece, ivoid, ovoid, roi_in, roi_out, d, piece->plan.display, tmp);
-      dt_free_align(tmp);
-      break;
-    }
-
-    case DT_IOP_HIGHLIGHTS_CLIP:
-    {
-      process_clip(self, piece, ivoid, ovoid, roi_in, roi_out, clipper);
-      break;
-    }
-
-    case DT_IOP_HIGHLIGHTS_LAPLACIAN:
-    {
-      const dt_aligned_pixel_t clips = { clipper * piece->dsc_in.processed_maximum[0],
-                                         clipper * piece->dsc_in.processed_maximum[1],
-                                         clipper * piece->dsc_in.processed_maximum[2], clipper };
-      process_laplacian_bayer(self, piece, ivoid, ovoid, roi_in, roi_out, clips);
-      break;
-    }
-
-    default:
-    {
-      _process_opposed(piece, ivoid, ovoid, roi_in, roi_out, FALSE, clipper);
-      break;
-    }
-  }
-
-  if(piece->process_failed) return;
-  if(piece->plan.readout)
-    dt_dev_pixelpipe_record_result(piece, &data->clipped, sizeof(data->clipped));
-  float *mask = announce ? _provide_raster_mask(roi_in, roi_out, ovoid, clipper, piece) : NULL;
-  if(mask)  dt_iop_piece_set_raster(piece, mask, roi_in, roi_out);
-  else      dt_iop_piece_clear_raster(piece, NULL);
+  p->clips[3] = visualize ? p->clips[GREEN] : p->clip;
+  if(p->mode == DT_IOP_HIGHLIGHTS_LAPLACIAN) p->domain = piece->plan.domain;
+  if(!visualize && p->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+    piece->process_halide = NULL;
+  else if(!piece->process_halide)
+    piece->process_halide = piece->module->process_halide;
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -1044,8 +781,13 @@ void commit_params(dt_iop_module_t *self,
 
   const gboolean opposed = d->mode == DT_IOP_HIGHLIGHTS_OPPOSED;
   piece->readout_source = opposed && !linear ? DT_DEV_READOUT_FULL_IMAGE : DT_DEV_READOUT_NONE;
-  piece->region = opposed && linear ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_EXACT;
-  if(opposed || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS)
+  if(d->mode == DT_IOP_HIGHLIGHTS_INPAINT && !linear)
+    piece->region = DT_DEV_REGION_WHOLE;
+  else if(d->mode != DT_IOP_HIGHLIGHTS_CLIP)
+    piece->region = DT_DEV_REGION_WINDOW;
+  else
+    piece->region = DT_DEV_REGION_EXACT;
+  if(opposed || d->mode == DT_IOP_HIGHLIGHTS_SEGMENTS || (linear && d->mode != DT_IOP_HIGHLIGHTS_CLIP))
     piece->process_tiling_ready = FALSE;
 }
 
@@ -1066,77 +808,14 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
   dt_dev_add_history_item(dev, self, FALSE);
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_highlights_global_data_t *gd = malloc(sizeof(dt_iop_highlights_global_data_t));
-  self->data = gd;
-  gd->kernel_highlights_1f_clip = dt_opencl_create_kernel(program, "highlights_1f_clip");
-  gd->kernel_highlights_1f_lch_bayer = dt_opencl_create_kernel(program, "highlights_1f_lch_bayer");
-  gd->kernel_highlights_1f_lch_xtrans = dt_opencl_create_kernel(program, "highlights_1f_lch_xtrans");
-  gd->kernel_highlights_4f_clip = dt_opencl_create_kernel(program, "highlights_4f_clip");
-  gd->kernel_highlights_bilinear_and_mask = dt_opencl_create_kernel(program, "interpolate_and_mask");
-  gd->kernel_highlights_remosaic_and_replace = dt_opencl_create_kernel(program, "remosaic_and_replace");
-  gd->kernel_highlights_box_blur = dt_opencl_create_kernel(program, "box_blur_5x5");
-  gd->kernel_highlights_guide_laplacians = dt_opencl_create_kernel(program, "guide_laplacians");
-  gd->kernel_highlights_diffuse_color = dt_opencl_create_kernel(program, "diffuse_color");
-  gd->kernel_highlights_opposed = dt_opencl_create_kernel(program, "highlights_opposed");
-  gd->kernel_highlights_initmask = dt_opencl_create_kernel(program, "highlights_initmask");
-  gd->kernel_highlights_dilatemask = dt_opencl_create_kernel(program, "highlights_dilatemask");
-  gd->kernel_highlights_initmask_linear = dt_opencl_create_kernel(program, "highlights_initmask_linear");
-  gd->kernel_highlights_opposed_linear = dt_opencl_create_kernel(program, "highlights_opposed_linear");
-  gd->kernel_highlights_false_color = dt_opencl_create_kernel(program, "highlights_false_color");
-
-  const int wavelets = 35; // bspline.cl, from programs.conf
-  gd->kernel_filmic_bspline_horizontal = dt_opencl_create_kernel(wavelets, "blur_2D_Bspline_horizontal");
-  gd->kernel_filmic_bspline_vertical = dt_opencl_create_kernel(wavelets, "blur_2D_Bspline_vertical");
-  gd->kernel_filmic_wavelets_detail = dt_opencl_create_kernel(wavelets, "wavelets_detail_level");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_highlights_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_highlights_4f_clip);
-  dt_opencl_free_kernel(gd->kernel_highlights_1f_lch_bayer);
-  dt_opencl_free_kernel(gd->kernel_highlights_1f_lch_xtrans);
-  dt_opencl_free_kernel(gd->kernel_highlights_1f_clip);
-  dt_opencl_free_kernel(gd->kernel_highlights_bilinear_and_mask);
-  dt_opencl_free_kernel(gd->kernel_highlights_remosaic_and_replace);
-  dt_opencl_free_kernel(gd->kernel_highlights_box_blur);
-  dt_opencl_free_kernel(gd->kernel_highlights_guide_laplacians);
-  dt_opencl_free_kernel(gd->kernel_highlights_diffuse_color);
-  dt_opencl_free_kernel(gd->kernel_highlights_opposed);
-  dt_opencl_free_kernel(gd->kernel_highlights_initmask);
-  dt_opencl_free_kernel(gd->kernel_highlights_dilatemask);
-  dt_opencl_free_kernel(gd->kernel_highlights_initmask_linear);
-  dt_opencl_free_kernel(gd->kernel_highlights_opposed_linear);
-  dt_opencl_free_kernel(gd->kernel_highlights_false_color);
-
-  dt_opencl_free_kernel(gd->kernel_filmic_bspline_vertical);
-  dt_opencl_free_kernel(gd->kernel_filmic_bspline_horizontal);
-  dt_opencl_free_kernel(gd->kernel_filmic_wavelets_detail);
-
-  free(self->data);
-  self->data = NULL;
-}
-
-#ifdef HAVE_OPENCL
-static void _resolve_display(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
-{
-  const dt_iop_highlights_data_t *const data = piece->data;
-  const dt_iop_highlights_mode_t mode = data->params.mode;
-  piece->process_cl_ready = piece->module->process_cl
-    && mode != DT_IOP_HIGHLIGHTS_INPAINT && mode != DT_IOP_HIGHLIGHTS_SEGMENTS
-    && (input->filters || piece->plan.display != DT_HIGHLIGHTS_MASK_CLIPPED);
-}
-#endif
-
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc1_align_type(dt_iop_highlights_data_t);
-#ifdef HAVE_OPENCL
-  piece->resolve = _resolve_display;
-#endif
+  dt_iop_highlights_data_t *const d = dt_calloc1_align_type(dt_iop_highlights_data_t);
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = &d->input;
+  piece->resolved_size = sizeof(d->input);
+  piece->record_readout = _record_clipping;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

@@ -47,12 +47,11 @@ enum { W = 128, H = 96 };
 static float pixels[W * H * 4] DT_ALIGNED_ARRAY;
 static float reference[W * H * 4] DT_ALIGNED_ARRAY;
 
-static void _cancel_highlights(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                               const void *in, void *out, const dt_iop_roi_t *roi_in,
-                               const dt_iop_roi_t *roi_out)
+static int _cancel_highlights(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  self->so->process_plain(self, piece, in, out, roi_in, roi_out);
+  const int err = piece->module->process_halide(piece, call);
   dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
+  return err;
 }
 
 #ifdef HAVE_OPENCL
@@ -61,8 +60,6 @@ static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
   if(err == CL_SUCCESS) gpu_runs++;
-  if(self->process_plain == _cancel_highlights)
-    dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
   return err;
 }
 #endif
@@ -603,8 +600,7 @@ static void _bayer_highlights(void **state)
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
   for(int i = 0; i < W * H; i++) pixels[i] = .5f;
-  _render(pipe, 0, 0, W, H);
-  assert_int_not_equal(piece->analysis_hash, DT_INVALID_HASH);
+  assert_memory_equal(_render(pipe, 0, 0, W, H), pixels, W * H * sizeof(float));
 
   // replace pixels under the same source key. All clipped sites lie in
   // the two columns left over when dividing the sensor into 3x3 cells
@@ -624,12 +620,12 @@ static void _bayer_highlights(void **state)
   assert_float_equal(_render(pipe, 0, 0, W, H)[edge], .5f, 0.f);
 
   // an interrupted calculation cannot supply the first-open clipping decision
-  module->process_plain = _cancel_highlights;
+  piece->process_halide = _cancel_highlights;
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f, DT_DEVICE_NONE);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  module->process_plain = module->so->process_plain;
+  piece->process_halide = module->process_halide;
   assert_true(stopped);
-  assert_int_equal(piece->analysis_hash, DT_INVALID_HASH);
+  assert_null(piece->readout);
   assert_false(pipe->plan_complete);
 }
 

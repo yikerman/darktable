@@ -84,6 +84,10 @@ dt_halide_kernels(rawprepare.cc rawprepare_u16 rawprepare_float rawprepare_linea
 dt_halide_kernels(demosaic.cc demosaic_rcd)
 dt_halide_kernels(nlmeans.cc nlmeans)
 dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet denoiseprofile_variance)
+dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_analyze highlights_analyze_linear
+                  highlights_opposed highlights_opposed_linear highlights_lch highlights_lch_xtrans highlights_inpaint)
+dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bilinear highlights_guide
+                  highlights_heat highlights_remosaic)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
