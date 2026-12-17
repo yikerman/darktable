@@ -96,6 +96,7 @@ dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bili
 dt_halide_kernels(temperature.cc temperature)
 dt_halide_kernels(lens.cc lens_manual lens_metadata_vignette lens_metadata_warp lensfun_vignette lensfun_warp)
 dt_halide_kernels(blend.cc blend_scene blend_display blend_lab blend_raw)
+dt_halide_kernels(mask_refine.cc mask_tone mask_blur mask_feather)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

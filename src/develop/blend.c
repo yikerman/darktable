@@ -27,7 +27,7 @@
 #include "develop/masks.h"
 #include "develop/tiling.h"
 #include "develop/imageop_math.h"
-#include "halide/kernels.h"
+#include "halide/filters.h"
 #include <math.h>
 
 typedef enum _develop_mask_post_processing
@@ -542,43 +542,6 @@ static gboolean _raster_mask(dt_dev_pixelpipe_iop_t *piece, float *mask,
   return TRUE;
 }
 
-static void _develop_blend_process_mask_tone_curve(float *const restrict mask,
-                                                   const size_t buffsize,
-                                                   const float contrast,
-                                                   const float brightness,
-                                                   const float opacity)
-{
-  // empirical mask threshold for fully transparent masks
-  const float mask_epsilon = 16.0f * FLT_EPSILON;
-  const float e = expf(3.f * contrast);
-
-  DT_OMP_FOR_SIMD(aligned(mask:64))
-  for(size_t k = 0; k < buffsize; k++)
-  {
-    float x = 2.0f * mask[k] / opacity - 1.0f;
-    if(1.f - brightness <= 0.f)
-      x = mask[k] <= mask_epsilon ? -1.f : 1.f;
-    else if(1.f + brightness <= 0.f)
-      x = mask[k] >= 1.f - mask_epsilon ? 1.f : -1.f;
-    else if(brightness > 0.f)
-    {
-      x = (x + brightness) / (1.f - brightness);
-      x = fminf(x, 1.f);
-    }
-    else
-    {
-      x = (x + brightness) / (1.f + brightness);
-      x = fmaxf(x, -1.f);
-    }
-    const float cval = 0.5f * (x * e / (1.f + (e - 1.f) * fabsf(x))) + 0.5f;
-    /*  we don't want *very* small masking values possibly resulting from above maths
-        so we make sure they above a threshold
-    */
-    const float mval = cval > 1e-6f ? cval : 0.0f;
-    mask[k] = CLIP(mval) * opacity;
-  }
-}
-
 #ifdef HAVE_OPENCL
 // only the mask crosses the device boundary during element feathering
 static void _feather_form_mask_cl(dt_dev_pixelpipe_iop_t *piece,
@@ -637,51 +600,24 @@ error:
 }
 #endif
 
-static void _feather_mask(dt_dev_pixelpipe_iop_t *piece,
-                          float *mask,
-                          const dt_iop_roi_t *roi,
-                          const gboolean use_out,
-                          const float radius)
+static int _mask_step(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
+                      const dt_masks_refinement_t *r, const float opacity,
+                      const _develop_mask_post_processing op, const dt_halide_backend_t *backend,
+                      halide_buffer_t *input, halide_buffer_t *output)
 {
-  const float weight = _get_guide_weight(piece);
-  const float sqrt_eps = _get_feathering_eps(piece);
-#ifdef HAVE_OPENCL
-  if(piece->blend_refine_cl)
+  const float scale = roi->scale / piece->iscale;
+  if(op == DEVELOP_MASK_POST_BLUR)
   {
-    _feather_form_mask_cl(piece, mask, roi, use_out, radius, weight, sqrt_eps);
-    return;
+    const dt_halide_gaussian_t g = dt_halide_gaussian(r->blur_radius * scale, DT_IOP_GAUSSIAN_ZERO);
+    return backend->mask_blur(input, DT_HALIDE_GAUSSIAN(g), output);
   }
-#endif
+  if(op == DEVELOP_MASK_POST_TONE_CURVE)
+    return backend->mask_tone(input, expf(3.f * r->contrast), r->brightness, opacity, output);
 
-  const float *guide = use_out ? piece->blend_refine_guide_out : piece->blend_refine_guide_in;
-  const size_t width = roi->width;
-  const size_t height = roi->height;
-  const int ch = piece->colors;
-  const dt_iop_roi_t *const in = piece->blend_refine_roi_in;
-  float *crop = NULL;
-  if(!use_out && (in->width != roi->width || in->height != roi->height))
-  {
-    crop = dt_alloc_align_float(width * height * ch);
-    if(!crop)
-    {
-      piece->process_failed = TRUE;
-      return;
-    }
-    dt_iop_copy_image_roi(crop, guide, ch, in, roi);
-    guide = crop;
-  }
-
-  const int w = _required_w(radius, roi->scale / piece->iscale, MAX(roi->width, roi->height));
-  float *const src = dt_alloc_align_float(width * height);
-  if(src)
-  {
-    dt_iop_image_copy_by_size(src, mask, width, height, 1);
-    guided_filter(guide, src, mask, width, height, ch, w, sqrt_eps, weight, 0.f, 1.f);
-    dt_free_align(src);
-  }
-  else
-    piece->process_failed = TRUE;
-  dt_free_align(crop);
+  const dt_halide_call_t *const images = piece->blend_images;
+  const int w = _required_w(r->feathering_radius, scale, MAX(roi->width, roi->height));
+  halide_buffer_t *const guide = op == DEVELOP_MASK_POST_FEATHER_OUT ? images->output : images->input;
+  return backend->mask_feather(input, guide, w, _get_feathering_eps(piece), _get_guide_weight(piece), output);
 }
 
 // a member has unit opacity until its group folds it in. The whole mask
@@ -694,28 +630,28 @@ static void _post_process_mask(dt_dev_pixelpipe_iop_t *piece,
 {
   _develop_mask_post_processing ops[3];
   const size_t n = _get_post_operations(r, piece->colors, opacity, ops);
+  if(!n || piece->process_failed) return;
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  dt_halide_buffer_t input;
+  dt_halide_bind_channels(&input, roi, mask, 1);
+  dt_halide_buffer_t *const result = dt_halide_alloc_channels(cpu, roi, 1);
+  if(!result) piece->process_failed = TRUE;
   for(size_t i = 0; i < n && !piece->process_failed; i++)
   {
-    if(ops[i] == DEVELOP_MASK_POST_BLUR)
+#ifdef HAVE_OPENCL
+    if(piece->blend_refine_cl && (ops[i] == DEVELOP_MASK_POST_FEATHER_IN || ops[i] == DEVELOP_MASK_POST_FEATHER_OUT))
     {
-      const float sigma = r->blur_radius * roi->scale / piece->iscale;
-      const float mmax[] = { 1.0f };
-      const float mmin[] = { 0.0f };
-      dt_gaussian_t *g = dt_gaussian_init(roi->width, roi->height, 1, mmax, mmin, sigma, 0);
-      if(!g)
-      {
-        piece->process_failed = TRUE;
-        return;
-      }
-      dt_gaussian_blur(g, mask, mask);
-      dt_gaussian_free(g);
+      _feather_form_mask_cl(piece, mask, roi, ops[i] == DEVELOP_MASK_POST_FEATHER_OUT,
+                            r->feathering_radius, _get_guide_weight(piece), _get_feathering_eps(piece));
+      continue;
     }
-    else if(ops[i] == DEVELOP_MASK_POST_TONE_CURVE)
-      _develop_blend_process_mask_tone_curve(mask, (size_t)roi->width * roi->height,
-                                             r->contrast, r->brightness, opacity);
+#endif
+    if(_mask_step(piece, roi, r, opacity, ops[i], cpu, &input.buffer, &result->buffer))
+      piece->process_failed = TRUE;
     else
-      _feather_mask(piece, mask, roi, ops[i] == DEVELOP_MASK_POST_FEATHER_OUT, r->feathering_radius);
+      dt_iop_image_copy_by_size(mask, result->storage, roi->width, roi->height, 1);
   }
+  dt_halide_free(result);
 }
 
 void dt_develop_blend_refine_form_mask(dt_iop_module_t *self,
@@ -906,6 +842,11 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   const dt_masks_refinement_t r = _global_refinement(piece);
   const float opacity = CLIP(d->opacity / 100.0f);
   gboolean mask_is_uniform_fallback = FALSE;
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_channels(&src, roi_in, (void *)ivoid, piece->colors);
+  dt_halide_bind_channels(&dst, roi_out, ovoid, piece->colors);
+  const dt_halide_call_t images = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->blend_images = &images;
   piece->blend_refine_guide_in = ivoid;
   piece->blend_refine_guide_out = ovoid;
   piece->blend_refine_roi_in = roi_in;
@@ -970,12 +911,10 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   if(!(request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY))
   {
     const dt_halide_backend_t *const backend = dt_halide_backend(NULL);
-    dt_halide_buffer_t input, processed, coverage;
-    dt_halide_bind_channels(&input, roi_in, (void *)ivoid, piece->colors);
-    dt_halide_bind_channels(&processed, roi_out, ovoid, piece->colors);
+    dt_halide_buffer_t coverage;
     dt_halide_bind_channels(&coverage, roi_out, mask, 1);
     dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, roi_out, piece->colors);
-    if(!result || _blend_pixels(piece, backend, &input.buffer, &processed.buffer, &coverage.buffer, &result->buffer))
+    if(!result || _blend_pixels(piece, backend, images.input, images.output, &coverage.buffer, &result->buffer))
       piece->process_failed = TRUE;
     else
       dt_iop_image_copy_by_size(ovoid, result->storage, owidth, oheight, piece->colors);
@@ -1010,6 +949,7 @@ void dt_develop_blend_process(dt_iop_module_t *self,
   }
 
 done:
+  piece->blend_images = NULL;
   piece->blend_refine_guide_in = NULL;
   piece->blend_refine_guide_out = NULL;
   piece->blend_refine_roi_in = NULL;

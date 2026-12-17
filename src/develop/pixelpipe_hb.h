@@ -170,6 +170,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
+  const dt_halide_call_t *blend_images;
   const float *blend_refine_guide_in;
   const float *blend_refine_guide_out;
   const dt_iop_roi_t *blend_refine_roi_in;
