@@ -1,0 +1,21 @@
+name: Set up Halide
+description: Build or restore the Halide generator compiler
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v6
+      id: compiler
+      with:
+        path: halide
+        key: halide-${{ runner.os }}-${{ runner.arch }}-${{ env.CXX }}-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ hashFiles('src/.ci/build-halide.cmake') }}
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        if [[ "${{ steps.compiler.outputs.cache-hit }}" != true ]]; then
+          cmake -P src/.ci/build-halide.cmake "$GITHUB_WORKSPACE/halide"
+        fi
+        echo "Halide_ROOT=$GITHUB_WORKSPACE/halide" >> "$GITHUB_ENV"
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: '& "$env:GITHUB_WORKSPACE/src/.ci/halide-windows.ps1"'

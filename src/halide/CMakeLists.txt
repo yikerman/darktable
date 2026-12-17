@@ -1,5 +1,19 @@
+# Halide emits MSVC COFF. Its /EXPORT directives disable MinGW's automatic
+# plugin exports, and x64 uses a different name for the same stack probe.
+function(dt_halide_mingw target)
+  if(MINGW)
+    if(Halide_CMAKE_TARGET STREQUAL "x86-64-windows")
+      set(probe --redefine-sym=__chkstk=___chkstk_ms)
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_OBJCOPY}" --remove-section=.drectve ${probe} "$<TARGET_FILE:${target}>"
+      VERBATIM)
+  endif()
+endfunction()
+
 # All kernels in a pipe must use the same runtime and device context.
 add_halide_runtime(dt_halide_runtime)
+dt_halide_mingw(dt_halide_runtime)
 
 add_library(dt_halide STATIC runtime.c)
 set_target_properties(dt_halide PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -30,6 +44,7 @@ function(dt_halide_kernels source)
       set(kernel "dt_hl_${op}_${backend}")
       add_halide_library(${kernel} FROM ${generator} GENERATOR dt_${op}
                          USE_RUNTIME dt_halide_runtime FEATURES ${features_${backend}})
+      dt_halide_mingw(${kernel})
       target_link_libraries(dt_halide PRIVATE ${kernel})
       string(APPEND headers "#include \"${kernel}.h\"\n")
     endforeach()
