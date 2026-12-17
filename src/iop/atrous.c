@@ -287,7 +287,7 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_atrous_data_t *const d = piece->data;
   if(d->scales.count)
-    tiling->factor = tiling->factor_cl = 1.f + 2.f * tiling->factor;
+    tiling->factor = 1.f + 2.f * tiling->factor;
 }
 
 void init(dt_iop_module_t *self)

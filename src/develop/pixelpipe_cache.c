@@ -208,7 +208,7 @@ dt_iop_buffer_dsc_t *dt_dev_pixelpipe_cache_reserve(
   line->pending = TRUE;
   line->ioporder = piece ? piece->iop_order : 0;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "pipe cache get",
-                pipe, piece ? piece->module : NULL, DT_DEVICE_NONE, NULL, NULL,
+                pipe, piece ? piece->module : NULL, NULL, NULL,
                 "line %d at %p, hash=%" PRIx64, index, line->data, line->hash);
   return &line->dsc;
 }
@@ -244,7 +244,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   if(invalidated)
     dt_print_pipe(DT_DEBUG_PIPE,
     order ? "pipecache invalidate" : "pipecache flush",
-    pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
+    pipe, NULL, NULL, NULL,
     "%s%i cachelines after ioporder=%i",
     info ? info : "",
     invalidated, order);
@@ -266,7 +266,7 @@ void dt_dev_pixelpipe_invalidate_cacheline(const dt_dev_pixelpipe_t *pipe,
     {
       cache->lines[k].hash = DT_INVALID_HASH;
       if(info)
-        dt_print_pipe(DT_DEBUG_PIPE, "invalidate cacheline", pipe, NULL, pipe->devid, NULL, NULL,
+        dt_print_pipe(DT_DEBUG_PIPE, "invalidate cacheline", pipe, NULL, NULL, NULL,
           "iop_order=%d '%s'", cache->lines[k].ioporder, info);
     }
   }
@@ -294,7 +294,7 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
   const size_t now = _get_pipe_cache_mem(pipe);
   if(now < before)
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, trim ? "pipe cache trim" : "pipe cache check",
-      pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "freed %zu MB, now %zu MB, limit %zu MB",
+      pipe, NULL, NULL, NULL, "freed %zu MB, now %zu MB, limit %zu MB",
       (before - now) / DT_MEGA, now / DT_MEGA, limit / DT_MEGA);
 }
 
@@ -303,7 +303,7 @@ void dt_dev_pixelpipe_cache_report(dt_dev_pixelpipe_t *pipe)
   const dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   size_t working = 0;
   for(int k = 0; k < DT_PIPECACHE_MIN; k++) working += cache->lines[k].size;
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, "cache report", pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
+  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, "cache report", pipe, NULL, NULL, NULL,
     "working %zu MB, retained %zu MB, auxiliary %zu MB, peak pixel storage %zu MB, hits/run %.2f, hits/test %.3f",
     working / DT_MEGA, (cache->allmem - working) / DT_MEGA,
     (_get_pipe_cache_mem(pipe) - cache->allmem) / DT_MEGA, cache->max_allmem / DT_MEGA,

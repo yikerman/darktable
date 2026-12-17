@@ -71,21 +71,14 @@ static const char *dt_supported_extensions[] __attribute__((unused)) = {"@DT_SUP
 #cmakedefine HAVE___GET_CPUID 1
 #cmakedefine HAVE_PTHREAD_NP_H 1
 
+#define DT_GPU_LABEL "@DT_GPU_LABEL@"
+
 #cmakedefine HAVE_OMP_FIRSTPRIVATE_WITH_CONST 1
 
 #cmakedefine HAVE_THREAD_RWLOCK_ARCH_T_READERS 1
 
 #cmakedefine HAVE_THREAD_RWLOCK_ARCH_T_NR_READERS 1
 
-/******************************************************************************
- * OpenCL target settings
- * OpenCL 1.2 is the version supported by Apple, otherwise we use 3.0
- *****************************************************************************/
-#ifdef HAVE_APPLE_KEYCHAIN
- #define CL_TARGET_OPENCL_VERSION 120
-#else
- #define CL_TARGET_OPENCL_VERSION 300
-#endif
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

@@ -24,7 +24,6 @@
 
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "control/conf.h"
 #include "develop/blend.h"
 #include "develop/masks.h"
@@ -45,25 +44,14 @@ static dt_iop_module_t *colorin, *exposure, *agx, *colorout;
 static dt_iop_module_t *balance, *curve;
 static float input[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static float reference[8 * 8 * 4] DT_ALIGNED_ARRAY;
-static gboolean gpu;
-static int gpu_runs;
+static int runs;
 
-#ifdef HAVE_OPENCL
 static int _count_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int err = piece->module->process_halide(piece, call);
-  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
-  return err;
+  assert_ptr_equal(call->backend, darktable.compute_backend);
+  runs++;
+  return piece->module->process_halide(piece, call);
 }
-
-static int _count_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                   cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
-{
-  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
-  if(err == CL_SUCCESS) gpu_runs++;
-  return err;
-}
-#endif
 
 static dt_iop_module_t *_add(const char *op, const int order)
 {
@@ -137,21 +125,13 @@ static void _commit_agx(dt_dev_pixelpipe_t *pipe, const gboolean follow)
 static void _render(dt_dev_pixelpipe_iop_t *piece)
 {
   dt_dev_pixelpipe_t *const pipe = piece->pipe;
-#ifdef HAVE_OPENCL
-  if(gpu)
-  {
-    pipe->halide = dt_halide_backend(piece->process_halide ? "opencl" : NULL);
-    if(piece->process_halide)
-      piece->process_halide = _count_halide;
-    else
-      piece->module->process_cl = _count_cl;
-  }
-#endif
-  const int before = gpu_runs;
+  piece->process_halide = _count_halide;
+  const int before = runs;
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  assert_int_equal(gpu_runs - before, gpu);
+  assert_int_equal(runs, before + 1);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
 }
 
 static void _live_profile(void **state)
@@ -306,42 +286,15 @@ static void _gamut_profile(void **state)
 
 static void _run_operation(dt_dev_pixelpipe_iop_t *piece, float *out)
 {
-  dt_iop_module_t *const module = piece->module;
   const dt_iop_roi_t roi = { .width = 8, .height = 8, .scale = 1.f };
-#ifdef HAVE_OPENCL
-  if(gpu)
-  {
-    dt_dev_pixelpipe_t *const pipe = piece->pipe;
-    if(piece->process_halide)
-    {
-      const dt_halide_backend_t *const backend = dt_halide_backend("opencl");
-      dt_halide_buffer_t *const src = dt_halide_wrap(&roi, input, &piece->dsc_in);
-      dt_halide_buffer_t *const dst = dt_halide_alloc(backend, &roi);
-      assert_non_null(dst);
-      const dt_halide_call_t call = { backend, &src->buffer, &dst->buffer };
-      assert_int_equal(piece->process_halide(piece, &call), 0);
-      assert_int_equal(dt_halide_download(dst, out), 0);
-      dt_halide_free(dst);
-      dt_halide_free(src);
-      return;
-    }
-    pipe->devid = dt_opencl_lock_device(pipe->type);
-    assert_true(pipe->devid > DT_DEVICE_CPU);
-    cl_mem src = dt_opencl_copy_host_to_image(pipe->devid, input, 8, 8, 4 * sizeof(float));
-    cl_mem dst = dt_opencl_alloc_device(pipe->devid, 8, 8, 4 * sizeof(float));
-    assert_non_null(src);
-    assert_non_null(dst);
-    assert_int_equal(module->process_cl(module, piece, src, dst, &roi, &roi), CL_SUCCESS);
-    assert_int_equal(dt_opencl_copy_image_to_host(pipe->devid, out, dst, 8, 8, 4 * sizeof(float)), CL_SUCCESS);
-    dt_opencl_release_mem_object(src);
-    dt_opencl_release_mem_object(dst);
-    dt_opencl_unlock_device(pipe->devid);
-    pipe->devid = DT_DEVICE_NONE;
-    return;
-  }
-#endif
-  module->process(module, piece, input, out, &roi, &roi);
-  assert_false(piece->process_failed);
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, input, &piece->dsc_in);
+  dt_halide_buffer_t dst;
+  dt_halide_bind(&dst, &roi, out);
+  const dt_halide_call_t call = { piece->pipe->halide, &src->buffer, &dst.buffer };
+  assert_int_equal(piece->process_halide(piece, &call), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  halide_device_free(NULL, &dst.buffer);
+  dt_halide_free(src);
 }
 
 static void _check_tone_inputs(dt_dev_pixelpipe_iop_t *piece)
@@ -456,8 +409,9 @@ static void _saturation_window(void **state)
   memcpy(reference, pipe->backbuf, sizeof(reference));
 
   // one pixel needs two box-filter radii and the adjacent confidence samples
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 4, 1, 1, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 4, 1, 1, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   assert_int_equal(piece->processed_roi_in.x, 1);
   assert_int_equal(piece->processed_roi_in.y, 1);
   assert_int_equal(piece->processed_roi_in.width, 7);
@@ -673,14 +627,12 @@ static void _raw_clipping(void **state)
     assert_float_equal(reference[k + 1], 0.f, 0.f);
     assert_float_equal(reference[k + 3], input[k + 3], 0.f);
   }
-#ifdef HAVE_OPENCL
-  if(gpu)
+  if(dt_halide_on_device(pipe->halide))
   {
     float out[8 * 8 * 4] DT_ALIGNED_ARRAY;
     _run_operation(piece, out);
     assert_memory_equal(out, reference, sizeof(out));
   }
-#endif
   dev.gui_attached = TRUE;
   dt_iop_commit_params(marker, marker->params, marker->default_blendop_params, pipe, piece);
   dev.gui_attached = FALSE;
@@ -694,8 +646,8 @@ static void _raw_clipping(void **state)
 
 int main(int argc, char *argv[])
 {
-  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
-  if(dt_test_catalog_init(gpu)) return 1;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_live_profile),
     cmocka_unit_test(_override),
@@ -710,7 +662,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_agx_inputs),
     cmocka_unit_test(_raw_clipping)
   };
-  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
+  const int rc = cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

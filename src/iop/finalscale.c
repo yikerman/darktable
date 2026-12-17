@@ -104,7 +104,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   if(roi_out->scale != 1.f)
     tiling->factor += (float)roi_out->width / roi_in->width; // horizontally resampled rows
-  tiling->factor_cl = tiling->factor;
 }
 
 void distort_mask(dt_iop_module_t *self,

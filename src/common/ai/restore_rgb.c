@@ -42,6 +42,7 @@
 #include "common/darktable.h"
 #include "common/colorspaces.h"
 #include "common/colorspaces_inline_conversions.h"
+#include "common/dwt.h"
 #include "common/imagebuf.h"
 #include "common/math.h"
 #include "common/matrices.h"
@@ -51,12 +52,6 @@
 #include <glib.h>
 #include <math.h>
 #include <string.h>
-
-// forward-declare to avoid pulling in dwt.h (which includes OpenCL
-// types when HAVE_OPENCL is defined — and the AI shared library
-// is built without OpenCL)
-extern void dwt_denoise(float *buf, int width, int height,
-                        int bands, const float *noise);
 
 #define MAX_MODEL_INPUTS 4
 

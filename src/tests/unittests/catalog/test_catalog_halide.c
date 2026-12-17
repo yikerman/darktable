@@ -105,7 +105,7 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t r)
 {
   const int gpu = dt_halide_on_device(darktable.compute_backend);
   calls = device_calls = 0;
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_int_equal(device_calls, gpu);
   assert_int_equal(calls, 1 + (gpu && fail_device));
@@ -588,7 +588,7 @@ static void _scaled_source(void **state)
   for(int gamma = 0; gamma < 2; gamma++)
   {
     pipe->image.colorspace = gamma ? DT_IMAGE_COLORSPACE_SRGB : DT_IMAGE_COLORSPACE_NONE;
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 1, 1, 1, 1, .5f, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 1, 1, 1, 1, .5f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, backend);
     const float factor = gamma ? powf(.5f, 1.f / 2.4f) : .5f;
@@ -674,7 +674,7 @@ static void _sharpen_window(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(windows); i++)
   {
     const dt_iop_roi_t r = windows[i];
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, backend);
     const float *const out = pipe->backbuf;
@@ -714,13 +714,13 @@ static void _grain_window(void **state)
   {
     const int width = W / divisor, height = H / divisor;
     const float scale = 1.f / divisor;
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, backend);
     memcpy(reference, pipe->backbuf, 4 * width * height * sizeof(float));
     assert_memory_not_equal(reference, input, 4 * width * sizeof(float));
     const dt_iop_roi_t r = { 4, 3, 15, 7, scale };
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, backend);
     const float *const out = pipe->backbuf;
@@ -782,7 +782,7 @@ static void _profile_window(void **state)
       assert_float_equal(reference[i], input[i], 1e-3f);
 
     device_calls = 0;
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, backend);
     assert_int_equal(device_calls, dt_halide_on_device(backend) ? 2 : 0);
@@ -893,17 +893,9 @@ static void _color_path(void **state)
 
 int main(int argc, char *argv[])
 {
-  if(dt_test_catalog_init(FALSE)) return 1;
-  backend = dt_halide_backend(argc > 1 ? argv[1] : "cpu");
-  int rc = 77;
-  if(!backend) goto cleanup;
-  if(dt_halide_on_device(backend))
-  {
-    halide_dimension_t dim = { 0, 4, 1, 0 };
-    halide_buffer_t probe = { .type = { .code = halide_type_float, .bits = 32 }, .dim = &dim, .dimensions = 1 };
-    if(halide_device_malloc(NULL, &probe, backend->device())) goto cleanup;
-    halide_device_free(NULL, &probe);
-  }
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
+  backend = darktable.compute_backend;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
@@ -924,8 +916,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_rgb_profiles, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
-  rc = cmocka_run_group_tests(tests, NULL, NULL);
-cleanup:
+  const int rc = cmocka_run_group_tests(tests, NULL, NULL);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

@@ -307,7 +307,6 @@ void gui_post_expose(dt_lib_module_t *self,
                                  snap->history_end,
                                  snap->id,
                                  NULL,
-                                 DT_DEVICE_NONE,
                                  FALSE,
                                  &output);
       d->snap_requested = FALSE;

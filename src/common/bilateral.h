@@ -30,26 +30,6 @@ typedef struct dt_bilateral_t
   float *buf __attribute__((aligned(64)));
 } __attribute__((packed)) dt_bilateral_t;
 
-size_t dt_bilateral_memory_use(const int width,      // width of input image
-                               const int height,     // height of input image
-                               const float sigma_s,  // spatial sigma (blur pixel coords)
-                               const float sigma_r); // range sigma (blur luma values)
-
-size_t dt_bilateral_memory_use2(const int width,      // width of input image
-                                const int height,     // height of input image
-                                const float sigma_s,  // spatial sigma (blur pixel coords)
-                                const float sigma_r); // range sigma (blur luma values)
-
-size_t dt_bilateral_singlebuffer_size(const int width,      // width of input image
-                                      const int height,     // height of input image
-                                      const float sigma_s,  // spatial sigma (blur pixel coords)
-                                      const float sigma_r); // range sigma (blur luma values)
-
-size_t dt_bilateral_singlebuffer_size2(const int width,      // width of input image
-                                       const int height,     // height of input image
-                                       const float sigma_s,  // spatial sigma (blur pixel coords)
-                                       const float sigma_r); // range sigma (blur luma values)
-
 void dt_bilateral_grid_size(dt_bilateral_t *b, const int width, const int height, const float L_range,
                             float sigma_s, const float sigma_r);
 

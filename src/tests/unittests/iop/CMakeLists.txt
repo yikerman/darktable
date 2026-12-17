@@ -21,6 +21,7 @@ add_cmocka_test(test_colorin_rgb
 add_cmocka_test(test_computation
                 SOURCES test_computation.c
                 LINK_LIBRARIES lib_darktable cmocka)
+target_compile_definitions(test_computation PRIVATE DT_TEST_GPU="${DT_GPU}")
 
 add_cmocka_test(test_toneequal
                 SOURCES test_toneequal.c

@@ -1014,7 +1014,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   else
     tiling->factor += (_wavelets(d) ? 2.f : 1.f)
                       + ((float)roi_out->width * roi_out->height) / ((float)roi_in->width * roi_in->height);
-  tiling->factor_cl = tiling->factor;
 }
 
 typedef struct dt_denoiseprofile_transform_t

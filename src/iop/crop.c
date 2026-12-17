@@ -566,7 +566,7 @@ void modify_roi_out(dt_iop_module_t *self,
   roi_out->width = MAX(4, roi_out->width - dw);
   roi_out->height = MAX(4, roi_out->height - dh);
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE,
-    "crop aspects", piece->pipe, self, DT_DEVICE_NONE, roi_in, NULL,
+    "crop aspects", piece->pipe, self, roi_in, NULL,
     " %s%s%sAspect=%.3f. odx: %.1f ody: %.1f --> width: %.1f height: %.1f aligners=%d %d corr=%d %d",
     d->aspect < 0.0f ? "toggled " : "",
     keep_aspect ? "fixed " : "",

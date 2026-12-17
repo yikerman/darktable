@@ -201,7 +201,7 @@ static GList *_get_disabled_modules(const dt_dev_pixelpipe_iop_t *piece,
       g_strlcat(buf, " ", PATH_MAX);
     }
     dt_print_pipe(DT_DEBUG_PARAMS | DT_DEBUG_PIPE, "module_filter_out",
-          piece->pipe, piece->module, DT_DEVICE_NONE, NULL, NULL,
+          piece->pipe, piece->module, NULL, NULL,
           "%s", buf);
     g_free(buf);
   }
@@ -266,7 +266,7 @@ static void _resolve_overlay(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_
 
   g_private_set(&ancestors, &path);
   d->frame = dt_dev_image(imgid, width, height, TRUE, -1, -1,
-                          _get_disabled_modules(piece, imgid), piece->pipe->devid, TRUE, &sink);
+                          _get_disabled_modules(piece, imgid), TRUE, &sink);
   g_private_set(&ancestors, path.next);
 
   if(!d->frame) return;

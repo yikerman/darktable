@@ -1279,7 +1279,7 @@ void gui_update(dt_iop_module_t *self)
   _color_finetuning_slider(self);
 
   dt_print_pipe(DT_DEBUG_PIPE,
-    "used preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
+    "used preset", NULL, self, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(p->preset),
     chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);
@@ -1666,7 +1666,7 @@ static void _btn_toggled(GtkGestureSingle *gesture,
 
   const dt_dev_chroma_t *chr = &self->dev->chroma;
   dt_print_pipe(DT_DEBUG_PIPE,
-    "toggled preset", NULL, self, DT_DEVICE_NONE, NULL, NULL,
+    "toggled preset", NULL, self, NULL, NULL,
     "preset='%s': D65 %.3f %.3f %.3f, AS-SHOT %.3f %.3f %.3f",
     _preset_to_str(preset),
     chr->D65coeffs[0], chr->D65coeffs[1], chr->D65coeffs[2], chr->as_shot[0], chr->as_shot[1], chr->as_shot[2]);

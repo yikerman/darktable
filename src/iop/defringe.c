@@ -109,7 +109,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   tiling->factor += 2.f; // two directions per axis for both chroma channels
-  tiling->factor_cl = tiling->factor;
 }
 
 static void _lattice(float *offsets, const int samples, const int next, const float span)

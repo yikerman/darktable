@@ -27,11 +27,9 @@
 /* A parametric (blendif) mask as an element of a group.
  *
  * The form carries its own blendif settings (dt_masks_point_parametric_t), so
- * a mask can hold several, combined with any operator, as shapes are. It
- * renders through the blend colorspace's make_mask function, against the
- * module's input and output images, which dt_develop_blend_process() lends the
- * group renderer through the piece's blend_refine_* context (read back from
- * the device in the OpenCL pipe). */
+ * a mask can hold several, combined with any operator, as shapes are.
+ * The group borrows the module's input and unblended output through
+ * piece->blend_images. */
 
 // the localized label of a parametric form: its channel's name, or a generic
 // one when its colorspace has no channel table. The panel's rename takes the
@@ -218,14 +216,6 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *module,
 {
   if(!form->points) return 0;
   dt_dev_pixelpipe_iop_t *const pc = (dt_dev_pixelpipe_iop_t *)piece;
-#ifdef HAVE_OPENCL
-  if(piece->blend_refine_cl)
-  {
-    const dt_develop_blend_params_t params = _parameters(piece, form);
-    dt_develop_blendif_make_mask_cl(pc, &params, buffer);
-    return !piece->process_failed;
-  }
-#endif
   if(!piece->blend_images)
   {
     dt_iop_image_fill(buffer, 1.f, roi->width, roi->height, 1);

@@ -1,6 +1,5 @@
 /*
- * HDR transfer functions for the CPU color pipeline. The OpenCL counterpart
- * is data/kernels/hdr_transfer.h; keep both files in sync.
+ * HDR transfer functions for host color conversions
  * Copyright (C) 2026 darktable developers.
  * SPDX-License-Identifier: GPL-3.0-or-later
  */

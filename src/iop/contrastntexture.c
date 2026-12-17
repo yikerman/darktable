@@ -380,7 +380,6 @@ void tiling_callback(dt_iop_module_t *self,
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   // two pairs of lowpass and correction, plus two directions per axis for both moments
   tiling->factor += 3.f;
-  tiling->factor_cl = tiling->factor;
 }
 
 static void _set_display(dt_iop_module_t *self, const dt_iop_contrastntexture_details_display_t display)

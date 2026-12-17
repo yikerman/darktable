@@ -32,8 +32,7 @@
  * channels under any operator, as every element does.
  *
  * It renders through dt_dev_get_raster_mask(), which returns the source mask
- * distorted to the requesting module's output roi. The group renders on the
- * CPU in the OpenCL pipe too, so it works the same there.
+ * distorted to the requesting module's output roi.
  *
  * each element resolves its source in the active prefix of this pipe.
  * the editor can renumber instances while this pipe is rendering

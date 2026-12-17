@@ -191,7 +191,7 @@ static void init_piece(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
 {
   memset(pipe, 0, sizeof(*pipe));
   pipe->type = DT_DEV_PIXELPIPE_EXPORT;
-  pipe->devid = DT_DEVICE_CPU;
+  pipe->halide = backend;
   pipe->image.flags = DT_IMAGE_RAW;
   pipe->image.buf_dsc = (dt_iop_buffer_dsc_t){ .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   dt_dev_wb_set_neutral(&pipe->wb);

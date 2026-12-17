@@ -26,8 +26,6 @@
 }
 </xsl:variable>
 
-  <xsl:param name="HAVE_OPENCL">1</xsl:param>
-
 <!-- The basic structure of the generated file -->
 
 <xsl:template match="/">
@@ -303,37 +301,23 @@ G_GNUC_UNUSED static void _welcomescreen_translation_stubs(void)
 
   <!-- reset callbacks -->
 
-  <xsl:for-each select="./dtconfiglist/dtconfig[@prefs or @dialog]">
-    <xsl:if test="name != 'opencl' or $HAVE_OPENCL=1">
-      <xsl:choose>
-        <xsl:when test="type = 'bool'">
-          <!-- do not generate CB as using a generic one -->
-        </xsl:when>
-        <xsl:when test="type/enum">
-          <!-- do not generate CB as using a generic one -->
-        </xsl:when>
-        <xsl:otherwise>
-          <xsl:text>static gboolean&#xA;click_widget_</xsl:text><xsl:value-of select="generate-id(.)"/><xsl:text> (GtkWidget *label, GdkEventButton *event, GtkWidget *widget)&#xA;{&#xA;  if(!click_widget_label(label, event, widget)&#xA;     &amp;&amp; event->type == GDK_2BUTTON_PRESS)&#xA;  {</xsl:text>
-          <xsl:apply-templates select="." mode="reset"/>
-          <xsl:text>&#xA;    return TRUE;&#xA;  }&#xA;  return FALSE;&#xA;}&#xA;&#xA;</xsl:text>
-        </xsl:otherwise>
-      </xsl:choose>
-    </xsl:if>
+  <xsl:for-each select="./dtconfiglist/dtconfig[@prefs or @dialog][not(type = 'bool' or type/enum)]">
+    <xsl:text>static gboolean&#xA;click_widget_</xsl:text><xsl:value-of select="generate-id(.)"/><xsl:text> (GtkWidget *label, GdkEventButton *event, GtkWidget *widget)&#xA;{&#xA;  if(!click_widget_label(label, event, widget)&#xA;     &amp;&amp; event->type == GDK_2BUTTON_PRESS)&#xA;  {</xsl:text>
+    <xsl:apply-templates select="." mode="reset"/>
+    <xsl:text>&#xA;    return TRUE;&#xA;  }&#xA;  return FALSE;&#xA;}&#xA;&#xA;</xsl:text>
   </xsl:for-each>
 
   <!-- response callbacks (on dialog close) -->
 
   <xsl:for-each select="./dtconfiglist/dtconfig[@prefs or @dialog]">
-    <xsl:if test="name != 'opencl' or $HAVE_OPENCL=1">
-      <xsl:text>static void&#xA;preferences_response_callback_</xsl:text><xsl:value-of select="generate-id(.)"/>
-      <xsl:text> (GtkDialog *dialog, gint response_id, GtkWidget *widget)&#xA;</xsl:text>
-      <xsl:text>{&#xA;</xsl:text>
-      <xsl:text>  if(!preferences_response_callback(dialog, response_id, widget))</xsl:text>
-      <xsl:text>&#xA;  {</xsl:text>
-      <xsl:apply-templates select="." mode="change"/>
-      <xsl:text>&#xA;  }&#xA;</xsl:text>
-      <xsl:text>}&#xA;&#xA;</xsl:text>
-    </xsl:if>
+    <xsl:text>static void&#xA;preferences_response_callback_</xsl:text><xsl:value-of select="generate-id(.)"/>
+    <xsl:text> (GtkDialog *dialog, gint response_id, GtkWidget *widget)&#xA;</xsl:text>
+    <xsl:text>{&#xA;</xsl:text>
+    <xsl:text>  if(!preferences_response_callback(dialog, response_id, widget))</xsl:text>
+    <xsl:text>&#xA;  {</xsl:text>
+    <xsl:apply-templates select="." mode="change"/>
+    <xsl:text>&#xA;  }&#xA;</xsl:text>
+    <xsl:text>}&#xA;&#xA;</xsl:text>
   </xsl:for-each>
 
   <!-- restart callbacks (on change) -->
@@ -372,17 +356,6 @@ static void init_tab_generated(GtkWidget *dialog, GtkWidget *stack)
 
   <xsl:for-each select="./section">
     <xsl:variable name="section" select="@name"/>
-    <xsl:choose>
-    <!-- the devices are only known at runtime, preferences.c builds this section -->
-    <xsl:when test="$section = 'cldevices'">
-      <xsl:if test="$HAVE_OPENCL = 1">
-        <xsl:text>
-#ifdef HAVE_OPENCL
-    _preferences_opencl_devices(GTK_GRID(grid), &amp;line, _("</xsl:text><xsl:value-of select="@title"/><xsl:text>"));
-#endif</xsl:text>
-      </xsl:if>
-    </xsl:when>
-    <xsl:otherwise>
     <xsl:text>
     {
       GtkWidget *seclabel = gtk_label_new(_("</xsl:text><xsl:value-of select="@title"/><xsl:text>"));
@@ -392,13 +365,10 @@ static void init_tab_generated(GtkWidget *dialog, GtkWidget *stack)
       gtk_grid_attach(GTK_GRID(grid), lbox, 0, line++, 2, 1);
     }</xsl:text>
 
-    <xsl:for-each select="/dtconfiglist/dtconfig[((@section != 'general' and @section = $section) or
-                                                  (@section  = 'general' and @prefs = $pref) and ($section = 'general' or not($section)))
-                                                 and (name != 'opencl' or $HAVE_OPENCL = 1)]">
+    <xsl:for-each select="/dtconfiglist/dtconfig[(@section != 'general' and @section = $section) or
+                                                 (@section = 'general' and @prefs = $pref and ($section = 'general' or not($section)))]">
       <xsl:apply-templates select="." mode="tab_block"/>
     </xsl:for-each>
-    </xsl:otherwise>
-    </xsl:choose>
   </xsl:for-each>
   <xsl:text>
   }</xsl:text>

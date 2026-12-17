@@ -587,7 +587,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   if(d->exposure_fusion)
   {
     tiling->factor += 4.5f; // three pyramids with odd dimensions rounded up
-    tiling->factor_cl = tiling->factor;
   }
 }
 

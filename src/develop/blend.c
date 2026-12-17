@@ -19,10 +19,7 @@
 #include "blend.h"
 #include "common/gaussian.h"
 #include "common/colorspaces_inline_conversions.h"
-#include "common/guided_filter.h"
 #include "common/imagebuf.h"
-#include "common/interpolation.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/imageop.h"
 #include "develop/masks.h"
@@ -258,24 +255,6 @@ static inline float _detail_mask_threshold(const float level,
   return 0.005f * (detail ? sqrf(level) : 1.0f - sqrtf(fabs(level)));
 }
 
-#ifdef HAVE_OPENCL
-static gboolean _apply_detail_mask(dt_dev_pixelpipe_iop_t *piece,
-                                    const dt_iop_roi_t *roi,
-                                    const float *detail,
-                                    float *mask)
-{
-  const float *const warped = dt_dev_distort_detail_mask(piece, detail);
-  if(!warped) return FALSE;
-
-  const size_t count = (size_t)roi->width * roi->height;
-  DT_OMP_FOR_SIMD(aligned(mask, warped : 64))
-  for(size_t i = 0; i < count; i++)
-    mask[i] *= CLIP(warped[i]);
-  return TRUE;
-}
-
-#endif
-
 static int _refine_detail(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **plane,
                           const dt_iop_roi_t *roi, const float level)
 {
@@ -445,25 +424,6 @@ static dt_masks_refinement_t _global_refinement(const dt_dev_pixelpipe_iop_t *pi
   };
 }
 
-// the guided-filter feathering of a member or group reads the guide image
-static gboolean _needs_guide(const dt_masks_point_group_t *pt,
-                             const dt_masks_form_t *form,
-                             const dt_masks_form_t *owner,
-                             void *data)
-{
-  const dt_dev_pixelpipe_iop_t *const piece = data;
-  return pt->refinement.enabled && pt->refinement.feathering_radius > 0.1f
-         && piece->colors >= 3;
-}
-
-static gboolean _is_parametric(const dt_masks_point_group_t *pt,
-                               const dt_masks_form_t *form,
-                               const dt_masks_form_t *owner,
-                               void *data)
-{
-  return form && (form->type & DT_MASKS_PARAMETRIC);
-}
-
 /* May the blend render `mask_id`'s group as this module's blend mask?
 
    An IOP_FLAGS_NO_MASKS module (retouch, spots) uses its drawn forms itself in
@@ -535,7 +495,6 @@ static float _get_feathering_eps(const dt_dev_pixelpipe_iop_t *piece)
   return (cst == IOP_CS_RGB && fmode) ? 0.5f : 1.0f;
 }
 
-// the classic blend and its OpenCL upload consume the same coverage
 static gboolean _raster_mask(dt_dev_pixelpipe_iop_t *piece, float *mask,
                              const dt_iop_roi_t *roi, const float opacity)
 {
@@ -560,64 +519,6 @@ static gboolean _raster_mask(dt_dev_pixelpipe_iop_t *piece, float *mask,
     dt_iop_image_scaled_copy(mask, raster, opacity, roi->width, roi->height, 1);
   return TRUE;
 }
-
-#ifdef HAVE_OPENCL
-// only the mask crosses the device boundary during element feathering
-static void _feather_form_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                  float *const mask,
-                                  const dt_iop_roi_t *const roi,
-                                  const gboolean use_out,
-                                  const float radius,
-                                  const float guide_weight,
-                                  const float sqrt_eps)
-{
-  dt_develop_blend_cl_context_t *const c = piece->blend_refine_cl;
-  const int devid = c->devid;
-  const int width = roi->width;
-  const int height = roi->height;
-  const int ch = piece->colors;
-  const int w = _required_w(radius, roi->scale / piece->iscale, MAX(width, height));
-  const dt_iop_roi_t *rin = piece->blend_refine_roi_in;
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem guide = use_out ? c->dev_out : c->dev_in;
-  cl_mem dev_guide = NULL;
-  cl_mem dev_mask_in = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-  cl_mem dev_mask_out = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-  if(!dev_mask_in || !dev_mask_out) goto error;
-
-  if(!use_out && rin && (rin->width != width || rin->height != height))
-  {
-    // the mask's part of the input, as dt_iop_copy_image_roi crops it on the
-    // host and the whole-mask feathering does in dt_develop_blend_process_cl
-    dev_guide = dt_opencl_alloc_device(devid, width, height, sizeof(float) * ch);
-    if(!dev_guide) goto error;
-    const size_t origin[2] = { c->offs[0], c->offs[1] };
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, c->dev_in, dev_guide, origin, CLIMG_ORIGIN,
-                                       region);
-    if(err != CL_SUCCESS) goto error;
-    guide = dev_guide;
-  }
-
-  err = dt_opencl_write_host_to_image(devid, mask, dev_mask_in, width, height, sizeof(float));
-  if(err != CL_SUCCESS) goto error;
-  err = guided_filter_cl(devid, guide, dev_mask_in, dev_mask_out, width, height, ch, w,
-                         sqrt_eps, guide_weight, 0.0f, 1.0f);
-  if(err != CL_SUCCESS) goto error;
-  err = dt_opencl_copy_image_to_host(devid, mask, dev_mask_out, width, height, sizeof(float));
-
-error:
-  if(err != CL_SUCCESS)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_blendop] element feathering: %s", cl_errstr(err));
-    piece->process_failed = TRUE;
-  }
-  dt_opencl_release_mem_object(dev_guide);
-  dt_opencl_release_mem_object(dev_mask_in);
-  dt_opencl_release_mem_object(dev_mask_out);
-}
-#endif
 
 static int _mask_step(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
                       const dt_masks_refinement_t *r, const float opacity,
@@ -648,15 +549,6 @@ static int _refine_plane(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
   const size_t n = _get_post_operations(r, piece->colors, opacity, ops);
   for(size_t i = 0; i < n; i++)
   {
-#ifdef HAVE_OPENCL
-    if(piece->blend_refine_cl && (ops[i] == DEVELOP_MASK_POST_FEATHER_IN || ops[i] == DEVELOP_MASK_POST_FEATHER_OUT))
-    {
-      _feather_form_mask_cl(piece, (float *)(*plane)->buffer.host, roi, ops[i] == DEVELOP_MASK_POST_FEATHER_OUT,
-                            r->feathering_radius, _get_guide_weight(piece), _get_feathering_eps(piece));
-      if(piece->process_failed) return halide_error_code_generic_error;
-      continue;
-    }
-#endif
     dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, roi, 1);
     if(!result) return halide_error_code_out_of_memory;
     const int err = _mask_step(piece, roi, r, opacity, ops[i], backend, &(*plane)->buffer, &result->buffer);
@@ -706,8 +598,7 @@ static void _publish_mask_display(dt_dev_pixelpipe_iop_t *piece, const gboolean 
 }
 
 // an absent group leaves the module active. A missing stored mask
-// applies nowhere, even after inversion. A negative fill means the
-// renderer supplied the plane instead of a constant
+// applies nowhere, even after inversion
 typedef struct _drawn_mask_t
 {
   dt_halide_buffer_t *plane;
@@ -720,7 +611,6 @@ static _drawn_mask_t _drawn_mask(dt_iop_module_t *self,
                                  dt_dev_pixelpipe_iop_t *piece,
                                  const dt_iop_roi_t *roi_in,
                                  const dt_iop_roi_t *roi_out,
-                                 const int devid,
                                  const float details)
 {
   const dt_develop_blend_params_t *const d = piece->blendop_data;
@@ -733,7 +623,7 @@ static _drawn_mask_t _drawn_mask(dt_iop_module_t *self,
     : NULL;
 
   gboolean ok = FALSE;
-  _drawn_mask_t result = { .fill = -1.f };
+  _drawn_mask_t result = { 0 };
   if(form && (form->points || !flexi))
   {
     gboolean pixels_missing = FALSE;
@@ -748,8 +638,7 @@ static _drawn_mask_t _drawn_mask(dt_iop_module_t *self,
     }
     else if(ok && inverted)
     {
-      const dt_halide_backend_t *const backend = piece->blend_images ? piece->blend_images->backend
-                                                                    : dt_halide_backend(NULL);
+      const dt_halide_backend_t *const backend = piece->blend_images->backend;
       dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, roi_out, 1);
       if(!next || backend->blend_opacity(&result.plane->buffer, 1.f, TRUE, &next->buffer))
         piece->process_failed = TRUE;
@@ -765,49 +654,12 @@ static _drawn_mask_t _drawn_mask(dt_iop_module_t *self,
     result.empty = draw && !inverted && feqf(details, 0.f, 1e-6f);
   }
   dt_print_pipe(DT_DEBUG_PIPE, ok ? "blend with form" : "blend without form",
-                piece->pipe, self, devid, roi_in, roi_out, "%s, %s%s%s",
+                piece->pipe, self, roi_in, roi_out, "%s, %s%s%s",
                 dt_iop_colorspace_to_name(dt_develop_blend_colorspace(piece, IOP_CS_NONE)),
                 _develop_blend_colorspace_to_str(d->blend_cst),
                 inverted ? ", inverted" : "",
                 roi_in->width == roi_out->width && roi_in->height == roi_out->height ? "" : ", roi differ");
   return result;
-}
-
-#ifdef HAVE_OPENCL
-// retouch and whole-image analysis can request a larger input.
-// every blend reads the output window from that input
-static float *_allocate_blend_mask(dt_dev_pixelpipe_iop_t *piece,
-                                   const dt_iop_roi_t *in,
-                                   const dt_iop_roi_t *out,
-                                   const int devid)
-{
-  const dt_iop_roi_t window = dt_iop_roi_relative(in, out);
-  const gboolean inside = window.x >= 0 && window.y >= 0
-    && window.x <= in->width - window.width && window.y <= in->height - window.height;
-  float *const mask = inside ? dt_iop_image_alloc(out->width, out->height, 1) : NULL;
-  if(!mask)
-  {
-    dt_print_pipe(DT_DEBUG_ALWAYS, "dt_develop_blend", piece->pipe, piece->module, devid, in, out,
-                  "%s", inside ? "could not allocate buffer for blending" : "skip blending, work area mismatch");
-    dt_iop_piece_clear_raster(piece, NULL);
-  }
-  return mask;
-}
-
-#endif
-
-static void _finish_blend(dt_dev_pixelpipe_iop_t *piece,
-                          const dt_iop_roi_t *in,
-                          const dt_iop_roi_t *out,
-                          float *mask,
-                          const gboolean success,
-                          const gboolean empty)
-{
-  if(success) _publish_mask_display(piece, empty);
-  if(success && dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
-    dt_iop_piece_set_raster(piece, mask, in, out);
-  else
-    dt_iop_piece_clear_raster(piece, mask);
 }
 
 static int _blend_pixels(dt_dev_pixelpipe_iop_t *piece,
@@ -1026,7 +878,7 @@ static int _make_coverage(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *in,
   const gboolean raster = !uniform && (d->mask_mode & DEVELOP_MASK_RASTER);
   _drawn_mask_t shape = { .fill = opacity };
   if(!uniform && !raster)
-    shape = _drawn_mask(piece->module, piece, in, out, DT_DEVICE_NONE, r.details);
+    shape = _drawn_mask(piece->module, piece, in, out, r.details);
   *plane = shape.plane;
   *empty = shape.empty;
   if(piece->process_failed) return halide_error_code_generic_error;
@@ -1092,7 +944,11 @@ int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
     }
   }
   dt_halide_free(plane);
-  _finish_blend(piece, in, out, retained, !err, empty);
+  if(!err) _publish_mask_display(piece, empty);
+  if(!err && retained)
+    dt_iop_piece_set_raster(piece, retained, in, out);
+  else
+    dt_iop_piece_clear_raster(piece, retained);
   return err;
 }
 
@@ -1113,631 +969,12 @@ void dt_develop_blend_process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *pie
   dt_halide_free(result);
 }
 
-#ifdef HAVE_OPENCL
-static int _refine_with_detail_mask_cl(dt_iop_module_t *self,
-                                       dt_dev_pixelpipe_iop_t *piece,
-                                       float *mask,
-                                       const dt_iop_roi_t *roi_in,
-                                       const dt_iop_roi_t *roi_out,
-                                       const float level,
-                                       const int devid)
-{
-  dt_dev_pixelpipe_t *const p = piece->pipe;
-  if(feqf(level, 0.0f, 1e-6f) || !p->scharr.data) return CL_SUCCESS;
-
-  const gboolean detail = (level > 0.0f);
-  const float threshold = 16.0f / MAX(1e-7f, _detail_mask_threshold(level, detail));
-  float *lum = NULL;
-  cl_mem blur = NULL;
-  cl_mem out = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  const int iwidth  = p->scharr.roi.width;
-  const int iheight = p->scharr.roi.height;
-
-  lum = dt_alloc_align_float((size_t)iwidth * iheight);
-  out = dt_opencl_alloc_device_buffer(devid, sizeof(float) * iwidth * iheight);
-  blur = dt_opencl_alloc_device_buffer(devid, sizeof(float) * iwidth * iheight);
-  if((lum == NULL) || (out == NULL) || (blur == NULL))
-    goto error;
-
-  err = dt_opencl_write_buffer_to_device(devid, p->scharr.data, out, 0, sizeof(float) * iwidth * iheight, TRUE);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->blendop->kernel_calc_blend, iwidth, iheight,
-          CLARG(out), CLARG(blur), CLARG(iwidth), CLARG(iheight), CLARG(threshold), CLARG(detail));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_gaussian_fast_blur_cl_buffer(devid, blur, out, iwidth, iheight, 2.0f, 1, 0.0f, 1.0f);
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_read_buffer_from_device(devid, lum, out, 0, sizeof(float) * iwidth * iheight, TRUE);
-  if(err != CL_SUCCESS) goto error;
-
-  if(!_apply_detail_mask(piece, roi_out, lum, mask)) err = DT_OPENCL_PROCESS_CL;
-
-error:
-  if(err != CL_SUCCESS)
-  {
-    dt_control_log(_("detail mask CL blending problem"));
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_OPENCL, "refine with detail_mask",
-                  p, self, devid, roi_in, roi_out, "OpenCL error: %s", cl_errstr(err));
-  }
-  dt_opencl_release_mem_object(blur);
-  dt_opencl_release_mem_object(out);
-  dt_free_align(lum);
-  return err;
-}
-
-void dt_develop_blendif_make_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_develop_blend_params_t *const d,
-                                     float *const mask)
-{
-  dt_develop_blend_cl_context_t *const c = piece->blend_refine_cl;
-  const int width = piece->blend_refine_roi_out->width;
-  const int height = piece->blend_refine_roi_out->height;
-  const int devid = c->devid;
-
-  // the host make_mask functions leave the mask as they found it, all ones
-  // here, for a buffer of the wrong channel count or a scene RGB blend without
-  // a profile, where the kernel would write nothing
-  int kernel;
-  switch(d->blend_cst)
-  {
-    case DEVELOP_BLEND_CS_LAB:
-      kernel = darktable.opencl->blendop->kernel_blendop_mask_Lab;
-      break;
-    case DEVELOP_BLEND_CS_RGB_DISPLAY:
-      kernel = darktable.opencl->blendop->kernel_blendop_mask_rgb_hsl;
-      break;
-    case DEVELOP_BLEND_CS_RGB_SCENE:
-      if(!c->use_profile) return;
-      kernel = darktable.opencl->blendop->kernel_blendop_mask_rgb_jzczhz;
-      break;
-    case DEVELOP_BLEND_CS_RAW:
-      kernel = darktable.opencl->blendop->kernel_blendop_mask_RAW;
-      break;
-    default:
-      return;
-  }
-  if(piece->colors != (d->blend_cst == DEVELOP_BLEND_CS_RAW ? 1 : 4)) return;
-
-  float parameters[DEVELOP_BLENDIF_PARAMETER_ITEMS * DEVELOP_BLENDIF_SIZE] DT_ALIGNED_ARRAY;
-  dt_develop_blendif_process_parameters(parameters, d);
-  const float opacity = CLIP(d->opacity / 100.0f);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_params = dt_opencl_copy_host_to_device_constant(devid, sizeof(parameters),
-                                                             parameters);
-  if(!dev_params) goto error;
-
-  if(!c->dev_ones)
-  {
-    c->dev_ones = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-    c->dev_mask = dt_opencl_alloc_device(devid, width, height, sizeof(float));
-    if(!c->dev_ones || !c->dev_mask) goto error;
-
-    const size_t region[2] = { width, height };
-    err = dt_opencl_fill_image(devid, c->dev_ones, CLIMG_ORIGIN, region, 1.0f);
-    if(err != CL_SUCCESS) goto error;
-
-    // FIXME: still required? As in dt_develop_blend_process_cl
-    dt_opencl_finish(devid);
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-                                         CLARG(c->dev_in), CLARG(c->dev_out),
-                                         CLARG(c->dev_ones), CLARG(c->dev_mask),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(opacity),
-                                         CLARG(d->blendif),
-                                         CLARG(dev_params),
-                                         CLARG(d->mask_mode), CLARG(d->mask_combine),
-                                         CLARRAY(2, c->offs),
-                                         CLARG(c->dev_profile_info), CLARG(c->dev_profile_lut),
-                                         CLARG(c->use_profile));
-  if(err != CL_SUCCESS) goto error;
-
-  err = dt_opencl_copy_image_to_host(devid, mask, c->dev_mask, width, height, sizeof(float));
-
-error:
-  if(err != CL_SUCCESS)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_blendop] parametric element: %s", cl_errstr(err));
-    piece->process_failed = TRUE;
-  }
-  dt_opencl_release_mem_object(dev_params);
-}
-
-static inline void _blend_process_cl_exchange(cl_mem *a, cl_mem *b)
-{
-  cl_mem tmp = *a;
-  *a = *b;
-  *b = tmp;
-}
-
-
-/* we test in pixelpipe processing if this required */
-gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
-                                     cl_mem dev_in,
-                                     cl_mem dev_out,
-                                     const dt_iop_roi_t *roi_in,
-                                     const dt_iop_roi_t *roi_out)
-{
-  dt_develop_blend_params_t *const d = piece->blendop_data;
-  const dt_develop_mask_mode_t mask_mode = d->mask_mode;
-
-  const size_t ch = piece->colors;           // the number of channels in the buffer
-  const int owidth = roi_out->width;
-  const int oheight = roi_out->height;
-  const int dy = roi_out->y - roi_in->y;
-  const int dx = roi_out->x - roi_in->x;
-  const gboolean rois_equal = (roi_in->width == owidth) && (roi_in->height == oheight);
-  float *const mask = _allocate_blend_mask(piece, roi_in, roi_out, piece->pipe->devid);
-  if(!mask) return FALSE;
-
-  // only non-zero if mask_display was set by an _earlier_ module
-  const dt_dev_pixelpipe_display_mask_t mask_display = piece->pipe->mask_display;
-
-  const gboolean raster = mask_mode & DEVELOP_MASK_RASTER;
-  gboolean mask_is_uniform_fallback = FALSE;
-  const dt_dev_pixelpipe_display_mask_t request_mask_display = piece->plan.blend_view.mask;
-  const dt_develop_blend_colorspace_t blend_csp = d->blend_cst;
-  const gboolean uniform = mask_mode == DEVELOP_MASK_ENABLED || piece->plan.blend_view.suppress;
-  const dt_masks_refinement_t r = _global_refinement(piece);
-  const float opacity = CLIP(d->opacity / 100.0f);
-  _develop_mask_post_processing post_operations[3];
-  const size_t post_operations_size = _get_post_operations(&r, ch, opacity, post_operations);
-
-  // setup some kernels
-  int kernel_mask;
-  int kernel;
-  switch(blend_csp)
-  {
-    case DEVELOP_BLEND_CS_RAW:
-      kernel = ch == 1  ? darktable.opencl->blendop->kernel_blendop_RAW
-                        : darktable.opencl->blendop->kernel_blendop_RAW4;
-      kernel_mask = darktable.opencl->blendop->kernel_blendop_mask_RAW;
-      break;
-
-    case DEVELOP_BLEND_CS_RGB_DISPLAY:
-      kernel = darktable.opencl->blendop->kernel_blendop_rgb_hsl;
-      kernel_mask = darktable.opencl->blendop->kernel_blendop_mask_rgb_hsl;
-      break;
-
-    case DEVELOP_BLEND_CS_RGB_SCENE:
-      kernel = darktable.opencl->blendop->kernel_blendop_rgb_jzczhz;
-      kernel_mask = darktable.opencl->blendop->kernel_blendop_mask_rgb_jzczhz;
-      break;
-
-    case DEVELOP_BLEND_CS_LAB:
-    default:
-      kernel = darktable.opencl->blendop->kernel_blendop_Lab;
-      kernel_mask = darktable.opencl->blendop->kernel_blendop_mask_Lab;
-      break;
-  }
-  int kernel_mask_tone_curve = darktable.opencl->blendop->kernel_blendop_mask_tone_curve;
-  int kernel_display_channel = darktable.opencl->blendop->kernel_blendop_display_channel;
-
-  const int devid = piece->pipe->devid;
-  const int offs[2] = { dx, dy };
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  cl_mem dev_blendif_params = NULL;
-  cl_mem dev_boost_factors = NULL;
-  cl_mem dev_mask = NULL;
-  cl_mem dev_mask_2 = NULL;
-  cl_mem dev_tmp = NULL;
-
-  cl_mem dev_profile_info = NULL;
-  cl_mem dev_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *profile_info_cl = NULL;
-  cl_float *profile_lut_cl = NULL;
-
-  cl_mem dev_work_profile_info = NULL;
-  cl_mem dev_work_profile_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *work_profile_info_cl = NULL;
-  cl_float *work_profile_lut_cl = NULL;
-
-  const size_t region[2] = { owidth, oheight };
-
-  // parameters, for every channel the 4 limits + pre-computed
-  // increasing slope and decreasing slope
-  float parameters[DEVELOP_BLENDIF_PARAMETER_ITEMS * DEVELOP_BLENDIF_SIZE] DT_ALIGNED_ARRAY;
-  dt_develop_blendif_process_parameters(parameters, d);
-
-  // copy blend parameters to constant device memory
-  dev_blendif_params = dt_opencl_copy_host_to_device_constant(devid, sizeof(parameters), parameters);
-  if(dev_blendif_params == NULL) goto done;
-
-  dev_mask = dt_opencl_alloc_device(devid, owidth, oheight, sizeof(float));
-  if(dev_mask == NULL) goto done;
-
-  const gboolean swap_mask = !uniform && (post_operations_size || !raster);
-  if(swap_mask)
-  {
-    dev_mask_2 = dt_opencl_alloc_device(devid, owidth, oheight, sizeof(float));
-    if(dev_mask_2 == NULL) goto done;
-  }
-
-  dt_iop_order_iccprofile_info_t profile;
-  const gboolean use_profile = dt_develop_blendif_init_masking_profile(piece, &profile, blend_csp);
-
-  err = dt_ioppr_build_iccprofile_params_cl(use_profile ? &profile : NULL,
-                                            devid, &profile_info_cl,
-                                            &profile_lut_cl,
-                                            &dev_profile_info, &dev_profile_lut);
-  if(err != CL_SUCCESS)
-  {
-    dt_print(DT_DEBUG_OPENCL,
-             "[opencl_blendop] profile_info_cl: %s", cl_errstr(err));
-    goto done;
-  }
-
-  if(uniform)
-  {
-    if(!feqf(r.details, 0.f, 1e-6f))
-    {
-      dt_iop_image_fill(mask, opacity, owidth, oheight, 1);
-      err = _refine_with_detail_mask_cl(self, piece, mask, roi_in, roi_out, r.details, devid);
-      if(err != CL_SUCCESS) goto done;
-      err = dt_opencl_write_host_to_image(devid, mask, dev_mask, owidth, oheight, sizeof(float));
-      if(err != CL_SUCCESS) goto done;
-    }
-    else
-    {
-      // set dev_mask with global opacity value
-      err = dt_opencl_fill_image(devid, dev_mask, CLIMG_ORIGIN, region, opacity);
-      if(err != CL_SUCCESS) goto done;
-    }
-  }
-  else if(raster)
-  {
-    if(_raster_mask(piece, mask, roi_out, opacity))
-    {
-      err = _refine_with_detail_mask_cl(self, piece, mask, roi_in, roi_out, r.details, devid);
-      if(err != CL_SUCCESS) goto done;
-    }
-    if(piece->process_failed)
-    {
-      err = DT_OPENCL_PROCESS_CL;
-      goto done;
-    }
-    err = dt_opencl_write_host_to_image(devid, mask, dev_mask, owidth, oheight, sizeof(float));
-    if(err != CL_SUCCESS) goto done;
-  }
-  else
-  {
-    // parametric members and feathering read the device images directly
-    dt_develop_blend_cl_context_t cl_context =
-      { .devid = devid,
-        .dev_in = dev_in,
-        .dev_out = dev_out,
-        .dev_profile_info = dev_profile_info,
-        .dev_profile_lut = dev_profile_lut,
-        .use_profile = use_profile,
-        .offs = { dx, dy } };
-    piece->blend_refine_roi_in = roi_in;
-    piece->blend_refine_roi_out = roi_out;
-    piece->blend_refine_cl = &cl_context;
-    const _drawn_mask_t drawn = _drawn_mask(self, piece, roi_in, roi_out, devid, r.details);
-    if(drawn.plane)
-    {
-      dt_iop_image_copy_by_size(mask, drawn.plane->storage, owidth, oheight, 1);
-      dt_halide_free(drawn.plane);
-    }
-    else if(drawn.missing)
-      dt_iop_image_fill(mask, 0.f, owidth, oheight, 1);
-    piece->blend_refine_roi_in = NULL;
-    piece->blend_refine_roi_out = NULL;
-    piece->blend_refine_cl = NULL;
-    dt_opencl_release_mem_object(cl_context.dev_ones);
-    dt_opencl_release_mem_object(cl_context.dev_mask);
-    if(piece->process_failed)
-    {
-      err = DT_OPENCL_PROCESS_CL;
-      goto done;
-    }
-
-    mask_is_uniform_fallback = drawn.empty;
-    const float fill = drawn.fill;
-    // blendop.cl reduces to a constant without parametric or detail inputs
-    const gboolean constant_mask = fill >= 0.f && !(mask_mode & DEVELOP_MASK_CONDITIONAL)
-      && feqf(r.details, 0.f, 1e-6f) && (blend_csp != DEVELOP_BLEND_CS_RGB_SCENE || use_profile);
-    if(constant_mask)
-    {
-      const float value =
-        opacity * ((d->mask_combine & DEVELOP_COMBINE_INV) ? 1.0f - fill : fill);
-      err = dt_opencl_fill_image(devid, dev_mask, CLIMG_ORIGIN, region, value);
-      if(err != CL_SUCCESS) goto done;
-    }
-    else
-    {
-      if(fill >= 0.f) dt_iop_image_fill(mask, fill, owidth, oheight, 1);
-      err = _refine_with_detail_mask_cl(self, piece, mask, roi_in, roi_out, r.details, devid);
-      if(err != CL_SUCCESS) goto done;
-
-      err = dt_opencl_write_host_to_image(devid, mask, dev_mask_2, owidth, oheight, sizeof(float));
-      if(err != CL_SUCCESS) goto done;
-
-      // FIXME: still required? It worked around stale reads of dev_in on
-      // old AMD drivers
-      dt_opencl_finish(devid);
-
-      // get parametric mask (if any) and apply global opacity
-      const uint32_t blendif = d->blendif;
-
-      err = dt_opencl_enqueue_kernel_2d_args(devid, kernel_mask, owidth, oheight,
-                CLARG(dev_in), CLARG(dev_out),
-                CLARG(dev_mask_2), CLARG(dev_mask),
-                CLARG(owidth), CLARG(oheight),
-                CLARG(opacity),
-                CLARG(blendif),
-                CLARG(dev_blendif_params),
-                CLARG(mask_mode), CLARG(d->mask_combine),
-                CLARRAY(2, offs),
-                CLARG(dev_profile_info), CLARG(dev_profile_lut), CLARG(use_profile));
-      if(err != CL_SUCCESS)
-      {
-        dt_print(DT_DEBUG_OPENCL,
-                 "[opencl_blendop] apply global opacity: %s", cl_errstr(err));
-        goto done;
-      }
-    }
-
-    // as on the CPU path: the combine inverts for DEVELOP_COMBINE_INV, so
-    // the mask, still 0 on the host, goes over its result
-    if(drawn.missing)
-    {
-      err = dt_opencl_write_host_to_image(devid, mask, dev_mask, owidth, oheight, sizeof(float));
-      if(err != CL_SUCCESS) goto done;
-    }
-  }
-
-  if(!uniform && post_operations_size)
-  {
-    // post processing the mask (it will always be stored in dev_mask)
-    const int featherw = _required_w(d->feathering_radius,
-                                     roi_out->scale / piece->iscale,
-                                     MAX(owidth, oheight));
-    const float sqrt_eps = _get_feathering_eps(piece);
-    const float guide_weight = _get_guide_weight(piece);
-
-    for(size_t index = 0; index < post_operations_size; index++)
-    {
-      _develop_mask_post_processing operation = post_operations[index];
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      if(operation == DEVELOP_MASK_POST_FEATHER_IN)
-      {
-        if(!rois_equal)
-        {
-          cl_mem dev_guide = dt_opencl_alloc_device(devid, owidth, oheight, sizeof(float) * ch);
-          if(dev_guide == NULL) goto done;
-
-          const size_t origin_1[2] = { dx, dy };
-          err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_guide, origin_1, CLIMG_ORIGIN, region);
-          if(err != CL_SUCCESS)
-          {
-            dt_opencl_release_mem_object(dev_guide);
-            goto done;
-          }
-          err = guided_filter_cl(devid, dev_guide, dev_mask, dev_mask_2, owidth, oheight, ch,
-                            featherw, sqrt_eps, guide_weight, 0.0f, 1.0f);
-          dt_opencl_release_mem_object(dev_guide);
-          if(err != CL_SUCCESS) goto done;
-        }
-        else
-        {
-          err = guided_filter_cl(devid, dev_in, dev_mask, dev_mask_2, owidth, oheight, ch,
-                            featherw, sqrt_eps, guide_weight, 0.0f, 1.0f);
-          if(err != CL_SUCCESS) goto done;
-        }
-      }
-      else if(operation == DEVELOP_MASK_POST_FEATHER_OUT)
-      {
-        err = guided_filter_cl(devid, dev_out, dev_mask, dev_mask_2, owidth, oheight, ch,
-                          featherw, sqrt_eps, guide_weight, 0.0f, 1.0f);
-        if(err != CL_SUCCESS) goto done;
-      }
-      else if(operation == DEVELOP_MASK_POST_BLUR)
-      {
-        const float sigma = d->blur_radius * roi_out->scale / piece->iscale;
-        const float mmax[] = { 1.0f };
-        const float mmin[] = { 0.0f };
-
-        dt_gaussian_cl_t *g = dt_gaussian_init_cl(devid, owidth, oheight, 1, mmax, mmin, sigma, 0);
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        if(!g) goto done;
-        err = dt_gaussian_blur_cl(g, dev_mask, dev_mask_2);
-        dt_gaussian_free_cl(g);
-        if(err != CL_SUCCESS)
-        {
-          dt_print(DT_DEBUG_OPENCL,
-                   "[opencl_blendop] DEVELOP_MASK_POST_BLUR: %s", cl_errstr(err));
-          goto done;
-        }
-      }
-      else if(operation == DEVELOP_MASK_POST_TONE_CURVE)
-      {
-        const float e = expf(3.f * d->contrast);
-        err = dt_opencl_enqueue_kernel_2d_args(devid, kernel_mask_tone_curve, owidth, oheight,
-                                  CLARG(dev_mask), CLARG(dev_mask_2),
-                                  CLARG(owidth), CLARG(oheight),
-                                  CLARG(e), CLARG(d->brightness), CLARG(opacity));
-        if(err != CL_SUCCESS)
-        {
-          dt_print(DT_DEBUG_OPENCL,
-                   "[opencl_blendop] DEVELOP_MASK_POST_TONE_CURVE: %s", cl_errstr(err));
-          goto done;
-        }
-      }
-      _blend_process_cl_exchange(&dev_mask, &dev_mask_2);
-    }
-  }
-
-  if(swap_mask)
-  {
-    dt_opencl_release_mem_object(dev_mask_2);
-    dev_mask_2 = NULL;
-  }
-
-  // get temporary buffer for output image to overcome readonly/writeonly limitation
-  err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  dev_tmp = dt_opencl_alloc_device(devid, owidth, oheight, sizeof(float) * ch);
-  if(dev_tmp == NULL) goto done;
-  err = dt_opencl_enqueue_copy_image(devid, dev_out, dev_tmp, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  if(err != CL_SUCCESS) goto done;
-
-  if(request_mask_display & DT_DEV_PIXELPIPE_DISPLAY_ANY)
-  {
-    // load the boost factors in the device memory
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    dev_boost_factors = dt_opencl_copy_host_to_device_constant(devid, sizeof(d->blendif_boost_factors),
-                                                               d->blendif_boost_factors);
-    if(dev_boost_factors == NULL) goto done;
-
-    // the display channel of Lab blending is generated in RGB and should be transformed to Lab
-    // the transformation in the pipeline is currently always using the work profile
-    dt_iop_order_iccprofile_info_t *work_profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-    const int use_work_profile = work_profile != NULL;
-
-    err = dt_ioppr_build_iccprofile_params_cl(work_profile, devid,
-                                              &work_profile_info_cl,
-                                              &work_profile_lut_cl,
-                                              &dev_work_profile_info,
-                                              &dev_work_profile_lut);
-    if(err != CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_OPENCL,
-               "[opencl_blendop] work_profile_info_cl: %s", cl_errstr(err));
-      goto done;
-    }
-    // let us display a specific channel
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel_display_channel, owidth, oheight,
-                              CLARG(dev_in), CLARG(dev_tmp), CLARG(dev_mask),
-                              CLARG(dev_out), CLARG(owidth), CLARG(oheight),
-                              CLARRAY(2, offs), CLARG(request_mask_display),
-                              CLARG(dev_boost_factors),
-                              CLARG(dev_profile_info), CLARG(dev_profile_lut),
-                              CLARG(use_profile), CLARG(dev_work_profile_info),
-                              CLARG(dev_work_profile_lut), CLARG(use_work_profile));
-    if(err != CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_OPENCL,
-               "[opencl_blendop] kernel_display_channel: %s", cl_errstr(err));
-      goto done;
-    }
-  }
-  else
-  {
-    // apply blending with per-pixel opacity value as defined in dev_mask
-    const float blend_parameter = exp2f(d->blend_parameter);
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, owidth, oheight,
-                              CLARG(dev_in), CLARG(dev_tmp), CLARG(dev_mask), CLARG(dev_out),
-                              CLARG(owidth), CLARG(oheight), CLARG(d->blend_mode),
-                              CLARG(blend_parameter),
-                              CLARRAY(2, offs), CLARG(mask_display));
-    if(err != CL_SUCCESS)
-    {
-      dt_print(DT_DEBUG_OPENCL,
-               "[opencl_blendop] blend_parameter: %s", cl_errstr(err));
-      goto done;
-    }
-  }
-
-  if(dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
-    err = dt_opencl_copy_image_to_host(devid, mask, dev_mask, owidth, oheight, sizeof(float));
-
-done:
-  _finish_blend(piece, roi_in, roi_out, mask, err == CL_SUCCESS, mask_is_uniform_fallback);
-  dt_opencl_release_mem_object(dev_blendif_params);
-  dt_opencl_release_mem_object(dev_boost_factors);
-  dt_opencl_release_mem_object(dev_mask);
-  dt_opencl_release_mem_object(dev_mask_2);
-  dt_opencl_release_mem_object(dev_tmp);
-  dt_ioppr_free_iccprofile_params_cl(&profile_info_cl, &profile_lut_cl,
-                                     &dev_profile_info, &dev_profile_lut);
-  dt_ioppr_free_iccprofile_params_cl(&work_profile_info_cl, &work_profile_lut_cl,
-                                     &dev_work_profile_info,
-                                     &dev_work_profile_lut);
-  if(err != CL_SUCCESS)
-    dt_print(DT_DEBUG_OPENCL | DT_DEBUG_PIPE, "[opencl_blendop] error: %s", cl_errstr(err));
-  return err == CL_SUCCESS;
-}
-#endif
-
-/** global init of blendops */
-dt_blendop_cl_global_t *dt_develop_blend_init_cl_global(void)
-{
-#ifdef HAVE_OPENCL
-  dt_blendop_cl_global_t *b = calloc(1, sizeof(dt_blendop_cl_global_t));
-
-  const int program = 3; // blendop.cl, from programs.conf
-  b->kernel_blendop_mask_Lab =
-    dt_opencl_create_kernel(program, "blendop_mask_Lab");
-  b->kernel_blendop_mask_RAW =
-    dt_opencl_create_kernel(program, "blendop_mask_RAW");
-  b->kernel_blendop_mask_rgb_hsl =
-    dt_opencl_create_kernel(program, "blendop_mask_rgb_hsl");
-  b->kernel_blendop_mask_rgb_jzczhz =
-    dt_opencl_create_kernel(program, "blendop_mask_rgb_jzczhz");
-  b->kernel_blendop_Lab =
-    dt_opencl_create_kernel(program, "blendop_Lab");
-  b->kernel_blendop_RAW =
-    dt_opencl_create_kernel(program, "blendop_RAW");
-  b->kernel_blendop_RAW4 =
-    dt_opencl_create_kernel(program, "blendop_RAW4");
-  b->kernel_blendop_rgb_hsl =
-    dt_opencl_create_kernel(program, "blendop_rgb_hsl");
-  b->kernel_blendop_rgb_jzczhz =
-    dt_opencl_create_kernel(program, "blendop_rgb_jzczhz");
-  b->kernel_blendop_mask_tone_curve =
-    dt_opencl_create_kernel(program, "blendop_mask_tone_curve");
-  b->kernel_blendop_display_channel =
-    dt_opencl_create_kernel(program, "blendop_display_channel");
-  b->kernel_calc_blend =
-    dt_opencl_create_kernel(program, "calc_detail_blend");
-
-  return b;
-#else
-  return NULL;
-#endif
-}
-
-/** global cleanup of blendops */
-void dt_develop_blend_free_cl_global(dt_blendop_cl_global_t *b)
-{
-#ifdef HAVE_OPENCL
-  if(!b) return;
-
-  dt_opencl_free_kernel(b->kernel_blendop_mask_Lab);
-  dt_opencl_free_kernel(b->kernel_blendop_mask_RAW);
-  dt_opencl_free_kernel(b->kernel_blendop_mask_rgb_hsl);
-  dt_opencl_free_kernel(b->kernel_blendop_mask_rgb_jzczhz);
-  dt_opencl_free_kernel(b->kernel_blendop_Lab);
-  dt_opencl_free_kernel(b->kernel_blendop_RAW);
-  dt_opencl_free_kernel(b->kernel_blendop_RAW4);
-  dt_opencl_free_kernel(b->kernel_blendop_rgb_hsl);
-  dt_opencl_free_kernel(b->kernel_blendop_rgb_jzczhz);
-  dt_opencl_free_kernel(b->kernel_blendop_mask_tone_curve);
-  dt_opencl_free_kernel(b->kernel_blendop_display_channel);
-  dt_opencl_free_kernel(b->kernel_calc_blend);
-  free(b);
-#endif
-}
-
 /** blend version */
 int dt_develop_blend_version(void)
 {
   return DEVELOP_BLEND_VERSION;
 }
 
-/** report back specific memory requirements for blend step (only relevant for OpenCL path).
-    We need this to calculate maximum CL mem requirements to be sure we can process the whole
-    module incl blend processing on GPU as would do an early CPU fallback if requirements
-    are not met.
-*/
 void tiling_callback_blendop(dt_iop_module_t *self,
                              dt_dev_pixelpipe_iop_t *piece,
                              const dt_iop_roi_t *roi_in,
@@ -1745,9 +982,7 @@ void tiling_callback_blendop(dt_iop_module_t *self,
                              dt_develop_tiling_t *tiling)
 {
   tiling->factor = 0.0f;
-  tiling->factor_cl = 0.0f;
   tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
   tiling->overhead = 0;
   tiling->overlap = 0;
   tiling->align = 1;
@@ -1762,53 +997,18 @@ void tiling_callback_blendop(dt_iop_module_t *self,
     // so normalize to roi_size
     dt_dev_detail_mask_t *details = &piece->pipe->scharr;
     if(details->data)
-    {
       tiling->factor = 0.5f * (float)(details->roi.width * details->roi.height) / (roi_in->width * roi_in->height);
-      tiling->factor_cl = tiling->factor;
-    }
   }
 
   if(bldata->feathering_radius > 0.1f) // we don't feather below that
   {
-    const int devid = piece->pipe->devid;
-    if(devid > DT_DEVICE_CPU)
-    {
-      /* OpenCL feathering does simple internal tiling for less mem pressure,
-         we still need some mem here for this.
-      */
-      tiling->factor_cl = MAX(tiling->factor_cl, 1.0f);
-    }
     tiling->factor = MAX(tiling->factor, 18.0f * 0.25f); // we need all 18 intermediate guided filter mask buffers
 
     tiling->factor += 1.5f; // in + (guide, tmp) + two quarter buffers for the mask
-    tiling->factor_cl += 1.5f;
   }
 
   const float outnorm = (float)(roi_out->width * roi_out->height) / (roi_in->width * roi_in->height);
   tiling->factor += outnorm;
-  tiling->factor_cl += outnorm;
-
-  // the OpenCL blend renders a flexi group on the host, but evaluates its
-  // parametric elements on the device, into two one-channel buffers of the
-  // output size (dt_develop_blendif_make_mask_cl)
-  const dt_masks_form_t *const form =
-    piece->pipe->devid > DT_DEVICE_CPU
-    && (bldata->mask_mode & (DEVELOP_MASK_MASK | DEVELOP_MASK_FLEXI))
-      ? dt_masks_get_from_id_ext(piece->pipe->forms,
-                                 dt_develop_blend_mask_group_id(piece->module, bldata))
-      : NULL;
-  if(form && dt_masks_group_walk(piece->pipe->forms, form, _is_parametric, NULL))
-    tiling->factor_cl += 0.5f * outnorm;
-
-  // feathering an element on the device takes two more, a crop of the input
-  // when the rois differ (_feather_form_mask_cl), and room for the internal
-  // tiling of guided_filter_cl, as the whole-mask feathering reserves above
-  if(form && dt_masks_group_walk(piece->pipe->forms, form, _needs_guide, (void *)piece))
-  {
-    const gboolean crop = roi_in->width != roi_out->width
-                          || roi_in->height != roi_out->height;
-    tiling->factor_cl += 1.0f + (crop ? 1.5f : 0.5f) * outnorm;
-  }
 }
 
 /** check if content of params is all zero, indicating a

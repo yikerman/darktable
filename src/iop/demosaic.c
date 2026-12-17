@@ -585,7 +585,7 @@ static int _gain_map_halide(const dt_dev_pixelpipe_iop_t *piece,
   const float x0 = (float)image->crop_x + roi->x / roi->scale;
   const float y0 = (float)image->crop_y + roi->y / roi->scale;
   const float step = 1.0f / roi->scale;
-  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, piece->module, DT_DEVICE_NONE, roi, NULL,
+  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, piece->module, roi, NULL,
                 "OpcodeList3 %ux%u map, %u planes; raw origin=%.1f,%.1f step=%.3f",
                 gm->map_points_h, gm->map_points_v, gm->map_planes, x0, y0, step);
 

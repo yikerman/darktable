@@ -27,9 +27,6 @@
 #include "common/dttypes.h"
 #include "develop/imageop.h"
 
-#ifdef HAVE_OPENCL
-#include <CL/cl.h>           // for cl_mem
-#endif
 
 struct dt_iop_module_t;
 struct dt_develop_t;
@@ -42,7 +39,7 @@ typedef struct dt_iop_order_iccprofile_info_t
   char filename[DT_IOP_COLOR_ICC_LEN];
   cmsHPROFILE profile; // the registry's profile the info was made from
   dt_iop_color_intent_t intent;
-  dt_colormatrix_t matrix_in; // don't align on more than 16 bits or OpenCL will fail
+  dt_colormatrix_t matrix_in;
   dt_colormatrix_t matrix_out;
   int lutsize;
   float *lut_in[3];
@@ -231,56 +228,6 @@ void dt_ioppr_transform_image_colorspace_rgb
    const dt_iop_order_iccprofile_info_t *const profile_info_to,
    const char *message);
 
-#ifdef HAVE_OPENCL
-typedef struct dt_colorspaces_cl_global_t
-{
-  int kernel_colorspaces_transform_lab_to_rgb_matrix;
-  int kernel_colorspaces_transform_rgb_matrix_to_lab;
-} dt_colorspaces_cl_global_t;
-
-// must be in synch with colorspaces.cl dt_colorspaces_iccprofile_info_cl_t
-typedef struct dt_colorspaces_iccprofile_info_cl_t
-{
-  cl_float matrix_in[9];
-  cl_float matrix_out[9];
-  cl_int lutsize;
-  cl_float unbounded_coeffs_in[3][3];
-  cl_float unbounded_coeffs_out[3][3];
-  cl_int nonlinearlut;
-  cl_float grey;
-  cl_int hdr_transfer;
-} dt_colorspaces_iccprofile_info_cl_t;
-
-dt_colorspaces_cl_global_t *dt_colorspaces_init_cl_global(void);
-void dt_colorspaces_free_cl_global(dt_colorspaces_cl_global_t *g);
-
-/** build the required parameters for a kernel that uses a profile info */
-cl_int dt_ioppr_build_iccprofile_params_cl
-  (const dt_iop_order_iccprofile_info_t *const profile_info,
-   const int devid,
-   dt_colorspaces_iccprofile_info_cl_t **_profile_info_cl,
-   cl_float **_profile_lut_cl,
-   cl_mem *_dev_profile_info,
-   cl_mem *_dev_profile_lut);
-/** free parameters build with the previous function */
-void dt_ioppr_free_iccprofile_params_cl
-  (dt_colorspaces_iccprofile_info_cl_t **_profile_info_cl,
-   cl_float **_profile_lut_cl, cl_mem *_dev_profile_info,
-   cl_mem *_dev_profile_lut);
-
-/** same as the C version, both return TRUE in case everything went fine */
-gboolean dt_ioppr_transform_image_colorspace_cl
-  (struct dt_iop_module_t *self,
-   const int devid,
-   cl_mem dev_img_in,
-   cl_mem dev_img_out,
-   const int width,
-   const int height,
-   const dt_iop_colorspace_type_t cst_from,
-   const dt_iop_colorspace_type_t cst_to,
-   dt_iop_colorspace_type_t *converted_cst,
-   const dt_iop_order_iccprofile_info_t *const profile_info);
-#endif
 
 /** the following must have the matrix_in and matrix_out generated */
 

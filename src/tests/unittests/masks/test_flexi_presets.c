@@ -68,7 +68,6 @@ static int _init(const char *configdir, const gboolean load_data)
                    "--cachedir", (char *)configdir,
                    "--datadir", DT_TEST_DATADIR,
                    "--moduledir", DT_TEST_MODULEDIR,
-                   "--disable-opencl",
                    "--conf", "write_sidecar_files=never",
                    NULL };
   const int argc = sizeof(argv) / sizeof(argv[0]) - 1;

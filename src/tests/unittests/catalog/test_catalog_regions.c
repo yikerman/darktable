@@ -24,11 +24,11 @@
 
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "develop/blend.h"
 #include "develop/frame.h"
 #include "develop/pixelpipe.h"
 #include "develop/tiling.h"
+#include "halide/kernels.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -39,15 +39,22 @@ static dt_develop_t *saved;
 static dt_iop_module_t *exposure;
 static float pixels[32 * 16 * 4] DT_ALIGNED_ARRAY;
 static int runs, formats;
-static gboolean gpu, interrupt, cancel;
+static gboolean interrupt, cancel;
 
-static void _report(dt_dev_pixelpipe_iop_t *piece)
+static int _process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
+  assert_ptr_equal(call->backend, darktable.compute_backend);
   runs++;
-  if(piece->plan.readout)
-    dt_dev_pixelpipe_record_result(piece, &piece->linear.scale, sizeof(piece->linear.scale));
-  if(interrupt) dt_pipe_request(piece->pipe);
+  const int err = piece->module->process_halide(piece, call);
   if(cancel) dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_DATA);
+  return err;
+}
+
+static int _report(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  dt_dev_pixelpipe_record_result(piece, &piece->linear.scale, sizeof(piece->linear.scale));
+  if(interrupt) dt_pipe_request(piece->pipe);
+  return 0;
 }
 
 static void _format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
@@ -57,24 +64,6 @@ static void _format(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe,
   self->so->output_format(self, pipe, piece, format);
   format->processed_maximum[1] += 0.25f;
 }
-
-static void _process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const void *input, void *output,
-                     const dt_iop_roi_t *in, const dt_iop_roi_t *out)
-{
-  self->process_plain(self, piece, input, output, in, out);
-  _report(piece);
-}
-
-#ifdef HAVE_OPENCL
-static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                       cl_mem input, cl_mem output, const dt_iop_roi_t *in, const dt_iop_roi_t *out)
-{
-  const int err = dt_test_gain_cl(self, piece, input, output, in, out);
-  if(err == CL_SUCCESS) _report(piece);
-  return err;
-}
-#endif
 
 static void _commit(dt_dev_pixelpipe_t *pipe, const float ev, const gboolean masked)
 {
@@ -104,11 +93,7 @@ static int _setup(void **state)
   exposure = calloc(1, sizeof(*exposure));
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
-  exposure->process = _process;
   exposure->output_format = _format;
-#ifdef HAVE_OPENCL
-  exposure->process_cl = _process_cl;
-#endif
   dev.iop = g_list_append(NULL, exposure);
   for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (float)(i % 509) / 2048.f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -116,6 +101,9 @@ static int _setup(void **state)
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  piece->process_halide = _process;
+  piece->record_readout = _report;
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->input_profile_info = pipe->work_profile_info;
   *state = pipe;
@@ -134,10 +122,10 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y,
 {
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const int before = formats;
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale));
   assert_int_equal(formats, before + 1);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  assert_int_equal(pipe->plan_device >= 0, gpu);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   return dt_frame_pixels(pipe->frame);
 }
 
@@ -219,7 +207,7 @@ static void _cancellation(void **state)
   pipe->view.fast = TRUE;
   cancel = TRUE;
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f, DT_DEVICE_NONE);
+  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f);
   cancel = FALSE;
   assert_true(aborted);
   assert_int_equal(dt_atomic_get_int(&pipe->shutdown), DT_DEV_PIXELPIPE_STOP_DATA);
@@ -331,7 +319,7 @@ static void _accepted_result(void **state)
   interrupt = TRUE;
   _commit(pipe, 2.f, FALSE);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f, DT_DEVICE_NONE);
+  const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   interrupt = FALSE;
   assert_true(aborted);
@@ -362,6 +350,8 @@ static void _retained_inputs(void **state)
   dev.iop = g_list_append(dev.iop, edit);
   pipe->image.flags = DT_IMAGE_RAW;
   dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
+  first->process_halide = _process;
   dt_dev_pixelpipe_iop_t *const crop = pipe->nodes->next->data;
   dt_dev_pixelpipe_iop_t *const target = pipe->nodes->next->next->data;
   pipe->edit = target;
@@ -389,35 +379,29 @@ static void _retained_inputs(void **state)
 static void _tile_limits(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                          const dt_iop_roi_t *in, const dt_iop_roi_t *out, dt_develop_tiling_t *t)
 {
-  const double buffer = fmax(dt_get_singlebuffer_mem(), dt_get_available_pipe_mem(piece->pipe));
-  *t = (dt_develop_tiling_t){ .factor = 3.f, .maxbuf = buffer / (256 * sizeof(float)),
+  const float tile = 256.f * sizeof(float);
+  *t = (dt_develop_tiling_t){ .factor = dt_get_available_pipe_mem(piece->pipe) / tile,
+                              .maxbuf = dt_get_singlebuffer_mem() / tile,
                               .align = 2, .overlap = 1 };
-#ifdef HAVE_OPENCL
-  t->factor_cl = 3.f;
-  t->maxbuf_cl = dt_opencl_get_device_available(piece->pipe->devid) / (3.f * 128 * 4 * sizeof(float));
-#endif
 }
 
-#ifdef HAVE_OPENCL
-static void _resident_tiles(void **state)
+static void _host_tiles(void **state)
 {
-  if(!gpu) return;
   dt_dev_pixelpipe_t *const pipe = *state;
   _commit(pipe, 1.f, FALSE);
   float full[29 * 13 * 4];
   memcpy(full, _render(pipe, 1, 2, 29, 13, 1.f), sizeof(full));
   dt_dev_pixelpipe_cache_flush(pipe);
-  const gboolean fast = darktable.opencl->fast_tiling;
-  darktable.opencl->fast_tiling = TRUE;
+  const dt_halide_backend_t *const selected = darktable.compute_backend;
+  darktable.compute_backend = dt_halide_backend(NULL);
   exposure->tiling_callback = _tile_limits;
   const int before = runs;
   const float *const tiled = _render(pipe, 1, 2, 29, 13, 1.f);
   exposure->tiling_callback = exposure->so->tiling_callback;
-  darktable.opencl->fast_tiling = fast;
+  darktable.compute_backend = selected;
   assert_true(runs - before > 1);
   assert_memory_equal(tiled, full, sizeof(full));
 }
-#endif
 
 static void _transpose(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                        const dt_iop_roi_t *out, dt_iop_roi_t *in)
@@ -488,8 +472,8 @@ static void _tiled_window(void **state)
 
 int main(int argc, char *argv[])
 {
-  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
-  if(dt_test_catalog_init(gpu)) return 1;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_windows),
     cmocka_unit_test(_cancellation),
@@ -500,13 +484,11 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_source_grid),
     cmocka_unit_test(_source_format),
     cmocka_unit_test(_accepted_result),
-#ifdef HAVE_OPENCL
-    cmocka_unit_test(_resident_tiles),
-#endif
+    cmocka_unit_test(_host_tiles),
     cmocka_unit_test(_retained_inputs),
     cmocka_unit_test(_tiled_window)
   };
-  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
+  const int rc = cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

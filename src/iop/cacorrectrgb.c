@@ -225,8 +225,6 @@ void tiling_callback(dt_iop_module_t *self,
   // model scans precede the four full-resolution scans of the input and corrected colors
   tiling->factor += fmaxf(5.f, (d->refine_manifolds ? 7.5f : 6.f) * fraction);
   tiling->maxbuf = fmaxf(1.f, 1.25f * fraction);
-  tiling->factor_cl = tiling->factor;
-  tiling->maxbuf_cl = tiling->maxbuf;
 }
 
 void gui_update(dt_iop_module_t *self)

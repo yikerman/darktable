@@ -28,9 +28,6 @@
 #include <glib.h>
 #include <stdint.h>
 
-#ifdef HAVE_OPENCL
-#include <CL/cl.h>
-#endif
 
 #if defined(__cplusplus) && !defined(INCLUDE_API_FROM_MODULE_H)
 extern "C" {
@@ -271,27 +268,6 @@ DEFAULT(void, process_tiling, struct dt_iop_module_t *self,
                               const struct dt_iop_roi_t *const roi_out,
                               const int bpp);
 
-#ifdef HAVE_OPENCL
-/** the opencl equivalent of process().
- *   Both process_xx_cl() functions return a CL error code with CL_SUCCESS signalling ok.
- *   Please note: until 4.4 this int was in fact used as a gboolean
- *   with TRUE set if the function worked fine.
-*/
-OPTIONAL(int, process_cl, struct dt_iop_module_t *self,
-                          struct dt_dev_pixelpipe_iop_t *piece,
-                          cl_mem dev_in,
-                          cl_mem dev_out,
-                          const struct dt_iop_roi_t *const roi_in,
-                          const struct dt_iop_roi_t *const roi_out);
-/** a tiling variant of process_cl(). */
-DEFAULT(int, process_tiling_cl, struct dt_iop_module_t *self,
-                                struct dt_dev_pixelpipe_iop_t *piece,
-                                const void *const i,
-                                void *const o,
-                                const struct dt_iop_roi_t *const roi_in,
-                                const struct dt_iop_roi_t *const roi_out,
-                                const int bpp);
-#endif
 
 /** this functions are used for distort iop
  * points is an array of float {x1,y1,x2,y2,...}

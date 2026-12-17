@@ -20,7 +20,6 @@
 
 #include "common/darktable.h"
 #include "common/dtdata.h"
-#include "common/opencl.h"
 #include "develop/pixelpipe.h"
 #include "halide/runtime.h"
 #include "dtgtk/button.h"

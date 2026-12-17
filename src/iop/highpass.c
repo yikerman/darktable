@@ -105,7 +105,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   tiling->factor += .5f; // two single-channel scan buffers
-  tiling->factor_cl = tiling->factor;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

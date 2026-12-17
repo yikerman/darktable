@@ -2109,7 +2109,7 @@ static int _init_coeffs_md_v2(const dt_image_t *img,
   const float iwd2 = 0.5f * img->p_width;
   const float iht2 = 0.5f * img->p_height;
 
-  const float r = hypotf_refined(iwd2, iht2);
+  const float r = hypotf(iwd2, iht2);
   const float sr = MIN(iwd2, iht2);
   const float srr = sr / r;
 
@@ -2303,7 +2303,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -2316,7 +2316,7 @@ static gboolean _distort_transform_md(dt_iop_module_t *self,
       const float cy = (p2 - h2) * inv_scale_md;
       const float dr =
         _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                   d->nc, r * hypotf_refined(cx, cy));
+                                   d->nc, r * hypotf(cx, cy));
 
       const float dist1 = points[i] - (dr*cx + w2);
       const float dist2 = points[i + 1] - (dr*cy + h2);
@@ -2349,7 +2349,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
   const float inv_scale_md = 1.0f / d->scale_md;
   const float w2 = 0.5f * piece->buf_in.width;
   const float h2 = 0.5f * piece->buf_in.height;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   for(size_t i = 0; i < 2*points_count; i += 2)
   {
@@ -2357,7 +2357,7 @@ static gboolean _distort_backtransform_md(dt_iop_module_t *self,
     const float cy = (points[i + 1] - h2) * inv_scale_md;
     const float dr =
       _interpolate_linear_spline(d->knots_dist, d->cor_rgb[1],
-                                 d->nc, r * hypotf_refined(cx, cy));
+                                 d->nc, r * hypotf(cx, cy));
 
     points[i] = dr*cx + w2;
     points[i + 1] = dr*cy + h2;
@@ -2383,7 +2383,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
   const float orig_h = roi_in->scale * piece->buf_in.height;
   const float w2 = 0.5f * orig_w;
   const float h2 = 0.5f * orig_h;
-  const float r = 1.0f / hypotf_refined(w2, h2);
+  const float r = 1.0f / hypotf(w2, h2);
 
   const int xoff = roi_in->x;
   const int yoff = roi_in->y;
@@ -2407,7 +2407,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*hypotf_refined(cx, cy));
+                                                    r*hypotf(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -2429,7 +2429,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
       {
         const float dr = _interpolate_linear_spline(d->knots_dist,
                                                     d->cor_rgb[c], d->nc,
-                                                    r*hypotf_refined(cx, cy));
+                                                    r*hypotf(cx, cy));
         const float xs = dr*cx + w2;
         const float ys = dr*cy + h2;
         xm = MIN(xm, xs);
@@ -2495,7 +2495,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float w = roi_in.scale * piece->buf_in.width;
   const float h = roi_in.scale * piece->buf_in.height;
   const float cx = .5f * w, cy = .5f * h;
-  const float radius_scale = 1.f / hypotf_refined(cx, cy);
+  const float radius_scale = 1.f / hypotf(cx, cy);
 
   const dt_iop_lens_grid_cache_t *grids = NULL;
   if(d->method == DT_IOP_LENS_METHOD_LENSFUN && d->lens && d->lens->Maker && d->crop > 0.f)

@@ -30,7 +30,6 @@
 #include "common/interpolation.h"
 #include "common/iop_group.h"
 #include "common/module.h"
-#include "common/opencl.h"
 #include "common/presets.h"
 #include "common/usermanual_url.h"
 #include "control/control.h"
@@ -2116,7 +2115,7 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
     if(g_hash_table_insert(module->raster_mask_names, GINT_TO_POINTER(key), modulename))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-        "raster mask advertised", NULL, module, DT_DEVICE_NONE, NULL, NULL);
+        "raster mask advertised", NULL, module, NULL, NULL);
     }
   }
   else
@@ -2124,7 +2123,7 @@ void dt_iop_advertise_rastermask(dt_iop_module_t *module, const int mask_mode)
     if(g_hash_table_remove(module->raster_mask_names, GINT_TO_POINTER(key)))
     {
       dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS | DT_DEBUG_VERBOSE,
-        "NO raster mask support", NULL, module, DT_DEVICE_NONE, NULL, NULL);
+        "NO raster mask support", NULL, module, NULL, NULL);
     }
   }
 }
@@ -2355,11 +2354,6 @@ void dt_iop_commit_params(dt_iop_module_t *module,
   // data's lock: the renderer reads only this copy
   dt_masks_refine_bypass_commit(module, piece);
 
-#ifdef HAVE_OPENCL
-  // assume process_cl is ready, commit_params can overwrite this.
-  if(module->process_cl)
-    piece->process_cl_ready = TRUE;
-#endif
 
   // register if module allows tiling, commit_params can overwrite this.
   if(module->flags() & IOP_FLAGS_ALLOW_TILING)
@@ -2719,9 +2713,6 @@ void dt_iop_request_focus(dt_iop_module_t *module)
     /* and finally collection restore hinter messages */
     dt_collection_hint_message(darktable.collection);
 
-    if(darktable.cldiff_stats)  // handle visualizing of module having focus
-      dt_dev_reprocess_center(dev, out_focus_module->iop_order);
-
     // we also remove the focus css class
     GtkWidget *iop_w = gtk_widget_get_parent(dt_iop_gui_get_pluginui(out_focus_module));
     dt_gui_remove_class(iop_w, "dt_module_focus");
@@ -2748,9 +2739,6 @@ void dt_iop_request_focus(dt_iop_module_t *module)
 
     /* redraw the expander */
     gtk_widget_queue_draw(module->expander);
-
-    if(darktable.cldiff_stats)  // handle visualizing of module getting focus
-      dt_dev_reprocess_center(dev, module->iop_order);
 
     // we also add the focus css class
     GtkWidget *iop_w =
@@ -4099,7 +4087,7 @@ void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece,
 {
   g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID), mask);
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask",
-                piece->pipe, piece->module, piece->pipe->devid, roi_in, roi_out);
+                piece->pipe, piece->module, roi_in, roi_out);
 }
 
 void dt_iop_piece_clear_raster(const dt_dev_pixelpipe_iop_t *piece, float *mask)
@@ -4449,7 +4437,7 @@ gboolean dt_iop_have_required_input_format(const int req_ch,
     else
     {
       dt_print_pipe(DT_DEBUG_ALWAYS,
-        "unsupported data format", NULL, NULL, DT_DEVICE_NONE, roi_in, roi_out, "no module given");
+        "unsupported data format", NULL, NULL, roi_in, roi_out, "no module given");
     }
     return FALSE;
   }

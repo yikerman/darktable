@@ -271,7 +271,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     err = halide_copy_to_host(NULL, &atmosphere.buffer);
     if(!err)
     {
-      dt_print_pipe(debug, "ambient data", piece->pipe, piece->module, DT_DEVICE_NONE,
+      dt_print_pipe(debug, "ambient data", piece->pipe, piece->module,
                     &roi, &piece->processed_roi_out, "distance_max=%.4f A0=%.4f %.4f %.4f",
                     result[3], result[0], result[1], result[2]);
       if(dt_pipe_is_preview(piece->pipe) && result[3] <= 0.f)

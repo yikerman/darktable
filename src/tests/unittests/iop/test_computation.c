@@ -47,6 +47,7 @@ static int _setup(void **state)
   dev.image_storage.id = 42;
   pipe->image = dev.image_storage;
   pipe->type = DT_DEV_PIXELPIPE_PREVIEW;
+  pipe->halide = dt_halide_backend(NULL);
   params = (dt_iop_exposure_params_t){ .exposure = 1.f };
   module = (dt_iop_module_t){ .so = &so, .dev = &dev, .params = &params,
                               .output_format = output_format, .input_colorspace = default_colorspace, .output_colorspace = default_colorspace };
@@ -191,24 +192,25 @@ static void _device_identity(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   commit_params(&module, (dt_iop_params_t *)&params, pipe, &piece);
-  pipe->devid = DT_DEVICE_CPU;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t semantic = dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE);
   const dt_hash_t cpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
-  pipe->devid = 0;
+  pipe->halide = dt_halide_backend(DT_TEST_GPU);
+  assert_non_null(pipe->halide);
+  assert_true(dt_halide_on_device(pipe->halide));
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t gpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
   assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
   assert_int_not_equal(cpu, gpu);
 
-  // releasing the device must leave the completed preview's key unchanged
-  pipe->devid = DT_DEVICE_CPU;
+  // the next render's preference must leave the completed preview's key unchanged
+  const dt_halide_backend_t *const selected = darktable.compute_backend;
+  darktable.compute_backend = dt_halide_backend(NULL);
   assert_int_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+  pipe->halide = darktable.compute_backend;
+  darktable.compute_backend = selected;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
-  pipe->devid = 1;
-  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_int_not_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
 }
 
 static void _publication(void **state)
@@ -285,8 +287,8 @@ static void _idle_budget(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   const dt_sys_resources_t saved = darktable.dtresources;
-  int memory[4] = { 4096 };
-  darktable.dtresources = (dt_sys_resources_t){ .refresource = memory, .level = -1 };
+  const dt_resource_limits_t memory = { .available = 4096 };
+  darktable.dtresources = (dt_sys_resources_t){ .refresource = &memory, .level = -1 };
   for(int entries = DT_PIPECACHE_MIN; entries <= DT_PIPECACHE_MIN + 1; entries++)
   {
     dt_dev_pixelpipe_cache_cleanup(pipe);

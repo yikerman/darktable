@@ -182,7 +182,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   tiling->factor += .625f;
-  tiling->factor_cl = tiling->factor;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,

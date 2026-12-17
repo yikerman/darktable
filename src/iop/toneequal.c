@@ -825,7 +825,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     const float ratio = ((float)grid.width * grid.height) / ((float)roi_in->width * roi_in->height);
     tiling->factor += .25f + .25f * planes * ratio;
   }
-  tiling->factor_cl = tiling->factor;
 }
 
 /***

@@ -28,7 +28,6 @@
 #include "develop/imageop_math.h"
 #include "develop/preview_data.h"
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
 
@@ -40,8 +39,7 @@ static dt_develop_t dev;
 static dt_develop_t *saved;
 static dt_dev_pixelpipe_t pipe_data;
 static dt_iop_module_t *module;
-static gboolean gpu;
-static int gpu_runs;
+static int runs;
 
 enum { W = 128, H = 96 };
 static float pixels[W * H * 4] DT_ALIGNED_ARRAY;
@@ -53,16 +51,6 @@ static int _cancel_highlights(const dt_dev_pixelpipe_iop_t *piece, const dt_hali
   dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
   return err;
 }
-
-#ifdef HAVE_OPENCL
-static int _process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                       cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
-{
-  const int err = self->so->process_cl(self, piece, in, out, roi_in, roi_out);
-  if(err == CL_SUCCESS) gpu_runs++;
-  return err;
-}
-#endif
 
 static int _setup(void **state)
 {
@@ -99,27 +87,20 @@ static dt_iop_module_t *_add(const char *op, const int order)
 static int _trace_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const int err = piece->module->process_halide(piece, call);
-  if(!err && dt_halide_on_device(call->backend)) gpu_runs++;
+  if(!err && call->backend == darktable.compute_backend) runs++;
   return err;
 }
 
 static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
 {
   module = _add(op, 100);
-#ifdef HAVE_OPENCL
-  if(gpu && module->process_cl) module->process_cl = _process_cl;
-#endif
   dev.image_storage.buf_dsc = (dt_iop_buffer_dsc_t){
     .channels = 4, .datatype = TYPE_FLOAT, .cst = module->default_colorspace(module, pipe, NULL)
   };
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, W, H, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
-  if(gpu && module->process_halide)
-  {
-    dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
-    pipe->halide = dt_halide_backend("opencl");
-    piece->process_halide = _trace_halide;
-  }
+  dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
+  piece->process_halide = _trace_halide;
   dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
   pipe->input_profile_info = pipe->work_profile_info;
 }
@@ -127,10 +108,11 @@ static void _load(dt_dev_pixelpipe_t *pipe, const char *op)
 static const float *_render_scaled(dt_dev_pixelpipe_t *pipe, const int x, const int y,
                                    const int w, const int h, const float scale)
 {
-  const int before = gpu_runs;
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale, DT_DEVICE_NONE));
+  const int before = runs;
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, y, w, h, scale));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  assert_int_equal(gpu_runs - before, gpu);
+  assert_int_equal(runs, before + 1);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   return pipe->backbuf;
 }
 
@@ -301,10 +283,11 @@ static const float *_full_frame(dt_dev_pixelpipe_t *pipe, const int width, const
 {
   dev.gui_attached = TRUE;
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale, DT_DEVICE_NONE);
+  const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   dev.gui_attached = FALSE;
   assert_false(failed);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   return dt_frame_pixels(pipe->frame);
 }
 
@@ -540,7 +523,7 @@ static void _downstream_crop(void **state)
   dev.iop = g_list_append(dev.iop, crop);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
-  if(gpu) piece->process_halide = _trace_halide;
+  piece->process_halide = _trace_halide;
   dt_iop_commit_params(module, module->default_params, module->default_blendop_params, pipe, piece);
   for(int i = 0; i < W * H; i++)
   {
@@ -677,7 +660,7 @@ static void _bayer_highlights(void **state)
 
   // an interrupted calculation cannot supply the first-open clipping decision
   piece->process_halide = _cancel_highlights;
-  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f, DT_DEVICE_NONE);
+  const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   piece->process_halide = module->process_halide;
   assert_true(stopped);
@@ -806,8 +789,9 @@ static void _source_filter(void **state)
     if(i == 2) dt_dev_pixelpipe_cache_flush(pipe);
     dt_dev_pixelpipe_change(pipe, &dev);
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W/2, H/2, .5f, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W/2, H/2, .5f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
     memcpy(samples[i], dt_frame_pixels(pipe->frame), sizeof(samples[i]));
     keys[i] = pipe->backbuf_hash;
   }
@@ -894,8 +878,8 @@ static void _clone_source(void **state)
 
 int main(int argc, char *argv[])
 {
-  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
-  if(dt_test_catalog_init(gpu)) return 1;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test_setup_teardown(_framing, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_enlarge, _setup, _teardown),
@@ -919,7 +903,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_haze_thresholds, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_reconstruct, _setup, _teardown)
   };
-  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, NULL, NULL);
+  const int rc = cmocka_run_group_tests(tests, NULL, NULL);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

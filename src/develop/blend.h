@@ -19,7 +19,6 @@
 #pragma once
 
 #include "common/iop_profile.h"
-#include "common/opencl.h"
 #include "develop/blend_mode.h"
 #include "develop/pixelpipe.h"
 #include "develop/masks.h"
@@ -27,7 +26,6 @@
 #include "dtgtk/gradientslider.h"
 #include "gui/color_picker_proxy.h"
 #include "common/imagebuf.h"
-#include "common/gaussian.h"
 
 #define DEVELOP_BLEND_VERSION (15)
 
@@ -182,24 +180,6 @@ typedef struct dt_masks_point_raster_t
   int instance;                                // multi_priority of that module instance
   dt_mask_id_t id;                             // which mask of the source module
 } dt_masks_point_raster_t;
-
-
-typedef struct dt_blendop_cl_global_t
-{
-  int kernel_blendop_mask_Lab;
-  int kernel_blendop_mask_RAW;
-  int kernel_blendop_mask_rgb_hsl;
-  int kernel_blendop_mask_rgb_jzczhz;
-  int kernel_blendop_Lab;
-  int kernel_blendop_RAW;
-  int kernel_blendop_RAW4;
-  int kernel_blendop_rgb_hsl;
-  int kernel_blendop_rgb_jzczhz;
-  int kernel_blendop_mask_tone_curve;
-  int kernel_blendop_display_channel;
-  int kernel_calc_blend;
-} dt_blendop_cl_global_t;
-
 
 typedef struct dt_iop_gui_blendif_colorstop_t
 {
@@ -649,12 +629,6 @@ gboolean dt_masks_refine_bypass_lookup(const dt_dev_refine_bypass_t *const bypas
 /** hash of a snapshot, for mask cache invalidation */
 dt_hash_t dt_masks_refine_bypass_hash(const dt_dev_refine_bypass_t *const bypass);
 
-
-/** global init of blendops */
-dt_blendop_cl_global_t *dt_develop_blend_init_cl_global(void);
-/** global cleanup of blendops */
-void dt_develop_blend_free_cl_global(dt_blendop_cl_global_t *b);
-
 int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *images,
                             dt_halide_buffer_t *result, const dt_iop_roi_t *in, const dt_iop_roi_t *out);
 
@@ -958,40 +932,6 @@ void dt_iop_gui_blend_masks_creation_continued(dt_iop_module_t *module);
 gboolean blend_color_picker_apply(dt_iop_module_t *module,
                                   GtkWidget *picker,
                                   dt_dev_pixelpipe_t *pipe);
-
-#ifdef HAVE_OPENCL
-/** apply blend for opencl modules*/
-gboolean dt_develop_blend_process_cl(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
-                                     cl_mem dev_in,
-                                     cl_mem dev_out,
-                                     const dt_iop_roi_t *roi_in,
-                                     const dt_iop_roi_t *roi_out);
-
-/** the OpenCL blend's device images and masking profile, lent to the group
- * renderer as piece->blend_refine_cl */
-typedef struct dt_develop_blend_cl_context_t
-{
-  int devid;
-  cl_mem dev_in;
-  cl_mem dev_out;
-  cl_mem dev_profile_info;
-  cl_mem dev_profile_lut;
-  int use_profile;
-  int offs[2];
-  // the parametric elements' buffers, allocated by the first of them and
-  // released by the blend
-  cl_mem dev_ones;
-  cl_mem dev_mask;
-} dt_develop_blend_cl_context_t;
-
-/** evaluate blendif settings `d` on the device into `mask`, sized by
- * piece->blend_refine_roi_out, as the make_mask functions do on the host for a
- * mask of ones. Sets piece->process_failed on an OpenCL error */
-void dt_develop_blendif_make_mask_cl(dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_develop_blend_params_t *const d,
-                                     float *const mask);
-#endif
 
 G_END_DECLS
 

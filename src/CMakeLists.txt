@@ -21,7 +21,6 @@ FILE(GLOB SOURCE_FILES
   "common/act_on.c"
   "common/atomic.c"
   "common/bilateral.c"
-  "common/bilateralcl.c"
   "common/box_filters.cc"
   "common/cache.c"
   "common/calculator.c"
@@ -41,11 +40,9 @@ FILE(GLOB SOURCE_FILES
   "common/dbus.c"
   "common/densecrf.cc"
   "common/distance_transform.c"
-  "common/dlopencl.c"
   "common/dng_opcode.c"
   "common/dtpthread.c"
   "common/dwt.c"
-  "common/dynload.c"
   "common/exif.cc"
   "common/file_location.c"
   "common/film.c"
@@ -54,7 +51,6 @@ FILE(GLOB SOURCE_FILES
   "common/gimp.c"
   "common/gpx.c"
   "common/grouping.c"
-  "common/guided_filter.c"
   "common/hdr_alignment.cc"
   "common/histogram.c"
   "common/history.c"
@@ -77,7 +73,6 @@ FILE(GLOB SOURCE_FILES
   "common/module.c"
   "common/nlmeans_core.c"
   "common/noiseprofiles.c"
-  "common/opencl.c"
   "common/overlay.c"
   "common/pdf.c"
   "common/pfm.c"
@@ -210,7 +205,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   )
 endif()
 
-FILE(GLOB HEADER_FILES "*.h" "common/*.h" "external/OpenCL/CL/*.h" "control/*.h" "iop/*.h" "libs/*.h" "views/*.h")
+FILE(GLOB HEADER_FILES "*.h" "common/*.h" "control/*.h" "iop/*.h" "libs/*.h" "views/*.h")
 
 if(APPLE)
   list(APPEND SOURCE_FILES "osx/osx.mm")
@@ -281,7 +276,6 @@ endif()
 
 include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/external)
-include_directories(SYSTEM ${CMAKE_CURRENT_SOURCE_DIR}/external/OpenCL)
 
 # initial compiler flags
 add_definitions("-DHAVE_CONFIG_H")
@@ -856,11 +850,6 @@ if(USE_ICU)
   endif(ICU_FOUND)
 endif(USE_ICU)
 
-if(USE_OPENCL)
-  add_definitions("-DHAVE_OPENCL")
-endif(USE_OPENCL)
-
-
 # Check for __builtin_cpu_supports here due to a bug in clang/llvm. LLVM uses
 # libgcc to provide the symbols, so if clang wasn't compiled with libgcc, the
 # compiler will say it's available; however the linker cannot find the symbols.
@@ -1151,13 +1140,13 @@ if(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
   add_custom_command(
     DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/darktableconfig.dtd ${DARKTABLE_DATADIR}/darktableconfig.xml
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
-    COMMAND ${Xsltproc_BIN} --nonet --stringparam HAVE_OPENCL ${HAVE_OPENCL} ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${DARKTABLE_DATADIR}/darktableconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+    COMMAND ${Xsltproc_BIN} --nonet ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${DARKTABLE_DATADIR}/darktableconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
     COMMENT "Generating preferences"
   )
   add_custom_command(
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl ${DARKTABLE_DATADIR}/darktableconfig.dtd ${DARKTABLE_DATADIR}/darktableconfig.xml
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
-    COMMAND ${Xsltproc_BIN} --nonet --stringparam HAVE_OPENCL ${HAVE_OPENCL} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl ${DARKTABLE_DATADIR}/darktableconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+    COMMAND ${Xsltproc_BIN} --nonet ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl ${DARKTABLE_DATADIR}/darktableconfig.xml > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
     COMMENT "Generating configuration min/max/default/type"
   )
 else(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
@@ -1165,13 +1154,13 @@ else(NOT ${Xsltproc_BIN} STREQUAL "Xsltproc_BIN-NOTFOUND")
     add_custom_command(
       DEPENDS ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl ${CMAKE_SOURCE_DIR}/data/darktableconfig.dtd ${DARKTABLE_DATADIR}/darktableconfig.xml
       OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
-      COMMAND ${Saxon_BIN} ${DARKTABLE_DATADIR}/darktableconfig.xml ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl HAVE_OPENCL=${HAVE_OPENCL} > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
+      COMMAND ${Saxon_BIN} ${DARKTABLE_DATADIR}/darktableconfig.xml ${CMAKE_SOURCE_DIR}/tools/generate_prefs.xsl > ${CMAKE_CURRENT_BINARY_DIR}/preferences_gen.h
       COMMENT "Generating preferences"
     )
     add_custom_command(
       DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl ${DARKTABLE_DATADIR}/darktableconfig.dtd ${DARKTABLE_DATADIR}/darktableconfig.xml
       OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
-      COMMAND ${Saxon_BIN} ${DARKTABLE_DATADIR}/darktableconfig.xml ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl HAVE_OPENCL=${HAVE_OPENCL} > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
+      COMMAND ${Saxon_BIN} ${DARKTABLE_DATADIR}/darktableconfig.xml ${CMAKE_CURRENT_SOURCE_DIR}/../tools/generate_darktablerc_conf.xsl > ${CMAKE_CURRENT_BINARY_DIR}/conf_gen.h
       COMMENT "Generating configuration min/max/default/type"
     )
   else(NOT ${Saxon_BIN} STREQUAL "Saxon_BIN-NOTFOUND")
@@ -1233,8 +1222,6 @@ endif(USE_XMLLINT)
 add_library(lib_darktable SHARED ${DARKTABLE_BINDIR}/preferences_gen.h ${DARKTABLE_BINDIR}/version_gen.c ${SOURCES})
 set_property(SOURCE "common/interpolation.c" APPEND PROPERTY
   COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
-# The pipeline's colorspace conversions must round like the OpenCL
-# kernels in colorspaces.cl, which do not contract to fma.
 set_property(SOURCE "common/iop_profile.c" APPEND PROPERTY
   COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
 
@@ -1328,11 +1315,6 @@ add_subdirectory(iop ${DARKTABLE_LIBDIR}/plugins)
 
 # Compile export modules
 add_subdirectory(imageio ${DARKTABLE_LIBDIR}/plugins/imageio)
-
-if(HAVE_OPENCL)
-  # have a small test program, to be run as root on some systems to enable the driver to run cl stuff
-  add_subdirectory(cltest)
-endif(HAVE_OPENCL)
 
 # have a command line interface
 add_subdirectory(cli)

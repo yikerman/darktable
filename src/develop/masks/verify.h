@@ -29,9 +29,8 @@
 //
 // It does not compute what the mask should be, which would repeat the beliefs
 // of migrate_legacy.c and pass whenever they are wrong. Both renders go
-// through dt_develop_blend_process() unchanged, and
-// pipe->store_all_raster_masks makes the blend publish its finished mask in
-// piece->raster_masks.
+// through dt_develop_blend_halide(). With GPU processing enabled,
+// replay both edits on that device as well as on the CPU.
 //
 // The image is the generated probe (probe_image.h), never the user's photo:
 // masks are normalized, and parametric ones read whatever pixels are there.

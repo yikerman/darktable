@@ -411,7 +411,7 @@ void dt_interpolation_resample_roi_mask(const dt_interpolation_t *itor,
   dt_halide_bind_channels(&dst, roi_out, out, 1);
   const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
   if(dt_interpolation_resample_halide(itor, &call, roi_in, roi_out))
-    dt_print_pipe(DT_DEBUG_ALWAYS, "resample mask failed", NULL, NULL, DT_DEVICE_CPU, roi_in, roi_out);
+    dt_print_pipe(DT_DEBUG_ALWAYS, "resample mask failed", NULL, NULL, roi_in, roi_out);
 }
 
 // clang-format off

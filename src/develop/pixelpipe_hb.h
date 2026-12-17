@@ -154,7 +154,6 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_iop_roi_t buf_out;
   dt_iop_roi_t processed_roi_in;  // the actual roi that was used for processing the piece
   dt_iop_roi_t processed_roi_out;
-  gboolean process_cl_ready;      // set this to FALSE in commit_params to temporarily disable the use of process_cl
   gboolean process_tiling_ready;  // set this to FALSE in commit_params to temporarily disable tiling
   gboolean process_failed; // a void CPU callback could not produce valid output
 
@@ -171,12 +170,6 @@ typedef struct dt_dev_pixelpipe_iop_t
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
   const dt_halide_call_t *blend_images;
-  const dt_iop_roi_t *blend_refine_roi_in;
-  const dt_iop_roi_t *blend_refine_roi_out;
-  // the same images on the device while dt_develop_blend_process_cl runs,
-  // where the guides above are not read back; NULL otherwise
-  struct dt_develop_blend_cl_context_t *blend_refine_cl;
-
   // the refinements previewed as off, copied at commit time so that the
   // renderer never reads the GUI's set from a worker thread
   dt_dev_refine_bypass_t refine_bypass;
@@ -295,7 +288,6 @@ typedef struct dt_dev_pixelpipe_t
   gint status; // atomic dt_dev_pixelpipe_status_t
   gboolean loading;
   gboolean input_changed;
-  int plan_device; // persists after the executor releases the OpenCL device
   const dt_halide_backend_t *halide;
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
@@ -320,8 +312,6 @@ typedef struct dt_dev_pixelpipe_t
 
   dt_imgid_t output_imgid;
   dt_atomic_int shutdown;
-  // opencl enabled for this pixelpipe?
-  gboolean opencl_enabled;
   gboolean device_error; // retry this plan on the host
   // running in a tiling context?
   gboolean tiling;
@@ -337,8 +327,6 @@ typedef struct dt_dev_pixelpipe_t
   dt_dev_pixelpipe_type_t type;
   // the final output pixel format this pixelpipe will be converted to
   dt_imageio_levels_t levels;
-  // opencl device that has been locked for this pipe.
-  int devid;
   // image struct as it was when the pixelpipe was initialized. copied to avoid race conditions.
   dt_image_t image;
   // an export's override of the image's target (dt_color_target_override())
@@ -543,15 +531,14 @@ typedef struct dt_dev_render_request_t
 
 // returns TRUE if the request could not be published
 gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev,
-                                 const dt_dev_render_request_t *request, int devid);
+                                 const dt_dev_render_request_t *request);
 gboolean dt_dev_pixelpipe_process(dt_dev_pixelpipe_t *pipe,
                              struct dt_develop_t *dev,
                              const int x,
                              const int y,
                              const int width,
                              const int height,
-                             const float scale,
-                             const int devid);
+                             const float scale);
 // convenience method that does not gamma-compress the image.
 gboolean dt_dev_pixelpipe_process_no_gamma(dt_dev_pixelpipe_t *pipe,
                                       struct dt_develop_t *dev,
@@ -587,11 +574,10 @@ void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t 
 void dt_print_pipe_ext(const char *title,
                        const dt_dev_pixelpipe_t *pipe,
                        const struct dt_iop_module_t *mod,
-                       const int device,
                        const dt_iop_roi_t *roi_in,
                        const dt_iop_roi_t *roi_out,
                        const char *msg, ...)
-  __attribute__((format(printf, 7, 8)));
+  __attribute__((format(printf, 6, 7)));
 
 // borrowed until the next mask lookup, like a raster plane
 const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);

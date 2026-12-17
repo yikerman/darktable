@@ -25,7 +25,6 @@ dir  path=opt owner=root group=sys mode=755
 dir  path=opt/darktable owner=root group=root mode=755
 dir  path=opt/darktable/bin owner=root group=root mode=755
 file path=opt/darktable/bin/darktable owner=root group=root mode=755
-file path=opt/darktable/bin/darktable-cltest owner=root group=root mode=755
 file path=opt/darktable/bin/darktable-viewer owner=root group=root mode=755
 dir  path=opt/darktable/lib owner=root group=root mode=755
 dir  path=opt/darktable/lib/darktable owner=root group=root mode=755
@@ -253,29 +252,6 @@ file path=opt/darktable/share/darktable/js/lightbox.js owner=root group=root \
 file path=opt/darktable/share/darktable/js/prototype.js owner=root group=root \
     mode=644
 file path=opt/darktable/share/darktable/js/scriptaculous.js owner=root \
-    group=root mode=644
-dir  path=opt/darktable/share/darktable/kernels owner=root group=root mode=755
-file path=opt/darktable/share/darktable/kernels/atrous.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/basic.cl owner=root group=root \
-    mode=644
-file path=opt/darktable/share/darktable/kernels/blendop.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/demosaic_ppg.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/extended.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/gaussian.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/highpass.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/nlmeans.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/programs.conf owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/sharpen.cl owner=root \
-    group=root mode=644
-file path=opt/darktable/share/darktable/kernels/soften.cl owner=root \
     group=root mode=644
 dir  path=opt/darktable/share/darktable/pixmaps owner=root group=root mode=755
 file path=opt/darktable/share/darktable/pixmaps/dt_logo_128x128.png owner=root \

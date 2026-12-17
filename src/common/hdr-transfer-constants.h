@@ -25,13 +25,8 @@
 #define DT_HDR_HLG_B 0.28466892f
 #define DT_HDR_HLG_C 0.55991073f
 
-/*
- * Derived constants: their exact values rounded to the nearest binary32,
- * written as hex literals, identical in the CPU and OpenCL headers.
- * OpenCL C allows a float division 2.5 ulp of error, also one the compiler
- * folds, so neither side computes them. The HLG system gamma is 1.2, for
- * the nominal 1000 nits display.
- */
+// hex literals keep a single binary32 rounding for host and generator code
+// the HLG system gamma is 1.2 for a nominal 1000 nit display
 #define DT_HDR_PQ_INV_M1 0x1.91c0d6p+2f /* 1 / M1 = 16384 / 2610 */
 #define DT_HDR_PQ_INV_M2 0x1.9f9b58p-7f /* 1 / M2 = 32 / 2523 */
 #define DT_HDR_PQ_1_MINUS_C1 0x1.5p-3f /* 1 - C1 = C2 - C3 = 21 / 128, exact */

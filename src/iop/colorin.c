@@ -206,7 +206,7 @@ void output_format(dt_iop_module_t *self,
     dsc->processed_maximum[k] *= coeffs[k];
   }
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
-    pipe, self, DT_DEVICE_NONE, NULL, NULL, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
+    pipe, self, NULL, NULL, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
     dt_colorspaces_get_name(d->type, NULL),
     dsc->temperature.coeffs[0], coeffs[0],
     dsc->temperature.coeffs[1], coeffs[1],

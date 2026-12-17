@@ -1,10 +1,6 @@
 add_subdirectory(pixmaps ${DARKTABLE_DATADIR}/pixmaps)
 add_subdirectory(styles ${DARKTABLE_DATADIR}/styles)
 
-if(USE_OPENCL)
-	add_subdirectory(kernels ${DARKTABLE_DATADIR}/kernels)
-endif(USE_OPENCL)
-
 FILE(GLOB THEME_FILES "themes/*.css")
 FILE(COPY ${THEME_FILES} DESTINATION "${DARKTABLE_DATADIR}/themes")
 install(FILES ${THEME_FILES} DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/darktable/themes COMPONENT DTApplication)
@@ -174,18 +170,6 @@ endif(USE_MCP)
 #
 # Transform darktableconfig.xml into darktablerc
 #
-
-set(DEFCONFIG_APPLE "false")
-set(DEFCONFIG_NONAPPLE "true")
-set(DEFCONFIG_OPENCL "true")
-
-if(APPLE)
-  # OpenCL support on OS X isn't stable enough to enable it by default
-  set(DEFCONFIG_OPENCL "false")
-  set(DEFCONFIG_APPLE "true")
-  set(DEFCONFIG_NONAPPLE "false")
-endif(APPLE)
-
 
 set(DEFCONFIG_AUDIOPLAYER "aplay")
 if(APPLE)

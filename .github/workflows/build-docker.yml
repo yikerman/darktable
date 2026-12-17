@@ -5,6 +5,7 @@ on:
     branches:
       - master
     paths:
+      - '.ci/build-halide.cmake'
       - '.devcontainer/Dockerfile'
   workflow_dispatch:
 

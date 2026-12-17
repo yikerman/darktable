@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    halide = {
+      url = "github:halide/Halide/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466";
+      flake = false;
+    };
     utils.url = "github:numtide/flake-utils";
   };
 
@@ -10,6 +14,7 @@
     {
       self,
       nixpkgs,
+      halide,
       utils,
       ...
     }:
@@ -17,6 +22,23 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
+        halideCompiler = pkgs.stdenv.mkDerivation {
+          pname = "halide";
+          version = "23.0.0-dev";
+          src = halide;
+          nativeBuildInputs = with pkgs; [ cmake ninja ];
+          buildInputs = with pkgs.llvmPackages_23; [ llvm libclang ];
+          cmakeFlags = [
+            "-DHalide_WASM_BACKEND=OFF"
+            "-DHalide_LLVM_SHARED_LIBS=ON"
+            "-DWITH_AUTOSCHEDULERS=OFF"
+            "-DWITH_PYTHON_BINDINGS=OFF"
+            "-DWITH_SERIALIZATION=OFF"
+            "-DWITH_TESTS=OFF"
+            "-DWITH_TUTORIALS=OFF"
+            "-DWITH_UTILS=OFF"
+          ];
+        };
       in
       {
         packages = rec {
@@ -30,8 +52,8 @@
             nativeBuildInputs = with pkgs; [
               cmake
               desktop-file-utils
+              halideCompiler
               intltool
-              llvmPackages.llvm
               ninja
               perl
               pkg-config
@@ -100,13 +122,13 @@
                 xorg.libXdmcp
                 libxkbcommon
                 xorg.libXtst
-                ocl-icd
                 util-linux
               ]
               ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin gtk-mac-integration
               ++ pkgs.lib.optional pkgs.stdenv.cc.isClang llvmPackages.openmp;
 
             cmakeFlags = [
+              "-DBINARY_PACKAGE_BUILD=ON"
               "-DBUILD_USERMANUAL=False"
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
@@ -124,13 +146,9 @@
                   if pkgs.stdenv.hostPlatform.isDarwin then "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH";
                 libPathPrefix =
                   "$out/lib/darktable"
-                  + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ":${pkgs.ocl-icd}/lib";
+                  + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ":${pkgs.vulkan-loader}/lib";
               in
               ''
-                for f in $out/share/darktable/kernels/*.cl; do
-                  sed -r "s|#include \"(.*)\"|#include \"$out/share/darktable/kernels/\1\"|g" -i "$f"
-                done
-
                 gappsWrapperArgs+=(
                   --prefix ${libPathEnvVar} ":" "${libPathPrefix}"
                 )

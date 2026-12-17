@@ -21,8 +21,7 @@ LC_CTYPE=
 LC_TIME=
 
 
-This build uses OpenMP, but DOES NOT use OpenCL since there is currently
-no Solaris version of that library.
+This build uses OpenMP.
 
 
 This build was created with Solaris 11 from pkg.oracle.com and GCC 4.6

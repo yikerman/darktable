@@ -25,9 +25,8 @@
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
 #include "common/mipmap_cache.h"
-#include "common/opencl.h"
 #include "develop/pixelpipe.h"
-#include "halide/runtime.h"
+#include "halide/kernels.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -40,7 +39,6 @@ static dt_iop_module_t *exposure, *levels;
 static float input[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static float original[8 * 8 * 4] DT_ALIGNED_ARRAY;
 static float reference[8 * 8 * 4] DT_ALIGNED_ARRAY;
-static gboolean gpu;
 static int attempts;
 static int resolutions;
 
@@ -62,24 +60,27 @@ static dt_iop_module_t *_add(const char *op, const int order)
   return m;
 }
 
-#ifdef HAVE_OPENCL
-static int _fail_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                 cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _fail_device(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
+  if(!dt_halide_on_device(call->backend)) return piece->module->process_halide(piece, call);
+
   attempts++;
-  piece->process_failed = TRUE;
-  return DT_OPENCL_PROCESS_CL;
+  if(piece->module == levels)
+  {
+    assert_int_equal(piece->plan.input_cst, IOP_CS_LAB);
+    assert_true(call->input->device);
+    assert_null(call->input->host);
+  }
+  return halide_error_code_device_run_failed;
 }
 
-static int _lose_device(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                        cl_mem in, cl_mem out, const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _lose_device(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
+  const int err = piece->module->process_halide(piece, call);
+  if(err || !dt_halide_on_device(call->backend)) return err;
   attempts++;
-  piece->pipe->device_error = TRUE;
-  piece->process_failed = TRUE;
-  return CL_SUCCESS;
+  return halide_error_code_device_sync_failed;
 }
-#endif
 
 static int _setup(void **state)
 {
@@ -92,9 +93,6 @@ static int _setup(void **state)
     .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
   };
   exposure = _add("exposure", 100);
-#ifdef HAVE_OPENCL
-  if(gpu) exposure->process_cl = dt_test_gain_cl;
-#endif
   levels = _add("levels", 200);
   for(int i = 0; i < 8 * 8 * 4; i++) original[i] = (i % 31 + 1) / 32.f;
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -114,7 +112,7 @@ static int _teardown(void **state)
   return 0;
 }
 
-static void _run(dt_dev_pixelpipe_t *pipe, const gboolean prefix, const gboolean device)
+static void _run(dt_dev_pixelpipe_t *pipe, const gboolean prefix)
 {
   for(GList *n = pipe->nodes; n; n = n->next)
   {
@@ -122,10 +120,11 @@ static void _run(dt_dev_pixelpipe_t *pipe, const gboolean prefix, const gboolean
     dt_iop_module_t *const m = piece->module;
     piece->enabled = prefix || m != exposure;
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
-    if(!device) piece->process_cl_ready = FALSE;
   }
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f, DT_DEVICE_NONE));
+  attempts = 0;
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f));
+  assert_ptr_equal(pipe->halide, attempts ? dt_halide_backend(NULL) : darktable.compute_backend);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
 }
 
@@ -133,10 +132,10 @@ static void _source(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   memcpy(input, original, sizeof(input));
-  _run(pipe, FALSE, FALSE);
+  _run(pipe, FALSE);
   assert_memory_equal(input, original, sizeof(input));
   memcpy(reference, pipe->backbuf, sizeof(reference));
-  _run(pipe, FALSE, FALSE);
+  _run(pipe, FALSE);
   assert_memory_equal(reference, pipe->backbuf, sizeof(reference));
 }
 
@@ -148,7 +147,7 @@ static void _source_windows(void **state)
   first->enabled = second->enabled = FALSE;
   memcpy(input, original, sizeof(input));
   // a crop extending past the top left keeps the origin of the requested window
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const float *const frame = pipe->backbuf;
   for(int y = 0; y < 3; y++)
@@ -157,17 +156,17 @@ static void _source_windows(void **state)
         assert_float_equal(frame[4*(3*y+x)+c], x && y ? input[4*(8*(y-1)+x-1)+c] : 0.f, 0.f);
 
   // scaling a window must sample the same grid as the complete image
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 5, 5, .65f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 5, 5, .65f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   memcpy(reference, pipe->backbuf, 5 * 5 * 4 * sizeof(float));
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 2, 1, 3, 2, .65f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 2, 1, 3, 2, .65f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   for(int y = 0; y < 2; y++)
     assert_memory_equal((const float *)pipe->backbuf + 4 * 3 * y,
                         reference + 4 * (5 * (y + 1) + 2), 4 * 3 * sizeof(float));
 
   // padding a scaled window past the top left keeps the same sampling grid
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, .65f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, -1, -1, 3, 3, .65f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   for(int y = 0; y < 2; y++)
     assert_memory_equal((const float *)pipe->backbuf + 4 * (3 * (y + 1) + 1),
@@ -176,17 +175,18 @@ static void _source_windows(void **state)
   first->enabled = TRUE;
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, first);
   dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 1, 1, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 1, 1, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_float_equal(((const float *)pipe->backbuf)[0], input[4*(8*2+3)], 1e-6f);
 
   for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = .25f;
   dt_dev_pixelpipe_cache_cleanup(pipe);
   assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 0));
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 4, .5f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 4, .5f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_float_equal(((const float *)pipe->backbuf)[0], .25f, 1e-5f);
   // scaled input and operation can share the device. Only the sink needs a host slot
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   const int slots = dt_halide_on_device(pipe->halide) ? 1 : 2;
   assert_int_equal(pipe->cache.allmem, slots * 4 * 4 * 4 * sizeof(float));
   second->enabled = TRUE;
@@ -204,7 +204,7 @@ static void _near_black(void **state)
     input[4*k+2] = -.125f;
     input[4*k+3] = .75f;
   }
-  _run(pipe, FALSE, gpu);
+  _run(pipe, FALSE);
   pipe->image.buf_dsc.cst = IOP_CS_RGB;
   const float *const px = pipe->backbuf;
   assert_float_equal(px[1], px[0] * .25f, 1e-6f);
@@ -221,7 +221,7 @@ static void _constant(void **state)
   pipe->image.buf_dsc.cst = IOP_CS_LAB;
   dt_dev_pixelpipe_cache_flush(pipe);
   for(int k = 0; k < 64; k++) input[4*k] = 50.f;
-  _run(pipe, FALSE, gpu);
+  _run(pipe, FALSE);
   const float L = ((float *)pipe->backbuf)[0];
   *mode = 0;
   *black = 0.f;
@@ -243,21 +243,21 @@ static void _whole_levels(void **state)
     input[4*k+1] = input[4*k+2] = 0.f;
     input[4*k+3] = .75f;
   }
-  _run(pipe, FALSE, gpu);
+  _run(pipe, FALSE);
   const float whole = ((float *)pipe->backbuf)[0];
   const float right = ((float *)pipe->backbuf)[4 * 4];
   dt_iop_commit_params(levels, levels->default_params, levels->default_blendop_params, pipe, piece);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 8, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 8, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const float left = ((float *)pipe->backbuf)[0];
   const int count = piece->histogram_stats.pixels;
   dt_iop_commit_params(levels, levels->default_params, levels->default_blendop_params, pipe, piece);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 0, 4, 8, 1.f, DT_DEVICE_NONE));
+  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 4, 0, 4, 8, 1.f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const float shifted = ((float *)pipe->backbuf)[0];
   // two working buffers must not carry a previous export's distribution
   for(int k = 0; k < 64; k++) input[4*k] *= .5f;
-  _run(pipe, FALSE, gpu);
+  _run(pipe, FALSE);
   const float rescaled = ((float *)pipe->backbuf)[0];
   *mode = 0;
   pipe->image.buf_dsc.cst = IOP_CS_RGB;
@@ -268,57 +268,53 @@ static void _whole_levels(void **state)
   assert_float_equal(rescaled, whole, .01f);
 }
 
+static void _reference(dt_dev_pixelpipe_t *pipe)
+{
+  const dt_halide_backend_t *const selected = darktable.compute_backend;
+  darktable.compute_backend = dt_halide_backend(NULL);
+  memcpy(input, original, sizeof(input));
+  _run(pipe, TRUE);
+  memcpy(reference, pipe->backbuf, sizeof(reference));
+  darktable.compute_backend = selected;
+}
+
 static void _retry(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  memcpy(input, original, sizeof(input));
-  _run(pipe, TRUE, FALSE);
-  memcpy(reference, pipe->backbuf, sizeof(reference));
+  _reference(pipe);
   const float maximum = pipe->backbuf_dsc.processed_maximum[0];
-#ifdef HAVE_OPENCL
-  if(gpu)
+  // fail on either side of the conversion from RGB to Lab
+  for(GList *n = pipe->nodes; n; n = n->next)
   {
-    __typeof__(exposure->process_cl) const convert = exposure->process_cl;
-    exposure->process_cl = _fail_device;
-    levels->process_cl = NULL;
-    _run(pipe, TRUE, TRUE);
-    assert_int_equal(attempts, 1);
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    piece->process_halide = _fail_device;
+    _run(pipe, TRUE);
+    piece->process_halide = piece->module->process_halide;
+    assert_int_equal(attempts, dt_halide_on_device(darktable.compute_backend));
     assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
+    assert_memory_equal(input, original, sizeof(input));
     assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
-    exposure->process_cl = convert;
-    levels->process_cl = _fail_device;
   }
-#endif
-  _run(pipe, TRUE, gpu);
-  assert_int_equal(attempts, gpu ? 2 : 0);
-  assert_float_equal(pipe->backbuf_dsc.processed_maximum[0], maximum, 0.f);
-  assert_memory_equal(input, original, sizeof(input));
-  assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
 }
 
 static void _plan_lifetime(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->next->data;
-  memcpy(input, original, sizeof(input));
-  _run(pipe, TRUE, FALSE);
-  memcpy(reference, pipe->backbuf, sizeof(reference));
+  _reference(pipe);
   piece->resolve = _resolve;
-  attempts = resolutions = 0;
-#ifdef HAVE_OPENCL
-  levels->process_cl = _lose_device;
-#endif
-  _run(pipe, TRUE, gpu);
-  assert_int_equal(attempts, gpu);
+  resolutions = 0;
+  piece->process_halide = _lose_device;
+  _run(pipe, TRUE);
+  assert_int_equal(attempts, dt_halide_on_device(darktable.compute_backend));
   assert_int_equal(resolutions, 1);
-  assert_int_equal(pipe->plan_device, DT_DEVICE_CPU);
+  assert_ptr_equal(pipe->halide, dt_halide_backend(NULL));
   assert_memory_equal(pipe->backbuf, reference, sizeof(reference));
   assert_memory_equal(input, original, sizeof(input));
-#ifdef HAVE_OPENCL
-  levels->process_cl = levels->so->process_cl;
-#endif
-  _run(pipe, TRUE, FALSE);
+  piece->process_halide = levels->process_halide;
+  _run(pipe, TRUE);
   assert_int_equal(resolutions, 2);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
   piece->resolve = NULL;
 }
 
@@ -392,8 +388,9 @@ static void _capture_estimate(void **state)
   for(int i = 0; i < 2; i++)
   {
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, side, side, 1.f, DT_DEVICE_NONE));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, side, side, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
     float settings[2];
     assert_true(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
     assert_float_equal(settings[0], .5f, 0.f);
@@ -407,8 +404,8 @@ static void _capture_estimate(void **state)
 
 int main(int argc, char *argv[])
 {
-  gpu = argc > 1 && !strcmp(argv[1], "--opencl");
-  if(dt_test_catalog_init(gpu)) return 1;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_source),
     cmocka_unit_test(_source_windows),
@@ -420,7 +417,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_sensor_crop),
     cmocka_unit_test(_capture_estimate)
   };
-  const int rc = gpu && !dt_opencl_running() ? 77 : cmocka_run_group_tests(tests, _setup, _teardown);
+  const int rc = cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

@@ -52,23 +52,21 @@ RUN echo 'APT::Get::Assume-Yes "true";' > /etc/apt/apt.conf.d/80forceyes
 # Fix broken packages
 RUN echo 'APT::Get::Fix-Missing "true";' > /etc/apt/apt.conf.d/80fixmissin
 
-ENV GCC_VER=9
-ENV LLVM_VER=10
-
 # pls keep sorted :)
 RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
     apt-get install \
     appstream-util \
-    clang-$LLVM_VER \
+    ca-certificates \
+    clang \
     cmake \
     desktop-file-utils \
-    g++-$GCC_VER \
-    gcc-$GCC_VER \
+    g++ \
+    gcc \
     gettext \
     git \
     intltool \
     libatk1.0-dev \
-    libc++-$LLVM_VER-dev \
+    libc++-dev \
     libcairo2-dev \
     libcolord-dev \
     libcolord-gtk-dev \
@@ -88,7 +86,7 @@ RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
     liblensfun-dev \
     liblua5.2-dev \
     liblua5.3-dev \
-    libomp-$LLVM_VER-dev \
+    libomp-dev \
     libopencv-calib3d-dev \
     libopencv-core-dev \
     libopencv-features2d-dev \
@@ -105,6 +103,7 @@ RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
     libsecret-1-dev \
     libsqlite3-dev \
     libtiff5-dev \
+    libvulkan1 \
     libwebp-dev \
     libx11-dev \
     libxml2-dev \
@@ -124,12 +123,9 @@ RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
 RUN dpkg-divert --add --rename --divert /usr/bin/ld.original /usr/bin/ld && \
     ln -s /usr/bin/ld.gold /usr/bin/ld
 
-# optional: opencl kernels test-compilation
-# pls keep sorted :)
-RUN rm -rf /var/lib/apt/lists/* && apt-get update && \
-    apt-get install clang-$LLVM_VER libclang-common-$LLVM_VER-dev \
-    llvm-$LLVM_VER-dev && \
-    apt-get clean && rm -rf /var/lib/apt/lists/*
+COPY build-halide.cmake /tmp/
+ENV Halide_ROOT=/opt/halide
+RUN cmake -P /tmp/build-halide.cmake "$Halide_ROOT" && rm -rf /opt/halide-build
 
 # optional: usermanual deps
 # pls keep sorted :)

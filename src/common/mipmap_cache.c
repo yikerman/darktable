@@ -1439,7 +1439,7 @@ static void _init_f(dt_mipmap_buffer_t *mipmap_buf,
 
   if(image->buf_dsc.filters)
   {
-    dt_print_pipe(DT_DEBUG_PIPE, "mipmap mosaic", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
+    dt_print_pipe(DT_DEBUG_PIPE, "mipmap mosaic", NULL, NULL, &roi_in, &roi_out);
     if(_mosaic_preview(&image->buf_dsc, &roi_in, buf.buf, &roi_out, out))
     {
       dt_mipmap_cache_release(&buf);
@@ -1454,7 +1454,7 @@ static void _init_f(dt_mipmap_buffer_t *mipmap_buf,
     // scale
     const gboolean gamma = image->colorspace != DT_IMAGE_COLORSPACE_NONE;
     dt_print_pipe(DT_DEBUG_PIPE,
-      "mipmap clip&zoom", NULL, NULL, DT_DEVICE_NONE, &roi_in, &roi_out, "%s",
+      "mipmap clip&zoom", NULL, NULL, &roi_in, &roi_out, "%s",
           gamma ? "gamma corrected" : "");
     const dt_interpolation_t *const filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
     dt_iop_clip_and_zoom(filter, out, (const float *)buf.buf, &roi_out, &roi_in, gamma);

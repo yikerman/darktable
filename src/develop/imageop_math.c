@@ -155,7 +155,7 @@ void dt_iop_clip_and_zoom(const dt_interpolation_t *itor, float *out,
   dt_halide_bind(&dst, roi_out, out);
   const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
   if(dt_interpolation_resample_source(itor, &call, roi_out->scale, gamma))
-    dt_print_pipe(DT_DEBUG_ALWAYS, "source scaling failed", NULL, NULL, DT_DEVICE_CPU, roi_in, roi_out);
+    dt_print_pipe(DT_DEBUG_ALWAYS, "source scaling failed", NULL, NULL, roi_in, roi_out);
 }
 
 // clang-format off

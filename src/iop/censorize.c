@@ -112,7 +112,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     tiling->factor += 4.f; // two directions per axis
   if(p->radius_2 > 0.f && (p->radius_1 > 0.f || _pixel_radius(piece, roi_in->scale)))
     tiling->factor += 1.f;
-  tiling->factor_cl = tiling->factor;
 }
 
 static int _pass(const dt_halide_call_t *call, const dt_iop_roi_t *domain,

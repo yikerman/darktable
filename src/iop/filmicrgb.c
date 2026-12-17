@@ -1054,7 +1054,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   {
     // two pairs of wavelet buffers, a mask and one vertical RGB pass
     tiling->factor += 5.f;
-    tiling->factor_cl = tiling->factor;
   }
 }
 

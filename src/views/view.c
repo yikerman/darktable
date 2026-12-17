@@ -1933,7 +1933,7 @@ static void _paint_surface(cairo_t *cr,
 
   dt_print_pipe(DT_DEBUG_EXPOSE,
       "dt_view_paint_surface",
-        port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
+        port->pipe, NULL, NULL, NULL,
         "viewport zoom_scale %6.3f backbuf_scale %6.3f "
         "(x=%6.2f y=%6.2f) -> (x=%+.3f y=%+.3f)",
         zoom_scale, backbuf_scale,
@@ -2100,7 +2100,7 @@ static void _paint_surface(cairo_t *cr,
   if(use_preview_fallback)
   {
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_EXPOSE | DT_DEBUG_VERBOSE,
-      "dt_view_paint_surface", port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "preview fallback set DT_DEV_PIPE_ZOOMED");
+      "dt_view_paint_surface", port->pipe, NULL, NULL, NULL, "preview fallback set DT_DEV_PIPE_ZOOMED");
     port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
     if(dt_pipe_status(port->pipe) == DT_DEV_PIXELPIPE_VALID)
       dt_pipe_request(port->pipe);
@@ -2118,7 +2118,7 @@ static void _paint_surface(cairo_t *cr,
 
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "  painting",
-         pp, NULL, DT_DEVICE_NONE, NULL, NULL,
+         pp, NULL, NULL, NULL,
          "size %4lux%-4lu processed %4.0fx%-4.0f "
          "buf %4dx%-4d scale=%.3f "
          "zoom (x=%6.2f y=%6.2f) -> offset (x=%+.3f y=%+.3f)",
@@ -2135,7 +2135,7 @@ static void _paint_surface(cairo_t *cr,
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "  painting",
-         port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL,
+         port->pipe, NULL, NULL, NULL,
          "size %4lux%-4lu processed %4dx%-4d "
          "buf %4dx%-4d scale=%.3f "
          "zoom (x=%6.2f y=%6.2f) -> offset (x=%+.3f y=%+.3f)",

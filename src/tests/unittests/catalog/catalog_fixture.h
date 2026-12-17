@@ -19,14 +19,11 @@
 #pragma once
 
 #include "common/darktable.h"
-#ifdef HAVE_OPENCL
-#include "common/opencl.h"
-#endif
 
 // darktable started without GUI on an in-memory library, as darktable-cli
 // does, with the integration test images imported. One per test process:
 // call from the group setup and teardown.
-int dt_test_catalog_init(gboolean opencl);
+int dt_test_catalog_init(const char *backend);
 int dt_test_catalog_setup(void **state);
 int dt_test_catalog_teardown(void **state);
 
@@ -34,15 +31,6 @@ int dt_test_catalog_teardown(void **state);
 struct dt_dev_pixelpipe_t;
 struct dt_develop_t;
 void dt_test_catalog_create_nodes(struct dt_dev_pixelpipe_t *pipe, struct dt_develop_t *dev);
-
-#ifdef HAVE_OPENCL
-struct dt_iop_module_t;
-struct dt_dev_pixelpipe_iop_t;
-struct dt_iop_roi_t;
-int dt_test_gain_cl(struct dt_iop_module_t *self, struct dt_dev_pixelpipe_iop_t *piece,
-                    cl_mem input, cl_mem output, const struct dt_iop_roi_t *in,
-                    const struct dt_iop_roi_t *out);
-#endif
 
 // id of an imported test image, by file name (e.g. "mire1.cr2")
 dt_imgid_t dt_test_catalog_image(const char *filename);

@@ -1153,7 +1153,6 @@ static void _dt_pref_change_callback(gpointer instance,
     }
   }
   dt_get_sysresource_level();
-  dt_opencl_update_settings();
   dt_configure_ppd_dpi(darktable.gui);
 }
 

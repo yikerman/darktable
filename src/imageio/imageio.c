@@ -1143,7 +1143,7 @@ static gboolean _render_rendition(dt_imageio_rendition_context_t *r)
     .omit_gamma = TRUE,
     .omit_finalscale = !r->hq // low-quality downsampling happens after demosaic
   };
-  const gboolean failed = dt_dev_pixelpipe_render(r->pipe, r->dev, &request, DT_DEVICE_NONE);
+  const gboolean failed = dt_dev_pixelpipe_render(r->pipe, r->dev, &request);
   return failed || !r->pipe->backbuf;
 }
 

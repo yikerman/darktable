@@ -823,8 +823,7 @@ static inline void dt_XYZ_2_JzAzBz(const dt_aligned_pixel_t XYZ_D65, dt_aligned_
    * hz = atan2(Bz, Az). Meanwhile the PQ exponent 134 multiplies any relative
    * error in its argument by 134, so a single ulp anywhere upstream arrives
    * here magnified. Evaluated directly, Az and Bz keep barely any correct
-   * digits for neutral colours, and no two float32 implementations agree --
-   * which is why the CPU and OpenCL paths render such pixels differently.
+   * digits for neutral colors, making the hue sensitive to rounding.
    *
    * Rewriting az and bz over the *differences* L'-M', S'-M' and L'-S' is
    * algebraically identical (it is the same zero-sum rows, regrouped), and

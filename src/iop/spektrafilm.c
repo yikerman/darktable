@@ -1754,7 +1754,7 @@ void tiling_callback(dt_iop_module_t *self,
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_spektrafilm_data_t *const d = piece->data;
   if(!d || !d->sim) return;
-  tiling->factor = tiling->factor_cl = 8.f;
+  tiling->factor = 8.f;
   const int n = d->tables.steps, m = n - 1;
   const size_t nodes = (size_t)n * n * n * 3;
   const size_t cells = (size_t)m * m * m * 3;

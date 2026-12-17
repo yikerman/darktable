@@ -28,7 +28,7 @@
 #define DT_MEGA 1048576lu
 
 #define NORM_MIN 1.52587890625e-05f // norm can't be < to 2^(-16)
-#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3, as in data/kernels/common.h
+#define DT_ONE_THIRD 0x1.555556p-2f // the float nearest to 1/3
 
 // sum and mean of the first three channels, like sum3() and mean3() in data/kernels/common.h
 static inline float sum3f(const float *array)
@@ -160,10 +160,7 @@ static inline float mixf(const float x,
   return fmaf(y - x, a, x);
 }
 
-/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t.
-   fma-pinned in the same nesting as dt_mitchell_weight() in
-   data/kernels/common.h, so CPU and OpenCL weights agree bit for bit in
-   files built with -fno-fast-math -ffp-contract=off. */
+/* Mitchell-Netravali cubic filter weight (B = C = 1/3) at distance t */
 static inline float dt_mitchell_weight(const float t)
 {
   const float B = 1.0f / 3.0f, C = 1.0f / 3.0f;
@@ -190,31 +187,6 @@ static inline float Kahan_sum(const float m,
    const float t2 = m + t1;
    *c = (t2 - m) - t1;
    return t2;
-}
-
-static inline float hypotf_refined(const float x, const float y)
-{
-  /*
-  This would be the CPU equivalent fro OpenCL code.
-  Tested on various systems and the code gives bit-identical results
-  with libc hypotf() but is much slower ...
-
-  const float ax = fabsf(x), ay = fabsf(y);
-  const float a = fmaxf(ax, ay), b = fminf(ax, ay);
-  if(a == 0.0f) return 0.0f;
-
-  const float aa = a * a;
-  const float bb = b * b;
-  const float s = aa + bb;
-
-  const float e = ((aa - s) + bb)
-                + (fmaf(a, a, -aa) + fmaf(b, b, -bb));
-
-  const float h = sqrtf(s);
-  const float residual = fmaf(-h, h, s) + e;
-  return fmaf(residual, 0.5f / h, h);
-  */
-  return hypotf(x, y);
 }
 
 static inline float Log2(const float x)
@@ -434,10 +406,6 @@ union float_int {
   int k;
 };
 
-/* _DARKTABLE_RELEASE allows some precision loss for performance making
-   sure this matches OpenCL fast vs normal mode to keep differences small.
-*/
-
 // a faster, vectorizable version of hypotf() when we know that there
 // won't be overflow, NaNs or infinities. Looses some precision for very small inputs
 DT_OMP_DECLARE_SIMD()
@@ -462,7 +430,6 @@ static inline float scharr_gradient(const float *p, const int w)
 }
 
 // fast approximation of expf()
-// Note: if you change this function, you need to make the same change in data/kernels/common.h
 DT_OMP_DECLARE_SIMD()
 static inline float dt_fast_expf(const float x)
 {
@@ -480,8 +447,6 @@ static inline float dt_fast_expf(const float x)
 }
 
 // fast approximation of 2^-x for 0<x<126
-/****** if you change this function, you need to make the same change
- * in data/kernels/{denoiseprofile,nlmeans}.cl ***/
 static inline float dt_fast_mexp2f(const float x)
 {
   const int i1 = 0x3f800000; // bit representation of 2^0

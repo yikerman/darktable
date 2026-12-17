@@ -115,8 +115,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                         / ((float)roi_in->width * roi_in->height * piece->dsc_in.channels);
     tiling->factor += plane;
     tiling->maxbuf = MAX(tiling->maxbuf, plane);
-    tiling->factor_cl = tiling->factor;
-    tiling->maxbuf_cl = tiling->maxbuf;
   }
 }
 

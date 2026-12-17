@@ -1137,7 +1137,7 @@ void modify_roi_out(dt_iop_module_t *self,
   if(roi_out->width < 4 || roi_out->height < 4)
   {
     dt_print_pipe(DT_DEBUG_PIPE,
-        "insane data", piece->pipe, self, DT_DEVICE_NONE, roi_in, roi_out);
+        "insane data", piece->pipe, self, roi_in, roi_out);
     if(dt_pipe_is_full(piece->pipe))
     {
       dt_control_log

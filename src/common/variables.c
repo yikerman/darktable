@@ -26,7 +26,6 @@
 #include "common/image.h"
 #include "common/image_cache.h"
 #include "common/metadata.h"
-#include "common/opencl.h"
 #include "common/utility.h"
 #include "common/tags.h"
 #include "common/datetime.h"
@@ -925,12 +924,7 @@ static char *_get_base_value(dt_variables_params_t *params, char **variable)
   }
   else if(_has_prefix(variable, "OPENCL.ACTIVATED")
           || _has_prefix(variable, "OPENCL_ACTIVATED"))
-  {
-    if(dt_opencl_running())
-      result = g_strdup(_("yes"));
-    else
-      result = g_strdup(_("no"));
-  }
+    result = g_strdup(_("no"));
   else if(_has_prefix(variable, "WORKSPACE.LABEL"))
   {
     result = g_strdup(dt_conf_get_string("workspace/label"));

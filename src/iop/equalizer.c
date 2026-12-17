@@ -170,7 +170,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   {
     // the two pyramids round odd dimensions up. The axis pass uses three channels
     tiling->factor += 2.75f;
-    tiling->factor_cl = tiling->factor;
   }
 }
 

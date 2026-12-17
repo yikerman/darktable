@@ -38,7 +38,6 @@ static dt_dev_pixelpipe_iop_t piece;
 static const dt_iop_roi_t roi = { .width = 32, .height = 32, .scale = 1.f };
 static char *path;
 static dt_filmid_t film_id;
-static const dt_halide_backend_t *backend;
 static float input[32 * 32 * 4] DT_ALIGNED_ARRAY;
 
 static int _setup(void **state)
@@ -49,7 +48,7 @@ static int _setup(void **state)
   pipe_data.image.id = dt_test_catalog_image("mire1.cr2");
   pipe_data.image.width = pipe_data.image.height = 32;
   pipe_data.type = DT_DEV_PIXELPIPE_EXPORT;
-  pipe_data.devid = DT_DEVICE_CPU;
+  pipe_data.halide = darktable.compute_backend;
   pipe_data.image.buf_dsc = (dt_iop_buffer_dsc_t){
     .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB
   };
@@ -91,7 +90,7 @@ static int _teardown(void **state)
 
 static void _render_window(float *out, const dt_iop_roi_t *window)
 {
-  if(!dt_halide_on_device(backend))
+  if(!dt_halide_on_device(pipe_data.halide))
   {
     module.process(&module, &piece, input, out, window, window);
     assert_false(piece.process_failed);
@@ -102,7 +101,7 @@ static void _render_window(float *out, const dt_iop_roi_t *window)
   dt_halide_bind(&src, window, input);
   dt_halide_bind(&dst, window, out);
   src.buffer.flags = halide_buffer_flag_host_dirty;
-  const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+  const dt_halide_call_t call = { pipe_data.halide, &src.buffer, &dst.buffer };
   assert_int_equal(piece.process_halide(&piece, &call), 0);
   assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
   halide_device_free(NULL, &src.buffer);
@@ -228,14 +227,12 @@ static void _nested(void **state)
 
 int main(int argc, char *argv[])
 {
-  if(dt_test_catalog_init(FALSE)) return 1;
-  backend = dt_halide_backend(argc > 1 ? argv[1] : "cpu");
-  dt_halide_buffer_t *const probe = backend ? dt_halide_alloc(backend, &roi) : NULL;
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_float), cmocka_unit_test(_legacy), cmocka_unit_test(_nested)
   };
-  const int rc = probe ? cmocka_run_group_tests(tests, _setup, _teardown) : 77;
-  dt_halide_free(probe);
+  const int rc = cmocka_run_group_tests(tests, _setup, _teardown);
   dt_test_catalog_teardown(NULL);
   return rc;
 }

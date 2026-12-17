@@ -226,8 +226,8 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     = _grid_layout(piece, roi_in->width, roi_in->height, roi_in->scale);
   const size_t pixels = (size_t)roi_in->width * roi_in->height;
   const float fraction = (float)(grid.size_x * grid.size_y * grid.size_z) / pixels;
-  tiling->factor = tiling->factor_cl = 2.f + 2.f * fraction;
-  tiling->maxbuf = tiling->maxbuf_cl = fmaxf(1.f, fraction);
+  tiling->factor = 2.f + 2.f * fraction;
+  tiling->maxbuf = fmaxf(1.f, fraction);
   tiling->overhead = 0;
   tiling->overlap = 0;
   tiling->align = 1;

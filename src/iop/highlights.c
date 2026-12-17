@@ -453,8 +453,6 @@ void tiling_callback(dt_iop_module_t *self,
     tiling->factor += roi_out->scale == roi_in->scale ? .5f : 1.5f;
   else if(d->mode == DT_IOP_HIGHLIGHTS_INPAINT)
     tiling->factor += 8.f;
-  tiling->factor_cl = tiling->factor;
-  tiling->maxbuf_cl = tiling->maxbuf;
 }
 
 static int _opposed(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

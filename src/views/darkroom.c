@@ -1103,7 +1103,7 @@ void expose(dt_view_t *self,
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "expose livesamples",
-         port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
+         port->pipe, NULL, NULL, NULL, "%dx%d, px=%d py=%d",
          width, height, pointerx, pointery);
     _darkroom_pickers_draw(self, cri, wd, ht, zoom_scale,
                            darktable.lib->proxy.colorpicker.live_samples, FALSE);
@@ -1118,7 +1118,7 @@ void expose(dt_view_t *self,
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "expose picker",
-         port->pipe, NULL, DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
+         port->pipe, NULL, NULL, NULL, "%dx%d, px=%d py=%d",
          width, height, pointerx, pointery);
     GSList samples = { .data = darktable.lib->proxy.colorpicker.primary_sample,
                        .next = NULL };
@@ -1139,7 +1139,7 @@ void expose(dt_view_t *self,
   {
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "expose masks",
-         port->pipe, dev->gui_module, DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
+         port->pipe, dev->gui_module, NULL, NULL, "%dx%d, px=%d py=%d",
          width, height, pointerx, pointery);
     // Clip the mask overlay to the full viewport. Mask control points can be
     // placed outside the image, in the expanded grey canvas around it; insetting
@@ -1200,8 +1200,7 @@ void expose(dt_view_t *self,
           if(crop->iop_order <= dmod->iop_order) break;
           if(!crop->enabled || crop->iop_order == INT_MAX || !(crop->flags() & IOP_FLAGS_CROP_EXPOSER))
             continue;
-          dt_print_pipe(DT_DEBUG_EXPOSE, "expose cropper", port->pipe, crop,
-                        DT_DEVICE_NONE, NULL, NULL, "%dx%d, px=%d py=%d",
+          dt_print_pipe(DT_DEBUG_EXPOSE, "expose cropper", port->pipe, crop, NULL, NULL, "%dx%d, px=%d py=%d",
                         width, height, pointerx, pointery);
           dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
                                                   zoom_x, zoom_y, &pzx, &pzy, &zoom_scale);
@@ -1216,8 +1215,7 @@ void expose(dt_view_t *self,
       {
         dt_print_pipe(DT_DEBUG_EXPOSE,
                       "expose module",
-                      port->pipe, dmod,
-                      DT_DEVICE_NONE, NULL, NULL,
+                      port->pipe, dmod, NULL, NULL,
                       "%dx%d, px=%d py=%d",
                       width, height, pointerx, pointery);
         dt_dev_get_pointer_zoom_pos_from_bounds(&dev->full, pointerx, pointery,
@@ -1263,7 +1261,7 @@ void expose(dt_view_t *self,
 
     dt_print_pipe(DT_DEBUG_EXPOSE,
         "expose profile",
-         port->pipe, NULL, port->pipe->devid, NULL, NULL, "%dx%d, px=%d py=%d. proof: %s",
+         port->pipe, NULL, NULL, NULL, "%dx%d, px=%d py=%d. proof: %s",
          width, height, pointerx, pointery, label);
 
     cairo_set_source_rgba(cri, 0.5, 0.5, 0.5, 0.5);
@@ -2621,7 +2619,6 @@ static void _preference_changed(gpointer instance,
   dev->constrain_zoom = dt_conf_get_bool("darkroom/ui/constrain_zoom");
 
   dt_get_sysresource_level();
-  dt_opencl_update_settings();
   dt_configure_ppd_dpi(darktable.gui);
 
   for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))

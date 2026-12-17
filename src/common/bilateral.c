@@ -83,58 +83,6 @@ void dt_bilateral_grid_size(dt_bilateral_t *b,
 #endif
 }
 
-size_t dt_bilateral_memory_use(const int width,     // width of input image
-                               const int height,    // height of input image
-                               const float sigma_s, // spatial sigma (blur pixel coords)
-                               const float sigma_r) // range sigma (blur luma values)
-{
-  dt_bilateral_t b;
-  dt_bilateral_grid_size(&b,width,height,100.0f,sigma_s,sigma_r);
-  size_t grid_size = b.size_x * b.size_y * b.size_z;
-#ifdef HAVE_OPENCL
-  // OpenCL path needs two buffers
-  return 2 * grid_size * sizeof(float);
-#else
-  return (grid_size + 3 * dt_get_num_threads() * b.size_x * b.size_z) * sizeof(float);
-#endif /* HAVE_OPENCL */
-}
-
-#ifndef HAVE_OPENCL
-// for the CPU path this is just an alias as no additional temp buffer is needed
-// when compiling with OpenCL, version in bilateralcl.c takes precedence
-size_t dt_bilateral_memory_use2(const int width,
-                                const int height,
-                                const float sigma_s,
-                                const float sigma_r)
-{
-  return dt_bilateral_memory_use(width, height, sigma_s, sigma_r);
-}
-#endif /* !HAVE_OPENCL */
-
-size_t dt_bilateral_singlebuffer_size
-  (const int width,     // width of input image
-   const int height,    // height of input image
-   const float sigma_s, // spatial sigma (blur pixel coords)
-   const float sigma_r) // range sigma (blur luma values)
-{
-  dt_bilateral_t b;
-  dt_bilateral_grid_size(&b,width,height,100.0f,sigma_s,sigma_r);
-  size_t grid_size = b.size_x * b.size_y * b.size_z;
-  return (grid_size + 3 * dt_get_num_threads() * b.size_x * b.size_z) * sizeof(float);
-}
-
-#ifndef HAVE_OPENCL
-// for the CPU path this is just an alias as no additional temp buffer is needed
-// when compiling with OpenCL, version in bilateralcl.c takes precedence
-size_t dt_bilateral_singlebuffer_size2(const int width,
-                                       const int height,
-                                       const float sigma_s,
-                                       const float sigma_r)
-{
-  return dt_bilateral_singlebuffer_size(width, height, sigma_s, sigma_r);
-}
-#endif /* !HAVE_OPENCL */
-
 static size_t image_to_grid(const dt_bilateral_t *const b,
                             const int i,
                             const int j,

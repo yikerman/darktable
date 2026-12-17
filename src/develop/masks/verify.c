@@ -19,6 +19,7 @@
 #include "develop/masks/verify.h"
 
 #include "common/darktable.h"
+#include "common/imagebuf.h"
 #include "develop/blend.h"
 #include "develop/imageop.h"
 #include "develop/masks.h"
@@ -27,6 +28,7 @@
 #include "develop/masks/probe_image.h"
 #include "common/iop_profile.h"
 #include "develop/pixelpipe.h"
+#include "halide/kernels.h"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -460,137 +462,47 @@ const char *dt_masks_harvest_read_classic_edit(JsonObject *edit,
 // the replay harness
 // ---------------------------------------------------------------------------
 
-
-/** the OpenCL device the GPU replays run on, locked once for the run: per
-    edit, locking would dominate the runtime. -1 without one, and the run then
-    says it reports CPU results only */
-static int _verify_devid = -1;
-
-/** the output of the module the mask belongs to: the probe at +1 EV. The
-    blend computes `out = in * (1 - mask) + module_out * mask`, so with the
-    input as output every mask would render the same image; and blendif's
-    output channels read this output, and would only repeat the input
-    channels. In the linear probe +1 EV is `in * 2`, so the effect
-    `|module_out - in|` is the image value itself, nonzero but for black and at
-    most 1: the mask difference bounds the image difference, which is why the
-    verdict is on the mask. Not clipped: scene-linear values above 1 are
-    ordinary, and clipping would flatten the effect over the probe's upper
-    half */
-static float *_make_module_output(const float *const probe, const size_t npix)
+static float *_render_mask(replay_t *r, const dt_halide_backend_t *backend, float **image)
 {
-  float *m = dt_alloc_align_float(npix * 4);
-  if(!m) return NULL;
-  for(size_t i = 0; i < npix * 4; i++) m[i] = probe[i] * 2.0f;
-  return m;
-}
+  if(image) *image = NULL;
 
-/** the mask dt_develop_blend_process() published for the last render */
-static const float *_published_mask(replay_t *r)
-{
-  return g_hash_table_lookup(r->piece.raster_masks,
-                             GINT_TO_POINTER(BLEND_RASTER_ID));
+  // migration may have added forms since the last render
+  r->pipe.forms = r->dev.forms;
+  r->pipe.halide = backend;
+  dt_develop_blend_params_t committed = *r->module.blend_params;
+  dt_iop_commit_blend_params(&r->module, &committed);
+
+  const dt_iop_buffer_dsc_t format = { .channels = r->piece.colors, .datatype = TYPE_FLOAT };
+  dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, &r->roi, format.channels);
+  if(!result) return NULL;
+  dt_halide_buffer_t *const input = dt_halide_wrap(&r->roi, r->probe, &format);
+  dt_halide_buffer_t *const processed = dt_halide_wrap(&r->roi, r->modout, &format);
+  const dt_halide_call_t images = { backend, &input->buffer, &processed->buffer };
+  r->piece.process_failed = FALSE;
+  int err = dt_develop_blend_halide(&r->piece, &images, result, &r->roi, &r->roi);
+  dt_halide_free(input);
+  dt_halide_free(processed);
+
+  if(!err && image && !result->storage)
+  {
+    result->storage = dt_iop_image_alloc(r->roi.width, r->roi.height, format.channels);
+    err = result->storage ? dt_halide_download(result, result->storage) : halide_error_code_out_of_memory;
+  }
+  float *mask = NULL;
+  if(!err && !r->piece.process_failed)
+  {
+    const gpointer id = GINT_TO_POINTER(BLEND_RASTER_ID);
+    mask = g_hash_table_lookup(r->piece.raster_masks, id);
+    g_hash_table_steal(r->piece.raster_masks, id);
+    if(mask && image) *image = g_steal_pointer(&result->storage);
+  }
+  dt_halide_free(result);
+  return mask;
 }
 
 float *dt_masks_verify_render_mask(replay_t *r, float **image)
 {
-  const size_t npix = (size_t)r->roi.width * r->roi.height;
-  if(image) *image = NULL;
-
-  // the blend writes into `out`, mixing it with the input by the mask -- so it
-  // starts as what the module produced, not as a copy of the input (see
-  // _make_module_output)
-  memcpy(r->out, r->modout, sizeof(float) * npix * 4);
-
-  // the group lookup walks pipe->forms, and migration may have added forms to
-  // dev->forms since the last render
-  r->pipe.forms = r->dev.forms;
-
-  dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed);
-
-  r->piece.process_failed = FALSE;
-  dt_develop_blend_process(&r->module, &r->piece, r->probe, r->out,
-                           &r->roi, &r->roi);
-
-  const float *m = _published_mask(r);
-  if(!m) return NULL;
-
-  float *copy = dt_alloc_align_float(npix);
-  if(!copy) return NULL;
-  memcpy(copy, m, sizeof(float) * npix);
-
-  // the blended image, to compare as well
-  if(image)
-  {
-    *image = dt_alloc_align_float(npix * 4);
-    if(*image) memcpy(*image, r->out, sizeof(float) * npix * 4);
-  }
-  return copy;
-}
-
-/** the same render through dt_develop_blend_process_cl(), a separate
-    implementation kept in step by hand, and the one most users run. It
-    publishes the finished mask through dt_iop_piece_set_raster(), as the CPU
-    one does */
-static float *_render_mask_cl(replay_t *r, float **image)
-{
-  if(image) *image = NULL;
-#ifdef HAVE_OPENCL
-  if(r->devid < 0) return NULL;
-
-  const size_t npix = (size_t)r->roi.width * r->roi.height;
-  const int w = r->roi.width, h = r->roi.height;
-
-  float *copy = NULL;
-  cl_mem dev_in = dt_opencl_alloc_device(r->devid, w, h, sizeof(float) * 4);
-  cl_mem dev_out = dt_opencl_alloc_device(r->devid, w, h, sizeof(float) * 4);
-  if(!dev_in || !dev_out) goto done;
-
-  // the same starting state as the CPU render: the output starts as the
-  // module's output (see _make_module_output)
-  if(dt_opencl_write_host_to_image(r->devid, r->probe, dev_in, w, h, sizeof(float) * 4)
-     != CL_SUCCESS) goto done;
-  if(dt_opencl_write_host_to_image(r->devid, r->modout, dev_out, w, h, sizeof(float) * 4)
-     != CL_SUCCESS) goto done;
-
-  r->pipe.forms = r->dev.forms;
-  r->pipe.devid = r->devid;
-
-  dt_develop_blend_params_t committed = *r->module.blend_params;
-  dt_iop_commit_blend_params(&r->module, &committed);
-
-  r->piece.process_failed = FALSE;
-  if(!dt_develop_blend_process_cl(&r->module, &r->piece, dev_in, dev_out,
-                                  &r->roi, &r->roi))
-    goto done;
-
-  const float *m = _published_mask(r);
-  if(!m) goto done;
-
-  copy = dt_alloc_align_float(npix);
-  if(copy) memcpy(copy, m, sizeof(float) * npix);
-
-  if(image)
-  {
-    float *img = dt_alloc_align_float(npix * 4);
-    // a failed readback leaves *image NULL, which the caller treats as
-    // "no image comparison here" rather than comparing against garbage
-    if(img
-       && dt_opencl_copy_image_to_host(r->devid, img, dev_out, w, h,
-                                       sizeof(float) * 4) == CL_SUCCESS)
-      *image = img;
-    else
-      dt_free_align(img);
-  }
-
-done:
-  dt_opencl_release_mem_object(dev_in);
-  dt_opencl_release_mem_object(dev_out);
-  r->pipe.devid = DT_DEVICE_CPU;
-  return copy;
-#else
-  return NULL;
-#endif
+  return _render_mask(r, dt_halide_backend(NULL), image);
 }
 
 /** how two masks differ: the worst deviation, the mean over every pixel, and
@@ -618,13 +530,14 @@ static _diff_stats_t _diff_stats(const float *a, const float *b, const size_t n)
   return st;
 }
 
-/** the same over a rendered image, RGB only: the fourth float is not image
-    content. A mask difference shows wherever the mask moved; an image
+/** compare RAW samples or RGB without the fourth channel.
+    A mask difference shows wherever the mask moved; an image
     difference is what a user could see, the mask difference scaled by the
     module's effect, and hides a mask error where that effect is small. Either
     alone misleads, so both are reported */
-static _diff_stats_t _diff_stats_rgb(const float *a, const float *b, const size_t npix)
+static _diff_stats_t _diff_stats_image(const float *a, const float *b, const size_t npix, const int channels)
 {
+  if(channels == 1) return _diff_stats(a, b, npix);
   _diff_stats_t st = { 0.0, 0.0, 0 };
   double sum = 0.0;
   for(size_t i = 0; i < npix; i++)
@@ -684,7 +597,7 @@ void dt_masks_verify_replay_cleanup(replay_t *r)
   g_list_free(r->pipe.nodes);
   dt_free_align(r->probe);
   dt_free_align(r->modout);
-  dt_free_align(r->out);
+  g_list_free_full(r->dev.allprofile_info, (GDestroyNotify)dt_ioppr_free_profile_info);
   g_list_free_full(r->dev.forms, (GDestroyNotify)dt_masks_free_form);
   memset(r, 0, sizeof(*r));
 }
@@ -769,11 +682,6 @@ static const char *_attach_raster_source(replay_t *r,
   return NULL;
 }
 
-/** the least a blend needs: an instance of the harvested module, a dev
-    holding the forms, and a pipe and piece carrying the blend params. A real
-    instance, not a filled-in struct: dt_develop_blend_process() calls its
-    flags() and blend_colorspace(), and a Lab module and a scene-referred RGB
-    one take different paths through the blendif code */
 void dt_masks_verify_replay_size(const int full_width,
                                  const int full_height,
                                  int *width,
@@ -799,8 +707,6 @@ const char *dt_masks_verify_replay_init(replay_t *r,
                              const int height)
 {
   memset(r, 0, sizeof(*r));
-
-  r->devid = _verify_devid;
 
   dt_iop_module_so_t *so = _find_so(operation);
   if(!so) return "module not in this build";
@@ -844,9 +750,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
     memset(r, 0, sizeof(*r));
     return "module has no blend_params";
   }
-  // copy into the module's own allocation rather than repointing it: the
-  // module owns that buffer and frees it on cleanup
-  memcpy(r->module.blend_params, bp, sizeof(dt_develop_blend_params_t));
+  dt_iop_commit_blend_params(&r->module, bp);
 
   r->pipe.forms = forms;
   r->pipe.type = DT_DEV_PIXELPIPE_EXPORT; // never the focused GUI pipe
@@ -854,14 +758,12 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   // replay renders smaller
   r->pipe.iwidth = full_width;
   r->pipe.iheight = full_height;
-  // makes dt_develop_blend_process() publish its finished mask, which is how
-  // the mask is read without touching the blend code
   r->pipe.store_all_raster_masks = TRUE;
 
   r->piece.pipe = &r->pipe;
   r->piece.module = &r->module;
   r->piece.blendop_data = r->module.blend_params;
-  r->piece.colors = 4;
+  r->piece.colors = r->module.blend_params->blend_cst == DEVELOP_BLEND_CS_RAW ? 1 : 4;
   r->piece.enabled = TRUE;
   r->piece.plan.active = TRUE;
   // not 0: radii are converted to pixels as `roi_out->scale / piece->iscale`
@@ -871,35 +773,21 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   r->piece.raster_masks =
     g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr);
 
-  // color management: make_mask() leaves the mask untouched when it gets no
-  // profile, so parametric masks would not be evaluated, and the two sides
-  // would differ, classic through its CONDITIONAL branch, migrated without it.
-  // The profile lookup needs an iop order list, to place the module against
-  // colorin and colorout, and the pipe needs profiles: linear Rec2020, the
-  // default working space
   r->dev.iop_order_list = darktable.iop_order_list;
   r->module.iop_order =
     dt_ioppr_get_iop_order(r->dev.iop_order_list, r->module.op, r->module.multi_priority);
   r->piece.iop_order = r->module.iop_order;
 
-  dt_ioppr_set_pipe_work_profile_info(&r->dev, &r->pipe,
-                                      DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
-  dt_ioppr_set_pipe_output_profile_info(&r->dev, &r->pipe, DT_COLORSPACE_LIN_REC2020, "",
-                                        r->pipe.work_profile_info->profile,
-                                        DT_INTENT_PERCEPTUAL);
-  // no window: an output in linear Rec2020 renders for reference white
-  r->pipe.output_headroom = 1.0f;
-
-  // the input profile too: on this replay's order list colorin and colorout
-  // have no order ("cannot get iop-order for colorin instance 0"), so every
-  // module counts as before colorin and the input profile is the one read.
-  // Without it the OpenCL kernel writes no mask at all, and a GPU comparison
-  // of two empty masks passes on nothing. Set directly, not through
-  // dt_ioppr_set_pipe_input_profile_info(), which reads the image cache and
-  // crashes with no image behind the replay
-  r->pipe.input_profile_info =
-    dt_ioppr_add_profile_info_to_list(&r->dev, DT_COLORSPACE_LIN_REC2020, "",
-                                      DT_INTENT_PERCEPTUAL);
+  // the synthetic probe lives in linear Rec2020. Without a bound profile,
+  // scene RGB channel masks would pass by comparing two uniform planes
+  r->piece.plan.profile = dt_ioppr_set_pipe_work_profile_info(
+    &r->dev, &r->pipe, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_PERCEPTUAL);
+  r->piece.plan.work_profile = r->piece.plan.profile;
+  if(!r->piece.plan.profile)
+  {
+    dt_masks_verify_replay_cleanup(r);
+    return "missing probe profile";
+  }
 
   r->roi.x = 0;
   r->roi.y = 0;
@@ -922,13 +810,19 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   }
 
   r->probe = dt_masks_probe_new(width, height);
-  r->modout = _make_module_output(r->probe, (size_t)width * height);
-  r->out = dt_alloc_align_float((size_t)width * height * 4);
-  if(!r->probe || !r->out)
+  r->modout = dt_iop_image_alloc(width, height, r->piece.colors);
+  if(!r->probe || !r->modout)
   {
     dt_masks_verify_replay_cleanup(r);
     return "buffer allocation failure";
   }
+  // a RAW blend needs one sample per pixel. Use the probe's green channel
+  if(r->piece.colors == 1)
+    for(size_t i = 0; i < (size_t)width * height; i++) r->probe[i] = r->probe[4 * i + 1];
+
+  // a synthetic +1 EV makes mask changes visible and separates the ranges
+  // selected by input and output channels
+  dt_iop_image_scaled_copy(r->modout, r->probe, 2.f, width, height, r->piece.colors);
   return NULL;
 }
 
@@ -966,38 +860,29 @@ typedef struct
   double mean_diff;
   int differing_pixels;
 
-  // GPU replay. Present only when an OpenCL device was available; `gpu_ran`
-  // says whether these numbers mean anything.
   gboolean gpu_ran;
   double gpu_max_diff;      // GPU: classic vs migrated
   double gpu_mean_diff;     // ... and how large that difference actually is
   int gpu_differing_pixels;
 
   // the same comparisons on the rendered image, i.e. what the mask difference
-  // actually did to pixels (see _diff_stats_rgb)
+  // actually did to pixels (see _diff_stats_image)
   gboolean image_compared, gpu_image_compared;
   double image_max_diff, image_mean_diff;
   int image_differing_pixels;
   double gpu_image_max_diff, gpu_image_mean_diff;
   int gpu_image_differing_pixels;
-  // the CPU and GPU disagreement on both sides of the migration. The two
-  // blend implementations differ slightly on any edit, so only migration
-  // widening the gap is a defect, and the classic gap is the baseline
+  // compare the CPU and GPU gap before and after migration
   double dev_diff_before;
   double dev_diff_after;
 
-  /* the migrated gap again with the mask refinement off, measured only where
-     the gap widened past the threshold; `nopost_ran` says whether it was. A
-     wider gap comes from migration, or from a stage after the mask, the same
-     on both sides, that differs between CPU and OpenCL and got a slightly
-     different input: above all feathering, a guided filter that amplifies.
-     If the gap survives without it, migration owns it */
+  // repeat a widened gap without refinement to isolate amplification by feathering
   gboolean nopost_ran;
   double dev_diff_after_nopost;
 
 } edit_report_t;
 
-static void _verify_edit(JsonObject *edit, edit_report_t *rep)
+static void _verify_edit(JsonObject *edit, edit_report_t *rep, const dt_halide_backend_t *gpu)
 {
   memset(rep, 0, sizeof(*rep));
   rep->result = VERIFY_SKIPPED;
@@ -1025,7 +910,7 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
 
   // --- before migration -------------------------------------------------
   float *before_img = NULL, *after_img = NULL;
-  float *before_cl_img = NULL, *after_cl_img = NULL;
+  float *before_gpu_img = NULL, *after_gpu_img = NULL;
   float *before = dt_masks_verify_render_mask(&r, &before_img);
   if(!before)
   {
@@ -1038,7 +923,7 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
   rep->inert = _is_uniform(before, npix);
 
   // the classic edit on the GPU: the baseline of the CPU and GPU gap
-  float *before_cl = _render_mask_cl(&r, &before_cl_img);
+  float *before_gpu = gpu ? _render_mask(&r, gpu, &before_gpu_img) : NULL;
 
   // --- migrate ----------------------------------------------------------
   dt_masks_migrate_classic_to_flexi(&r.module, r.module.blend_params, -1);
@@ -1056,22 +941,20 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
     rep->result = VERIFY_ERROR;
     rep->skip_reason = "flexi render produced no mask";
     dt_free_align(before);
-    dt_free_align(before_cl);
+    dt_free_align(before_gpu);
     dt_free_align(before_img);
-    dt_free_align(before_cl_img);
+    dt_free_align(before_gpu_img);
     dt_masks_verify_replay_cleanup(&r);
     return;
   }
 
-  float *after_cl = _render_mask_cl(&r, &after_cl_img);
+  float *after_gpu = gpu ? _render_mask(&r, gpu, &after_gpu_img) : NULL;
 
-  // the GPU comparison needs both renders; one without the other is counted
-  // as an error below
-  if(before_cl && after_cl && (darktable.unmuted & DT_DEBUG_MASKS))
+  if(before_gpu && after_gpu && (darktable.unmuted & DT_DEBUG_MASKS))
   {
     // with -d masks, the range of all four masks
     float mn[4], mx[4]; double sm[4];
-    const float *bufs[4] = { before, after, before_cl, after_cl };
+    const float *bufs[4] = { before, after, before_gpu, after_gpu };
     const char *nm[4] = { "cpu_classic", "cpu_flexi ", "gpu_classic", "gpu_flexi " };
     for(int k = 0; k < 4; k++)
     {
@@ -1086,24 +969,24 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
            e.bp.mask_combine, r.module.blend_params->mask_combine);
   }
 
-  if(before_cl && after_cl)
+  if(before_gpu && after_gpu)
   {
     rep->gpu_ran = TRUE;
-    const _diff_stats_t g = _diff_stats(before_cl, after_cl, npix);
+    const _diff_stats_t g = _diff_stats(before_gpu, after_gpu, npix);
     rep->gpu_max_diff = g.max;
     rep->gpu_mean_diff = g.mean;
     rep->gpu_differing_pixels = g.differing;
 
-    if(before_cl_img && after_cl_img)
+    if(before_gpu_img && after_gpu_img)
     {
-      const _diff_stats_t gi = _diff_stats_rgb(before_cl_img, after_cl_img, npix);
+      const _diff_stats_t gi = _diff_stats_image(before_gpu_img, after_gpu_img, npix, r.piece.colors);
       rep->gpu_image_compared = TRUE;
       rep->gpu_image_max_diff = gi.max;
       rep->gpu_image_mean_diff = gi.mean;
       rep->gpu_image_differing_pixels = gi.differing;
     }
-    rep->dev_diff_before = dt_masks_verify_max_abs_diff(before, before_cl, npix);
-    rep->dev_diff_after = dt_masks_verify_max_abs_diff(after, after_cl, npix);
+    rep->dev_diff_before = dt_masks_verify_max_abs_diff(before, before_gpu, npix);
+    rep->dev_diff_after = dt_masks_verify_max_abs_diff(after, after_gpu, npix);
 
     // the gap widened: render the migrated pair again with the refinement
     // off (see dev_diff_after_nopost). Migration leaves these fields as they
@@ -1125,14 +1008,14 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
       p->details = 0.0f;
 
       float *np = dt_masks_verify_render_mask(&r, NULL);
-      float *np_cl = _render_mask_cl(&r, NULL);
-      if(np && np_cl)
+      float *np_gpu = _render_mask(&r, gpu, NULL);
+      if(np && np_gpu)
       {
         rep->nopost_ran = TRUE;
-        rep->dev_diff_after_nopost = dt_masks_verify_max_abs_diff(np, np_cl, npix);
+        rep->dev_diff_after_nopost = dt_masks_verify_max_abs_diff(np, np_gpu, npix);
       }
       dt_free_align(np);
-      dt_free_align(np_cl);
+      dt_free_align(np_gpu);
 
       p->feathering_radius = keep_feather;
       p->blur_radius = keep_blur;
@@ -1148,7 +1031,7 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
 
   if(before_img && after_img)
   {
-    const _diff_stats_t ci = _diff_stats_rgb(before_img, after_img, npix);
+    const _diff_stats_t ci = _diff_stats_image(before_img, after_img, npix, r.piece.colors);
     rep->image_compared = TRUE;
     rep->image_max_diff = ci.max;
     rep->image_mean_diff = ci.mean;
@@ -1180,14 +1063,8 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
            g_list_length(e.forms), g_list_length(r.dev.forms));
   }
 
-  // the verdict needs both: migration kept the mask on the CPU (max_d), and
-  // did not widen the CPU and GPU gap past this edit's classic gap by more
-  // than one 8-bit step, which absorbs kernel noise. Classic against migrated
-  // on the GPU (gpu_max_diff) is only reported: classic's OpenCL blend can
-  // differ from its CPU one by up to 0.97, and a migrated mask agreeing with
-  // the CPU then differs from it
-  double verdict_d = max_d;
-  const double verdict_mean = c.mean;
+  double verdict_d = MAX(max_d, rep->gpu_max_diff);
+  const double verdict_mean = MAX(c.mean, rep->gpu_mean_diff);
   if(rep->gpu_ran)
   {
     // the widening compares two worst-pixel gaps and has no mean: it only
@@ -1203,22 +1080,20 @@ static void _verify_edit(JsonObject *edit, edit_report_t *rep)
           && verdict_mean <= VERIFY_EPS_EQUIVALENT_MEAN) rep->result = VERIFY_EQUIVALENT;
   else rep->result = VERIFY_DIFFERENT;
 
-  // one GPU render without the other is an asymmetry: it must not pass
-  if(_verify_devid >= 0 && !rep->gpu_ran && (before_cl || after_cl))
+  if(gpu && !rep->gpu_ran)
   {
     rep->result = VERIFY_ERROR;
-    rep->skip_reason = before_cl ? "GPU rendered classic but not migrated"
-                                 : "GPU rendered migrated but not classic";
+    rep->skip_reason = before_gpu ? "GPU failed to render migrated mask" : "GPU failed to render classic mask";
   }
 
   dt_free_align(before);
   dt_free_align(after);
-  dt_free_align(before_cl);
-  dt_free_align(after_cl);
+  dt_free_align(before_gpu);
+  dt_free_align(after_gpu);
   dt_free_align(before_img);
   dt_free_align(after_img);
-  dt_free_align(before_cl_img);
-  dt_free_align(after_cl_img);
+  dt_free_align(before_gpu_img);
+  dt_free_align(after_gpu_img);
   dt_masks_verify_replay_cleanup(&r);
 }
 
@@ -1253,19 +1128,9 @@ gboolean dt_masks_verify_harvest_section(const char *json_path, FILE *rf)
   omp_set_num_threads(1);
 #endif
 
-#ifdef HAVE_OPENCL
-  // one device for the run, picked as for an export, the pipe type the replay
-  // declares
-  if(darktable.opencl && darktable.opencl->inited)
-    _verify_devid = dt_opencl_lock_device(DT_DEV_PIXELPIPE_EXPORT);
-  if(_verify_devid >= 0)
-    printf("[verify] OpenCL device %d acquired: GPU blend will be replayed too\n",
-           _verify_devid);
-  else
-    printf("[verify] no OpenCL device: CPU blend only\n");
-#else
-  printf("[verify] built without OpenCL: CPU blend only\n");
-#endif
+  const dt_halide_backend_t *const target = darktable.compute_backend;
+  const dt_halide_backend_t *const gpu = dt_halide_on_device(target) ? target : NULL;
+  printf("[verify] replaying on CPU%s%s\n", gpu ? " and " : "", gpu ? dt_halide_name(gpu) : "");
 
   JsonParser *parser;
   JsonArray *edits = dt_masks_harvest_open_edits(json_path, "verify", &parser);
@@ -1316,7 +1181,7 @@ gboolean dt_masks_verify_harvest_section(const char *json_path, FILE *rf)
                dt_masks_harvest_obj_str(edit, "operation", "?"),
                (int)dt_masks_harvest_obj_int(json_object_get_object_member(edit, "blend"),
                              "mask_mode", -1));
-      _verify_edit(edit, &rep);
+      _verify_edit(edit, &rep, gpu);
       rep.repeat = FALSE;
       replayed_unique++;
       dt_masks_harvest_remember(seen, key, &rep, sizeof(rep));
@@ -1528,16 +1393,13 @@ gboolean dt_masks_verify_harvest_section(const char *json_path, FILE *rf)
   if(st.gpu_compared)
   {
     printf("[verify]\n");
-    printf("[verify] GPU (OpenCL blend), %d edits replayed on both paths:\n",
-           st.gpu_compared);
-    printf("[verify]   migration on GPU, worst difference : %.9g at edit %d"
-           " (mean %.9g over %d differing pixels)\n",
-           st.worst_gpu_diff, st.worst_gpu_index,
-           st.worst_gpu_mean_diff, st.worst_gpu_differing_pixels);
-    // Reported side by side on purpose. The absolute CPU/GPU gap is not a
-    // defect -- two separate implementations of the same blend never agree to
-    // the last bit -- so the number that matters is whether migration made it
-    // worse, not how large it is.
+    printf("[verify] GPU (%s), %d edits replayed on both paths:\n",
+           dt_halide_name(gpu), st.gpu_compared);
+    if(st.worst_gpu_index >= 0)
+      printf("[verify]   migration on GPU, worst difference : %.9g at edit %d"
+             " (mean %.9g over %d differing pixels)\n",
+             st.worst_gpu_diff, st.worst_gpu_index,
+             st.worst_gpu_mean_diff, st.worst_gpu_differing_pixels);
     printf("[verify]   CPU vs GPU gap, classic  : %.9g  (pre-existing baseline)\n",
            st.worst_dev_before);
     printf("[verify]   CPU vs GPU gap, migrated : %.9g\n", st.worst_dev_after);
@@ -1547,16 +1409,6 @@ gboolean dt_masks_verify_harvest_section(const char *json_path, FILE *rf)
       printf("[verify]     of those, still widened with mask post-processing off"
              " (migration's own) : %d\n", st.dev_gap_widened_own);
   }
-  else
-    printf("[verify] GPU: not replayed (no OpenCL device)\n");
-
-#ifdef HAVE_OPENCL
-  if(_verify_devid >= 0)
-  {
-    dt_opencl_unlock_device(_verify_devid);
-    _verify_devid = -1;
-  }
-#endif
 
   return passed;
 }

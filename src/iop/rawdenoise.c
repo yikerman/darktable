@@ -213,8 +213,6 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
     const gboolean xtrans = piece->dsc_in.filters == 9;
     tiling->factor += xtrans ? 4.f : 1.f;
     tiling->maxbuf = xtrans ? 2.f : 1.f;
-    tiling->factor_cl = tiling->factor;
-    tiling->maxbuf_cl = tiling->maxbuf;
   }
 }
 

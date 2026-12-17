@@ -303,8 +303,6 @@ void tiling_callback(dt_iop_module_t *self,
     tiling->factor += 2.25f + 7.f / sqrf(sampling);
     tiling->maxbuf = fmaxf(1.f, 1.5f / sqrf(sampling));
   }
-  tiling->factor_cl = tiling->factor;
-  tiling->maxbuf_cl = tiling->maxbuf;
 }
 
 int legacy_params(dt_iop_module_t *self,
