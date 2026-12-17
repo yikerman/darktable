@@ -228,7 +228,6 @@ static inline float Log2Thres(const float x,
   return logf(x > Thres ? x : Thres) / M_LN2f;
 }
 
-// ensure that any changes here are synchronized with data/kernels/extended.cl
 static inline float fastlog2(const float x)
 {
   const union { float f; uint32_t i; } vx = { x };
@@ -243,7 +242,6 @@ static inline float fastlog2(const float x)
     - 1.72587999f / (0.3520887068f + mx.f);
 }
 
-// ensure that any changes here are synchronized with data/kernels/extended.cl
 static inline float fastlog(const float x)
 {
   return M_LN2f * fastlog2(x);
