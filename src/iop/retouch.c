@@ -2762,33 +2762,44 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   const float weight = (2.f - 1.f / (.1575f * sqrtf(nmask) + .8f)) * .25f;
   const float epsilon = .1f / 255.f;
   const float threshold = epsilon * epsilon * weight * weight;
-  float error;
-  halide_buffer_t residual = { .host = (uint8_t *)&error, .type = { .code = halide_type_float, .bits = 32 } };
+  const int iterations = d->params.max_heal_iter;
+  // the host check only stops submitting work. Groups of sqrt(n) bound both
+  // the number of checks and the number of steps after convergence by sqrt(n)
+  const int interval = dt_halide_on_device(backend) ? (int)ceilf(sqrtf(MAX(1, iterations))) : 1;
+  float error[2];
+  halide_buffer_t residual[2];
+  for(int k = 0; k < 2; k++)
+    residual[k] = (halide_buffer_t){ .host = (uint8_t *)&error[k], .type = { .code = halide_type_float, .bits = 32 } };
   dt_halide_buffer_t *const diff[] = { dt_halide_alloc(backend, roi), dt_halide_alloc(backend, roi) };
   int err = halide_error_code_out_of_memory;
   if(!diff[0] || !diff[1]) goto cleanup;
 
   int current = 0;
   err = backend->retouch_combine(layer, source, -1.f, &diff[current]->buffer);
-  for(int i = 0; !err && i < d->params.max_heal_iter; ++i)
+  for(int i = 0; !err && i < iterations; ++i)
   {
     if(dt_dev_piece_shutdown(piece, TRUE))
     {
       err = halide_error_code_generic_error;
       break;
     }
-    err = backend->retouch_heal(&diff[current]->buffer, mask, weight, &diff[1 - current]->buffer, &residual);
+    halide_buffer_t *const src = &diff[current]->buffer;
+    halide_buffer_t *const dst = &diff[1 - current]->buffer;
+    halide_buffer_t *const next = &residual[1 - current];
+    err = i % interval == 0
+      ? backend->retouch_heal(src, mask, weight, dst, next)
+      : backend->retouch_heal_next(src, mask, weight, &residual[current], threshold, dst, next);
     current = 1 - current;
-    if(!err && i + 1 < d->params.max_heal_iter)
+    if(!err && i + 1 < iterations && (i + 1) % interval == 0)
     {
-      err = halide_copy_to_host(NULL, &residual);
-      if(!err && error < threshold) break;
+      err = halide_copy_to_host(NULL, next);
+      if(!err && error[current] < threshold) break;
     }
   }
   if(!err) err = backend->retouch_combine(source, &diff[current]->buffer, 1.f, patch);
 
 cleanup:
-  halide_device_free(NULL, &residual);
+  for(int k = 0; k < 2; k++) halide_device_free(NULL, &residual[k]);
   dt_halide_free(diff[0]);
   dt_halide_free(diff[1]);
   return err;

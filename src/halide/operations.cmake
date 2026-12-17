@@ -51,7 +51,7 @@ dt_halide_kernels(globaltonemap.cc globaltonemap globaltonemap_detail drago drag
 dt_halide_kernels(colorout.cc colorout_linear colorout_shaper colorout_hdr)
 dt_halide_kernels(diffuse.cc diffuse_inpaint diffuse_decompose diffuse_pde)
 dt_halide_kernels(retouch.cc retouch_layer retouch_wavelet retouch_combine retouch_rotate
-                  retouch_mix retouch_gaussian retouch_heal
+                  retouch_mix retouch_gaussian retouch_heal retouch_heal_next
                   retouch_stamp retouch_measure retouch_levels)
 dt_halide_kernels(detail.cc scharr detail_mask)
 dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrgb_legacy_trc filmicrgb_mask filmicrgb_clipping filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet)

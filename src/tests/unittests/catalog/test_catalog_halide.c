@@ -1030,6 +1030,41 @@ static void _sharpen_window(void **state)
   }
 }
 
+static void _heal_stop(void **state)
+{
+  // the next checkerboard sweep has a nonzero correction. A converged
+  // predecessor freezes the current pixels, including the alpha channel
+  const dt_iop_roi_t window = { 7, 5, 5, 5, 1.f };
+  float pixels[5 * 5 * 4] DT_ALIGNED_ARRAY = { 0 };
+  float mask[5 * 5] DT_ALIGNED_ARRAY = { 0 };
+  mask[12] = 1.f;
+  for_four_channels(c) pixels[4 * 12 + c] = c + 1.f;
+  dt_halide_buffer_t image, coverage;
+  dt_halide_bind(&image, &window, pixels);
+  dt_halide_bind_channels(&coverage, &window, mask, 1);
+  image.buffer.flags = coverage.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const out = dt_halide_alloc(backend, &window);
+  float error, previous;
+  halide_buffer_t residual = { .host = (uint8_t *)&error, .type = { .code = halide_type_float, .bits = 32 } };
+  halide_buffer_t prior = { .host = (uint8_t *)&previous, .type = residual.type };
+  for(int run = 0; run < 2; run++)
+  {
+    previous = run ? 1.f : 0.f;
+    prior.flags = halide_buffer_flag_host_dirty;
+    assert_int_equal(backend->retouch_heal_next(&image.buffer, &coverage.buffer, .25f,
+                                                  &prior, 1.f, &out->buffer, &residual), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &residual), 0);
+    assert_float_equal(error, run ? 14.f : 0.f, 1e-6f);
+    const float *const result = dt_halide_host(out);
+    for_four_channels(c) assert_float_equal(result[4 * 12 + c], run ? 0.f : c + 1.f, 1e-6f);
+  }
+  halide_device_free(NULL, &residual);
+  halide_device_free(NULL, &prior);
+  halide_device_free(NULL, &image.buffer);
+  halide_device_free(NULL, &coverage.buffer);
+  dt_halide_free(out);
+}
+
 static void _particle_tail(void **state)
 {
   const dt_iop_roi_t roi = { 0, 0, 1, 1, 1.f };
@@ -1281,6 +1316,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_shared_decode, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
+    cmocka_unit_test(_heal_stop),
     cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),
