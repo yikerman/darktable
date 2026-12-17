@@ -27,7 +27,24 @@ struct Bilateral
       cell = min(cast<int>(value), size - 2);
       fraction = value - cell;
     }
+
+    Halide::Expr nearest() const
+    {
+      return cell + Halide::select(fraction >= .5f, 1, 0);
+    }
   };
+
+  template<typename Sample>
+  static Halide::Expr slice(const Coordinate &u, const Coordinate &v, const Coordinate &t, Sample sample)
+  {
+    using namespace Halide;
+    const auto plane = [&](Expr bin) {
+      const Expr a = lerp(sample(u.cell, v.cell, bin), sample(u.cell + 1, v.cell, bin), u.fraction);
+      const Expr b = lerp(sample(u.cell, v.cell + 1, bin), sample(u.cell + 1, v.cell + 1, bin), u.fraction);
+      return lerp(a, b, v.fraction);
+    };
+    return lerp(plane(t.cell), plane(t.cell + 1), t.fraction);
+  }
 
   template<typename Image>
   Halide::Expr detail(const Halide::Target &target, const Image &image, Halide::Func guide,
@@ -86,12 +103,7 @@ struct Bilateral
     const Coordinate u((x - x0) * spatial, width);
     const Coordinate v((y - y0) * spatial, height);
     const Coordinate t(guide(x, y) * range, depth);
-    const auto plane = [&](Expr bin) {
-      const Expr a = lerp(derivative(u.cell, v.cell, bin), derivative(u.cell + 1, v.cell, bin), u.fraction);
-      const Expr b = lerp(derivative(u.cell, v.cell + 1, bin), derivative(u.cell + 1, v.cell + 1, bin), u.fraction);
-      return lerp(a, b, v.fraction);
-    };
-    return gain * lerp(plane(t.cell), plane(t.cell + 1), t.fraction);
+    return gain * slice(u, v, t, derivative);
   }
 };
 }

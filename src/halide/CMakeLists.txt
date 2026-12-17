@@ -120,6 +120,7 @@ dt_halide_kernels(clipping.cc clipping)
 dt_halide_kernels(cacorrectrgb.cc cacorrectrgb cacorrectrgb_refined)
 dt_halide_kernels(contrastntexture.cc contrastntexture_luminance contrastntexture_level contrastntexture)
 dt_halide_kernels(atrous.cc atrous)
+dt_halide_kernels(colorreconstruction.cc colorreconstruct)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
