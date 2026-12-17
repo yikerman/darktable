@@ -22,6 +22,7 @@
 #include <cmocka.h>
 
 #include "catalog_fixture.h"
+#include "common/histogram.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
 #include "control/conf.h"
@@ -364,6 +365,47 @@ static void _raw_sites(void **state)
   halide_device_free(NULL, &result.buffer);
   dt_halide_free(normalized);
   dt_halide_free(src);
+}
+
+static void _histogram(void **state)
+{
+  const dt_iop_roi_t roi = { 7, 11, 2, 2, 1.f };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  dt_aligned_pixel_t lab[] = { { -1.f, -128.f, -128.f, 1.f }, { 0.f, -200.f, -200.f, .75f },
+                               { 16.3279f, 0.f, 0.f, .5f }, { 150.f, 128.f, 128.f, .25f } };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, lab, &rgba);
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  assert_non_null(image);
+  assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
+  dt_dev_histogram_stats_t stats = { 0 };
+  uint32_t *bins = NULL, maximum[4];
+  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 16384, &stats, IOP_CS_LAB,
+                                        IOP_CS_NONE, &bins, maximum, NULL), 0);
+  assert_int_equal(stats.pixels, 4);
+  assert_int_equal(bins[0], 2);
+  // rounding the scale after multiplying would put 16.3279 in bin 2675
+  assert_int_equal(bins[4 * 2674], 1);
+  assert_int_equal(bins[4 * 16383], 1);
+  const uint32_t expected[] = { 1, 2, 2, 0 };
+  assert_memory_equal(maximum, expected, sizeof(expected));
+
+  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 256, &stats, IOP_CS_LAB,
+                                        IOP_CS_LCH, &bins, maximum, NULL), 0);
+  assert_int_equal(bins[4 * 255 + 2], 1);
+  if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  dt_halide_free(image);
+  dt_halide_free(src);
+
+  uint16_t raw[] = { 3, 1, 1, 0 };
+  const dt_iop_buffer_dsc_t mono = { .channels = 1, .datatype = TYPE_UINT16 };
+  dt_halide_buffer_t *const mosaic = dt_halide_wrap(&roi, raw, &mono);
+  assert_int_equal(dt_histogram_collect(backend, &mosaic->buffer, 4, &stats, IOP_CS_RAW,
+                                        IOP_CS_NONE, &bins, maximum, NULL), 0);
+  const uint32_t counts[] = { 1, 2, 0, 1 };
+  assert_memory_equal(bins, counts, sizeof(counts));
+  assert_int_equal(maximum[0], 2);
+  dt_halide_free(mosaic);
+  dt_free_align(bins);
 }
 
 static void _detail_plane(void **state)
@@ -828,6 +870,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_sites),
     cmocka_unit_test(_raw_markers),
+    cmocka_unit_test(_histogram),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),

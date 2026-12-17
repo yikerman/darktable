@@ -834,8 +834,8 @@ static dt_hash_t _histogram_key(dt_dev_pixelpipe_iop_t *piece)
   return dt_hash(key, &piece->histogram_middle_grey, sizeof(piece->histogram_middle_grey));
 }
 
-static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *image,
-                                   int *histogram_device)
+static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
+                                   const gboolean gpu, gboolean *collected)
 {
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   if(!piece->plan.preview_histogram && piece->histogram_domain != DT_DEV_HISTOGRAM_PROCESS) return TRUE;
@@ -843,31 +843,28 @@ static gboolean _collect_histogram(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_
   if(key != DT_INVALID_HASH && piece->histogram_hash == key && !piece->pipe->nocache) return TRUE;
   piece->histogram_hash = DT_INVALID_HASH;
 
-  const dt_histogram_roi_t full = { .width = roi->width, .height = roi->height };
-  dt_dev_histogram_collection_params_t params = { .roi = &full, .bins_count = piece->histogram_bins };
-  const dt_iop_colorspace_type_t cst = piece->plan.input_cst;
-  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  uint32_t **const bins = &piece->histogram;
-  uint32_t *const maximum = piece->histogram_max;
-
-#ifdef HAVE_OPENCL
-  const int devid = piece->pipe->devid;
-  if(image->device && dt_histogram_helper_cl(devid, &params, &piece->histogram_stats, cst,
-       piece->histogram_cst, image->device, bins, maximum, piece->histogram_middle_grey, profile))
+  const dt_halide_backend_t *const backend = gpu ? piece->pipe->halide : dt_halide_backend(NULL);
+  dt_halide_buffer_t host;
+  void *pixels = image->host;
+  if(!gpu)
   {
-    piece->histogram_hash = key;
-    *histogram_device = devid;
-    return TRUE;
+    pixels = _host_pixels(piece, image, roi, FALSE);
+    if(!pixels) return FALSE;
+    dt_halide_bind_image(&host, roi, pixels, &image->format);
   }
-#endif
-  void *const pixels = _host_pixels(piece, image, roi, FALSE);
-  if(!pixels) return FALSE;
-  dt_histogram_helper(&params, &piece->histogram_stats, cst, piece->histogram_cst,
-                      pixels, bins, maximum, piece->histogram_middle_grey, profile);
+  const int err = dt_histogram_collect(backend, gpu ? _halide_input(image, roi) : &host.buffer,
+                                       piece->histogram_bins, &piece->histogram_stats,
+                                       piece->plan.input_cst, piece->histogram_cst,
+                                       &piece->histogram, piece->histogram_max,
+                                       piece->histogram_middle_grey ? piece->pipe->work_profile_info : NULL);
   if(pixels != image->host) dt_free_align(pixels);
-  if(!*bins) return FALSE;
+  if(err)
+  {
+    if(gpu) piece->pipe->device_error = TRUE;
+    return FALSE;
+  }
   piece->histogram_hash = key;
-  *histogram_device = DT_DEVICE_CPU;
+  *collected = TRUE;
   return TRUE;
 }
 
@@ -2523,13 +2520,13 @@ static gboolean _record_readout(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
 static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t kernel,
                           const dt_develop_tiling_t *tiling, dt_pipe_pixels_t *source,
                           dt_pipe_pixels_t *output, dt_dev_observations_t *obs,
-                          int *histogram_device)
+                          gboolean *collected)
 {
   dt_pipe_pixels_t input = *source;
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   piece->process_failed = FALSE;
   dt_dev_prepare_piece_cfa(piece, roi);
-  *histogram_device = DT_DEVICE_NONE;
+  *collected = FALSE;
 #ifdef HAVE_OPENCL
   if(kernel == DT_PIPE_CL || kernel == DT_PIPE_CL_TILED)
   {
@@ -2544,7 +2541,7 @@ static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t 
     input.device = NULL;
 #endif
   const gboolean success = _convert(piece, source, &input, roi, piece->plan.input_cst, kernel == DT_PIPE_HALIDE_GPU)
-    && _collect_histogram(piece, &input, histogram_device)
+    && _collect_histogram(piece, &input, kernel == DT_PIPE_HALIDE_GPU, collected)
     && _observe_pixels(piece, &input, FALSE, obs)
     && dt_pipe_processing(piece->pipe)
     && _run_kernel(piece, kernel, tiling, &input, output)
@@ -2572,7 +2569,7 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
   const dt_develop_tiling_t tiling = _requirements(piece);
   dt_times_t start;
   dt_get_perf_times(&start);
-  int histogram;
+  gboolean collected;
   dt_iop_buffer_dsc_t *pending = NULL;
   dt_pipe_kernel_t kernel = _select_kernel(piece, input, &tiling);
   const gboolean halide_gpu = kernel == DT_PIPE_HALIDE_GPU;
@@ -2596,7 +2593,7 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
       if(!pending) pending = _reserve_host(pipe, piece, &piece->processed_roi_out, output);
       if(!pending) return FALSE;
     }
-    const gboolean success = _evaluate(piece, kernel, &tiling, input, output, obs, &histogram);
+    const gboolean success = _evaluate(piece, kernel, &tiling, input, output, obs, &collected);
     if(cpu || halide_gpu)
     {
       if(!success) return FALSE;
@@ -2627,8 +2624,7 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
     dt_dev_pixelpipe_type_to_str(pipe->type), module->op, dt_iop_get_instance_id(module),
     halide_gpu ? dt_halide_name(pipe->halide) : cpu ? "CPU" : "GPU",
     kernel == DT_PIPE_CPU || kernel == DT_PIPE_CL || halide_gpu ? "" : " with tiling",
-    histogram == DT_DEVICE_NONE ? "" : histogram == DT_DEVICE_CPU
-      ? ", collected histogram on CPU" : ", collected histogram on GPU",
+    !collected ? "" : halide_gpu ? ", collected histogram on GPU" : ", collected histogram on CPU",
     !_piece_wants_blending(piece) ? "" : output->device || output->halide
       ? ", blended on GPU" : ", blended on CPU");
   return TRUE;

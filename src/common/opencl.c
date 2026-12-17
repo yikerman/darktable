@@ -26,7 +26,6 @@
 #include "common/file_location.h"
 #include "common/gaussian.h"
 #include "common/guided_filter.h"
-#include "common/histogram.h"
 #include "common/opencl_drivers_blacklist.h"
 #include "control/conf.h"
 #include "control/control.h"
@@ -1664,7 +1663,6 @@ finally:
     cl->color_picker = dt_color_picker_init_cl_global();
     cl->colorspaces = dt_colorspaces_init_cl_global();
     cl->guided_filter = dt_guided_filter_init_cl_global();
-    cl->histogram = dt_histogram_init_cl_global();
 
     char checksum[64];
     snprintf(checksum, sizeof(checksum), "%u", cl->crc);
@@ -1715,7 +1713,6 @@ void dt_opencl_cleanup(dt_opencl_t *cl)
     dt_color_picker_free_cl_global(cl->color_picker);
     dt_colorspaces_free_cl_global(cl->colorspaces);
     dt_guided_filter_free_cl_global(cl->guided_filter);
-    dt_histogram_free_cl_global(cl->histogram);
     for(int i = 0; i < cl->num_devs; i++)
     {
       _cleanup_cl_device_context(cl, i);
