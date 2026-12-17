@@ -68,6 +68,7 @@ dt_halide_kernels(highpass.cc highpass)
 dt_halide_kernels(bloom.cc bloom)
 dt_halide_kernels(soften.cc soften)
 dt_halide_kernels(filmic.cc filmic_channels filmic_ratio)
+dt_halide_kernels(grain.cc grain)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

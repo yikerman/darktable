@@ -377,6 +377,48 @@ static void _sharpen_window(void **state)
   }
 }
 
+static void _grain_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  _add("grain", 100);
+  g_strlcpy(dev.image_storage.filename, "grain.raw", sizeof(dev.image_storage.filename));
+  dev.image_storage.buf_dsc.cst = IOP_CS_LAB;
+  for(int i = 0; i < W * H; i++)
+  {
+    input[4*i] = 50.f;
+    input[4*i+1] = input[4*i+2] = 0.f;
+    input[4*i+3] = .5f;
+  }
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  pipe->halide = backend;
+
+  // the filename sets one phase for every window, including downsampled views
+  for(int divisor = 1; divisor <= 2; divisor++)
+  {
+    const int width = W / divisor, height = H / divisor;
+    const float scale = 1.f / divisor;
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+    memcpy(reference, pipe->backbuf, 4 * width * height * sizeof(float));
+    assert_memory_not_equal(reference, input, 4 * width * sizeof(float));
+    const dt_iop_roi_t r = { 4, 3, 15, 7, scale };
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+    const float *const out = pipe->backbuf;
+    for(int y = 0; y < r.height; y++)
+      for(int x = 0; x < r.width; x++)
+      {
+        const int dst = 4 * (y * r.width + x);
+        assert_float_equal(out[dst], reference[4 * ((r.y + y) * width + r.x + x)], 1e-3f);
+        assert_float_equal(out[dst + 3], .5f, 1e-5f);
+      }
+  }
+}
+
 static void _color_path(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -426,6 +468,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
   rc = cmocka_run_group_tests(tests, NULL, NULL);
