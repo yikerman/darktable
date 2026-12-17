@@ -12,7 +12,7 @@ set(operations "")
 # Explicit capabilities keep AOT builds independent of the build machine's devices.
 set(features_opencl opencl)
 set(features_cuda cuda cuda_capability_75)
-set(features_vulkan vulkan vk_v12)
+set(features_vulkan vulkan vk_v12 vk_int16)
 function(dt_halide_kernels source)
   get_filename_component(family "${source}" NAME_WE)
   set(generator "dt_generate_${family}")
@@ -79,6 +79,8 @@ dt_halide_kernels(colorout.cc colorout_linear colorout_shaper colorout_hdr)
 dt_halide_kernels(diffuse.cc diffuse_inpaint diffuse_decompose diffuse_pde)
 dt_halide_kernels(detail.cc scharr)
 dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrgb_legacy_trc filmicrgb_mask filmicrgb_clipping filmicrgb_inpaint filmicrgb_ratios filmicrgb_wavelet)
+dt_halide_kernels(dng_gain_map.cc dng_gain_map)
+dt_halide_kernels(rawprepare.cc rawprepare_u16 rawprepare_float rawprepare_linear rawprepare_gain)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

@@ -23,6 +23,7 @@
 #include "dng_opcode.h"
 #include "common/math.h"
 #include "develop/imageop.h"
+#include "halide/kernels.h"
 
 #define OPCODE_ID_GAINMAP (9)
 #define OPCODE_ID_WARP_RECTILINEAR (1)
@@ -408,68 +409,24 @@ const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img)
   return g;
 }
 
-void dt_dng_gain_map_apply(const dt_dng_gain_map_t *gm,
-                           const dt_image_t *img,
-                           const float *const in,
-                           float *const out,
-                           const int width,
-                           const int height,
-                           const float x0,
-                           const float y0,
-                           const float step)
+int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,
+                                  const dt_image_t *img,
+                                  const dt_halide_call_t *call,
+                                  const float x0,
+                                  const float y0,
+                                  const float step)
 {
-  const int map_w = gm->map_points_h;
-  const int map_h = gm->map_points_v;
-  const int nplanes = gm->map_planes;
-
-  /* The GainMap is defined over the full raw frame, so normalise the raw
-     coordinates the caller gave us against the raw dimensions. The half pixel
-     offset is the pixel-centred convention the spec spells out for these
-     fields (DNG 1.7.1 p.72). */
-  const float raw_w = (float)img->width;
-  const float raw_h = (float)img->height;
-
-  const float rel_to_map_x = 1.0f / gm->map_spacing_h;
-  const float rel_to_map_y = 1.0f / gm->map_spacing_v;
-  const float map_origin_h = gm->map_origin_h;
-  const float map_origin_v = gm->map_origin_v;
-
-  DT_OMP_FOR()
-  for(int row = 0; row < height; row++)
-  {
-    const float rel_y = (y0 + ((float)row + 0.5f) * step) / raw_h;
-    const float y_map = CLAMPF((rel_y - map_origin_v) * rel_to_map_y, 0.0f, (float)(map_h - 1));
-    const int y_i0 = MIN((int)y_map, map_h - 1);
-    const int y_i1 = MIN(y_i0 + 1, map_h - 1);
-    const float y_frac = y_map - y_i0;
-
-    for(int col = 0; col < width; col++)
-    {
-      const size_t idx = 4 * (size_t)(row * width + col);
-      const float rel_x = (x0 + ((float)col + 0.5f) * step) / raw_w;
-      const float x_map = CLAMPF((rel_x - map_origin_h) * rel_to_map_x, 0.0f, (float)(map_w - 1));
-      const int x_i0 = MIN((int)x_map, map_w - 1);
-      const int x_i1 = MIN(x_i0 + 1, map_w - 1);
-      const float x_frac = x_map - x_i0;
-
-      for_three_channels(c)
-      {
-        // "the last gain map plane is used for any remaining planes being modified"
-        const int p = MIN(c, nplanes - 1);
-        const float g00 = gm->map_gain[(y_i0 * map_w + x_i0) * nplanes + p];
-        const float g01 = gm->map_gain[(y_i0 * map_w + x_i1) * nplanes + p];
-        const float g10 = gm->map_gain[(y_i1 * map_w + x_i0) * nplanes + p];
-        const float g11 = gm->map_gain[(y_i1 * map_w + x_i1) * nplanes + p];
-
-        const float gain_top    = (1.0f - x_frac) * g00 + x_frac * g01;
-        const float gain_bottom = (1.0f - x_frac) * g10 + x_frac * g11;
-
-        out[idx + c] = in[idx + c] * ((1.0f - y_frac) * gain_top + y_frac * gain_bottom);
-      }
-
-      out[idx + 3] = in[idx + 3];
-    }
-  }
+  const dt_iop_roi_t grid = { .width = gm->map_points_h, .height = gm->map_points_v };
+  dt_halide_buffer_t map;
+  dt_halide_bind_channels(&map, &grid, (float *)gm->map_gain, gm->map_planes);
+  map.buffer.flags = halide_buffer_flag_host_dirty;
+  const int err = call->backend->dng_gain_map(call->input, &map.buffer, x0, y0, step,
+                                             img->width, img->height,
+                                             gm->map_origin_h, gm->map_origin_v,
+                                             1.0 / gm->map_spacing_h, 1.0 / gm->map_spacing_v,
+                                             call->output);
+  halide_device_free(NULL, &map.buffer);
+  return err;
 }
 
 #ifdef HAVE_OPENCL
@@ -509,7 +466,7 @@ int dt_dng_gain_map_apply_cl(const int devid,
     (devid, ngains * sizeof(float), (void *)gm->map_gain);
   if(dev_map == NULL) return DT_OPENCL_SYSMEM_ALLOCATION;
 
-  // keep these in step with dt_dng_gain_map_apply()
+  // keep these in step with dt_dng_gain_map_apply_halide()
   const float raw_w = (float)img->width;
   const float raw_h = (float)img->height;
   const float rel_to_map_x = 1.0f / gm->map_spacing_h;

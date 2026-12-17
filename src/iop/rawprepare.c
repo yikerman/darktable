@@ -18,8 +18,6 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
-#include "common/imagebuf.h"
 #include "common/dng_opcode.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
@@ -28,6 +26,7 @@
 #include "gui/gtk.h"
 #include "gui/presets.h"
 #include "imageio/imageio_rawspeed.h" // for dt_rawspeed_crop_dcraw_filters
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -67,7 +66,6 @@ typedef struct dt_iop_rawprepare_data_t
   int32_t left, top, right, bottom;
   float sub[4];
   float div[4];
-  float rdiv[4];
 
   // cached for dt_iop_buffer_dsc_t::rawprepare
   struct
@@ -84,16 +82,6 @@ typedef struct dt_iop_rawprepare_data_t
      unless the image is already demosaiced, in which case demosaic handles it. */
   const dt_dng_gain_map_t *gainmap_opcode3;
 } dt_iop_rawprepare_data_t;
-
-typedef struct dt_iop_rawprepare_global_data_t
-{
-  int kernel_rawprepare_1f;
-  int kernel_rawprepare_1f_gainmap;
-  int kernel_rawprepare_1f_unnormalized;
-  int kernel_rawprepare_1f_unnormalized_gainmap;
-  int kernel_rawprepare_4f;
-} dt_iop_rawprepare_global_data_t;
-
 
 const char *name()
 {
@@ -196,7 +184,7 @@ void init_presets(dt_iop_module_so_t *self)
   dt_database_release_transaction(darktable.db);
 }
 
-static int _compute_proper_crop(dt_dev_pixelpipe_iop_t *piece,
+static int _compute_proper_crop(const dt_dev_pixelpipe_iop_t *piece,
                                 const dt_iop_roi_t *const roi_in,
                                 const int value)
 {
@@ -312,314 +300,64 @@ void output_format(dt_iop_module_t *self,
         dsc->xtrans[j][i] = input->xtrans[(j + y) % 6][(i + x) % 6];
 }
 
-static int _BL(const dt_iop_roi_t *const roi_out,
-               const dt_iop_rawprepare_data_t *const d,
-               const int row,
-               const int col)
-{
-  return ((((row + roi_out->y + d->top) & 1) << 1) + ((col + roi_out->x + d->left) & 1));
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+static int _gain_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                     const int dx, const int dy)
 {
   const dt_iop_rawprepare_data_t *const d = piece->data;
-
-  const int csx = _compute_proper_crop(piece, roi_in, d->left);
-  const int csy = _compute_proper_crop(piece, roi_in, d->top);
-
-  float *const out = (float *const)ovoid;
-
-  if(piece->dsc_in.filters && piece->dsc_in.channels == 1
-     && piece->dsc_in.datatype == TYPE_UINT16)
-  { // raw mosaic
-
-    const uint16_t *const in = (const uint16_t *const)ivoid;
-
-    DT_OMP_FOR_SIMD(collapse(2))
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const size_t pin = (size_t)(roi_in->width * (j + csy) + csx) + i;
-        const size_t pout = (size_t)j * roi_out->width + i;
-        const int id = _BL(roi_out, d, j, i);
-/** Instead of doing a simple division with some precision problems leading to
-    differences between OpenCL vs CPU results also depending on compiler flags
-    this snippet was suggested by claude and it's used in all process() variants
-    so for reference:
-
-    const float n = in - sub[id];          // exact for integer raw input
-    const float q = n * r[id];
-    const float rem = fmaf(-q, d[id], n);  // exact residual
-    out = fmaf(rem, r[id], q);             // = RN(n / d)
-*/
-        const float n = in[pin] - d->sub[id];
-        const float q = n * d->rdiv[id];
-        const float rem = fmaf(-q, d->div[id], n);
-        const float oval = fmaf(rem, d->rdiv[id], q);
-
-        out[pout] = oval;
-      }
-    }
-  }
-  else if(piece->dsc_in.filters && piece->dsc_in.channels == 1
-          && piece->dsc_in.datatype == TYPE_FLOAT)
-  { // raw mosaic, fp, unnormalized
-
-    const float *const in = (const float *const)ivoid;
-
-    DT_OMP_FOR_SIMD(collapse(2))
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const size_t pin = (size_t)(roi_in->width * (j + csy) + csx) + i;
-        const size_t pout = (size_t)j * roi_out->width + i;
-        const int id = _BL(roi_out, d, j, i);
-
-        const float n = in[pin] - d->sub[id];
-        const float q = n * d->rdiv[id];
-        const float rem = fmaf(-q, d->div[id], n);
-        const float oval = fmaf(rem, d->rdiv[id], q);
-
-        out[pout] = oval;
-      }
-    }
-  }
-  else
-  { // pre-downsampled buffer that needs black/white scaling
-
-    const float *const in = (const float *const)ivoid;
-    const int ch = piece->colors;
-
-    DT_OMP_FOR_SIMD(collapse(3))
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        for(int c = 0; c < ch; c++)
-        {
-          const size_t pin = (size_t)ch * (roi_in->width * (j + csy) + csx + i) + c;
-          const size_t pout = (size_t)ch * (j * roi_out->width + i) + c;
-
-          const float n = in[pin] - d->sub[c];
-          const float q = n * d->rdiv[c];
-          const float rem = fmaf(-q, d->div[c], n);
-          const float oval = fmaf(rem, d->rdiv[c], q);
-          out[pout] = oval;
-        }
-      }
-    }
-  }
-
-  if(piece->dsc_in.filters && piece->dsc_in.channels == 1 && d->apply_gainmaps)
-  {
-    const uint32_t map_w = d->gainmaps[0]->map_points_h;
-    const uint32_t map_h = d->gainmaps[0]->map_points_v;
-    const float im_to_rel_x = 1.0f / piece->buf_in.width;
-    const float im_to_rel_y = 1.0f / piece->buf_in.height;
-    const float rel_to_map_x = 1.0f / d->gainmaps[0]->map_spacing_h;
-    const float rel_to_map_y = 1.0f / d->gainmaps[0]->map_spacing_v;
-    const float map_origin_h = d->gainmaps[0]->map_origin_h;
-    const float map_origin_v = d->gainmaps[0]->map_origin_v;
-
-    DT_OMP_FOR()
-    for(int j = 0; j < roi_out->height; j++)
-    {
-      const float y_map = CLAMP(((roi_out->y + csy + j) * im_to_rel_y - map_origin_v) * rel_to_map_y, 0, map_h);
-      const uint32_t y_i0 = MIN(y_map, map_h - 1);
-      const uint32_t y_i1 = MIN(y_i0 + 1, map_h - 1);
-      const float y_frac = y_map - y_i0;
-      const float * restrict map_row0[4];
-      const float * restrict map_row1[4];
-      for(int f = 0; f < 4; f++)
-      {
-        map_row0[f] = &d->gainmaps[f]->map_gain[y_i0 * map_w];
-        map_row1[f] = &d->gainmaps[f]->map_gain[y_i1 * map_w];
-      }
-      for(int i = 0; i < roi_out->width; i++)
-      {
-        const int id = _BL(roi_out, d, j, i);
-        const float x_map = CLAMP(((roi_out->x + csx + i) * im_to_rel_x - map_origin_h) * rel_to_map_x, 0, map_w);
-        const uint32_t x_i0 = MIN(x_map, map_w - 1);
-        const uint32_t x_i1 = MIN(x_i0 + 1, map_w - 1);
-        const float x_frac = x_map - x_i0;
-        const float gain_top = (1.0f - x_frac) * map_row0[id][x_i0] + x_frac * map_row0[id][x_i1];
-        const float gain_bottom = (1.0f - x_frac) * map_row1[id][x_i0] + x_frac * map_row1[id][x_i1];
-        out[j * roi_out->width + i] *= (1.0f - y_frac) * gain_top + y_frac * gain_bottom;
-      }
-    }
-  }
-
-  if(d->gainmap_opcode3)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, self, DT_DEVICE_CPU, NULL, roi_out,
-                  "OpcodeList3 %ux%u map, %u planes",
-                  d->gainmap_opcode3->map_points_h, d->gainmap_opcode3->map_points_v,
-                  d->gainmap_opcode3->map_planes);
-    /* unlike demosaic, rawprepare does not resample: it reads the input at
-       (csx + i, csy + j), so roi_out maps straight back to raw coordinates and
-       csx/csy already carry the crop. */
-    dt_dng_gain_map_apply(d->gainmap_opcode3, &piece->pipe->image, out, out,
-                          roi_out->width, roi_out->height,
-                          (roi_out->x + csx) / roi_out->scale,
-                          (roi_out->y + csy) / roi_out->scale,
-                          1.0f / roi_out->scale);
-  }
-
-  if(piece == piece->pipe->detail_source)
-    dt_dev_write_scharr_mask(piece, out, roi_out, FALSE);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_rawprepare_data_t *d = piece->data;
-  dt_iop_rawprepare_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  cl_mem dev_sub = NULL;
-  cl_mem dev_div = NULL;
-  cl_mem dev_rdiv = NULL;
-  cl_mem dev_gainmap[4] = {NULL};
-  cl_mem dev_scratch = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-
-  int kernel = -1;
-  gboolean gainmap_args = FALSE;
-
-  if(piece->dsc_in.filters
-     && piece->dsc_in.channels == 1
-     && piece->dsc_in.datatype == TYPE_UINT16)
-  {
-    if(d->apply_gainmaps)
-    {
-      kernel = gd->kernel_rawprepare_1f_gainmap;
-      gainmap_args = TRUE;
-    }
-    else
-    {
-      kernel = gd->kernel_rawprepare_1f;
-    }
-  }
-  else if(piece->dsc_in.filters
-          && piece->dsc_in.channels == 1
-          && piece->dsc_in.datatype == TYPE_FLOAT)
-  {
-    if(d->apply_gainmaps)
-    {
-      kernel = gd->kernel_rawprepare_1f_unnormalized_gainmap;
-      gainmap_args = TRUE;
-    }
-    else
-    {
-      kernel = gd->kernel_rawprepare_1f_unnormalized;
-    }
-  }
-  else
-  {
-    kernel = gd->kernel_rawprepare_4f;
-  }
-
-  const int csx = _compute_proper_crop(piece, roi_in, d->left);
-  const int csy = _compute_proper_crop(piece, roi_in, d->top);
-
-  dev_sub = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->sub);
-  if(dev_sub == NULL) goto finish;
-
-  dev_div = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->div);
-  if(dev_div == NULL) goto finish;
-
-  dev_rdiv = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, d->rdiv);
-  if(dev_rdiv == NULL) goto finish;
-
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-
-  const size_t sizes[2] = { ROUNDUPDWD(roi_in->width, devid), ROUNDUPDHT(roi_in->height, devid) };
-
-  /* The GainMap kernel below reads and writes one pixel per work item, but an
-     image cannot be both read from and written to by the same kernel, so let
-     this one write a scratch image and take dev_out from there. */
-  cl_mem dev_target = dev_out;
-  if(d->gainmap_opcode3)
-  {
-    dev_scratch = dt_opencl_alloc_device(devid,
-                                         dt_opencl_get_image_width(dev_out),
-                                         dt_opencl_get_image_height(dev_out),
-                                         dt_opencl_get_image_element_size(dev_out));
-    if(dev_scratch == NULL) goto finish;
-    dev_target = dev_scratch;
-  }
-
-  dt_opencl_set_kernel_args(devid, kernel, 0,
-    CLARG(dev_in), CLARG(dev_target),
-    CLARG(width), CLARG(height),
-    CLARG(csx), CLARG(csy),
-    CLARG(dev_sub), CLARG(dev_div),  CLARG(dev_rdiv), CLARG(roi_out->x), CLARG(roi_out->y));
-  if(gainmap_args)
-  {
-    const int map_size[2] = { d->gainmaps[0]->map_points_h, d->gainmaps[0]->map_points_v };
-    const float im_to_rel[2] = { 1.0f / piece->buf_in.width, 1.0f / piece->buf_in.height };
-    const float rel_to_map[2] = { 1.0f / d->gainmaps[0]->map_spacing_h, 1.0f / d->gainmaps[0]->map_spacing_v };
-    const float map_origin[2] = { d->gainmaps[0]->map_origin_h, d->gainmaps[0]->map_origin_v };
-
-    for(int i = 0; i < 4; i++)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      dev_gainmap[i] = dt_opencl_alloc_device(devid, map_size[0], map_size[1], sizeof(float));
-      if(dev_gainmap[i] == NULL) goto finish;
-      err = dt_opencl_write_host_to_image(devid, d->gainmaps[i]->map_gain, dev_gainmap[i],
-                                           map_size[0], map_size[1], sizeof(float));
-      if(err != CL_SUCCESS) goto finish;
-    }
-
-    dt_opencl_set_kernel_args(devid, kernel, 11,
-       CLARG(dev_gainmap[0]), CLARG(dev_gainmap[1]), CLARG(dev_gainmap[2]), CLARG(dev_gainmap[3]),
-       CLARG(map_size), CLARG(im_to_rel), CLARG(rel_to_map), CLARG(map_origin));
-  }
-  err = dt_opencl_enqueue_kernel_2d(devid, kernel, sizes);
-
-  if(err == CL_SUCCESS && d->gainmap_opcode3)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, self, devid, NULL, roi_out,
-                  "OpcodeList3 %ux%u map, %u planes",
-                  d->gainmap_opcode3->map_points_h, d->gainmap_opcode3->map_points_v,
-                  d->gainmap_opcode3->map_planes);
-    err = dt_dng_gain_map_apply_cl(devid, d->gainmap_opcode3, &piece->pipe->image,
-                                   dev_scratch, dev_out,
-                                   roi_out->width, roi_out->height,
-                                   (roi_out->x + csx) / roi_out->scale,
-                                   (roi_out->y + csy) / roi_out->scale,
-                                   1.0f / roi_out->scale);
-  }
-
-finish:
-  dt_opencl_release_mem_object(dev_scratch);
-  dt_opencl_release_mem_object(dev_sub);
-  dt_opencl_release_mem_object(dev_div);
-  dt_opencl_release_mem_object(dev_rdiv);
-
+  const dt_dng_gain_map_t *const g = d->gainmaps[0];
+  const dt_iop_roi_t grid = { .width = g->map_points_h, .height = g->map_points_v };
+  dt_halide_buffer_t maps[4];
   for(int i = 0; i < 4; i++)
-    dt_opencl_release_mem_object(dev_gainmap[i]);
-
-  if(err == CL_SUCCESS && piece == piece->pipe->detail_source)
-    err = dt_dev_write_scharr_mask_cl(piece, dev_out, roi_out, FALSE);
-
+  {
+    dt_halide_bind_channels(&maps[i], &grid, d->gainmaps[i]->map_gain, 1);
+    maps[i].buffer.flags = halide_buffer_flag_host_dirty;
+  }
+  const int err = call->backend->rawprepare_gain(
+    call->input, &maps[0].buffer, &maps[1].buffer, &maps[2].buffer, &maps[3].buffer,
+    dx, dy, d->left, d->top, piece->buf_in.width, piece->buf_in.height, g->map_origin_h, g->map_origin_v,
+    1.0 / g->map_spacing_h, 1.0 / g->map_spacing_v, call->output);
+  for(int i = 0; i < 4; i++) halide_device_free(NULL, &maps[i].buffer);
   return err;
 }
-#endif
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_rawprepare_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  const halide_dimension_t *const dim = call->output->dim;
+  const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
+                             piece->processed_roi_out.scale };
+  const int dx = _compute_proper_crop(piece, &roi, d->left);
+  const int dy = _compute_proper_crop(piece, &roi, d->top);
+  const gboolean mosaic = piece->dsc_in.filters && piece->dsc_in.channels == 1;
+  const gboolean flat_field = mosaic && d->apply_gainmaps;
+  const gboolean correct = flat_field || d->gainmap_opcode3;
+  dt_halide_buffer_t *const scratch = correct ? dt_halide_alloc_channels(backend, &roi, dim[2].extent) : NULL;
+  if(correct && !scratch) return halide_error_code_out_of_memory;
+
+  const __typeof__(backend->rawprepare_u16) normalize = piece->dsc_in.datatype == TYPE_UINT16
+    ? backend->rawprepare_u16 : piece->dsc_in.channels == 1 ? backend->rawprepare_float
+                                                           : backend->rawprepare_linear;
+  int err = normalize(call->input, dx, dy, d->left, d->top,
+                      d->sub[0], d->sub[1], d->sub[2], d->sub[3],
+                      d->div[0], d->div[1], d->div[2], d->div[3],
+                      correct ? &scratch->buffer : call->output);
+  if(!err && correct)
+  {
+    const dt_halide_call_t gain = { backend, &scratch->buffer, call->output };
+    err = flat_field ? _gain_map(piece, &gain, dx, dy)
+                     : dt_dng_gain_map_apply_halide(d->gainmap_opcode3, &piece->pipe->image, &gain,
+                                                     (roi.x + dx) / roi.scale, (roi.y + dy) / roi.scale,
+                                                     1.f / roi.scale);
+  }
+  dt_halide_free(scratch);
+  if(!err && piece == piece->pipe->detail_source)
+  {
+    const dt_halide_call_t detail = { backend, call->output, NULL };
+    err = dt_dev_write_scharr_mask_halide(piece, &detail, &roi, FALSE);
+  }
+  return err;
+}
 
 static int _image_is_normalized(const dt_image_t *const image)
 {
@@ -751,31 +489,12 @@ void commit_params(dt_iop_module_t *self,
   const gboolean white_invalid = p->raw_white_point <= max_black;
   const uint16_t raw_white_point = white_invalid ? UINT16_MAX : p->raw_white_point;
 
-  if(pipe->image.buf_dsc.filters)
+  const float normalizer = pipe->image.buf_dsc.filters || (pipe->image.flags & DT_IMAGE_HDR)
+    ? 1.f : 1.f / (float)UINT16_MAX;
+  for(int i = 0; i < 4; i++)
   {
-    const float white = (float)raw_white_point;
-    for(int i = 0; i < 4; i++)
-    {
-      d->sub[i] = (float)p->raw_black_level_separate[i];
-      d->div[i] = white - d->sub[i];
-      d->rdiv[i] = 1.0f / d->div[i];
-    }
-  }
-  else
-  {
-    const float normalizer =
-      ((piece->pipe->image.flags & DT_IMAGE_HDR) == DT_IMAGE_HDR)
-      ? 1.0f
-      : 1.0f / (float)UINT16_MAX;
-
-    const float white = (float)raw_white_point * normalizer;
-    for(int i = 0; i < 4; i++)
-    {
-      const float sepi = (float)p->raw_black_level_separate[i] * normalizer;
-      d->sub[i] = sepi;
-      d->div[i] = white - sepi;
-      d->rdiv[i] = 1.0f / d->div[i];
-    }
+    d->sub[i] = p->raw_black_level_separate[i] * normalizer;
+    d->div[i] = raw_white_point * normalizer - d->sub[i];
   }
 
   uint32_t black = 2; // for rounding
@@ -868,31 +587,6 @@ void reload_defaults(dt_iop_module_t *self)
 
   if(self->widget)
     gtk_stack_set_visible_child_name(GTK_STACK(self->widget), self->default_enabled ? "raw" : "non_raw");
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  self->data = malloc(sizeof(dt_iop_rawprepare_global_data_t));
-
-  dt_iop_rawprepare_global_data_t *gd = self->data;
-  gd->kernel_rawprepare_1f = dt_opencl_create_kernel(program, "rawprepare_1f");
-  gd->kernel_rawprepare_1f_gainmap = dt_opencl_create_kernel(program, "rawprepare_1f_gainmap");
-  gd->kernel_rawprepare_1f_unnormalized = dt_opencl_create_kernel(program, "rawprepare_1f_unnormalized");
-  gd->kernel_rawprepare_1f_unnormalized_gainmap = dt_opencl_create_kernel(program, "rawprepare_1f_unnormalized_gainmap");
-  gd->kernel_rawprepare_4f = dt_opencl_create_kernel(program, "rawprepare_4f");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rawprepare_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_rawprepare_4f);
-  dt_opencl_free_kernel(gd->kernel_rawprepare_1f_unnormalized);
-  dt_opencl_free_kernel(gd->kernel_rawprepare_1f);
-  dt_opencl_free_kernel(gd->kernel_rawprepare_1f_gainmap);
-  dt_opencl_free_kernel(gd->kernel_rawprepare_1f_unnormalized_gainmap);
-  free(self->data);
-  self->data = NULL;
 }
 
 void gui_update(dt_iop_module_t *self)

@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include "common/opencl.h"
 #include "image.h"
+#include "halide/runtime.h"
 
 G_BEGIN_DECLS
 
@@ -58,8 +59,7 @@ struct dt_iop_roi_t;
    mutually exclusive on the input CFA layout. */
 const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
 
-/* Multiply the GainMap into 4-channel float data. in and out may be the same
-   buffer.
+/* multiply the GainMap into 4-channel float data on the input grid
 
    gm must have come from dt_dng_gain_map_opcode3(): that is where the map is
    checked for the shape this assumes, including spacings that can safely be
@@ -71,18 +71,15 @@ const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
    crop rawprepare applied, and step is how many raw pixels one output pixel
    spans. Deriving these from roi_out alone is wrong in demosaic: the resample
    that produces its output ignores roi shifts (see the comment on
-   dt_iop_clip_and_zoom_roi), so the buffer origin is roi_in's, which differs
+   dt_interpolation_resample_roi), so the buffer origin is roi_in's, which differs
    from roi_out->x / roi_out->scale by the integer truncation in
    demosaic's modify_roi_in. */
-void dt_dng_gain_map_apply(const dt_dng_gain_map_t *gm,
-                           const dt_image_t *img,
-                           const float *const in,
-                           float *const out,
-                           const int width,
-                           const int height,
-                           const float x0,
-                           const float y0,
-                           const float step);
+int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,
+                                  const dt_image_t *img,
+                                  const dt_halide_call_t *call,
+                                  const float x0,
+                                  const float y0,
+                                  const float step);
 
 #ifdef HAVE_OPENCL
 typedef struct dt_dng_gain_map_cl_global_t
@@ -93,7 +90,7 @@ typedef struct dt_dng_gain_map_cl_global_t
 dt_dng_gain_map_cl_global_t *dt_dng_gain_map_init_cl_global(void);
 void dt_dng_gain_map_free_cl_global(dt_dng_gain_map_cl_global_t *g);
 
-/* OpenCL counterpart of dt_dng_gain_map_apply(). Returns a CL error code so the
+/* OpenCL counterpart of dt_dng_gain_map_apply_halide(). Returns a CL error code so the
    caller can let the pixelpipe fall back to the CPU rather than silently
    dropping the correction. */
 int dt_dng_gain_map_apply_cl(const int devid,

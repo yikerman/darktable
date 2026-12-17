@@ -39,6 +39,7 @@
 #include "develop/tiling.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <complex.h>
@@ -777,21 +778,34 @@ static const dt_dng_gain_map_t *_gain_map(const dt_dev_pixelpipe_iop_t *piece)
 
 /* Apply the map to a 4-channel float buffer covering roi, in raw sensor
    coordinates. step is how many raw pixels one buffer pixel spans. */
-static void _apply_gain_map(dt_iop_module_t *self,
-                            dt_dev_pixelpipe_iop_t *const piece,
+static void _apply_gain_map(dt_dev_pixelpipe_iop_t *piece,
                             const dt_dng_gain_map_t *gm,
-                            float *const buf,
-                            const dt_iop_roi_t *const roi,
-                            const int devid)
+                            float *buf,
+                            const dt_iop_roi_t *roi)
 {
   const dt_image_t *const image = &piece->pipe->image;
   const float x0 = (float)image->crop_x + roi->x / roi->scale;
   const float y0 = (float)image->crop_y + roi->y / roi->scale;
   const float step = 1.0f / roi->scale;
-  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, self, devid, roi, NULL,
+  dt_print_pipe(DT_DEBUG_PIPE, "dng gainmap", piece->pipe, piece->module, DT_DEVICE_CPU, roi, NULL,
                 "OpcodeList3 %ux%u map, %u planes; raw origin=%.1f,%.1f step=%.3f",
                 gm->map_points_h, gm->map_points_v, gm->map_planes, x0, y0, step);
-  dt_dng_gain_map_apply(gm, image, buf, buf, roi->width, roi->height, x0, y0, step);
+
+  const dt_halide_backend_t *const cpu = dt_halide_backend("cpu");
+  dt_halide_buffer_t input;
+  dt_halide_bind(&input, roi, buf);
+  dt_halide_buffer_t *const output = dt_halide_alloc(cpu, roi);
+  if(output)
+  {
+    const dt_halide_call_t call = { cpu, &input.buffer, &output->buffer };
+    if(!dt_dng_gain_map_apply_halide(gm, image, &call, x0, y0, step))
+      dt_iop_image_copy_by_size(buf, (const float *)output->buffer.host, roi->width, roi->height, 4);
+    else
+      piece->process_failed = TRUE;
+    dt_halide_free(output);
+  }
+  else
+    piece->process_failed = TRUE;
 }
 
 #ifdef HAVE_OPENCL
@@ -888,7 +902,7 @@ void process(dt_iop_module_t *self,
        applied to the approximated output instead */
     const dt_dng_gain_map_t *gm_fast = _gain_map(piece);
     if(gm_fast)
-      _apply_gain_map(self, piece, gm_fast, (float *)o, roi_out, DT_DEVICE_CPU);
+      _apply_gain_map(piece, gm_fast, (float *)o, roi_out);
 
     return;
   }
@@ -1075,7 +1089,14 @@ void process(dt_iop_module_t *self,
      before the detail mask is derived from it. */
   const dt_dng_gain_map_t *gm = _gain_map(piece);
   if(gm)
-    _apply_gain_map(self, piece, gm, out, roi_in, DT_DEVICE_CPU);
+  {
+    _apply_gain_map(piece, gm, out, roi_in);
+    if(piece->process_failed)
+    {
+      if(!direct) dt_free_align(out);
+      return;
+    }
+  }
 
   if(piece == pipe->detail_source)
     dt_dev_write_scharr_mask(piece, out, roi_in, TRUE);

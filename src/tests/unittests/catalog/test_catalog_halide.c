@@ -296,6 +296,47 @@ static void _lut3d(void **state)
   halide_device_free(NULL, &dst.buffer);
 }
 
+static void _raw_sites(void **state)
+{
+  // a scaled crop can change the sample offset without changing black-level parity
+  const dt_iop_roi_t in = { 7, 13, 8, 6, .5f }, out = { 7, 13, 5, 4, .5f };
+  uint16_t raw[48];
+  for(int i = 0; i < 48; ++i) raw[i] = i * 1000;
+  const dt_iop_buffer_dsc_t format = { .channels = 1, .datatype = TYPE_UINT16 };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&in, raw, &format);
+  dt_halide_buffer_t *const normalized = dt_halide_alloc_channels(backend, &out, 1);
+  assert_non_null(normalized);
+  assert_int_equal(backend->rawprepare_u16(&src->buffer, 2, 1, 3, 2, 8000.f, 9000.f, 10000.f, 11000.f,
+                                           12000.f, 11000.f, 10000.f, 9000.f, &normalized->buffer), 0);
+  dt_halide_buffer_t map[4], result;
+  float gains[4][4], pixels[20];
+  const dt_iop_roi_t size = { .width = 2, .height = 2 };
+  for(int i = 0; i < 4; ++i)
+  {
+    for(int k = 0; k < 4; ++k) gains[i][k] = 1.f + i + (k % 2) + 2 * (k / 2);
+    dt_halide_bind_channels(&map[i], &size, gains[i], 1);
+    map[i].buffer.flags = halide_buffer_flag_host_dirty;
+  }
+  dt_halide_bind_channels(&result, &out, pixels, 1);
+  assert_int_equal(backend->rawprepare_gain(&normalized->buffer, &map[0].buffer, &map[1].buffer,
+                                            &map[2].buffer, &map[3].buffer, 2, 1, 3, 2,
+                                            16.f, 32.f, 0.f, 0.f, 1.f, 1.f, &result.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &result.buffer), 0);
+  for(int y = 0; y < out.height; ++y)
+    for(int x = 0; x < out.width; ++x)
+    {
+      const int id = ((x + 10) % 2) + 2 * ((y + 15) % 2);
+      const float black = 8000.f + 1000.f * id;
+      const float value = (raw[(y + 1) * in.width + x + 2] - black) / (20000.f - black);
+      const float gain = 1.f + id + (x + 9) / 16.f + (y + 14) / 16.f;
+      assert_float_equal(pixels[y * out.width + x], value * gain, 3e-6f);
+    }
+  for(int i = 0; i < 4; ++i) halide_device_free(NULL, &map[i].buffer);
+  halide_device_free(NULL, &result.buffer);
+  dt_halide_free(normalized);
+  dt_halide_free(src);
+}
+
 static void _detail_plane(void **state)
 {
   const dt_iop_roi_t roi = { 5, 11, 9, 5, 1.f };
@@ -594,6 +635,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
+    cmocka_unit_test(_raw_sites),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
