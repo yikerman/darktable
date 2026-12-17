@@ -18,7 +18,6 @@
 
 #include "bauhaus/bauhaus.h"
 #include "common/debug.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
@@ -28,6 +27,7 @@
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
 #include "gui/presets.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <math.h>
@@ -63,12 +63,6 @@ typedef struct dt_iop_colisa_data_t
   float ltable[0x10000];      // precomputed look-up table for brightness curve
   float lunbounded_coeffs[3]; // approximation for extrapolation of brightness curve
 } dt_iop_colisa_data_t;
-
-typedef struct dt_iop_colisa_global_data_t
-{
-  int kernel_colisa;
-} dt_iop_colisa_global_data_t;
-
 
 const char *deprecated_msg()
 {
@@ -107,78 +101,26 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_LAB;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  dt_iop_colisa_data_t *d = piece->data;
-  dt_iop_colisa_global_data_t *gd = self->global_data;
-
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-  const int devid = piece->pipe->devid;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float saturation = d->saturation;
-
-  cl_mem dev_cm = NULL;
-  cl_mem dev_ccoeffs = NULL;
-  cl_mem dev_lm = NULL;
-  cl_mem dev_lcoeffs = NULL;
-
-  dev_cm = dt_opencl_copy_host_to_image(devid, d->ctable, 256, 256, sizeof(float));
-  if(dev_cm == NULL) goto error;
-  dev_ccoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->cunbounded_coeffs);
-  if(dev_ccoeffs == NULL) goto error;
-  dev_lm = dt_opencl_copy_host_to_image(devid, d->ltable, 256, 256, sizeof(float));
-  if(dev_lm == NULL) goto error;
-  dev_lcoeffs = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3, d->lunbounded_coeffs);
-  if(dev_lcoeffs == NULL) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colisa, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width),
-    CLARG(height), CLARG(saturation), CLARG(dev_cm), CLARG(dev_ccoeffs), CLARG(dev_lm), CLARG(dev_lcoeffs));
-
-error:
-  dt_opencl_release_mem_object(dev_lcoeffs);
-  dt_opencl_release_mem_object(dev_lm);
-  dt_opencl_release_mem_object(dev_ccoeffs);
-  dt_opencl_release_mem_object(dev_cm);
+  const dt_iop_colisa_data_t *const d = piece->data;
+  dt_halide_buffer_t *const contrast = dt_halide_table(d->ctable, 65536);
+  dt_halide_buffer_t *const brightness = dt_halide_table(d->ltable, 65536);
+  const float *const c = d->cunbounded_coeffs;
+  const float *const l = d->lunbounded_coeffs;
+  const int err = call->backend->colisa(call->input, &contrast->buffer, c[0], c[1], c[2],
+                                        &brightness->buffer, l[0], l[1], l[2],
+                                        d->saturation, call->output);
+  dt_halide_free(brightness);
+  dt_halide_free(contrast);
   return err;
 }
-#endif
-
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colisa_data_t *data = piece->data;
-  float *in = (float *)ivoid;
-  float *out = (float *)ovoid;
-
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int ch = piece->colors;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)width * height; k++)
-  {
-    float L = (in[k * ch + 0] < 100.0f)
-                  ? data->ctable[CLAMP((int)(in[k * ch + 0] / 100.0f * 0x10000ul), 0, 0xffff)]
-                  : dt_iop_eval_exp(data->cunbounded_coeffs, in[k * ch + 0] / 100.0f);
-    out[k * ch + 0] = (L < 100.0f) ? data->ltable[CLAMP((int)(L / 100.0f * 0x10000ul), 0, 0xffff)]
-                                   : dt_iop_eval_exp(data->lunbounded_coeffs, L / 100.0f);
-    out[k * ch + 1] = in[k * ch + 1] * data->saturation;
-    out[k * ch + 2] = in[k * ch + 2] * data->saturation;
-    out[k * ch + 3] = in[k * ch + 3];
-  }
-}
-
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colisa_params_t *p = (dt_iop_colisa_params_t *)p1;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  const dt_iop_colisa_params_t *const p = (const dt_iop_colisa_params_t *)p1;
   dt_iop_colisa_data_t *d = piece->data;
 
   d->contrast = p->contrast + 1.0f; // rescale from [-1;+1] to [0;+2] (zero meaning no contrast -> gray plane)
@@ -235,34 +177,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_colisa_data_t *d = calloc(1, sizeof(dt_iop_colisa_data_t));
-  piece->data = (void *)d;
-  for(int k = 0; k < 0x10000; k++) d->ctable[k] = d->ltable[k] = 100.0f * k / 0x10000; // identity
+  piece->data = calloc(1, sizeof(dt_iop_colisa_data_t));
 }
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_colisa_global_data_t *gd = malloc(sizeof(dt_iop_colisa_global_data_t));
-  self->data = gd;
-  gd->kernel_colisa = dt_opencl_create_kernel(program, "colisa");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colisa_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colisa);
-  free(self->data);
-  self->data = NULL;
-}
-
 
 void gui_init(dt_iop_module_t *self)
 {

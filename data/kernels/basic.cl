@@ -3016,35 +3016,6 @@ rawoverexposed(read_only image2d_t in,
 }
 
 
-/* kernel for the contrast lightness saturation module */
-kernel void
-colisa (read_only image2d_t in,
-        write_only image2d_t out,
-        unsigned int width,
-        unsigned int height,
-        const float saturation,
-        read_only image2d_t ctable,
-        constant float *ca,
-        read_only image2d_t ltable,
-        constant float *la)
-{
-  const unsigned int x = get_global_id(0);
-  const unsigned int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 i = readpixel(in, x, y);
-  float4 o;
-
-  o.x = lookup_unbounded(ctable, i.x/100.0f, ca);
-  o.x = lookup_unbounded(ltable, o.x/100.0f, la);
-  o.y = i.y*saturation;
-  o.z = i.z*saturation;
-  o.w = i.w;
-
-  write_imagef(out, (int2)(x, y), o);
-}
-
 /* kernel for the unbreak input profile module - gamma version */
 
 kernel void
