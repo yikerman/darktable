@@ -70,6 +70,27 @@
 #include "common/imagebuf.h"
 #include "common/math.h"
 #include "develop/masks.h"
+#include "halide/kernels.h"
+
+static int _scharr(const dt_iop_buffer_dsc_t *format, const dt_halide_call_t *call,
+                   const dt_iop_roi_t *roi, const gboolean rawmode, float **result)
+{
+  float *const samples = dt_iop_image_alloc(roi->width, roi->height, 1);
+  if(!samples) return halide_error_code_out_of_memory;
+  dt_aligned_pixel_t wb = { 1.f, 1.f, 1.f, 1.f };
+  if(format->temperature.enabled && rawmode)
+    for(int c = 0; c < 3; c++) wb[c] /= format->temperature.coeffs[c];
+
+  // the host mask refinements consume just the detail plane
+  dt_halide_buffer_t mask;
+  dt_halide_bind_channels(&mask, roi, samples, 1);
+  int err = call->backend->scharr(call->input, wb[0], wb[1], wb[2], &mask.buffer);
+  if(!err) err = halide_copy_to_host(NULL, &mask.buffer);
+  halide_device_free(NULL, &mask.buffer);
+  if(err) dt_free_align(samples);
+  else *result = samples;
+  return err;
+}
 
 float *dt_masks_calc_scharr_mask(const dt_iop_buffer_dsc_t *format,
                                  float *const restrict src,
@@ -77,47 +98,27 @@ float *dt_masks_calc_scharr_mask(const dt_iop_buffer_dsc_t *format,
                                  const int height,
                                  const gboolean rawmode)
 {
-  float *mask = dt_iop_image_alloc(width, height, 1);
-  float *tmp = dt_iop_image_alloc(width, height, 1);
-
-  const size_t msize = (size_t)width * height;
-  if(!tmp || !mask)
-  {
-    dt_free_align(tmp);
-    dt_free_align(mask);
-    return NULL;
-  }
-
-  dt_aligned_pixel_t wb = { 1.0f, 1.0f, 1.0f, 1.0f };
-  if(format->temperature.enabled && rawmode)
-    for(int i=0; i < 3; i++)
-      wb[i] /= format->temperature.coeffs[i];
-
-  DT_OMP_FOR_SIMD(aligned(tmp : 64))
-  for(size_t idx =0; idx < msize; idx++)
-  {
-    const float val = fmaxf(0.0f, src[4 * idx] * wb[0])
-                    + fmaxf(0.0f, src[4 * idx + 1] * wb[1])
-                    + fmaxf(0.0f, src[4 * idx + 2] * wb[2]);
-    // add a gamma. sqrtf should make noise variance the same for all image
-    tmp[idx] = sqrtf(DT_ONE_THIRD *val);
-  }
-
-  DT_OMP_FOR()
-  for(size_t row = 0; row < height; row++)
-  {
-    const int irow = CLAMP(row, 1, height -2);
-    for(size_t col = 0; col < width; col++)
-    {
-      const int icol = CLAMP(col, 1, width -2);
-      const size_t idx = (size_t)irow * width + icol;
-
-      const float gradient_magnitude = scharr_gradient(&tmp[idx], width);
-      mask[row * width + col] = CLIP(0.0625f * gradient_magnitude);
-    }
-  }
-  dt_free_align(tmp);
+  const dt_iop_roi_t roi = { .width = width, .height = height, .scale = 1.f };
+  dt_halide_buffer_t input;
+  dt_halide_bind(&input, &roi, src);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &input.buffer, NULL };
+  float *mask = NULL;
+  _scharr(format, &call, &roi, rawmode, &mask);
   return mask;
+}
+
+int dt_dev_write_scharr_mask_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                                     const dt_iop_roi_t *roi, const gboolean rawmode)
+{
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  dt_dev_clear_scharr_mask(pipe);
+  dt_dev_detail_mask_t *const mask = &pipe->scharr;
+  const int err = _scharr(&piece->plan.format, call, roi, rawmode, &mask->data);
+  if(err) return err;
+  mask->size = sizeof(float) * roi->width * roi->height;
+  mask->roi = *roi;
+  mask->hash = dt_dev_pixelpipe_piece_hash(piece, roi, TRUE);
+  return 0;
 }
 
 static inline float _calcBlendFactor(const float val, const float ithreshold)

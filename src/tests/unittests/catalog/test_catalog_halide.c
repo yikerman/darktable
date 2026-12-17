@@ -296,6 +296,33 @@ static void _lut3d(void **state)
   halide_device_free(NULL, &dst.buffer);
 }
 
+static void _detail_plane(void **state)
+{
+  const dt_iop_roi_t roi = { 5, 11, 9, 5, 1.f };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  float pixels[9 * 5 * 4] DT_ALIGNED_ARRAY;
+  for(int i = 0; i < 9 * 5; i++)
+  {
+    const float gray = (i % 9) * (i % 9);
+    for(int c = 0; c < 4; c++) pixels[4*i+c] = (c + 1) * gray;
+  }
+  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe_data };
+  piece.plan.format.temperature.enabled = TRUE;
+  for(int c = 0; c < 3; c++) piece.plan.format.temperature.coeffs[c] = c + 1;
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels, &rgba);
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  assert_non_null(image);
+  assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
+  const dt_halide_call_t call = { backend, &image->buffer, NULL };
+  assert_int_equal(dt_dev_write_scharr_mask_halide(&piece, &call, &roi, TRUE), 0);
+  if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  // after undoing white balance and taking the square root this is a unit ramp
+  for(int k = 0; k < 9 * 5; k++)
+    assert_float_equal(pipe_data.scharr.data[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
+  dt_halide_free(image);
+  dt_halide_free(src);
+}
+
 static void _sample_storage(void **state)
 {
   const dt_iop_roi_t roi = { 13, 7, 3, 2, 1.f };
@@ -567,6 +594,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
+    cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),

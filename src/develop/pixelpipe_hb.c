@@ -3322,29 +3322,11 @@ gboolean dt_dev_write_scharr_mask(dt_dev_pixelpipe_iop_t *piece,
                                   const dt_iop_roi_t *const roi,
                                   const gboolean rawmode)
 {
-  dt_dev_pixelpipe_t *p = piece->pipe;
-  dt_dev_clear_scharr_mask(p);
-  if(p->tiling) goto error;
-
-  float *mask = dt_masks_calc_scharr_mask(&piece->plan.format, src, roi->width, roi->height, rawmode);
-  if(!mask) goto error;
-
-  p->scharr.data = mask;
-  p->scharr.size = sizeof(float) * roi->width * roi->height;
-  memcpy(&p->scharr.roi, roi, sizeof(dt_iop_roi_t));
-
-  p->scharr.hash = dt_dev_pixelpipe_piece_hash(piece, roi, TRUE);
-
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "write scharr mask CPU",
-                p, NULL, DT_DEVICE_CPU, roi, NULL);
-  return FALSE;
-
- error:
-  piece->process_failed = TRUE;
-  dt_print_pipe(DT_DEBUG_ALWAYS,
-                "couldn't write scharr mask CPU",
-                p, NULL, DT_DEVICE_CPU, roi, NULL);
-  return TRUE;
+  dt_halide_buffer_t input;
+  dt_halide_bind(&input, roi, src);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &input.buffer, NULL };
+  piece->process_failed = dt_dev_write_scharr_mask_halide(piece, &call, roi, rawmode) != 0;
+  return piece->process_failed;
 }
 
 #ifdef HAVE_OPENCL
