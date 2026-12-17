@@ -90,6 +90,18 @@ dt_halide_buffer_t *dt_halide_wrap(const dt_iop_roi_t *roi, void *host)
   return image;
 }
 
+dt_halide_buffer_t *dt_halide_table(const float *values, int length)
+{
+  // the piece owns the coefficients, the call owns any device copy
+  dt_halide_buffer_t *const table = g_new(dt_halide_buffer_t, 1);
+  *table = (dt_halide_buffer_t){
+    .buffer = { .host = (uint8_t *)values, .type = { .code = halide_type_float, .bits = 32 },
+                .dimensions = 1, .dim = table->shape, .flags = halide_buffer_flag_host_dirty },
+    .shape = { { 0, length, 1, 0 } }
+  };
+  return table;
+}
+
 dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi)
 {
   dt_halide_buffer_t *const image = g_new(dt_halide_buffer_t, 1);

@@ -22,6 +22,7 @@ const char *dt_halide_name(const dt_halide_backend_t *backend);
 gboolean dt_halide_on_device(const dt_halide_backend_t *backend);
 void dt_halide_bind(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi, void *host);
 dt_halide_buffer_t *dt_halide_wrap(const struct dt_iop_roi_t *roi, void *host);
+dt_halide_buffer_t *dt_halide_table(const float *values, int length);
 dt_halide_buffer_t *dt_halide_alloc(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi);
 int dt_halide_download(const dt_halide_buffer_t *image, void *host);
 void dt_halide_free(dt_halide_buffer_t *image);
