@@ -18,14 +18,12 @@
 
 #include "common/darktable.h"    // for darktable, darktable_t, dt_alloc_a...
 #include "common/image.h"        // for dt_image_t, ::DT_IMAGE_4BAYER
-#include "common/imagebuf.h"     // for dt_iop_image_copy_by_size
 #include "common/mipmap_cache.h" // for dt_mipmap_buffer_t, dt_mipmap_cach...
 #include "common/iop_profile.h"
-#include "common/opencl.h"
+#include "halide/kernels.h"
 #include "control/control.h"      // for dt_control_log
 #include "develop/develop.h"      // for dt_develop_t, dt_develop_t::(anony...
 #include "develop/imageop.h"      // for dt_iop_module_t, dt_iop_roi_t, dt_...
-#include "develop/imageop_math.h" // for fcol
 #include "develop/pixelpipe.h"    // for dt_dev_pixelpipe_type_t::DT_DEV_PI...
 #include "develop/tiling.h"
 #include "iop/iop_api.h"          // for dt_iop_params_t
@@ -61,11 +59,6 @@ typedef struct dt_iop_rawoverexposed_data_t
     gboolean false_color;
   } resolved;
 } dt_iop_rawoverexposed_data_t;
-
-typedef struct dt_iop_rawoverexposed_global_data_t
-{
-  int kernel;
-} dt_iop_rawoverexposed_global_data_t;
 
 const char *name()
 {
@@ -119,18 +112,15 @@ static void _raw_coordinates(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_r
     coords[2 * i + 1] = (float)(roi->y + row) / roi->scale;
   }
   dt_dev_pixelpipe_transform(piece->pipe, TRUE, piece->iop_order,
-                                    DT_DEV_TRANSFORM_DIR_BACK_INCL, coords, roi->width);
+                             DT_DEV_TRANSFORM_DIR_BACK_INCL, coords, roi->width);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+// the coordinate transform and the original sensor live on the host. Only the
+// CFA marker plane needs to follow the rendered image to the display
+static int _raw_markers(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
+                        halide_buffer_t *markers)
 {
   const dt_iop_rawoverexposed_data_t *const d = piece->data;
-
   const dt_image_t *const image = &piece->pipe->image;
   dt_mipmap_buffer_t buf;
   dt_mipmap_cache_get(&buf, image->id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
@@ -138,115 +128,61 @@ void process(dt_iop_module_t *self,
   {
     dt_control_log(_("failed to get raw buffer from image `%s'"), image->filename);
     dt_mipmap_cache_release(&buf);
-    piece->process_failed = TRUE;
-    return;
+    return halide_error_code_generic_error;
   }
 
-  size_t stride;
-  float *const coords = dt_alloc_perthread_float(2 * roi_out->width, &stride);
-  if(!coords)
+  int err = halide_error_code_out_of_memory;
+  float *const coords = dt_alloc_align_float((size_t)2 * roi->width * roi->height);
+  if(coords)
   {
-    dt_mipmap_cache_release(&buf);
-    piece->process_failed = TRUE;
-    return;
+    DT_OMP_FOR()
+    for(int y = 0; y < roi->height; ++y)
+      _raw_coordinates(piece, roi, y, coords + (size_t)2 * roi->width * y);
+
+    const dt_iop_roi_t domain = { 0, 0, buf.width, buf.height, 1.f };
+    dt_halide_buffer_t raw, points;
+    dt_halide_bind_image(&raw, &domain, buf.buf, &image->buf_dsc);
+    dt_halide_bind_channels(&points, roi, coords, 2);
+    uint32_t xt[3] = { 0 };
+    if(image->buf_dsc.filters == 9) dt_halide_pack_xtrans(xt, image->buf_dsc.xtrans);
+    err = dt_halide_backend(NULL)->raw_clipping(&raw.buffer, &points.buffer, image->buf_dsc.filters,
+                                                xt[0], xt[1], xt[2], d->resolved.level, markers);
+    dt_free_align(coords);
   }
-
-  const uint16_t *const raw = (const uint16_t *)buf.buf;
-  float *const restrict out = DT_IS_ALIGNED((float *)ovoid);
-  // the original CFA includes the margins removed by rawprepare
-  const uint32_t filters = image->buf_dsc.filters;
-  dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
-
-  DT_OMP_FOR()
-  for(int j = 0; j < roi_out->height; j++)
-  {
-    float *const row = dt_get_perthread(coords, stride);
-    _raw_coordinates(piece, roi_out, j, row);
-    for(int i = 0; i < roi_out->width; i++)
-    {
-      const int x = (int)row[2 * i];
-      const int y = (int)row[2 * i + 1];
-      if(x < 0 || y < 0 || x >= buf.width || y >= buf.height) continue;
-      if(raw[(size_t)y * buf.width + x] < d->resolved.level) continue;
-
-      const int c = fcol(y, x, filters, image->buf_dsc.xtrans);
-      float *const pixel = out + 4 * ((size_t)j * roi_out->width + i);
-      if(d->resolved.false_color)
-        pixel[c] = 0.f;
-      else
-        memcpy(pixel, d->resolved.colors[c], 3 * sizeof(float));
-    }
-  }
-  dt_free_align(coords);
-  dt_mipmap_cache_release(&buf);
-}
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  const dt_iop_rawoverexposed_data_t *const d = piece->data;
-  const dt_iop_rawoverexposed_global_data_t *const gd = self->global_data;
-  const dt_image_t *const image = &piece->pipe->image;
-  const int devid = piece->pipe->devid;
-  const int width = roi_out->width;
-  const int height = roi_out->height;
-  const uint32_t filters = image->buf_dsc.filters;
-  const size_t coordbufsize = (size_t)height * width * 2 * sizeof(float);
-  cl_mem dev_raw = NULL;
-  cl_mem dev_coord = NULL;
-  cl_mem dev_xtrans = NULL;
-  float *coordbuf = NULL;
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  dt_mipmap_buffer_t buf;
-  dt_mipmap_cache_get(&buf, image->id, DT_MIPMAP_FULL, DT_MIPMAP_BLOCKING, 'r');
-  if(!buf.buf) goto error;
-
-  dev_raw = dt_opencl_copy_host_to_image(devid, buf.buf, buf.width, buf.height, sizeof(uint16_t));
-  if(!dev_raw) goto error;
-  if(filters == 9u)
-  {
-    dev_xtrans = dt_opencl_copy_host_to_device_constant(devid, sizeof(image->buf_dsc.xtrans),
-                                                        (void *)image->buf_dsc.xtrans);
-    if(!dev_xtrans) goto error;
-  }
-
-  coordbuf = dt_alloc_aligned(coordbufsize);
-  if(!coordbuf) goto error;
-  DT_OMP_FOR()
-  for(int j = 0; j < height; j++)
-    _raw_coordinates(piece, roi_out, j, coordbuf + (size_t)2 * j * width);
-  dev_coord = dt_opencl_copy_host_to_device_constant(devid, coordbufsize, coordbuf);
-  if(!dev_coord) goto error;
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(dev_coord), CLARG(width), CLARG(height),
-    CLARG(dev_raw), CLARG(buf.width), CLARG(buf.height), CLARG(filters), CLARG(dev_xtrans),
-    CLARG(d->resolved.level), CLARG(d->resolved.false_color),
-    CLARG(d->resolved.colors[0]), CLARG(d->resolved.colors[1]),
-    CLARG(d->resolved.colors[2]), CLARG(d->resolved.colors[3]));
-error:
-  dt_opencl_release_mem_object(dev_xtrans);
-  dt_opencl_release_mem_object(dev_coord);
-  dt_free_align(coordbuf);
-  dt_opencl_release_mem_object(dev_raw);
   dt_mipmap_cache_release(&buf);
   return err;
 }
-#endif
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_rawoverexposed_data_t *const d = piece->data;
+  const halide_dimension_t *const dim = call->output->dim;
+  const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
+                             piece->processed_roi_out.scale };
+  uint16_t *const samples = dt_alloc_align_type(uint16_t, (size_t)roi.width * roi.height);
+  if(!samples) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t mask;
+  dt_halide_bind_image(&mask, &roi, samples, &piece->pipe->image.buf_dsc);
+  int err = _raw_markers(piece, &roi, &mask.buffer);
+  if(!err)
+  {
+    const float *const last = d->resolved.colors[3];
+    mask.buffer.flags = halide_buffer_flag_host_dirty;
+    err = call->backend->rawoverexposed(call->input, &mask.buffer, DT_HALIDE_MATRIX(d->resolved.colors),
+                                         last[0], last[1], last[2], d->resolved.false_color, call->output);
+  }
+  halide_device_free(NULL, &mask.buffer);
+  dt_free_align(samples);
+  return err;
+}
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const dt_image_t *const image = &piece->pipe->image;
-  // the full sensor image stays live on the device alongside the tile
-  tiling->factor = 2.5f;  // in + out + coordinates
-  tiling->maxbuf = 1.0f;
-  tiling->overhead = (size_t)image->width * image->height * sizeof(uint16_t);
-  tiling->overlap = 0;
-  tiling->align = 1;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  tiling->factor += .625f;
+  tiling->factor_cl = tiling->factor;
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -259,26 +195,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
     && image->buf_dsc.filters;
   if(!piece->enabled) return;
   dt_iop_rawoverexposed_data_t *const d = piece->data;
+  piece->region = DT_DEV_REGION_POINTWISE;
   d->threshold = dev->rawoverexposed.threshold;
   d->mode = dev->rawoverexposed.mode;
   d->colorscheme = dev->rawoverexposed.colorscheme;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl from programs.conf
-  self->data = malloc(sizeof(dt_iop_rawoverexposed_global_data_t));
-  dt_iop_rawoverexposed_global_data_t *gd = self->data;
-  gd->kernel = dt_opencl_create_kernel(program, "rawoverexposed");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_rawoverexposed_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel);
-  free(self->data);
-  self->data = NULL;
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

@@ -655,12 +655,16 @@ static void _raw_clipping(void **state)
   dev.gui_attached = TRUE;
   dt_iop_commit_params(marker, marker->params, marker->default_blendop_params, pipe, piece);
   dev.gui_attached = FALSE;
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
   assert_ptr_equal(dt_dev_pixelpipe_plan(pipe, &dev, NULL), piece);
   const dt_hash_t red = piece->plan.output;
   dev.rawoverexposed.colorscheme = DT_DEV_RAWOVEREXPOSED_GREEN;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(piece->plan.output, red);
+  // the fixture omits the intervening demosaic and display transforms
+  const dt_iop_buffer_dsc_t rgb = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
   const dt_iop_roi_t roi = { .width = 8, .height = 8, .scale = 1.f };
+  piece->dsc_in = piece->plan.format = rgb;
   marker->process(marker, piece, input, reference, &roi, &roi);
   assert_false(piece->process_failed);
   for(int k = 0; k < 8 * 8 * 4; k += 4)
@@ -682,6 +686,7 @@ static void _raw_clipping(void **state)
   dev.gui_attached = FALSE;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_not_equal(piece->plan.output, red);
+  piece->dsc_in = piece->plan.format = rgb;
   marker->process(marker, piece, input, reference, &roi, &roi);
   assert_float_equal(reference[0], 0.f, 0.f);
   assert_float_equal(reference[1], 1.f, 0.f);

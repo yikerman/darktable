@@ -290,6 +290,40 @@ static void _lut3d(void **state)
   halide_device_free(NULL, &dst.buffer);
 }
 
+static void _raw_markers(void **state)
+{
+  const dt_iop_roi_t raw = { 0, 0, 2, 2, 1.f }, view = { 7, 9, 5, 1, .5f };
+  const dt_iop_buffer_dsc_t format = { .channels = 1, .datatype = TYPE_UINT16 };
+  uint16_t samples[] = { 1023, 1022, 2048, 4095 }, codes[5];
+  float coords[] = { 0, 0, 1, 0, 1, 1, 0, 1, 2, 1 };
+  dt_halide_buffer_t sensor, points, mask;
+  dt_halide_bind_image(&sensor, &raw, samples, &format);
+  dt_halide_bind_channels(&points, &view, coords, 2);
+  dt_halide_bind_image(&mask, &view, codes, &format);
+  assert_int_equal(dt_halide_backend(NULL)->raw_clipping(&sensor.buffer, &points.buffer, 0x94949494u,
+                                                        0, 0, 0, 1023, &mask.buffer), 0);
+  const uint16_t expected[] = { 1, 0, 3, 2, 0 };
+  assert_memory_equal(codes, expected, sizeof(codes));
+
+  // show the clipped channel in the original CFA, preserving unmarked values and alpha
+  dt_aligned_pixel_t pixels[5], marked[5];
+  for(int k = 0; k < 5; k++)
+    for_four_channels(c) pixels[k][c] = .25f * (1+c);
+  dt_halide_buffer_t source, output;
+  dt_halide_bind(&source, &view, pixels);
+  dt_halide_bind(&output, &view, marked);
+  mask.buffer.flags = source.buffer.flags = halide_buffer_flag_host_dirty;
+  assert_int_equal(backend->rawoverexposed(&source.buffer, &mask.buffer, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f,
+                                           0.f, 0.f, 1.f, 0.f, 0.f, 0.f, TRUE, &output.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &output.buffer), 0);
+  for(int k = 0; k < 5; k++)
+    for_four_channels(c)
+      assert_float_equal(marked[k][c], expected[k] == c+1 ? 0.f : pixels[k][c], 0.f);
+  halide_device_free(NULL, &output.buffer);
+  halide_device_free(NULL, &mask.buffer);
+  halide_device_free(NULL, &source.buffer);
+}
+
 static void _raw_sites(void **state)
 {
   // a scaled crop can change the sample offset without changing black-level parity
@@ -757,6 +791,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_sites),
+    cmocka_unit_test(_raw_markers),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),

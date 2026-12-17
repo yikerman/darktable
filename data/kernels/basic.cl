@@ -326,42 +326,6 @@ float compute_upsampling_taps(const int itor_mode,
     return maketaps_bilinear(taps, 2*itor_width, (float)itor_width, t, -1.0f);
 }
 
-/* kernel for the rawoverexposed plugin. */
-kernel void
-rawoverexposed(read_only image2d_t in,
-               write_only image2d_t out,
-               global const float2 *coords,
-               const int width,
-               const int height,
-               read_only image2d_t raw,
-               const int raw_width,
-               const int raw_height,
-               const unsigned int filters,
-               global const unsigned char (*const xtrans)[6],
-               const unsigned int level,
-               const int false_color,
-               const float4 red, const float4 green, const float4 blue, const float4 black)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-  if(x >= width || y >= height) return;
-
-  float4 pixel = readpixel(in, x, y);
-  const int2 p = convert_int2_rtz(coords[mad24(y, width, x)]);
-  if(p.x >= 0 && p.y >= 0 && p.x < raw_width && p.y < raw_height
-     && read_imageui(raw, sampleri, p).x >= level)
-  {
-    const int c = fcol(p.y, p.x, filters, xtrans);
-    const float4 colors[4] = { red, green, blue, black };
-    if(false_color)
-      pixel[c] = 0.0f;
-    else
-      pixel.xyz = colors[c].xyz;
-  }
-  write_imagef(out, (int2)(x, y), pixel);
-}
-
-
 /* kernel for the interpolation resample helper */
 kernel void
 interpolation_resample (read_only image2d_t in,
