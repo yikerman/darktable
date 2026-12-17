@@ -272,6 +272,29 @@ static void _zero_endpoint(void **state)
   dt_free_align(samples);
 }
 
+static void _lowpass_black(void **state)
+{
+  // the first sample clips to black, the other retains its color
+  float pixels[] = { -1.f, 23.f, -40.f, .75f, 50.f, 23.f, -40.f, .25f }, result[8];
+  const dt_iop_roi_t roi = { 0, 0, 2, 1, 1.f };
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &roi, pixels);
+  dt_halide_bind(&dst, &roi, result);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  float *const samples = dt_calloc_align_float(65536);
+  samples[32768] = 50.f;
+  dt_halide_buffer_t *const table = dt_halide_table(samples, 65536);
+  assert_int_equal(backend->lowpass(&src.buffer, &src.buffer, &table->buffer, 1.f, 100.f, 1.f,
+                                    &table->buffer, 1.f, 100.f, 1.f, 1.f, TRUE, &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  for(int c = 0; c < 8; ++c)
+    assert_float_equal(result[c], c < 3 ? 0.f : pixels[c], 0.f);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+  dt_halide_free(table);
+  dt_free_align(samples);
+}
+
 static void _lut3d(void **state)
 {
   // samples in the first cell represent the products rg, gb and br
@@ -1018,6 +1041,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_mask_ramp),
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
+    cmocka_unit_test(_lowpass_black),
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_correction),
     cmocka_unit_test(_raw_sites),

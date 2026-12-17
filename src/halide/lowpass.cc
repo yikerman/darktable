@@ -33,8 +33,10 @@ public:
     const Expr adjusted = dt::curve(contrast, contrast_coeff, base(x, y, 0) / 100.f);
     const Expr lightness = dt::curve(brightness, brightness_coeff, adjusted / 100.f);
     const dt::LabClamp limit{ unbound };
-    output(x, y, c) = mux(c, { lightness, limit(base(x, y, 1) * saturation, 1),
-                               limit(base(x, y, 2) * saturation, 2), input(x, y, 3) });
+    // keep clipped black neutral through the Lab to RGB round trip
+    const Expr gain = select(lightness == 0.f, 0.f, saturation);
+    output(x, y, c) = mux(c, { lightness, limit(base(x, y, 1) * gain, 1),
+                               limit(base(x, y, 2) * gain, 2), input(x, y, 3) });
     dt::interleaved_rgba(base);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
