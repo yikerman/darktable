@@ -268,9 +268,9 @@ Halide buffers. The legacy `USE_OPENCL` option controls the separate
 OpenCL image path for unmigrated modules. When testing a Halide GPU target,
 unmigrated operations run on the host. A legacy edit can request Lab output
 from colorin. Color calibration then consumes a separate Lab-to-RGB conversion.
-Both kernels can stay on the device. A linear working RGB result can feed
-color calibration directly. LittleCMS transforms, nonlinear profile curves
-and DNG looks still require host pixels.
+Matrix profiles, including nonlinear curves and HDR transfer functions,
+can stay on the device. Working RGB can feed color calibration directly.
+LittleCMS transforms and DNG looks still require host pixels.
 
 Keep related generators together in [src/halide](../src/halide). Register
 each family once in [CMakeLists.txt](../src/halide/CMakeLists.txt), e.g.
@@ -288,8 +288,8 @@ device input. For several passes, allocate temporary float planes with
 `dt_halide_alloc_channels()` on the selected target and release them with
 `dt_halide_free()`. A borrowed input never owns its host pixels.
 
-Buffer coordinates begin at
-the planned region's origin. The host pointer addresses that first sample.
+Buffer coordinates begin at the planned region's origin. The host pointer
+addresses that first sample.
 For C channels the strides in elements for x, y and channel are C, C times
 the window width and 1. Exposure applies its linear transform to all four channels.
 Colorin writes zero in the fourth channel for matrix conversion to Lab and

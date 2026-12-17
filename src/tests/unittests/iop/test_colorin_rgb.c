@@ -298,9 +298,33 @@ static void test_lcms_fallback(void **state)
     assert_ptr_equal(d->input, profile->profile);
     assert_null(piece.process_halide);
     assert_non_null(d->xform_cam_out);
+
+    dt_iop_colorin_params_t matrix = params();
+    matrix.type = DT_COLORSPACE_SRGB;
+    commit_params(&module, (dt_iop_params_t *)&matrix, &pipe, &piece);
+    assert_non_null(piece.process_halide);
+    assert_null(d->xform_cam_out);
+    commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+    assert_null(piece.process_halide);
+    assert_non_null(d->xform_cam_out);
     cleanup_pipe(&module, &pipe, &piece);
     compare_legacy(&p);
   }
+}
+
+static void _halide_pixels(dt_dev_pixelpipe_iop_t *piece, const void *input, void *output)
+{
+  const dt_iop_roi_t window = { 11, 17, 3, 2, 1.f };
+  assert_non_null(piece->process_halide);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &window, (void *)input);
+  dt_halide_bind(&dst, &window, output);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+  assert_int_equal(piece->process_halide(piece, &call), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
 }
 
 static void test_lab_input(void **state)
@@ -317,8 +341,26 @@ static void test_lab_input(void **state)
     dt_XYZ_to_Lab(pixels[k], lab[k]);
     lab[k][3] = pixels[k][3];
   }
-  process(&module, &piece, lab, actual, &roi, &roi);
-  for(int k = 0; k < 6; k++) assert_true(isfinite(actual[k][0]));
+  const dt_colorspaces_color_profile_type_t work[] = {
+    DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_SRGB, DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_HLG_REC2020
+  };
+  for(size_t i = 0; i < G_N_ELEMENTS(work); i++)
+  {
+    p.type_work = work[i];
+    commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+    _plan_format(&piece);
+    _halide_pixels(&piece, lab, actual);
+    dt_aligned_pixel_t expected[6];
+    for(int k = 0; k < 6; k++)
+    {
+      dt_aligned_pixel_t xyz, linear;
+      dt_Lab_to_XYZ(lab[k], xyz);
+      dt_apply_transposed_color_matrix(xyz, pipe.work_profile_info->matrix_out_transposed, linear);
+      linear[3] = lab[k][3];
+      dt_ioppr_encode_rgb(linear, expected[k], pipe.work_profile_info);
+    }
+    assert_pixels((float *)actual, (float *)expected, 8e-4f);
+  }
   p.output_rgb = FALSE;
   commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
   _plan_format(&piece);
@@ -385,6 +427,7 @@ static void test_dng_look(void **state)
   for(int encoding = 0; encoding <= 1; encoding++)
   {
     dt_aligned_pixel_t rgb[6], lab[6], expected[6];
+    p.type_work = encoding ? DT_COLORSPACE_SRGB : DT_COLORSPACE_LIN_REC2020;
     for(int mode = 0; mode < 2; mode++)
     {
       p.output_rgb = mode;
@@ -412,63 +455,89 @@ static void test_dng_look(void **state)
   cleanup_pipe(&module, &pipe, &piece);
 }
 
-static void test_linear_halide(void **state)
+static void test_halide_profiles(void **state)
 {
+  const struct
+  {
+    dt_colorspaces_color_profile_type_t source, work;
+    dt_iop_color_normalize_t clip;
+  } profiles[] = {
+    { DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020, DT_NORMALIZE_LINEAR_REC709_RGB },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_LIN_REC2020, DT_NORMALIZE_LINEAR_REC709_RGB },
+    { DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_SRGB, DT_NORMALIZE_LINEAR_REC709_RGB },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_ADOBERGB, DT_NORMALIZE_LINEAR_REC709_RGB },
+    { DT_COLORSPACE_SRGB, DT_COLORSPACE_HLG_REC2020, DT_NORMALIZE_LINEAR_REC709_RGB },
+    { DT_COLORSPACE_HLG_REC2020, DT_COLORSPACE_PQ_REC2020, DT_NORMALIZE_LINEAR_REC2020_RGB },
+    { DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_SRGB, DT_NORMALIZE_LINEAR_REC2020_RGB }
+  };
   dt_iop_colorin_params_t p = params();
-  const dt_iop_order_iccprofile_info_t *const source =
-    dt_ioppr_add_profile_info_to_list(&dev, p.type, "", p.intent);
-  const dt_iop_roi_t window = { 11, 17, 3, 2, 1.f };
-  for(int rgb = 0; rgb <= 1; rgb++)
-    for(int clip = 0; clip <= 1; clip++)
-      for(int blue = 0; blue <= 1; blue++)
-      {
-        p.output_rgb = rgb;
-        p.normalize = clip ? DT_NORMALIZE_LINEAR_REC709_RGB : DT_NORMALIZE_OFF;
-        p.blue_mapping = blue;
-        dt_dev_pixelpipe_t pipe;
-        dt_dev_pixelpipe_iop_t piece;
-        init_piece(&pipe, &piece, &p);
-        pipe.image.buf_dsc.temperature.enabled = TRUE;
-        pipe.wb.late_correction = TRUE;
-        pipe.wb.D65coeffs[0] = 1.2;
-        pipe.wb.D65coeffs[1] = 0.8;
-        _plan_format(&piece);
-        assert_non_null(piece.process_halide);
+  dt_dev_pixelpipe_t pipe;
+  dt_dev_pixelpipe_iop_t piece;
+  init_piece(&pipe, &piece, &p);
+  pipe.image.buf_dsc.temperature.enabled = TRUE;
+  pipe.wb.late_correction = TRUE;
+  pipe.wb.D65coeffs[0] = 1.2;
+  pipe.wb.D65coeffs[1] = .8;
 
-        dt_aligned_pixel_t actual[6], expected[6];
-        dt_halide_buffer_t src, dst;
-        dt_halide_bind(&src, &window, (void *)pixels);
-        dt_halide_bind(&dst, &window, actual);
-        src.buffer.flags = halide_buffer_flag_host_dirty;
-        const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
-        assert_int_equal(piece.process_halide(&piece, &call), 0);
-        assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
-        halide_device_free(NULL, &src.buffer);
-        halide_device_free(NULL, &dst.buffer);
-
-        for(int k = 0; k < 6; k++)
+  for(size_t i = 0; i < G_N_ELEMENTS(profiles); i++)
+  {
+    p.type = profiles[i].source;
+    p.type_work = profiles[i].work;
+    cmsHPROFILE profile = dt_colorspaces_get_profile(p.type, "", DT_PROFILE_DIRECTION_IN)->profile;
+    const int hdr = dt_colorspaces_hdr_transfer(p.type);
+    // linearizing an HDR profile serializes its primaries to ICC precision
+    if(hdr) profile = dt_colorspaces_linearize_profile(profile);
+    dt_iop_order_iccprofile_info_t *const source = dt_ioppr_new_profile_info(p.type, "", profile, p.intent);
+    const dt_colorspaces_color_profile_type_t gamut_type =
+      profiles[i].clip == DT_NORMALIZE_LINEAR_REC709_RGB ? DT_COLORSPACE_LIN_REC709 : DT_COLORSPACE_LIN_REC2020;
+    const dt_iop_order_iccprofile_info_t *const gamut =
+      dt_ioppr_add_profile_info_to_list(&dev, gamut_type, "", p.intent);
+    for(int rgb = 0; rgb <= 1; rgb++)
+      for(int clip = 0; clip <= 1; clip++)
+        for(int blue = 0; blue <= 1; blue++)
         {
-          dt_aligned_pixel_t cam, xyz;
-          copy_pixel(cam, pixels[k]);
-          if(rgb || !blue)
+          p.output_rgb = rgb;
+          p.normalize = clip ? profiles[i].clip : DT_NORMALIZE_OFF;
+          p.blue_mapping = blue;
+          commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+          _plan_format(&piece);
+          dt_aligned_pixel_t actual[6], expected[6];
+          _halide_pixels(&piece, pixels, actual);
+
+          for(int k = 0; k < 6; k++)
           {
-            cam[0] *= 1.2f;
-            cam[1] *= .8f;
+            dt_aligned_pixel_t cam, xyz, linear;
+            copy_pixel(cam, pixels[k]);
+            if(rgb || !blue)
+            {
+              cam[0] *= 1.2f;
+              cam[1] *= .8f;
+            }
+            dt_ioppr_decode_rgb(cam, cam, source);
+            if(blue) _apply_blue_mapping(cam, cam);
+            dt_apply_transposed_color_matrix(cam, source->matrix_in_transposed, xyz);
+            if(clip)
+            {
+              dt_apply_transposed_color_matrix(xyz, gamut->matrix_out_transposed, linear);
+              dt_vector_clip(linear);
+              dt_apply_transposed_color_matrix(linear, gamut->matrix_in_transposed, xyz);
+            }
+            if(rgb)
+            {
+              dt_apply_transposed_color_matrix(xyz, pipe.work_profile_info->matrix_out_transposed, linear);
+              linear[3] = pixels[k][3];
+              dt_ioppr_encode_rgb(linear, expected[k], pipe.work_profile_info);
+            }
+            else
+              dt_XYZ_to_Lab(xyz, expected[k]);
+            assert_float_equal(actual[k][3], expected[k][3], 0.f);
           }
-          if(blue) _apply_blue_mapping(cam, cam);
-          // clipping in the input primaries precedes the change of basis
-          if(clip) dt_vector_clip(cam);
-          dt_ioppr_rgb_to_xyz(cam, xyz, source);
-          if(rgb)
-            dt_apply_transposed_color_matrix(xyz, pipe.work_profile_info->matrix_out_transposed, expected[k]);
-          else
-            dt_XYZ_to_Lab(xyz, expected[k]);
-          expected[k][3] = rgb ? pixels[k][3] : 0.f;
-          assert_float_equal(actual[k][3], expected[k][3], 0.f);
+          assert_pixels((float *)actual, (float *)expected, 8e-4f);
         }
-        assert_pixels((float *)actual, (float *)expected, 8e-4f);
-        cleanup_pipe(&module, &pipe, &piece);
-      }
+    dt_ioppr_free_profile_info(source);
+    if(hdr) cmsCloseProfile(profile);
+  }
+  cleanup_pipe(&module, &pipe, &piece);
 }
 
 int main(int argc, char *argv[])
@@ -485,7 +554,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_migration),
     cmocka_unit_test(test_matrix_and_clipping),
-    cmocka_unit_test(test_linear_halide),
+    cmocka_unit_test(test_halide_profiles),
     cmocka_unit_test(test_lcms_fallback),
     cmocka_unit_test(test_lab_input),
     cmocka_unit_test(test_white_balance_and_blue_mapping),

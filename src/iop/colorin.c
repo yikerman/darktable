@@ -49,8 +49,7 @@
 
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
-#include "develop/tiling.h"
-#include "halide/kernels.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 
 #include <assert.h>
@@ -908,82 +907,47 @@ static void process_lcms2_proper(dt_iop_module_t *self,
   dt_free_align(scratchlines);
 }
 
-static gboolean _encode_work_rgb(const dt_iop_colorin_data_t *d)
-{
-  return d->output_rgb && !d->hsm
-    && (d->work_profile->nonlinearlut || dt_colorspaces_hdr_transfer(d->work_profile->type));
-}
-
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorin_data_t *const d = piece->data;
-  if(d->type == DT_COLORSPACE_LAB)
-    return call->backend->lab_to_rgb(call->input, DT_HALIDE_MATRIX(d->work_profile->matrix_out_transposed),
-                                      call->output);
+  // a DNG look consumes linear working RGB and encodes its own result
+  const dt_iop_order_iccprofile_info_t *const work = d->output_rgb && !d->hsm ? d->work_profile : NULL;
+  const int work_hdr = work ? dt_colorspaces_hdr_transfer(work->type) : DT_HDR_NONE;
+  const gboolean decode = !d->hdr_transfer && d->nonlinearlut;
+  const gboolean encode = work && !work_hdr && work->nonlinearlut;
+  const gboolean lab = d->type == DT_COLORSPACE_LAB;
+  if(lab && !encode && !work_hdr)
+    return call->backend->lab_to_rgb(call->input, DT_HALIDE_MATRIX(d->matrix), call->output);
 
-  // nonlinear input was corrected before decoding. Legacy Lab blue mapping skips correction
+  // legacy Lab blue mapping skips white balance
   const dt_aligned_pixel_t unity = { 1.f, 1.f, 1.f, 1.f };
-  const float *const coeffs = d->nonlinearlut || (d->blue_mapping && !d->output_rgb)
-    ? unity : d->correction;
-  return call->backend->colorin(call->input, coeffs[0], coeffs[1], coeffs[2],
-                                DT_HALIDE_MATRIX(d->matrix), DT_HALIDE_MATRIX(d->from_gamut),
-                                d->blue_mapping, d->nrgb != NULL, d->output_rgb, call->output);
-}
-
-void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
-                     dt_develop_tiling_t *tiling)
-{
-  const dt_iop_colorin_data_t *const d = piece->data;
-  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
-  if(d->nonlinearlut && !d->xform_cam_out) tiling->factor += 1.f;
-}
-
-// profile curves and DNG looks surround the same linear matrix operation
-static void _matrix_host(dt_dev_pixelpipe_iop_t *piece, const float *in, float *out,
-                         const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
-{
-  dt_iop_colorin_data_t *const d = piece->data;
-  const size_t npixels = (size_t)roi_in->width * roi_in->height;
-
-  float *decoded = NULL;
-  if(d->nonlinearlut)
+  const float *const correction = d->blue_mapping && !d->output_rgb ? unity : d->correction;
+#define COLORIN_ARGS call->input, DT_HALIDE_RGB(correction), DT_HALIDE_MATRIX(d->matrix), \
+                     DT_HALIDE_MATRIX(d->from_gamut), d->blue_mapping, d->nrgb != NULL, d->output_rgb
+  if(!decode && !encode)
   {
-    decoded = dt_iop_image_alloc(roi_in->width, roi_in->height, 4);
-    if(!decoded)
-    {
-      piece->process_failed = TRUE;
-      return;
-    }
-    const dt_aligned_pixel_t unity = { 1.f, 1.f, 1.f, 1.f };
-    const float *const coeffs = d->blue_mapping && !d->output_rgb ? unity : d->correction;
-    float *const lut[3] DT_ALIGNED_ARRAY = { d->lut[0], d->lut[1], d->lut[2] };
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-    {
-      float *const pixel = decoded + 4*k;
-      dt_vector_mul(pixel, in + 4*k, coeffs);
-      if(d->hdr_transfer)
-        dt_hdr_decode(pixel, d->hdr_transfer);
-      else
-        dt_ioppr_apply_trc(pixel, pixel, lut, d->unbounded_coeffs, LUT_SAMPLES);
-    }
-    in = decoded;
+    if(!d->hdr_transfer && !work_hdr)
+      return call->backend->colorin(COLORIN_ARGS, call->output);
+    return call->backend->colorin_hdr(COLORIN_ARGS, d->hdr_transfer, lab, work_hdr, call->output);
   }
 
-  dt_halide_buffer_t src, dst;
-  dt_halide_bind(&src, roi_in, (void *)in);
-  dt_halide_bind(&dst, roi_out, out);
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-  piece->process_failed = process_halide(piece, &call) != 0;
-  dt_free_align(decoded);
-
-  if(!piece->process_failed && _encode_work_rgb(d))
-  {
-    DT_OMP_FOR()
-    for(size_t k = 0; k < npixels; k++)
-      dt_ioppr_encode_rgb(out + 4*k, out + 4*k, d->work_profile);
-  }
+  dt_halide_trc_t input, output;
+  if(decode) input = dt_halide_trc(d->lut[0], d->lut[1], d->lut[2], LUT_SAMPLES);
+  if(encode) output = dt_halide_trc(work->lut_out[0], work->lut_out[1], work->lut_out[2], work->lutsize);
+  int err;
+  if(decode && encode)
+    err = call->backend->colorin_curves(COLORIN_ARGS, DT_HALIDE_TRC(input, d->unbounded_coeffs),
+                                         DT_HALIDE_TRC(output, work->unbounded_coeffs_out), call->output);
+  else if(decode)
+    err = call->backend->colorin_decode(COLORIN_ARGS, DT_HALIDE_TRC(input, d->unbounded_coeffs),
+                                        work_hdr, call->output);
+  else
+    err = call->backend->colorin_encode(COLORIN_ARGS, d->hdr_transfer, lab,
+                                        DT_HALIDE_TRC(output, work->unbounded_coeffs_out), call->output);
+#undef COLORIN_ARGS
+  if(encode) dt_halide_trc_free(output);
+  if(decode) dt_halide_trc_free(input);
+  return err;
 }
 
 void process(dt_iop_module_t *self,
@@ -1009,7 +973,14 @@ void process(dt_iop_module_t *self,
     if(piece->process_halide)
       dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
     else
-      _matrix_host(piece, ivoid, ovoid, roi_in, roi_out);
+    {
+      // a host-only DNG look still uses the same matrix kernel
+      dt_halide_buffer_t src, dst;
+      dt_halide_bind(&src, roi_in, (void *)ivoid);
+      dt_halide_bind(&dst, roi_out, ovoid);
+      const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+      piece->process_failed = process_halide(piece, &call) != 0;
+    }
     if(piece->process_failed) return;
   }
   else if(d->blue_mapping && !d->output_rgb)
@@ -1132,7 +1103,14 @@ void commit_params(dt_iop_module_t *self,
   if(type == DT_COLORSPACE_LAB)
   {
     piece->enabled = d->output_rgb;
-    if(d->output_rgb && !_encode_work_rgb(d)) piece->process_halide = process_halide;
+    if(d->output_rgb)
+    {
+      d->blue_mapping = FALSE;
+      d->nrgb = NULL;
+      dt_colormatrix_copy(d->matrix, d->work_profile->matrix_out_transposed);
+      memset(d->from_gamut, 0, sizeof(d->from_gamut));
+      piece->process_halide = process_halide;
+    }
     return;
   }
   if(!dt_pipe_is_image_final(piece->pipe))
@@ -1382,8 +1360,6 @@ void commit_params(dt_iop_module_t *self,
     }
   }
 
-  d->nonlinearlut = FALSE;
-
   // now try to initialize unbounded mode:
   // we do a extrapolation for input values above 1.0f.
   // unfortunately we can only do this if we got the computation
@@ -1406,8 +1382,6 @@ void commit_params(dt_iop_module_t *self,
       d->unbounded_coeffs[k][0] = -1.0f;
   }
 
-  d->nonlinearlut |= d->hdr_transfer != DT_HDR_NONE;
-
   if(!d->xform_cam_out)
   {
     // clipping separates the two matrices. Without clipping only the composed matrix is needed
@@ -1424,8 +1398,7 @@ void commit_params(dt_iop_module_t *self,
     else
       memset(d->from_gamut, 0, sizeof(d->from_gamut));
 
-    if(!d->nonlinearlut && !d->hsm && !_encode_work_rgb(d))
-      piece->process_halide = process_halide;
+    if(!d->hsm) piece->process_halide = process_halide;
   }
 
   // commit color profiles to pipeline
@@ -1440,19 +1413,11 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_alloc1_align_type(dt_iop_colorin_data_t);
-  dt_iop_colorin_data_t *d = piece->data;
+  dt_iop_colorin_data_t *const d = dt_calloc1_align_type(dt_iop_colorin_data_t);
+  piece->data = d;
   piece->resolve = _resolve;
   piece->resolved = d->correction;
   piece->resolved_size = sizeof(d->correction);
-  d->output_rgb = FALSE;
-  d->work_profile = NULL;
-  d->input = NULL;
-  d->nrgb = NULL;
-  d->xform_cam_out = NULL;
-  d->xform_cam_nrgb = NULL;
-  d->xform_nrgb_out = NULL;
-  d->hsm = NULL;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
