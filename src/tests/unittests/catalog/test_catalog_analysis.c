@@ -820,7 +820,6 @@ static void _source_filter(void **state)
 
 static void _clone_source(void **state)
 {
-  if(gpu) skip(); // the legacy spots module only implements process()
   dt_dev_pixelpipe_t *const pipe = *state;
   dev.image_storage.width = W;
   dev.image_storage.height = H;
@@ -863,6 +862,34 @@ static void _clone_source(void **state)
   assert_true(after > before);
   dt_dev_pixelpipe_cache_flush(pipe);
   assert_float_equal(_render(pipe, 0, 0, W, H)[center], after, 0.f);
+
+  // the last nonzero column of a legacy spot can fall outside the scaled circle bounds
+  point->border = 0.f;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  const float edge = _render_scaled(pipe, 0, 0, 80, 60, .625f)[4 * (29 * 80 + 67)];
+  assert_float_equal(_render_scaled(pipe, 67, 29, 2, 2, .625f)[0], edge, 1e-5f);
+
+  // a second spot blends over the first but samples the original image one pixel to the right
+  point->border = .02f;
+  const dt_mask_id_t id = dt_masks_form_copy(&dev, form->formid);
+  dt_masks_form_t *const other = dt_masks_get_from_id(&dev, id);
+  other->source[0] = .75f + 1.f / W;
+  dt_masks_group_add_form(group, other)->opacity = .5f;
+  ((int *)module->get_p(module->params, "clone_algo"))[1] = 2;
+  ((int *)module->get_p(module->params, "clone_id"))[1] = id;
+  dt_dev_publish_edit(&dev, module);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  const dt_iop_roi_t r = { W * 3/4 - 1, H/2 - 1, 1, 1, 1.f };
+  const float expected = .5f * ((W * 3/8 - 1.f) / W + .75f);
+  const float *const out = _render(pipe, r.x, r.y, 1, 1);
+  for_four_channels(c) assert_float_equal(out[c], expected, 1e-6f);
+
+  const dt_iop_roi_t in = piece->processed_roi_in;
+  for(int i = 0; i < in.width * in.height; i++) reference[i] = (float)(in.x + i % in.width) / W;
+  float mask;
+  module->distort_mask(module, piece, reference, &mask, &in, &r);
+  assert_false(piece->process_failed);
+  assert_float_equal(mask, expected, 1e-6f);
 }
 
 int main(int argc, char *argv[])
