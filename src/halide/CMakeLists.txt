@@ -110,6 +110,8 @@ dt_halide_kernels(rawdenoise.cc rawdenoise_bayer rawdenoise_xtrans rawdenoise_wa
 dt_halide_kernels(ashift.cc ashift)
 dt_halide_kernels(cacorrect.cc cacorrect_analyze cacorrect_apply cacorrect_avoidshift)
 dt_halide_kernels(blurs.cc blurs_convolve blurs_gaussian)
+dt_halide_kernels(basecurve.cc basecurve_channels basecurve_norm basecurve_trc
+                  basecurve_reduce basecurve_features basecurve_blend basecurve_reconstruct)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")

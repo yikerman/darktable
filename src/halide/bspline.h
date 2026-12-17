@@ -11,16 +11,20 @@
 
 namespace dt
 {
+inline Halide::Expr binomial5(const Halide::Func &src, Halide::Expr x, Halide::Expr y,
+                              Halide::Expr c, Halide::Expr dx, Halide::Expr dy)
+{
+  const auto sample = [&](int k) { return src(x + k * dx, y + k * dy, c); };
+  return (1.f / 16.f) * sample(-2) + (4.f / 16.f) * sample(-1)
+       + (6.f / 16.f) * sample(0)
+       + (4.f / 16.f) * sample(1) + (1.f / 16.f) * sample(2);
+}
+
 // each pass of the a trous decomposition clips its own negative values
 inline Halide::Expr bspline5(const Halide::Func &src, Halide::Expr x, Halide::Expr y,
                              Halide::Expr c, Halide::Expr dx, Halide::Expr dy)
 {
-  using namespace Halide;
-  const auto sample = [&](int k) { return src(x + k * dx, y + k * dy, c); };
-  const Expr blur = (1.f / 16.f) * sample(-2) + (4.f / 16.f) * sample(-1)
-                  + (6.f / 16.f) * sample(0)
-                  + (4.f / 16.f) * sample(1) + (1.f / 16.f) * sample(2);
-  return max(blur, 0.f);
+  return Halide::max(binomial5(src, x, y, c, dx, dy), 0.f);
 }
 
 template<typename Image>
