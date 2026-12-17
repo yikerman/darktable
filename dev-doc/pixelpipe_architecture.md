@@ -272,7 +272,8 @@ A legacy edit can request Lab output
 from colorin. Color calibration then consumes a separate Lab-to-RGB conversion.
 Matrix profiles, including nonlinear curves and HDR transfer functions,
 can stay on the device. Working RGB can feed color calibration directly.
-LittleCMS transforms and DNG looks still require host pixels.
+DNG hue/saturation maps run on the same target as the input matrix.
+LittleCMS transforms still require host pixels.
 
 Keep related generators together in [src/halide](../src/halide). Register
 each family once in [operations.cmake](../src/halide/operations.cmake), e.g.

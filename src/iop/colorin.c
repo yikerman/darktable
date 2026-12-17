@@ -104,7 +104,7 @@ typedef struct dt_iop_colorin_data_t
   gboolean clear_input;
   gboolean output_rgb;
   const dt_iop_order_iccprofile_info_t *work_profile;
-  dt_colormatrix_t matrix, from_gamut;
+  dt_colormatrix_t matrix, from_gamut, from_prophoto;
   dt_aligned_pixel_t correction;
   gboolean correct_wb;
   cmsHPROFILE input;
@@ -231,115 +231,6 @@ static void _resolve_work_profile(dt_colorspaces_color_profile_type_t *work_type
            dt_colorspaces_get_name(*work_type, work_filename));
   *work_type = DT_COLORSPACE_LIN_REC2020;
   work_filename[0] = '\0';
-}
-
-// Start of dng image support for ProfileHueSatMapDims and ProfileHueSatMapData
-// the used set is chosen via the illuminant in exif.cc
-static inline void _lookup_hsm(const dt_aligned_pixel_t hsv,
-                               dt_aligned_pixel_t correction,
-                               const int hue_div,
-                               const int sat_div,
-                               const int val_div,
-                               const float *hsm)
-{
-  const float h = (hsv[0] - floorf(hsv[0])) * (float)hue_div;
-  const float s = CLIP(hsv[1]) * (float)(sat_div-1);
-  const float v = CLIP(hsv[2]) * (float)(val_div-1);
-  const int hi[2] = { MIN((int)h, hue_div-1), (MIN((int)h,   hue_div-1)+1) % hue_div };
-  const int si[2] = { MIN((int)s, sat_div-1),  MIN((int)s+1, sat_div-1) };
-  const int vi[2] = { MIN((int)v, val_div-1),  MIN((int)v+1, val_div-1) };
-  const float hf = CLIP(h - hi[0]);
-  const float sf = CLIP(s - si[0]);
-  const float vf = CLIP(v - vi[0]);
-
-  correction[0] = correction[1] = correction[2] = 0.0f;
-  for(int z = 0; z < 2; z++)
-    for(int y = 0; y < 2; y++)
-      for(int x = 0; x < 2; x++)
-      {
-        // DNG stores saturation first, then hue, then value, with three floats per cell
-        const size_t index = 3 * (((size_t)vi[z] * hue_div + hi[y]) * sat_div + si[x]);
-        const float weight = (z ? vf : 1.0f - vf)
-                           * (y ? hf : 1.0f - hf)
-                           * (x ? sf : 1.0f - sf);
-        for(int c = 0; c < 3; c++)
-          correction[c] += weight * hsm[index + c];
-      }
-}
-
-// the DNG hue/saturation tables are specified for ProPhoto primaries
-// and are scaled to levels without any exposure or RGB coeffs as found
-// after rawprepare.
-static inline float _srgb_to_linear(const float x)
-{
-  return x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
-}
-static inline float _linear_to_srgb(const float x)
-{
-  return x <= 0.0031308f ? 12.92f * x : 1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
-}
-
-// legacy buffers contain Lab; RGB buffers are still linear here so the
-// working profile is encoded only after applying the look
-static void _process_dng_look(float *data,
-                              const size_t width,
-                              const size_t height,
-                              const dt_iop_colorin_data_t *d,
-                              const float exposure)
-{
-  DT_OMP_FOR(collapse(2))
-  for(size_t row = 0; row < height; row++)
-  {
-    for(size_t col = 0; col < width; col++)
-    {
-      const size_t k = (size_t)4 * (width * row + col);
-
-      dt_aligned_pixel_t prophoto_rgb = { 0.0f };
-      dt_aligned_pixel_t hsv;
-      dt_aligned_pixel_t correction;
-      dt_aligned_pixel_t out;
-
-      if(d->output_rgb)
-      {
-        dt_aligned_pixel_t xyz;
-        dt_apply_transposed_color_matrix(&data[k], d->work_profile->matrix_in_transposed, xyz);
-        dt_XYZ_to_prophotorgb(xyz, prophoto_rgb);
-      }
-      else
-        dt_Lab_to_prophotorgb(&data[k], prophoto_rgb);
-      dt_vector_div1(prophoto_rgb, prophoto_rgb, exposure);
-      dt_RGB_2_HSV(prophoto_rgb, hsv);
-
-      float v_encoded = hsv[2];
-      if(d->hsm_encode == 1)  // sRGB
-        v_encoded = _linear_to_srgb(CLIP(v_encoded));
-
-      dt_aligned_pixel_t hsv_for_lookup = { hsv[0], hsv[1], v_encoded, 0.0f};
-      _lookup_hsm(hsv_for_lookup, correction, d->hue_div, d->sat_div, d->val_div, d->hsm);
-
-      hsv[0] += correction[0] / 360.0f;
-      hsv[0] -= floorf(hsv[0]); // stay within the 360° hue circle
-      hsv[1] = CLIP(hsv[1] * correction[1]);
-      float v_corrected = v_encoded * correction[2];
-      if(d->hsm_encode == 1)  // sRGB
-        v_corrected = _srgb_to_linear(v_corrected);
-      hsv[2] = CLIP(v_corrected);
-      dt_HSV_2_RGB(hsv, prophoto_rgb);
-      dt_vector_mul1(prophoto_rgb, prophoto_rgb, exposure);
-      if(d->output_rgb)
-      {
-        dt_aligned_pixel_t xyz, linear;
-        dt_prophotorgb_to_XYZ(prophoto_rgb, xyz);
-        dt_apply_transposed_color_matrix(xyz, d->work_profile->matrix_out_transposed, linear);
-        linear[3] = data[k+3];
-        dt_ioppr_encode_rgb(linear, out, d->work_profile);
-      }
-      else
-        dt_prophotorgb_to_Lab(prophoto_rgb, out);
-      out[3] = data[k+3]; // copy alpha
-      copy_pixel(&data[k], out);
-    }
-  }
 }
 
 static void _commit_hsm(dt_iop_colorin_data_t *d, const dt_imgid_t imgid)
@@ -910,8 +801,7 @@ static void process_lcms2_proper(dt_iop_module_t *self,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorin_data_t *const d = piece->data;
-  // a DNG look consumes linear working RGB and encodes its own result
-  const dt_iop_order_iccprofile_info_t *const work = d->output_rgb && !d->hsm ? d->work_profile : NULL;
+  const dt_iop_order_iccprofile_info_t *const work = d->work_profile;
   const int work_hdr = work ? dt_colorspaces_hdr_transfer(work->type) : DT_HDR_NONE;
   const gboolean decode = !d->hdr_transfer && d->nonlinearlut;
   const gboolean encode = work && !work_hdr && work->nonlinearlut;
@@ -924,7 +814,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float *const correction = d->blue_mapping && !d->output_rgb ? unity : d->correction;
 #define COLORIN_ARGS call->input, DT_HALIDE_RGB(correction), DT_HALIDE_MATRIX(d->matrix), \
                      DT_HALIDE_MATRIX(d->from_gamut), d->blue_mapping, d->nrgb != NULL, d->output_rgb
-  if(!decode && !encode)
+  if(!d->hsm && !decode && !encode)
   {
     if(!d->hdr_transfer && !work_hdr)
       return call->backend->colorin(COLORIN_ARGS, call->output);
@@ -935,7 +825,24 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(decode) input = dt_halide_trc(d->lut[0], d->lut[1], d->lut[2], LUT_SAMPLES);
   if(encode) output = dt_halide_trc(work->lut_out[0], work->lut_out[1], work->lut_out[2], work->lutsize);
   int err;
-  if(decode && encode)
+  if(d->hsm)
+  {
+    // the DNG map packs correction triples with saturation advancing first
+    const int ns = d->sat_div, nh = d->hue_div;
+    halide_dimension_t shape[] = { { 0, 3, 1, 0 }, { 0, ns, 3, 0 }, { 0, nh, 3 * ns, 0 },
+                                   { 0, d->val_div, 3 * ns * nh, 0 } };
+    halide_buffer_t map = { .host = (uint8_t *)d->hsm, .type = { .code = halide_type_float, .bits = 32 },
+                            .dimensions = 4, .dim = shape, .flags = halide_buffer_flag_host_dirty };
+#define DNG_ARGS COLORIN_ARGS, &map, DT_HALIDE_MATRIX(d->from_prophoto), \
+                 dt_iop_get_processed_maximum(piece), d->hsm_encode
+    err = encode
+      ? call->backend->colorin_dng_trc(DNG_ARGS, DT_HALIDE_TRC(output, work->unbounded_coeffs_out),
+                                       call->output)
+      : call->backend->colorin_dng(DNG_ARGS, work_hdr, call->output);
+#undef DNG_ARGS
+    halide_device_free(NULL, &map);
+  }
+  else if(decode && encode)
     err = call->backend->colorin_curves(COLORIN_ARGS, DT_HALIDE_TRC(input, d->unbounded_coeffs),
                                          DT_HALIDE_TRC(output, work->unbounded_coeffs_out), call->output);
   else if(decode)
@@ -968,41 +875,23 @@ void process(dt_iop_module_t *self,
     dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
     return;
   }
-  if(!d->xform_cam_out)
+  if(piece->process_halide)
   {
-    if(piece->process_halide)
-      dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
-    else
-    {
-      // a host-only DNG look still uses the same matrix kernel
-      dt_halide_buffer_t src, dst;
-      dt_halide_bind(&src, roi_in, (void *)ivoid);
-      dt_halide_bind(&dst, roi_out, ovoid);
-      const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
-      piece->process_failed = process_halide(piece, &call) != 0;
-    }
-    if(piece->process_failed) return;
+    dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
+    return;
   }
-  else if(d->blue_mapping && !d->output_rgb)
+  if(d->blue_mapping && !d->output_rgb)
     process_lcms2_bm(self, piece, ivoid, ovoid, roi_in, roi_out);
   else
     process_lcms2_proper(self, piece, ivoid, ovoid, roi_in, roi_out, d->correction);
 
-  if(d->output_rgb && d->xform_cam_out)
+  if(d->output_rgb)
   {
     const float *in = ivoid;
     float *out = ovoid;
     DT_OMP_FOR()
     for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-    {
-      if(d->hsm) dt_ioppr_decode_rgb(out + 4*k, out + 4*k, d->work_profile);
       out[4*k+3] = in[4*k+3];
-    }
-  }
-
-  if(d->hsm)
-  {
-    _process_dng_look((float *)ovoid, roi_in->width, roi_in->height, d, dt_iop_get_processed_maximum(piece));
   }
 }
 
@@ -1155,7 +1044,6 @@ void commit_params(dt_iop_module_t *self,
       // d65_color_matrix (XYZ -> camera). Do NOT invert it again.
       d->input = dt_colorspaces_create_xyzmatrix_profile((const float(*)[3])pipe->image.dng_forward_matrix);
       d->clear_input = TRUE;
-      _commit_hsm(d, pipe->image.id);
     }
     else
       type = DT_COLORSPACE_EMBEDDED_MATRIX;
@@ -1167,10 +1055,6 @@ void commit_params(dt_iop_module_t *self,
     {
       d->input = dt_colorspaces_create_xyzimatrix_profile((float(*)[3])pipe->image.d65_color_matrix);
       d->clear_input = TRUE;
-      if(type == DT_COLORSPACE_DNG_LOOK)
-      {
-        _commit_hsm(d, pipe->image.id);
-      }
     }
     else
       type = DT_COLORSPACE_STANDARD_MATRIX;
@@ -1384,10 +1268,26 @@ void commit_params(dt_iop_module_t *self,
 
   if(!d->xform_cam_out)
   {
+    if(type == DT_COLORSPACE_FORWARD_MATRIX || type == DT_COLORSPACE_DNG_LOOK)
+      _commit_hsm(d, pipe->image.id);
+
     // clipping separates the two matrices. Without clipping only the composed matrix is needed
     const dt_colormatrix_t *last = d->nrgb ? &lmatrix : &cmatrix;
     dt_colormatrix_t rgb;
-    if(d->output_rgb)
+    if(d->hsm)
+    {
+      // the DNG camera matrix maps to ProPhoto before encoding Lab or working RGB
+      dt_colormatrix_t to_prophoto;
+      transpose_3xSSE(xyz_to_prophotorgb_transpose, to_prophoto);
+      dt_colormatrix_mul(rgb, to_prophoto, *last);
+      last = &rgb;
+      if(d->output_rgb)
+        dt_colormatrix_mul(d->from_prophoto, prophotorgb_to_xyz_transpose,
+                           d->work_profile->matrix_out_transposed);
+      else
+        dt_colormatrix_copy(d->from_prophoto, prophotorgb_to_xyz_transpose);
+    }
+    else if(d->output_rgb)
     {
       dt_colormatrix_mul(rgb, d->work_profile->matrix_out, *last);
       last = &rgb;
@@ -1398,7 +1298,7 @@ void commit_params(dt_iop_module_t *self,
     else
       memset(d->from_gamut, 0, sizeof(d->from_gamut));
 
-    if(!d->hsm) piece->process_halide = process_halide;
+    piece->process_halide = process_halide;
   }
 
   // commit color profiles to pipeline

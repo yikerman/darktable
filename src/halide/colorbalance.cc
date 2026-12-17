@@ -17,11 +17,6 @@ static Expr _saturate(Expr value, Expr luma, Expr amount)
   return select(abs(amount - 1.f) > 1e-6f, luma + amount * (value - luma), value);
 }
 
-static Expr _decode_srgb(Expr value)
-{
-  return select(value <= .04045f, value / 12.92f, pow((value + .055f) / 1.055f, 2.4f));
-}
-
 class ColorBalance : public Generator<ColorBalance>
 {
 public:
@@ -44,7 +39,7 @@ public:
       const Expr encoded = select(legacy != 0, dt::encode_srgb(v),
                                   lgg != 0, pow(max(v, 0.f), 1.f / 2.2f), v);
       const Expr adjusted = pow(max(encoded * slope[k] + offset[k], 0.f), power[k]);
-      rgb[k] = select(legacy != 0, _decode_srgb(adjusted), adjusted);
+      rgb[k] = select(legacy != 0, dt::decode_srgb(adjusted), adjusted);
     }
 
     const Expr Y = dt::transform(to_xyz, rgb)[1];

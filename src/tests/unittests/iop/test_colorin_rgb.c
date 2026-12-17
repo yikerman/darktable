@@ -22,7 +22,11 @@
 #include <cmocka.h>
 
 #define dt_ioppr_set_pipe_input_profile_info test_set_input_profile_info
+#define dt_image_cache_get test_image_cache_get
+#define dt_image_cache_read_release test_image_cache_read_release
 #include "iop/colorin.c"
+#undef dt_image_cache_read_release
+#undef dt_image_cache_get
 #undef dt_ioppr_set_pipe_input_profile_info
 
 // committing input metadata normally accesses the image cache; these fixtures
@@ -43,6 +47,18 @@ static dt_colorspaces_t registry;
 static dt_develop_t dev;
 static dt_iop_module_t module = { .op = "colorin", .dev = &dev, .output_colorspace = output_colorspace };
 static const dt_halide_backend_t *backend;
+
+dt_image_t *test_image_cache_get(const dt_imgid_t imgid, const char mode)
+{
+  assert_int_equal(imgid, dev.image_storage.id);
+  assert_int_equal(mode, 'r');
+  return &dev.image_storage;
+}
+
+void test_image_cache_read_release(const dt_image_t *img)
+{
+  assert_ptr_equal(img, &dev.image_storage);
+}
 
 static const dt_aligned_pixel_t pixels[] = {
   { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.18f, 0.18f, 0.18f, 0.25f },
@@ -423,23 +439,27 @@ static void test_dng_look(void **state)
   dt_dev_pixelpipe_t pipe;
   dt_dev_pixelpipe_iop_t piece;
   init_piece(&pipe, &piece, &p);
-  const float hsm[] = { 0.0f, 1.0f, 1.0f, 30.0f, 0.8f, 0.9f };
+  memcpy(pipe.image.dng_forward_matrix, srgb_to_xyz_d65, sizeof(srgb_to_xyz_d65));
+  memcpy(pipe.image.d65_color_matrix, xyz_to_srgb_d65, sizeof(xyz_to_srgb_d65));
+  float hsm[] = { 0.0f, 1.0f, 1.0f, 30.0f, 0.8f, 0.9f };
+  dev.image_storage.profile_hsm_data = hsm;
+  dev.image_storage.profile_hsm_data_size = sizeof(hsm);
+  dev.image_storage.profile_hsm_hue_div = dev.image_storage.profile_hsm_val_div = 1;
+  dev.image_storage.profile_hsm_sat_div = 2;
   for(int encoding = 0; encoding <= 1; encoding++)
   {
     dt_aligned_pixel_t rgb[6], lab[6], expected[6];
+    dev.image_storage.profile_hsm_encoding = encoding;
+    p.type = encoding ? DT_COLORSPACE_FORWARD_MATRIX : DT_COLORSPACE_DNG_LOOK;
     p.type_work = encoding ? DT_COLORSPACE_SRGB : DT_COLORSPACE_LIN_REC2020;
     for(int mode = 0; mode < 2; mode++)
     {
       p.output_rgb = mode;
       commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
-      dt_iop_colorin_data_t *const d = piece.data;
-      d->hsm = g_malloc(sizeof(hsm));
-      memcpy(d->hsm, hsm, sizeof(hsm));
-      d->hue_div = d->val_div = 1;
-      d->sat_div = 2;
-      d->hsm_encode = encoding;
+      const dt_iop_colorin_data_t *const d = piece.data;
+      assert_non_null(d->hsm);
       _plan_format(&piece);
-      process(&module, &piece, pixels, mode ? rgb : lab, &roi, &roi);
+      _halide_pixels(&piece, pixels, mode ? rgb : lab);
     }
     const dt_iop_order_iccprofile_info_t *const work = pipe.work_profile_info;
     for(int k = 0; k < 6; k++)
@@ -452,6 +472,43 @@ static void test_dng_look(void **state)
     }
     assert_pixels((float *)rgb, (float *)expected, 8e-4f);
   }
+  dev.image_storage.profile_hsm_data = NULL;
+  cleanup_pipe(&module, &pipe, &piece);
+}
+
+static void test_dng_interpolation(void **state)
+{
+  dt_iop_colorin_params_t p = params();
+  dt_dev_pixelpipe_t pipe;
+  dt_dev_pixelpipe_iop_t piece;
+  init_piece(&pipe, &piece, &p);
+  float hsm[2][2][2][3] = {
+    { { { 0, 1, 1 }, { 0, .5f, 1 } }, { { 120, 1, 1 }, { 120, .5f, 1 } } },
+    { { { 0, 1, 1 }, { 0, .5f, .2f } }, { { 120, 1, 1 }, { 120, .5f, .2f } } }
+  };
+  dev.image_storage.profile_hsm_data = &hsm[0][0][0][0];
+  dev.image_storage.profile_hsm_data_size = sizeof(hsm);
+  dev.image_storage.profile_hsm_hue_div = dev.image_storage.profile_hsm_sat_div = 2;
+  dev.image_storage.profile_hsm_val_div = 2;
+  dev.image_storage.profile_hsm_encoding = 0;
+  pipe.image.buf_dsc.processed_maximum[0] = 2.f;
+  memcpy(pipe.image.dng_forward_matrix, srgb_to_xyz_d65, sizeof(srgb_to_xyz_d65));
+  p.type = DT_COLORSPACE_FORWARD_MATRIX;
+  commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+  dev.image_storage.profile_hsm_data = NULL;
+  _plan_format(&piece);
+
+  // isolate the map in ProPhoto. At (330 degrees, .5, .5) the wrapped cell adds 20 degrees
+  // and scales saturation by .75 and value by .8
+  const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
+  dt_iop_colorin_data_t *const d = piece.data;
+  dt_colormatrix_copy(d->matrix, identity);
+  dt_colormatrix_copy(d->from_prophoto, identity);
+  const dt_aligned_pixel_t input[6] = { { 1.f, .5f, .75f, .25f } };
+  const dt_aligned_pixel_t expected[6] = { { .8f, .5f, .55f, .25f } };
+  dt_aligned_pixel_t actual[6];
+  _halide_pixels(&piece, input, actual);
+  assert_pixels((float *)actual, (const float *)expected, 2e-5f);
   cleanup_pipe(&module, &pipe, &piece);
 }
 
@@ -558,7 +615,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test(test_lcms_fallback),
     cmocka_unit_test(test_lab_input),
     cmocka_unit_test(test_white_balance_and_blue_mapping),
-    cmocka_unit_test(test_dng_look)
+    cmocka_unit_test(test_dng_look),
+    cmocka_unit_test(test_dng_interpolation)
   };
   return cmocka_run_group_tests(tests, group_setup, group_cleanup);
 }

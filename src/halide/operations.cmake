@@ -1,5 +1,6 @@
 dt_halide_kernels(exposure.cc exposure)
-dt_halide_kernels(colorin.cc colorin colorin_hdr colorin_decode colorin_encode colorin_curves)
+dt_halide_kernels(colorin.cc colorin colorin_hdr colorin_decode colorin_encode colorin_curves
+                  colorin_dng colorin_dng_trc)
 dt_halide_kernels(colorspaces.cc rgb_to_lab lab_to_rgb hdr_to_lab lab_to_hdr trc_to_lab lab_to_trc
                   hdr_to_hdr trc_to_hdr hdr_to_trc trc_to_trc)
 dt_halide_kernels(channelmixerrgb.cc channelmixerrgb)

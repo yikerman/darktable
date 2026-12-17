@@ -59,6 +59,12 @@ inline Halide::Expr encode_srgb(Halide::Expr value)
   return select(value <= .0031308f, 12.92f * value, 1.055f * pow(value, 1.f / 2.4f) - .055f);
 }
 
+inline Halide::Expr decode_srgb(Halide::Expr value)
+{
+  using namespace Halide;
+  return select(value <= .04045f, value / 12.92f, pow((value + .055f) / 1.055f, 2.4f));
+}
+
 // hue in turns, with the sector interpolation used by common/colorspaces.h
 inline RGB hue_to_rgb(Halide::Expr h, Halide::Expr low, Halide::Expr high)
 {
