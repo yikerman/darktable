@@ -233,8 +233,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   _fit_clusters((const float *)view.host, width, height, d, clusters);
   dt_free_align(host);
 
-  dt_halide_buffer_t *const table = dt_halide_table(histogram, HISTN);
-  dt_halide_buffer_t *const map = dt_halide_table(clusters, 6 * MAXN);
+  dt_halide_buffer_t *const table = dt_halide_coefficients(call, histogram, HISTN);
+  dt_halide_buffer_t *const map = dt_halide_coefficients(call, clusters, 6 * MAXN);
   const int err = call->backend->colortransfer(call->input, &table->buffer, &map->buffer,
                                                d->n, call->output);
   dt_halide_free(map);

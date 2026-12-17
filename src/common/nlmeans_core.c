@@ -47,7 +47,7 @@ int dt_nlmeans_halide(const dt_halide_call_t *call, const dt_nlmeans_param_t *pa
       offsets[n++] = _scatter(params, y, x);
     }
 
-  dt_halide_buffer_t *const shifts = dt_halide_table(offsets, n);
+  dt_halide_buffer_t *const shifts = dt_halide_coefficients(call, offsets, n);
   const int err = call->backend->nlmeans(call->input, &shifts->buffer, params->patch_radius,
                                          params->norm[0], params->norm[1], params->luma, params->chroma,
                                          params->sharpness, params->center_weight, call->output);

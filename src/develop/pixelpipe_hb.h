@@ -127,6 +127,8 @@ typedef struct dt_dev_pixelpipe_iop_t
   struct dt_dev_pixelpipe_t *pipe; // the pipe this piece belongs to
   void *data;                      // to be used by the module to store stuff per pipe piece
   GSList *tables; // immutable parameter tables borrowed until the next commit
+  dt_halide_arguments_t arguments;
+  void (*release_device)(struct dt_dev_pixelpipe_iop_t *piece);
   void *blendop_data;              // to be used by the module to store blendop per pipe piece
   uint64_t edit_revision;
   int iop_order, multi_priority; // the editor can reorder or renumber the next request

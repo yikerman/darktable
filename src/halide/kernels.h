@@ -34,6 +34,7 @@ struct dt_halide_call_t
   const dt_halide_backend_t *backend;
   struct halide_buffer_t *input, *output;
   struct halide_buffer_t *readout; // optional observation of an intermediate on the input grid
+  dt_halide_arguments_t *arguments;
 };
 
 // a reduction into caller-owned storage has no more device readers

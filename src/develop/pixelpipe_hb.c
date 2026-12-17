@@ -494,6 +494,7 @@ void dt_dev_pixelpipe_cleanup_nodes(dt_dev_pixelpipe_t *pipe)
     dt_dev_pixelpipe_iop_t *piece = nodes->data;
     // printf("cleanup module `%s'\n", piece->module->name());
     g_slist_free_full(piece->tables, (GDestroyNotify)dt_halide_free);
+    g_clear_pointer(&piece->arguments.values, g_ptr_array_unref);
     piece->module->cleanup_pipe(piece->module, pipe, piece);
     free(piece->blendop_data);
     piece->blendop_data = NULL;
@@ -1816,12 +1817,11 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
     if(pipe->device_error || pipe->nocache)
-      for(GSList *l = p->tables; l; l = l->next)
-      {
-        dt_halide_buffer_t *const table = l->data;
-        if(table->buffer.device) halide_device_free(NULL, &table->buffer);
-        table->buffer.flags = halide_buffer_flag_host_dirty;
-      }
+    {
+      for(GSList *l = p->tables; l; l = l->next) dt_halide_release_device(l->data);
+      g_clear_pointer(&p->arguments.values, g_ptr_array_unref);
+      if(p->release_device) p->release_device(p);
+    }
     if(discard || pipe->nocache)
     {
       p->histogram_hash = DT_INVALID_HASH;
@@ -2025,7 +2025,8 @@ static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece,
   {
     dt_dev_pixelpipe_t *const pipe = piece->pipe;
     dt_halide_buffer_t *const result = dt_halide_alloc_channels(pipe->halide, out, output->format.channels);
-    const dt_halide_call_t images = { pipe->halide, &input->pixels->buffer, &output->pixels->buffer };
+    const dt_halide_call_t images = { pipe->halide, &input->pixels->buffer, &output->pixels->buffer,
+                                      .arguments = pipe->nocache ? NULL : &piece->arguments };
     if(!result || dt_develop_blend_halide(piece, &images, result, in, out))
     {
       dt_halide_free(result);
@@ -2054,7 +2055,8 @@ static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const gboolean tiled,
   {
     dt_print_pipe(DT_DEBUG_PIPE, "process Halide", pipe, module, in, out,
                   "%s, %s -> device", dt_halide_name(pipe->halide), _on_device(input) ? "device" : "host");
-    const dt_halide_call_t call = { pipe->halide, &input->pixels->buffer, &output->pixels->buffer };
+    const dt_halide_call_t call = { pipe->halide, &input->pixels->buffer, &output->pixels->buffer,
+                                      .arguments = pipe->nocache ? NULL : &piece->arguments };
     const int err = dt_iop_run_halide(piece, call);
     if(err) pipe->device_error = TRUE;
     return !err;
@@ -2305,6 +2307,7 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   if(stage == DT_PIPE_RESULT && piece->raster_bytes) _discard_rasters(piece);
   dt_pipe_pixels_t input = *image;
   *image = (dt_pipe_pixels_t){ .format = piece->plan.format };
+  piece->arguments.used = 0;
   gboolean success = _dispatch(piece, &input, image, readout->observations, stage);
   // a visible mask changes the canvas but the scope needs clean pixels
   if(success && readout->observations && pipe->mask_display && dt_iop_module_is_gamma(module))
@@ -2318,6 +2321,8 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   }
   dt_halide_free(input.pixels);
   if(!success || stage != DT_PIPE_RESULT) return success;
+  if(piece->arguments.values)
+    g_ptr_array_set_size(piece->arguments.values, piece->arguments.used);
 
   _store_pixels(pipe, piece, _image_key(piece), _planned_bytes(piece), image);
 

@@ -423,7 +423,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(kernel && taps)
   {
     const int n = _build_taps(p, radius, kernel, taps);
-    dt_halide_buffer_t *const table = dt_halide_table(taps, n);
+    dt_halide_buffer_t *const table = dt_halide_coefficients(call, taps, n);
     err = call->backend->blurs_convolve(call->input, &table->buffer, call->output);
     dt_halide_free(table);
   }

@@ -732,7 +732,7 @@ static int _blend_coverage(dt_dev_pixelpipe_iop_t *piece,
 
   float limits[DEVELOP_BLENDIF_SIZE * DEVELOP_BLENDIF_PARAMETER_ITEMS] DT_ALIGNED_ARRAY;
   dt_develop_blendif_process_parameters(limits, d);
-  dt_halide_buffer_t *const parameters = dt_halide_table(limits, G_N_ELEMENTS(limits));
+  dt_halide_buffer_t *const parameters = dt_halide_coefficients(piece->blend_images, limits, G_N_ELEMENTS(limits));
   const uint32_t polar = scene ? flags & (DEVELOP_BLENDIF_RGB_MASK & 0xff00) : 0;
   const gboolean gray = flags & ((1u << DEVELOP_BLENDIF_GRAY_in) | (1u << DEVELOP_BLENDIF_GRAY_out));
   int err;

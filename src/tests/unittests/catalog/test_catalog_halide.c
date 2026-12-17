@@ -640,6 +640,32 @@ static void _detail_plane(void **state)
   dt_halide_free(src);
 }
 
+static void _coefficients(void **state)
+{
+  dt_halide_arguments_t args = { 0 };
+  const dt_halide_call_t call = { .backend = backend, .arguments = &args };
+  float values[] = { .1f, .5f, .9f };
+  dt_halide_buffer_t *const original = dt_halide_coefficients(&call, values, 3);
+  args.used = 0;
+  dt_halide_buffer_t *const again = dt_halide_coefficients(&call, values, 3);
+  assert_ptr_equal(again, original);
+  values[1] = .3f;
+  args.used = 0;
+  dt_halide_buffer_t *const changed = dt_halide_coefficients(&call, values, 3);
+  assert_ptr_not_equal(changed, original);
+  assert_float_equal(original->storage[1], .5f, 0.f);
+  assert_float_equal(changed->storage[1], .3f, 0.f);
+  args.used = 0;
+  dt_halide_buffer_t *const shorter = dt_halide_coefficients(&call, values, 2);
+  assert_int_equal(shorter->shape[0].extent, 2);
+  assert_int_equal(args.values->len, 1);
+  g_ptr_array_unref(args.values);
+  dt_halide_free(original);
+  dt_halide_free(again);
+  dt_halide_free(changed);
+  dt_halide_free(shorter);
+}
+
 static void _sample_storage(void **state)
 {
   const dt_iop_roi_t roi = { 13, 7, 3, 2, 1.f };
@@ -1183,6 +1209,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_histogram),
     cmocka_unit_test(_color_measurements),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
+    cmocka_unit_test(_coefficients),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_projective_edges),

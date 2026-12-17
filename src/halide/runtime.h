@@ -17,6 +17,13 @@ typedef struct dt_halide_backend_t dt_halide_backend_t;
 typedef struct dt_halide_buffer_t dt_halide_buffer_t;
 typedef struct dt_halide_call_t dt_halide_call_t;
 
+// small generated arrays follow the ordered arguments of one operation
+typedef struct dt_halide_arguments_t
+{
+  GPtrArray *values;
+  guint used;
+} dt_halide_arguments_t;
+
 const dt_halide_backend_t *dt_halide_backend(const char *name);
 void dt_halide_cleanup(void);
 const char *dt_halide_name(const dt_halide_backend_t *backend);
@@ -29,6 +36,9 @@ void dt_halide_bind_image(dt_halide_buffer_t *image, const struct dt_iop_roi_t *
 dt_halide_buffer_t *dt_halide_wrap(const struct dt_iop_roi_t *roi, void *host,
                                    const struct dt_iop_buffer_dsc_t *format);
 dt_halide_buffer_t *dt_halide_table(const float *values, int length);
+dt_halide_buffer_t *dt_halide_coefficients(const dt_halide_call_t *call, const float *values, int length);
+// discard the device copy of an immutable host input
+void dt_halide_release_device(dt_halide_buffer_t *input);
 dt_halide_buffer_t *dt_halide_alloc_image(const dt_halide_backend_t *backend, const struct dt_iop_roi_t *roi,
                                          const struct dt_iop_buffer_dsc_t *format);
 dt_halide_buffer_t *dt_halide_alloc_channels(const dt_halide_backend_t *backend,

@@ -119,6 +119,38 @@ dt_halide_buffer_t *dt_halide_table(const float *values, int length)
   return table;
 }
 
+dt_halide_buffer_t *dt_halide_coefficients(const dt_halide_call_t *call, const float *values, int length)
+{
+  dt_halide_arguments_t *const args = call->arguments;
+  if(!args) return dt_halide_table(values, length);
+
+  if(!args->values) args->values = g_ptr_array_new_with_free_func((GDestroyNotify)dt_halide_free);
+  if(args->used == args->values->len) g_ptr_array_add(args->values, NULL);
+  const guint index = args->used++;
+  dt_halide_buffer_t *const prev = g_ptr_array_index(args->values, index);
+  const size_t bytes = sizeof(float) * length;
+  if(prev && prev->shape[0].extent == length && !memcmp(values, prev->storage, bytes))
+    return dt_halide_ref(prev);
+
+  float *const copy = dt_alloc_align_float(length);
+  if(!copy) return dt_halide_table(values, length);
+  memcpy(copy, values, bytes);
+  dt_halide_buffer_t *const next = dt_halide_table(copy, length);
+  next->storage = copy;
+  dt_halide_free(prev);
+  g_ptr_array_index(args->values, index) = next;
+  return dt_halide_ref(next);
+}
+
+void dt_halide_release_device(dt_halide_buffer_t *input)
+{
+  if(input && input->buffer.device)
+  {
+    halide_device_free(NULL, &input->buffer);
+    input->buffer.flags = halide_buffer_flag_host_dirty;
+  }
+}
+
 static size_t _image_bytes(const halide_buffer_t *b)
 {
   return (size_t)b->dim[1].stride * b->dim[1].extent * (b->type.bits / 8);

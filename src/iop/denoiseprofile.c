@@ -1197,7 +1197,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   else
   {
     const dt_nlmeans_param_t params = _nlmeans_params(piece, scale);
-    const dt_halide_call_t denoise = { backend, &signal->buffer, &filtered->buffer };
+    const dt_halide_call_t denoise = { backend, &signal->buffer, &filtered->buffer,
+                                        .arguments = call->arguments };
     err = dt_nlmeans_halide(&denoise, &params);
   }
   if(!err)
