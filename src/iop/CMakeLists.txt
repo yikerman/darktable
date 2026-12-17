@@ -127,8 +127,6 @@ add_iop(rotatepixels "rotatepixels.c")
 add_iop(scalepixels "scalepixels.c")
 add_iop(atrous "atrous.c")
 add_iop(cacorrect "cacorrect.c")
-# We must avoid phositie flipping both in release build for the CPU
-# and for OpenCL code
 target_compile_options(cacorrect PRIVATE -fno-fast-math -ffp-contract=off)
 add_iop(overexposed "overexposed.c")
 add_iop(hotpixels "hotpixels.c")
