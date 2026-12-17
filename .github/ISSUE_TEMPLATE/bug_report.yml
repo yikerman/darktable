@@ -56,7 +56,7 @@ body:
       label: Logfile | Screenshot | Screencast
       description: |
         If you suspect a bug in darktable, it would be nice to have some kind of log file - it's also much more likely that one of the developers will look into your problem soon.
-        In most cases '-d common' will be sufficient, '-d opencl' is suggested in case of a suspected problem with OpenCL.
+        In most cases '-d common' will be sufficient. For image processing problems, add '-d pipe -d perf' to show which backend ran each operation.
         If you are on Windows, you can find the log file location [here](https://www.darktable.org/about/faq/#faq-windows-logs).
         In case the program crashes, the backtrace file helps a lot to understand the reason. If available please attach below.
         You can also attach a screenshot or screencast or any other useful information.
@@ -131,16 +131,18 @@ body:
   - type: dropdown
     id: GPU
     attributes:
-      label: Are you using OpenCL GPU in darktable?
+      label: Which image processing backend is selected in darktable?
       options:
-        - 'I dont know'
-        - 'No'
-        - 'Yes'
+        - "I don't know"
+        - 'CPU'
+        - 'Vulkan'
+        - 'Metal'
+        - 'D3D12'
 
   - type: input
     id: GPU_driver
     attributes:
-      label: If yes, what is the GPU card and driver?
+      label: What GPU and driver are you using?
       description: Please fill out the details of the GPU card, memory size and driver version.
 
   - type: textarea

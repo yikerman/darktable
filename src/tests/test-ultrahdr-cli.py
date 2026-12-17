@@ -64,7 +64,7 @@ def main():
         def export(name, profile, *options):
             output = root / name
             subprocess.run([cli, image, output, "--icc-type", profile, *options,
-                            "--apply-custom-presets", "false", "--core", "--disable-opencl",
+                            "--apply-custom-presets", "false", "--core", "--conf", "compute_backend=CPU",
                             "--configdir", root / "config", "--cachedir", root / "cache",
                             "--library", ":memory:", "--conf", "write_sidecar_files=never",
                             "--conf", "plugins/darkroom/workflow=none",

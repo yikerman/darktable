@@ -17,7 +17,7 @@ WHICH THREAD
     gtk     the GTK main thread: gui_init, gui_update, gui_changed, widget and
             draw callbacks, mouse and scroll handlers.
     pipe    a pixelpipe worker thread, never the main thread, for the instance
-            that owns gui_data: process, process_cl, process_tiling*,
+            that owns gui_data: process, process_halide, process_tiling,
             modify_roi_in/out, tiling_callback, distort_mask, output_format.
     either  driven by the pipe, but GTK-thread code reaches it too, so it has no
             thread you can rely on: commit_params, init_pipe, cleanup_pipe,
@@ -271,7 +271,7 @@ from collections import defaultdict
 # snapshots, have gui_data == NULL, so they cannot touch the fields this tool
 # looks at.
 PIPE = {
-    "process", "process_cl", "process_tiling", "process_tiling_cl",
+    "process", "process_halide", "process_tiling",
     "modify_roi_in", "modify_roi_out", "tiling_callback", "distort_mask",
     "output_format",
 }

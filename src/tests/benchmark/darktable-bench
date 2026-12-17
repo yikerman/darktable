@@ -188,7 +188,7 @@ def parse_commandline():
    parser.add_argument("-p","--program",metavar="EXE",help="full path to darktable-cli executable",default=DARKTABLE_CLI)
    parser.add_argument("-r","--reps",metavar="N",help="run N times and report average time",type=int,choices=range(1,10),default=3)
    parser.add_argument("-t","--threads",metavar="N",help="tell darktable-cli to use N threads",default=None)
-   parser.add_argument("-C","--cpuonly",action="store_true",help="disable OpenCL GPU acceleration",default=False)
+   parser.add_argument("-C","--cpuonly",action="store_true",help="run on the CPU",default=False)
    parser.add_argument("-T","--tempdir",metavar="DIR",help="directory in which to create test data",default=DARKTABLE_TMP)
    parser.add_argument("-I","--iopstats",metavar="FILE",help="file where per-iop times should be written (as CSV)",default=None)
    parser.add_argument("--verbose",action="store_true")
@@ -244,7 +244,7 @@ def run_benchmark(program,image,xmp,args):
       arglist = arglist + ["-t",args.threads]
       os.environ["OMP_NUM_THREADS"] = str(args.threads)
    if args.cpuonly:
-      arglist = arglist + ["--disable-opencl"]
+      arglist = arglist + ["--conf","compute_backend=CPU"]
    os.environ['LANG'] = 'C'
    os.environ['LC_ALL'] = 'C'
    try:
@@ -259,11 +259,12 @@ def run_benchmark(program,image,xmp,args):
    loadtime = 0.0
    savetime = -1
    gpu = False
-   iop_result_regex = re.compile(r"took (\d+\.\d+) .+ processed `(.+)'")
+   iop_result_regex = re.compile(r"took (\d+\.\d+) .+ processed `(.+)' on (\w+)")
    iop_times = {}
    for t in trace:
-      if 'GPU' in t:
-         gpu = True
+      if 'failed, retrying on CPU' in t:
+         gpu = False
+         iop_times.clear()
       if ('to load the image' in t) or ('loading the image' in t and 'took' in t):
          loadtime = extract_seconds(t)
       elif 'to save the image' in t:  ## dt doesn't yet report file write times, so this does nothing right now
@@ -276,6 +277,8 @@ def run_benchmark(program,image,xmp,args):
             iop_time = float(iop_match.group(1))
             iop_name = iop_match.group(2)
             iop_times[iop_name] = iop_time
+            if iop_match.group(3).lower() != "cpu":
+               gpu = True
    if savetime < 0:
       savetime = loadtime	# if no reported save time, assume it's the same as the time to load the image
    return pixpipe, loadtime+pixpipe+savetime, gpu, iop_times

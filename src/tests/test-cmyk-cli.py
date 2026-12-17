@@ -80,7 +80,7 @@ def main():
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--workdir", required=True, type=Path)
-    parser.add_argument("--opencl", action="store_true")
+    parser.add_argument("--backend", choices=("CPU", "Vulkan", "Metal", "D3D12"), default="CPU")
     parser.add_argument("--perceptual-only", action="store_true",
                         help="for profiles without a relative colorimetric output table")
     args = parser.parse_args()
@@ -102,17 +102,21 @@ def main():
                        "--width", "256", "--height", "256", "--icc-type", output,
                        "--icc-file", profile, "--icc-intent", intent, "--apply-custom-presets", "false",
                        "--core", "--configdir", root / "config", "--cachedir", root / "cache",
+                       "--conf", f"compute_backend={args.backend}",
                        "--conf", f"plugins/imageio/format/tiff/bpp={bits}",
                        "--conf", f"plugins/imageio/format/tiff/compress={compression}",
                        "--conf", "plugins/imageio/format/tiff/pixelformat=FALSE",
                        "--conf", f"plugins/lighttable/export/black_point_compensation={bpc}"]
-            if not args.opencl:
-                command.append("--disable-opencl")
+            if args.backend != "CPU":
+                command += ["-d", "perf"]
             result = subprocess.run(command, capture_output=True, text=True)
             if name.startswith("invalid"):
                 assert result.returncode and not path.exists(), result.stdout + result.stderr
             else:
                 assert result.returncode == 0, result.stdout + result.stderr
+                if args.backend != "CPU":
+                    assert f"' on {args.backend.lower()}" in result.stdout, result.stdout
+                    assert "retrying on CPU" not in result.stdout, result.stdout
             return path
 
         rgb, _ = read_tiff(export("linear.tif", 32, "LIN_REC2020"), "<f4", 3)
