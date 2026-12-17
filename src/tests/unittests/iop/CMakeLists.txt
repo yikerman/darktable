@@ -38,11 +38,9 @@ add_cmocka_test(test_output_readouts
                 SOURCES test_output_readouts.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
-foreach(backend IN ITEMS opencl cuda vulkan)
-    add_test(NAME test_colorin_rgb_${backend} COMMAND test_colorin_rgb ${backend})
-    set_tests_properties(test_colorin_rgb_${backend} PROPERTIES SKIP_RETURN_CODE 77)
-    add_test(NAME test_output_readouts_${backend} COMMAND test_output_readouts ${backend})
-    set_tests_properties(test_output_readouts_${backend} PROPERTIES SKIP_RETURN_CODE 77)
+foreach(suite IN ITEMS test_colorin_rgb test_output_readouts)
+  add_test(NAME ${suite}_${DT_GPU} COMMAND ${suite} ${DT_GPU})
+  set_tests_properties(${suite}_${DT_GPU} PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
 
 # Windows: libs have to be copied next to the executable

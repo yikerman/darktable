@@ -9,11 +9,8 @@
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
 
-#include <HalideRuntimeCuda.h>
-#include <HalideRuntimeOpenCL.h>
-
-// HalideRuntimeVulkan.h uses C++ default arguments even in its C interface
-extern const struct halide_device_interface_t *halide_vulkan_device_interface(void);
+// the platform runtime headers also declare C++-only convenience APIs
+extern const struct halide_device_interface_t *DT_HALIDE_INTERFACE(void);
 
 // the default AOT error handler aborts the process. Let the pipe discard the attempt
 static void _error(void *context, const char *message)
@@ -22,14 +19,10 @@ static void _error(void *context, const char *message)
 }
 
 #define KERNEL(op, target) .op = dt_hl_##op##_##target,
-#define BACKEND(target, api) { #target, api, DT_HALIDE_KERNELS(KERNEL, target) }
 static const dt_halide_backend_t _backends[] = {
-  BACKEND(cpu, NULL),
-  BACKEND(opencl, halide_opencl_device_interface),
-  BACKEND(cuda, halide_cuda_device_interface),
-  BACKEND(vulkan, halide_vulkan_device_interface)
+  { "cpu", NULL, DT_HALIDE_KERNELS(KERNEL, cpu) },
+  { G_STRINGIFY(DT_HALIDE_GPU), DT_HALIDE_INTERFACE, DT_HALIDE_KERNELS(KERNEL, DT_HALIDE_GPU) }
 };
-#undef BACKEND
 #undef KERNEL
 
 const dt_halide_backend_t *dt_halide_backend(const char *name)

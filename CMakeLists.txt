@@ -37,6 +37,15 @@ endif()
 
 include(DefineOptions.cmake)
 
+# the renderer and processing preferences expose the same platform backend
+if(APPLE)
+  set(DT_GPU metal)
+elseif(WIN32)
+  set(DT_GPU d3d12)
+else()
+  set(DT_GPU vulkan)
+endif()
+
 # Include GNUInstallDirs, which sets sensible defaults for install directories.
 # See https://cmake.org/cmake/help/v3.0/module/GNUInstallDirs.html for further information.
 # These values can be easily overridden if required.

@@ -1291,6 +1291,10 @@ target_link_libraries(lib_darktable PUBLIC ${STATIC_LIBS})
 target_link_libraries(lib_darktable PRIVATE whereami)
 target_link_libraries(lib_darktable PUBLIC ${LIBS})
 
+# a portable package cannot require the instruction set of the machine running the generators
+if(BINARY_PACKAGE_BUILD)
+  set(Halide_TARGET cmake)
+endif()
 find_package(Halide 23 CONFIG REQUIRED)
 add_subdirectory(halide)
 target_link_libraries(lib_darktable PRIVATE dt_halide PUBLIC Halide::Runtime)
