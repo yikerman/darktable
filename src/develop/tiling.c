@@ -184,6 +184,12 @@ static dt_iop_roi_t _pad(const dt_iop_roi_t *roi, const dt_iop_roi_t *bounds, co
   return (dt_iop_roi_t){ x, y, right - x, bottom - y, roi->scale };
 }
 
+dt_iop_roi_t dt_iop_window_input(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *out,
+                                  const int radius)
+{
+  return _pad(out, &piece->plan.domain, radius);
+}
+
 // a distortion need not have an inverse on rectangles. Split in output
 // coordinates and ask the operation for the exact input of each candidate
 static int _run_tiles(dt_tile_job_t *job, const dt_iop_roi_t *interior)

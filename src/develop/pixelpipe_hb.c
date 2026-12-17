@@ -1678,58 +1678,48 @@ static void _window_mask(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
 }
 
-// finalscale can round a full delivery to fewer rows than the sensor
-// supplied. Propagate the complete frame through the same transforms as
-// the viewport. Only the last global operation needs the larger request
-static dt_dev_pixelpipe_iop_t *_analysis_domain(const dt_dev_pixelpipe_t *pipe,
-                                                dt_dev_pixelpipe_iop_t *last,
-                                                const dt_iop_roi_t *request, dt_iop_roi_t *full)
+// a distortion can request padding outside the delivered frame
+static dt_iop_roi_t _cover(const dt_iop_roi_t *frame, const dt_iop_roi_t *window)
 {
-  dt_dev_pixelpipe_iop_t *target = last;
-  while(target && target->region != DT_DEV_REGION_WHOLE)
-    target = target->plan.previous;
-  if(!target) return NULL;
-
-  const int width = pipe->processed_width * request->scale;
-  const int height = pipe->processed_height * request->scale;
-  *full = (dt_iop_roi_t){ .width = width, .height = height, .scale = request->scale };
-  if(!memcmp(full, request, sizeof(*full))) return NULL;
-
-  // some callbacks also set processing parameters, so plan the actual
-  // viewport last and keep the probe from disabling device processing
-  for(dt_dev_pixelpipe_iop_t *p = last; p != target; p = p->plan.previous)
-  {
-    const dt_iop_roi_t out = *full;
-    const gboolean ready = p->process_cl_ready;
-    p->module->modify_roi_in(p->module, p, &out, full);
-    p->process_cl_ready = ready;
-  }
-  return target;
+  const int x = MIN(frame->x, window->x), y = MIN(frame->y, window->y);
+  const int right = MAX(frame->x + frame->width, window->x + window->width);
+  const int bottom = MAX(frame->y + frame->height, window->y + window->height);
+  return (dt_iop_roi_t){ x, y, right - x, bottom - y, window->scale };
 }
 
-// a hit can skip processing, but later mask consumers still need the
-// current coordinate mapping at every boundary, including skipped ones
+// finalscale can round a delivery to fewer rows than the sensor supplied.
+// map the frame and the requested window through the same geometry so a
+// neighborhood and a whole-image statistic agree on the image boundaries
 static void _plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
                           const dt_iop_roi_t *output)
 {
-  dt_iop_roi_t full;
-  const dt_dev_pixelpipe_iop_t *const target = _analysis_domain(pipe, last, output, &full);
+  dt_iop_roi_t frame = { 0, 0, pipe->processed_width * output->scale,
+                         pipe->processed_height * output->scale, output->scale };
   for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
   {
-    p->processed_roi_out = p->processed_roi_in = *output;
+    dt_iop_roi_t *const in = &p->processed_roi_in;
+    p->processed_roi_out = *in = *output;
     p->plan.distort_mask = p->module->distort_mask;
-    if(p == target)
-    {
-      // a distortion may request extra padding for a particular window
-      dt_iop_roi_t *const in = &p->processed_roi_in;
-      in->x = MIN(full.x, output->x);
-      in->y = MIN(full.y, output->y);
-      in->width = MAX(full.x + full.width, output->x + output->width) - in->x;
-      in->height = MAX(full.y + full.height, output->y + output->height) - in->y;
-      if(memcmp(output, in, sizeof(*in))) p->plan.distort_mask = _window_mask;
-    }
+    p->plan.domain = _cover(&frame, output);
+    if(p->region == DT_DEV_REGION_WHOLE)
+      frame = *in = p->plan.domain;
     else
-      p->module->modify_roi_in(p->module, p, output, &p->processed_roi_in);
+    {
+      const gboolean complete = !memcmp(output, &p->plan.domain, sizeof(*output));
+      // legacy geometry callbacks can change piece state. Bind the requested window last
+      if(!complete && dt_iop_module_modifies_roi_in(p->module))
+      {
+        const gboolean ready = p->process_cl_ready;
+        frame = p->plan.domain;
+        p->module->modify_roi_in(p->module, p, &p->plan.domain, &frame);
+        p->process_cl_ready = ready;
+      }
+      p->module->modify_roi_in(p->module, p, output, in);
+      if(complete) frame = *in;
+    }
+    if(!p->plan.distort_mask && (p->region == DT_DEV_REGION_WINDOW || p->region == DT_DEV_REGION_WHOLE)
+       && memcmp(output, in, sizeof(*in)))
+      p->plan.distort_mask = _window_mask;
     if((darktable.unmuted & DT_DEBUG_PIPE)
        && (p->region == DT_DEV_REGION_WHOLE || dt_iop_module_modifies_roi_in(p->module)))
     {
@@ -1850,7 +1840,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
       if(!request)
       {
         piece->processed_roi_in = piece->buf_in;
-        piece->processed_roi_out = piece->buf_out;
+        piece->plan.domain = piece->processed_roi_out = piece->buf_out;
       }
       piece->dsc_in = format;
       if(piece->resolve) piece->resolve(piece, &piece->dsc_in);
@@ -1867,8 +1857,8 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
       hash = dt_hash(hash, &piece->multi_priority, sizeof(piece->multi_priority));
       hash = dt_hash(hash, piece->resolved, piece->resolved_size);
       if(plan->display) hash = dt_hash(hash, &plan->display, sizeof(plan->display));
-      // a crop can change an upstream statistic even for the same visible window
-      if(request && piece->region == DT_DEV_REGION_WHOLE)
+      // a crop can change a statistic or the available support for the same visible window
+      if(request && (piece->region == DT_DEV_REGION_WHOLE || piece->region == DT_DEV_REGION_WINDOW))
         hash = dt_hash(hash, &piece->processed_roi_in, sizeof(piece->processed_roi_in));
       if(request && piece == pipe->detail_source)
         hash = dt_hash(hash, piece->detail_roi, sizeof(*piece->detail_roi));

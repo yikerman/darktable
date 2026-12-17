@@ -242,11 +242,18 @@ How the two relate depends on what the module does:
 The [tiler](computation.md#geometry-and-tiling) uses this same mapping
 for CPU and OpenCL execution.
 
+For a finite filter, use `dt_iop_window_input()` in `modify_roi_in()`
+with the support of all passes combined. The planner maps the full frame
+and the requested window backward together. The full frame on this grid
+(`piece->plan.domain`) bounds the extra input. For example, export scaling
+can round away the last sensor row. A viewport and a tile must both stop
+at the resulting edge. The kernel writes only the requested output, so
+leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
+
 ## Halide kernels
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
-to compile exposure, input matrix transforms, conversions between linear
-RGB and Lab, color calibration and both sigmoid methods ahead of time. Set
+to compile the [registered operations](../src/halide/CMakeLists.txt) ahead of time. Set
 `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 

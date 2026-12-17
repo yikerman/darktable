@@ -339,6 +339,44 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _sharpen_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_iop_module_t *const sharpen = _add("sharpen", 100);
+  *(float *)sharpen->get_p(sharpen->params, "radius") = 2.f;
+  *(float *)sharpen->get_p(sharpen->params, "threshold") = 0.f;
+  dev.image_storage.buf_dsc.cst = IOP_CS_LAB;
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  pipe->halide = backend;
+
+  // the same impulse touches the top of a viewport and the interior of the image
+  const int x = 18, y = 9;
+  memset(input, 0, sizeof(input));
+  input[4 * (y * W + x)] = input[4 * x] = 50.f;
+  const dt_iop_roi_t windows[] = { { 0, 0, W, H, 1.f }, { 6, y, 24, 11, 1.f }, { x, y, 1, 1, 1.f } };
+  for(size_t i = 0; i < G_N_ELEMENTS(windows); i++)
+  {
+    const dt_iop_roi_t r = windows[i];
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, r.x, r.y, r.width, r.height, r.scale, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+    const float *const out = pipe->backbuf;
+    if(!i)
+    {
+      memcpy(reference, out, sizeof(reference));
+      assert_true(reference[4 * (y * W + x)] > 70.f);
+      assert_float_equal(reference[4 * x], 50.f, 1e-5f);
+    }
+    else
+      for(int j = 0; j < r.height; j++)
+        for(int k = 0; k < r.width; k++)
+          assert_float_equal(out[4 * (j * r.width + k)],
+                             reference[4 * ((j + r.y) * W + r.x + k)], 1e-4f);
+  }
+}
+
 static void _color_path(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -387,6 +425,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
   rc = cmocka_run_group_tests(tests, NULL, NULL);

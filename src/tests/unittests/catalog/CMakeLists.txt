@@ -36,7 +36,7 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
                     denoiseprofile hotpixels atrous zonesystem highlights demosaic rasterfile borders enlargecanvas)
   add_dependencies(test_catalog_delivery exposure agx sigmoid colorout colorzones colorbalancergb
                     satcurvergb colorequal retouch)
-  add_dependencies(test_catalog_halide exposure colorin channelmixerrgb sigmoid)
+  add_dependencies(test_catalog_halide exposure colorin channelmixerrgb sigmoid sharpen)
   foreach(backend IN ITEMS opencl cuda vulkan)
     add_test(NAME test_catalog_halide_${backend} COMMAND test_catalog_halide ${backend})
     set_tests_properties(test_catalog_halide_${backend} PROPERTIES SKIP_RETURN_CODE 77)
