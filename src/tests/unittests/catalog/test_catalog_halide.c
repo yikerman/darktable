@@ -225,6 +225,47 @@ static void _fixed_curve(void **state)
   halide_device_free(NULL, &out);
 }
 
+static void _lut3d(void **state)
+{
+  // samples in the first cell represent the products rg, gb and br
+  float table[11][11][11][3] = { 0 };
+  table[0][1][1][0] = table[1][1][0][1] = table[1][0][1][2] = 1.f;
+  for(int i = 0; i < 3; i++) table[1][1][1][i] = table[10][10][10][i] = 1.f;
+  // at (5,3,10) the red and green fractions tie at zero. The pyramid
+  // rule uses the blue axis and reads the corner at (6,4,10)
+  table[10][4][6][0] = 1.f;
+  halide_dimension_t shape[] = { { 0, 3, 1, 0 }, { 0, 11, 3, 0 }, { 0, 11, 33, 0 }, { 0, 11, 363, 0 } };
+  halide_buffer_t cube = { .host = (uint8_t *)table, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 4, .dim = shape, .flags = halide_buffer_flag_host_dirty };
+  float pixels[] = { .025f, .075f, .05f, .875f, .5f, .3f, 1.f, .75f,
+                     1.f, 2.f, 1.f, .375f, -1.f, 0.f, 0.f, .125f };
+  float result[16];
+  const dt_iop_roi_t roi = { 17, 11, 4, 1, 1.f };
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &roi, pixels);
+  dt_halide_bind(&dst, &roi, result);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
+  const float expected[][3] = { { .25f, .5f, .25f }, { .1875f, .375f, .125f }, { .25f, .375f, .25f } };
+  for(int method = 0; method < G_N_ELEMENTS(expected); method++)
+  {
+    assert_int_equal(backend->lut3d(&src.buffer, &cube, method, DT_HALIDE_MATRIX(identity),
+                                    DT_HALIDE_MATRIX(identity), &dst.buffer), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    for(int c = 0; c < 3; c++)
+    {
+      assert_float_equal(result[c], expected[method][c], 1e-6f);
+      assert_float_equal(result[8 + c], 1.f, 1e-6f);
+      assert_float_equal(result[12 + c], 0.f, 1e-6f);
+    }
+    assert_float_equal(result[4], method == 2 ? 1.f : 0.f, 1e-6f);
+    for(int i = 3; i < 16; i += 4) assert_float_equal(result[i], pixels[i], 0.f);
+  }
+  halide_device_free(NULL, &cube);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
 static void _orient_windows(void **state)
 {
   const dt_iop_roi_t in = { 17, 29, 5, 3, 1.f };
@@ -464,6 +505,7 @@ int main(int argc, char *argv[])
   }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
+    cmocka_unit_test(_lut3d),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),

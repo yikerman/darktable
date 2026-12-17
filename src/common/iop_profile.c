@@ -319,6 +319,13 @@ static inline void _transform_lcms2_rgb(const float *const image_in,
 }
 
 
+// a linear channel is marked by its first coefficient. AOT kernels take the whole triple by value
+static inline void _linear_coeffs(float coeff[3])
+{
+  coeff[0] = -1.f;
+  coeff[1] = coeff[2] = 0.f;
+}
+
 static inline int _init_unbounded_coeffs(float *const lutr,
                                          float *const lutg,
                                          float *const lutb,
@@ -346,7 +353,7 @@ static inline int _init_unbounded_coeffs(float *const lutr,
       nonlinearlut++;
     }
     else
-      unbounded_coeffs[k][0] = -1.0f;
+      _linear_coeffs(unbounded_coeffs[k]);
   }
 
   return nonlinearlut;
@@ -449,15 +456,13 @@ void dt_ioppr_init_profile_info(dt_iop_order_iccprofile_info_t *profile_info,
   profile_info->profile = NULL;
   profile_info->intent = DT_INTENT_PERCEPTUAL;
   _mark_as_nonmatrix_profile(profile_info);
-  profile_info->unbounded_coeffs_in[0][0] = profile_info->unbounded_coeffs_in[1][0]
-                                          = profile_info->unbounded_coeffs_in[2][0] = -1.0f;
-  profile_info->unbounded_coeffs_out[0][0] = profile_info->unbounded_coeffs_out[1][0]
-                                           = profile_info->unbounded_coeffs_out[2][0] = -1.0f;
   profile_info->nonlinearlut = 0;
   profile_info->grey = 0.f;
   profile_info->lutsize = (lutsize > 0) ? lutsize: DT_IOPPR_LUT_SAMPLES_FALLBACK;
   for(int i = 0; i < 3; i++)
   {
+    _linear_coeffs(profile_info->unbounded_coeffs_in[i]);
+    _linear_coeffs(profile_info->unbounded_coeffs_out[i]);
     profile_info->lut_in[i] = dt_alloc_align_float(profile_info->lutsize);
     profile_info->lut_in[i][0] = -1.0f;
     profile_info->lut_out[i] = dt_alloc_align_float(profile_info->lutsize);

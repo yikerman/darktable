@@ -19,7 +19,6 @@
 #include "common/gdk_event_utils.h"
 
 #include "bauhaus/bauhaus.h"
-#include "common/imagebuf.h"
 #include "common/colorspaces.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/file_location.h"
@@ -32,6 +31,7 @@
 #include "gui/gtk.h"
 #include "gui/accelerators.h"
 #include "imageio/imageio_png.h"
+#include "halide/trc.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -110,14 +110,9 @@ typedef struct dt_iop_lut3d_data_t
   const dt_iop_order_iccprofile_info_t *profile;
   float *clut;  // cube lut pointer
   uint16_t level; // cube_size
+  dt_colormatrix_t to_lut, to_work;
+  gboolean trc;
 } dt_iop_lut3d_data_t;
-
-typedef struct dt_iop_lut3d_global_data_t
-{
-  int kernel_lut3d_tetrahedral;
-  int kernel_lut3d_trilinear;
-  int kernel_lut3d_pyramid;
-} dt_iop_lut3d_global_data_t;
 
 #ifdef HAVE_GMIC
 void lut3d_decompress_clut(const unsigned char *const input_keypoints, const unsigned int nb_input_keypoints,
@@ -230,240 +225,6 @@ int legacy_params(dt_iop_module_t *self,
   return 1;
 }
 
-// From `HaldCLUT_correct.c' by Eskil Steenberg (http://www.quelsolaar.com) (BSD licensed)
-static void _correct_pixel_trilinear(const float *const in,
-                                     float *const out,
-                                     const size_t pixel_nb,
-                                     const float *const restrict clut,
-                                     const uint16_t level)
-{
-  const int level_minus_2 = (level - 2);
-  const size_t level2 = level * level;
-  const float flevel_1 = (float)(level - 1);
-  const size_t level1_stride = 3 * level;
-  const size_t level2_stride = 3 * level2;
-  const size_t level12_stride = 3 * (level + level2);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)(pixel_nb * 4); k+=4)
-  {
-    const float *const input = in + k;
-    float *const output = ((float *const)out) + k;
-
-    DT_ALIGNED_PIXEL int rgbi[4];
-    dt_aligned_pixel_t rgbd;
-    dt_aligned_pixel_t tmp1, tmp2, tmp3;
-
-    // scale the input according to grid size
-    for_each_channel(c, aligned(input))
-      rgbd[c] = CLIP(input[c]) * flevel_1;
-    // quantize to grid
-    for_each_channel(c)
-      rgbi[c] = (int)rgbd[c];
-    for_each_channel(c)
-      rgbi[c] = CLAMP(rgbi[c], 0, level_minus_2);
-    // compute deltas for each channel
-    for_each_channel(c)
-      rgbd[c] -= rgbi[c]; // delta red/green/blue
-
-    size_t color = rgbi[0] + level * rgbi[1] + level2 * rgbi[2];
-
-    const size_t i = color * 3;  // P000
-
-    const float one_minus_rgbd0 = 1.0f - rgbd[0];
-    const float one_minus_rgbd1 = 1.0f - rgbd[1];
-
-    // process indexes of P000 to P111 in clut
-    for_each_channel(c) // P000 and P100
-      tmp1[c] = clut[i+c] * one_minus_rgbd0 + clut[i+3+c] * rgbd[0];
-
-    for_each_channel(c) // P010 and P110
-      tmp2[c] = clut[i+level1_stride+c] * one_minus_rgbd0 + clut[i+level1_stride+3+c] * rgbd[0];
-
-    for_each_channel(c) // blend P000/P100 with P010/P110
-      tmp3[c] = tmp1[c] * one_minus_rgbd1 + tmp2[c] * rgbd[1];
-
-    for_each_channel(c) // P001 and P101
-      tmp1[c] = clut[i+level2_stride+c] * one_minus_rgbd0 + clut[i+level2_stride+3+c] * rgbd[0];
-
-    for_each_channel(c) // P011 and P111
-      tmp2[c] = clut[i+level12_stride+c] * one_minus_rgbd0 + clut[i+level12_stride+3+c] * rgbd[0];
-
-    for_each_channel(c) // blend P001/P101 and P011/P111
-      tmp1[c] = tmp1[c] * one_minus_rgbd1 + tmp2[c] * rgbd[1];
-
-    for_each_channel(c, aligned(output))
-      output[c] = tmp3[c] * (1.0f - rgbd[2]) + tmp1[c] * rgbd[2];
-    // not using non-temporal writes here, as those are substantially slower when in==out....
-    // (which is the case when performing a colorspace conversion)
- }
-}
-
-// from OpenColorIO
-// https://github.com/imageworks/OpenColorIO/blob/master/src/OpenColorIO/ops/Lut3D/Lut3DOp.cpp
-static void _correct_pixel_tetrahedral(const float *const in,
-                                       float *const out,
-                                       const size_t pixel_nb,
-                                       const float *const restrict clut,
-                                       const uint16_t level)
-{
-  const size_t level2 = level * level;
-  const size_t level1_stride = 3 * level;
-  const size_t level2_stride = 3 * level2;
-  const size_t level12_stride = 3 * (level + level2);
-  const float flevel_1 = (float)(level - 1);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)(pixel_nb * 4); k+=4)
-  {
-    const float *const input = in + k;
-    float *const output = ((float *const)out) + k;
-
-    dt_aligned_pixel_t rgbi;
-    dt_aligned_pixel_t rgbd;
-    for_each_channel(c)
-      rgbd[c] = CLIP(input[c]) * flevel_1;
-
-    for_each_channel(c)
-    {
-      rgbi[c] = CLAMP((int)rgbd[c], 0, level - 2);
-      rgbd[c] = rgbd[c] - rgbi[c]; // delta red/green/blue
-    }
-
-    // indexes of P000 to P111 in clut
-    const size_t color = rgbi[0] + rgbi[1] * level + rgbi[2] * level2;
-    const size_t i000 = color * 3;                     // P000
-    const size_t i100 = i000 + 3;                      // P100
-    const size_t i010 = i000 + level1_stride;          // P010
-    const size_t i110 = i010 + 3;                      // P110
-    const size_t i001 = i000 + level2_stride;          // P001
-    const size_t i101 = i001 + 3;                      // P101
-    const size_t i011 = i000 + level12_stride;         // P011
-    const size_t i111 = i011 + 3;                      // P111
-
-    if(rgbd[0] > rgbd[1])
-    {
-      if(rgbd[1] > rgbd[2])
-      {
-        // rgbd[0] > rgbd[1] > rgbd[2]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[0])*clut[i000+c] + (rgbd[0]-rgbd[1])*clut[i100+c]
-                      + (rgbd[1]-rgbd[2])*clut[i110+c] + rgbd[2]*clut[i111+c]);
-      }
-      else if(rgbd[0] > rgbd[2])
-      {
-        // rgbd[0] > rgbd[2] >= rgbd[1]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[0])*clut[i000+c] + (rgbd[0]-rgbd[2])*clut[i100+c]
-                      + (rgbd[2]-rgbd[1])*clut[i101+c] + rgbd[1]*clut[i111+c]);
-      }
-      else
-      {
-        // rgbd[2] >= rgbd[0] > rgbd[2]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[2])*clut[i000+c] + (rgbd[2]-rgbd[0])*clut[i001+c]
-                      + (rgbd[0]-rgbd[1])*clut[i101+c] + rgbd[1]*clut[i111+c]);
-      }
-    }
-    else
-    {
-      if(rgbd[2] > rgbd[1])
-      {
-        // rgbd[2] > rgbd[1] >= rgbd[0]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[2])*clut[i000+c] + (rgbd[2]-rgbd[1])*clut[i001+c]
-                      + (rgbd[1]-rgbd[0])*clut[i011+c] + rgbd[0]*clut[i111+c]);
-      }
-      else if(rgbd[2] > rgbd[0])
-      {
-        // rgbd[1] >= rgbd[2] > rgbd[0]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[1])*clut[i000+c] + (rgbd[1]-rgbd[2])*clut[i010+c]
-                      + (rgbd[2]-rgbd[0])*clut[i011+c] + rgbd[0]*clut[i111+c]);
-      }
-      else
-      {
-        // rgbd[1] >= rgbd[0] >= rgbd[2]
-        for_each_channel(c, aligned(output))
-          output[c] = ((1-rgbd[1])*clut[i000+c] + (rgbd[1]-rgbd[0])*clut[i010+c]
-                      + (rgbd[0]-rgbd[2])*clut[i110+c] + rgbd[2]*clut[i111+c]);
-      }
-    }
-    // not using non-temporal writes here, as those are substantially slower when in==out....
-    // (which is the case when performing a colorspace conversion)
-  }
-}
-
-// from Study on the 3D Interpolation Models Used in Color Conversion
-// http://ijetch.org/papers/318-T860.pdf
-static void _correct_pixel_pyramid(const float *const in,
-                                   float *const out,
-                                   const size_t pixel_nb,
-                                   const float *const restrict clut,
-                                   const uint16_t level)
-{
-  const int level2 = level * level;
-  const float flevel_1 = (float)(level - 1);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < (size_t)(pixel_nb * 4); k+=4)
-  {
-    const float *const input = in + k;
-    float *const output = ((float *const)out) + k;
-
-    DT_ALIGNED_PIXEL int rgbi[4];
-    dt_aligned_pixel_t rgbd;
-    // scale the input according to grid size
-    for_each_channel(c)
-      rgbd[c] = CLIP(input[c]) * flevel_1;
-    // clip coordinates to LUT grid
-    for_each_channel(c)
-      rgbi[c] = (int)rgbd[c];
-    for_each_channel(c)
-      rgbi[c] = CLAMP(rgbi[c], 0, level - 2);
-    // compute deltas for each channel
-    for_each_channel(c)
-      rgbd[c] -= rgbi[c];
-
-  // indexes of P000 to P111 in clut
-    const int color = rgbi[0] + rgbi[1] * level + rgbi[2] * level2;
-    const size_t i000 = color * 3;                     // P000
-    const size_t i100 = i000 + 3;                      // P100
-    const size_t i010 = (color + level) * 3;           // P010
-    const size_t i110 = i010 + 3;                      // P110
-    const size_t i001 = (color + level2) * 3;          // P001
-    const size_t i101 = i001 + 3;                      // P101
-    const size_t i011 = (color + level + level2) * 3;  // P011
-    const size_t i111 = i011 + 3;                      // P111
-
-    dt_aligned_pixel_t outpx;
-    if(rgbd[1] > rgbd[0] && rgbd[2] > rgbd[0])
-    {
-      for_each_channel(c)
-        outpx[c] = (clut[i000+c] + (clut[i111+c]-clut[i011+c])*rgbd[0]
-                    + (clut[i010+c]-clut[i000+c])*rgbd[1] + (clut[i001+c]-clut[i000+c])*rgbd[2]
-                    + (clut[i011+c]-clut[i001+c]-clut[i010+c]+clut[i000+c])*rgbd[1]*rgbd[2]);
-    }
-    else if(rgbd[0] > rgbd[1] && rgbd[2] > rgbd[1])
-    {
-      for_each_channel(c)
-        outpx[c] = (clut[i000+c] + (clut[i100+c]-clut[i000+c])*rgbd[0]
-                    + (clut[i111+c]-clut[i101+c])*rgbd[1] + (clut[i001+c]-clut[i000+c])*rgbd[2]
-                    + (clut[i101+c]-clut[i001+c]-clut[i100+c]+clut[i000+c])*rgbd[0]*rgbd[2]);
-    }
-    else
-    {
-      for_each_channel(c)
-         outpx[c] = clut[i000+c] + (clut[i100+c]-clut[i000+c])*rgbd[0]
-                  + (clut[i010+c]-clut[i000+c])*rgbd[1] + (clut[i111+c]-clut[i110+c])*rgbd[2]
-                  + (clut[i110+c]-clut[i100+c]-clut[i010+c]+clut[i000+c])*rgbd[0]*rgbd[1];
-    }
-    // not using non-temporal writes here, as those are substantially slower when in==out....
-    // (which is the case when performing a colorspace conversion)
-    copy_pixel(output, outpx);
-  }
-}
-
 #ifdef HAVE_GMIC
 static void _get_cache_filename(const char *const lutname,
                                 char *const cache_filename)
@@ -492,8 +253,7 @@ static uint8_t _calculate_clut_compressed(dt_iop_lut3d_params_t *const p,
 
   _get_cache_filename(p->lutname, cache_filename);
   buf_size_lut = (size_t)(level * level * level * 3);
-  // for_each_channel() reads 4 floats per entry but we store 3; over-allocate by 1
-  lclut = dt_alloc_align_float(buf_size_lut + 1);
+  lclut = dt_alloc_align_float(buf_size_lut);
   if(!lclut)
   {
     dt_print(DT_DEBUG_ALWAYS, "[lut3d] error allocating buffer for gmz LUT");
@@ -510,7 +270,6 @@ static uint8_t _calculate_clut_compressed(dt_iop_lut3d_params_t *const p,
       lut3d_decompress_clut((const unsigned char *const)c_clut, p->nb_keypoints,
         level, lclut, cache_filename);
     }
-    lclut[buf_size_lut] = 0.0f; // padding
   }
   *clut = lclut;
   return level;
@@ -596,9 +355,7 @@ static uint16_t _calculate_clut_haldclut(dt_iop_lut3d_params_t *const p,
   }
   const size_t buf_size_lut = (size_t)png.height * png.height * 3;
   dt_print(DT_DEBUG_DEV, "[lut3d] allocating %zu floats for png LUT - level %d", buf_size_lut, level);
-  // as we use for_each_channel() while reading clut data while doing the _correct variants we must over-allocate
-  // by one float for channel=3
-  float *lclut = dt_alloc_align_float(buf_size_lut+1);
+  float *lclut = dt_alloc_align_float(buf_size_lut);
   if(!lclut)
   {
     dt_print(DT_DEBUG_ALWAYS, "[lut3d] error - allocating buffer for png LUT");
@@ -618,7 +375,6 @@ static uint16_t _calculate_clut_haldclut(dt_iop_lut3d_params_t *const p,
     for(size_t i = 0; i < buf_size_lut; ++i)
       lclut[i] = (256.0f * (float)buf[2*i] + (float)buf[2*i+1]) * norm;
   }
-  lclut[buf_size_lut] = 0.0f; // see comment about over-allocation
   dt_free_align(buf);
   *clut = lclut;
   return level;
@@ -832,8 +588,7 @@ static uint16_t _calculate_clut_cube(const char *const filepath, float **clut)
         }
         buf_size = level * level * level * 3;
         dt_print(DT_DEBUG_DEV, "[lut3d] allocating %zu bytes for cube LUT - level %d", buf_size, level);
-        // for_each_channel() reads 4 floats per entry but we store 3; over-allocate by 1
-        lclut = dt_alloc_align_float(buf_size + 1);
+        lclut = dt_alloc_align_float(buf_size);
         if(!lclut)
         {
           dt_print(DT_DEBUG_ALWAYS, "[lut3d] error - allocating buffer for cube LUT");
@@ -888,7 +643,6 @@ static uint16_t _calculate_clut_cube(const char *const filepath, float **clut)
     dt_print(DT_DEBUG_ALWAYS, "[lut3d] warning - %u values out of range [0,1]", out_of_range_nb);
     dt_control_log(_("warning - cube LUT has %d values out of range [0,1]"), out_of_range_nb);
   }
-  lclut[buf_size] = 0.0f; // padding
   *clut = lclut;
   free(line);
   fclose(cube_file);
@@ -940,8 +694,7 @@ static uint16_t _calculate_clut_3dl(const char *const filepath, float **clut)
             }
             buf_size = level * level * level * 3;
             dt_print(DT_DEBUG_DEV, "[lut3d] allocating %zu bytes for 3dl LUT - level %d", buf_size, level);
-            // for_each_channel() reads 4 floats per entry but we store 3; over-allocate by 1
-            lclut = dt_alloc_align_float(buf_size + 1);
+            lclut = dt_alloc_align_float(buf_size);
             if(!lclut)
             {
               dt_print(DT_DEBUG_ALWAYS, "[lut3d] error - allocating buffer for 3dl LUT");
@@ -1010,149 +763,117 @@ static uint16_t _calculate_clut_3dl(const char *const filepath, float **clut)
   // normalize the lut
   for(i =0; i < buf_size; i++)
     lclut[i] = CLAMP(lclut[i] * norm, 0.0f, 1.0f);
-  lclut[buf_size] = 0.0f; // padding
   *clut = lclut;
   return level;
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+static gboolean _matrix_profile(const dt_iop_order_iccprofile_info_t *profile)
 {
-  const dt_iop_lut3d_data_t *const d = piece->data;
-  const dt_iop_lut3d_global_data_t *const gd = self->global_data;
-  cl_int err = CL_SUCCESS;
-  const float *const clut = d->clut;
-  const int level = d->level;
-  const int kernel = (d->params.interpolation == DT_IOP_TETRAHEDRAL) ? gd->kernel_lut3d_tetrahedral
-    : (d->params.interpolation == DT_IOP_TRILINEAR) ? gd->kernel_lut3d_trilinear
-    : gd->kernel_lut3d_pyramid;
-  const dt_iop_order_iccprofile_info_t *const lut_profile = d->profile;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-  const gboolean transform = work_profile && lut_profile;
-  cl_mem clut_cl = NULL;
-  cl_mem scratch = NULL;
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
+  return !dt_colorspaces_hdr_transfer(profile->type)
+    && dt_is_valid_colormatrix(profile->matrix_in[0][0])
+    && dt_is_valid_colormatrix(profile->matrix_out[0][0]);
+}
 
-  if(clut && level)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_lut3d_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
+  const dt_iop_order_iccprofile_info_t *const lut = d->profile;
+  const gboolean convert = work && lut && work != lut && work->type != DT_COLORSPACE_NONE
+    && (work->profile != lut->profile || !work->profile || dt_colorspaces_hdr_transfer(work->type));
+  const gboolean matrix = convert && _matrix_profile(work) && _matrix_profile(lut);
+  piece->process_halide = !convert || matrix ? process_halide : NULL;
+  d->trc = matrix && (work->nonlinearlut || lut->nonlinearlut);
+  if(matrix)
   {
-    clut_cl = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3 * level * level * level + 1, (void *)clut);
-    if(clut_cl == NULL)
-    {
-      err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-      goto cleanup;
-    }
-    /* A kernel may not take one image object as both its read_only source and its
-       write_only target, so the profile conversions and the lookup cannot pass dev_out
-       for both. dev_out belongs to the caller and cannot be swapped for another buffer,
-       so a scratch image carries the intermediate: convert into it, apply the lookup
-       from it back into dev_out, then convert dev_out into it and back once more. */
-    if(transform)
-    {
-      scratch = dt_opencl_alloc_device(devid, width, height, 4 * sizeof(float));
-      if(scratch == NULL)
-      {
-        err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        goto cleanup;
-      }
-
-      if(!dt_ioppr_transform_image_colorspace_rgb_cl(devid, dev_in, scratch, width, height,
-        work_profile, lut_profile, "work profile to LUT profile"))
-      {
-        err = DT_OPENCL_PROCESS_CL;
-        goto cleanup;
-      }
-    }
-
-    const cl_mem input = transform ? scratch : dev_in;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-            CLARG(input), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(clut_cl), CLARG(level));
-    if(err != CL_SUCCESS) goto cleanup;
-
-    if(transform)
-    {
-      if(!dt_ioppr_transform_image_colorspace_rgb_cl(devid, dev_out, scratch, width, height,
-           lut_profile, work_profile, "LUT profile to work profile"))
-        err = DT_OPENCL_PROCESS_CL;
-      else
-      {
-        const size_t region[2] = { width, height };
-        err = dt_opencl_enqueue_copy_image(devid, scratch, dev_out,
-                                           CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-      }
-    }
+    dt_colormatrix_mul(d->to_lut, work->matrix_in_transposed, lut->matrix_out_transposed);
+    dt_colormatrix_mul(d->to_work, lut->matrix_in_transposed, work->matrix_out_transposed);
   }
   else
-  { // no lut: just copy
-    const size_t region[2] = { width, height };
-    err = dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
+  {
+    // LittleCMS and HDR transforms supply pixels already in the LUT space
+    static const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
+    dt_colormatrix_copy(d->to_lut, identity);
+    dt_colormatrix_copy(d->to_work, identity);
   }
+}
 
-cleanup:
-  dt_opencl_release_mem_object(clut_cl);
-  dt_opencl_release_mem_object(scratch);
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_lut3d_data_t *const d = piece->data;
+  if(!d->clut) return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
+
+  // loaders pack RGB triples with red advancing first in the cube
+  const int n = d->level;
+  halide_dimension_t shape[] = { { 0, 3, 1, 0 }, { 0, n, 3, 0 }, { 0, n, 3 * n, 0 },
+                                 { 0, n, 3 * n * n, 0 } };
+  halide_buffer_t cube = { .host = (uint8_t *)d->clut, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 4, .dim = shape, .flags = halide_buffer_flag_host_dirty };
+  int err;
+  if(d->trc)
+  {
+    const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
+    const dt_iop_order_iccprofile_info_t *const lut = d->profile;
+    const dt_halide_trc_t work_in = dt_halide_trc(DT_HALIDE_RGB(work->lut_in), work->lutsize);
+    const dt_halide_trc_t lut_out = dt_halide_trc(DT_HALIDE_RGB(lut->lut_out), lut->lutsize);
+    const dt_halide_trc_t lut_in = dt_halide_trc(DT_HALIDE_RGB(lut->lut_in), lut->lutsize);
+    const dt_halide_trc_t work_out = dt_halide_trc(DT_HALIDE_RGB(work->lut_out), work->lutsize);
+    err = call->backend->lut3d_trc(call->input, &cube, d->params.interpolation,
+                                    DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
+                                    DT_HALIDE_TRC(work_in, work->unbounded_coeffs_in),
+                                    DT_HALIDE_TRC(lut_out, lut->unbounded_coeffs_out),
+                                    DT_HALIDE_TRC(lut_in, lut->unbounded_coeffs_in),
+                                    DT_HALIDE_TRC(work_out, work->unbounded_coeffs_out),
+                                    call->output);
+    dt_halide_trc_free(work_out);
+    dt_halide_trc_free(lut_in);
+    dt_halide_trc_free(lut_out);
+    dt_halide_trc_free(work_in);
+  }
+  else
+    err = call->backend->lut3d(call->input, &cube, d->params.interpolation,
+                                DT_HALIDE_MATRIX(d->to_lut), DT_HALIDE_MATRIX(d->to_work),
+                                call->output);
+  halide_device_free(NULL, &cube);
   return err;
 }
-#endif
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const float ioratio = ((float)roi_out->width * roi_out->height)
-                      / ((float)roi_in->width * roi_in->height);
-
-  tiling->factor = 1.0f + ioratio;
-  /* The OpenCL path carries the profile-converted intermediates in a scratch image the
-     size of the input, since the lookup kernel and the conversions cannot read and write
-     one image object. Only allocated when a profile conversion is needed, so this is the
-     worst case. */
-  tiling->factor_cl = tiling->factor + 1.0f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = tiling->maxbuf;
-  tiling->overhead = 0;
-  tiling->overlap = 0;
-  tiling->align = 1;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  if(!piece->process_halide) tiling->factor += 1.f;
 }
 
 void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ibuf, void *const obuf,
              const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
 {
-  const dt_iop_lut3d_data_t *const d = piece->data;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-  const int ch = piece->colors;
-  const float *const clut = d->clut;
-  const uint16_t level = d->level;
-  const int interpolation = d->params.interpolation;
-  const dt_iop_order_iccprofile_info_t *const lut_profile = d->profile;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.work_profile;
-  const gboolean transform = work_profile && lut_profile;
-  if(!clut)
+  if(piece->process_halide)
   {
-    dt_iop_image_copy_by_size(obuf, ibuf, width, height, ch);
+    dt_iop_process_halide_cpu(self, piece, ibuf, obuf, roi_in, roi_out);
     return;
   }
 
-  if(transform)
-    dt_ioppr_transform_image_colorspace_rgb(ibuf, obuf, width, height,
-      work_profile, lut_profile, "work profile to LUT profile");
-
-  const float *const input = transform ? obuf : ibuf;
-  if(interpolation == DT_IOP_TETRAHEDRAL)
-    _correct_pixel_tetrahedral(input, obuf, (size_t)width * height, clut, level);
-  else if(interpolation == DT_IOP_TRILINEAR)
-    _correct_pixel_trilinear(input, obuf, (size_t)width * height, clut, level);
-  else
-    _correct_pixel_pyramid(input, obuf, (size_t)width * height, clut, level);
-
-  if(transform)
-    dt_ioppr_transform_image_colorspace_rgb(obuf, obuf, width, height,
-      lut_profile, work_profile, "LUT profile to work profile");
+  const dt_iop_lut3d_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
+  float *const converted = dt_alloc_align_float(4 * (size_t)roi_in->width * roi_in->height);
+  if(!converted)
+  {
+    piece->process_failed = TRUE;
+    return;
+  }
+  dt_ioppr_transform_image_colorspace_rgb(ibuf, converted, roi_in->width, roi_in->height,
+                                           work, d->profile, "work profile to LUT profile");
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, roi_in, converted);
+  dt_halide_bind(&dst, roi_out, obuf);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = process_halide(piece, &call) != 0;
+  dt_free_align(converted);
+  if(!piece->process_failed)
+    dt_ioppr_transform_image_colorspace_rgb(obuf, obuf, roi_out->width, roi_out->height,
+                                             d->profile, work, "LUT profile to work profile");
 }
 
 void filepath_set_unix_separator(char *filepath)
@@ -1162,33 +883,16 @@ void filepath_set_unix_separator(char *filepath)
     if(filepath[i]=='\\') filepath[i] = '/';
 }
 
+#ifdef HAVE_GMIC
 void init_global(dt_iop_module_so_t *self)
 {
-  const int program = 28; // rgbcurve.cl, from programs.conf
-  dt_iop_lut3d_global_data_t *gd = malloc(sizeof(dt_iop_lut3d_global_data_t));
-  self->data = gd;
-  gd->kernel_lut3d_tetrahedral = dt_opencl_create_kernel(program, "lut3d_tetrahedral");
-  gd->kernel_lut3d_trilinear = dt_opencl_create_kernel(program, "lut3d_trilinear");
-  gd->kernel_lut3d_pyramid = dt_opencl_create_kernel(program, "lut3d_pyramid");
-
-#ifdef HAVE_GMIC
   // make sure the cache dir exists
   char *cache_dir = g_build_filename(g_get_user_cache_dir(), "gmic", NULL);
   char *cache_gmic_dir = dt_loc_init_generic(cache_dir, NULL, NULL);
   g_free(cache_dir);
   g_free(cache_gmic_dir);
-#endif // HAVE_GMIC
 }
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_lut3d_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_lut3d_tetrahedral);
-  dt_opencl_free_kernel(gd->kernel_lut3d_trilinear);
-  dt_opencl_free_kernel(gd->kernel_lut3d_pyramid);
-  free(self->data);
-  self->data = NULL;
-}
+#endif
 
 // a stored relative path must not leave the LUT folder it is joined to
 static gboolean _filepath_is_safe(const char *const filepath)
@@ -1435,6 +1139,7 @@ static void _show_hide_controls(dt_iop_module_t *self)
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_POINTWISE;
   const dt_iop_lut3d_params_t *const p = p1;
   dt_iop_lut3d_data_t *d = piece->data;
 
@@ -1472,17 +1177,18 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = calloc(1, sizeof(dt_iop_lut3d_data_t));
+  piece->data = dt_calloc1_align_type(dt_iop_lut3d_data_t);
+  piece->resolve = _resolve;
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_lut3d_data_t *d = piece->data;;
+  dt_iop_lut3d_data_t *const d = piece->data;
   if(d->clut)
     dt_free_align(d->clut);
   d->clut = NULL;
   d->level = 0;
-  free(piece->data);
+  dt_free_align(piece->data);
   piece->data = NULL;
 }
 
