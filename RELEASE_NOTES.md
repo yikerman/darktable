@@ -753,6 +753,14 @@ changes (where available).
 - Fixed misplaced borders and enlarged canvases when zoomed in, and
   seams in resized exports processed in tiles.
 
+- Fixed control points shifting away from the image when adding a
+  frame or enlarging the canvas after a crop.
+
+- Fixed sharpening changing at the edges of a zoomed view. Film grain
+  and vignette dithering now stay aligned when panning or processing
+  tiles. Existing vignettes with dithering can show a different noise
+  pattern.
+
 - Fixed filmic RGB highlight reconstruction changing the texture of
   bright areas when panning or processing an image in tiles.
 
@@ -1621,9 +1629,9 @@ changes (where available).
 
 ### Mandatory
 
-- Building darktable now requires CMake 3.28 or later and Halide 22
-  or later to compile the exposure and sigmoid kernels ahead of time.
-  The generated runtime is included in darktable.
+- Building darktable now requires CMake 3.28 or later and Halide 23
+  from the development branch to compile image processing kernels
+  ahead of time. The generated runtime is included in darktable.
 
 - libarchive, previously only needed for AI model downloads, is now
   required for the `.dtdata` sidecar
