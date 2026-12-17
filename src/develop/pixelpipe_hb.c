@@ -22,6 +22,7 @@
 #include "common/opencl.h"
 #include "common/iop_order.h"
 #include "common/imagebuf.h"
+#include "common/interpolation.h"
 #include "control/control.h"
 #include "control/signal.h"
 #include "develop/blend.h"
@@ -1761,7 +1762,11 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   dt_dev_pixelpipe_iop_t *last = NULL;
   dt_iop_buffer_dsc_t format;
   _source_format(pipe, &format);
+  pipe->scale_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+  pipe->warp_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   dt_hash_t hash = _source_key(pipe, &format);
+  hash = dt_hash(hash, &pipe->scale_filter->id, sizeof(pipe->scale_filter->id));
+  hash = dt_hash(hash, &pipe->warp_filter->id, sizeof(pipe->warp_filter->id));
   hash = dt_hash(hash, &pipe->input_profile_info, sizeof(pipe->input_profile_info));
   hash = dt_hash(hash, &pipe->work_profile_info, sizeof(pipe->work_profile_info));
   pipe->source_key = hash;
@@ -2138,7 +2143,7 @@ static cl_mem _scale_source_cl(const dt_dev_pixelpipe_t *pipe, const dt_iop_roi_
       err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->colorspaces->kernel_colorspaces_gamma,
             in->width, in->height, CLARG(src), CLARG(from), CLARG(in->width), CLARG(in->height), CLARGFLOAT(2.4f));
     if(err == CL_SUCCESS)
-      err = dt_iop_clip_and_zoom_cl(devid, to, from, out, in);
+      err = dt_interpolation_resample_cl(pipe->scale_filter, devid, to, out, from, in);
     if(err == CL_SUCCESS && gamma)
       err = dt_opencl_enqueue_kernel_2d_args(devid, darktable.opencl->colorspaces->kernel_colorspaces_gamma,
             out->width, out->height, CLARG(to), CLARG(dst), CLARG(out->width), CLARG(out->height),
@@ -2206,7 +2211,7 @@ static gboolean _read_source(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t *roi, 
   if(roi->scale == 1.f)
     _copy_source(pipe, roi, bpp, image->host);
   else
-    dt_iop_clip_and_zoom(image->host, pipe->input, roi, &in, gamma);
+    dt_iop_clip_and_zoom(pipe->scale_filter, image->host, pipe->input, roi, &in, gamma);
   return TRUE;
 }
 
@@ -3171,6 +3176,8 @@ void dt_dev_pixelpipe_get_dimensions(dt_dev_pixelpipe_t *pipe,
                                      int *height)
 {
   dt_pthread_mutex_lock(&pipe->busy_mutex);
+  // rotatepixels needs the warp support to determine the size of the canvas
+  pipe->warp_filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
   dt_iop_roi_t roi_in = (dt_iop_roi_t){ 0, 0, width_in, height_in, 1.0f };
   dt_print_pipe(DT_DEBUG_PIPE,
                 "get dimensions",

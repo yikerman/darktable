@@ -110,6 +110,9 @@ buffer descriptor. An input with a different row stride or white balance
 requires a new result even if the requested rectangle is identical.
 Replacing pixels in place under the same id and layout still requires a
 source refresh. Input and working profiles are shared dependencies.
+The warp filter is bound before canvas sizing and the scaling filter before
+region planning. Both enter the source key. Geometry, image and mask sampling
+and device retry use these same filters through the end of the request.
 Output-dependent operations include the values they actually use.
 At colorout the key also includes the output profile, encoding, proof
 request and device encoding used for UI tones.

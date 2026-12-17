@@ -32,7 +32,7 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
   add_dependencies(test_catalog_chroma channelmixerrgb temperature rawprepare highlights invert)
   add_dependencies(test_catalog_document exposure rawprepare lens colorout flip cacorrect
                     colortransfer denoiseprofile demosaic demosaicscale finalscale)
-  add_dependencies(test_catalog_analysis globaltonemap crop hazeremoval colorreconstruct filmicrgb
+  add_dependencies(test_catalog_analysis exposure globaltonemap crop hazeremoval colorreconstruct filmicrgb
                     denoiseprofile hotpixels atrous zonesystem highlights demosaic rasterfile borders enlargecanvas)
   add_dependencies(test_catalog_delivery exposure agx sigmoid colorout colorzones colorbalancergb
                     satcurvergb colorequal retouch)

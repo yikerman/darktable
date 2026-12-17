@@ -380,7 +380,7 @@ void distort_mask(dt_iop_module_t *self,
 {
   if(roi_out->scale != roi_in->scale)
   {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+    const dt_interpolation_t *itor = piece->pipe->warp_filter;
     dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
   }
   else
@@ -571,7 +571,7 @@ int process_cl(dt_iop_module_t *self,
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
     if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
-      return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
+      return dt_interpolation_resample_cl(piece->pipe->scale_filter, devid, dev_out, roi_out, dev_in, roi_in);
     else
     {
       const size_t iorigin[2] = { roi_out->x - roi_in->x, roi_out->y - roi_in->y };
@@ -629,7 +629,7 @@ int process_cl(dt_iop_module_t *self,
     err = _process_opposed_cl(piece, dev_in, scale ? dev_tmp : dev_out, roi_in,
                               scale ? roi_in : roi_out, clipper);
     if(err == CL_SUCCESS && scale)
-      err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_tmp, roi_out, roi_in);
+      err = dt_interpolation_resample_cl(piece->pipe->scale_filter, devid, dev_out, roi_out, dev_tmp, roi_in);
   }
   else if(!filters)
   {
@@ -864,7 +864,7 @@ void process(dt_iop_module_t *self,
   if(pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
   {
     if(!filters && d->mode != DT_IOP_HIGHLIGHTS_CLIP)
-      dt_iop_clip_and_zoom(ovoid, ivoid, roi_out, roi_in, FALSE);
+      dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, ivoid, roi_in);
     else
       dt_iop_copy_image_roi(ovoid, ivoid, filters ? 1 : 4, roi_in, roi_out);
     return;
@@ -894,7 +894,7 @@ void process(dt_iop_module_t *self,
       if(scaled)
       {
         process_visualize(piece, ivoid, out, roi_in, roi_in, d);
-        dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
+        dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, out, roi_in);
         dt_free_align(out);
       }
       else
@@ -917,7 +917,7 @@ void process(dt_iop_module_t *self,
       if(scaled)
       {
         if(!piece->process_failed)
-          dt_iop_clip_and_zoom(ovoid, out, roi_out, roi_in, FALSE);
+          dt_interpolation_resample(piece->pipe->scale_filter, ovoid, roi_out, out, roi_in);
         dt_free_align(out);
       }
       if(piece->process_failed) return;

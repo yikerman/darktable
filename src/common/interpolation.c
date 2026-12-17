@@ -20,6 +20,7 @@
 #include "common/darktable.h"
 #include "common/math.h"
 #include "control/conf.h"
+#include "halide/kernels.h"
 
 #include <assert.h>
 #include <glib.h>
@@ -585,69 +586,16 @@ void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor,
 
 const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type)
 {
-  const dt_interpolation_t *itor = NULL;
-
-  if(type == DT_INTERPOLATION_USERPREF)
+  if(type == DT_INTERPOLATION_USERPREF || type == DT_INTERPOLATION_USERPREF_WARP)
   {
-    // Find user preferred interpolation method
-    const char *uipref =
-      dt_conf_get_string_const("plugins/lighttable/export/pixel_interpolator");
-
-    for(int i = DT_INTERPOLATION_FIRST;
-        uipref && i < DT_INTERPOLATION_LAST;
-        i++)
-    {
-      if(!strcmp(uipref, dt_interpolator[i].name))
-      {
-        // Found the one
-        itor = &dt_interpolator[i];
-        break;
-      }
-    }
-
-    /* In the case the search failed (!uipref or name not found),
-     * prepare later search pass with default fallback */
-    type = DT_INTERPOLATION_DEFAULT;
+    const gboolean warp = type == DT_INTERPOLATION_USERPREF_WARP;
+    g_autofree char *name = dt_conf_get_string(warp ? "plugins/lighttable/export/pixel_interpolator_warp"
+                                                    : "plugins/lighttable/export/pixel_interpolator");
+    for(size_t i = 0; i < G_N_ELEMENTS(dt_interpolator); i++)
+      if(!g_strcmp0(name, dt_interpolator[i].name)) return &dt_interpolator[i];
+    type = warp ? DT_INTERPOLATION_DEFAULT_WARP : DT_INTERPOLATION_DEFAULT;
   }
-  else if(type == DT_INTERPOLATION_USERPREF_WARP)
-  {
-    // Find user preferred interpolation method
-    const char *uipref =
-      dt_conf_get_string_const("plugins/lighttable/export/pixel_interpolator_warp");
-    for(int i = DT_INTERPOLATION_FIRST;
-        uipref && i < DT_INTERPOLATION_LAST;
-        i++)
-    {
-      if(!strcmp(uipref, dt_interpolator[i].name))
-      {
-        // Found the one
-        itor = &dt_interpolator[i];
-        break;
-      }
-    }
-
-    /* In the case the search failed (!uipref or name not found),
-     * prepare later search pass with default fallback */
-    type = DT_INTERPOLATION_DEFAULT_WARP;
-  }
-  if(!itor)
-  {
-    // Did not find the userpref one or we've been asked for a specific one
-    for(int i = DT_INTERPOLATION_FIRST; i < DT_INTERPOLATION_LAST; i++)
-    {
-      if(dt_interpolator[i].id == type)
-      {
-        itor = &dt_interpolator[i];
-        break;
-      }
-      if(dt_interpolator[i].id == DT_INTERPOLATION_DEFAULT)
-      {
-        itor = &dt_interpolator[i];
-      }
-    }
-  }
-
-  return itor;
+  return &dt_interpolator[(unsigned)type < DT_INTERPOLATION_LAST ? type : DT_INTERPOLATION_DEFAULT];
 }
 
 /* --------------------------------------------------------------------------
@@ -691,6 +639,7 @@ const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type)
  * @param pmeta [out] Array of int triplets (length, kernel, index) telling where to
  *        start for an arbitrary
  * out position meta[3*out]
+ * @param pitch [out] when given, pad each filter to a fixed row width for parallel lookup
  * @return FALSE for success, TRUE for failure
  */
 static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
@@ -702,7 +651,8 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
                                          int **plength,
                                          float **pkernel,
                                          int **pindex,
-                                         int **pmeta)
+                                         int **pmeta,
+                                         int *pitch)
 {
   // Safe return values
   *plength = NULL;
@@ -786,8 +736,15 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
       index[offset] = CLAMP(first + tap - in_origin, 0, in - 1);
       offset++;
     }
+    if(pitch)
+      for(int tap = taps; tap < maxtapsapixel; tap++)
+      {
+        kernel[offset] = 0.f;
+        index[offset++] = 0;
+      }
   }
 
+  if(pitch) *pitch = maxtapsapixel;
   // Validate plan wrt caller
   *plength = lengths;
   *pindex = index;
@@ -798,6 +755,66 @@ static gboolean _prepare_resampling_plan(const dt_interpolation_t *itor,
   }
 
   return FALSE;
+}
+
+typedef struct dt_resample_axis_t
+{
+  int *storage;
+  halide_dimension_t shape[2];
+  halide_buffer_t index, weight;
+} dt_resample_axis_t;
+
+static gboolean _prepare_axis(dt_resample_axis_t *axis, const dt_interpolation_t *itor,
+                              const halide_dimension_t *in, const halide_dimension_t *out,
+                              const int input_origin, const int output_origin, const float scale)
+{
+  int *index, pitch;
+  float *weight;
+  if(_prepare_resampling_plan(itor, in->extent, out->extent, in->min - input_origin,
+                              MAX(0, out->min - output_origin), scale, &axis->storage, &weight,
+                              &index, NULL, &pitch))
+    return FALSE;
+
+  // tap coordinates belong to the input buffer, each filter to an absolute output position
+  axis->shape[0] = (halide_dimension_t){ 0, pitch, 1, 0 };
+  axis->shape[1] = (halide_dimension_t){ out->min, out->extent, pitch, 0 };
+  axis->weight = (halide_buffer_t){
+    .host = (uint8_t *)weight, .type = { .code = halide_type_float, .bits = 32 },
+    .dimensions = 2, .dim = axis->shape, .flags = halide_buffer_flag_host_dirty
+  };
+  axis->index = axis->weight;
+  axis->index.host = (uint8_t *)index;
+  axis->index.type.code = halide_type_int;
+  return TRUE;
+}
+
+static void _free_axis(dt_resample_axis_t *axis)
+{
+  halide_device_free(NULL, &axis->weight);
+  halide_device_free(NULL, &axis->index);
+  dt_free_align(axis->storage);
+}
+
+int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_halide_call_t *call,
+                                     const dt_iop_roi_t *input_grid, const dt_iop_roi_t *output_grid)
+{
+  const float scale = output_grid->scale;
+  if(scale == 1.f)
+    return call->backend->copy_window(call->input, input_grid->x - output_grid->x,
+                                      input_grid->y - output_grid->y, call->output);
+
+  const halide_dimension_t *const in = call->input->dim, *const out = call->output->dim;
+  dt_resample_axis_t h, v;
+  if(!_prepare_axis(&h, itor, &in[0], &out[0], input_grid->x, output_grid->x, scale))
+    return halide_error_code_out_of_memory;
+  int err = halide_error_code_out_of_memory;
+  if(_prepare_axis(&v, itor, &in[1], &out[1], input_grid->y, output_grid->y, scale))
+  {
+    err = call->backend->resample(call->input, &h.index, &v.index, &h.weight, &v.weight, call->output);
+    _free_axis(&v);
+  }
+  _free_axis(&h);
+  return err;
 }
 
 static uint32_t _roundToNextPowerOfTwo(uint32_t x)
@@ -883,11 +900,11 @@ void dt_interpolation_resample_tile(const dt_interpolation_t *itor,
 
   // Prepare resampling plans once and for all
   if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, roi_in->x, x, roi_out->scale,
-                              &hlength, &hkernel, &hindex, NULL))
+                              &hlength, &hkernel, &hindex, NULL, NULL))
     goto exit;
 
   if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, roi_in->y, y, roi_out->scale,
-                              &vlength, &vkernel, &vindex, &vmeta))
+                              &vlength, &vkernel, &vindex, &vmeta, NULL))
     goto exit;
 
   int vmaxtaps = 0;
@@ -1119,11 +1136,11 @@ int dt_interpolation_resample_tile_cl(const dt_interpolation_t *itor,
 
   // Prepare resampling plans once and for all
   if(_prepare_resampling_plan(itor, roi_in->width, width, roi_in->x, x, roi_out->scale,
-                              &hlength, &hkernel, &hindex, &hmeta))
+                              &hlength, &hkernel, &hindex, &hmeta, NULL))
     goto error;
 
   if(_prepare_resampling_plan(itor, roi_in->height, height, roi_in->y, y, roi_out->scale,
-                              &vlength, &vkernel, &vindex, &vmeta))
+                              &vlength, &vkernel, &vindex, &vmeta, NULL))
     goto error;
 
   dt_get_perf_times(&mid);
@@ -1330,14 +1347,14 @@ void dt_interpolation_resample_mask(const dt_interpolation_t *itor,
   gboolean error = FALSE;
   // Prepare resampling plans once and for all
   if(_prepare_resampling_plan(itor, roi_in->width, roi_out->width, 0, dx, roi_out->scale,
-                              &hlength, &hkernel, &hindex, NULL))
+                              &hlength, &hkernel, &hindex, NULL, NULL))
   {
     error = TRUE;
     goto exit;
   }
 
   if(_prepare_resampling_plan(itor, roi_in->height, roi_out->height, 0, dy, roi_out->scale,
-                              &vlength, &vkernel, &vindex, &vmeta))
+                              &vlength, &vkernel, &vindex, &vmeta, NULL))
   {
     error = TRUE;
     goto exit;

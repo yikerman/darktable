@@ -16,10 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "common/interpolation.h"
-#include "common/opencl.h"
-#include "common/imagebuf.h"
 #include "develop/imageop.h"
-#include "develop/imageop_math.h"
 #include "develop/tiling.h"
 #include "iop/iop_api.h"
 
@@ -29,8 +26,6 @@ typedef struct dt_iop_finalscale_params_t
 {
   int dummy;
 } dt_iop_finalscale_params_t;
-
-typedef dt_iop_finalscale_params_t dt_iop_finalscale_data_t;
 
 const char *name()
 {
@@ -61,37 +56,6 @@ static inline gboolean _gui_fullpipe(dt_dev_pixelpipe_iop_t *piece)
      && piece->pipe->view.late_scaling;
 }
 
-static float _tiling_factor(const dt_iop_roi_t *const roi_in,
-                            const dt_iop_roi_t *const roi_out)
-{
-  const float ioratio
-      = (float)(roi_out->width * roi_out->height) / (float)(roi_in->width * roi_in->height);
-
-  // approximate extra requirements for interpolation
-  return 1.0f + ioratio + (ioratio != 1.0f ? 0.5f : 0.0f);
-}
-
-#ifdef HAVE_OPENCL
-// a tiled upscale reads every output tile back to the host, which is no
-// faster than the CPU path, and slower over PCIe, so the device only
-// upscales what it holds untiled
-static gboolean _upscale_fits_device(const dt_dev_pixelpipe_iop_t *piece,
-                                     const dt_iop_roi_t *const roi_in,
-                                     const dt_iop_roi_t *const roi_out)
-{
-  const int devid = piece->pipe->devid;
-  if(!darktable.opencl->inited || devid < 0) return FALSE;
-
-  const dt_opencl_device_t *dev = &darktable.opencl->dev[devid];
-  if(roi_out->width > dev->max_image_width || roi_out->height > dev->max_image_height)
-    return FALSE;
-
-  const float needed = 4.0f * sizeof(float) * roi_in->width * roi_in->height
-                       * _tiling_factor(roi_in, roi_out);
-  return needed < (float)dt_opencl_get_device_available(devid);
-}
-#endif
-
 void modify_roi_in(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *const roi_out,
@@ -101,22 +65,6 @@ void modify_roi_in(dt_iop_module_t *self,
 
   roi_in->x /= roi_out->scale;
   roi_in->y /= roi_out->scale;
-/*
-  Keep <= v4.2 code here as reference
-
-  That lead to rounded-down width&height so if in case of a scale of 1
-  both would be one less than roi_out dimensions. This is bad because
-  we have to fight the missing data by adopting either scale or size
-  in dt_imageio_export_with_flags() leading to either reduced size or
-  some slight upscale of the output image.
-
-  // out = in * scale + .5f to more precisely round to user input in
-  // export module:
-
-  roi_in->width  = (roi_out->width  - .5f)/roi_out->scale;
-  roi_in->height = (roi_out->height - .5f)/roi_out->scale;
-*/
-
   // always avoid
   // - expanding roi_in dimensions to more than what is provided
   // - processing micro-sizes
@@ -147,28 +95,16 @@ void modify_roi_in(dt_iop_module_t *self,
     roi_in->width = piece->buf_in.width;
     roi_in->height = piece->buf_in.height;
   }
-
-#ifdef HAVE_OPENCL
-  if(roi_out->scale > 1.0f && !piece->pipe->tiling
-     && !_upscale_fits_device(piece, roi_in, roi_out))
-    piece->process_cl_ready = FALSE;
-#endif
 }
 
-void tiling_callback(dt_iop_module_t *self,
-                     dt_dev_pixelpipe_iop_t *piece,
-                     const dt_iop_roi_t *roi_in,
-                     const dt_iop_roi_t *roi_out,
-                     struct dt_develop_tiling_t *tiling)
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
 {
-  tiling->factor = _tiling_factor(roi_in, roi_out);
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  if(roi_out->scale != 1.f)
+    tiling->factor += (float)roi_out->width / roi_in->width; // horizontally resampled rows
   tiling->factor_cl = tiling->factor;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = tiling->maxbuf;
-  tiling->overhead = 0;
-
-  tiling->overlap = 4;
-  tiling->align = 1;
 }
 
 void distort_mask(dt_iop_module_t *self,
@@ -178,54 +114,16 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
-  dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int devid = piece->pipe->devid;
-  const gboolean exporting = dt_pipe_is_export(piece->pipe);
-
-  dt_print_pipe(DT_DEBUG_IMAGEIO,
-                exporting ? "clip_and_zoom_roi" : "clip_and_zoom",
-                piece->pipe, self, piece->pipe->devid, roi_in, roi_out, "device=%i", devid);
-  // the export starts at the planned origins, including for a cropped render
-  if(exporting)
-  {
-    const dt_iop_roi_t in = dt_iop_roi_relative(&piece->processed_roi_in, roi_in);
-    const dt_iop_roi_t out = dt_iop_roi_relative(&piece->processed_roi_out, roi_out);
-    return dt_iop_clip_and_zoom_tile_cl(devid, dev_out, dev_in, &out, &in);
-  }
-  return dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
-}
-#endif
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
-  const gboolean exporting = dt_pipe_is_export(piece->pipe);
-  dt_print_pipe(DT_DEBUG_IMAGEIO,
-                exporting ? "clip_and_zoom_roi" : "clip_and_zoom",
-                piece->pipe, self, DT_DEVICE_CPU, roi_in, roi_out);
-
-  if(exporting)
-  {
-    const dt_iop_roi_t in = dt_iop_roi_relative(&piece->processed_roi_in, roi_in);
-    const dt_iop_roi_t out = dt_iop_roi_relative(&piece->processed_roi_out, roi_out);
-    dt_iop_clip_and_zoom_tile(ovoid, ivoid, &out, &in);
-  }
-  else
-    dt_iop_clip_and_zoom(ovoid, ivoid, roi_out, roi_in, FALSE);
+  dt_iop_roi_t in = piece->processed_roi_in, out = piece->processed_roi_out;
+  // export starts its sampling grid at the planned crop, a viewport samples the full image
+  if(!dt_pipe_is_export(piece->pipe))
+    in.x = in.y = out.x = out.y = 0;
+  return dt_interpolation_resample_halide(piece->pipe->scale_filter, call, &in, &out);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -233,24 +131,10 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->region = DT_DEV_REGION_WINDOW;
   piece->enabled = dt_pipe_is_export(piece->pipe)
                   || (dt_pipe_is_image(pipe) && dt_pipe_is_image_final(pipe))
                   || _gui_fullpipe(piece);
-}
-
-void init_pipe(dt_iop_module_t *self,
-               dt_dev_pixelpipe_t *pipe,
-               dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_finalscale_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self,
-                  dt_dev_pixelpipe_t *pipe,
-                  dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
 }
 
 void init(dt_iop_module_t *self)

@@ -605,7 +605,7 @@ void distort_mask(dt_iop_module_t *self,
 {
   if(roi_out->scale != roi_in->scale)
   {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+    const dt_interpolation_t *itor = piece->pipe->warp_filter;
     dt_interpolation_resample_roi_mask(itor, out, roi_out, in, roi_in);
   }
   else
@@ -1085,7 +1085,7 @@ void process(dt_iop_module_t *self,
 
   if(!direct)
   {
-    dt_iop_clip_and_zoom_roi((float *)o, out, roi_out, roi_in);
+    dt_interpolation_resample_roi(piece->pipe->scale_filter, o, roi_out, out, roi_in);
     dt_free_align(out);
   }
 }
@@ -1423,7 +1423,7 @@ int process_cl(dt_iop_module_t *self,
   }
 
   if(!direct)
-     err = dt_iop_clip_and_zoom_roi_cl(devid, dev_out, out_image, roi_out, roi_in);
+     err = dt_iop_clip_and_zoom_roi_cl(piece->pipe->scale_filter, devid, dev_out, out_image, roi_out, roi_in);
 
 finish:
   dt_opencl_release_mem_object(dev_xtrans);

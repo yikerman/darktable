@@ -510,17 +510,37 @@ static void _scaled_tile(void **state)
   float input[48 * 128 * 4] DT_ALIGNED_ARRAY;
   float whole[16 * 48 * 4] DT_ALIGNED_ARRAY;
   float tile[16 * 24 * 4] DT_ALIGNED_ARRAY;
+  float mask[48 * 128] DT_ALIGNED_ARRAY, sampled[16 * 48] DT_ALIGNED_ARRAY;
   for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = (k * 37 % 503) / 503.f;
+  for(size_t k = 0; k < G_N_ELEMENTS(mask); k++) mask[k] = input[4*k];
 
-  const float scales[] = { .43f, 1.f, 1.3f };
-  for(size_t i = 0; i < G_N_ELEMENTS(scales); i++)
+  for(GList *n = pipe_data.nodes; n; n = n->next)
+    ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = n->data == piece;
+  const char *const pref = "plugins/lighttable/export/pixel_interpolator";
+  g_autofree char *original = dt_conf_get_string(pref);
+  const char *const modes[] = { "bilinear", "bicubic", "lanczos2", "lanczos3" };
+  const float scales[] = { 1.f, .43f, 1.3f, .43f };
+  dt_hash_t previous = DT_INVALID_HASH;
+  for(size_t i = 0; i < G_N_ELEMENTS(modes); i++)
   {
+    dt_conf_set_string(pref, modes[i]);
+    dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+    assert_int_not_equal(piece->plan.operation, previous);
+    previous = piece->plan.operation;
     const dt_iop_roi_t out = { 7, 5, 16, 48, scales[i] };
     dt_iop_roi_t in;
     piece->processed_roi_out = out;
     scale->modify_roi_in(scale, piece, &out, &in);
     piece->processed_roi_in = in;
     scale->process(scale, piece, input, whole, &in, &out);
+    assert_false(piece->process_failed);
+
+    // both the mask and a later tile must keep the original filter and origin
+    dt_conf_set_string(pref, modes[(i + 1) % G_N_ELEMENTS(modes)]);
+    scale->distort_mask(scale, piece, mask, sampled, &in, &out);
+    assert_false(piece->process_failed);
+    for(size_t k = 0; k < G_N_ELEMENTS(sampled); k++)
+      assert_float_equal(sampled[k], CLIP(whole[4*k]), 1e-5f);
 
     // the bottom half has all its filter support even without the first 13 input rows
     const dt_iop_roi_t rows = { in.x, in.y + 13, in.width, in.height - 13, in.scale };
@@ -528,8 +548,10 @@ static void _scaled_tile(void **state)
     pipe_data.tiling = TRUE;
     scale->process(scale, piece, input + 13 * in.width * 4, tile, &rows, &bottom);
     pipe_data.tiling = FALSE;
+    assert_false(piece->process_failed);
     assert_memory_equal(tile, whole + 24 * out.width * 4, sizeof(tile));
   }
+  dt_conf_set_string(pref, original);
 }
 
 static void _branch_from_defaults(void **state)

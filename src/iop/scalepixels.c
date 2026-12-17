@@ -153,7 +153,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  const dt_interpolation_t *iter = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *iter = piece->pipe->warp_filter;
   const int iw = roi_in->width;
   const int ih = roi_in->height;
   const size_t ow = roi_out->width;
@@ -259,7 +259,7 @@ void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *c
 {
   const int ch = piece->colors;
   const int ch_width = ch * roi_in->width;
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+  const dt_interpolation_t *interpolation = piece->pipe->scale_filter;
 
   float scale[2], offset[2];
   int shift[2];
@@ -291,7 +291,7 @@ int process_cl(dt_iop_module_t *self,
 {
   const dt_iop_scalepixels_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+  const dt_interpolation_t *interpolation = piece->pipe->scale_filter;
 
   float scale[2], offset[2];
   int shift[2];

@@ -700,7 +700,7 @@ int process_cl(dt_iop_module_t *self,
   cl_int err;
 
   if(roi_out->scale != roi_in->scale && ch == 4)
-    err = dt_iop_clip_and_zoom_cl(devid, dev_out, dev_in, roi_out, roi_in);
+    err = dt_interpolation_resample_cl(pipe->warp_filter, devid, dev_out, roi_out, dev_in, roi_in);
   else
   {
     const size_t iorigin[2] = { roi_out->x, roi_out->y };
@@ -758,7 +758,7 @@ void process(dt_iop_module_t *self,
 
   if(roi_out->scale != roi_in->scale && ch == 4)
   {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+    const dt_interpolation_t *itor = piece->pipe->warp_filter;
     dt_interpolation_resample(itor, out, roi_out, in, roi_in);
   }
   else
@@ -867,7 +867,7 @@ void distort_mask(dt_iop_module_t *self,
 {
   if(roi_out->scale != roi_in->scale)
   {
-    const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+    const dt_interpolation_t *itor = piece->pipe->warp_filter;
     dt_interpolation_resample_mask(itor, out, roi_out, in, roi_in);
   }
   else

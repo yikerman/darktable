@@ -20,6 +20,7 @@
 
 #include "common/opencl.h"
 #include "develop/pixelpipe.h"
+#include "halide/runtime.h"
 
 G_BEGIN_DECLS
 
@@ -32,10 +33,10 @@ enum dt_interpolation_type
   DT_INTERPOLATION_LANCZOS2,                          /**< Lanczos interpolation (with 2 lobes) */
   DT_INTERPOLATION_LANCZOS3,                          /**< Lanczos interpolation (with 3 lobes) */
   DT_INTERPOLATION_LAST,                              /**< Helper for easy iteration on interpolators */
+  DT_INTERPOLATION_USERPREF,
+  DT_INTERPOLATION_USERPREF_WARP,
   DT_INTERPOLATION_DEFAULT = DT_INTERPOLATION_BILINEAR,
   DT_INTERPOLATION_DEFAULT_WARP = DT_INTERPOLATION_BICUBIC,
-  DT_INTERPOLATION_USERPREF,  /**< can be specified so that user setting is chosen */
-  DT_INTERPOLATION_USERPREF_WARP  /**< can be specified so that user setting is chosen */
 };
 
 /** Interpolation function */
@@ -106,6 +107,10 @@ void dt_interpolation_compute_pixel4c(const dt_interpolation_t *itor, const floa
  * @return requested interpolator or default if not found (this function can't fail)
  */
 const dt_interpolation_t *dt_interpolation_new(enum dt_interpolation_type type);
+
+// the grids fix the sampling origins and output scale, even for a tile of a larger image
+int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_halide_call_t *call,
+                                     const dt_iop_roi_t *input_grid, const dt_iop_roi_t *output_grid);
 
 /** Image resampler.
  *

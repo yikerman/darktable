@@ -696,6 +696,41 @@ static void _linear_highlights(void **state)
         assert_float_equal(window[4 * (j * w + i) + c], reference[4 * ((j+y) * W/2 + x+i) + c], 1e-5f);
 }
 
+static void _source_filter(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  _load(pipe, "exposure");
+  pipe->output.device.type = DT_COLORSPACE_LIN_REC2020;
+  pipe->output.device.profile = pipe->work_profile_info->profile;
+  for(int k = 0; k < W * H; k++)
+  {
+    for(int c = 0; c < 3; c++) pixels[4*k+c] = ((k * 43 + 17) % 71) / 71.f;
+    pixels[4*k+3] = 1.f;
+  }
+
+  const char *const pref = "plugins/lighttable/export/pixel_interpolator";
+  g_autofree char *original = dt_conf_get_string(pref);
+  const char *const modes[] = { "bilinear", "lanczos3", "lanczos3" };
+  float samples[3][W/2 * H/2 * 4] DT_ALIGNED_ARRAY;
+  dt_hash_t keys[3];
+  for(int i = 0; i < 3; i++)
+  {
+    dt_conf_set_string(pref, modes[i]);
+    if(i == 2) dt_dev_pixelpipe_cache_flush(pipe);
+    dt_dev_pixelpipe_change(pipe, &dev);
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W/2, H/2, .5f, DT_DEVICE_NONE));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    memcpy(samples[i], dt_frame_pixels(pipe->frame), sizeof(samples[i]));
+    keys[i] = pipe->backbuf_hash;
+  }
+  dt_conf_set_string(pref, original);
+  assert_memory_equal(samples[1], samples[2], sizeof(samples[1]));
+  assert_memory_not_equal(samples[0], samples[1], sizeof(samples[0]));
+  assert_int_not_equal(keys[0], keys[1]);
+  assert_int_equal(keys[1], keys[2]);
+}
+
 static void _clone_source(void **state)
 {
   if(gpu) skip(); // the legacy spots module only implements process()
@@ -751,6 +786,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_framing, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_enlarge, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_source_filter, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),

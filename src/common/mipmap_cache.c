@@ -17,6 +17,7 @@
 */
 
 #include "common/mipmap_cache.h"
+#include "common/interpolation.h"
 #include "common/darktable.h"
 #include "common/debug.h"
 #include "common/exif.h"
@@ -1468,7 +1469,8 @@ static void _init_f(dt_mipmap_buffer_t *mipmap_buf,
     dt_print_pipe(DT_DEBUG_PIPE,
       "mipmap clip&zoom", NULL, NULL, DT_DEVICE_NONE, &roi_in, &roi_out, "%s",
           gamma ? "gamma corrected" : "");
-    dt_iop_clip_and_zoom(out, (const float *)buf.buf, &roi_out, &roi_in, gamma);
+    const dt_interpolation_t *const filter = dt_interpolation_new(DT_INTERPOLATION_USERPREF);
+    dt_iop_clip_and_zoom(filter, out, (const float *)buf.buf, &roi_out, &roi_in, gamma);
   }
 
   dt_mipmap_cache_release(&buf);

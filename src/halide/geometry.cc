@@ -79,10 +79,60 @@ public:
     _schedule(get_target(), input, output, x, y, c);
   }
 };
+
+class CopyWindow : public Generator<CopyWindow>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<int> dx{ "dx" }, dy{ "dy" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const Func source = BoundaryConditions::constant_exterior(input, 0.f);
+    output(x, y, c) = source(x + dx, y + dy, c);
+    _schedule(get_target(), input, output, x, y, c);
+  }
+};
+
+class Resample : public Generator<Resample>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<Buffer<int32_t, 2>> x_index{ "x_index" }, y_index{ "y_index" };
+  Input<Buffer<float, 2>> x_weight{ "x_weight" }, y_weight{ "y_weight" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    RDom i(0, x_weight.dim(0).extent()), j(0, y_weight.dim(0).extent());
+    const Expr sx = input.dim(0).min() + clamp(x_index(i, x), 0, input.dim(0).extent() - 1);
+    const Expr sy = input.dim(1).min() + clamp(y_index(j, y), 0, input.dim(1).extent() - 1);
+    Func rows;
+    rows(x, y, c) = sum(input(sx, y, c) * x_weight(i, x));
+    const Expr value = sum(rows(x, sy, c) * y_weight(j, y));
+    // negative filter lobes can overshoot. Only mask coverage is bounded
+    output(x, y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
+
+    rows.compute_root().reorder(c, x, y);
+    if(get_target().has_gpu_feature())
+    {
+      Var xi, yi;
+      rows.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
+    else
+      rows.parallel(y);
+    _schedule(get_target(), input, output, x, y, c);
+  }
+};
 }
 
 HALIDE_REGISTER_GENERATOR(Reorient, dt_reorient)
 HALIDE_REGISTER_GENERATOR(Borders, dt_borders)
+HALIDE_REGISTER_GENERATOR(CopyWindow, dt_copy_window)
+HALIDE_REGISTER_GENERATOR(Resample, dt_resample)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

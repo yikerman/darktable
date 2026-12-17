@@ -1100,7 +1100,7 @@ void distort_mask(dt_iop_module_t *self,
     return;
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   float DT_ALIGNED_ARRAY ihomograph[3][3];
   _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
@@ -1277,7 +1277,7 @@ void modify_roi_in(dt_iop_module_t *self,
     }
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   const float iw1 = interpolation->width;
   const float iw2 = 2.0f * iw1;
@@ -3367,7 +3367,7 @@ void process(dt_iop_module_t *self,
     return;
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   float DT_ALIGNED_ARRAY ihomograph[3][3];
   _homography((float *)ihomograph, data->rotation, data->lensshift_v, data->lensshift_h,
@@ -3462,7 +3462,7 @@ int process_cl(dt_iop_module_t *self,
   const float clip[2] = { cx, cy };
 
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   int ldkernel = -1;
 

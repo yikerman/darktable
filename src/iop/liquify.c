@@ -932,7 +932,7 @@ static void _apply_global_distortion_map(dt_iop_module_t *self,
 {
   const int ch = piece->colors;
   const int ch_width = ch * roi_in->width;
-  const dt_interpolation_t *const interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *const interpolation = piece->pipe->warp_filter;
 
   const size_t min_y = MAX(roi_out->y, extent->y);
   const size_t max_y = MIN(roi_out->y + roi_out->height, extent->y + extent->height);
@@ -1371,7 +1371,7 @@ static cl_int_t _apply_global_distortion_map_cl(const dt_iop_module_t *self,
   const dt_iop_liquify_global_data_t *gd = self->global_data;
   const int devid = piece->pipe->devid;
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
   dt_liquify_kernel_descriptor_t kdesc = { .size = 0, .resolution = 100 };
   float *k = NULL;
 

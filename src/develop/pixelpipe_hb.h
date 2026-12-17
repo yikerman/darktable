@@ -287,6 +287,7 @@ typedef struct dt_dev_pixelpipe_t
 
   // instances of pixelpipe, stored in GList of dt_dev_pixelpipe_iop_t
   GList *nodes;
+  const struct dt_interpolation_t *scale_filter, *warp_filter;
   dt_hash_t source_key;
   gboolean plan_complete; // under busy_mutex, including the device completion check
   // event flag

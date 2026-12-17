@@ -1430,7 +1430,7 @@ static void _process_lf(dt_iop_module_t *self,
     return;
   }
 
-  const dt_interpolation_t *const interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *const interpolation = piece->pipe->warp_filter;
 
   if(d->inverse)
   {
@@ -1671,7 +1671,7 @@ static int _process_cl_lf(dt_iop_module_t *self,
 
   int modflags;
   int ldkernel = -1;
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
   const int show_mask = (piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK) != 0;
 
   if(!d->lens || !d->lens->Maker || d->crop <= 0.0f)
@@ -1942,7 +1942,7 @@ static void _distort_mask_lf(dt_iop_module_t *self,
     return;
   }
 
-  const dt_interpolation_t *const interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *const interpolation = piece->pipe->warp_filter;
 
   // the same coordinates as the image, see _lens_grid_build()
   dt_iop_lens_grid_t grid = { NULL, 0, 0, 0, 0, 0, 0 };
@@ -2081,7 +2081,7 @@ DT_OMP_PRAGMA(barrier)
     if(!isfinite(yM) || !(1 <= yM && yM < orig_h))
       yM = orig_h;
 
-    const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+    const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
     roi_in->x = MAX(0.0f, xm - interpolation->width);
     roi_in->y = MAX(0.0f, ym - interpolation->width);
     roi_in->width = MIN(orig_w - roi_in->x,  xM - roi_in->x + interpolation->width);
@@ -3038,7 +3038,7 @@ static void _distort_mask_md(dt_iop_module_t *self,
   const float limw = roi_in->width - 1;
   const float limh = roi_in->height - 1;
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   DT_OMP_FOR(collapse(2))
   for(int y = 0; y < roi_out->height; y++)
@@ -3078,7 +3078,7 @@ static void _process_md(dt_iop_module_t *self,
   const float h2 = 0.5f * roi_in->scale * piece->buf_in.height;
   const float r = 1.0f / hypotf_refined(w2, h2);
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
   const gboolean pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
 
   // Allocate temporary storage if we haven't got that from manual vignette
@@ -3176,7 +3176,7 @@ static int _process_cl_md(dt_iop_module_t *self,
   const float r = 1.0f / hypotf_refined(w2, h2);
   const int knots = d->nc;
 
-  const dt_interpolation_t *itor = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *itor = piece->pipe->warp_filter;
   const int itor_width = itor->width;
   const int pass_mode = piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
 
@@ -3303,7 +3303,7 @@ static void _modify_roi_in_md(dt_iop_module_t *self,
     }
   }
 
-  const dt_interpolation_t *interpolation = dt_interpolation_new(DT_INTERPOLATION_USERPREF_WARP);
+  const dt_interpolation_t *interpolation = piece->pipe->warp_filter;
 
   const float iw1 = interpolation->width;
   const float iw2 = 2.0f * iw1;
