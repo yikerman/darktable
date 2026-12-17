@@ -282,7 +282,8 @@ static int _refine_detail(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **pl
   if(feqf(level, 0.f, 1e-6f) || !piece->pipe->scharr.data) return 0;
   const gboolean detail = level > 0.f;
   const float threshold = _detail_mask_threshold(level, detail);
-  float *const lum = dt_masks_calc_detail_mask(piece, threshold, detail);
+  const dt_dev_detail_mask_t *const scharr = &piece->pipe->scharr;
+  float *const lum = dt_masks_calc_detail_mask(scharr->data, &scharr->roi, threshold, detail);
   const float *const warped = lum ? dt_dev_distort_detail_mask(piece, lum) : NULL;
   if(!warped)
   {

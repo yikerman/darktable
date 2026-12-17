@@ -66,9 +66,7 @@
 */
 
 #include "common/darktable.h"
-#include "common/gaussian.h"
 #include "common/imagebuf.h"
-#include "common/math.h"
 #include "develop/masks.h"
 #include "halide/kernels.h"
 
@@ -121,57 +119,21 @@ int dt_dev_write_scharr_mask_halide(const dt_dev_pixelpipe_iop_t *piece, const d
   return 0;
 }
 
-static inline float _calcBlendFactor(const float val, const float ithreshold)
+float *dt_masks_calc_detail_mask(float *gradient, const dt_iop_roi_t *roi,
+                                 const float threshold, const gboolean detail)
 {
-    // sigmoid function
-    // result is in ]0;1] range
-    // inflexion point is at (x, y) (threshold, 0.5)
-    return 1.0f / (1.0f + dt_fast_expf(16.0f - ithreshold * val));
-}
-
-void dt_masks_calc_detail_blend(float *const restrict src,
-                                float *out,
-                                const size_t msize,
-                                const float threshold,
-                                const gboolean detail)
-{
-  if(!src || !out) return;
-
-  const float ithreshold = 16.0f / MAX(1e-7f, threshold);
-  DT_OMP_FOR_SIMD(aligned(src, out : 64))
-  for(size_t idx = 0; idx < msize; idx++)
+  float *const mask = dt_iop_image_alloc(roi->width, roi->height, 1);
+  if(!mask) return NULL;
+  dt_halide_buffer_t input, output;
+  dt_halide_bind_channels(&input, roi, gradient, 1);
+  dt_halide_bind_channels(&output, roi, mask, 1);
+  if(dt_halide_backend(NULL)->detail_mask(&input.buffer, threshold, detail, &output.buffer))
   {
-    const float blend = CLIP(_calcBlendFactor(src[idx], ithreshold));
-    out[idx] = detail ? blend : 1.0f - blend;
-  }
-}
-
-float *dt_masks_calc_detail_mask(dt_dev_pixelpipe_iop_t *piece,
-                                 const float threshold,
-                                 const gboolean detail)
-{
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  dt_dev_detail_mask_t *details = &pipe->scharr;
-
-  if(!details->data)
-    return NULL;
-
-  const size_t msize = (size_t) details->roi.width * details->roi.height;
-  float *tmp = dt_alloc_align_float(msize);
-  float *mask = dt_alloc_align_float(msize);
-  if(!tmp || !mask)
-  {
-    dt_free_align(tmp);
     dt_free_align(mask);
     return NULL;
   }
-
-  dt_masks_calc_detail_blend(details->data, tmp, msize, threshold, detail);
-  dt_gaussian_fast_blur(tmp, mask, details->roi.width, details->roi.height, 2.0f, 0.0f, 1.0f, 1);
-  dt_free_align(tmp);
   return mask;
 }
-
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

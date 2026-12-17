@@ -43,17 +43,14 @@ static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
   const size_t msize = (size_t)width * height;
   const float contrastf = _slider2contrast(dual_threshold);
 
-  float *mask = dt_masks_calc_scharr_mask(&piece->plan.format, high_data, width, height, TRUE);
-  float *tmp = dt_iop_image_alloc(width, height, 1);
-  if(!mask || !tmp)
+  float *const gradient = dt_masks_calc_scharr_mask(&piece->plan.format, high_data, width, height, TRUE);
+  float *const mask = gradient ? dt_masks_calc_detail_mask(gradient, band, contrastf, TRUE) : NULL;
+  dt_free_align(gradient);
+  if(!mask)
   {
     piece->process_failed = TRUE;
-    dt_free_align(mask);
-    dt_free_align(tmp);
     return;
   }
-  dt_masks_calc_detail_blend(mask, tmp, msize, contrastf, TRUE);
-  dt_gaussian_fast_blur(tmp, mask, width, height, 2.0f, 0.0f, 1.0f, 1);
 
   if(dual_mask)
   {
@@ -88,7 +85,6 @@ static void dual_demosaic(dt_dev_pixelpipe_iop_t *piece,
     dt_halide_free(low);
   }
   dt_free_align(mask);
-  dt_free_align(tmp);
 }
 
 // clang-format off

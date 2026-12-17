@@ -6,6 +6,7 @@
 */
 
 #include "bilateral.h"
+#include "fast_math.h"
 #include "pointwise.h"
 
 namespace
@@ -26,10 +27,7 @@ public:
     Func filter;
     const Expr da = input(x, y, 1) - a, db = input(x, y, 2) - b;
     const Expr distance = clamp((da * da + db * db) / variance, 0.f, 1.f);
-    // dt_fast_expf in common/math.h defines the color filter's response
-    constexpr int one = 0x3f800000, e = 0x402df854;
-    const Expr bits = cast<int>(one - distance * (e - one));
-    filter(x, y) = 100.f * reinterpret<float>(bits);
+    filter(x, y) = 100.f * dt::approx_exp(-distance);
 
     const Expr delta = bilateral.detail(get_target(), input, filter, x, y);
     const Expr response = max(filter(x, y) + delta, 0.f);
