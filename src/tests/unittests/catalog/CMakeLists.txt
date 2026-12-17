@@ -37,7 +37,7 @@ if(EXISTS "${DT_TEST_IMAGES}/mire1.cr2")
                     denoiseprofile hotpixels atrous zonesystem highlights demosaic rasterfile borders enlargecanvas spots)
   add_dependencies(test_catalog_delivery colorin exposure agx sigmoid colorout colorzones colorbalancergb
                     satcurvergb colorequal retouch rawoverexposed)
-  add_dependencies(test_catalog_halide exposure colorin channelmixerrgb sigmoid sharpen grain colorcontrast)
+  add_dependencies(test_catalog_halide exposure colorin channelmixerrgb sigmoid sharpen grain colorcontrast colortransfer)
   foreach(suite IN ITEMS test_catalog_halide test_catalog_overlay test_catalog_conversion test_catalog_regions
                          test_catalog_analysis test_catalog_delivery test_catalog_preview test_catalog_raster)
     add_test(NAME ${suite}_${DT_GPU} COMMAND ${suite} ${DT_GPU})

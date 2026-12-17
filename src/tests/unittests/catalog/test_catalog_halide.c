@@ -961,6 +961,33 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _host_fit(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_iop_module_t *const transfer = _add("colortransfer", 100);
+  *(int *)transfer->get_p(transfer->params, "flag") = 4; // APPLY
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const dt_iop_roi_t roi = { 0, 0, W, H, 1.f };
+  dt_halide_buffer_t src;
+  dt_halide_bind(&src, &roi, input);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  dt_halide_buffer_t *const output = dt_halide_alloc(backend, &roi);
+  assert_int_equal(backend->copy_window(&src.buffer, 0, 0, &image->buffer), 0);
+  const dt_halide_call_t call = { backend, &image->buffer, &output->buffer };
+  if(dt_halide_on_device(backend)) assert_null(call.input->host);
+  assert_int_equal(piece->process_halide(piece, &call), 0);
+  assert_non_null(call.input->host);
+  assert_memory_equal(call.input->host, input, sizeof(input));
+  assert_ptr_equal(call.input->host, dt_halide_host(image));
+  if(dt_halide_on_device(backend)) assert_null(call.output->host);
+  dt_halide_free(output);
+  dt_halide_free(image);
+  halide_device_free(NULL, &src.buffer);
+}
+
 static void _shared_decode(void **state)
 {
   dt_dev_pixelpipe_t second = { 0 };
@@ -1379,6 +1406,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_vignette_dither),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_host_fit, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_shared_decode, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),

@@ -38,6 +38,13 @@ struct dt_halide_call_t
   GSList **profile_tables;
 };
 
+// the primary IOP and blend images are the first member of their owning
+// dt_halide_buffer_t. This contract does not apply to local kernel arguments
+static inline const float *dt_halide_image_samples(halide_buffer_t *image)
+{
+  return (const float *)dt_halide_host((dt_halide_buffer_t *)image);
+}
+
 // a reduction into caller-owned storage has no more device readers
 static inline int dt_halide_readback(int status, halide_buffer_t *result)
 {

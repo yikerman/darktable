@@ -669,25 +669,18 @@ static gboolean _blend_profile(dt_dev_pixelpipe_iop_t *piece, dt_iop_order_iccpr
 }
 
 // only profiles without a matrix require LittleCMS to supply the Lab guide
-static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, halide_buffer_t *source)
+static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, const gboolean output)
 {
+  if(piece->blend_lab[output]) return piece->blend_lab[output];
+  halide_buffer_t *const source = output ? piece->blend_images->output : piece->blend_images->input;
+  const float *const samples = dt_halide_image_samples(source);
+  if(!samples) return NULL;
   const dt_iop_roi_t roi = { .x = source->dim[0].min, .y = source->dim[1].min,
                              .width = source->dim[0].extent, .height = source->dim[1].extent };
   dt_halide_buffer_t *const lab = dt_halide_alloc(dt_halide_backend(NULL), &roi);
   if(!lab) return NULL;
-  halide_buffer_t view = *source;
-  if(view.flags & halide_buffer_flag_device_dirty)
-  {
-    view.host = lab->buffer.host;
-    if(halide_copy_to_host(NULL, &view))
-    {
-      dt_halide_free(lab);
-      return NULL;
-    }
-  }
-
   dt_iop_colorspace_type_t cst = IOP_CS_RGB;
-  dt_ioppr_transform_image_colorspace(piece->module, (const float *)view.host, lab->storage,
+  dt_ioppr_transform_image_colorspace(piece->module, samples, lab->storage,
                                      roi.width, roi.height, IOP_CS_RGB, IOP_CS_LAB, &cst,
                                      piece->plan.profile);
   if(cst != IOP_CS_LAB)
@@ -696,6 +689,7 @@ static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, halid
     return NULL;
   }
   lab->buffer.flags = halide_buffer_flag_host_dirty;
+  piece->blend_lab[output] = lab;
   return lab;
 }
 
@@ -744,13 +738,11 @@ static int _blend_coverage(dt_dev_pixelpipe_iop_t *piece,
   {
     const gboolean need_in = polar & ~DEVELOP_BLENDIF_OUTPUT_MASK;
     const gboolean need_out = polar & DEVELOP_BLENDIF_OUTPUT_MASK;
-    dt_halide_buffer_t *const a = need_in ? _blend_lab_guide(piece, input) : NULL;
-    dt_halide_buffer_t *const b = need_out ? _blend_lab_guide(piece, processed) : NULL;
+    dt_halide_buffer_t *const a = need_in ? _blend_lab_guide(piece, FALSE) : NULL;
+    dt_halide_buffer_t *const b = need_out ? _blend_lab_guide(piece, TRUE) : NULL;
     err = (need_in && !a) || (need_out && !b) ? -1
       : backend->blend_mask_icc(MASK_ARGS, DT_HALIDE_RGB(profile.matrix_in[1]),
                                 a ? &a->buffer : &b->buffer, b ? &b->buffer : &a->buffer, mask);
-    dt_halide_free(a);
-    dt_halide_free(b);
   }
   else if((polar || gray) && profile.nonlinearlut)
   {
@@ -901,6 +893,7 @@ int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   piece->blend_images = images;
   int err = _make_coverage(piece, in, out, &plane, &empty);
   piece->blend_images = NULL;
+  for(int i = 0; i < 2; i++) g_clear_pointer(&piece->blend_lab[i], dt_halide_free);
   if(!err)
   {
     const gboolean channel = piece->plan.blend_view.mask & DT_DEV_PIXELPIPE_DISPLAY_ANY;

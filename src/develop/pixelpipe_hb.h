@@ -194,6 +194,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
   const dt_halide_call_t *blend_images;
+  dt_halide_buffer_t *blend_lab[2]; // shared by the parametric members of this blend
   // the refinements previewed as off, copied at commit time so that the
   // renderer never reads the GUI's set from a worker thread
   dt_dev_refine_bypass_t refine_bypass;
