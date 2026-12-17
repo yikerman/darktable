@@ -34,26 +34,6 @@ void dt_iop_clip_and_zoom(const struct dt_interpolation_t *itor, float *out, con
                           const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
                           const gboolean gamma);
 
-void dt_iop_clip_and_zoom_mosaic_half_size_f(float *const out, const float *const in,
-                                             const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
-                                             const int32_t out_stride, const int32_t in_stride,
-                                             const uint32_t filters);
-
-void dt_iop_clip_and_zoom_mosaic_half_size(uint16_t *const out, const uint16_t *const in,
-                                           const dt_iop_roi_t *const roi_out, const dt_iop_roi_t *const roi_in,
-                                           const int32_t out_stride, const int32_t in_stride,
-                                           const uint32_t filters);
-
-void dt_iop_clip_and_zoom_mosaic_third_size_xtrans(uint16_t *const out, const uint16_t *const in,
-                                                   const dt_iop_roi_t *const roi_out,
-                                                   const dt_iop_roi_t *const roi_in, const int32_t out_stride,
-                                                   const int32_t in_stride, const uint8_t (*const xtrans)[6]);
-
-void dt_iop_clip_and_zoom_mosaic_third_size_xtrans_f(float *const out, const float *const in,
-                                                     const dt_iop_roi_t *const roi_out,
-                                                     const dt_iop_roi_t *const roi_in, const int32_t out_stride,
-                                                     const int32_t in_stride, const uint8_t (*const xtrans)[6]);
-
 /** as dt_iop_clip_and_zoom, but for rgba 8-bit channels. */
 void dt_iop_clip_and_zoom_8(const uint8_t *i, int32_t ix, int32_t iy, int32_t iw, int32_t ih, int32_t ibw,
                             int32_t ibh, uint8_t *o, int32_t ox, int32_t oy, int32_t ow, int32_t oh,

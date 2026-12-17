@@ -27,6 +27,7 @@
 #include "control/conf.h"
 #include "control/jobs.h"
 #include "develop/imageop_math.h"
+#include "halide/kernels.h"
 #include "imageio/imageio_common.h"
 #include "imageio/imageio_jpeg.h"
 #include "imageio/imageio_module.h"
@@ -1351,6 +1352,27 @@ void dt_mipmap_cache_evict(const dt_imgid_t imgid)
   }
 }
 
+static int _mosaic_preview(const dt_iop_buffer_dsc_t *format,
+                           const dt_iop_roi_t *roi_in, void *in,
+                           const dt_iop_roi_t *roi_out, void *out)
+{
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind_image(&src, roi_in, in, format);
+  dt_halide_bind_image(&dst, roi_out, out, format);
+  const float step = 1.f / roi_out->scale;
+  const gboolean u16 = format->datatype == TYPE_UINT16;
+  if(format->filters == 9)
+  {
+    uint32_t xt[3];
+    dt_halide_pack_xtrans(xt, format->xtrans);
+    return (u16 ? cpu->mosaic_xtrans_u16 : cpu->mosaic_xtrans_float)(
+      &src.buffer, step, format->filters, xt[0], xt[1], xt[2], &dst.buffer);
+  }
+  return (u16 ? cpu->mosaic_bayer_u16 : cpu->mosaic_bayer_float)(
+    &src.buffer, step, format->filters, &dst.buffer);
+}
+
 static void _init_f(dt_mipmap_buffer_t *mipmap_buf,
                     float *out,
                     uint32_t *width,
@@ -1417,49 +1439,14 @@ static void _init_f(dt_mipmap_buffer_t *mipmap_buf,
 
   if(image->buf_dsc.filters)
   {
-    if(image->buf_dsc.filters != 9u && image->buf_dsc.datatype == TYPE_FLOAT)
+    dt_print_pipe(DT_DEBUG_PIPE, "mipmap mosaic", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
+    if(_mosaic_preview(&image->buf_dsc, &roi_in, buf.buf, &roi_out, out))
     {
-      dt_print_pipe(DT_DEBUG_PIPE,
-        "mipmap mosaic_half_size_f", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
-      dt_iop_clip_and_zoom_mosaic_half_size_f((float *const)out,
-                                              (const float *const)buf.buf,
-                                              &roi_out, &roi_in,
-                                              roi_out.width, roi_in.width,
-                                              image->buf_dsc.filters);
-    }
-    else if(image->buf_dsc.filters != 9u && image->buf_dsc.datatype == TYPE_UINT16)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-        "mipmap mosaic_half_size", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
-      dt_iop_clip_and_zoom_mosaic_half_size((uint16_t * const)out,
-                                            (const uint16_t *)buf.buf,
-                                            &roi_out, &roi_in,
-                                            roi_out.width, roi_in.width,
-                                            image->buf_dsc.filters);
-    }
-    else if(image->buf_dsc.filters == 9u && image->buf_dsc.datatype == TYPE_UINT16)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-        "mipmap mosaic_third_size_xtrans", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
-      dt_iop_clip_and_zoom_mosaic_third_size_xtrans((uint16_t * const)out,
-                                                    (const uint16_t *)buf.buf, &roi_out,
-                                                    &roi_in, roi_out.width,
-                                                    roi_in.width, image->buf_dsc.xtrans);
-    }
-    else if(image->buf_dsc.filters == 9u && image->buf_dsc.datatype == TYPE_FLOAT)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE,
-        "mipmap mosaic_third_size_xtrans_f", NULL, NULL, DT_DEVICE_CPU, &roi_in, &roi_out);
-      dt_iop_clip_and_zoom_mosaic_third_size_xtrans_f(out, (const float *)buf.buf,
-                                                      &roi_out, &roi_in,
-                                                      roi_out.width, roi_in.width,
-                                                      image->buf_dsc.xtrans);
-    }
-    else
-    {
-      dt_print_pipe(DT_DEBUG_ALWAYS,
-        "mipmap unreachable_codepath", NULL, NULL, DT_DEVICE_NONE, &roi_in, &roi_out);
-      dt_unreachable_codepath();
+      dt_mipmap_cache_release(&buf);
+      dt_image_cache_read_release(image);
+      *width = *height = 0;
+      *iscale = 0.0f;
+      return;
     }
   }
   else
