@@ -124,7 +124,14 @@ dt_halide_buffer_t *dt_halide_bind_table(GSList **bindings, const float *values,
   for(const GSList *l = *bindings; l; l = l->next)
   {
     dt_halide_buffer_t *const table = l->data;
-    if(table->buffer.host == (const uint8_t *)values && table->shape[0].extent == length) return table;
+    if(table->buffer.host != (const uint8_t *)values || table->shape[0].extent != length) continue;
+    if(table->storage)
+    {
+      if(memcmp(table->storage, values, sizeof(float) * length))
+        table->buffer.flags = halide_buffer_flag_host_dirty;
+      g_clear_pointer(&table->storage, dt_free_align_ptr);
+    }
+    return table;
   }
   dt_halide_buffer_t *const table = dt_halide_table(values, length);
   *bindings = g_slist_prepend(*bindings, table);

@@ -2380,6 +2380,39 @@ dt_halide_buffer_t *dt_iop_bind_table(dt_dev_pixelpipe_iop_t *piece, const float
   return dt_halide_bind_table(&piece->tables, values, length);
 }
 
+// commit callbacks overwrite their tables in place. Keep the old values only
+// across the callback so a rebind can distinguish changed channels exactly
+static void _begin_table_update(GSList **tables)
+{
+  GSList *previous = g_steal_pointer(tables);
+  for(const GSList *l = previous; l; l = l->next)
+  {
+    dt_halide_buffer_t *const t = l->data;
+    if(!t->buffer.device || t->buffer.dimensions != 1 || (t->buffer.flags & halide_buffer_flag_host_dirty))
+      continue;
+    const int n = t->shape[0].extent;
+    t->storage = dt_alloc_align_float(n);
+    if(!t->storage) continue;
+    memcpy(t->storage, t->buffer.host, n * sizeof(float));
+    *tables = g_slist_prepend(*tables, dt_halide_ref(t));
+  }
+  dt_halide_clear_tables(&previous);
+}
+
+static void _end_table_update(GSList **tables)
+{
+  for(GSList *l = *tables, *next; l; l = next)
+  {
+    next = l->next;
+    dt_halide_buffer_t *const t = l->data;
+    if(t->storage)
+    {
+      *tables = g_slist_delete_link(*tables, l);
+      dt_halide_free(t);
+    }
+  }
+}
+
 void dt_iop_commit_params(dt_iop_module_t *module,
                           dt_iop_params_t *params,
                           dt_develop_blend_params_t *blendop_params,
@@ -2413,8 +2446,9 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     }
   }
 
-  dt_halide_clear_tables(&piece->tables);
+  _begin_table_update(&piece->tables);
   module->commit_params(module, params, pipe, piece);
+  _end_table_update(&piece->tables);
 
   pipe->plan_complete = FALSE;
   piece->hash = DT_INVALID_HASH;

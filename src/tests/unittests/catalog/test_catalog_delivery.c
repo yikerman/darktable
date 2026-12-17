@@ -310,6 +310,31 @@ static void _gamut_profile(void **state)
       for(GSList *l = piece->tables; l; l = l->next)
         if(((dt_halide_buffer_t *)l->data)->buffer.device) resident++;
       assert_true(resident > 0);
+      dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+      int kept = 0;
+      for(const GSList *l = piece->tables; l; l = l->next)
+      {
+        const dt_halide_buffer_t *const t = l->data;
+        if(t->buffer.device && !t->buffer.flags) kept++;
+        assert_null(t->storage);
+      }
+      assert_int_equal(kept, resident);
+
+      if(m == equalizer)
+      {
+        // only the saturation curve changes. The other uploaded curves remain readable
+        *(float *)m->get_p(m->default_params, "sat_red") = 1.5f;
+        dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+        int changed = 0;
+        for(const GSList *l = piece->tables; l; l = l->next)
+        {
+          const dt_halide_buffer_t *const t = l->data;
+          if(t->buffer.device && (t->buffer.flags & halide_buffer_flag_host_dirty)) changed++;
+        }
+        assert_int_equal(changed, 1);
+        _render(piece);
+        memcpy(reference, pipe->backbuf, sizeof(reference));
+      }
     }
 
     // replay may commit colorin after this module, or change only colorin
