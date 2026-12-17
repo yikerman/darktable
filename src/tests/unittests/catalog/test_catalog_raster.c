@@ -328,6 +328,19 @@ static void _drawn_crop(void **state)
   assert_null(_process(pipe));
   assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
   assert_float_equal(warm, dt_frame_pixels(pipe->frame)[center], 1e-6f);
+
+  // an off-window drawing contributes zero. It still participates in inversion
+  point->center[0] = .95f;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
+  if(dt_halide_on_device(pipe->halide))
+    assert_null(_drawn(g_list_last(pipe->nodes)->data, group)->buffer.host);
+  dt_masks_group_marker(group)->state |= DT_MASKS_STATE_OP_INVERT;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
 }
 
 static void _mixed_drawings(void **state)
