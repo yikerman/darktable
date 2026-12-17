@@ -759,6 +759,9 @@ changes (where available).
 - Fixed denoised color picker readings when OpenCL processing falls
   back to the CPU.
 
+- Fixed module color pickers reporting values in the wrong color space
+  when the module and its blend use different color spaces.
+
 - Fixed stale previews after editing a linked mask, moving a clone
   source or temporarily suppressing a module's mask.
 
