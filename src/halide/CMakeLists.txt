@@ -43,6 +43,7 @@ dt_halide_kernels(colorcorrection.cc colorcorrection)
 dt_halide_kernels(negadoctor.cc negadoctor)
 dt_halide_kernels(colorize.cc colorize)
 dt_halide_kernels(vibrance.cc vibrance)
+dt_halide_kernels(velvia.cc velvia)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
