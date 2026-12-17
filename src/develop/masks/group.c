@@ -667,16 +667,18 @@ static gboolean _refine_group(const dt_dev_pixelpipe_iop_t *piece, const dt_mask
     && !dt_masks_refine_bypass_lookup(&piece->refine_bypass, dt_masks_refine_key_group(head->formid));
 }
 
+static void _release_plane(dt_dev_drawn_t *d)
+{
+  if(!d->plane) return;
+  const halide_dimension_t *const shape = d->plane->shape;
+  d->pipe->mask_cache_size -= sizeof(float) * shape[0].extent * shape[1].extent;
+  g_clear_pointer(&d->plane, dt_halide_free);
+}
+
 static void _release_drawn(gpointer data)
 {
-  dt_dev_drawn_t *const d = data;
-  if(d->plane)
-  {
-    const halide_dimension_t *const shape = d->plane->shape;
-    d->pipe->mask_cache_size -= sizeof(float) * shape[0].extent * shape[1].extent;
-    dt_halide_free(d->plane);
-  }
-  g_free(d);
+  _release_plane(data);
+  g_free(data);
 }
 
 static dt_dev_drawn_t *_drawing(GHashTable *table, const dt_mask_id_t id)
@@ -753,28 +755,65 @@ static dt_hash_t _plan_drawn(dt_dev_pixelpipe_iop_t *piece, GHashTable *previous
   return prefix;
 }
 
-size_t dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece)
+void dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece)
 {
   GHashTable *const previous = g_steal_pointer(&piece->drawn);
   const dt_develop_blend_params_t *const bp = piece->blendop_data;
-  const dt_mask_id_t id = dt_develop_blend_mask_group_id(piece->module, bp);
-  dt_masks_form_t *const root = dt_masks_get_from_id_ext(piece->pipe->forms, id);
+  GList *const forms = piece->pipe->forms;
+  const dt_mask_id_t id = piece->plan.drawn_grid ? dt_develop_blend_mask_group_id(piece->module, bp) : NO_MASKID;
+  dt_masks_form_t *const root = id ? dt_masks_get_from_id_ext(forms, id) : NULL;
   if(root)
   {
     const dt_hash_t key = _plan_drawn(piece, previous, root, bp->mask_mode & DEVELOP_MASK_FLEXI, 0);
     if(key) _request_drawn(piece, previous, id, key, FALSE, NULL);
   }
+
+  // a repair reads individual shapes in order, even with blending disabled
+  if(bp->mask_id && (piece->module->flags() & IOP_FLAGS_NO_MASKS))
+  {
+    const dt_masks_form_t *const group = dt_masks_get_from_id_ext(forms, bp->mask_id);
+    if(group && (group->type & DT_MASKS_GROUP))
+      for(const GList *l = group->points; l; l = l->next)
+      {
+        const dt_masks_point_group_t *const m = l->data;
+        dt_masks_form_t *const form = dt_masks_get_from_id_ext(forms, m->formid);
+        if(!form || !(form->type & (DT_MASKS_CIRCLE | DT_MASKS_ELLIPSE | DT_MASKS_PATH | DT_MASKS_BRUSH)))
+          continue;
+        const dt_hash_t key = dt_masks_group_hash_ext(piece->plan.geometry, form, forms);
+        _request_drawn(piece, previous, -form->formid, key, FALSE, NULL);
+      }
+  }
   if(previous) g_hash_table_unref(previous);
-  if(!piece->drawn) return 0;
-  const dt_iop_roi_t *const roi = &piece->processed_roi_out;
-  return sizeof(float) * roi->width * roi->height * g_hash_table_size(piece->drawn);
 }
 
-static void _retain_drawn(dt_dev_drawn_t *d, dt_halide_buffer_t *plane)
+dt_halide_buffer_t *dt_masks_get_repair(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id,
+                                        const dt_iop_roi_t *window, size_t *count)
 {
-  if(d->plane || !plane) return;
-  d->plane = dt_halide_ref(plane);
-  d->pipe->mask_cache_size += sizeof(float) * plane->shape[0].extent * plane->shape[1].extent;
+  dt_dev_drawn_t *const d = piece->pipe->nocache ? NULL : _drawing(piece->drawn, -id);
+  if(!d || !d->plane) return NULL;
+  if(window && memcmp(&d->window, window, sizeof(*window)))
+  {
+    _release_plane(d);
+    return NULL;
+  }
+  if(count) *count = d->count;
+  return dt_halide_ref(d->plane);
+}
+
+dt_halide_buffer_t *dt_masks_bind_repair(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id,
+                                         const dt_iop_roi_t *window, float *mask, const size_t count)
+{
+  const dt_iop_buffer_dsc_t format = { .channels = 1, .datatype = TYPE_FLOAT };
+  dt_halide_buffer_t *const plane = dt_halide_wrap(window, mask, &format);
+  plane->storage = mask;
+  dt_dev_drawn_t *const d = piece->pipe->nocache ? NULL : _drawing(piece->drawn, -id);
+  if(d)
+  {
+    d->window = *window;
+    d->count = count;
+    dt_dev_pixelpipe_retain_drawn(d, plane);
+  }
+  return plane;
 }
 
 static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
@@ -835,7 +874,7 @@ static dt_halide_buffer_t *_render_plane(const dt_iop_module_t *module, dt_dev_p
   dt_halide_buffer_t *const mask = form->type & DT_MASKS_GROUP
     ? _group_plane(module, piece, form, roi, missing, d && d->prefix ? d : NULL, depth)
     : _leaf_plane(module, piece, form, roi, missing);
-  if(d && !d->prefix) _retain_drawn(d, mask);
+  if(d && !d->prefix) dt_dev_pixelpipe_retain_drawn(d, mask);
   return mask;
 }
 
@@ -924,7 +963,7 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
   const GList *const first = acc ? prefix->resume : head ? group->points->next : group->points;
   for(const GList *l = first; ; l = l->next)
   {
-    if(prefix && l == prefix->resume) _retain_drawn(prefix, acc);
+    if(prefix && l == prefix->resume) dt_dev_pixelpipe_retain_drawn(prefix, acc);
     if(!l) break;
     const dt_masks_point_group_t *const m = l->data;
     if(m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;

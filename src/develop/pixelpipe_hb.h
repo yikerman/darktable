@@ -127,6 +127,8 @@ typedef struct dt_dev_drawn_t
   const GList *resume; // first member still to fold after a saved prefix
   gboolean prefix;
   dt_halide_buffer_t *plane;
+  dt_iop_roi_t window;
+  size_t count; // nonzero samples for healing
 } dt_dev_drawn_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
@@ -185,7 +187,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   GHashTable *raster_masks; // output id -> Halide plane for one producer region
   dt_hash_t raster_hash;
   size_t raster_bytes;
-  GHashTable *drawn; // form id -> independent coverage for this blend
+  GHashTable *drawn; // form id for blend coverage, negated id for an operation's repair window
 
   const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
   // the module's input and output images, lent to the group renderer for its
@@ -602,6 +604,7 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
+void dt_dev_pixelpipe_retain_drawn(dt_dev_drawn_t *drawing, dt_halide_buffer_t *plane);
 // the caller owns one reference on the consumer's grid
 dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                            dt_dev_pixelpipe_iop_t *target);

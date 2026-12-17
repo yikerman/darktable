@@ -1007,6 +1007,15 @@ static void _source_filter(void **state)
   assert_int_equal(keys[1], keys[2]);
 }
 
+static dt_halide_buffer_t *_repair_plane(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id)
+{
+  const dt_dev_drawn_t *const d = g_hash_table_lookup(piece->drawn, GINT_TO_POINTER(-id));
+  assert_non_null(d);
+  assert_non_null(d->plane);
+  if(dt_halide_on_device(piece->pipe->halide)) assert_true(d->plane->buffer.device);
+  return d->plane;
+}
+
 static void _clone_source(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -1079,6 +1088,70 @@ static void _clone_source(void **state)
   module->distort_mask(module, piece, reference, &mask, &in, &r);
   assert_false(piece->process_failed);
   assert_float_equal(mask, expected, 1e-6f);
+
+  dt_halide_buffer_t *const original = dt_halide_ref(_repair_plane(piece, id));
+  form->source[0] = .25f;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_true(_render(pipe, r.x, r.y, 1, 1)[0] < expected);
+  assert_ptr_equal(_repair_plane(piece, id), original);
+  ((dt_masks_point_circle_t *)other->points->data)->radius *= .5f;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  _render(pipe, r.x, r.y, 1, 1);
+  assert_ptr_not_equal(_repair_plane(piece, id), original);
+  dt_halide_free(original);
+}
+
+static void _retouch_coverage(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.width = W;
+  dev.image_storage.height = H;
+  dt_iop_module_t *const exposure = _add("exposure", 50);
+  _load(pipe, "retouch");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  for(int i = 0; i < W * H; i++)
+    for_four_channels(c) pixels[4 * i + c] = (float)(i % W) / W;
+
+  dt_masks_form_t *const form = dt_masks_create(DT_MASKS_CIRCLE | DT_MASKS_CLONE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .75f, .5f }, .radius = .15f, .border = .02f };
+  form->points = g_list_append(NULL, point);
+  form->source[0] = .25f;
+  form->source[1] = .5f;
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  dev.forms = g_list_append(dev.forms, form);
+  dev.forms = g_list_append(dev.forms, group);
+  dt_masks_group_add_form(group, form)->opacity = 1.f;
+  module->blend_params->mask_id = group->formid;
+  module->blend_params->mask_mode = DEVELOP_MASK_DISABLED;
+  *(int *)module->get_p(module->params, "rt_forms[0].formid") = form->formid;
+  *(int *)module->get_p(module->params, "rt_forms[0].algorithm") = 1; // clone
+  dt_dev_publish_edit(&dev, module);
+  dt_dev_pixelpipe_change(pipe, &dev);
+
+  const dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
+  const int center = 4 * (H/2 * W + W*3/4);
+  const float before = _render(pipe, 0, 0, W, H)[center];
+  dt_halide_buffer_t *const original = dt_halide_ref(_repair_plane(piece, form->formid));
+  const size_t bytes = sizeof(float) * original->shape[0].extent * original->shape[1].extent;
+  assert_int_equal(pipe->mask_cache_size, bytes);
+  *(float *)exposure->get_p(exposure->params, "exposure") = 1.f;
+  dt_dev_publish_edit(&dev, exposure);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_true(_render(pipe, 0, 0, W, H)[center] > before);
+  assert_ptr_equal(_repair_plane(piece, form->formid), original);
+  assert_int_equal(pipe->mask_cache_size, bytes);
+
+  memcpy(reference, _render_scaled(pipe, 0, 0, W/2, H/2, .5f), sizeof(reference) / 4);
+  assert_ptr_not_equal(_repair_plane(piece, form->formid), original);
+  assert_true(pipe->mask_cache_size < bytes);
+  dt_halide_free(original);
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_int_equal(pipe->mask_cache_size, 0);
+  pipe->cache.mem_fraction = SIZE_MAX;
+  assert_memory_equal(_render_scaled(pipe, 0, 0, W/2, H/2, .5f), reference, sizeof(reference) / 4);
+  assert_int_equal(pipe->mask_cache_size, 0);
 }
 
 int main(int argc, char *argv[])
@@ -1092,6 +1165,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_source_filter, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_retouch_coverage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sensor_grid, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),

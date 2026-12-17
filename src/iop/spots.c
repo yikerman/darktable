@@ -533,19 +533,20 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
                                          s->dx, s->dy, s->x0, s->y0, s->radius, call->output);
     else
     {
-      float *mask = NULL;
-      int x, y, w, h;
-      if(!dt_masks_get_mask(piece->module, piece, s->form, &mask, &w, &h, &x, &y))
-        return halide_error_code_generic_error;
-      const dt_iop_roi_t bounds = { 0, 0, w, h, 1.f };
-      dt_halide_buffer_t coverage;
-      dt_halide_bind_channels(&coverage, &bounds, mask, 1);
-      coverage.buffer.flags = halide_buffer_flag_host_dirty;
+      dt_halide_buffer_t *coverage = dt_masks_get_repair(piece, s->form->formid, NULL, NULL);
+      if(!coverage)
+      {
+        float *mask = NULL;
+        int x, y, w, h;
+        if(!dt_masks_get_mask(piece->module, piece, s->form, &mask, &w, &h, &x, &y))
+          return halide_error_code_generic_error;
+        const dt_iop_roi_t bounds = { 0, 0, w, h, 1.f };
+        coverage = dt_masks_bind_repair(piece, s->form->formid, &bounds, mask, 0);
+      }
       err = call->backend->spots_drawn(call->input, a.x, a.y, a.width, a.height,
-                                        s->dx, s->dy, s->x0, s->y0, &coverage.buffer,
+                                        s->dx, s->dy, s->x0, s->y0, &coverage->buffer,
                                         scale, s->opacity, call->output);
-      halide_device_free(NULL, &coverage.buffer);
-      dt_free_align(mask);
+      dt_halide_free(coverage);
     }
     if(err) return err;
   }

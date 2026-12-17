@@ -79,6 +79,15 @@ static void _discard_rasters(dt_dev_pixelpipe_iop_t *piece)
 
 #include "develop/pixelpipe_cache.c"
 
+void dt_dev_pixelpipe_retain_drawn(dt_dev_drawn_t *d, dt_halide_buffer_t *plane)
+{
+  if(d->plane || !plane) return;
+  const size_t bytes = sizeof(float) * plane->shape[0].extent * plane->shape[1].extent;
+  if(d->pipe->mask_cache_size + bytes > _cache_limit(d->pipe)) return;
+  d->plane = dt_halide_ref(plane);
+  d->pipe->mask_cache_size += bytes;
+}
+
 const char *dt_dev_pixelpipe_type_to_str(const dt_dev_pixelpipe_type_t pipe_type)
 {
   const gboolean fast = pipe_type & DT_DEV_PIXELPIPE_FAST;
@@ -1777,7 +1786,7 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
      || pipe->scharr.hash != dt_dev_pixelpipe_piece_hash(details, details->detail_roi, TRUE)))
     dt_dev_clear_scharr_mask(pipe);
 
-  size_t mask_bytes = 0;
+  const gboolean retain_drawings = !pipe->nocache && _cache_limit(pipe) != 0;
   dt_pipe_range_t range = { 0 };
   for(GList *n = pipe->nodes; n; n = n->next)
   {
@@ -1795,9 +1804,9 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
       && dt_dev_pixelpipe_writes_raster(p);
     const dt_hash_t key = dt_dev_pixelpipe_piece_hash(p, &p->processed_roi_out, TRUE);
     if(p->raster_bytes && (!raster || p->raster_hash != key)) _discard_rasters(p);
-    mask_bytes += p->raster_bytes;
-    if(!pipe->nocache && p->plan.drawn_grid)
-      mask_bytes += dt_masks_prepare_drawn(p);
+    const dt_develop_blend_params_t *const bp = p->blendop_data;
+    if(retain_drawings && p->plan.active && (p->plan.drawn_grid || (bp && bp->mask_id)))
+      dt_masks_prepare_drawn(p);
     else
       _discard_drawn(p);
     if(p->readout && (!p->plan.readout || pipe->nocache || p->readout->hash != key))
@@ -1818,8 +1827,6 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
       || (readout && p->readout_source != DT_DEV_READOUT_PREVIEW_INPUT);
     range.stage = missing || !obs ? DT_PIPE_RESULT : output ? DT_PIPE_OPERATION : DT_PIPE_INPUT;
   }
-  // avoid holding a large mixed group's entire set of planes just to evict it at completion
-  if(mask_bytes > _cache_limit(pipe)) _discard_all_drawn(pipe);
   return range;
 }
 
