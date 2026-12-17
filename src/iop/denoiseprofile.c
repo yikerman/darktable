@@ -1102,9 +1102,8 @@ static int _measure_variance(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
                                .dimensions = 1, .dim = &dim };
   int err = _precondition(call, &t, &signal->buffer);
   if(!err) err = call->backend->denoiseprofile_variance(&signal->buffer, &variance);
-  if(!err) err = halide_copy_to_host(NULL, &variance);
+  err = dt_halide_readback(err, &variance);
   if(!err) dt_dev_pixelpipe_record_result(piece, rgb, sizeof(rgb));
-  halide_device_free(NULL, &variance);
   dt_halide_free(signal);
   return err;
 }

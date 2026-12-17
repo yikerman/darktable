@@ -266,8 +266,7 @@ static int _sat_readout(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *c
                            .dimensions = 1, .dim = &shape };
   int err = call->backend->satcurve_histogram(call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe),
                                              Y_to_dt_UCS_L_star(1.f), d->formula == DT_IOP_SATCURVE_DTUCS, &bins);
-  if(!err) err = halide_copy_to_host(NULL, &bins);
-  halide_device_free(NULL, &bins);
+  err = dt_halide_readback(err, &bins);
   if(err) dt_free_align(counts);
   else dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
   return err;

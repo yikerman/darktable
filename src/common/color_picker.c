@@ -257,8 +257,7 @@ int dt_color_picker_collect(const dt_halide_backend_t *backend, halide_buffer_t 
     const dt_halide_call_t call = { backend, window ? &window->buffer : input, &rows };
     err = icc ? _icc_pick(call.input, &area, profile, &rows) : _measure(&call, &area, dsc, cst, profile);
   }
-  if(!err) err = halide_copy_to_host(NULL, &rows);
-  halide_device_free(NULL, &rows);
+  err = dt_halide_readback(err, &rows);
   dt_halide_free(window);
   if(!err)
     for(int c = 0; c < 4; c++)

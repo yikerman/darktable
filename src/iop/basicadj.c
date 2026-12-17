@@ -178,8 +178,8 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-static void _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
-                           int *box, int channel, dt_iop_params_t *params);
+static int _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                          const int *box, int channel, dt_iop_params_t *params);
 
 static void _turn_select_region_off(struct dt_iop_module_t *self)
 {
@@ -626,27 +626,22 @@ static void _get_sum_and_average(const uint32_t *const histogram, const int hist
   *_avg = avg;
 }
 
-static void _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
-                           int *box, int channel, dt_iop_params_t *params)
+static int _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                          const int *box, int channel, dt_iop_params_t *params)
 {
   dt_iop_basicadj_params_t *const p = params;
   const float clip = p->clip;
   const float midgray = p->middle_grey / 100.f;
-  const int width = piece->processed_roi_in.width;
   enum { histcompr = 3, imax = 65536 >> histcompr };
 
-  // pool all three channels into bins of width 1 / imax
-  uint32_t histogram[imax] DT_ALIGNED_ARRAY = { 0 };
-  for(int y = box[1]; y <= box[3]; y++)
-  {
-    const float *const row = pixels + (size_t)4 * width * y;
-    for(int x = box[0]; x <= box[2]; x++)
-      for(int c = 0; c < 3; c++)
-      {
-        const int bin = CLAMPF(row[4 * x + c] * imax, 0.f, imax - 1.f);
-        histogram[bin]++;
-      }
-  }
+  uint32_t histogram[imax] DT_ALIGNED_ARRAY;
+  halide_dimension_t dim = { 0, imax, 1, 0 };
+  halide_buffer_t bins = { .host = (uint8_t *)histogram, .dimensions = 1, .dim = &dim,
+                           .type = { .code = halide_type_uint, .bits = 32 } };
+  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
+  const int status = backend->basicadj_histogram(&image->buffer, box[0], box[1], box[2], box[3], &bins);
+  const int err = dt_halide_readback(status, &bins);
+  if(err) return err;
 
   float expcomp = 0.f;
   float black = 0.f;
@@ -916,6 +911,7 @@ cleanup:
   p->contrast = contr;
   p->hlcompr = hlcompr;
   p->hlcomprthresh = hlcomprthresh;
+  return 0;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

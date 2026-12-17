@@ -913,31 +913,23 @@ typedef struct dt_iop_colorharmonizer_harmony_t
   float anchor_hue;
 } dt_iop_colorharmonizer_harmony_t;
 
-static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                 const dt_iop_params_t *params, const void *request)
 {
   const dt_iop_colorharmonizer_data_t *const d = piece->data;
   if(!d->work_profile || piece->colors != 4) return NULL;
 
-  float histogram[COLORHARMONIZER_HUE_BINS] = { 0.f };
-  const float L_white = Y_to_dt_UCS_L_star(1.0f);
-  const size_t count = (size_t)piece->processed_roi_in.width * piece->processed_roi_in.height;
-  for(size_t k = 0; k < count; k++)
-  {
-    const float *const src = input + 4 * k;
-    const dt_aligned_pixel_t rgb = { fmaxf(src[0], 0.f), fmaxf(src[1], 0.f), fmaxf(src[2], 0.f), 0.f };
-    dt_aligned_pixel_t jch;
-    dt_ioppr_rgb_matrix_to_dt_UCS_JCH(rgb, jch, d->work_profile->matrix_in_transposed, L_white);
-    if(jch[1] > 0.01f)
-    {
-      const float hue = (jch[2] + M_PI_F) / DT_2PI_F;
-      const int bin = (int)(hue * COLORHARMONIZER_HUE_BINS) % COLORHARMONIZER_HUE_BINS;
-      histogram[bin] += jch[1];
-    }
-  }
+  const int num_bins = COLORHARMONIZER_HUE_BINS;
+  float histogram[COLORHARMONIZER_HUE_BINS];
+  halide_dimension_t shape = { 0, num_bins, 1, 0 };
+  halide_buffer_t bins = { .host = (uint8_t *)histogram, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 1, .dim = &shape };
+  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
+  const int err = backend->harmony_histogram(&image->buffer, DT_HALIDE_MATRIX(d->to_xyz),
+                                              Y_to_dt_UCS_L_star(1.f), &bins);
+  if(dt_halide_readback(err, &bins)) return NULL;
 
   // suppress noise from individual pixels before scoring
-  const int num_bins = COLORHARMONIZER_HUE_BINS;
   for(int pass = 0; pass < 3; pass++)
   {
     float tmp[COLORHARMONIZER_HUE_BINS];

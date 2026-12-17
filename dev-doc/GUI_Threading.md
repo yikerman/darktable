@@ -380,9 +380,10 @@ when it is available and whether the operation has to run.
 | Value | Producer | Example |
 | --- | --- | --- |
 | Known when planning | Assign an owned `GBytes` to `piece->plan.info` in `resolve()` for the intended pipe | Deflicker correction, wavelet scales, film simulation status |
-| Preview input | Set `piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT` | Perspective correction |
+| Preview geometry | Set `piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY` | Perspective correction |
+| Preview input reduction | Set `DT_DEV_READOUT_PREVIEW_INPUT` and `record_readout` | Saturation histogram |
 | Intermediate preview plane | Set `DT_DEV_READOUT_PREVIEW` and `readout_channels`, then write to `call->readout` when supplied | Tone equalizer luminance |
-| Derived preview result | Set `record_readout` and transfer an aligned float buffer with `dt_preview_data_record()` | Zone pairs, saturation histogram |
+| Derived preview result | Set `record_readout` and transfer an aligned float buffer with `dt_preview_data_record()` | Zone pairs |
 | Full view panel | Set `DT_DEV_READOUT_FULL_PANEL` and copy the value with `dt_dev_pixelpipe_record_result()` | Hot pixel count |
 | Full view measurement | Set `DT_DEV_READOUT_FULL` for a result needed independently of the panel | Automatic capture sharpening radius |
 | Measurement requiring the normal image | Set `DT_DEV_READOUT_FULL_IMAGE` and record as above | First-open clipping decision |
@@ -414,8 +415,10 @@ Use `dt_preview_request_measurement()` when a button needs the input
 or unblended output of an operation. The request and current parameters
 are copied. Include all inputs such as the selected chart or initial
 cluster centers. Any pointers in these bytes must remain valid across
-asynchronous execution. The worker receives borrowed pixels and returns
-an owned `GBytes`. A null result indicates processing failure. A
+asynchronous execution. The worker receives a borrowed image and returns
+an owned `GBytes`. Use `dt_dev_pixelpipe_reader()` to reduce the image
+where it is readable. A host solver such as line detection can request
+samples with `dt_dev_pixelpipe_host()`. A null result indicates processing failure. A
 measurement can instead return an empty value to signal a valid frame
 with no usable answer, as color calibration does for an empty chart.
 

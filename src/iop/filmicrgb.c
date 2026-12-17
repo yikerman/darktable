@@ -1115,8 +1115,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     int clipped;
     halide_buffer_t count = { .host = (uint8_t *)&clipped, .type = { .code = halide_type_int, .bits = 32 } };
     int err = call->backend->filmicrgb_clipping(call->input, d->normalize, d->reconstruct_feather, &count);
-    if(!err) err = halide_copy_to_host(NULL, &count);
-    halide_device_free(NULL, &count);
+    err = dt_halide_readback(err, &count);
     if(err) return err;
     if(clipped > 9) return _reconstruct(piece, call);
   }

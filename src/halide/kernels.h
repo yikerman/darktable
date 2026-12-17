@@ -36,6 +36,14 @@ struct dt_halide_call_t
   struct halide_buffer_t *readout; // optional observation of an intermediate on the input grid
 };
 
+// a reduction into caller-owned storage has no more device readers
+static inline int dt_halide_readback(int status, halide_buffer_t *result)
+{
+  if(!status) status = halide_copy_to_host(NULL, result);
+  const int released = halide_device_free(NULL, result);
+  return status ? status : released;
+}
+
 static inline void dt_halide_pack_xtrans(uint32_t words[3], const uint8_t pattern[6][6])
 {
   for(int i = 0; i < 3; i++)

@@ -162,8 +162,7 @@ static int _record_zones(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_bind_channels(&pair, roi, zones, 2);
   int err = call->backend->zone_readout(call->input, call->output, d->size,
                                          DT_HALIDE_GAUSSIAN(gaussian), &pair.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &pair.buffer);
-  halide_device_free(NULL, &pair.buffer);
+  err = dt_halide_readback(err, &pair.buffer);
   if(err) dt_free_align(zones);
   else dt_preview_data_record(piece, zones, roi->width, roi->height, 2);
   return err;

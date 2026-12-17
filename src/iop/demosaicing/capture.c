@@ -55,8 +55,7 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
   halide_buffer_t peak = { .host = (uint8_t *)&ratio, .type = { .code = halide_type_float, .bits = 32 } };
   int err = backend->capture_ratio(raw, dsc->filters, xt[0], xt[1], xt[2], wb[0], wb[1], wb[2],
                                    grid->x + dx, grid->y + dy, width, height, d->run.sgx, d->run.sgy, &peak);
-  if(!err) err = halide_copy_to_host(NULL, &peak);
-  halide_device_free(NULL, &peak);
+  err = dt_halide_readback(err, &peak);
   if(err) return err;
 
   const float correction = dsc->filters == 9 ? .2f : 0.f;

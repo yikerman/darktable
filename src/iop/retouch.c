@@ -2703,8 +2703,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
     halide_buffer_t stats = { .host = (uint8_t *)d->result.levels, .dimensions = 1, .dim = &dim,
                               .type = { .code = halide_type_float, .bits = 32 } };
     err = backend->retouch_measure(lab, &stats);
-    if(!err) err = halide_copy_to_host(NULL, &stats);
-    halide_device_free(NULL, &stats);
+    err = dt_halide_readback(err, &stats);
     if(err) return err;
     _clamp_levels(d->result.levels);
     levels = d->result.levels;

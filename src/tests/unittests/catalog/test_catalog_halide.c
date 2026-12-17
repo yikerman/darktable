@@ -561,6 +561,54 @@ static void _histogram(void **state)
   dt_free_align(bins);
 }
 
+static void _color_measurements(void **state)
+{
+  const dt_iop_roi_t roi = { 7, 11, 3, 2, 1.f };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  dt_aligned_pixel_t pixels[] = {
+    { -.5f, 0.f, 0.f, 1.f }, { 1.f, 0.f, 0.f, .5f }, { 1.f, 1.01f, 1.f, 0.f },
+    { 0.f, 0.f, 2.f, .5f }, { 2.f, 0.f, 0.f, .25f }, { -.25f, 0.f, 1.f, .75f }
+  };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels, &rgba);
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  assert_non_null(image);
+  assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
+
+  // u = x - y selects diagonals. Centers exactly one unit away are excluded
+  const float bounds[] = { 0, 3, 0, 2, 0, 1, 0, 3, 0, 2, 1, 1, 0, 3, 0, 2, 5, 1 };
+  dt_halide_buffer_t *const boxes = dt_halide_table(bounds, G_N_ELEMENTS(bounds));
+  dt_aligned_pixel_t patches[3];
+  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, 3, 4, 0 } };
+  halide_buffer_t sums = { .host = (uint8_t *)patches, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 2, .dim = shape };
+  int err = backend->checker_patches(&image->buffer, &boxes->buffer, 1, -1, 0, 0, 1, 0, 0, 0, 1, 1, 1, &sums);
+  assert_int_equal(dt_halide_readback(err, &sums), 0);
+  dt_halide_free(boxes);
+  const dt_aligned_pixel_t expected[] = { { 1.5f, 0.f, 0.f, 2.f }, { .75f, 0.f, 1.f, 2.f }, { 0.f } };
+  assert_memory_equal(patches, expected, sizeof(expected));
+
+  const float white = Y_to_dt_UCS_L_star(1.f);
+  dt_colormatrix_t to_xyz;
+  dt_colormatrix_mul(to_xyz, sRGB_to_xyz_transposed, XYZ_D50_to_D65_CAT16_trans);
+  float histogram[360], weights[360] = { 0.f };
+  halide_dimension_t bins = { 0, 360, 1, 0 };
+  halide_buffer_t result = { .host = (uint8_t *)histogram, .type = { .code = halide_type_float, .bits = 32 },
+                             .dimensions = 1, .dim = &bins };
+  err = backend->harmony_histogram(&image->buffer, DT_HALIDE_MATRIX(to_xyz), white, &result);
+  assert_int_equal(dt_halide_readback(err, &result), 0);
+  for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++)
+  {
+    dt_aligned_pixel_t rgb, jch;
+    for_four_channels(c) rgb[c] = fmaxf(pixels[k][c], 0.f);
+    dt_ioppr_rgb_matrix_to_dt_UCS_JCH(rgb, jch, sRGB_to_xyz_transposed, white);
+    if(jch[1] > .01f) weights[(int)((jch[2] + M_PI_F) / DT_2PI_F * 360) % 360] += jch[1];
+  }
+  for(int i = 0; i < 360; i++) assert_float_equal(histogram[i], weights[i], 1e-5f);
+  if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  dt_halide_free(image);
+  dt_halide_free(src);
+}
+
 static void _detail_plane(void **state)
 {
   const dt_iop_roi_t roi = { 5, 11, 9, 5, 1.f };
@@ -1126,6 +1174,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_raw_markers),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_histogram),
+    cmocka_unit_test(_color_measurements),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
     cmocka_unit_test(_sample_storage),
     cmocka_unit_test(_orient_windows),

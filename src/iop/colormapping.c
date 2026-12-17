@@ -552,9 +552,11 @@ static gboolean cluster_preview_draw(GtkWidget *widget, cairo_t *crf, dt_iop_mod
 }
 
 
-static GBytes *_measure_clusters(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+static GBytes *_measure_clusters(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                  const dt_iop_params_t *params, const void *request)
 {
+  const float *const pixels = dt_dev_pixelpipe_host(piece->pipe, image);
+  if(!pixels) return NULL;
   const dt_iop_colormapping_request_t *const q = request;
   dt_iop_colormapping_params_t *const p = g_new(dt_iop_colormapping_params_t, 1);
   memcpy(p, params, sizeof(*p));

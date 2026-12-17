@@ -1147,9 +1147,10 @@ static gchar *_normalization_text(const extraction_result_t *r)
                     "or is in automatic mode"));
 }
 
-static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, const float *const restrict in,
+static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                 const dt_iop_channelmixer_rgb_params_t *params,
-                                const dt_checker_request_t *request, float *const restrict patches)
+                                const dt_checker_request_t *request, float *const restrict patches,
+                                int *error)
 {
   const dt_iop_roi_t *roi = request->validate ? &piece->processed_roi_out : &piece->processed_roi_in;
   dt_pickerbox_t points DT_ALIGNED_ARRAY;
@@ -1169,7 +1170,7 @@ static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, const float
   const float radius_x = checker->radius * hypotf(1.f, checker->ratio) * request->safety_margin;
   const float radius_y = radius_x / checker->ratio;
 
-  /* Get the average color over each patch */
+  g_autofree float *bounds = g_new(float, 6 * checker->patches);
   for(size_t k = 0; k < checker->patches; k++)
   {
     // center of the patch in the ideal reference
@@ -1194,32 +1195,34 @@ static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, const float
       y_max = MAX((size_t)ceilf(y), y_max);
     }
 
-    // Get the average color on the patch
-    patches[k * 4] = patches[k * 4 + 1] = patches[k * 4 + 2] = patches[k * 4 + 3] = 0.f;
-    size_t num_elem = 0;
+    bounds[6*k] = x_min;
+    bounds[6*k + 1] = x_max;
+    bounds[6*k + 2] = y_min;
+    bounds[6*k + 3] = y_max;
+    bounds[6*k + 4] = center.x;
+    bounds[6*k + 5] = center.y;
+  }
 
-    // Loop through the rectangular bounding box
-    for(size_t j = y_min; j < y_max; j++)
-      for(size_t i = x_min; i < x_max; i++)
-      {
-        // Check if this pixel lies inside the sampling area and sample if it does
-        point_t current_point = { i + 0.5f, j + 0.5f };
-        current_point = apply_homography(current_point, inverse_homography);
-        current_point.x -= center.x;
-        current_point.y -= center.y;
+  dt_halide_buffer_t *const boxes = dt_halide_table(bounds, 6 * checker->patches);
+  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, checker->patches, 4, 0 } };
+  halide_buffer_t sums = { .host = (uint8_t *)patches, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 2, .dim = shape };
+  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
+  const float *const h = inverse_homography;
+  const int err = backend->checker_patches(&image->buffer, &boxes->buffer,
+                                            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8],
+                                            radius_x, radius_y, &sums);
+  *error = dt_halide_readback(err, &sums);
+  dt_halide_free(boxes);
+  if(*error) return FALSE;
 
-        if(current_point.x < radius_x && current_point.x > -radius_x &&
-           current_point.y < radius_y && current_point.y > -radius_y)
-        {
-          for_three_channels(c)
-            patches[k * 4 + c] += in[(j * width + i) * 4 + c];
-          num_elem++;
-        }
-      }
-
-    if(!num_elem) return FALSE;
+  for(size_t k = 0; k < checker->patches; k++)
+  {
+    const float count = patches[k * 4 + 3];
+    if(!count) return FALSE;
     for_three_channels(c)
-      patches[k * 4 + c] /= (float)num_elem;
+      patches[k * 4 + c] /= count;
+    patches[k * 4 + 3] = 0.f;
 
     // Convert to XYZ
     dt_aligned_pixel_t XYZ = { 0 };
@@ -1597,7 +1600,7 @@ static gboolean _fit_checker(const dt_checker_request_t *request, const dt_adapt
   return TRUE;
 }
 
-static GBytes *_measure_checker(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+static GBytes *_measure_checker(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                 const dt_iop_params_t *params, const void *request)
 {
   const dt_checker_request_t *const q = request;
@@ -1612,7 +1615,8 @@ static GBytes *_measure_checker(const dt_dev_pixelpipe_iop_t *piece, const float
     return NULL;
   }
 
-  gboolean valid = piece->colors == 4 && _sample_checker(piece, pixels, params, q, patches);
+  int error = 0;
+  gboolean valid = piece->colors == 4 && _sample_checker(piece, image, params, q, patches, &error);
   if(valid)
   {
     result->normalization = _normalize_patches(piece, q->checker, patches, !q->validate);
@@ -1625,7 +1629,7 @@ static GBytes *_measure_checker(const dt_dev_pixelpipe_iop_t *piece, const float
   if(!valid)
   {
     dt_free_align(result);
-    return g_bytes_new(NULL, 0);
+    return error ? NULL : g_bytes_new(NULL, 0);
   }
   return g_bytes_new_with_free_func(result, size, dt_free_align_ptr, result);
 }

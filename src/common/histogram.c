@@ -93,8 +93,7 @@ int dt_histogram_collect(const dt_halide_backend_t *backend, struct halide_buffe
                            .dimensions = 2, .dim = shape };
   const dt_halide_call_t call = { backend, input, &bins };
   int err = _count(&call, cst, cst_to, compensation);
-  if(!err) err = halide_copy_to_host(NULL, &bins);
-  halide_device_free(NULL, &bins);
+  err = dt_halide_readback(err, &bins);
   if(err) return err;
 
   stats->ch = cst == IOP_CS_RAW ? 1 : 3;

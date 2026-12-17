@@ -204,14 +204,16 @@ static void _received(dt_iop_module_t *module)
   if(module->preview_data->buf) received++;
 }
 
-static void _adjust(const dt_dev_pixelpipe_iop_t *piece, const float *input,
-                    int *box, int channel, dt_iop_params_t *params)
+static int _adjust(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                   const int *box, int channel, dt_iop_params_t *params)
 {
   const int expected[4] = { 2, 3, 5, 6 };
   const int whole[4] = { 0, 0, 7, 7 };
   assert_memory_equal(box, channel ? expected : whole, sizeof(expected));
   const int k = box[1] * piece->processed_roi_in.width + box[0];
+  const float *const input = dt_dev_pixelpipe_host(piece->pipe, image);
   *(float *)exposure->get_p(params, "exposure") = input[4*k+channel];
+  return 0;
 }
 
 static void _adjustment(void **state)
@@ -250,11 +252,12 @@ static void _adjustment(void **state)
 static int selected[4];
 static int selections;
 
-static void _select(const dt_dev_pixelpipe_iop_t *piece, const float *input,
-                    int *box, int channel, dt_iop_params_t *params)
+static int _select(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                   const int *box, int channel, dt_iop_params_t *params)
 {
   selections++;
   memcpy(selected, box, sizeof(selected));
+  return 0;
 }
 
 static gboolean _rotate(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -291,15 +294,24 @@ static void _selection(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_int_equal(selections, 1);
   assert_null(exposure->preview_measurement);
+
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_request_adjustment(exposure, NULL, 0, _select);
+  piece->enabled = FALSE;
+  _attempt(pipe, .5f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(selections, 1);
+  assert_null(exposure->preview_measurement);
+  piece->enabled = TRUE;
 }
 
 static float values[2];
 static int applied;
 
-static GBytes *_measure_pixel(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+static GBytes *_measure_pixel(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                              const dt_iop_params_t *params, const void *request)
 {
-  return g_bytes_new(input, sizeof(float));
+  return g_bytes_new(dt_dev_pixelpipe_host(piece->pipe, image), sizeof(float));
 }
 
 static void _apply_pixel(dt_iop_module_t *module, const void *request, GBytes *answer)
@@ -419,23 +431,32 @@ static void _preview_plane(void **state)
   dt_preview_data_free(&pd);
 }
 
-static void _input_plane(void **state)
+static void _input_geometry(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_preview_data_alloc(&pd, exposure);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY;
   *(float *)exposure->get_p(exposure->params, "exposure") = 1.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  assert_int_equal(pd.components, 4);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
+  assert_null(piece->readout);
+  assert_int_equal(pd.components, 0);
   assert_int_equal(pd.frame_width, 8);
   assert_int_equal(pd.frame_height, 8);
-  assert_float_equal(pd.buf[0], .125f, 0.f);
+  assert_int_equal(pd.roi.width, 8);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
-  pixels[0] = .75f;
-  assert_float_equal(pd.buf[0], .125f, 0.f);
+
+  // a new grid can describe the same empty payload
+  dt_dev_readout_t next = { .value = g_bytes_new(NULL, 0), .iop_order = 25,
+                             .roi = { .x = 3, .y = 1, .width = 4, .height = 3, .scale = .5f } };
+  dt_preview_data_apply(&pd, &next);
+  assert_int_equal(pd.iop_order, 25);
+  assert_memory_equal(&pd.roi, &next.roi, sizeof(pd.roi));
+  g_bytes_unref(next.value);
   dt_preview_data_free(&pd);
   piece->readout_source = DT_DEV_READOUT_NONE;
   *(float *)exposure->get_p(exposure->params, "exposure") = 0.f;
@@ -448,35 +469,38 @@ static void _panel_demand(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_preview_data_alloc(&pd, exposure);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY;
   exposure->expanded = FALSE;
   _attempt(pipe, .375f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   const dt_hash_t key = pipe->backbuf_hash;
-  assert_null(pd.buf);
+  assert_null(pd.value);
   assert_null(piece->readout);
   assert_null(exposure->histogram);
 
   // opening the panel adds consumers without changing the photograph
   exposure->expanded = TRUE;
+  const int before = runs;
   _render(pipe, FALSE);
-  assert_null(pd.buf);
+  assert_null(pd.value);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_int_equal(pipe->backbuf_hash, key);
-  assert_non_null(pd.buf);
-  assert_float_equal(pd.buf[0], .375f, 1e-6f);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
+  assert_null(piece->readout);
+  assert_int_equal(runs, before);
   assert_non_null(exposure->histogram);
 
   exposure->expanded = FALSE;
   _attempt(pipe, .625f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  assert_null(pd.buf);
+  assert_null(pd.value);
   assert_null(exposure->histogram);
   dev.gui_module = exposure;
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  assert_non_null(pd.buf);
-  assert_float_equal(pd.buf[0], .625f, 1e-6f);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
   dev.gui_module = NULL;
   exposure->expanded = TRUE;
   piece->readout_source = DT_DEV_READOUT_NONE;
@@ -972,7 +996,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
-    cmocka_unit_test(_input_plane),
+    cmocka_unit_test(_input_geometry),
     cmocka_unit_test(_panel_demand),
     cmocka_unit_test(_adjustment),
     cmocka_unit_test(_selection),

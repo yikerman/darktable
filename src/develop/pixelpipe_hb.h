@@ -113,6 +113,7 @@ typedef struct dt_dev_pixelpipe_plan_t
 typedef enum dt_dev_readout_source_t
 {
   DT_DEV_READOUT_NONE,
+  DT_DEV_READOUT_PREVIEW_GEOMETRY,
   DT_DEV_READOUT_PREVIEW_INPUT,
   DT_DEV_READOUT_PREVIEW,
   DT_DEV_READOUT_FULL_PANEL,
@@ -593,6 +594,8 @@ gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
 // the caller owns one reference on the consumer's grid
 dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
                                            dt_dev_pixelpipe_iop_t *target);
+const dt_halide_backend_t *dt_dev_pixelpipe_reader(const dt_dev_pixelpipe_t *pipe,
+                                                   const dt_halide_buffer_t *image);
 // request host samples inside an attempt, including a CPU operation on a device pipe
 void *dt_dev_pixelpipe_host(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *buffer);
 // some helper functions related to the details mask interface
