@@ -20,10 +20,10 @@
 #include "common/math.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
-#include <stdlib.h>
 
 // Linear (matrix) transformation of the RGB data based on user-defined
 // rotations and scalings of the working space primaries.
@@ -57,10 +57,11 @@ typedef struct dt_iop_primaries_gui_data_t
   const dt_iop_order_iccprofile_info_t *painted_work_profile, *painted_display_profile;
 } dt_iop_primaries_gui_data_t;
 
-typedef struct dt_iop_primaries_global_data_t
+typedef struct dt_iop_primaries_data_t
 {
-  int kernel_primaries;
-} dt_iop_primaries_global_data_t;
+  dt_iop_primaries_params_t params;
+  dt_colormatrix_t matrix;
+} dt_iop_primaries_data_t;
 
 const char *name()
 {
@@ -93,11 +94,13 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
   return IOP_CS_RGB;
 }
 
-static void _calculate_adjustment_matrix
-  (const dt_iop_primaries_params_t *const params,
-   const dt_iop_order_iccprofile_info_t *const pipe_work_profile,
-   dt_colormatrix_t matrix)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
+  dt_iop_primaries_data_t *const d = piece->data;
+  const dt_iop_primaries_params_t *const params = &d->params;
+  const dt_iop_order_iccprofile_info_t *const pipe_work_profile =
+    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+
   float custom_primaries[3][2];
   const float scaling[3] = { params->red_purity,
                              params->green_purity,
@@ -115,75 +118,34 @@ static void _calculate_adjustment_matrix
   dt_colormatrix_t RGB_TO_XYZ;
   dt_make_transposed_matrices_from_primaries_and_whitepoint(custom_primaries,
                                                             whitepoint, RGB_TO_XYZ);
-  dt_colormatrix_mul(matrix, RGB_TO_XYZ, pipe_work_profile->matrix_out_transposed);
+  dt_colormatrix_mul(d->matrix, RGB_TO_XYZ, pipe_work_profile->matrix_out_transposed);
 }
 
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_primaries_params_t *params = piece->data;
-
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self,
-                                        piece->colors, ivoid, ovoid, roi_in,
-                                        roi_out))
-    return;
-
-  const dt_iop_order_iccprofile_info_t *pipe_work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  dt_colormatrix_t matrix;
-  _calculate_adjustment_matrix(params, pipe_work_profile, matrix);
-
-  DT_OMP_FOR(shared(matrix))
-  for(size_t k = 0; k < 4 * roi_out->width * roi_out->height; k += 4)
-  {
-    const float *const restrict in = ((const float *)ivoid) + k;
-    float *const restrict out = ((float *)ovoid) + k;
-
-    dt_apply_transposed_color_matrix(in, matrix, out);
-    out[3] = in[3];
-  }
+  const dt_iop_primaries_data_t *const d = piece->data;
+  return call->backend->primaries(call->input, DT_HALIDE_MATRIX(d->matrix), call->output);
 }
 
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
+void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelpipe_t *pipe,
+                   dt_dev_pixelpipe_iop_t *piece)
 {
-  const dt_iop_primaries_params_t *params = piece->data;
-  const dt_iop_primaries_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const dt_iop_order_iccprofile_info_t *pipe_work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  dt_colormatrix_t transposed_matrix, matrix;
-  _calculate_adjustment_matrix(params, pipe_work_profile, transposed_matrix);
-  transpose_3xSSE(transposed_matrix, matrix);
-
-  const cl_mem dev_matrix = dt_opencl_copy_host_to_device_constant(devid, sizeof(matrix), matrix);
-  if(dev_matrix == NULL)
-  {
-    dt_print(DT_DEBUG_OPENCL, "[opencl_primaries] couldn't allocate memory!");
-    return DT_OPENCL_DEFAULT_ERROR;
-  }
-
-  const cl_int err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_primaries,
-                                                width, height, CLARG(dev_in),
-                                                CLARG(dev_out), CLARG(width), CLARG(height),
-                                                CLARG(dev_matrix));
-  dt_opencl_release_mem_object(dev_matrix);
-  return err;
+  dt_iop_primaries_data_t *const d = piece->data;
+  d->params = *(const dt_iop_primaries_params_t *)params;
+  piece->region = DT_DEV_REGION_POINTWISE;
 }
-#endif
+
+void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  piece->data = dt_calloc1_align_type(dt_iop_primaries_data_t);
+  piece->resolve = _resolve;
+}
+
+void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_free_align(piece->data);
+  piece->data = NULL;
+}
 
 static void _rotated_primary_to_display_RGB
   (const dt_iop_order_iccprofile_info_t *work_profile,
@@ -407,22 +369,6 @@ void gui_init(dt_iop_module_t *self)
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_CONTROL_PROFILE_USER_CHANGED, _signal_profile_user_changed);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_CONTROL_PROFILE_CHANGED, _signal_profile_changed);
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_DEVELOP_UI_PIPE_FINISHED, _signal_profile_changed);
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_primaries_global_data_t *gd = malloc(sizeof(dt_iop_primaries_global_data_t));
-  self->data = gd;
-  gd->kernel_primaries = dt_opencl_create_kernel(program, "primaries");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_primaries_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_primaries);
-  free(self->data);
-  self->data = NULL;
 }
 
 // clang-format off
