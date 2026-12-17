@@ -41,7 +41,6 @@
 #include "halide/kernels.h"
 #include "iop/iop_api.h"
 
-#include <complex.h>
 #include <glib.h>
 #include <memory.h>
 #include <stdlib.h>
@@ -228,6 +227,7 @@ typedef struct dt_iop_demosaic_data_t
     int origin_x, origin_y;
     uint32_t xtrans[3];
     int sgx, sgy;
+    gboolean fdc_pure;
     gboolean sharpen;
     gboolean automatic;
     dt_capture_settings_t capture;
@@ -251,7 +251,6 @@ static gboolean _get_thumb_quality(const int width, const int height)
 }
 
 #include "iop/demosaicing/basics.c"
-#include "iop/demosaicing/xtrans.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
 
@@ -559,6 +558,7 @@ static int _reconstruction_radius(const dt_iop_demosaic_data_t *d)
     case DT_IOP_DEMOSAIC_LMMSE: return 20;
     // Markesteijn uses VNG linear interpolation inside these margins
     case DT_IOP_DEMOSAIC_MARKESTEIJN: return 12;
+    case DT_IOP_DEMOSAIC_FDC: return 13;
     case DT_IOP_DEMOSAIC_MARKESTEIJN_3: return 17;
     default: return 0;
   }
@@ -568,7 +568,7 @@ static gboolean _reconstruction_ready(const dt_dev_pixelpipe_iop_t *piece)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
-  if(d->demosaicing_method == DT_IOP_DEMOSAIC_FDC || pipe->view.operation_display)
+  if(pipe->view.operation_display)
     return FALSE;
 
   // preview skips the optional passes, including the second demosaicer
@@ -665,12 +665,9 @@ static gboolean _tiling_requirements(const dt_dev_pixelpipe_iop_t *const piece,
       border = 18;
       break;
     case DT_IOP_DEMOSAIC_MARKESTEIJN:
-      perpix = 25;
-      border = 12;
-      break;
     case DT_IOP_DEMOSAIC_FDC:
       perpix = 25;
-      border = 12;
+      border = _reconstruction_radius(piece->data);
       break;
     case DT_IOP_DEMOSAIC_RCD:
       perpix = 2;
@@ -816,6 +813,9 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
                                        call->output);
   }
 
+  if(method == DT_IOP_DEMOSAIC_FDC)
+    return call->backend->demosaic_fdc(call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy,
+                                       d->run.fdc_pure, call->output);
   return (method == DT_IOP_DEMOSAIC_MARKESTEIJN_3
             ? call->backend->demosaic_markesteijn3 : call->backend->demosaic_markesteijn)
     (call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy, call->output);
@@ -883,6 +883,8 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   const gboolean large_enough = _reconstruction_fits(method, in);
   const dt_iop_roi_t *const origin = _reconstruction_window(piece, &piece->processed_roi_out)
                                     ? &piece->plan.domain : in;
+  d->run.fdc_pure = method == DT_IOP_DEMOSAIC_FDC
+    && (int)pipe->image.exif_iso > dt_conf_get_int("plugins/darkroom/demosaic/fdc_xover_iso");
   d->run.origin_x = origin->x;
   d->run.origin_y = origin->y;
   if(input->filters == 9)
@@ -977,8 +979,6 @@ void process(dt_iop_module_t *self,
   const gboolean direct = roi_out->width == width && roi_out->height == height && feqf(roi_in->scale, roi_out->scale, 1e-8f);
   const gboolean do_capture = d->run.sharpen;
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
-
-  const float exif_iso = img->exif_iso;
 
   dt_capture_settings_t capture = d->run.capture;
   if(do_capture && d->run.automatic)
@@ -1078,8 +1078,6 @@ void process(dt_iop_module_t *self,
 
       if(demosaic_mask)
         demosaic_box3(t_out, t_in, width, t_rows, filters, xtrans);
-      else if(method == DT_IOP_DEMOSAIC_FDC)
-        xtrans_fdc_interpolate(t_out, t_in, width, t_rows, xtrans, exif_iso);
       else
       {
         // optional host passes consume the same reconstruction on their own bands
@@ -1236,7 +1234,7 @@ void commit_params(dt_iop_module_t *self,
     d->color_smoothing = DT_DEMOSAIC_SMOOTH_OFF;
 
   d->demosaicing_method = use_method;
-  piece->region = use_method == DT_IOP_DEMOSAIC_FDC ? DT_DEV_REGION_EXACT : DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_WINDOW;
 
   if(bayer4)
   {

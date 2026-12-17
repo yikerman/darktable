@@ -287,18 +287,6 @@ char *dt_version_major_minor();
 #endif
 
 
-/* Some CPU demosaicers do internal tiling, this decreases mem pressure while
-   increasing performance as processed data is available in cpu cache.
-   The default values have been calculated for a cachesize of 1MB per thread,
-   this is mostly still valid in 2026 but you may tune for performance.
-
-   Note: for the curious, if we calculate the tilesizes at runtime we loose the
-   performance gain as the compiler can't optimize that much.
-*/
-#ifndef DT_FDC_TS
-#define DT_FDC_TS 122
-#endif
-
 // NaN-safe clamping (NaN compares false, and will thus result in H)
 #define CLAMPS(A, L, H) ((A) > (L) ? ((A) < (H) ? (A) : (H)) : (L))
 

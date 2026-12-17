@@ -86,7 +86,7 @@ dt_halide_kernels(filmicrgb.cc filmicrgb filmicrgb_trc filmicrgb_legacy filmicrg
 dt_halide_kernels(dng_gain_map.cc dng_gain_map)
 dt_halide_kernels(rawprepare.cc rawprepare_u16 rawprepare_float rawprepare_linear rawprepare_gain)
 dt_halide_kernels(demosaic.cc demosaic_rcd)
-dt_halide_kernels(markesteijn.cc demosaic_markesteijn demosaic_markesteijn3)
+dt_halide_kernels(markesteijn.cc demosaic_markesteijn demosaic_markesteijn3 demosaic_fdc)
 dt_halide_kernels(vng.cc demosaic_vng demosaic_linear)
 dt_halide_kernels(amaze.cc demosaic_amaze)
 dt_halide_kernels(lmmse.cc demosaic_lmmse)
