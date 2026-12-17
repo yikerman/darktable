@@ -25,6 +25,7 @@
 #include "common/iop_profile.h"
 #include "common/math.h"
 #include "develop/blend.h"
+#include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
 
@@ -223,6 +224,34 @@ static void _fixed_curve(void **state)
   assert_float_equal(result[7], .25f, 0.f);
   halide_device_free(NULL, &in);
   halide_device_free(NULL, &out);
+}
+
+static void _zero_endpoint(void **state)
+{
+  const float x[] = { .7f, .8f, .9f, 1.f };
+  const float y[] = { .3f, .2f, .1f, 0.f };
+  float fit[3];
+  dt_iop_estimate_exp(x, y, 4, fit);
+  assert_true(dt_isfinite(fit[2]));
+
+  float pixels[] = { .5f, 1.f, 2.f, .75f }, result[4];
+  const dt_iop_roi_t roi = { .width = 1, .height = 1, .scale = 1.f };
+  float *const samples = dt_calloc_align_float(65536);
+  samples[32768] = .5f;
+  dt_halide_buffer_t *const table = dt_halide_table(samples, 65536);
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels);
+  dt_halide_buffer_t dst;
+  dt_halide_bind(&dst, &roi, result);
+  assert_int_equal(backend->rgbcurve_linked(&src->buffer, &table->buffer,
+                                           fit[0], fit[1], fit[2], &dst.buffer), 0);
+  assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+  assert_float_equal(result[0], .5f, 0.f);
+  assert_float_equal(result[1], 0.f, 0.f);
+  assert_float_equal(result[2], 0.f, 0.f);
+  halide_device_free(NULL, &dst.buffer);
+  dt_halide_free(src);
+  dt_halide_free(table);
+  dt_free_align(samples);
 }
 
 static void _lut3d(void **state)
@@ -505,6 +534,7 @@ int main(int argc, char *argv[])
   }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
+    cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_vignette_dither),

@@ -115,8 +115,8 @@ static inline void dt_iop_estimate_exp(const float *const x, const float *const 
   // solving for g yields
   // g = log(y/y0)/log(x/x0)
   //
-  // average that over the course of the other samples:
-  for(int k = 0; k < num - 1; k++)
+  // a zero endpoint makes the tail identically zero. Its log slope is undefined
+  for(int k = 0; y0 != 0.0f && k < num - 1; k++)
   {
     const float yy = y[k] / y0, xx = x[k] / x0;
     if(yy > 0.0f && xx > 0.0f)
