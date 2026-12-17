@@ -73,6 +73,7 @@ dt_halide_kernels(zonesystem.cc zonesystem)
 dt_halide_kernels(satcurvergb.cc satcurvergb_jz satcurvergb_ucs satcurvergb_guided satcurve_guide satcurve_histogram)
 dt_halide_kernels(basicadj.cc basicadj basicadj_trc)
 dt_halide_kernels(lut3d.cc lut3d lut3d_trc)
+dt_halide_kernels(monochrome.cc monochrome)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
