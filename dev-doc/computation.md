@@ -133,13 +133,13 @@ detail on its input grid, before resampling. Rawprepare produces it on
 its output grid, after cropping. Reusing the plane requires the same
 producer result and grid. A different edit can have the same dimensions.
 
-Drawn shapes are independent of pixel values. A blend can retain one
-plane for the same forms, geometry and output grid. A purely drawn
-group supplies its combined coverage. A mixed group can supply its
-first drawing before refinement. The [ordered fold](masks_data_model.md#operators)
-stays on the host while both operands are there. A device operand
-brings the fold onto the device. Feathering still uses the current
-guide image.
+Drawn shapes are independent of pixel values. A blend retains the
+[ordered fold](masks_data_model.md#operators) of its initial drawings
+on the same geometry and output grid. This can be the whole group.
+After a member that needs pixels, each independent drawing or group
+supplies its own plane. Refinement consumes the original coverage and
+the current guide. Grouping later drawings together would change the
+result of exclusion.
 
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.

@@ -98,9 +98,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
   gboolean picker, preview_histogram, readout;
-  gboolean mask_uses_pixels;
-  dt_mask_id_t drawn_id;
-  dt_hash_t drawn_key;
+  dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
   int (*distort_mask)(const struct dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
@@ -120,6 +118,15 @@ typedef enum dt_dev_readout_source_t
   DT_DEV_READOUT_FULL,
   DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
 } dt_dev_readout_source_t;
+
+typedef struct dt_dev_drawn_t
+{
+  struct dt_dev_pixelpipe_t *pipe;
+  dt_hash_t key;
+  const GList *resume; // first member still to fold after a saved prefix
+  gboolean prefix;
+  dt_halide_buffer_t *plane;
+} dt_dev_drawn_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
 {
@@ -177,8 +184,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   GHashTable *raster_masks; // output id -> Halide plane for one producer region
   dt_hash_t raster_hash;
   size_t raster_bytes;
-  dt_halide_buffer_t *drawn;
-  dt_hash_t drawn_key;
+  GHashTable *drawn; // form id -> independent coverage for this blend
 
   const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
   // the module's input and output images, lent to the group renderer for its

@@ -276,6 +276,7 @@ void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean tr
     if((trim && k < DT_PIPECACHE_MIN) || _get_pipe_cache_mem(pipe) > limit)
       _free_cacheline(cache, k);
   if(_get_pipe_cache_mem(pipe) > limit) _release_source(cache);
+  if(_get_pipe_cache_mem(pipe) > limit) _discard_all_drawn(pipe);
 
   const size_t now = _get_pipe_cache_mem(pipe);
   if(now < before)

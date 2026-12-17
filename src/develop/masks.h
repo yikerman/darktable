@@ -991,6 +991,8 @@ int dt_masks_group_render(dt_iop_module_t *module,
                           float **buffer,
                           int *roi,
                           const float scale);
+/** match independent coverage to the bound forms and return its requested bytes */
+size_t dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece);
 /** caller owns the returned coverage. NULL means no active member.
     pixels_missing distinguishes unreadable stored data from an empty group */
 dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,

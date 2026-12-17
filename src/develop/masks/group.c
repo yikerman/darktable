@@ -653,17 +653,137 @@ static dt_masks_combine_t _operator(const int state)
   return DT_MASKS_COMBINE_REPLACE;
 }
 
+static gboolean _refine_member(const dt_dev_pixelpipe_iop_t *piece,
+                                const dt_masks_point_group_t *m, const gboolean flexi)
+{
+  if(!flexi) return m->refinement.enabled != 0;
+  return m->refinement.enabled == DT_MASKS_REFINE_ELEMENT
+    && !dt_masks_refine_bypass_lookup(&piece->refine_bypass, dt_masks_refine_key_element(m->formid));
+}
+
+static gboolean _refine_group(const dt_dev_pixelpipe_iop_t *piece, const dt_masks_point_group_t *head)
+{
+  return head && head->refinement.enabled == DT_MASKS_REFINE_GROUP
+    && !dt_masks_refine_bypass_lookup(&piece->refine_bypass, dt_masks_refine_key_group(head->formid));
+}
+
+static void _release_drawn(gpointer data)
+{
+  dt_dev_drawn_t *const d = data;
+  if(d->plane)
+  {
+    const halide_dimension_t *const shape = d->plane->shape;
+    d->pipe->mask_cache_size -= sizeof(float) * shape[0].extent * shape[1].extent;
+    dt_halide_free(d->plane);
+  }
+  g_free(d);
+}
+
+static dt_dev_drawn_t *_drawing(GHashTable *table, const dt_mask_id_t id)
+{
+  return table ? g_hash_table_lookup(table, GINT_TO_POINTER(id)) : NULL;
+}
+
+static void _request_drawn(dt_dev_pixelpipe_iop_t *piece, GHashTable *previous, const dt_mask_id_t id,
+                           const dt_hash_t key, const gboolean prefix, const GList *resume)
+{
+  if(_drawing(piece->drawn, id)) return;
+  if(!piece->drawn)
+    piece->drawn = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, _release_drawn);
+  dt_dev_drawn_t *d = _drawing(previous, id);
+  if(d && d->key == key && d->prefix == prefix)
+    g_hash_table_steal(previous, GINT_TO_POINTER(id));
+  else
+  {
+    d = g_new0(dt_dev_drawn_t, 1);
+    d->pipe = piece->pipe;
+    d->key = key;
+    d->prefix = prefix;
+  }
+  d->resume = resume;
+  g_hash_table_insert(piece->drawn, GINT_TO_POINTER(id), d);
+}
+
+// only the initial run of drawings can be folded without the running
+// accumulator. Later members must keep their place even for exclusion
+static dt_hash_t _plan_drawn(dt_dev_pixelpipe_iop_t *piece, GHashTable *previous,
+                             dt_masks_form_t *form, const gboolean flexi, const int depth)
+{
+  GList *const forms = piece->pipe->forms;
+  if(form->type & (DT_MASKS_PARAMETRIC | DT_MASKS_RASTER | DT_MASKS_PIXEL_FORMS)) return DT_INVALID_HASH;
+  if(!(form->type & DT_MASKS_GROUP)) return dt_masks_group_hash_ext(piece->plan.drawn_grid, form, forms);
+  const dt_masks_point_group_t *const head = flexi ? dt_masks_group_marker(form) : NULL;
+  if(depth > DT_MASKS_NESTING_MAX || (flexi && (!head || (head->state & DT_MASKS_STATE_OP_BYPASS))))
+    return piece->plan.drawn_grid;
+
+  const int op = head ? head->state & DT_MASKS_STATE_FLEXI_OP : 0;
+  dt_hash_t prefix = dt_hash(piece->plan.drawn_grid, &form->formid, sizeof(form->formid));
+  prefix = dt_hash(prefix, &op, sizeof(op));
+  gboolean populated = FALSE;
+  for(const GList *l = head ? form->points->next : form->points; l; l = l->next)
+  {
+    const dt_masks_point_group_t *const m = l->data;
+    if(m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
+    dt_masks_form_t *const child = dt_masks_get_from_id_ext(forms, m->formid);
+    if(!child) continue;
+    const dt_hash_t member = _plan_drawn(piece, previous, child, flexi, depth + 1);
+    if(prefix && member && !_refine_member(piece, m, flexi))
+    {
+      prefix = dt_hash(prefix, &member, sizeof(member));
+      prefix = dt_hash(prefix, &m->state, sizeof(m->state));
+      prefix = dt_hash(prefix, &m->opacity, sizeof(m->opacity));
+      populated = TRUE;
+      continue;
+    }
+    if(prefix && populated) _request_drawn(piece, previous, form->formid, prefix, TRUE, l);
+    prefix = DT_INVALID_HASH;
+    if(member) _request_drawn(piece, previous, child->formid, member, FALSE, NULL);
+  }
+
+  if(prefix && head)
+  {
+    if(_refine_group(piece, head))
+    {
+      if(populated) _request_drawn(piece, previous, form->formid, prefix, TRUE, NULL);
+      return DT_INVALID_HASH;
+    }
+    prefix = dt_hash(prefix, &head->state, sizeof(head->state));
+    prefix = dt_hash(prefix, &head->group_opacity, sizeof(head->group_opacity));
+  }
+  return prefix;
+}
+
+size_t dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece)
+{
+  GHashTable *const previous = g_steal_pointer(&piece->drawn);
+  const dt_develop_blend_params_t *const bp = piece->blendop_data;
+  const dt_mask_id_t id = dt_develop_blend_mask_group_id(piece->module, bp);
+  dt_masks_form_t *const root = dt_masks_get_from_id_ext(piece->pipe->forms, id);
+  if(root)
+  {
+    const dt_hash_t key = _plan_drawn(piece, previous, root, bp->mask_mode & DEVELOP_MASK_FLEXI, 0);
+    if(key) _request_drawn(piece, previous, id, key, FALSE, NULL);
+  }
+  if(previous) g_hash_table_unref(previous);
+  if(!piece->drawn) return 0;
+  const dt_iop_roi_t *const roi = &piece->processed_roi_out;
+  return sizeof(float) * roi->width * roi->height * g_hash_table_size(piece->drawn);
+}
+
+static void _retain_drawn(dt_dev_drawn_t *d, dt_halide_buffer_t *plane)
+{
+  if(d->plane || !plane) return;
+  d->plane = dt_halide_ref(plane);
+  d->pipe->mask_cache_size += sizeof(float) * plane->shape[0].extent * plane->shape[1].extent;
+}
+
 static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
                                         dt_masks_form_t *group, const dt_iop_roi_t *roi,
-                                        gboolean *missing, const int depth);
+                                        gboolean *missing, dt_dev_drawn_t *prefix, const int depth);
 
-static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
-                                         dt_masks_form_t *form, const dt_iop_roi_t *roi,
-                                         gboolean *missing, const int depth)
+static dt_halide_buffer_t *_leaf_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
+                                       dt_masks_form_t *form, const dt_iop_roi_t *roi, gboolean *missing)
 {
-  if(form->type & DT_MASKS_GROUP)
-    return _group_plane(module, piece, form, roi, missing, depth);
-
   const dt_halide_call_t *const images = piece->blend_images;
   if(images && (form->type & DT_MASKS_RASTER) && form->points)
   {
@@ -709,17 +829,13 @@ static dt_halide_buffer_t *_member_plane(const dt_iop_module_t *module, dt_dev_p
 
 static dt_halide_buffer_t *_render_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
                                          dt_masks_form_t *form, const dt_iop_roi_t *roi,
-                                         gboolean *missing, const int depth)
+                                         gboolean *missing, dt_dev_drawn_t *d, const int depth)
 {
-  const gboolean keep = piece->plan.drawn_key && piece->plan.drawn_id == form->formid && !piece->pipe->nocache;
-  if(keep && piece->drawn) return dt_halide_ref(piece->drawn);
-  dt_halide_buffer_t *const mask = _member_plane(module, piece, form, roi, missing, depth);
-  if(mask && keep)
-  {
-    piece->drawn = dt_halide_ref(mask);
-    piece->drawn_key = piece->plan.drawn_key;
-    piece->pipe->mask_cache_size += sizeof(float) * roi->width * roi->height;
-  }
+  if(d && !d->prefix && d->plane) return dt_halide_ref(d->plane);
+  dt_halide_buffer_t *const mask = form->type & DT_MASKS_GROUP
+    ? _group_plane(module, piece, form, roi, missing, d && d->prefix ? d : NULL, depth)
+    : _leaf_plane(module, piece, form, roi, missing);
+  if(d && !d->prefix) _retain_drawn(d, mask);
   return mask;
 }
 
@@ -789,7 +905,7 @@ static int _fold_stamp(dt_halide_buffer_t *acc, dt_halide_buffer_t *stamp, const
 
 static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
                                         dt_masks_form_t *group, const dt_iop_roi_t *roi,
-                                        gboolean *missing, const int depth)
+                                        gboolean *missing, dt_dev_drawn_t *prefix, const int depth)
 {
   if(depth > DT_MASKS_NESTING_MAX || !group->points) return NULL;
   const dt_develop_blend_params_t *const bp = piece->blendop_data;
@@ -799,27 +915,27 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
 
   const dt_halide_backend_t *const backend = piece->blend_images ? piece->blend_images->backend
                                                                 : dt_halide_backend(NULL);
-  const dt_dev_refine_bypass_t *const bypass = &piece->refine_bypass;
+  GHashTable *const drawings = piece->blend_images && !piece->pipe->nocache ? piece->drawn : NULL;
   const int flags = head ? head->state & DT_MASKS_STATE_FLEXI_OP : 0;
   const dt_masks_combine_t combine = flags ? _operator(flags) : DT_MASKS_COMBINE_MAXIMUM;
-  dt_halide_buffer_t *acc = NULL;
+  dt_halide_buffer_t *acc = prefix && prefix->plane ? dt_halide_ref(prefix->plane) : NULL;
   dt_halide_buffer_t *stamp = NULL;
-  gboolean active = FALSE;
-  for(GList *l = head ? group->points->next : group->points; l; l = l->next)
+  gboolean active = acc != NULL;
+  const GList *const first = acc ? prefix->resume : head ? group->points->next : group->points;
+  for(const GList *l = first; ; l = l->next)
   {
+    if(prefix && l == prefix->resume) _retain_drawn(prefix, acc);
+    if(!l) break;
     const dt_masks_point_group_t *const m = l->data;
     if(m->state & (DT_MASKS_STATE_HIDDEN | DT_MASKS_STATE_DISABLE)) continue;
     dt_masks_form_t *const sel = dt_masks_get_from_id_ext(piece->pipe->forms, m->formid);
     if(!sel) continue;
-    const gboolean refine = flexi
-      ? m->refinement.enabled == DT_MASKS_REFINE_ELEMENT
-        && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_element(m->formid))
-      : m->refinement.enabled != 0;
+    dt_dev_drawn_t *const drawing = _drawing(drawings, sel->formid);
+    const gboolean refine = _refine_member(piece, m, flexi);
     const dt_masks_combine_t op = head ? (acc ? combine : DT_MASKS_COMBINE_REPLACE)
                                        : _operator(m->state & DT_MASKS_STATE_OP_COMBINE);
     if(acc && acc->storage && acc->refs == 1 && !acc->buffer.device && _zero_is_identity(op)
-       && piece->plan.drawn_id != sel->formid
-       && !refine && !(m->state & DT_MASKS_STATE_INVERSE)
+       && !drawing && !refine && !(m->state & DT_MASKS_STATE_INVERSE)
        && (sel->type & (DT_MASKS_BRUSH | DT_MASKS_PATH | DT_MASKS_CIRCLE | DT_MASKS_ELLIPSE)))
     {
       if(!stamp) stamp = dt_halide_alloc_channels(dt_halide_backend(NULL), roi, 1);
@@ -833,7 +949,7 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
       active = TRUE;
       continue;
     }
-    dt_halide_buffer_t *member = _render_plane(module, piece, sel, roi, missing, depth + 1);
+    dt_halide_buffer_t *member = _render_plane(module, piece, sel, roi, missing, drawing, depth + 1);
     if(piece->process_failed || *missing)
     {
       dt_halide_free(member);
@@ -863,8 +979,7 @@ static dt_halide_buffer_t *_group_plane(const dt_iop_module_t *module, dt_dev_pi
   if(!active) goto discard;
   if(head)
   {
-    if(head->refinement.enabled == DT_MASKS_REFINE_GROUP
-       && !dt_masks_refine_bypass_lookup(bypass, dt_masks_refine_key_group(head->formid))
+    if(_refine_group(piece, head)
        && dt_develop_blend_refine_form_mask(piece, &acc, roi, &head->refinement))
     {
       piece->process_failed = TRUE;
@@ -893,7 +1008,8 @@ dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pi
                                               gboolean *pixels_missing)
 {
   *pixels_missing = FALSE;
-  return _render_plane(module, piece, form, roi, pixels_missing, 0);
+  dt_dev_drawn_t *const drawing = piece->pipe->nocache ? NULL : _drawing(piece->drawn, form->formid);
+  return _render_plane(module, piece, form, roi, pixels_missing, drawing, 0);
 }
 
 static GSList *_group_setup_mouse_actions(const dt_masks_form_t *const form)
@@ -976,7 +1092,7 @@ static int _group_get_mask_roi(const dt_iop_module_t *const restrict module,
 {
   dt_dev_pixelpipe_iop_t *const pc = (dt_dev_pixelpipe_iop_t *)piece;
   gboolean missing = FALSE;
-  dt_halide_buffer_t *const mask = _group_plane(module, pc, form, roi, &missing, 0);
+  dt_halide_buffer_t *const mask = _group_plane(module, pc, form, roi, &missing, NULL, 0);
   if(!mask)
   {
     const dt_develop_blend_params_t *const bp = piece->blendop_data;
