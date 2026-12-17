@@ -332,6 +332,10 @@ changes (where available).
 
 ## Performance Improvements
 
+- The darkroom updates at reduced resolution while you drag a module
+  slider. Releasing the slider restores full detail and refreshes
+  the navigation preview and scopes.
+
 - The darkroom keeps fewer full-precision images in memory. Panning
   and adjusting sliders can reuse the input to the current edit.
   Toggling a module or undoing an edit may require more processing.
