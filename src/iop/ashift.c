@@ -1333,54 +1333,31 @@ error:
   return FALSE;
 }
 
-// detail enhancement via bilateral grid (function arguments in and
-// out may represent identical buffers)
-static gboolean detail_enhance(const float *const in,
-                          float *const out,
-                          const int width,
-                          const int height)
+// line detection only needs contrast, so the preview is treated as linear sRGB
+static gboolean _detail_enhance(const float *const in,
+                                float *const scratch,
+                                float *const out,
+                                const int width,
+                                const int height)
 {
-  const float sigma_r = 5.0f;
-  const float sigma_s = fminf(width, height) * 0.02f;
-  const float detail = 10.0f;
-  const size_t npixels = (size_t)width * height;
-  gboolean success = TRUE;
+  const float detail = 10.f;
+  dt_bilateral_t grid;
+  dt_bilateral_grid_size(&grid, width, height, 100.f, fminf(width, height) * .02f, 5.f);
 
-  // we need to convert from RGB to Lab first;
-  // as colors don't matter we are safe to assume data to be sRGB
+  const dt_halide_backend_t *const cpu = dt_halide_backend(NULL);
+  const dt_iop_roi_t roi = { .width = width, .height = height, .scale = 1.f };
+  dt_halide_buffer_t src, tmp, dst;
+  dt_halide_bind(&src, &roi, (void *)in);
+  dt_halide_bind(&tmp, &roi, scratch);
+  dt_halide_bind(&dst, &roi, out);
 
-  // convert RGB input to Lab, use output buffer for intermediate storage
-  DT_OMP_FOR()
-  for(size_t index = 0; index < 4*npixels; index += 4)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_Rec709_to_XYZ_D50(in + index, XYZ);  // convert linear sRBG to XYZ
-    dt_XYZ_to_Lab(XYZ, out + index);
-  }
-
-  // bilateral grid detail enhancement
-  dt_bilateral_t *b = dt_bilateral_init(width, height, sigma_s, sigma_r);
-
-  if(b != NULL)
-  {
-    dt_bilateral_splat(b, out);
-    dt_bilateral_blur(b);
-    dt_bilateral_slice_to_output(b, out, out, detail);
-    dt_bilateral_free(b);
-  }
-  else
-    success = FALSE;
-
-  // convert resulting Lab to RGB output
-  DT_OMP_FOR()
-  for(size_t index = 0; index < 4*npixels; index += 4)
-  {
-    dt_aligned_pixel_t XYZ;
-    dt_Lab_to_XYZ(out + index, XYZ);
-    dt_XYZ_to_linearRGB(XYZ, out + index);
-  }
-
-  return success;
+  int err = cpu->rgb_to_lab(&src.buffer, DT_HALIDE_MATRIX(sRGB_to_xyz_transposed), &dst.buffer);
+  if(!err)
+    err = cpu->bilateral_grid(&dst.buffer, grid.size_x, grid.size_y, grid.size_z, grid.sigma_s,
+                              grid.sigma_s_inv, grid.sigma_r_inv, -.04f * detail * grid.sigma_r,
+                              TRUE, &tmp.buffer);
+  if(!err) err = cpu->lab_to_rgb(&tmp.buffer, DT_HALIDE_MATRIX(xyz_to_srgb_transposed), &dst.buffer);
+  return !err;
 }
 
 // apply gamma correction to RGB buffer (function arguments in and out
@@ -1396,6 +1373,7 @@ static void gamma_correct(const float *const in,
   {
     for_three_channels(c)
       out[index+c] = powf(in[index+c], LSD_GAMMA);
+    out[index+3] = 0.f;
   }
 }
 
@@ -1433,7 +1411,14 @@ static gboolean line_detect(const float *const in,
     if(!scratch) goto error;
     if(is_raw) gamma_correct(in, scratch, width, height);
     if(enhance & ASHIFT_ENHANCE_DETAIL)
-      detail_enhance(is_raw ? scratch : in, scratch, width, height);
+    {
+      float *const enhanced = dt_iop_image_alloc(width, height, 4);
+      if(!enhanced) goto error;
+      const gboolean ok = _detail_enhance(is_raw ? scratch : in, scratch, enhanced, width, height);
+      dt_free_align(scratch);
+      scratch = enhanced;
+      if(!ok) goto error;
+    }
   }
 
   greyscale = malloc(sizeof(double) * width * height);
