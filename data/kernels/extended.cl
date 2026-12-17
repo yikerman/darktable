@@ -217,27 +217,6 @@ velvia (read_only image2d_t in, write_only image2d_t out, const int width, const
 }
 
 
-__kernel void
-vibrance (read_only image2d_t in, write_only image2d_t out, const int width, const int height, const float amount)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-
-  if(x >= width || y >= height) return;
-
-  float4 pixel = Areadpixel(in, x, y);
-
-  const float sw = dt_fast_hypot(pixel.y, pixel.z)/256.0f;
-  const float ls = 1.0f - amount * sw * 0.25f;
-  const float ss = 1.0f + amount * sw;
-
-  pixel.x *= ls;
-  pixel.y *= ss;
-  pixel.z *= ss;
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
 #define TEA_ROUNDS 8
 
 void

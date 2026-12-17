@@ -16,20 +16,16 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include <math.h>
-#include <inttypes.h>
-#include <stdlib.h>
-#include <string.h>
 #include <gtk/gtk.h>
 
 #include "bauhaus/bauhaus.h"
-#include "common/opencl.h"
 #include "control/control.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/imageop_gui.h"
 #include "gui/accelerators.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 DT_MODULE_INTROSPECTION(2, dt_iop_vibrance_params_t)
@@ -43,16 +39,6 @@ typedef struct dt_iop_vibrance_gui_data_t
 {
   GtkWidget *amount_scale;
 } dt_iop_vibrance_gui_data_t;
-
-typedef struct dt_iop_vibrance_data_t
-{
-  float amount;
-} dt_iop_vibrance_data_t;
-
-typedef struct dt_iop_vibrance_global_data_t
-{
-  int kernel_vibrance;
-} dt_iop_vibrance_global_data_t;
 
 const char *deprecated_msg()
 {
@@ -97,90 +83,18 @@ const char **description(dt_iop_module_t *self)
                                       _("non-linear, Lab, display-referred"));
 }
 
-void process(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, const void *const ivoid,
-             void *const ovoid, const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/, self, piece->colors,
-                                         ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's trouble flag has been updated
-
-  const dt_iop_vibrance_data_t *const d = piece->data;
-  const float *const restrict in = (float *)ivoid;
-  float *const restrict out = (float *)ovoid;
-
-  const float amount = (d->amount * 0.01);
-  const int npixels = roi_out->height * roi_out->width;
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < 4 * npixels; k += 4)
-  {
-    /* saturation weight 0 - 1 */
-    const float sw = sqrtf((in[k + 1] * in[k + 1]) + (in[k + 2] * in[k + 2])) / 256.0f;
-    const float ls = 1.0f - ((amount * sw) * .25f);
-    const float ss = 1.0f + (amount * sw);
-    const dt_aligned_pixel_t weights = { ls, ss, ss, 1.0f };
-    DT_OMP_SIMD(aligned(in, out : 16))
-    for(int c = 0; c < 4; c++)
-    {
-      out[k + c] = in[k + c] * weights[c];
-    }
-  }
-}
-
-
-#ifdef HAVE_OPENCL
-int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_in, cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in, const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_vibrance_data_t *data = piece->data;
-  dt_iop_vibrance_global_data_t *gd = self->global_data;
-
-  const int devid = piece->pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const float amount = data->amount * 0.01f;
-
-  return dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_vibrance, width, height,
-    CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(amount));
- }
-#endif
-
-
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 8; // extended.cl, from programs.conf
-  dt_iop_vibrance_global_data_t *gd = malloc(sizeof(dt_iop_vibrance_global_data_t));
-  self->data = gd;
-  gd->kernel_vibrance = dt_opencl_create_kernel(program, "vibrance");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_vibrance_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_vibrance);
-  free(self->data);
-  self->data = NULL;
+  const dt_iop_vibrance_params_t *const d = piece->data;
+  return call->backend->vibrance(call->input, d->amount / 100.f, call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  dt_iop_vibrance_params_t *p = (dt_iop_vibrance_params_t *)p1;
-  dt_iop_vibrance_data_t *d = piece->data;
-  d->amount = p->amount;
-}
-
-void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  piece->data = calloc(1, sizeof(dt_iop_vibrance_data_t));
-}
-
-void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
-{
-  free(piece->data);
-  piece->data = NULL;
+  piece->region = DT_DEV_REGION_POINTWISE;
+  dt_iop_vibrance_params_t *const d = piece->data;
+  *d = *(const dt_iop_vibrance_params_t *)p1;
 }
 
 void gui_update(dt_iop_module_t *self)
