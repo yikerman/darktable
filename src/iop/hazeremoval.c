@@ -45,14 +45,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-DT_MODULE_INTROSPECTION(3, dt_iop_hazeremoval_params_t)
+DT_MODULE_INTROSPECTION(4, dt_iop_hazeremoval_params_t)
 
 typedef struct dt_iop_hazeremoval_params_t
 {
   float strength; // $MIN: -1.0 $MAX: 1.0 $DEFAULT: 0.2
   float distance; // $MIN:  0.0 $MAX: 1.0 $DEFAULT: 0.2
-  gboolean compatibility_mode; // $DEFAULT: FALSE
-  gboolean adaptive; // $DEFAULT: TRUE
 } dt_iop_hazeremoval_params_t;
 
 typedef struct dt_iop_hazeremoval_gui_data_t
@@ -115,60 +113,14 @@ int legacy_params(dt_iop_module_t *self,
                   int32_t *new_params_size,
                   int *new_version)
 {
-  if(old_version == 1)
-  {
-    typedef struct dt_iop_hazeremoval_params_v1_t
-    {
-      float strength;
-      float distance;
-    } dt_iop_hazeremoval_params_v1_t;
-    const dt_iop_hazeremoval_params_v1_t *o = old_params;
+  if(old_version < 1 || old_version > 3) return 1;
 
-    dt_iop_hazeremoval_params_t *n = malloc(sizeof(dt_iop_hazeremoval_params_t));
-    memcpy(n, o, sizeof(dt_iop_hazeremoval_params_v1_t));
-
-    n->compatibility_mode = TRUE;
-    n->adaptive = FALSE;
-
-    *new_params = n;
-    *new_params_size = sizeof(dt_iop_hazeremoval_params_t);
-    *new_version = 3;
-    return 0;
-  }
-
-  if(old_version == 2)
-  {
-    typedef struct dt_iop_hazeremoval_params_v2_t
-    {
-      float strength;
-      float distance;
-      gboolean compatibility_mode;
-    } dt_iop_hazeremoval_params_v2_t;
-    const dt_iop_hazeremoval_params_v2_t *o = old_params;
-
-    dt_iop_hazeremoval_params_t *n = malloc(sizeof(dt_iop_hazeremoval_params_t));
-    memcpy(n, o, sizeof(dt_iop_hazeremoval_params_v2_t));
-
-    n->adaptive = FALSE;
-    *new_params = n;
-    *new_params_size = sizeof(dt_iop_hazeremoval_params_t);
-    *new_version = 3;
-    return 0;
-  }
-
-  return 1;
-}
-
-void gui_changed(dt_iop_module_t *self,
-                 GtkWidget *w,
-                 void *previous)
-{
-  dt_iop_hazeremoval_params_t *p = self->params;
-  if(w)
-  {
-    p->compatibility_mode = FALSE;
-    p->adaptive = TRUE;
-  }
+  // all three versions start with strength and distance
+  *new_params_size = sizeof(dt_iop_hazeremoval_params_t);
+  *new_params = malloc(*new_params_size);
+  memcpy(*new_params, old_params, *new_params_size);
+  *new_version = 4;
+  return 0;
 }
 
 void gui_init(dt_iop_module_t *self)
@@ -184,68 +136,13 @@ void gui_init(dt_iop_module_t *self)
                               _("limit haze removal up to a specific spatial depth"));
 }
 
-static inline void _pointer_swap_f(float *a, float *b)
-{
-  float t = *a;
-  *a = *b;
-  *b = t;
-}
-
-// v1 histories use the midpoint as the pivot position even after partitioning.
-// the resulting threshold depends on the original scan order
-static float _legacy_quantile(float *values, const size_t count)
-{
-  float *first = values, *last = values + count;
-  float *const nth = values + (size_t)(.95f * count);
-  while(last > first + 1)
-  {
-    float *const middle = first + (last - first) / 2;
-    float *const pivot = last - 1;
-    if(*first >= *pivot) _pointer_swap_f(first, pivot);
-    if(*first >= *middle) _pointer_swap_f(first, middle);
-    if(*pivot >= *middle) _pointer_swap_f(pivot, middle);
-
-    float *left = first;
-    for(float *p = first; p != pivot; p++)
-      if(*p < *pivot) _pointer_swap_f(p, left++);
-    _pointer_swap_f(pivot, middle);
-    if(nth == middle) break;
-    if(nth < middle) last = middle;
-    else first = middle + 1;
-  }
-  return *nth;
-}
-
-static int _legacy_analysis(const dt_halide_call_t *call, dt_halide_buffer_t *samples,
-                            halide_buffer_t *atmosphere)
-{
-  const size_t count = (size_t)samples->shape[0].extent * samples->shape[1].extent;
-  const gboolean device = dt_halide_on_device(call->backend);
-  float *const values = dt_alloc_align_float(device ? 3 * count : count);
-  if(!values) return halide_error_code_out_of_memory;
-  float *const pair = device ? values + count : samples->storage;
-  int err = device ? dt_halide_download(samples, pair) : 0;
-  if(!err)
-  {
-    for(size_t i = 0; i < count; i++) values[i] = pair[2*i];
-    const float haze = _legacy_quantile(values, count);
-    size_t n = 0;
-    for(size_t i = 0; i < count; i++)
-      if(pair[2*i] >= haze) values[n++] = pair[2*i+1];
-    const float brightness = _legacy_quantile(values, n);
-    err = call->backend->haze_analysis_legacy(call->input, &samples->buffer, haze, brightness, atmosphere);
-  }
-  dt_free_align(values);
-  return err;
-}
-
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_hazeremoval_params_t *const d = piece->data;
   const halide_dimension_t *const dim = call->input->dim;
   const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
                              piece->processed_roi_in.scale };
-  const float scale = d->adaptive ? CLIP(roi.scale / piece->iscale) : 1.f;
+  const float scale = CLIP(roi.scale / piece->iscale);
   const int radius = 2 + (int)ceilf(4.f * scale);
   const int guide_radius = 3 + (int)ceilf(6.f * scale);
 
@@ -257,9 +154,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_bind(&atmosphere, &point, result);
   int err = call->backend->haze_channels(call->input, radius, &samples->buffer);
   if(!err)
-    err = d->compatibility_mode
-      ? _legacy_analysis(call, samples, &atmosphere.buffer)
-      : call->backend->haze_analysis(call->input, &samples->buffer, &atmosphere.buffer);
+    err = call->backend->haze_analysis(call->input, &samples->buffer, &atmosphere.buffer);
   dt_halide_free(samples);
   if(!err)
     err = call->backend->hazeremoval(call->input, &atmosphere.buffer, radius, guide_radius,

@@ -671,10 +671,20 @@ static void _haze(void **state)
   _compare(pipe, 1e-6f);
   assert_float_equal(reference[4*(23*W+37)], .211311f, 1e-4f);
 
-  // older histories use a different quantile algorithm
-  *(gboolean *)module->get_p(module->default_params, "compatibility_mode") = TRUE;
-  *(gboolean *)module->get_p(module->default_params, "adaptive") = FALSE;
-  _compare(pipe, 1e-6f);
+  // old parameter blocks differ only in their trailing algorithm switches
+  const struct { float strength, distance; gboolean legacy, adaptive; } edit = { .35f, .43f, TRUE, FALSE };
+  for(int version = 1; version <= 3; version++)
+  {
+    void *params = NULL;
+    int32_t size = 0;
+    int next = 0;
+    assert_int_equal(module->legacy_params(module, &edit, version, &params, &size, &next), 0);
+    assert_int_equal(next, module->version());
+    assert_int_equal(size, module->params_size);
+    assert_float_equal(*(float *)module->get_p(params, "strength"), edit.strength, 0.f);
+    assert_float_equal(*(float *)module->get_p(params, "distance"), edit.distance, 0.f);
+    free(params);
+  }
 }
 
 static void _haze_thresholds(void **state)

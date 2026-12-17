@@ -319,8 +319,6 @@ Haze removal estimates atmospheric light and maximum depth from the
 whole input for each invocation. The two 95th percentiles, ambient
 average and guided filter run on the selected Halide target. Only the
 preview warning and verbose logging read the four estimates on the host.
-Legacy histories can require an order-dependent percentile calculation.
-That mode also reads the dark channel and brightness in image order.
 
 Color reconstruction builds one bilateral grid per invocation. The
 memory estimate and both targets use the same grid dimensions. Each

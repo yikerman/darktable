@@ -10,7 +10,6 @@
 #include "reduction.h"
 
 #include <cmath>
-#include <type_traits>
 
 namespace
 {
@@ -114,36 +113,19 @@ Expr _percentile(const Target &target, const Image &samples, int channel, Expr t
   return reinterpret<float>(prefix ^ select((prefix & sign) != 0, sign, all));
 }
 
-struct Current {};
-struct Legacy
-{
-  GeneratorInput<float> haze{ "haze" }, brightness{ "brightness" };
-};
-
-template<typename Mode>
-class HazeAnalysis : public Generator<HazeAnalysis<Mode>>
+class HazeAnalysis : public Generator<HazeAnalysis>
 {
 public:
-  GeneratorInput<Buffer<float, 3>> input{ "input" }, samples{ "samples" };
-  Mode mode;
-  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+  Input<Buffer<float, 3>> input{ "input" }, samples{ "samples" };
+  Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
-    const Target device_target = this->get_target();
+    const Target device_target = get_target();
     dt::interleaved_rgba(input);
     _pair(samples);
-    Expr haze, brightness;
-    if constexpr(std::is_same_v<Mode, Legacy>)
-    {
-      haze = mode.haze;
-      brightness = mode.brightness;
-    }
-    else
-    {
-      haze = _percentile(device_target, samples, 0, 0.f);
-      brightness = _percentile(device_target, samples, 1, haze);
-    }
+    const Expr haze = _percentile(device_target, samples, 0, 0.f);
+    const Expr brightness = _percentile(device_target, samples, 1, haze);
 
     Var x, y, c;
     RDom rx(input.dim(0).min(), input.dim(0).extent());
@@ -204,8 +186,7 @@ public:
 }
 
 HALIDE_REGISTER_GENERATOR(HazeChannels, dt_haze_channels)
-HALIDE_REGISTER_GENERATOR(HazeAnalysis<Current>, dt_haze_analysis)
-HALIDE_REGISTER_GENERATOR(HazeAnalysis<Legacy>, dt_haze_analysis_legacy)
+HALIDE_REGISTER_GENERATOR(HazeAnalysis, dt_haze_analysis)
 HALIDE_REGISTER_GENERATOR(HazeRemoval, dt_hazeremoval)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
