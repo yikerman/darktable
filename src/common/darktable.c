@@ -83,6 +83,7 @@
 #include "gui/styles.h"
 #include "gui/splash.h"
 #include "gui/welcome.h"
+#include "halide/runtime.h"
 #include "imageio/imageio_module.h"
 #include "libs/lib.h"
 #include "lua/init.h"
@@ -2837,6 +2838,7 @@ void dt_cleanup()
   dt_mipmap_cache_cleanup();
 
   dt_frame_cleanup();
+  dt_halide_cleanup();
   dt_colorspaces_cleanup(darktable.color_profiles);
 #ifdef HAVE_AI
   dt_ai_models_cleanup();

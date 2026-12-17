@@ -245,7 +245,8 @@ for CPU and OpenCL execution.
 ## Halide kernels
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
-to compile exposure and both sigmoid methods ahead of time. Set
+to compile exposure, input matrix transforms, conversions between linear
+RGB and Lab, color calibration and both sigmoid methods ahead of time. Set
 `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
@@ -253,7 +254,11 @@ The default target is CPU. Set `DT_HALIDE` to `cpu`, `opencl`, `cuda` or
 `vulkan` before starting darktable. These experimental GPU targets use
 Halide buffers. The legacy `USE_OPENCL` option controls the separate
 OpenCL image path for unmigrated modules. When testing a Halide GPU target,
-unmigrated operations run on the host.
+unmigrated operations run on the host. A legacy edit can request Lab output
+from colorin. Color calibration then consumes a separate Lab-to-RGB conversion.
+Both kernels can stay on the device. A linear working RGB result can feed
+color calibration directly. LittleCMS transforms, nonlinear profile curves
+and DNG looks still require host pixels.
 
 Keep related generators together in [src/halide](../src/halide). Register
 each family once in [CMakeLists.txt](../src/halide/CMakeLists.txt), e.g.
@@ -264,11 +269,13 @@ table from the generated C signatures. The
 and supplies the resolved parameters. Keep profile selection, fitting,
 pixel interpretation and readouts in the plan.
 
-The first kernels use interleaved float RGBA. Buffer coordinates begin at
+The pointwise kernels use interleaved float RGBA. Buffer coordinates begin at
 the planned region's origin. The host pointer addresses that first sample.
 The strides in elements for x, y and channel are 4, 4 times the window
 width and 1. Exposure applies its linear transform to all four channels.
-Sigmoid copies the fourth channel. The schedule must support a single
+Colorin writes zero in the fourth channel for matrix conversion to Lab and
+preserves it for RGB. Standalone color conversion, color calibration and
+sigmoid preserve the fourth channel. The schedule must support a single
 sample and partial vectors and blocks at either edge.
 
 ## Pipeline Ordering Asymmetry
@@ -276,7 +283,7 @@ sample and partial vectors and blocks at either edge.
 Full synchronization follows forward pipe order. A single-instance update
 can change white balance while leaving the color calibration piece untouched.
 Color calibration therefore resolves the affected illuminants from `pipe->wb`
-at processing time.
+when the plan is bound.
 
 On image load, `_dt_dev_load_pipeline_defaults()` walks in reverse pipe order.
 `dt_dev_reset_chroma()` clears the camera references before that walk so color

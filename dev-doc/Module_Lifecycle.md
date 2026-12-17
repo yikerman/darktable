@@ -298,13 +298,13 @@ and history, reloads the document and restores the widgets at the saved cursor.
 
 White balance records the image id and camera references in `dev->chroma` on image
 load. Its `commit_params()` writes the effective coefficients into `pipe->wb`.
-Color calibration reads that value in `commit_params()` and during processing.
+Color calibration reads that value in `commit_params()` and when binding the plan.
 Its GUI uses `dt_dev_get_gui_wb()` to resolve the editable settings.
 
 A full synchronization commits white balance before color calibration in the
 usual pipe order. A single-instance update can change `pipe->wb` alone.
 Color calibration therefore looks up `DT_ILLUMINANT_CAMERA` and
-`DT_ILLUMINANT_FROM_WB` again in `process()` and `process_cl()`.
+`DT_ILLUMINANT_FROM_WB` again in `_resolve()`.
 
 [How white balance and color calibration
 share state](iop/wb_and_colorcalibration/README.md) lists which module writes and reads each

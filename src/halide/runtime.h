@@ -17,6 +17,7 @@ typedef struct dt_halide_buffer_t dt_halide_buffer_t;
 typedef struct dt_halide_call_t dt_halide_call_t;
 
 const dt_halide_backend_t *dt_halide_backend(const char *name);
+void dt_halide_cleanup(void);
 const char *dt_halide_name(const dt_halide_backend_t *backend);
 gboolean dt_halide_on_device(const dt_halide_backend_t *backend);
 void dt_halide_bind(dt_halide_buffer_t *image, const struct dt_iop_roi_t *roi, void *host);

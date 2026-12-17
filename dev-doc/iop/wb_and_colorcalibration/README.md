@@ -107,8 +107,8 @@ These functions read `pipe->wb`, all in the pipe thread:
 
 | Module | Functions | Use |
 |---|---|---|
-| color calibration | `commit_params()`, `process()`, `process_cl()` | the `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` illuminants |
-| colorin | `process()`, `process_cl()` | the late correction to D65 |
+| color calibration | `commit_params()`, `_resolve()` | the `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` illuminants |
+| colorin | `_resolve()`, `output_format()` | the late correction to D65 |
 | highlights, clip mode | `process_clip()`, `process_cl()` | clip thresholds under late correction |
 | opposed highlight reconstruction | `_process_opposed()`, `process_opposed_cl()` | the late correction |
 | segmentation-based highlight reconstruction | `_process_segmentation()` | the late correction |
@@ -196,16 +196,16 @@ returns neutral values.
 even when white balance was the last operation edited.
 
 `synch_top` can update white balance alone. This changes `pipe->wb` while
-color calibration's `piece->data` still holds its previous commit. For this
-reason, both `process()` and `process_cl()` call `_get_pipe_illuminant()`
-in `channelmixerrgb.c`. It computes `DT_ILLUMINANT_CAMERA` and
-`DT_ILLUMINANT_FROM_WB` from the current `pipe->wb` in a local variable,
-leaving `piece->data` untouched.
+color calibration's `piece->data` still holds its previous commit. At
+binding, `_resolve()` calls `_get_pipe_illuminant()` in `channelmixerrgb.c`
+to compute `DT_ILLUMINANT_CAMERA` and `DT_ILLUMINANT_FROM_WB` from the current
+`pipe->wb`. The piece owns the resulting illuminant and adaptation matrices
+throughout the render, including any retry.
 
 ### A failed lookup from white balance gives D50
 
 Every `DT_ILLUMINANT_FROM_WB` lookup goes through `_illuminant_xy_from_wb_or_D50()`
-(`channelmixerrgb.c`). `commit_params()`, `process()`, `process_cl()`, and the GUI call it. If
+(`channelmixerrgb.c`). The commit, plan and GUI use this helper. If
 the lookup fails, the helper returns D50. D50 is the pipe's own illuminant, so chromatic
 adaptation then leaves the image unchanged.
 

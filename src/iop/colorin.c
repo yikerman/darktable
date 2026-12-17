@@ -25,7 +25,6 @@
 #include "common/hdr-transfer.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/image_cache.h"
-#include "common/opencl.h"
 #include "common/utility.h"
 #include "control/control.h"
 #include "develop/develop.h"
@@ -50,6 +49,8 @@
 
 #include "develop/imageop_math.h"
 #include "develop/imageop_gui.h"
+#include "develop/tiling.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <assert.h>
@@ -65,8 +66,6 @@
 #define DT_IOP_COLOR_ICC_LEN 512
 
 #define LUT_SAMPLES 0x10000
-// grid of the LittleCMS transform baked for the GPU, see _bake_clut()
-#define CLUT_LEVEL 65
 
 DT_MODULE_INTROSPECTION(8, dt_iop_colorin_params_t)
 
@@ -101,31 +100,20 @@ typedef struct dt_iop_colorin_gui_data_t
   int n_image_profiles;
 } dt_iop_colorin_gui_data_t;
 
-typedef struct dt_iop_colorin_global_data_t
-{
-  int kernel_colorin_unbound;
-  int kernel_colorin_clipping;
-  int kernel_colorin_rgb;
-  int kernel_colorin_clut;
-} dt_iop_colorin_global_data_t;
-
 typedef struct dt_iop_colorin_data_t
 {
   gboolean clear_input;
   gboolean output_rgb;
   const dt_iop_order_iccprofile_info_t *work_profile;
-  dt_colormatrix_t rgb_matrix;
-  dt_colormatrix_t rgb_lmatrix;
+  dt_colormatrix_t matrix, from_gamut;
+  dt_aligned_pixel_t correction;
+  gboolean correct_wb;
   cmsHPROFILE input;
   cmsHPROFILE nrgb;
   cmsHTRANSFORM *xform_cam_out;
   cmsHTRANSFORM *xform_cam_nrgb;
   cmsHTRANSFORM *xform_nrgb_out;
-  float *clut; // xform_cam_out baked into a CLUT_LEVEL^3 LUT for the GPU, built on first use
   float lut[3][LUT_SAMPLES];
-  dt_colormatrix_t cmatrix;
-  dt_colormatrix_t nmatrix;
-  dt_colormatrix_t lmatrix;
   float unbounded_coeffs[3][3]; // approximation for extrapolation of shaper curves
   gboolean blue_mapping;
   gboolean nonlinearlut;
@@ -195,13 +183,12 @@ dt_iop_colorspace_type_t output_colorspace(dt_iop_module_t *self,
   return (!d || d->output_rgb) ? IOP_CS_RGB : IOP_CS_LAB;
 }
 
-static gboolean _wb_correction(const dt_dev_pixelpipe_iop_t *piece, dt_aligned_pixel_t coeffs)
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
-  const dt_iop_colorin_data_t *const d = piece->data;
+  dt_iop_colorin_data_t *const d = piece->data;
   const dt_dev_wb_t *const wb = &piece->pipe->wb;
-  const gboolean apply = d->type != DT_COLORSPACE_LAB && dt_dev_wb_late_correction(wb, &piece->dsc_in);
-  dt_dev_wb_get_rgb_correction(wb, apply, coeffs);
-  return apply;
+  d->correct_wb = d->type != DT_COLORSPACE_LAB && dt_dev_wb_late_correction(wb, input);
+  dt_dev_wb_get_rgb_correction(wb, d->correct_wb, d->correction);
 }
 
 void output_format(dt_iop_module_t *self,
@@ -210,15 +197,15 @@ void output_format(dt_iop_module_t *self,
                    dt_iop_buffer_dsc_t *dsc)
 {
   default_output_format(self, pipe, piece, dsc);
-  dt_aligned_pixel_t coeffs;
-  if(!_wb_correction(piece, coeffs)) return;
+  const dt_iop_colorin_data_t *const d = piece->data;
+  if(!d->correct_wb) return;
+  const float *const coeffs = d->correction;
 
   for_four_channels(k)
   {
     dsc->temperature.coeffs[k] = pipe->wb.D65coeffs[k];
     dsc->processed_maximum[k] *= coeffs[k];
   }
-  const dt_iop_colorin_data_t *const d = piece->data;
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "coeff correction",
     pipe, self, DT_DEVICE_NONE, NULL, NULL, "`%s' %.3f(*%.3f) %.3f(*%.3f) %.3f(*%.3f)",
     dt_colorspaces_get_name(d->type, NULL),
@@ -702,28 +689,6 @@ int legacy_params(dt_iop_module_t *self,
 #undef DT_IOP_COLOR_ICC_LEN_V5
 }
 
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 2; // basic.cl, from programs.conf
-  dt_iop_colorin_global_data_t *gd = malloc(sizeof(dt_iop_colorin_global_data_t));
-  self->data = gd;
-  gd->kernel_colorin_unbound = dt_opencl_create_kernel(program, "colorin_unbound");
-  gd->kernel_colorin_clipping = dt_opencl_create_kernel(program, "colorin_clipping");
-  gd->kernel_colorin_rgb = dt_opencl_create_kernel(program, "colorin_rgb");
-  gd->kernel_colorin_clut = dt_opencl_create_kernel(program, "colorin_clut");
-}
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  dt_iop_colorin_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_colorin_unbound);
-  dt_opencl_free_kernel(gd->kernel_colorin_clipping);
-  dt_opencl_free_kernel(gd->kernel_colorin_rgb);
-  dt_opencl_free_kernel(gd->kernel_colorin_clut);
-  free(self->data);
-  self->data = NULL;
-}
-
 static void _profile_changed(GtkWidget *widget, dt_iop_module_t *self)
 {
   DT_GUARD_GUI_UPDATE();
@@ -825,256 +790,6 @@ static void _workicc_changed(GtkWidget *widget, dt_iop_module_t *self)
   }
 }
 
-static float lerp_lut(const float *const lut, const float v)
-{
-  // TODO: check if optimization is worthwhile!
-  const float ft = CLAMPS(v * (LUT_SAMPLES - 1), 0, LUT_SAMPLES - 1);
-  const int t = ft < LUT_SAMPLES - 2 ? ft : LUT_SAMPLES - 2;
-  const float f = ft - t;
-  const float l1 = lut[t];
-  const float l2 = lut[t + 1];
-  return mixf(l1, l2, f);
-}
-
-// call only if sure that v<1.0
-//TODO: dedup this and colorout.c
-static inline float _lerp_lut(const float *const lut, const float v)
-{
-  const float z = MAX(v,0.0f);  // clip away negatives
-  const float ft = z * (LUT_SAMPLES - 1);
-  // because v<1.0, ft must be less than (LUT_SAMPLES-1), so truncating
-  // will set t <= (LUT_SAMPLES-2) and thus we don't need to clamp it
-  // to avoid an array overrun
-  const int t = (int)ft;
-  const float f = ft - t;
-  const float l1 = lut[t];
-  const float l2 = lut[t + 1];
-  return mixf(l1, l2, f);
-}
-
-static inline void _apply_tone_curves(dt_aligned_pixel_t pixel,
-                                      const dt_iop_colorin_data_t *const d)
-{
-  if(d->hdr_transfer)
-  {
-    dt_hdr_decode(pixel, d->hdr_transfer);
-  }
-  else
-  {
-    // assures unbounded color management without extrapolation.  Should not be called
-    // for linear profiles, as there is no need to apply a tone curve to them.
-    for(int c = 0; c < 3; c++)
-      if(d->lut[c][0] >= 0.0f)
-      {
-        if(__builtin_expect(pixel[c] < 1.0f, 1))
-          pixel[c] = _lerp_lut(d->lut[c], pixel[c]);
-        else
-          pixel[c] = dt_iop_eval_exp(d->unbounded_coeffs[c], pixel[c]);
-      }
-  }
-}
-
-#ifdef HAVE_OPENCL
-// sample xform on a CLUT_LEVEL^3 grid over RGB input values 0..1, the first
-// channel varying fastest as in the lut3d module. The grid is linear: the
-// LittleCMS transforms that get here (LUT input profiles) take scene-linear
-// camera values and clip them to 0..1 themselves.
-static float *_bake_clut(cmsHTRANSFORM xform)
-{
-  const size_t level = CLUT_LEVEL;
-  const size_t nodes = level * level * level;
-  float *const rgb = dt_alloc_align_float(4 * nodes);
-  float *const out = dt_alloc_align_float(4 * nodes);
-  float *const clut = dt_alloc_align_float(3 * nodes);
-  if(!rgb || !out || !clut)
-  {
-    dt_free_align(rgb);
-    dt_free_align(out);
-    dt_free_align(clut);
-    return NULL;
-  }
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < nodes; k++)
-  {
-    rgb[4 * k + 0] = (float)(k % level) / (float)(level - 1);
-    rgb[4 * k + 1] = (float)((k / level) % level) / (float)(level - 1);
-    rgb[4 * k + 2] = (float)(k / (level * level)) / (float)(level - 1);
-    rgb[4 * k + 3] = 0.0f;
-  }
-
-  const size_t chunksize = dt_cacheline_chunks(nodes, dt_get_num_threads());
-  DT_OMP_FOR()
-  for(size_t chunkstart = 0; chunkstart < nodes; chunkstart += chunksize)
-    cmsDoTransform(xform, rgb + 4 * chunkstart, out + 4 * chunkstart,
-                   MIN(chunkstart + chunksize, nodes) - chunkstart);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < nodes; k++)
-    for(int c = 0; c < 3; c++) clut[3 * k + c] = out[4 * k + c];
-
-  dt_free_align(rgb);
-  dt_free_align(out);
-  return clut;
-}
-
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_colorin_data_t *d = piece->data;
-  const dt_iop_colorin_global_data_t *gd = self->global_data;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-
-  const int devid = pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  if(d->type == DT_COLORSPACE_LAB && !d->output_rgb)
-  {
-    const size_t region[2] = { width, height };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, CLIMG_ORIGIN, CLIMG_ORIGIN, region);
-  }
-
-  dt_aligned_pixel_t coeffs;
-  _wb_correction(piece, coeffs);
-
-  // the LittleCMS path as a 3D LUT, as commit_params() allowed it
-  // Lab input has no matrix either, but no transform: colorin_rgb handles it
-  if(!dt_is_valid_colormatrix(d->cmatrix[0][0]) && d->type != DT_COLORSPACE_LAB)
-  {
-    if(!d->clut) d->clut = _bake_clut(d->xform_cam_out);
-    if(!d->clut) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-    const int level = CLUT_LEVEL;
-    cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    cl_mem dev_clut = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3 * level * level * level,
-                                                             d->clut);
-    cl_mem dev_corr = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, coeffs);
-    if(dev_clut && dev_corr)
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorin_clut, width, height,
-                                             CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height),
-                                             CLARG(dev_clut), CLARG(level), CLARG(dev_corr));
-    dt_opencl_release_mem_object(dev_clut);
-    dt_opencl_release_mem_object(dev_corr);
-    return err;
-  }
-
-  cl_mem dev_m = NULL, dev_l = NULL, dev_r = NULL;
-  cl_mem dev_g = NULL, dev_b = NULL, dev_coeffs = NULL;
-  cl_mem dev_corr = NULL;
-  cl_mem dev_hsm = NULL, dev_work = NULL, dev_work_lut = NULL;
-  dt_colorspaces_iccprofile_info_cl_t *work_cl = NULL;
-  cl_float *work_lut = NULL;
-
-  int kernel;
-  float cmat[9], lmat[9];
-
-  if(d->output_rgb)
-  {
-    kernel = gd->kernel_colorin_rgb;
-    if(d->type == DT_COLORSPACE_LAB)
-    {
-      memset(cmat, 0, sizeof(cmat));
-      memset(lmat, 0, sizeof(lmat));
-    }
-    else
-    {
-      pack_3xSSE_to_3x3(d->nrgb ? d->nmatrix : d->rgb_matrix, cmat);
-      pack_3xSSE_to_3x3(d->rgb_lmatrix, lmat);
-    }
-  }
-  else if(d->nrgb)
-  {
-    kernel = gd->kernel_colorin_clipping;
-    pack_3xSSE_to_3x3(d->nmatrix, cmat);
-    pack_3xSSE_to_3x3(d->lmatrix, lmat);
-  }
-  else
-  {
-    kernel = gd->kernel_colorin_unbound;
-    pack_3xSSE_to_3x3(d->cmatrix, cmat);
-    pack_3xSSE_to_3x3(d->lmatrix, lmat);
-  }
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  if(d->output_rgb)
-  {
-    err = dt_ioppr_build_iccprofile_params_cl(d->work_profile, devid, &work_cl, &work_lut,
-                                              &dev_work, &dev_work_lut);
-    if(err != CL_SUCCESS) goto error;
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  }
-  const gboolean blue_mapping = d->blue_mapping
-                           && dt_image_is_matrix_correction_supported(&pipe->image);
-
-  dev_corr = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 4, coeffs);
-  if(dev_corr == NULL) goto error;
-  dev_m = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, cmat);
-  if(dev_m == NULL) goto error;
-  dev_l = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 9, lmat);
-  if(dev_l == NULL) goto error;
-  dev_r = dt_opencl_copy_host_to_image(devid, d->lut[0], 256, 256, sizeof(float));
-  if(dev_r == NULL) goto error;
-  dev_g = dt_opencl_copy_host_to_image(devid, d->lut[1], 256, 256, sizeof(float));
-  if(dev_g == NULL) goto error;
-  dev_b = dt_opencl_copy_host_to_image(devid, d->lut[2], 256, 256, sizeof(float));
-  if(dev_b == NULL) goto error;
-  dev_coeffs =
-    dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * 3 * 3,
-                                           (float *)d->unbounded_coeffs);
-  if(dev_coeffs == NULL) goto error;
-
-  const float scale = dt_iop_get_processed_maximum(piece);
-  const int use_hsm = d->hsm != NULL;
-  float dummy_hsm = 0.0f;
-  const size_t len = use_hsm ? (size_t)d->hue_div * d->sat_div * d->val_div * 3 : 1;
-  dev_hsm = dt_opencl_copy_host_to_device_constant(devid, sizeof(float) * len,
-                                                  use_hsm ? d->hsm : &dummy_hsm);
-  if(dev_hsm == NULL) goto error;
-
-  if(d->output_rgb)
-  {
-    const int clipping = d->nrgb != NULL;
-    const int lab_input = d->type == DT_COLORSPACE_LAB;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(dev_m), CLARG(dev_l), CLARG(dev_r),
-                                         CLARG(dev_g), CLARG(dev_b),
-                                         CLARG(blue_mapping), CLARG(dev_coeffs), CLARG(dev_corr),
-                                         CLARG(scale), CLARG(d->hue_div), CLARG(d->sat_div), CLARG(d->val_div),
-                                         CLARG(dev_hsm), CLARG(d->hsm_encode), CLARG(use_hsm), CLARG(d->hdr_transfer),
-                                         CLARG(clipping), CLARG(dev_work), CLARG(dev_work_lut), CLARG(lab_input));
-  }
-  else
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-                                         CLARG(dev_in), CLARG(dev_out),
-                                         CLARG(width), CLARG(height),
-                                         CLARG(dev_m), CLARG(dev_l), CLARG(dev_r),
-                                         CLARG(dev_g), CLARG(dev_b),
-                                         CLARG(blue_mapping), CLARG(dev_coeffs), CLARG(dev_corr),
-                                         CLARG(scale), CLARG(d->hue_div), CLARG(d->sat_div), CLARG(d->val_div),
-                                         CLARG(dev_hsm), CLARG(d->hsm_encode), CLARG(use_hsm), CLARG(d->hdr_transfer));
-  }
-error:
-  dt_ioppr_free_iccprofile_params_cl(&work_cl, &work_lut, &dev_work, &dev_work_lut);
-  dt_opencl_release_mem_object(dev_m);
-  dt_opencl_release_mem_object(dev_l);
-  dt_opencl_release_mem_object(dev_r);
-  dt_opencl_release_mem_object(dev_g);
-  dt_opencl_release_mem_object(dev_b);
-  dt_opencl_release_mem_object(dev_coeffs);
-  dt_opencl_release_mem_object(dev_corr);
-  dt_opencl_release_mem_object(dev_hsm);
-  return err;
-}
-#endif
-
 static inline void _apply_blue_mapping(const float *const in, float *const out)
 {
   out[0] = in[0];
@@ -1093,341 +808,6 @@ static inline void _apply_blue_mapping(const float *const in, float *const out)
       out[1] += t * amount;
       out[2] -= t * amount;
     }
-  }
-}
-
-// legacy processing (IOP versions 1 and 2, 2014 and earlier)
-static void _process_cmatrix_bm(dt_iop_module_t *self,
-                               dt_dev_pixelpipe_iop_t *piece,
-                               const void *const ivoid,
-                               void *const ovoid,
-                               const dt_iop_roi_t *const roi_in,
-                               const dt_iop_roi_t *const roi_out,
-                               const dt_aligned_pixel_t corr)
-{
-  const dt_iop_colorin_data_t *const d = piece->data;
-  const int clipping = (d->nrgb != NULL);
-
-  dt_colormatrix_t cmatrix;
-  transpose_3xSSE(d->cmatrix, cmatrix);
-  dt_colormatrix_t nmatrix;
-  transpose_3xSSE(d->nmatrix, nmatrix);
-  dt_colormatrix_t lmatrix;
-  transpose_3xSSE(d->lmatrix, lmatrix);
-
-  const size_t npixels = (size_t)roi_out->height * roi_out->width;
-  // dt_print(DT_DEBUG_ALWAYS, "Using cmatrix codepath");
-  // only color matrix. use our optimized fast path!
-  DT_OMP_FOR(shared(cmatrix, nmatrix, lmatrix))
-  for(size_t j = 0; j < npixels; j++)
-  {
-    const float *const restrict in = (const float *)ivoid + 4*j;
-    float *const restrict out = (float *)ovoid + 4*j;
-    dt_aligned_pixel_t cam;
-
-    copy_pixel(cam, in);
-    _apply_tone_curves(cam, d);
-    cam[3] = 0.0f;
-
-    _apply_blue_mapping(cam, cam);
-
-    if(!clipping)
-    {
-      dt_aligned_pixel_t _xyz;
-      dt_apply_transposed_color_matrix(cam, cmatrix, _xyz);
-      dt_aligned_pixel_t res;
-      dt_XYZ_to_Lab(_xyz, res);
-      copy_pixel_nontemporal(out, res);
-    }
-    else
-    {
-      dt_aligned_pixel_t nRGB;
-      dt_apply_transposed_color_matrix(cam, nmatrix, nRGB);
-
-      dt_aligned_pixel_t cRGB;
-      for_each_channel(c)
-      {
-        cRGB[c] = CLAMP(nRGB[c], 0.0f, 1.0f);
-      }
-
-      dt_aligned_pixel_t XYZ;
-      dt_apply_transposed_color_matrix(cRGB, lmatrix, XYZ);
-      dt_aligned_pixel_t res;
-      dt_XYZ_to_Lab(XYZ, res);
-      copy_pixel_nontemporal(out, res);
-    }
-  }
-  dt_omploop_sfence();
-}
-
-static void _cmatrix_fastpath_simple(float *const restrict out,
-                                     const float *const restrict in,
-                                     size_t npixels,
-                                     const dt_colormatrix_t cmatrix,
-                                     const dt_aligned_pixel_t corr)
-{
-  const dt_aligned_pixel_t cmatrix_row0 = { cmatrix[0][0],
-                                            cmatrix[1][0],
-                                            cmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t cmatrix_row1 = { cmatrix[0][1],
-                                            cmatrix[1][1],
-                                            cmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t cmatrix_row2 = { cmatrix[0][2],
-                                            cmatrix[1][2],
-                                            cmatrix[2][2],
-                                            0.0f };
-
-  // this function is called from inside a parallel for loop, so no
-  // need for further parallelization
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t cam = {in[4*k] * corr[0], in[4*k+1] * corr[1], in[4*k+2] * corr[2],  1.0f};
-    dt_aligned_pixel_t res;
-    dt_RGB_to_Lab(cam, cmatrix_row0, cmatrix_row1, cmatrix_row2, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static inline void _cmatrix_fastpath_clipping(float *const restrict out,
-                                              const float *const restrict in,
-                                              size_t npixels,
-                                              const dt_colormatrix_t nmatrix,
-                                              const dt_colormatrix_t lmatrix,
-                                              const dt_aligned_pixel_t corr)
-{
-  const dt_aligned_pixel_t nmatrix_row0 = { nmatrix[0][0],
-                                            nmatrix[1][0],
-                                            nmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t nmatrix_row1 = { nmatrix[0][1],
-                                            nmatrix[1][1],
-                                            nmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t nmatrix_row2 = { nmatrix[0][2],
-                                            nmatrix[1][2],
-                                            nmatrix[2][2],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row0 = { lmatrix[0][0],
-                                            lmatrix[1][0],
-                                            lmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row1 = { lmatrix[0][1],
-                                            lmatrix[1][1],
-                                            lmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row2 = { lmatrix[0][2],
-                                            lmatrix[1][2],
-                                            lmatrix[2][2],
-                                            0.0f };
-
-  // this function is called from inside a parallel for loop, so no
-  // need for further parallelization
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t cam = {in[4*k] * corr[0], in[4*k+1] * corr[1], in[4*k+2] * corr[2],  1.0f};
-    dt_aligned_pixel_t nRGB;
-    dt_apply_color_matrix_by_row(cam, nmatrix_row0, nmatrix_row1, nmatrix_row2, nRGB);
-    dt_vector_clip(nRGB);
-    dt_aligned_pixel_t res;
-    dt_RGB_to_Lab(nRGB, lmatrix_row0, lmatrix_row1, lmatrix_row2, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static void process_cmatrix_fastpath(dt_iop_module_t *self,
-                                     dt_dev_pixelpipe_iop_t *piece,
-                                     const void *const ivoid,
-                                     void *const ovoid,
-                                     const dt_iop_roi_t *const roi_in,
-                                     const dt_iop_roi_t *const roi_out,
-                                     const dt_aligned_pixel_t corr)
-{
-  const dt_iop_colorin_data_t *const d = piece->data;
-  assert(piece->colors == 4);
-  const gboolean clipping = (d->nrgb != NULL);
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict  out = (float*)ovoid;
-
-  // figure out the number of pixels each thread needs to process,
-  // rounded up to a multiple of the CPU's cache line size
-#ifdef _OPENMP
-  const size_t nthreads = dt_get_num_threads();
-  const size_t chunksize = dt_cacheline_chunks(npixels, nthreads);
-  DT_OMP_FOR()
-  for(size_t chunk = 0; chunk < nthreads; chunk++)
-  {
-    size_t start = chunksize * chunk;
-    if(start >= npixels) continue;  // handle case when chunksize is < 4*nthreads and last thread has no work
-    size_t end = MIN(start + chunksize, npixels);
-    if(clipping)
-      _cmatrix_fastpath_clipping(out + 4*start, in + 4*start,
-                                 end-start, d->nmatrix, d->lmatrix, corr);
-    else
-      _cmatrix_fastpath_simple(out + 4*start, in + 4*start, end-start, d->cmatrix, corr);
-  }
-#else // no OpenMP
-  if(clipping)
-    _cmatrix_fastpath_clipping(out, in, npixels, d->nmatrix, d->lmatrix, corr);
-  else
-    _cmatrix_fastpath_simple(out, in, npixels, d->cmatrix, corr);
-#endif
-  // ensure that all nontemporal writes have been flushed to RAM before we return
-  dt_omploop_sfence();
-}
-
-static void _cmatrix_proper_simple(float *const restrict out,
-                                   const float *const restrict in,
-                                   size_t npixels,
-                                   const dt_iop_colorin_data_t *const d,
-                                   const dt_colormatrix_t cmatrix,
-                                   const dt_aligned_pixel_t corr)
-{
-  const dt_aligned_pixel_t cmatrix_row0 = { cmatrix[0][0],
-                                            cmatrix[1][0],
-                                            cmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t cmatrix_row1 = { cmatrix[0][1],
-                                            cmatrix[1][1],
-                                            cmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t cmatrix_row2 = { cmatrix[0][2],
-                                            cmatrix[1][2],
-                                            cmatrix[2][2],
-                                            0.0f };
-
-  // this function is called from inside a parallel for loop, so no
-  // need for further parallelization
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t cam = {in[4*k] * corr[0], in[4*k+1] * corr[1], in[4*k+2] * corr[2],  1.0f};
-    _apply_tone_curves(cam, d);
-    dt_aligned_pixel_t res;
-    dt_RGB_to_Lab(cam, cmatrix_row0, cmatrix_row1, cmatrix_row2, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static inline void _cmatrix_proper_clipping(float *const restrict out,
-                                            const float *const restrict in,
-                                            size_t npixels,
-                                            const dt_iop_colorin_data_t *const d,
-                                            const dt_colormatrix_t nmatrix,
-                                            const dt_colormatrix_t lmatrix,
-                                            const dt_aligned_pixel_t corr)
-{
-  const dt_aligned_pixel_t nmatrix_row0 = { nmatrix[0][0],
-                                            nmatrix[1][0],
-                                            nmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t nmatrix_row1 = { nmatrix[0][1],
-                                            nmatrix[1][1],
-                                            nmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t nmatrix_row2 = { nmatrix[0][2],
-                                            nmatrix[1][2],
-                                            nmatrix[2][2],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row0 = { lmatrix[0][0],
-                                            lmatrix[1][0],
-                                            lmatrix[2][0],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row1 = { lmatrix[0][1],
-                                            lmatrix[1][1],
-                                            lmatrix[2][1],
-                                            0.0f };
-  const dt_aligned_pixel_t lmatrix_row2 = { lmatrix[0][2],
-                                            lmatrix[1][2],
-                                            lmatrix[2][2],
-                                            0.0f };
-
-  // this function is called from inside a parallel for loop, so no need for further parallelization
-  for(size_t k = 0; k < npixels; k++)
-  {
-    dt_aligned_pixel_t cam = {in[4*k] * corr[0], in[4*k+1] * corr[1], in[4*k+2] * corr[2],  1.0f};
-    _apply_tone_curves(cam, d);
-
-    // convert to the gamut-clipping colorspace
-    dt_aligned_pixel_t nRGB;
-    dt_apply_color_matrix_by_row(cam, nmatrix_row0, nmatrix_row1, nmatrix_row2, nRGB);
-    // clip to the gamut colorspace
-    dt_vector_clip(nRGB);
-    // convert from gamut colorspace to destination colorspace
-    dt_aligned_pixel_t res;
-    dt_RGB_to_Lab(nRGB, lmatrix_row0, lmatrix_row1, lmatrix_row2, res);
-    copy_pixel_nontemporal(out + 4*k, res);
-  }
-}
-
-static void process_cmatrix_proper(dt_iop_module_t *self,
-                                   dt_dev_pixelpipe_iop_t *piece,
-                                   const void *const ivoid,
-                                   void *const ovoid,
-                                   const dt_iop_roi_t *const roi_in,
-                                   const dt_iop_roi_t *const roi_out,
-                                   const dt_aligned_pixel_t corr)
-{
-  const dt_iop_colorin_data_t *const d = piece->data;
-  assert(piece->colors == 4);
-  const gboolean clipping = (d->nrgb != NULL);
-
-  const size_t npixels = (size_t)roi_out->width * roi_out->height;
-  const float *const restrict in = (float*)ivoid;
-  float *const restrict  out = (float*)ovoid;
-
-  // figure out the number of pixels each thread needs to process,
-  // rounded up to a multiple of the CPU's cache line size
-#ifdef _OPENMP
-  const size_t nthreads = dt_get_num_threads();
-  const size_t chunksize = dt_cacheline_chunks(npixels, nthreads);
-  DT_OMP_FOR()
-  for(size_t chunk = 0; chunk < nthreads; chunk++)
-  {
-    size_t start = chunksize * chunk;
-    if(start >= npixels) continue;  // handle case when chunksize is < 4*nthreads and last thread has no work
-    size_t end = MIN(start + chunksize, npixels);
-    if(clipping)
-      _cmatrix_proper_clipping(out + 4*start, in + 4*start,
-                               end-start, d, d->nmatrix, d->lmatrix, corr);
-    else
-      _cmatrix_proper_simple(out + 4*start, in + 4*start, end-start, d, d->cmatrix, corr);
-  }
-#else
-  if(clipping)
-    _cmatrix_proper_clipping(out, in, npixels, d,d->nmatrix, d->lmatrix, corr);
-  else
-    _cmatrix_proper_simple(out, in, npixels, d, d->cmatrix, corr);
-#endif
-  // ensure that all nontemporal writes have been flushed to RAM before we return
-  dt_omploop_sfence();
-}
-
-static void process_cmatrix(dt_iop_module_t *self,
-                            dt_dev_pixelpipe_iop_t *piece,
-                            const void *const ivoid,
-                            void *const ovoid,
-                            const dt_iop_roi_t *const roi_in,
-                            const dt_iop_roi_t *const roi_out,
-                            const dt_aligned_pixel_t corr)
-{
-  const dt_iop_colorin_data_t *const d = piece->data;
-  const gboolean blue_mapping =
-    d->blue_mapping && dt_image_is_matrix_correction_supported(&piece->pipe->image);
-
-  if(!blue_mapping && !d->nonlinearlut)
-  {
-    process_cmatrix_fastpath(self, piece, ivoid, ovoid, roi_in, roi_out, corr);
-  }
-  else if(blue_mapping)
-  {
-    _process_cmatrix_bm(self, piece, ivoid, ovoid, roi_in, roi_out, corr);
-  }
-  else
-  {
-    process_cmatrix_proper(self, piece, ivoid, ovoid, roi_in, roi_out, corr);
   }
 }
 
@@ -1501,7 +881,7 @@ static void process_lcms2_proper(dt_iop_module_t *self,
         if(d->output_rgb)
         {
           if(d->hdr_transfer) dt_hdr_decode(&scratch[x], d->hdr_transfer);
-          if(d->blue_mapping && dt_image_is_matrix_correction_supported(&piece->pipe->image))
+          if(d->blue_mapping)
             _apply_blue_mapping(&scratch[x], &scratch[x]);
         }
       }
@@ -1528,37 +908,81 @@ static void process_lcms2_proper(dt_iop_module_t *self,
   dt_free_align(scratchlines);
 }
 
-static void _process_rgb_matrix(const dt_iop_colorin_data_t *const d,
-                                const float *const in,
-                                float *const out,
-                                const size_t npixels,
-                                const dt_aligned_pixel_t corr,
-                                const gboolean blue_mapping)
+static gboolean _encode_work_rgb(const dt_iop_colorin_data_t *d)
 {
-  dt_colormatrix_t matrix, clipping_matrix;
-  transpose_3xSSE(d->nrgb ? d->nmatrix : d->rgb_matrix, matrix);
-  transpose_3xSSE(d->rgb_lmatrix, clipping_matrix);
-  DT_OMP_FOR(shared(matrix, clipping_matrix))
-  for(size_t k = 0; k < npixels; k++)
+  return d->output_rgb && !d->hsm
+    && (d->work_profile->nonlinearlut || dt_colorspaces_hdr_transfer(d->work_profile->type));
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_colorin_data_t *const d = piece->data;
+  if(d->type == DT_COLORSPACE_LAB)
+    return call->backend->lab_to_rgb(call->input, DT_HALIDE_MATRIX(d->work_profile->matrix_out_transposed),
+                                      call->output);
+
+  // nonlinear input was corrected before decoding. Legacy Lab blue mapping skips correction
+  const dt_aligned_pixel_t unity = { 1.f, 1.f, 1.f, 1.f };
+  const float *const coeffs = d->nonlinearlut || (d->blue_mapping && !d->output_rgb)
+    ? unity : d->correction;
+  return call->backend->colorin(call->input, coeffs[0], coeffs[1], coeffs[2],
+                                DT_HALIDE_MATRIX(d->matrix), DT_HALIDE_MATRIX(d->from_gamut),
+                                d->blue_mapping, d->nrgb != NULL, d->output_rgb, call->output);
+}
+
+void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
+                     const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out,
+                     dt_develop_tiling_t *tiling)
+{
+  const dt_iop_colorin_data_t *const d = piece->data;
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
+  if(d->nonlinearlut && !d->xform_cam_out) tiling->factor += 1.f;
+}
+
+// profile curves and DNG looks surround the same linear matrix operation
+static void _matrix_host(dt_dev_pixelpipe_iop_t *piece, const float *in, float *out,
+                         const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+{
+  dt_iop_colorin_data_t *const d = piece->data;
+  const size_t npixels = (size_t)roi_in->width * roi_in->height;
+
+  float *decoded = NULL;
+  if(d->nonlinearlut)
   {
-    dt_aligned_pixel_t cam, linear;
-    for_each_channel(c)
-      cam[c] = in[4*k+c] * corr[c];
-    cam[3] = in[4*k+3];
-    _apply_tone_curves(cam, d);
-    if(blue_mapping) _apply_blue_mapping(cam, cam);
-    dt_apply_transposed_color_matrix(cam, matrix, linear);
-    if(d->nrgb)
+    decoded = dt_iop_image_alloc(roi_in->width, roi_in->height, 4);
+    if(!decoded)
     {
-      dt_vector_clip(linear);
-      dt_apply_transposed_color_matrix(linear, clipping_matrix, cam);
-      copy_pixel(linear, cam);
+      piece->process_failed = TRUE;
+      return;
     }
-    linear[3] = in[4*k+3];
-    if(d->hsm)
-      copy_pixel(out + 4*k, linear);
-    else
-      dt_ioppr_encode_rgb(linear, out + 4*k, d->work_profile);
+    const dt_aligned_pixel_t unity = { 1.f, 1.f, 1.f, 1.f };
+    const float *const coeffs = d->blue_mapping && !d->output_rgb ? unity : d->correction;
+    float *const lut[3] DT_ALIGNED_ARRAY = { d->lut[0], d->lut[1], d->lut[2] };
+    DT_OMP_FOR()
+    for(size_t k = 0; k < npixels; k++)
+    {
+      float *const pixel = decoded + 4*k;
+      dt_vector_mul(pixel, in + 4*k, coeffs);
+      if(d->hdr_transfer)
+        dt_hdr_decode(pixel, d->hdr_transfer);
+      else
+        dt_ioppr_apply_trc(pixel, pixel, lut, d->unbounded_coeffs, LUT_SAMPLES);
+    }
+    in = decoded;
+  }
+
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, roi_in, (void *)in);
+  dt_halide_bind(&dst, roi_out, out);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = process_halide(piece, &call) != 0;
+  dt_free_align(decoded);
+
+  if(!piece->process_failed && _encode_work_rgb(d))
+  {
+    DT_OMP_FOR()
+    for(size_t k = 0; k < npixels; k++)
+      dt_ioppr_encode_rgb(out + 4*k, out + 4*k, d->work_profile);
   }
 }
 
@@ -1574,54 +998,26 @@ void process(dt_iop_module_t *self,
                                         ivoid, ovoid, roi_in, roi_out))
     return;
 
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
   const dt_iop_colorin_data_t *const d = piece->data;
-  dt_aligned_pixel_t coeffs;
-  _wb_correction(piece, coeffs);
-
-  const gboolean blue_mapping =
-    d->blue_mapping && dt_image_is_matrix_correction_supported(&pipe->image);
-
-  if(d->type == DT_COLORSPACE_LAB)
+  if(d->type == DT_COLORSPACE_LAB && !d->output_rgb)
   {
-    if(d->output_rgb)
-    {
-      const float *in = ivoid;
-      float *out = ovoid;
-      DT_OMP_FOR()
-      for(size_t k = 0; k < (size_t)roi_out->width * roi_out->height; k++)
-      {
-        dt_aligned_pixel_t xyz, linear;
-        dt_Lab_to_XYZ(in + 4*k, xyz);
-        dt_apply_transposed_color_matrix(xyz, d->work_profile->matrix_out_transposed, linear);
-        linear[3] = in[4*k+3];
-        dt_ioppr_encode_rgb(linear, out + 4*k, d->work_profile);
-      }
-    }
-    else
-      dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
+    dt_iop_image_copy_by_size(ovoid, ivoid, roi_out->width, roi_out->height, piece->colors);
+    return;
   }
-  else if(dt_is_valid_colormatrix(d->cmatrix[0][0]))
+  if(!d->xform_cam_out)
   {
-    if(d->output_rgb)
-      _process_rgb_matrix(d, ivoid, ovoid, (size_t)roi_out->width * roi_out->height, coeffs, blue_mapping);
+    if(piece->process_halide)
+      dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
     else
-      process_cmatrix(self, piece, ivoid, ovoid, roi_in, roi_out, coeffs);
+      _matrix_host(piece, ivoid, ovoid, roi_in, roi_out);
+    if(piece->process_failed) return;
   }
+  else if(d->blue_mapping && !d->output_rgb)
+    process_lcms2_bm(self, piece, ivoid, ovoid, roi_in, roi_out);
   else
-  {
-    // use general lcms2 fallback
-    if(blue_mapping && !d->output_rgb)
-    {
-      process_lcms2_bm(self, piece, ivoid, ovoid, roi_in, roi_out);
-    }
-    else
-    {
-      process_lcms2_proper(self, piece, ivoid, ovoid, roi_in, roi_out, coeffs);
-    }
-  }
+    process_lcms2_proper(self, piece, ivoid, ovoid, roi_in, roi_out, d->correction);
 
-  if(d->output_rgb && !dt_is_valid_colormatrix(d->cmatrix[0][0]) && d->type != DT_COLORSPACE_LAB)
+  if(d->output_rgb && d->xform_cam_out)
   {
     const float *in = ivoid;
     float *out = ovoid;
@@ -1645,6 +1041,7 @@ void commit_params(dt_iop_module_t *self,
                    dt_dev_pixelpipe_iop_t *piece)
 {
   piece->region = DT_DEV_REGION_POINTWISE;
+  piece->process_halide = NULL;
   const dt_iop_colorin_params_t *p = (dt_iop_colorin_params_t *)p1;
   dt_iop_colorin_data_t *d = piece->data;
 
@@ -1680,7 +1077,7 @@ void commit_params(dt_iop_module_t *self,
   d->hsm = NULL;
   d->hue_div = d->sat_div = d->val_div = d->hsm_encode = 0;
 
-  d->blue_mapping = p->blue_mapping;
+  d->blue_mapping = p->blue_mapping && dt_image_is_matrix_correction_supported(&pipe->image);
 
   switch(p->normalize)
   {
@@ -1720,23 +1117,22 @@ void commit_params(dt_iop_module_t *self,
     cmsDeleteTransform(d->xform_nrgb_out);
     d->xform_nrgb_out = NULL;
   }
-  dt_free_align(d->clut);
-  d->clut = NULL;
 
-  dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
-  dt_mark_colormatrix_invalid(&d->nmatrix[0][0]);
-  dt_mark_colormatrix_invalid(&d->lmatrix[0][0]);
+  dt_colormatrix_t cmatrix, nmatrix, lmatrix;
+  dt_mark_colormatrix_invalid(&cmatrix[0][0]);
+  dt_mark_colormatrix_invalid(&nmatrix[0][0]);
+  dt_mark_colormatrix_invalid(&lmatrix[0][0]);
   d->lut[0][0] = -1.0f;
   d->lut[1][0] = -1.0f;
   d->lut[2][0] = -1.0f;
   d->nonlinearlut = FALSE;
   d->hdr_transfer = DT_HDR_NONE;
-  piece->process_cl_ready = TRUE;
 
   dt_colorspaces_color_profile_type_t type = p->type;
-  if(type == DT_COLORSPACE_LAB) // we keep the runtime in process for safety
+  if(type == DT_COLORSPACE_LAB)
   {
     piece->enabled = d->output_rgb;
+    if(d->output_rgb && !_encode_work_rgb(d)) piece->process_halide = process_halide;
     return;
   }
   if(!dt_pipe_is_image_final(piece->pipe))
@@ -1910,11 +1306,10 @@ void commit_params(dt_iop_module_t *self,
   {
     // user wants us to clip to a given RGB profile
     if(dt_colorspaces_get_matrix_from_input_profile
-       (d->input, d->cmatrix,
+       (d->input, cmatrix,
         d->lut[0], d->lut[1], d->lut[2], LUT_SAMPLES))
     {
-      piece->process_cl_ready = FALSE;
-      dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
+      dt_mark_colormatrix_invalid(&cmatrix[0][0]);
       d->xform_cam_out = cmsCreateTransform(d->input, input_format, output,
                                             output_format, p->intent, 0);
       d->xform_cam_nrgb = cmsCreateTransform(d->input, input_format, d->nrgb,
@@ -1927,28 +1322,27 @@ void commit_params(dt_iop_module_t *self,
       float lutr[1], lutg[1], lutb[1];
       dt_colormatrix_t omat;
       dt_colorspaces_get_matrix_from_output_profile(d->nrgb, omat, lutr, lutg, lutb, 1);
-      dt_colormatrix_mul(d->nmatrix, omat, d->cmatrix);
-      dt_colorspaces_get_matrix_from_input_profile(d->nrgb, d->lmatrix,
+      dt_colormatrix_mul(nmatrix, omat, cmatrix);
+      dt_colorspaces_get_matrix_from_input_profile(d->nrgb, lmatrix,
                                                    lutr, lutg, lutb, 1);
     }
   }
   else
   {
     // default mode: unbound processing
-    if(dt_colorspaces_get_matrix_from_input_profile(d->input, d->cmatrix,
+    if(dt_colorspaces_get_matrix_from_input_profile(d->input, cmatrix,
                                                     d->lut[0], d->lut[1], d->lut[2],
                                                     LUT_SAMPLES))
     {
-      piece->process_cl_ready = FALSE;
-      dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
+      dt_mark_colormatrix_invalid(&cmatrix[0][0]);
       d->xform_cam_out = cmsCreateTransform(d->input, input_format, output,
                                             output_format, p->intent, 0);
     }
   }
 
   // we might have failed generating the clipping transformations, check that:
-  if(d->nrgb && ((!d->xform_cam_nrgb && !dt_is_valid_colormatrix(d->nmatrix[0][0]))
-                 || (!d->xform_nrgb_out && !dt_is_valid_colormatrix(d->lmatrix[0][0]))))
+  if(d->nrgb && ((!d->xform_cam_nrgb && !dt_is_valid_colormatrix(nmatrix[0][0]))
+                 || (!d->xform_nrgb_out && !dt_is_valid_colormatrix(lmatrix[0][0]))))
   {
     if(d->xform_cam_nrgb)
     {
@@ -1964,7 +1358,7 @@ void commit_params(dt_iop_module_t *self,
   }
 
   // user selected a non-supported input profile, check that:
-  if(!d->xform_cam_out && !dt_is_valid_colormatrix(d->cmatrix[0][0]))
+  if(!d->xform_cam_out && !dt_is_valid_colormatrix(cmatrix[0][0]))
   {
     if(p->type == DT_COLORSPACE_FILE)
       dt_print(DT_DEBUG_ALWAYS, "[colorin] unsupported input profile `%s' has"
@@ -1978,12 +1372,11 @@ void commit_params(dt_iop_module_t *self,
     d->input = dt_colorspaces_get_profile(DT_COLORSPACE_LIN_REC709, "",
                                           DT_PROFILE_DIRECTION_IN)->profile;
     d->clear_input = FALSE;
-    if(dt_colorspaces_get_matrix_from_input_profile(d->input, d->cmatrix,
+    if(dt_colorspaces_get_matrix_from_input_profile(d->input, cmatrix,
                                                     d->lut[0], d->lut[1], d->lut[2],
                                                     LUT_SAMPLES))
     {
-      piece->process_cl_ready = FALSE;
-      dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
+      dt_mark_colormatrix_invalid(&cmatrix[0][0]);
       d->xform_cam_out = cmsCreateTransform(d->input, TYPE_RGBA_FLT, output,
                                             output_format, p->intent, 0);
     }
@@ -2003,10 +1396,10 @@ void commit_params(dt_iop_module_t *self,
       d->nonlinearlut = TRUE;
 
       const float x[4] = { 0.7f, 0.8f, 0.9f, 1.0f };
-      const float y[4] = { lerp_lut(d->lut[k], x[0]),
-                           lerp_lut(d->lut[k], x[1]),
-                           lerp_lut(d->lut[k], x[2]),
-                           lerp_lut(d->lut[k], x[3]) };
+      const float y[4] = { extrapolate_lut(d->lut[k], x[0], LUT_SAMPLES),
+                           extrapolate_lut(d->lut[k], x[1], LUT_SAMPLES),
+                           extrapolate_lut(d->lut[k], x[2], LUT_SAMPLES),
+                           extrapolate_lut(d->lut[k], x[3], LUT_SAMPLES) };
       dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs[k]);
     }
     else
@@ -2015,20 +1408,24 @@ void commit_params(dt_iop_module_t *self,
 
   d->nonlinearlut |= d->hdr_transfer != DT_HDR_NONE;
 
-  // the GPU runs xform_cam_out as a 3D LUT over RGB input. It has none of
-  // the gamut clipping, blue mapping or HDR decoding process_lcms2_proper()
-  // and process_lcms2_bm() wrap around the transform, so those stay on the CPU.
-  if(d->xform_cam_out && !d->nrgb && !d->blue_mapping && !d->hdr_transfer && !d->hsm
-     && input_format == TYPE_RGBA_FLT)
-    piece->process_cl_ready = TRUE;
-
-  if(d->output_rgb && dt_is_valid_colormatrix(d->cmatrix[0][0]))
+  if(!d->xform_cam_out)
   {
-    dt_colormatrix_mul(d->rgb_matrix, d->work_profile->matrix_out, d->cmatrix);
+    // clipping separates the two matrices. Without clipping only the composed matrix is needed
+    const dt_colormatrix_t *last = d->nrgb ? &lmatrix : &cmatrix;
+    dt_colormatrix_t rgb;
+    if(d->output_rgb)
+    {
+      dt_colormatrix_mul(rgb, d->work_profile->matrix_out, *last);
+      last = &rgb;
+    }
+    transpose_3xSSE(d->nrgb ? nmatrix : *last, d->matrix);
     if(d->nrgb)
-      dt_colormatrix_mul(d->rgb_lmatrix, d->work_profile->matrix_out, d->lmatrix);
+      transpose_3xSSE(*last, d->from_gamut);
     else
-      memset(d->rgb_lmatrix, 0, sizeof(d->rgb_lmatrix));
+      memset(d->from_gamut, 0, sizeof(d->from_gamut));
+
+    if(!d->nonlinearlut && !d->hsm && !_encode_work_rgb(d))
+      piece->process_halide = process_halide;
   }
 
   // commit color profiles to pipeline
@@ -2036,7 +1433,7 @@ void commit_params(dt_iop_module_t *self,
     dt_ioppr_set_pipe_work_profile_info(self->dev, piece->pipe, d->type_work,
                                       d->filename_work, DT_INTENT_PERCEPTUAL);
   dt_ioppr_set_pipe_input_profile_info(self->dev, piece->pipe, d->type,
-                                       d->filename, p->intent, d->cmatrix);
+                                       d->filename, p->intent, cmatrix);
 }
 
 void init_pipe(dt_iop_module_t *self,
@@ -2045,6 +1442,9 @@ void init_pipe(dt_iop_module_t *self,
 {
   piece->data = dt_alloc1_align_type(dt_iop_colorin_data_t);
   dt_iop_colorin_data_t *d = piece->data;
+  piece->resolve = _resolve;
+  piece->resolved = d->correction;
+  piece->resolved_size = sizeof(d->correction);
   d->output_rgb = FALSE;
   d->work_profile = NULL;
   d->input = NULL;
@@ -2052,7 +1452,6 @@ void init_pipe(dt_iop_module_t *self,
   d->xform_cam_out = NULL;
   d->xform_cam_nrgb = NULL;
   d->xform_nrgb_out = NULL;
-  d->clut = NULL;
   d->hsm = NULL;
 }
 
@@ -2079,7 +1478,6 @@ void cleanup_pipe(dt_iop_module_t *self,
   }
 
   g_free(d->hsm);
-  dt_free_align(d->clut);
   dt_free_align(piece->data);
   piece->data = NULL;
 }

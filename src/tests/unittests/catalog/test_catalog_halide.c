@@ -40,9 +40,7 @@ static dt_dev_pixelpipe_t pipe_data;
 static const dt_halide_backend_t *backend;
 static int calls, device_calls;
 static gboolean fail_device;
-static uint64_t exposure_device;
-static int (*exposure_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
-static int (*tone_kernel)(const dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
+static uint64_t producer_device;
 
 static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
@@ -52,13 +50,19 @@ static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   assert_int_equal(call->input->dim[0].extent, 2);
   assert_int_equal(call->output->dim[0].min, 18);
   assert_int_equal(call->output->dim[0].extent, 1);
-  return exposure_kernel(piece, call);
+  return piece->module->process_halide(piece, call);
 }
 
-static int _trace_exposure(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+static int _trace_producer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const int err = exposure_kernel(piece, call);
-  exposure_device = call->output->device;
+  if(piece->plan.previous && dt_halide_on_device(call->backend))
+  {
+    assert_null(call->input->host);
+    assert_true(call->input->device);
+    assert_true(call->input->flags & halide_buffer_flag_device_dirty);
+  }
+  const int err = piece->module->process_halide(piece, call);
+  producer_device = call->output->device;
   return err;
 }
 
@@ -71,10 +75,10 @@ static int _trace_tone(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
     device_calls++;
     if(blend->mask_mode == DEVELOP_MASK_DISABLED)
     {
-      // no host copy of exposure exists between consecutive GPU kernels
+      // consecutive GPU kernels share the same allocation
       assert_null(call->input->host);
       assert_true(call->input->device);
-      assert_int_equal(call->input->device, exposure_device);
+      assert_int_equal(call->input->device, producer_device);
       assert_true(call->input->flags & halide_buffer_flag_device_dirty);
     }
     else
@@ -85,7 +89,7 @@ static int _trace_tone(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
     }
     if(fail_device) return -1;
   }
-  return tone_kernel(piece, call);
+  return piece->module->process_halide(piece, call);
 }
 
 static dt_iop_module_t *_add(const char *op, const int order)
@@ -229,9 +233,7 @@ static void _chain(void **state)
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const gain = pipe->nodes->data;
   dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
-  exposure_kernel = gain->process_halide;
-  tone_kernel = tone->process_halide;
-  gain->process_halide = _trace_exposure;
+  gain->process_halide = _trace_producer;
   tone->process_halide = _trace_tone;
   *(float *)exposure->get_p(exposure->params, "exposure") = 2.f;
   *(float *)exposure->get_p(exposure->params, "black") = .125f;
@@ -244,7 +246,7 @@ static void _chain(void **state)
   exposure->process(exposure, gain, input, value, &in, &out);
   assert_false(gain->process_failed);
   for_four_channels(c) assert_float_equal(value[c], (input[4+c] - .125f) * 8.f, 0.f);
-  gain->process_halide = _trace_exposure;
+  gain->process_halide = _trace_producer;
 
   *(int *)sigmoid->get_p(sigmoid->params, "base_primaries") = 2; // Display P3
   *(float *)sigmoid->get_p(sigmoid->params, "red_inset") = .12f;
@@ -276,6 +278,36 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _color_path(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  _add("exposure", 100);
+  dt_iop_module_t *const colorin = _add("colorin", 200);
+  _add("channelmixerrgb", 300);
+  _add("sigmoid", 400);
+  *(int *)colorin->get_p(colorin->params, "type") = DT_COLORSPACE_LIN_REC709;
+  *(int *)colorin->get_p(colorin->params, "type_work") = DT_COLORSPACE_LIN_REC2020;
+  *(gboolean *)colorin->get_p(colorin->params, "output_rgb") = FALSE;
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const profile = pipe->nodes->next->data;
+  dt_dev_pixelpipe_iop_t *const calibration = pipe->nodes->next->next->data;
+  dt_dev_pixelpipe_iop_t *const tone = g_list_last(pipe->nodes)->data;
+  calibration->process_halide = _trace_producer;
+  tone->process_halide = _trace_tone;
+
+  const dt_iop_roi_t window = { 5, 3, 33, 17, 1.f };
+  const size_t samples = (size_t)4 * window.width * window.height;
+  pipe->halide = dt_halide_backend(NULL);
+  memcpy(reference, _render(pipe, window), samples * sizeof(float));
+  assert_int_equal(profile->plan.format.cst, IOP_CS_LAB);
+  assert_int_equal(calibration->plan.input_cst, IOP_CS_RGB);
+  pipe->halide = backend;
+  const float *const out = _render(pipe, window);
+  for(size_t k = 0; k < samples; k++)
+    assert_float_equal(out[k], reference[k], 1e-3f);
+}
+
 int main(int argc, char *argv[])
 {
   if(dt_test_catalog_init(FALSE)) return 1;
@@ -291,7 +323,8 @@ int main(int argc, char *argv[])
   }
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_fixed_curve),
-    cmocka_unit_test_setup_teardown(_chain, _setup, _teardown)
+    cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };
   rc = cmocka_run_group_tests(tests, NULL, NULL);
 cleanup:

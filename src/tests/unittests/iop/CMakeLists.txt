@@ -34,13 +34,10 @@ add_cmocka_test(test_output_readouts
                 SOURCES test_output_readouts.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
-if(USE_OPENCL)
-    target_compile_definitions(test_colorin_rgb PRIVATE
-        COLORIN_TEST_DATADIR="${CMAKE_BINARY_DIR}/share/darktable"
-        COLORIN_TEST_MODULEDIR="${CMAKE_BINARY_DIR}/lib/darktable")
-    add_test(NAME test_colorin_rgb_opencl COMMAND test_colorin_rgb --opencl)
-    set_tests_properties(test_colorin_rgb_opencl PROPERTIES SKIP_RETURN_CODE 77)
-endif()
+foreach(backend IN ITEMS opencl cuda vulkan)
+    add_test(NAME test_colorin_rgb_${backend} COMMAND test_colorin_rgb ${backend})
+    set_tests_properties(test_colorin_rgb_${backend} PROPERTIES SKIP_RETURN_CODE 77)
+endforeach()
 
 # Windows: libs have to be copied next to the executable
 if(WIN32)

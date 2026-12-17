@@ -800,6 +800,29 @@ static void _warm_picker(void **state)
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
 }
 
+static void _picker_space(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_develop_blend_params_t blend;
+  dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_LAB);
+  blend.mask_mode = DEVELOP_MASK_ENABLED;
+  dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, pipe->nodes->data);
+  _arm_picker();
+  sample.pick_output = TRUE;
+  _attempt(pipe, .18f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(exposure->picked_color[0], .18f, 1e-5f);
+  assert_float_equal(exposure->picked_output_color[0], .18f, 1e-5f);
+
+  // the same unblended samples expressed in the mask picker's space
+  picker.picker_cst = IOP_CS_LCH;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const float lightness = 116.f * cbrtf(.18f) - 16.f;
+  assert_float_equal(exposure->picked_color[0], lightness, .01f);
+  assert_float_equal(exposure->picked_output_color[0], lightness, .01f);
+}
+
 static void _cached_input(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -897,6 +920,7 @@ int main(int argc, char *argv[])
   const struct CMUnitTest pickers[] = {
     cmocka_unit_test(_denoised_picker),
     cmocka_unit_test(_warm_picker),
+    cmocka_unit_test(_picker_space),
     cmocka_unit_test(_cached_input)
   };
   int rc = gpu ? 0 : cmocka_run_group_tests(tests, _setup, _teardown);

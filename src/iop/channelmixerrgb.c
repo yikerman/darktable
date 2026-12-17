@@ -16,22 +16,6 @@
   along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-/** Note :
- * loop reorganization and vectorization optimization only: the math has to
- * round like the OpenCL kernels, so no fast-math or fp-contract here
- * (see the target options in src/iop/CMakeLists.txt)
- **/
-#if defined(__GNUC__)
-#pragma GCC optimize ("unroll-loops", "tree-loop-if-convert", \
-                      "tree-loop-distribution", "no-strict-aliasing", \
-                      "loop-interchange", "loop-nest-optimize", "tree-loop-im", \
-                      "unswitch-loops", "tree-loop-ivcanon", "ira-loop-pressure", \
-                      "split-ivs-in-unroller", "variable-expansion-in-unroller", \
-                      "split-loops", "ivopts", "predictive-commoning",\
-                      "tree-loop-linear", "loop-block", "loop-strip-mine", \
-                      "tree-vectorize", "no-math-errno")
-#endif
-
 // #define AI_ACTIVATED
 /* AI feature not good enough so disabled for now
    If enabled there must be $DESCRIPTION: entries in illuminants.h for bauhaus
@@ -46,7 +30,6 @@
 #include "common/chromatic_adaptation.h"
 #include "common/colorspaces_inline_conversions.h"
 #include "common/colorchecker.h"
-#include "common/opencl.h"
 #include "common/illuminants.h"
 #include "common/imagebuf.h"
 #include "common/iop_profile.h"
@@ -55,6 +38,7 @@
 #include "develop/openmp_maths.h"
 #include "develop/pixelpipe_hb.h"
 #include "develop/preview_data.h"
+#include "halide/kernels.h"
 #include "gui/accelerators.h"
 #include "gui/color_picker_proxy.h"
 #include "control/control.h"
@@ -191,7 +175,9 @@ typedef struct dt_iop_channelmixer_rgb_gui_data_t
 
 typedef struct dt_iop_channelmixer_rbg_data_t
 {
-  dt_colormatrix_t MIX;
+  dt_colormatrix_t mix, from_rgb, mix_to_xyz;
+  const dt_colormatrix_t *from_xyz, *to_xyz;
+  dt_aligned_pixel_t origin, white;
   float DT_ALIGNED_PIXEL saturation[CHANNEL_SIZE];
   float DT_ALIGNED_PIXEL lightness[CHANNEL_SIZE];
   float DT_ALIGNED_PIXEL grey[CHANNEL_SIZE];
@@ -203,16 +189,6 @@ typedef struct dt_iop_channelmixer_rbg_data_t
   dt_illuminant_t illuminant_type;
   dt_iop_channelmixer_rgb_version_t version;
 } dt_iop_channelmixer_rbg_data_t;
-
-typedef struct dt_iop_channelmixer_rgb_global_data_t
-{
-  int kernel_channelmixer_rgb_xyz;
-  int kernel_channelmixer_rgb_cat16;
-  int kernel_channelmixer_rgb_bradford_full;
-  int kernel_channelmixer_rgb_bradford_linear;
-  int kernel_channelmixer_rgb_rgb;
-} dt_iop_channelmixer_rgb_global_data_t;
-
 
 static void _auto_set_illuminant(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe);
 
@@ -705,357 +681,6 @@ static void _get_corrected_illuminant_xy(const dt_image_t *img,
                    p->illum_led);
 }
 
-
-DT_OMP_DECLARE_SIMD(aligned(input, output:16) uniform(compression, clip))
-static inline void _gamut_mapping(const dt_aligned_pixel_t input,
-                                  const float compression,
-                                  const gboolean clip,
-                                  dt_aligned_pixel_t output)
-{
-  // Get the sum XYZ
-  const float sum = sum3f(input);
-  const float Y = input[1];
-
-  // use chromaticity coordinates of reference white for sum == 0
-  dt_aligned_pixel_t xyY = {  sum > 0.0f ? input[0] / sum : D50xyY.x,
-                              sum > 0.0f ? input[1] / sum : D50xyY.y,
-                              Y,
-                              0.0f };
-
-  // Convert to uvY
-  dt_aligned_pixel_t uvY;
-  dt_xyY_to_uvY(xyY, uvY);
-
-  // Get the chromaticity difference with white point uv
-  const float D50[2] DT_ALIGNED_PIXEL = { 0.20915914598542354f, 0.488075320769787f };
-  const float delta[2] DT_ALIGNED_PIXEL = { D50[0] - uvY[0], D50[1] - uvY[1] };
-  const float Delta = Y * (sqf(delta[0]) + sqf(delta[1]));
-
-  // Compress chromaticity (move toward white point)
-  // compression 1 is the default and must not go through the device's pow()
-  const float correction = (compression == 0.0f) ? 0.f
-                         : (compression == 1.0f) ? Delta
-                         : powf(Delta, compression);
-  for(size_t c = 0; c < 2; c++)
-  {
-    // Ensure the correction does not bring our uyY vector the other side of D50
-    // that would switch to the opposite color, so we clip at D50
-    // correction * delta[c] + uvY[c]
-    const float tmp = fmaf(correction, delta[c], uvY[c]);
-    uvY[c] = (uvY[c] > D50[c])  ? fmaxf(tmp, D50[c])
-                                : fminf(tmp, D50[c]);
-  }
-
-  // Convert back to xyY
-  dt_uvY_to_xyY(uvY, xyY);
-
-  // Clip upon request
-  if(clip) for(size_t c = 0; c < 2; c++) xyY[c] = fmaxf(xyY[c], 0.0f);
-
-  // Check sanity of y
-  // since we later divide by y, it can't be zero
-  xyY[1] = fmaxf(xyY[1], NORM_MIN);
-
-  // Check sanity of x and y :
-  // since Z = Y (1 - x - y) / y, if x + y >= 1, Z will be negative
-  const float scale = xyY[0] + xyY[1];
-  const int sanitize = (scale >= 1.f);
-  for(size_t c = 0; c < 2; c++) xyY[c] = (sanitize) ? xyY[c] / scale : xyY[c];
-
-  // Convert back to XYZ
-  dt_xyY_to_XYZ(xyY, output);
-}
-
-
-DT_OMP_DECLARE_SIMD(aligned(input, output, saturation, lightness:16) uniform(saturation, lightness))
-static inline void _luma_chroma(const dt_aligned_pixel_t input,
-                                const dt_aligned_pixel_t saturation,
-                                const dt_aligned_pixel_t lightness,
-                                dt_aligned_pixel_t output,
-                                const dt_iop_channelmixer_rgb_version_t version)
-{
-  // Compute euclidean norm
-  float norm = euclidean_norm(input);
-  const float avg = fmaxf(mean3f(input), NORM_MIN);
-
-  if(norm > 0.f && avg > 0.f)
-  {
-    // Compute flat lightness adjustment
-    const float mix = scalar_product(input, lightness);
-
-    // Compensate the norm to get color ratios (R, G, B) = (1, 1, 1)
-    // for grey (colorless) pixels.
-    if(version == CHANNELMIXERRGB_V_3) norm *= INVERSE_SQRT_3;
-
-    // Ratios
-    for_three_channels(c)
-      output[c] = input[c] / norm;
-
-    // Compute ratios and a flat colorfulness adjustment for the whole pixel
-    float coeff_ratio = 0.f;
-
-    if(version == CHANNELMIXERRGB_V_1)
-    {
-      for_three_channels(c)
-        coeff_ratio += sqf(1.0f - output[c]) * saturation[c];
-    }
-    else
-      coeff_ratio = scalar_product(output, saturation) * DT_ONE_THIRD;
-
-    // Adjust the RGB ratios with the pixel correction
-    for_three_channels(c)
-    {
-      // if the ratio was already invalid (negative), we accept the
-      // result to be invalid too otherwise bright saturated blues end
-      // up solid black
-      const float min_ratio = (output[c] < 0.0f) ? output[c] : 0.0f;
-      output[c] = fmaxf(mixf(output[c], 1.0f, coeff_ratio), min_ratio);
-    }
-
-    // The above interpolation between original pixel ratios and
-    // (1, 1, 1) might change the norm of the ratios. Compensate for that.
-    if(version == CHANNELMIXERRGB_V_3) norm /= euclidean_norm(output) * INVERSE_SQRT_3;
-
-    // Apply colorfulness adjustment channel-wise and repack with
-    // lightness to get LMS back
-    norm *= fmaxf(1.f + mix / avg, 0.f);
-    for_three_channels(c)
-      output[c] *= norm;
-  }
-  else
-  {
-    // we have black, 0 stays 0, no luminance = no color
-    for_three_channels(c)
-      output[c] = input[c];
-  }
-}
-
-/* The pipeline RGB to LMS matrix of the adaptation `kind` and the matrix from
-   the mixed LMS (or RGB) to XYZ, for the CPU loop and the OpenCL kernels */
-static void _adaptation_matrices(const dt_adaptation_t kind,
-                                 const dt_colormatrix_t RGB_to_XYZ,
-                                 const dt_colormatrix_t MIX,
-                                 dt_colormatrix_t RGB_to_LMS,
-                                 dt_colormatrix_t MIX_to_XYZ)
-{
-  switch(kind)
-  {
-    case DT_ADAPTATION_FULL_BRADFORD:
-    case DT_ADAPTATION_LINEAR_BRADFORD:
-      make_RGB_to_Bradford_LMS(RGB_to_XYZ, RGB_to_LMS);
-      make_Bradford_LMS_to_XYZ(MIX, MIX_to_XYZ);
-      break;
-    case DT_ADAPTATION_CAT16:
-      make_RGB_to_CAT16_LMS(RGB_to_XYZ, RGB_to_LMS);
-      make_CAT16_LMS_to_XYZ(MIX, MIX_to_XYZ);
-      break;
-    case DT_ADAPTATION_XYZ:
-      dt_colormatrix_copy(RGB_to_LMS, RGB_to_XYZ);
-      dt_colormatrix_copy(MIX_to_XYZ, MIX);
-      break;
-    case DT_ADAPTATION_RGB:
-    case DT_ADAPTATION_LAST:
-    default:
-      // RGB_to_LMS not applied, since we are not adapting WB
-      dt_colormatrix_mul(MIX_to_XYZ, RGB_to_XYZ, MIX);
-      break;
-  }
-}
-
-DT_OMP_DECLARE_SIMD(aligned(in, out, XYZ_to_RGB, RGB_to_XYZ, MIX : 64) aligned(illuminant, saturation, lightness, grey:16))
-static inline void _loop_switch(const float *const restrict in,
-                                float *const restrict out,
-                                const size_t width,
-                                const size_t height,
-                                const size_t ch,
-                                const dt_colormatrix_t XYZ_to_RGB,
-                                const dt_colormatrix_t RGB_to_XYZ,
-                                const dt_colormatrix_t MIX,
-                                const dt_aligned_pixel_t illuminant,
-                                const dt_aligned_pixel_t saturation,
-                                const dt_aligned_pixel_t lightness,
-                                const dt_aligned_pixel_t grey,
-                                const float p,
-                                const float gamut,
-                                const gboolean clip,
-                                const gboolean apply_grey,
-                                const dt_adaptation_t kind,
-                                const dt_iop_channelmixer_rgb_version_t version)
-{
-  dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  _adaptation_matrices(kind, RGB_to_XYZ, MIX, RGB_to_LMS, MIX_to_XYZ);
-  const float minval = clip ? 0.0f : -FLT_MAX;
-  const dt_aligned_pixel_t min_value = { minval, minval, minval, minval };
-
-  dt_colormatrix_t RGB_to_XYZ_trans;
-  dt_colormatrix_transpose(RGB_to_XYZ_trans, RGB_to_XYZ);
-  dt_colormatrix_t RGB_to_LMS_trans;
-  dt_colormatrix_transpose(RGB_to_LMS_trans, RGB_to_LMS);
-  dt_colormatrix_t MIX_to_XYZ_trans;
-  dt_colormatrix_transpose(MIX_to_XYZ_trans, MIX_to_XYZ);
-  dt_colormatrix_t XYZ_to_RGB_trans;
-  dt_colormatrix_transpose(XYZ_to_RGB_trans, XYZ_to_RGB);
-
-  DT_OMP_FOR()
-  for(size_t k = 0; k < height * width * 4; k += 4)
-  {
-    // intermediate temp buffers
-    dt_aligned_pixel_t temp_one;
-    dt_aligned_pixel_t temp_two;
-
-    dt_vector_max_nan(temp_two, &in[k], min_value);
-
-    /* WE START IN PIPELINE RGB */
-
-    switch(kind)
-    {
-      case DT_ADAPTATION_FULL_BRADFORD:
-      {
-        // Convert from RGB to XYZ
-        dt_apply_transposed_color_matrix(temp_two, RGB_to_XYZ_trans, temp_one);
-        const float Y = temp_one[1];
-
-        // Convert to LMS
-        convert_XYZ_to_bradford_LMS(temp_one, temp_two);
-        // Do white balance
-        downscale_vector(temp_two, Y);
-        bradford_adapt_D50(temp_two, illuminant, p, TRUE, temp_one);
-        upscale_vector(temp_one, Y);
-        copy_pixel(temp_two, temp_one);
-        break;
-      }
-      case DT_ADAPTATION_LINEAR_BRADFORD:
-      {
-        // Convert from RGB to XYZ to LMS
-        dt_apply_transposed_color_matrix(temp_two, RGB_to_LMS_trans, temp_one);
-
-        // Do white balance
-        bradford_adapt_D50(temp_one, illuminant, p, FALSE, temp_two);
-        break;
-      }
-      case DT_ADAPTATION_CAT16:
-      {
-        // Convert from RGB to XYZ
-        dt_apply_transposed_color_matrix(temp_two, RGB_to_LMS_trans, temp_one);
-
-        // Do white balance
-        // force full-adaptation
-        CAT16_adapt_D50(temp_one, illuminant, 1.0f, TRUE, temp_two);
-        break;
-      }
-      case DT_ADAPTATION_XYZ:
-      {
-        // Convert from RGB to XYZ
-        dt_apply_transposed_color_matrix(temp_two, RGB_to_XYZ_trans, temp_one);
-
-        // Do white balance in XYZ
-        XYZ_adapt_D50(temp_one, illuminant, temp_two);
-        break;
-      }
-      case DT_ADAPTATION_RGB:
-      case DT_ADAPTATION_LAST:
-      default:
-      {
-        // No white balance.
-        for_four_channels(c)
-          temp_one[c] = 0.0f; //keep compiler happy by ensuring that always initialized
-      }
-    }
-
-    // Compute the 3D mix - this is a rotation + homothety of the vector base
-    dt_apply_transposed_color_matrix(temp_two, MIX_to_XYZ_trans, temp_one);
-
-    /* FROM HERE WE ARE MANDATORILY IN XYZ - DATA IS IN temp_one */
-
-    // Gamut mapping happens in XYZ space no matter what, only 0->1 values are defined
-    // for this
-    if(clip)
-      dt_vector_clipneg_nan(temp_one);
-    _gamut_mapping(temp_one, gamut, clip, temp_two);
-
-    // convert to LMS, XYZ or pipeline RGB
-    switch(kind)
-    {
-      case DT_ADAPTATION_FULL_BRADFORD:
-      case DT_ADAPTATION_LINEAR_BRADFORD:
-      case DT_ADAPTATION_CAT16:
-      case DT_ADAPTATION_XYZ:
-      {
-        convert_any_XYZ_to_LMS(temp_two, temp_one, kind);
-        break;
-      }
-      case DT_ADAPTATION_RGB:
-      case DT_ADAPTATION_LAST:
-      default:
-      {
-        // Convert from XYZ to RGB
-        dt_apply_transposed_color_matrix(temp_two, XYZ_to_RGB_trans, temp_one);
-        break;
-      }
-    }
-
-    /* FROM HERE WE ARE IN LMS, XYZ OR PIPELINE RGB depending on user
-       param - DATA IS IN temp_one */
-
-    // Clip in LMS
-    if(clip)
-      dt_vector_clipneg_nan(temp_one);
-
-    // Apply lightness / saturation adjustment
-    _luma_chroma(temp_one, saturation, lightness, temp_two, version);
-
-    // Clip in LMS
-    if(clip)
-      dt_vector_clipneg_nan(temp_two);
-
-    // Save
-    if(apply_grey)
-    {
-      // Turn LMS, XYZ or pipeline RGB into monochrome
-      const float grey_mix = fmaxf(scalar_product(temp_two, grey), 0.0f);
-      temp_two[0] = temp_two[1] = temp_two[2] = grey_mix;
-    }
-    else
-    {
-      // Convert back to XYZ
-      switch(kind)
-      {
-        case DT_ADAPTATION_FULL_BRADFORD:
-        case DT_ADAPTATION_LINEAR_BRADFORD:
-        case DT_ADAPTATION_CAT16:
-        case DT_ADAPTATION_XYZ:
-        {
-          convert_any_LMS_to_XYZ(temp_two, temp_one, kind);
-          break;
-        }
-        case DT_ADAPTATION_RGB:
-        case DT_ADAPTATION_LAST:
-        default:
-        {
-          // Convert from RBG to XYZ
-          dt_apply_transposed_color_matrix(temp_two, RGB_to_XYZ_trans, temp_one);
-          break;
-        }
-      }
-
-      /* FROM HERE WE ARE MANDATORILY IN XYZ - DATA IS IN temp_one */
-
-      // Clip in XYZ
-      if(clip)
-        dt_vector_clipneg_nan(temp_one);
-
-      // Convert back to RGB
-      dt_apply_transposed_color_matrix(temp_one, XYZ_to_RGB_trans, temp_two);
-
-      if(clip)
-        dt_vector_clipneg_nan(temp_two);
-    }
-
-    temp_two[3] = in[k + 3]; // alpha mask
-    copy_pixel_nontemporal(&out[k], temp_two);
-  }
-}
 
 // util to shift pixel index without headache
 #define SHF(ii, jj, c) ((i + ii) * width + j + jj) * ch + c
@@ -1839,7 +1464,7 @@ static gboolean _fit_checker(const dt_checker_request_t *request, const dt_adapt
   /* White-balance the patches */
   for(size_t k = 0; k < checker->patches; k++)
   {
-    // keep in synch with _loop_switch() from process()
+    // match the adaptation space used by the color calibration kernel
     float *const sample = patches + k * 4;
     const float Y = sample[1];
     downscale_vector(sample, Y);
@@ -2317,6 +1942,68 @@ static void _get_pipe_illuminant(const dt_dev_pixelpipe_t *pipe,
   }
 }
 
+static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
+{
+  dt_iop_channelmixer_rbg_data_t *const d = piece->data;
+  const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
+  static const dt_colormatrix_t identity = { { 1.f }, { 0.f, 1.f }, { 0.f, 0.f, 1.f } };
+
+  // mixing, saturation and lightness all use the chosen adaptation space
+  switch(d->adaptation)
+  {
+    case DT_ADAPTATION_FULL_BRADFORD:
+    case DT_ADAPTATION_LINEAR_BRADFORD:
+      d->from_xyz = &XYZ_to_Bradford_LMS_trans;
+      d->to_xyz = &Bradford_LMS_to_XYZ_trans;
+      break;
+    case DT_ADAPTATION_CAT16:
+      d->from_xyz = &XYZ_to_CAT16_LMS_trans;
+      d->to_xyz = &CAT16_LMS_to_XYZ_trans;
+      break;
+    case DT_ADAPTATION_XYZ:
+      d->from_xyz = d->to_xyz = &identity;
+      break;
+    case DT_ADAPTATION_RGB:
+    default:
+      d->from_xyz = &profile->matrix_out_transposed;
+      d->to_xyz = &profile->matrix_in_transposed;
+      break;
+  }
+
+  convert_D50_to_LMS(d->adaptation, d->white);
+  if(d->adaptation == DT_ADAPTATION_RGB)
+  {
+    copy_pixel(d->origin, d->white);
+    dt_colormatrix_copy(d->from_rgb, identity);
+  }
+  else
+  {
+    _get_pipe_illuminant(piece->pipe, d, d->origin);
+    // nonlinear Bradford uses the luminance before the cone transform
+    if(d->adaptation == DT_ADAPTATION_FULL_BRADFORD)
+      dt_colormatrix_copy(d->from_rgb, profile->matrix_in_transposed);
+    else
+      dt_colormatrix_mul(d->from_rgb, profile->matrix_in_transposed, *d->from_xyz);
+  }
+  dt_colormatrix_mul(d->mix_to_xyz, d->mix, *d->to_xyz);
+}
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_channelmixer_rbg_data_t *const d = piece->data;
+  return call->backend->channelmixerrgb(
+    call->input, DT_HALIDE_MATRIX(d->from_rgb), DT_HALIDE_MATRIX(d->mix_to_xyz),
+    DT_HALIDE_MATRIX(*d->from_xyz), DT_HALIDE_MATRIX(*d->to_xyz),
+    DT_HALIDE_MATRIX(piece->plan.profile->matrix_out_transposed),
+    d->white[0], d->white[1], d->white[2], d->origin[0], d->origin[1], d->origin[2],
+    d->saturation[0], d->saturation[1], d->saturation[2],
+    d->lightness[0], d->lightness[1], d->lightness[2],
+    d->grey[0], d->grey[1], d->grey[2], d->p, d->gamut,
+    d->adaptation == DT_ADAPTATION_LINEAR_BRADFORD, d->adaptation == DT_ADAPTATION_FULL_BRADFORD,
+    d->version, d->clip, d->apply_grey, call->output);
+}
+
+#ifdef AI_ACTIVATED
 void process(dt_iop_module_t *self,
              dt_dev_pixelpipe_iop_t *piece,
              const void *const restrict ivoid,
@@ -2324,221 +2011,20 @@ void process(dt_iop_module_t *self,
              const dt_iop_roi_t *const roi_in,
              const dt_iop_roi_t *const roi_out)
 {
-  dt_iop_channelmixer_rbg_data_t *data = piece->data;
-  dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-
-  if(!dt_iop_have_required_input_format(4 /*we need full-color pixels*/,
-                                        self, piece->colors,
-                                        ivoid, ovoid, roi_in, roi_out))
-    return; // image has been copied through to output and module's
-            // trouble flag has been updated
-
-  assert(piece->colors == 4);
-  const size_t ch = 4;
-
-  const float *const restrict in = (const float *const restrict)ivoid;
-  float *const restrict out = (float *const restrict)ovoid;
-
-#ifdef AI_ACTIVATED
-  if(piece->readout_source == DT_DEV_READOUT_FULL)
+  if(piece->process_halide)
   {
-    if(piece->plan.readout)
-    {
-      dt_aligned_pixel_t xy = { 0.f };
-      _auto_detect_WB(in, out, data->illuminant_type, roi_in->width, roi_in->height,
-                      ch, work_profile->matrix_in, xy);
-      dt_dev_pixelpipe_record_result(piece, xy, sizeof(xy));
-    }
-    dt_iop_image_copy_by_size(out, in, roi_in->width, roi_in->height, ch);
+    dt_iop_process_halide_cpu(self, piece, ivoid, ovoid, roi_in, roi_out);
     return;
   }
-#endif
-
-  dt_aligned_pixel_t illuminant;
-  _get_pipe_illuminant(pipe, data, illuminant);
-
-  // force loop unswitching in a controlled way
-  switch(data->adaptation)
+  if(piece->plan.readout)
   {
-    case DT_ADAPTATION_FULL_BRADFORD:
-    {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_FULL_BRADFORD, data->version);
-      break;
-    }
-    case DT_ADAPTATION_LINEAR_BRADFORD:
-    {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_LINEAR_BRADFORD, data->version);
-      break;
-    }
-    case DT_ADAPTATION_CAT16:
-    {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_CAT16, data->version);
-      break;
-    }
-    case DT_ADAPTATION_XYZ:
-    {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_XYZ, data->version);
-      break;
-    }
-    case DT_ADAPTATION_RGB:
-    {
-      _loop_switch(in, out, roi_out->width, roi_out->height, ch,
-                   work_profile->matrix_out, work_profile->matrix_in, data->MIX,
-                   illuminant, data->saturation, data->lightness, data->grey,
-                   data->p, data->gamut, data->clip, data->apply_grey,
-                   DT_ADAPTATION_RGB, data->version);
-      break;
-    }
-    case DT_ADAPTATION_LAST:
-    default:
-    {
-      break;
-    }
+    const dt_iop_channelmixer_rbg_data_t *const d = piece->data;
+    dt_aligned_pixel_t xy = { 0.f };
+    _auto_detect_WB(ivoid, ovoid, d->illuminant_type, roi_in->width, roi_in->height,
+                    4, piece->plan.profile->matrix_in, xy);
+    dt_dev_pixelpipe_record_result(piece, xy, sizeof(xy));
   }
-}
-
-#if HAVE_OPENCL
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               const cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_channelmixer_rbg_data_t *const d = piece->data;
-  const dt_iop_channelmixer_rgb_global_data_t *const gd = self->global_data;
-
-  const dt_dev_pixelpipe_t *pipe = piece->pipe;
-  const dt_iop_order_iccprofile_info_t *const work_profile = piece->plan.profile;
-
-  dt_aligned_pixel_t illuminant;
-  _get_pipe_illuminant(pipe, d, illuminant);
-
-  cl_int err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-
-  if(piece->colors != 4)
-  {
-    dt_control_log(_("channelmixerrgb works only on RGB input"));
-    return err;
-  }
-
-  const int devid = pipe->devid;
-  const int width = roi_in->width;
-  const int height = roi_in->height;
-
-  const cl_mem input_matrix_cl = dt_opencl_copy_host_to_device_constant
-    (devid, 12 * sizeof(float), (float*)work_profile->matrix_in);
-  const cl_mem output_matrix_cl = dt_opencl_copy_host_to_device_constant
-    (devid, 12 * sizeof(float), (float*)work_profile->matrix_out);
-  dt_colormatrix_t RGB_to_LMS = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  dt_colormatrix_t MIX_to_XYZ = { { 0.0f, 0.0f, 0.0f, 0.0f } };
-  _adaptation_matrices(d->adaptation, work_profile->matrix_in, d->MIX, RGB_to_LMS, MIX_to_XYZ);
-  const cl_mem RGB_to_LMS_cl = dt_opencl_copy_host_to_device_constant
-    (devid, 12 * sizeof(float), RGB_to_LMS);
-  const cl_mem MIX_to_XYZ_cl = dt_opencl_copy_host_to_device_constant
-    (devid, 12 * sizeof(float), MIX_to_XYZ);
-
-  if(input_matrix_cl == NULL || output_matrix_cl == NULL
-     || RGB_to_LMS_cl == NULL || MIX_to_XYZ_cl == NULL)
-    goto error;
-  // select the right kernel for the current LMS space
-  int kernel = gd->kernel_channelmixer_rgb_rgb;
-
-  switch(d->adaptation)
-  {
-    case DT_ADAPTATION_FULL_BRADFORD:
-    {
-      kernel = gd->kernel_channelmixer_rgb_bradford_full;
-      break;
-    }
-    case DT_ADAPTATION_LINEAR_BRADFORD:
-    {
-      kernel = gd->kernel_channelmixer_rgb_bradford_linear;
-      break;
-    }
-    case DT_ADAPTATION_CAT16:
-    {
-      kernel = gd->kernel_channelmixer_rgb_cat16;
-      break;
-    }
-    case DT_ADAPTATION_XYZ:
-    {
-      kernel = gd->kernel_channelmixer_rgb_xyz;
-      break;
-     }
-    case DT_ADAPTATION_RGB:
-    case DT_ADAPTATION_LAST:
-    default:
-    {
-      kernel = gd->kernel_channelmixer_rgb_rgb;
-      break;
-    }
-  }
-
-  err = dt_opencl_enqueue_kernel_2d_args(devid, kernel, width, height,
-          CLARG(dev_in), CLARG(dev_out),
-          CLARG(width), CLARG(height),
-          CLARG(input_matrix_cl), CLARG(output_matrix_cl),
-          CLARG(RGB_to_LMS_cl), CLARG(MIX_to_XYZ_cl),
-          CLARG(illuminant), CLARG(d->saturation),
-          CLARG(d->lightness), CLARG(d->grey),
-          CLARG(d->p), CLARG(d->gamut), CLARG(d->clip), CLARG(d->apply_grey),
-          CLARG(d->version));
-
-error:
-  dt_opencl_release_mem_object(input_matrix_cl);
-  dt_opencl_release_mem_object(output_matrix_cl);
-  dt_opencl_release_mem_object(RGB_to_LMS_cl);
-  dt_opencl_release_mem_object(MIX_to_XYZ_cl);
-  return err;
-}
-
-void init_global(dt_iop_module_so_t *self)
-{
-  const int program = 32; // channelmixer.cl in programs.conf
-  dt_iop_channelmixer_rgb_global_data_t *gd = malloc(sizeof(dt_iop_channelmixer_rgb_global_data_t));
-
-  self->data = gd;
-  gd->kernel_channelmixer_rgb_cat16 =
-    dt_opencl_create_kernel(program, "channelmixerrgb_CAT16");
-  gd->kernel_channelmixer_rgb_bradford_full =
-    dt_opencl_create_kernel(program, "channelmixerrgb_bradford_full");
-  gd->kernel_channelmixer_rgb_bradford_linear =
-    dt_opencl_create_kernel(program, "channelmixerrgb_bradford_linear");
-  gd->kernel_channelmixer_rgb_xyz =
-    dt_opencl_create_kernel(program, "channelmixerrgb_XYZ");
-  gd->kernel_channelmixer_rgb_rgb =
-    dt_opencl_create_kernel(program, "channelmixerrgb_RGB");
-}
-
-
-void cleanup_global(dt_iop_module_so_t *self)
-{
-  const dt_iop_channelmixer_rgb_global_data_t *gd = self->data;
-  dt_opencl_free_kernel(gd->kernel_channelmixer_rgb_cat16);
-  dt_opencl_free_kernel(gd->kernel_channelmixer_rgb_bradford_full);
-  dt_opencl_free_kernel(gd->kernel_channelmixer_rgb_bradford_linear);
-  dt_opencl_free_kernel(gd->kernel_channelmixer_rgb_xyz);
-  dt_opencl_free_kernel(gd->kernel_channelmixer_rgb_rgb);
-  free(self->data);
-  self->data = NULL;
+  dt_iop_image_copy_by_size(ovoid, ivoid, roi_in->width, roi_in->height, 4);
 }
 #endif
 
@@ -3207,6 +2693,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_channelmixer_rgb_params_t *p = (dt_iop_channelmixer_rgb_params_t *)p1;
   dt_iop_channelmixer_rbg_data_t *d = piece->data;
 
+  piece->region = DT_DEV_REGION_POINTWISE;
   d->version = p->version;
 
   float norm_R = 1.0f;
@@ -3236,9 +2723,9 @@ void commit_params(dt_iop_module_t *self,
 
   for(int i = 0; i < 3; i++)
   {
-    d->MIX[0][i] = p->red[i] / norm_R;
-    d->MIX[1][i] = p->green[i] / norm_G;
-    d->MIX[2][i] = p->blue[i] / norm_B;
+    d->mix[i][0] = p->red[i] / norm_R;
+    d->mix[i][1] = p->green[i] / norm_G;
+    d->mix[i][2] = p->blue[i] / norm_B;
     d->saturation[i] = -p->saturation[i] + norm_sat;
     d->lightness[i] = p->lightness[i] - norm_light;
     // = NaN if(norm_grey == 0.f) but we don't care since (d->apply_grey == FALSE)
@@ -3301,7 +2788,8 @@ void commit_params(dt_iop_module_t *self,
     && (d->illuminant_type == DT_ILLUMINANT_DETECT_EDGES
         || d->illuminant_type == DT_ILLUMINANT_DETECT_SURFACES);
   piece->readout_source = detect ? DT_DEV_READOUT_FULL : DT_DEV_READOUT_NONE;
-  if(detect) piece->process_cl_ready = FALSE;
+  piece->process_halide = detect ? NULL : self->process_halide;
+  if(detect) piece->process_tiling_ready = FALSE;
 #endif
 }
 
@@ -3884,7 +3372,11 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_t *pipe,
                dt_dev_pixelpipe_iop_t *piece)
 {
-  piece->data = dt_calloc1_align_type(dt_iop_channelmixer_rbg_data_t);
+  dt_iop_channelmixer_rbg_data_t *const d = dt_calloc1_align_type(dt_iop_channelmixer_rbg_data_t);
+  piece->data = d;
+  piece->resolve = _resolve;
+  piece->resolved = d->origin;
+  piece->resolved_size = sizeof(d->origin);
 }
 
 void cleanup_pipe(dt_iop_module_t *self,

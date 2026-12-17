@@ -783,6 +783,14 @@ static halide_buffer_t *_halide_input(dt_pipe_pixels_t *image, const dt_iop_roi_
   return &image->halide->buffer;
 }
 
+static gboolean _halide_output(dt_dev_pixelpipe_t *pipe, dt_pipe_pixels_t *image,
+                               const dt_iop_roi_t *roi)
+{
+  image->halide = dt_halide_alloc(pipe->halide, roi);
+  if(!image->halide) pipe->device_error = TRUE;
+  return image->halide != NULL;
+}
+
 static gboolean _download(dt_dev_pixelpipe_t *pipe, const dt_pipe_pixels_t *image,
                           const dt_iop_roi_t *roi, void *pixels)
 {
@@ -1953,6 +1961,66 @@ static gboolean _convert(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *
   return TRUE;
 }
 
+static gboolean _linear_conversion(const dt_iop_order_iccprofile_info_t *profile,
+                                   const dt_iop_colorspace_type_t from,
+                                   const dt_iop_colorspace_type_t to)
+{
+  if(!((from == IOP_CS_RGB && to == IOP_CS_LAB) || (from == IOP_CS_LAB && to == IOP_CS_RGB)))
+    return FALSE;
+  if(!profile || profile->type == DT_COLORSPACE_NONE || dt_colorspaces_hdr_transfer(profile->type)
+     || !dt_is_valid_colormatrix(profile->matrix_in[0][0])
+     || !dt_is_valid_colormatrix(profile->matrix_out[0][0]))
+    return FALSE;
+  float *const *lut = from == IOP_CS_RGB ? profile->lut_in : profile->lut_out;
+  return lut[0][0] < 0.f && lut[1][0] < 0.f && lut[2][0] < 0.f;
+}
+
+static gboolean _convert_input(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *source,
+                               dt_pipe_pixels_t *input, const gboolean gpu)
+{
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  const dt_iop_colorspace_type_t target = piece->plan.input_cst;
+  const dt_iop_order_iccprofile_info_t *const profile = pipe->work_profile_info;
+  if(input->format.cst == target) return TRUE;
+  if(input->device || !_linear_conversion(profile, input->format.cst, target))
+  {
+    if(input->halide)
+    {
+      input->host = _host_pixels(piece, input, roi, FALSE);
+      input->halide = NULL;
+      if(!input->host) return FALSE;
+    }
+    return _convert(piece, source, input, roi, target);
+  }
+
+  dt_halide_buffer_t src, dst;
+  const dt_halide_backend_t *const backend = gpu ? pipe->halide : dt_halide_backend(NULL);
+  if(gpu)
+  {
+    input->host = NULL;
+    if(!_halide_output(pipe, input, roi)) return FALSE;
+  }
+  else
+  {
+    input->host = dt_iop_image_alloc(roi->width, roi->height, 4);
+    if(!input->host) return FALSE;
+    dt_halide_bind(&src, roi, source->host);
+    dt_halide_bind(&dst, roi, input->host);
+  }
+  halide_buffer_t *const in = gpu ? _halide_input(source, roi) : &src.buffer;
+  halide_buffer_t *const out = gpu ? &input->halide->buffer : &dst.buffer;
+  dt_print_pipe(DT_DEBUG_PIPE, "convert Halide", pipe, piece->module, DT_DEVICE_NONE, roi, roi,
+                "%s, %s -> %s", dt_halide_name(backend), dt_iop_colorspace_to_name(input->format.cst),
+                dt_iop_colorspace_to_name(target));
+  const int err = target == IOP_CS_LAB
+    ? backend->rgb_to_lab(in, DT_HALIDE_MATRIX(profile->matrix_in_transposed), out)
+    : backend->lab_to_rgb(in, DT_HALIDE_MATRIX(profile->matrix_out_transposed), out);
+  if(err && gpu) pipe->device_error = TRUE;
+  input->format.cst = target;
+  return !err;
+}
+
 // look up a value without reserving a cache line. Both picker inputs
 // stay borrowed until the reduction finishes, before image execution
 static gboolean _missing_raster(const dt_dev_pixelpipe_iop_t *piece)
@@ -2262,6 +2330,13 @@ static gboolean _readback(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t
   return FALSE;
 }
 
+static dt_iop_colorspace_type_t _picker_space(const dt_iop_colorspace_type_t space)
+{
+  if(space == IOP_CS_LCH) return IOP_CS_LAB;
+  if(space == IOP_CS_HSL || space == IOP_CS_JZCZHZ) return IOP_CS_RGB;
+  return space;
+}
+
 static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pixels_t *source,
                                   dt_pipe_pixels_t *input, dt_pipe_pixels_t *output,
                                   dt_dev_observations_t *obs)
@@ -2271,16 +2346,25 @@ static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_p
   const dt_iop_roi_t *const out = &piece->processed_roi_out;
   const dt_iop_colorspace_type_t blend = piece->plan.blend_cst;
   const gboolean picking = piece->plan.picker && !obs->picked;
+  const gboolean pick_blend = picking && blend != IOP_CS_NONE && _picker_space(obs->request->cst) == blend;
 
-  // module pickers sample the operation before the mask is applied
-  if(picking && (blend == IOP_CS_NONE || input->format.cst == blend)
-     && !_pick_module(obs, piece, input, output))
-    return FALSE;
+  if(picking && !pick_blend && !_pick_module(obs, piece, input, output)) return FALSE;
   if(blend != IOP_CS_NONE)
   {
+    dt_iop_buffer_dsc_t *pending = NULL;
+    if(output->halide)
+    {
+      input->host = _host_pixels(piece, input, in, FALSE);
+      if(!input->host) return FALSE;
+      pending = _reserve_host(piece->pipe, piece, out, output);
+      if(!pending || !_download(piece->pipe, output, out, output->host)) return FALSE;
+      // the host blend replaces the unblended result
+      g_clear_pointer(&output->halide, dt_halide_free);
+    }
     if(!_convert(piece, source, input, in, blend) || !_convert(piece, source, output, out, blend))
       return FALSE;
-    if(picking && !obs->picked && !_pick_module(obs, piece, input, output)) return FALSE;
+    if(pending) *pending = output->format;
+    if(pick_blend && !_pick_module(obs, piece, input, output)) return FALSE;
   }
 
   if(!_piece_wants_blending(piece)) return TRUE;
@@ -2361,22 +2445,12 @@ static gboolean _run_kernel(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_
   if(kernel == DT_PIPE_HALIDE_GPU)
   {
     dt_print_pipe(DT_DEBUG_PIPE, "process Halide", pipe, module, DT_DEVICE_NONE, in, out,
-                  "%s, %s -> %s", dt_halide_name(pipe->halide), input->halide ? "device" : "host",
-                  output->host ? "host" : "device");
-    output->halide = dt_halide_alloc(pipe->halide, out);
-    if(output->halide)
-    {
-      const dt_halide_call_t call = { pipe->halide, _halide_input(input, in), &output->halide->buffer };
-      if(!piece->process_halide(piece, &call))
-      {
-        if(!output->host) return TRUE;
-        const gboolean success = _download(pipe, output, out, output->host);
-        g_clear_pointer(&output->halide, dt_halide_free);
-        return success;
-      }
-    }
-    pipe->device_error = TRUE;
-    return FALSE;
+                  "%s, %s -> device", dt_halide_name(pipe->halide), input->halide ? "device" : "host");
+    if(!_halide_output(pipe, output, out)) return FALSE;
+    const dt_halide_call_t call = { pipe->halide, _halide_input(input, in), &output->halide->buffer };
+    const int err = piece->process_halide(piece, &call);
+    if(err) pipe->device_error = TRUE;
+    return !err;
   }
   const gboolean benchmark = darktable.bench_module && _is_debug_pipe(pipe)
     && dt_str_commasubstring(darktable.bench_module, module->op);
@@ -2461,7 +2535,7 @@ static gboolean _observe_pixels(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
 }
 
 static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t kernel,
-                          const dt_develop_tiling_t *tiling, const dt_pipe_pixels_t *source,
+                          const dt_develop_tiling_t *tiling, dt_pipe_pixels_t *source,
                           dt_pipe_pixels_t *output, dt_dev_observations_t *obs,
                           int *histogram_device)
 {
@@ -2483,7 +2557,7 @@ static gboolean _evaluate(dt_dev_pixelpipe_iop_t *piece, const dt_pipe_kernel_t 
   else
     input.device = NULL;
 #endif
-  const gboolean success = _convert(piece, source, &input, roi, piece->plan.input_cst)
+  const gboolean success = _convert_input(piece, source, &input, kernel == DT_PIPE_HALIDE_GPU)
     && _collect_histogram(piece, &input, histogram_device)
     && _observe_pixels(piece, &input, FALSE, obs)
     && dt_pipe_processing(piece->pipe)
@@ -2520,29 +2594,18 @@ static gboolean _dispatch(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *input
   const gboolean empty = pipe->mask_display_empty;
   const gboolean bypass = pipe->bypass_blendif;
 #endif
-  const gboolean blend = piece->plan.blend_cst != IOP_CS_NONE;
-  if(input->halide)
-  {
-    const gboolean convert = input->format.cst != piece->plan.input_cst;
-    if((!halide_gpu || convert || blend)
-       && !_readback(pipe, piece->plan.previous, &piece->processed_roi_in, input)) return FALSE;
-    // the uploaded input must describe the converted pixels
-    if(convert) g_clear_pointer(&input->halide, dt_halide_free);
-  }
   gboolean cpu;
   for(;;)
   {
     cpu = kernel == DT_PIPE_CPU || kernel == DT_PIPE_CPU_TILED;
-    if(cpu || kernel == DT_PIPE_CL_HOST_TILES || (halide_gpu && blend))
+    if(cpu || kernel == DT_PIPE_CL_HOST_TILES)
     {
-#ifdef HAVE_OPENCL
-      if(input->device)
+      if(input->device || input->halide)
       {
         if(!_readback(pipe, piece->plan.previous, &piece->processed_roi_in, input)) return FALSE;
-        dt_opencl_release_mem_object(input->device);
-        input->device = NULL;
+        g_clear_pointer(&input->device, dt_opencl_release_mem_object);
+        g_clear_pointer(&input->halide, dt_halide_free);
       }
-#endif
       if(!pending) pending = _reserve_host(pipe, piece, &piece->processed_roi_out, output);
       if(!pending) return FALSE;
     }

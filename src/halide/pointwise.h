@@ -11,15 +11,20 @@
 
 namespace dt
 {
+template<typename Image>
+void interleaved_rgba(Image &image)
+{
+  image.dim(0).set_stride(4);
+  image.dim(2).set_bounds(0, 4).set_stride(1);
+}
+
 template<typename Input, typename Output>
 void schedule_rgba(const Halide::Target &target, Input &input, Output &output,
                    Halide::Var x, Halide::Var y, Halide::Var c)
 {
   using namespace Halide;
-  input.dim(0).set_stride(4);
-  input.dim(2).set_bounds(0, 4).set_stride(1);
-  output.dim(0).set_stride(4);
-  output.dim(2).set_bounds(0, 4).set_stride(1);
+  interleaved_rgba(input);
+  interleaved_rgba(output);
   output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
   if(target.has_gpu_feature())
   {

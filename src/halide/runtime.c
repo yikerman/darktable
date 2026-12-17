@@ -21,18 +21,19 @@ static void _error(void *context, const char *message)
   dt_print(DT_DEBUG_ALWAYS, "[halide] %s", message);
 }
 
-const dt_halide_backend_t *dt_halide_backend(const char *name)
-{
 #define KERNEL(op, target) .op = dt_hl_##op##_##target,
 #define BACKEND(target, api) { #target, api, DT_HALIDE_KERNELS(KERNEL, target) }
-  static const dt_halide_backend_t backends[] = {
-    BACKEND(cpu, NULL),
-    BACKEND(opencl, halide_opencl_device_interface),
-    BACKEND(cuda, halide_cuda_device_interface),
-    BACKEND(vulkan, halide_vulkan_device_interface)
-  };
+static const dt_halide_backend_t _backends[] = {
+  BACKEND(cpu, NULL),
+  BACKEND(opencl, halide_opencl_device_interface),
+  BACKEND(cuda, halide_cuda_device_interface),
+  BACKEND(vulkan, halide_vulkan_device_interface)
+};
 #undef BACKEND
 #undef KERNEL
+
+const dt_halide_backend_t *dt_halide_backend(const char *name)
+{
   static gsize initialized;
   if(g_once_init_enter(&initialized))
   {
@@ -40,11 +41,19 @@ const dt_halide_backend_t *dt_halide_backend(const char *name)
     halide_set_num_threads(dt_get_num_threads());
     g_once_init_leave(&initialized, 1);
   }
-  if(!name || !*name) return &backends[0];
-  for(size_t i = 0; i < G_N_ELEMENTS(backends); i++)
-    if(!strcmp(name, backends[i].name)) return &backends[i];
+  if(!name || !*name) return &_backends[0];
+  for(size_t i = 0; i < G_N_ELEMENTS(_backends); i++)
+    if(!strcmp(name, _backends[i].name)) return &_backends[i];
   dt_print(DT_DEBUG_ALWAYS, "[halide] unknown target '%s'", name);
   return NULL;
+}
+
+void dt_halide_cleanup(void)
+{
+  // release shared contexts after all pipes finish, while the drivers are still loaded
+  for(size_t i = 0; i < G_N_ELEMENTS(_backends); i++)
+    if(_backends[i].device) halide_device_release(NULL, _backends[i].device());
+  halide_shutdown_thread_pool();
 }
 
 const char *dt_halide_name(const dt_halide_backend_t *backend)

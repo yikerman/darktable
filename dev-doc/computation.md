@@ -236,12 +236,19 @@ device kernel can return its assembled output on the host.
 Consecutive [Halide kernels](pixelpipe_architecture.md#halide-kernels)
 can pass a device-only result directly to the next invocation. Its device
 allocation belongs to the image until its last consumer. A host measurement
-can read a copy. A host blend produces a new value, so the next kernel
+can read a copy. A module picker selects the representation it needs
+before blending. A Lab picker still reads Lab when the blend uses RGB.
+A host blend produces a new value, so the next kernel
 uploads the blended pixels. A failed device attempt drops the unpublished
 results and retries the same plan on the CPU. The
 [Halide tests](../src/tests/unittests/catalog/test_catalog_halide.c)
 exercise the CPU by default. Pass `opencl`, `cuda` or `vulkan` to the test
 executable to check a GPU, including residency, blending and retry.
+
+Halide device contexts outlive individual pipes. Release them once in
+`dt_cleanup()`, after the render workers finish and before driver teardown.
+The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
+requires explicit release with no active pipelines.
 
 In the legacy OpenCL executor, the first conversion of a device-only input retains the
 original device image until the operation and its blend succeed. A CPU

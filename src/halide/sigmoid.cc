@@ -5,14 +5,13 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "color.h"
 #include "pointwise.h"
-
-#include <array>
 
 namespace
 {
 using namespace Halide;
-using RGB = std::array<Expr, 3>;
+using dt::RGB;
 
 static Expr _average(const RGB &v)
 {
@@ -26,16 +25,6 @@ static RGB _desaturate_negative(const RGB &v)
   const Expr saturation = select(low < 0.f, -mean / (low - mean), 1.f);
   RGB result;
   for(int i = 0; i < 3; i++) result[i] = mean + saturation * (v[i] - mean);
-  return result;
-}
-
-template<typename Matrix>
-static RGB _transform(const Matrix &m, const RGB &v)
-{
-  // dt_apply_transposed_color_matrix stores the contributions of each input together
-  RGB result;
-  for(int i = 0; i < 3; i++)
-    result[i] = m[i] * v[0] + m[3+i] * v[1] + m[6+i] * v[2];
   return result;
 }
 
@@ -131,9 +120,9 @@ public:
   {
     Var x, y, c;
     const Curve curve{ white, exposure, fog, film_power, paper_power };
-    const RGB base = _transform(to_base, { input(x, y, 0), input(x, y, 1), input(x, y, 2) });
-    const RGB rendering = _transform(to_rendering, _desaturate_negative(base));
-    const RGB result = _transform(to_pipe, _preserve_hue(rendering, curve, hue));
+    const RGB base = dt::transform(to_base, { input(x, y, 0), input(x, y, 1), input(x, y, 2) });
+    const RGB rendering = dt::transform(to_rendering, _desaturate_negative(base));
+    const RGB result = dt::transform(to_pipe, _preserve_hue(rendering, curve, hue));
     output(x, y, c) = mux(c, { result[0], result[1], result[2], input(x, y, 3) });
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
