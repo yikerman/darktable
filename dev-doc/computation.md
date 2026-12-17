@@ -233,6 +233,12 @@ the device can feed the next kernel directly. Host consumers, selected
 retained results and the final output can request a readback. A tiled
 device kernel can return its assembled output on the host.
 
+A blend consumes both images in its requested color space and a separate
+one-channel coverage plane. The result has its own storage. A downstream
+operation receives only that result. The raster and shape interfaces can
+request host coverage independently of the images. The [Halide tests](../src/tests/unittests/catalog/test_catalog_halide.c)
+check device residency with a parametric mask and after a failed attempt.
+
 Consecutive [Halide kernels](pixelpipe_architecture.md#halide-kernels)
 can pass a device-only result directly to the next invocation. Its device
 allocation belongs to the image until its last consumer. A host measurement

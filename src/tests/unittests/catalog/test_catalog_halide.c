@@ -74,20 +74,14 @@ static int _trace_tone(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
   if(dt_halide_on_device(call->backend))
   {
     device_calls++;
+    assert_null(call->input->host);
+    assert_true(call->input->device);
+    assert_true(call->input->flags & halide_buffer_flag_device_dirty);
+    // blending consumes the unblended result before handing a new image to the next kernel
     if(blend->mask_mode == DEVELOP_MASK_DISABLED)
-    {
-      // consecutive GPU kernels share the same allocation
-      assert_null(call->input->host);
-      assert_true(call->input->device);
       assert_int_equal(call->input->device, producer_device);
-      assert_true(call->input->flags & halide_buffer_flag_device_dirty);
-    }
     else
-    {
-      // a host blend replaces the unblended device image
-      assert_non_null(call->input->host);
-      assert_false(call->input->device);
-    }
+      assert_int_not_equal(call->input->device, producer_device);
     if(fail_device) return -1;
   }
   return piece->module->process_halide(piece, call);

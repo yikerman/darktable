@@ -179,10 +179,8 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *const module,
 
   // guide images come from the transient blend context. The OpenCL pipe lends
   // its device images instead, and the form is evaluated there
-  const float *const a = piece->blend_refine_guide_in;
-  const float *const b = piece->blend_refine_guide_out;
   const gboolean on_device = piece->blend_refine_cl != NULL;
-  if(!on_device && (!a || !b))
+  if(!on_device && !piece->blend_images)
   {
     dt_print(DT_DEBUG_MASKS,
              "[masks] parametric form %d: no guide image available, mask = 1",
@@ -232,11 +230,6 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *const module,
   // opaque
   tmp.mask_mode = DEVELOP_MASK_ENABLED | DEVELOP_MASK_CONDITIONAL;
 
-  const dt_iop_roi_t *const rin =
-    piece->blend_refine_roi_in ? piece->blend_refine_roi_in : roi;
-  const dt_iop_roi_t *const rout =
-    piece->blend_refine_roi_out ? piece->blend_refine_roi_out : roi;
-
   dt_print(DT_DEBUG_MASKS, "[masks] parametric form %d: make_mask csp=%d blendif=0x%x%s",
            form->formid, saved->blend_cst, p->blendif, on_device ? " (OpenCL)" : "");
 
@@ -248,23 +241,7 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *const module,
   }
 #endif
 
-  switch(saved->blend_cst)
-  {
-  case DEVELOP_BLEND_CS_LAB:
-    dt_develop_blendif_lab_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RGB_DISPLAY:
-    dt_develop_blendif_rgb_hsl_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RGB_SCENE:
-    dt_develop_blendif_rgb_jzczhz_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  case DEVELOP_BLEND_CS_RAW:
-    dt_develop_blendif_raw_make_mask(pc, &tmp, a, b, rin, rout, buffer);
-    break;
-  default: break;
-  }
-
+  dt_develop_blendif_make_mask(pc, &tmp, roi, buffer);
   return 1;
 }
 

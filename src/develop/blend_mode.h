@@ -66,6 +66,62 @@ typedef enum dt_develop_blend_mode_t
   DEVELOP_BLEND_REVERSE = 0x80000000,
   DEVELOP_BLEND_MODE_MASK = 0xFF,
 } dt_develop_blend_mode_t;
+
+typedef enum dt_develop_blendif_channels_t
+{
+  DEVELOP_BLENDIF_L_in = 0,
+  DEVELOP_BLENDIF_A_in = 1,
+  DEVELOP_BLENDIF_B_in = 2,
+
+  DEVELOP_BLENDIF_L_out = 4,
+  DEVELOP_BLENDIF_A_out = 5,
+  DEVELOP_BLENDIF_B_out = 6,
+
+  DEVELOP_BLENDIF_GRAY_in = 0,
+  DEVELOP_BLENDIF_RED_in = 1,
+  DEVELOP_BLENDIF_GREEN_in = 2,
+  DEVELOP_BLENDIF_BLUE_in = 3,
+
+  DEVELOP_BLENDIF_GRAY_out = 4,
+  DEVELOP_BLENDIF_RED_out = 5,
+  DEVELOP_BLENDIF_GREEN_out = 6,
+  DEVELOP_BLENDIF_BLUE_out = 7,
+
+  DEVELOP_BLENDIF_C_in = 8,
+  DEVELOP_BLENDIF_h_in = 9,
+
+  DEVELOP_BLENDIF_C_out = 12,
+  DEVELOP_BLENDIF_h_out = 13,
+
+  DEVELOP_BLENDIF_H_in = 8,
+  DEVELOP_BLENDIF_S_in = 9,
+  DEVELOP_BLENDIF_l_in = 10,
+
+  DEVELOP_BLENDIF_H_out = 12,
+  DEVELOP_BLENDIF_S_out = 13,
+  DEVELOP_BLENDIF_l_out = 14,
+
+  DEVELOP_BLENDIF_Jz_in = 8,
+  DEVELOP_BLENDIF_Cz_in = 9,
+  DEVELOP_BLENDIF_hz_in = 10,
+
+  DEVELOP_BLENDIF_Jz_out = 12,
+  DEVELOP_BLENDIF_Cz_out = 13,
+  DEVELOP_BLENDIF_hz_out = 14,
+
+  DEVELOP_BLENDIF_MAX = 14,
+  DEVELOP_BLENDIF_unused = 15,
+
+  DEVELOP_BLENDIF_active = 31,
+
+  DEVELOP_BLENDIF_SIZE = 16,
+
+  DEVELOP_BLENDIF_Lab_MASK = 0x3377,
+  DEVELOP_BLENDIF_RGB_MASK = 0x77FF,
+  DEVELOP_BLENDIF_OUTPUT_MASK = 0xF0F0
+} dt_develop_blendif_channels_t;
+
+#define DEVELOP_BLENDIF_PARAMETER_ITEMS 6
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
