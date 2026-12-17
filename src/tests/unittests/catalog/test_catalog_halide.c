@@ -186,6 +186,26 @@ static int _teardown(void **state)
   return 0;
 }
 
+static void _mask_ramp(void **state)
+{
+  dt_develop_blend_params_t blend;
+  dt_develop_blend_init_blend_parameters(&blend, DEVELOP_BLEND_CS_RGB_SCENE);
+  const int ch = DEVELOP_BLENDIF_Jz_in;
+  blend.blendif = 1u << ch;
+  float *const knots = blend.blendif_parameters + 4 * ch;
+  knots[0] = .125f;
+  knots[1] = .15625f;
+  knots[2] = .9375f;
+  knots[3] = 1.f;
+  float limits[DEVELOP_BLENDIF_SIZE * DEVELOP_BLENDIF_PARAMETER_ITEMS];
+  dt_develop_blendif_process_parameters(limits, &blend);
+
+  // a change of units must preserve both full opacity transitions
+  const float *const p = limits + DEVELOP_BLENDIF_PARAMETER_ITEMS * ch;
+  assert_float_equal((p[1] - p[0]) * p[4], 1.f, 1e-6f);
+  assert_float_equal((p[3] - p[2]) * p[5], 1.f, 1e-6f);
+}
+
 // a fixed x/(1+x) curve isolates the pixel math from the host's numerical
 // slope estimate. The resulting values are independent of compiler contraction
 static void _fixed_curve(void **state)
@@ -971,6 +991,7 @@ int main(int argc, char *argv[])
   if(init) return init;
   backend = darktable.compute_backend;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_mask_ramp),
     cmocka_unit_test(_fixed_curve),
     cmocka_unit_test(_zero_endpoint),
     cmocka_unit_test(_lut3d),

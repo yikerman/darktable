@@ -106,7 +106,7 @@ static void _blend_init_blendif_boost_parameters(dt_develop_blend_params_t *blen
     // sRGB white is represented by a value "close" to 1.0. sRGB white
     // (R=1.0, G=1.0, B=1.0) after conversion becomes Jz=0.01758 and
     // will be shown as 1.8. In order to allow enough sensitivity in
-    // the low values, the boost factor should be set to log2(0.001) =
+    // the low values, the boost factor should be set to log2(0.01) =
     // -6.64385619. To keep the minimum boost factor at zero an offset
     // of that value is added in the GUI. To display the initial boost
     // factor at zero, the default value will be set to that value
@@ -181,17 +181,14 @@ void dt_develop_blendif_process_parameters(float *const restrict parameters,
       {
         offset = 0.5f;
       }
-      parameters[j + 0] =
-        (blendif_parameters[i * 4 + 0] - offset) * exp2f(boost_factors[i]);
-      parameters[j + 1] =
-        (blendif_parameters[i * 4 + 1] - offset) * exp2f(boost_factors[i]);
-      parameters[j + 2] =
-        (blendif_parameters[i * 4 + 2] - offset) * exp2f(boost_factors[i]);
-      parameters[j + 3] =
-        (blendif_parameters[i * 4 + 3] - offset) * exp2f(boost_factors[i]);
-      // pre-compute increasing slope and decreasing slope
-      parameters[j + 4] = 1.0f / fmaxf(0.001f, parameters[j + 1] - parameters[j + 0]);
-      parameters[j + 5] = 1.0f / fmaxf(0.001f, parameters[j + 3] - parameters[j + 2]);
+      const float scale = exp2f(boost_factors[i]);
+      for(size_t k = 0; k < 4; k++)
+        parameters[j + k] = (blendif_parameters[i * 4 + k] - offset) * scale;
+      // every nonzero ramp spans the full opacity range, even after a negative boost
+      const float rise = parameters[j + 1] - parameters[j + 0];
+      const float fall = parameters[j + 3] - parameters[j + 2];
+      parameters[j + 4] = rise > 0.f ? 1.f / rise : 0.f;
+      parameters[j + 5] = fall > 0.f ? 1.f / fall : 0.f;
       // handle the case when one end is open to avoid clipping input/output values
       if(blendif_parameters[i * 4 + 0] <= 0.0f && blendif_parameters[i * 4 + 1] <= 0.0f)
       {
