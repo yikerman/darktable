@@ -17,52 +17,15 @@
 */
 
 #pragma once
-#include <math.h>
-#include <stdint.h>
-/* Scalar math compiled BOTH here and by data/kernels/spektrafilm.cl, which
-   must agree bit-for-bit. Lives in data/kernels/ because that is the only
-   directory on the OpenCL compiler's include path, at test-compile time
-   (data/kernels/CMakeLists.txt) and at runtime (src/common/opencl.c).
-   Any .c that includes this header needs the -ffp-contract=off treatment
-   src/CMakeLists.txt applies to the spektra sources. */
-#include "grain.h"
 
-#ifndef GRAIN_INLINE
-#define GRAIN_INLINE static inline
-#endif
+#define SF_GRAIN_REF_UM 10.0f
+#define SF_GAUSS_MIN_SIGMA 0.3f
+#define SF_GAUSS_MAX_RADIUS 512
+#define SF_GAUSS_EXACT_MAX_SIGMA 3.0f
+#define SF_GAUSS_MAX_IIR_SIGMA 150.0f
 
-/* Spatial effects implemented in spektra_core.c (they need dt_alloc_align_float
-   and OpenMP linkage; everything else in this header is inline). */
-/* Both blur an interleaved 3-channel w*h buffer in place; `tmp` is a w*h*3
-   scratch. */
-void sf_blur_plane3(float *buf,
-                    int w,
-                    int h,
-                    float sigma,
-                    float *tmp);
-void sf_blur_plane3_fast(float *buf,
-                         int w,
-                         int h,
-                         float sigma,
-                         float *tmp);
-
-/* Wide Gaussian by decimation, for sigmas where even the recursive filter
-   is too imprecise in float32 to give the same result on two devices: its
-   input weight B falls below 1e-4 by sigma 16, so a one-ulp difference in
-   the input moves the output by around 1e-3 at sigma 60-130. The field is
-   box-averaged down by k = floor(sigma / SF_WIDE_BLUR_LOW_SIGMA), blurred
-   with the exact kernel at the reduced sigma (below 13, so at most 79 taps
-   on k^2 fewer pixels), and bilinearly interpolated back. The low-resolution
-   sigma is reduced by the variance the box ((k^2 - 1) / 12) and the interpolation (k^2 / 6) add, so the total is
-   the width the recursive path gives the same sigma: the reference's
-   Young-van Vliet filter runs 8-11% wide at small sigma and narrower than
-   asked from about 120, every radius in the module was tuned against that,
-   and sf_blur_plane3_fast() at the same sigma gives this width too.
-
-   The block grid is anchored to absolute image coordinates (roi_x, roi_y),
-   so tiles of one image share it. sf_wide_blur_plan() decides whether this
-   applies and is shared with the OpenCL host code, which runs the same
-   arithmetic in spektrafilm_wide_down / spektrafilm_wide_up. */
+// the recursive filter loses precision at wide radii. Decimate on
+// blocks anchored to image coordinates and compensate their variance
 #define SF_WIDE_BLUR_MIN_SIGMA 16.0f
 #define SF_WIDE_BLUR_LOW_SIGMA 8.0f
 /* Where halation's bounces and the diffusion bank switch to the decimated
@@ -88,126 +51,9 @@ int sf_wide_blur_plan(float sigma,
                       int *lh,
                       int *ox,
                       int *oy);
-/* inv[i] = 1.0f / i for i = 1..k, the divisors of the block averages. Built
-   on the host for both paths so the device never divides. */
-void sf_wide_blur_inv_table(int k,
-                            float *inv);
-/* In place on an interleaved 3-channel w*h buffer. Falls back to
-   sf_blur_plane3_fast below SF_WIDE_BLUR_MIN_SIGMA. `tmp` is a w*h*3
-   scratch as for sf_blur_plane3_fast. */
-void sf_blur_plane3_wide(float *buf,
-                         int w,
-                         int h,
-                         int roi_x,
-                         int roi_y,
-                         float sigma,
-                         float *tmp);
-/* The same blur of `src`, which is left alone, added to `acc` with the
-   channel weights `wt` as acc = fmaf(wt, blurred, acc); with `reset`, acc is
-   taken as zero. With wt NULL the blur is stored in `acc`. Below
-   SF_GAUSS_MIN_SIGMA the unblurred `src` takes the place of the blur.
-   `tmp` is a w*h scratch: a sigma that is not decimated is blurred one
-   channel after the other through it. */
-void sf_blur_plane3_wide_accum(const float *src,
-                               float *acc,
-                               int w,
-                               int h,
-                               int roi_x,
-                               int roi_y,
-                               float sigma,
-                               const float wt[3],
-                               int reset,
-                               float *tmp);
-/* Same exact-kernel blur as sf_blur_plane3, but operating directly on a
-   single flat w*h buffer (no 3-channel interleave) -- used for the
-   per-sublayer dye-cloud blur inside grain generation, where each
-   (channel, sub-layer) has its own sigma and needs its own buffer; one interleaved 3-channel pass
-   will not do. No lower sigma cutoff
-   (unlike sf_blur_plane3's 0.3px guard for the visible clump blur): the
-   dye-cloud sigma is often well under a pixel and still meaningfully
-   softens the raw particle draw, matching upstream's plain `> 0` check.
-   `tmp` is a w*h scratch. */
-void sf_blur_plane1(float *buf,
-                    int w,
-                    int h,
-                    float sigma,
-                    float *tmp);
-/* The same blur of the flat buffer `src`, which is left alone, added to the
-   flat buffer `acc`; with `reset`, acc is taken as zero. `tmp` is a w*h
-   scratch. */
-void sf_blur_plane1_accum(const float *src,
-                          float *acc,
-                          int w,
-                          int h,
-                          float sigma,
-                          int reset,
-                          float *tmp);
-/* Additive unsharp mask on the scanned RGB ([df] apply_unsharp_mask):
-   out = D + amount * (D - blur(D)). `tmp` is a w*h*3 scratch buffer supplied
-   by the caller. */
-void sf_unsharp_mask3(float *buf,
-                      int w,
-                      int h,
-                      float sigma,
-                      float amount,
-                      float *tmp);
-/* Viewing-glare field ([gl] compute_random_glare_amount): fills the w*h
-   buffer `field` with a blurred lognormal of mean percent/100 (relative std
-   `roughness`), for sf_sim_scan to add as the viewing illuminant. roi_x/roi_y
-   are absolute image coordinates so the veil is stable under pan and zoom;
-   salt is the per-image grain seed salt. `tmp` is a w*h scratch. */
-void sf_glare_field(float *field,
-                    int w,
-                    int h,
-                    float percent,
-                    float roughness,
-                    float blur,
-                    int roi_x,
-                    int roi_y,
-                    uint32_t salt,
-                    float *tmp);
 
-/* `floor_d` is the density floor per channel; `tmp` is a w*h*3 scratch. */
-void sf_multiplicative_unsharp_mask3(float *buf,
-                                     int w,
-                                     int h,
-                                     float sigma,
-                                     float amount,
-                                     const float *floor_d,
-                                     float *tmp);
-/* Two independently-controllable stages, matching upstream's HalationParams:
- *   scatter_amount / scatter_scale   -- stage 1, in-emulsion core+tail scatter
- *   halation_amount / halation_scale -- stage 2, back-reflection multi-bounce
- * halation_strength: per-channel (R,G,B) back-reflection strength at
- * halation_amount==1.0; halation_first_sigma_um: first-bounce Gaussian radius
- * in micrometres. Both come from sf_sim_halation_params() — per-film when the
- * pack provides film_render_defaults[stock].halation, otherwise the generic
- * still/strong-antihalation baseline. */
-/* `sc_core` / `sc_tail` / `w_s` are the per-channel in-emulsion scatter PSF from
-   sf_sim_scatter_params(): Gaussian core radius and exponential tail decay in
-   micrometres on film, and the core/tail mix weight. Already collapsed to one
-   value per channel for a single-emulsion stock, and already clamped by the
-   caller to what the ROI padding covers. roi_x/roi_y are the buffer's origin
-   in image coordinates, for sf_blur_plane3_wide()'s block grid. `buf_a` and
-   `buf_b` are w*h*3 scratch buffers and `plane` a w*h one. */
-void sf_halation(float *raw,
-                 int w,
-                 int h,
-                 int roi_x,
-                 int roi_y,
-                 double pixel_um,
-                 const double sc_core[3],
-                 const double sc_tail[3],
-                 const double w_s[3],
-                 float scatter_amount,
-                 float scatter_scale,
-                 float halation_amount,
-                 float halation_scale,
-                 const double halation_strength[3],
-                 double halation_first_sigma_um,
-                 float *buf_a,
-                 float *buf_b,
-                 float *plane);
+int sf_gauss_iir_passes(float sigma, float *pass_sigma);
+
 /* Stops of headroom above the protect threshold over which the boost is spread.
    The reference spreads it from the threshold up to the frame's own peak; that
    peak is a whole-image reduction, which a per-ROI/per-tile pixelpipe cannot
@@ -218,17 +64,10 @@ void sf_halation(float *raw,
    exposed scene (midgray + 4-6 EV). */
 #define SF_BOOST_SPAN_EV 4.0f
 
-/* Highlight boost curve constants, shared by the CPU loop and the GPU kernel so
-   both evaluate the same numbers. Below raw_x0 the curve is the identity; from
-   raw_x0 up to xmax it is x + scale*(e^(a*dx) - a*dx - 1) with
-   dx = (x - raw_x0)*inv_max; above xmax it continues along its tangent at xmax,
-   x + ext + slope*(x - xmax), so a highlight brighter than the span gets a
-   bounded, C1-continuous lift instead of an exponential one. a_log2e is
-   a*log2(e), for evaluating e^(a*dx) as grain_exp2f(a_log2e*dx). */
 typedef struct sf_boost_plan_t
 {
   float raw_x0, xmax, inv_max;
-  float a, a_log2e, scale;
+  float a, scale;
   float ext, slope;
 } sf_boost_plan_t;
 
@@ -238,31 +77,6 @@ int sf_boost_build_plan(float boost_ev,
                         float protect_ev,
                         sf_boost_plan_t *plan);
 
-void sf_boost_highlights(float *raw,
-                         int w,
-                         int h,
-                         float boost_ev,
-                         float boost_range,
-                         float protect_ev);
-/* roi_x/roi_y as for sf_halation(). `acc` and `tmp` are w*h*3 scratch
-   buffers. */
-void sf_diffusion_filter(float *raw,
-                         int w,
-                         int h,
-                         int roi_x,
-                         int roi_y,
-                         double pixel_um,
-                         int family,
-                         float strength,
-                         float spatial_scale,
-                         float halo_warmth,
-                         float *acc,
-                         float *tmp);
-
-/* Diffusion-filter Gaussian bank, built host-side and consumed by the GPU path
-   (the CPU path builds it internally). Each entry is one Gaussian blur of the
-   linear plane, with a per-channel weight; the scattered image is their sum, and
-   the final mix is (1-p_s)*in + p_s*scatter. */
 #define SF_DIFFUSION_MAX_BANK 11  /* core(2) + halo(3) + bloom(4) + margin */
 typedef struct sf_diffusion_plan_t
 {
@@ -281,82 +95,8 @@ int sf_diffusion_build_plan(int family,
                             float strength,
                             float halo_warmth,
                             sf_diffusion_plan_t *plan);
-
-
-/* Maximum kernel half-width (taps = 2*radius+1) passed to
-   dt_gaussian_kernel_1d.
-   Caps cost for pathologically large sigma (very high film_format_mm
-   combined with very low resolution); every physically-plausible sigma this
-   module uses stays far under this. Shared by spektra_core.c's CPU direct
-   convolution and spektrafilm.c's GPU host-side weight upload, so both
-   dispatch the identical kernel for a given sigma. */
-#define SF_GAUSS_MAX_RADIUS 512
-
-/* Sigma at which the direct kernel hands over to the recursive one. This is
-   the reference's own crossover (SMALL_SIGMA_MAX in fast_gaussian_filter.py),
-   and above it both sides run the same Young-van Vliet filter, so a given
-   sigma produces the same blur here, on the GPU, and in the app. */
-#define SF_GAUSS_EXACT_MAX_SIGMA 3.0f
-/* Below this the blur is skipped outright rather than run with a degenerate
-   kernel: dt_gaussian_kernel_1d() floors its radius at 1, so a sigma of 0.1
-   still produces a real 3-tap kernel with non-negligible side weights, not
-   an identity. sf_blur_plane3/_fast apply this cut themselves; the constant is
-   shared so spektrafilm.c's OpenCL path can apply it at the same call sites
-   instead of blurring where the CPU does nothing. */
-#define SF_GAUSS_MIN_SIGMA 0.3f
-
-/* Young-van Vliet order-3 recursive Gaussian coefficients (B, B1, B2, B3),
-   identical to the reference's _yvv_coeffs. Exported so the GPU host side can
-   build the same filter the CPU runs. */
-/* Widest sigma the recursive filter is asked for. Above this its float32
-   coefficients stop describing the filter we want: B falls towards 1e-7 while
-   B2 and B3 stay near -3 and 1, and their rounding moves the poles. The
-   incremental evaluation in _sf_gauss_iir_step keeps the DC gain at exactly 1
-   whatever the coefficients round to, but the width still drifts. Measured
-   effective vs requested sigma, single pass, float32, impulse response:
-
-       requested   100    120    135    150    200    400    700
-       effective   100    116    128    138    167    214    159
-
-   -- so it tracks to ~120, is about 8% narrow at 150, and the width no longer
-   follows the request past ~200, which is where cinebloom and pro-mist land at
-   export resolution (their bloom reaches 2500 um and 1625 um, ~1000 px on a
-   6000 px frame at 26 mm).
-
-   A wider blur is therefore run as a cascade of n passes of sigma/sqrt(n),
-   each inside this limit: Gaussians compose by adding variances, so the
-   cascade delivers the requested sigma at every resolution instead of a
-   pixel-capped one that would make preview, 1:1 and export disagree. */
-#define SF_GAUSS_MAX_IIR_SIGMA 150.0f
-void sf_gauss_yvv_coeffs(float sigma,
-                         float out[4]);
-/* Number of recursive passes for `sigma`, and the per-pass sigma in
-   *pass_sigma. 1 and sigma itself up to SF_GAUSS_MAX_IIR_SIGMA. Shared by the
-   CPU blur and the GPU host so both run the same cascade. */
-int sf_gauss_iir_passes(float sigma,
-                        float *pass_sigma);
-
-/* Build a normalized, truncated 1D Gaussian kernel. truncate = 3 sigma with
- * radius = int(3*sigma + 0.5), matching the reference's own
- * _gaussian_kernel_1d default, not scipy's truncate = 4 -- the
- * reference never calls scipy for this. `kernel` must have room for
- * 2*max_radius+1 taps; returns the radius actually used. Exported so both
- * the CPU convolution (spektra_core.c) and the GPU host-side weight upload
- * (spektrafilm.c's process_cl) build the identical kernel for a given sigma. */
-
-/* grain_clampf, the grain hash (grain_hash / grain_uniform / grain_normal / grain_pixel_seed), the
-   portable exp/log polynomials (grain_exp2i / grain_exp_neg / grain_exp2f /
-   grain_log2f) and the grain sampler (grain_poisson / grain_layer_particle, plus
-   GRAIN_POISSON_EXACT_MAX) now live in data/kernels/grain.h, included
-   at the top of this header: the OpenCL kernel compiles that same file, so
-   the two paths cannot drift. Read the rationale for every constant there. */
-
-/* SF_GRAIN_REF_UM: the fixed reference scale (spektrafilm's own
-   pixel_size_um=10) the particle model is generated at, independent of the
-   live pipe's pixel_um — this keeps grain CHARACTER constant across zoom.
-   Callers that turn the generated delta into visible clump STRUCTURE (the
-   blur step) must still convert this reference into real pixels via the
-   pipe's own pixel_um, or clump SIZE silently stops scaling with output
-   resolution — see the grain blur in spektrafilm.c/.cl and
-   _max_halo_sigma's ROI padding, all of which must agree. */
-#define SF_GRAIN_REF_UM 10.0f
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

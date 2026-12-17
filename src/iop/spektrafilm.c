@@ -36,11 +36,6 @@
  *     -> viewing illuminant through the print, CMFs -> XYZ
  *        -> CAT02 -> work RGB -> OkLCh gamut compression    = scanning
  *
- * The per-pixel colour science lives in spektra_sim.c (a validated port of
- * spektrafilm 0.3.x, max deviation < 1e-4 vs the Python reference); the
- * spatial effects (grain / halation / diffusion / highlight boost) live in
- * spektra_core.h/.c, both shared with the OpenCL-side ports.
- *
  * Spectral data ships separately, from
  * https://github.com/darktable-org/darktable-spektrafilm: that repository holds
  * the data packs, the manifest the download button reads, and the exporter
@@ -53,10 +48,6 @@
  *
  * This is a scene-to-display view transform: enable it INSTEAD of
  * sigmoid / filmic / agx.
- *
- * Both CPU (process, OpenMP) and GPU (process_cl, data/kernels/spektrafilm.cl)
- * paths exist. The GPU kernels were validated against the CPU engine with
- * POCL to ~1e-6.
  */
 
 #include "bauhaus/bauhaus.h"
@@ -73,7 +64,7 @@
 #include "common/math.h"
 #include "common/iop_profile.h"
 #include "common/spektra_fetch.h"
-#include "common/opencl.h"
+#include "halide/kernels.h"
 #include "common/presets.h"
 #include "common/gaussian.h"
 #include "gui/accelerators.h"
@@ -92,26 +83,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define GRAIN_INLINE static inline
-#include "common/gaussian.h"
 #include "common/spektra_core.h"
 #include "common/spektra_sim.h"
 
 DT_MODULE_INTROSPECTION(3, dt_iop_spektrafilm_params_t)
 
-/* Spatial-scale constants, micrometres on film unless noted (see the LUT
-   module for the full rationale; these are shared with modify_roi_in() and
-   tiling_callback() so the halo math stays in sync). */
+// optical spread limits in micrometers on film
 #define SF_HALATION_FIRST_SIGMA_UM 65.0f
-#define SF_HALATION_PSF_SIGMAS 1.7320508f /* sqrt(3) */
-/* widest stage-1 scatter component: max(sc_tail)*max(tail_rat) from
-   spektra_core.c's sf_halation() = 9.7 * 2.7684 um, rounded up */
-#define SF_SCATTER_TAIL_MAX_UM 27.0f
-/* Per-channel ceilings the ROI padding above is sized for. The scatter PSF is
-   per-film pack data now, and modify_roi_in() runs before the sim exists, so it
-   cannot measure the real values -- clamp them to what the padding covers
-   instead, exactly as hal_sigma_um is clamped to SF_HALATION_FIRST_SIGMA_UM.
-   9.7 * SF_EXPTAIL_R2 = 26.85, which is where the 27.0 above comes from. */
 #define SF_SCATTER_CORE_CLAMP_UM 2.2f
 #define SF_SCATTER_TAIL_CLAMP_UM 9.7f
 /* [gl] GlareParams.roughness / .blur -- the reference exposes these but leaves
@@ -152,10 +130,6 @@ DT_MODULE_INTROSPECTION(3, dt_iop_spektrafilm_params_t)
  * multiple stops (push 2 = factor^2), which suits gamma being a
  * multiplicative quantity in this model to begin with. */
 #define SF_PUSH_PULL_GAMMA_PER_STOP 1.15f
-#define SF_HALO_SIGMAS 4.0f
-/* DIR coupler inhibitor diffusion; spektrafilm params_schema
-   dir_couplers.diffusion_size_um default (a plain gaussian in the reference) */
-
 #define SF_NAME_LEN 128
 #define SF_PATH_LEN 1024
 
@@ -555,35 +529,6 @@ static void _populate_format_combo(dt_iop_module_t *self)
                                DT_BAUHAUS_COMBOBOX_ALIGN_RIGHT, GINT_TO_POINTER(FORMAT_PRESETS_N), NULL, TRUE);
 }
 
-/* the device tables process_cl() caches in dt_iop_spektrafilm_data_t */
-typedef enum dt_iop_spektrafilm_cl_table_t
-{
-  SF_CL_TAB_MATS = 0,     /* packed matrix block, SF_M_* layout in spektrafilm.cl */
-  SF_CL_TAB_TC,           /* tri2quad spectral LUT of the exposure */
-  SF_CL_TAB_CURVES,       /* density curves */
-  SF_CL_TAB_CURVES_CORR,  /* density curves before couplers, where they are active */
-  SF_CL_TAB_ENL_LUT,      /* print exposure PCHIP tables; NULL without a print stage */
-  SF_CL_TAB_ENL_SX,
-  SF_CL_TAB_ENL_SY,
-  SF_CL_TAB_ENL_SZ,
-  SF_CL_TAB_ENL_CMIN,
-  SF_CL_TAB_ENL_CMAX,
-  SF_CL_TAB_PRINT_CURVES,
-  SF_CL_TAB_SCAN_LUT,     /* scan PCHIP tables */
-  SF_CL_TAB_SCAN_SX,
-  SF_CL_TAB_SCAN_SY,
-  SF_CL_TAB_SCAN_SZ,
-  SF_CL_TAB_SCAN_CMIN,
-  SF_CL_TAB_SCAN_CMAX,
-  SF_CL_TAB_CMAX,         /* OkLCh gamut boundary; a stand-in in the other modes */
-  SF_CL_TAB_GRAIN_DMAX,   /* multi-sublayer grain tables */
-  SF_CL_TAB_GRAIN_NPART,
-  SF_CL_TAB_GRAIN_DMIN,
-  SF_CL_TAB_GRAIN_TOTAL,
-  SF_CL_TAB_GRAIN_CURVE,
-  SF_CL_TAB_COUNT
-} dt_iop_spektrafilm_cl_table_t;
-
 typedef struct dt_iop_spektrafilm_status_t
 {
   char error[256], warning[256];
@@ -594,50 +539,14 @@ typedef struct dt_iop_spektrafilm_data_t
   dt_iop_spektrafilm_params_t p;
   /* engine cache */
   sf_sim_t *sim;
-  sf_sim_gpu_t *gpu; /* float tables for process_cl */
+  sf_sim_tables_t tables;
   uint64_t sim_key;  /* hash of everything the sim build depends on */
   /* the build for sim_key got as far as a loaded pack. With sim NULL it then
      failed on a profile or in the engine, which the same key will fail on
      again, so it is not retried until the key changes. */
   gboolean sim_tried;
   dt_iop_spektrafilm_status_t status;
-  /* the constant tables of process_cl() on the device, indexed by
-     dt_iop_spektrafilm_cl_table_t: built from d->gpu, whose tables only
-     change when d->gpu itself is rebuilt (a new film/paper choice), never
-     per-tile. Cached here and keyed on the `gpu` pointer they were built
-     from AND on the device they were built on, so they survive across
-     process_cl() calls -- tiled processing calls process_cl() once per tile,
-     and re-uploading per tile would cost one transfer per tile for data that
-     is identical across every tile of the same image.
-
-     The device is part of the key because a cl_mem belongs to the context
-     that created it. piece->data lives as long as the pipe, but pipe->devid
-     is reassigned by dt_opencl_lock_device() on every run -- that is what the
-     device pool is for -- so on a machine with more than one OpenCL device a
-     pipe can upload these on one device and, next run, hand them to a kernel
-     on another. The handles are still valid, just foreign, and clSetKernelArg
-     dereferences them inside the driver: it segfaults there rather than
-     returning an error, so there is nothing to check after the fact. */
-  const sf_sim_gpu_t *cl_tab_built_for;
-  int cl_tab_devid;
-#ifdef HAVE_OPENCL
-  cl_mem cl_tab[SF_CL_TAB_COUNT];
-#endif
 } dt_iop_spektrafilm_data_t;
-
-typedef struct dt_iop_spektrafilm_global_data_t
-{
-  int kernel_expose, kernel_lograw, kernel_develop_corr, kernel_develop;
-  int kernel_grain_gen_raw_sl, kernel_grain_accumulate, kernel_grain_finalize,
-      kernel_grain_add, kernel_grain_usm;
-  int kernel_print_expose, kernel_print_develop, kernel_scan;
-  int kernel_crop_out, kernel_scan_usm, kernel_glare_gen;
-  int kernel_scatter_combine, kernel_halation_apply;
-  int kernel_gauss_row_4c, kernel_gauss_col_4c;
-  int kernel_yvv_row_4c, kernel_yvv_col_4c, kernel_yvv_col_4c_accum, kernel_gauss_col_4c_accum;
-  int kernel_wide_rows, kernel_wide_down, kernel_wide_block, kernel_wide_up, kernel_wide_up_accum;
-  int kernel_diffusion_accum, kernel_diffusion_mix;
-} dt_iop_spektrafilm_global_data_t;
 
 // keep one loaded pack across pipes. An edit can select a different
 // directory, and a download can replace the data in the same directory
@@ -672,82 +581,10 @@ void init_global(dt_iop_module_so_t *self)
 {
   dt_pthread_mutex_init(&_pack_lock);
   sf_fetch_init();
-
-  const int program = 43; /* spektrafilm.cl in data/kernels/programs.conf */
-  dt_iop_spektrafilm_global_data_t *gd = malloc(sizeof(dt_iop_spektrafilm_global_data_t));
-  self->data = gd;
-  if(!gd) return; /* cleanup_global() tolerates a NULL self->data */
-  gd->kernel_expose = dt_opencl_create_kernel(program, "spektrafilm_expose");
-  gd->kernel_lograw = dt_opencl_create_kernel(program, "spektrafilm_lograw");
-  gd->kernel_develop_corr = dt_opencl_create_kernel(program, "spektrafilm_develop_corr");
-  gd->kernel_develop = dt_opencl_create_kernel(program, "spektrafilm_develop");
-  gd->kernel_grain_gen_raw_sl = dt_opencl_create_kernel(program, "spektrafilm_grain_gen_raw_sl");
-  gd->kernel_grain_accumulate = dt_opencl_create_kernel(program, "spektrafilm_grain_accumulate");
-  gd->kernel_grain_finalize = dt_opencl_create_kernel(program, "spektrafilm_grain_finalize");
-  gd->kernel_grain_add = dt_opencl_create_kernel(program, "spektrafilm_grain_add");
-  gd->kernel_grain_usm = dt_opencl_create_kernel(program, "spektrafilm_grain_usm");
-  gd->kernel_print_expose = dt_opencl_create_kernel(program, "spektrafilm_print_expose");
-  gd->kernel_print_develop = dt_opencl_create_kernel(program, "spektrafilm_print_develop");
-  gd->kernel_scan = dt_opencl_create_kernel(program, "spektrafilm_scan");
-  gd->kernel_crop_out = dt_opencl_create_kernel(program, "spektrafilm_crop_out");
-  gd->kernel_scan_usm = dt_opencl_create_kernel(program, "spektrafilm_scan_usm");
-  gd->kernel_glare_gen = dt_opencl_create_kernel(program, "spektrafilm_glare_gen");
-  gd->kernel_scatter_combine = dt_opencl_create_kernel(program, "spektrafilm_scatter_combine");
-  gd->kernel_yvv_row_4c = dt_opencl_create_kernel(program, "spektrafilm_yvv_row_4c");
-  gd->kernel_yvv_col_4c = dt_opencl_create_kernel(program, "spektrafilm_yvv_col_4c");
-  gd->kernel_yvv_col_4c_accum = dt_opencl_create_kernel(program, "spektrafilm_yvv_col_4c_accum");
-  gd->kernel_gauss_col_4c_accum
-    = dt_opencl_create_kernel(program, "spektrafilm_gauss_col_4c_accum");
-  gd->kernel_wide_rows = dt_opencl_create_kernel(program, "spektrafilm_wide_rows");
-  gd->kernel_wide_down = dt_opencl_create_kernel(program, "spektrafilm_wide_down");
-  gd->kernel_wide_block = dt_opencl_create_kernel(program, "spektrafilm_wide_block");
-  gd->kernel_wide_up = dt_opencl_create_kernel(program, "spektrafilm_wide_up");
-  gd->kernel_wide_up_accum = dt_opencl_create_kernel(program, "spektrafilm_wide_up_accum");
-  gd->kernel_gauss_row_4c = dt_opencl_create_kernel(program, "spektrafilm_gauss_row_4c");
-  gd->kernel_gauss_col_4c = dt_opencl_create_kernel(program, "spektrafilm_gauss_col_4c");
-  gd->kernel_halation_apply = dt_opencl_create_kernel(program, "spektrafilm_halation_apply");
-  gd->kernel_diffusion_accum = dt_opencl_create_kernel(program, "spektrafilm_diffusion_accum");
-  gd->kernel_diffusion_mix = dt_opencl_create_kernel(program, "spektrafilm_diffusion_mix");
 }
 
 void cleanup_global(dt_iop_module_so_t *self)
 {
-  dt_iop_spektrafilm_global_data_t *gd = (dt_iop_spektrafilm_global_data_t *)self->data;
-  if(gd)
-  {
-    dt_opencl_free_kernel(gd->kernel_expose);
-    dt_opencl_free_kernel(gd->kernel_lograw);
-    dt_opencl_free_kernel(gd->kernel_develop_corr);
-    dt_opencl_free_kernel(gd->kernel_develop);
-    dt_opencl_free_kernel(gd->kernel_grain_gen_raw_sl);
-    dt_opencl_free_kernel(gd->kernel_grain_accumulate);
-    dt_opencl_free_kernel(gd->kernel_grain_finalize);
-    dt_opencl_free_kernel(gd->kernel_grain_add);
-    dt_opencl_free_kernel(gd->kernel_grain_usm);
-    dt_opencl_free_kernel(gd->kernel_print_expose);
-    dt_opencl_free_kernel(gd->kernel_print_develop);
-    dt_opencl_free_kernel(gd->kernel_scan);
-    dt_opencl_free_kernel(gd->kernel_crop_out);
-    dt_opencl_free_kernel(gd->kernel_scan_usm);
-    dt_opencl_free_kernel(gd->kernel_glare_gen);
-    dt_opencl_free_kernel(gd->kernel_scatter_combine);
-    dt_opencl_free_kernel(gd->kernel_yvv_row_4c);
-    dt_opencl_free_kernel(gd->kernel_yvv_col_4c);
-    dt_opencl_free_kernel(gd->kernel_yvv_col_4c_accum);
-    dt_opencl_free_kernel(gd->kernel_gauss_col_4c_accum);
-    dt_opencl_free_kernel(gd->kernel_wide_rows);
-    dt_opencl_free_kernel(gd->kernel_wide_down);
-    dt_opencl_free_kernel(gd->kernel_wide_block);
-    dt_opencl_free_kernel(gd->kernel_wide_up);
-    dt_opencl_free_kernel(gd->kernel_wide_up_accum);
-    dt_opencl_free_kernel(gd->kernel_gauss_row_4c);
-    dt_opencl_free_kernel(gd->kernel_gauss_col_4c);
-    dt_opencl_free_kernel(gd->kernel_halation_apply);
-    dt_opencl_free_kernel(gd->kernel_diffusion_accum);
-    dt_opencl_free_kernel(gd->kernel_diffusion_mix);
-    free(self->data);
-    self->data = NULL;
-  }
   /* Before the pack lock goes away: a running fetch reprocesses the pipe on
      completion, so it has to be joined while there is still a pipe to touch. */
   sf_fetch_cleanup();
@@ -800,7 +637,7 @@ int default_group(void)
 
 int flags(void)
 {
-  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_INCLUDE_IN_STYLES | IOP_FLAGS_ALLOW_TILING;
+  return IOP_FLAGS_SUPPORTS_BLENDING | IOP_FLAGS_INCLUDE_IN_STYLES;
 }
 
 /* v1 -> v2: grain_density_min changes meaning from an absolute density to a
@@ -1487,27 +1324,8 @@ void init_pipe(dt_iop_module_t *self,
   piece->resolved = &d->sim_key;
 }
 
-#ifdef HAVE_OPENCL
-/* Releases the cached device tables, so the next process_cl() uploads them
-   again. */
-static void _sf_cl_tables_release(dt_iop_spektrafilm_data_t *d)
-{
-  for(int i = 0; i < SF_CL_TAB_COUNT; i++)
-    if(d->cl_tab[i])
-    {
-      dt_opencl_release_mem_object(d->cl_tab[i]);
-      d->cl_tab[i] = NULL;
-    }
-  d->cl_tab_built_for = NULL;
-}
-#endif
-
 static void _clear_sim(dt_iop_spektrafilm_data_t *d)
 {
-#ifdef HAVE_OPENCL
-  _sf_cl_tables_release(d);
-#endif
-  g_clear_pointer(&d->gpu, sf_sim_gpu_free);
   g_clear_pointer(&d->sim, sf_sim_free);
   d->sim_tried = FALSE;
   d->status = (dt_iop_spektrafilm_status_t){ 0 };
@@ -1529,6 +1347,8 @@ void commit_params(dt_iop_module_t *self,
 {
   dt_iop_spektrafilm_data_t *d = (dt_iop_spektrafilm_data_t *)piece->data;
   if(!d) return;
+  // recursive scans and the reduced scattering grids share the full image boundary
+  piece->region = DT_DEV_REGION_WHOLE;
   d->p = *(dt_iop_spektrafilm_params_t *)p1;
 }
 
@@ -1543,18 +1363,6 @@ static uint64_t _mix64(uint64_t h,
     h *= 0x100000001b3ULL; /* FNV-1a 64 */
   }
   return h;
-}
-
-// the output gains multiply scan values and leave the simulation tables unchanged
-static void _apply_output_gain(dt_iop_spektrafilm_data_t *d)
-{
-  if(!d->sim) return;
-  sf_sim_set_output_gain(d->sim, d->p.output_luminance_boost, d->p.output_scale);
-  if(d->gpu)
-  {
-    d->gpu->out_luminance_boost = d->p.output_luminance_boost;
-    d->gpu->out_scale = d->p.output_scale;
-  }
 }
 
 // a hand install can make a missing pack available at the same path and
@@ -1656,10 +1464,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   /* both change the tc LUT, which is built once per sim */
   key = _mix64(key, &p->adaptation_bandwidth, sizeof p->adaptation_bandwidth);
   key = _mix64(key, &p->adaptation_surface, sizeof p->adaptation_surface);
-  /* output_luminance_boost and output_scale are deliberately absent: both are
-     plain multipliers applied at scan time and enter no table, so they are
-     written into the cached sim by _apply_output_gain() instead of costing a
-     rebuild on every slider step */
+  // the two output gains are scalars passed directly to the scan and crop
   /* the endpoint fit is solved at build time, not per pixel */
   key = _mix64(key, &p->scan_black_correction, sizeof p->scan_black_correction);
   key = _mix64(key, &p->scan_white_correction, sizeof p->scan_white_correction);
@@ -1678,11 +1483,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
   key = _mix64(key, &fetch_gen, sizeof fetch_gen);
 
   // failures after loading the pack are stable until the simulation inputs change
-  if(d->sim_key == key && d->sim_tried)
-  {
-    _apply_output_gain(d);
-    return d->sim;
-  }
+  if(d->sim_key == key && d->sim_tried) return d->sim;
 
   _clear_sim(d);
   d->sim_key = key;
@@ -1909,13 +1710,15 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
       g_strlcpy(d->status.error, err, sizeof d->status.error);
       dt_print(DT_DEBUG_DEV, "[spektrafilm] %s\n", err);
     }
+    else if(d->sim && !sf_sim_export(d->sim, &d->tables))
+    {
+      g_clear_pointer(&d->sim, sf_sim_free);
+      g_strlcpy(d->status.error, _("out of memory"), sizeof(d->status.error));
+    }
     else if(d->sim)
     {
-      /* float tables for the GPU path */
-      d->gpu = sf_sim_gpu_export(d->sim);
-      dt_print(DT_DEBUG_DEV, "[spektrafilm] built sim: %s -> %s (steps %d, gpu %s)\n",
-               film_stock, p->scan_film ? "(scan film)" : paper_stock, sp.lut_steps,
-               d->gpu ? "yes" : "no");
+      dt_print(DT_DEBUG_DEV, "[spektrafilm] built sim: %s -> %s (steps %d)\n",
+               film_stock, p->scan_film ? "(scan film)" : paper_stock, sp.lut_steps);
     }
   }
   free(err);
@@ -1930,7 +1733,7 @@ static sf_sim_t *_ensure_sim(dt_iop_spektrafilm_data_t *d,
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_spektrafilm_data_t *const d = piece->data;
-  const dt_iop_order_iccprofile_info_t *const work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const dt_iop_order_iccprofile_info_t *const work = piece->plan.work_profile;
   if(work)
     _ensure_sim(d, work);
   else
@@ -1942,1944 +1745,507 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
     piece->plan.info = g_bytes_new(&d->status, sizeof(d->status));
 }
 
-/* ---------------------------------------------------------------------- */
-/* ROI / tiling: expand the input by the spatial-effect halo               */
-/* ---------------------------------------------------------------------- */
-
-/* Widest Gaussian sigma (micrometres on film) one diffusion-filter stage will
-   dispatch, or 0 when the stage is off / a no-op. Built from the same
-   sf_diffusion_build_plan() the CPU and GPU paths run, so the ROI padding can
-   never drift from the bank that is actually convolved. */
-static float _diffusion_pad_sigma_um(const gboolean on,
-                                     const int family,
-                                     const float strength,
-                                     const float warmth,
-                                     const float scale)
-{
-  if(!on) return 0.0f;
-  sf_diffusion_plan_t plan;
-  if(!sf_diffusion_build_plan(family, strength, warmth, &plan) || plan.p_s <= 0.0f) return 0.0f;
-  float smax = 0.0f;
-  for(int j = 0; j < plan.n; j++) smax = fmaxf(smax, plan.sigma_um[j]);
-  return smax * fmaxf(scale, 1e-3f);
-}
-
-static float _max_halo_sigma(const dt_iop_spektrafilm_params_t *p,
-                             float pixel_um)
-{
-  const float inv_um = 1.0f / fmaxf(pixel_um, 1e-3f);
-  /* halation stage: first-bounce radius, scaled by halation_scale. The scale
-     has to be in the padding or a value above 1.0 under-pads. */
-  const float hal_scale = fmaxf(p->halation_scale, 1e-3f);
-  const float hal = (p->halation_on && p->halation_amount > 0.0f)
-                        ? SF_HALATION_FIRST_SIGMA_UM * SF_HALATION_PSF_SIGMAS * hal_scale * inv_um
-                        : 0.0f;
-  /* scatter stage: widest core+tail component, scaled by its own
-     scatter_scale (independent from halation_scale since the scatter_amount/
-     scatter_scale split). */
-  const float scat_scale = fmaxf(p->scatter_scale, 1e-3f);
-  const float scat = (p->halation_on && p->scatter_amount > 0.0f)
-                         /* SF_SCATTER_TAIL_MAX_UM is already the widest tail
-                            component's sigma, so it needs no further factor.
-                            SF_HALATION_PSF_SIGMAS is sqrt(n_bounces) and
-                            belongs to the halation term above only; applying
-                            it here as well would pad scatter 1.73x wider than
-                            anything it dispatches. */
-                         ? SF_SCATTER_TAIL_MAX_UM * scat_scale * inv_um
-                         : 0.0f;
-  /* The widest of film-stage and print-stage diffusion determines the ROI
-     padding — both must fit in the expanded tile. Take the widest component of
-     the actual Gaussian bank each stage will dispatch: the bloom scale differs by 2.6x across the
-     four families (BPM
-     380*2.5 um vs cinebloom 1000*2.5 um), so one constant either under-pads the
-     wide families or over-pads the narrow ones. */
-  const float diff = fmaxf(_diffusion_pad_sigma_um(p->diffusion_on,
-                                                   (int)p->diffusion_filter_family,
-                                                   p->diffusion_strength, p->diffusion_warmth,
-                                                   p->diffusion_scale),
-                           _diffusion_pad_sigma_um(p->print_diffusion_on,
-                                                   (int)p->print_diffusion_filter_family,
-                                                   p->print_diffusion_strength,
-                                                   p->print_diffusion_warmth,
-                                                   p->print_diffusion_scale))
-                     * inv_um;
-  /* grain stage: the clump blur and the acutance recovery are dispatched in
-     pixels rather than micrometres, so neither goes through inv_um.
-
-     The clump blur is a fixed pixel radius by design (see its dispatch in
-     process()), scaled down by preview_scale, which never exceeds 1, so the
-     unscaled radius is the bound. It must not be converted through pixel_um:
-     that would scale the pad by SF_GRAIN_REF_UM/pixel_um, a factor below 1
-     whenever the full-resolution long edge is under
-     film_format_mm*1000/SF_GRAIN_REF_UM pixels -- 3600 px at the 36 mm
-     default. The acutance recovery that follows it is bounded the same way.
-
-     The per-sub-layer dye-cloud blur inside the sampler stays uncovered. Its
-     sigma comes from a sub-layer's per-particle optical density, which only
-     exists once the simulation is built, and the simulation is not available
-     at ROI time. Bounding it with a constant would mean either capping a blur
-     the reference does not cap -- changing rendered grain on every stock -- or
-     inventing a ceiling with no data behind it, so it goes unpadded. Covering
-     it would need the sigma plumbed out of the simulation and made available
-     before the simulation is built. */
-  const float grain = (p->grain_on && p->grain_amount > 0.0f)
-                          ? fmaxf(p->grain_blur_base
-                                      * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN),
-                                  (p->grain_usm_amount > 0.0f) ? p->grain_usm_sigma : 0.0f)
-                          : 0.0f;
-  /* coupler halo: gaussian core plus the widest exponential-tail component.
-     Both are persisted absolutes and are handed to the simulation unchanged,
-     so they are read here rather than assumed: the core reaches 60 um and the
-     tail 400 um, and any fixed pair under-pads the upper half of both ranges.
-     The tail term is gated on its weight, the same condition process() applies
-     before dispatching it. */
-  const float ctail = (p->couplers_tail_weight > 0.0f)
-                          ? (float)SF_EXPTAIL_R2 * p->couplers_tail_um
-                          : 0.0f;
-  const float coupler = (p->couplers_amount > 0.0f)
-                            ? fmaxf(p->couplers_diffusion_um, ctail) * inv_um
-                            : 0.0f;
-  /* scanner stage: already in pixels, so it does not go through inv_um */
-  const float scan = fmaxf(p->scan_blur,
-                           (p->scan_usm_amount > 0.0f) ? p->scan_usm_sigma : 0.0f);
-  return fmaxf(fmaxf(fmaxf(hal, scat), fmaxf(diff, scan)), fmaxf(grain, coupler));
-}
-
-void modify_roi_in(dt_iop_module_t *self,
-                   dt_dev_pixelpipe_iop_t *piece,
-                   const dt_iop_roi_t *roi_out,
-                   dt_iop_roi_t *roi_in)
-{
-  *roi_in = *roi_out;
-  const dt_iop_spektrafilm_data_t *const d = (const dt_iop_spektrafilm_data_t *)piece->data;
-  if(!d) return;
-  /* film_format_mm is the format's long-edge dimension; buf_in.width alone
-     is the SHORT edge for portrait-oriented images (post-orientation), so
-     using it directly here would under-scale pixel_um (and every halo/grain/
-     halation size derived from it) by the aspect ratio for portrait shots. */
-  const float full_long_edge
-    = fmaxf(fmaxf((float)piece->buf_in.width, (float)piece->buf_in.height) * roi_out->scale, 1.0f);
-  const float pixel_um = d->p.film_format_mm * 1000.0f / full_long_edge;
-  const int halo = (int)ceilf(SF_HALO_SIGMAS * _max_halo_sigma(&d->p, pixel_um));
-  if(halo <= 0) return;
-  const int img_w = (int)roundf((float)piece->buf_in.width * roi_out->scale);
-  const int img_h = (int)roundf((float)piece->buf_in.height * roi_out->scale);
-  int x0 = roi_out->x - halo, y0 = roi_out->y - halo;
-  int x1 = roi_out->x + roi_out->width + halo, y1 = roi_out->y + roi_out->height + halo;
-  if(x0 < 0) x0 = 0;
-  if(y0 < 0) y0 = 0;
-  if(img_w > 0 && x1 > img_w) x1 = img_w;
-  if(img_h > 0 && y1 > img_h) y1 = img_h;
-  roi_in->x = x0;
-  roi_in->y = y0;
-  roi_in->width = x1 - x0;
-  roi_in->height = y1 - y0;
-}
-
 void tiling_callback(dt_iop_module_t *self,
                      dt_dev_pixelpipe_iop_t *piece,
                      const dt_iop_roi_t *roi_in,
                      const dt_iop_roi_t *roi_out,
                      dt_develop_tiling_t *tiling)
 {
-  const dt_iop_spektrafilm_data_t *const d = (const dt_iop_spektrafilm_data_t *)piece->data;
-  /* Guarded as in modify_roi_in(). With no piece data there are no parameters
-     to size the halo from, so report a plain two-buffer, no-overlap stage:
-     the tiler still gets a usable plan, and the module passes pixels through
-     in that state anyway. */
-  if(!d)
-  {
-    tiling->factor = 2.0f;
-    tiling->factor_cl = 2.0f;
-    tiling->maxbuf = 1.0f;
-    tiling->maxbuf_cl = 1.0f;
-    tiling->overhead = 0;
-    tiling->overlap = 0;
-    tiling->align = 1;
-    return;
-  }
-  /* see modify_roi_in: film_format_mm is the long-edge dimension */
-  const float full_long_edge
-    = fmaxf(fmaxf((float)piece->buf_in.width, (float)piece->buf_in.height) * roi_in->scale, 1.0f);
-  const float pixel_um = d->p.film_format_mm * 1000.0f / full_long_edge;
-  /* Peak simultaneous buffers, in multiples of one RGBA tile.
-     CPU: input + output (2.0) plus plane and two work buffers at 3 channels
-     and the 1-channel scratch (2.5), 4.5 for every stage; one work buffer is
-     the output buffer itself where that is large enough, which the estimate
-     does not count on. A decimated blur adds its low-resolution field twice
-     at 3 channels, 0.375 at the smallest block size of 2, for 4.875, which
-     factor rounds up.
-     OpenCL: input + output plus four float4 buffers, 6.0 for every stage. A
-     decimated blur adds its low-resolution field twice, half a buffer at the
-     smallest block size of 2, plus the few pixels its grid overhangs the
-     tile, for 6.75.
-     Understating these lets the tiler pick tiles that then fail to allocate,
-     and the CPU path answers an allocation failure with a passthrough of that
-     tile -- unprocessed rectangles inside an otherwise processed frame, not a
-     clean skip -- so the estimate has to be an upper bound. */
-  tiling->factor = 5.0f;
-  tiling->factor_cl = 6.75f;
-  tiling->maxbuf = 1.0f;
-  tiling->maxbuf_cl = 1.0f;
-  /* Constant tables uploaded once per run and independent of tile size: the
-     two PCHIP table sets dominate, and they scale with SF_LUT_STEPS. */
-  const int steps = SF_LUT_STEPS;
-  size_t overhead = (size_t)192 * 192 * 3 * sizeof(float); /* spectral upsampling table */
-  const size_t n3 = (size_t)steps * steps * steps * 3;
-  const size_t m3 = (size_t)(steps - 1) * (steps - 1) * (steps - 1) * 3;
-  const size_t set = (4 * n3 + 2 * m3) * sizeof(float);
-  overhead += d->p.scan_film ? set : 2 * set;
-  tiling->overhead = overhead;
-  tiling->overlap = (unsigned)ceilf(SF_HALO_SIGMAS * _max_halo_sigma(&d->p, pixel_um));
-  tiling->align = 1;
-}
-
-/* ---------------------------------------------------------------------- */
-/* process                                                                */
-/* ---------------------------------------------------------------------- */
-
-/* base-10 conversions matching sf_pow10f / sf_log10f in spektrafilm.cl */
-static inline float _sf_pow10f(const float x)
-{
-  return grain_exp2f(x * 3.321928094887362f);
-}
-
-static inline float _sf_log10f(const float x)
-{
-  return grain_log2f(x) * 0.3010299956639812f;
-}
-
-static void _passthrough(const float *in,
-                         float *out,
-                         int w,
-                         int oh,
-                         int ow,
-                         int ox,
-                         int oy)
-{
-  for(int y = 0; y < oh; y++)
-    for(int x = 0; x < ow; x++)
-    {
-      const float *s = in + ((size_t)(y + oy) * w + (x + ox)) * 4;
-      float *o = out + ((size_t)y * ow + x) * 4;
-      o[0] = s[0];
-      o[1] = s[1];
-      o[2] = s[2];
-      o[3] = s[3];
-    }
-}
-
-/* Per-image salt for the grain and glare seeds, derived from the EXIF
-   capture date and time: duplicates of an image share the same pattern, and
-   it stays the same across re-imports and machines, while images taken at
-   different times get different patterns. */
-static uint32_t _grain_salt(const dt_dev_pixelpipe_iop_t *piece)
-{
-  const uint64_t t = (uint64_t)piece->pipe->image.exif_datetime_taken;
-  return grain_hash(grain_hash((uint32_t)t) ^ (uint32_t)(t >> 32));
-}
-
-/* Radius of the direct Gaussian kernel at `sigma`, as dt_gaussian_kernel_1d()
-   sets it: how far such a blur reaches. */
-static int _sf_kernel_reach(const float sigma)
-{
-  if(!(sigma > 0.0f)) return 0;
-  return CLAMP((int)fminf(3.0f * sigma + 0.5f, (float)SF_GAUSS_MAX_RADIUS), 1,
-               SF_GAUSS_MAX_RADIUS);
-}
-
-/* Reach of the stages from the scan on: the glare veil's blur and the
-   scanner's blur and unsharp mask. */
-static int _sf_scan_reach(const dt_iop_spektrafilm_params_t *const p,
-                          const float preview_scale)
-{
-  int reach = 0;
-  if(!p->scan_film && p->glare_percent > 0.0f)
-    reach += _sf_kernel_reach(SF_GLARE_BLUR_PX * preview_scale);
-  if(p->scan_blur > 0.0f) reach += _sf_kernel_reach(p->scan_blur * preview_scale);
-  if(p->scan_usm_sigma > 0.0f && p->scan_usm_amount > 0.0f)
-    reach += _sf_kernel_reach(p->scan_usm_sigma * preview_scale);
-  return reach;
-}
-
-/* Reach of the grain stage: the widest dye-cloud blur, which process() and
-   process_cl() pass in, the clump blur and the unsharp mask after it. */
-static int _sf_grain_reach(const dt_iop_spektrafilm_params_t *const p,
-                           const float preview_scale,
-                           const float dye_sigma_max)
-{
-  int reach = _sf_kernel_reach(dye_sigma_max);
-  reach += _sf_kernel_reach(p->grain_blur_base * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN)
-                            * preview_scale);
-  if(p->grain_usm_sigma > 0.0f && p->grain_usm_amount > 0.0f)
-    reach += _sf_kernel_reach(p->grain_usm_sigma * preview_scale);
-  return reach;
-}
-
-/* The window of the w x h buffer the stages still to come have to compute:
-   the output window (ox, oy, ow, oh) with `reach` pixels on every side,
-   clipped to the buffer.
-
-   Once the last blur with unbounded reach has run -- the recursive and the
-   decimated ones, which halation, the diffusion filters and the coupler
-   diffusion use -- every stage left is per pixel or blurs with a direct
-   kernel, so an output pixel depends on its neighbours up to the sum of the
-   kernel radii still to come. With that sum as `reach`, the output window
-   comes out of the window as it would out of the whole buffer: where the
-   window ends at the buffer's edge the blurs hold the same edge value, and
-   elsewhere the pixels they get wrong lie in the margin. */
-static void _sf_work_window(const int w,
-                            const int h,
-                            const int ox,
-                            const int oy,
-                            const int ow,
-                            const int oh,
-                            const int reach,
-                            int *x0,
-                            int *y0,
-                            int *ww,
-                            int *wh)
-{
-  *x0 = MAX(ox - reach, 0);
-  *y0 = MAX(oy - reach, 0);
-  *ww = MIN(ox + ow + reach, w) - *x0;
-  *wh = MIN(oy + oh + reach, h) - *y0;
-}
-
-/* Cuts the interleaved 3-channel w x h `plane` down to _sf_work_window() in
-   place and updates the buffer's size and the offset (ox, oy) of the output
-   window in it. (wx, wy), the buffer's origin in the input ROI, moves
-   along. */
-static void _sf_shrink_to_window(float *const plane,
-                                 int *w,
-                                 int *h,
-                                 int *ox,
-                                 int *oy,
-                                 const int ow,
-                                 const int oh,
-                                 const int reach,
-                                 int *wx,
-                                 int *wy)
-{
-  int x0, y0, ww, wh;
-  _sf_work_window(*w, *h, *ox, *oy, ow, oh, reach, &x0, &y0, &ww, &wh);
-  if(ww == *w && wh == *h) return;
-  /* rows move towards the start of the buffer, each one to at or before
-     where it was */
-  for(int y = 0; y < wh; y++)
-    memmove(plane + (size_t)y * ww * 3, plane + ((size_t)(y + y0) * *w + x0) * 3,
-            sizeof(float) * ww * 3);
-  *w = ww;
-  *h = wh;
-  *ox -= x0;
-  *oy -= y0;
-  *wx += x0;
-  *wy += y0;
-}
-
-void process(dt_iop_module_t *self,
-             dt_dev_pixelpipe_iop_t *piece,
-             const void *const ivoid,
-             void *const ovoid,
-             const dt_iop_roi_t *const roi_in,
-             const dt_iop_roi_t *const roi_out)
-{
+  default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   const dt_iop_spektrafilm_data_t *const d = piece->data;
-  /* process the FULL input ROI (expanded by modify_roi_in), then crop roi_out.
-     The work buffer is the whole input ROI up to the last blur with unbounded
-     reach and a window of it from there on, see _sf_shrink_to_window(): w, h
-     and npix are its size, (wx, wy) its origin in the input ROI and (ox, oy)
-     the output window's offset in it. */
-  const int iw = roi_in->width;
-  int w = roi_in->width, h = roi_in->height;
-  const int ow = roi_out->width, oh = roi_out->height;
-  int ox = roi_out->x - roi_in->x, oy = roi_out->y - roi_in->y;
-  int wx = 0, wy = 0;
-  size_t npix = (size_t)w * h;
-  const float *const in = (const float *)ivoid;
-  float *const out = (float *)ovoid;
-
-  const sf_sim_t *const sim = d ? d->sim : NULL;
-  if(!sim)
-  {
-    _passthrough(in, out, w, oh, ow, ox, oy);
-    return;
-  }
-
-  /* physical micrometres per pixel at this pipe resolution; film_format_mm
-     is the long-edge dimension, see modify_roi_in */
-  const float full_long_edge
-    = fmaxf(fmaxf((float)piece->buf_in.width, (float)piece->buf_in.height) * roi_in->scale, 1.0f);
-  const float pixel_um = d->p.film_format_mm * 1000.0f / full_long_edge;
-  /* Fixed pixel radii (grain clumps, the two unsharp masks, the glare veil) were
-     validated at export resolution; darktable's preview pipe renders the same
-     image smaller, where the same nominal radius covers much more real scene
-     detail. Shrink them there, but never grow them past 1:1. */
-  const float preview_scale = fminf(roi_in->scale, 1.0f);
-
-  float *plane = dt_alloc_align_float(npix * 3);  /* raw / lograw / cmy, in place */
-  float *scratch = dt_alloc_align_float(npix);    /* 1ch blur scratch and the glare field */
-  /* two 3-channel work buffers for the spatial stages: the scratch of a blur
-     and the accumulator of a bank of them. buf_a also holds the DIR coupler
-     correction field and then grain's flat buffers. The output buffer is
-     not written before the final crop, so it serves as buf_b where it is
-     large enough, which it is whenever the input ROI has little padding. */
-  const gboolean out_is_buf_b = (size_t)ow * oh * 4 >= npix * 3;
-  float *buf_a = dt_alloc_align_float(npix * 3);
-  float *buf_b = out_is_buf_b ? out : dt_alloc_align_float(npix * 3);
-  if(!plane || !scratch || !buf_a || !buf_b)
-  {
-    dt_free_align(plane);
-    dt_free_align(scratch);
-    dt_free_align(buf_a);
-    if(!out_is_buf_b) dt_free_align(buf_b);
-    _passthrough(in, out, w, oh, ow, ox, oy);
-    return;
-  }
-
-  /* 1) camera exposure: work RGB -> spectral upsampling -> film raw exposure
-        (includes the film-exposure EV) */
-  sf_sim_expose(sim, in, plane, npix, 4, 3);
-
-  /* 2) pre-film spatial effects on LINEAR exposure, spektrafilm's order:
-        highlight boost -> diffusion filter -> halation */
-  sf_boost_highlights(plane, w, h, d->p.boost_ev, d->p.boost_range, d->p.protect_ev);
-  if(d->p.diffusion_on)
-    sf_diffusion_filter(plane, w, h, roi_in->x, roi_in->y, (double)pixel_um,
-                        (int)d->p.diffusion_filter_family,
-                        d->p.diffusion_strength, d->p.diffusion_scale, d->p.diffusion_warmth,
-                        buf_a, buf_b);
-  if(d->p.halation_on && (d->p.scatter_amount > 0.0f || d->p.halation_amount > 0.0f))
-  {
-    double hal_strength[3], hal_sigma_um;
-    sf_sim_halation_params(sim, hal_strength, &hal_sigma_um);
-    /* modify_roi_in()/tiling_callback() already padded for at most
-       SF_HALATION_FIRST_SIGMA_UM (see _max_halo_sigma); clamp so a future
-       pack entry larger than that can't under-pad the halo. */
-    hal_sigma_um = fmin(hal_sigma_um, (double)SF_HALATION_FIRST_SIGMA_UM);
-    /* per-film scatter PSF; clamped so a pack cannot outrun the ROI padding */
-    double sc_core[3], sc_tail[3], sc_w[3];
-    sf_sim_scatter_params(sim, sc_core, sc_tail, sc_w);
-    for(int c = 0; c < 3; c++)
-    {
-      sc_core[c] = fmin(sc_core[c], (double)SF_SCATTER_CORE_CLAMP_UM);
-      sc_tail[c] = fmin(sc_tail[c], (double)SF_SCATTER_TAIL_CLAMP_UM);
-    }
-    sf_halation(plane, w, h, roi_in->x, roi_in->y, (double)pixel_um, sc_core, sc_tail, sc_w,
-                d->p.scatter_amount, d->p.scatter_scale, d->p.halation_amount,
-                d->p.halation_scale, hal_strength, hal_sigma_um, buf_a, buf_b, scratch);
-  }
-
-  /* DIR coupler correction field: in buf_a, or with a tail mixed in buf_b */
-  float *corr = buf_a;
-
-  /* 3) film development: log exposure, DIR coupler inhibition (the correction
-        field diffuses in the emulsion: gaussian, sigma 20 um as in the
-        reference), density curves */
-  sf_sim_lograw(sim, plane, npix, 3);
-  const int couplers = (d->p.couplers_amount > 0.0f);
-  if(couplers)
-  {
-    sf_sim_develop_corr(sim, plane, corr, npix, 3);
-    double cdiff_um, ctail_um, ctail_w;
-    sf_sim_coupler_diffusion(sim, &cdiff_um, &ctail_um, &ctail_w);
-    const float csigma = (float)cdiff_um / fmaxf(pixel_um, 1e-3f);
-    if(ctail_w > 0.0)
-    {
-      /* corr = (1-w)*gauss(corr) + w*exptail(corr); exptail is upstream's
-         3-gaussian mixture surrogate (fast_exponential_filter, n=3) */
-      const float amp[3] = { SF_EXPTAIL_A0, SF_EXPTAIL_A1, SF_EXPTAIL_A2 };
-      const float rat[3] = { SF_EXPTAIL_R0, SF_EXPTAIL_R1, SF_EXPTAIL_R2 };
-      const float tail_px = (float)ctail_um / fmaxf(pixel_um, 1e-3f);
-      /* every term blurs `corr` itself, which a blur leaves alone, and
-         sf_blur_plane3_wide_accum() passes it on unblurred below
-         SF_GAUSS_MIN_SIGMA. The terms that are not decimated go one channel
-         at a time through `scratch`, so buf_b is free to take the mix. */
-      float *const mix = buf_b;
-      const float wbase = 1.0f - (float)ctail_w;
-      sf_blur_plane3_wide_accum(corr, mix, w, h, roi_in->x, roi_in->y, csigma, NULL, 0, scratch);
-      DT_OMP_FOR()
-      for(size_t i = 0; i < npix * 3; i++) mix[i] = wbase * mix[i];
-      for(int g3 = 0; g3 < 3; g3++)
-      {
-        const float ts = rat[g3] * tail_px;
-        const float wk = (float)ctail_w * amp[g3];
-        /* fma-pinned in the blur, matching spektrafilm_diffusion_accum */
-        sf_blur_plane3_wide_accum(corr, mix, w, h, roi_in->x, roi_in->y, ts,
-                                  (const float[3]){ wk, wk, wk }, 0, scratch);
-      }
-      corr = mix;
-    }
-    else if(csigma > 0.1f)
-      sf_blur_plane3_wide(corr, w, h, roi_in->x, roi_in->y, csigma, buf_b);
-  }
-  sf_sim_develop(sim, plane, couplers ? corr : NULL, plane, npix, 3, 3);
-
-  /* The print diffusion filter is the one blur with unbounded reach that may
-     still follow. Without it the buffer shrinks here, before grain; with it,
-     after the filter. */
-  sf_diffusion_plan_t pplan;
-  const gboolean print_diffusion
-      = !d->p.scan_film && d->p.print_diffusion_on
-        && sf_diffusion_build_plan((int)d->p.print_diffusion_filter_family,
-                                   d->p.print_diffusion_strength,
-                                   d->p.print_diffusion_warmth, &pplan)
-        && pplan.p_s > 0.0f;
-  const int scan_reach = _sf_scan_reach(&d->p, preview_scale);
-  const gboolean grain = d->p.grain_on && d->p.grain_amount > 0.0f;
-  if(!print_diffusion && !grain)
-  {
-    _sf_shrink_to_window(plane, &w, &h, &ox, &oy, ow, oh, scan_reach, &wx, &wy);
-    npix = (size_t)w * h;
-  }
-
-  /* 4) grain on the developed CMY film density: sample a grained density,
-        take its difference from the clean one, scale by strength, add it
-        back, then clump-blur the combined field and recover acutance with
-        the multiplicative unsharp mask (upstream's blur/usm pair) */
-  if(grain)
-  {
-    const uint32_t salt = _grain_salt(piece);
-    const float amount = d->p.grain_amount;
-    const int mono = sf_sim_film_bw(sim); /* B&W: achromatic grain */
-    /* sf_grain_delta_ml's layer_npart is precomputed at sf_sim_build time
-       against the fixed SF_GRAIN_REF_UM reference scale (it depends on
-       curve/coupler state baked in at build time, not just resolution);
-       rescale it live to the real pixel_um here. */
-    const float npart_scale = (pixel_um * pixel_um) / (SF_GRAIN_REF_UM * SF_GRAIN_REF_UM);
-    /* grain_blur_base/SF_GRAIN_DYE_BLUR_UM/grain_usm_sigma are fixed
-       pixel radii, validated against upstream at whatever single
-       resolution each of its own renders happens to use -- upstream has
-       no notion of "the same image, but at a temporarily reduced preview
-       resolution for interactive editing speed" the way darktable's
-       preview pipe does. Without this, the SAME nominal pixel radius
-       covers a much larger fraction of real scene detail in a
-       downscaled preview than at full/export resolution (a real image
-       edge that spans ~30px at full res might span ~4px in a heavily
-       zoomed-out preview), producing visible over-sharpening ringing on
-       actual scene content, not just grain texture, that isn't present
-       at 1:1/export. Capped at 1.0 so zooming in PAST 100% doesn't grow
-       the radii beyond what was actually validated. Particle density
-       (npart_scale above) is NOT touched by this -- it's correctly
-       resolution-dependent via pixel_um already, confirmed against the
-       reference at multiple different resolutions. */
-    float grms[3], gunif[3], gdmin[3];
-    /* gdmin here is what the SAMPLER adds -- the sum of the per-sub-layer
-       floors, not the film's single density_min. The two coincide for a
-       single-layer stock and differ for a multi-sub-layer one, where
-       density_min would leave the delta with a constant positive mean. */
-    sf_sim_grain_dmin_total(sim, gdmin);
-    float gdmin_unused[3];
-    sf_sim_film_grain3(sim, grms, gunif, gdmin_unused); /* per-film catalogue grain
-                                      (rms-granularity, uniformity, density
-                                      floor), read per stock */
-    sf_grain_layers_t layers;
-    sf_sim_grain_layers(sim, &layers); /* n==1 for a single-layer curve fit
-                                      is already valid data (see the
-                                      function's own comment): every stock
-                                      goes through this one mechanism. */
-    const int nsub = layers.n;
-
-    /* Upstream's per-sub-layer dye-cloud blur (layer_particle_model's
-       blur_particle, grain.py) runs INSIDE the particle sampler, on each
-       sub-layer's raw draw independently, before the main clump blur
-       below ever sees it. Its sigma depends only on that sub-layer's own
-       per-particle optical density (dmax/npart) -- constant across the
-       whole image for a given (channel, sub-layer), so compute it once here. */
-    float dye_sigma[3][SF_GRAIN_MAX_SUBLAYERS];
-    for(int c = 0; c < 3; c++)
-      for(int sl = 0; sl < nsub; sl++)
-      {
-        const float npart_c = (float)layers.layer_npart[sl][c] * npart_scale;
-        const float od_particle = (float)layers.layer_dmax[sl][c] / fmaxf(npart_c, 1e-6f);
-        dye_sigma[c][sl] = SF_GRAIN_DYE_BLUR_UM * d->p.grain_dye_cloud
-                           * sqrtf(fmaxf(od_particle, 0.0f)) * preview_scale;
-      }
-
-    if(!print_diffusion)
-    {
-      float dye_max = 0.0f;
-      for(int c = 0; c < 3; c++)
-        for(int sl = 0; sl < nsub; sl++) dye_max = fmaxf(dye_max, dye_sigma[c][sl]);
-      _sf_shrink_to_window(plane, &w, &h, &ox, &oy, ow, oh,
-                           scan_reach + _sf_grain_reach(&d->p, preview_scale, dye_max), &wx, &wy);
-      npix = (size_t)w * h;
-    }
-    /* image coordinates of the buffer's origin, for the grain seeds */
-    const int roi_x = roi_in->x + wx, roi_y = roi_in->y + wy;
-
-    /* buf_a is free since development and holds three flat buffers here: the
-       samples of one sub-layer, their dye-blurred sum over the sub-layers,
-       and each pixel's position on the channel's total curve, which the
-       sub-layers share */
-    float *const raw = buf_a, *const sum = buf_a + npix, *const pos = buf_a + 2 * npix;
-    const int n_out_ch = mono ? 1 : 3;
-    for(int oc = 0; oc < n_out_ch; oc++)
-    {
-      const int channel_idx = mono ? 1 : oc; /* mono uses channel 1's curve/params for the
-                                                  achromatic draw, matching sf_grain_delta_ml */
-      const int seed_ch = mono ? 0 : oc; /* mono seeds as sl*10 (no channel term), matching
-                                             sf_grain_delta_ml's own convention exactly */
-      const float unif_ch = gunif[channel_idx];
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(plane, layers)                                    \
-    firstprivate(pos, npix, mono, channel_idx) schedule(static) num_threads(darktable.num_openmp_threads)
-#endif
-      for(size_t k = 0; k < npix; k++)
-      {
-        const float density = mono ? (plane[k * 3 + 0] + plane[k * 3 + 1] + plane[k * 3 + 2])
-                                         * DT_ONE_THIRD
-                                   : plane[k * 3 + channel_idx];
-        pos[k] = sf_grain_curve_pos(&layers, density, channel_idx);
-      }
-      for(int sl = 0; sl < nsub; sl++)
-      {
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(layers)                                           \
-    firstprivate(raw, pos, w, h, roi_x, roi_y, channel_idx, seed_ch, sl, unif_ch, npart_scale,   \
-                 salt) schedule(static) num_threads(darktable.num_openmp_threads)
-#endif
-        for(int y = 0; y < h; y++)
-          for(int x = 0; x < w; x++)
-          {
-            const size_t k = (size_t)y * w + x;
-            raw[k] = sf_grain_raw_sample_sl(&layers, pos[k], channel_idx, seed_ch, sl,
-                                            (uint32_t)(x + roi_x), (uint32_t)(y + roi_y),
-                                            unif_ch, npart_scale, salt);
-          }
-        /* dye-cloud blur: each sub-layer independently, no variance
-           restoration (matching upstream: layer_particle_model doesn't
-           renormalize after its blur_particle pass either). The blur adds
-           the sub-layer to the sum as it delivers it. */
-        sf_blur_plane1_accum(raw, sum, w, h, dye_sigma[channel_idx][sl], sl == 0, scratch);
-      }
-      /* combine: subtract the density floor and the original clean density
-         from the summed sub-layers, scale by strength, and add the delta
-         onto the density. A color channel's draw reads its own channel of
-         `plane` only, and the achromatic one writes all three at once, so
-         the delta goes straight in.
-         The floor comes off in a pass of its own: this file is built with
-         -ffast-math on GCC, which in one expression is free to add the floor
-         and the density first and subtract their sum, and does so where it
-         vectorizes the loop. */
-      const float floor_d = gdmin[channel_idx];
-#ifdef _OPENMP
-#pragma omp parallel for default(none)                                                           \
-    firstprivate(sum, npix, floor_d) schedule(static) num_threads(darktable.num_openmp_threads)
-#endif
-      for(size_t k = 0; k < npix; k++) sum[k] -= floor_d;
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(plane)                                             \
-    firstprivate(sum, npix, channel_idx, mono, oc, amount) schedule(static) num_threads(darktable.num_openmp_threads)
-#endif
-      for(size_t k = 0; k < npix; k++)
-      {
-        const float density = mono ? (plane[k * 3 + 0] + plane[k * 3 + 1] + plane[k * 3 + 2])
-                                         * DT_ONE_THIRD
-                                   : plane[k * 3 + channel_idx];
-        const float delta = (sum[k] - density) * amount;
-        if(mono)
-          for(int c = 0; c < 3; c++) plane[k * 3 + c] += delta;
-        else
-          plane[k * 3 + oc] = density + delta;
-      }
-    }
-    /* No DC-centring pass, because the delta is zero-mean by construction: the
-       sampler draws an unbiased Poisson (spektra_core.h) and the combine above
-       takes back exactly the floors the sampler added -- see
-       sf_sim_grain_dmin_total(). The subtracted term must be that sum;
-       grain_density_min in its place leaves a constant +(sum - density_min)
-       per unit strength. */
-    /* The combine above adds the still-UNBLURRED delta onto the clean density, so
-       the clump blur below runs on the grained ABSOLUTE density -- image detail and grain
-       together -- which is what upstream blurs (_finalize_grain in grain.py
-       smooths density_cmy_out itself, not a separate grain layer).
-
-       Blurring only the delta and adding it to an untouched clean signal leaves
-       real image detail at full sharpness, and the multiplicative unsharp mask
-       further down then sharpens it anyway. That mask exists solely to recover
-       the acutance this blur takes away: the two are a tuned pair
-       (params_schema.py annotates the blur "optimized to go with the mult usm
-       below" and the usm "optimized to go with the blur above"). Running the
-       recovery half without the loss half is over-sharpening by construction,
-       and reads as crunchy, over-defined edges on fine high-contrast texture.
-       Softening genuine detail here is intended, not a side effect -- it is
-       what the emulsion does, and what upstream's own output shows. */
-    /* Upstream's grain blur (GrainParams.blur, params_schema.py) is a
-       literal FIXED pixel sigma (0.8), independent of pixel_um/resolution/
-       film_format_mm -- confirmed empirically: measuring the real
-       reference's noise autocorrelation at two different resolutions
-       (87.5 and 35 um/px) gave near-identical radial profiles. Physical
-       scaling lives entirely in particle DENSITY, which is pixel_um-driven
-       above, and not in this smoothing pass. preview_scale is a SEPARATE,
-       darktable-only correction (see its own comment above): upstream renders
-       one real resolution, but darktable's preview pipe renders the same
-       image at a temporarily reduced resolution for interactive speed,
-       so this fixed radius needs shrinking there or it over-affects real
-       scene detail relative to what 1:1/export shows. */
-    const float sigma = d->p.grain_blur_base * fmaxf(d->p.grain_blur, SF_GRAIN_BLUR_MIN)
-                         * preview_scale;
-    /* No variance-restoration renorm here -- upstream's own grain
-       finalization (_finalize_grain in grain.py) has none either; it just
-       blurs and lets the natural contrast reduction stand, matching real
-       optical clumping. Restoring full pre-blur variance would make grain
-       higher-contrast, and therefore visually coarser, than upstream at any
-       matching sigma. */
-    sf_blur_plane3(plane, w, h, sigma, buf_b);
-    /* Acutance recovery for the blur above, and only meaningful because of it:
-       these two are tuned together (defaults sigma 0.7 / amount 1.5). */
-    if(d->p.grain_usm_sigma > 0.0f && d->p.grain_usm_amount > 0.0f)
-      /* The reference's multiplicative USM (_finalize_grain in grain.py)
-         runs on the ABSOLUTE density -- the grain sampler's floor is still
-         present and is only removed afterwards (add_micro_structure -> blur
-         -> USM -> -= density_min). The delta combine above already took the
-         floor back out, so pass it back in here: without it the D/blur(D)
-         ratio is ill-conditioned in the deepest shadows and the USM
-         amplifies shadow noise the reference never does. */
-      sf_multiplicative_unsharp_mask3(plane, w, h, d->p.grain_usm_sigma * preview_scale,
-                                       d->p.grain_usm_amount, gdmin, buf_b);
-  }
-
-  /* 5) print exposure + development (skipped in scan-film mode) */
-  if(!d->p.scan_film)
-  {
-    sf_sim_print_expose(sim, plane, plane, npix, 3, 3);
-    if(print_diffusion)
-    {
-      /* the filter scatters light, so it runs on linear print exposure, as the
-         reference's printing.expose does, and the result goes back to log10
-         with the reference's 1e-10 floor. Same conversions as
-         spektrafilm_print_expose and spektrafilm_diffusion_mix make around
-         the filter. */
-      DT_OMP_FOR()
-      for(size_t k = 0; k < npix * 3; k++) plane[k] = _sf_pow10f(plane[k]);
-      sf_diffusion_filter(plane, w, h, roi_in->x + wx, roi_in->y + wy, (double)pixel_um,
-                          (int)d->p.print_diffusion_filter_family,
-                          d->p.print_diffusion_strength, d->p.print_diffusion_scale,
-                          d->p.print_diffusion_warmth, buf_a, buf_b);
-      DT_OMP_FOR()
-      for(size_t k = 0; k < npix * 3; k++) plane[k] = _sf_log10f(fmaxf(plane[k], 0.0f) + 1e-10f);
-    }
-    if(print_diffusion)
-    {
-      _sf_shrink_to_window(plane, &w, &h, &ox, &oy, ow, oh, scan_reach, &wx, &wy);
-      npix = (size_t)w * h;
-    }
-    sf_sim_print_develop(sim, plane, plane, npix, 3, 3);
-  }
-
-  /* 6) scanning: viewing light through the print/film -> XYZ, plus the viewing
-        glare veil in XYZ ([gl] add_glare, skipped when the film itself is
-        scanned), -> work RGB with OkLCh gamut compression. `scratch` carries
-        the glare field into the scan. */
-  const gboolean glare = !d->p.scan_film && d->p.glare_percent > 0.0f;
-  if(glare)
-    sf_glare_field(scratch, w, h, d->p.glare_percent, SF_GLARE_ROUGHNESS,
-                   SF_GLARE_BLUR_PX * preview_scale, roi_in->x + wx, roi_in->y + wy,
-                   _grain_salt(piece), buf_b);
-  sf_sim_scan(sim, plane, glare ? scratch : NULL, plane, npix, 3, 3);
-
-  /* 6b) scanner optics on the scanned RGB, over the output window and the
-         margin around it, so the crop below never sees an edge artifact
-         ([sc] ScannerParams lens_blur / unsharp_mask). */
-  if(d->p.scan_blur > 0.0f)
-    sf_blur_plane3(plane, w, h, d->p.scan_blur * preview_scale, buf_b);
-  if(d->p.scan_usm_sigma > 0.0f && d->p.scan_usm_amount > 0.0f)
-    sf_unsharp_mask3(plane, w, h, d->p.scan_usm_sigma * preview_scale, d->p.scan_usm_amount,
-                     buf_b);
-
-#ifdef _OPENMP
-#pragma omp parallel for default(none) shared(plane)                                              \
-    firstprivate(out, in, w, iw, ow, oh, ox, oy, wx, wy) schedule(static) num_threads(darktable.num_openmp_threads)
-#endif
-  for(int y = 0; y < oh; y++)
-    for(int x = 0; x < ow; x++)
-    {
-      const float *pl = plane + ((size_t)(y + oy) * w + (x + ox)) * 3;
-      float *o = out + ((size_t)y * ow + x) * 4;
-      o[0] = pl[0];
-      o[1] = pl[1];
-      o[2] = pl[2];
-      /* alpha from the input ROI, where the output window sits at the
-         buffer's offset plus its origin */
-      o[3] = in[((size_t)(y + oy + wy) * iw + (x + ox + wx)) * 4 + 3];
-    }
-
-  dt_free_align(plane);
-  dt_free_align(scratch);
-  dt_free_align(buf_a);
-  if(!out_is_buf_b) dt_free_align(buf_b);
+  if(!d || !d->sim) return;
+  tiling->factor = tiling->factor_cl = 8.f;
+  const int n = d->tables.steps, m = n - 1;
+  const size_t nodes = (size_t)n * n * n * 3;
+  const size_t cells = (size_t)m * m * m * 3;
+  const size_t tc = (size_t)d->tables.tc_n * d->tables.tc_n * 3;
+  tiling->overhead = MAX(tc, 4 * nodes + 2 * cells) * sizeof(float);
 }
 
-#ifdef HAVE_OPENCL
-/* Taps of the exact Gaussian for the _4c kernels, which take one tap per
-   channel: `sigma` holds one sigma per color channel, and alpha gets the taps
-   of the first. A kernel narrower than the widest of the three is centered
-   and zero-padded, which leaves its sum what it is. Returns the radius;
-   `kw4` takes 4 * (2 * SF_GAUSS_MAX_RADIUS + 1) floats. */
-static int _sf_gauss_kernel4(const float sigma[3],
-                             float *kw4)
+// capture time gives duplicates the same grain pattern across reimports
+static uint32_t _grain_hash(uint32_t x)
 {
-  float kw[2 * SF_GAUSS_MAX_RADIUS + 1];
-  int radius = 0;
-  for(int c = 0; c < 3; c++)
-    radius = MAX(radius, dt_gaussian_kernel_1d(sigma[c], kw, SF_GAUSS_MAX_RADIUS));
-  memset(kw4, 0, sizeof(float) * 4 * (2 * radius + 1));
-  for(int c = 0; c < 3; c++)
-  {
-    const int kr = dt_gaussian_kernel_1d(sigma[c], kw, SF_GAUSS_MAX_RADIUS);
-    for(int i = 0; i <= 2 * kr; i++)
-    {
-      kw4[4 * (i + radius - kr) + c] = kw[i];
-      if(c == 0) kw4[4 * (i + radius - kr) + 3] = kw[i];
-    }
-  }
-  return radius;
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  return x ^ (x >> 16);
 }
 
-/* Taps for the dye-cloud blur of one grain sub-layer, as _sf_gauss_kernel4()
-   builds them, for a float4 buffer of raw samples. A channel whose sigma is
-   not above 1e-6 has no dye-cloud blur and gets the single tap 1.0 at the
-   centre, which passes a sample through as it is. Returns the radius, or -1
-   when no channel is blurred. */
-static int _sf_dye_kernel4(const float sigma[3],
-                           float *kw4)
+typedef struct sf_render_t
 {
-  float kw[2 * SF_GAUSS_MAX_RADIUS + 1];
-  int radius = -1;
-  for(int c = 0; c < 3; c++)
-    if(sigma[c] > 1e-6f)
-      radius = MAX(radius, dt_gaussian_kernel_1d(sigma[c], kw, SF_GAUSS_MAX_RADIUS));
-  if(radius < 0) return -1;
-  memset(kw4, 0, sizeof(float) * 4 * (2 * radius + 1));
-  kw4[4 * radius + 3] = 1.0f;
-  for(int c = 0; c < 3; c++)
+  const dt_halide_backend_t *backend;
+  const dt_iop_spektrafilm_params_t *p;
+  const sf_sim_tables_t *tables;
+  dt_iop_roi_t roi;
+  float pixel_um, preview_scale;
+  uint32_t salt;
+  halide_buffer_t *image, *next, *aux, *term, *sum, *transpose;
+} sf_render_t;
+
+#define SF_RGB(v) (v)[0], (v)[1], (v)[2]
+#define SF_MONO(v) (v), (v), (v)
+
+static void _advance(sf_render_t *r)
+{
+  halide_buffer_t *const tmp = r->image;
+  r->image = r->next;
+  r->next = tmp;
+}
+
+static int _convolve(const dt_halide_backend_t *backend, halide_buffer_t *input,
+                     halide_buffer_t *transpose, halide_buffer_t *output,
+                     const float sigma[3])
+{
+  float kernel[3][2 * SF_GAUSS_MAX_RADIUS + 1];
+  int radius[3] = { 0 };
+  int width = 0;
+  for(int c = 0; c < 3; ++c)
   {
-    if(sigma[c] > 1e-6f)
-    {
-      const int kr = dt_gaussian_kernel_1d(sigma[c], kw, SF_GAUSS_MAX_RADIUS);
-      for(int i = 0; i <= 2 * kr; i++) kw4[4 * (i + radius - kr) + c] = kw[i];
-    }
+    if(sigma[c] > 0.f)
+      radius[c] = dt_gaussian_kernel_1d(sigma[c], kernel[c], SF_GAUSS_MAX_RADIUS);
     else
-      kw4[4 * radius + c] = 1.0f;
+      kernel[c][0] = 1.f;
+    width = MAX(width, radius[c]);
   }
-  return radius;
-}
-
-/* The scatter stage blurs every color channel with its own sigma. One float4
-   pass takes all three, as long as they agree on the method and, for the
-   recursion, on the number of passes: this is 0 for the exact kernel and the
-   number of recursive passes otherwise. */
-static int _sf_blur_rounds(const float sigma)
-{
-  float pass_sigma;
-  return sigma >= SF_GAUSS_EXACT_MAX_SIGMA ? sf_gauss_iir_passes(sigma, &pass_sigma) : 0;
-}
-
-/* Separable Young-van Vliet pass on the device, the GPU half of
-   sf_gauss_yvv_coeffs / _sf_gauss_iir_step. `tmp` is a scratch buffer of the same
-   shape as `src`; `dst` may be `src`. `sigma` holds one sigma per color
-   channel, and all three have to take the same number of passes.
-
-   With `acc`, the blur is not left in `dst`: the last column pass sweeps
-   forward within `tmp` and adds the result to `acc` with the channel weights
-   `wt`, or stores it there with `reset`, as spektrafilm_diffusion_accum
-   would. `dst` is then scratch for the passes before the last and may be
-   NULL for a sigma that takes a single pass; a cascade without it fails.
-
-   Both paths must run this same recursion: a blur of a different shape produces
-   a different halo width for the same sigma, and every spatial radius in the
-   module was chosen against this one. See sf_gauss_yvv_coeffs. */
-static cl_int _sf_yvv_blur_cl(const int devid,
-                              dt_iop_spektrafilm_global_data_t *gd,
-                              cl_mem src,
-                              cl_mem dst,
-                              cl_mem tmp,
-                              const int w,
-                              const int h,
-                              const float sigma[3],
-                              cl_mem acc,
-                              const float *wt,
-                              const int reset)
-{
-  float B[4], B2[4], B3[4];
-  int passes = 1;
-  for(int c = 0; c < 3; c++)
-  {
-    float b[4];
-    float pass_sigma = sigma[c];
-    const int n = sf_gauss_iir_passes(sigma[c], &pass_sigma);
-    if(c > 0 && n != passes) return DT_OPENCL_DEFAULT_ERROR;
-    passes = n;
-    sf_gauss_yvv_coeffs(pass_sigma, b);
-    B[c] = b[0];
-    B2[c] = b[2];
-    B3[c] = b[3];
-  }
-  B[3] = B[0];
-  B2[3] = B2[0];
-  B3[3] = B3[0];
-  if(!dst && (!acc || passes > 1)) return DT_OPENCL_DEFAULT_ERROR;
-  const int krow = gd->kernel_yvv_row_4c;
-  const int kcol = gd->kernel_yvv_col_4c;
-  /* the row kernels work on tiles of sizex x sizey items, up to 8 x 16, and
-     keep sizey rows of YVV_TILE_PITCH (65) elements in local memory */
-  dt_opencl_local_buffer_t locopt
-    = (dt_opencl_local_buffer_t){ .xoffset = 65, .xfactor = 0,
-                                  .yoffset = 0, .yfactor = 1,
-                                  .cellsize = 4 * sizeof(float), .overhead = 0,
-                                  .sizex = 8, .sizey = 16 };
-  if(dt_opencl_local_buffer_opt(devid, krow, &locopt) != CL_SUCCESS)
-    return DT_OPENCL_DEFAULT_ERROR;
-  const size_t row_sizes[2] = { locopt.sizex, ROUNDUP(h, locopt.sizey) };
-  const size_t row_local[2] = { locopt.sizex, locopt.sizey };
-  const size_t tile_bytes = (size_t)locopt.sizey * 65 * 4 * sizeof(float);
-  cl_int e = CL_SUCCESS;
-  for(int pass = 0; pass < passes && e == CL_SUCCESS; pass++)
-  {
-    /* only the first pass reads the source, so an out-of-place blur needs no
-       copy of it */
-    cl_mem in = pass ? dst : src;
-    e = dt_opencl_enqueue_kernel_2d_local_args(devid, krow, row_sizes, row_local,
-                                               CLARG(in), CLARG(tmp),
-                                               CLARG(w), CLARG(h), CLARG(B), CLARG(B2),
-                                               CLARG(B3), CLLOCAL(tile_bytes));
-    if(e == CL_SUCCESS && acc && pass == passes - 1)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_yvv_col_4c_accum, w, 1,
-                                           CLARG(tmp), CLARG(acc), CLARG(w),
-                                           CLARG(h), CLARG(B), CLARG(B2), CLARG(B3),
-                                           CLARG(wt[0]), CLARG(wt[1]), CLARG(wt[2]),
-                                           CLARG(reset));
-    else if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, kcol, w, 1, CLARG(tmp), CLARG(dst),
-                                           CLARG(w), CLARG(h), CLARG(B), CLARG(B2),
-                                           CLARG(B3));
-    /* a wide sigma runs as many cascaded passes; waiting on each one keeps
-       every device submission to a single pass, well inside the driver's
-       job timeout, instead of letting the whole cascade queue up as one job */
-    if(e == CL_SUCCESS && passes > 1 && !dt_opencl_finish(devid))
-      e = DT_OPENCL_DEFAULT_ERROR;
-  }
-  return e;
-}
-
-/* Device half of sf_blur_plane3_wide(): a float4 w*h buffer `src` into
-   `dst`, which may be `src`. With `acc`, `dst` is not used: the interpolation
-   adds the blur to `acc` with the channel weights `wt`, or stores it there
-   with `reset`, as spektrafilm_diffusion_accum would.
-   Only for sigmas that sf_wide_blur_plan() decimates, which is all of them
-   from SF_WIDE_BLUR_MIN_SIGMA up: fails on any other, as the destination
-   would be left unwritten. */
-static cl_int _sf_blur_wide_cl(const int devid,
-                               dt_iop_spektrafilm_global_data_t *gd,
-                               cl_mem src,
-                               cl_mem dst,
-                               const int w,
-                               const int h,
-                               const int roi_x,
-                               const int roi_y,
-                               const float sigma,
-                               cl_mem acc,
-                               const float *wt,
-                               const int reset)
-{
-  int k, lw, lh, ox, oy;
-  float sigma_low;
-  if(!sf_wide_blur_plan(sigma, w, h, roi_x, roi_y, &k, &sigma_low, &lw, &lh, &ox, &oy))
-    return DT_OPENCL_DEFAULT_ERROR;
-  float *inv = dt_alloc_align_float((size_t)k + 1);
-  float kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)];
-  const int kr = _sf_gauss_kernel4((const float[3]){ sigma_low, sigma_low, sigma_low }, kw);
-  /* up to this block size one kernel averages a block, without the buffer of
-     row sums, which is 1/k of the frame; see spektrafilm_wide_block */
-  const gboolean one_kernel = k <= 4;
-  cl_mem rows
-      = one_kernel ? NULL : dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * h);
-  cl_mem low = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * lh);
-  cl_mem lowtmp = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * lw * lh);
-  cl_mem inv_cl = dt_opencl_alloc_device_buffer(devid, sizeof(float) * (k + 1));
-  cl_mem kw_cl = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * (2 * kr + 1));
-  cl_int e = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  if(inv && (rows || one_kernel) && low && lowtmp && inv_cl && kw_cl)
-  {
-    sf_wide_blur_inv_table(k, inv);
-    const float inv2k = 1.0f / (float)(2 * k);
-    e = dt_opencl_write_buffer_to_device(devid, inv, inv_cl, 0, sizeof(float) * (k + 1), TRUE);
-    if(e == CL_SUCCESS)
-      e = dt_opencl_write_buffer_to_device(devid, kw, kw_cl, 0, sizeof(float) * 4 * (2 * kr + 1),
-                                           TRUE);
-    if(e == CL_SUCCESS && one_kernel)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_block, lw, lh, CLARG(src),
-                                           CLARG(low), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv_cl));
-    if(e == CL_SUCCESS && !one_kernel)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_rows, lw, h, CLARG(src),
-                                           CLARG(rows), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(ox));
-    if(e == CL_SUCCESS && !one_kernel)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_down, lw, lh, CLARG(rows),
-                                           CLARG(low), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv_cl));
-    /* exact kernel at the reduced sigma: the twin of sf_blur_plane3() on the
-       CPU, rows then columns */
-    if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, lw, lh, CLARG(low),
-                                           CLARG(lowtmp), CLARG(lw), CLARG(lh), CLARG(kw_cl),
-                                           CLARG(kr));
-    if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, lw, lh, CLARG(lowtmp),
-                                           CLARG(low), CLARG(lw), CLARG(lh), CLARG(kw_cl),
-                                           CLARG(kr));
-    if(e == CL_SUCCESS && acc)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up_accum, w, h, CLARG(low),
-                                           CLARG(acc), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv2k),
-                                           CLARG(wt[0]), CLARG(wt[1]), CLARG(wt[2]),
-                                           CLARG(reset));
-    else if(e == CL_SUCCESS)
-      e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_wide_up, w, h, CLARG(low),
-                                           CLARG(dst), CLARG(w), CLARG(h), CLARG(k), CLARG(lw),
-                                           CLARG(lh), CLARG(ox), CLARG(oy), CLARG(inv2k));
-  }
-  dt_free_align(inv);
-  if(rows) dt_opencl_release_mem_object(rows);
-  if(low) dt_opencl_release_mem_object(low);
-  if(lowtmp) dt_opencl_release_mem_object(lowtmp);
-  if(inv_cl) dt_opencl_release_mem_object(inv_cl);
-  if(kw_cl) dt_opencl_release_mem_object(kw_cl);
-  return e;
-}
-
-/* Blurs the color channels of `src` with one sigma each and adds the result
-   to `acc` with the channel weights `wt`, or stores it there with `reset`.
-   The sigmas have to agree on _sf_blur_rounds(). `tmp` is float4 scratch and
-   `gauss_w` takes the taps. `blur` is a second float4 scratch that only a
-   sigma past SF_GAUSS_MAX_IIR_SIGMA needs, for its cascade, and may be NULL
-   below that. The last column pass accumulates, so the blurred image is
-   never written out and read back. */
-static cl_int _sf_blur_accum_cl(const int devid,
-                                dt_iop_spektrafilm_global_data_t *gd,
-                                cl_mem src,
-                                cl_mem acc,
-                                cl_mem blur,
-                                cl_mem tmp,
-                                cl_mem gauss_w,
-                                const int w,
-                                const int h,
-                                const float sigma[3],
-                                const float wt[3],
-                                const int reset)
-{
-  const int rounds = _sf_blur_rounds(sigma[0]);
-  if(_sf_blur_rounds(sigma[1]) != rounds || _sf_blur_rounds(sigma[2]) != rounds)
-    return DT_OPENCL_DEFAULT_ERROR;
-  if(rounds)
-    return _sf_yvv_blur_cl(devid, gd, src, blur, tmp, w, h, sigma, acc, wt, reset);
-  float kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)];
-  const int kr = _sf_gauss_kernel4(sigma, kw);
-  cl_int e = dt_opencl_write_buffer_to_device(devid, kw, gauss_w, 0,
-                                              sizeof(float) * 4 * (2 * kr + 1), TRUE);
-  if(e == CL_SUCCESS)
-    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, CLARG(src),
-                                         CLARG(tmp), CLARG(w), CLARG(h), CLARG(gauss_w),
-                                         CLARG(kr));
-  if(e == CL_SUCCESS)
-    e = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c_accum, w, h,
-                                         CLARG(tmp), CLARG(acc), CLARG(w), CLARG(h),
-                                         CLARG(gauss_w), CLARG(kr), CLARG(wt[0]),
-                                         CLARG(wt[1]), CLARG(wt[2]), CLARG(reset));
-  return e;
-}
-
-/* The scatter stage's blur: _sf_blur_accum_cl() for channels that may
-   disagree on _sf_blur_rounds(). Those go in separate rounds; the
-   accumulation of a round weighs the channels of the others with zero. */
-static cl_int _sf_scatter_blur_cl(const int devid,
-                                  dt_iop_spektrafilm_global_data_t *gd,
-                                  cl_mem src,
-                                  cl_mem acc,
-                                  cl_mem blur,
-                                  cl_mem tmp,
-                                  cl_mem gauss_w,
-                                  const int w,
-                                  const int h,
-                                  const float sigma[3],
-                                  const float weight,
-                                  int reset)
-{
-  const int rounds[3] = { _sf_blur_rounds(sigma[0]), _sf_blur_rounds(sigma[1]),
-                          _sf_blur_rounds(sigma[2]) };
-  cl_int e = CL_SUCCESS;
-  for(int c = 0; c < 3 && e == CL_SUCCESS; c++)
-  {
-    if((c > 0 && rounds[0] == rounds[c]) || (c > 1 && rounds[1] == rounds[c])) continue;
-    float sg[3], wt[3];
-    for(int i = 0; i < 3; i++)
-    {
-      const gboolean member = rounds[i] == rounds[c];
-      sg[i] = member ? sigma[i] : sigma[c];
-      wt[i] = member ? weight : 0.0f;
-    }
-    e = _sf_blur_accum_cl(devid, gd, src, acc, blur, tmp, gauss_w, w, h, sg, wt, reset);
-    reset = 0;
-  }
-  return e;
-}
-
-/* One term of a halation or diffusion sum: `src` blurred at `sigma` and added
-   to `acc` with the channel weights `wt`, or stored there with `reset`.
-   Decimated from SF_WIDE_BLUR_EFFECT_SIGMA up, as sf_diffusion_filter() and
-   sf_halation()'s bounces are, which is below where the recursion would
-   cascade, so one float4 scratch `tmp` is all it takes. */
-static cl_int _sf_blur_term_cl(const int devid,
-                               dt_iop_spektrafilm_global_data_t *gd,
-                               cl_mem src,
-                               cl_mem acc,
-                               cl_mem tmp,
-                               cl_mem gauss_w,
-                               const int w,
-                               const int h,
-                               const int roi_x,
-                               const int roi_y,
-                               const float sigma,
-                               const float wt[3],
-                               const int reset)
-{
-  if(sigma < SF_WIDE_BLUR_EFFECT_SIGMA)
-    return _sf_blur_accum_cl(devid, gd, src, acc, NULL, tmp, gauss_w, w, h,
-                             (const float[3]){ sigma, sigma, sigma }, wt, reset);
-  return _sf_blur_wide_cl(devid, gd, src, NULL, w, h, roi_x, roi_y, sigma, acc, wt, reset);
-}
-
-/* Uploads the constant tables of `g` to `devid` unless d->cl_tab already
-   holds them for this `g` and device. FALSE when an upload failed. */
-static gboolean _sf_cl_tables_ensure(dt_iop_spektrafilm_data_t *d,
-                                     const sf_sim_gpu_t *g,
-                                     const int devid)
-{
-  if(d->cl_tab_built_for == g && d->cl_tab_devid == devid) return TRUE;
-  _sf_cl_tables_release(d);
-
-  /* packed matrix block: layout must match the SF_M_* offsets in the .cl */
-  float mats[93];
-  memcpy(mats + 0, g->m_in, 9 * sizeof(float));
-  memcpy(mats + 9, g->m_out, 9 * sizeof(float));
-  memcpy(mats + 18, g->couplers_M, 9 * sizeof(float));
-  memcpy(mats + 27, g->out_rgb2xyz, 9 * sizeof(float));
-  memcpy(mats + 36, g->out_xyz2rgb, 9 * sizeof(float));
-  memcpy(mats + 45, g->oklab_m1, 9 * sizeof(float));
-  memcpy(mats + 54, g->oklab_m2, 9 * sizeof(float));
-  memcpy(mats + 63, g->oklab_m1inv, 9 * sizeof(float));
-  memcpy(mats + 72, g->oklab_m2inv, 9 * sizeof(float));
-  memcpy(mats + 81, g->couplers_donor_K, 3 * sizeof(float));
-  memcpy(mats + 84, g->couplers_donor_Dref, 3 * sizeof(float));
-  memcpy(mats + 87, g->couplers_recv_Kr, 3 * sizeof(float));
-  memcpy(mats + 90, g->couplers_recv_cref, 3 * sizeof(float));
-
-  const int steps = g->steps;
-  const size_t n3 = (size_t)steps * steps * steps * 3;
-  const size_t m3 = (size_t)(steps - 1) * (steps - 1) * (steps - 1) * 3;
-  const size_t f = sizeof(float);
-  const size_t maxsub = SF_GRAIN_MAX_SUBLAYERS, nle = SF_NLE;
-  cl_mem *const t = d->cl_tab;
-#define SF_CL_UPLOAD(idx, size, host) \
-  t[idx] = dt_opencl_copy_host_to_device_constant(devid, (size), (void *)(host))
-  SF_CL_UPLOAD(SF_CL_TAB_MATS, 93 * f, mats);
-  SF_CL_UPLOAD(SF_CL_TAB_TC, (size_t)g->tc_n * g->tc_n * 3 * f, g->tc_lut);
-  SF_CL_UPLOAD(SF_CL_TAB_CURVES, 256 * 3 * f, g->curves_norm);
-  SF_CL_UPLOAD(SF_CL_TAB_CURVES_CORR, 256 * 3 * f,
-               g->couplers_active ? g->curves_before : g->curves_norm);
-  if(g->has_print)
-  {
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_LUT, n3 * f, g->enl_lut);
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_SX, n3 * f, g->enl_sx);
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_SY, n3 * f, g->enl_sy);
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_SZ, n3 * f, g->enl_sz);
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_CMIN, m3 * f, g->enl_cmin);
-    SF_CL_UPLOAD(SF_CL_TAB_ENL_CMAX, m3 * f, g->enl_cmax);
-    SF_CL_UPLOAD(SF_CL_TAB_PRINT_CURVES, 256 * 3 * f, g->print_curves);
-  }
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_LUT, n3 * f, g->scan_lut);
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_SX, n3 * f, g->scan_sx);
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_SY, n3 * f, g->scan_sy);
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_SZ, n3 * f, g->scan_sz);
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_CMIN, m3 * f, g->scan_cmin);
-  SF_CL_UPLOAD(SF_CL_TAB_SCAN_CMAX, m3 * f, g->scan_cmax);
-  /* cmax_table is only used in oklch mode but the kernel arg must be valid */
-  SF_CL_UPLOAD(SF_CL_TAB_CMAX, (g->cmax_table ? (size_t)g->cmax_nl * g->cmax_nh : 1) * f,
-               g->cmax_table ? (const void *)g->cmax_table : (const void *)mats);
-  SF_CL_UPLOAD(SF_CL_TAB_GRAIN_DMAX, maxsub * 3 * f, g->grain_layer_dmax);
-  SF_CL_UPLOAD(SF_CL_TAB_GRAIN_NPART, maxsub * 3 * f, g->grain_layer_npart);
-  SF_CL_UPLOAD(SF_CL_TAB_GRAIN_DMIN, maxsub * 3 * f, g->grain_layer_dmin);
-  SF_CL_UPLOAD(SF_CL_TAB_GRAIN_TOTAL, nle * 3 * f, g->grain_layer_curve_total);
-  SF_CL_UPLOAD(SF_CL_TAB_GRAIN_CURVE, nle * maxsub * 3 * f, g->grain_layer_curve);
-#undef SF_CL_UPLOAD
-
-  /* Claim the cache only once every upload landed. With the key recorded
-     before this test, a partial failure would be permanent for this
-     simulation and device: the guard above would skip the rebuild and the
-     OpenCL path would stay unavailable until the simulation itself was
-     rebuilt. */
-  for(int i = 0; i < SF_CL_TAB_COUNT; i++)
-  {
-    const gboolean print_table = i >= SF_CL_TAB_ENL_LUT && i <= SF_CL_TAB_PRINT_CURVES;
-    if(!t[i] && (g->has_print || !print_table))
-    {
-      _sf_cl_tables_release(d);
-      return FALSE;
-    }
-  }
-  d->cl_tab_built_for = g;
-  d->cl_tab_devid = devid;
-  return TRUE;
-}
-
-/* Sigma in pixels of the dye-cloud blur of grain sub-layer `sl`, channel `c`
-   (layer_particle_model's blur_particle, grain.py): it depends only on that
-   sub-layer's own per-particle optical density (dmax/npart), which is
-   constant across the whole image, so it is computed here on the host, as on
-   the CPU path. layer_npart is precomputed at sf_sim_build time against the
-   fixed SF_GRAIN_REF_UM reference scale and rescaled to the real pixel_um. */
-static float _sf_cl_dye_sigma(const sf_sim_gpu_t *g,
-                              const dt_iop_spektrafilm_params_t *p,
-                              const float pixel_um,
-                              const float preview_scale,
-                              const int c,
-                              const int sl)
-{
-  const float npart_scale = (pixel_um * pixel_um) / (SF_GRAIN_REF_UM * SF_GRAIN_REF_UM);
-  const float npart_c = g->grain_layer_npart[sl][c] * npart_scale;
-  const float od_particle = g->grain_layer_dmax[sl][c] / fmaxf(npart_c, 1e-6f);
-  return SF_GRAIN_DYE_BLUR_UM * p->grain_dye_cloud * sqrtf(fmaxf(od_particle, 0.0f))
-         * preview_scale;
-}
-
-/* GPU path: mirrors process(). Per-pixel stages run as kernels on the
-   validated float tables from sf_sim_gpu_export() (POCL-checked to ~1e-6 vs
-   the CPU engine); the Gaussian blurs (diffusion bank, halation bounces,
-   coupler correction diffusion, grain clumps) use this file's own direct
-   separable convolution (spektrafilm_gauss_row/col_*c, weights built
-   host-side by dt_gaussian_kernel_1d), exactly as the
-   CPU path uses sf_blur_plane3. */
-int process_cl(dt_iop_module_t *self,
-               dt_dev_pixelpipe_iop_t *piece,
-               cl_mem dev_in,
-               cl_mem dev_out,
-               const dt_iop_roi_t *const roi_in,
-               const dt_iop_roi_t *const roi_out)
-{
-  dt_iop_spektrafilm_data_t *const d = (dt_iop_spektrafilm_data_t *)piece->data;
-  dt_iop_spektrafilm_global_data_t *gd = (dt_iop_spektrafilm_global_data_t *)self->global_data;
-  const int devid = piece->pipe->devid;
-  /* The stages run on the whole input ROI up to the last blur with unbounded
-     reach and on a window of it from there on, as in process(): w and h are
-     the size of that work area, packed at the start of the buffers, (wx, wy)
-     its origin in the input ROI and (ox, oy) the output window's offset in
-     it. npix stays the size the buffers are allocated for. */
-  int w = roi_in->width, h = roi_in->height;
-  const int ow = roi_out->width, oh = roi_out->height;
-  const int ix = roi_out->x - roi_in->x, iy = roi_out->y - roi_in->y;
-  int ox = ix, oy = iy;
-  int wx = 0, wy = 0;
-  const size_t npix = (size_t)w * h;
-  cl_int err = DT_OPENCL_DEFAULT_ERROR;
-#define SF_CL_STEP(label)                                                                          \
-  do                                                                                               \
-  {                                                                                                \
-    if(err != CL_SUCCESS)                                                                          \
-    {                                                                                              \
-      dt_print(DT_DEBUG_OPENCL, "[spektrafilm] GPU step FAILED: %s (err=%d)\n", (label),          \
-               (int)err);                                                                          \
-      goto cleanup;                                                                                \
-    }                                                                                              \
-  } while(0)
-
-  /* no kernels (init_global() could not allocate) or no piece data
-     (init_pipe() could not): hand the tile to the CPU path, which passes it
-     through */
-  if(!gd || !d) return DT_OPENCL_DEFAULT_ERROR;
-
-  const sf_sim_t *const sim = d->sim;
-  const sf_sim_gpu_t *g = d->gpu;
-
-  if(!sim) /* no data pack / profiles: crop passthrough */
-  {
-    const size_t iorigin[2] = { ox, oy };
-    const size_t region[2] = { ow, oh };
-    return dt_opencl_enqueue_copy_image(devid, dev_in, dev_out, iorigin, CLIMG_ORIGIN, region);
-  }
-  if(!g) return DT_OPENCL_DEFAULT_ERROR; /* no GPU tables -> CPU fallback */
-
-  /* film_format_mm is the long-edge dimension, see modify_roi_in */
-  const float full_long_edge
-    = fmaxf(fmaxf((float)piece->buf_in.width, (float)piece->buf_in.height) * roi_in->scale, 1.0f);
-  const float pixel_um = d->p.film_format_mm * 1000.0f / full_long_edge;
-  /* see the matching comment in process(): fixed pixel radii shrink with the
-     preview pipe's reduced resolution, but never grow past 1:1 */
-  const float preview_scale = fminf(roi_in->scale, 1.0f);
-
-  /* ---- constant tables (read-only buffers) ------------------------------- */
-  /* Uploaded once per d->gpu and device rather than once per process_cl()
-     call: tiled processing calls this once per tile, and the tables are
-     identical across every tile of the same image. */
-  if(!_sf_cl_tables_ensure(d, g, devid)) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-  const int steps = g->steps;
-  const size_t f = sizeof(float);
-  cl_mem mats_cl = d->cl_tab[SF_CL_TAB_MATS], tc_cl = d->cl_tab[SF_CL_TAB_TC];
-  cl_mem cn_cl = d->cl_tab[SF_CL_TAB_CURVES], cb_cl = d->cl_tab[SF_CL_TAB_CURVES_CORR];
-  cl_mem el_cl = d->cl_tab[SF_CL_TAB_ENL_LUT], ex_cl = d->cl_tab[SF_CL_TAB_ENL_SX];
-  cl_mem ey_cl = d->cl_tab[SF_CL_TAB_ENL_SY], ez_cl = d->cl_tab[SF_CL_TAB_ENL_SZ];
-  cl_mem en_cl = d->cl_tab[SF_CL_TAB_ENL_CMIN], em_cl = d->cl_tab[SF_CL_TAB_ENL_CMAX];
-  cl_mem pc_cl = d->cl_tab[SF_CL_TAB_PRINT_CURVES];
-  cl_mem sl_cl = d->cl_tab[SF_CL_TAB_SCAN_LUT], sx_cl = d->cl_tab[SF_CL_TAB_SCAN_SX];
-  cl_mem sy_cl = d->cl_tab[SF_CL_TAB_SCAN_SY], sz_cl = d->cl_tab[SF_CL_TAB_SCAN_SZ];
-  cl_mem sn_cl = d->cl_tab[SF_CL_TAB_SCAN_CMIN], sm_cl = d->cl_tab[SF_CL_TAB_SCAN_CMAX];
-  cl_mem cm_cl = d->cl_tab[SF_CL_TAB_CMAX];
-
-  /* Four float4 work buffers. Up to development `plane` holds the exposure
-     and then its logarithm, and tmpa and acc take what the spatial stages
-     blur into and the coupler correction. Development hands the three out
-     anew, see there: plane2 is the density from then on, and tmpa and acc
-     are the two it leaves free. */
-  cl_mem buf[4] = { NULL };
-  for(int i = 0; i < 4; i++) buf[i] = dt_opencl_alloc_device_buffer(devid, npix * f * 4);
-  cl_mem plane = buf[0], tmpa = buf[1], acc = buf[2];
-  /* row-pass intermediates for the direct (exact) separable convolution
-     below and for the recursive one: a dedicated buffer, distinct from every
-     buffer a blur might be called on in place, so the row pass never aliases
-     its own input. */
-  cl_mem gtmp4 = buf[3];
-  /* kernel weights (2*SF_GAUSS_MAX_RADIUS+1 taps, built host-side by
-     dt_gaussian_kernel_1d and rewritten before each blur dispatch below) */
-  cl_mem gauss_w
-      = dt_opencl_alloc_device_buffer(devid, sizeof(float) * 4 * (2 * SF_GAUSS_MAX_RADIUS + 1));
-  if(!plane || !tmpa || !acc || !gtmp4 || !gauss_w)
-  {
-    err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    goto cleanup;
-  }
-/* Direct (exact) separable Gaussian blur: builds the exact kernel
-   host-side (the same dt_gaussian_kernel_1d() the CPU path convolves with),
-   uploads it, then dispatches a row pass of `src` into a dedicated scratch
-   buffer followed by a col pass into `dst` -- safe even when dst==src
-   (in-place), since the row pass fully consumes src into scratch before the
-   col pass writes dst. No sigma-correction factor: unlike a recursive/IIR
-   approximation, a direct truncated kernel has no sigma-dependent error to
-   correct for in the first place. */
-#define SF_GAUSS_BLUR4_OP(src, dst, _sg, label) do { \
-    if(err == CL_SUCCESS) \
-    { \
-      float _kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)]; \
-      const int _kr = _sf_gauss_kernel4((const float[3]){ (_sg), (_sg), (_sg) }, _kw); \
-      err = dt_opencl_write_buffer_to_device(devid, _kw, gauss_w, 0, \
-                                             sizeof(float) * 4 * (2 * _kr + 1), TRUE); \
-      if(err == CL_SUCCESS) \
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, \
-                                               CLARG(src), CLARG(gtmp4), CLARG(w), CLARG(h), \
-                                               CLARG(gauss_w), CLARG(_kr)); \
-      if(err == CL_SUCCESS) \
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, w, h, \
-                                               CLARG(gtmp4), CLARG(dst), CLARG(w), CLARG(h), \
-                                               CLARG(gauss_w), CLARG(_kr)); \
-    } \
-    SF_CL_STEP(label); \
-  } while(0)
-#define SF_GAUSS_BLUR4(buf, _sg, label) SF_GAUSS_BLUR4_OP(buf, buf, _sg, label)
-/* Same as SF_GAUSS_BLUR4, but above SF_GAUSS_EXACT_MAX_SIGMA falls back to
-   the shared Young-van Vliet recursion (_sf_yvv_blur_cl above)
-   instead of the exact row/col kernels: for callers with no downstream
-   dependency on the exact kernel's shape (unlike grain's SF_GAUSS_BLUR4
-   above, which stays on the exact path unconditionally -- the recursive
-   approximation's ~18% effective-width error would make grain the wrong
-   size relative to upstream's own exact-shape Gaussian), this recovers most
-   of the O(radius) cost the exact kernel pays at large sigma. */
-#define SF_GAUSS_BLUR4_FAST(buf, _sg, label) do { \
-    if(err == CL_SUCCESS) \
-    { \
-      if((_sg) >= SF_GAUSS_EXACT_MAX_SIGMA) \
-        err = _sf_yvv_blur_cl(devid, gd, (buf), (buf), gtmp4, w, h, \
-                              (const float[3]){ (_sg), (_sg), (_sg) }, NULL, NULL, 0); \
-      else \
-      { \
-        float _kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)]; \
-        const int _kr = _sf_gauss_kernel4((const float[3]){ (_sg), (_sg), (_sg) }, _kw); \
-        err = dt_opencl_write_buffer_to_device(devid, _kw, gauss_w, 0, \
-                                               sizeof(float) * 4 * (2 * _kr + 1), TRUE); \
-        if(err == CL_SUCCESS) \
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h, \
-                                                 CLARG(buf), CLARG(gtmp4), CLARG(w), CLARG(h), \
-                                                 CLARG(gauss_w), CLARG(_kr)); \
-        if(err == CL_SUCCESS) \
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c, w, h, \
-                                                 CLARG(gtmp4), CLARG(buf), CLARG(w), CLARG(h), \
-                                                 CLARG(gauss_w), CLARG(_kr)); \
-      } \
-    } \
-    SF_CL_STEP(label); \
-  } while(0)
-
-  /* ---- 1) expose: input image -> linear film raw exposure, and the
-          highlight boost of the pre-film stage on it ----------------------- */
-  {
-    /* The curve is anchored to the exposure scale, not to a frame maximum, so
-       the boost agrees between the preview pipe, the export pipe and every
-       tile. A frame maximum would differ per ROI. */
-    sf_boost_plan_t bp = { 0 };
-    const int boost_on
-        = sf_boost_build_plan(d->p.boost_ev, d->p.boost_range, d->p.protect_ev, &bp) ? 1 : 0;
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_expose, w, h, CLARG(dev_in),
-                                           CLARG(plane), CLARG(w), CLARG(h), CLARG(mats_cl),
-                                           CLARG(tc_cl), CLARG(g->tc_n), CLARG(g->ev_scale),
-                                           CLARG(boost_on), CLARG(bp.raw_x0), CLARG(bp.xmax),
-                                           CLARG(bp.inv_max), CLARG(bp.a), CLARG(bp.a_log2e),
-                                           CLARG(bp.scale), CLARG(bp.ext), CLARG(bp.slope));
-    SF_CL_STEP("expose");
-  }
-
-  /* ---- 2) pre-film spatial effects on linear exposure -------------------- */
-
-  if(d->p.diffusion_on)
-  {
-    sf_diffusion_plan_t plan;
-    if(sf_diffusion_build_plan((int)d->p.diffusion_filter_family, d->p.diffusion_strength,
-                               d->p.diffusion_warmth, &plan)
-       && plan.p_s > 0.0f)
-    {
-      /* double, and no 1e-3f floor: sf_diffusion_filter() computes
-         (float)(sigma_um * sc / fmax(pixel_um, 1e-3)) with sc and the divide
-         both in double and no clamp on the result. In float the value differs
-         in the last places, which is a different kernel out of
-         dt_gaussian_kernel_1d() and so a different blur on every pixel the
-         filter touches. */
-      const double dsc = fmax((double)d->p.diffusion_scale, 1e-6);
-      for(int j = 0; j < plan.n; j++)
-      {
-        const float sigma
-            = (float)((double)plan.sigma_um[j] * dsc / fmax((double)pixel_um, 1e-3));
-        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, gauss_w, w, h,
-                               roi_in->x, roi_in->y, sigma,
-                               (const float[3]){ plan.wr[j], plan.wg[j], plan.wb[j] }, j == 0);
-        if(err != CL_SUCCESS) break;
-      }
-      if(err == CL_SUCCESS)
-      {
-        const float ps = plan.p_s;
-        const int to_log = 0;
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_diffusion_mix, w, h,
-                                               CLARG(plane), CLARG(acc), CLARG(w), CLARG(h),
-                                               CLARG(ps), CLARG(to_log));
-      }
-      SF_CL_STEP("diffusion");
-    }
-  }
-
-  /* ---- sigma parity with the CPU ------------------------------------------
-     Every blur sigma below is derived from the SAME doubles, by the SAME
-     expression in the SAME association, at the SAME precision, with the SAME
-     floor as its twin in process()/spektra_core.c.
-
-     Both halves of that matter. Reading the float mirrors in sf_sim_gpu_t is
-     already wrong -- (double)(float)x != x -- so these call the sim accessors
-     directly, exactly as process() does, and only round at the end.
-
-     This is not pedantry. Above SF_GAUSS_EXACT_MAX_SIGMA both paths leave the
-     truncated kernel for the Young-van Vliet recursion. sf_gauss_yvv_coeffs()
-     maps sigma continuously onto B/B1/B2/B3, and an IIR response depends
-     globally on those: the forward pass carries any perturbation to the end of
-     every line, the backward pass carries it back, and the column pass spreads
-     it down every column it touched. So a last-place difference in sigma --
-     from float instead of double, from a*b*c/d instead of a*b/d*c, or from a
-     1e-3f floor instead of 1e-6f -- stops being a rounding difference and
-     becomes a different filter over the whole image. Below the threshold the
-     same mismatch is invisible, which is why the divergence this guards
-     against is sigma-dependent rather than uniform.
-     -------------------------------------------------------------------- */
-  double cl_hal_strength[3], cl_hal_sigma_um = 0.0;
-  double cl_sc_core[3], cl_sc_tail[3], cl_sc_w[3];
-  if(d->p.halation_on)
-  {
-    sf_sim_halation_params(sim, cl_hal_strength, &cl_hal_sigma_um);
-    cl_hal_sigma_um = fmin(cl_hal_sigma_um, (double)SF_HALATION_FIRST_SIGMA_UM);
-    sf_sim_scatter_params(sim, cl_sc_core, cl_sc_tail, cl_sc_w);
-    for(int c = 0; c < 3; c++)
-    {
-      cl_sc_core[c] = fmin(cl_sc_core[c], (double)SF_SCATTER_CORE_CLAMP_UM);
-      cl_sc_tail[c] = fmin(cl_sc_tail[c], (double)SF_SCATTER_TAIL_CLAMP_UM);
-    }
-  }
-  if(d->p.halation_on && (d->p.scatter_amount > 0.0f || d->p.halation_amount > 0.0f))
-  {
-    if(d->p.scatter_amount > 0.0f)
-    {
-      const float sscl = fmaxf(d->p.scatter_scale, 1e-3f);
-      /* per-channel scatter radii (um on film) and tail mixture, identical to
-         spektra_core.c's sf_halation() sc_core/sc_tail/tail_amp/tail_rat.
-         Each channel needs its own sigma, which _sf_scatter_blur_cl() gives
-         it in float4 passes. The per-film PSF is cl_sc_core/cl_sc_tail above,
-         clamped in double from the sim's own values rather than fminf() on
-         sf_sim_gpu_t's float mirrors, which rounds once more than the CPU.
-         amp/rat are double for the same reason: a float constant widened to
-         double is not the CPU's factor, and the sigma can round to a
-         different float. */
-      static const double amp[3] = { 0.1633, 0.6496, 0.1870 }, rat[3] = { 0.5360, 1.5236, 2.7684 };
-      float sigma[3];
-      /* the tail first, into acc: tmpa is still free then and serves a tail
-         wide enough to cascade as its second scratch */
-      for(int g3 = 0; g3 < 3; g3++)
-      {
-        /* CPU associates as rat * (tail * scl / pixel_um), in double */
-        for(int c = 0; c < 3; c++)
-          sigma[c] = fmaxf((float)(rat[g3]
-                                   * (cl_sc_tail[c] * (double)sscl / (double)pixel_um)), 1e-6f);
-        err = _sf_scatter_blur_cl(devid, gd, plane, acc, tmpa, gtmp4, gauss_w, w, h, sigma,
-                                  (float)amp[g3], g3 == 0);
-        SF_CL_STEP("scatter tail accum");
-      }
-      /* the core into tmpa. CPU: fmaxf((float)(sc_core[c] * scl / pixel_um), 1e-6f) */
-      for(int c = 0; c < 3; c++)
-        sigma[c] = fmaxf((float)(cl_sc_core[c] * (double)sscl / (double)pixel_um), 1e-6f);
-      err = _sf_scatter_blur_cl(devid, gd, plane, tmpa, NULL, gtmp4, gauss_w, w, h, sigma,
-                                1.0f, 1);
-      SF_CL_STEP("scatter core blur");
-      /* CPU: sf_halation() rounds the sim's double w_s[] to float once and
-         blends with the same fma nesting as spektrafilm_scatter_combine.
-         Rounded from the same double here, not read from sf_sim_gpu_t's
-         float mirror, so the constant the kernel gets is the CPU's. */
-      const float ws_r = (float)cl_sc_w[0], ws_g = (float)cl_sc_w[1],
-                  ws_b = (float)cl_sc_w[2];
-      /* (1-s)*raw + s*scattered, matching sf_halation()'s CPU blend; `plane`
-         doubles as both the pre-scatter `raw` input and the `out` write
-         target -- safe since this is a purely per-pixel elementwise op. */
-      /* convex blend weight -- see sf_halation() for why it cannot exceed 1 */
-      const float s_amount = CLAMP(d->p.scatter_amount, 0.0f, 1.0f);
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_scatter_combine, w, h, CLARG(plane),
-                                             CLARG(tmpa), CLARG(acc), CLARG(plane), CLARG(w),
-                                             CLARG(h), CLARG(s_amount), CLARG(ws_r), CLARG(ws_g),
-                                             CLARG(ws_b));
-      SF_CL_STEP("scatter combine");
-    }
-
-    if(d->p.halation_amount > 0.0f)
-    {
-      const float hscl = fmaxf(d->p.halation_scale, 1e-3f);
-      const int N = 3;
-      /* per-film first-bounce radius (still ~65um / cine ~50um on real
-         stocks); clamped to what modify_roi_in()/tiling_callback() padded
-         for, see the matching comment in process(). */
-      /* clamped in double above, as process() clamps hal_sigma_um */
-      const float dec[3] = { 1.0f/1.75f, 0.5f/1.75f, 0.25f/1.75f };
-      for(int k = 1; k <= N; k++)
-      {
-        /* CPU: fmaxf((float)((first_sigma_um * hscl / pixel_um) * sqrt((double)k)), 1e-6f).
-           Five things have to match on this line, and each is easy to lose:
-           the sim's double rather than sf_sim_gpu_t's float mirror, double
-           arithmetic throughout, sqrt() and not sqrtf(), the divide before the
-           sqrt factor, and the CPU's 1e-6f floor. */
-        const float sk = fmaxf((float)((cl_hal_sigma_um * (double)hscl
-                                        / (double)pixel_um) * sqrt((double)k)), 1e-6f);
-        const float wk = dec[k - 1];
-        err = _sf_blur_term_cl(devid, gd, plane, acc, gtmp4, gauss_w, w, h,
-                               roi_in->x, roi_in->y, sk, (const float[3]){ wk, wk, wk }, k == 1);
-        SF_CL_STEP("halation bounce accum");
-      }
-      /* halation_amount is a direct linear multiplier on strength, matching
-         upstream's a_tot = halation_strength * halation_amount (no curve). */
-      const float h_eff = d->p.halation_amount;
-      /* per-film halation strength (e.g. a strong-AH stock stays near-zero on
-         blue and much lower on red/green than a no-AH/redscale stock).
-
-         CPU: a_tot[c] = halation_strength[c] * halation_amount in double
-         (sf_halation()), rounded once to float for the per-pixel
-         fma(a, blur, raw) / (1 + a). Formed the same way here from
-         cl_hal_strength -- the sim's own double, as the sigma above is. */
-      const float a_r = (float)(cl_hal_strength[0] * (double)h_eff),
-                  a_g = (float)(cl_hal_strength[1] * (double)h_eff),
-                  a_b = (float)(cl_hal_strength[2] * (double)h_eff);
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_halation_apply, w, h, CLARG(plane),
-                                             CLARG(acc), CLARG(w), CLARG(h), CLARG(a_r),
-                                             CLARG(a_g), CLARG(a_b));
-      SF_CL_STEP("halation apply");
-    }
-  }
-
-  /* ---- 3) film development ------------------------------------------------ */
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_lograw, w, h, CLARG(plane), CLARG(w),
-                                         CLARG(h), CLARG(g->raw_scale));
-  SF_CL_STEP("lograw");
-
-  const int use_corr = g->couplers_active;
-  if(use_corr)
-  {
-    err = dt_opencl_enqueue_kernel_2d_args(
-        devid, gd->kernel_develop_corr, w, h, CLARG(plane), CLARG(acc), CLARG(w), CLARG(h),
-        CLARG(cn_cl), CLARG(mats_cl),
-        CLARG(g->le0), CLARG(g->inv_le_step), CLARG(g->film_dmax[0]), CLARG(g->film_dmax[1]),
-        CLARG(g->film_dmax[2]), CLARG(g->film_positive), CLARG(g->couplers_donor_lm));
-    SF_CL_STEP("develop_corr");
-    /* DIR coupler inhibitor diffusion, gaussian sigma 20 um (reference value) */
-    const float csigma = g->coupler_diff_um / fmaxf(pixel_um, 1e-3f);
-    if(g->coupler_tail_w > 0.0f)
-    {
-      /* float operands throughout, as process() forms them: amp/rat are float
-         arrays there, so each product is a float multiply, not a double one
-         rounded afterwards. tail_px is ctail_um / pixel_um once, then
-         rat[g3] * tail_px -- R * (tail / pixel), not (R * tail) / pixel. */
-      const float ea[3] = { SF_EXPTAIL_A0, SF_EXPTAIL_A1, SF_EXPTAIL_A2 };
-      const float er[3] = { SF_EXPTAIL_R0, SF_EXPTAIL_R1, SF_EXPTAIL_R2 };
-      const float amp[4] = { 1.0f - g->coupler_tail_w, g->coupler_tail_w * ea[0],
-                             g->coupler_tail_w * ea[1], g->coupler_tail_w * ea[2] };
-      const float tail_px = g->coupler_tail_um / fmaxf(pixel_um, 1e-3f);
-      const float sig[4] = { csigma, er[0] * tail_px, er[1] * tail_px, er[2] * tail_px };
-      for(int g3 = 0; g3 < 4; g3++)
-      {
-        /* the CPU twin is sf_blur_plane3_wide_accum(), which decimates from
-           SF_WIDE_BLUR_MIN_SIGMA up, runs the plain blur below that and takes
-           the unblurred correction below SF_GAUSS_MIN_SIGMA, which is what
-           the else branch below does. */
-        const int reset = (g3 == 0);
-        const float wt[3] = { amp[g3], amp[g3], amp[g3] };
-        if(sig[g3] >= SF_WIDE_BLUR_MIN_SIGMA)
-          err = _sf_blur_wide_cl(devid, gd, acc, NULL, w, h, roi_in->x, roi_in->y, sig[g3], tmpa,
-                                 wt, reset);
-        else if(sig[g3] >= SF_GAUSS_MIN_SIGMA)
-          err = _sf_blur_accum_cl(devid, gd, acc, tmpa, NULL, gtmp4, gauss_w, w, h,
-                                  (const float[3]){ sig[g3], sig[g3], sig[g3] }, wt, reset);
-        else
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_diffusion_accum, w, h,
-                                                 CLARG(acc), CLARG(tmpa), CLARG(w), CLARG(h),
-                                                 CLARG(amp[g3]), CLARG(amp[g3]), CLARG(amp[g3]),
-                                                 CLARG(reset));
-        SF_CL_STEP("coupler tail accum");
-      }
-    }
-    else if(csigma > 0.1f)
-    {
-      /* CPU twin is sf_blur_plane3_wide(): decimated from
-         SF_WIDE_BLUR_MIN_SIGMA up, sf_blur_plane3_fast below, which returns
-         without touching the buffer below SF_GAUSS_MIN_SIGMA -- match both
-         cuts here. */
-      if(csigma >= SF_WIDE_BLUR_MIN_SIGMA)
-      {
-        err = _sf_blur_wide_cl(devid, gd, acc, acc, w, h, roi_in->x, roi_in->y, csigma, NULL,
-                               NULL, 0);
-        SF_CL_STEP("coupler blur");
-      }
-      else if(csigma >= SF_GAUSS_MIN_SIGMA)
-        SF_GAUSS_BLUR4_FAST(acc, csigma, "coupler blur");
-    }
-  }
-  /* the correction is in tmpa with a tail and in acc without one; the
-     density goes to the other of the two */
-  cl_mem corr_buf = (g->coupler_tail_w > 0.0f) ? tmpa : acc;
-  cl_mem plane2 = (g->coupler_tail_w > 0.0f) ? acc : tmpa;
-  /* The print diffusion filter is the one blur with unbounded reach that may
-     still follow. Without it development writes the work window the later
-     stages need, see _sf_work_window(); with it, the print development after
-     the filter does. */
-  sf_diffusion_plan_t pplan;
-  const gboolean print_diffusion
-      = g->has_print && d->p.print_diffusion_on
-        && sf_diffusion_build_plan((int)d->p.print_diffusion_filter_family,
-                                   d->p.print_diffusion_strength,
-                                   d->p.print_diffusion_warmth, &pplan)
-        && pplan.p_s > 0.0f;
-  const gboolean grain = d->p.grain_on && d->p.grain_amount > 0.0f;
-  const int scan_reach = _sf_scan_reach(&d->p, preview_scale);
-  {
-    int x0 = 0, y0 = 0, ww = w, wh = h;
-    if(!print_diffusion)
-    {
-      float dye_max = 0.0f;
-      for(int c = 0; c < 3 && grain; c++)
-        for(int sl = 0; sl < g->grain_n_sublayers; sl++)
-          dye_max = fmaxf(dye_max, _sf_cl_dye_sigma(g, &d->p, pixel_um, preview_scale, c, sl));
-      const int reach
-          = scan_reach + (grain ? _sf_grain_reach(&d->p, preview_scale, dye_max) : 0);
-      _sf_work_window(w, h, ox, oy, ow, oh, reach, &x0, &y0, &ww, &wh);
-    }
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_develop, ww, wh, CLARG(plane),
-                                           CLARG(corr_buf), CLARG(use_corr), CLARG(plane2),
-                                           CLARG(ww), CLARG(wh), CLARG(w), CLARG(x0), CLARG(y0),
-                                           CLARG(cb_cl), CLARG(mats_cl), CLARG(g->le0),
-                                           CLARG(g->inv_le_step), CLARG(g->couplers_recv_lm));
-    SF_CL_STEP("develop");
-    w = ww;
-    h = wh;
-    ox -= x0;
-    oy -= y0;
-    wx += x0;
-    wy += y0;
-  }
-  /* the log exposure and the correction are spent: their buffers are the two
-     work buffers of the stages from here on */
-  tmpa = plane;
-  acc = corr_buf;
-
-  /* ---- 4) grain on the developed CMY density ----------------------------- */
-  if(grain)
-  {
-    /* image coordinates of the work window's origin, for the grain seeds */
-    const int roi_x = roi_in->x + wx, roi_y = roi_in->y + wy;
-    const uint32_t salt = _grain_salt(piece);
-    const float amount = d->p.grain_amount;
-    const int mono = g->film_bw; /* B&W: achromatic grain */
-    /* see the matching comment on the CPU path (process()) for the full
-       rationale: darktable's preview pipe renders at a temporarily
-       reduced resolution, unlike upstream which always renders one real
-       resolution, so these fixed pixel radii need shrinking there to
-       avoid over-affecting real scene detail. Capped at 1.0 so zooming
-       in past 100% doesn't grow radii beyond what was validated. Does
-       NOT apply to npart_scale below, which is correctly resolution-
-       dependent via pixel_um already. */
-    /* Unified through the multi-sublayer table for every stock (nsub can be
-       1); there is no separate single-layer kernel -- see the matching comment
-       in process()'s CPU path for why that is valid: the build-time layer
-       table already carries correct n==1 data for single-layer stocks. */
-    const int nsub = g->grain_n_sublayers, nle = SF_NLE, maxsub = SF_GRAIN_MAX_SUBLAYERS;
-    {
-      /* layer_npart (uploaded above) is precomputed at sf_sim_build time
-         against the fixed SF_GRAIN_REF_UM reference scale; rescale it live
-         to the real pixel_um here. */
-      const float npart_scale = (pixel_um * pixel_um) / (SF_GRAIN_REF_UM * SF_GRAIN_REF_UM);
-      /* Upstream's per-sub-layer dye-cloud blur (layer_particle_model's
-         blur_particle, grain.py): sigma depends only on that sub-layer's
-         own per-particle optical density (dmax/npart), which is constant
-         across the whole image -- computed host-side once here, same as the CPU path, not per-pixel
-         on the device. */
-      float dye_sigma[3][SF_GRAIN_MAX_SUBLAYERS];
-      for(int c = 0; c < 3; c++)
-        for(int sl = 0; sl < nsub; sl++)
-          dye_sigma[c][sl] = _sf_cl_dye_sigma(g, &d->p, pixel_um, preview_scale, c, sl);
-
-      /* tmpa takes the raw samples of one sub-layer, all channels at once,
-         and acc their sum over the sub-layers; both are free here. The
-         achromatic draw is in .x and uses channel 1's sigma. */
-      const float *const unif = g->grain_uniformity;
-      for(int sl = 0; sl < nsub && err == CL_SUCCESS; sl++)
-      {
-        const int reset = sl == 0;
-        err = dt_opencl_enqueue_kernel_2d_args(
-            devid, gd->kernel_grain_gen_raw_sl, w, h, CLARG(plane2), CLARG(tmpa), CLARG(w),
-            CLARG(h), CLARG(roi_x), CLARG(roi_y), CLARG(mono), CLARG(sl), CLARG(nle),
-            CLARG(maxsub), CLARG(unif[0]), CLARG(unif[1]), CLARG(unif[2]), CLARG(npart_scale),
-            CLARG(salt), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMAX]),
-            CLARG(d->cl_tab[SF_CL_TAB_GRAIN_NPART]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_DMIN]),
-            CLARG(d->cl_tab[SF_CL_TAB_GRAIN_TOTAL]), CLARG(d->cl_tab[SF_CL_TAB_GRAIN_CURVE]));
-        if(err != CL_SUCCESS) break;
-        const float dsig[3] = { dye_sigma[mono ? 1 : 0][sl], dye_sigma[1][sl],
-                                dye_sigma[mono ? 1 : 2][sl] };
-        /* exact-only: the CPU twin is sf_blur_plane1(), which never takes the
-           recursive path and leaves a sub-layer alone at a sigma not above
-           1e-6 */
-        float kw[4 * (2 * SF_GAUSS_MAX_RADIUS + 1)];
-        const int kr = _sf_dye_kernel4(dsig, kw);
-        if(kr < 0)
-        {
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_accumulate, w, h,
-                                                 CLARG(acc), CLARG(tmpa), CLARG(w), CLARG(h),
-                                                 CLARG(reset));
-          continue;
-        }
-        const float one = 1.0f;
-        err = dt_opencl_write_buffer_to_device(devid, kw, gauss_w, 0,
-                                               sizeof(float) * 4 * (2 * kr + 1), TRUE);
-        if(err == CL_SUCCESS)
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_row_4c, w, h,
-                                                 CLARG(tmpa), CLARG(gtmp4), CLARG(w), CLARG(h),
-                                                 CLARG(gauss_w), CLARG(kr));
-        if(err == CL_SUCCESS)
-          err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_gauss_col_4c_accum, w, h,
-                                                 CLARG(gtmp4), CLARG(acc), CLARG(w), CLARG(h),
-                                                 CLARG(gauss_w), CLARG(kr), CLARG(one),
-                                                 CLARG(one), CLARG(one), CLARG(reset));
-      }
-      if(err == CL_SUCCESS)
-        err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_finalize, w, h,
-                                               CLARG(acc), CLARG(plane2), CLARG(w), CLARG(h),
-                                               CLARG(mono), CLARG(g->grain_dmin[0]),
-                                               CLARG(g->grain_dmin[1]), CLARG(g->grain_dmin[2]),
-                                               CLARG(amount));
-    }
-    SF_CL_STEP("grain gen");
-    /* No DC-centring reduction, matching the CPU path: the Poisson sampler is
-       unbiased, so there is nothing to centre. Centring would also need a full
-       device->host readback, stalling the queue once per grain stage. */
-    /* Add the still-UNBLURRED delta, so the blur below sees the grained
-       absolute density, not an isolated grain layer -- same ordering as
-       process(), see the long comment there for why the blur and the unsharp
-       mask that follows it only make sense as a pair. */
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_add, w, h, CLARG(plane2),
-                                           CLARG(acc), CLARG(w), CLARG(h));
-    SF_CL_STEP("grain add");
-    /* fixed pixel sigma, matching process()'s CPU-side fix -- see comment
-       there for the empirical validation. */
-    const float gsigma = d->p.grain_blur_base * fmaxf(d->p.grain_blur, SF_GRAIN_BLUR_MIN)
-                          * preview_scale;
-    /* CPU twin is sf_blur_plane3(), which skips below SF_GAUSS_MIN_SIGMA.
-       This one matters most: the clump blur runs on the grain field, which is
-       high-frequency by construction, so blurring here where the CPU does not
-       changes essentially every grained pixel. */
-    if(gsigma >= SF_GAUSS_MIN_SIGMA)
-      SF_GAUSS_BLUR4(plane2, gsigma, "grain blur");
-    if(d->p.grain_usm_sigma > 0.0f && d->p.grain_usm_amount > 0.0f)
-    {
-      const float usig = d->p.grain_usm_sigma * preview_scale;
-      /* sf_multiplicative_unsharp_mask3() blurs with the exact kernel only,
-         not _FAST, and below SF_GAUSS_MIN_SIGMA takes the density itself for
-         the blurred one. `acc` gets the blurred density, plane2 keeps the
-         sharp one. */
-      if(usig >= SF_GAUSS_MIN_SIGMA)
-        SF_GAUSS_BLUR4_OP(plane2, acc, usig, "grain USM blur");
-      else
-      {
-        err = dt_opencl_enqueue_copy_buffer_to_buffer(devid, plane2, acc, 0, 0,
-                                                      (size_t)w * h * f * 4);
-        SF_CL_STEP("grain USM copy");
-      }
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_grain_usm, w, h, CLARG(plane2),
-                                             CLARG(acc), CLARG(w), CLARG(h),
-                                             CLARG(d->p.grain_usm_amount),
-                                             CLARG(g->grain_dmin[0]), CLARG(g->grain_dmin[1]),
-                                             CLARG(g->grain_dmin[2]));
-      SF_CL_STEP("grain USM");
-    }
-  }
-
-  /* ---- 5) print ----------------------------------------------------------- */
-  /* Without the print diffusion filter both print stages are per pixel and
-     run inside the scan kernel, straight from the film density in plane2.
-     With it, they run here around the filter, on the print exposure in tmpa,
-     and leave the print density in plane2. */
-  const int print_in_scan = g->has_print && !print_diffusion;
-  if(print_diffusion)
-  {
-    /* linear print exposure, see process() */
-    const int linear = 1;
-    err = dt_opencl_enqueue_kernel_2d_args(
-        devid, gd->kernel_print_expose, w, h, CLARG(plane2), CLARG(tmpa), CLARG(w), CLARG(h),
-        CLARG(el_cl), CLARG(ex_cl), CLARG(ey_cl), CLARG(ez_cl), CLARG(en_cl), CLARG(em_cl),
-        CLARG(steps), CLARG(g->enl_lo[0]), CLARG(g->enl_lo[1]), CLARG(g->enl_lo[2]),
-        CLARG(g->enl_inv_range[0]), CLARG(g->enl_inv_range[1]), CLARG(g->enl_inv_range[2]),
-        CLARG(g->log10_print_exposure), CLARG(linear));
-    SF_CL_STEP("print_expose");
-    /* see the pre-film diffusion above for why this is in double */
-    const double pdsc = fmax((double)d->p.print_diffusion_scale, 1e-6);
-    for(int j = 0; j < pplan.n; j++)
-    {
-      const float sigma
-          = (float)((double)pplan.sigma_um[j] * pdsc / fmax((double)pixel_um, 1e-3));
-      err = _sf_blur_term_cl(devid, gd, tmpa, acc, gtmp4, gauss_w, w, h,
-                             roi_in->x, roi_in->y, sigma,
-                             (const float[3]){ pplan.wr[j], pplan.wg[j], pplan.wb[j] },
-                             j == 0);
-      if(err != CL_SUCCESS) break;
-    }
-    if(err == CL_SUCCESS)
-    {
-      /* mixed, and back to log10 print exposure */
-      const float ps = pplan.p_s;
-      const int to_log = 1;
-      err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_diffusion_mix, w, h,
-                                              CLARG(tmpa), CLARG(acc), CLARG(w), CLARG(h),
-                                              CLARG(ps), CLARG(to_log));
-    }
-    SF_CL_STEP("print_diffusion");
-    /* the filter was the last blur with unbounded reach: the print density
-       is written for the work window of the scan stages only */
-    int x0, y0, ww, wh;
-    _sf_work_window(w, h, ox, oy, ow, oh, scan_reach, &x0, &y0, &ww, &wh);
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_print_develop, ww, wh,
-                                           CLARG(tmpa), CLARG(plane2), CLARG(ww), CLARG(wh),
-                                           CLARG(w), CLARG(x0), CLARG(y0), CLARG(pc_cl),
-                                           CLARG(g->le0), CLARG(g->inv_le_step));
-    SF_CL_STEP("print_develop");
-    w = ww;
-    h = wh;
-    ox -= x0;
-    oy -= y0;
-    wx += x0;
-    wy += y0;
-  }
-
-  /* ---- 6) scan over the work window into `acc` ------------------------------ */
-  /* viewing glare field into tmpa, added in XYZ inside the scan (mirrors
-     process()); tmpa is free since the print stage */
-  const int glare_on = !d->p.scan_film && d->p.glare_percent > 0.0f;
-  if(glare_on)
-  {
-    const float gmean = d->p.glare_percent * 0.01f;
-    const float sigma2 = logf(1.0f + SF_GLARE_ROUGHNESS * SF_GLARE_ROUGHNESS);
-    const float gs = sqrtf(sigma2), gbias = -0.5f * sigma2;
-    const int roi_x = roi_in->x + wx, roi_y = roi_in->y + wy;
-    const uint32_t salt = _grain_salt(piece);
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_glare_gen, w, h, CLARG(tmpa),
-                                           CLARG(w), CLARG(h), CLARG(roi_x), CLARG(roi_y),
-                                           CLARG(gmean), CLARG(gs), CLARG(gbias), CLARG(salt));
-    SF_CL_STEP("glare gen");
-    SF_GAUSS_BLUR4(tmpa, SF_GLARE_BLUR_PX * preview_scale, "glare blur");
-  }
-  /* a stock without a print stage has no print tables; the kernel does not
-     read them then, and takes the scan's in their place */
-  cl_mem p_lut = g->has_print ? el_cl : sl_cl, p_sx = g->has_print ? ex_cl : sx_cl;
-  cl_mem p_sy = g->has_print ? ey_cl : sy_cl, p_sz = g->has_print ? ez_cl : sz_cl;
-  cl_mem p_cmn = g->has_print ? en_cl : sn_cl, p_cmx = g->has_print ? em_cl : sm_cl;
-  cl_mem p_curves = g->has_print ? pc_cl : cn_cl;
-  err = dt_opencl_enqueue_kernel_2d_args(
-      devid, gd->kernel_scan, w, h, CLARG(plane2), CLARG(acc), CLARG(w), CLARG(h),
-      CLARG(print_in_scan), CLARG(p_lut), CLARG(p_sx), CLARG(p_sy), CLARG(p_sz), CLARG(p_cmn),
-      CLARG(p_cmx), CLARG(g->enl_lo[0]), CLARG(g->enl_lo[1]), CLARG(g->enl_lo[2]),
-      CLARG(g->enl_inv_range[0]), CLARG(g->enl_inv_range[1]), CLARG(g->enl_inv_range[2]),
-      CLARG(g->log10_print_exposure), CLARG(p_curves), CLARG(g->le0), CLARG(g->inv_le_step),
-      CLARG(sl_cl), CLARG(sx_cl), CLARG(sy_cl),
-      CLARG(sz_cl), CLARG(sn_cl), CLARG(sm_cl), CLARG(steps), CLARG(g->scan_lo[0]),
-      CLARG(g->scan_lo[1]), CLARG(g->scan_lo[2]), CLARG(g->scan_inv_range[0]),
-      CLARG(g->scan_inv_range[1]), CLARG(g->scan_inv_range[2]), CLARG(mats_cl), CLARG(cm_cl),
-      CLARG(g->cmax_nl), CLARG(g->cmax_nh),
-      CLARG(g->out_compress), CLARG(g->out_luminance_boost), CLARG(g->out_scale),
-      CLARG(g->scan_bw_on), CLARG(g->scan_bw_m),
-      CLARG(g->scan_bw_q), CLARG(tmpa), CLARG(glare_on), CLARG(g->glare_xyz[0]),
-      CLARG(g->glare_xyz[1]), CLARG(g->glare_xyz[2]));
-  SF_CL_STEP("scan");
-
-  /* ---- 6b) scanner optics (mirrors process()) ------------------------------ */
-  if(d->p.scan_blur > 0.0f)
-  {
-    /* CPU twin is sf_blur_plane3(); mirror its SF_GAUSS_MIN_SIGMA cut */
-    if(d->p.scan_blur * preview_scale >= SF_GAUSS_MIN_SIGMA)
-      SF_GAUSS_BLUR4(acc, d->p.scan_blur * preview_scale, "scanner blur");
-  }
-  if(d->p.scan_usm_sigma > 0.0f && d->p.scan_usm_amount > 0.0f)
-  {
-    /* sf_unsharp_mask3() blurs with the exact kernel only, not _FAST, and
-       below SF_GAUSS_MIN_SIGMA takes the image itself for the blurred one.
-       plane2, free since the scan, gets the blurred image, `acc` keeps the
-       sharp one. */
-    if(d->p.scan_usm_sigma * preview_scale >= SF_GAUSS_MIN_SIGMA)
-      SF_GAUSS_BLUR4_OP(acc, plane2, d->p.scan_usm_sigma * preview_scale, "scanner USM blur");
-    else
-    {
-      err = dt_opencl_enqueue_copy_buffer_to_buffer(devid, acc, plane2, 0, 0,
-                                                    (size_t)w * h * f * 4);
-      SF_CL_STEP("scanner USM copy");
-    }
-    err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_scan_usm, w, h, CLARG(acc),
-                                           CLARG(plane2), CLARG(w), CLARG(h),
-                                           CLARG(d->p.scan_usm_amount));
-    SF_CL_STEP("scanner USM");
-  }
-
-  /* ---- 7) crop the roi_out window into dev_out ----------------------------- */
-  err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_crop_out, ow, oh, CLARG(acc),
-                                         CLARG(dev_in), CLARG(dev_out), CLARG(w), CLARG(ow),
-                                         CLARG(oh), CLARG(ox), CLARG(oy), CLARG(ix), CLARG(iy));
-  SF_CL_STEP("crop out");
-
-cleanup:
-  for(int i = 0; i < 4; i++) dt_opencl_release_mem_object(buf[i]);
-  dt_opencl_release_mem_object(gauss_w);
+  float weights[3 * (2 * SF_GAUSS_MAX_RADIUS + 1)] = { 0 };
+  for(int c = 0; c < 3; ++c)
+    for(int i = -radius[c]; i <= radius[c]; ++i)
+      weights[3 * (width + i) + c] = kernel[c][radius[c] + i];
+  dt_halide_buffer_t *const taps = dt_halide_table(weights, 3 * (2 * width + 1));
+  int err = backend->spektra_convolve(input, &taps->buffer, transpose);
+  if(!err) err = backend->spektra_convolve(transpose, &taps->buffer, output);
+  dt_halide_free(taps);
   return err;
 }
-#endif /* HAVE_OPENCL */
+
+static dt_iop_roi_t _transpose_roi(const dt_iop_roi_t *roi)
+{
+  return (dt_iop_roi_t){ roi->y, roi->x, roi->height, roi->width, roi->scale };
+}
+
+static int _wide_blur(const sf_render_t *r, halide_buffer_t *input, halide_buffer_t *output,
+                      const float sigma)
+{
+  int block, ox, oy;
+  float reduced;
+  dt_iop_roi_t roi = r->roi;
+  sf_wide_blur_plan(sigma, r->roi.width, r->roi.height, r->roi.x, r->roi.y,
+                    &block, &reduced, &roi.width, &roi.height, &ox, &oy);
+  roi.x = (r->roi.x - ox) / block;
+  roi.y = (r->roi.y - oy) / block;
+  const dt_iop_roi_t transposed = _transpose_roi(&roi);
+  dt_halide_buffer_t *const low = dt_halide_alloc_channels(r->backend, &roi, 3);
+  dt_halide_buffer_t *const tmp = dt_halide_alloc_channels(r->backend, &transposed, 3);
+  int err = halide_error_code_out_of_memory;
+  if(low && tmp)
+  {
+    err = r->backend->spektra_reduce(input, block, &low->buffer);
+    if(!err) err = _convolve(r->backend, &low->buffer, &tmp->buffer, &low->buffer,
+                              (const float[3]){ SF_MONO(reduced) });
+    if(!err) err = r->backend->spektra_expand(&low->buffer, block, output);
+  }
+  dt_halide_free(low);
+  dt_halide_free(tmp);
+  return err;
+}
+
+typedef enum sf_filter_t
+{
+  SF_DYE,       // exact, including subpixel radii
+  SF_OPTICS,    // exact, with the clump and scanner cutoff
+  SF_SCATTER,   // each channel can take a different path
+  SF_BLOOM,
+  SF_INHIBITOR
+} sf_filter_t;
+
+static int _blur(const sf_render_t *r, halide_buffer_t *input, halide_buffer_t *output,
+                 const float sigma[3], const sf_filter_t filter)
+{
+  if((filter == SF_INHIBITOR && sigma[0] >= SF_WIDE_BLUR_MIN_SIGMA)
+     || (filter == SF_BLOOM && sigma[0] >= SF_WIDE_BLUR_EFFECT_SIGMA))
+    return _wide_blur(r, input, output, sigma[0]);
+
+  const float minimum = filter == SF_OPTICS || filter == SF_INHIBITOR ? SF_GAUSS_MIN_SIGMA : 1e-6f;
+  const gboolean exact = filter == SF_OPTICS || filter == SF_DYE;
+  float direct[3] = { 0 }, coeff[3][4] = { { 0 } };
+  int passes[3] = { 0 }, rounds = 0;
+  gboolean convolve = FALSE;
+  for(int c = 0; c < 3; ++c)
+    if(sigma[c] >= minimum)
+    {
+      if(exact || sigma[c] < SF_GAUSS_EXACT_MAX_SIGMA)
+      {
+        direct[c] = sigma[c];
+        convolve = TRUE;
+      }
+      else
+      {
+        float per_pass;
+        passes[c] = sf_gauss_iir_passes(sigma[c], &per_pass);
+        dt_gaussian_yvv_coeffs(per_pass, coeff[c]);
+        rounds = MAX(rounds, passes[c]);
+      }
+    }
+
+  int err = 0;
+  if(convolve)
+  {
+    err = _convolve(r->backend, input, r->transpose, output, direct);
+    input = output;
+  }
+  for(int pass = 0; !err && pass < rounds; ++pass)
+  {
+    float b[3], b2[3], b3[3];
+    for(int c = 0; c < 3; ++c)
+    {
+      b[c] = pass < passes[c] ? coeff[c][0] : 1.f;
+      b2[c] = coeff[c][2];
+      b3[c] = coeff[c][3];
+    }
+    err = r->backend->spektra_recursive(input, SF_RGB(b), SF_RGB(b2), SF_RGB(b3), r->transpose);
+    if(!err) err = r->backend->spektra_recursive(r->transpose, SF_RGB(b), SF_RGB(b2), SF_RGB(b3), output);
+    input = output;
+  }
+  if(!err && input != output) err = r->backend->copy_window(input, 0, 0, output);
+  return err;
+}
+
+// each spatial mixture is a sharp contribution plus a weighted sum of
+// independent blurs of the same image
+typedef struct sf_bank_t
+{
+  int n;
+  float sharp[3];
+  float sigma[SF_DIFFUSION_MAX_BANK][3], weight[SF_DIFFUSION_MAX_BANK][3];
+} sf_bank_t;
+
+static int _bank(const sf_render_t *r, halide_buffer_t *input, halide_buffer_t *output,
+                 const sf_bank_t *bank, const sf_filter_t filter)
+{
+  halide_buffer_t *acc = input;
+  const float unity[3] = { 1.f, 1.f, 1.f };
+  for(int i = 0; i < bank->n; ++i)
+  {
+    int err = _blur(r, input, r->term, bank->sigma[i], filter);
+    if(err) return err;
+    const float *const scale = i ? unity : bank->sharp;
+    halide_buffer_t *const dst = (bank->n - i) % 2 ? output : r->sum;
+    err = r->backend->spektra_mix(acc, r->term, SF_RGB(scale), SF_RGB(bank->weight[i]), dst);
+    if(err) return err;
+    acc = dst;
+  }
+  return 0;
+}
+
+static int _diffusion(sf_render_t *r, const sf_diffusion_plan_t *plan, const float scale)
+{
+  sf_bank_t bank = { .n = plan->n, .sharp = { SF_MONO(1.f - plan->p_s) } };
+  for(int i = 0; i < plan->n; ++i)
+  {
+    const float sigma = (float)(plan->sigma_um[i] * (double)scale / fmax(r->pixel_um, 1e-3));
+    for(int c = 0; c < 3; ++c) bank.sigma[i][c] = sigma;
+    bank.weight[i][0] = plan->p_s * plan->wr[i];
+    bank.weight[i][1] = plan->p_s * plan->wg[i];
+    bank.weight[i][2] = plan->p_s * plan->wb[i];
+  }
+  const int err = _bank(r, r->image, r->next, &bank, SF_BLOOM);
+  if(!err) _advance(r);
+  return err;
+}
+
+static const double _tail_radius[] = { SF_EXPTAIL_R0, SF_EXPTAIL_R1, SF_EXPTAIL_R2 };
+static const double _tail_weight[] = { SF_EXPTAIL_A0, SF_EXPTAIL_A1, SF_EXPTAIL_A2 };
+
+static int _expose(sf_render_t *r, halide_buffer_t *input)
+{
+  const sf_sim_tables_t *const t = r->tables;
+  const dt_iop_spektrafilm_params_t *const p = r->p;
+  sf_boost_plan_t boost = { 0 };
+  sf_boost_build_plan(p->boost_ev, p->boost_range, p->protect_ev, &boost);
+  dt_halide_buffer_t *const tc = dt_halide_table(t->tc_lut, t->tc_n * t->tc_n * 3);
+  int err = r->backend->spektra_expose(input, &tc->buffer, t->tc_n, DT_HALIDE_MATRIX(t->m_in),
+                                       t->ev_scale, boost.raw_x0, boost.xmax, boost.inv_max,
+                                       boost.a, boost.scale, boost.ext, boost.slope, r->image);
+  dt_halide_free(tc);
+  if(err) return err;
+
+  sf_diffusion_plan_t plan;
+  if(p->diffusion_on && p->diffusion_scale > 0.f
+     && sf_diffusion_build_plan(p->diffusion_filter_family, p->diffusion_strength,
+                                p->diffusion_warmth, &plan))
+    err = _diffusion(r, &plan, p->diffusion_scale);
+  if(err || !p->halation_on) return err;
+
+  if(p->scatter_amount > 0.f)
+  {
+    const float amount = fminf(p->scatter_amount, 1.f);
+    const double scale = fmax(p->scatter_scale, 1e-3) / r->pixel_um;
+    sf_bank_t bank = { .n = 4, .sharp = { SF_MONO(1.f - amount) } };
+    for(int c = 0; c < 3; ++c)
+    {
+      const double core = fmin(t->scatter_core_um[c], SF_SCATTER_CORE_CLAMP_UM);
+      const double tail = fmin(t->scatter_tail_um[c], SF_SCATTER_TAIL_CLAMP_UM);
+      const float weight = (float)t->scatter_tail_weight[c];
+      bank.sigma[0][c] = (float)(scale * core);
+      bank.weight[0][c] = amount * (1.f - weight);
+      for(int i = 0; i < 3; ++i)
+      {
+        bank.sigma[i + 1][c] = (float)(scale * tail * _tail_radius[i]);
+        bank.weight[i + 1][c] = amount * weight * (float)_tail_weight[i];
+      }
+    }
+    err = _bank(r, r->image, r->next, &bank, SF_SCATTER);
+    if(err) return err;
+    _advance(r);
+  }
+  if(p->halation_amount > 0.f)
+  {
+    const double sigma = fmin(t->halation_first_sigma_um, SF_HALATION_FIRST_SIGMA_UM)
+                          * fmax(p->halation_scale, 1e-3) / r->pixel_um;
+    sf_bank_t bank = { .n = 3 };
+    for(int c = 0; c < 3; ++c)
+    {
+      const float amount = (float)(t->halation_strength[c] * p->halation_amount);
+      bank.sharp[c] = 1.f / (1.f + amount);
+      for(int i = 0; i < 3; ++i)
+      {
+        bank.sigma[i][c] = (float)(sigma * sqrt(i + 1.));
+        bank.weight[i][c] = bank.sharp[c] * amount / (1.75f * (1 << i));
+      }
+    }
+    err = _bank(r, r->image, r->next, &bank, SF_BLOOM);
+    if(!err) _advance(r);
+  }
+  return err;
+}
+
+static int _develop(sf_render_t *r)
+{
+  const sf_sim_tables_t *const t = r->tables;
+  const gboolean active = t->couplers_active && r->p->couplers_amount > 0.f;
+  int err = 0;
+  halide_buffer_t *correction = r->image;
+  if(active)
+  {
+    dt_halide_buffer_t *const curves = dt_halide_table(t->curves_norm, SF_NLE * 3);
+    err = r->backend->spektra_inhibitor(r->image, &curves->buffer, t->raw_scale, t->le0, t->inv_le_step,
+                                        t->couplers_donor_lm, SF_RGB(t->couplers_donor_K),
+                                        SF_RGB(t->couplers_donor_Dref), t->film_positive,
+                                        SF_RGB(t->film_dmax), DT_HALIDE_MATRIX(t->couplers_M), r->next);
+    dt_halide_free(curves);
+    if(err) return err;
+    const float w = t->coupler_tail_w;
+    const float pixel = fmaxf(r->pixel_um, 1e-3f);
+    sf_bank_t bank = { .n = w > 0.f ? 4 : 1 };
+    for(int c = 0; c < 3; ++c)
+    {
+      bank.sigma[0][c] = t->coupler_diff_um / pixel;
+      bank.weight[0][c] = 1.f - w;
+      for(int i = 0; i < 3; ++i)
+      {
+        bank.sigma[i + 1][c] = (float)_tail_radius[i] * (t->coupler_tail_um / pixel);
+        bank.weight[i + 1][c] = w * (float)_tail_weight[i];
+      }
+    }
+    correction = r->aux;
+    err = _bank(r, r->next, correction, &bank, SF_INHIBITOR);
+    if(err) return err;
+  }
+
+  dt_halide_buffer_t *const film = dt_halide_table(active ? t->curves_before : t->curves_norm, SF_NLE * 3);
+  err = r->backend->spektra_develop(r->image, &film->buffer, t->raw_scale, t->le0, t->inv_le_step,
+                                    t->couplers_recv_lm, SF_RGB(t->couplers_recv_Kr),
+                                    SF_RGB(t->couplers_recv_cref), correction, active, r->next);
+  dt_halide_free(film);
+  if(!err) _advance(r);
+  return err;
+}
+
+static int _optics(sf_render_t *r, const float blur, const float radius, const float amount,
+                   const float floor_d[3])
+{
+  const float sigma = blur * r->preview_scale;
+  if(sigma >= SF_GAUSS_MIN_SIGMA)
+  {
+    const int err = _blur(r, r->image, r->next, (const float[3]){ SF_MONO(sigma) }, SF_OPTICS);
+    if(err) return err;
+    _advance(r);
+  }
+  if(radius <= 0.f || amount <= 0.f) return 0;
+
+  int err = _blur(r, r->image, r->term,
+                  (const float[3]){ SF_MONO(radius * r->preview_scale) }, SF_OPTICS);
+  if(err) return err;
+  if(floor_d)
+    err = r->backend->spektra_recover(r->image, r->term, SF_RGB(floor_d), amount, r->next);
+  else
+    err = r->backend->spektra_mix(r->image, r->term, SF_MONO(1.f + amount), SF_MONO(-amount), r->next);
+  if(!err) _advance(r);
+  return err;
+}
+
+static int _grain(sf_render_t *r)
+{
+  const sf_sim_tables_t *const t = r->tables;
+  const dt_iop_spektrafilm_params_t *const p = r->p;
+  if(!p->grain_on || p->grain_amount <= 0.f) return 0;
+  const float scale = r->pixel_um * r->pixel_um / (SF_GRAIN_REF_UM * SF_GRAIN_REF_UM);
+  dt_halide_buffer_t *const total = dt_halide_table(t->grain_layer_curve_total, SF_NLE * 3);
+  int err = r->backend->spektra_position(r->image, &total->buffer, t->film_bw, r->aux);
+  dt_halide_free(total);
+  if(err) return err;
+
+  dt_halide_buffer_t *const layers = dt_halide_table(t->grain_layer_curve, SF_NLE * SF_GRAIN_MAX_SUBLAYERS * 3);
+  halide_buffer_t *acc = r->image;
+  for(int i = 0; !err && i < t->grain_n_sublayers; ++i)
+  {
+    float count[3], sigma[3];
+    for(int c = 0; c < 3; ++c)
+    {
+      count[c] = t->grain_layer_npart[i][c] * scale;
+      const float density = t->grain_layer_dmax[i][c] / fmaxf(count[c], 1e-6f);
+      sigma[c] = SF_GRAIN_DYE_BLUR_UM * p->grain_dye_cloud * sqrtf(fmaxf(density, 0.f)) * r->preview_scale;
+    }
+    if(t->film_bw) sigma[0] = sigma[2] = sigma[1];
+    err = r->backend->spektra_particle(r->aux, &layers->buffer, i, t->film_bw, r->salt,
+                                       SF_RGB(t->grain_layer_dmin[i]), SF_RGB(t->grain_layer_dmax[i]),
+                                       SF_RGB(count), SF_RGB(t->grain_uniformity), r->next);
+    // each layer has its own dye cloud. Only its blurred draw enters the sum
+    if(!err) err = _blur(r, r->next, r->next, sigma, SF_DYE);
+    halide_buffer_t *const dst = i % 2 ? r->term : r->sum;
+    if(!err) err = r->backend->spektra_mix(acc, r->next, SF_MONO(i > 0), SF_MONO(1.f), dst);
+    acc = dst;
+  }
+  dt_halide_free(layers);
+  if(err) return err;
+  err = r->backend->spektra_grain(r->image, acc, t->film_bw, SF_RGB(t->grain_dmin), p->grain_amount, r->next);
+  if(err) return err;
+  _advance(r);
+  return _optics(r, p->grain_blur_base * fmaxf(p->grain_blur, SF_GRAIN_BLUR_MIN),
+                 p->grain_usm_sigma, p->grain_usm_amount, t->grain_dmin);
+}
+
+static int _spectral(sf_render_t *r, const sf_spectral_lut_t *lut, const gboolean print,
+                     const gboolean linear)
+{
+  const int n = r->tables->steps, m = n - 1;
+  const int nodes = n * n * n * 3, cells = m * m * m * 3;
+  dt_halide_buffer_t *const values = dt_halide_table(lut->values, nodes);
+  dt_halide_buffer_t *const sx = dt_halide_table(lut->sx, nodes);
+  dt_halide_buffer_t *const sy = dt_halide_table(lut->sy, nodes);
+  dt_halide_buffer_t *const sz = dt_halide_table(lut->sz, nodes);
+  dt_halide_buffer_t *const low = dt_halide_table(lut->low, cells);
+  dt_halide_buffer_t *const high = dt_halide_table(lut->high, cells);
+  const int err = r->backend->spektra_spectral(r->image, &values->buffer, &sx->buffer, &sy->buffer,
+                                               &sz->buffer, &low->buffer, &high->buffer, n,
+                                               SF_RGB(lut->base), SF_RGB(lut->inverse),
+                                               r->tables->log10_print_exposure, print, linear, r->next);
+  dt_halide_free(values);
+  dt_halide_free(sx);
+  dt_halide_free(sy);
+  dt_halide_free(sz);
+  dt_halide_free(low);
+  dt_halide_free(high);
+  if(!err) _advance(r);
+  return err;
+}
+
+static int _print_paper(sf_render_t *r)
+{
+  const sf_sim_tables_t *const t = r->tables;
+  const dt_iop_spektrafilm_params_t *const p = r->p;
+  if(p->scan_film) return 0;
+
+  sf_diffusion_plan_t plan;
+  const gboolean diffuse = p->print_diffusion_on && p->print_diffusion_scale > 0.f
+    && sf_diffusion_build_plan(p->print_diffusion_filter_family, p->print_diffusion_strength,
+                               p->print_diffusion_warmth, &plan);
+  // keep log exposure unless an optical filter needs linear light
+  int err = _spectral(r, &t->enlarger, TRUE, diffuse);
+  if(!err && diffuse) err = _diffusion(r, &plan, p->print_diffusion_scale);
+  if(err) return err;
+  dt_halide_buffer_t *const curves = dt_halide_table(t->print_curves, SF_NLE * 3);
+  err = r->backend->spektra_print(r->image, &curves->buffer, t->le0, t->inv_le_step, diffuse, r->next);
+  dt_halide_free(curves);
+  if(!err) _advance(r);
+  return err;
+}
+
+static int _scan(sf_render_t *r)
+{
+  const sf_sim_tables_t *const t = r->tables;
+  const dt_iop_spektrafilm_params_t *const p = r->p;
+  int err = _spectral(r, &t->scanner, FALSE, TRUE);
+  if(err) return err;
+  const gboolean glare = !p->scan_film && p->glare_percent > 0.f;
+  if(glare)
+  {
+    const float variance = logf(1.f + SF_GLARE_ROUGHNESS * SF_GLARE_ROUGHNESS);
+    err = r->backend->spektra_glare(r->salt, p->glare_percent * .01f, sqrtf(variance),
+                                    -.5f * variance, SF_RGB(t->glare_xyz), r->aux);
+    if(!err) err = _blur(r, r->aux, r->aux, (const float[3]){ SF_MONO(SF_GLARE_BLUR_PX * r->preview_scale) },
+                          SF_DYE);
+    if(err) return err;
+  }
+  err = r->backend->spektra_scan(r->image, glare ? r->aux : r->image, p->output_luminance_boost,
+                                 t->scan_bw_on, t->scan_bw_m, t->scan_bw_q, glare,
+                                 DT_HALIDE_MATRIX(t->m_out), r->next);
+  if(err) return err;
+  _advance(r);
+  if(t->cmax_table)
+  {
+    dt_halide_buffer_t *const limit = dt_halide_table(t->cmax_table, t->cmax_nl * t->cmax_nh);
+    err = r->backend->spektra_compress(r->image, &limit->buffer, t->cmax_nl, t->cmax_nh,
+                                       DT_HALIDE_MATRIX(t->rgb_to_lms), DT_HALIDE_MATRIX(t->oklab_m2),
+                                       DT_HALIDE_MATRIX(t->oklab_m2inv), DT_HALIDE_MATRIX(t->lms_to_rgb),
+                                       r->next);
+    dt_halide_free(limit);
+    if(err) return err;
+    _advance(r);
+  }
+  return _optics(r, p->scan_blur, p->scan_usm_sigma, p->scan_usm_amount, NULL);
+}
+
+#undef SF_RGB
+#undef SF_MONO
+
+int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_spektrafilm_data_t *const d = piece->data;
+  if(!d || !d->sim) return call->backend->copy_window(call->input, 0, 0, call->output);
+
+  const halide_dimension_t *const dim = call->input->dim;
+  const float scale = piece->processed_roi_in.scale;
+  const float long_edge = fmaxf(fmaxf(piece->buf_in.width, piece->buf_in.height) * scale, 1.f);
+  const uint64_t capture = (uint64_t)piece->pipe->image.exif_datetime_taken;
+  sf_render_t r = { .backend = call->backend, .p = &d->p, .tables = &d->tables,
+                    .roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent, scale },
+                    .pixel_um = d->p.film_format_mm * 1000.f / long_edge,
+                    .preview_scale = fminf(scale, 1.f),
+                    .salt = _grain_hash(_grain_hash((uint32_t)capture) ^ (uint32_t)(capture >> 32)) };
+
+  const dt_iop_roi_t transposed = _transpose_roi(&r.roi);
+  halide_buffer_t **const planes[] = { &r.image, &r.next, &r.aux, &r.term, &r.sum, &r.transpose };
+  dt_halide_buffer_t *buffers[G_N_ELEMENTS(planes)] = { NULL };
+  int err = halide_error_code_out_of_memory;
+  for(size_t i = 0; i < G_N_ELEMENTS(planes); ++i)
+  {
+    buffers[i] = dt_halide_alloc_channels(r.backend, planes[i] == &r.transpose ? &transposed : &r.roi, 3);
+    if(!buffers[i]) goto cleanup;
+    *planes[i] = &buffers[i]->buffer;
+  }
+  err = _expose(&r, call->input);
+  if(!err) err = _develop(&r);
+  if(!err) err = _grain(&r);
+  if(!err) err = _print_paper(&r);
+  if(!err) err = _scan(&r);
+  if(!err) err = r.backend->spektra_finish(call->input, r.image, d->p.output_scale, call->output);
+
+cleanup:
+  for(size_t i = 0; i < G_N_ELEMENTS(buffers); ++i) dt_halide_free(buffers[i]);
+  return err;
+}
 
 /* ---------------------------------------------------------------------- */
 /* GUI                                                                    */
@@ -4468,9 +2834,7 @@ static void _update_print_sensitivity(dt_iop_module_t *self)
   gtk_widget_set_sensitive(g->preflash_m_shift, printing);
   gtk_widget_set_sensitive(g->preflash_y_shift, printing);
   /* viewing glare simulates light reflecting off the print surface, so it has
-     no effect once scan_film skips the print stage entirely. process() and
-     process_cl() already skip it (see the `!d->p.scan_film` guards), this
-     just keeps the slider from looking live when it does nothing. */
+     no effect once scan_film skips the print stage entirely. */
   gtk_widget_set_sensitive(g->glare_percent, printing);
   /* toggle_from_params checkboxes keep showing their tick even when made
      insensitive -- GTK just dims the whole widget, so a checked-but-grayed
@@ -4503,7 +2867,7 @@ static void _update_print_sensitivity(dt_iop_module_t *self)
    something. Covers halation, grain and both diffusion filters;
    _update_print_sensitivity above does the same for the print controls.
 
-   Every gate here must match what process()/process_cl() actually skip: a
+   Every gate here must match what process_halide() skips: a
    control the pipeline still reads has to stay live, whichever tab it sits
    on. */
 static void _toggle_sensitivity(dt_iop_spektrafilm_gui_data_t *g,
@@ -4514,13 +2878,7 @@ static void _toggle_sensitivity(dt_iop_spektrafilm_gui_data_t *g,
   gtk_widget_set_sensitive(g->scatter_scale, hal);
   gtk_widget_set_sensitive(g->halation_amount, hal);
   gtk_widget_set_sensitive(g->halation_scale, hal);
-  /* The highlight boost sits on the halation tab but is not halation's, and is
-     not the two spatial stages' either: it runs ahead of both (see process()'s
-     step 2) and process()/process_cl() reach it on boost_ev alone, with no
-     toggle consulted on the way. boost_ev is therefore the only gate that
-     matches the pipeline, and it gates only the two sliders that shape what it
-     does -- boost_ev itself stays live, or there would be no way to switch the
-     stage back on. */
+  // highlight boost precedes halation and remains available when halation is off
   const gboolean bst = p->boost_ev > 0.0f;
   gtk_widget_set_sensitive(g->boost_range, bst);
   gtk_widget_set_sensitive(g->protect_ev, bst);
@@ -5712,7 +4070,7 @@ void gui_update(dt_iop_module_t *self)
 /* Boost that puts the probe lightness of `rgb` at `target_L`.
  *
  * Solved numerically, because L does not scale as boost^(1/3). That identity
- * would hold only if the scan stage were a pure scale on XYZ; sf_sim_scan
+ * would hold only if the scan stage were a pure scale on XYZ; _scan()
  * applies the scanner black/white-point correction after the boost, and that
  * correction is affine and clipped -- the delivered luminance is
  * clamp(m * boost * Y + q, 0, 1), so L goes as boost^a with a < 1/3. A
@@ -6695,6 +5053,9 @@ void gui_cleanup(dt_iop_module_t *self)
 }
 
 // clang-format off
-// modelines
+// clang-format on
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
 // clang-format on

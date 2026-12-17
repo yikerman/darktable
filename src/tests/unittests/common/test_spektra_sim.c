@@ -61,12 +61,7 @@
  * DEFINITIONS
  */
 
-/* Comparison epsilon. The engine works in double, and every invariant tested
-   here is exact in exact arithmetic, so this only has to absorb rounding.
-   The output gamut compressors are the exception -- they run in float to
-   match spektrafilm.cl -- but every value they are asserted against here
-   (0.0, 0.5, 1.5, 2.0) is exactly representable and comes back through an
-   untouched achromatic max, so E holds for those too. */
+// the float compressors are checked at exactly representable achromatic values
 #define E 1e-9
 
 /* Compare in double, whatever cmocka happens to be installed. cmocka's
@@ -206,9 +201,6 @@ static void test_knee_is_continuous_at_threshold(void **state)
 
 static void test_knee_float_matches_double(void **state)
 {
-  /* reinhard_knee_f() is the knee the scan stage ships and spektrafilm.cl
-     mirrors; the tests above exercise the double one. Both parameter sets:
-     upstream's, and the shipped output knee with threshold 0. */
   TR_STEP("the float knee tracks the double one, for both parameter sets");
   const double params[2][3] = { { KNEE_T, KNEE_L, KNEE_P },
                                 { SF_OUT_KNEE_T, SF_OUT_KNEE_L, SF_OUT_KNEE_P } };
@@ -584,7 +576,7 @@ static void test_couplers_inactive_gives_no_correction(void **state)
 
   const float lograw[3] = { -1.0f, -1.2f, -1.4f };
   float corr[3] = { 9.0f, 9.0f, 9.0f };
-  sf_sim_develop_corr(sim, lograw, corr, 1, 3);
+  _probe_inhibitor(sim, lograw, corr);
   for(int c = 0; c < 3; c++) assert_double_close(corr[c], 0.0, 1e-6);
   free(sim);
 }
@@ -600,7 +592,7 @@ static void test_couplers_zero_density_gives_no_correction(void **state)
 
   const float lograw[3] = { -1.0f, -0.5f, 0.0f };
   float corr[3] = { 9.0f, 9.0f, 9.0f };
-  sf_sim_develop_corr(sim, lograw, corr, 1, 3);
+  _probe_inhibitor(sim, lograw, corr);
   for(int c = 0; c < 3; c++) assert_double_close(corr[c], 0.0, 1e-6);
   free(sim);
 }
@@ -620,7 +612,7 @@ static void test_couplers_diagonal_matrix_keeps_channels_independent(void **stat
 
   const float lograw_a[3] = { -1.0f, -1.2f, -1.4f };
   float corr_a[3];
-  sf_sim_develop_corr(sim, lograw_a, corr_a, 1, 3);
+  _probe_inhibitor(sim, lograw_a, corr_a);
   for(int c = 0; c < 3; c++)
   {
     const double expected = _ramp_density(lograw_a[c], dmax[c]) * self_inhibition[c];
@@ -631,7 +623,7 @@ static void test_couplers_diagonal_matrix_keeps_channels_independent(void **stat
   /* move one channel's exposure: the other two corrections must not budge */
   const float lograw_b[3] = { 0.5f, -1.2f, -1.4f };
   float corr_b[3];
-  sf_sim_develop_corr(sim, lograw_b, corr_b, 1, 3);
+  _probe_inhibitor(sim, lograw_b, corr_b);
   assert_true(fabsf(corr_b[0] - corr_a[0]) > 1e-4f);
   assert_double_close(corr_b[1], corr_a[1], 1e-6);
   assert_double_close(corr_b[2], corr_a[2], 1e-6);
@@ -651,7 +643,7 @@ static void test_couplers_interlayer_crosses_channels(void **state)
 
   const float lograw[3] = { -1.0f, -1.2f, -1.4f };
   float corr[3];
-  sf_sim_develop_corr(sim, lograw, corr, 1, 3);
+  _probe_inhibitor(sim, lograw, corr);
   const double expected = _ramp_density(lograw[0], dmax[0]) * 0.25;
   assert_double_close(corr[1], expected, 1e-5);
   assert_double_close(corr[0], 0.0, 1e-6);
@@ -669,8 +661,8 @@ static void test_couplers_correction_scales_with_density(void **state)
   const float low[3] = { -2.0f, -2.0f, -2.0f };
   const float high[3] = { 0.0f, 0.0f, 0.0f };
   float corr_low[3], corr_high[3];
-  sf_sim_develop_corr(sim, low, corr_low, 1, 3);
-  sf_sim_develop_corr(sim, high, corr_high, 1, 3);
+  _probe_inhibitor(sim, low, corr_low);
+  _probe_inhibitor(sim, high, corr_high);
   for(int c = 0; c < 3; c++)
   {
     assert_true(corr_high[c] > corr_low[c]);
@@ -693,7 +685,7 @@ static void test_couplers_positive_stock_inverts_the_silver(void **state)
 
   const float lograw[3] = { -1.0f, -1.2f, -1.4f };
   float corr[3];
-  sf_sim_develop_corr(sim, lograw, corr, 1, 3);
+  _probe_inhibitor(sim, lograw, corr);
   for(int c = 0; c < 3; c++)
   {
     const double expected = (dmax[c] - _ramp_density(lograw[c], dmax[c])) * 0.5;
@@ -720,7 +712,7 @@ static void test_couplers_donor_langmuir_saturates_the_silver(void **state)
 
   const float lograw[3] = { -1.0f, -1.2f, -1.4f }; /* silver 1.2, 0.99, 0.8 */
   float corr[3];
-  sf_sim_develop_corr(sim, lograw, corr, 1, 3);
+  _probe_inhibitor(sim, lograw, corr);
   for(int c = 0; c < 3; c++)
   {
     const double silver = _ramp_density(lograw[c], dmax[c]);
@@ -734,7 +726,7 @@ static void test_couplers_donor_langmuir_saturates_the_silver(void **state)
   free(sim);
 }
 
-/* The correction is consumed by sf_sim_develop(): it is subtracted from the
+/* The correction is consumed by _probe_develop(): it is subtracted from the
    log exposure, and the result is read off the pre-coupler curves. With the
    couplers off, the correction is ignored and the normalized curves are read.
    The two tables are made to differ here so the test sees which one is read. */
@@ -749,7 +741,7 @@ static void test_couplers_correction_shifts_the_developed_density(void **state)
   const float lograw[3] = { -1.0f, -1.2f, -1.4f };
   const float corr[3] = { 0.2f, 0.1f, 0.0f };
   float cmy[3];
-  sf_sim_develop(sim, lograw, corr, cmy, 1, 3, 3);
+  _probe_develop(sim, lograw, corr, cmy);
   for(int c = 0; c < 3; c++)
   {
     const double expected = 0.5 * _ramp_density(lograw[c] - corr[c], dmax[c]);
@@ -758,7 +750,7 @@ static void test_couplers_correction_shifts_the_developed_density(void **state)
   }
 
   sim->couplers_active = 0;
-  sf_sim_develop(sim, lograw, corr, cmy, 1, 3, 3);
+  _probe_develop(sim, lograw, corr, cmy);
   for(int c = 0; c < 3; c++)
     assert_double_close(cmy[c], _ramp_density(lograw[c], dmax[c]), 1e-5);
   free(sim);
@@ -782,7 +774,7 @@ static void test_couplers_receiver_langmuir_saturates_the_inhibitor(void **state
   const float lograw[3] = { -1.0f, -1.2f, -1.4f };
   const float corr[3] = { 0.2f, 0.3f, 0.4f };
   float cmy[3];
-  sf_sim_develop(sim, lograw, corr, cmy, 1, 3, 3);
+  _probe_develop(sim, lograw, corr, cmy);
   for(int c = 0; c < 3; c++)
   {
     const double eff = corr[c] * (0.5 + 0.3) / (0.5 + corr[c]);

@@ -336,32 +336,13 @@ static sf_sim_t *_build(const fixture_t *f,
   return sim;
 }
 
-/* The whole per-pixel chain, the way spektrafilm.c runs it minus the spatial
-   effects (which are the caller's, not the engine's). In-place throughout,
-   which the API allows and which keeps this readable. */
 static void _render(const sf_sim_t *sim,
                     const float *rgb_in,
                     float *rgb_out,
                     const size_t npix)
 {
-  float *work = malloc(npix * 3 * sizeof(float));
-  float *corr = malloc(npix * 3 * sizeof(float));
-  assert_non_null(work);
-  assert_non_null(corr);
-
-  sf_sim_expose(sim, rgb_in, work, npix, 3, 3);
-  sf_sim_lograw(sim, work, npix, 3);
-  sf_sim_develop_corr(sim, work, corr, npix, 3);
-  sf_sim_develop(sim, work, corr, work, npix, 3, 3);
-  if(sim->has_print)
-  {
-    sf_sim_print_expose(sim, work, work, npix, 3, 3);
-    sf_sim_print_develop(sim, work, work, npix, 3, 3);
-  }
-  sf_sim_scan(sim, work, NULL, rgb_out, npix, 3, 3);
-
-  free(work);
-  free(corr);
+  for(size_t i = 0; i < npix; ++i)
+    _probe_rgb(sim, rgb_in + 3 * i, rgb_out + 3 * i);
 }
 
 static void _fill_grey(float *rgb,

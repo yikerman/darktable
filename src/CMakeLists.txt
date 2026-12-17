@@ -1230,13 +1230,6 @@ endif(USE_XMLLINT)
 #
 # build libdarktable
 #
-# common/spektra_core.h includes data/kernels/grain.h, the single copy
-# of the scalar math spektrafilm's CPU and OpenCL paths must agree on
-# bit-for-bit. The header has to live in data/kernels/ because that is the
-# only directory the OpenCL compiler searches, so the C side reaches across
-# rather than the other way round.
-include_directories("${CMAKE_SOURCE_DIR}/data/kernels")
-
 add_library(lib_darktable SHARED ${DARKTABLE_BINDIR}/preferences_gen.h ${DARKTABLE_BINDIR}/version_gen.c ${SOURCES})
 set_property(SOURCE "common/interpolation.c" APPEND PROPERTY
   COMPILE_OPTIONS -fno-fast-math -ffp-contract=off)
@@ -1252,20 +1245,7 @@ set_property(SOURCE "develop/masks/detail.c" APPEND PROPERTY
 # since this isn't the same directory we do have to manually set it
 set_source_files_properties(${DARKTABLE_BINDIR}/version_gen.c PROPERTIES GENERATED TRUE)
 
-# spektrafilm's CPU path is required to reproduce its OpenCL twin bit-for-bit
-# (see grain_exp_neg in common/spektra_core.h and the FP_CONTRACT note at the top
-# of data/kernels/spektrafilm.cl). The "#pragma STDC FP_CONTRACT OFF" in that
-# header does not achieve this on GCC, which has never implemented the pragma
-# and happily emits vfmadd with it in force; -march=native then guarantees FMA
-# is available on any recent x86. Set the flag these files actually need.
-# Costs FMA in the per-pixel loops, buys a deterministic render across devices.
-#
-# -fno-fast-math comes first so the Release default -ffast-math is fully
-# undone for these files: -ffp-contract=off alone leaves -fassociative-math
-# and -freciprocal-math active on GCC, which reorder and vectorise float
-# reductions and replace divisions by reciprocal multiplies. Clang also
-# requires it, as it rejects -ffp-contract=off while -ffast-math is in effect
-# (-Woverriding-option, a hard error since Clang 18).
+# the host profile fit checks for non-finite samples
 check_c_compiler_flag("-ffp-contract=off" HAVE_FFP_CONTRACT_OFF)
 if(HAVE_FFP_CONTRACT_OFF)
   set(SPEKTRA_FP_CONTRACT_FLAGS "-fno-fast-math" "-ffp-contract=off")
