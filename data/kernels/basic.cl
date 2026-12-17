@@ -20,35 +20,6 @@
 #include "color_conversion.h"
 #include "common.h"
 
-kernel void
-invert_1f(read_only image2d_t in, write_only image2d_t out, const int width, const int height, global float *color,
-          const unsigned int filters, const int rx, const int ry)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-  if(x >= width || y >= height) return;
-  const float pixel = Areadsingle(in, x, y);
-  const float inv_pixel = color[FC(ry+y, rx+x, filters)] - pixel;
-
-  write_imagef (out, (int2)(x, y), (float4)(clipf(inv_pixel), 0.0f, 0.0f, 0.0f));
-}
-
-kernel void
-invert_4f(read_only image2d_t in, write_only image2d_t out, const int width, const int height, global float *color,
-                const unsigned int filters, const int rx, const int ry)
-{
-  const int x = get_global_id(0);
-  const int y = get_global_id(1);
-  if(x >= width || y >= height) return;
-  float4 pixel = Areadpixel(in, x, y);
-  pixel.x = color[0] - pixel.x;
-  pixel.y = color[1] - pixel.y;
-  pixel.z = color[2] - pixel.z;
-  pixel.xyz = clip4(pixel).xyz;
-
-  write_imagef (out, (int2)(x, y), pixel);
-}
-
 // keep in sync with the defines in src/common/interpolation.c. The maketaps
 // functions write taps in groups of 4, so the 6 lanczos3 taps need 8 floats
 #define MAX_HALF_FILTER_WIDTH 3

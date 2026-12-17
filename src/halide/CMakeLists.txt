@@ -137,6 +137,7 @@ dt_halide_kernels(spektrafilm.cc spektra_expose spektra_inhibitor spektra_develo
                   spektra_mix spektra_position spektra_particle spektra_grain spektra_recover
                   spektra_glare spektra_scan spektra_compress spektra_finish)
 dt_halide_kernels(overlay.cc overlay cairo_over)
+dt_halide_kernels(invert.cc invert)
 
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
