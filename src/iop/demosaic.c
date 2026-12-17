@@ -220,21 +220,6 @@ typedef struct dt_iop_demosaic_global_data_t
   int kernel_color_smoothing;
   int kernel_zoom_passthrough_monochrome;
   int kernel_zoom_third_size;
-  int kernel_amaze_init;
-  int kernel_amaze_grad;
-  int kernel_amaze_cd;
-  int kernel_amaze_cd_bound;
-  int kernel_amaze_vote;
-  int kernel_amaze_hvwt;
-  int kernel_amaze_nyquist2;
-  int kernel_amaze_area;
-  int kernel_amaze_green;
-  int kernel_amaze_nyquist_refine;
-  int kernel_amaze_diag;
-  int kernel_amaze_rbint;
-  int kernel_amaze_green_diag;
-  int kernel_amaze_chroma;
-  int kernel_amaze_output;
   int kernel_lmmse_init;
   int kernel_lmmse_diff;
   int kernel_lmmse_lowpass;
@@ -280,7 +265,7 @@ typedef struct dt_iop_demosaic_data_t
   struct
   {
     gboolean fullscale;
-    int origin_x;
+    int origin_x, origin_y;
     uint32_t xtrans[3];
     int sgx, sgy;
     gboolean sharpen;
@@ -305,14 +290,6 @@ static gboolean _get_thumb_quality(const int width, const int height)
   return (level >= min_s);
 }
 
-// Implemented in demosaicing/amaze.cc
-void amaze_demosaic(const float *const in,
-                    float *out,
-                    const int width,
-                    const int height,
-                    const uint32_t filters,
-                    const float procmin);
-
 #include "iop/demosaicing/basics.c"
 #include "iop/demosaicing/xtrans.c"
 #include "iop/demosaicing/passthrough.c"
@@ -320,7 +297,6 @@ void amaze_demosaic(const float *const in,
 #include "iop/demosaicing/lmmse.c"
 #include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
-#include "iop/demosaicing/amaze_cl.c"
 #include "iop/demosaicing/lmmse_cl.c"
 
 const char *name()
@@ -610,6 +586,7 @@ static int _reconstruction_radius(const int method)
     case DT_IOP_DEMOSAIC_VNG4: return 2;
     // RCD reaches three pixels beyond its seven-pixel diagonal estimate
     case DT_IOP_DEMOSAIC_RCD: return 10;
+    case DT_IOP_DEMOSAIC_AMAZE: return 16;
     // Markesteijn uses VNG linear interpolation inside these margins
     case DT_IOP_DEMOSAIC_MARKESTEIJN: return 12;
     case DT_IOP_DEMOSAIC_MARKESTEIJN_3: return 17;
@@ -646,7 +623,22 @@ void modify_roi_in(dt_iop_module_t *self,
   {
     const dt_iop_demosaic_data_t *const d = piece->data;
     const int radius = _reconstruction_radius(d->demosaicing_method);
-    *roi_in = dt_iop_window_input(piece, roi_out, radius + (piece == piece->pipe->detail_source));
+    const int detail = piece == piece->pipe->detail_source;
+    if((d->demosaicing_method & ~DT_DEMOSAIC_DUAL) == DT_IOP_DEMOSAIC_AMAZE)
+    {
+      // AMaZE's directional scans depend on the whole block and its halo
+      const int block = 128;
+      dt_iop_roi_t window = dt_iop_window_input(piece, roi_out, detail);
+      const int dx = (window.x - piece->plan.domain.x) % block;
+      const int dy = (window.y - piece->plan.domain.y) % block;
+      window.x -= dx;
+      window.y -= dy;
+      window.width = dt_round_size(window.width + dx, block);
+      window.height = dt_round_size(window.height + dy, block);
+      *roi_in = dt_iop_window_input(piece, &window, radius);
+    }
+    else
+      *roi_in = dt_iop_window_input(piece, roi_out, radius + detail);
     return;
   }
   *roi_in = *roi_out;
@@ -722,10 +714,8 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
       border = 8;
       break;
     case DT_IOP_DEMOSAIC_AMAZE:
-      // the OpenCL code keeps 12 planes, each CPU tile stored on its own
-      // (160x160 per 128x128 pixels), plus input and output
-      perpix = gpu ? 21 : 2;
-      border = gpu ? 16 : 6;
+      perpix = 2;
+      border = 128 + 16;
       break;
     case DT_IOP_DEMOSAIC_VNG4:
       perpix = 4;
@@ -770,7 +760,8 @@ static gboolean _tiling_requirements(dt_iop_module_t *self,
   if(untiled_max_rows >= height) return FALSE;
 
   const int vsnapper = piece->filters == 9 ? 6 : 2;
-  const int t_height = vsnapper * (max_rows / vsnapper);
+  // a band must contain at least one CFA period between its two margins
+  const int t_height = MAX(2 * border + vsnapper, vsnapper * (max_rows / vsnapper));
   const int v_height = t_height - 2*border;
   const int n_tiles = (height + v_height - 1) / v_height;
 
@@ -847,6 +838,9 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
   const uint32_t filters = piece->dsc_in.filters;
+  if(method == DT_IOP_DEMOSAIC_AMAZE)
+    return call->backend->demosaic_amaze(call->input, filters, dt_iop_get_processed_minimum(piece),
+                                        d->run.origin_x, d->run.origin_y, call->output);
   if(method == DT_IOP_DEMOSAIC_RCD)
     return call->backend->demosaic_rcd(call->input, filters, dt_iop_get_processed_maximum(piece),
                                       d->run.origin_x, call->output);
@@ -921,7 +915,10 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   d->gain_map = d->dng_gainmap && input->filters ? dt_dng_gain_map_opcode3(&pipe->image) : NULL;
   const dt_iop_roi_t *const in = &piece->processed_roi_in;
   const gboolean large_enough = in->width >= 16 && in->height >= 16;
-  d->run.origin_x = _reconstruction_window(piece, &piece->processed_roi_out) ? piece->plan.domain.x : in->x;
+  const dt_iop_roi_t *const origin = _reconstruction_window(piece, &piece->processed_roi_out)
+                                    ? &piece->plan.domain : in;
+  d->run.origin_x = origin->x;
+  d->run.origin_y = origin->y;
   if(input->filters == 9)
   {
     const uint8_t (*const xt)[6] = input->xtrans;
@@ -1017,7 +1014,6 @@ void process(dt_iop_module_t *self,
   const gboolean greens = is_bayer && d->green_eq != DT_IOP_GREEN_EQ_NO && no_masking && !run_fast && !true_monochrome;
 
   const float procmax = dt_iop_get_processed_maximum(piece);
-  const float procmin = dt_iop_get_processed_minimum(piece);
   const float exif_iso = img->exif_iso;
 
   dt_capture_settings_t capture = d->run.capture;
@@ -1162,8 +1158,6 @@ void process(dt_iop_module_t *self,
         xtrans_fdc_interpolate(t_out, t_in, width, t_rows, xtrans, exif_iso);
       else if(method == DT_IOP_DEMOSAIC_LMMSE)
         lmmse_demosaic(t_out, t_in, width, t_rows, filters, d->lmmse_refine, procmax);
-      else if(method == DT_IOP_DEMOSAIC_AMAZE)
-        amaze_demosaic(t_in, t_out, width, t_rows, filters, procmin);
       else
         demosaic_ppg(t_out, t_in, width, t_rows, filters, d->median_thrs, 100000);
 
@@ -1439,8 +1433,6 @@ int process_cl(dt_iop_module_t *self,
       }
       else if(passthru || method == DT_IOP_DEMOSAIC_PPG)
         err = process_default_cl(self, piece, t_in, t_out, dev_xtrans, iwidth, t_rows, method, filters);
-      else if(method == DT_IOP_DEMOSAIC_AMAZE)
-        err = process_amaze_cl(self, piece, t_in, t_out, iwidth, t_rows, filters);
       else if(method == DT_IOP_DEMOSAIC_LMMSE)
         err = process_lmmse_cl(self, piece, t_in, t_out, iwidth, t_rows, filters, d->lmmse_refine);
 
@@ -1563,23 +1555,6 @@ void init_global(dt_iop_module_so_t *self)
 
   const int rcd = 31; // from programs.conf
 
-  const int amaze = 51; // from programs.conf
-  gd->kernel_amaze_init = dt_opencl_create_kernel(amaze, "amaze_init");
-  gd->kernel_amaze_grad = dt_opencl_create_kernel(amaze, "amaze_grad");
-  gd->kernel_amaze_cd = dt_opencl_create_kernel(amaze, "amaze_cd");
-  gd->kernel_amaze_cd_bound = dt_opencl_create_kernel(amaze, "amaze_cd_bound");
-  gd->kernel_amaze_vote = dt_opencl_create_kernel(amaze, "amaze_vote");
-  gd->kernel_amaze_hvwt = dt_opencl_create_kernel(amaze, "amaze_hvwt");
-  gd->kernel_amaze_nyquist2 = dt_opencl_create_kernel(amaze, "amaze_nyquist2");
-  gd->kernel_amaze_area = dt_opencl_create_kernel(amaze, "amaze_area");
-  gd->kernel_amaze_green = dt_opencl_create_kernel(amaze, "amaze_green");
-  gd->kernel_amaze_nyquist_refine = dt_opencl_create_kernel(amaze, "amaze_nyquist_refine");
-  gd->kernel_amaze_diag = dt_opencl_create_kernel(amaze, "amaze_diag");
-  gd->kernel_amaze_rbint = dt_opencl_create_kernel(amaze, "amaze_rbint");
-  gd->kernel_amaze_green_diag = dt_opencl_create_kernel(amaze, "amaze_green_diag");
-  gd->kernel_amaze_chroma = dt_opencl_create_kernel(amaze, "amaze_chroma");
-  gd->kernel_amaze_output = dt_opencl_create_kernel(amaze, "amaze_output");
-
   const int lmmse = 52; // from programs.conf
   gd->kernel_lmmse_init = dt_opencl_create_kernel(lmmse, "lmmse_init");
   gd->kernel_lmmse_diff = dt_opencl_create_kernel(lmmse, "lmmse_diff");
@@ -1630,21 +1605,6 @@ void cleanup_global(dt_iop_module_so_t *self)
   dt_opencl_free_kernel(gd->kernel_passthrough_color);
   dt_opencl_free_kernel(gd->kernel_zoom_passthrough_monochrome);
   dt_opencl_free_kernel(gd->kernel_zoom_third_size);
-  dt_opencl_free_kernel(gd->kernel_amaze_init);
-  dt_opencl_free_kernel(gd->kernel_amaze_grad);
-  dt_opencl_free_kernel(gd->kernel_amaze_cd);
-  dt_opencl_free_kernel(gd->kernel_amaze_cd_bound);
-  dt_opencl_free_kernel(gd->kernel_amaze_vote);
-  dt_opencl_free_kernel(gd->kernel_amaze_hvwt);
-  dt_opencl_free_kernel(gd->kernel_amaze_nyquist2);
-  dt_opencl_free_kernel(gd->kernel_amaze_area);
-  dt_opencl_free_kernel(gd->kernel_amaze_green);
-  dt_opencl_free_kernel(gd->kernel_amaze_nyquist_refine);
-  dt_opencl_free_kernel(gd->kernel_amaze_diag);
-  dt_opencl_free_kernel(gd->kernel_amaze_rbint);
-  dt_opencl_free_kernel(gd->kernel_amaze_green_diag);
-  dt_opencl_free_kernel(gd->kernel_amaze_chroma);
-  dt_opencl_free_kernel(gd->kernel_amaze_output);
   dt_opencl_free_kernel(gd->kernel_lmmse_init);
   dt_opencl_free_kernel(gd->kernel_lmmse_diff);
   dt_opencl_free_kernel(gd->kernel_lmmse_lowpass);

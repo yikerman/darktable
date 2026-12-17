@@ -120,7 +120,7 @@ add_iop(zonesystem "zonesystem.c")
 # Many demosaicers decide by comparing nearly equal floats.
 # Reassociation and fma contraction flip some of those decisions so the CPU
 # code would differ from its OpenCL twin by up to 1e-2 on single photosites.
-add_iop(demosaic "demosaic.c" "demosaicing/amaze.cc" DEFAULT_VISIBLE)
+add_iop(demosaic "demosaic.c" DEFAULT_VISIBLE)
 target_compile_options(demosaic PRIVATE -fno-fast-math -ffp-contract=off)
 
 add_iop(rotatepixels "rotatepixels.c")
