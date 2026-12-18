@@ -1545,25 +1545,29 @@ static void _plan_retention(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *la
                             const dt_iop_module_t *picker)
 {
   const dt_iop_module_t *const edit = picker ? picker : pipe->edit ? pipe->edit->module : pipe->view.focus;
-  dt_dev_pixelpipe_iop_t *prepared = NULL;
-  const gboolean window = last && memcmp(&last->processed_roi_out, &last->plan.domain, sizeof(dt_iop_roi_t));
+  const dt_iop_roi_t *const roi = last ? &last->processed_roi_out : NULL;
+  const gboolean window = last && memcmp(roi, &last->plan.domain, sizeof(*roi));
+  const gboolean moving = window && !pipe->view.interactive && memcmp(roi, &pipe->settled, sizeof(*roi));
+  dt_dev_pixelpipe_iop_t *prepared = NULL, *input = NULL;
   for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
   {
-    if(p->module == edit)
+    const dt_dev_pixelpipe_iop_t *const previous = p->plan.previous;
+    const gboolean complete = previous && window
+      && !memcmp(&previous->processed_roi_out, &previous->plan.domain, sizeof(dt_iop_roi_t));
+    // a pan can reuse the entire prefix before a whole-image operation,
+    // even when the last edited module was much earlier in the chain
+    if(!input && (p->module == edit || (moving && complete)))
     {
-      p->plan.retain_input = pipe->view.interactive ? DT_PIPECACHE_DRAG : DT_PIPECACHE_EDIT;
-      // an upstream edit changes the prepared image on each adjustment
+      input = p;
       prepared = NULL;
     }
-    const dt_dev_pixelpipe_iop_t *const previous = p->plan.previous;
     if(!previous || pipe->view.interactive || !dt_pipe_is_canvas(pipe)) continue;
 
     // the native input to the scaler also serves other sampling grids
-    if(p->region == DT_DEV_REGION_SCALE
-       || (!prepared && window
-           && !memcmp(&previous->processed_roi_out, &previous->plan.domain, sizeof(dt_iop_roi_t))))
-      prepared = p;
+    if(p->region == DT_DEV_REGION_SCALE || (!prepared && complete)) prepared = p;
   }
+  if(input && input != prepared)
+    input->plan.retain_input = pipe->view.interactive ? DT_PIPECACHE_DRAG : DT_PIPECACHE_EDIT;
   if(!prepared) return;
   if(window && _keep_scaled_image(prepared))
   {
@@ -2728,6 +2732,7 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
       pipe->frame = frame;
       frame = old;
       pipe->output_imgid = pipe->image.id;
+      if(!pipe->view.interactive) pipe->settled = *roi;
       dt_dev_observations_t *const pending = pipe->observations;
       pipe->observations = readout->observations;
       readout->observations = pending;

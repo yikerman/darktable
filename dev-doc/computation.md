@@ -284,8 +284,11 @@ Module-private state outside this contract is discussed [below](#what-remains).
 The canvas keeps its last full quality rectangle while it covers the
 viewport on the requested grid. A screen pipe can retain the input to
 the current edit. A module picker selects that edit while sampling.
-Reduced feedback has a separate input that expires on release. Canceling
-an edit preserves previously accepted masks in the skipped prefix.
+If the viewport moves and a later operation reads the complete image,
+the same slot holds that operation's input for the next pan. The first
+edit after a pan may need to start earlier. Reduced feedback has a
+separate input that expires on release. Canceling an edit preserves
+previously accepted masks in the skipped prefix.
 
 The native input to the scaler can serve multiple grids. For a moving
 window, retain a complete reduced image instead when it and the

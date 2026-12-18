@@ -1027,7 +1027,6 @@ void dt_dev_process_image_job(dt_develop_t *dev,
     return;
   }
 
-  if(port && !pipe->view.interactive) pipe->settled = request.roi;
   dt_show_times_f(&start,
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);

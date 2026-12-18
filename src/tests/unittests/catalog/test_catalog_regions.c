@@ -469,7 +469,10 @@ static void _retained_inputs(void **state)
   float reduced[8 * 4 * 4];
   memcpy(reduced, _render(pipe, 3, 1, 8, 4, .5f), sizeof(reduced));
   dt_dev_pixelpipe_cache_flush(pipe);
+  pipe->edit = NULL;
   _render(pipe, 0, 3, 8, 4, .5f);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
+  pipe->edit = target;
   const int scaled = runs;
   const float *const moved = _render(pipe, view.x, view.y, view.width, view.height, view.scale);
   darktable.dtresources.available = available;
@@ -507,6 +510,16 @@ static void _retained_inputs(void **state)
   const float *const brighter = _render(pipe, 8, 4, 8, 8, 1.f);
   assert_int_equal(runs, cached);
   assert_float_equal(brighter[0], 2.f * expected[0], 1e-5f);
+
+  // a whole-image operation after the edit consumes the same input on each pan
+  dt_dev_pixelpipe_cache_flush(pipe);
+  crop->region = DT_DEV_REGION_WHOLE;
+  pipe->edit = first;
+  _render(pipe, 4, 4, 8, 8, 1.f);
+  const int pans = runs;
+  const float *const moved_back = _render(pipe, 8, 4, 8, 8, 1.f);
+  assert_int_equal(runs, pans);
+  assert_float_equal(moved_back[0], 2.f * expected[0], 1e-5f);
 }
 
 // make the same small tile fit on machines with different memory budgets
