@@ -77,9 +77,10 @@ public:
     // leave unwarped samples untouched even for filters with negative lobes
     RDom p(map.dim(0).min(), map.dim(0).extent(), map.dim(1).min(), map.dim(1).extent());
     const Expr dx = map(p.x, p.y, 0), dy = map(p.x, p.y, 1);
-    p.where(dx != 0.f || dy != 0.f);
     const Expr value = dt::warp(input, p.x + dx, p.y + dy, c, width, lanczos != 0);
-    output(p.x, p.y, c) = select(input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
+    // a data-dependent RDom predicate can read the map before the GPU tile bounds check
+    output(p.x, p.y, c) = select(dx == 0.f && dy == 0.f, source(p.x, p.y, c),
+                                 input.dim(2).extent() == 1, clamp(value, 0.f, 1.f), value);
 
     dt::schedule_geometry(get_target(), input, output, x, y, c);
     Stage patch = output.update().reorder(c, p.x, p.y);
