@@ -332,6 +332,14 @@ changes (where available).
 
 ## Performance Improvements
 
+- darktable now sizes the thumbnail cache and CPU processing tiles
+  automatically. The "darktable resources" preference has been removed.
+  Zooming and panning can keep the processed image needed for the next
+  view even on systems with less memory.
+
+- Moving a color picker over an unchanged image reuses the display
+  conversion.
+
 - The darkroom updates at reduced resolution while you drag a module
   slider. Releasing the slider restores full detail and refreshes
   the navigation preview and scopes.
