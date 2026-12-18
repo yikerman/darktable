@@ -500,6 +500,23 @@ static void _wavelet_scales(void **state)
   assert_memory_not_equal(full, half, piece->resolved_size);
 }
 
+static void _diffuse_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "diffuse");
+  for(int k = 0; k < W * H; k++)
+  {
+    for_three_channels(c) pixels[4*k+c] = ((k*13 + 29*c) % 101) * .01f;
+    pixels[4*k+3] = 0.f;
+  }
+  *(int *)module->get_p(module->default_params, "iterations") = 3;
+  *(int *)module->get_p(module->default_params, "radius") = 1;
+  *(float *)module->get_p(module->default_params, "first") = .25f;
+  _compare(pipe, 1e-5f);
+  *(float *)module->get_p(module->default_params, "threshold") = .8f;
+  _compare(pipe, 1e-5f);
+}
+
 static void _filter_margin(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -1221,6 +1238,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_diffuse_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filter_margin, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
