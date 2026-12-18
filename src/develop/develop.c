@@ -978,7 +978,8 @@ restart:
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
   initial_change = FALSE;
 
-  const float anticipate_move = pipe->changed & DT_DEV_PIPE_ZOOMED
+  const gboolean navigating = pipe->changed & DT_DEV_PIPE_ZOOMED;
+  const float anticipate_move = navigating
               ? dt_conf_get_float("darkroom/ui/anticipate_move")
               : 1.0f;
 
@@ -1068,7 +1069,8 @@ restart:
     && (wd < pipe_width || ht < pipe_height);
   const dt_dev_render_request_t request = {
     .roi = { x, y, wd, ht, scale },
-    .filter_margin = window ? 256 : 0
+    .filter_margin = window ? 256 : 0,
+    .navigating = window && navigating
   };
   const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);

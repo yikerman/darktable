@@ -246,11 +246,20 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const 
   return cache->lines[hit].pixels;
 }
 
-static int _write_slot(const dt_dev_pixelpipe_t *pipe, const dt_hash_t key)
+static int _write_slot(dt_dev_pixelpipe_t *pipe, const dt_hash_t key)
 {
-  const dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   const gboolean keep = key && key == cache->retain && !pipe->mask_display && !pipe->nocache;
-  return keep && cache->lastline != DT_PIPECACHE_MIN ? DT_PIPECACHE_MIN : cache->lastline == 0;
+  if(!keep) return cache->lastline == 0;
+  if(cache->lastline == DT_PIPECACHE_MIN)
+  {
+    // the previous retained value is still the live input. Rotate it into the working pair
+    const dt_dev_pixelpipe_cacheline_t previous = cache->lines[DT_PIPECACHE_MIN];
+    cache->lines[DT_PIPECACHE_MIN] = cache->lines[0];
+    cache->lines[0] = previous;
+    cache->lastline = 0;
+  }
+  return DT_PIPECACHE_MIN;
 }
 
 static void _stage(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const dt_hash_t key,

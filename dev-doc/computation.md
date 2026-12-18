@@ -274,8 +274,12 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
-A screen pipe with reuse enabled has one extra slot for the input
-to the current edit. A module picker selects that edit while sampling.
+A screen pipe with reuse enabled has one extra slot. While editing it
+holds the input to the current edit. A module picker selects that edit
+while sampling. Before an edit the native input to the scaler can serve
+the first zoom. During navigation the slot holds the last complete
+image before the moving window. None of these choices enlarges the
+planned region to obtain a reusable value.
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
 Workers borrowing the same full-resolution decode share its device

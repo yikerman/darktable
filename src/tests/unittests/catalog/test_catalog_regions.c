@@ -362,6 +362,30 @@ static void _retained_inputs(void **state)
   float expected[8 * 8 * 4];
   memcpy(expected, _render(pipe, 8, 4, 8, 8, 1.f), sizeof(expected));
   dt_dev_pixelpipe_cache_flush(pipe);
+  pipe->edit = NULL;
+  _render(pipe, 0, 0, 16, 8, .5f);
+  const int prepared = runs;
+  pipe->edit = target;
+  for(int x = 4; x <= 8; x += 4)
+  {
+    const dt_dev_render_request_t request = { .roi = { x, 4, 8, 8, 1.f }, .navigating = TRUE };
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    assert_int_equal(runs, prepared);
+  }
+  assert_memory_equal(dt_frame_pixels(pipe->frame), expected, sizeof(expected));
+  const dt_hash_t native = dt_dev_pixelpipe_piece_hash(first, &first->processed_roi_out, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
+
+  // editing after navigation rotates the large input out of the working pair
+  _render(pipe, 5, 4, 8, 8, 1.f);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
+  const dt_hash_t window_key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
+
+  dt_dev_pixelpipe_cache_flush(pipe);
   pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));
   assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);

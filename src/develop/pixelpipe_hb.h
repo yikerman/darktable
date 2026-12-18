@@ -99,7 +99,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
-  gboolean picker, preview_histogram, readout;
+  gboolean picker, preview_histogram, readout, retain_input;
   dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
@@ -584,6 +584,7 @@ typedef struct dt_dev_render_request_t
   gboolean omit_gamma;
   gboolean omit_finalscale;
   int filter_margin; // shared by spatial filters, zero requests exact support
+  gboolean navigating;
 } dt_dev_render_request_t;
 
 // returns TRUE if the request could not be published

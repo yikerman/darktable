@@ -1532,6 +1532,29 @@ static dt_hash_t _blend_key(dt_dev_pixelpipe_iop_t *piece, const dt_hash_t geome
   return dt_hash(hash, view, sizeof(*view));
 }
 
+static void _plan_retention(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
+                            const dt_dev_render_request_t *request, const dt_iop_module_t *picker)
+{
+  const dt_iop_module_t *const edit = picker ? picker : pipe->edit ? pipe->edit->module : pipe->view.focus;
+  dt_dev_pixelpipe_iop_t *keep = NULL;
+  for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
+  {
+    const dt_dev_pixelpipe_iop_t *const previous = p->plan.previous;
+    // a pan changes the window but leaves the last complete upstream image usable
+    if(request->navigating && previous
+       && !memcmp(&previous->processed_roi_out, &previous->plan.domain, sizeof(dt_iop_roi_t)))
+    {
+      keep = p;
+      break;
+    }
+    if(p->module == edit) keep = p;
+    // before the first edit, the native input to the scaler can serve the first zoom
+    if(!edit && dt_pipe_is_canvas(pipe) && p->processed_roi_in.scale != p->processed_roi_out.scale)
+      keep = p;
+  }
+  if(keep) keep->plan.retain_input = TRUE;
+}
+
 static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
                                               const dt_dev_render_request_t *request,
                                               const dt_iop_module_t *picker, GSList *readouts)
@@ -1605,6 +1628,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   if(request)
   {
     const dt_iop_roi_t *const source = _plan_regions(pipe, last, request);
+    if(!pipe->nocache) _plan_retention(pipe, last, request, picker);
     const gboolean gamma = _source_gamma(pipe, source);
     hash = dt_hash(hash, &gamma, sizeof(gamma));
   }
@@ -1815,8 +1839,6 @@ typedef struct dt_pipe_range_t
 // bound the part of the ordered plan that needs to run
 static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observations_t *obs)
 {
-  const dt_iop_module_t *const edit = obs && obs->request->module ? obs->request->module
-    : pipe->edit ? pipe->edit->module : pipe->view.focus;
   const dt_dev_pixelpipe_iop_t *const details = pipe->detail_source;
   if(pipe->scharr.data && (!details || pipe->nocache
      || pipe->scharr.hash != dt_dev_pixelpipe_piece_hash(details, details->detail_roi, TRUE)))
@@ -1829,7 +1851,7 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
   {
     dt_dev_pixelpipe_iop_t *const p = n->data;
     const dt_dev_pixelpipe_iop_t *const input = p->plan.previous;
-    if(p->module == edit && p->plan.active && !pipe->nocache)
+    if(p->plan.retain_input && !pipe->nocache)
     {
       const dt_iop_roi_t *const roi = &p->processed_roi_in;
       const size_t size = dt_iop_buffer_dsc_to_bpp(&p->dsc_in) * roi->width * roi->height;
