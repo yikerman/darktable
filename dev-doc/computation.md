@@ -279,14 +279,18 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
-A screen pipe with reuse enabled has one extra slot. While editing it
-holds the input to the current edit. A module picker selects that edit
-while sampling. Before an edit the native input to the scaler can serve
-the first zoom. During navigation the slot holds the last complete
-image before the moving window. The scaler can separate resampling
-from the crop when the reduced image and its horizontal pass together
-take no more space than the native input. A mask samples the consumer's
-window on that same grid.
+The canvas keeps its last full quality rectangle while it covers the
+viewport on the requested grid. A screen pipe can retain the input to
+the current edit. A module picker selects that edit while sampling.
+Reduced feedback has a separate input that expires on release. Canceling
+an edit preserves previously accepted masks in the skipped prefix.
+
+The native input to the scaler can serve multiple grids. For a moving
+window, retain a complete reduced image instead when it and the
+horizontal pass together take no more space than the native input.
+The consumer samples its window and masks on that same grid. At native
+size the complete grid passes through unchanged. If the edit and scaler
+need the same input they share one value.
 
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
@@ -296,7 +300,7 @@ the duration of its job. The first device consumer uploads the samples.
 The last reader to release the decode frees the allocation. A new
 decode under the same image id has its own identity.
 Across accepted screen frames the image slots keep only the selected
-input and the unproofed delivery. If a new operation consumes the old
+inputs and the unproofed delivery. If a new operation consumes the old
 delivery as its edit input, the cache moves that value out of the
 rotating pair without copying it. A device-only intermediate needs no
 host slot.
@@ -319,9 +323,9 @@ Automatic levels reduces the lightness distribution on the processing
 target. Only a requested preview histogram crosses to GTK.
 
 The host tiler accounts for retained storage when sizing tiles. Keep
-the selected input across frames because evicting it can force a pan
+the prepared input across frames because evicting it can force a pan
 to repeat full-size reconstruction and raise peak usage.
-Leaving darkroom releases the working slots, retained input and source.
+Leaving darkroom releases the working slots, retained inputs and source.
 The accepted frame owns its pixels. An export borrows its final buffer
 until the encoder has consumed it.
 

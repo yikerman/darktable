@@ -26,7 +26,17 @@ struct dt_iop_roi_t;
 struct dt_iop_buffer_dsc_t;
 struct dt_dev_pixelpipe_iop_t;
 
-// two working buffers and one optional input for editing or navigation
+// the first pair rotates during execution. Each additional slot has a
+// consumer across frames and allocates storage only for a distinct value
+enum
+{
+  DT_PIPECACHE_MIN = 2,
+  DT_PIPECACHE_EDIT = DT_PIPECACHE_MIN,
+  DT_PIPECACHE_PREPARED,
+  DT_PIPECACHE_DRAG,
+  DT_PIPECACHE_SCREEN
+};
+
 typedef struct dt_dev_pixelpipe_cache_t
 {
   int32_t entries;
@@ -37,7 +47,7 @@ typedef struct dt_dev_pixelpipe_cache_t
   struct dt_dev_decode_t *decode;
   dt_hash_t source_key;
   size_t source_bytes;
-  dt_hash_t retain;
+  dt_hash_t retain[DT_PIPECACHE_SCREEN];
   int32_t lastline;
   gint invalidate_from; // earliest pending order, exchanged atomically with the worker
   // profiling

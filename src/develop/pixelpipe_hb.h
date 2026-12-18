@@ -32,8 +32,6 @@
 
 G_BEGIN_DECLS
 
-#define DT_PIPECACHE_MIN 2
-
 /** the pipe's snapshot of the refinements previewed as off. The set itself
  *  (dt_iop_gui_blend_data_t.masks_refine_bypassed) changes on the GTK thread,
  *  where the renderer must not read it, so dt_masks_refine_bypass_commit()
@@ -100,7 +98,8 @@ typedef struct dt_dev_pixelpipe_plan_t
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
-  gboolean picker, preview_histogram, readout, retain_input;
+  gboolean picker, preview_histogram, readout;
+  int retain_input;
   gboolean crop_input;
   dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
@@ -374,6 +373,7 @@ typedef struct dt_dev_pixelpipe_t
   gboolean device_error; // retry this plan on the host
   // running in a tiling context?
   gboolean tiling;
+  dt_iop_roi_t settled; // last full quality viewport on this worker
   dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex
   dt_dev_pixelpipe_view_t view; // owned by the rendering worker
   // should this pixelpipe display a mask in the end?
@@ -587,7 +587,6 @@ typedef struct dt_dev_render_request_t
   gboolean omit_gamma;
   gboolean omit_finalscale;
   int filter_margin; // shared by spatial filters, zero requests exact support
-  gboolean navigating;
 } dt_dev_render_request_t;
 
 // returns TRUE if the request could not be published

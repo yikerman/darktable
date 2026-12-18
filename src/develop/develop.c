@@ -827,6 +827,8 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
                            const gboolean from_worker,
                            const gboolean center_fit);
 
+static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev_pixelpipe_t *pipe);
+
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,
                               dt_dev_pixelpipe_t *pipe,
@@ -944,18 +946,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   const gboolean port_loading = port && pipe->loading;
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
 
-  const gboolean navigating = pipe->changed & DT_DEV_PIPE_ZOOMED;
-  const float anticipate_move = navigating
-              ? dt_conf_get_float("darkroom/ui/anticipate_move")
-              : 1.0f;
-
   dt_dev_pixelpipe_change(pipe, dev);
-
-  float scale = 1.0f;
-  int window_width = G_MAXINT;
-  int window_height = G_MAXINT;
-  float zoom_x  = 0.0f;
-  float zoom_y = 0.0f;
 
   if(port)
   {
@@ -1008,35 +999,11 @@ void dt_dev_process_image_job(dt_develop_t *dev,
       // Clamp to image geometry only; mask overlays are mutable GUI state.
       _dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 0, 0.0f, 0.0f, TRUE, TRUE, port_loading);
     }
-
-    // determine scale according to current dimensions
-    dt_dev_zoom_t zoom;
-    int closeup;
-    dt_dev_get_viewport_params(port, &zoom, &closeup, &zoom_x, &zoom_y);
-    // change sample density without moving the viewport or bypassing any operations
-    const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
-    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * density;
-    // Make sure we always have enough data for the port's width & height
-    const int cscale = 1 << closeup;
-    window_width = port->width * density * anticipate_move / cscale + 2*cscale;
-    window_height = port->height * density * anticipate_move / cscale + 2*cscale;
   }
 
-  const int pipe_width = MAX(1, (int)(scale * pipe->processed_width));
-  const int pipe_height = MAX(1, (int)(scale * pipe->processed_height));
-  const int wd = MIN(window_width, pipe_width);
-  const int ht = MIN(window_height, pipe_height);
-  const int x = port ? CLAMP(pipe_width  * (.5 + zoom_x) - wd / 2, 0, pipe_width  - wd) : 0;
-  const int y = port ? CLAMP(pipe_height * (.5 + zoom_y) - ht / 2, 0, pipe_height - ht) : 0;
-
+  const dt_dev_render_request_t request = _viewport_request(port, pipe);
   dt_get_perf_times(&start);
   const gint64 started = g_get_monotonic_time();
-  const gboolean window = port && !dt_pipe_is_image(pipe) && (wd < pipe_width || ht < pipe_height);
-  const dt_dev_render_request_t request = {
-    .roi = { x, y, wd, ht, scale },
-    .filter_margin = window && !pipe->view.late_scaling ? 256 : 0,
-    .navigating = window && navigating
-  };
   const gboolean stopped = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
@@ -1051,6 +1018,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
     return;
   }
 
+  if(port && !pipe->view.interactive) pipe->settled = request.roi;
   dt_show_times_f(&start,
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);
@@ -3700,17 +3668,8 @@ void dt_dev_get_pointer_zoom_pos_from_bounds(dt_dev_viewport_t *port,
   *zoom_scale = dt_dev_get_zoom_scale(port, zoom, 1<<closeup, TRUE);
 }
 
-void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
-                                dt_dev_zoom_t *zoom,
-                                int *closeup,
-                                float *x,
-                                float *y)
+static void _viewport_center(dt_dev_viewport_t *port, float *x, float *y)
 {
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-
-  if(zoom)    *zoom = port->zoom;
-  if(closeup) *closeup = port->closeup;
-
   if(x && y && port->pipe)
   {
     // A pipe that hasn't produced dimensions yet (never processed, or in the
@@ -3731,7 +3690,57 @@ void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
     else
       *x = *y = 0.0f;
   }
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
+}
+
+void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
+                                dt_dev_zoom_t *zoom,
+                                int *closeup,
+                                float *x,
+                                float *y)
+{
+  dt_pthread_mutex_lock(&darktable.control->global_mutex);
+  if(zoom) *zoom = port->zoom;
+  if(closeup) *closeup = port->closeup;
+  _viewport_center(port, x, y);
+  dt_pthread_mutex_unlock(&darktable.control->global_mutex);
+}
+
+static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev_pixelpipe_t *pipe)
+{
+  if(!port)
+    return (dt_dev_render_request_t){ .roi = { 0, 0, pipe->processed_width, pipe->processed_height, 1.f } };
+
+  float zx, zy;
+  dt_pthread_mutex_lock(&darktable.control->global_mutex);
+  _viewport_center(port, &zx, &zy);
+  const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
+  const float scale = dt_dev_get_zoom_scale(port, port->zoom, 1, FALSE) * density;
+  const int closeup = 1 << port->closeup;
+  const float width = port->width * density / closeup;
+  const float height = port->height * density / closeup;
+  dt_pthread_mutex_unlock(&darktable.control->global_mutex);
+
+  const int w = MAX(1, (int)(scale * pipe->processed_width));
+  const int h = MAX(1, (int)(scale * pipe->processed_height));
+  const gboolean screen = !dt_pipe_is_image(pipe);
+  const float margin = screen && !pipe->view.interactive
+    ? dt_conf_get_float("darkroom/ui/anticipate_move") : 1.f;
+  const int wd = MIN((int)(width * margin) + 2 * closeup, w);
+  const int ht = MIN((int)(height * margin) + 2 * closeup, h);
+  const double x = w * (.5 + zx), y = h * (.5 + zy);
+  dt_iop_roi_t roi = { CLAMP(x - wd / 2, 0, w - wd), CLAMP(y - ht / 2, 0, h - ht), wd, ht, scale };
+
+  // a small pan can move the viewport inside the accepted frame. Preserve
+  // that sampling rectangle through edits and temporary drag feedback
+  const dt_iop_roi_t *const old = &pipe->settled;
+  if(margin > 1.f && !pipe->loading && old->scale == scale && old->width == wd && old->height == ht
+     && old->x + wd <= w && old->y + ht <= h
+     && old->x <= MAX(0, x - width / 2) && old->x + wd >= MIN(w, x + width / 2)
+     && old->y <= MAX(0, y - height / 2) && old->y + ht >= MIN(h, y + height / 2))
+    roi = *old;
+
+  const gboolean window = screen && (wd < w || ht < h);
+  return (dt_dev_render_request_t){ .roi = roi, .filter_margin = window && !pipe->view.late_scaling ? 256 : 0 };
 }
 
 void dt_dev_snapshot_zoom_pos(dt_dev_viewport_t *port)

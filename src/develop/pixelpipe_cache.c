@@ -154,8 +154,8 @@ void dt_dev_pixelpipe_cache_request(dt_dev_pixelpipe_t *pipe, const int32_t orde
 
 void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
 {
-  pipe->cache.retain = DT_INVALID_HASH;
-  pipe->cache.lastline = -1;
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  cache->lastline = -1;
   // with only two slots, every invocation computes its own measurements
   pipe->nocache = dt_pipe_is_image(pipe) || pipe->cache.entries == DT_PIPECACHE_MIN;
   gint *const pending = &pipe->cache.invalidate_from;
@@ -166,8 +166,12 @@ void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
   } while(!g_atomic_int_compare_and_exchange(pending, order, INT_MAX));
   if(order != INT_MAX) dt_dev_pixelpipe_cache_invalidate_later(pipe, order, "refresh");
 
+  // temporary feedback does not replace the inputs of the settled view
+  for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
+    cache->retain[k] = pipe->view.interactive && k != DT_PIPECACHE_DRAG
+      ? cache->lines[k].hash : DT_INVALID_HASH;
+
   // join before resolving a nested image. It can read the parent's decode first
-  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   if(cache->decode && (cache->decode->id != pipe->decode_id || cache->decode->target != pipe->halide))
     _release_source(cache);
   if(pipe->decode_id && !cache->decode && dt_halide_on_device(pipe->halide))
@@ -177,21 +181,28 @@ void dt_dev_pixelpipe_cache_begin(dt_dev_pixelpipe_t *pipe)
   }
 }
 
+static int _retained_slot(const dt_dev_pixelpipe_cache_t *cache, const dt_hash_t key)
+{
+  if(key)
+    for(int k = DT_PIPECACHE_MIN; k < cache->entries; k++)
+      if(cache->retain[k] == key) return k;
+  return -1;
+}
+
 void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean success)
 {
   pipe->plan_complete = success;
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   // the mipmap lease ends with the job. Only an actual device copy can outlive it
-  if(!success || pipe->nocache || !cache->source || !cache->source->buffer.device)
+  if(pipe->device_error || pipe->nocache || !cache->source || !cache->source->buffer.device)
     _release_source(cache);
   else
     cache->source->buffer.host = NULL;
   for(int k = 0; k < cache->entries; k++)
   {
     dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[k];
-    // only the selected input and the unproofed delivery have screen consumers across frames
     const gboolean keep = !dt_pipe_is_screen(pipe)
-      || (line->hash && (line->hash == cache->retain || line->hash == pipe->backbuf_hash));
+      || (line->hash && (line->hash == pipe->backbuf_hash || _retained_slot(cache, line->hash) >= 0));
     if(success ? !keep : line->pending)
       _free_cacheline(cache, k);
     else
@@ -231,13 +242,14 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const 
   int hit = _find(pipe, hash, size);
   if(hit < 0) return NULL;
 
-  // a previous delivery can become the selected input when the chain grows
-  if(hash == cache->retain && hit != DT_PIPECACHE_MIN)
+  // a former delivery can become an input when the chain grows
+  const int slot = _retained_slot(cache, hash);
+  if(slot >= 0 && hit != slot)
   {
-    _free_cacheline(cache, DT_PIPECACHE_MIN);
-    cache->lines[DT_PIPECACHE_MIN] = cache->lines[hit];
+    _free_cacheline(cache, slot);
+    cache->lines[slot] = cache->lines[hit];
     cache->lines[hit] = (dt_dev_pixelpipe_cacheline_t){ 0 };
-    hit = DT_PIPECACHE_MIN;
+    hit = slot;
   }
   cache->hits++;
   cache->lastline = hit;
@@ -248,8 +260,8 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const 
 static int _write_slot(const dt_dev_pixelpipe_t *pipe, const dt_hash_t key)
 {
   const dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  const gboolean keep = key && key == cache->retain && !pipe->mask_display && !pipe->nocache;
-  return keep && cache->lastline != DT_PIPECACHE_MIN ? DT_PIPECACHE_MIN : cache->lastline == 0;
+  const int slot = pipe->mask_display || pipe->nocache ? -1 : _retained_slot(cache, key);
+  return slot >= 0 && slot != cache->lastline ? slot : cache->lastline == 0;
 }
 
 static void _stage(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece, const dt_hash_t key,

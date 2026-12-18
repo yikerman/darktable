@@ -102,7 +102,7 @@ static int _setup(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (float)(i % 509) / 2048.f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_SCREEN));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -382,16 +382,6 @@ static void _accepted_result(void **state)
   dev.gui_attached = FALSE;
 }
 
-static const float *_navigate(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t roi)
-{
-  const dt_dev_render_request_t request = { .roi = roi, .navigating = TRUE };
-  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
-  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  assert_ptr_equal(pipe->halide, darktable.compute_backend);
-  return dt_frame_pixels(pipe->frame);
-}
-
 static void _retained_inputs(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -424,18 +414,52 @@ static void _retained_inputs(void **state)
   pipe->edit = target;
   for(int x = 4; x <= 8; x += 4)
   {
-    _navigate(pipe, (dt_iop_roi_t){ x, 4, 8, 8, 1.f });
+    _render(pipe, x, 4, 8, 8, 1.f);
     assert_int_equal(runs, prepared);
   }
   assert_memory_equal(dt_frame_pixels(pipe->frame), expected, sizeof(expected));
   const dt_hash_t native = dt_dev_pixelpipe_piece_hash(first, &first->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
 
-  // editing after navigation releases the native input after its last use
+  // navigation and editing share the same native prefix
   _render(pipe, 5, 4, 8, 8, 1.f);
-  assert_false(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
   const dt_hash_t window_key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
+
+  // drag and release must keep the settled input, including on cancellation
+  pipe->view.interactive = TRUE;
+  _render(pipe, 2, 2, 4, 4, .5f);
+  const dt_hash_t feedback = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, feedback, sizeof(expected) / 4));
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
+  assert_int_equal(runs, prepared);
+  cancel = TRUE;
+  _commit(pipe, 2.f, FALSE);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  assert_true(dt_dev_pixelpipe_process(pipe, &dev, 2, 2, 4, 4, .5f));
+  cancel = FALSE;
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  _commit(pipe, 1.f, FALSE);
+  pipe->view.interactive = FALSE;
+  const int canceled = runs;
+  _render(pipe, 5, 4, 8, 8, 1.f);
+  assert_int_equal(runs, canceled);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, feedback, sizeof(expected) / 4));
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
+  assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
+  assert_int_equal(runs, canceled);
+  _commit(pipe, 2.f, FALSE);
+  const float *const changed = _render(pipe, 8, 4, 8, 8, 1.f);
+  assert_int_equal(runs, canceled + 1);
+  assert_float_equal(changed[0], 2.f * expected[0], 1e-6f);
+  _commit(pipe, 1.f, FALSE);
+
+  // at native size the scaler's input and output are one value
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const float *const native_result = _render(pipe, 0, 0, 32, 16, 1.f);
+  assert_float_equal(native_result[4], 2.f * pixels[4], 1e-6f);
+  assert_int_equal(pipe->cache.allmem, 2 * sizeof(pixels));
 
   // the host tiling allowance must not evict the shared half-scale input
   const size_t available = darktable.dtresources.available;
@@ -445,9 +469,9 @@ static void _retained_inputs(void **state)
   float reduced[8 * 4 * 4];
   memcpy(reduced, _render(pipe, 3, 1, 8, 4, .5f), sizeof(reduced));
   dt_dev_pixelpipe_cache_flush(pipe);
-  _navigate(pipe, (dt_iop_roi_t){ 0, 3, 8, 4, .5f });
+  _render(pipe, 0, 3, 8, 4, .5f);
   const int scaled = runs;
-  const float *const moved = _navigate(pipe, view);
+  const float *const moved = _render(pipe, view.x, view.y, view.width, view.height, view.scale);
   darktable.dtresources.available = available;
   assert_int_equal(runs, scaled);
   assert_int_equal(crop->processed_roi_out.width, 16);

@@ -265,7 +265,7 @@ static void _working_buffers(void **state)
   const size_t size = 4 * 4 * 4 * sizeof(float);
   dt_iop_buffer_dsc_t format = rgb;
   dt_dev_pixelpipe_cache_begin(pipe);
-  pipe->cache.retain = 1;
+  pipe->cache.retain[DT_PIPECACHE_EDIT] = 1;
   float *const retained = _reserve(pipe, 1, size, &format);
   retained[0] = .25f;
   void *const a = _reserve(pipe, 2, size, &format);
@@ -281,7 +281,7 @@ static void _working_buffers(void **state)
 
   // moving focus cannot overwrite the current input, even on cancellation
   dt_dev_pixelpipe_cache_begin(pipe);
-  pipe->cache.retain = 5;
+  pipe->cache.retain[DT_PIPECACHE_EDIT] = 5;
   assert_ptr_equal(dt_halide_host(dt_dev_pixelpipe_cache_read(pipe, 1, size, &format)), retained);
   float *const result = _reserve(pipe, 5, size, &format);
   assert_ptr_not_equal(retained, result);
@@ -297,7 +297,7 @@ static void _delivery_as_input(void **state)
   const size_t size = 4 * sizeof(float);
   dt_iop_buffer_dsc_t format = rgb;
   dt_dev_pixelpipe_cache_begin(pipe);
-  pipe->cache.retain = 1;
+  pipe->cache.retain[DT_PIPECACHE_EDIT] = 1;
   _reserve(pipe, 1, size, &format);
   void *const a = _reserve(pipe, 4, size, &format);
   pipe->backbuf_hash = 4;
@@ -305,7 +305,7 @@ static void _delivery_as_input(void **state)
 
   // adding steps can turn the previous delivery into the new edit input
   dt_dev_pixelpipe_cache_begin(pipe);
-  pipe->cache.retain = 4;
+  pipe->cache.retain[DT_PIPECACHE_EDIT] = 4;
   dt_halide_buffer_t *const delivery = dt_dev_pixelpipe_cache_read(pipe, 4, size, &format);
   assert_non_null(delivery);
   assert_ptr_equal(dt_halide_host(delivery), a);
@@ -346,7 +346,7 @@ static void _pending_refresh(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   const size_t size = 4 * sizeof(float);
   dt_dev_pixelpipe_cache_begin(pipe);
-  pipe->cache.retain = 7;
+  pipe->cache.retain[DT_PIPECACHE_EDIT] = 7;
   piece.iop_order = 100;
   _reserve(pipe, 7, size, &rgb);
   dt_dev_pixelpipe_cache_request(pipe, 200);

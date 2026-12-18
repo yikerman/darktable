@@ -509,6 +509,21 @@ static void _cancel(void **state)
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
   assert_null(_process(pipe));
   _check(pipe, 0, .75f, 8.f);
+
+  // a canceled downstream edit leaves an already accepted mask intact
+  _commit(pipe, .5f, 2.f, 0, NO_MASKID);
+  pipe->edit = sink;
+  assert_null(_process(pipe));
+  dt_halide_buffer_t *const plane = g_hash_table_lookup(src->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  assert_non_null(plane);
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+  pipe->edit = sink;
+  sink->process_halide = _interrupt;
+  assert_non_null(_process(pipe));
+  sink->process_halide = exposure->process_halide;
+  assert_ptr_equal(g_hash_table_lookup(src->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID)), plane);
+  assert_null(_process(pipe));
+  _check(pipe, 0, .75f, 2.f);
 }
 
 static void _capture_view(dt_dev_pixelpipe_t *pipe)
