@@ -54,7 +54,7 @@ public:
     // the original is the coarsest residue plus all details. Replace each detail once
     output(x, y, c) = accumulated(x, y, c) + (adjusted - detail);
 
-    dt::schedule_rgba(get_target(), input, coarse, x, y, c);
+    dt::schedule_weighted_wavelet(get_target(), input, coarse, x, y, c);
     dt::schedule_rgba(get_target(), accumulated, output, x, y, c);
   }
 };
