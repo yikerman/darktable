@@ -6,6 +6,7 @@
 */
 
 #include "common/darktable.h"
+#include "control/control.h"
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
 
@@ -41,8 +42,78 @@ const dt_halide_backend_t *dt_halide_backend(const char *name)
   return NULL;
 }
 
+#ifdef DT_HALIDE_VULKAN
+// Halide 23 exports these hooks from the AOT Vulkan runtime
+extern bool halide_vulkan_is_initialized(void);
+extern int halide_vulkan_release_unused_device_allocations(void *user_context);
+#endif
+
+void dt_halide_release_unused(void)
+{
+#ifdef DT_HALIDE_VULKAN
+  if(!halide_vulkan_is_initialized()) return;
+  dt_times_t start;
+  dt_get_perf_times(&start);
+  const int err = halide_vulkan_release_unused_device_allocations(NULL);
+  dt_show_times_f(&start, "[halide]", "collected unused Vulkan allocations (status %d)", err);
+#endif
+}
+
+// all views and exports share the device pool. Collect off the GUI thread
+// after a quiet interval, preserving allocations still held by the renderer
+G_LOCK_DEFINE_STATIC(pool);
+static guint _renders, _timer;
+static gint64 _idle_since;
+enum { IDLE_SECONDS = 2 };
+
+static int32_t _collect(dt_job_t *job)
+{
+  G_LOCK(pool);
+  if(!_renders && !_timer) dt_halide_release_unused();
+  G_UNLOCK(pool);
+  return 0;
+}
+
+static gboolean _idle(gpointer data)
+{
+  G_LOCK(pool);
+  const gboolean idle = !_renders && g_get_monotonic_time() - _idle_since >= IDLE_SECONDS * G_USEC_PER_SEC;
+  if(idle) _timer = 0;
+  G_UNLOCK(pool);
+  if(!idle) return G_SOURCE_CONTINUE;
+
+  dt_job_t *const job = dt_control_job_create(_collect, "release unused device memory");
+  if(job) dt_control_add_job(DT_JOB_QUEUE_SYSTEM_BG, job);
+  return G_SOURCE_REMOVE;
+}
+
+gboolean dt_halide_render_begin(const dt_halide_backend_t *backend)
+{
+#ifdef DT_HALIDE_VULKAN
+  if(backend->device != halide_vulkan_device_interface) return FALSE;
+  G_LOCK(pool);
+  _renders++;
+  G_UNLOCK(pool);
+  return TRUE;
+#else
+  return FALSE;
+#endif
+}
+
+void dt_halide_render_end(void)
+{
+  G_LOCK(pool);
+  if(!--_renders)
+  {
+    _idle_since = g_get_monotonic_time();
+    if(!_timer) _timer = g_timeout_add_seconds(IDLE_SECONDS, _idle, NULL);
+  }
+  G_UNLOCK(pool);
+}
+
 void dt_halide_cleanup(void)
 {
+  g_clear_handle_id(&_timer, g_source_remove);
   // release shared contexts after all pipes finish, while the drivers are still loaded
   for(size_t i = 0; i < G_N_ELEMENTS(_backends); i++)
     if(_backends[i].device) halide_device_release(NULL, _backends[i].device());

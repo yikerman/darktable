@@ -774,6 +774,7 @@ static void _sample_storage(void **state)
   dt_halide_buffer_t *const scratch = dt_halide_alloc_channels(backend, &roi, 1);
   assert_non_null(scratch);
   assert_int_equal(backend->reorient(&src.buffer, 0, roi.width - 1, 0, -1, 1, &scratch->buffer), 0);
+  dt_halide_release_unused();
   if(dt_halide_on_device(backend)) assert_null(scratch->buffer.host);
   assert_int_equal(backend->reorient(&scratch->buffer, 0, roi.width - 1, 0, -1, 1, &dst.buffer), 0);
   assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
@@ -1055,6 +1056,7 @@ static void _shared_decode(void **state)
   if(dt_halide_on_device(backend))
     assert_int_not_equal(pipe_data.cache.source->buffer.device, second.cache.source->buffer.device);
   dt_dev_pixelpipe_cleanup(&second);
+  dt_halide_release_unused();
   const float west = ((float *)pipe_data.backbuf)[4 * (W + 1)];
   assert_false(dt_dev_pixelpipe_process(&pipe_data, &dev, 1, 1, W - 2, H - 2, 1.f));
   dt_atomic_set_int(&pipe_data.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -1082,6 +1084,7 @@ static void _retained_input(void **state)
   _render(pipe, roi);
   assert_int_equal(producer_calls, 1);
   const uint64_t original = producer_device;
+  dt_halide_release_unused();
 
   // the edit changes only the consumer. Its input must still be the producer's allocation
   *(float *)sigmoid->get_p(sigmoid->params, "contrast_skewness") = .25f;

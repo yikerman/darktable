@@ -259,7 +259,11 @@ unpublished results and retries the same plan on CPU. The
 inject failures around a Lab conversion. The catalog tests use CPU by
 default. Pass `vulkan`, `metal` or `d3d12` for the GPU compiled on that platform.
 
-Halide device contexts outlive individual pipes. Release them once in
+Halide device contexts outlive individual pipes. In the GUI, all Vulkan
+renders share one idle interval. A background job can return unused
+[allocation blocks](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/internal/block_allocator.h#L229-L261)
+after rendering stops. Live values keep their device allocations.
+Release the contexts once in
 `dt_cleanup()`, after the render workers finish and before driver teardown.
 The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
 requires explicit release with no active pipelines.

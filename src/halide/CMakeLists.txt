@@ -55,5 +55,10 @@ endfunction()
 
 include(operations.cmake)
 
+get_target_property(runtime_targets dt_halide_runtime Halide_RT_TARGETS)
+if(runtime_targets MATCHES "-vulkan")
+  target_compile_definitions(dt_halide PRIVATE DT_HALIDE_VULKAN)
+endif()
+
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/dt_halide_generated.h"
      CONTENT "${headers}#define DT_HALIDE_KERNELS(F, target)${operations}\n")
