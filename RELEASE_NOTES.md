@@ -344,6 +344,10 @@ changes (where available).
 - The darkroom reuses processed pixels when you zoom, pan, adjust
   settings or undo and redo an edit.
 
+- Reduced processing time for diffuse or sharpen, denoise (profiled),
+  highlight reconstruction, the color and contrast equalizers, mask
+  feathering and healing in retouch.
+
 - The darkroom updates at reduced resolution while you drag a module
   slider. When you release it, darktable restores full detail in the
   main view before refreshing the navigation preview and scopes.
