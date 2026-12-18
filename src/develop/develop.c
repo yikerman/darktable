@@ -1065,11 +1065,10 @@ restart:
 
   dt_get_perf_times(&start);
   pipe->started_time = g_get_monotonic_time();
-  const gboolean window = port && !dt_pipe_is_image(pipe) && !pipe->view.late_scaling
-    && (wd < pipe_width || ht < pipe_height);
+  const gboolean window = port && !dt_pipe_is_image(pipe) && (wd < pipe_width || ht < pipe_height);
   const dt_dev_render_request_t request = {
     .roi = { x, y, wd, ht, scale },
-    .filter_margin = window ? 256 : 0,
+    .filter_margin = window && !pipe->view.late_scaling ? 256 : 0,
     .navigating = window && navigating
   };
   const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);

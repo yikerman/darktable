@@ -336,6 +336,16 @@ static void _accepted_result(void **state)
   dev.gui_attached = FALSE;
 }
 
+static const float *_navigate(dt_dev_pixelpipe_t *pipe, const dt_iop_roi_t roi)
+{
+  const dt_dev_render_request_t request = { .roi = roi, .navigating = TRUE };
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+  assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
+  dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
+  return dt_frame_pixels(pipe->frame);
+}
+
 static void _retained_inputs(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -368,22 +378,51 @@ static void _retained_inputs(void **state)
   pipe->edit = target;
   for(int x = 4; x <= 8; x += 4)
   {
-    const dt_dev_render_request_t request = { .roi = { x, 4, 8, 8, 1.f }, .navigating = TRUE };
-    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-    assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
-    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    _navigate(pipe, (dt_iop_roi_t){ x, 4, 8, 8, 1.f });
     assert_int_equal(runs, prepared);
   }
   assert_memory_equal(dt_frame_pixels(pipe->frame), expected, sizeof(expected));
   const dt_hash_t native = dt_dev_pixelpipe_piece_hash(first, &first->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
 
-  // editing after navigation rotates the large input out of the working pair
+  // editing after navigation releases the native input after its last use
   _render(pipe, 5, 4, 8, 8, 1.f);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
   const dt_hash_t window_key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
+
+  // at half scale both crops can use one reduced image
+  dt_dev_pixelpipe_cache_flush(pipe);
+  const dt_iop_roi_t view = { 3, 1, 8, 4, .5f };
+  float reduced[8 * 4 * 4];
+  memcpy(reduced, _render(pipe, 3, 1, 8, 4, .5f), sizeof(reduced));
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _navigate(pipe, (dt_iop_roi_t){ 0, 3, 8, 4, .5f });
+  const int scaled = runs;
+  const float *const moved = _navigate(pipe, view);
+  assert_int_equal(runs, scaled);
+  assert_int_equal(crop->processed_roi_out.width, 16);
+  assert_int_equal(crop->processed_roi_out.height, 8);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, native, sizeof(pixels)));
+  for(size_t i = 0; i < G_N_ELEMENTS(reduced); i++)
+    assert_float_equal(moved[i], reduced[i], 1e-6f);
+
+  // a detail plane follows the same scaling and window as the pixels
+  float mask[32 * 16];
+  for(int i = 0; i < 32 * 16; i++) mask[i] = 2.f * pixels[4*i];
+  const dt_iop_buffer_dsc_t plane = { .channels = 1, .datatype = TYPE_FLOAT };
+  dt_halide_buffer_t *const source = dt_halide_wrap(&first->processed_roi_out, mask, &plane);
+  pipe->detail_source = first;
+  dt_halide_buffer_t *const selection = dt_dev_distort_detail_mask(target, source);
+  pipe->detail_source = NULL;
+  assert_non_null(selection);
+  assert_int_equal(selection->shape[0].extent, view.width);
+  assert_int_equal(selection->shape[1].extent, view.height);
+  const float *const coverage = dt_halide_host(selection);
+  for(int i = 0; i < view.width * view.height; i++)
+    assert_float_equal(coverage[i], CLIP(reduced[4*i]), 1e-5f);
+  dt_halide_free(selection);
+  dt_halide_free(source);
 
   dt_dev_pixelpipe_cache_flush(pipe);
   pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));

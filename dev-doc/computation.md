@@ -282,8 +282,11 @@ A screen pipe with reuse enabled has one extra slot. While editing it
 holds the input to the current edit. A module picker selects that edit
 while sampling. Before an edit the native input to the scaler can serve
 the first zoom. During navigation the slot holds the last complete
-image before the moving window. None of these choices enlarges the
-planned region to obtain a reusable value.
+image before the moving window. The scaler can separate resampling
+from the crop when the reduced image fits the existing limit and,
+together with its horizontal pass, takes no more space than the native
+input. A mask samples the consumer's window on that same grid.
+
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
 Workers borrowing the same full-resolution decode share its device

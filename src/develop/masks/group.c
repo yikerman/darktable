@@ -951,13 +951,8 @@ static dt_halide_buffer_t *_drawing_window(dt_dev_pixelpipe_iop_t *piece, dt_dev
     return dt_halide_ref(plane);
 
   // a downstream blend can need a smaller window after a filter halo
-  dt_halide_buffer_t *const window = dt_halide_alloc_channels(backend, roi, 1);
-  if(!window || backend->copy_window(&plane->buffer, 0, 0, &window->buffer))
-  {
-    dt_halide_free(window);
-    piece->process_failed = TRUE;
-    return NULL;
-  }
+  dt_halide_buffer_t *const window = dt_halide_float_window(backend, plane, roi);
+  if(!window) piece->process_failed = TRUE;
   return window;
 }
 

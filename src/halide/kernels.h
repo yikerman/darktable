@@ -45,6 +45,16 @@ static inline const float *dt_halide_image_samples(halide_buffer_t *image)
   return (const float *)dt_halide_host((dt_halide_buffer_t *)image);
 }
 
+static inline dt_halide_buffer_t *dt_halide_float_window(const dt_halide_backend_t *backend,
+                                                         dt_halide_buffer_t *source,
+                                                         const struct dt_iop_roi_t *roi)
+{
+  dt_halide_buffer_t *const window = dt_halide_alloc_channels(backend, roi, source->shape[2].extent);
+  if(window && !backend->copy_window(&source->buffer, 0, 0, &window->buffer)) return window;
+  dt_halide_free(window);
+  return NULL;
+}
+
 // a reduction into caller-owned storage has no more device readers
 static inline int dt_halide_readback(int status, halide_buffer_t *result)
 {

@@ -65,7 +65,8 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_WARP,        // filter support on a separate source grid
   DT_DEV_REGION_WHOLE,       // analyze the full input at the requested scale, return a window
   DT_DEV_REGION_FILTER,      // symmetric neighborhood on the output grid
-  DT_DEV_REGION_FULL_FILTER  // spatial filter with support up to the image boundaries
+  DT_DEV_REGION_FULL_FILTER, // spatial filter with support up to the image boundaries
+  DT_DEV_REGION_SCALE        // sample the complete native input, then select a window
 } dt_dev_region_policy_t;
 
 // GTK resolves the active module group and its controls at dispatch
@@ -100,6 +101,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
   gboolean picker, preview_histogram, readout, retain_input;
+  gboolean crop_input;
   dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain

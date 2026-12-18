@@ -1532,6 +1532,18 @@ static dt_hash_t _blend_key(dt_dev_pixelpipe_iop_t *piece, const dt_hash_t geome
   return dt_hash(hash, view, sizeof(*view));
 }
 
+static gboolean _keep_scaled_image(const dt_dev_pixelpipe_iop_t *piece)
+{
+  if(piece->region != DT_DEV_REGION_SCALE || !piece->plan.next) return FALSE;
+  // the resampler needs one horizontal pass at the native height
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->plan.domain;
+  const size_t native = (size_t)in->width * in->height;
+  const size_t rows = (size_t)out->width * in->height;
+  const size_t scaled = (size_t)out->width * out->height;
+  return rows + scaled <= native && scaled * sizeof(dt_aligned_pixel_t) <= _cache_limit(piece->pipe);
+}
+
 static void _plan_retention(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
                             const dt_dev_render_request_t *request, const dt_iop_module_t *picker)
 {
@@ -1545,6 +1557,12 @@ static void _plan_retention(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *la
        && !memcmp(&previous->processed_roi_out, &previous->plan.domain, sizeof(dt_iop_roi_t)))
     {
       keep = p;
+      if(_keep_scaled_image(p))
+      {
+        p->processed_roi_out = p->plan.domain;
+        keep = p->plan.next;
+        keep->plan.crop_input = TRUE;
+      }
       break;
     }
     if(p->module == edit) keep = p;
@@ -1853,7 +1871,7 @@ static dt_pipe_range_t _required_range(dt_dev_pixelpipe_t *pipe, dt_dev_observat
     const dt_dev_pixelpipe_iop_t *const input = p->plan.previous;
     if(p->plan.retain_input && !pipe->nocache)
     {
-      const dt_iop_roi_t *const roi = &p->processed_roi_in;
+      const dt_iop_roi_t *const roi = input ? &input->processed_roi_out : &p->processed_roi_in;
       const size_t size = dt_iop_buffer_dsc_to_bpp(&p->dsc_in) * roi->width * roi->height;
       if(size <= _cache_limit(pipe))
         pipe->cache.retain = input ? _image_key(input) : _region_hash(pipe, pipe->source_key, roi);
@@ -1942,6 +1960,13 @@ static gboolean _load_pixels(dt_dev_pixelpipe_t *pipe, const dt_hash_t key, cons
   dt_halide_buffer_t *const hit = dt_dev_pixelpipe_cache_read(pipe, key, size, &image->format);
   if(!hit) return FALSE;
   image->pixels = dt_halide_ref(hit);
+  // when the reuse point moves, only this reader still needs the old input
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  if(cache->lastline == DT_PIPECACHE_MIN && key != cache->retain)
+  {
+    _free_cacheline(cache, cache->lastline);
+    cache->lastline = -1;
+  }
   return TRUE;
 }
 
@@ -2414,6 +2439,19 @@ static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *i
   const dt_iop_module_t *const module = piece->module;
   const dt_iop_roi_t *const roi_in = &piece->processed_roi_in;
   const dt_iop_roi_t *const roi_out = &piece->processed_roi_out;
+
+  if(piece->plan.crop_input)
+  {
+    const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(pipe, image->pixels);
+    dt_halide_buffer_t *const window = dt_halide_float_window(backend, image->pixels, roi_in);
+    if(!window)
+    {
+      if(dt_halide_on_device(backend)) pipe->device_error = TRUE;
+      return FALSE;
+    }
+    dt_halide_free(image->pixels);
+    image->pixels = window;
+  }
 
   // a mask view only needs geometry and delivery after its producer
   if(dt_pipe_is_full(pipe) && dt_pipe_mask_display(pipe)
@@ -2917,7 +2955,8 @@ static dt_halide_buffer_t *_transform_mask(dt_dev_pixelpipe_iop_t *first,
   if(!dt_halide_on_device(backend) && !dt_dev_pixelpipe_host(last->pipe, mask)) goto error;
   for(dt_dev_pixelpipe_iop_t *p = first; p != last->plan.next; p = p->plan.next)
   {
-    const dt_iop_roi_t *const roi = &p->processed_roi_out;
+    // a mask can sample the consumer's window directly even when the image is retained at full extent
+    const dt_iop_roi_t *const roi = p->plan.next ? &p->plan.next->processed_roi_in : &p->processed_roi_out;
     if(!p->plan.distort_mask)
     {
       if(!memcmp(&p->processed_roi_in, roi, sizeof(*roi))) continue;
