@@ -91,11 +91,13 @@ static gboolean _idle(gpointer data)
   return G_SOURCE_REMOVE;
 }
 
-gboolean dt_halide_render_begin(const dt_halide_backend_t *backend)
+gboolean dt_halide_render_begin(const dt_halide_backend_t *backend, const gboolean exporting)
 {
 #ifdef DT_HALIDE_VULKAN
   if(backend->device != halide_vulkan_device_interface) return FALSE;
   G_LOCK(pool);
+  // a full-size export can start before the editor's idle collection
+  if(!_renders && exporting && darktable.gui) dt_halide_release_unused();
   _renders++;
   G_UNLOCK(pool);
   return TRUE;

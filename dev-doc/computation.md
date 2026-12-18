@@ -264,8 +264,8 @@ Halide device contexts outlive individual pipes. All Vulkan renders
 share one allocation pool. An export returns unused
 [allocation blocks](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/internal/block_allocator.h#L229-L261)
 when no other render is active. Interactive renders collect on a
-background worker after a quiet interval. Live values keep their device
-allocations.
+background worker after a quiet interval. Starting an export in the
+editor can end that interval early. Live values keep their allocations.
 Release the contexts once in
 `dt_cleanup()`, after the render workers finish and before driver teardown.
 The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)

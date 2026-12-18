@@ -25,7 +25,7 @@ typedef struct dt_halide_arguments_t
 } dt_halide_arguments_t;
 
 const dt_halide_backend_t *dt_halide_backend(const char *name);
-gboolean dt_halide_render_begin(const dt_halide_backend_t *backend);
+gboolean dt_halide_render_begin(const dt_halide_backend_t *backend, gboolean exporting);
 void dt_halide_render_end(gboolean exported);
 void dt_halide_release_unused(void);
 void dt_halide_cleanup(void);

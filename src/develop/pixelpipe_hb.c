@@ -2784,7 +2784,7 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   // a CPU retry belongs to the failed request. Keep its target in the
   // completed frame's identity until the next render starts
   pipe->halide = pipe->nested ? pipe->nested->target : darktable.compute_backend;
-  const gboolean device_work = dt_halide_render_begin(pipe->halide);
+  const gboolean device_work = dt_halide_render_begin(pipe->halide, dt_pipe_is_export(pipe));
 
   const dt_iop_roi_t *const roi = &request->roi;
   pipe->final_width = roi->width;
