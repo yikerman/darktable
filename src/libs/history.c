@@ -481,9 +481,9 @@ static dt_dev_history_item_t *_search_history_by_module(GList *history_list,
   return hist_ret;
 }
 
-static gboolean _check_deleted_instances(dt_develop_t *dev,
-                                         GList **_iop_list,
-                                         GList *history_list)
+static void _check_deleted_instances(dt_develop_t *dev,
+                                     GList **_iop_list,
+                                     GList *history_list)
 {
   GList *iop_list = *_iop_list;
   gboolean deleted_module_found = FALSE;
@@ -600,8 +600,6 @@ static gboolean _check_deleted_instances(dt_develop_t *dev,
     iop_list = g_list_sort(iop_list, dt_sort_iop_by_order);
 
   *_iop_list = iop_list;
-
-  return deleted_module_found;
 }
 
 static gboolean _rebuild_multi_priority(GList *history_list)
@@ -622,10 +620,9 @@ static gboolean _rebuild_multi_priority(GList *history_list)
   return changed;
 }
 
-static gboolean _create_deleted_modules(GList **_iop_list, GList *history_list)
+static void _create_deleted_modules(GList **_iop_list, GList *history_list)
 {
   GList *iop_list = *_iop_list;
-  gboolean changed = FALSE;
   gboolean done = FALSE;
 
   GList *l = history_list;
@@ -637,8 +634,6 @@ static gboolean _create_deleted_modules(GList **_iop_list, GList *history_list)
     // this fixes the duplicate module when undo: hitem->multi_priority = 0;
     if(hitem->module == NULL)
     {
-      changed = TRUE;
-
       const dt_iop_module_t *base_module =
         dt_iop_get_module_from_list(iop_list, hitem->op_name);
       if(base_module == NULL)
@@ -646,7 +641,7 @@ static gboolean _create_deleted_modules(GList **_iop_list, GList *history_list)
         dt_print(DT_DEBUG_ALWAYS,
                  "[_create_deleted_modules] can't find base module for %s",
                  hitem->op_name);
-        return changed;
+        return;
       }
 
       // from there we create a new module for this base instance. The
@@ -657,7 +652,7 @@ static gboolean _create_deleted_modules(GList **_iop_list, GList *history_list)
       dt_iop_module_t *module = calloc(1, sizeof(dt_iop_module_t));
       if(dt_iop_load_module(module, base_module->so, base_module->dev))
       {
-        return changed;
+        return;
       }
       module->instance = base_module->instance;
 
@@ -698,8 +693,42 @@ static gboolean _create_deleted_modules(GList **_iop_list, GList *history_list)
   }
 
   *_iop_list = iop_list;
+}
 
-  return changed;
+static gboolean _same_instances(const dt_develop_t *dev, const dt_undo_history_t *snapshot)
+{
+  const GList *a = dev->iop_order_list, *b = snapshot->iop_order_list;
+  for(; a && b; a = a->next, b = b->next)
+  {
+    const dt_iop_order_entry_t *const old = a->data, *const next = b->data;
+    if(old->instance != next->instance || strcmp(old->operation, next->operation)) return FALSE;
+  }
+  if(a || b) return FALSE;
+
+  for(const GList *n = snapshot->history; n; n = n->next)
+  {
+    const dt_dev_history_item_t *const item = n->data;
+    if(!item->module || item->multi_priority != item->module->multi_priority) return FALSE;
+  }
+  for(const GList *n = dev->iop; n; n = n->next)
+  {
+    dt_iop_module_t *const module = n->data;
+    if(module->multi_priority && !_search_history_by_module(snapshot->history, module)) return FALSE;
+  }
+  return TRUE;
+}
+
+static void _swap_history(dt_develop_t *dev, dt_undo_history_t *snapshot)
+{
+  GList *const history = dev->history;
+  const int end = dev->history_end;
+  GList *const order = dev->iop_order_list;
+  dev->history = snapshot->history;
+  dev->history_end = snapshot->history_end;
+  dev->iop_order_list = snapshot->iop_order_list;
+  snapshot->history = history;
+  snapshot->history_end = end;
+  snapshot->iop_order_list = order;
 }
 
 static void _pop_undo(gpointer user_data,
@@ -716,74 +745,40 @@ static void _pop_undo(gpointer user_data,
     dt_undo_history_t *hist = (dt_undo_history_t *)data;
     dt_develop_t *dev = darktable.develop;
 
-    // we swap current and undo history;
-    // it will move between undo and redo queue
-    GList *history_temp = hist->history;
-    int history_end_temp = hist->history_end;
-    GList *iop_order_list_temp = hist->iop_order_list;
-
-    GList *iop_temp = g_list_copy(dev->iop);
-
-    // Undo/redo can destroy module GUI data and alter the module topology.
-    // Keep all screen pipes quiescent until the replacement develop state is
-    // complete, so no old node can resume with a cleaned-up module GUI.
-    dt_dev_pixelpipe_stop_and_lock_all(dev);
-
-    // topology has changed?
-    gboolean pipe_remove = FALSE;
-
-    // we have to check if multi_priority has changed since history was saved
-    // we will adjust it here
-    if(_rebuild_multi_priority(history_temp))
+    if(_same_instances(dev, hist))
     {
-      pipe_remove = TRUE;
-      iop_temp = g_list_sort(iop_temp, dt_sort_iop_by_order);
+      d->record_undo = FALSE;
+      dt_dev_undo_start_record(dev);
+      dt_pthread_mutex_lock(&dev->history_mutex);
+      _swap_history(dev, hist);
+      dev->focus_hash = FALSE;
+      dev->history_sealed = FALSE;
+      dt_dev_pop_history_items(dev, dev->history_end);
+      dt_pthread_mutex_unlock(&dev->history_mutex);
+      dt_dev_undo_end_record(dev);
     }
-
-    // check if this undo a delete module and re-create it
-    if(_create_deleted_modules(&iop_temp, history_temp))
+    else
     {
-      pipe_remove = TRUE;
+      // deleting an instance can destroy GUI data borrowed by running workers
+      dt_dev_pixelpipe_stop_and_lock_all(dev);
+      GList *modules = g_list_copy(dev->iop);
+      if(_rebuild_multi_priority(hist->history))
+        modules = g_list_sort(modules, dt_sort_iop_by_order);
+      _create_deleted_modules(&modules, hist->history);
+      _check_deleted_instances(dev, &modules, hist->history);
+
+      d->record_undo = FALSE;
+      dt_pthread_mutex_lock(&dev->history_mutex);
+      _swap_history(dev, hist);
+      g_list_free(dev->iop);
+      dev->iop = modules;
+      dt_dev_pixelpipe_rebuild(dev);
+      dt_dev_write_history(dev);
+      dt_dev_reload_history_items(dev);
+      dt_pthread_mutex_unlock(&dev->history_mutex);
+      dt_ioppr_resync_modules_order(dev);
+      dt_dev_pixelpipe_unlock_all(dev);
     }
-
-    // check if this is a redo of a delete module or an undo of an add module
-    if(_check_deleted_instances(dev, &iop_temp, history_temp))
-    {
-      pipe_remove = TRUE;
-    }
-
-    // disable recording undo as the _lib_history_change_callback will
-    // be triggered by the calls below
-    d->record_undo = FALSE;
-
-    dt_pthread_mutex_lock(&dev->history_mutex);
-
-    hist->history = dev->history;
-    hist->history_end = dev->history_end;
-    hist->iop_order_list = dev->iop_order_list;
-
-    dev->history = history_temp;
-    dev->history_end = history_end_temp;
-    dev->iop_order_list = iop_order_list_temp;
-
-    g_list_free(dev->iop);
-    dev->iop = iop_temp;
-
-    // topology has changed
-    dt_dev_pixelpipe_rebuild(dev);
-
-    // if dev->iop has changed reflect that on module list
-    if(pipe_remove) dt_dev_reorder_gui_module_list(dev);
-
-    // write new history and reload
-    dt_dev_write_history(dev);
-    dt_dev_reload_history_items(dev);
-
-    dt_pthread_mutex_unlock(&dev->history_mutex);
-
-    dt_ioppr_resync_modules_order(dev);
-
-    dt_dev_pixelpipe_unlock_all(dev);
 
     dt_dev_modulegroups_set(darktable.develop,
                             dt_dev_modulegroups_get(darktable.develop));
