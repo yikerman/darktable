@@ -182,6 +182,7 @@ public:
     Func column, total;
     RDom rows(top, height), columns(left, width);
     const Expr flags = dilated(min((x-left)/3, mw-1), min((rows-top)/3, mh-1));
+    rows.where(flags != 0);
     const Expr channel = op.sensor.color(x, rows);
     const Expr ref = op.reference<linear>(x, rows, channel);
     const Tuple zero(0.f, 0.f, 0.f, 0, 0, 0, 0);
@@ -197,29 +198,35 @@ public:
       partial[k] += select(take, value - estimate, 0.f);
       partial[k+3] += cast<int>(take);
     }
-    partial[6] = partial[6] | flags;
+    // only the presence of clipping matters here. Halide can factor a
+    // maximum together with the sums, but cannot factor bitwise OR
+    partial[6] = max(partial[6], flags);
     column(x) = partial;
     total() = zero;
     Tuple sum = total();
     for(int k = 0; k < 6; ++k)
       sum[k] += column(columns)[k];
-    sum[6] = sum[6] | column(columns)[6];
+    sum[6] = max(sum[6], column(columns)[6]);
     total() = sum;
-    column.compute_root();
-    column.update().reorder(rows, x);
-    total.compute_root();
+
+    // keep the seven accumulators local until the whole strip is complete
+    Func partials = column.in().compute_root();
     if(device_target.has_gpu_feature())
     {
-      Var xi;
-      column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      column.update().gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      total.gpu_single_thread();
-      total.update().gpu_single_thread();
+      Var xi, stripe, yi;
+      RVar block, row;
+      Func strip = column.update().split(rows, block, row, 64, TailStrategy::GuardWithIf)
+                         .rfactor(block, stripe);
+      Func strips = strip.in().compute_root();
+      strips.gpu_tile(x, stripe, xi, yi, 128, 1, TailStrategy::GuardWithIf);
+      strip.compute_at(strips, xi);
+      partials.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+      column.compute_at(partials, xi);
     }
     else
     {
-      column.parallel(x);
-      column.update().parallel(x);
+      partials.parallel(x);
+      column.compute_at(partials, x);
     }
 
     Expr avg[3];
@@ -234,6 +241,7 @@ public:
     output.dim(1).set_bounds(0, 1);
     output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
     if(device_target.has_gpu_feature()) output.gpu_single_thread();
+    total.compute_at(output, x);
   }
 };
 
