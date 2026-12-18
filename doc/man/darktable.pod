@@ -71,9 +71,9 @@ You may temporarily overwrite individual settings on the command line with this 
 settings will not be stored in C<darktablerc>.
 
 Use C<--conf compute_backend=CPU> to process images on the CPU for this session.
-By default darktable uses Vulkan on Linux, Metal on macOS and Direct3D 12 on Windows.
-On Linux, use C<--conf compute_backend=OpenCL> to select OpenCL.
-On Windows, use C<--conf compute_backend=Vulkan> to select Vulkan.
+By default darktable uses OpenCL on Linux and Windows and Metal on macOS.
+On Linux and Windows, use C<--conf compute_backend=Vulkan> to select Vulkan.
+On Windows, use C<--conf compute_backend=D3D12> to select Direct3D 12.
 A failed GPU render is retried on the CPU.
 
 =item B<< --configdir <config directory> >>

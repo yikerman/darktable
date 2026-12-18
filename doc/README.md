@@ -51,8 +51,8 @@ Other used packages (supplied in the source tree):
  - Lua 5.2 and LuaAutoc (although the local system version can be used instead)
 
 Image processing requires Halide 23 at build time. The default GPU backend
-is Vulkan on Linux, Direct3D 12 on Windows and Metal on macOS. Linux also
-offers OpenCL and Windows also offers Vulkan. CPU processing is available on every platform.
+is OpenCL on Linux and Windows and Metal on macOS. Vulkan is available on
+Linux and Windows, and Direct3D 12 on Windows. Every platform supports CPU processing.
 See the [build instructions](../README.md#compile).
 
 Enjoy!

@@ -77,7 +77,7 @@ So we recommend, if you have a choice of platform, to use darktable on Linux.*
 (workable minimum / **recommended minimum**):
 * RAM: 4 GB / **8 GB**
 * CPU: Intel Pentium 4 (Core 2 for Windows) / **Intel Core i5 4×2.4 GHz**
-* GPU: optional / **Vulkan or OpenCL on Linux, Direct3D 12 or Vulkan on Windows, Metal on macOS**
+* GPU: optional / **OpenCL or Vulkan on Linux and Windows, Direct3D 12 on Windows, Metal on macOS**
 * free disk space: 250 MB / **1 GB**
 
 *darktable can run on lightweight configurations (even on a Raspberry Pi), but expect modules like denoise, local contrast,
@@ -395,9 +395,10 @@ Simply launch it from your desktop application menu or, for Linux, from a termin
 
 You may find darktable configuration files in the [configuration directory](https://docs.darktable.org/usermanual/stable/en/preferences-settings/config-directory/) specific to your OS.
 
-By default darktable uses Vulkan on Linux, Direct3D 12 on Windows and Metal on macOS.
-A failed GPU render is retried on the CPU. To use OpenCL on Linux, Vulkan on Windows,
-or CPU on any platform, choose **preferences > processing > image processing backend** and restart.
+By default darktable uses OpenCL on Linux and Windows and Metal on macOS.
+Linux and Windows also support Vulkan. Windows also supports Direct3D 12.
+If a GPU render fails, darktable retries it on the CPU.
+To change the backend, choose **preferences > processing > image processing backend** and restart.
 For a single session, use `darktable --conf compute_backend=CPU`.
 For an export, append `--core --conf compute_backend=CPU` to the `darktable-cli` command.
 
