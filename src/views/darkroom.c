@@ -2618,7 +2618,6 @@ static void _preference_changed(gpointer instance,
 
   dev->constrain_zoom = dt_conf_get_bool("darkroom/ui/constrain_zoom");
 
-  dt_get_sysresource_level();
   dt_configure_ppd_dpi(darktable.gui);
 
   for(const GList *modules = dev->iop; modules; modules = g_list_next(modules))
@@ -4296,10 +4295,9 @@ void leave(dt_view_t *self)
 
   dt_pthread_mutex_lock(&dev->history_mutex);
 
-  // cleanup pipe caches leaving most important stuff available for darkroom re-enter
-  dt_dev_pixelpipe_cache_checkmem(dev->full.pipe, TRUE);
-  dt_dev_pixelpipe_cache_checkmem(dev->preview2.pipe, TRUE);
-  dt_dev_pixelpipe_cache_checkmem(dev->preview_pipe, TRUE);
+  dt_dev_pixelpipe_cache_flush(dev->full.pipe);
+  dt_dev_pixelpipe_cache_flush(dev->preview2.pipe);
+  dt_dev_pixelpipe_cache_flush(dev->preview_pipe);
 
   dt_dev_pixelpipe_cleanup_nodes(dev->full.pipe);
   dt_dev_pixelpipe_cleanup_nodes(dev->preview2.pipe);

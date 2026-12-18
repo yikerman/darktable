@@ -835,7 +835,7 @@ static void _uncached_preview(void **state)
 
   const int entries = pipe->cache.entries;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 32));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   _attempt(pipe, .25f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
@@ -847,7 +847,7 @@ static void _uncached_preview(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   const uint64_t hits = pipe->cache.hits;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 32));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, entries));
   assert_int_equal(hits, 0);
   assert_int_not_equal(previous, dt_frame_id(pipe->frame));
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));

@@ -284,7 +284,7 @@ static void _denoise_modes(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "denoiseprofile");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   float *const a = module->get_p(module->default_params, "a");
   float *const b = module->get_p(module->default_params, "b");
@@ -630,7 +630,7 @@ static void _peak_lifetime(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   for(int i = 0; i < W * H; i++)
   {
@@ -658,7 +658,7 @@ static dt_iop_module_t *_after_tonemap(dt_dev_pixelpipe_t *pipe, const char *op)
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_iop_module_t *const transform = _add(op, 200);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -1111,7 +1111,7 @@ static void _clone_source(void **state)
   dev.image_storage.height = H;
   _load(pipe, "spots");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   for(int y = 0; y < H; y++)
     for(int x = 0; x < W; x++)
       for_four_channels(c) pixels[4 * (y * W + x) + c] = (float)x / W;
@@ -1197,7 +1197,7 @@ static void _retouch_coverage(void **state)
   dt_iop_module_t *const exposure = _add("exposure", 50);
   _load(pipe, "retouch");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   for(int i = 0; i < W * H; i++)
     for_four_channels(c) pixels[4 * i + c] = (float)(i % W) / W;
 
@@ -1237,7 +1237,8 @@ static void _retouch_coverage(void **state)
   dt_halide_free(original);
   dt_dev_pixelpipe_cache_flush(pipe);
   assert_int_equal(pipe->mask_cache_size, 0);
-  pipe->cache.mem_fraction = SIZE_MAX;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   assert_memory_equal(_render_scaled(pipe, 0, 0, W/2, H/2, .5f), reference, sizeof(reference) / 4);
   assert_int_equal(pipe->mask_cache_size, 0);
 }

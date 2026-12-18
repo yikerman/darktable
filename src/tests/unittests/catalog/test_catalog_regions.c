@@ -98,7 +98,7 @@ static int _setup(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (float)(i % 509) / 2048.f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_dev_pixelpipe_set_input(pipe, &dev, pixels, 32, 16, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -391,7 +391,9 @@ static void _retained_inputs(void **state)
   const dt_hash_t window_key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, window_key, sizeof(expected)));
 
-  // at half scale both crops can use one reduced image
+  // the host tiling allowance must not evict the shared half-scale input
+  const size_t available = darktable.dtresources.available;
+  darktable.dtresources.available = sizeof(pixels);
   dt_dev_pixelpipe_cache_flush(pipe);
   const dt_iop_roi_t view = { 3, 1, 8, 4, .5f };
   float reduced[8 * 4 * 4];
@@ -400,6 +402,7 @@ static void _retained_inputs(void **state)
   _navigate(pipe, (dt_iop_roi_t){ 0, 3, 8, 4, .5f });
   const int scaled = runs;
   const float *const moved = _navigate(pipe, view);
+  darktable.dtresources.available = available;
   assert_int_equal(runs, scaled);
   assert_int_equal(crop->processed_roi_out.width, 16);
   assert_int_equal(crop->processed_roi_out.height, 8);
@@ -425,16 +428,14 @@ static void _retained_inputs(void **state)
   dt_halide_free(source);
 
   dt_dev_pixelpipe_cache_flush(pipe);
-  pipe->cache.mem_fraction = dt_get_available_mem() / (3 * sizeof(expected));
   assert_memory_equal(_render(pipe, 8, 4, 8, 8, 1.f), expected, sizeof(expected));
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(crop, &crop->processed_roi_out, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(expected)));
-  assert_true(pipe->cache.allmem <= dt_get_available_mem() / pipe->cache.mem_fraction);
   *(float *)edit->get_p(edit->default_params, "exposure") = 1.f;
   dt_iop_commit_params(edit, edit->default_params, edit->default_blendop_params, pipe, target);
-  const int limited = runs;
+  const int cached = runs;
   const float *const brighter = _render(pipe, 8, 4, 8, 8, 1.f);
-  assert_int_equal(runs, limited);
+  assert_int_equal(runs, cached);
   assert_float_equal(brighter[0], 2.f * expected[0], 1e-5f);
 }
 
@@ -444,7 +445,7 @@ static void _tile_limits(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   const float tile = 256.f * sizeof(float);
   *t = (dt_develop_tiling_t){ .factor = dt_get_available_pipe_mem(piece->pipe) / tile,
-                              .maxbuf = dt_get_singlebuffer_mem() / tile,
+                              .maxbuf = darktable.dtresources.singlebuffer / tile,
                               .align = 2, .overlap = 1 };
 }
 

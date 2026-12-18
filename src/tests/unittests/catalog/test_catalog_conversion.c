@@ -182,7 +182,7 @@ static void _source_windows(void **state)
 
   for(size_t k = 0; k < G_N_ELEMENTS(input); k++) input[k] = .25f;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 4, .5f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_float_equal(((const float *)pipe->backbuf)[0], .25f, 1e-5f);
@@ -352,7 +352,7 @@ static void _sensor_crop(void **state)
   const float whole = _deflicker_gain(pipe, 0);
   const float left = _deflicker_gain(pipe, crop);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   assert_true(whole != left);
   assert_float_equal(whole, _deflicker_gain(pipe, 0), 0.f);
   assert_float_equal(left, _deflicker_gain(pipe, crop), 0.f);

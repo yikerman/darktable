@@ -169,9 +169,9 @@ A module that produces its own raster runs on the full requested region
 until the tiler can assemble mask tiles. Masks produced by blending
 already cover the assembled output.
 
-The pipe counts source planes and scratch buffers against its memory budget.
-Under pressure it drops reusable raster storage after processing. Preview
-hover and export still need their source planes. Failed attempts discard
+The current plan determines which raster planes can be reused. A changed
+input or a removed consumer releases its old plane. Preview hover and
+layered export still need their source planes. Failed attempts discard
 raster planes before releasing the pipe.
 
 The [raster tests](../src/tests/unittests/catalog/test_catalog_raster.c)
@@ -283,9 +283,8 @@ holds the input to the current edit. A module picker selects that edit
 while sampling. Before an edit the native input to the scaler can serve
 the first zoom. During navigation the slot holds the last complete
 image before the moving window. The scaler can separate resampling
-from the crop when the reduced image fits the existing limit and,
-together with its horizontal pass, takes no more space than the native
-input. A mask samples the consumer's window on that same grid.
+from the crop when the reduced image and its horizontal pass together
+take no more space than the native input. A mask samples the consumer's window on that same grid.
 
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
@@ -315,9 +314,12 @@ input and histogram color spaces, bin count and middle gray compensation.
 Automatic levels reduces the lightness distribution on the processing
 target. Only a requested preview histogram crosses to GTK.
 
-The accepted frame owns its pixels. A screen pipe can release all its
-working storage after publication to stay within its byte budget.
-An export borrows its final buffer until the encoder has consumed it.
+The host tiler accounts for retained storage when sizing tiles. Keep
+the selected input across frames because evicting it can force a pan
+to repeat full-size reconstruction and raise peak usage.
+Leaving darkroom releases the working slots, retained input and source.
+The accepted frame owns its pixels. An export borrows its final buffer
+until the encoder has consumed it.
 
 ## Whole-image analysis
 

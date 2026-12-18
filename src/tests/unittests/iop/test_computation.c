@@ -55,7 +55,7 @@ static int _setup(void **state)
                                     .colors = 4, .hash = 42, .process_halide = process_halide };
   init_pipe(&module, pipe, &piece);
   pipe->nodes = g_list_append(NULL, &piece);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   *state = pipe;
   return 0;
 }
@@ -280,25 +280,21 @@ static void _working_buffers(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 5, size));
 }
 
-static void _idle_budget(void **state)
+static void _flush_storage(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  const dt_sys_resources_t saved = darktable.dtresources;
-  const dt_resource_limits_t memory = { .available = 4096 };
-  darktable.dtresources = (dt_sys_resources_t){ .refresource = &memory, .level = -1 };
   for(int entries = DT_PIPECACHE_MIN; entries <= DT_PIPECACHE_MIN + 1; entries++)
   {
     dt_dev_pixelpipe_cache_cleanup(pipe);
-    assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 8));
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, entries));
     dt_dev_pixelpipe_cache_begin(pipe);
     for(int k = 1; k <= 4; k++)
       _reserve(pipe, k, 64, &rgb);
     dt_dev_pixelpipe_cache_finish(pipe, TRUE);
     assert_true(pipe->cache.allmem > 0);
-    dt_dev_pixelpipe_cache_checkmem(pipe, TRUE);
+    dt_dev_pixelpipe_cache_flush(pipe);
     assert_int_equal(pipe->cache.allmem, 0);
   }
-  darktable.dtresources = saved;
 }
 
 static void _pending_refresh(void **state)
@@ -406,7 +402,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_working_buffers, _setup, _teardown),
-    cmocka_unit_test_setup_teardown(_idle_budget, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_flush_storage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_pending_refresh, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_exact_region, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)

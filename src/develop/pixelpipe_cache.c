@@ -39,12 +39,6 @@ static inline size_t _get_pipe_cache_mem(const dt_dev_pixelpipe_t *pipe)
         + pipe->mask_cache_size;
 }
 
-static size_t _cache_limit(const dt_dev_pixelpipe_t *pipe)
-{
-  const size_t fraction = pipe->cache.mem_fraction;
-  return fraction ? dt_get_available_mem() / fraction : SIZE_MAX;
-}
-
 // only live readers own a decode. The list holds no reference of its own
 typedef struct dt_dev_decode_t
 {
@@ -116,13 +110,10 @@ static void _free_cacheline(dt_dev_pixelpipe_cache_t *cache, const int k)
   *line = (dt_dev_pixelpipe_cacheline_t){ 0 };
 }
 
-gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe,
-                                     const int entries,
-                                     const int32_t fraction)
+gboolean dt_dev_pixelpipe_cache_init(dt_dev_pixelpipe_t *pipe, const int entries)
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  *cache = (dt_dev_pixelpipe_cache_t){ .lastline = -1,
-                                       .mem_fraction = fraction, .invalidate_from = INT_MAX };
+  *cache = (dt_dev_pixelpipe_cache_t){ .lastline = -1, .invalidate_from = INT_MAX };
   if(!entries) return TRUE;
   cache->lines = dt_calloc_align_type(dt_dev_pixelpipe_cacheline_t, entries);
   if(!cache->lines) return FALSE;
@@ -191,8 +182,7 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
   pipe->plan_complete = success;
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   // the mipmap lease ends with the job. Only an actual device copy can outlive it
-  if(!success || pipe->nocache || !cache->source || !cache->source->buffer.device
-     || cache->source_bytes > _cache_limit(pipe))
+  if(!success || pipe->nocache || !cache->source || !cache->source->buffer.device)
     _release_source(cache);
   else
     cache->source->buffer.host = NULL;
@@ -202,10 +192,6 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
     if(!success) _free_cacheline(cache, k);
     cache->lines[k].pending = FALSE;
   }
-
-  // a screen frame owns its pixels, while export still borrows the final buffer
-  if(dt_pipe_is_screen(pipe) && _get_pipe_cache_mem(pipe) > _cache_limit(pipe))
-    dt_dev_pixelpipe_cache_checkmem(pipe, FALSE);
 }
 
 static int _find(const dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size)
@@ -299,7 +285,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   int invalidated = 0;
   for(int k = 0; k < cache->entries; k++)
   {
-    if((cache->lines[k].ioporder >= order) && (cache->lines[k].hash != DT_INVALID_HASH))
+    if(cache->lines[k].pixels && cache->lines[k].ioporder >= order)
     {
       _free_cacheline(cache, k);
       invalidated++;
@@ -328,26 +314,6 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
 void dt_dev_pixelpipe_cache_flush(dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_cache_invalidate_later(pipe, 0, "flush: ");
-}
-
-void dt_dev_pixelpipe_cache_checkmem(dt_dev_pixelpipe_t *pipe, const gboolean trim)
-{
-  if(!dt_pipe_is_screen(pipe)) return;
-  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
-  size_t limit = _cache_limit(pipe);
-  const size_t before = _get_pipe_cache_mem(pipe);
-  if(trim) limit = dt_get_available_mem() < 6000 * DT_MEGA ? 0 : limit / 4;
-  for(int k = 0; k < cache->entries; k++)
-    if((trim && k < DT_PIPECACHE_MIN) || _get_pipe_cache_mem(pipe) > limit)
-      _free_cacheline(cache, k);
-  if(_get_pipe_cache_mem(pipe) > limit) _release_source(cache);
-  if(_get_pipe_cache_mem(pipe) > limit) _discard_all_drawn(pipe);
-
-  const size_t now = _get_pipe_cache_mem(pipe);
-  if(now < before)
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, trim ? "pipe cache trim" : "pipe cache check",
-      pipe, NULL, NULL, NULL, "freed %zu MB, now %zu MB, limit %zu MB",
-      (before - now) / DT_MEGA, now / DT_MEGA, limit / DT_MEGA);
 }
 
 void dt_dev_pixelpipe_cache_report(dt_dev_pixelpipe_t *pipe)

@@ -1053,7 +1053,7 @@ static void _shared_decode(void **state)
   {
     dt_dev_pixelpipe_t *const pipe = pipes[i];
     dt_dev_pixelpipe_cache_cleanup(pipe);
-    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
     dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
     pipe->decode_id = 1;
     dt_test_catalog_create_nodes(pipe, &dev);
@@ -1093,7 +1093,7 @@ static void _retained_input(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   darktable.compute_backend = backend;
   _add("exposure", 100);
   dt_iop_module_t *const sigmoid = _add("sigmoid", 200);

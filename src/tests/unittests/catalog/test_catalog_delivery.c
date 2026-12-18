@@ -295,7 +295,7 @@ static void _gamut_profile(void **state)
   for(int i = 0; i < G_N_ELEMENTS(modules); i++)
   {
     dt_dev_pixelpipe_cache_cleanup(pipe);
-    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0));
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
     dt_iop_module_t *const m = modules[i];
     dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, m);
     piece->enabled = TRUE;
@@ -345,7 +345,7 @@ static void _gamut_profile(void **state)
     memcpy(reference, pipe->backbuf, sizeof(reference));
     // a fresh binding with reuse disabled must give the same updated colors
     dt_dev_pixelpipe_cache_cleanup(pipe);
-    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0));
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     assert_int_equal(piece->plan.output, key);

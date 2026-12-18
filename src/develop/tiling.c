@@ -169,14 +169,14 @@ void default_process_tiling(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece
   {
     const double available = dt_get_available_pipe_mem(piece->pipe);
     const double fixed = _pixels(roi_in) * in_bpp + _pixels(roi_out) * piece->plan.bpp + t.overhead;
-    const double single = fmax((available - fixed) / MAX(t.factor, 1.f), dt_get_singlebuffer_mem());
+    const double single = fmax((available - fixed) / MAX(t.factor, 1.f), darktable.dtresources.singlebuffer);
     const float radius = t.overlap * fmaxf(1.f, roi_out->scale / roi_in->scale);
     dt_tile_job_t job = {
       .piece = piece, .in = roi_in, .out = roi_out, .input = ivoid, .output = ovoid,
       .ibpp = in_bpp, .obpp = piece->plan.bpp, .align = t.align,
       .overlap = dt_round_size(ceilf(radius), t.align),
       .max_pixels = single / (MAX(t.maxbuf, 1.f) * bpp),
-      .remaining = darktable.dtresources.level == 3 ? 0x40000000 : 10000
+      .remaining = 10000
     };
     piece->pipe->tiling = TRUE;
     const gboolean success = _run_tiles(&job, roi_out);
