@@ -59,27 +59,40 @@ void schedule_histogram_1d(const Halide::Target &target, Histogram &bins, Halide
   }
 }
 
-// use a fixed reduction order so worker completion order cannot change a threshold
+// keep one set of accumulators per line. CPU workers read along rows,
+// neighboring GPU threads read adjacent columns. Both reduce in a fixed order
 template<typename Image>
 Halide::Func sum_channels(const Halide::Target &target, const Image &domain, Halide::Func values, int channels)
 {
   using namespace Halide;
-  Var x, c;
-  RDom rx(domain.dim(0).min(), domain.dim(0).extent());
-  RDom ry(domain.dim(1).min(), domain.dim(1).extent());
-  Func column, total;
-  column(x, c) = sum(values(x, ry, c));
-  total(c) = sum(column(rx, c));
-  column.compute_root().bound(c, 0, channels).reorder(c, x).unroll(c);
+  const bool gpu = target.has_gpu_feature();
+  const int axis = gpu ? 0 : 1;
+  Var line, c;
+  RDom sample(domain.dim(1 - axis).min(), domain.dim(1 - axis).extent());
+  RDom lines(domain.dim(axis).min(), domain.dim(axis).extent());
+  const Expr value = gpu ? values(line, sample, c) : values(sample, line, c);
+  Func acc, total;
+  acc(line, c) = cast(value.type(), 0);
+  acc(line, c) += value;
+  total(c) = sum(acc(lines, c));
+
+  Func partials = acc.in().compute_root();
+  partials.bound(c, 0, channels).reorder(c, line).unroll(c);
+  acc.bound(c, 0, channels).reorder(c, line).unroll(c);
+  acc.update().reorder(c, line, sample).unroll(c);
   total.compute_root().bound(c, 0, channels).unroll(c);
-  if(target.has_gpu_feature())
+  if(gpu)
   {
-    Var xi;
-    column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+    Var lane;
+    partials.gpu_tile(line, lane, 128, TailStrategy::GuardWithIf);
+    acc.compute_at(partials, lane);
     total.gpu_single_thread();
   }
   else
-    column.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(x);
+  {
+    partials.parallel(line);
+    acc.compute_at(partials, line);
+  }
   return total;
 }
 }
