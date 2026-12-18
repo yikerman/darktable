@@ -1064,13 +1064,18 @@ restart:
 
   dt_get_perf_times(&start);
   pipe->started_time = g_get_monotonic_time();
-  const gboolean early = dt_dev_pixelpipe_process(pipe, dev, x, y, wd, ht, scale);
+  const gboolean window = port && !dt_pipe_is_image(pipe) && !pipe->view.late_scaling
+    && (wd < pipe_width || ht < pipe_height);
+  const dt_dev_render_request_t request = {
+    .roi = { x, y, wd, ht, scale },
+    .filter_margin = window ? 256 : 0
+  };
+  const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
 
-  const dt_iop_roi_t proi = (dt_iop_roi_t) {.x = x, .y = y, .width = wd, .height = ht, .scale = scale };
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
-              pipe, NULL, &proi, NULL, "%s%s %s%s%s%s%s",
+              pipe, NULL, &request.roi, NULL, "%s%s %s%s%s%s%s",
                 restarts > 5 ? "LOOPING " : "",
                 dt_dev_pixelpipe_shutdown_to_str(shutdown),
                 dev->image_force_reload ? "image_force_reload " : "",
@@ -1102,7 +1107,7 @@ restart:
     // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
     if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
       goto restart;
     }
   }
@@ -1131,7 +1136,7 @@ restart:
     }
     else
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
       goto restart;
     }
   }
@@ -1153,7 +1158,7 @@ restart:
   _dev_average_delay_update(elapsed, &pipe->average_delay);
 
   dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
-    pipe, NULL, &proi, NULL, "took %dms, average=%dms\n",
+    pipe, NULL, &request.roi, NULL, "took %dms, average=%dms\n",
     (int)elapsed / 1000, (int)pipe->average_delay / 1000);
 
   pipe->loading = FALSE;

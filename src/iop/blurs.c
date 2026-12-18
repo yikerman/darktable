@@ -111,8 +111,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_blurs_params_t *const p = (const dt_iop_blurs_params_t *)params;
   *(dt_iop_blurs_params_t *)piece->data = *p;
-  // the recursive Gaussian needs both endpoints of every row and column
-  piece->region = p->type == DT_BLUR_GAUSSIAN ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_WINDOW;
+  piece->region = p->type == DT_BLUR_GAUSSIAN ? DT_DEV_REGION_FULL_FILTER : DT_DEV_REGION_FILTER;
 }
 
 static int _radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)

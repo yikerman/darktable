@@ -579,8 +579,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_colorequal_params_t *p = (dt_iop_colorequal_params_t *)p1;
   dt_iop_colorequal_data_t *d = piece->data;
 
-  // the recursive guide needs the same endpoints for every requested window
-  piece->region = p->use_filter ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+  piece->region = p->use_filter ? DT_DEV_REGION_FULL_FILTER : DT_DEV_REGION_POINTWISE;
   d->white = Y_to_dt_UCS_L_star(exp2f(p->white_level));
   d->chroma_size = p->chroma_size;
   d->chroma_feathering = powf(10.f, -5.0f);

@@ -726,7 +726,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_diffuse_params_t *const p = (const dt_iop_diffuse_params_t *)params;
   *(dt_iop_diffuse_params_t *)piece->data = *p;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
   // inpainting seeds depend on the complete grid even for an interior window
   piece->resolved = &piece->plan.domain;
   piece->resolved_size = p->threshold > 0.f ? sizeof(piece->plan.domain) : 0;

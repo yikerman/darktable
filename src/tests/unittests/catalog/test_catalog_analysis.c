@@ -500,6 +500,52 @@ static void _wavelet_scales(void **state)
   assert_memory_not_equal(full, half, piece->resolved_size);
 }
 
+static void _filter_margin(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  _add("atrous", 50)->multi_priority = 1;
+  _load(pipe, "atrous");
+  dt_dev_pixelpipe_change(pipe, &dev);
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    dt_iop_module_t *const m = piece->module;
+    memset(m->get_p(m->params, "y"), 0, m->get_f("y")->header.size);
+    dt_iop_commit_params(m, m->params, m->blend_params, pipe, piece);
+  }
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // two 30-pixel filters can see the stripe only with more than 40 pixels of combined support
+  const int x = 63;
+  memset(pixels, 0, sizeof(pixels));
+  for(int y = 0; y < H; y++) pixels[4 * (y * W + x + 45)] = 100.f;
+  const dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
+  const int margins[] = { 0, 40, 0, 40 };
+  float values[4];
+  dt_hash_t keys[4];
+  for(int i = 0; i < 4; i++)
+  {
+    if(i == 3) dt_dev_pixelpipe_cache_flush(pipe);
+    const dt_dev_render_request_t request = { .roi = { x, 45, 1, 1, 1.f }, .filter_margin = margins[i] };
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    assert_int_equal(first->plan.domain.width, W);
+    assert_int_equal(first->processed_roi_in.width, margins[i] ? 81 : 121);
+    values[i] = dt_frame_pixels(pipe->frame)[0];
+    keys[i] = pipe->backbuf_hash;
+  }
+  assert_true(values[0] > 0.f);
+  assert_float_equal(values[1], 0.f, 0.f);
+  assert_int_not_equal(keys[0], keys[1]);
+  for(int i = 0; i < 2; i++)
+  {
+    assert_float_equal(values[i], values[i+2], 0.f);
+    assert_int_equal(keys[i], keys[i+2]);
+  }
+}
+
 static void _filmic(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -1175,6 +1221,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_filter_margin, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),

@@ -239,7 +239,7 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_lowpass_params_t *const p = p1;
   dt_iop_lowpass_data_t *d = piece->data;
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
   d->order = p->order;
   d->radius = fmaxf(.1f, p->radius);
   d->contrast = p->contrast;

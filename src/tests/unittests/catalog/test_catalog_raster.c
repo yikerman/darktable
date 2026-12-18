@@ -757,8 +757,10 @@ static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
 {
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .25f, 1.f, 0, NO_MASKID);
+  // a filter margin cannot restrict the tonemapper's image-wide peak
+  const dt_dev_render_request_t request = { .roi = { 3, 2, 4, 3, 1.f }, .filter_margin = 1 };
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 4, 3, 1.f));
+  assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const dt_dev_pixelpipe_iop_t *const last = g_list_last(pipe->nodes)->data;
   assert_int_equal(last->processed_roi_in.width, 8);

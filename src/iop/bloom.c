@@ -122,7 +122,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 {
   const dt_iop_bloom_params_t *const p = (const dt_iop_bloom_params_t *)p1;
   dt_iop_bloom_data_t *const d = piece->data;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
   d->radius = (int)(MAX_RADIUS * (fmin(100.0, p->size + 1.f) / 100.0));
   d->scale = 1.f / exp2f(-fminf(100.f, p->strength + 1.f) / 100.f);
   d->threshold = p->threshold;

@@ -306,8 +306,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   const dt_iop_shadhi_params_t *const p = p1;
   dt_iop_shadhi_data_t *const d = piece->data;
 
-  // the bilateral grid spacing and the Gaussian scan endpoints depend on the full frame
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
   d->order = p->order;
   d->radius = fmaxf(.1f, p->radius);
   d->shadows = 2.f * CLAMPF(p->shadows / 100.f, -1.f, 1.f);

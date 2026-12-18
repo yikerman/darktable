@@ -63,7 +63,9 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
   DT_DEV_REGION_WINDOW,      // a window of a fixed input region
   DT_DEV_REGION_WARP,        // filter support on a separate source grid
-  DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
+  DT_DEV_REGION_WHOLE,       // analyze the full input at the requested scale, return a window
+  DT_DEV_REGION_FILTER,      // symmetric neighborhood on the output grid
+  DT_DEV_REGION_FULL_FILTER  // spatial filter with support up to the image boundaries
 } dt_dev_region_policy_t;
 
 // GTK resolves the active module group and its controls at dispatch
@@ -581,6 +583,7 @@ typedef struct dt_dev_render_request_t
   dt_iop_roi_t roi;
   gboolean omit_gamma;
   gboolean omit_finalscale;
+  int filter_margin; // shared by spatial filters, zero requests exact support
 } dt_dev_render_request_t;
 
 // returns TRUE if the request could not be published

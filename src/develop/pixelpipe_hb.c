@@ -1317,6 +1317,7 @@ static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
   // a tile cannot publish the whole operation's raster plane
   return piece->process_tiling_ready
         && piece->region != DT_DEV_REGION_WHOLE
+        && piece->region != DT_DEV_REGION_FULL_FILTER
         && (!piece->plan.readout || piece->readout_source == DT_DEV_READOUT_PREVIEW_INPUT)
         && !((piece->module->flags() & IOP_FLAGS_WRITE_RASTER)
              && (piece->plan.raster_ids || piece->pipe->store_all_raster_masks))
@@ -1429,8 +1430,11 @@ static dt_iop_roi_t _cover(const dt_iop_roi_t *frame, const dt_iop_roi_t *window
 // map the frame and the requested window through the same geometry so a
 // neighborhood and a whole-image statistic agree on the image boundaries
 static const dt_iop_roi_t *_plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *last,
-                                          const dt_iop_roi_t *output)
+                                          const dt_dev_render_request_t *request)
 {
+  const dt_iop_roi_t *output = &request->roi;
+  int margin = request->filter_margin;
+  gboolean bounded = margin > 0;
   dt_iop_roi_t frame = { 0, 0, dt_dev_scaled_size(pipe->processed_width, output->scale),
                          dt_dev_scaled_size(pipe->processed_height, output->scale), output->scale };
   for(dt_dev_pixelpipe_iop_t *p = last; p; p = p->plan.previous)
@@ -1439,8 +1443,31 @@ static const dt_iop_roi_t *_plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
     p->processed_roi_out = *in = *output;
     p->plan.distort_mask = p->process_mask;
     p->plan.domain = _cover(&frame, output);
+    const gboolean filter = p->region == DT_DEV_REGION_FILTER || p->region == DT_DEV_REGION_FULL_FILTER;
     if(p->region == DT_DEV_REGION_WHOLE)
+    {
+      // an image-wide estimate and its inputs must be independent of the viewport
       frame = *in = p->plan.domain;
+      bounded = FALSE;
+    }
+    else if(filter)
+    {
+      frame = p->plan.domain;
+      if(p->region == DT_DEV_REGION_FULL_FILTER)
+        *in = frame;
+      else
+        p->module->modify_roi_in(p->module, p, output, in);
+      if(bounded)
+      {
+        // each filter can use the border already requested by its consumers
+        const int left = output->x - in->x, top = output->y - in->y;
+        const int right = in->width - output->width - left;
+        const int bottom = in->height - output->height - top;
+        const int radius = MAX(MAX(left, right), MAX(top, bottom));
+        if(radius > margin) *in = dt_iop_window_input(p, output, margin);
+        margin -= MIN(radius, margin);
+      }
+    }
     else if(p->region == DT_DEV_REGION_WARP)
     {
       // the bounding box of a warp's taps is not a crop of the source image
@@ -1459,11 +1486,11 @@ static const dt_iop_roi_t *_plan_regions(dt_dev_pixelpipe_t *pipe, dt_dev_pixelp
       p->module->modify_roi_in(p->module, p, output, in);
       if(complete) frame = *in;
     }
-    if(!p->plan.distort_mask && (p->region == DT_DEV_REGION_WINDOW || p->region == DT_DEV_REGION_WHOLE)
+    if(!p->plan.distort_mask && (filter || p->region == DT_DEV_REGION_WINDOW || p->region == DT_DEV_REGION_WHOLE)
        && memcmp(output, in, sizeof(*in)))
       p->plan.distort_mask = _window_mask;
     if((darktable.unmuted & DT_DEBUG_PIPE)
-       && (p->region == DT_DEV_REGION_WHOLE || dt_iop_module_modifies_roi_in(p->module)))
+       && (filter || p->region == DT_DEV_REGION_WHOLE || dt_iop_module_modifies_roi_in(p->module)))
     {
       const gboolean modified = memcmp(output, &p->processed_roi_in, sizeof(*output));
       dt_print_pipe(DT_DEBUG_PIPE, modified ? "modified roi IN" : "identical roi IN",
@@ -1577,7 +1604,7 @@ static dt_dev_pixelpipe_iop_t *_plan_request(dt_dev_pixelpipe_t *pipe, const dt_
   if(!pipe->want_detail_mask) pipe->detail_source = NULL;
   if(request)
   {
-    const dt_iop_roi_t *const source = _plan_regions(pipe, last, &request->roi);
+    const dt_iop_roi_t *const source = _plan_regions(pipe, last, request);
     const gboolean gamma = _source_gamma(pipe, source);
     hash = dt_hash(hash, &gamma, sizeof(gamma));
   }

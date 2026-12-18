@@ -325,7 +325,7 @@ void commit_params(dt_iop_module_t *self,
 {
   dt_iop_atrous_params_t *p = (dt_iop_atrous_params_t *)params;
   dt_iop_atrous_data_t *d = piece->data;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
 
   for(int ch = 0; ch < atrous_none; ch++)
     for(int k = 0; k < BANDS; k++)

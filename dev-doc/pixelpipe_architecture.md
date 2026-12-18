@@ -264,6 +264,17 @@ can round away the last sensor row. A viewport and a tile must both stop
 at the resulting edge. The kernel writes only the requested output, so
 leave the tiler's extra overlap at zero. See [sharpen](../src/iop/sharpen.c).
 
+Only filters that can treat a window edge as an image edge may opt into
+bounded support. Use `DT_DEV_REGION_FILTER` for a symmetric neighborhood
+and `DT_DEV_REGION_FULL_FILTER` for a filter such as a recursive Gaussian
+that normally needs the entire grid. A zoomed darkroom request shares
+one margin across those filters. The input rectangle enters the operation
+key. Tiles still request their complete support inside that input.
+
+Export and high quality processing use exact support. Geometry, clone
+sources and sensor alignment keep their required samples. A whole-image
+analysis also needs exact inputs from every preceding operation.
+
 Use `DT_DEV_REGION_WARP` when the input is sampled through a projection
 or lens map. Bound the filter taps by `dt_dev_piece_input_grid()`.
 The upstream analysis frame stays fixed when the filter radius changes.

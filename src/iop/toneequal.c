@@ -1130,8 +1130,7 @@ void commit_params(dt_iop_module_t *self,
     piece->guide = dt_hash(piece->guide, filter, sizeof(filter));
   }
 
-  // the reduced grid and the recursive Gaussian use the full image boundaries
-  piece->region = d->iterations ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+  piece->region = d->iterations ? DT_DEV_REGION_FULL_FILTER : DT_DEV_REGION_POINTWISE;
 }
 
 

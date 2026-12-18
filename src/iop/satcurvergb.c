@@ -457,7 +457,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->gf_protect_from = p->gf_protect_from;
   d->gf_protect_to = p->gf_protect_to;
   d->noise_protection = p->noise_protection;
-  piece->region = d->radius ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
+  piece->region = d->radius ? DT_DEV_REGION_FILTER : DT_DEV_REGION_POINTWISE;
 }
 
 void init_presets(dt_iop_module_so_t *self)
