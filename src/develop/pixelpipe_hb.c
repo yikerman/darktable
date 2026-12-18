@@ -2386,31 +2386,44 @@ static void _report_range(const dt_dev_pixelpipe_iop_t *piece, const dt_pipe_pix
   }
 }
 
-// proof the frame's private copy. The cached delivery stays available to
+// proofing modifies its input. Keep the original delivery available for
 // another observation, including one requesting native CMYK samples
-static gboolean _proof_output(dt_dev_pixelpipe_t *pipe, float *pixels, dt_pipe_outputs_t *readout)
+static GBytes *_frame_pixels(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *image, dt_pipe_outputs_t *readout)
 {
   const dt_dev_observations_t *const obs = readout->observations;
   const dt_color_device_t *const device = &pipe->resolved_proof.device;
-  const size_t count = (size_t)readout->roi.width * readout->roi.height;
-  if(pipe->mask_display) pixels = readout->scratch;
-  if(!pixels) return TRUE;
-  if(device->profile || pipe->resolved_proof.rgb_bits)
+  const gboolean simulate = device->profile || pipe->resolved_proof.rgb_bits;
+  if(!readout->piece || !simulate || (pipe->mask_display && !readout->scratch))
   {
-    if(obs && obs->request->count && device->profile && cmsGetColorSpace(device->profile) == cmsSigCmykData)
-    {
-      readout->inks = dt_alloc_align_float(4 * count);
-      if(!readout->inks) return FALSE;
-    }
-    if(!dt_color_proof_apply(&pipe->resolved_proof, &pipe->output_encoding, pipe->view_encoding.profile,
-                              pixels, readout->inks, count))
-    {
-      dt_control_log(_("cannot simulate the selected device"));
-      return FALSE;
-    }
+    if(readout->piece && obs)
+      readout->pixels = pipe->mask_display ? readout->scratch : (const float *)image->buffer.host;
+    return dt_halide_publish(image);
+  }
+
+  const size_t count = (size_t)readout->roi.width * readout->roi.height;
+  if(obs && obs->request->count && device->profile && cmsGetColorSpace(device->profile) == cmsSigCmykData)
+  {
+    readout->inks = dt_alloc_align_float(4 * count);
+    if(!readout->inks) return NULL;
+  }
+
+  float *pixels = readout->scratch;
+  if(!pipe->mask_display)
+  {
+    pixels = dt_alloc_align_float(4 * count);
+    if(!pixels) return NULL;
+    dt_iop_image_copy(pixels, (const float *)image->buffer.host, 4 * count);
+  }
+  if(!dt_color_proof_apply(&pipe->resolved_proof, &pipe->output_encoding, pipe->view_encoding.profile,
+                            pixels, readout->inks, count))
+  {
+    if(!pipe->mask_display) dt_free_align(pixels);
+    dt_control_log(_("cannot simulate the selected device"));
+    return NULL;
   }
   if(obs) readout->pixels = pixels;
-  return TRUE;
+  return pipe->mask_display ? dt_halide_publish(image)
+                            : g_bytes_new_with_free_func(pixels, 4 * count * sizeof(float), dt_free_align_ptr, pixels);
 }
 
 static gboolean _execute_step(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
@@ -2602,9 +2615,8 @@ static void _resolve_output_encoding(dt_dev_pixelpipe_t *pipe,
       .headroom = pipe->resolved_proof.headroom };
 }
 
-// the cache line can be reused by the next run, so the frame owns a copy
 static dt_frame_t *_make_frame(dt_dev_pixelpipe_t *pipe,
-                               const float *buf,
+                               dt_halide_buffer_t *image,
                                const dt_iop_roi_t *roi,
                                const dt_dev_zoom_pos_t pts,
                                dt_pipe_outputs_t *readout)
@@ -2624,14 +2636,8 @@ static dt_frame_t *_make_frame(dt_dev_pixelpipe_t *pipe,
   };
   const dt_color_encoding_t *const encoding =
     pipe->mask_display ? &pipe->output_encoding : &pipe->view_encoding;
-  float *const pixels = dt_alloc_align_float((size_t)4 * roi->width * roi->height);
+  GBytes *const pixels = _frame_pixels(pipe, image, readout);
   if(!pixels) return NULL;
-  dt_iop_image_copy_by_size(pixels, buf, roi->width, roi->height, 4);
-  if(readout->piece && !_proof_output(pipe, pixels, readout))
-  {
-    dt_free_align(pixels);
-    return NULL;
-  }
   dt_frame_t *const frame = dt_frame_take(pixels, &geometry, encoding, pipe->output.serial, &proof);
   // the renditions the GUI draws, made here rather than in its draw: the
   // output's, and GTK's for navigation, the filmstrip and focus peaking
@@ -2662,7 +2668,7 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
   if(screen)
   {
     if(dt_pipe_status(pipe) != DT_DEV_PIXELPIPE_RUNNING || dev->gui_leaving) return FALSE;
-    frame = _make_frame(pipe, (const float *)image->pixels->buffer.host, roi, pts, readout);
+    frame = _make_frame(pipe, image->pixels, roi, pts, readout);
     if(!frame) return FALSE;
     if(dev->gui_attached && dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_RUNNING)
     {

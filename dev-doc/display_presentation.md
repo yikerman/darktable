@@ -430,8 +430,10 @@ picker needs native inks. Mask and channel views retain their own UI
 colors. The pipe publishes `pipe->frame` under `backbuf_mutex`.
 Take a reference with `dt_dev_pixelpipe_frame()`.
 
-A frame is a copy, because the cache line it comes from is not pinned. It
-never changes after it is made. It holds:
+The frame and cache share immutable delivery pixels. The worker can
+reuse the cache slot while a display still holds the old frame. A
+device proof has its own writable copy before publication. Each
+frame holds:
 
 - the pixels, float RGBA;
 - the encoding of the published pixels (`dt_frame_encoding()`);

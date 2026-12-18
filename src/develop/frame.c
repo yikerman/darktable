@@ -39,7 +39,7 @@ struct dt_frame_t
   dt_color_encoding_t encoding;
   // the frame's own pixels, float RGBA: an 8-bit window gets a rendition,
   // so that its pixels are quantized once, in its own encoding
-  float *pixels;
+  GBytes *pixels;
   // renditions are made on demand, by any thread
   dt_pthread_mutex_t lock;
   GList *renditions;
@@ -97,11 +97,13 @@ dt_frame_t *dt_frame_new(const float *pixels,
 
   float *const copy = dt_alloc_align_float((size_t)4 * width * height);
   if(!copy) return NULL;
-  memcpy(copy, pixels, sizeof(float) * 4 * width * height);
-  return dt_frame_take(copy, geometry, encoding, made_for, proof);
+  const size_t size = sizeof(float) * 4 * width * height;
+  memcpy(copy, pixels, size);
+  return dt_frame_take(g_bytes_new_with_free_func(copy, size, dt_free_align_ptr, copy),
+                       geometry, encoding, made_for, proof);
 }
 
-dt_frame_t *dt_frame_take(float *pixels, const dt_frame_geometry_t *geometry,
+dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
                           const dt_color_encoding_t *encoding, const uint32_t made_for,
                           const dt_frame_proof_t *proof)
 {
@@ -136,7 +138,7 @@ void dt_frame_unref(dt_frame_t *frame)
     g_free(r);
   }
   g_list_free(frame->renditions);
-  dt_free_align(frame->pixels);
+  g_bytes_unref(frame->pixels);
   dt_pthread_mutex_destroy(&frame->lock);
   g_free(frame);
 }
@@ -168,7 +170,7 @@ const dt_color_encoding_t *dt_frame_encoding(const dt_frame_t *frame)
 
 const float *dt_frame_pixels(const dt_frame_t *frame)
 {
-  return frame->pixels;
+  return g_bytes_get_data(frame->pixels, NULL);
 }
 
 // profile infos for conversions, built from the profile an encoding names.
@@ -290,7 +292,7 @@ static _rendition_t *_render(const dt_frame_t *f,
   const int width = f->geometry.width, height = f->geometry.height;
   const size_t npixels = (size_t)width * height;
 
-  const float *const in = f->pixels;
+  const float *const in = dt_frame_pixels(f);
 
   const dt_iop_order_iccprofile_info_t *from = NULL, *to = NULL;
   if(!dt_color_encoding_same_content(&f->encoding, encoding))
@@ -399,7 +401,7 @@ const float *dt_frame_float(dt_frame_t *frame,
 {
   if(!frame) return NULL;
   const dt_color_encoding_t *const content = _content(frame, encoding);
-  if(content == &frame->encoding) return frame->pixels;
+  if(content == &frame->encoding) return dt_frame_pixels(frame);
   const _rendition_t *r = _rendition(frame, DT_FRAME_FLOAT, content);
   return r ? r->pixels : NULL;
 }

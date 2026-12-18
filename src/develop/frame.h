@@ -70,8 +70,8 @@ dt_frame_t *dt_frame_new(const float *pixels,
                          const uint32_t made_for,
                          const dt_frame_proof_t *proof);
 
-/** take ownership of a completed, aligned RGBA buffer */
-dt_frame_t *dt_frame_take(float *pixels, const dt_frame_geometry_t *geometry,
+/** take one reference to immutable, aligned float RGBA pixels */
+dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
                           const dt_color_encoding_t *encoding, uint32_t made_for,
                           const dt_frame_proof_t *proof);
 

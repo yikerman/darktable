@@ -165,6 +165,7 @@ void dt_halide_free(dt_halide_buffer_t *image)
 {
   if(!image || --image->refs) return;
   halide_device_free(NULL, &image->buffer);
+  g_clear_pointer(&image->published, g_bytes_unref);
   dt_free_align(image->storage);
   g_free(image);
 }
@@ -249,6 +250,17 @@ void dt_halide_release_device(dt_halide_buffer_t *input)
 static size_t _image_bytes(const halide_buffer_t *b)
 {
   return (size_t)b->dim[1].stride * b->dim[1].extent * (b->type.bits / 8);
+}
+
+GBytes *dt_halide_publish(dt_halide_buffer_t *image)
+{
+  if(!image->published)
+  {
+    // the worker can recycle storage only until it has been published
+    float *const data = g_steal_pointer(&image->storage);
+    image->published = g_bytes_new_with_free_func(data, _image_bytes(&image->buffer), dt_free_align_ptr, data);
+  }
+  return g_bytes_ref(image->published);
 }
 
 dt_halide_buffer_t *dt_halide_alloc_image(const dt_halide_backend_t *backend, const dt_iop_roi_t *roi,

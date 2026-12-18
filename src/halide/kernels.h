@@ -17,6 +17,7 @@ struct dt_halide_buffer_t
   halide_buffer_t buffer;
   halide_dimension_t shape[4];
   float *storage; // owned host samples, NULL for borrowed views
+  GBytes *published; // immutable host storage shared with display frames
   unsigned refs; // shared only within one pipe's worker
 };
 

@@ -55,6 +55,8 @@ dt_halide_buffer_t *dt_halide_ref(dt_halide_buffer_t *image);
 // borrow the host representation of a completed image, materializing it once
 void *dt_halide_host(dt_halide_buffer_t *image);
 int dt_halide_download(const dt_halide_buffer_t *image, void *host);
+/** share a completed, host-readable image that owns its pixels */
+GBytes *dt_halide_publish(dt_halide_buffer_t *image);
 void dt_halide_free(dt_halide_buffer_t *image);
 
 G_END_DECLS

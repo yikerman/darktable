@@ -129,6 +129,33 @@ static const float *_render(dt_dev_pixelpipe_t *pipe, const int x, const int y,
   return dt_frame_pixels(pipe->frame);
 }
 
+static void _frame_storage(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_cache_flush(pipe);
+  _commit(pipe, 0.f, FALSE);
+  const float *const original = _render(pipe, 0, 0, 32, 16, 1.f);
+  dt_frame_t *const held = dt_frame_ref(pipe->frame);
+  dt_iop_buffer_dsc_t format;
+  dt_halide_buffer_t *const delivery =
+    dt_dev_pixelpipe_cache_read(pipe, pipe->backbuf_hash, sizeof(pixels), &format);
+  assert_non_null(delivery);
+  assert_ptr_equal(original, delivery->buffer.host);
+  assert_ptr_equal(_render(pipe, 0, 0, 32, 16, 1.f), original);
+
+  // rotate both working slots, then drop the cache while the display still owns a frame
+  float expected[32 * 16 * 4];
+  memcpy(expected, original, sizeof(expected));
+  for(int i = 1; i <= 3; i++)
+  {
+    _commit(pipe, (float)i, FALSE);
+    assert_ptr_not_equal(_render(pipe, 0, 0, 32, 16, 1.f), original);
+  }
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_memory_equal(dt_frame_pixels(held), expected, sizeof(expected));
+  dt_frame_unref(held);
+}
+
 static void _windows(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -539,6 +566,7 @@ int main(int argc, char *argv[])
   const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
   if(init) return init;
   const struct CMUnitTest tests[] = {
+    cmocka_unit_test(_frame_storage),
     cmocka_unit_test(_windows),
     cmocka_unit_test(_cancellation),
     cmocka_unit_test(_undo),
