@@ -41,8 +41,8 @@ public:
       dt::schedule_histogram_1d(device_target, counts, i, r);
 
       // each percentile is the number of bins whose cumulative count is below it
-      const Expr size = cast<float>(width * height);
-      const Expr lo = size * settings[0] / 100.f, hi = size * settings[2] / 100.f;
+      const Expr pixels = cast<float>(width * height);
+      const Expr lo = pixels * settings[0] / 100.f, hi = pixels * settings[2] / 100.f;
       RDom k(0, n - 1);
       Func scan;
       scan() = Tuple(cast<uint32_t>(0), 0, 0);
