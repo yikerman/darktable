@@ -282,6 +282,8 @@ static void _denoise_modes(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "denoiseprofile");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 8));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   float *const a = module->get_p(module->default_params, "a");
   float *const b = module->get_p(module->default_params, "b");
@@ -322,6 +324,18 @@ static void _denoise_modes(void **state)
     {
       assert_int_equal(piece->processed_roi_in.width, W);
       assert_int_equal(piece->processed_roi_in.height, H);
+
+      // this patch is outside the point's spline support, but changes the noise estimate
+      for(int j = 0; j < H; j++)
+        for(int i = W - 48; i < W; i++)
+          for_three_channels(c) pixels[4*(j*W+i)+c] = ((i + j) % 2) ? .48f : .36f;
+      dt_dev_pixelpipe_cache_request(pipe, 0);
+      const float changed = _render(pipe, x, y, 1, 1)[0];
+      assert_true(fabsf(changed - sample[0]) > 1e-5f);
+      assert_float_equal(_render(pipe, x - 1, y, 3, 1)[4], changed, 1e-5f);
+      dt_dev_pixelpipe_cache_flush(pipe);
+      const float *const fresh = _render(pipe, 0, 0, W, H);
+      assert_float_equal(fresh[4 * (y * W + x)], changed, 1e-5f);
     }
   }
 }

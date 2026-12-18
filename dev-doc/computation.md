@@ -370,6 +370,12 @@ generated operation. They write the requested rectangle at its offset.
 A new scale can change the distribution. A flat distribution has no range to
 stretch and uses the neutral curve.
 
+Profiled wavelet denoising measures three thresholds per band over
+the complete input. A pan on that grid can reuse the thresholds on
+the processing target. Only the requested window and its cumulative
+spline support need filtering again. A new input, scale, target or
+denoise setting requires a fresh measurement.
+
 ## Module picking
 
 A module picker requests a sample at the operation's input and

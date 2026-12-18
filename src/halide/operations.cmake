@@ -69,7 +69,8 @@ dt_halide_kernels(capture.cc capture_radius capture_prepare capture_prepare_auto
 dt_halide_kernels(thumbnail.cc thumbnail_mono thumbnail_bayer thumbnail_xtrans
                   mosaic_bayer_u16 mosaic_bayer_float mosaic_xtrans_u16 mosaic_xtrans_float)
 dt_halide_kernels(nlmeans.cc nlmeans)
-dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet denoiseprofile_variance)
+dt_halide_kernels(denoiseprofile.cc denoiseprofile_vst denoiseprofile_inverse denoiseprofile_wavelet
+                  denoiseprofile_threshold denoiseprofile_shrink denoiseprofile_variance)
 dt_halide_kernels(highlights.cc highlights_clip highlights_raster highlights_analyze highlights_analyze_linear
                   highlights_opposed highlights_opposed_linear highlights_lch highlights_lch_xtrans highlights_inpaint)
 dt_halide_kernels(highlights_laplacian.cc highlights_interpolate highlights_bilinear highlights_guide
