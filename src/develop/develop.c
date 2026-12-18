@@ -430,19 +430,6 @@ void dt_dev_cleanup(dt_develop_t *dev)
   g_list_free(dev->module_filter_out);
 }
 
-/** How do we handle UI responsiveness for pipes getting a changed parameter?
-    1. We know from pixelpipe started_time when last piperun started
-    2. For fast UI visualizing of processed pipe data we don't shutdown a running
-       pipe if the timespan from last start is less than half of averaged pipe runtime.
-       This possibly avoids superfluous piperuns thus less cache pressure.
-    3. Otherwise it's worth to do a shutdown to avoid further processing.
-*/
-static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
-{
-  const gint64 elapsed = g_get_monotonic_time() - pipe->started_time;
-  return elapsed < pipe->average_delay/2;
-}
-
 void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
@@ -486,45 +473,42 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   dt_pthread_mutex_unlock(&dev->history_mutex);
 }
 
+// each reserved worker has one replaceable job. Only GTK can turn a dirty
+// view into a request, including the change of sampling grid on release
+static void _queue_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe, dt_job_t *job, const int worker)
+{
+  dt_dev_pixelpipe_capture_view(dev, pipe);
+  if(dt_pipe_is_basic(pipe)) dt_dev_pixelpipe_capture_observations(dev, pipe);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_QUEUED);
+  if(dt_control_add_job_res(job, worker))
+  {
+    dt_pipe_request(pipe);
+    dt_print(DT_DEBUG_ALWAYS, "[develop] could not queue screen render");
+  }
+}
+
 void dt_dev_process_image(dt_develop_t *dev)
 {
-  if(!dev->gui_attached) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
-  dt_dev_pixelpipe_capture_observations(dev, dev->full.pipe);
-  if(dt_pipe_processing(dev->full.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->full.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
-
-  const gboolean err = dt_control_add_job_res(dt_dev_process_image_job_create(dev), DT_CTL_WORKER_ZOOM_1);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_image] job queue exceeded!");
+  if(dev->gui_attached)
+    _queue_view(dev, dev->full.pipe, dt_dev_process_image_job_create(dev), DT_CTL_WORKER_ZOOM_1);
 }
 
 void dt_dev_process_preview(dt_develop_t *dev)
 {
-  if(!dev->gui_attached || dev->full.interaction) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
-  dt_dev_pixelpipe_capture_observations(dev, dev->preview_pipe);
-  const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview] job queue exceeded!");
+  if(!dev->gui_attached) return;
+  // the main frame queues a redraw. Leave the overview pending until then
+  if(dev->full.interaction || dt_pipe_pending(dev->full.pipe))
+  {
+    dt_pipe_request(dev->preview_pipe);
+    return;
+  }
+  _queue_view(dev, dev->preview_pipe, dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
 }
 
 void dt_dev_process_preview2(dt_develop_t *dev)
 {
-  if(!dev->gui_attached && !dev->preview2.widget) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
-  if(dt_pipe_processing(dev->preview2.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->preview2.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
-  const gboolean err = dt_control_add_job_res(dt_dev_process_preview2_job_create(dev), DT_CTL_WORKER_ZOOM_2);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview2] job queue exceeded!");
+  if(!dev->preview2.widget || dev->full.pipe->loading) return;
+  _queue_view(dev, dev->preview2.pipe, dt_dev_process_preview2_job_create(dev), DT_CTL_WORKER_ZOOM_2);
 }
 
 void dt_dev_invalidate(dt_develop_t *dev)
@@ -848,28 +832,18 @@ void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_pixelpipe_t *pipe,
                               dt_signal_t signal)
 {
-  if(dev->full.pipe->loading && pipe != dev->full.pipe)
-  {
-    // raw is already loading, no use starting another file access, we wait.
-    return;
-  }
-
-  if(port == &dev->preview2 && !(port->widget && GTK_IS_WIDGET(port->widget)))
-  {
-    return;
-  }
-
   dt_pthread_mutex_lock(&pipe->mutex);
-
-  if(dev->gui_leaving || dt_pipe_started(pipe))
+  // a job can outlive its request in the queue
+  // synchronous snapshots have no GTK producer
+  const int expected = dt_pipe_is_image(pipe) ? DT_DEV_PIXELPIPE_DIRTY : DT_DEV_PIXELPIPE_QUEUED;
+  if(dev->gui_leaving
+     || !g_atomic_int_compare_and_exchange(&pipe->status, expected, DT_DEV_PIXELPIPE_RUNNING))
   {
     dt_pthread_mutex_unlock(&pipe->mutex);
     return;
   }
 
   dt_control_busy_enter();
-  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-
   dt_times_t start;
   dt_get_perf_times(&start);
 
@@ -886,11 +860,19 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   if(!buf.buf)
   {
     dt_control_busy_leave();
-    dt_pipe_request(pipe);
+    g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING, DT_DEV_PIXELPIPE_DIRTY);
     dt_pthread_mutex_unlock(&pipe->mutex);
     dev->image_invalid_cnt++;
     return; // not loaded yet. load will issue a gtk redraw on
             // completion, which in turn will trigger us again later.
+  }
+
+  if(dt_pipe_status(pipe) != DT_DEV_PIXELPIPE_RUNNING || dev->gui_leaving)
+  {
+    dt_mipmap_cache_release(&buf);
+    dt_control_busy_leave();
+    dt_pthread_mutex_unlock(&pipe->mutex);
+    return;
   }
 
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
@@ -898,7 +880,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
 
   if(buf.size == DT_MIPMAP_FULL) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
 
-  gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
+  const gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 
   if(pipe->loading)
   {
@@ -944,21 +926,6 @@ void dt_dev_process_image_job(dt_develop_t *dev,
     pipe->input_changed = FALSE;
   }
 
-  int restarts = 0; // to check looping
-
-restart:
-  if(dev->gui_leaving)
-  {
-    dt_mipmap_cache_release(&buf);
-    dt_control_busy_leave();
-    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
-    dt_pthread_mutex_unlock(&pipe->mutex);
-    return;
-  }
-
-  // requests made during loading are covered by the following synchronization
-  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-
   // dt_dev_image() fixes the output of its pipe itself
   if(!dt_pipe_is_image(pipe))
   {
@@ -976,7 +943,6 @@ restart:
 
   const gboolean port_loading = port && pipe->loading;
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
-  initial_change = FALSE;
 
   const gboolean navigating = pipe->changed & DT_DEV_PIPE_ZOOMED;
   const float anticipate_move = navigating
@@ -1064,86 +1030,20 @@ restart:
   const int y = port ? CLAMP(pipe_height * (.5 + zoom_y) - ht / 2, 0, pipe_height - ht) : 0;
 
   dt_get_perf_times(&start);
-  pipe->started_time = g_get_monotonic_time();
+  const gint64 started = g_get_monotonic_time();
   const gboolean window = port && !dt_pipe_is_image(pipe) && (wd < pipe_width || ht < pipe_height);
   const dt_dev_render_request_t request = {
     .roi = { x, y, wd, ht, scale },
     .filter_margin = window && !pipe->view.late_scaling ? 256 : 0,
     .navigating = window && navigating
   };
-  const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);
+  const gboolean stopped = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
-
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
-              pipe, NULL, &request.roi, NULL, "%s%s %s%s%s%s%s",
-                restarts > 5 ? "LOOPING " : "",
-                dt_dev_pixelpipe_shutdown_to_str(shutdown),
-                dev->image_force_reload ? "image_force_reload " : "",
-                pipe->loading ? "pipe_loading " : "",
-                pipe->input_changed ? "pipe_input_changed " : "",
-                pipe->changed & DT_DEV_PIPE_ZOOMED ? "zoomed " : "",
-                pipe->changed & DT_DEV_PIPE_SYNCH ? "synch" : "");
-  if(shutdown <= DT_DEV_PIXELPIPE_PROCESSING)
-    restarts++;
-
+                pipe, NULL, &request.roi, NULL, "%s", dt_dev_pixelpipe_shutdown_to_str(shutdown));
   if(stopped)
   {
-    // In some cases we don't restart the pipe but exit with DT_DEV_PIXELPIPE_INVALID status, see _dev_pixelpipe_early_exit()
-    const gboolean img_changed = dev->image_force_reload || pipe->loading || pipe->input_changed;
-    if(img_changed)
-    {
-      if(dev->image_force_reload)
-      {
-        dt_dev_pixelpipe_cache_flush(pipe);
-        dev->image_force_reload = FALSE;
-      }
-      dt_mipmap_cache_release(&buf);
-      dt_control_busy_leave();
-      g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
-      dt_pthread_mutex_unlock(&pipe->mutex);
-      return;
-    }
-
-    // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
-    if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
-      goto restart;
-    }
-  }
-
-  /* Restarts are required because of
-     - DT_DEV_PIPE_SYNCH, DT_DEV_PIPE_TOP_CHANGED or DT_DEV_PIPE_REMOVE if there was
-       a history change without taken dt_dev_pixelpipe_change()
-     - DT_DEV_PIPE_ZOOMED if we miss pixelpipe dimension.
-  */
-  if(pipe->changed != DT_DEV_PIPE_UNCHANGED)
-  {
-    /* A "special case" handling
-        If a non-image pixelpipe finished with `stopped == FALSE` and `changed == DT_DEV_PIPE_ZOOMED`
-        we don't have to restart but only have to calculate it's dimension and clear pipe->changed
-        avoiding superfluous pixelpipe runs.
-
-        With every restart - even without UI actions - we update zoom, x, y, wd and ht, results can
-        oscillate and might never converge resulting in lots of restarts or even infinite loops.
-    */
-    if(pipe->changed == DT_DEV_PIPE_ZOOMED && !stopped && !dt_pipe_is_image(pipe))
-    {
-      dt_dev_pixelpipe_get_dimensions(pipe, dev, pipe->iwidth, pipe->iheight,
-                                      &pipe->processed_width,
-                                      &pipe->processed_height);
-      pipe->changed = DT_DEV_PIPE_UNCHANGED;
-    }
-    else
-    {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
-      goto restart;
-    }
-  }
-
-  if(stopped)
-  {
+    // an invalidation or queued successor owns the status once it supersedes us
     g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING, DT_DEV_PIXELPIPE_INVALID);
     dt_mipmap_cache_release(&buf);
     dt_control_busy_leave();
@@ -1155,7 +1055,7 @@ restart:
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);
 
-  const gint64 elapsed = MAX(0, g_get_monotonic_time() - pipe->started_time);
+  const gint64 elapsed = MAX(0, g_get_monotonic_time() - started);
   _dev_average_delay_update(elapsed, &pipe->average_delay);
 
   dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
@@ -1926,8 +1826,7 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
 
   dt_lock_image(dev->image_storage.id);
 
-  // an already running worker can restart during reload. Keep the reset
-  // and the replacement, including new instances, in one publication
+  // publish the replacement, including new instances, in one step
   dt_pthread_mutex_lock(&dev->history_mutex);
   dt_dev_pop_history_items(dev, 0);
   dt_dev_clear_document(dev);
@@ -3712,11 +3611,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
 
   if(from_worker)
   {
-    // the worker is about to read the updated viewport and run
-    // dt_dev_pixelpipe_process() immediately: setting DT_DEV_PIPE_ZOOMED
-    // here would make _dev_pixelpipe_early_exit() abort this run (and
-    // loop forever while pipe->loading is set if distort round-trip
-    // error exceeds moved_threshold)
+    // validation belongs to the current request
     if(dev->gui_attached && port == &dev->full)
       dt_control_navigation_redraw();
     return;
@@ -3732,8 +3627,8 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
 
   if(port->widget)
   {
-    if(dt_pipe_processing(port->pipe) && port == &dev->full)
-      dt_dev_pixelpipe_set_shutdown(port->pipe, DT_DEV_PIXELPIPE_STOP_ZOOM);
+    // an accepted frame can already cover a small pan
+    if(!dev->gui_attached || dt_pipe_pending(port->pipe)) dt_pipe_request(port->pipe);
     dt_control_queue_redraw_widget(port->widget);
   }
   if(port == &dev->full)

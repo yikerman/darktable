@@ -579,7 +579,7 @@ static gboolean _pipe_requested(dt_dev_pixelpipe_t *pipe)
 
 static inline gboolean _preview2_request(dt_develop_t *dev)
 {
-  return dev->gui_attached && GTK_IS_WIDGET(dev->preview2.widget)
+  return dev->gui_attached && !dev->preview2_pinned && GTK_IS_WIDGET(dev->preview2.widget)
          && _pipe_requested(dev->preview2.pipe);
 }
 
@@ -2179,8 +2179,6 @@ static void _latescaling_quickbutton_clicked(GtkWidget *w,
   dt_conf_set_bool("darkroom/ui/late_scaling/enabled", enabled);
   dt_pthread_mutex_lock(&dev->history_mutex);
   dev->late_scaling.enabled = enabled;
-  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
-  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
   dt_pthread_mutex_unlock(&dev->history_mutex);
   dt_pipe_request(dev->full.pipe);
   dt_pipe_request(dev->preview2.pipe);
@@ -2188,7 +2186,6 @@ static void _latescaling_quickbutton_clicked(GtkWidget *w,
   if(pinned)
   {
     pinned->late_scaling.enabled = enabled;
-    dt_dev_pixelpipe_capture_view(pinned, pinned->preview2.pipe);
     dt_pipe_request(pinned->preview2.pipe);
     gtk_widget_queue_draw(pinned->preview2.widget);
   }
@@ -5157,14 +5154,8 @@ static void _second_window_draw(GtkWidget *widget,
   // Request processing if needed
   if(pinned_dev && !pinned_dev->gui_leaving)
   {
-    // Process pinned image pipeline - process if no backbuf, pipe dirty, zoom/pan
-    // or the window's output changed
-    if(!port->pipe->frame
-       || port->pipe->changed != DT_DEV_PIPE_UNCHANGED
-       || _pipe_requested(port->pipe))
-    {
+    if(_pipe_requested(port->pipe))
       dt_dev_process_preview2(pinned_dev);
-    }
   }
   else if(!pinned_dev)
   {

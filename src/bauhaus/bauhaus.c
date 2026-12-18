@@ -3945,11 +3945,7 @@ static void _slider_value_change(dt_bauhaus_widget_t *w)
   {
     // leave the latest position in the widget until the previous frame is ready
     dt_develop_t *const dev = darktable.develop;
-    if(dev && dev->full.interaction == w)
-    {
-      const dt_dev_pixelpipe_status_t status = dt_pipe_status(dev->full.pipe);
-      if(status == DT_DEV_PIXELPIPE_DIRTY || status == DT_DEV_PIXELPIPE_RUNNING) return;
-    }
+    if(dev && dev->full.interaction == w && dt_pipe_pending(dev->full.pipe)) return;
     if(w->field)
     {
       const float val = dt_bauhaus_slider_get(GTK_WIDGET(w));

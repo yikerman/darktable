@@ -400,8 +400,13 @@ bin counts.
 
 ## Render completion
 
-Each screen pipe has one worker at a time under its job mutex. A
-request marks just the affected pipe dirty. A worker can exchange
+Each screen pipe has one worker and one replaceable queue entry.
+An edit marks just the affected pipes dirty. GTK captures sampling
+quality, view controls and observations before queuing work. A
+worker claims a queued request under the job mutex, binds the document
+and resolves the viewport against the resulting geometry. Only GTK
+can queue a successor. The main frame requests a redraw that services
+the pending overview and its observations. A worker can exchange
 `RUNNING` for `VALID` only if no newer request has marked it dirty.
 The check happens at the frame swap after device completion and
 frame construction. Cancellation ends the attempt regardless of which
@@ -445,8 +450,8 @@ swap. GTK matches each live sample by its creation id and selection.
 A locked sample keeps its values and profile. Vectorscope markers use
 those profiles at draw time, so changing the selected marker needs
 only a redraw. A split scope requests waveform and vectorscope results
-together. Parade uses the same data as waveform. If a worker restarted
-before GTK queued the latest selection, GTK requests the missing
+together. Parade uses the same data as waveform. If the selection
+changes before GTK receives the result, GTK requests the missing
 measurement on the next preview.
 
 The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)

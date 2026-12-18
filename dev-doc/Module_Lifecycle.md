@@ -64,11 +64,12 @@ of the parameters of its consumers.
 
 ### Pipe status
 
-Use `dt_pipe_status()` to read a screen pipe's atomic state. A request sets
-`DIRTY`. The job enters `RUNNING` before synchronizing and can publish a frame
-only if it can still transition from `RUNNING` to `VALID`. A newer request
-leaves the pipe dirty, even if the worker finishes every pixel. `INVALID`
-means the job could not produce a result.
+Use `dt_pipe_status()` to read a screen pipe's atomic state. An edit sets
+`DIRTY`. GTK captures the view and observations and sets `QUEUED`. Only one
+worker can claim that request and enter `RUNNING`. It can publish a frame
+only if it can still transition from `RUNNING` to `VALID`. A superseded
+worker leaves its successor's state intact. `INVALID` means the job could
+not produce a result.
 
 ### `focus_hash`
 

@@ -244,9 +244,10 @@ typedef enum dt_dev_pixelpipe_change_t
 typedef enum dt_dev_pixelpipe_status_t
 {
   DT_DEV_PIXELPIPE_DIRTY = 0,   // history stack changed or image new
-  DT_DEV_PIXELPIPE_RUNNING = 1, // pixelpipe is running
-  DT_DEV_PIXELPIPE_VALID = 2,   // pixelpipe has finished; valid result
-  DT_DEV_PIXELPIPE_INVALID = 3  // pixelpipe has finished; invalid result
+  DT_DEV_PIXELPIPE_QUEUED,      // GTK has captured the requested view and observations
+  DT_DEV_PIXELPIPE_RUNNING,     // one worker owns this request
+  DT_DEV_PIXELPIPE_VALID,   // pixelpipe has finished; valid result
+  DT_DEV_PIXELPIPE_INVALID  // pixelpipe has finished; invalid result
 } dt_dev_pixelpipe_status_t;
 
 // the first cancellation request ends the attempt and records its reason
@@ -255,8 +256,6 @@ typedef enum dt_dev_pixelpipe_stopper_t
   DT_DEV_PIXELPIPE_STOP_NO = 0,
   DT_DEV_PIXELPIPE_PROCESSING,
   DT_DEV_PIXELPIPE_STOP_NODES,
-  DT_DEV_PIXELPIPE_STOP_ZOOM,
-  DT_DEV_PIXELPIPE_STOP_DATA,
 } dt_dev_pixelpipe_stopper_t;
 
 typedef struct dt_dev_detail_mask_t
@@ -399,7 +398,6 @@ typedef struct dt_dev_pixelpipe_t
 
   // bytes held by raster producers and independent drawn groups
   size_t mask_cache_size;
-  gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
 
 struct dt_develop_t;
@@ -412,6 +410,13 @@ static inline dt_dev_pixelpipe_status_t dt_pipe_status(const dt_dev_pixelpipe_t 
 static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
 {
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_DIRTY);
+}
+
+static inline gboolean dt_pipe_pending(const dt_dev_pixelpipe_t *pipe)
+{
+  const dt_dev_pixelpipe_status_t status = dt_pipe_status(pipe);
+  return status == DT_DEV_PIXELPIPE_DIRTY || status == DT_DEV_PIXELPIPE_QUEUED
+         || status == DT_DEV_PIXELPIPE_RUNNING;
 }
 
 gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
@@ -490,10 +495,6 @@ static inline gboolean dt_pipe_mask_display(const dt_dev_pixelpipe_t *pipe)
 static inline gboolean dt_pipe_processing(dt_dev_pixelpipe_t *pipe)
 {
   return dt_atomic_get_int(&pipe->shutdown) == DT_DEV_PIXELPIPE_PROCESSING;
-}
-static inline gboolean dt_pipe_started(dt_dev_pixelpipe_t *pipe)
-{
-  return dt_atomic_get_int(&pipe->shutdown) >= DT_DEV_PIXELPIPE_PROCESSING;
 }
 
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,

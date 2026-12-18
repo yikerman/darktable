@@ -2101,9 +2101,11 @@ static void _paint_surface(cairo_t *cr,
   {
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_EXPOSE | DT_DEBUG_VERBOSE,
       "dt_view_paint_surface", port->pipe, NULL, NULL, NULL, "preview fallback set DT_DEV_PIPE_ZOOMED");
-    port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
     if(dt_pipe_status(port->pipe) == DT_DEV_PIXELPIPE_VALID)
+    {
+      port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
       dt_pipe_request(port->pipe);
+    }
 
     // draw preview
     const int full_pipe_width = dev->full.pipe ? dev->full.pipe->processed_width : 1;

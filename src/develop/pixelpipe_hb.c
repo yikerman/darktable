@@ -118,8 +118,6 @@ const char *dt_dev_pixelpipe_shutdown_to_str(const dt_dev_pixelpipe_stopper_t st
   case DT_DEV_PIXELPIPE_STOP_NO:    return "DT_DEV_PIXELPIPE_STOP_NO";
   case DT_DEV_PIXELPIPE_PROCESSING: return "DT_DEV_PIXELPIPE_PROCESSING";
   case DT_DEV_PIXELPIPE_STOP_NODES: return "DT_DEV_PIXELPIPE_STOP_NODES";
-  case DT_DEV_PIXELPIPE_STOP_ZOOM:  return "DT_DEV_PIXELPIPE_STOP_ZOOM";
-  case DT_DEV_PIXELPIPE_STOP_DATA:  return "DT_DEV_PIXELPIPE_STOP_DATA";
   default:                          return "DT_DEV_PIXELPIPE_STOP_UNDEFINED";
   }
 }
@@ -906,8 +904,7 @@ static gboolean _restricted(const dt_iop_color_picker_t *picker)
   return picker && !picker->module && darktable.lib->proxy.colorpicker.restrict_histogram;
 }
 
-// GTK owns the list and widgets. A restart can reuse this request even
-// after a sample has been removed or a new job has been queued
+// the worker can outlive the GTK samples in this request
 void dt_dev_pixelpipe_capture_observations(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
 {
   const gboolean preview = dt_pipe_is_preview(pipe);
@@ -1046,7 +1043,7 @@ static gboolean _apply_samples(dt_dev_observations_t *obs, dt_develop_t *dev)
   if(request->restricted != _restricted(picker) || (request->restricted && !match)
      || !darktable.lib->proxy.histogram.publish(darktable.lib->proxy.histogram.module, &obs->scope))
     refresh = TRUE;
-  // a worker may have restarted before GTK queued the changed selection
+  // the selection can change between publication and delivery
   if(refresh)
   {
     dt_dev_invalidate_preview(dev);
@@ -1089,7 +1086,6 @@ void dt_preview_request_measurement(dt_iop_module_t *module, const gboolean outp
   query->params = memcpy(query->request + offset, module->params, module->params_size);
   dt_preview_cancel_measurement(module);
   module->preview_measurement = g_bytes_new_with_free_func(query, total, dt_free_align_ptr, query);
-  dt_dev_pixelpipe_capture_observations(dev, dev->preview_pipe);
   dt_dev_invalidate_preview(dev);
   dt_control_queue_redraw_center();
 }
@@ -1324,7 +1320,8 @@ static inline gboolean _piece_may_tile(const dt_dev_pixelpipe_iop_t *piece)
 
 gboolean dt_dev_piece_shutdown(const dt_dev_pixelpipe_iop_t *piece, const gboolean test)
 {
-  return test && dt_atomic_get_int(&piece->pipe->shutdown) > DT_DEV_PIXELPIPE_PROCESSING;
+  dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  return test && dt_atomic_get_int(&pipe->shutdown) != DT_DEV_PIXELPIPE_STOP_NO && !_attempt_live(pipe);
 }
 
 void dt_dev_prepare_piece_cfa(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi)
@@ -1926,19 +1923,6 @@ static void _finish_auxiliary(dt_dev_pixelpipe_t *pipe, const gboolean complete)
     if(_missing_raster(p)) missing_input = TRUE;
     if(discard || !dt_pipe_is_preview(pipe)) _discard_rasters(p);
   }
-}
-
-static inline gboolean _dev_pixelpipe_early_exit(const dt_develop_t *dev,
-                                                 const dt_dev_pixelpipe_t *pipe)
-{
-  // sched_yield() doesn't make sense on current multicore systems any longer
-  return (dev && dev->gui_leaving)
-      || (dt_pipe_is_full(pipe) && pipe->changed == DT_DEV_PIPE_ZOOMED)
-      || (dt_pipe_is_preview2(pipe) && pipe->changed == DT_DEV_PIPE_ZOOMED)
-      || (dt_pipe_is_full(pipe) && dev->image_force_reload)
-      || (dt_pipe_is_preview(pipe) && pipe->loading)
-      || (dt_pipe_is_preview2(pipe) && pipe->loading)
-      || (pipe->changed != DT_DEV_PIPE_UNCHANGED && pipe->changed != DT_DEV_PIPE_ZOOMED);
 }
 
 static gboolean _load_pixels(dt_dev_pixelpipe_t *pipe, const dt_hash_t key, const size_t size,
@@ -2543,7 +2527,7 @@ static gboolean _execute(dt_dev_pixelpipe_t *pipe, const dt_develop_t *dev,
                          dt_dev_pixelpipe_iop_t *last, const dt_iop_roi_t *roi,
                          dt_pipe_outputs_t *readout, dt_pipe_pixels_t *image)
 {
-  if(!_attempt_live(pipe) || _dev_pixelpipe_early_exit(dev, pipe)) return FALSE;
+  if(!_attempt_live(pipe) || dev->gui_leaving) return FALSE;
   dt_pipe_range_t range = _required_range(pipe, readout->observations);
   if(range.first && range.stage != DT_PIPE_RESULT && _load_pixels(pipe, _image_key(last), _planned_bytes(last), image))
   {
@@ -2698,8 +2682,7 @@ static gboolean _publish_output(dt_dev_pixelpipe_t *pipe,
   }
 
   dt_pthread_mutex_lock(&pipe->backbuf_mutex);
-  const gboolean accepted = _attempt_live(pipe)
-    && (!screen || (!(pipe->changed & ~DT_DEV_PIPE_ZOOMED) && dt_pipe_accept(pipe)));
+  const gboolean accepted = _attempt_live(pipe) && (!screen || dt_pipe_accept(pipe));
   if(accepted)
   {
     GSList *const previous = pipe->layers;

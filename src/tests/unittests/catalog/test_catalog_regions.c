@@ -46,14 +46,18 @@ static int _process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t 
   assert_ptr_equal(call->backend, darktable.compute_backend);
   runs++;
   const int err = piece->module->process_halide(piece, call);
-  if(cancel) dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_DATA);
+  if(cancel) dt_dev_pixelpipe_set_shutdown(piece->pipe, DT_DEV_PIXELPIPE_STOP_NODES);
   return err;
 }
 
 static int _report(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   dt_dev_pixelpipe_record_result(piece, &piece->linear.scale, sizeof(piece->linear.scale));
-  if(interrupt) dt_pipe_request(piece->pipe);
+  if(interrupt)
+  {
+    dt_pipe_request(piece->pipe);
+    assert_true(dt_dev_piece_shutdown(piece, TRUE));
+  }
   return 0;
 }
 
@@ -241,7 +245,7 @@ static void _cancellation(void **state)
   const gboolean aborted = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 32, 16, 1.f);
   cancel = FALSE;
   assert_true(aborted);
-  assert_int_equal(dt_atomic_get_int(&pipe->shutdown), DT_DEV_PIXELPIPE_STOP_DATA);
+  assert_int_equal(dt_atomic_get_int(&pipe->shutdown), DT_DEV_PIXELPIPE_STOP_NODES);
   assert_int_equal(dt_frame_id(pipe->frame), frame);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const int before = runs;
@@ -358,9 +362,20 @@ static void _accepted_result(void **state)
   assert_memory_equal(&pipe->backbuf_dsc, &format, sizeof(format));
   assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
 
+  // a worker cannot consume an edit until GTK has supplied the new view
+  const int attempts = pipe->runs;
+  dt_dev_process_image_job(&dev, &dev.full, pipe, -1);
+  assert_int_equal(pipe->runs, attempts);
+  assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_DIRTY);
+  assert_int_equal(dt_frame_id(pipe->frame), frame);
+
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_true(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
   assert_float_equal(scale, 4.f, 0.f);
+  // a duplicate wakeup cannot publish the same request twice
+  dt_dev_process_image_job(&dev, &dev.full, pipe, -1);
+  assert_int_equal(pipe->runs, attempts + 1);
+  assert_int_equal(dt_pipe_status(pipe), DT_DEV_PIXELPIPE_VALID);
   piece->readout_source = DT_DEV_READOUT_NONE;
   _render(pipe, 0, 0, 32, 16, 1.f);
   assert_false(dt_dev_pixelpipe_read_result(exposure, &scale, sizeof(scale)));
