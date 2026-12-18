@@ -756,8 +756,8 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   if(!dt_pipe_is_fast(piece->pipe))
   {
-    tiling->factor += 1 + _scales(piece->data, fmaxf(piece->iscale / roi_in->scale, 1.f));
-    if(roi_in->width != roi_out->width || roi_in->height != roi_out->height) tiling->factor++;
+    // a padded tile needs both low-frequency planes even when the full frame can reuse its output
+    tiling->factor = 4.f + _scales(piece->data, fmaxf(piece->iscale / roi_in->scale, 1.f));
   }
 }
 

@@ -29,6 +29,7 @@
 #include "develop/preview_data.h"
 #include "common/iop_profile.h"
 #include "develop/pixelpipe.h"
+#include "develop/tiling.h"
 #include "halide/kernels.h"
 
 #ifdef _WIN32
@@ -529,6 +530,16 @@ static void _diffuse_window(void **state)
   _compare(pipe, 1e-5f);
   *(float *)module->get_p(module->default_params, "threshold") = .8f;
   _compare(pipe, 1e-5f);
+
+  // the tiler sizes every subregion using the original frame's per-pixel allowance
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const dt_iop_roi_t full = { 0, 0, W, H, 1.f }, half = { 0, 0, W/2, H, 1.f };
+  dt_iop_roi_t padded;
+  module->modify_roi_in(module, piece, &half, &padded);
+  dt_develop_tiling_t frame, tile;
+  module->tiling_callback(module, piece, &full, &full, &frame);
+  module->tiling_callback(module, piece, &padded, &half, &tile);
+  assert_true(frame.factor >= tile.factor);
 }
 
 static void _filter_margin(void **state)
