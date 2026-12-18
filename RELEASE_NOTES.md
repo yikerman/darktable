@@ -336,9 +336,17 @@ changes (where available).
   slider. Releasing the slider restores full detail and refreshes
   the navigation preview and scopes.
 
-- The darkroom keeps fewer full-precision images in memory. Panning
-  and adjusting sliders can reuse the input to the current edit.
+- The darkroom keeps fewer full-precision images in memory and reuses
+  processed pixels when zooming, panning and adjusting sliders.
   Toggling a module or undoing an edit may require more processing.
+
+- In a zoomed view, filters such as diffuse or sharpen limit
+  how far they sample outside the view to reduce memory
+  use and processing time. This can cause slight differences near the
+  edges. High quality processing and exports use the full filter range.
+
+- Capture sharpening uses less temporary memory on large images.
+  The Vulkan backend releases unused GPU memory when rendering pauses.
 
 - New edits convert the input color profile directly to the working RGB
   profile, avoiding an unnecessary round trip through Lab. Existing edits
