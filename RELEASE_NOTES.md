@@ -341,13 +341,12 @@ changes (where available).
 - Moving a color picker over an unchanged image reuses the display
   conversion.
 
-- The darkroom updates at reduced resolution while you drag a module
-  slider. Releasing the slider restores full detail and refreshes
-  the navigation preview and scopes.
+- The darkroom reuses processed pixels when you zoom, pan, adjust
+  settings or undo and redo an edit.
 
-- The darkroom keeps fewer full-precision images in memory and reuses
-  processed pixels when zooming, panning and adjusting sliders.
-  Toggling a module or undoing an edit may require more processing.
+- The darkroom updates at reduced resolution while you drag a module
+  slider. When you release it, darktable restores full detail in the
+  main view before refreshing the navigation preview and scopes.
 
 - In a zoomed view, filters such as diffuse or sharpen limit
   how far they sample outside the view to reduce memory
@@ -355,7 +354,8 @@ changes (where available).
   edges. High quality processing and exports use the full filter range.
 
 - Capture sharpening uses less temporary memory on large images.
-  The Vulkan backend releases unused GPU memory when rendering pauses.
+  The Vulkan backend releases unused GPU memory when editing pauses
+  and between images in a batch export.
 
 - New edits convert the input color profile directly to the working RGB
   profile, avoiding an unnecessary round trip through Lab. Existing edits
