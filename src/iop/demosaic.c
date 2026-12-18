@@ -206,7 +206,6 @@ static gboolean _get_thumb_quality(const int width, const int height)
 }
 
 #include "iop/demosaicing/basics.c"
-#include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
 
 const char *name()
@@ -626,13 +625,18 @@ static int _thumbnail(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   return err;
 }
 
-static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                        const int method)
+static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
+  const int method = d->run.method;
   const uint32_t filters = piece->dsc_in.filters;
   if(method == DT_IOP_DEMOSAIC_MONO)
     return call->backend->copy_window(call->input, 0, 0, call->output);
+  if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+  {
+    const uint32_t *const xt = d->run.xtrans;
+    return call->backend->demosaic_box(call->input, filters, xt[0], xt[1], xt[2], call->output);
+  }
   if(method == DT_IOP_DEMOSAIC_PPG)
     return call->backend->demosaic_ppg(call->input, filters, d->median_thrs, call->output);
   if(method == DT_IOP_DEMOSAIC_AMAZE)
@@ -665,6 +669,8 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
             ? call->backend->demosaic_markesteijn3 : call->backend->demosaic_markesteijn)
     (call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy, call->output);
 }
+
+#include "iop/demosaicing/capture.c"
 
 static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
@@ -741,7 +747,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
 
   // alternate the two RGB images so the last pass lands on the destination grid
-  const int passes = d->run.sharpen + dual + d->run.apply_gain + smooth;
+  const int passes = dual + d->run.apply_gain + smooth;
   dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *const spare = passes ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *green = NULL;
@@ -758,19 +764,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_call_t rgb = { backend, full ? &full->buffer : call->output, spare ? &spare->buffer : NULL };
   if(passes & 1) _advance(&rgb);
   const dt_halide_call_t reconstruct = { backend, cfa, rgb.input };
-  if(mask && d->run.method != DT_IOP_DEMOSAIC_MONO)
-  {
-    const uint32_t *const xt = d->run.xtrans;
-    err = backend->demosaic_box(cfa, piece->dsc_in.filters, xt[0], xt[1], xt[2], rgb.input);
-  }
-  else
-    err = _reconstruct(piece, &reconstruct, d->run.method);
-
-  if(!err && d->run.sharpen)
-  {
-    err = _capture_sharpen(piece, &rgb, call->input, grid, cfa);
-    _advance(&rgb);
-  }
+  err = d->run.sharpen ? _capture_sharpen(piece, &reconstruct, call->input, grid)
+                       : _reconstruct(piece, &reconstruct);
   if(!err && dual)
   {
     err = _dual_demosaic(piece, &rgb, cfa, grid, show_dual);

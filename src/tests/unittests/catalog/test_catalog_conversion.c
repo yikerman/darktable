@@ -25,6 +25,7 @@
 #include "catalog_fixture.h"
 #include "common/iop_profile.h"
 #include "common/mipmap_cache.h"
+#include "develop/frame.h"
 #include "develop/pixelpipe.h"
 #include "halide/kernels.h"
 
@@ -357,15 +358,18 @@ static void _sensor_crop(void **state)
   assert_float_equal(left, _deflicker_gain(pipe, crop), 0.f);
 }
 
-static void _capture_grid(dt_iop_module_t *demosaic, const int side, const float expected)
+static void _capture_grid(dt_iop_module_t *demosaic, const int width, const int height,
+                          const float expected)
 {
-  float *const mosaic = dt_alloc_align_float(side * side);
-  // every green diagonal has the same contrast ratio of four
-  for(int i = 0; i < side * side; i++) mosaic[i] = (i / side) % 2 ? .20f : .05f;
+  float *const mosaic = dt_alloc_align_float(width * height);
+  // the mosaic repeats every 64 rows. The strongest green diagonal has a ratio of four
+  for(int y = 0; y < height; y++)
+    for(int x = 0; x < width; x++)
+      mosaic[y*width+x] = y % 64 < 32 ? (y % 2 ? .20f : .05f) : .125f;
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
-  dev.image_storage.width = dev.image_storage.p_width = side;
-  dev.image_storage.height = dev.image_storage.p_height = side;
+  dev.image_storage.width = dev.image_storage.p_width = width;
+  dev.image_storage.height = dev.image_storage.p_height = height;
   dev.image_storage.exif_iso = 600;
   dev.image_storage.raw_white_point = 4096;
   dev.image_storage.flags = DT_IMAGE_RAW;
@@ -373,20 +377,20 @@ static void _capture_grid(dt_iop_module_t *demosaic, const int side, const float
     .channels = 1, .datatype = TYPE_FLOAT, .cst = IOP_CS_RAW, .filters = 0x94949494u,
     .processed_maximum = { 1.f, 1.f, 1.f, 1.f }
   };
-  dt_dev_pixelpipe_set_input(pipe, &dev, mosaic, side, side, 1.f);
+  dt_dev_pixelpipe_set_input(pipe, &dev, mosaic, width, height, 1.f);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, demosaic);
   *(gboolean *)demosaic->get_p(demosaic->params, "cs_enabled") = TRUE;
   float *const radius = demosaic->get_p(demosaic->params, "cs_radius");
   *radius = 0.f;
   dt_iop_commit_params(demosaic, demosaic->params, demosaic->blend_params, pipe, piece);
-  dt_dev_pixelpipe_get_dimensions(pipe, &dev, side, side, &pipe->processed_width, &pipe->processed_height);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, width, height, &pipe->processed_width, &pipe->processed_height);
   // estimation must not rewrite its input
   dev.gui_attached = TRUE;
   for(int i = 0; i < 2; i++)
   {
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, side, side, 1.f));
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
     assert_ptr_equal(pipe->halide, darktable.compute_backend);
     float settings[2];
@@ -394,6 +398,10 @@ static void _capture_grid(dt_iop_module_t *demosaic, const int side, const float
     assert_float_equal(settings[0], expected, 1e-6f);
     assert_float_equal(settings[1], .4f, 1e-6f);
     assert_float_equal(*radius, 0.f, 0.f);
+    // an internal band edge must not introduce a new taper or reset the sensor phase
+    const float *const result = dt_frame_pixels(pipe->frame);
+    for(int y = 192; y < height - 128; y++)
+      assert_memory_equal(result + y * width * 4, result + (y - 64) * width * 4, width * 4 * sizeof(float));
     dt_dev_invalidate(&dev);
     assert_false(dt_dev_pixelpipe_read_result(demosaic, settings, sizeof(settings)));
   }
@@ -406,8 +414,8 @@ static void _capture_estimate(void **state)
   exposure->enabled = levels->enabled = FALSE;
   dt_iop_module_t *const demosaic = _add("demosaic", 10);
   demosaic->default_enabled = TRUE;
-  _capture_grid(demosaic, 64, .5f);
-  _capture_grid(demosaic, 1024, sqrtf(1.f / logf(4.f)));
+  _capture_grid(demosaic, 64, 64, .5f);
+  _capture_grid(demosaic, 1024, 2051, sqrtf(1.f / logf(4.f)));
 }
 
 int main(int argc, char *argv[])
