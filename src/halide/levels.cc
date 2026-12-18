@@ -23,7 +23,7 @@ public:
 
   void generate()
   {
-    const Target target = this->get_target();
+    const Target device_target = this->get_target();
     Var x, y, c;
     Expr black = settings[0], range = settings[1], gamma = settings[2];
     if constexpr(Automatic)
@@ -38,7 +38,7 @@ public:
       counts(i) = cast<uint32_t>(0);
       counts(clamp(saturating_cast<int>(bin), 0, n - 1)) += cast<uint32_t>(1);
       counts.compute_root().bound(i, 0, n);
-      dt::schedule_histogram_1d(target, counts, i, r);
+      dt::schedule_histogram_1d(device_target, counts, i, r);
 
       // each percentile is the number of bins whose cumulative count is below it
       const Expr size = cast<float>(width * height);
@@ -49,7 +49,7 @@ public:
       const Expr total = scan()[0] + counts(k);
       scan() = Tuple(total, scan()[1] + select(total < lo, 1, 0), scan()[2] + select(total < hi, 1, 0));
       scan.compute_root();
-      if(target.has_gpu_feature())
+      if(device_target.has_gpu_feature())
       {
         scan.gpu_single_thread();
         scan.update().gpu_single_thread();
@@ -64,7 +64,7 @@ public:
     const Expr mapped = 100.f * dt::levels(lightness / 100.f, black, range, gamma);
     const Expr scale = mapped / max(lightness, .01f);
     output(x, y, c) = mux(c, { mapped, input(x, y, 1) * scale, input(x, y, 2) * scale, input(x, y, 3) });
-    dt::schedule_rgba(target, input, output, x, y, c);
+    dt::schedule_rgba(device_target, input, output, x, y, c);
   }
 };
 }

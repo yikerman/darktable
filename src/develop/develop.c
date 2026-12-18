@@ -3669,12 +3669,12 @@ void dt_dev_get_pointer_zoom_pos_from_bounds(dt_dev_viewport_t *port,
 
 static void _viewport_center(dt_dev_viewport_t *port, float *x, float *y)
 {
-  if(x && y && port->pipe)
+  if(x && y)
   {
     // A pipe that hasn't produced dimensions yet (never processed, or in the
     // middle of an image switch) would turn the normalisation below into a
     // division by zero and send the viewport off to infinity.
-    if(port->pipe->processed_width && port->pipe->processed_height)
+    if(port->pipe && port->pipe->processed_width && port->pipe->processed_height)
     {
       float pts[2] = { port->zoom_x, port->zoom_y };
       dt_dev_distort_transform_plus(port->dev ? port->dev : darktable.develop,
