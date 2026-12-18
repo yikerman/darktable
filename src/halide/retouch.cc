@@ -175,45 +175,64 @@ public:
       return weight * (degree * input(x, y, c) - neighbors);
     };
     const Func src = BoundaryConditions::constant_exterior(input, 0.f);
-    Func first, updated, delta;
+    Func first, updated;
     first(x, y, c) = select(active && black, correction(src), 0.f);
     updated(x, y, c) = input(x, y, c) - first(x, y, c);
     const Region bounds = { { x0, input.dim(0).extent() }, { y0, input.dim(1).extent() }, { 0, 4 } };
     const Func middle = BoundaryConditions::constant_exterior(updated, 0.f, bounds);
-    delta(x, y, c) = select(active && !black, correction(middle), first(x, y, c));
-    output(x, y, c) = input(x, y, c) - delta(x, y, c);
+    const Expr delta = select(active && !black, correction(middle), first(x, y, c));
+    output(x, y, c) = input(x, y, c) - delta;
 
-    RDom rx(x0, input.dim(0).extent()), ry(y0, input.dim(1).extent());
-    Func column;
-    // alpha follows the same solve but does not affect convergence
+    // measure the actual RGB update to avoid storing a second image
+    // of corrections. Alpha follows the solve without affecting convergence
+    const Expr width = input.dim(0).extent();
+    RDom rx(x0, width), ry(y0, input.dim(1).extent());
+    Func residual, column;
     Expr squared = 0.f;
-    for(int k = 0; k < 3; ++k) squared += delta(x, ry, k) * delta(x, ry, k);
-    column(x) = sum(squared);
-    error() = sum(column(rx));
+    for(int k = 0; k < 3; ++k)
+    {
+      const Expr change = input(x, y, k) - output(x, y, k);
+      squared += change * change;
+    }
+    residual(x, y) = squared;
+    column(x) = sum(residual(x, ry));
 
     mask.dim(2).set_bounds(0, 1).set_stride(1);
+    dt::interleaved_rgba(input);
+    dt::interleaved_rgba(output);
+    output.bound(c, 0, 4).reorder(c, x, y);
     const Target device_target = this->get_target();
     column.compute_root();
     if(device_target.has_gpu_feature())
     {
-      Var xi, yi;
-      for(Func f : { first, delta })
-        f.compute_root().bound(c, 0, 4).reorder(c, x, y).unroll(c)
-         .gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-      column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      error.gpu_single_thread();
+      Var xi, yi, block, thread;
+      output.fuse(c, x, x).gpu_tile(x, y, xi, yi, 64, 2, TailStrategy::GuardWithIf);
+
+      // when one workgroup covers all columns, keep their sums in shared
+      // memory and skip the per-iteration allocation and extra launch
+      constexpr int lanes = 128;
+      const Expr narrow = width <= lanes;
+      Func local;
+      RDom lane(0, lanes);
+      local(x) = select(x < width, sum(residual(min(x1, x0 + x), ry)), 0.f);
+      error() = select(narrow, sum(local(lane)), sum(column(rx)));
+      error.split(Var::outermost(), Var::outermost(), thread, 1)
+           .split(Var::outermost(), Var::outermost(), block, 1).gpu(block, thread);
+      error.specialize(narrow);
+      local.compute_at(error, block).store_in(MemoryType::GPUShared).gpu_threads(x);
+      column.gpu_tile(x, xi, lanes, TailStrategy::GuardWithIf);
     }
     else
     {
+      error() = sum(column(rx));
       const int lanes = device_target.natural_vector_size<float>();
       Var yi;
-      delta.compute_root().bound(c, 0, 4).reorder(c, x, y).unroll(c)
-           .vectorize(x, lanes, TailStrategy::GuardWithIf).split(y, y, yi, 16, TailStrategy::GuardWithIf).parallel(y);
-      first.compute_at(delta, y).bound(c, 0, 4).reorder(c, x, y).unroll(c)
+      output.unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf)
+            .split(y, y, yi, 8, TailStrategy::GuardWithIf).parallel(y);
+      first.compute_at(output, y).bound(c, 0, 4).reorder(c, x, y).unroll(c)
            .vectorize(x, lanes, TailStrategy::GuardWithIf);
       column.vectorize(x, lanes, TailStrategy::GuardWithIf).parallel(x);
     }
-    dt::schedule_rgba(device_target, input, output, x, y, c);
   }
 };
 
