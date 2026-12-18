@@ -260,10 +260,12 @@ inject failures around a Lab conversion. The catalog tests use CPU by
 default. Pass `vulkan` or `opencl` on Linux, `metal` on macOS or `d3d12`
 or `vulkan` on Windows.
 
-Halide device contexts outlive individual pipes. In the GUI, all Vulkan
-renders share one idle interval. A background job can return unused
+Halide device contexts outlive individual pipes. All Vulkan renders
+share one allocation pool. An export returns unused
 [allocation blocks](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/internal/block_allocator.h#L229-L261)
-after rendering stops. Live values keep their device allocations.
+when no other render is active. Interactive renders collect on a
+background worker after a quiet interval. Live values keep their device
+allocations.
 Release the contexts once in
 `dt_cleanup()`, after the render workers finish and before driver teardown.
 The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
@@ -326,8 +328,11 @@ The host tiler accounts for retained storage when sizing tiles. Keep
 the prepared input across frames because evicting it can force a pan
 to repeat full-size reconstruction and raise peak usage.
 Leaving darkroom releases the working slots, retained inputs and source.
-The accepted frame owns its pixels. An export borrows its final buffer
-until the encoder has consumed it.
+The accepted frame owns its pixels. In a single-use render, release the
+decoded input after its consumer and the detail and raster planes after
+the last requesting blend. Layered export and preview hover extend the
+lifetime of raster planes. Only the host result remains in the export
+slots for the encoder.
 
 ## Whole-image analysis
 

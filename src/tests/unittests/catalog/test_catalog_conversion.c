@@ -186,10 +186,9 @@ static void _source_windows(void **state)
   assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 4, 4, .5f));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   assert_float_equal(((const float *)pipe->backbuf)[0], .25f, 1e-5f);
-  // scaled input and operation can share the device. Only the sink needs a host slot
+  // only the encoder's result should outlive the attempt
   assert_ptr_equal(pipe->halide, darktable.compute_backend);
-  const int slots = dt_halide_on_device(pipe->halide) ? 1 : 2;
-  assert_int_equal(pipe->cache.allmem, slots * 4 * 4 * 4 * sizeof(float));
+  assert_int_equal(pipe->cache.allmem, 4 * 4 * 4 * sizeof(float));
   second->enabled = TRUE;
 }
 

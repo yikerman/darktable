@@ -104,10 +104,14 @@ gboolean dt_halide_render_begin(const dt_halide_backend_t *backend)
 #endif
 }
 
-void dt_halide_render_end(void)
+void dt_halide_render_end(const gboolean exported)
 {
   G_LOCK(pool);
-  if(!--_renders)
+  _renders--;
+  // the next image can need an entirely different set of allocation sizes
+  if(!_renders && exported)
+    dt_halide_release_unused();
+  else if(!_renders && darktable.gui)
   {
     _idle_since = g_get_monotonic_time();
     if(!_timer) _timer = g_timeout_add_seconds(IDLE_SECONDS, _idle, NULL);

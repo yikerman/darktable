@@ -702,6 +702,8 @@ static void _uncached(void **state)
     const gboolean right = i == 1;
     _commit(pipe, right ? .5f : 0.f, 1.f, 0, NO_MASKID);
     assert_null(_process(pipe));
+    const dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
+    assert_ptr_equal(producer->plan.raster_sink, g_list_last(pipe->nodes)->data);
     const float *const pixels = dt_frame_pixels(pipe->frame);
     assert_float_equal(pixels[0], .125f * (right ? 1.75f : 1.25f), 1e-6f);
     assert_int_equal(pipe->mask_cache_size, 0);

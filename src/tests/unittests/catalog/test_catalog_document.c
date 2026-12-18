@@ -177,14 +177,14 @@ static void _details(void **state)
   _edit(exposure, 2.f, 0.f);
   assert_int_equal(dev.history_end, first + 1);
   _sync();
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
 
   dt_dev_pop_history_items_ext(&dev, first);
   _sync();
-  assert_true(pipe_data.want_detail_mask);
+  assert_ptr_equal(pipe_data.detail_sink, dt_dev_distort_get_iop_pipe(&dev, &pipe_data, exposure));
   dt_dev_pop_history_items_ext(&dev, first + 1);
   _sync();
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
 }
 
 static void _update_top(void **state)
@@ -193,13 +193,13 @@ static void _update_top(void **state)
   _edit(exposure, 1.f, .5f);
   const int end = dev.history_end;
   _sync();
-  assert_true(pipe_data.want_detail_mask);
+  assert_non_null(pipe_data.detail_sink);
 
   _edit(exposure, 2.f, 0.f);
   assert_int_equal(dev.history_end, end);
   dt_dev_pixelpipe_change(&pipe_data, &dev);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
   const dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, exposure);
   assert_float_equal(piece->linear.scale, 4.f, 1e-6f);
 }
@@ -598,7 +598,7 @@ static void _headless(void **state)
   dt_dev_pop_history_items_ext(&dev, end + 1);
   _sync();
   assert_false(piece->enabled);
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
   assert_float_equal(*(float *)exposure->get_p(exposure->params, "exposure"), 3.f, 0.f);
   assert_float_equal(exposure->blend_params->details, .5f, 0.f);
 

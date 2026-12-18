@@ -103,6 +103,7 @@ typedef struct dt_dev_pixelpipe_plan_t
   gboolean crop_input;
   dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
+  const struct dt_dev_pixelpipe_iop_t *raster_sink;
   GSList *raster_ids; // mask outputs requested by this chain
   int (*distort_mask)(const struct dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
   dt_iop_colorspace_type_t input_cst, blend_cst;
@@ -361,7 +362,7 @@ typedef struct dt_dev_pixelpipe_t
   int final_width, final_height;
 
   // the demand and its active producer are determined before evaluation
-  gboolean want_detail_mask;
+  const dt_dev_pixelpipe_iop_t *detail_sink;
   dt_dev_pixelpipe_iop_t *detail_source;
   struct dt_dev_detail_mask_t scharr;
 

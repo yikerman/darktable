@@ -201,7 +201,7 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
   for(int k = 0; k < cache->entries; k++)
   {
     dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[k];
-    const gboolean keep = !dt_pipe_is_screen(pipe)
+    const gboolean keep = (pipe->backbuf && line->pixels && line->pixels->buffer.host == pipe->backbuf)
       || (line->hash && (line->hash == pipe->backbuf_hash || _retained_slot(cache, line->hash) >= 0));
     if(success ? !keep : line->pending)
       _free_cacheline(cache, k);
