@@ -50,21 +50,43 @@ public:
   }
 };
 
+// the stencils act on independent channels. Keep neighboring lanes on
+// consecutive floats, including when both bands are written together
+static void _schedule(const Target &target, Func result, Var x, Var y, Var c)
+{
+  auto buffers = result.output_buffers();
+  buffers.front().dim(2).set_bounds(0, 4);
+  for(auto &buffer : buffers)
+  {
+    buffer.dim(0).set_stride(4);
+    buffer.dim(2).set_stride(1);
+  }
+  result.bound(c, 0, 4).reorder(c, x, y);
+  if(target.has_gpu_feature())
+  {
+    Var xi, yi;
+    result.fuse(c, x, x).gpu_tile(x, y, xi, yi, 128, 1, TailStrategy::GuardWithIf);
+  }
+  else
+    result.vectorize(c).vectorize(x, target.natural_vector_size<float>() / 4, TailStrategy::GuardWithIf)
+          .parallel(y);
+}
+
 class DiffuseDecompose : public Generator<DiffuseDecompose>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
   Input<int> step{ "step" };
-  Output<Buffer<float, 3>> low{ "low" }, high{ "high" };
+  Output<Func> bands{ "bands", { Float(32), Float(32) }, 3 };
 
   void generate()
   {
     Var x, y, c;
     const Func blur = dt::bspline(input, step);
-    low(x, y, c) = blur(x, y, c);
-    high(x, y, c) = input(x, y, c) - low(x, y, c);
-    dt::schedule_rgba(get_target(), input, low, x, y, c);
-    dt::schedule_rgba(get_target(), input, high, x, y, c);
+    const Expr low = blur(x, y, c);
+    bands(x, y, c) = Tuple(low, input(x, y, c) - low);
+    dt::interleaved_rgba(input);
+    _schedule(get_target(), bands, x, y, c);
   }
 };
 
@@ -79,32 +101,25 @@ static Stencil _stencil(const Func &src, Expr x, Expr y, Expr c, Expr step)
 }
 
 // anisotropic heat transfer, https://www.researchgate.net/publication/220663968
-// the vertical derivative sets the cosine. Reversing the sign of the
-// diagonal terms would rotate the diffusion across the wrong edge
 static Expr _laplacian(const Stencil &pixels, const Stencil &guide, Expr anisotropy)
 {
+  const Expr dxx = pixels[3] + pixels[5] - 2.f * pixels[4];
+  const Expr dyy = pixels[1] + pixels[7] - 2.f * pixels[4];
+  const Expr dxy = .5f * (pixels[0] + pixels[8] - pixels[2] - pixels[6]);
+  const Expr isotropic = .5f * (dxx + dyy) - pixels[4]
+                       + .25f * (pixels[0] + pixels[8] + pixels[2] + pixels[6]);
+
+  // damp the second derivative along the gradient or its perpendicular.
+  // a flat guide leaves the five-point Laplacian unchanged
   const Expr vertical = .5f * (guide[7] - guide[1]);
   const Expr horizontal = .5f * (guide[5] - guide[3]);
-  const Expr magnitude = sqrt(vertical * vertical + horizontal * horizontal);
-  const Expr cs = select(magnitude != 0.f, vertical / magnitude, 1.f);
-  const Expr sn = select(magnitude != 0.f, horizontal / magnitude, 0.f);
-  const Expr damping = exp(-magnitude * (anisotropy * anisotropy));
-  const Expr along = cs * cs + damping * (sn * sn);
-  const Expr across = damping * (cs * cs) + sn * sn;
-  const Expr a11 = select(anisotropy > 0.f, along, across);
-  const Expr a22 = select(anisotropy > 0.f, across, along);
-  const Expr cross = .5f * (damping - 1.f) * (cs * sn);
-  const Expr diag = select(anisotropy > 0.f, cross, -cross);
-
-  // zero anisotropy selects the isotropic nine-point Laplacian
-  const Expr iso = anisotropy == 0.f;
-  const Expr d1 = select(iso, .25f, diag), d2 = select(iso, .25f, -diag);
-  const Expr h = select(iso, .5f, a11), v = select(iso, .5f, a22);
-  const Expr center = select(iso, -3.f, -2.f * (a11 + a22));
-  const Stencil kernel = { d1, v, d2, h, center, h, d2, v, d1 };
-  Expr result = 0.f;
-  for(int k = 0; k < 9; ++k) result += kernel[k] * pixels[k];
-  return result;
+  const Expr norm = vertical * vertical + horizontal * horizontal;
+  const Expr damping = exp(-sqrt(norm) * (anisotropy * anisotropy));
+  const Expr scale = select(norm == 0.f, 0.f, (damping - 1.f) / norm);
+  const Expr u = select(anisotropy > 0.f, horizontal, vertical);
+  const Expr v = select(anisotropy > 0.f, vertical, -horizontal);
+  const Expr directional = u * u * dxx + v * v * dyy + u * v * dxy;
+  return select(anisotropy == 0.f, isotropic, dxx + dyy + scale * directional);
 }
 
 class DiffusePde : public Generator<DiffusePde>
@@ -135,7 +150,8 @@ public:
     output(x, y, c) = select(active, clipped, h[4] + l[4]);
     dt::interleaved_rgba(low);
     dt::interleaved_rgba(high);
-    dt::schedule_rgba(get_target(), original, output, x, y, c);
+    dt::interleaved_rgba(original);
+    _schedule(get_target(), output, x, y, c);
   }
 };
 }
