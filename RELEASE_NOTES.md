@@ -142,9 +142,10 @@ changes (where available).
   default.
 
 - Image processing now uses Halide. darktable selects Vulkan on Linux,
-  Direct3D 12 on Windows and Metal on macOS by default. If a GPU render
-  fails, darktable discards the incomplete result and retries the same
-  edit on the CPU. CPU processing is available on all three platforms.
+  Direct3D 12 on Windows and Metal on macOS by default. You can also
+  choose OpenCL on Linux, Vulkan on Windows or CPU on any platform.
+  If a GPU render fails, darktable discards the incomplete result and
+  retries the same edit on the CPU.
 
 - The darkroom keeps the last completed image visible when a render is
   interrupted. The replacement image, histograms and picker readings
