@@ -141,9 +141,9 @@ changes (where available).
   data. Existing edits are left unchanged; new edits get it by
   default.
 
-- Image processing now uses Halide. darktable selects Vulkan on Linux,
-  Direct3D 12 on Windows and Metal on macOS by default. You can also
-  choose OpenCL on Linux, Vulkan on Windows or CPU on any platform.
+- Image processing now uses Halide. New configurations default to OpenCL
+  on Linux and Windows and Metal on macOS. You can also choose Vulkan
+  on Linux and Windows, Direct3D 12 on Windows or CPU on any platform.
   If a GPU render fails, darktable discards the incomplete result and
   retries the same edit on the CPU.
 
