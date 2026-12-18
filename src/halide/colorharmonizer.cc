@@ -14,6 +14,57 @@ namespace
 {
 using namespace Halide;
 
+constexpr float pi = 3.141592653589793f;
+
+template<typename Image, typename Matrix>
+static dt::RGB _jch(const Image &input, const Matrix &to_xyz, Expr white, Expr x, Expr y)
+{
+  dt::RGB rgb;
+  for(int i = 0; i < 3; i++) rgb[i] = max(input(x, y, i), 0.f);
+  return dt::xyz_to_ucs(dt::transform(to_xyz, rgb), white);
+}
+
+class HarmonyHistogram : public Generator<HarmonyHistogram>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<float[9]> to_xyz{ "to_xyz" };
+  Input<float> white{ "white" };
+  Output<Buffer<float, 1>> output{ "output" };
+
+  void generate()
+  {
+    dt::interleaved_rgba(input);
+    output.dim(0).set_min(0);
+    const Expr n = output.dim(0).extent();
+    Var i, x;
+    RDom r(input.dim(0).min(), input.dim(0).extent(), input.dim(1).min(), input.dim(1).extent());
+    const dt::RGB jch = _jch(input, to_xyz, white, r.x, r.y);
+    const Expr hue = (jch[2] + pi) / (2.f * pi);
+    output(i) = 0.f;
+    output(cast<int>(hue * n) % n) += select(jch[1] > .01f, jch[1], 0.f);
+
+    // independent columns keep floating-point sums ordered without device atomics
+    Func columns = output.update().rfactor(r.x, x);
+    columns.compute_root();
+    columns.update().reorder(r.y, x);
+    output.update().reorder(r.x, i);
+    if(get_target().has_gpu_feature())
+    {
+      Var xi, ii;
+      columns.gpu_tile(i, x, ii, xi, 16, 16, TailStrategy::GuardWithIf);
+      columns.update().gpu_tile(x, xi, 64, TailStrategy::GuardWithIf);
+      output.gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+      output.update().gpu_tile(i, ii, 128, TailStrategy::GuardWithIf);
+    }
+    else
+    {
+      columns.parallel(x);
+      columns.update().parallel(x);
+    }
+  }
+};
+
 template<bool Smooth>
 class ColorHarmonizer : public Generator<ColorHarmonizer<Smooth>>
 {
@@ -74,10 +125,7 @@ public:
   {
     Var x, y, c;
     gamut.dim(0).set_min(0);
-    dt::RGB rgb;
-    for(int i = 0; i < 3; i++) rgb[i] = max(input(x, y, i), 0.f);
-    const dt::RGB jch = dt::xyz_to_ucs(dt::transform(to_xyz, rgb), white);
-    constexpr float pi = 3.141592653589793f;
+    const dt::RGB jch = _jch(input, to_xyz, white, x, y);
     const Expr hue = (jch[2] + pi) / (2.f * pi);
     const Func map = corrections(x, y, c, hue);
     const Expr weight = jch[1] / (jch[1] + cutoff + 1e-5f);
@@ -97,6 +145,7 @@ public:
 };
 }
 
+HALIDE_REGISTER_GENERATOR(HarmonyHistogram, dt_harmony_histogram)
 HALIDE_REGISTER_GENERATOR(ColorHarmonizer<false>, dt_colorharmonizer)
 HALIDE_REGISTER_GENERATOR(ColorHarmonizer<true>, dt_colorharmonizer_smooth)
 // clang-format off

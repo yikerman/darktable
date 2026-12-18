@@ -1303,6 +1303,7 @@ gboolean dt_imageio_export_with_flags(const dt_imgid_t imgid,
   dt_dev_pixelpipe_set_icc(&pipe, file_export || purpose == DT_IMAGEIO_FOR_MEMORY ? icc : &DT_COLOR_TARGET_NONE);
   dt_dev_pixelpipe_set_input(&pipe, &dev, (float *)buf.buf,
                              buf.width, buf.height, buf.iscale);
+  pipe.decode_id = dt_mipmap_cache_decode_id(&buf);
   dt_dev_pixelpipe_create_nodes(&pipe, &dev);
   dt_dev_pixelpipe_synch_all(&pipe, &dev);
 

@@ -18,7 +18,7 @@ class Gamma : public Generator<Gamma>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<int> clip{ "clip" };
+  Input<int> clip{ "clip" }, marks{ "marks" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
@@ -26,7 +26,7 @@ public:
     Var x, y, c;
     // the fourth channel carries a mask until delivery
     const Expr value = input(x, y, c);
-    output(x, y, c) = select(c == 3, 1.f, clip != 0, clamp(value, 0.f, 1.f), value);
+    output(x, y, c) = select(c == 3, select(marks != 0, value, 1.f), clip != 0, clamp(value, 0.f, 1.f), value);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };

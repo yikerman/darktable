@@ -114,12 +114,7 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
   }
 
   xcf_set(xcf, XCF_N_LAYERS, 1);
-  int n_channels = 0;
-  if(export_masks && pipe)
-  {
-    for(GList *iter = pipe->nodes; iter; iter = g_list_next(iter))
-      n_channels += g_hash_table_size(((dt_dev_pixelpipe_iop_t *)iter->data)->raster_masks);
-  }
+  const int n_channels = export_masks && pipe ? g_slist_length(pipe->layers) : 0;
   xcf_set(xcf, XCF_N_CHANNELS, n_channels);
   xcf_set(xcf, XCF_OMIT_BASE_ALPHA, 1);
 
@@ -167,71 +162,51 @@ int write_image(dt_imageio_module_data_t *data, const char *filename, const void
   xcf_add_data(xcf, ivoid, 4);
 
   if(n_channels > 0)
-    for(GList *iter = pipe->nodes; iter; iter = g_list_next(iter))
+    for(const GSList *iter = pipe->layers; iter; iter = iter->next)
     {
-      dt_dev_pixelpipe_iop_t *piece = iter->data;
+      const dt_dev_layer_t *const layer = iter->data;
+      float *const raster_mask = layer->pixels;
+      xcf_add_channel(xcf);
+      xcf_set(xcf, XCF_PROP, XCF_PROP_VISIBLE, 0);
+      xcf_set(xcf, XCF_NAME, layer->name);
 
-      GHashTableIter rm_iter;
-      gpointer key, value;
-
-      g_hash_table_iter_init(&rm_iter, piece->raster_masks);
-      while(g_hash_table_iter_next(&rm_iter, &key, &value))
+      void *channel_data = NULL;
+      gboolean free_channel_data = TRUE;
+      if(d->bpp == 8)
       {
-        gboolean free_mask;
-        float *raster_mask = dt_dev_export_raster_mask(piece, GPOINTER_TO_INT(key), &free_mask);
-
-        if(!raster_mask)
-           goto exit;
-
-        xcf_add_channel(xcf);
-        xcf_set(xcf, XCF_PROP, XCF_PROP_VISIBLE, 0);
-
-        const char *pagename = g_hash_table_lookup(piece->module->raster_mask_names, key);
-        if(pagename)
-          xcf_set(xcf, XCF_NAME, pagename);
-        else
-          xcf_set(xcf, XCF_NAME, piece->module->name());
-
-        void *channel_data = NULL;
-        gboolean free_channel_data = TRUE;
-        if(d->bpp == 8)
-        {
-          channel_data = malloc(sizeof(uint8_t) * d->global.width * d->global.height);
-          if(channel_data)
-          {
-            uint8_t *ch = (uint8_t *)channel_data;
-            DT_OMP_FOR_SIMD()
-              for(size_t i = 0; i < (size_t)d->global.width * d->global.height; ++i)
-                ch[i] = (uint8_t)roundf(CLIP(raster_mask[i]) * 255.0f);
-          }
-        }
-        else if(d->bpp == 16)
-        {
-          channel_data = malloc(sizeof(uint16_t) * d->global.width * d->global.height);
-          if(channel_data)
-          {
-            uint16_t *ch = (uint16_t *)channel_data;
-            DT_OMP_FOR_SIMD()
-              for(size_t i = 0; i < (size_t)d->global.width * d->global.height; ++i)
-                ch[i] = (uint16_t)roundf(CLIP(raster_mask[i]) * 65535.0f);
-          }
-        }
-        else if(d->bpp == 32)
-        {
-          channel_data = raster_mask;
-          free_channel_data = FALSE;
-        }
-
+        channel_data = malloc(sizeof(uint8_t) * d->global.width * d->global.height);
         if(channel_data)
-          xcf_add_data(xcf, channel_data, 1);
-        else
-          dt_print(DT_DEBUG_ALWAYS, "[xcf] out of memory writing image data to %s", filename);
-
-        if(free_channel_data)
-          free(channel_data);
-        if(free_mask)
-          dt_free_align(raster_mask);
+        {
+          uint8_t *ch = (uint8_t *)channel_data;
+          DT_OMP_FOR_SIMD()
+            for(size_t i = 0; i < (size_t)d->global.width * d->global.height; ++i)
+              ch[i] = (uint8_t)roundf(CLIP(raster_mask[i]) * 255.0f);
+        }
       }
+      else if(d->bpp == 16)
+      {
+        channel_data = malloc(sizeof(uint16_t) * d->global.width * d->global.height);
+        if(channel_data)
+        {
+          uint16_t *ch = (uint16_t *)channel_data;
+          DT_OMP_FOR_SIMD()
+            for(size_t i = 0; i < (size_t)d->global.width * d->global.height; ++i)
+              ch[i] = (uint16_t)roundf(CLIP(raster_mask[i]) * 65535.0f);
+        }
+      }
+      else if(d->bpp == 32)
+      {
+        channel_data = raster_mask;
+        free_channel_data = FALSE;
+      }
+
+      if(channel_data)
+        xcf_add_data(xcf, channel_data, 1);
+      else
+        dt_print(DT_DEBUG_ALWAYS, "[xcf] out of memory writing image data to %s", filename);
+
+      if(free_channel_data)
+        free(channel_data);
     }
 
   res = 0;

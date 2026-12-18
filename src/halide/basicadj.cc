@@ -6,11 +6,35 @@
 */
 
 #include "pointwise.h"
+#include "reduction.h"
 #include "rgb_norms.h"
 
 namespace
 {
 using namespace Halide;
+
+class BasicHistogram : public Generator<BasicHistogram>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<int[4]> box{ "box" };
+  Output<Buffer<uint32_t, 1>> bins{ "bins" };
+
+  void generate()
+  {
+    dt::interleaved_rgba(input);
+    Var i;
+    RDom r(input.dim(0).min() + box[0], box[2] - box[0] + 1,
+           input.dim(1).min() + box[1], box[3] - box[1] + 1, 0, 3);
+    bins.dim(0).set_min(0);
+    const Expr n = bins.dim(0).extent();
+    const Expr bin = clamp(saturating_cast<int>(input(r.x, r.y, r.z) * n), 0, n - 1);
+    bins(i) = cast<uint32_t>(0);
+    bins(bin) += cast<uint32_t>(1);
+    bins.update().reorder(r.z, r.x, r.y).unroll(r.z);
+    dt::schedule_histogram_1d(get_target(), bins, i, r);
+  }
+};
 
 template<typename Luminance>
 class BasicAdjustments : public Generator<BasicAdjustments<Luminance>>
@@ -73,6 +97,7 @@ public:
 
 HALIDE_REGISTER_GENERATOR(BasicAdjustments<dt::LinearLuminance>, dt_basicadj)
 HALIDE_REGISTER_GENERATOR(BasicAdjustments<dt::TRCLuminance>, dt_basicadj_trc)
+HALIDE_REGISTER_GENERATOR(BasicHistogram, dt_basicadj_histogram)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

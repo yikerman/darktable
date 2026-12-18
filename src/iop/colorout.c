@@ -56,11 +56,12 @@ typedef struct dt_iop_colorout_data_t
   float lut[3][LUT_SAMPLES];
   dt_colormatrix_t cmatrix;
   cmsHTRANSFORM xform;
-  gboolean shaper;
+  dt_halide_trc_t shaper;
   float unbounded_coeffs[3][3]; // for extrapolation of shaper curves
   // the gamut warning: a pixel's fourth channel takes the dt_color_fit_t
   // of its color for the volume of the output, an RGB range or else an ICC
   // profile. the end of the pipe paints it
+  dt_hash_t resolved;
   gboolean warn;
   dt_color_range_t range;
   dt_color_gamut_t *gamut;
@@ -342,16 +343,13 @@ static int _matrix_output(const dt_iop_colorout_data_t *d, const dt_halide_call_
   if(d->type == DT_COLORSPACE_LAB)
     return call->backend->reorient(call->input, 0, 0, 0, 1, 1, call->output);
 
-  if(!d->shaper)
+  if(!d->shaper.lut[0])
     return call->backend->colorout_linear(call->input, DT_HALIDE_MATRIX(d->cmatrix),
                                           OUTPUT_ARGS(d, check), call->output);
 
-  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
-  const int err = call->backend->colorout_shaper(
-    call->input, DT_HALIDE_MATRIX(d->cmatrix), DT_HALIDE_TRC(trc, d->unbounded_coeffs),
+  return call->backend->colorout_shaper(
+    call->input, DT_HALIDE_MATRIX(d->cmatrix), DT_HALIDE_TRC(d->shaper, d->unbounded_coeffs),
     OUTPUT_ARGS(d, check), call->output);
-  dt_halide_trc_free(trc);
-  return err;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -435,8 +433,6 @@ static gboolean _matrix_path(dt_iop_colorout_data_t *d,
                                                    LUT_SAMPLES))
     return FALSE;
   dt_colormatrix_transpose(d->cmatrix, matrix);
-  // preserve the linear path for profiles with a mix of linear and nonlinear channels
-  d->shaper = d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f;
   return TRUE;
 }
 
@@ -580,8 +576,8 @@ static void _request_output(dt_iop_colorout_request_t *const req,
   // a linear output is for another editor and holds any color. PQ and HLG
   // clip in their transfer function
   req->clip = space == cmsSigRgbData && !dt_color_profile_is_linear_rgb(profile);
-  req->warning = pipe->gamut_warning;
-  req->warning.enabled &= req->clip || delivery->separation.profile;
+  req->warning = pipe->gamut_warning.enabled && (req->clip || delivery->separation.profile)
+    ? pipe->gamut_warning : (dt_color_warning_t){ 0 };
 
   // borders and watermarks still operate on RGB. Separate after them,
   // using the same wide linear intermediate for the file and the screen
@@ -594,15 +590,17 @@ static void _request_output(dt_iop_colorout_request_t *const req,
 // missing or unsupported, the matrix path or littlecms, and the gamut
 // check. nothing goes to the pipe, which _publish_output() tells
 static void _build_transforms(dt_iop_colorout_data_t *const d,
-                              const dt_dev_pixelpipe_t *const pipe,
+                              dt_dev_pixelpipe_iop_t *const piece,
                               const dt_iop_colorout_request_t *const req,
                               dt_iop_colorout_built_t *const b)
 {
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
   const dt_iop_color_intent_t intent = req->target.intent;
   const gboolean bpc = req->target.bpc;
   const gboolean force_lcms2 = req->force_lcms2;
 
   d->warn = req->warning.enabled;
+  d->shaper = (dt_halide_trc_t){ 0 };
   _delete_transforms(d);
   dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
   d->lut[0][0] = -1.0f;
@@ -721,6 +719,10 @@ done:
       d->unbounded_coeffs[k][0] = -1.0f;
   }
 
+  // preserve the linear path for profiles with a mix of linear and nonlinear channels
+  if(d->lut[0][0] >= 0.f && d->lut[1][0] >= 0.f && d->lut[2][0] >= 0.f)
+    d->shaper = dt_halide_bind_trc(&piece->tables, DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
+
   b->built = d->xform || dt_is_valid_colormatrix(d->cmatrix[0][0]);
   if(d->warn && b->built)
   {
@@ -808,11 +810,10 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   request = dt_hash(request, &req.clip, sizeof(req.clip));
   request = dt_hash(request, &req.warning, sizeof(req.warning));
   request = dt_color_target_hash(request, &pipe->delivery.target);
-  request = dt_color_target_hash(request, &pipe->proof.device);
-  request = dt_hash(request, &pipe->proof.paper, sizeof(pipe->proof.paper));
-  pipe->colorout_request = request;
+  d->resolved = request;
+
   dt_iop_colorout_built_t built;
-  _build_transforms(d, pipe, &req, &built);
+  _build_transforms(d, piece, &req, &built);
   piece->process_halide = built.built && !d->xform && !d->gamut ? process_halide : NULL;
   _publish_output(self, piece, &req, &built);
 }
@@ -820,7 +821,9 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
   // the matrix is aligned, which malloc() does not promise
-  piece->data = dt_calloc1_align_type(dt_iop_colorout_data_t);
+  dt_iop_colorout_data_t *const d = piece->data = dt_calloc1_align_type(dt_iop_colorout_data_t);
+  piece->resolved = &d->resolved;
+  piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

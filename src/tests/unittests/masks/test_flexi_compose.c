@@ -490,7 +490,7 @@ static void test_refinement_scope(void **state)
   dt_dev_pixelpipe_iop_t piece = {
     .module = &flexi_module, .pipe = &pipe, .blendop_data = &flexi_bp, .colors = 4, .iscale = 1.f,
     .plan.active = TRUE, .processed_roi_in = roi, .processed_roi_out = roi,
-    .raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr)
+    .raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)dt_halide_free)
   };
   flexi_bp.blend_cst = DEVELOP_BLEND_CS_RGB_DISPLAY;
   flexi_bp.blend_mode = DEVELOP_BLEND_NORMAL2;
@@ -502,7 +502,7 @@ static void test_refinement_scope(void **state)
   dt_develop_blend_process(&flexi_module, &piece, input, output, &roi, &roi);
   assert_false(piece.process_failed);
   const gpointer key = GINT_TO_POINTER(BLEND_RASTER_ID);
-  memcpy(reference, g_hash_table_lookup(piece.raster_masks, key), sizeof(reference));
+  memcpy(reference, dt_halide_host(g_hash_table_lookup(piece.raster_masks, key)), sizeof(reference));
   assert_true(reference[8] > 8.f / 15.f);
 
   flexi_bp.brightness = flexi_bp.blur_radius = 0.f;
@@ -511,14 +511,14 @@ static void test_refinement_scope(void **state)
   };
   dt_develop_blend_process(&flexi_module, &piece, input, output, &roi, &roi);
   assert_false(piece.process_failed);
-  assert_memory_equal(reference, g_hash_table_lookup(piece.raster_masks, key), sizeof(reference));
+  assert_memory_equal(reference, dt_halide_host(g_hash_table_lookup(piece.raster_masks, key)), sizeof(reference));
 
   marker->refinement = member->refinement;
   member->refinement.enabled = DT_MASKS_REFINE_OFF;
   marker->refinement.enabled = DT_MASKS_REFINE_GROUP;
   dt_develop_blend_process(&flexi_module, &piece, input, output, &roi, &roi);
   assert_false(piece.process_failed);
-  assert_memory_equal(reference, g_hash_table_lookup(piece.raster_masks, key), sizeof(reference));
+  assert_memory_equal(reference, dt_halide_host(g_hash_table_lookup(piece.raster_masks, key)), sizeof(reference));
 
   // hiding the only member leaves a valid opaque mask without an overlay
   member->state |= DT_MASKS_STATE_HIDDEN;
@@ -527,10 +527,48 @@ static void test_refinement_scope(void **state)
   assert_false(piece.process_failed);
   assert_true(pipe.mask_display_empty);
   assert_false(pipe.mask_display);
-  const float *const mask = g_hash_table_lookup(piece.raster_masks, key);
+  const float *const mask = dt_halide_host(g_hash_table_lookup(piece.raster_masks, key));
   for(size_t i = 0; i < 16 * 16; i++) assert_float_equal(mask[i], 1.f, 0.f);
   g_hash_table_destroy(piece.raster_masks);
   flexi_teardown();
+}
+
+static int _stamp(const dt_iop_module_t *module, const dt_dev_pixelpipe_iop_t *piece,
+                  dt_masks_form_t *form, const dt_iop_roi_t *roi, float *mask, dt_masks_extent_t *extent)
+{
+  if(extent) *extent = (dt_masks_extent_t){ 2, 1, 4, 3 };
+  for(int y = 1; y < 3; y++)
+    for(int x = 2; x < 4; x++) mask[roi->width * y + x] = .5f;
+  return 1;
+}
+
+static void test_drawn_extent(void **state)
+{
+  const dt_iop_roi_t roi = { 11, 7, 9, 5, .5f };
+  const dt_masks_functions_t ramp = { .get_mask_roi = _ramp }, stamp = { .get_mask_roi = _stamp };
+  const char *const layouts[] = { "o{1,2@0.5}", "m{1,2}", "u{1,2~}" };
+  for(size_t i = 0; i < G_N_ELEMENTS(layouts); i++)
+  {
+    dt_masks_form_t *const group = flexi_build(layouts[i]);
+    dt_masks_get_from_id_ext(flexi_dev.forms, 1)->functions = &ramp;
+    dt_masks_get_from_id_ext(flexi_dev.forms, 2)->functions = &stamp;
+    dt_dev_pixelpipe_t pipe = { .nocache = TRUE, .forms = flexi_dev.forms };
+    dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .blendop_data = &flexi_bp };
+    gboolean missing = FALSE;
+    dt_halide_buffer_t *const mask = dt_masks_group_render_roi(&flexi_module, &piece, group, &roi, &missing);
+    assert_non_null(mask);
+    assert_false(missing);
+    for(int y = 0; y < roi.height; y++)
+      for(int x = 0; x < roi.width; x++)
+      {
+        const float a = x / 8.f;
+        const float b = x >= 2 && x < 4 && y >= 1 && y < 3 ? .5f : 0.f;
+        const float expected = i == 0 ? a + .5f * b * (1.f - a) : i == 1 ? a * b : fmaxf(a, 1.f - b);
+        assert_float_equal(mask->storage[y * roi.width + x], expected, 1e-6f);
+      }
+    dt_halide_free(mask);
+    flexi_teardown();
+  }
 }
 
 static void test_blend_requires_complete_mask(void **state)
@@ -549,7 +587,7 @@ static void test_blend_requires_complete_mask(void **state)
   dt_dev_pixelpipe_iop_t piece = {
     .module = &module, .pipe = &pipe, .blendop_data = &bp, .colors = 4, .iscale = 1.f,
     .plan.active = TRUE, .processed_roi_in = roi, .processed_roi_out = roi,
-    .raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr)
+    .raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)dt_halide_free)
   };
 
   // a non-raw image without a detail plane keeps the uniform opacity
@@ -559,7 +597,9 @@ static void test_blend_requires_complete_mask(void **state)
   assert_int_equal(g_hash_table_size(piece.raster_masks), 1);
 
   // a supplied plane with no mapping to the consumer cannot be used
-  pipe.scharr.data = detail;
+  dt_halide_buffer_t gradient;
+  dt_halide_bind_channels(&gradient, &roi, detail, 1);
+  pipe.scharr.data = &gradient;
   pipe.scharr.roi = roi;
   dt_develop_blend_process(&module, &piece, input, output, &roi, &roi);
   assert_true(piece.process_failed);
@@ -580,6 +620,7 @@ int main(void)
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_refinement_scope),
+    cmocka_unit_test(test_drawn_extent),
     cmocka_unit_test(test_blend_requires_complete_mask),
     cmocka_unit_test(test_maximum_is_max),
     cmocka_unit_test(test_minimum_is_min),

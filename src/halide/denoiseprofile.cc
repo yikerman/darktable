@@ -103,11 +103,10 @@ public:
 class Wavelet : public Generator<Wavelet>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" }, accumulated{ "accumulated" };
+  Input<Buffer<float, 3>> input{ "input" };
   Input<int> step{ "step" };
   Input<float> variance{ "variance" };
-  Input<float[3]> force{ "force" };
-  Output<Buffer<float, 3>> coarse{ "coarse" }, output{ "output" };
+  Output<Buffer<float, 3>> coarse{ "coarse" };
 
   void generate()
   {
@@ -133,22 +132,52 @@ public:
         norm += w;
       }
     coarse(x, y, c) = mux(c, { sum[0] / norm, sum[1] / norm, sum[2] / norm, input(x, y, 3) });
+    dt::schedule_rgba(get_target(), input, coarse, x, y, c);
+  }
+};
 
+class Threshold : public Generator<Threshold>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" }, coarse{ "coarse" };
+  Input<float> variance{ "variance" };
+  Input<float[3]> force{ "force" };
+  Output<Buffer<float, 1>> threshold{ "threshold" };
+
+  void generate()
+  {
+    Var x, y, c;
     Func detail, square;
     detail(x, y, c) = input(x, y, c) - coarse(x, y, c);
     square(x, y, c) = detail(x, y, c) * detail(x, y, c);
     const Func energy = dt::sum_channels(get_target(), input, square, 3);
     const Expr n = input.dim(0).extent() * input.dim(1).extent();
-    dt::RGB threshold;
-    for(int k = 0; k < 3; ++k)
-    {
-      const Expr sigma = sqrt(max(1e-6f, energy(k) / (n - 1) - variance));
-      threshold[k] = force[k] * variance / sigma;
-    }
-    const Expr limit = mux(c, { threshold[0], threshold[1], threshold[2], 0.f });
+    const Expr sigma = sqrt(max(1e-6f, energy(c) / (n - 1) - variance));
+    threshold(c) = mux(c, { force[0], force[1], force[2] }) * variance / sigma;
+    dt::interleaved_rgba(input);
+    dt::interleaved_rgba(coarse);
+    threshold.dim(0).set_bounds(0, 3);
+    threshold.bound(c, 0, 3).unroll(c);
+    if(get_target().has_gpu_feature()) threshold.gpu_single_thread();
+  }
+};
+
+class Shrink : public Generator<Shrink>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" }, coarse{ "coarse" }, accumulated{ "accumulated" };
+  Input<Buffer<float, 1>> threshold{ "threshold" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const Expr limit = mux(c, { threshold(0), threshold(1), threshold(2), 0.f });
+    const Expr detail = input(x, y, c) - coarse(x, y, c);
     // original = coarsest + sum(details), so subtract only what soft thresholding removes
-    output(x, y, c) = accumulated(x, y, c) - clamp(detail(x, y, c), -limit, limit);
-    dt::schedule_rgba(get_target(), input, coarse, x, y, c);
+    output(x, y, c) = accumulated(x, y, c) - clamp(detail, -limit, limit);
+    dt::interleaved_rgba(input);
+    dt::interleaved_rgba(coarse);
     dt::schedule_rgba(get_target(), accumulated, output, x, y, c);
   }
 };
@@ -157,6 +186,8 @@ public:
 HALIDE_REGISTER_GENERATOR(Vst, dt_denoiseprofile_vst)
 HALIDE_REGISTER_GENERATOR(Inverse, dt_denoiseprofile_inverse)
 HALIDE_REGISTER_GENERATOR(Wavelet, dt_denoiseprofile_wavelet)
+HALIDE_REGISTER_GENERATOR(Threshold, dt_denoiseprofile_threshold)
+HALIDE_REGISTER_GENERATOR(Shrink, dt_denoiseprofile_shrink)
 HALIDE_REGISTER_GENERATOR(Variance, dt_denoiseprofile_variance)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

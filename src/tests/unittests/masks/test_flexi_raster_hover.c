@@ -41,6 +41,7 @@
 #include "flexi_fixture.h"
 
 #include "develop/pixelpipe_hb.h"
+#include "halide/kernels.h"
 
 #include <cairo.h>
 #include <setjmp.h>
@@ -123,11 +124,13 @@ static void _bench_init(void)
   B.piece.blendop_data = &B.source_bp;
   B.piece.processed_roi_out = (dt_iop_roi_t){ 0, 0, MASK_W, MASK_H, 1.0f };
   B.piece.raster_masks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
-                                               dt_free_align_ptr);
-  float *mask = dt_alloc_align_float((size_t)MASK_W * MASK_H);
+                                               (GDestroyNotify)dt_halide_free);
+  dt_halide_buffer_t *const plane = dt_halide_alloc_channels(dt_halide_backend(NULL), &B.piece.processed_roi_out, 1);
+  assert_non_null(plane);
+  float *mask = plane->storage;
   for(int y = 0; y < MASK_H; y++)
     for(int x = 0; x < MASK_W; x++) mask[y * MASK_W + x] = x < MASK_W / 2 ? 1.0f : 0.0f;
-  g_hash_table_insert(B.piece.raster_masks, GINT_TO_POINTER(RASTER_ID), mask);
+  g_hash_table_insert(B.piece.raster_masks, GINT_TO_POINTER(RASTER_ID), plane);
   B.pipe.nodes = g_list_append(NULL, &B.piece);
 
   B.raster = dt_masks_create(DT_MASKS_RASTER);
@@ -307,7 +310,7 @@ static void test_the_tint_follows_the_preview(void **state)
   assert_true(_alpha(5, 15) > 0);
 
   // the source's mask moves to the right half, and the preview with it
-  float *mask = g_hash_table_lookup(B.piece.raster_masks, GINT_TO_POINTER(RASTER_ID));
+  float *mask = dt_halide_host(g_hash_table_lookup(B.piece.raster_masks, GINT_TO_POINTER(RASTER_ID)));
   for(int y = 0; y < MASK_H; y++)
     for(int x = 0; x < MASK_W; x++) mask[y * MASK_W + x] = x < MASK_W / 2 ? 0.0f : 1.0f;
   B.pipe.backbuf_hash = 2;

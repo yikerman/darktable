@@ -195,11 +195,27 @@ static void default_cleanup(dt_iop_module_t *module)
   module->default_params = NULL;
 }
 
-static void _process_halide_host(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *input,
-                                 dt_halide_buffer_t *output)
+int dt_iop_run_halide(dt_dev_pixelpipe_iop_t *piece, dt_halide_call_t call)
 {
-  const dt_halide_call_t call = { dt_halide_backend(NULL), &input->buffer, &output->buffer };
-  piece->process_failed = piece->process_halide(piece, &call) != 0;
+  const int channels = piece->readout_channels;
+  if(!piece->plan.readout || piece->readout || !channels) return piece->process_halide(piece, &call);
+
+  // the operation can expose a guide it already computes. The worker
+  // owns that extra result until it is attached to the pending frame
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  dt_halide_buffer_t *const plane = dt_halide_alloc_channels(call.backend, roi, channels);
+  if(!plane) return halide_error_code_out_of_memory;
+  call.readout = &plane->buffer;
+  int err = piece->process_halide(piece, &call);
+  if(!err)
+  {
+    if(dt_halide_host(plane))
+      dt_preview_data_record(piece, g_steal_pointer(&plane->storage), roi->width, roi->height, channels);
+    else
+      err = halide_error_code_copy_to_host_failed;
+  }
+  dt_halide_free(plane);
+  return err;
 }
 
 void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -209,7 +225,8 @@ void dt_iop_process_halide_cpu(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *pi
   dt_halide_buffer_t src, dst;
   dt_halide_bind_image(&src, in, (void *)input, &piece->dsc_in);
   dt_halide_bind_channels(&dst, out, output, piece->plan.format.channels);
-  _process_halide_host(piece, &src, &dst);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = dt_iop_run_halide(piece, call) != 0;
 }
 
 void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *input, float *output,
@@ -218,7 +235,8 @@ void dt_iop_process_halide_mask(dt_dev_pixelpipe_iop_t *piece, const float *inpu
   dt_halide_buffer_t src, dst;
   dt_halide_bind_channels(&src, in, (void *)input, 1);
   dt_halide_bind_channels(&dst, out, output, 1);
-  _process_halide_host(piece, &src, &dst);
+  const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
+  piece->process_failed = piece->process_mask(piece, &call) != 0;
 }
 
 static void default_process(dt_iop_module_t *self,
@@ -496,6 +514,7 @@ void dt_iop_init_pipe(dt_iop_module_t *module,
                       dt_dev_pixelpipe_iop_t *piece)
 {
   piece->process_halide = module->process_halide;
+  piece->process_mask = module->distort_mask ? module->process_halide : NULL;
   module->init_pipe(module, pipe, piece);
   piece->blendop_data = calloc(1, sizeof(dt_develop_blend_params_t));
 }
@@ -1571,6 +1590,18 @@ void dt_iop_clear_module_trouble_message(dt_iop_module_t *const module)
   dt_iop_set_module_trouble_message(module, NULL, NULL, NULL);
 }
 
+static void _request_readout(GtkWidget *widget, dt_iop_module_t *module)
+{
+  dt_develop_t *const dev = module->dev;
+  if(!module->enabled || !dev->gui_attached || dev->gui_leaving) return;
+  dt_dev_pixelpipe_t *const pipe = module->readout_pipe == DT_DEV_PIXELPIPE_FULL
+    ? dev->full.pipe : dev->preview_pipe;
+  // a running worker can restart before GTK handles the redraw
+  dt_dev_pixelpipe_capture_observations(dev, pipe);
+  dt_pipe_request(pipe);
+  dt_control_queue_redraw_center();
+}
+
 void dt_iop_gui_init(dt_iop_module_t *module)
 {
   DT_ENTER_GUI_UPDATE();
@@ -1579,6 +1610,8 @@ void dt_iop_gui_init(dt_iop_module_t *module)
   dt_pthread_recursive_mutex_init(&module->gui_lock);
 
   if(module->gui_init) module->gui_init(module);
+  if(module->dev && module->readout_pipe)
+    g_signal_connect(module->widget, "map", G_CALLBACK(_request_readout), module);
   ++darktable.bauhaus->skip_accel;
   DT_LEAVE_GUI_UPDATE();
 }
@@ -2342,6 +2375,44 @@ gboolean _iop_validate_params(dt_introspection_field_t *field,
   return all_ok;
 }
 
+dt_halide_buffer_t *dt_iop_bind_table(dt_dev_pixelpipe_iop_t *piece, const float *values, const int length)
+{
+  return dt_halide_bind_table(&piece->tables, values, length);
+}
+
+// commit callbacks overwrite their tables in place. Keep the old values only
+// across the callback so a rebind can distinguish changed channels exactly
+static void _begin_table_update(GSList **tables)
+{
+  GSList *previous = g_steal_pointer(tables);
+  for(const GSList *l = previous; l; l = l->next)
+  {
+    dt_halide_buffer_t *const t = l->data;
+    if(!t->buffer.device || t->buffer.dimensions != 1 || (t->buffer.flags & halide_buffer_flag_host_dirty))
+      continue;
+    const int n = t->shape[0].extent;
+    t->storage = dt_alloc_align_float(n);
+    if(!t->storage) continue;
+    memcpy(t->storage, t->buffer.host, n * sizeof(float));
+    *tables = g_slist_prepend(*tables, dt_halide_ref(t));
+  }
+  dt_halide_clear_tables(&previous);
+}
+
+static void _end_table_update(GSList **tables)
+{
+  for(GSList *l = *tables, *next; l; l = next)
+  {
+    next = l->next;
+    dt_halide_buffer_t *const t = l->data;
+    if(t->storage)
+    {
+      *tables = g_slist_delete_link(*tables, l);
+      dt_halide_free(t);
+    }
+  }
+}
+
 void dt_iop_commit_params(dt_iop_module_t *module,
                           dt_iop_params_t *params,
                           dt_develop_blend_params_t *blendop_params,
@@ -2375,7 +2446,9 @@ void dt_iop_commit_params(dt_iop_module_t *module,
     }
   }
 
+  _begin_table_update(&piece->tables);
   module->commit_params(module, params, pipe, piece);
+  _end_table_update(&piece->tables);
 
   pipe->plan_complete = FALSE;
   piece->hash = DT_INVALID_HASH;
@@ -2390,6 +2463,8 @@ void dt_iop_commit_params(dt_iop_module_t *module,
 void dt_iop_gui_cleanup_module(dt_iop_module_t *module)
 {
   dt_masks_forget_module(module);
+  if(module->dev && module->readout_pipe)
+    g_signal_handlers_disconnect_by_func(module->widget, _request_readout, module);
   if(darktable.develop->header_buttons_module == module)
     darktable.develop->header_buttons_module = NULL;
   g_slist_free_full(module->widget_list, g_free);
@@ -2733,6 +2808,9 @@ void dt_iop_request_focus(dt_iop_module_t *module)
 
     if(module->gui_focus)
       module->gui_focus(module, TRUE);
+    // a Quick Access control can focus a tool without mapping its panel
+    if(module->readout_pipe && !gtk_widget_get_mapped(module->widget))
+      _request_readout(module->widget, module);
 
     /* do stuff needed in the blending gui */
     dt_iop_gui_blending_gain_focus(module);
@@ -2789,13 +2867,9 @@ static void _gui_set_single_expanded(dt_iop_module_t *module, gboolean expanded)
 {
   if(!module->expander) return;
 
-  /* update expander arrow state */
-  dtgtk_expander_set_expanded(DTGTK_EXPANDER(module->expander), expanded);
-
-  /* store expanded state of module.
-   * we do that first, so update_expanded won't think it should be visible
-   * and undo our changes right away. */
+  // mapping a panel can synchronously request its readout
   module->expanded = expanded;
+  dtgtk_expander_set_expanded(DTGTK_EXPANDER(module->expander), expanded);
 
   /* show / hide plugin widget */
   if(expanded)
@@ -4083,20 +4157,18 @@ gboolean dt_iop_is_raster_mask_stored(const dt_dev_pixelpipe_iop_t *piece, const
                                 || g_slist_find(piece->plan.raster_ids, GINT_TO_POINTER(id)));
 }
 
-void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece,
-                             float *mask,
-                             const dt_iop_roi_t *const roi_in,
-                             const dt_iop_roi_t *const roi_out)
+void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id,
+                             dt_halide_buffer_t *mask)
 {
-  g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID), mask);
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask",
-                piece->pipe, piece->module, roi_in, roi_out);
-}
-
-void dt_iop_piece_clear_raster(const dt_dev_pixelpipe_iop_t *piece, float *mask)
-{
-  g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
-  dt_free_align(mask);
+  if(mask && dt_iop_is_raster_mask_stored(piece, id))
+  {
+    if(!mask->buffer.device) mask->buffer.flags = halide_buffer_flag_host_dirty;
+    g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(id), dt_halide_ref(mask));
+    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask", piece->pipe, piece->module,
+                  &piece->processed_roi_in, &piece->processed_roi_out);
+  }
+  else
+    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(id));
 }
 
 dt_iop_module_t *dt_iop_get_module_by_op_priority(GList *modules,

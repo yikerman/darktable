@@ -259,26 +259,24 @@ static int _refine_detail(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t **pl
   const gboolean detail = level > 0.f;
   const float threshold = _detail_mask_threshold(level, detail);
   const dt_dev_detail_mask_t *const scharr = &piece->pipe->scharr;
-  float *const lum = dt_masks_calc_detail_mask(scharr->data, &scharr->roi, threshold, detail);
-  const float *const warped = lum ? dt_dev_distort_detail_mask(piece, lum) : NULL;
-  if(!warped)
-  {
-    dt_free_align(lum);
-    dt_control_log(_("detail mask blending error"));
-    return halide_error_code_generic_error;
-  }
-
   const dt_halide_backend_t *const backend = piece->blend_images ? piece->blend_images->backend
                                                                 : dt_halide_backend(NULL);
-  dt_halide_buffer_t guide;
-  dt_halide_bind_channels(&guide, roi, (void *)warped, 1);
-  guide.buffer.flags = halide_buffer_flag_host_dirty;
+  if(!dt_halide_on_device(backend) && !dt_dev_pixelpipe_host(piece->pipe, scharr->data)) return halide_error_code_generic_error;
+  dt_halide_buffer_t *const lum = dt_halide_alloc_channels(backend, &scharr->roi, 1);
+  if(!lum) return halide_error_code_out_of_memory;
+  int err = backend->detail_mask(&scharr->data->buffer, threshold, detail, &lum->buffer);
+  dt_halide_buffer_t *const guide = err ? NULL : dt_dev_distort_detail_mask(piece, lum);
+  dt_halide_free(lum);
+  if(!guide)
+  {
+    dt_control_log(_("detail mask blending error"));
+    return err ? err : halide_error_code_generic_error;
+  }
   dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, roi, 1);
-  const int err = result ? backend->mask_combine(&(*plane)->buffer, &guide.buffer, DT_MASKS_COMBINE_PRODUCT,
-                                                 1.f, FALSE, &result->buffer)
-                         : halide_error_code_out_of_memory;
-  halide_device_free(NULL, &guide.buffer);
-  dt_free_align(lum);
+  err = result ? backend->mask_combine(&(*plane)->buffer, &guide->buffer, DT_MASKS_COMBINE_PRODUCT,
+                                        1.f, FALSE, &result->buffer)
+               : halide_error_code_out_of_memory;
+  dt_halide_free(guide);
   dt_halide_free(*plane);
   *plane = result;
   return err;
@@ -492,31 +490,6 @@ static float _get_feathering_eps(const dt_dev_pixelpipe_iop_t *piece)
   return (cst == IOP_CS_RGB && fmode) ? 0.5f : 1.0f;
 }
 
-static gboolean _raster_mask(dt_dev_pixelpipe_iop_t *piece, float *mask,
-                             const dt_iop_roi_t *roi, const float opacity)
-{
-  const dt_develop_blend_params_t *const d = piece->blendop_data;
-  const dt_dev_pixelpipe_iop_t *const src =
-    dt_dev_pixelpipe_raster_source(piece, d->raster_mask_source, d->raster_mask_instance);
-  const float *const raster = dt_dev_get_raster_mask(src, d->raster_mask_id, piece);
-  if(!raster)
-  {
-    dt_iop_image_fill(mask, 0.f, roi->width, roi->height, 1);
-    return FALSE;
-  }
-
-  if(d->raster_mask_invert)
-  {
-    const size_t count = (size_t)roi->width * roi->height;
-    DT_OMP_FOR_SIMD(aligned(mask, raster:64))
-    for(size_t i = 0; i < count; i++)
-      mask[i] = (1.f - raster[i]) * opacity;
-  }
-  else
-    dt_iop_image_scaled_copy(mask, raster, opacity, roi->width, roi->height, 1);
-  return TRUE;
-}
-
 static int _mask_step(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
                       const dt_masks_refinement_t *r, const float opacity,
                       const _develop_mask_post_processing op, const dt_halide_backend_t *backend,
@@ -696,25 +669,18 @@ static gboolean _blend_profile(dt_dev_pixelpipe_iop_t *piece, dt_iop_order_iccpr
 }
 
 // only profiles without a matrix require LittleCMS to supply the Lab guide
-static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, halide_buffer_t *source)
+static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, const gboolean output)
 {
+  if(piece->blend_lab[output]) return piece->blend_lab[output];
+  halide_buffer_t *const source = output ? piece->blend_images->output : piece->blend_images->input;
+  const float *const samples = dt_halide_image_samples(source);
+  if(!samples) return NULL;
   const dt_iop_roi_t roi = { .x = source->dim[0].min, .y = source->dim[1].min,
                              .width = source->dim[0].extent, .height = source->dim[1].extent };
   dt_halide_buffer_t *const lab = dt_halide_alloc(dt_halide_backend(NULL), &roi);
   if(!lab) return NULL;
-  halide_buffer_t view = *source;
-  if(view.flags & halide_buffer_flag_device_dirty)
-  {
-    view.host = lab->buffer.host;
-    if(halide_copy_to_host(NULL, &view))
-    {
-      dt_halide_free(lab);
-      return NULL;
-    }
-  }
-
   dt_iop_colorspace_type_t cst = IOP_CS_RGB;
-  dt_ioppr_transform_image_colorspace(piece->module, (const float *)view.host, lab->storage,
+  dt_ioppr_transform_image_colorspace(piece->module, samples, lab->storage,
                                      roi.width, roi.height, IOP_CS_RGB, IOP_CS_LAB, &cst,
                                      piece->plan.profile);
   if(cst != IOP_CS_LAB)
@@ -723,6 +689,7 @@ static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, halid
     return NULL;
   }
   lab->buffer.flags = halide_buffer_flag_host_dirty;
+  piece->blend_lab[output] = lab;
   return lab;
 }
 
@@ -759,7 +726,7 @@ static int _blend_coverage(dt_dev_pixelpipe_iop_t *piece,
 
   float limits[DEVELOP_BLENDIF_SIZE * DEVELOP_BLENDIF_PARAMETER_ITEMS] DT_ALIGNED_ARRAY;
   dt_develop_blendif_process_parameters(limits, d);
-  dt_halide_buffer_t *const parameters = dt_halide_table(limits, G_N_ELEMENTS(limits));
+  dt_halide_buffer_t *const parameters = dt_halide_coefficients(piece->blend_images, limits, G_N_ELEMENTS(limits));
   const uint32_t polar = scene ? flags & (DEVELOP_BLENDIF_RGB_MASK & 0xff00) : 0;
   const gboolean gray = flags & ((1u << DEVELOP_BLENDIF_GRAY_in) | (1u << DEVELOP_BLENDIF_GRAY_out));
   int err;
@@ -771,20 +738,17 @@ static int _blend_coverage(dt_dev_pixelpipe_iop_t *piece,
   {
     const gboolean need_in = polar & ~DEVELOP_BLENDIF_OUTPUT_MASK;
     const gboolean need_out = polar & DEVELOP_BLENDIF_OUTPUT_MASK;
-    dt_halide_buffer_t *const a = need_in ? _blend_lab_guide(piece, input) : NULL;
-    dt_halide_buffer_t *const b = need_out ? _blend_lab_guide(piece, processed) : NULL;
+    dt_halide_buffer_t *const a = need_in ? _blend_lab_guide(piece, FALSE) : NULL;
+    dt_halide_buffer_t *const b = need_out ? _blend_lab_guide(piece, TRUE) : NULL;
     err = (need_in && !a) || (need_out && !b) ? -1
       : backend->blend_mask_icc(MASK_ARGS, DT_HALIDE_RGB(profile.matrix_in[1]),
                                 a ? &a->buffer : &b->buffer, b ? &b->buffer : &a->buffer, mask);
-    dt_halide_free(a);
-    dt_halide_free(b);
   }
   else if((polar || gray) && profile.nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(profile.lut_in), profile.lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, &profile, TRUE);
     err = backend->blend_mask_rgb_trc(MASK_ARGS, RGB_ARGS,
                                       DT_HALIDE_TRC(trc, profile.unbounded_coeffs_in), mask);
-    dt_halide_trc_free(trc);
   }
   else
     err = backend->blend_mask_rgb(MASK_ARGS, RGB_ARGS, mask);
@@ -827,7 +791,7 @@ static int _blend_channel(dt_dev_pixelpipe_iop_t *piece,
   const gboolean polar = d->blend_cst == DEVELOP_BLEND_CS_RGB_SCENE && channel >= DEVELOP_BLENDIF_Jz_in;
   const gboolean nonlinear = profile && profile->nonlinearlut && (lab || polar || channel == DEVELOP_BLENDIF_GRAY_in);
   dt_halide_trc_t trc = { 0 };
-  if(nonlinear) trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  if(nonlinear) trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
   int err;
 #define CHANNEL_ARGS input, source, mask, channel, keep_alpha, scale, offset
 #define TRC_ARGS DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in)
@@ -846,7 +810,6 @@ static int _blend_channel(dt_dev_pixelpipe_iop_t *piece,
   }
 #undef TRC_ARGS
 #undef CHANNEL_ARGS
-  if(nonlinear) dt_halide_trc_free(trc);
   return err;
 }
 
@@ -883,17 +846,24 @@ static int _make_coverage(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *in,
   int err = 0;
   if(!*plane)
   {
-    const dt_halide_backend_t *const base = raster ? dt_halide_backend(NULL) : backend;
-    *plane = dt_halide_alloc_channels(base, out, 1);
+    *plane = dt_halide_alloc_channels(backend, out, 1);
     if(!*plane) return halide_error_code_out_of_memory;
     if(raster)
     {
-      const gboolean available = _raster_mask(piece, (*plane)->storage, out, opacity);
-      (*plane)->buffer.flags = halide_buffer_flag_host_dirty;
-      if(!available) return _refine_plane(piece, out, &r, opacity, plane);
+      const dt_dev_pixelpipe_iop_t *const src =
+        dt_dev_pixelpipe_raster_source(piece, d->raster_mask_source, d->raster_mask_instance);
+      dt_halide_buffer_t *const mask = dt_dev_get_raster_mask(src, d->raster_mask_id, piece);
+      if(!mask)
+      {
+        if(piece->process_failed) return halide_error_code_generic_error;
+        err = backend->blend_fill(0.f, &(*plane)->buffer);
+        return err ? err : _refine_plane(piece, out, &r, opacity, plane);
+      }
+      err = backend->blend_opacity(&mask->buffer, opacity, d->raster_mask_invert, &(*plane)->buffer);
+      dt_halide_free(mask);
     }
     else
-      err = base->blend_fill(shape.missing ? 0.f : shape.fill, &(*plane)->buffer);
+      err = backend->blend_fill(shape.missing ? 0.f : shape.fill, &(*plane)->buffer);
   }
   if(!err) err = _refine_detail(piece, plane, out, r.details);
   if(err || uniform) return err;
@@ -923,6 +893,7 @@ int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   piece->blend_images = images;
   int err = _make_coverage(piece, in, out, &plane, &empty);
   piece->blend_images = NULL;
+  for(int i = 0; i < 2; i++) g_clear_pointer(&piece->blend_lab[i], dt_halide_free);
   if(!err)
   {
     const gboolean channel = piece->plan.blend_view.mask & DT_DEV_PIXELPIPE_DISPLAY_ANY;
@@ -930,22 +901,9 @@ int dt_develop_blend_halide(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
                                                     images->output, &plane->buffer, &result->buffer);
   }
 
-  float *retained = NULL;
-  if(!err && dt_iop_is_raster_mask_stored(piece, BLEND_RASTER_ID))
-  {
-    retained = g_steal_pointer(&plane->storage);
-    if(!retained)
-    {
-      retained = dt_iop_image_alloc(out->width, out->height, 1);
-      err = retained ? dt_halide_download(plane, retained) : halide_error_code_out_of_memory;
-    }
-  }
+  dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, err ? NULL : plane);
   dt_halide_free(plane);
   if(!err) _publish_mask_display(piece, empty);
-  if(!err && retained)
-    dt_iop_piece_set_raster(piece, retained, in, out);
-  else
-    dt_iop_piece_clear_raster(piece, retained);
   return err;
 }
 

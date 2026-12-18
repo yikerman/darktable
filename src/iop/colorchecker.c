@@ -105,6 +105,7 @@ typedef struct dt_iop_colorchecker_data_t
   int32_t num_patches;
   // N Lab triples followed by N + 4 spline coefficients per output channel
   float table[3 * (2 * MAX_PATCHES + 4)];
+  dt_halide_buffer_t *coefficients;
 } dt_iop_colorchecker_data_t;
 
 
@@ -570,10 +571,7 @@ static float _kernel(const float x[3], const float y[3])
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colorchecker_data_t *const d = piece->data;
-  dt_halide_buffer_t *const table = dt_halide_table(d->table, 3 * (2 * d->num_patches + 4));
-  const int err = call->backend->colorchecker(call->input, &table->buffer, d->num_patches, call->output);
-  dt_halide_free(table);
-  return err;
+  return call->backend->colorchecker(call->input, &d->coefficients->buffer, d->num_patches, call->output);
 }
 
 void commit_params(dt_iop_module_t *self,
@@ -589,6 +587,7 @@ void commit_params(dt_iop_module_t *self,
   d->num_patches = CLAMP(p->num_patches, 0, MAX_PATCHES);
   const unsigned N = d->num_patches;
   const unsigned N4 = N + 4;
+  d->coefficients = dt_iop_bind_table(piece, d->table, 3 * (N + N4));
   float *const source_Lab = d->table;
   float *const coeff_L = source_Lab + 3 * N;
   float *const coeff_a = coeff_L + N4;

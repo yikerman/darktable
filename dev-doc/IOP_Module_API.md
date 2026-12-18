@@ -677,7 +677,20 @@ the host tiler can request a smaller window than the piece.
 See [exposure](../src/iop/exposure.c) for a single kernel and
 [sigmoid](../src/iop/sigmoid.c) for a choice between two kernels.
 
-For a derived readout, set `piece->record_readout` at binding. Its call
+Bind persistent coefficient arrays with `dt_iop_bind_table()` in
+`commit_params()`. The piece owns the descriptor and any device copy
+until the next commit. The module owns the array. If a later resolution
+changes its contents, mark the host data dirty as in
+[saturation curve](../src/iop/satcurvergb.c). Invocation-local arrays use
+`dt_halide_table()` and `dt_halide_free()`.
+
+If the operation already generates a guide on its input grid, set
+`piece->readout_source` to `DT_DEV_READOUT_PREVIEW` and declare
+`piece->readout_channels`. When requested, `call->readout` supplies the
+destination for that guide alongside the normal output. The worker
+delivers it to GTK with the frame. See [tone equalizer](../src/iop/toneequal.c).
+
+For a separate reduction, set `piece->record_readout` at binding. Its call
 borrows the input and, for a paired observation, the unblended result
 on the processing target. Return the kernel status and record only the
 requested values. [Saturation](../src/iop/satcurvergb.c) returns histogram

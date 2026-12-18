@@ -184,8 +184,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
-  // the bilateral grid spacing depends on both dimensions of the complete image
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
   const dt_iop_monochrome_params_t *const p = p1;
   dt_iop_monochrome_data_t *const d = piece->data;
   d->a = p->a;

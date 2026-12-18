@@ -32,7 +32,8 @@ static void _overlapping_stamps(void **state)
 
   const dt_iop_roi_t frame = { 0, 0, 64, 48, 1.f };
   const dt_iop_roi_t center = { 32, 24, 1, 1, 1.f };
-  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .data = &params, .plan.domain = frame, .iscale = 1.f };
+  dt_iop_liquify_data_t data = { .params = params };
+  dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .data = &data, .plan.domain = frame, .iscale = 1.f };
   for(int window = 0; window < 2; window++)
   {
     const dt_iop_roi_t out = window ? center : frame;
@@ -47,6 +48,7 @@ static void _overlapping_stamps(void **state)
     const int source = (24 - in.y) * in.width + 20 - in.x;
     const int sample = (24 - out.y) * out.width + 32 - out.x;
     const float expected[] = { .75f, -.25f, 2.f, .625f };
+    dt_halide_buffer_t *shared = NULL;
     for(int channels = 1; channels <= 4; channels *= 4)
     {
       float input[64 * 48 * 4] DT_ALIGNED_ARRAY = { 0.f };
@@ -58,9 +60,14 @@ static void _overlapping_stamps(void **state)
       dt_halide_bind_channels(&dst, &out, output, channels);
       const dt_halide_call_t call = { dt_halide_backend(NULL), &src.buffer, &dst.buffer };
       assert_int_equal(process_halide(&piece, &call), 0);
+      assert_non_null(data.map);
+      if(shared) assert_ptr_equal(shared, data.map);
+      shared = data.map;
       assert_memory_equal(output + channels * sample, expected, channels * sizeof(float));
     }
   }
+  _clear_map(&piece);
+  assert_null(data.map);
 }
 
 int main(int argc, char *argv[])

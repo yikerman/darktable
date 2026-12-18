@@ -71,6 +71,7 @@ typedef struct dt_iop_lowlight_data_t
   dt_aligned_pixel_t white;
   dt_draw_curve_t *curve;
   float lut[DT_IOP_LOWLIGHT_LUT_RES];
+  dt_halide_buffer_t *transition;
 } dt_iop_lowlight_data_t;
 
 const char *name()
@@ -107,11 +108,8 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_lowlight_data_t *const d = piece->data;
-  dt_halide_buffer_t *const lut = dt_halide_table(d->lut, DT_IOP_LOWLIGHT_LUT_RES);
-  const int err = call->backend->lowlight(call->input, &lut->buffer,
-                                          d->white[0], d->white[1], d->white[2], call->output);
-  dt_halide_free(lut);
-  return err;
+  return call->backend->lowlight(call->input, &d->transition->buffer,
+                                 d->white[0], d->white[1], d->white[2], call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -126,6 +124,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_draw_curve_set_point(d->curve, DT_IOP_LOWLIGHT_BANDS + 1, p->transition_x[1] + 1.0,
                           p->transition_y[DT_IOP_LOWLIGHT_BANDS - 1]);
   dt_draw_curve_calc_values(d->curve, 0.0, 1.0, DT_IOP_LOWLIGHT_LUT_RES, NULL, d->lut);
+  d->transition = dt_iop_bind_table(piece, d->lut, DT_IOP_LOWLIGHT_LUT_RES);
   const dt_aligned_pixel_t scotopic_white = { 100.f, 0.f, -p->blueness };
   dt_Lab_to_XYZ(scotopic_white, d->white);
 }

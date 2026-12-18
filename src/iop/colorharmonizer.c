@@ -86,6 +86,7 @@ typedef struct dt_iop_colorharmonizer_data_t
   float nodes[COLORHARMONIZER_MAX_NODES], saturation[COLORHARMONIZER_MAX_NODES];
   int num_nodes;
   float falloff, strength, cutoff, smoothing;
+  dt_halide_buffer_t *gamut;
   float gamut_LUT[LUT_ELEM];
   const dt_iop_order_iccprofile_info_t *work_profile;
   dt_colormatrix_t to_xyz, from_xyz;
@@ -182,6 +183,7 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_colorharmonizer_params_t *const p = p1;
   dt_iop_colorharmonizer_data_t *const d = piece->data;
+  d->gamut = dt_iop_bind_table(piece, d->gamut_LUT, LUT_ELEM);
   // smoothing is recursive along both axes and needs a fixed domain
   piece->region = p->smoothing > 0.f ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
   get_harmony_nodes(p->rule, p->anchor_hue, p->custom_hue, p->num_custom_nodes,
@@ -202,7 +204,8 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
   if(!d->work_profile) return;
   dt_colormatrix_mul(d->to_xyz, d->work_profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->from_xyz, XYZ_D65_to_D50_CAT16_trans, d->work_profile->matrix_out_transposed);
-  dt_gamut_resolve(&piece->analysis_hash, d->work_profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT);
+  if(dt_gamut_resolve(&piece->analysis_hash, d->work_profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT))
+    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -216,16 +219,13 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     const float sigma = d->smoothing * fmaxf(1.5f, 8.f * piece->processed_roi_in.scale / piece->iscale);
     gaussian = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ZERO);
   }
-  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_LUT, LUT_ELEM);
-  const int err = (d->smoothing > 0.f ? call->backend->colorharmonizer_smooth
-                                      : call->backend->colorharmonizer)(
-    call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->to_xyz), DT_HALIDE_MATRIX(d->from_xyz),
+  return (d->smoothing > 0.f ? call->backend->colorharmonizer_smooth
+                             : call->backend->colorharmonizer)(
+    call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->to_xyz), DT_HALIDE_MATRIX(d->from_xyz),
     d->nodes[0], d->nodes[1], d->nodes[2], d->nodes[3],
     d->saturation[0], d->saturation[1], d->saturation[2], d->saturation[3],
     d->num_nodes, d->falloff, d->strength, d->cutoff, Y_to_dt_UCS_L_star(1.f),
     DT_HALIDE_GAUSSIAN(gaussian), call->output);
-  dt_halide_free(gamut);
-  return err;
 }
 
 void init(dt_iop_module_t *self)
@@ -913,31 +913,23 @@ typedef struct dt_iop_colorharmonizer_harmony_t
   float anchor_hue;
 } dt_iop_colorharmonizer_harmony_t;
 
-static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                 const dt_iop_params_t *params, const void *request)
 {
   const dt_iop_colorharmonizer_data_t *const d = piece->data;
   if(!d->work_profile || piece->colors != 4) return NULL;
 
-  float histogram[COLORHARMONIZER_HUE_BINS] = { 0.f };
-  const float L_white = Y_to_dt_UCS_L_star(1.0f);
-  const size_t count = (size_t)piece->processed_roi_in.width * piece->processed_roi_in.height;
-  for(size_t k = 0; k < count; k++)
-  {
-    const float *const src = input + 4 * k;
-    const dt_aligned_pixel_t rgb = { fmaxf(src[0], 0.f), fmaxf(src[1], 0.f), fmaxf(src[2], 0.f), 0.f };
-    dt_aligned_pixel_t jch;
-    dt_ioppr_rgb_matrix_to_dt_UCS_JCH(rgb, jch, d->work_profile->matrix_in_transposed, L_white);
-    if(jch[1] > 0.01f)
-    {
-      const float hue = (jch[2] + M_PI_F) / DT_2PI_F;
-      const int bin = (int)(hue * COLORHARMONIZER_HUE_BINS) % COLORHARMONIZER_HUE_BINS;
-      histogram[bin] += jch[1];
-    }
-  }
+  const int num_bins = COLORHARMONIZER_HUE_BINS;
+  float histogram[COLORHARMONIZER_HUE_BINS];
+  halide_dimension_t shape = { 0, num_bins, 1, 0 };
+  halide_buffer_t bins = { .host = (uint8_t *)histogram, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 1, .dim = &shape };
+  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
+  const int err = backend->harmony_histogram(&image->buffer, DT_HALIDE_MATRIX(d->to_xyz),
+                                              Y_to_dt_UCS_L_star(1.f), &bins);
+  if(dt_halide_readback(err, &bins)) return NULL;
 
   // suppress noise from individual pixels before scoring
-  const int num_bins = COLORHARMONIZER_HUE_BINS;
   for(int pass = 0; pass < 3; pass++)
   {
     float tmp[COLORHARMONIZER_HUE_BINS];

@@ -94,11 +94,11 @@ propagates the maximum from the upstream descriptor. Tiling and device
 retry therefore cannot multiply the maximum repeatedly.
 
 The global picker and scopes share the preview's proofed pixels, view
-encoding and scope profile. Their input stays borrowed through the device
-event check. Mask display can require a separate measurement image. A
-device proof can also supply native ink values. The attempt owns both
-temporary buffers through publication or discard. An interrupted attempt
-must release them without updating these readouts.
+encoding and scope profile. The final readback supplies the delivery
+image. Proofing operates on the frame's private copy, so a later picker
+can request native inks from the same delivery without another readback.
+Mask display can require a separate clean measurement image. The
+attempt owns these extra results through publication or discard.
 
 White balance resolves one set of coefficients per pipe. Color calibration
 [chooses the first unmasked adaptation](iop/wb_and_colorcalibration/README.md#which-instance-performs-chromatic-adaptation)
@@ -133,15 +133,28 @@ detail on its input grid, before resampling. Rawprepare produces it on
 its output grid, after cropping. Reusing the plane requires the same
 producer result and grid. A different edit can have the same dimensions.
 
+Drawn shapes are independent of pixel values. Blends on the same
+geometry and output grid can share coverage. A gradient can be the
+whole mask in one blend and the first member of a mixed group in
+another. A smaller window can use the same samples when their
+interpolation phase agrees. Each group remembers where to resume its
+own [ordered fold](masks_data_model.md#operators). After a member that needs pixels,
+independent drawings keep their positions. Grouping them together
+would change the result of exclusion. Refinement consumes the original
+coverage and the current guide.
+
 A raster producer holds one region of planes, indexed by output id.
 The region key includes the producer result, sampling grid and device.
-Classic and flexi blends transform a plane through the active chain
-using two alternating scratch buffers. They render drawn shapes against
-the current mapping. Moving a crop can leave the form and destination
-rectangle unchanged while moving the shape in that rectangle.
-Consumers borrow coverage until the next lookup. The export adapter
-copies transformed masks so a subsequent lookup cannot overwrite an
-earlier OpenEXR channel.
+Classic and flexi blends take a reference to a plane and transform it
+through the active chain on the consuming target. Each transform
+releases the preceding temporary. Moving a crop can leave the form
+and destination rectangle unchanged while moving the shape in that
+rectangle. A hover preview requests host samples explicitly.
+
+A layered export transforms each requested mask to the delivery grid
+and makes its pixels readable before accepting the image. If a device
+transfer fails, the same retry covers the image and all its layers.
+Encoders receive names and complete channels in `pipe->layers`.
 
 A missing plane forces execution from its producer. The prefix stays
 reusable. If the producer returns pixels without a requested plane, the
@@ -156,9 +169,9 @@ A module that produces its own raster runs on the full requested region
 until the tiler can assemble mask tiles. Masks produced by blending
 already cover the assembled output.
 
-The pipe counts source planes and scratch buffers against its memory budget.
-Under pressure it drops reusable raster storage after processing. Preview
-hover and export still need their source planes. Failed attempts discard
+The current plan determines which raster planes can be reused. A changed
+input or a removed consumer releases its old plane. Preview hover and
+layered export still need their source planes. Failed attempts discard
 raster planes before releasing the pipe.
 
 The [raster tests](../src/tests/unittests/catalog/test_catalog_raster.c)
@@ -208,9 +221,13 @@ change.
 
 ## Overlays and film simulation
 
-An overlay resolves its source image to one frame in a private develop
-context. Its dimensions and the composited input pixels enter the key.
-The frame remains available through retries. Reimporting a missing file
+An overlay resolves its source image in a private develop context.
+The nested region key covers the full-resolution decode, active
+operations, resolved resources and grid. A new decode gets a new identity even
+under the same catalog id. The float compositor reads the retained
+buffer directly. Cairo compositing and CPU retries request host
+pixels. If the device copy is lost, a CPU replay must match the same
+nested input key. Reimporting a missing file
 can change its catalog id. Only GTK can relink the edit after the full
 view accepts the new result. The [overlay tests](../src/tests/unittests/catalog/test_catalog_overlay.c)
 cover replacement and cycles in saved histories.
@@ -222,12 +239,11 @@ unchanged and a later request can try again.
 
 ## Conversion and retry
 
-Each image travels with its format. Its pixels can be available on the
-host, on the device or on both. The source image and a cache hit are
-borrowed. A host conversion writes into temporary storage. A second
-conversion for blending can reuse that storage. Scaling the source on
-the device can feed the next kernel directly. Host consumers, selected
-retained results and the final output can request a readback.
+Each image travels with its format and a reference to its Halide buffer.
+The first host reader makes device samples readable. Other readers
+share that representation. A conversion replaces the consumer's
+reference, leaving a retained input intact. The final readback can
+write directly into the slot borrowed by the presenter or encoder.
 
 A blend consumes both images in its requested color space and a separate
 one-channel coverage plane. The result has its own storage. A downstream
@@ -243,7 +259,11 @@ unpublished results and retries the same plan on CPU. The
 inject failures around a Lab conversion. The catalog tests use CPU by
 default. Pass `vulkan`, `metal` or `d3d12` for the GPU compiled on that platform.
 
-Halide device contexts outlive individual pipes. Release them once in
+Halide device contexts outlive individual pipes. In the GUI, all Vulkan
+renders share one idle interval. A background job can return unused
+[allocation blocks](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/internal/block_allocator.h#L229-L261)
+after rendering stops. Live values keep their device allocations.
+Release the contexts once in
 `dt_cleanup()`, after the render workers finish and before driver teardown.
 The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
 requires explicit release with no active pipelines.
@@ -258,11 +278,27 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
-A screen pipe with reuse enabled has one extra slot for the input
-to the current edit. A module picker selects that edit while sampling.
-The working slots can also supply an exact result until they are reused.
-A writer always skips the live input, even if focus moved. A device-only
-intermediate needs no host slot.
+A screen pipe with reuse enabled has one extra slot. While editing it
+holds the input to the current edit. A module picker selects that edit
+while sampling. Before an edit the native input to the scaler can serve
+the first zoom. During navigation the slot holds the last complete
+image before the moving window. The scaler can separate resampling
+from the crop when the reduced image and its horizontal pass together
+take no more space than the native input. A mask samples the consumer's
+window on that same grid.
+
+Retaining a result extends the lifetime of its buffer without reading
+it back. A device copy of the decoded source can also survive a job.
+Workers borrowing the same full-resolution decode share its device
+allocation. Each worker borrows its own host view from the mipmap for
+the duration of its job. The first device consumer uploads the samples.
+The last reader to release the decode frees the allocation. A new
+decode under the same image id has its own identity.
+Across accepted screen frames the image slots keep only the selected
+input and the unproofed delivery. If a new operation consumes the old
+delivery as its edit input, the cache moves that value out of the
+rotating pair without copying it. A device-only intermediate needs no
+host slot.
 
 The executor finds the earliest producer of a missing result, such as
 a mask plane, histogram or picker sample. Only earlier operations can
@@ -271,14 +307,22 @@ the chain. Every hit supplies pixels and their descriptor for the
 exact requested region. An empty cache executes the same sequence
 from the source.
 
+GTK captures which panels need a readout or histogram, alongside the
+picker and one-shot queries. Opening a panel can require a new result
+without changing any image key. Automatic processing and first-open
+decisions keep their own requirements when a panel closes.
+
 Each piece owns its histogram. Its key covers the input prefix, region,
 input and histogram color spaces, bin count and middle gray compensation.
-Automatic levels consumes a separate working histogram. GTK sees only
-display results.
+Automatic levels reduces the lightness distribution on the processing
+target. Only a requested preview histogram crosses to GTK.
 
-The accepted frame owns its pixels. A screen pipe can release all its
-working storage after publication to stay within its byte budget.
-An export borrows its final buffer until the encoder has consumed it.
+The host tiler accounts for retained storage when sizing tiles. Keep
+the selected input across frames because evicting it can force a pan
+to repeat full-size reconstruction and raise peak usage.
+Leaving darkroom releases the working slots, retained input and source.
+The accepted frame owns its pixels. An export borrows its final buffer
+until the encoder has consumed it.
 
 ## Whole-image analysis
 
@@ -329,10 +373,16 @@ pipe to copy or wait for.
 
 Automatic levels requests its whole input at the current scale. Its
 percentiles therefore describe the same distribution when panning.
-Both targets write the requested rectangle at its offset. The statistic belongs to the piece, so a full pipe no longer
-waits for a second worker to write levels into a widget's state. A new
-scale can change the distribution. A flat distribution has no range to
+Both targets compute the percentiles and apply the curve in one
+generated operation. They write the requested rectangle at its offset.
+A new scale can change the distribution. A flat distribution has no range to
 stretch and uses the neutral curve.
+
+Profiled wavelet denoising measures three thresholds per band over
+the complete input. A pan on that grid can reuse the thresholds on
+the processing target. Only the requested window and its cumulative
+spline support need filtering again. A new input, scale, target or
+denoise setting requires a fresh measurement.
 
 ## Module picking
 
@@ -376,8 +426,7 @@ edit. If applying that edit changes a later operation's input, its
 measurement waits for a new frame. The document only records accepted
 edits.
 
-Automatic levels can read a histogram while processing. The GUI reads
-its own completed copy. A module picker samples the input and output
+A module picker samples the input and output
 using the same selection and requested color space. GTK checks the
 active picker, module, coordinates and options before delivering the
 result. Moving the selection can make the measurement obsolete without

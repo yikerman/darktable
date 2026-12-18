@@ -377,18 +377,11 @@ typedef struct dt_codepath_t
   unsigned int _no_intrinsics : 1;
 } dt_codepath_t;
 
-typedef struct dt_resource_limits_t
-{
-  int available, singlebuffer, mipmap;
-} dt_resource_limits_t;
-
 typedef struct dt_sys_resources_t
 {
-  size_t total_memory;
+  size_t available;
+  size_t singlebuffer;
   size_t mipmap_memory;
-  dt_resource_limits_t *fractions; // in units of 1/1024 of total memory
-  const dt_resource_limits_t *refresource; // fixed MiB budgets for debug levels
-  int level;
 } dt_sys_resources_t;
 
 typedef struct dt_backthumb_t
@@ -513,7 +506,6 @@ int dt_init(int argc, char *argv[],
 void dt_request_console_notice(void);
 #endif
 
-void dt_get_sysresource_level();
 void dt_cleanup();
 
 /*
@@ -539,8 +531,6 @@ void dt_print_nts_ext(const char *msg, ...)
   __attribute__((format(printf, 1, 2)));
 
 int dt_worker_threads();
-size_t dt_get_available_mem();
-size_t dt_get_singlebuffer_mem();
 
 void dt_dump_pfm_file(const char *pipe,
                       const void *data,

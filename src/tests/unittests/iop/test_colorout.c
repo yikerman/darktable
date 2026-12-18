@@ -103,6 +103,8 @@ static void _render_colors(const dt_colorspaces_color_profile_type_t type, const
     halide_device_free(NULL, &src.buffer);
     halide_device_free(NULL, &dst.buffer);
   }
+  dt_halide_clear_tables(&piece.tables);
+  dt_halide_clear_tables(&pipe.profile_tables);
   cleanup_pipe(&module, &pipe, &piece);
 }
 
@@ -251,6 +253,8 @@ static void _sink_without_encoding(void **state)
   init_pipe(&module, &pipe, &piece);
   commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
   assert_false(piece.enabled);
+  dt_halide_clear_tables(&piece.tables);
+  dt_halide_clear_tables(&pipe.profile_tables);
   cleanup_pipe(&module, &pipe, &piece);
 }
 

@@ -75,6 +75,7 @@ typedef struct dt_iop_lowpass_data_t
   float cunbounded_coeffs[3]; // approximation for extrapolation of contrast curve
   float ltable[0x10000];      // precomputed look-up table for brightness curve
   float lunbounded_coeffs[3]; // approximation for extrapolation of brightness curve
+  dt_halide_buffer_t *contrast_curve, *brightness_curve;
 } dt_iop_lowpass_data_t;
 
 const char *name()
@@ -221,15 +222,11 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
                                d->lowpass_algo == LOWPASS_ALGO_BILATERAL, &base->buffer);
   if(!err)
   {
-    dt_halide_buffer_t *const contrast = dt_halide_table(d->ctable, 65536);
-    dt_halide_buffer_t *const brightness = dt_halide_table(d->ltable, 65536);
     const float *const c = d->cunbounded_coeffs;
     const float *const l = d->lunbounded_coeffs;
-    err = call->backend->lowpass(call->input, &base->buffer, &contrast->buffer, c[0], c[1], c[2],
-                                  &brightness->buffer, l[0], l[1], l[2], d->saturation, d->unbound,
-                                  call->output);
-    dt_halide_free(brightness);
-    dt_halide_free(contrast);
+    err = call->backend->lowpass(call->input, &base->buffer, &d->contrast_curve->buffer, c[0], c[1], c[2],
+                                 &d->brightness_curve->buffer, l[0], l[1], l[2],
+                                 d->saturation, d->unbound, call->output);
   }
   dt_halide_free(base);
   return err;
@@ -242,7 +239,7 @@ void commit_params(dt_iop_module_t *self,
 {
   const dt_iop_lowpass_params_t *const p = p1;
   dt_iop_lowpass_data_t *d = piece->data;
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
   d->order = p->order;
   d->radius = fmaxf(.1f, p->radius);
   d->contrast = p->contrast;
@@ -299,6 +296,8 @@ void commit_params(dt_iop_module_t *self,
                         d->ltable[CLAMP((int)(xl[2] * 0x10000ul), 0, 0xffff)],
                         d->ltable[CLAMP((int)(xl[3] * 0x10000ul), 0, 0xffff)] };
   dt_iop_estimate_exp(xl, yl, 4, d->lunbounded_coeffs);
+  d->contrast_curve = dt_iop_bind_table(piece, d->ctable, G_N_ELEMENTS(d->ctable));
+  d->brightness_curve = dt_iop_bind_table(piece, d->ltable, G_N_ELEMENTS(d->ltable));
 }
 
 void init_pipe(dt_iop_module_t *self,

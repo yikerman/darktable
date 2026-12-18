@@ -263,11 +263,10 @@ typedef enum dt_iop_ashift_bounding_t
 typedef enum dt_iop_ashift_jobcode_t
 {
   ASHIFT_JOBCODE_NONE = 0,
-  ASHIFT_JOBCODE_GET_STRUCTURE = 1,
-  ASHIFT_JOBCODE_FIT = 2,
-  ASHIFT_JOBCODE_GET_STRUCTURE_LINES = 3,
-  ASHIFT_JOBCODE_GET_STRUCTURE_QUAD = 4,
-  ASHIFT_JOBCODE_DO_CROP = 5
+  ASHIFT_JOBCODE_FIT,
+  ASHIFT_JOBCODE_GET_STRUCTURE_LINES,
+  ASHIFT_JOBCODE_GET_STRUCTURE_QUAD,
+  ASHIFT_JOBCODE_DO_CROP
 } dt_iop_ashift_jobcode_t;
 
 typedef struct dt_iop_ashift_params_t
@@ -384,8 +383,6 @@ typedef struct dt_iop_ashift_gui_data_t
   dt_iop_ashift_line_t *lines;
   int lines_in_width;
   int lines_in_height;
-  int lines_x_off;
-  int lines_y_off;
   int lines_count;
   int vertical_count;
   int horizontal_count;
@@ -405,7 +402,6 @@ typedef struct dt_iop_ashift_gui_data_t
   float crop_cx;
   float crop_cy;
   dt_iop_ashift_jobcode_t jobcode;
-  int jobparams;
   gboolean adjust_crop;
   float cl;	// shadow copy of dt_iop_ashift_data_t.cl
   float cr;	// shadow copy of dt_iop_ashift_data_t.cr
@@ -1377,52 +1373,42 @@ static void gamma_correct(const float *const in,
   }
 }
 
-// do actual line_detection based on LSD algorithm and return results according
-// to this module's conventions
-static gboolean line_detect(const float *const in,
-                       const int width,
-                       const int height,
-                       const int x_off,
-                       const int y_off,
-                       const float scale,
-                       dt_iop_ashift_line_t **alines,
-                       int *lcount,
-                       int *vcount,
-                       int *hcount,
-                       float *vweight,
-                       float *hweight,
-                       const dt_iop_ashift_enhance_t enhance,
-                       const gboolean is_raw)
+static GBytes *_measure_structure(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                                  const dt_iop_params_t *params, const void *request)
 {
+  const float *const in = dt_dev_pixelpipe_host(piece->pipe, image);
+  if(!in) return NULL;
+
+  const dt_iop_ashift_enhance_t enhance = *(const dt_iop_ashift_enhance_t *)request;
+  const gboolean is_raw = dt_image_is_raw(&piece->pipe->image);
+  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
+  const int width = roi->width, height = roi->height;
+  const int x_off = roi->x, y_off = roi->y;
+  const float scale = roi->scale;
   float *scratch = NULL;
   double *greyscale = NULL;
   double *lsd_lines = NULL;
   dt_iop_ashift_line_t *ashift_lines = NULL;
+  int lct = 0;
 
-  int vertical_count = 0;
-  int horizontal_count = 0;
-  float vertical_weight = 0.0f;
-  float horizontal_weight = 0.0f;
-
-  // the accepted preview also feeds subsequent fits
   if(is_raw || (enhance & ASHIFT_ENHANCE_DETAIL))
   {
     scratch = dt_iop_image_alloc(width, height, 4);
-    if(!scratch) goto error;
+    if(!scratch) goto done;
     if(is_raw) gamma_correct(in, scratch, width, height);
     if(enhance & ASHIFT_ENHANCE_DETAIL)
     {
       float *const enhanced = dt_iop_image_alloc(width, height, 4);
-      if(!enhanced) goto error;
+      if(!enhanced) goto done;
       const gboolean ok = _detail_enhance(is_raw ? scratch : in, scratch, enhanced, width, height);
       dt_free_align(scratch);
       scratch = enhanced;
-      if(!ok) goto error;
+      if(!ok) goto done;
     }
   }
 
   greyscale = malloc(sizeof(double) * width * height);
-  if(!greyscale) goto error;
+  if(!greyscale) goto done;
   rgb2grey256(scratch ? scratch : in, greyscale, width, height);
 
   // if requested perform an additional edge enhancement step
@@ -1441,14 +1427,12 @@ static gboolean line_detect(const float *const in,
                                    LSD_ANG_TH, LSD_LOG_EPS, LSD_DENSITY_TH,
                                    LSD_N_BINS, NULL, NULL, NULL);
 
-  // we count the lines that we really want to use
-  int lct = 0;
   if(lines_count > 0)
   {
     // aggregate lines data into our own structures
     ashift_lines = malloc(sizeof(dt_iop_ashift_line_t) * lines_count);
 
-    if(ashift_lines == NULL) goto error;
+    if(!ashift_lines) goto done;
 
     for(int n = 0; n < lines_count; n++)
     {
@@ -1515,17 +1499,9 @@ static gboolean line_detect(const float *const in,
       dt_iop_ashift_linetype_t type = ASHIFT_LINE_IRRELEVANT;
 
       if(vertical && relevant)
-      {
         type = ASHIFT_LINE_VERTICAL_SELECTED;
-        vertical_count++;
-        vertical_weight += weight;
-      }
       else if(horizontal && relevant)
-      {
         type = ASHIFT_LINE_HORIZONTAL_SELECTED;
-        horizontal_count++;
-        horizontal_weight += weight;
-      }
       ashift_lines[lct].type = type;
 
       // the next valid line
@@ -1533,9 +1509,7 @@ static gboolean line_detect(const float *const in,
     }
   }
 #ifdef ASHIFT_DEBUG
-    printf("%d lines (vertical %d, horizontal %d, not relevant %d)\n",
-           lines_count, vertical_count,
-           horizontal_count, lct - vertical_count - horizontal_count);
+    printf("%d lines\n", lct);
     float xmin = FLT_MAX, xmax = FLT_MIN, ymin = FLT_MAX, ymax = FLT_MIN;
     for(int n = 0; n < lct; n++)
     {
@@ -1556,54 +1530,11 @@ static gboolean line_detect(const float *const in,
     printf("xmin %.0f, xmax %.0f, ymin %.0f, ymax %.0f\n", xmin, xmax, ymin, ymax);
 #endif
 
-  // store results in provided locations
-  *lcount = lct;
-  *vcount = vertical_count;
-  *vweight = vertical_weight;
-  *hcount = horizontal_count;
-  *hweight = horizontal_weight;
-  *alines = ashift_lines;
-
-  // free intermediate buffers
+done:
   free(lsd_lines);
   free(greyscale);
   dt_free_align(scratch);
-  return lct > 0;
-
-error:
-  free(lsd_lines);
-  free(greyscale);
-  dt_free_align(scratch);
-  return FALSE;
-}
-
-// get image from buffer, analyze for structure and save results
-static int _get_structure(dt_iop_module_t *self,
-                          const dt_iop_ashift_enhance_t enhance)
-{
-  dt_iop_ashift_gui_data_t *g = self->gui_data;
-
-  const dt_iop_roi_t *const roi = &g->pd.roi;
-  g->lines_count = 0;
-  g->vertical_count = 0;
-  g->horizontal_count = 0;
-  g_clear_pointer(&g->lines, free);
-
-  if(!line_detect(g->pd.buf, roi->width, roi->height, roi->x, roi->y, roi->scale,
-                  &g->lines, &g->lines_count, &g->vertical_count, &g->horizontal_count,
-                  &g->vertical_weight, &g->horizontal_weight,
-                  enhance, dt_image_is_raw(&self->dev->image_storage)))
-  {
-    g_clear_pointer(&g->lines, free);
-    return FALSE;
-  }
-
-  g->lines_in_width = roi->width;
-  g->lines_in_height = roi->height;
-  g->lines_x_off = roi->x;
-  g->lines_y_off = roi->y;
-  g->lines_version++;
-  return TRUE;
+  return g_bytes_new_with_free_func(ashift_lines, lct * sizeof(*ashift_lines), free, ashift_lines);
 }
 
 
@@ -1860,15 +1791,10 @@ static gboolean _remove_outliers(const dt_iop_module_t *self)
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-  const int width = g->lines_in_width;
-  const int height = g->lines_in_height;
-  const int xmin = g->lines_x_off;
-  const int ymin = g->lines_y_off;
-  const int xmax = xmin + width;
-  const int ymax = ymin + height;
-
-  if(g->lines_count < 1)
-    return TRUE;
+  const int xmin = g->pd.roi.x;
+  const int ymin = g->pd.roi.y;
+  const int xmax = xmin + g->lines_in_width;
+  const int ymax = ymin + g->lines_in_height;
   // holds the index set of lines we want to work on
   int *lines_set = malloc(sizeof(int) * g->lines_count);
   // holds the result of ransac
@@ -1880,10 +1806,8 @@ static gboolean _remove_outliers(const dt_iop_module_t *self)
   int vnb = 0, vcount = 0;
   int hnb = 0, hcount = 0;
 
-  // just to be on the safe side
-  if(g->lines == NULL) goto error;
-
   // generate index list for the vertical lines
+  g->vertical_weight = 0.f;
   for(int n = 0; n < g->lines_count; n++)
   {
     // is this a selected vertical line?
@@ -1892,6 +1816,7 @@ static gboolean _remove_outliers(const dt_iop_module_t *self)
 
     lines_set[vnb] = n;
     inout_set[vnb] = 0;
+    g->vertical_weight += g->lines[n].weight;
     vnb++;
   }
 
@@ -1917,6 +1842,7 @@ static gboolean _remove_outliers(const dt_iop_module_t *self)
   g->lines_version++;
 
   // now generate index list for the horizontal lines
+  g->horizontal_weight = 0.f;
   for(int n = 0; n < g->lines_count; n++)
   {
     // is this a selected horizontal line?
@@ -1925,6 +1851,7 @@ static gboolean _remove_outliers(const dt_iop_module_t *self)
 
     lines_set[hnb] = n;
     inout_set[hnb] = 0;
+    g->horizontal_weight += g->lines[n].weight;
     hnb++;
   }
 
@@ -2512,7 +2439,7 @@ static void do_crop(dt_iop_module_t *self, dt_iop_ashift_params_t *p)
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-  if(!g->pd.buf || g->fitting) return;
+  if(!g->pd.value || g->fitting) return;
 
   // reset fit margins if auto-cropping is off
   if(p->cropmode == ASHIFT_CROP_OFF)
@@ -2676,7 +2603,7 @@ static void crop_adjust(dt_iop_module_t *self,
 {
   dt_iop_ashift_gui_data_t *g = self->gui_data;
 
-  if(!g->pd.buf || g->fitting) return;
+  if(!g->pd.value || g->fitting) return;
 
   // get parameters for the homograph
   const float f_length_kb = (p->mode == ASHIFT_MODE_GENERIC)
@@ -3056,46 +2983,6 @@ static gboolean _do_clean_structure(dt_iop_module_t *self,
   return TRUE;
 }
 
-// helper function to start analysis for structural data and report about errors
-static gboolean _do_get_structure_auto(dt_iop_module_t *self,
-                                        const dt_iop_ashift_enhance_t enhance)
-{
-  dt_iop_ashift_gui_data_t *g = self->gui_data;
-
-  if(g->fitting) return FALSE;
-
-  g->fitting = 1;
-
-  if(!_get_structure(self, enhance))
-  {
-    dt_control_log(_("could not detect structural data in image"));
-#ifdef ASHIFT_DEBUG
-    // find out more
-    printf("do_get_structure: buf %p, width %d, height %d, lines %p, count %d\n",
-           g->pd.buf, g->pd.roi.width, g->pd.roi.height, g->lines, g->lines_count);
-#endif
-    goto error;
-  }
-
-  if(!_remove_outliers(self))
-  {
-    dt_control_log(_("could not run outlier removal"));
-#ifdef ASHIFT_DEBUG
-    // find out more
-    printf("_remove_outliers: buf %p, width %d, height %d, lines %p, count %d\n",
-           g->pd.buf, g->pd.roi.width, g->pd.roi.height, g->lines, g->lines_count);
-#endif
-    goto error;
-  }
-
-  g->fitting = 0;
-  return TRUE;
-
-error:
-  g->fitting = 0;
-  return FALSE;
-}
-
 // initialise the lines structure method
 static void _do_get_structure_lines(dt_iop_module_t *self)
 {
@@ -3119,8 +3006,6 @@ static void _do_get_structure_lines(dt_iop_module_t *self)
 
   g->lines_in_width = pipe->iwidth;
   g->lines_in_height = pipe->iheight;
-  g->lines_x_off = 0;
-  g->lines_y_off = 0;
 
   // we try to recover eventual saved lines
   _draw_retrieve_lines_from_params(self, ASHIFT_METHOD_LINES);
@@ -3189,8 +3074,6 @@ static void _do_get_structure_quad(dt_iop_module_t *self)
 
       g->lines_in_width = pipe->iwidth;
       g->lines_in_height = pipe->iheight;
-      g->lines_x_off = 0;
-      g->lines_y_off = 0;
       g->vertical_count = 2;
       g->horizontal_count = 2;
       g->vertical_weight = 2.0;
@@ -3210,10 +3093,6 @@ static void do_fit(dt_iop_module_t *self,
   dt_iop_ashift_gui_data_t *g = self->gui_data;
 
   if(g->fitting) return;
-
-  // if no structure available get it
-  if(g->lines == NULL)
-    if(!_do_get_structure_auto(self, ASHIFT_ENHANCE_NONE)) return;
 
   g->fitting = 1;
 
@@ -3665,7 +3544,7 @@ void gui_post_expose(dt_iop_module_t *self,
   const double lwidth = (dimmed ? 0.5 : 1.0) / zoom_scale;
   const double fillc = dimmed ? 0.9 : 0.2;
 
-  if(self->enabled && dt_iop_has_focus(self) && g->pd.buf)
+  if(self->enabled && dt_iop_has_focus(self) && g->pd.value)
   {
     const float iwd = g->pd.roi.width;
     const float iht = g->pd.roi.height;
@@ -4508,6 +4387,7 @@ int button_pressed(dt_iop_module_t *self,
   if(!handled && g->current_structure_method == ASHIFT_METHOD_LINES && which == GDK_BUTTON_PRIMARY)
   {
     // start to draw a manual line
+    dt_preview_cancel_measurement(self);
     g->draw_point_move = TRUE;
     g->lastx = pzx;
     g->lasty = pzy;
@@ -4827,11 +4707,8 @@ static gboolean _run_job(dt_iop_module_t *self)
     case ASHIFT_JOBCODE_GET_STRUCTURE_LINES:
       _do_get_structure_lines(self);
       break;
-    case ASHIFT_JOBCODE_GET_STRUCTURE:
-      _do_get_structure_auto(self, g->jobparams);
-      break;
     case ASHIFT_JOBCODE_FIT:
-      do_fit(self, p, g->jobparams);
+      do_fit(self, p, g->lastfit);
       break;
     default:
       dt_unreachable_codepath();
@@ -4848,12 +4725,57 @@ static void _record_crop(dt_iop_module_t *self)
   _swap_shadow_crop_box(p, g);
 }
 
-static void _request_job(dt_iop_module_t *self, const dt_iop_ashift_jobcode_t job, const int params)
+static void _apply_structure(dt_iop_module_t *self, const void *request, GBytes *result)
+{
+  dt_iop_ashift_gui_data_t *const g = self->gui_data;
+  size_t size;
+  const void *const lines = g_bytes_get_data(result, &size);
+  g_clear_pointer(&g->lines, free);
+  if(size) g->lines = malloc(size);
+  if(!g->lines)
+  {
+    dt_control_log(_("could not detect structural data in image"));
+    return;
+  }
+
+  // selection is editable, and only an accepted frame may advance the RANSAC sampler
+  memcpy(g->lines, lines, size);
+  g->lines_count = size / sizeof(*g->lines);
+  g->lines_in_width = g->pd.roi.width;
+  g->lines_in_height = g->pd.roi.height;
+  g->lines_version++;
+  if(!_remove_outliers(self))
+  {
+    g_clear_pointer(&g->lines, free);
+    g->lines_count = 0;
+    dt_control_log(_("could not run outlier removal"));
+  }
+  else if(g->lastfit != ASHIFT_FIT_NONE)
+  {
+    do_fit(self, self->params, g->lastfit);
+    _record_crop(self);
+  }
+  dt_control_queue_redraw_center();
+}
+
+static void _request_structure(dt_iop_module_t *self, const dt_iop_ashift_enhance_t enhance)
 {
   dt_iop_request_focus(self);
   dt_iop_ashift_gui_data_t *const g = self->gui_data;
+  g->jobcode = ASHIFT_JOBCODE_NONE;
+  if(!self->enabled) dt_dev_invalidate_all(self->dev);
+  if(!self->enabled || g->lastfit == ASHIFT_FIT_NONE)
+    dt_dev_add_history_item(self->dev, self, TRUE);
+  dt_preview_request_measurement(self, FALSE, &enhance, sizeof(enhance),
+                                 _measure_structure, _apply_structure);
+}
+
+static void _request_job(dt_iop_module_t *self, const dt_iop_ashift_jobcode_t job)
+{
+  dt_iop_request_focus(self);
+  dt_preview_cancel_measurement(self);
+  dt_iop_ashift_gui_data_t *const g = self->gui_data;
   g->jobcode = job;
-  g->jobparams = params;
   if(!_run_job(self)) dt_dev_invalidate_all(self->dev);
   if(job == ASHIFT_JOBCODE_FIT)
     _record_crop(self);
@@ -4885,6 +4807,7 @@ void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
   model_probe(self, p, g->lastfit);
 #endif
 
+  dt_preview_cancel_measurement(self);
   g->jobcode = ASHIFT_JOBCODE_DO_CROP;
   if(!_run_job(self) || w != g->cropmode) dt_dev_invalidate_all(self->dev);
 
@@ -4898,6 +4821,7 @@ void gui_reset(dt_iop_module_t *self)
 {
   dt_iop_ashift_params_t *p = self->params;
   dt_iop_ashift_gui_data_t *const g = self->gui_data;
+  dt_preview_cancel_measurement(self);
   g->jobcode = ASHIFT_JOBCODE_NONE;
   /* reset eventual remaining structures */
   _do_clean_structure(self, p, FALSE);
@@ -4941,7 +4865,11 @@ static void _event_fit_button_clicked(GtkGestureSingle *gesture,
       : control ? ASHIFT_FIT_ROTATION_BOTH_LINES
       : shift ? ASHIFT_FIT_BOTH_NO_ROTATION : ASHIFT_FIT_BOTH_SHEAR;
 
-  _request_job(self, ASHIFT_JOBCODE_FIT, g->lastfit);
+  // a fit clicked during detection uses the requested enhancement
+  if(g->lines_count)
+    _request_job(self, ASHIFT_JOBCODE_FIT);
+  else if(!self->preview_measurement)
+    _request_structure(self, ASHIFT_ENHANCE_NONE);
 }
 
 static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
@@ -4958,6 +4886,7 @@ static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
     dt_iop_ashift_params_t *p = self->params;
     dt_iop_ashift_gui_data_t *g = self->gui_data;
 
+    dt_preview_cancel_measurement(self);
     _do_clean_structure(self, p, TRUE);
     g->jobcode = ASHIFT_JOBCODE_NONE;
 
@@ -4992,8 +4921,8 @@ static void _event_structure_auto_clicked(GtkGestureSingle *gesture,
     }
 
     g->current_structure_method = ASHIFT_METHOD_AUTO;
-
-    _request_job(self, ASHIFT_JOBCODE_GET_STRUCTURE, enhance);
+    g->lastfit = ASHIFT_FIT_NONE;
+    _request_structure(self, enhance);
   }
 }
 
@@ -5043,7 +4972,7 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = calloc(1, sizeof(dt_iop_ashift_data_t));
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY;
 }
 
 void cleanup_pipe(dt_iop_module_t *self,
@@ -5149,7 +5078,6 @@ void reload_defaults(dt_iop_module_t *self)
     g->points_version = 0;
 
     g->jobcode = ASHIFT_JOBCODE_NONE;
-    g->jobparams = 0;
     g->adjust_crop = FALSE;
     g->lastx = g->lasty = -1.0f;
     g->crop_cx = g->crop_cy = 1.0f;
@@ -5172,7 +5100,7 @@ static gboolean _event_draw(GtkWidget *widget,
   const dt_iop_ashift_gui_data_t *g = self->gui_data;
   DT_GUARD_GUI_UPDATE(FALSE);
 
-  if(!g->pd.buf) return FALSE;
+  if(!g->pd.value) return FALSE;
   const gboolean isflipped = _is_portrait(self);
 
   char string_v[256];
@@ -5196,10 +5124,16 @@ void gui_focus(dt_iop_module_t *self, const gboolean in)
   darktable.develop->history_postpone_invalidate = in
     && dt_dev_modulegroups_test_activated(darktable.develop);
 
+  dt_iop_ashift_gui_data_t *const g = self->gui_data;
+  if(!in)
+  {
+    dt_preview_cancel_measurement(self);
+    if(g->jobcode != ASHIFT_JOBCODE_DO_CROP) g->jobcode = ASHIFT_JOBCODE_NONE;
+  }
+
   if(self->enabled)
   {
     dt_iop_ashift_params_t *p = self->params;
-    dt_iop_ashift_gui_data_t *g = self->gui_data;
     if(in)
     {
       _shadow_crop_box(p,g);
@@ -5237,7 +5171,7 @@ static void _event_structure_manual_clicked(GtkGestureSingle *gesture,
   DT_GUARD_GUI_UPDATE();
   const dt_iop_ashift_gui_data_t *const g = self->gui_data;
   _request_job(self, dt_gui_get_widget(gesture) == g->structure_quad
-               ? ASHIFT_JOBCODE_GET_STRUCTURE_QUAD : ASHIFT_JOBCODE_GET_STRUCTURE_LINES, 0);
+               ? ASHIFT_JOBCODE_GET_STRUCTURE_QUAD : ASHIFT_JOBCODE_GET_STRUCTURE_LINES);
 }
 
 // the structure buttons implement radio-button behavior by managing all
@@ -5284,7 +5218,6 @@ void gui_init(dt_iop_module_t *self)
   g->selecting_lines_version = 0;
 
   g->jobcode = ASHIFT_JOBCODE_NONE;
-  g->jobparams = 0;
   g->adjust_crop = FALSE;
   g->lastx = g->lasty = -1.0f;
   g->crop_cx = g->crop_cy = 1.0f;

@@ -72,7 +72,7 @@ static gboolean _adjustment_box(const dt_preview_adjustment_t *a, const dt_dev_p
   return TRUE;
 }
 
-static GBytes *_measure_adjustment(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+static GBytes *_measure_adjustment(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                    const dt_iop_params_t *params, const void *request)
 {
   const dt_preview_adjustment_t *const a = request;
@@ -81,7 +81,11 @@ static GBytes *_measure_adjustment(const dt_dev_pixelpipe_iop_t *piece, const fl
   if(!proposal) return NULL;
   memcpy(proposal, params, size);
   int box[4];
-  if(_adjustment_box(a, piece, box)) a->adjust(piece, pixels, box, a->channel, proposal);
+  if(_adjustment_box(a, piece, box) && a->adjust(piece, image, box, a->channel, proposal))
+  {
+    dt_free_align(proposal);
+    return NULL;
+  }
   return g_bytes_new_with_free_func(proposal, size, dt_free_align_ptr, proposal);
 }
 
@@ -115,6 +119,7 @@ void dt_preview_data_alloc(dt_preview_data_t *pd, dt_iop_module_t *module)
 {
   *pd = (dt_preview_data_t){ .module = module };
   module->preview_data = pd;
+  module->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
 }
 
 void dt_preview_data_free(dt_preview_data_t *pd)
@@ -136,7 +141,7 @@ void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *d
   g_clear_pointer(&piece->readout, dt_dev_readout_free);
   piece->readout = g_new0(dt_dev_readout_t, 1);
   piece->readout->module = piece->module;
-  piece->readout->hash = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE);
+  piece->readout->hash = dt_dev_readout_key(piece);
   piece->readout->value = g_bytes_new(data, size);
 }
 
@@ -147,7 +152,7 @@ void dt_preview_data_record(dt_dev_pixelpipe_iop_t *piece, float *pixels,
   piece->readout = g_new(dt_dev_readout_t, 1);
   *piece->readout = (dt_dev_readout_t){
     .module = piece->module,
-    .hash = dt_dev_pixelpipe_piece_hash(piece, &piece->processed_roi_out, TRUE),
+    .hash = dt_dev_readout_key(piece),
     .iop_order = piece->iop_order, .roi = piece->processed_roi_in,
     .width = width, .height = height, .components = components,
     .value = g_bytes_new_with_free_func(pixels, width * height * components * sizeof(float),
@@ -159,13 +164,13 @@ void dt_preview_data_apply(dt_preview_data_t *pd, const dt_dev_readout_t *plane)
 {
   pd->frame_width = plane->frame_width;
   pd->frame_height = plane->frame_height;
+  pd->iop_order = plane->iop_order;
+  pd->roi = plane->roi;
   if(pd->value == plane->value
      || (!plane->components && pd->value && g_bytes_equal(pd->value, plane->value))) return;
   g_clear_pointer(&pd->value, g_bytes_unref);
   pd->value = g_bytes_ref(plane->value);
   pd->buf = plane->components ? g_bytes_get_data(pd->value, NULL) : NULL;
-  pd->iop_order = plane->iop_order;
-  pd->roi = plane->roi;
   pd->width = plane->width;
   pd->height = plane->height;
   pd->components = plane->components;

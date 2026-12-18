@@ -868,12 +868,15 @@ static gboolean rt_masks_form_is_in_roi(dt_iop_module_t *self,
                                         const dt_dev_pixelpipe_iop_t *piece,
                                         dt_masks_form_t *form,
                                         const dt_iop_roi_t *roi_in,
-                                        const dt_iop_roi_t *roi_out)
+                                        const dt_iop_roi_t *roi_out,
+                                        dt_iop_roi_t *bounds)
 {
   // we get the area for the form
   int fl, ft, fw, fh;
 
   if(!dt_masks_get_area(self, piece, form, &fw, &fh, &fl, &ft)) return FALSE;
+
+  *bounds = (dt_iop_roi_t){ fl, ft, fw, fh, 1.f };
 
   // is the form outside of the roi?
   fw *= roi_in->scale, fh *= roi_in->scale, fl *= roi_in->scale, ft *= roi_in->scale;
@@ -2667,9 +2670,10 @@ static void rt_mask_centroid(const float *const mask_scaled,
 }
 
 // Return TRUE in case of an error
-static gboolean rt_build_scaled_mask(float *const mask,
+static gboolean rt_build_scaled_mask(const dt_dev_pixelpipe_iop_t *piece,
+                                 dt_masks_form_t *form,
                                  dt_iop_roi_t *const roi_mask,
-                                 float **mask_scaled,
+                                 dt_halide_buffer_t **coverage,
                                  dt_iop_roi_t *roi_mask_scaled,
                                  const dt_iop_roi_t *const roi_in,
                                  const int dx,
@@ -2690,8 +2694,15 @@ static gboolean rt_build_scaled_mask(float *const mask,
   roi_mask_scaled->scale = roi_in->scale;
 
   rt_intersect_2_rois(roi_mask_scaled, roi_in, dx, dy, padding, roi_mask_scaled);
-  if(roi_mask_scaled->width < 1 || roi_mask_scaled->height < 1)
-    goto cleanup;
+  if(roi_mask_scaled->width <= 2 || roi_mask_scaled->height <= 2) return FALSE;
+
+  *coverage = dt_masks_get_repair(piece, form->formid, roi_mask_scaled, count);
+  if(*coverage) return FALSE;
+
+  float *mask = NULL;
+  dt_masks_get_mask(piece->module, piece, form, &mask,
+                    &roi_mask->width, &roi_mask->height, &roi_mask->x, &roi_mask->y);
+  if(!mask) return FALSE;
 
   const int x_to = roi_mask_scaled->width + roi_mask_scaled->x;
   const int y_to = roi_mask_scaled->height + roi_mask_scaled->y;
@@ -2727,13 +2738,15 @@ static gboolean rt_build_scaled_mask(float *const mask,
     }
   }
   *count = nmask;
+  *coverage = dt_masks_bind_repair(piece, form->formid, roi_mask_scaled, mask_tmp, nmask);
 
 cleanup:
-  *mask_scaled = mask_tmp;
+  dt_free_align(mask);
   return error;
 }
 
-static int _convert(const dt_iop_order_iccprofile_info_t *profile, const dt_halide_backend_t *backend,
+static int _convert(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_order_iccprofile_info_t *profile,
+                    const dt_halide_backend_t *backend,
                     halide_buffer_t *input, halide_buffer_t *output, const gboolean to_lab,
                     const gboolean preview)
 {
@@ -2742,7 +2755,7 @@ static int _convert(const dt_iop_order_iccprofile_info_t *profile, const dt_hali
                   : backend->lab_to_rgb(input, DT_HALIDE_MATRIX(xyz_to_srgb_transposed), output);
 
   // preview levels use the stored curves even when the working space has an HDR transfer
-  const dt_halide_call_t call = { backend, input, output };
+  const dt_halide_call_t call = { backend, input, output, .profile_tables = &piece->pipe->profile_tables };
   return preview ? dt_halide_lab_curves(&call, profile, to_lab) : dt_halide_lab(&call, profile, to_lab);
 }
 
@@ -2754,7 +2767,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
   if(!d->result.auto_scale && _neutral_levels(levels)) return 0;
 
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  int err = _convert(profile, backend, layer, lab, TRUE, TRUE);
+  int err = _convert(piece, profile, backend, layer, lab, TRUE, TRUE);
   if(err) return err;
 
   if(d->result.auto_scale)
@@ -2763,8 +2776,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
     halide_buffer_t stats = { .host = (uint8_t *)d->result.levels, .dimensions = 1, .dim = &dim,
                               .type = { .code = halide_type_float, .bits = 32 } };
     err = backend->retouch_measure(lab, &stats);
-    if(!err) err = halide_copy_to_host(NULL, &stats);
-    halide_device_free(NULL, &stats);
+    err = dt_halide_readback(err, &stats);
     if(err) return err;
     _clamp_levels(d->result.levels);
     levels = d->result.levels;
@@ -2774,7 +2786,7 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
   const float delta = (levels[2] - levels[0]) * .5f;
   const float gamma = powf(10.f, (levels[1] - (levels[0] + delta)) / delta);
   err = backend->retouch_levels(lab, levels[0], levels[2], gamma, adjusted);
-  if(!err) err = _convert(profile, backend, adjusted, layer, FALSE, TRUE);
+  if(!err) err = _convert(piece, profile, backend, adjusted, layer, FALSE, TRUE);
   return err;
 }
 
@@ -2792,13 +2804,13 @@ static int _blur(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
   dt_bilateral_t grid;
   dt_bilateral_grid_size(&grid, roi->width, roi->height, 100.f, sigma, 100.f);
-  int err = _convert(profile, backend, layer, patch, TRUE, FALSE);
+  int err = _convert(piece, profile, backend, layer, patch, TRUE, FALSE);
   // the fixed sRGB matrix fallback clears alpha, the working-profile transform preserves it
   if(!err)
     err = backend->bilateral_grid(patch, grid.size_x, grid.size_y, grid.size_z,
                                      grid.sigma_s, grid.sigma_s_inv, grid.sigma_r_inv,
                                      .04f * grid.sigma_r, !profile, scratch);
-  if(!err) err = _convert(profile, backend, scratch, patch, FALSE, FALSE);
+  if(!err) err = _convert(piece, profile, backend, scratch, patch, FALSE, FALSE);
   return err;
 }
 
@@ -2810,30 +2822,44 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   const float weight = (2.f - 1.f / (.1575f * sqrtf(nmask) + .8f)) * .25f;
   const float epsilon = .1f / 255.f;
   const float threshold = epsilon * epsilon * weight * weight;
-  float error;
-  halide_buffer_t residual = { .host = (uint8_t *)&error, .type = { .code = halide_type_float, .bits = 32 } };
+  const int iterations = d->params.max_heal_iter;
+  // the host check only stops submitting work. Groups of sqrt(n) bound both
+  // the number of checks and the number of steps after convergence by sqrt(n)
+  const int interval = dt_halide_on_device(backend) ? (int)ceilf(sqrtf(MAX(1, iterations))) : 1;
+  float error[2];
+  halide_buffer_t residual[2];
+  for(int k = 0; k < 2; k++)
+    residual[k] = (halide_buffer_t){ .host = (uint8_t *)&error[k], .type = { .code = halide_type_float, .bits = 32 } };
   dt_halide_buffer_t *const diff[] = { dt_halide_alloc(backend, roi), dt_halide_alloc(backend, roi) };
   int err = halide_error_code_out_of_memory;
   if(!diff[0] || !diff[1]) goto cleanup;
 
   int current = 0;
   err = backend->retouch_combine(layer, source, -1.f, &diff[current]->buffer);
-  for(int i = 0; !err && i < d->params.max_heal_iter; ++i)
+  for(int i = 0; !err && i < iterations; ++i)
   {
     if(dt_dev_piece_shutdown(piece, TRUE))
     {
       err = halide_error_code_generic_error;
       break;
     }
-    err = backend->retouch_heal(&diff[current]->buffer, mask, weight, &diff[1 - current]->buffer, &residual);
+    halide_buffer_t *const src = &diff[current]->buffer;
+    halide_buffer_t *const dst = &diff[1 - current]->buffer;
+    halide_buffer_t *const next = &residual[1 - current];
+    err = i % interval == 0
+      ? backend->retouch_heal(src, mask, weight, dst, next)
+      : backend->retouch_heal_next(src, mask, weight, &residual[current], threshold, dst, next);
     current = 1 - current;
-    if(!err) err = halide_copy_to_host(NULL, &residual);
-    if(!err && error < threshold) break;
+    if(!err && i + 1 < iterations && (i + 1) % interval == 0)
+    {
+      err = halide_copy_to_host(NULL, next);
+      if(!err && error[current] < threshold) break;
+    }
   }
   if(!err) err = backend->retouch_combine(source, &diff[current]->buffer, 1.f, patch);
 
 cleanup:
-  halide_device_free(NULL, &residual);
+  for(int k = 0; k < 2; k++) halide_device_free(NULL, &residual[k]);
   dt_halide_free(diff[0]);
   dt_halide_free(diff[1]);
   return err;
@@ -2841,15 +2867,12 @@ cleanup:
 
 static int _repair(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t *backend,
                    halide_buffer_t *layer, const dt_iop_retouch_form_data_t *form,
-                   const dt_iop_roi_t *roi, float *mask, const size_t count, const int dx,
+                   const dt_iop_roi_t *roi, dt_halide_buffer_t *coverage, const size_t count, const int dx,
                    const int dy, const float angle, const float opacity, const gboolean display)
 {
   const gboolean fill = form->algorithm == DT_IOP_RETOUCH_FILL;
   const gboolean blur = form->algorithm == DT_IOP_RETOUCH_BLUR;
   const gboolean copy = !fill && (!blur || fabsf(form->blur_radius) > .1f);
-  dt_halide_buffer_t coverage;
-  dt_halide_bind_channels(&coverage, roi, mask, 1);
-  coverage.buffer.flags = halide_buffer_flag_host_dirty;
 
   dt_halide_buffer_t *const src = copy ? dt_halide_alloc(backend, roi) : NULL;
   dt_halide_buffer_t *const dst = dt_halide_alloc(backend, roi);
@@ -2877,14 +2900,14 @@ static int _repair(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_
     else
     {
       float cx, cy;
-      rt_mask_centroid(mask, roi, &cx, &cy);
+      rt_mask_centroid(coverage->storage, roi, &cx, &cy);
       cx += roi->x - layer->dim[0].min - dx;
       cy += roi->y - layer->dim[1].min - dy;
       err = backend->retouch_rotate(layer, dx, dy, cx, cy, cosf(angle), sinf(angle), patch);
     }
     if(!err && form->algorithm == DT_IOP_RETOUCH_HEAL)
     {
-      err = _heal(piece, backend, roi, layer, patch, &coverage.buffer, count, result);
+      err = _heal(piece, backend, roi, layer, patch, &coverage->buffer, count, result);
       patch = &dst->buffer;
       result = &src->buffer;
     }
@@ -2892,12 +2915,11 @@ static int _repair(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_
 
   // finish reading the source before writing any part of an overlapping destination
   if(!err)
-    err = backend->retouch_mix(layer, patch, &coverage.buffer, opacity, display, fill,
+    err = backend->retouch_mix(layer, patch, &coverage->buffer, opacity, display, fill,
                                 DT_HALIDE_RGB(color), result);
   if(!err) err = backend->retouch_stamp(result, layer);
 
 cleanup:
-  halide_device_free(NULL, &coverage.buffer);
   dt_halide_free(src);
   dt_halide_free(dst);
   return err;
@@ -2932,7 +2954,8 @@ static int _process_forms(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_b
     const dt_iop_retouch_form_data_t *const edit = &p->rt_forms[i];
     if(edit->algorithm == DT_IOP_RETOUCH_NONE) continue;
     dt_masks_form_t *const form = dt_masks_get_from_id_ext(piece->pipe->forms, point->formid);
-    if(!form || !rt_masks_form_is_in_roi(piece->module, piece, form, roi, roi)) continue;
+    dt_iop_roi_t bounds;
+    if(!form || !rt_masks_form_is_in_roi(piece->module, piece, form, roi, roi, &bounds)) continue;
     if(dt_dev_piece_shutdown(piece, TRUE)) return halide_error_code_generic_error;
 
     float dx = 0.f, dy = 0.f, angle = 0.f;
@@ -2944,22 +2967,14 @@ static int _process_forms(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_b
         continue;
     }
 
-    dt_iop_roi_t bounds = { 0 }, window = { 0 };
-    float *mask = NULL, *scaled = NULL;
-    dt_masks_get_mask(piece->module, piece, form, &mask,
-                      &bounds.width, &bounds.height, &bounds.x, &bounds.y);
-    if(!mask) continue;
-
+    dt_iop_roi_t window;
+    dt_halide_buffer_t *coverage = NULL;
     size_t count = 0;
-    const gboolean failed = rt_build_scaled_mask(mask, &bounds, &scaled, &window, roi,
-                                                 dx, dy, edit->algorithm, &count);
-    dt_free_align(mask);
-    if(failed) return halide_error_code_out_of_memory;
-    int err = 0;
-    if(count && window.width > 2 && window.height > 2)
-      err = _repair(piece, backend, layer, edit, &window, scaled, count,
-                    dx, dy, angle, point->opacity, display);
-    dt_free_align(scaled);
+    if(rt_build_scaled_mask(piece, form, &bounds, &coverage, &window, roi, dx, dy, edit->algorithm, &count))
+      return halide_error_code_out_of_memory;
+    const int err = count ? _repair(piece, backend, layer, edit, &window, coverage, count,
+                                    dx, dy, angle, point->opacity, display) : 0;
+    dt_halide_free(coverage);
     if(err) return err;
   }
   return 0;

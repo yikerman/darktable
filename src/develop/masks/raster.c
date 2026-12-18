@@ -117,9 +117,10 @@ static gboolean _source_mask_on_preview(const dt_masks_form_t *const form,
   gboolean ok = FALSE;
   const dt_dev_pixelpipe_iop_t *piece = dt_dev_distort_get_iop_pipe(dev, pipe, source);
   const dt_masks_point_raster_t *const ref = form->points->data;
-  const float *const mask =
+  dt_halide_buffer_t *const plane =
     piece && pipe->plan_complete && dt_dev_pixelpipe_writes_raster(piece)
     ? g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(ref->id)) : NULL;
+  const float *const mask = plane ? dt_halide_host(plane) : NULL;
   if(mask && piece->processed_roi_out.width > 0 && piece->processed_roi_out.height > 0)
   {
     // the mask is at the roi's scale, the grid in unscaled space
@@ -317,20 +318,12 @@ static int _raster_get_mask_roi(const dt_iop_module_t *const module,
 
   const dt_dev_pixelpipe_iop_t *const source =
     dt_dev_pixelpipe_raster_source(piece, p->source, p->instance);
-  const float *const raster = dt_dev_get_raster_mask(source, p->id, (dt_dev_pixelpipe_iop_t *)piece);
-  if(!raster)
-  {
-    dt_print(DT_DEBUG_MASKS, "[masks] raster form %d: no raster mask from '%s' id=%d",
-             form->formid, p->source, p->id);
-    return _raster_unresolved(buffer, roi);
-  }
-
-  const size_t npix = (size_t)roi->width * roi->height;
-  // hand the raw 0..1 mask to the group compositor; opacity and the per-element
-  // invert (DT_MASKS_STATE_INVERSE) are applied there like any other element
-  memcpy(buffer, raster, npix * sizeof(float));
-
-  return 1;
+  dt_dev_pixelpipe_iop_t *const target = (dt_dev_pixelpipe_iop_t *)piece;
+  dt_halide_buffer_t *const raster = dt_dev_get_raster_mask(source, p->id, target);
+  if(!raster) return _raster_unresolved(buffer, roi);
+  if(dt_halide_download(raster, buffer)) target->process_failed = TRUE;
+  dt_halide_free(raster);
+  return !target->process_failed;
 }
 
 // the function table for raster forms: most geometric and mouse callbacks are

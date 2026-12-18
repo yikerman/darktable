@@ -63,6 +63,59 @@ static RGB _gamut_mapping(const RGB &xyz, Expr compression, Expr clip)
   return { Y * mapped_x / mapped_y, Y, Y * (1.f - mapped_x - mapped_y) / mapped_y };
 }
 
+class CheckerPatches : public Generator<CheckerPatches>
+{
+public:
+  Input<Buffer<float, 3>> input{ "input" };
+  Input<Buffer<float, 1>> boxes{ "boxes" };
+  Input<float[9]> inverse{ "inverse" };
+  Input<float> radius_x{ "radius_x" }, radius_y{ "radius_y" };
+  Output<Buffer<float, 2>> output{ "output" };
+
+  void generate()
+  {
+    dt::interleaved_rgba(input);
+    boxes.dim(0).set_min(0);
+    output.dim(0).set_bounds(0, 4);
+    output.dim(1).set_min(0);
+
+    Var c, k, y;
+    RDom r(0, input.dim(0).extent(), 0, input.dim(1).extent());
+    r.where(r.x >= cast<int>(boxes(6*k)) && r.x < cast<int>(boxes(6*k + 1))
+            && r.y >= cast<int>(boxes(6*k + 2)) && r.y < cast<int>(boxes(6*k + 3)));
+
+    // the homography maps local pixel centers into the unwarped chart
+    const Expr x0 = r.x + .5f, y0 = r.y + .5f;
+    const auto project = [&](int i) {
+      return x0 * inverse[3*i] + y0 * inverse[3*i + 1] + inverse[3*i + 2];
+    };
+    const Expr u = strict_float(project(0) / project(2) - boxes(6*k + 4));
+    const Expr v = strict_float(project(1) / project(2) - boxes(6*k + 5));
+    r.where(abs(u) < radius_x && abs(v) < radius_y);
+
+    output(c, k) = 0.f;
+    output(c, k) += select(c == 3, 1.f, input(input.dim(0).min() + r.x, input.dim(1).min() + r.y, c));
+    Func rows = output.update().rfactor(r.y, y);
+    rows.compute_root().bound(c, 0, 4).reorder(c, y, k).unroll(c);
+    rows.update().reorder(c, r.x, y, k).unroll(c);
+    output.bound(c, 0, 4).unroll(c);
+    output.update().reorder(c, r.y, k).unroll(c);
+    if(get_target().has_gpu_feature())
+    {
+      Var yi, ki;
+      rows.gpu_tile(y, k, yi, ki, 64, 1, TailStrategy::GuardWithIf);
+      rows.update().gpu_tile(y, k, yi, ki, 64, 1, TailStrategy::GuardWithIf);
+      output.gpu_tile(k, ki, 32, TailStrategy::GuardWithIf);
+      output.update().gpu_tile(k, ki, 32, TailStrategy::GuardWithIf);
+    }
+    else
+    {
+      rows.parallel(k);
+      rows.update().parallel(k);
+    }
+  }
+};
+
 class ColorCalibration : public Generator<ColorCalibration>
 {
 public:
@@ -137,6 +190,7 @@ public:
 }
 
 HALIDE_REGISTER_GENERATOR(ColorCalibration, dt_channelmixerrgb)
+HALIDE_REGISTER_GENERATOR(CheckerPatches, dt_checker_patches)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

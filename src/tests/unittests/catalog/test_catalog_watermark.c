@@ -99,11 +99,29 @@ static void _svg(void **state)
   assert_int_not_equal(piece.plan.operation, red.operation);
 
   const dt_hash_t blue = piece.plan.output;
+  _render(out);
+  assert_float_equal(out[2], 1.f, 1e-6f);
   dt_metadata_set(id, "Xmp.dc.description", "unused", FALSE);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.output, blue);
+  memcpy(module.params, module.default_params, module.params_size);
+  *(float *)module.get_p(module.params, "opacity") = 50.f;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  _render(out);
+  assert_float_equal(out[2], .5f, 1e-6f);
+
+  *(float *)module.get_p(module.params, "xoffset") = .5f;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  _render(out);
+  assert_float_equal(out[2], 0.f, 1e-6f);
+  assert_float_equal(out[4 * 4 + 2], .5f, 1e-6f);
+  module.commit_params(&module, module.default_params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   const char *empty = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>";
   assert_true(g_file_set_contents(file, empty, -1, NULL));
+  piece.release_device(&piece);
   _render(out);
   assert_float_equal(out[2], 1.f, 1e-6f);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
@@ -150,6 +168,14 @@ static void _png(void **state)
   assert_float_equal(out[0], .5f, 1e-6f);
   assert_float_equal(out[1], 4.f / 3.f, 1e-6f);
   assert_float_equal(out[2], -.5f, 1e-6f);
+  assert_float_equal(out[3], in[3], 0.f);
+
+  const dt_iop_roi_t adjacent = { 5, 3, 1, 1, 1.f };
+  module.process(&module, &piece, in, out, &adjacent, &adjacent);
+  assert_false(piece.process_failed);
+  assert_float_equal(out[0], .125f, 1e-6f);
+  assert_float_equal(out[1], 1.5f, 1e-6f);
+  assert_float_equal(out[2], -.375f, 1e-6f);
   assert_float_equal(out[3], in[3], 0.f);
 
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);

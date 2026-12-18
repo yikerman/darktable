@@ -118,8 +118,8 @@ const char **description(dt_iop_module_t *self)
                                       _("non-linear, RGB, display-referred"));
 }
 
-static void _auto_levels(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
-                         int *box, int channel, dt_iop_params_t *params);
+static int _auto_levels(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                        const int *box, int channel, dt_iop_params_t *params);
 
 static void _turn_select_region_off(dt_iop_module_t *self)
 {
@@ -726,7 +726,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_rgblevels_params_t *const p = (const dt_iop_rgblevels_params_t *)p1;
 
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   const gboolean linked = p->autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS;
   d->norm = linked ? p->preserve_colors : DT_RGB_NORM_NONE;
   for(int c = 0; c < 3; c++)
@@ -870,6 +870,7 @@ const dt_action_def_t _action_def_levels
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_rgblevels_gui_data_t *g = IOP_GUI_ALLOC(rgblevels);
 
   change_image(self);
@@ -952,44 +953,45 @@ void gui_init(dt_iop_module_t *self)
                               _("method to preserve colors when applying contrast"));
 }
 
-static void _auto_levels(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
-                         int *box, int channel, dt_iop_params_t *params)
+static int _auto_levels(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                        const int *box, int channel, dt_iop_params_t *params)
 {
   dt_iop_rgblevels_params_t *const p = params;
-  const dt_iop_order_iccprofile_info_t *const work_profile =
-    dt_ioppr_get_pipe_work_profile_info(piece->pipe);
-  const int width = piece->processed_roi_in.width;
   const gboolean linked = p->autoscale == DT_IOP_RGBLEVELS_LINKED_CHANNELS;
-  const gboolean norm = linked && p->preserve_colors != DT_RGB_NORM_NONE;
-  const int samples = linked && !norm ? 3 : 1;
+  const dt_iop_rgb_norms_t norm = linked ? p->preserve_colors : DT_RGB_NORM_NONE;
   if(linked) channel = 0;
 
-  float max = -FLT_MAX;
-  float min = FLT_MAX;
-  for(int y = box[1]; y <= box[3]; y++)
+  const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
+  const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+  const float *const weights = dt_halide_luma_weights(profile);
+  float extrema[2];
+  halide_dimension_t dim = { 0, 2, 1, 0 };
+  halide_buffer_t result = { .host = (uint8_t *)extrema, .dimensions = 1, .dim = &dim,
+                             .type = { .code = halide_type_float, .bits = 32 } };
+  int status;
+  if(norm == DT_RGB_NORM_NONE)
+    status = backend->rgblevels_measure(&image->buffer, box[0], box[1], box[2], box[3],
+                                         channel, linked ? 3 : 1, &result);
+  else if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const float *const in = pixels + (size_t)4 * width * y;
-    for(int x = box[0]; x <= box[2]; x++)
-    {
-      const float *const pixel = in + x * 4;
-      for(int c = 0; c < samples; c++)
-      {
-        const float value = norm ? dt_rgb_norm(pixel, p->preserve_colors, work_profile) : pixel[channel + c];
-        if(value >= 0.f)
-        {
-          max = fmaxf(max, value);
-          min = fminf(min, value);
-        }
-      }
-    }
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
+    status = backend->rgblevels_measure_trc(&image->buffer, box[0], box[1], box[2], box[3],
+                                             DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in),
+                                             &result);
   }
+  else
+    status = backend->rgblevels_measure_norm(&image->buffer, box[0], box[1], box[2], box[3],
+                                              norm, DT_HALIDE_RGB(weights), &result);
+  const int err = dt_halide_readback(status, &result);
+  if(err) return err;
 
-  const float black = CLIP(min);
-  const float white = CLIP(max);
-  if(black >= white) return;
+  const float black = CLIP(extrema[0]);
+  const float white = CLIP(extrema[1]);
+  if(black >= white) return 0;
   p->levels[channel][0] = black;
   p->levels[channel][1] = (white + black) / 2.f;
   p->levels[channel][2] = white;
+  return 0;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -1003,12 +1005,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const float *const weights = dt_halide_luma_weights(profile);
   if(d->norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
-    const dt_halide_trc_t trc = dt_halide_trc(profile->lut_in[0], profile->lut_in[1],
-                                              profile->lut_in[2], profile->lutsize);
+    const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
     const int err = call->backend->rgblevels_trc(
       call->input, d->black[0], d->range[0], d->gamma[0], DT_HALIDE_RGB(weights),
       DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), call->output);
-    dt_halide_trc_free(trc);
     return err;
   }
   return call->backend->rgblevels_norm(call->input, d->black[0], d->range[0], d->gamma[0],

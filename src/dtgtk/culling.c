@@ -1152,7 +1152,6 @@ static void _dt_pref_change_callback(gpointer instance,
       dt_thumbnail_resize(th, th->width, th->height, TRUE, zoom_ratio);
     }
   }
-  dt_get_sysresource_level();
   dt_configure_ppd_dpi(darktable.gui);
 }
 

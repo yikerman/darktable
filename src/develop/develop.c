@@ -475,13 +475,11 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
       }
     }
   }
-  // a change of focus can alter committed geometry. Toggling an
-  // overlay on the same module only changes the render request
   dt_pthread_mutex_lock(&dev->history_mutex);
   if(pipe->requested_view.focus != view.focus || pipe->requested_view.filter != view.filter
-     || pipe->requested_view.filter_order != view.filter_order
-     || pipe->requested_view.late_scaling != view.late_scaling)
-    pipe->changed |= DT_DEV_PIPE_SYNCH;
+     || pipe->requested_view.filter_order != view.filter_order)
+    pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
+  if(pipe->requested_view.late_scaling != view.late_scaling) pipe->changed |= DT_DEV_PIPE_SYNCH;
   pipe->requested_view = view;
   dt_pthread_mutex_unlock(&dev->history_mutex);
 }
@@ -490,6 +488,7 @@ void dt_dev_process_image(dt_develop_t *dev)
 {
   if(!dev->gui_attached) return;
   dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
+  dt_dev_pixelpipe_capture_observations(dev, dev->full.pipe);
   if(dt_pipe_processing(dev->full.pipe))
   {
     if(_inside_pipe_ui_frame(dev->full.pipe))
@@ -506,7 +505,7 @@ void dt_dev_process_preview(dt_develop_t *dev)
 {
   if(!dev->gui_attached || dev->full.interaction) return;
   dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
-  dt_dev_pixelpipe_capture_observations(dev);
+  dt_dev_pixelpipe_capture_observations(dev, dev->preview_pipe);
   const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
   if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview] job queue exceeded!");
 }
@@ -895,6 +894,8 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
                              port ? 1.0 : buf.iscale);
 
+  if(buf.size == DT_MIPMAP_FULL) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
+
   gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 
   if(pipe->loading)
@@ -966,7 +967,7 @@ restart:
       // of the window's output only the device encoding, in the UI tones,
       // reaches the pixels; otherwise the cached output gets a new rendition
       if(dt_display_output_diff(&output, &pipe->output) & DT_DISPLAY_OUTPUT_DEVICE)
-        pipe->changed |= DT_DEV_PIPE_SYNCH;
+        pipe->changed |= DT_DEV_PIPE_OUTPUT;
       pipe->output = output;
     }
   }
@@ -975,7 +976,8 @@ restart:
   const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
   initial_change = FALSE;
 
-  const float anticipate_move = pipe->changed & DT_DEV_PIPE_ZOOMED
+  const gboolean navigating = pipe->changed & DT_DEV_PIPE_ZOOMED;
+  const float anticipate_move = navigating
               ? dt_conf_get_float("darkroom/ui/anticipate_move")
               : 1.0f;
 
@@ -1061,13 +1063,18 @@ restart:
 
   dt_get_perf_times(&start);
   pipe->started_time = g_get_monotonic_time();
-  const gboolean early = dt_dev_pixelpipe_process(pipe, dev, x, y, wd, ht, scale);
+  const gboolean window = port && !dt_pipe_is_image(pipe) && (wd < pipe_width || ht < pipe_height);
+  const dt_dev_render_request_t request = {
+    .roi = { x, y, wd, ht, scale },
+    .filter_margin = window && !pipe->view.late_scaling ? 256 : 0,
+    .navigating = window && navigating
+  };
+  const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
 
-  const dt_iop_roi_t proi = (dt_iop_roi_t) {.x = x, .y = y, .width = wd, .height = ht, .scale = scale };
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
-              pipe, NULL, &proi, NULL, "%s%s %s%s%s%s%s",
+              pipe, NULL, &request.roi, NULL, "%s%s %s%s%s%s%s",
                 restarts > 5 ? "LOOPING " : "",
                 dt_dev_pixelpipe_shutdown_to_str(shutdown),
                 dev->image_force_reload ? "image_force_reload " : "",
@@ -1099,7 +1106,7 @@ restart:
     // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
     if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
       goto restart;
     }
   }
@@ -1128,7 +1135,7 @@ restart:
     }
     else
     {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &proi, NULL);
+      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
       goto restart;
     }
   }
@@ -1150,7 +1157,7 @@ restart:
   _dev_average_delay_update(elapsed, &pipe->average_delay);
 
   dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
-    pipe, NULL, &proi, NULL, "took %dms, average=%dms\n",
+    pipe, NULL, &request.roi, NULL, "took %dms, average=%dms\n",
     (int)elapsed / 1000, (int)pipe->average_delay / 1000);
 
   pipe->loading = FALSE;
@@ -3075,15 +3082,22 @@ void dt_dev_reprocess_preview(dt_develop_t *dev, const int32_t iop_order)
 
 void dt_dev_reprocess_proof(dt_develop_t *dev)
 {
-  const dt_iop_module_t *cout = dt_iop_get_module("colorout");
-  dt_dev_reprocess_center(dev, cout->iop_order);
-  dt_dev_reprocess_preview(dev, cout->iop_order);
+  if(DT_IN_GUI_UPDATE() || !dev || !dev->gui_attached) return;
+  dt_pthread_mutex_lock(&dev->history_mutex);
+  dev->full.pipe->changed |= DT_DEV_PIPE_OUTPUT;
+  dev->preview_pipe->changed |= DT_DEV_PIPE_OUTPUT;
+  dt_pthread_mutex_unlock(&dev->history_mutex);
   dt_develop_t *const second = dev->preview2_pinned_dev ? dev->preview2_pinned_dev : dev;
   if(second->preview2.pipe)
   {
-    second->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
-    dt_dev_pixelpipe_cache_request(second->preview2.pipe, cout->iop_order);
+    dt_pthread_mutex_lock(&second->history_mutex);
+    second->preview2.pipe->changed |= DT_DEV_PIPE_OUTPUT;
+    dt_pthread_mutex_unlock(&second->history_mutex);
+    dt_pipe_request(second->preview2.pipe);
   }
+  dt_dev_invalidate(dev);
+  dt_dev_invalidate_preview(dev);
+  dt_control_queue_redraw_center();
 }
 
 gboolean dt_dev_get_zoom_bounds(dt_dev_viewport_t *port,
@@ -4312,16 +4326,18 @@ void dt_dev_undo_end_record(dt_develop_t *dev)
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_DEVELOP_HISTORY_CHANGE);
 }
 
-dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
-                         const size_t width,
-                         const size_t height,
-                         const gboolean fit,
-                         const int history_end,
-                         const int snapshot_id,
-                         GList *module_filter_out,
-                         const gboolean finalscale,
-                         const dt_display_output_t *output,
-                         const dt_proof_settings_t *proof)
+static gboolean _dev_image(const dt_imgid_t imgid,
+                           const size_t width,
+                           const size_t height,
+                           const gboolean fit,
+                           const int history_end,
+                           const int snapshot_id,
+                           GList *module_filter_out,
+                           const gboolean finalscale,
+                           const dt_display_output_t *output,
+                           const dt_proof_settings_t *proof,
+                           dt_frame_t **frame,
+                           dt_dev_nested_image_t *nested)
 {
   dt_develop_t dev;
   dt_dev_init(&dev, FALSE);
@@ -4335,8 +4351,9 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
   if(!pipe || !dt_dev_pixelpipe_init(pipe))
   {
     dt_dev_cleanup(&dev);
-    return NULL;
+    return FALSE;
   }
+  pipe->nested = nested;
   pipe->type |= DT_DEV_PIXELPIPE_IMAGE | (finalscale ? DT_DEV_PIXELPIPE_IMAGE_FINAL : DT_DEV_PIXELPIPE_NONE);
   pipe->output = *output;
   if(proof) pipe->proof = *proof;
@@ -4365,10 +4382,39 @@ dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
 
   // the frame names its profile as the registry holds it, so it outlives
   // this develop and the profile infos it frees
-  dt_frame_t *frame = pipe->frame;
-  pipe->frame = NULL;
+  if(frame) *frame = g_steal_pointer(&pipe->frame);
+  const gboolean complete = pipe->plan_complete;
   dt_dev_cleanup(&dev);
+  return complete;
+}
+
+dt_frame_t *dt_dev_image(const dt_imgid_t imgid,
+                         const size_t width,
+                         const size_t height,
+                         const gboolean fit,
+                         const int history_end,
+                         const int snapshot_id,
+                         GList *module_filter_out,
+                         const gboolean finalscale,
+                         const dt_display_output_t *output,
+                         const dt_proof_settings_t *proof)
+{
+  dt_frame_t *frame = NULL;
+  _dev_image(imgid, width, height, fit, history_end, snapshot_id, module_filter_out, finalscale,
+             output, proof, &frame, NULL);
   return frame;
+}
+
+gboolean dt_dev_nested_image(dt_dev_nested_image_t *image, const dt_imgid_t imgid,
+                             const int width, const int height, GList *module_filter_out)
+{
+  const dt_display_output_t sink = {
+    .image = { .type = DT_COLORSPACE_NONE, .headroom = 1.f },
+    .device = { .type = DT_COLORSPACE_NONE },
+    .format = DT_FRAME_FLOAT
+  };
+  return _dev_image(imgid, width, height, TRUE, -1, -1, module_filter_out, TRUE,
+                    &sink, NULL, NULL, image);
 }
 
 gboolean dt_dev_equal_chroma(const float *f, const double *d)

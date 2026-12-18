@@ -683,6 +683,7 @@ dt_ioppr_set_pipe_work_profile_info(struct dt_develop_t *dev,
              dt_colorspaces_get_name(type, NULL), filename);
     profile_info = dt_ioppr_add_profile_info_to_list(dev, DT_COLORSPACE_LIN_REC2020, "", intent);
   }
+  if(pipe->work_profile_info != profile_info) dt_halide_clear_tables(&pipe->profile_tables);
   pipe->work_profile_info = profile_info;
 
   return profile_info;

@@ -43,6 +43,7 @@ public:
     if(get_target().has_gpu_feature())
     {
       Var xi, yi;
+      weights.gpu_single_thread();
       vertical.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
     }
     else

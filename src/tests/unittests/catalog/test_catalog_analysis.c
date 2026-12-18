@@ -29,6 +29,7 @@
 #include "develop/preview_data.h"
 #include "common/iop_profile.h"
 #include "develop/pixelpipe.h"
+#include "develop/tiling.h"
 #include "halide/kernels.h"
 
 #ifdef _WIN32
@@ -282,6 +283,8 @@ static void _denoise_modes(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "denoiseprofile");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   float *const a = module->get_p(module->default_params, "a");
   float *const b = module->get_p(module->default_params, "b");
@@ -322,6 +325,18 @@ static void _denoise_modes(void **state)
     {
       assert_int_equal(piece->processed_roi_in.width, W);
       assert_int_equal(piece->processed_roi_in.height, H);
+
+      // this patch is outside the point's spline support, but changes the noise estimate
+      for(int j = 0; j < H; j++)
+        for(int i = W - 48; i < W; i++)
+          for_three_channels(c) pixels[4*(j*W+i)+c] = ((i + j) % 2) ? .48f : .36f;
+      dt_dev_pixelpipe_cache_request(pipe, 0);
+      const float changed = _render(pipe, x, y, 1, 1)[0];
+      assert_true(fabsf(changed - sample[0]) > 1e-5f);
+      assert_float_equal(_render(pipe, x - 1, y, 3, 1)[4], changed, 1e-5f);
+      dt_dev_pixelpipe_cache_flush(pipe);
+      const float *const fresh = _render(pipe, 0, 0, W, H);
+      assert_float_equal(fresh[4 * (y * W + x)], changed, 1e-5f);
     }
   }
 }
@@ -330,6 +345,7 @@ static const float *_full_frame(dt_dev_pixelpipe_t *pipe, const int width, const
                                 const float scale)
 {
   dev.gui_attached = TRUE;
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean failed = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, width, height, scale);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -343,6 +359,8 @@ static void _variance(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   _load(pipe, "denoiseprofile");
+  module->readout_pipe = DT_DEV_PIXELPIPE_FULL;
+  module->expanded = TRUE;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_iop_params_t *const params = module->default_params;
   *(int *)module->get_p(params, "mode") = 2;
@@ -396,6 +414,11 @@ static void _hot_pixels(void **state)
   for_four_channels(c) pixels[center+c] = .8f;
 
   uint32_t count;
+  module->readout_pipe = DT_DEV_PIXELPIPE_FULL;
+  module->expanded = FALSE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
+  module->expanded = TRUE;
   const float *const frame = _full_frame(pipe, W, H, 1.f);
   assert_true(dt_dev_pixelpipe_read_result(module, &count, sizeof(count)));
   assert_int_equal(count, 1);
@@ -492,6 +515,79 @@ static void _wavelet_scales(void **state)
   assert_memory_not_equal(full, half, piece->resolved_size);
 }
 
+static void _diffuse_window(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "diffuse");
+  for(int k = 0; k < W * H; k++)
+  {
+    for_three_channels(c) pixels[4*k+c] = ((k*13 + 29*c) % 101) * .01f;
+    pixels[4*k+3] = 0.f;
+  }
+  *(int *)module->get_p(module->default_params, "iterations") = 3;
+  *(int *)module->get_p(module->default_params, "radius") = 1;
+  *(float *)module->get_p(module->default_params, "first") = .25f;
+  _compare(pipe, 1e-5f);
+  *(float *)module->get_p(module->default_params, "threshold") = .8f;
+  _compare(pipe, 1e-5f);
+
+  // the tiler sizes every subregion using the original frame's per-pixel allowance
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const dt_iop_roi_t full = { 0, 0, W, H, 1.f }, half = { 0, 0, W/2, H, 1.f };
+  dt_iop_roi_t padded;
+  module->modify_roi_in(module, piece, &half, &padded);
+  dt_develop_tiling_t frame, tile;
+  module->tiling_callback(module, piece, &full, &full, &frame);
+  module->tiling_callback(module, piece, &padded, &half, &tile);
+  assert_true(frame.factor >= tile.factor);
+}
+
+static void _filter_margin(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  _add("atrous", 50)->multi_priority = 1;
+  _load(pipe, "atrous");
+  dt_dev_pixelpipe_change(pipe, &dev);
+  for(GList *n = pipe->nodes; n; n = n->next)
+  {
+    dt_dev_pixelpipe_iop_t *const piece = n->data;
+    dt_iop_module_t *const m = piece->module;
+    memset(m->get_p(m->params, "y"), 0, m->get_f("y")->header.size);
+    dt_iop_commit_params(m, m->params, m->blend_params, pipe, piece);
+  }
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, W, H, &pipe->processed_width, &pipe->processed_height);
+
+  // two 30-pixel filters can see the stripe only with more than 40 pixels of combined support
+  const int x = 63;
+  memset(pixels, 0, sizeof(pixels));
+  for(int y = 0; y < H; y++) pixels[4 * (y * W + x + 45)] = 100.f;
+  const dt_dev_pixelpipe_iop_t *const first = pipe->nodes->data;
+  const int margins[] = { 0, 40, 0, 40 };
+  float values[4];
+  dt_hash_t keys[4];
+  for(int i = 0; i < 4; i++)
+  {
+    if(i == 3) dt_dev_pixelpipe_cache_flush(pipe);
+    const dt_dev_render_request_t request = { .roi = { x, 45, 1, 1, 1.f }, .filter_margin = margins[i] };
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    assert_int_equal(first->plan.domain.width, W);
+    assert_int_equal(first->processed_roi_in.width, margins[i] ? 81 : 121);
+    values[i] = dt_frame_pixels(pipe->frame)[0];
+    keys[i] = pipe->backbuf_hash;
+  }
+  assert_true(values[0] > 0.f);
+  assert_float_equal(values[1], 0.f, 0.f);
+  assert_int_not_equal(keys[0], keys[1]);
+  for(int i = 0; i < 2; i++)
+  {
+    assert_float_equal(values[i], values[i+2], 0.f);
+    assert_int_equal(keys[i], keys[i+2]);
+  }
+}
+
 static void _filmic(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -534,7 +630,7 @@ static void _peak_lifetime(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   for(int i = 0; i < W * H; i++)
   {
@@ -562,7 +658,7 @@ static dt_iop_module_t *_after_tonemap(dt_dev_pixelpipe_t *pipe, const char *op)
   _load(pipe, "globaltonemap");
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   dt_iop_module_t *const transform = _add(op, 200);
   dt_test_catalog_create_nodes(pipe, &dev);
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
@@ -874,6 +970,11 @@ static void _clipping_decision(void **state)
   for(int k = 0; k < W * H; k++) pixels[k] = .5f;
   pixels[W * H / 2] = .9f;
   gboolean clipped;
+  module->request_first_open = TRUE;
+  dev.altered_at_load = TRUE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  dev.altered_at_load = FALSE;
   for(int k = 0; k < 2; k++)
   {
     _full_frame(pipe, W, H, 1.f);
@@ -907,6 +1008,11 @@ static void _clipping_decision(void **state)
   _full_frame(pipe, W, H, 1.f);
   assert_true(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
   assert_true(clipped);
+
+  module->request_first_open = FALSE;
+  _full_frame(pipe, W, H, 1.f);
+  assert_false(dt_dev_pixelpipe_read_result(module, &clipped, sizeof(clipped)));
+  assert_null(piece->readout);
 }
 
 static void _linear_highlights(void **state)
@@ -937,7 +1043,9 @@ static void _linear_highlights(void **state)
   _render(pipe, 0, 0, W, H);
   const dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   assert_int_equal(piece->readout_source, DT_DEV_READOUT_NONE);
-  const float *const mask = g_hash_table_lookup(piece->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  assert_non_null(pipe->layers);
+  const dt_dev_layer_t *const layer = pipe->layers->data;
+  const float *const mask = layer->pixels;
   assert_non_null(mask);
   assert_float_equal(mask[12 * W + 12], .057802f, 1e-5f);
 
@@ -987,6 +1095,15 @@ static void _source_filter(void **state)
   assert_int_equal(keys[1], keys[2]);
 }
 
+static dt_halide_buffer_t *_repair_plane(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_id_t id)
+{
+  const dt_dev_drawn_t *const d = g_hash_table_lookup(piece->drawn, GINT_TO_POINTER(-id));
+  assert_non_null(d);
+  assert_non_null(d->value->plane);
+  if(dt_halide_on_device(piece->pipe->halide)) assert_true(d->value->plane->buffer.device);
+  return d->value->plane;
+}
+
 static void _clone_source(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -994,7 +1111,7 @@ static void _clone_source(void **state)
   dev.image_storage.height = H;
   _load(pipe, "spots");
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   for(int y = 0; y < H; y++)
     for(int x = 0; x < W; x++)
       for_four_channels(c) pixels[4 * (y * W + x) + c] = (float)x / W;
@@ -1059,6 +1176,71 @@ static void _clone_source(void **state)
   module->distort_mask(module, piece, reference, &mask, &in, &r);
   assert_false(piece->process_failed);
   assert_float_equal(mask, expected, 1e-6f);
+
+  dt_halide_buffer_t *const original = dt_halide_ref(_repair_plane(piece, id));
+  form->source[0] = .25f;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_true(_render(pipe, r.x, r.y, 1, 1)[0] < expected);
+  assert_ptr_equal(_repair_plane(piece, id), original);
+  ((dt_masks_point_circle_t *)other->points->data)->radius *= .5f;
+  dt_dev_pixelpipe_change(pipe, &dev);
+  _render(pipe, r.x, r.y, 1, 1);
+  assert_ptr_not_equal(_repair_plane(piece, id), original);
+  dt_halide_free(original);
+}
+
+static void _retouch_coverage(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dev.image_storage.width = W;
+  dev.image_storage.height = H;
+  dt_iop_module_t *const exposure = _add("exposure", 50);
+  _load(pipe, "retouch");
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
+  for(int i = 0; i < W * H; i++)
+    for_four_channels(c) pixels[4 * i + c] = (float)(i % W) / W;
+
+  dt_masks_form_t *const form = dt_masks_create(DT_MASKS_CIRCLE | DT_MASKS_CLONE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .75f, .5f }, .radius = .15f, .border = .02f };
+  form->points = g_list_append(NULL, point);
+  form->source[0] = .25f;
+  form->source[1] = .5f;
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  dev.forms = g_list_append(dev.forms, form);
+  dev.forms = g_list_append(dev.forms, group);
+  dt_masks_group_add_form(group, form)->opacity = 1.f;
+  module->blend_params->mask_id = group->formid;
+  module->blend_params->mask_mode = DEVELOP_MASK_DISABLED;
+  *(int *)module->get_p(module->params, "rt_forms[0].formid") = form->formid;
+  *(int *)module->get_p(module->params, "rt_forms[0].algorithm") = 1; // clone
+  dt_dev_publish_edit(&dev, module);
+  dt_dev_pixelpipe_change(pipe, &dev);
+
+  const dt_dev_pixelpipe_iop_t *const piece = g_list_last(pipe->nodes)->data;
+  const int center = 4 * (H/2 * W + W*3/4);
+  const float before = _render(pipe, 0, 0, W, H)[center];
+  dt_halide_buffer_t *const original = dt_halide_ref(_repair_plane(piece, form->formid));
+  const size_t bytes = sizeof(float) * original->shape[0].extent * original->shape[1].extent;
+  assert_int_equal(pipe->mask_cache_size, bytes);
+  *(float *)exposure->get_p(exposure->params, "exposure") = 1.f;
+  dt_dev_publish_edit(&dev, exposure);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  assert_true(_render(pipe, 0, 0, W, H)[center] > before);
+  assert_ptr_equal(_repair_plane(piece, form->formid), original);
+  assert_int_equal(pipe->mask_cache_size, bytes);
+
+  memcpy(reference, _render_scaled(pipe, 0, 0, W/2, H/2, .5f), sizeof(reference) / 4);
+  assert_ptr_not_equal(_repair_plane(piece, form->formid), original);
+  assert_true(pipe->mask_cache_size < bytes);
+  dt_halide_free(original);
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_int_equal(pipe->mask_cache_size, 0);
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
+  assert_memory_equal(_render_scaled(pipe, 0, 0, W/2, H/2, .5f), reference, sizeof(reference) / 4);
+  assert_int_equal(pipe->mask_cache_size, 0);
 }
 
 int main(int argc, char *argv[])
@@ -1072,6 +1254,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_framed_crop, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_source_filter, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clone_source, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_retouch_coverage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sensor_grid, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_bayer_highlights, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_clipping_decision, _setup, _teardown),
@@ -1081,6 +1264,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_hot_pixels, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_diffuse_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_filter_margin, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_drago, _setup, _teardown),

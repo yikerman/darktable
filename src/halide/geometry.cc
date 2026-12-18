@@ -62,19 +62,20 @@ public:
   }
 };
 
-class CopyWindow : public Generator<CopyWindow>
+template<typename T>
+class CopyWindow : public Generator<CopyWindow<T>>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" };
-  Input<int> dx{ "dx" }, dy{ "dy" };
-  Output<Buffer<float, 3>> output{ "output" };
+  GeneratorInput<Buffer<T, 3>> input{ "input" };
+  GeneratorInput<int> dx{ "dx" }, dy{ "dy" };
+  GeneratorOutput<Buffer<T, 3>> output{ "output" };
 
   void generate()
   {
     Var x, y, c;
-    const Func source = BoundaryConditions::constant_exterior(input, 0.f);
+    const Func source = BoundaryConditions::constant_exterior(input, cast<T>(0));
     output(x, y, c) = source(x + dx, y + dy, c);
-    dt::schedule_geometry(get_target(), input, output, x, y, c);
+    dt::schedule_geometry(this->get_target(), input, output, x, y, c);
   }
 };
 
@@ -102,8 +103,9 @@ class Resample : public Generator<Resample<Gamma>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
-  GeneratorInput<Buffer<int32_t, 2>> x_index{ "x_index" }, y_index{ "y_index" };
-  GeneratorInput<Buffer<float, 2>> x_weight{ "x_weight" }, y_weight{ "y_weight" };
+  GeneratorInput<int> src_x{ "src_x" }, src_y{ "src_y" }, dst_x{ "dst_x" }, dst_y{ "dst_y" };
+  GeneratorInput<float> scale{ "scale" };
+  GeneratorInput<int> width{ "width" }, lanczos{ "lanczos" }, pitch{ "pitch" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
   static Expr _power(Expr sample, float exponent)
@@ -112,17 +114,47 @@ public:
     return select(value < 0.f, -1.f, 1.f) * pow(abs(value), exponent);
   }
 
+  Func _axis(Expr src, Expr dst)
+  {
+    // the phase depends on the image grid. Only edge extension uses the available window
+    Var k, x;
+    const Expr p = cast<float>(x - dst), up = scale > 1.f;
+    const Expr first = cast<int>(strict_float(select(up, floor(p / scale) - width + 1, ceil((p - width) / scale))));
+    // the rounded start of the filter determines its discrete support.
+    // keep it in the left half of the kernel before subtracting the center
+    const Expr start = clamp(strict_float(first * scale), p - width, p);
+    const Expr t = strict_float(select(up, p / scale - first, start - p));
+    const Expr count = select(up, pitch, cast<int>(strict_float((width - t) / scale)));
+    const Expr distance = t + k * select(up, -1.f, scale);
+    Func weight, norm, taps;
+    weight(k, x) = select(k < count, dt::warp_weight(distance, width, lanczos != 0), 0.f);
+    RDom r(0, pitch);
+    norm(x) = 1.f / sum(weight(r, x));
+    taps(k, x) = Tuple(src + first + k, weight(k, x) * norm(x));
+    taps.compute_root().reorder(k, x);
+    if(this->get_target().has_gpu_feature())
+    {
+      Var xi;
+      taps.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+      norm.compute_at(taps, xi);
+    }
+    else
+      norm.compute_at(taps, x);
+    return taps;
+  }
+
   void generate()
   {
     Var x, y, c;
-    RDom i(0, x_weight.dim(0).extent()), j(0, y_weight.dim(0).extent());
-    const Expr sx = input.dim(0).min() + clamp(x_index(i, x), 0, input.dim(0).extent() - 1);
-    const Expr sy = input.dim(1).min() + clamp(y_index(j, y), 0, input.dim(1).extent() - 1);
+    Func h = _axis(src_x, dst_x), v = _axis(src_y, dst_y);
+    RDom i(0, pitch), j(0, pitch);
+    const Expr sx = clamp(h(i, x)[0], input.dim(0).min(), input.dim(0).max());
+    const Expr sy = clamp(v(j, y)[0], input.dim(1).min(), input.dim(1).max());
     Func source, rows;
     const Expr sample = input(x, y, c);
     source(x, y, c) = Gamma ? _power(sample, 2.4f) : sample;
-    rows(x, y, c) = sum(source(sx, y, c) * x_weight(i, x));
-    const Expr value = sum(rows(x, sy, c) * y_weight(j, y));
+    rows(x, y, c) = sum(source(sx, y, c) * h(i, x)[1]);
+    const Expr value = sum(rows(x, sy, c) * v(j, y)[1]);
     if constexpr(Gamma)
       output(x, y, c) = _power(value, 1.f / 2.4f);
     else
@@ -150,7 +182,8 @@ public:
 
 HALIDE_REGISTER_GENERATOR(Reorient, dt_reorient)
 HALIDE_REGISTER_GENERATOR(Borders, dt_borders)
-HALIDE_REGISTER_GENERATOR(CopyWindow, dt_copy_window)
+HALIDE_REGISTER_GENERATOR(CopyWindow<float>, dt_copy_window)
+HALIDE_REGISTER_GENERATOR(CopyWindow<uint16_t>, dt_copy_window_u16)
 HALIDE_REGISTER_GENERATOR(Projective, dt_projective)
 HALIDE_REGISTER_GENERATOR(Resample<false>, dt_resample)
 HALIDE_REGISTER_GENERATOR(Resample<true>, dt_resample_gamma)

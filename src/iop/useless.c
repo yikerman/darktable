@@ -21,6 +21,7 @@
 #include "develop/imageop_gui.h"
 #include "gui/color_picker_proxy.h"
 #include "gui/gtk.h"
+#include "halide/kernels.h"
 #include "iop/iop_api.h"
 
 #include <gtk/gtk.h>
@@ -355,29 +356,17 @@ void process(dt_iop_module_t *self,
     return;
 
   // we create a raster mask as an example
-  float *mask = NULL;
+  dt_halide_buffer_t *plane = NULL;
   if(dt_iop_is_raster_mask_stored(piece, mask_id))
   {
-    // Attempt to allocate all of the buffers we need.  For this
-    // example, we need one buffer that is equal in dimensions to the
-    // output buffer, has one color channel, and has been zero'd.
-    // (See common/imagebuf.h for more details on all of the options.)
-    if(!dt_iop_alloc_image_buffers
-       (self, roi_in, roi_out,
-        1/*ch per pixel*/ | DT_IMGSZ_OUTPUT | DT_IMGSZ_FULL | DT_IMGSZ_CLEARBUF, &mask,
-        0 /* end of list of buffers to allocate */))
+    plane = dt_halide_alloc_channels(dt_halide_backend(NULL), roi_out, 1);
+    if(!plane)
     {
-      // Uh oh, we didn't have enough memory!  If multiple buffers
-      // were requested, any that had already been allocated have been
-      // freed, and the module's trouble flag has been set.  We can
-      // simply pass through the input image and return now, since
-      // there isn't anything else we need to clean up at this point.
-      dt_iop_copy_image_roi(ovoid, ivoid, ch, roi_in, roi_out);
+      piece->process_failed = TRUE;
       return;
     }
   }
-  else
-    g_hash_table_remove(piece->raster_masks, GINT_TO_POINTER(mask_id));
+  float *const mask = plane ? plane->storage : NULL;
 
 // iterate over all output pixels (same coordinates as input)
   DT_OMP_FOR()
@@ -407,6 +396,7 @@ void process(dt_iop_module_t *self,
       else
       {
         copy_pixel(out, in);
+        if(out_mask) out_mask[i] = 0.0f;
       }
       in += ch;
       out += ch;
@@ -414,8 +404,8 @@ void process(dt_iop_module_t *self,
   }
 
   // now that the mask is generated we can publish it
-  if(mask)
-    g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(mask_id), mask);
+  dt_iop_piece_set_raster(piece, mask_id, plane);
+  dt_halide_free(plane);
 }
 
 /** Optional init and cleanup */

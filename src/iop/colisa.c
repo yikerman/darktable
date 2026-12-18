@@ -62,6 +62,7 @@ typedef struct dt_iop_colisa_data_t
   float cunbounded_coeffs[3]; // approximation for extrapolation of contrast curve
   float ltable[0x10000];      // precomputed look-up table for brightness curve
   float lunbounded_coeffs[3]; // approximation for extrapolation of brightness curve
+  dt_halide_buffer_t *contrast_curve, *brightness_curve;
 } dt_iop_colisa_data_t;
 
 const char *deprecated_msg()
@@ -104,16 +105,11 @@ dt_iop_colorspace_type_t default_colorspace(dt_iop_module_t *self,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_colisa_data_t *const d = piece->data;
-  dt_halide_buffer_t *const contrast = dt_halide_table(d->ctable, 65536);
-  dt_halide_buffer_t *const brightness = dt_halide_table(d->ltable, 65536);
   const float *const c = d->cunbounded_coeffs;
   const float *const l = d->lunbounded_coeffs;
-  const int err = call->backend->colisa(call->input, &contrast->buffer, c[0], c[1], c[2],
-                                        &brightness->buffer, l[0], l[1], l[2],
-                                        d->saturation, call->output);
-  dt_halide_free(brightness);
-  dt_halide_free(contrast);
-  return err;
+  return call->backend->colisa(call->input, &d->contrast_curve->buffer, c[0], c[1], c[2],
+                               &d->brightness_curve->buffer, l[0], l[1], l[2],
+                               d->saturation, call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -173,6 +169,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
                         d->ltable[CLAMP((int)(xl[2] * 0x10000ul), 0, 0xffff)],
                         d->ltable[CLAMP((int)(xl[3] * 0x10000ul), 0, 0xffff)] };
   dt_iop_estimate_exp(xl, yl, 4, d->lunbounded_coeffs);
+  d->contrast_curve = dt_iop_bind_table(piece, d->ctable, G_N_ELEMENTS(d->ctable));
+  d->brightness_curve = dt_iop_bind_table(piece, d->ltable, G_N_ELEMENTS(d->ltable));
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

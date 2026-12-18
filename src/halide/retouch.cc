@@ -132,15 +132,30 @@ public:
   }
 };
 
+struct Begin
+{
+  Expr running() const { return cast<bool>(true); }
+};
+
+struct Continue
+{
+  GeneratorInput<Buffer<float, 0>> previous{ "previous" };
+  GeneratorInput<float> threshold{ "threshold" };
+
+  Expr running() const { return !(previous() < threshold); }
+};
+
 // Jean-Yves Couleaud's GIMP healing method solves for the difference from
 // the source. The second checkerboard color reads the updated first color
-class Heal : public Generator<Heal>
+template<typename State>
+class Heal : public Generator<Heal<State>>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" }, mask{ "mask" };
-  Input<float> weight{ "weight" };
-  Output<Buffer<float, 3>> output{ "output" };
-  Output<Buffer<float, 0>> error{ "error" };
+  GeneratorInput<Buffer<float, 3>> input{ "input" }, mask{ "mask" };
+  GeneratorInput<float> weight{ "weight" };
+  State state;
+  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+  GeneratorOutput<Buffer<float, 0>> error{ "error" };
 
   void generate()
   {
@@ -148,7 +163,8 @@ public:
     const Expr x0 = input.dim(0).min(), x1 = input.dim(0).max();
     const Expr y0 = input.dim(1).min(), y1 = input.dim(1).max();
     const Expr black = ((x - x0 + y - y0) & 1) == 0;
-    const Expr active = mask(x, y, 0) != 0.f;
+    // a converged step has zero correction and zero residual, so it stays converged
+    const Expr active = state.running() && mask(x, y, 0) != 0.f;
     // in the original split checkerboard, an odd-width row ends in a
     // zero padding cell, which counts as the last pixel's right neighbor
     const Expr right = x == x1 && (input.dim(0).extent() & 1) == 0;
@@ -176,7 +192,7 @@ public:
     error() = sum(column(rx));
 
     mask.dim(2).set_bounds(0, 1).set_stride(1);
-    const Target device_target = get_target();
+    const Target device_target = this->get_target();
     column.compute_root();
     if(device_target.has_gpu_feature())
     {
@@ -288,7 +304,8 @@ HALIDE_REGISTER_GENERATOR(Combine, dt_retouch_combine)
 HALIDE_REGISTER_GENERATOR(Rotate, dt_retouch_rotate)
 HALIDE_REGISTER_GENERATOR(Mix, dt_retouch_mix)
 HALIDE_REGISTER_GENERATOR(Gaussian, dt_retouch_gaussian)
-HALIDE_REGISTER_GENERATOR(Heal, dt_retouch_heal)
+HALIDE_REGISTER_GENERATOR(Heal<Begin>, dt_retouch_heal)
+HALIDE_REGISTER_GENERATOR(Heal<Continue>, dt_retouch_heal_next)
 HALIDE_REGISTER_GENERATOR(Stamp, dt_retouch_stamp)
 HALIDE_REGISTER_GENERATOR(Measure, dt_retouch_measure)
 HALIDE_REGISTER_GENERATOR(Levels, dt_retouch_levels)

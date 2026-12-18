@@ -63,7 +63,7 @@ static void _run(const char *op, const char *field, const int choice, const floa
   dt_dev_pixelpipe_get_dimensions(&pipe_, &dev, SIZE, SIZE, &pipe_.processed_width, &pipe_.processed_height);
   dt_dev_pixelpipe_cache_begin(&pipe_);
   const dt_dev_render_request_t request = { .roi = *window };
-  assert_ptr_equal(_plan_request(&pipe_, &dev, &request, NULL), piece);
+  assert_ptr_equal(_plan_request(&pipe_, &dev, &request, NULL, NULL), piece);
   assert_int_equal(piece->plan.blend_cst != IOP_CS_NONE, opacity < 100.f);
 
   for(size_t k = 0; k < 4 * SIZE * SIZE; k++)
@@ -71,13 +71,13 @@ static void _run(const char *op, const char *field, const int choice, const floa
     input[k] = k % 4 == 3 ? _mark(k / 4) : .1f + .8f * (k % 101) / 101.f;
     output[k] = -9.f;
   }
-  dt_pipe_pixels_t image = { .format = piece->dsc_in, .host = input };
-  dt_preview_readout_t readout = { 0 };
+  dt_pipe_pixels_t image = { .format = piece->dsc_in,
+                             .pixels = dt_halide_wrap(&roi, input, &piece->dsc_in) };
+  dt_pipe_outputs_t readout = { 0 };
   dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_PROCESSING);
-  assert_true(_execute_step(piece, &image, &readout));
-  assert_true(_readback(&pipe_, piece, window, &image));
-  memcpy(output, image.host, 4 * window->width * window->height * sizeof(float));
-  dt_halide_free(image.halide);
+  assert_true(_execute_step(piece, &image, &readout, DT_PIPE_RESULT));
+  assert_int_equal(dt_halide_download(image.pixels, output), 0);
+  dt_halide_free(image.pixels);
   dt_dev_pixelpipe_cache_finish(&pipe_, TRUE);
   dt_atomic_set_int(&pipe_.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   piece->enabled = FALSE;
@@ -273,6 +273,7 @@ int main(int argc, char *argv[])
     dt_dev_pixelpipe_init_export(&pipe_, SIZE, SIZE, IMAGEIO_RGB | IMAGEIO_INT8, FALSE);
     dt_dev_pixelpipe_set_input(&pipe_, &dev, input, SIZE, SIZE, 1.0f);
     dt_dev_pixelpipe_create_nodes(&pipe_, &dev);
+    pipe_.output_clip = TRUE;
     for(GList *n = pipe_.nodes; n; n = n->next)
       ((dt_dev_pixelpipe_iop_t *)n->data)->enabled = FALSE;
     dt_ioppr_set_pipe_work_profile_info(&dev, &pipe_, DT_COLORSPACE_LIN_REC2020, "", DT_INTENT_RELATIVE_COLORIMETRIC);

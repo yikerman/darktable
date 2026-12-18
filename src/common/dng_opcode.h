@@ -26,6 +26,7 @@ G_BEGIN_DECLS
 
 typedef struct dt_dng_gain_map_t
 {
+  uint64_t hash;
   uint32_t top;
   uint32_t left;
   uint32_t bottom;
@@ -41,28 +42,27 @@ typedef struct dt_dng_gain_map_t
   double map_origin_v;
   double map_origin_h;
   uint32_t map_planes;
+  int refs;
   float map_gain[];
 } dt_dng_gain_map_t;
 
 void dt_dng_opcode_process_opcode_list_2(uint8_t *buf, uint32_t size, dt_image_t *img);
 void dt_dng_opcode_process_opcode_list_3(uint8_t *buf, uint32_t size, dt_image_t *img);
 
-struct dt_iop_roi_t;
+// each worker owns its Halide view of the immutable map
+typedef struct dt_dng_gain_t
+{
+  dt_dng_gain_map_t *map;
+  dt_halide_buffer_t *samples;
+} dt_dng_gain_t;
 
-/* Return the OpcodeList3 GainMap of img if the list holds exactly one map and it
-   is of a form we support, NULL otherwise. OpcodeList3 is applied "just after
-   the image has been demosaiced" (DNG 1.7.1, tag 51022), so the data is always
-   three colour planes and no CFA layout is involved.
+void dt_dng_clear_gain_maps(dt_image_t *img);
+void dt_dng_bind_gain(dt_dng_gain_t *input, dt_dng_gain_map_t *map);
 
-   Callers are demosaic for CFA raws and rawprepare for linear DNGs, which are
-   mutually exclusive on the input CFA layout. */
-const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
+// OpcodeList3 applies to demosaiced RGB, including linear DNGs
+void dt_dng_bind_gain_opcode3(dt_dng_gain_t *input, const dt_image_t *img);
 
 /* multiply the GainMap into 4-channel float data on the input grid
-
-   gm must have come from dt_dng_gain_map_opcode3(): that is where the map is
-   checked for the shape this assumes, including spacings that can safely be
-   reciprocated. Do not hand it a map straight off the parser.
 
    The caller supplies the geometry explicitly rather than passing a roi,
    because the two callers do not derive it the same way. x0/y0 are the full
@@ -72,7 +72,7 @@ const dt_dng_gain_map_t *dt_dng_gain_map_opcode3(const dt_image_t *img);
    that produces its output starts at roi_in's origin, which differs
    from roi_out->x / roi_out->scale by the integer truncation in
    demosaic's modify_roi_in. */
-int dt_dng_gain_map_apply_halide(const dt_dng_gain_map_t *gm,
+int dt_dng_gain_map_apply_halide(const dt_dng_gain_t *gain,
                                   const dt_image_t *img,
                                   const dt_halide_call_t *call,
                                   const float x0,

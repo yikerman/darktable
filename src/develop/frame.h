@@ -69,6 +69,12 @@ dt_frame_t *dt_frame_new(const float *pixels,
                          const uint32_t made_for,
                          const dt_frame_output_t *output);
 
+/** take ownership of one reference to immutable float RGBA pixels.
+ * a previous frame may supply matching renditions */
+dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
+                          const dt_color_encoding_t *encoding, uint32_t made_for,
+                          const dt_frame_output_t *output, const dt_frame_t *previous);
+
 /** take a reference; NULL is passed through */
 dt_frame_t *dt_frame_ref(dt_frame_t *frame);
 /** drop a reference; NULL does nothing */
@@ -84,6 +90,9 @@ const dt_frame_geometry_t *dt_frame_geometry(const dt_frame_t *frame);
 const dt_color_encoding_t *dt_frame_encoding(const dt_frame_t *frame);
 /** the frame's own float RGBA pixels, 4 * width values per row */
 const float *dt_frame_pixels(const dt_frame_t *frame);
+
+/** pack float RGBA in its own encoding into a new RGB24 surface */
+cairo_surface_t *dt_frame_pack(const float *pixels, int width, int height);
 
 /** the frame as an RGB24 surface in encoding, the frame's own if NULL.
  * valid while the frame is: take a reference on it to keep it longer.

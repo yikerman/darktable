@@ -104,6 +104,7 @@ typedef struct dt_iop_satcurve_data_t
 {
   dt_iop_satcurve_formula_t formula;
   dt_iop_satcurve_channel_data_t channel[DT_IOP_SATCURVE_CHANNELS];
+  dt_halide_buffer_t *gamut, *saturation, *brightness;
   float gamut_lut[LUT_ELEM] DT_ALIGNED_ARRAY;
 
   dt_colormatrix_t from_pipe, to_pipe;
@@ -260,15 +261,12 @@ static int _sat_readout(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *c
   const dt_iop_satcurve_data_t *const d = piece->data;
   float *const counts = dt_alloc_align_float(DT_IOP_SATCURVE_HIST_RES);
   if(!counts) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_lut, LUT_ELEM);
   halide_dimension_t shape = { 0, DT_IOP_SATCURVE_HIST_RES, 1, 0 };
   halide_buffer_t bins = { .host = (uint8_t *)counts, .type = { .code = halide_type_float, .bits = 32 },
                            .dimensions = 1, .dim = &shape };
-  int err = call->backend->satcurve_histogram(call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe),
+  int err = call->backend->satcurve_histogram(call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe),
                                              Y_to_dt_UCS_L_star(1.f), d->formula == DT_IOP_SATCURVE_DTUCS, &bins);
-  if(!err) err = halide_copy_to_host(NULL, &bins);
-  halide_device_free(NULL, &bins);
-  dt_halide_free(gamut);
+  err = dt_halide_readback(err, &bins);
   if(err) dt_free_align(counts);
   else dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
   return err;
@@ -277,27 +275,21 @@ static int _sat_readout(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *c
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_satcurve_data_t *const d = piece->data;
-  dt_halide_buffer_t *const gamut = dt_halide_table(d->gamut_lut, LUT_ELEM);
-  dt_halide_buffer_t *const sat = dt_halide_table(d->channel[0].lut, DT_IOP_SATCURVE_RES);
-  dt_halide_buffer_t *const bri = dt_halide_table(d->channel[1].lut, DT_IOP_SATCURVE_RES);
   int err;
   if(d->radius && (piece->plan.display || !d->neutral))
     err = call->backend->satcurvergb_guided(
-      call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
-      DT_HALIDE_MATRIX(d->to_pipe), &sat->buffer, &bri->buffer, piece->plan.display, FALSE,
+      call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
+      DT_HALIDE_MATRIX(d->to_pipe), &d->saturation->buffer, &d->brightness->buffer, piece->plan.display, FALSE,
       d->radius, d->feathering, d->gf_protect_from, d->gf_protect_to, d->noise_protection,
       call->output);
   else
   {
     const __typeof__(call->backend->satcurvergb_jz) kernel = d->formula == DT_IOP_SATCURVE_JZAZBZ
       ? call->backend->satcurvergb_jz : call->backend->satcurvergb_ucs;
-    err = kernel(call->input, &gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
-                 DT_HALIDE_MATRIX(d->to_pipe), &sat->buffer, &bri->buffer, piece->plan.display,
+    err = kernel(call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe), Y_to_dt_UCS_L_star(1.f),
+                 DT_HALIDE_MATRIX(d->to_pipe), &d->saturation->buffer, &d->brightness->buffer, piece->plan.display,
                  d->neutral, call->output);
   }
-  dt_halide_free(bri);
-  dt_halide_free(sat);
-  dt_halide_free(gamut);
   if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
 }
@@ -394,7 +386,8 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
 {
   dt_iop_satcurve_data_t *const d = piece->data;
   const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
-  dt_gamut_resolve(&piece->analysis_hash, profile, _gamut_builder(d->formula), d->gamut_lut);
+  if(dt_gamut_resolve(&piece->analysis_hash, profile, _gamut_builder(d->formula), d->gamut_lut))
+    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
   dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }
@@ -449,10 +442,14 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 
   piece->resolve = _resolve_gamut;
   d->formula = p->formula;
+  piece->guide = dt_hash(DT_INITHASH, &d->formula, sizeof(d->formula));
 
   for(int ch = 0; ch < DT_IOP_SATCURVE_CHANNELS; ch++)
     sync_channel_curve(&d->channel[ch], &p->channel[ch]);
 
+  d->saturation = dt_iop_bind_table(piece, d->channel[0].lut, DT_IOP_SATCURVE_RES);
+  d->brightness = dt_iop_bind_table(piece, d->channel[1].lut, DT_IOP_SATCURVE_RES);
+  d->gamut = dt_iop_bind_table(piece, d->gamut_lut, LUT_ELEM);
   d->neutral = channel_is_neutral(&d->channel[0]) && channel_is_neutral(&d->channel[1]);
   d->radius = p->formula == DT_IOP_SATCURVE_DTUCS && p->use_guided_filter && p->gf_radius >= .5f
     ? MAX(1, (int)p->gf_radius) : 0;
@@ -460,7 +457,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->gf_protect_from = p->gf_protect_from;
   d->gf_protect_to = p->gf_protect_to;
   d->noise_protection = p->noise_protection;
-  piece->region = d->radius ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
+  piece->region = d->radius ? DT_DEV_REGION_FILTER : DT_DEV_REGION_POINTWISE;
 }
 
 void init_presets(dt_iop_module_so_t *self)

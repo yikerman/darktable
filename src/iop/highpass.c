@@ -119,7 +119,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 {
   const dt_iop_highpass_params_t *const p = (const dt_iop_highpass_params_t *)p1;
   dt_iop_highpass_data_t *const d = piece->data;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
   d->radius = (int)(MAX_RADIUS * (fmin(100.0, p->sharpness + 1.f) / 100.0));
   d->contrast = (p->contrast / 100.f) * 3.75f;
 }

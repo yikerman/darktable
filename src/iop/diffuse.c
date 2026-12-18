@@ -726,7 +726,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_diffuse_params_t *const p = (const dt_iop_diffuse_params_t *)params;
   *(dt_iop_diffuse_params_t *)piece->data = *p;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
   // inpainting seeds depend on the complete grid even for an interior window
   piece->resolved = &piece->plan.domain;
   piece->resolved_size = p->threshold > 0.f ? sizeof(piece->plan.domain) : 0;
@@ -755,7 +755,10 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
 {
   default_tiling_callback(self, piece, roi_in, roi_out, tiling);
   if(!dt_pipe_is_fast(piece->pipe))
-    tiling->factor += 2 + _scales(piece->data, fmaxf(piece->iscale / roi_in->scale, 1.f));
+  {
+    // a padded tile needs both low-frequency planes even when the full frame can reuse its output
+    tiling->factor = 4.f + _scales(piece->data, fmaxf(piece->iscale / roi_in->scale, 1.f));
+  }
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -780,22 +783,26 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     penalty[s] = regularization * sqf(radius) / 9.f;
   }
 
-  // each scale keeps its detail. Two low-frequency buffers suffice for
-  // both traversals and the transition to the next iteration
+  // each iteration ends in low[1]. The destination can hold it throughout
+  // both traversals when it covers the input grid
+  const halide_dimension_t *const out = call->output->dim;
+  const gboolean window = in[0].extent != out[0].extent || in[1].extent != out[1].extent;
+  const int count = 1 + window + scales;
   dt_halide_buffer_t *scratch[2 + MAX_NUM_SCALES] = { NULL };
-  dt_halide_buffer_t **const low = scratch, **const high = scratch + 2;
+  dt_halide_buffer_t **const high = scratch + 1 + window;
   int err = halide_error_code_out_of_memory;
-  for(int i = 0; i < 2 + scales; ++i)
+  for(int i = 0; i < count; ++i)
   {
     scratch[i] = dt_halide_alloc(backend, &roi);
     if(!scratch[i]) goto cleanup;
   }
 
-  struct halide_buffer_t *current = call->input;
+  halide_buffer_t *const low[] = { &scratch[0]->buffer, window ? &scratch[1]->buffer : call->output };
+  halide_buffer_t *current = call->input;
   if(p->threshold > 0.f)
   {
     const dt_iop_roi_t *const domain = &piece->plan.domain;
-    current = &low[1]->buffer;
+    current = low[1];
     err = backend->diffuse_inpaint(call->input, domain->x, domain->y, domain->width, p->threshold, current);
     if(err) goto cleanup;
   }
@@ -810,15 +817,15 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 
     for(int s = 0; s < scales; ++s)
     {
-      struct halide_buffer_t *const next = &low[s % 2]->buffer;
+      halide_buffer_t *const next = low[s % 2];
       err = backend->diffuse_decompose(current, 1 << s, next, &high[s]->buffer);
       if(err) goto cleanup;
       current = next;
     }
     for(int s = scales - 1; s >= 0; --s)
     {
-      struct halide_buffer_t *const next = s == 0 && it == iterations - 1
-        ? call->output : &low[(s + 1) % 2]->buffer;
+      halide_buffer_t *const next = s == 0 && it == iterations - 1
+        ? call->output : low[(s + 1) % 2];
       const float kappa = .25f * norm[s];
       err = backend->diffuse_pde(call->input, current, &high[s]->buffer, 1 << s,
                                  p->threshold, penalty[s], variance, p->anisotropy_first,
@@ -831,7 +838,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   }
 
 cleanup:
-  for(int i = 0; i < 2 + scales; ++i) dt_halide_free(scratch[i]);
+  for(int i = 0; i < count; ++i) dt_halide_free(scratch[i]);
   return err;
 }
 

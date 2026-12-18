@@ -27,20 +27,21 @@ typedef void (*dt_gamut_builder_t)(dt_colormatrix_t matrix, float *lut);
 
 // only the matrix and the saturation formula determine this table. The
 // builder identifies the formula locally and never enters a history hash
-static inline void dt_gamut_resolve(dt_hash_t *key,
-                                    const dt_iop_order_iccprofile_info_t *profile,
-                                    dt_gamut_builder_t build, float *lut)
+static inline gboolean dt_gamut_resolve(dt_hash_t *key,
+                                        const dt_iop_order_iccprofile_info_t *profile,
+                                        dt_gamut_builder_t build, float *lut)
 {
-  if(!profile) return;
+  if(!profile) return FALSE;
   dt_hash_t hash = dt_hash(DT_INITHASH, &build, sizeof(build));
   for(int i = 0; i < 3; i++)
     hash = dt_hash(hash, profile->matrix_in[i], 3 * sizeof(float));
-  if(hash != DT_INVALID_HASH && *key == hash) return;
+  if(hash != DT_INVALID_HASH && *key == hash) return FALSE;
 
   dt_colormatrix_t matrix = { { 0.f } };
   dt_colormatrix_mul(matrix, XYZ_D50_to_D65_CAT16, profile->matrix_in);
   build(matrix, lut);
   *key = hash;
+  return TRUE;
 }
 
 // circular five-tap box filter on the sampled hues

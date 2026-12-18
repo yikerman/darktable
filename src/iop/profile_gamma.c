@@ -76,6 +76,7 @@ typedef struct dt_iop_profilegamma_data_t
   float dynamic_range;
   float grey_point;
   float shadows_range;
+  dt_halide_buffer_t *curve;
 } dt_iop_profilegamma_data_t;
 
 const char *name()
@@ -204,12 +205,9 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return call->backend->profile_log(call->input, d->grey_point, d->shadows_range, d->dynamic_range,
                                       piece->pipe->mask_display & DT_DEV_PIXELPIPE_DISPLAY_MASK, call->output);
 
-  dt_halide_buffer_t *const lut = dt_halide_table(d->table, 65536);
   const float *const coeff = d->unbounded_coeffs;
-  const int err = call->backend->profile_gamma(call->input, &lut->buffer, coeff[0], coeff[1],
-                                               coeff[2], call->output);
-  dt_halide_free(lut);
-  return err;
+  return call->backend->profile_gamma(call->input, &d->curve->buffer, coeff[0], coeff[1],
+                                      coeff[2], call->output);
 }
 
 static void apply_auto_grey(dt_iop_module_t *self)
@@ -371,6 +369,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   d->mode = p->mode;
   if(d->mode == PROFILEGAMMA_LOG)
   {
+    d->curve = NULL;
     d->dynamic_range = p->dynamic_range;
     d->grey_point = p->grey_point / 100.f;
     d->shadows_range = p->shadows_range;
@@ -428,6 +427,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
           d->table[CLAMP((int)(x[2] * 0x10000ul), 0, 0xffff)],
           d->table[CLAMP((int)(x[3] * 0x10000ul), 0, 0xffff)] };
   dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs);
+  d->curve = dt_iop_bind_table(piece, d->table, G_N_ELEMENTS(d->table));
 }
 
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)

@@ -321,8 +321,7 @@ void commit_params(dt_iop_module_t *self,
   const dt_iop_contrastntexture_params_t *p = (dt_iop_contrastntexture_params_t *)p1;
   dt_iop_contrastntexture_data_t *d = piece->data;
 
-  // each recursive Gaussian needs both endpoints of every row and column
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
   d->gain_details[DT_LC_MASK_COARSE] = p->gain_coarse;
   d->gain_details[DT_LC_MASK_MEDIUM] = p->gain_medium;
   d->gain_details[DT_LC_MASK_FINE] = p->gain_fine;

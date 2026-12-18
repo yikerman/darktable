@@ -142,7 +142,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   _lattice(offsets + 2 * neighbors, samples, fib[k+1], 24 + 4 * radius);
 
   const dt_halide_gaussian_t gaussian = dt_halide_gaussian(sigma, DT_IOP_GAUSSIAN_ONE);
-  dt_halide_buffer_t *const table = dt_halide_table(offsets, 2 * (neighbors + samples));
+  dt_halide_buffer_t *const table = dt_halide_coefficients(call, offsets, 2 * (neighbors + samples));
   const int err = call->backend->defringe(call->input, &table->buffer, neighbors, d->op_mode, d->thresh,
                                           DT_HALIDE_GAUSSIAN(gaussian), call->output);
   dt_halide_free(table);

@@ -88,6 +88,37 @@ static int _teardown(void **state)
   return 0;
 }
 
+static uint64_t layer_device;
+static int canvas_uploads;
+
+static int _trace_cairo(halide_buffer_t *base, halide_buffer_t *layer, float opacity,
+                        halide_buffer_t *out)
+{
+  if(layer->device)
+  {
+    assert_null(layer->host);
+    assert_true(layer->flags & halide_buffer_flag_device_dirty);
+  }
+  else
+  {
+    assert_non_null(layer->host);
+    assert_true(layer->flags & halide_buffer_flag_host_dirty);
+    canvas_uploads++;
+  }
+  return darktable.compute_backend->cairo_over(base, layer, opacity, out);
+}
+
+static int _trace_overlay(halide_buffer_t *base, halide_buffer_t *layer, float tx, float ty,
+                          float cx, float cy, float ca, float sa, float sx, float sy,
+                          float opacity, halide_buffer_t *out)
+{
+  assert_null(layer->host);
+  assert_true(layer->device);
+  assert_true(layer->flags & halide_buffer_flag_device_dirty);
+  layer_device = layer->device;
+  return darktable.compute_backend->overlay(base, layer, tx, ty, cx, cy, ca, sa, sx, sy, opacity, out);
+}
+
 static void _render_window(float *out, const dt_iop_roi_t *window)
 {
   if(!dt_halide_on_device(pipe_data.halide))
@@ -101,7 +132,10 @@ static void _render_window(float *out, const dt_iop_roi_t *window)
   dt_halide_bind(&src, window, input);
   dt_halide_bind(&dst, window, out);
   src.buffer.flags = halide_buffer_flag_host_dirty;
-  const dt_halide_call_t call = { pipe_data.halide, &src.buffer, &dst.buffer };
+  dt_halide_backend_t backend = *pipe_data.halide;
+  backend.overlay = _trace_overlay;
+  backend.cairo_over = _trace_cairo;
+  const dt_halide_call_t call = { &backend, &src.buffer, &dst.buffer };
   assert_int_equal(piece.process_halide(&piece, &call), 0);
   assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
   halide_device_free(NULL, &src.buffer);
@@ -145,12 +179,86 @@ static void _check(const int mode)
     assert_float_equal(out[c], reference[center + c], 1e-6f);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.output, original.output);
+  _render(out);
+  assert_memory_equal(out, reference, sizeof(out));
+
+  // changing opacity retains the independently resolved layer
+  const uint64_t original_device = layer_device;
+  const int uploads = canvas_uploads;
+  float *const opacity = module.get_p(module.params, "opacity");
+  const float visible = *opacity;
+  *opacity = .5f * visible;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  _render(out);
+  assert_float_equal(out[center], .5f * reference[center], 1e-6f);
+  if(!mode && dt_halide_on_device(pipe_data.halide))
+  {
+    assert_true(original_device);
+    assert_int_equal(layer_device, original_device);
+  }
+
+  if(mode && dt_halide_on_device(pipe_data.halide))
+  {
+    assert_true(uploads > 0);
+    assert_int_equal(canvas_uploads, uploads);
+    input[center] = .25f;
+    _render(out);
+    assert_float_equal(out[center], .125f + .5f * reference[center], 1e-6f);
+    assert_int_equal(canvas_uploads, uploads);
+    input[center] = 0.f;
+  }
+
+  // the same samples after a new decode still have a new lifetime
+  const dt_hash_t before_reload = piece.plan.operation;
+  dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  assert_int_not_equal(piece.plan.operation, before_reload);
+  _render(out);
+  assert_float_equal(out[center], .5f * reference[center], 1e-6f);
+
+  if(mode)
+  {
+    if(dt_halide_on_device(pipe_data.halide)) assert_int_equal(canvas_uploads, uploads + 1);
+    float *const x = module.get_p(module.params, "xoffset");
+    *x = .5f;
+    module.commit_params(&module, module.params, &pipe_data, &piece);
+    dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+    _render(out);
+    assert_float_equal(out[(16 * 32 + 3) * 4], 0.f, 0.f);
+    assert_float_equal(out[(16 * 32 + 24) * 4], .5f * reference[center], 1e-6f);
+    *x = 0.f;
+    if(dt_halide_on_device(pipe_data.halide)) assert_int_equal(canvas_uploads, uploads + 2);
+  }
+
+  // an invisible overlay has no pixel dependency on its source
+  *opacity = 0.f;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  const dt_hash_t invisible = piece.plan.output;
+  _source(path, 64, 32, .5f, .5f);
+  dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  assert_int_equal(piece.plan.output, invisible);
+  _render(out);
+  assert_memory_equal(out, input, sizeof(out));
+  *opacity = visible;
+  module.commit_params(&module, module.params, &pipe_data, &piece);
+  _source(path, 64, 32, 1.f, 0.f);
+  dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
 
   // same id and dimensions, different pixels. only a new plan sees the change
   _source(path, 64, 32, 0.f, 1.f);
   dt_mipmap_cache_evict_at_size(source, DT_MIPMAP_FULL);
   _render(out);
   assert_memory_equal(out, reference, sizeof(out));
+  // a CPU retry must use the same layer even after the file has changed
+  if(mode) piece.release_device(&piece);
+  module.process(&module, &piece, input, out, &roi, &roi);
+  assert_false(piece.process_failed);
+  for_four_channels(c)
+    assert_float_equal(out[center + c], reference[center + c], 1e-5f);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
   assert_int_equal(piece.plan.input, original.input);
   assert_int_not_equal(piece.plan.operation, original.operation);
@@ -206,15 +314,21 @@ static void _nested(void **state)
   _source(other, 64, 64, 0.f, 1.f);
   const dt_imgid_t red = dt_image_import(film_id, path, TRUE, FALSE);
   const dt_imgid_t blue = dt_image_import(film_id, other, TRUE, FALSE);
-  _link(red, blue);
-  _link(blue, red);
-
-  // the back edge in a cycle is omitted, leaving blue over red
   *(dt_imgid_t *)module.get_p(module.default_params, "imgid") = red;
   module.commit_params(&module, module.default_params, &pipe_data, &piece);
   float out[32 * 32 * 4] DT_ALIGNED_ARRAY;
   const int center = (16 * 32 + 16) * 4;
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  const dt_hash_t original = piece.plan.operation;
+  _render(out);
+  assert_true(out[center] > out[center + 2]);
+
+  // an edit changes the nested value without changing the decoded source.
+  // the back edge in a cycle is omitted, leaving blue over red
+  _link(red, blue);
+  _link(blue, red);
+  dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
+  assert_int_not_equal(piece.plan.operation, original);
   _render(out);
   assert_true(out[center + 2] > out[center]);
 

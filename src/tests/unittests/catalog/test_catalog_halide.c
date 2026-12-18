@@ -23,7 +23,9 @@
 
 #include "catalog_fixture.h"
 #include "common/color_picker.h"
+#include "common/dng_opcode.h"
 #include "common/histogram.h"
+#include "common/interpolation.h"
 #include "common/iop_profile.h"
 #include "common/math.h"
 #include "common/spektra_sim.h"
@@ -31,6 +33,7 @@
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
+#include "halide/filters.h"
 #include "halide/trc.h"
 
 #ifdef _WIN32
@@ -43,7 +46,7 @@ static float reference[4 * W * H] DT_ALIGNED_ARRAY;
 static dt_develop_t dev;
 static dt_dev_pixelpipe_t pipe_data;
 static const dt_halide_backend_t *backend;
-static int calls, device_calls;
+static int calls, device_calls, producer_calls;
 static gboolean fail_device;
 static uint64_t producer_device;
 
@@ -60,6 +63,7 @@ static int _host_tile(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
 
 static int _trace_producer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
+  producer_calls++;
   if((piece->plan.previous || piece->processed_roi_in.scale != 1.f) && dt_halide_on_device(call->backend))
   {
     assert_null(call->input->host);
@@ -480,6 +484,70 @@ static void _raw_sites(void **state)
   dt_halide_free(src);
 }
 
+static void _gain_map_views(void **state)
+{
+  // one 2x2 plane with unit spacing and a constant gain of two, in DNG byte order
+  uint32_t opcode[] = {
+    1, 9, 0, 0, 92, 0, 0, 4, 4, 0, 3, 1, 1, 2, 2,
+    0x3ff00000, 0, 0x3ff00000, 0, 0, 0, 0, 0, 1,
+    0x40000000, 0x40000000, 0x40000000, 0x40000000
+  };
+  for(size_t i = 0; i < G_N_ELEMENTS(opcode); i++) opcode[i] = GUINT32_TO_BE(opcode[i]);
+  dt_image_t image = { .width = 4, .height = 4, .p_width = 4, .p_height = 4 };
+  dt_dng_opcode_process_opcode_list_3((uint8_t *)opcode, sizeof(opcode), &image);
+  assert_non_null(image.dng_gain_maps_opcode3);
+
+  dt_dng_gain_t full = { 0 }, preview = { 0 };
+  dt_dng_bind_gain(&full, image.dng_gain_maps_opcode3->data);
+  dt_dng_bind_gain(&preview, image.dng_gain_maps_opcode3->data);
+  dt_halide_buffer_t *const samples = full.samples;
+  dt_dng_bind_gain(&full, image.dng_gain_maps_opcode3->data);
+  assert_ptr_equal(samples, full.samples);
+  assert_ptr_equal(full.map, preview.map);
+  assert_ptr_not_equal(full.samples, preview.samples);
+
+  // a replacement with the same dimensions cannot change the retained input
+  for(size_t i = G_N_ELEMENTS(opcode) - 4; i < G_N_ELEMENTS(opcode); i++)
+    opcode[i] = GUINT32_TO_BE(0x40400000);
+  dt_dng_opcode_process_opcode_list_3((uint8_t *)opcode, sizeof(opcode), &image);
+  dt_dng_bind_gain(&preview, image.dng_gain_maps_opcode3->data);
+  dt_dng_clear_gain_maps(&image);
+  assert_int_not_equal(full.map->hash, preview.map->hash);
+
+  const dt_iop_roi_t roi = { 1, 2, 1, 1, 1.f };
+  float pixel[] = { .25f, .5f, 1.f, .75f }, out[4];
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &roi, pixel);
+  dt_halide_bind(&dst, &roi, out);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  const dt_halide_call_t call = { backend, &src.buffer, &dst.buffer };
+  dt_dng_gain_t *const views[] = { &full, &full, &preview, &full };
+  uint64_t device = 0;
+  for(size_t i = 0; i < G_N_ELEMENTS(views); i++)
+  {
+    assert_int_equal(dt_dng_gain_map_apply_halide(views[i], &image, &call, 1.f, 2.f, 1.f), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
+    for_three_channels(c) assert_float_equal(out[c], pixel[c] * (views[i] == &preview ? 3.f : 2.f), 0.f);
+    assert_float_equal(out[3], pixel[3], 0.f);
+    if(dt_halide_on_device(backend))
+    {
+      halide_buffer_t *const buffer = &views[i]->samples->buffer;
+      assert_true(buffer->device);
+      if(!i) device = buffer->device;
+      if(i == 1)
+      {
+        assert_int_equal(buffer->device, device);
+        dt_halide_release_device(full.samples);
+        assert_true(buffer->flags & halide_buffer_flag_host_dirty);
+      }
+    }
+  }
+  dt_dng_bind_gain(&full, NULL);
+  dt_dng_bind_gain(&preview, NULL);
+  halide_device_free(NULL, &src.buffer);
+  halide_device_free(NULL, &dst.buffer);
+}
+
 static void _picker(void **state)
 {
   const dt_iop_roi_t roi = { 7, 11, 3, 2, 1.f };
@@ -491,13 +559,13 @@ static void _picker(void **state)
   assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
   lib_colorpicker_stats pick;
   const int corner[] = { 0, 0, 1, 1 };
-  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, corner, TRUE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &image->buffer }, &rgba, corner, TRUE,
                                            pick, IOP_CS_LAB, NULL), 0);
   // the repeated corner contributes 11/16 in each pass, its right neighbor 4/16 in x
   assert_float_equal(pick[DT_PICK_MEAN][1], -121.f / 256.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MEAN][0], 44.f / 256.f, 1e-6f);
   const int colors[] = { 1, 0, 3, 1 };
-  assert_int_equal(dt_color_picker_collect(backend, &image->buffer, &rgba, colors, FALSE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &image->buffer }, &rgba, colors, FALSE,
                                            pick, IOP_CS_HSL, NULL), 0);
   assert_float_equal(pick[DT_PICK_MEAN][0], 1.f / 3.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MIN][1], 1.f, 1e-6f);
@@ -511,7 +579,7 @@ static void _picker(void **state)
   float raw[] = { 1.f, 2.f, 3.f, 4.f, 5.f, 6.f };
   dt_halide_buffer_t *const plane = dt_halide_wrap(&roi, raw, &mosaic);
   const int whole[] = { 0, 0, 3, 2 };
-  assert_int_equal(dt_color_picker_collect(backend, &plane->buffer, &mosaic, whole, FALSE,
+  assert_int_equal(dt_color_picker_collect((dt_halide_call_t){ backend, &plane->buffer }, &mosaic, whole, FALSE,
                                            pick, IOP_CS_RAW, NULL), 0);
   assert_float_equal(pick[DT_PICK_MEAN][0], 5.f, 1e-6f);
   assert_float_equal(pick[DT_PICK_MEAN][1], 4.f, 1e-6f);
@@ -531,7 +599,7 @@ static void _histogram(void **state)
   assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
   dt_dev_histogram_stats_t stats = { 0 };
   uint32_t *bins = NULL, maximum[4];
-  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 16384, &stats, IOP_CS_LAB,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &image->buffer }, 16384, &stats, IOP_CS_LAB,
                                         IOP_CS_NONE, &bins, maximum, NULL), 0);
   assert_int_equal(stats.pixels, 4);
   assert_int_equal(bins[0], 2);
@@ -541,7 +609,7 @@ static void _histogram(void **state)
   const uint32_t expected[] = { 1, 2, 2, 0 };
   assert_memory_equal(maximum, expected, sizeof(expected));
 
-  assert_int_equal(dt_histogram_collect(backend, &image->buffer, 256, &stats, IOP_CS_LAB,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &image->buffer }, 256, &stats, IOP_CS_LAB,
                                         IOP_CS_LCH, &bins, maximum, NULL), 0);
   assert_int_equal(bins[4 * 255 + 2], 1);
   if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
@@ -551,13 +619,61 @@ static void _histogram(void **state)
   uint16_t raw[] = { 3, 1, 1, 0 };
   const dt_iop_buffer_dsc_t mono = { .channels = 1, .datatype = TYPE_UINT16 };
   dt_halide_buffer_t *const mosaic = dt_halide_wrap(&roi, raw, &mono);
-  assert_int_equal(dt_histogram_collect(backend, &mosaic->buffer, 4, &stats, IOP_CS_RAW,
+  assert_int_equal(dt_histogram_collect((dt_halide_call_t){ backend, &mosaic->buffer }, 4, &stats, IOP_CS_RAW,
                                         IOP_CS_NONE, &bins, maximum, NULL), 0);
   const uint32_t counts[] = { 1, 2, 0, 1 };
   assert_memory_equal(bins, counts, sizeof(counts));
   assert_int_equal(maximum[0], 2);
   dt_halide_free(mosaic);
   dt_free_align(bins);
+}
+
+static void _color_measurements(void **state)
+{
+  const dt_iop_roi_t roi = { 7, 11, 3, 2, 1.f };
+  const dt_iop_buffer_dsc_t rgba = { .channels = 4, .datatype = TYPE_FLOAT };
+  dt_aligned_pixel_t pixels[] = {
+    { -.5f, 0.f, 0.f, 1.f }, { 1.f, 0.f, 0.f, .5f }, { 1.f, 1.01f, 1.f, 0.f },
+    { 0.f, 0.f, 2.f, .5f }, { 2.f, 0.f, 0.f, .25f }, { -.25f, 0.f, 1.f, .75f }
+  };
+  dt_halide_buffer_t *const src = dt_halide_wrap(&roi, pixels, &rgba);
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  assert_non_null(image);
+  assert_int_equal(backend->reorient(&src->buffer, 0, 0, 0, 1, 1, &image->buffer), 0);
+
+  // u = x - y selects diagonals. Centers exactly one unit away are excluded
+  const float bounds[] = { 0, 3, 0, 2, 0, 1, 0, 3, 0, 2, 1, 1, 0, 3, 0, 2, 5, 1 };
+  dt_halide_buffer_t *const boxes = dt_halide_table(bounds, G_N_ELEMENTS(bounds));
+  dt_aligned_pixel_t patches[3];
+  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, 3, 4, 0 } };
+  halide_buffer_t sums = { .host = (uint8_t *)patches, .type = { .code = halide_type_float, .bits = 32 },
+                           .dimensions = 2, .dim = shape };
+  int err = backend->checker_patches(&image->buffer, &boxes->buffer, 1, -1, 0, 0, 1, 0, 0, 0, 1, 1, 1, &sums);
+  assert_int_equal(dt_halide_readback(err, &sums), 0);
+  dt_halide_free(boxes);
+  const dt_aligned_pixel_t expected[] = { { 1.5f, 0.f, 0.f, 2.f }, { .75f, 0.f, 1.f, 2.f }, { 0.f } };
+  assert_memory_equal(patches, expected, sizeof(expected));
+
+  const float white = Y_to_dt_UCS_L_star(1.f);
+  dt_colormatrix_t to_xyz;
+  dt_colormatrix_mul(to_xyz, sRGB_to_xyz_transposed, XYZ_D50_to_D65_CAT16_trans);
+  float histogram[360], weights[360] = { 0.f };
+  halide_dimension_t bins = { 0, 360, 1, 0 };
+  halide_buffer_t result = { .host = (uint8_t *)histogram, .type = { .code = halide_type_float, .bits = 32 },
+                             .dimensions = 1, .dim = &bins };
+  err = backend->harmony_histogram(&image->buffer, DT_HALIDE_MATRIX(to_xyz), white, &result);
+  assert_int_equal(dt_halide_readback(err, &result), 0);
+  for(size_t k = 0; k < G_N_ELEMENTS(pixels); k++)
+  {
+    dt_aligned_pixel_t rgb, jch;
+    for_four_channels(c) rgb[c] = fmaxf(pixels[k][c], 0.f);
+    dt_ioppr_rgb_matrix_to_dt_UCS_JCH(rgb, jch, sRGB_to_xyz_transposed, white);
+    if(jch[1] > .01f) weights[(int)((jch[2] + M_PI_F) / DT_2PI_F * 360) % 360] += jch[1];
+  }
+  for(int i = 0; i < 360; i++) assert_float_equal(histogram[i], weights[i], 1e-5f);
+  if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  dt_halide_free(image);
+  dt_halide_free(src);
 }
 
 static void _detail_plane(void **state)
@@ -580,11 +696,55 @@ static void _detail_plane(void **state)
   const dt_halide_call_t call = { backend, &image->buffer, NULL };
   assert_int_equal(dt_dev_write_scharr_mask_halide(&piece, &call, &roi, TRUE), 0);
   if(dt_halide_on_device(backend)) assert_null(image->buffer.host);
+  if(dt_halide_on_device(backend)) assert_null(pipe_data.scharr.data->buffer.host);
+  const float *const gradient = dt_halide_host(pipe_data.scharr.data);
+  assert_non_null(gradient);
+  assert_ptr_equal(dt_halide_host(pipe_data.scharr.data), gradient);
   // after undoing white balance and taking the square root this is a unit ramp
   for(int k = 0; k < 9 * 5; k++)
-    assert_float_equal(pipe_data.scharr.data[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
+    assert_float_equal(gradient[k], 2.f * 256.f / (255.f * 16.f), 1e-6f);
   dt_halide_free(image);
   dt_halide_free(src);
+}
+
+static void _curve_bindings(void **state)
+{
+  GSList *tables = NULL;
+  const float red[] = { 0.f, .25f, 1.f }, green[] = { 0.f, .25f, 1.f }, blue[] = { -1.f, 0.f, 0.f };
+  const dt_halide_trc_t a = dt_halide_bind_trc(&tables, red, green, blue, 3);
+  const dt_halide_trc_t b = dt_halide_bind_trc(&tables, red, green, blue, 3);
+  assert_ptr_equal(a.lut[0], a.lut[1]);
+  assert_int_equal(a.lut[2]->shape[0].extent, 2);
+  for(int i = 0; i < 3; ++i) assert_ptr_equal(a.lut[i], b.lut[i]);
+  assert_int_equal(g_slist_length(tables), 2);
+  dt_halide_clear_tables(&tables);
+  assert_null(tables);
+}
+
+static void _coefficients(void **state)
+{
+  dt_halide_arguments_t args = { 0 };
+  const dt_halide_call_t call = { .backend = backend, .arguments = &args };
+  float values[] = { .1f, .5f, .9f };
+  dt_halide_buffer_t *const original = dt_halide_coefficients(&call, values, 3);
+  args.used = 0;
+  dt_halide_buffer_t *const again = dt_halide_coefficients(&call, values, 3);
+  assert_ptr_equal(again, original);
+  values[1] = .3f;
+  args.used = 0;
+  dt_halide_buffer_t *const changed = dt_halide_coefficients(&call, values, 3);
+  assert_ptr_not_equal(changed, original);
+  assert_float_equal(original->storage[1], .5f, 0.f);
+  assert_float_equal(changed->storage[1], .3f, 0.f);
+  args.used = 0;
+  dt_halide_buffer_t *const shorter = dt_halide_coefficients(&call, values, 2);
+  assert_int_equal(shorter->shape[0].extent, 2);
+  assert_int_equal(args.values->len, 1);
+  g_ptr_array_unref(args.values);
+  dt_halide_free(original);
+  dt_halide_free(again);
+  dt_halide_free(changed);
+  dt_halide_free(shorter);
 }
 
 static void _sample_storage(void **state)
@@ -597,6 +757,13 @@ static void _sample_storage(void **state)
   assert_int_equal(image->buffer.type.code, halide_type_uint);
   assert_int_equal(image->shape[1].stride, 3);
   assert_int_equal(image->shape[2].extent, 1);
+  const dt_iop_roi_t window = { 14, 7, 3, 3, 1.f };
+  dt_halide_buffer_t *const crop = dt_halide_alloc_image(backend, &window, &raw);
+  assert_non_null(crop);
+  assert_int_equal(backend->copy_window_u16(&image->buffer, 0, 0, &crop->buffer), 0);
+  const uint16_t samples[] = { 1, 2, 0, 4, UINT16_MAX, 0, 0, 0, 0 };
+  assert_memory_equal(dt_halide_host(crop), samples, sizeof(samples));
+  dt_halide_free(crop);
   dt_halide_free(image);
   assert_int_equal(mosaic[5], UINT16_MAX);
 
@@ -608,6 +775,7 @@ static void _sample_storage(void **state)
   dt_halide_buffer_t *const scratch = dt_halide_alloc_channels(backend, &roi, 1);
   assert_non_null(scratch);
   assert_int_equal(backend->reorient(&src.buffer, 0, roi.width - 1, 0, -1, 1, &scratch->buffer), 0);
+  dt_halide_release_unused();
   if(dt_halide_on_device(backend)) assert_null(scratch->buffer.host);
   assert_int_equal(backend->reorient(&scratch->buffer, 0, roi.width - 1, 0, -1, 1, &dst.buffer), 0);
   assert_int_equal(halide_copy_to_host(NULL, &dst.buffer), 0);
@@ -615,6 +783,30 @@ static void _sample_storage(void **state)
   dt_halide_free(scratch);
   halide_device_free(NULL, &src.buffer);
   halide_device_free(NULL, &dst.buffer);
+}
+
+static void _gaussian_window(void **state)
+{
+  const dt_iop_roi_t grid = { 17, 29, W, H, 1.f };
+  const dt_iop_roi_t column = { grid.x + W - 2, grid.y + 2, 1, H - 5, 1.f };
+  float pixels[4 * W * H] DT_ALIGNED_ARRAY;
+  float full[4 * W * H] DT_ALIGNED_ARRAY;
+  float strip[4 * H] DT_ALIGNED_ARRAY;
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (i % 103) / 103.f;
+  const dt_halide_gaussian_t g = dt_halide_gaussian(3.f, DT_IOP_GAUSSIAN_ZERO);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &grid, pixels);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  for(int i = 0; i < 2; i++)
+  {
+    dt_halide_bind(&dst, i ? &column : &grid, i ? strip : full);
+    assert_int_equal(backend->gaussian_lab(&src.buffer, DT_HALIDE_GAUSSIAN(g), TRUE, &dst.buffer), 0);
+    assert_int_equal(dt_halide_readback(0, &dst.buffer), 0);
+  }
+  halide_device_free(NULL, &src.buffer);
+  for(int y = 0; y < column.height; y++)
+    for_four_channels(c)
+      assert_float_equal(strip[4*y+c], full[4*((y+2)*W+W-2)+c], 1e-5f);
 }
 
 static void _orient_windows(void **state)
@@ -708,6 +900,32 @@ static void _vignette_dither(void **state)
                          reference[4 * ((r.y + y) * W + r.x + x)], 1e-6f);
 }
 
+static void _bilinear_support(void **state)
+{
+  // for this scale the rounded first tap is just below the threshold at
+  // column 511, and just above it at columns 1535 and 2047
+  const float scale = 2048.f / 3908.f;
+  const dt_interpolation_t *const filter = dt_interpolation_new(DT_INTERPOLATION_BILINEAR);
+  const int positions[] = { 511, 1535, 2047 };
+  const int first[] = { 974, 2928, 3905 };
+  for(int i = 0; i < 3; i++)
+  {
+    const dt_iop_roi_t src = { first[i], 0, 3, 1, 1.f };
+    const dt_iop_roi_t dst = { positions[i], 0, 1, 1, scale };
+    dt_aligned_pixel_t basis[3] = { { 1 }, { 0, 1 }, { 0, 0, 1 } }, result;
+    dt_halide_buffer_t image, output;
+    dt_halide_bind(&image, &src, basis);
+    dt_halide_bind(&output, &dst, result);
+    image.buffer.flags = halide_buffer_flag_host_dirty;
+    const dt_halide_call_t call = { backend, &image.buffer, &output.buffer };
+    const int err = dt_interpolation_resample_source(filter, &call, scale, FALSE);
+    assert_int_equal(dt_halide_readback(err, &output.buffer), 0);
+    halide_device_free(NULL, &image.buffer);
+    assert_float_equal(result[0] + result[1] + result[2], 1.f, 1e-5f);
+    assert_int_equal(result[2] > 0.f, i == 0);
+  }
+}
+
 static void _scaled_source(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -796,6 +1014,131 @@ static void _chain(void **state)
   _compare(pipe, exposure, sigmoid);
 }
 
+static void _host_fit(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_iop_module_t *const transfer = _add("colortransfer", 100);
+  *(int *)transfer->get_p(transfer->params, "flag") = 4; // APPLY
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  const dt_iop_roi_t roi = { 0, 0, W, H, 1.f };
+  dt_halide_buffer_t src;
+  dt_halide_bind(&src, &roi, input);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const image = dt_halide_alloc(backend, &roi);
+  dt_halide_buffer_t *const output = dt_halide_alloc(backend, &roi);
+  assert_int_equal(backend->copy_window(&src.buffer, 0, 0, &image->buffer), 0);
+  const dt_halide_call_t call = { backend, &image->buffer, &output->buffer };
+  if(dt_halide_on_device(backend)) assert_null(call.input->host);
+  assert_int_equal(piece->process_halide(piece, &call), 0);
+  assert_non_null(call.input->host);
+  assert_memory_equal(call.input->host, input, sizeof(input));
+  assert_ptr_equal(call.input->host, dt_halide_host(image));
+  if(dt_halide_on_device(backend)) assert_null(call.output->host);
+  dt_halide_free(output);
+  dt_halide_free(image);
+  halide_device_free(NULL, &src.buffer);
+}
+
+static void _shared_decode(void **state)
+{
+  dt_dev_pixelpipe_t second = { 0 };
+  assert_true(dt_dev_pixelpipe_init_export(&second, W, H, IMAGEIO_FLOAT, FALSE));
+  dt_dev_pixelpipe_t *pipes[] = { &pipe_data, &second };
+  darktable.compute_backend = backend;
+  _add("exposure", 100);
+
+  for(int i = 0; i < 2; i++)
+  {
+    dt_dev_pixelpipe_t *const pipe = pipes[i];
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
+    dt_dev_pixelpipe_set_input(pipe, &dev, input, W, H, 1.f);
+    pipe->decode_id = 1;
+    dt_test_catalog_create_nodes(pipe, &dev);
+    dt_dev_pixelpipe_change(pipe, &dev);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, 0, 0, W, H, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, backend);
+  }
+  assert_memory_equal(pipe_data.backbuf, second.backbuf, sizeof(input));
+  if(dt_halide_on_device(backend))
+  {
+    assert_ptr_not_equal(pipe_data.cache.source, second.cache.source);
+    assert_null(second.cache.source->buffer.host);
+    assert_true(second.cache.source->buffer.device);
+    assert_int_equal(pipe_data.cache.source->buffer.device, second.cache.source->buffer.device);
+  }
+
+  // a different decode of the same file must leave the first reader intact
+  float replacement[4 * W * H] DT_ALIGNED_ARRAY = { 0 };
+  dt_dev_pixelpipe_set_input(&second, &dev, replacement, W, H, 1.f);
+  second.decode_id = 2;
+  assert_false(dt_dev_pixelpipe_process(&second, &dev, 0, 0, W, H, 1.f));
+  dt_atomic_set_int(&second.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_memory_not_equal(pipe_data.backbuf, second.backbuf, sizeof(input));
+  if(dt_halide_on_device(backend))
+    assert_int_not_equal(pipe_data.cache.source->buffer.device, second.cache.source->buffer.device);
+  dt_dev_pixelpipe_cleanup(&second);
+  dt_halide_release_unused();
+  const float west = ((float *)pipe_data.backbuf)[4 * (W + 1)];
+  assert_false(dt_dev_pixelpipe_process(&pipe_data, &dev, 1, 1, W - 2, H - 2, 1.f));
+  dt_atomic_set_int(&pipe_data.shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+  assert_float_equal(((float *)pipe_data.backbuf)[0], west, 1e-6f);
+  assert_ptr_equal(pipe_data.halide, backend);
+}
+
+static void _retained_input(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = &pipe_data;
+  dt_dev_pixelpipe_cache_cleanup(pipe);
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
+  darktable.compute_backend = backend;
+  _add("exposure", 100);
+  dt_iop_module_t *const sigmoid = _add("sigmoid", 200);
+  dt_test_catalog_create_nodes(pipe, &dev);
+  dt_dev_pixelpipe_change(pipe, &dev);
+  dt_dev_pixelpipe_iop_t *const gain = pipe->nodes->data;
+  dt_dev_pixelpipe_iop_t *const tone = pipe->nodes->next->data;
+  gain->process_halide = _trace_producer;
+  tone->process_halide = _trace_tone;
+  pipe->edit = tone;
+  const dt_iop_roi_t roi = { 0, 0, W, H, 1.f };
+  producer_calls = 0;
+  _render(pipe, roi);
+  assert_int_equal(producer_calls, 1);
+  const uint64_t original = producer_device;
+  dt_halide_release_unused();
+
+  // the edit changes only the consumer. Its input must still be the producer's allocation
+  *(float *)sigmoid->get_p(sigmoid->params, "contrast_skewness") = .25f;
+  dt_iop_commit_params(sigmoid, sigmoid->params, sigmoid->blend_params, pipe, tone);
+  memcpy(reference, _render(pipe, roi), sizeof(reference));
+  assert_int_equal(producer_calls, 1);
+  assert_int_equal(producer_device, original);
+
+  // invalidate the source and compare with the same edit evaluated from scratch
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_null(pipe->cache.source);
+  assert_memory_equal(reference, _render(pipe, roi), sizeof(reference));
+  assert_int_equal(producer_calls, 2);
+  if(dt_halide_on_device(backend))
+  {
+    assert_non_null(pipe->cache.source);
+    assert_null(pipe->cache.source->buffer.host);
+    dt_dev_pixelpipe_cache_request(pipe, tone->iop_order);
+    fail_device = TRUE;
+    const float *const retry = _render(pipe, roi);
+    fail_device = FALSE;
+    assert_int_equal(producer_calls, 3);
+    assert_false(dt_halide_on_device(pipe->halide));
+    assert_null(pipe->cache.source);
+    for(size_t i = 0; i < G_N_ELEMENTS(reference); i++)
+      assert_float_equal(retry[i], reference[i], 2e-5f);
+  }
+}
+
 static void _sharpen_window(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = &pipe_data;
@@ -832,6 +1175,41 @@ static void _sharpen_window(void **state)
           assert_float_equal(out[4 * (j * r.width + k)],
                              reference[4 * ((j + r.y) * W + r.x + k)], 1e-4f);
   }
+}
+
+static void _heal_stop(void **state)
+{
+  // the next checkerboard sweep has a nonzero correction. A converged
+  // predecessor freezes the current pixels, including the alpha channel
+  const dt_iop_roi_t window = { 7, 5, 5, 5, 1.f };
+  float pixels[5 * 5 * 4] DT_ALIGNED_ARRAY = { 0 };
+  float mask[5 * 5] DT_ALIGNED_ARRAY = { 0 };
+  mask[12] = 1.f;
+  for_four_channels(c) pixels[4 * 12 + c] = c + 1.f;
+  dt_halide_buffer_t image, coverage;
+  dt_halide_bind(&image, &window, pixels);
+  dt_halide_bind_channels(&coverage, &window, mask, 1);
+  image.buffer.flags = coverage.buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_buffer_t *const out = dt_halide_alloc(backend, &window);
+  float error, previous;
+  halide_buffer_t residual = { .host = (uint8_t *)&error, .type = { .code = halide_type_float, .bits = 32 } };
+  halide_buffer_t prior = { .host = (uint8_t *)&previous, .type = residual.type };
+  for(int run = 0; run < 2; run++)
+  {
+    previous = run ? 1.f : 0.f;
+    prior.flags = halide_buffer_flag_host_dirty;
+    assert_int_equal(backend->retouch_heal_next(&image.buffer, &coverage.buffer, .25f,
+                                                  &prior, 1.f, &out->buffer, &residual), 0);
+    assert_int_equal(halide_copy_to_host(NULL, &residual), 0);
+    assert_float_equal(error, run ? 14.f : 0.f, 1e-6f);
+    const float *const result = dt_halide_host(out);
+    for_four_channels(c) assert_float_equal(result[4 * 12 + c], run ? 0.f : c + 1.f, 1e-6f);
+  }
+  halide_device_free(NULL, &residual);
+  halide_device_free(NULL, &prior);
+  halide_device_free(NULL, &image.buffer);
+  halide_device_free(NULL, &coverage.buffer);
+  dt_halide_free(out);
 }
 
 static void _particle_tail(void **state)
@@ -1068,18 +1446,28 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_lut3d),
     cmocka_unit_test(_raw_correction),
     cmocka_unit_test(_raw_sites),
+    cmocka_unit_test(_gain_map_views),
     cmocka_unit_test(_scene_hue),
     cmocka_unit_test(_raw_markers),
     cmocka_unit_test(_picker),
     cmocka_unit_test(_histogram),
+    cmocka_unit_test(_color_measurements),
     cmocka_unit_test_setup_teardown(_detail_plane, _setup, _teardown),
+    cmocka_unit_test(_curve_bindings),
+    cmocka_unit_test(_coefficients),
     cmocka_unit_test(_sample_storage),
+    cmocka_unit_test(_gaussian_window),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_projective_edges),
     cmocka_unit_test(_vignette_dither),
+    cmocka_unit_test(_bilinear_support),
     cmocka_unit_test_setup_teardown(_scaled_source, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_chain, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_host_fit, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_shared_decode, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
+    cmocka_unit_test(_heal_stop),
     cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),

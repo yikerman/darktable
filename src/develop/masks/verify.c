@@ -483,18 +483,17 @@ static float *_render_mask(replay_t *r, const dt_halide_backend_t *backend, floa
   dt_halide_free(input);
   dt_halide_free(processed);
 
-  if(!err && image && !result->storage)
-  {
-    result->storage = dt_iop_image_alloc(r->roi.width, r->roi.height, format.channels);
-    err = result->storage ? dt_halide_download(result, result->storage) : halide_error_code_out_of_memory;
-  }
   float *mask = NULL;
   if(!err && !r->piece.process_failed)
   {
     const gpointer id = GINT_TO_POINTER(BLEND_RASTER_ID);
-    mask = g_hash_table_lookup(r->piece.raster_masks, id);
-    g_hash_table_steal(r->piece.raster_masks, id);
-    if(mask && image) *image = g_steal_pointer(&result->storage);
+    dt_halide_buffer_t *const plane = g_hash_table_lookup(r->piece.raster_masks, id);
+    if(plane && dt_halide_host(plane) && (!image || dt_halide_host(result)))
+    {
+      mask = g_steal_pointer(&plane->storage);
+      if(image) *image = g_steal_pointer(&result->storage);
+    }
+    g_hash_table_remove(r->piece.raster_masks, id);
   }
   dt_halide_free(result);
   return mask;
@@ -673,9 +672,11 @@ static const char *_attach_raster_source(replay_t *r,
   r->source_piece.processed_roi_in = r->roi;
   r->source_piece.processed_roi_out = r->roi;
   r->source_piece.raster_masks =
-    g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr);
-  g_hash_table_insert(r->source_piece.raster_masks,
-                      GINT_TO_POINTER(bp->raster_mask_id), raster);
+    g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)dt_halide_free);
+  const dt_iop_buffer_dsc_t format = { .channels = 1, .datatype = TYPE_FLOAT };
+  dt_halide_buffer_t *const plane = dt_halide_wrap(&r->roi, raster, &format);
+  plane->storage = raster;
+  g_hash_table_insert(r->source_piece.raster_masks, GINT_TO_POINTER(bp->raster_mask_id), plane);
 
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->source_piece);
   r->pipe.nodes = g_list_append(r->pipe.nodes, &r->piece);
@@ -771,7 +772,7 @@ const char *dt_masks_verify_replay_init(replay_t *r,
   // which runs forever
   r->piece.iscale = 1.0f;
   r->piece.raster_masks =
-    g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, dt_free_align_ptr);
+    g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)dt_halide_free);
 
   r->dev.iop_order_list = darktable.iop_order_list;
   r->module.iop_order =

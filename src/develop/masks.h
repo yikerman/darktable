@@ -363,6 +363,12 @@ typedef struct dt_masks_extent_t
   int x0, y0, x1, y1;
 } dt_masks_extent_t;
 
+// the interpolated shapes sample a lattice anchored at the render window
+static inline int dt_masks_grid_spacing(const float scale)
+{
+  return CLAMP((10.f * scale + 2.f) / 3.f, 1, 4);
+}
+
 typedef struct dt_masks_functions_t
 {
   int point_struct_size;   // sizeof(struct dt_masks_point_*_t)
@@ -991,6 +997,14 @@ int dt_masks_group_render(dt_iop_module_t *module,
                           float **buffer,
                           int *roi,
                           const float scale);
+/** match coverage to the bound forms. Repair windows are sized when rasterized */
+void dt_masks_prepare_drawn(dt_dev_pixelpipe_iop_t *piece, GHashTable *previous);
+/** a NULL window requests the native shape used by spots */
+dt_halide_buffer_t *dt_masks_get_repair(const dt_dev_pixelpipe_iop_t *piece, dt_mask_id_t id,
+                                        const dt_iop_roi_t *window, size_t *count);
+/** takes ownership of the aligned samples and returns a reference for this invocation */
+dt_halide_buffer_t *dt_masks_bind_repair(const dt_dev_pixelpipe_iop_t *piece, dt_mask_id_t id,
+                                         const dt_iop_roi_t *window, float *mask, size_t count);
 /** caller owns the returned coverage. NULL means no active member.
     pixels_missing distinguishes unreadable stored data from an empty group */
 dt_halide_buffer_t *dt_masks_group_render_roi(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
@@ -1463,8 +1477,6 @@ void dt_masks_calculate_source_pos_value(const dt_masks_form_gui_t *gui,
 /** detail mask support */
 int dt_masks_calc_scharr_mask(const struct dt_iop_buffer_dsc_t *format, const dt_halide_call_t *call,
                                gboolean rawmode);
-float *dt_masks_calc_detail_mask(float *gradient, const struct dt_iop_roi_t *roi,
-                                 float threshold, gboolean detail);
 
 /** return the list of possible mouse actions */
 GSList *dt_masks_mouse_actions(const dt_masks_form_t *form);

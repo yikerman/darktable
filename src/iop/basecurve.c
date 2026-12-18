@@ -328,6 +328,7 @@ typedef struct dt_iop_basecurve_data_t
   int basecurve_type;
   int basecurve_nodes;
   float table[0x10000];      // precomputed look-up table for tone curve
+  dt_halide_buffer_t *lut;
   float unbounded_coeffs[3]; // approximation for extrapolation
   int exposure_fusion;
   float exposure_stops;
@@ -597,10 +598,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_order_iccprofile_info_t *const profile = piece->plan.work_profile;
   const float *const weights = dt_halide_luma_weights(profile);
   const float *const fit = d->unbounded_coeffs;
-  dt_halide_buffer_t *const table = dt_halide_table(d->table, 65536);
+  halide_buffer_t *const table = &d->lut->buffer;
   const gboolean nonlinear = d->preserve_colors == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut;
   dt_halide_trc_t trc = { 0 };
-  if(nonlinear) trc = dt_halide_trc(DT_HALIDE_RGB(profile->lut_in), profile->lutsize);
+  if(nonlinear) trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
 
   const int levels = d->exposure_fusion ? _levels(piece) : 0;
   // even a single-level blend measures contrast against a reduced image
@@ -635,12 +636,12 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     dt_halide_buffer_t **const next = sum[e % 2];
     halide_buffer_t *const mapped = levels ? &next[0]->buffer : call->output;
     if(d->preserve_colors == DT_RGB_NORM_NONE)
-      err = backend->basecurve_channels(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain, mapped);
+      err = backend->basecurve_channels(call->input, table, DT_HALIDE_RGB(fit), gain, mapped);
     else if(nonlinear)
-      err = backend->basecurve_trc(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain,
+      err = backend->basecurve_trc(call->input, table, DT_HALIDE_RGB(fit), gain,
                                   DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in), mapped);
     else
-      err = backend->basecurve_norm(call->input, &table->buffer, DT_HALIDE_RGB(fit), gain,
+      err = backend->basecurve_norm(call->input, table, DT_HALIDE_RGB(fit), gain,
                                    d->preserve_colors, DT_HALIDE_RGB(weights), mapped);
     if(err || !levels) goto cleanup;
 
@@ -683,8 +684,6 @@ cleanup:
     dt_halide_free(sum[0][k]);
     dt_halide_free(sum[1][k]);
   }
-  if(nonlinear) dt_halide_trc_free(trc);
-  dt_halide_free(table);
   return err;
 }
 
@@ -741,6 +740,7 @@ void commit_params(dt_iop_module_t *self,
                        d->table[CLAMP((int)(x[2] * 0x10000ul), 0, 0xffff)],
                        d->table[CLAMP((int)(x[3] * 0x10000ul), 0, 0xffff)] };
   dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs);
+  d->lut = dt_iop_bind_table(piece, d->table, G_N_ELEMENTS(d->table));
 }
 
 void init_pipe(dt_iop_module_t *self,

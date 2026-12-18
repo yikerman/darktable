@@ -64,7 +64,10 @@ typedef enum dt_dev_region_policy_t
   DT_DEV_REGION_POINTWISE,   // one input per output, possibly translated
   DT_DEV_REGION_WINDOW,      // a window of a fixed input region
   DT_DEV_REGION_WARP,        // filter support on a separate source grid
-  DT_DEV_REGION_WHOLE        // analyze the full input at the requested scale, return a window
+  DT_DEV_REGION_WHOLE,       // analyze the full input at the requested scale, return a window
+  DT_DEV_REGION_FILTER,      // symmetric neighborhood on the output grid
+  DT_DEV_REGION_FULL_FILTER, // spatial filter with support up to the image boundaries
+  DT_DEV_REGION_SCALE        // sample the complete native input, then select a window
 } dt_dev_region_policy_t;
 
 // GTK resolves the active module group and its controls at dispatch
@@ -98,46 +101,71 @@ typedef struct dt_dev_pixelpipe_plan_t
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
-  gboolean picker, preview_histogram, readout;
+  gboolean picker, preview_histogram, readout, retain_input;
+  gboolean crop_input;
+  dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
   GSList *raster_ids; // mask outputs requested by this chain
-  void (*distort_mask)(struct dt_iop_module_t *, struct dt_dev_pixelpipe_iop_t *,
-                       const float *, float *, const dt_iop_roi_t *, const dt_iop_roi_t *);
+  int (*distort_mask)(const struct dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
   dt_iop_colorspace_type_t input_cst, blend_cst;
   dt_iop_buffer_dsc_t format; // result before blending
   size_t bpp;
+  dt_hash_t geometry; // coordinate transforms upstream of this operation
   dt_hash_t input, operation, output; // ordered prefixes before processing, after processing and after blending
 } dt_dev_pixelpipe_plan_t;
 
 typedef enum dt_dev_readout_source_t
 {
   DT_DEV_READOUT_NONE,
+  DT_DEV_READOUT_PREVIEW_GEOMETRY,
   DT_DEV_READOUT_PREVIEW_INPUT,
   DT_DEV_READOUT_PREVIEW,
+  DT_DEV_READOUT_FULL_PANEL,
   DT_DEV_READOUT_FULL,
   DT_DEV_READOUT_FULL_IMAGE // a mask visualization has no photographic result
 } dt_dev_readout_source_t;
+
+typedef struct dt_dev_coverage_t
+{
+  struct dt_dev_pixelpipe_t *pipe;
+  dt_hash_t key;
+  dt_halide_buffer_t *plane;
+  gboolean shared;
+  dt_iop_roi_t window;
+  size_t count; // nonzero samples for healing
+} dt_dev_coverage_t;
+
+typedef struct dt_dev_drawn_t
+{
+  dt_dev_coverage_t *value;
+  const GList *resume; // first member still to fold after a saved prefix
+  gboolean prefix;
+} dt_dev_drawn_t;
 
 typedef struct dt_dev_pixelpipe_iop_t
 {
   struct dt_iop_module_t *module;  // the module in the dev operation stack
   struct dt_dev_pixelpipe_t *pipe; // the pipe this piece belongs to
   void *data;                      // to be used by the module to store stuff per pipe piece
+  GSList *tables; // immutable parameter tables borrowed until the next commit
+  dt_halide_arguments_t arguments;
+  void (*release_device)(struct dt_dev_pixelpipe_iop_t *piece);
   void *blendop_data;              // to be used by the module to store blendop per pipe piece
   uint64_t edit_revision;
   int iop_order, multi_priority; // the editor can reorder or renumber the next request
   gboolean enabled, filtered;
 
-  dt_dev_histogram_domain_t histogram_domain;
   dt_iop_colorspace_type_t histogram_cst;
   gboolean histogram_middle_grey;
-  uint32_t histogram_bins;
+  uint32_t histogram_bins; // zero when the panel does not use a preview histogram
   dt_hash_t histogram_hash;
   dt_hash_t analysis_hash; // identity of the module's retained input statistic
   uint32_t *histogram; // pointer to histogram data; histogram_bins_count bins with 4 channels each
   dt_dev_histogram_stats_t histogram_stats; // stats of captured histogram
   uint32_t histogram_max[4];                // maximum levels in histogram, one per channel
   dt_dev_readout_source_t readout_source;
+  int readout_channels; // nonzero when the operation itself supplies a preview plane
+  dt_hash_t guide; // settings of a readout derived from the operation input alone
   // optional derived readout of the input alone or the unblended input and output pair
   int (*record_readout)(struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   struct dt_dev_readout_t *readout;
@@ -150,6 +178,7 @@ typedef struct dt_dev_pixelpipe_iop_t
   // resolved once before cache lookup, immutable throughout the attempt
   void (*resolve)(struct dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input);
   int (*process_halide)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
+  int (*process_mask)(const struct dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call);
   const void *resolved;
   size_t resolved_size;
   int bpc;                        // bits per channel, 32 means float
@@ -166,15 +195,17 @@ typedef struct dt_dev_pixelpipe_iop_t
   dt_iop_buffer_dsc_t dsc_in;
   uint8_t xtrans[6][6];
   uint32_t filters;
-  GHashTable *raster_masks; // output id -> float plane for one producer region
+  GHashTable *raster_masks; // output id -> Halide plane for one producer region
   dt_hash_t raster_hash;
   size_t raster_bytes;
+  GHashTable *drawn; // form id for blend coverage, negated id for an operation's repair window
 
   const dt_iop_roi_t *detail_roi; // grid of the detail plane this operation can supply
   // the module's input and output images, lent to the group renderer for its
   // parametric members and feathering while dt_develop_blend_process runs;
   // NULL otherwise
   const dt_halide_call_t *blend_images;
+  dt_halide_buffer_t *blend_lab[2]; // shared by the parametric members of this blend
   // the refinements previewed as off, copied at commit time so that the
   // renderer never reads the GUI's set from a worker thread
   dt_dev_refine_bypass_t refine_bypass;
@@ -203,11 +234,12 @@ static inline dt_iop_roi_t dt_dev_piece_input_grid(const dt_dev_pixelpipe_iop_t 
 typedef enum dt_dev_pixelpipe_change_t
 {
   DT_DEV_PIPE_UNCHANGED   = 0,      // no event
-  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // one or more new edits
+  DT_DEV_PIPE_TOP_CHANGED = 1 << 0, // edits or focus changes
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
-  DT_DEV_PIPE_ZOOMED      = 1 << 3  // zoom event, preview pipe does not need changes
+  DT_DEV_PIPE_ZOOMED      = 1 << 3, // zoom event, preview pipe does not need changes
+  DT_DEV_PIPE_OUTPUT      = 1 << 4  // proof or window profile
 } dt_dev_pixelpipe_change_t;
 
 typedef enum dt_dev_pixelpipe_status_t
@@ -232,9 +264,15 @@ typedef struct dt_dev_detail_mask_t
 {
   dt_iop_roi_t roi;
   dt_hash_t hash;
-  float *data;
+  dt_halide_buffer_t *data;
   size_t size;
 } dt_dev_detail_mask_t;
+
+typedef struct dt_dev_layer_t
+{
+  char *name;
+  float *pixels; // one channel on the final image grid
+} dt_dev_layer_t;
 
 /**
  * this encapsulates the pixelpipe.
@@ -265,6 +303,8 @@ typedef struct dt_dev_pixelpipe_t
   struct dt_iop_order_iccprofile_info_t *input_profile_info;
   /** output profile info **/
   struct dt_iop_order_iccprofile_info_t *output_profile_info;
+  dt_hash_t output_profile_key;
+  dt_hash_t image_profile_key;
   // what tone mappers aim for: the primaries and the peak of the output.
   // without primaries, NULL, each keeps the ones it always used
   const struct dt_iop_order_iccprofile_info_t *image_profile_info;
@@ -290,10 +330,6 @@ typedef struct dt_dev_pixelpipe_t
   dt_color_warning_t gamut_warning;
   int gamut_colorscheme;
   int colorout_order;
-  /** what colorout was asked to render to, hashed by its commit_params():
-      the resolved target, a soft proof's included, which the params of a
-      presented pipe do not hold **/
-  dt_hash_t colorout_request;
   /** the output holds values in [0, 1] only. it is clipped after every
       module: where a file is written, and by gamma for the screen **/
   gboolean output_clip;
@@ -316,10 +352,14 @@ typedef struct dt_dev_pixelpipe_t
   gboolean loading;
   gboolean input_changed;
   const dt_halide_backend_t *halide;
+  GSList *profile_tables; // borrowed from the develop's immutable profile list
   // output: the last frame a screen pipe published, under backbuf_mutex
   // (dt_dev_pixelpipe_frame()), which holds its geometry; the last
   // module's output for the others. the size describes either
   struct dt_frame_t *frame;
+  struct dt_dev_nested_image_t *nested;
+  uint32_t decode_id;
+  gboolean missing_input;
   struct dt_dev_measurements_t *measurements; // latest request from GTK
   struct dt_dev_observations_t *observations; // pending GTK delivery for this frame
   void *backbuf;
@@ -360,13 +400,11 @@ typedef struct dt_dev_pixelpipe_t
   dt_color_target_t icc;
   const dt_dev_pixelpipe_iop_t *edit; // last edit when the request was bound
   GList *forms; // owned by this pipe until the next synchronization
-  // the masks generated in the pipe for later reusal are inside dt_dev_pixelpipe_iop_t
+  GHashTable *coverage; // resolved drawing and grid -> one plane for all consumers
   gboolean store_all_raster_masks;
+  GSList *layers; // accepted dt_dev_layer_t values for the encoder
 
-  // reusable ping-pong buffers for mask distortion walks
-  float *mask_distort_buf[2];
-  size_t mask_distort_buf_size[2];
-  // bytes held by raster producers
+  // bytes held by raster producers and independent drawn groups
   size_t mask_cache_size;
   gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
@@ -389,7 +427,7 @@ gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_record_result(dt_dev_pixelpipe_iop_t *piece, const void *data, size_t size);
 gboolean dt_dev_pixelpipe_read_result(const struct dt_iop_module_t *module, void *data, size_t size);
 
-void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev);
+void dt_dev_pixelpipe_capture_observations(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_apply_observations(struct dt_develop_t *dev);
 
 void dt_dev_pixelpipe_capture_view(struct dt_develop_t *dev, dt_dev_pixelpipe_t *pipe);
@@ -455,6 +493,11 @@ static inline gboolean dt_pipe_no_mask_display(const dt_dev_pixelpipe_t *pipe)
 static inline gboolean dt_pipe_mask_display(const dt_dev_pixelpipe_t *pipe)
 {
   return pipe->mask_display != DT_DEV_PIXELPIPE_DISPLAY_NONE;
+}
+// a device proof can warn even when the image output itself is unbounded
+static inline gboolean dt_pipe_gamut_marks(const dt_dev_pixelpipe_t *pipe)
+{
+  return pipe->gamut_warning.enabled && (pipe->output_clip || pipe->delivery.separation.profile);
 }
 static inline gboolean dt_pipe_processing(dt_dev_pixelpipe_t *pipe)
 {
@@ -554,6 +597,8 @@ typedef struct dt_dev_render_request_t
   dt_iop_roi_t roi;
   gboolean omit_gamma;
   gboolean omit_finalscale;
+  int filter_margin; // shared by spatial filters, zero requests exact support
+  gboolean navigating;
 } dt_dev_render_request_t;
 
 // returns TRUE if the request could not be published
@@ -584,12 +629,14 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
-// borrowed until the next mask lookup on this pipe
-const float *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
-                                     dt_dev_pixelpipe_iop_t *target);
-// export layers can outlive subsequent lookups
-float *dt_dev_export_raster_mask(dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
-                                 gboolean *free_mask);
+void dt_dev_pixelpipe_retain_drawn(dt_dev_coverage_t *drawing, dt_halide_buffer_t *plane);
+// the caller owns one reference on the consumer's grid
+dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
+                                           dt_dev_pixelpipe_iop_t *target);
+const dt_halide_backend_t *dt_dev_pixelpipe_reader(const dt_dev_pixelpipe_t *pipe,
+                                                   const dt_halide_buffer_t *image);
+// request host samples inside an attempt, including a CPU operation on a device pipe
+void *dt_dev_pixelpipe_host(dt_dev_pixelpipe_t *pipe, dt_halide_buffer_t *buffer);
 // some helper functions related to the details mask interface
 void dt_dev_clear_scharr_mask(dt_dev_pixelpipe_t *pipe);
 
@@ -606,8 +653,7 @@ void dt_print_pipe_ext(const char *title,
                        const char *msg, ...)
   __attribute__((format(printf, 6, 7)));
 
-// borrowed until the next mask lookup, like a raster plane
-const float *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, const float *src);
+dt_halide_buffer_t *dt_dev_distort_detail_mask(dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *src);
 
 dt_hash_t dt_dev_pixelpipe_piece_hash(const dt_dev_pixelpipe_iop_t *piece,
                                       const dt_iop_roi_t *roi,

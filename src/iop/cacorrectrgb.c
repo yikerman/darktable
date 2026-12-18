@@ -188,8 +188,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
                    dt_dev_pixelpipe_iop_t *piece)
 {
   memcpy(piece->data, p1, self->params_size);
-  // the reduced grid and the recursive blurs depend on the full image boundaries
-  piece->region = DT_DEV_REGION_WHOLE;
+  piece->region = DT_DEV_REGION_FULL_FILTER;
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)

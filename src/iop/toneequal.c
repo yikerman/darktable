@@ -775,36 +775,22 @@ static int _luminance(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   return err;
 }
 
-static int _record_luminance(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
-{
-  const dt_iop_roi_t *const roi = &piece->processed_roi_in;
-  float *const pixels = dt_alloc_align_float((size_t)roi->width * roi->height);
-  if(!pixels) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t mask;
-  dt_halide_bind_channels(&mask, roi, pixels, 1);
-  int err = _luminance(piece, call, roi, &mask.buffer);
-  if(!err) err = halide_copy_to_host(NULL, &mask.buffer);
-  halide_device_free(NULL, &mask.buffer);
-  if(err) dt_free_align(pixels);
-  else dt_preview_data_record(piece, pixels, roi->width, roi->height, 1);
-  return err;
-}
-
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_toneequalizer_data_t *const d = piece->data;
   const halide_dimension_t *const in = call->input->dim;
   const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
-  dt_halide_buffer_t *const mask = dt_halide_alloc_channels(call->backend, &roi, 1);
-  if(!mask) return halide_error_code_out_of_memory;
-  int err = _luminance(piece, call, &roi, &mask->buffer);
+  dt_halide_buffer_t *const scratch = call->readout ? NULL : dt_halide_alloc_channels(call->backend, &roi, 1);
+  if(!call->readout && !scratch) return halide_error_code_out_of_memory;
+  halide_buffer_t *const mask = call->readout ? call->readout : &scratch->buffer;
+  int err = _luminance(piece, call, &roi, mask);
   if(!err)
   {
     const float *const f = d->factors;
-    err = call->backend->toneequal(call->input, &mask->buffer, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+    err = call->backend->toneequal(call->input, mask, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                                    gaussian_denom(d->smoothing), piece->plan.display, call->output);
   }
-  dt_halide_free(mask);
+  dt_halide_free(scratch);
   if(!err && piece->plan.display) piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU;
   return err;
 }
@@ -1135,8 +1121,16 @@ void commit_params(dt_iop_module_t *self,
   float samples[CHANNELS] DT_ALIGNED_ARRAY;
   _solve_curve(p, matrix, samples, d->factors, TRUE);
 
-  // the reduced grid and the recursive Gaussian use the full image boundaries
-  piece->region = d->iterations ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
+  const float guide[] = { d->method, d->exposure_boost, d->iterations };
+  piece->guide = dt_hash(DT_INITHASH, guide, sizeof(guide));
+  if(d->iterations)
+  {
+    const float filter[] = { d->guided, d->average, d->blending, d->feathering, d->quantization,
+                             d->average ? 1.f : d->contrast_boost };
+    piece->guide = dt_hash(piece->guide, filter, sizeof(filter));
+  }
+
+  piece->region = d->iterations ? DT_DEV_REGION_FULL_FILTER : DT_DEV_REGION_POINTWISE;
 }
 
 
@@ -1145,8 +1139,8 @@ void init_pipe(dt_iop_module_t *self,
                dt_dev_pixelpipe_iop_t *piece)
 {
   piece->data = dt_calloc1_align_type(dt_iop_toneequalizer_data_t);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
-  piece->record_readout = _record_luminance;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->readout_channels = 1;
 }
 
 

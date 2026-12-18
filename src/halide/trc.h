@@ -15,15 +15,39 @@ typedef struct dt_halide_trc_t
   dt_halide_buffer_t *lut[3];
 } dt_halide_trc_t;
 
-static inline dt_halide_trc_t dt_halide_trc(const float *r, const float *g, const float *b, int length)
+// curve sampling reads adjacent entries even for a linear channel.
+// a negative first value identifies the shared two-entry identity
+static inline dt_halide_trc_t dt_halide_bind_trc(GSList **bindings, const float *r,
+                                                  const float *g, const float *b, int length)
 {
-  return (dt_halide_trc_t){ .lut = { dt_halide_table(r, length), dt_halide_table(g, length),
-                                      dt_halide_table(b, length) } };
+  static const float linear[2] = { -1.f, -1.f };
+  const float *values[] = { r, g, b };
+  dt_halide_trc_t trc;
+  for(int c = 0; c < 3; c++)
+  {
+    const float *v = values[c];
+    if(v[0] < 0.f)
+      trc.lut[c] = dt_halide_bind_table(bindings, linear, 2);
+    else
+    {
+      for(int j = 0; j < c; j++)
+        if(!memcmp(values[j], v, length * sizeof(float)))
+        {
+          v = values[j];
+          break;
+        }
+      trc.lut[c] = dt_halide_bind_table(bindings, v, length);
+    }
+  }
+  return trc;
 }
 
-static inline void dt_halide_trc_free(dt_halide_trc_t trc)
+static inline dt_halide_trc_t dt_halide_profile_trc(GSList **bindings,
+                                                      const dt_iop_order_iccprofile_info_t *profile,
+                                                      gboolean decode)
 {
-  for(int c = 0; c < 3; c++) dt_halide_free(trc.lut[c]);
+  float *const *const lut = decode ? profile->lut_in : profile->lut_out;
+  return dt_halide_bind_trc(bindings, lut[0], lut[1], lut[2], profile->lutsize);
 }
 
 static inline const float *dt_halide_luma_weights(const dt_iop_order_iccprofile_info_t *profile)
@@ -68,10 +92,12 @@ static inline int dt_halide_lab_curves(const dt_halide_call_t *call,
       call->input, DT_HALIDE_MATRIX(*matrix), call->output);
 
   const float (*const coeff)[3] = to_lab ? profile->unbounded_coeffs_in : profile->unbounded_coeffs_out;
-  const dt_halide_trc_t trc = dt_halide_trc(DT_HALIDE_RGB(lut), profile->lutsize);
+  GSList *local = NULL;
+  const dt_halide_trc_t trc = dt_halide_profile_trc(call->profile_tables ? call->profile_tables : &local,
+                                                    profile, to_lab);
   const int err = (to_lab ? backend->trc_to_lab : backend->lab_to_trc)(
     call->input, DT_HALIDE_MATRIX(*matrix), DT_HALIDE_TRC(trc, coeff), call->output);
-  dt_halide_trc_free(trc);
+  dt_halide_clear_tables(&local);
   return err;
 }
 
@@ -104,8 +130,10 @@ static inline int dt_halide_rgb(const dt_halide_call_t *call,
   }
 
   dt_halide_trc_t input, output;
-  if(decode) input = dt_halide_trc(DT_HALIDE_RGB(from->lut_in), from->lutsize);
-  if(encode) output = dt_halide_trc(DT_HALIDE_RGB(to->lut_out), to->lutsize);
+  GSList *local = NULL;
+  GSList **const tables = call->profile_tables ? call->profile_tables : &local;
+  if(decode) input = dt_halide_profile_trc(tables, from, TRUE);
+  if(encode) output = dt_halide_profile_trc(tables, to, FALSE);
   int err;
   if(decode && encode)
     err = call->backend->trc_to_trc(call->input, DT_HALIDE_MATRIX(matrix),
@@ -117,8 +145,7 @@ static inline int dt_halide_rgb(const dt_halide_call_t *call,
   else
     err = call->backend->hdr_to_trc(call->input, DT_HALIDE_MATRIX(matrix), src_hdr,
                                     DT_HALIDE_TRC(output, to->unbounded_coeffs_out), call->output);
-  if(encode) dt_halide_trc_free(output);
-  if(decode) dt_halide_trc_free(input);
+  dt_halide_clear_tables(&local);
   return err;
 }
 // clang-format off

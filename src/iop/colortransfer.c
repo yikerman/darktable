@@ -210,31 +210,15 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_colortransfer_params_t *const d = piece->data;
   if(d->flag != APPLY) return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  halide_buffer_t view = *call->input;
-  const int width = view.dim[0].extent, height = view.dim[1].extent;
-  const size_t pixels = (size_t)width * height;
-  float *host = NULL;
-  if(!view.host || (view.flags & halide_buffer_flag_device_dirty))
-  {
-    host = dt_alloc_align_float(4 * pixels);
-    if(!host) return halide_error_code_out_of_memory;
-    view.host = (uint8_t *)host;
-    view.flags = halide_buffer_flag_device_dirty;
-    const int err = halide_copy_to_host(NULL, &view);
-    if(err)
-    {
-      dt_free_align(host);
-      return err;
-    }
-  }
-
+  const float *const samples = dt_halide_image_samples(call->input);
+  if(!samples) return halide_error_code_copy_to_host_failed;
+  const int width = call->input->dim[0].extent, height = call->input->dim[1].extent;
   float histogram[HISTN], clusters[6 * MAXN] = { 0 };
-  _match_histogram((const float *)view.host, pixels, d->hist, histogram);
-  _fit_clusters((const float *)view.host, width, height, d, clusters);
-  dt_free_align(host);
+  _match_histogram(samples, (size_t)width * height, d->hist, histogram);
+  _fit_clusters(samples, width, height, d, clusters);
 
-  dt_halide_buffer_t *const table = dt_halide_table(histogram, HISTN);
-  dt_halide_buffer_t *const map = dt_halide_table(clusters, 6 * MAXN);
+  dt_halide_buffer_t *const table = dt_halide_coefficients(call, histogram, HISTN);
+  dt_halide_buffer_t *const map = dt_halide_coefficients(call, clusters, 6 * MAXN);
   const int err = call->backend->colortransfer(call->input, &table->buffer, &map->buffer,
                                                d->n, call->output);
   dt_halide_free(map);

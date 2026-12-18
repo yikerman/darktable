@@ -15,8 +15,10 @@
 struct dt_halide_buffer_t
 {
   halide_buffer_t buffer;
-  halide_dimension_t shape[3];
-  float *storage; // only host temporaries own their samples
+  halide_dimension_t shape[4];
+  float *storage; // owned host samples, NULL for borrowed views
+  GBytes *published; // immutable host storage shared with display frames
+  unsigned refs; // shared only within one pipe's worker
 };
 
 struct dt_halide_backend_t
@@ -32,7 +34,47 @@ struct dt_halide_call_t
 {
   const dt_halide_backend_t *backend;
   struct halide_buffer_t *input, *output;
+  struct halide_buffer_t *readout; // optional observation of an intermediate on the input grid
+  dt_halide_arguments_t *arguments;
+  GSList **profile_tables;
 };
+
+// the primary IOP and blend images are the first member of their owning
+// dt_halide_buffer_t. This contract does not apply to local kernel arguments
+static inline const float *dt_halide_image_samples(halide_buffer_t *image)
+{
+  return (const float *)dt_halide_host((dt_halide_buffer_t *)image);
+}
+
+static inline dt_halide_buffer_t *dt_halide_float_window(const dt_halide_backend_t *backend,
+                                                         dt_halide_buffer_t *source,
+                                                         const struct dt_iop_roi_t *roi)
+{
+  dt_halide_buffer_t *const window = dt_halide_alloc_channels(backend, roi, source->shape[2].extent);
+  if(window && !backend->copy_window(&source->buffer, 0, 0, &window->buffer)) return window;
+  dt_halide_free(window);
+  return NULL;
+}
+
+// a reduction into caller-owned storage has no more device readers
+static inline int dt_halide_readback(int status, halide_buffer_t *result)
+{
+  if(!status) status = halide_copy_to_host(NULL, result);
+  const int released = halide_device_free(NULL, result);
+  return status ? status : released;
+}
+
+// color cubes and DNG maps store contiguous triples along their fastest axis
+static inline dt_halide_buffer_t *dt_halide_volume(const float *values, int x, int y, int z)
+{
+  dt_halide_buffer_t *const volume = dt_halide_table(values, 3 * x * y * z);
+  volume->buffer.dimensions = 4;
+  volume->shape[0] = (halide_dimension_t){ 0, 3, 1, 0 };
+  volume->shape[1] = (halide_dimension_t){ 0, x, 3, 0 };
+  volume->shape[2] = (halide_dimension_t){ 0, y, 3*x, 0 };
+  volume->shape[3] = (halide_dimension_t){ 0, z, 3*x*y, 0 };
+  return volume;
+}
 
 static inline void dt_halide_pack_xtrans(uint32_t words[3], const uint8_t pattern[6][6])
 {

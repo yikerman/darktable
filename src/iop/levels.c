@@ -189,19 +189,6 @@ static void dt_iop_levels_compute_levels_manual(const uint32_t *histogram, float
   levels[1] = levels[0] / 2 + levels[2] / 2;
 }
 
-static float _percentile(const dt_dev_pixelpipe_iop_t *piece, const float percent)
-{
-  const float threshold = (float)piece->histogram_stats.pixels * percent / 100.f;
-  const uint32_t last = piece->histogram_stats.bins_count - 1;
-  size_t count = 0;
-  for(uint32_t i = 0; i < last; i++)
-  {
-    count += piece->histogram[4*i];
-    if(count >= threshold) return (float)i / (float)last;
-  }
-  return 1.f;
-}
-
 void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
                         dt_dev_pixelpipe_t *pipe)
 {
@@ -269,27 +256,12 @@ void color_picker_apply(dt_iop_module_t *self, GtkWidget *picker,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_levels_params_t *const d = piece->data;
-  float black, range, center;
-  if(piece->histogram_domain == DT_DEV_HISTOGRAM_PROCESS)
-  {
-    black = _percentile(piece, d->black);
-    const float white = _percentile(piece, d->white);
-    range = white - black;
-    center = d->gray / 100.f;
-    // coincident percentiles contain no range to stretch
-    if(range <= 0.f)
-    {
-      black = 0.f;
-      range = 1.f;
-      center = .5f;
-    }
-  }
-  else
-  {
-    black = d->levels[0];
-    range = d->levels[2] - black;
-    center = (d->levels[1] - black) / range;
-  }
+  if(d->mode == LEVELS_MODE_AUTOMATIC)
+    return call->backend->levels_auto(call->input, d->black, d->gray, d->white, call->output);
+
+  const float black = d->levels[0];
+  const float range = d->levels[2] - black;
+  const float center = (d->levels[1] - black) / range;
   const float gamma = powf(10.f, 2.f * center - 1.f);
   return call->backend->levels(call->input, black, range, gamma, call->output);
 }
@@ -312,8 +284,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   *d = *(const dt_iop_levels_params_t *)p1;
   const gboolean automatic = d->mode == LEVELS_MODE_AUTOMATIC;
   piece->region = automatic ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = automatic ? DT_DEV_HISTOGRAM_PROCESS : DT_DEV_HISTOGRAM_PREVIEW;
-  piece->histogram_bins = automatic ? 16384 : 256;
+  piece->histogram_bins = automatic ? 0 : 256;
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -355,6 +326,7 @@ void init(dt_iop_module_t *self)
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_levels_gui_data_t *g = IOP_GUI_ALLOC(levels);
 
   g->modes = NULL;

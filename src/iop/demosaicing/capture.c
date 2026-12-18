@@ -30,7 +30,7 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
                            const dt_halide_backend_t *backend,
                            halide_buffer_t *raw,
                            const dt_iop_roi_t *grid,
-                           float *radius)
+                           halide_buffer_t *radius)
 {
   const dt_image_t *const img = &piece->pipe->image;
   const dt_iop_demosaic_data_t *const d = piece->data;
@@ -43,7 +43,7 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
   const int height = MIN(grid->height - dy, .8f * h - grid->y - dy);
   if(w < 1000 || h < 1000 || (float)width / w < .2f || (float)height / h < .2f)
   {
-    *radius = .5f;
+    *(float *)radius->host = .5f;
     return 0;
   }
 
@@ -51,17 +51,8 @@ static int _capture_radius(const dt_dev_pixelpipe_iop_t *piece,
   for_three_channels(c)
     wb[c] = dsc->temperature.enabled ? 1.f / MAX(1.f, dsc->temperature.coeffs[c]) : 1.f;
   const uint32_t *const xt = d->run.xtrans;
-  float ratio;
-  halide_buffer_t peak = { .host = (uint8_t *)&ratio, .type = { .code = halide_type_float, .bits = 32 } };
-  int err = backend->capture_ratio(raw, dsc->filters, xt[0], xt[1], xt[2], wb[0], wb[1], wb[2],
-                                   grid->x + dx, grid->y + dy, width, height, d->run.sgx, d->run.sgy, &peak);
-  if(!err) err = halide_copy_to_host(NULL, &peak);
-  halide_device_free(NULL, &peak);
-  if(err) return err;
-
-  const float correction = dsc->filters == 9 ? .2f : 0.f;
-  *radius = ratio > 1.f ? fminf(1.5f, correction + sqrtf(1.f / logf(ratio))) : 1.5f;
-  return 0;
+  return backend->capture_radius(raw, dsc->filters, xt[0], xt[1], xt[2], wb[0], wb[1], wb[2],
+                                 grid->x + dx, grid->y + dy, width, height, d->run.sgx, d->run.sgy, radius);
 }
 
 static int _record_capture(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -71,30 +62,18 @@ static int _record_capture(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
   return 0;
 }
 
-static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece,
-                            const dt_halide_call_t *call,
-                            halide_buffer_t *raw,
-                            const dt_iop_roi_t *grid,
-                            halide_buffer_t *cfa)
+static int _capture_band(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                         const dt_iop_roi_t *grid, halide_buffer_t *cfa, halide_buffer_t *radius)
 {
-  dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_iop_demosaic_data_t *const d = piece->data;
   const dt_halide_backend_t *const backend = call->backend;
   const dt_iop_buffer_dsc_t *const dsc = &piece->dsc_in;
   const dt_image_t *const img = &piece->pipe->image;
-  dt_capture_settings_t capture = d->run.capture;
-  if(d->run.automatic)
-  {
-    // fitting uses the original sensor, clipping uses the corrected greens
-    const int err = _capture_radius(piece, backend, raw, grid, &capture.radius);
-    if(err) return err;
-    if(piece->plan.readout) d->capture_result = capture;
-  }
-
   dt_aligned_pixel_t white;
   for_three_channels(c)
     white[c] = dsc->filters && dsc->temperature.enabled ? .9f * dsc->temperature.coeffs[c] : .9f;
   const uint32_t *const xt = d->run.xtrans;
-  const float offset = -2.5f + 100.f * (.6f * sqrf(capture.threshold));
+  const float offset = -2.5f + 100.f * (.6f * sqrf(d->run.capture.threshold));
   const float cutoff = expf((offset - logf(99.f)) / 200.f) - 1.f;
   const float boost = (1.f + 8.f * sqrf(d->cs_center)) * d->cs_boost;
   dt_halide_buffer_t *const luminance = dt_halide_alloc_channels(backend, grid, 1);
@@ -103,10 +82,13 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece,
   dt_halide_buffer_t *ratio = NULL, *estimate[2] = { NULL };
   int err = halide_error_code_out_of_memory;
   if(!luminance || !mask || !index) goto cleanup;
-  err = backend->capture_prepare(call->input, cfa, dsc->filters, xt[0], xt[1], xt[2],
-                                 white[0], white[1], white[2], offset, cutoff > 0.f ? sqrf(cutoff) : -1.f,
-                                 img->p_width / 2, img->p_height / 2, capture.radius, boost, d->cs_center,
-                                 &luminance->buffer, &mask->buffer, &index->buffer);
+#define PREPARE(value) call->input, cfa, dsc->filters, xt[0], xt[1], xt[2], \
+  white[0], white[1], white[2], offset, cutoff > 0.f ? sqrf(cutoff) : -1.f, \
+  img->p_width / 2, img->p_height / 2, value, boost, d->cs_center, \
+  &luminance->buffer, &mask->buffer, &index->buffer
+  err = radius->device ? backend->capture_prepare_auto(PREPARE(radius))
+                       : backend->capture_prepare(PREPARE(*(const float *)radius->host));
+#undef PREPARE
   if(err) goto cleanup;
 
   const gboolean sigma = piece->plan.display == DT_DEMOSAIC_DISPLAY_RADIUS;
@@ -146,6 +128,75 @@ cleanup:
   dt_halide_free(ratio);
   dt_halide_free(estimate[0]);
   dt_halide_free(estimate[1]);
+  return err;
+}
+
+static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
+                            halide_buffer_t *raw, const dt_iop_roi_t *grid)
+{
+  dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_halide_backend_t *const backend = call->backend;
+  dt_capture_settings_t capture = d->run.capture;
+  halide_buffer_t radius = { .host = (uint8_t *)&capture.radius, .type = { .code = halide_type_float, .bits = 32 } };
+  // fit the original sensor once. Reconstruction and clipping use the corrected greens
+  int err = d->run.automatic ? _capture_radius(piece, backend, raw, grid, &radius) : 0;
+
+  // each iteration has two four-pixel blurs. The mask reaches six pixels
+  // and the PSF tapers over the outer eight samples. Keep reconstruction
+  // aligned to the same sensor blocks across bands
+  const int block = 128, max_rows = 2048;
+  const int halo = dt_round_size(8 * (1 + d->cs_iter), block);
+  const int bands = (grid->height + max_rows - 1) / max_rows;
+  const int rows = dt_round_size((grid->height + bands - 1) / bands, block);
+  halide_buffer_t *const output = call->output;
+  if(!err && dt_halide_on_device(backend) && !output->device)
+    err = halide_device_malloc(NULL, output, backend->device());
+
+  for(int y = 0; !err && y < grid->height; y += rows)
+  {
+    if(dt_dev_piece_shutdown(piece, TRUE))
+    {
+      err = halide_error_code_generic_error;
+      break;
+    }
+    dt_iop_roi_t strip = *grid;
+    strip.y += y;
+    strip.height = MIN(rows, grid->height - y);
+    dt_iop_roi_t work = strip;
+    work.y = MAX(grid->y, strip.y - halo);
+    work.height = MIN(grid->y + grid->height, strip.y + strip.height + halo) - work.y;
+    dt_halide_buffer_t *const rgb = dt_halide_alloc(backend, &work);
+    if(!rgb)
+    {
+      err = halide_error_code_out_of_memory;
+      break;
+    }
+    const dt_halide_call_t reconstruct = { backend, call->input, &rgb->buffer };
+    err = _reconstruct(piece, &reconstruct);
+    if(!err)
+    {
+      dt_halide_buffer_t view;
+      float *const host = (float *)output->host;
+      dt_halide_bind(&view, &strip, host ? host + (size_t)y * output->dim[1].stride : NULL);
+      if(output->device) err = halide_device_crop(NULL, output, &view.buffer);
+      const dt_halide_call_t sharpen = { backend, &rgb->buffer, &view.buffer };
+      if(!err) err = _capture_band(piece, &sharpen, &work, call->input, &radius);
+      if(view.buffer.device)
+      {
+        // the crop borrows storage but has its own dirty flags
+        output->flags = view.buffer.flags;
+        const int release = halide_device_release_crop(NULL, &view.buffer);
+        if(!err) err = release;
+      }
+    }
+    dt_halide_free(rgb);
+  }
+  if(!err && piece->plan.readout)
+  {
+    err = halide_copy_to_host(NULL, &radius);
+    if(!err) d->capture_result = capture;
+  }
+  halide_device_free(NULL, &radius);
   return err;
 }
 // clang-format off

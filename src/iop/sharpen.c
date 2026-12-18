@@ -126,7 +126,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_sharpen_params_t *const p = (const dt_iop_sharpen_params_t *)params;
   *(dt_iop_sharpen_params_t *)piece->data = *p;
-  piece->region = p->radius > 0.f ? DT_DEV_REGION_WINDOW : DT_DEV_REGION_POINTWISE;
+  piece->region = p->radius > 0.f ? DT_DEV_REGION_FILTER : DT_DEV_REGION_POINTWISE;
 }
 
 void gui_init(dt_iop_module_t *self)

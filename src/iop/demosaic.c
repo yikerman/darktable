@@ -183,6 +183,8 @@ typedef struct dt_iop_demosaic_data_t
     gboolean fdc_pure;
     gboolean sharpen;
     gboolean automatic;
+    gboolean apply_gain;
+    dt_hash_t gain_hash;
     dt_capture_settings_t capture;
   } run;
   dt_capture_settings_t capture_result;
@@ -190,8 +192,7 @@ typedef struct dt_iop_demosaic_data_t
   int cs_iter;
   float cs_center;
   gboolean cs_enabled;
-  gboolean dng_gainmap;
-  const dt_dng_gain_map_t *gain_map;
+  dt_dng_gain_t gain;
 } dt_iop_demosaic_data_t;
 
 static gboolean _get_thumb_quality(const int width, const int height)
@@ -205,7 +206,6 @@ static gboolean _get_thumb_quality(const int width, const int height)
 }
 
 #include "iop/demosaicing/basics.c"
-#include "iop/demosaicing/capture.c"
 #include "iop/demosaicing/dual.c"
 
 const char *name()
@@ -461,6 +461,14 @@ void output_format(dt_iop_module_t *self,
     dt_colorspaces_cygm_to_rgb(dsc->processed_maximum, 1, d->CAM_to_RGB);
 }
 
+static int _map_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  const dt_iop_roi_t *const in = &piece->processed_roi_in;
+  const dt_iop_roi_t *const out = &piece->processed_roi_out;
+  return in->scale == out->scale ? call->backend->copy_window(call->input, 0, 0, call->output)
+                                 : dt_interpolation_resample_halide(piece->pipe->warp_filter, call, in, out);
+}
+
 void distort_mask(dt_iop_module_t *self,
                   dt_dev_pixelpipe_iop_t *piece,
                   const float *const in,
@@ -468,13 +476,7 @@ void distort_mask(dt_iop_module_t *self,
                   const dt_iop_roi_t *const roi_in,
                   const dt_iop_roi_t *const roi_out)
 {
-  if(roi_out->scale != roi_in->scale)
-  {
-    const dt_interpolation_t *itor = piece->pipe->warp_filter;
-    dt_interpolation_resample_roi_mask(itor, out, roi_out, in, roi_in);
-  }
-  else
-    dt_iop_copy_image_roi(out, in, 1, roi_in, roi_out);
+  dt_iop_process_halide_mask(piece, in, out, roi_in, roi_out);
 }
 
 void modify_roi_out(dt_iop_module_t *self,
@@ -576,10 +578,11 @@ void modify_roi_in(dt_iop_module_t *self,
 }
 
 static int _gain_map_halide(const dt_dev_pixelpipe_iop_t *piece,
-                            const dt_dng_gain_map_t *gm,
                             const dt_halide_call_t *call,
                             const dt_iop_roi_t *roi)
 {
+  const dt_iop_demosaic_data_t *const d = piece->data;
+  const dt_dng_gain_map_t *const gm = d->gain.map;
   const dt_image_t *const image = &piece->pipe->image;
   const float x0 = (float)image->crop_x + roi->x / roi->scale;
   const float y0 = (float)image->crop_y + roi->y / roi->scale;
@@ -588,7 +591,7 @@ static int _gain_map_halide(const dt_dev_pixelpipe_iop_t *piece,
                 "OpcodeList3 %ux%u map, %u planes; raw origin=%.1f,%.1f step=%.3f",
                 gm->map_points_h, gm->map_points_v, gm->map_planes, x0, y0, step);
 
-  return dt_dng_gain_map_apply_halide(gm, image, call, x0, y0, step);
+  return dt_dng_gain_map_apply_halide(&d->gain, image, call, x0, y0, step);
 }
 
 static int _thumbnail(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -598,8 +601,8 @@ static int _thumbnail(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   const halide_dimension_t *const dim = call->output->dim;
   const dt_iop_roi_t out = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
                              piece->processed_roi_out.scale };
-  dt_halide_buffer_t *const scratch = d->gain_map ? dt_halide_alloc(backend, &out) : NULL;
-  if(d->gain_map && !scratch) return halide_error_code_out_of_memory;
+  dt_halide_buffer_t *const scratch = d->run.apply_gain ? dt_halide_alloc(backend, &out) : NULL;
+  if(d->run.apply_gain && !scratch) return halide_error_code_out_of_memory;
 
   halide_buffer_t *const rgb = scratch ? &scratch->buffer : call->output;
   const float step = 1.f / out.scale;
@@ -613,22 +616,27 @@ static int _thumbnail(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_
   else
     err = backend->thumbnail_bayer(call->input, step, filters, rgb);
 
-  if(!err && d->gain_map)
+  if(!err && d->run.apply_gain)
   {
     const dt_halide_call_t gain = { backend, rgb, call->output };
-    err = _gain_map_halide(piece, d->gain_map, &gain, &out);
+    err = _gain_map_halide(piece, &gain, &out);
   }
   dt_halide_free(scratch);
   return err;
 }
 
-static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call,
-                        const int method)
+static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_demosaic_data_t *const d = piece->data;
+  const int method = d->run.method;
   const uint32_t filters = piece->dsc_in.filters;
   if(method == DT_IOP_DEMOSAIC_MONO)
     return call->backend->copy_window(call->input, 0, 0, call->output);
+  if(piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
+  {
+    const uint32_t *const xt = d->run.xtrans;
+    return call->backend->demosaic_box(call->input, filters, xt[0], xt[1], xt[2], call->output);
+  }
   if(method == DT_IOP_DEMOSAIC_PPG)
     return call->backend->demosaic_ppg(call->input, filters, d->median_thrs, call->output);
   if(method == DT_IOP_DEMOSAIC_AMAZE)
@@ -662,6 +670,8 @@ static int _reconstruct(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_cal
     (call->input, filters, xt[0], xt[1], xt[2], d->run.sgx, d->run.sgy, call->output);
 }
 
+#include "iop/demosaicing/capture.c"
+
 static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   const dt_dev_pixelpipe_t *const pipe = piece->pipe;
@@ -673,7 +683,8 @@ static void _resolve_demosaic(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer
   d->run.sharpen = d->cs_enabled && hq && !four && !dt_pipe_is_fast(pipe) && !dt_pipe_is_preview(pipe)
     && piece->plan.display != DT_DEMOSAIC_DISPLAY_DUAL && !_passthrough(method);
   // OpcodeList3 follows demosaicing on CFA raws. Linear DNGs use rawprepare
-  d->gain_map = d->dng_gainmap && input->filters ? dt_dng_gain_map_opcode3(&pipe->image) : NULL;
+  d->run.apply_gain = input->filters && d->gain.map;
+  d->run.gain_hash = d->run.apply_gain ? d->gain.map->hash : 0;
   const dt_iop_roi_t *const in = &piece->processed_roi_in;
   const gboolean large_enough = _reconstruction_fits(method, in);
   d->run.fdc_pure = method == DT_IOP_DEMOSAIC_FDC
@@ -736,7 +747,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const gboolean resample = scaled || grid->width != out->width || grid->height != out->height;
 
   // alternate the two RGB images so the last pass lands on the destination grid
-  const int passes = d->run.sharpen + dual + (d->gain_map != NULL) + smooth;
+  const int passes = dual + d->run.apply_gain + smooth;
   dt_halide_buffer_t *const full = resample ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *const spare = passes ? dt_halide_alloc(backend, grid) : NULL;
   dt_halide_buffer_t *green = NULL;
@@ -753,27 +764,16 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   dt_halide_call_t rgb = { backend, full ? &full->buffer : call->output, spare ? &spare->buffer : NULL };
   if(passes & 1) _advance(&rgb);
   const dt_halide_call_t reconstruct = { backend, cfa, rgb.input };
-  if(mask && d->run.method != DT_IOP_DEMOSAIC_MONO)
-  {
-    const uint32_t *const xt = d->run.xtrans;
-    err = backend->demosaic_box(cfa, piece->dsc_in.filters, xt[0], xt[1], xt[2], rgb.input);
-  }
-  else
-    err = _reconstruct(piece, &reconstruct, d->run.method);
-
-  if(!err && d->run.sharpen)
-  {
-    err = _capture_sharpen(piece, &rgb, call->input, grid, cfa);
-    _advance(&rgb);
-  }
+  err = d->run.sharpen ? _capture_sharpen(piece, &reconstruct, call->input, grid)
+                       : _reconstruct(piece, &reconstruct);
   if(!err && dual)
   {
     err = _dual_demosaic(piece, &rgb, cfa, grid, show_dual);
     _advance(&rgb);
   }
-  if(!err && d->gain_map)
+  if(!err && d->run.apply_gain)
   {
-    err = _gain_map_halide(piece, d->gain_map, &rgb, grid);
+    err = _gain_map_halide(piece, &rgb, grid);
     _advance(&rgb);
   }
   if(!err && detail)
@@ -827,7 +827,7 @@ void commit_params(dt_iop_module_t *self,
   d->cs_boost = p->cs_boost;
   d->cs_center = p->cs_center;
   d->cs_enabled = p->cs_enabled;
-  d->dng_gainmap = p->dng_gainmap;
+  dt_dng_bind_gain_opcode3(&d->gain, piece->enabled && p->dng_gainmap ? img : NULL);
   // magic function to have CS iterations with fine granularity for values <= 11 and then rising up to 50
   d->cs_iter = p->cs_iter + (int)(0.000065f * powf((float)p->cs_iter, 4.0f));
   const gboolean xmethod = use_method & DT_DEMOSAIC_XTRANS;
@@ -886,8 +886,16 @@ void commit_params(dt_iop_module_t *self,
   }
 }
 
+static void _release_device(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_demosaic_data_t *const d = piece->data;
+  dt_halide_release_device(d->gain.samples);
+}
+
 void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  piece->process_mask = _map_mask;
+  piece->release_device = _release_device;
   dt_iop_demosaic_data_t *const d = calloc(1, sizeof(*d));
   piece->data = d;
   piece->resolve = _resolve_demosaic;
@@ -898,7 +906,9 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
-  free(piece->data);
+  dt_iop_demosaic_data_t *const d = piece->data;
+  dt_dng_bind_gain(&d->gain, NULL);
+  free(d);
   piece->data = NULL;
 }
 

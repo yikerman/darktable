@@ -293,9 +293,10 @@ typedef struct dt_iop_agx_data_t
   dt_iop_agx_params_t params;
   dt_colormatrix_t pipe_to_base, base_to_rendering, rendering_to_pipe;
   float luminance[3];
+  const dt_iop_order_iccprofile_info_t *base;
   struct
   {
-    const dt_iop_order_iccprofile_info_t *base;
+    dt_hash_t profile;
     float headroom;
   } resolved;
 } dt_iop_agx_data_t;
@@ -1205,7 +1206,7 @@ static void _create_matrices(const primaries_params_t *params,
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   const dt_iop_agx_data_t *const d = piece->data;
-  if(!d->resolved.base) return -1;
+  if(!d->base) return -1;
 
   const tone_mapping_params_t *const p = &d->tone_mapping_params;
   const hdr_params_t *const hdr = &p->hdr;
@@ -1517,9 +1518,9 @@ void init(dt_iop_module_t *self)
 static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *input)
 {
   dt_iop_agx_data_t *const d = piece->data;
-  d->resolved.base = _agx_get_base_profile(piece->module->dev, piece->pipe,
-                                           d->primaries_params.base_primaries);
-  if(!d->resolved.base)
+  d->base = _agx_get_base_profile(piece->module->dev, piece->pipe, d->primaries_params.base_primaries);
+  d->resolved.profile = dt_ioppr_profile_key(d->base);
+  if(!d->base)
   {
     dt_print(DT_DEBUG_ALWAYS, "[agx] failed to obtain a valid base profile");
     return;
@@ -1527,9 +1528,9 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
 
   const dt_iop_order_iccprofile_info_t *const work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
   dt_colormatrix_t rendering_to_xyz;
-  _create_matrices(&d->primaries_params, work, d->resolved.base, rendering_to_xyz,
+  _create_matrices(&d->primaries_params, work, d->base, rendering_to_xyz,
                    d->pipe_to_base, d->base_to_rendering, d->rendering_to_pipe);
-  if(work == d->resolved.base)
+  if(work == d->base)
   {
     const dt_colormatrix_t identity = { { 1 }, { 0, 1 }, { 0, 0, 1 } };
     dt_colormatrix_copy(d->pipe_to_base, identity);

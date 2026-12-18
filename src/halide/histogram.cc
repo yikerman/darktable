@@ -26,17 +26,11 @@ struct RgbBins
   }
 };
 
-// automatic levels uses discrete percentiles, so round the scale before multiplying
-Expr _lightness_bin(Expr l, Expr last)
-{
-  return strict_float(last / 100.f) * l;
-}
-
 struct LabBins
 {
   RGB operator()(const RGB &v, Expr last) const
   {
-    return { _lightness_bin(v[0], last), (last / 256.f) * (v[1] + 128.f), (last / 256.f) * (v[2] + 128.f) };
+    return { dt::lightness_bin(v[0], last), (last / 256.f) * (v[1] + 128.f), (last / 256.f) * (v[2] + 128.f) };
   }
 };
 
@@ -45,7 +39,7 @@ struct LchBins
   RGB operator()(const RGB &v, Expr last) const
   {
     const RGB lch = dt::blend_lch(v);
-    return { _lightness_bin(lch[0], last), (last / (128.f * std::sqrt(2.f))) * lch[1], last * lch[2] };
+    return { dt::lightness_bin(lch[0], last), (last / (128.f * std::sqrt(2.f))) * lch[1], last * lch[2] };
   }
 };
 

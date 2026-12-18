@@ -315,20 +315,6 @@
     <shortdescription>image processing backend</shortdescription>
     <longdescription>use the graphics processor or CPU for image processing. if a GPU render fails, darktable retries it on the CPU</longdescription>
   </dtconfig>
-<!-- be sure to keep the code in sync when changing this enum, see common/darktable.c void dt_get_sysresource_level() -->
-  <dtconfig prefs="processing" section="cpugpu">
-    <name>resourcelevel</name>
-    <type>
-      <enum>
-        <option>small</option>
-        <option>default</option>
-        <option>large</option>
-      </enum>
-    </type>
-    <default>default</default>
-    <shortdescription>darktable resources</shortdescription>
-    <longdescription>defines how much darktable may take from your system resources:\n - 'default': darktable takes ~50% of your systems resources, which is enough to be performant.\n - 'small': use this when other applications need a lot of memory.\n - 'large': is the best option if you are not running other applications at the same time as darktable and want it to take most of your systems resources for performance.</longdescription>
-  </dtconfig>
   <dtconfig>
     <name>backthumbs_inactivity</name>
     <type>float</type>

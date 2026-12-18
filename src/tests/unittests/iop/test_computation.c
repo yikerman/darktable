@@ -55,7 +55,7 @@ static int _setup(void **state)
                                     .colors = 4, .hash = 42, .process_halide = process_halide };
   init_pipe(&module, pipe, &piece);
   pipe->nodes = g_list_append(NULL, &piece);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 0));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   *state = pipe;
   return 0;
 }
@@ -156,9 +156,9 @@ static void _observations(void **state)
   dt_dev_pixelpipe_plan(pipe, &dev, &module);
   assert_true(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
-  piece.histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece.histogram_bins = 256;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  assert_true(piece.plan.preview_histogram);
+  assert_false(piece.plan.preview_histogram);
   assert_false(piece.plan.picker);
   assert_int_equal(end.plan.output, key);
   dev.gui_attached = FALSE;
@@ -213,44 +213,42 @@ static void _device_identity(void **state)
   assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
 }
 
-static void _publication(void **state)
-{
-  dt_dev_pixelpipe_t *const pipe = *state;
-  const size_t size = 4 * sizeof(float);
-  void *data;
-  dt_iop_buffer_dsc_t format;
-  dt_iop_buffer_dsc_t *const pending = dt_dev_pixelpipe_cache_reserve(pipe, &piece, 7, size, &data);
-  assert_non_null(pending);
-  assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
-  ((float *)data)[0] = .25f;
-  *pending = (dt_iop_buffer_dsc_t){ .processed_maximum = { 2.f } };
-  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-  assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
-
-  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 8, size, &data));
-  dt_dev_pixelpipe_cache_finish(pipe, FALSE);
-  assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
-  data = dt_dev_pixelpipe_cache_read(pipe, 7, size, &format);
-  assert_non_null(data);
-  assert_float_equal(((float *)data)[0], .25f, 0.f);
-  assert_float_equal(format.processed_maximum[0], 2.f, 0.f);
-
-  assert_non_null(dt_dev_pixelpipe_cache_reserve(pipe, &piece, 9, size, &data));
-  dt_dev_pixelpipe_invalidate_cacheline(pipe, data, NULL);
-  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-  assert_false(dt_dev_pixelpipe_cache_available(pipe, 9, size));
-}
-
 static const dt_iop_buffer_dsc_t rgb = { .channels = 4, .datatype = TYPE_FLOAT, .cst = IOP_CS_RGB };
 
 static void *_reserve(dt_dev_pixelpipe_t *pipe, const dt_hash_t key, const size_t size,
                       const dt_iop_buffer_dsc_t *format)
 {
-  void *data;
-  dt_iop_buffer_dsc_t *const pending = dt_dev_pixelpipe_cache_reserve(pipe, &piece, key, size, &data);
-  assert_non_null(pending);
-  *pending = *format;
-  return data;
+  const dt_iop_roi_t area = { .width = size / (4 * sizeof(float)), .height = 1, .scale = 1.f };
+  dt_halide_buffer_t *const pixels = dt_dev_pixelpipe_cache_reserve(pipe, &piece, key, &area, format);
+  assert_non_null(pixels);
+  return dt_halide_host(pixels);
+}
+
+static void _publication(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const size_t size = 4 * sizeof(float);
+  dt_iop_buffer_dsc_t format = rgb;
+  format.processed_maximum[0] = 2.f;
+  float *const data = _reserve(pipe, 7, size, &format);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
+  data[0] = .25f;
+  pipe->backbuf_hash = 7;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
+
+  _reserve(pipe, 8, size, &rgb);
+  dt_dev_pixelpipe_cache_finish(pipe, FALSE);
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 8, size));
+  dt_halide_buffer_t *const held = dt_halide_ref(dt_dev_pixelpipe_cache_read(pipe, 7, size, &format));
+  assert_float_equal(format.processed_maximum[0], 2.f, 0.f);
+
+  // another live reader keeps its own value even as the working slots rotate
+  _reserve(pipe, 9, size, &rgb);
+  float *const replacement = _reserve(pipe, 10, size, &rgb);
+  replacement[0] = .5f;
+  assert_float_equal(((float *)dt_halide_host(held))[0], .25f, 0.f);
+  dt_halide_free(held);
 }
 
 static void _working_buffers(void **state)
@@ -266,15 +264,17 @@ static void _working_buffers(void **state)
   void *const b = _reserve(pipe, 3, size, &format);
   assert_ptr_not_equal(a, b);
   assert_ptr_equal(_reserve(pipe, 4, size, &format), a);
+  pipe->backbuf_hash = 4;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 2, size));
-  assert_true(dt_dev_pixelpipe_cache_available(pipe, 3, size));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 3, size));
+  assert_int_equal(pipe->cache.allmem, 2 * size);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 4, size));
 
   // moving focus cannot overwrite the current input, even on cancellation
   dt_dev_pixelpipe_cache_begin(pipe);
   pipe->cache.retain = 5;
-  assert_ptr_equal(dt_dev_pixelpipe_cache_read(pipe, 1, size, &format), retained);
+  assert_ptr_equal(dt_halide_host(dt_dev_pixelpipe_cache_read(pipe, 1, size, &format)), retained);
   float *const result = _reserve(pipe, 5, size, &format);
   assert_ptr_not_equal(retained, result);
   result[0] = .5f;
@@ -283,25 +283,54 @@ static void _working_buffers(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 5, size));
 }
 
-static void _idle_budget(void **state)
+static void _delivery_as_input(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  const dt_sys_resources_t saved = darktable.dtresources;
-  const dt_resource_limits_t memory = { .available = 4096 };
-  darktable.dtresources = (dt_sys_resources_t){ .refresource = &memory, .level = -1 };
+  const size_t size = 4 * sizeof(float);
+  dt_iop_buffer_dsc_t format = rgb;
+  dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 1;
+  _reserve(pipe, 1, size, &format);
+  void *const a = _reserve(pipe, 4, size, &format);
+  pipe->backbuf_hash = 4;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+
+  // adding steps can turn the previous delivery into the new edit input
+  dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 4;
+  dt_halide_buffer_t *const delivery = dt_dev_pixelpipe_cache_read(pipe, 4, size, &format);
+  assert_non_null(delivery);
+  assert_ptr_equal(dt_halide_host(delivery), a);
+  for(int k = 6; k <= 9; k++)
+    assert_ptr_not_equal(_reserve(pipe, k, size, &format), a);
+  pipe->backbuf_hash = 9;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 4, size));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 1, size));
+  assert_int_equal(pipe->cache.allmem, 2 * size);
+
+  dt_dev_pixelpipe_cache_begin(pipe);
+  assert_non_null(dt_dev_pixelpipe_cache_read(pipe, 9, size, &format));
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_int_equal(pipe->cache.allmem, size);
+}
+
+static void _flush_storage(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
   for(int entries = DT_PIPECACHE_MIN; entries <= DT_PIPECACHE_MIN + 1; entries++)
   {
     dt_dev_pixelpipe_cache_cleanup(pipe);
-    assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 0, 8));
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, entries));
     dt_dev_pixelpipe_cache_begin(pipe);
     for(int k = 1; k <= 4; k++)
       _reserve(pipe, k, 64, &rgb);
+    pipe->backbuf_hash = 4;
     dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-    assert_true(pipe->cache.allmem > 0);
-    dt_dev_pixelpipe_cache_checkmem(pipe, TRUE);
+    assert_int_equal(pipe->cache.allmem, pipe->nocache ? 0 : 64);
+    dt_dev_pixelpipe_cache_flush(pipe);
     assert_int_equal(pipe->cache.allmem, 0);
   }
-  darktable.dtresources = saved;
 }
 
 static void _pending_refresh(void **state)
@@ -309,12 +338,14 @@ static void _pending_refresh(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   const size_t size = 4 * sizeof(float);
   dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 7;
   piece.iop_order = 100;
   _reserve(pipe, 7, size, &rgb);
   dt_dev_pixelpipe_cache_request(pipe, 200);
   piece.iop_order = 200;
   _reserve(pipe, 8, size, &rgb);
   dt_dev_pixelpipe_cache_request(pipe, 300);
+  pipe->backbuf_hash = 8;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 8, size));
 
@@ -333,10 +364,11 @@ static void _exact_region(void **state)
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &full, TRUE);
   const dt_hash_t other = dt_dev_pixelpipe_piece_hash(&piece, &moved, TRUE);
   void *const pixels = _reserve(pipe, key, size, &format);
+  pipe->backbuf_hash = key;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_null(dt_dev_pixelpipe_cache_read(pipe, other, size, &format));
   assert_null(dt_dev_pixelpipe_cache_read(pipe, key, size / 4, &format));
-  assert_ptr_equal(dt_dev_pixelpipe_cache_read(pipe, key, size, &format), pixels);
+  assert_ptr_equal(dt_halide_host(dt_dev_pixelpipe_cache_read(pipe, key, size, &format)), pixels);
   dt_dev_pixelpipe_cache_flush(pipe);
   assert_null(dt_dev_pixelpipe_cache_read(pipe, key, size, &format));
 }
@@ -409,7 +441,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_working_buffers, _setup, _teardown),
-    cmocka_unit_test_setup_teardown(_idle_budget, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_delivery_as_input, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_flush_storage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_pending_refresh, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_exact_region, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_deflicker, _setup, _teardown)

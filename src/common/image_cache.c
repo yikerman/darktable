@@ -19,6 +19,7 @@
 #include "common/image_cache.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/dng_opcode.h"
 #include "common/exif.h"
 #include "common/image.h"
 #include "common/datetime.h"
@@ -209,8 +210,7 @@ static void _image_cache_deallocate(void *data, dt_cache_entry_t *entry)
   dt_image_t *img = entry->data;
   g_free(img->profile);
   g_free(img->profile_hsm_data);
-  g_list_free_full(img->dng_gain_maps, g_free);
-  g_list_free_full(img->dng_gain_maps_opcode3, g_free);
+  dt_dng_clear_gain_maps(img);
   g_free(img);
   entry->data = NULL;
 }

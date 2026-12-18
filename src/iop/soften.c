@@ -126,7 +126,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
 {
   const dt_iop_soften_params_t *const p = (const dt_iop_soften_params_t *)p1;
   dt_iop_soften_data_t *const d = piece->data;
-  piece->region = DT_DEV_REGION_WINDOW;
+  piece->region = DT_DEV_REGION_FILTER;
   d->size = p->size;
   d->saturation = p->saturation / 100.f;
   d->brightness = 1.f / exp2f(-p->brightness);

@@ -88,7 +88,6 @@ trap 'rm -rf "$OUTDIR"' EXIT
 
 CORE_OPTIONS=(--core --library :memory:
     --conf host_memory_limit=8192
-    --conf resourcelevel=reference
     --conf worker_threads=4 -t 4
     --conf plugins/lighttable/export/pixel_interpolator=lanczos3
     --conf plugins/lighttable/export/pixel_interpolator_warp=bicubic

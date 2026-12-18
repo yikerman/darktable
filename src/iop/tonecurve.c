@@ -138,6 +138,7 @@ typedef struct dt_iop_tonecurve_data_t
 {
   const dt_iop_order_iccprofile_info_t *prophoto;
   float table[ch_max][0x10000];
+  dt_halide_trc_t curves;
   float right[ch_max][3];
   float left[2][3];
   int autoscale_ab;
@@ -303,32 +304,23 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_tonecurve_data_t *const d = piece->data;
   if(d->autoscale_ab == DT_S_SCALE_MANUAL)
-  {
-    const dt_halide_trc_t curves = dt_halide_trc(d->table[ch_L], d->table[ch_a], d->table[ch_b], 65536);
-    const int err = call->backend->tonecurve_channels(
-      call->input, DT_HALIDE_TRC(curves, d->right), DT_HALIDE_RGB(d->left[0]),
+    return call->backend->tonecurve_channels(
+      call->input, DT_HALIDE_TRC(d->curves, d->right), DT_HALIDE_RGB(d->left[0]),
       DT_HALIDE_RGB(d->left[1]), d->unbound_ab, call->output);
-    dt_halide_trc_free(curves);
-    return err;
-  }
 
-  dt_halide_buffer_t *const table = dt_halide_table(d->table[ch_L], 65536);
+  halide_buffer_t *const table = &d->curves.lut[ch_L]->buffer;
   const float *const fit = d->right[ch_L];
-  int err;
   if(d->autoscale_ab == DT_S_SCALE_AUTOMATIC_RGB)
   {
     const float *const weights = dt_halide_luma_weights(d->prophoto);
-    err = call->backend->tonecurve_rgb(
-      call->input, &table->buffer, DT_HALIDE_RGB(fit), DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
+    return call->backend->tonecurve_rgb(
+      call->input, table, DT_HALIDE_RGB(fit), DT_HALIDE_MATRIX(xyz_to_prophotorgb_transpose),
       DT_HALIDE_MATRIX(prophotorgb_to_xyz_transpose), d->preserve_colors, DT_HALIDE_RGB(weights),
       call->output);
   }
-  else if(d->autoscale_ab == DT_S_SCALE_AUTOMATIC_XYZ)
-    err = call->backend->tonecurve_xyz(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
-  else
-    err = call->backend->tonecurve_lab(call->input, &table->buffer, DT_HALIDE_RGB(fit), call->output);
-  dt_halide_free(table);
-  return err;
+  if(d->autoscale_ab == DT_S_SCALE_AUTOMATIC_XYZ)
+    return call->backend->tonecurve_xyz(call->input, table, DT_HALIDE_RGB(fit), call->output);
+  return call->backend->tonecurve_lab(call->input, table, DT_HALIDE_RGB(fit), call->output);
 }
 
 static const struct
@@ -576,7 +568,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_tonecurve_data_t *const d = piece->data;
   const dt_iop_tonecurve_params_t *const p = (const dt_iop_tonecurve_params_t *)p1;
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   d->autoscale_ab = p->tonecurve_autoscale_ab;
   d->unbound_ab = p->tonecurve_unbound_ab;
   d->preserve_colors = p->preserve_colors;
@@ -623,12 +615,14 @@ void commit_params(dt_iop_module_t *self,
     }
   }
 
+  d->curves = (dt_halide_trc_t){ 0 };
   for(int ch = 0; ch < channels; ch++)
   {
     const int last = _tonecurve_nodes(p->tonecurve_nodes[ch]) - 1;
     _fit_curve(d->table[ch], p->tonecurve[ch][last].x, FALSE, d->right[ch]);
     if(ch != ch_L)
       _fit_curve(d->table[ch], 1.f - p->tonecurve[ch][0].x, TRUE, d->left[ch-1]);
+    d->curves.lut[ch] = dt_iop_bind_table(piece, d->table[ch], G_N_ELEMENTS(d->table[ch]));
   }
 }
 
@@ -982,6 +976,7 @@ static gboolean dt_iop_tonecurve_key_press(GtkEventControllerKey *controller,
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_tonecurve_gui_data_t *g = IOP_GUI_ALLOC(tonecurve);
   const dt_iop_tonecurve_params_t *const p = self->default_params;
 

@@ -192,9 +192,9 @@ for an earlier serial.
 - `pipe->output_encoding` says what the output values of the pipe are. See
   below.
 - `dt_dev_image()` takes the output of its sink and returns the frame its
-  pipe published. An image encoding of type `DT_COLORSPACE_NONE` asks for
-  no display encoding: colorout is left out, and the frame of the overlay
-  stays in the working RGB profile.
+  pipe published. An overlay instead requests a nested image with
+  `dt_dev_nested_image()`. It filters out colorout and receives the
+  working RGB buffer directly.
 - Export, thumbnail and AI pipes have no output (`type` is
   `DT_COLORSPACE_NONE`).
 
@@ -295,7 +295,7 @@ A soft proof simulates another device on the screen, from the image output
 and not from an override in the export panel. Only the darkroom windows and
 snapshots use it. Every other caller of `dt_dev_image()` passes no proof.
 
-`_show_output()` in `pixelpipe_hb.c` is the last stage of a screen pipe. It
+`_proof_output()` in `pixelpipe_hb.c` is the last stage of a screen pipe. It
 reproduces the output on the device (`dt_color_reproduction_t`), measures it,
 and paints the gamut warning. An image for the interface, such as a
 thumbnail, takes the same way to its profile (`_show_exported()` in
@@ -358,8 +358,8 @@ and `exported` against the range of the device.
 - colorout tests an RGB matrix profile on linear light, in Halide
   (`Encoding::fit()`), and passes the result in the alpha channel. The
   marks have to go through the cache and the geometry of later modules with
-  the colors. No module needs to know them: `_carries_marks()` in
-  `pixelpipe_hb.c` puts them back after each one, on the CPU. With an older
+  the colors. For modules on the same grid, `_execute_step()` restores
+  the marks from the corresponding input window after blending. With an older
   module order, scaling at high quality comes after colorout and can change
   the kind of a mark on the edge of an area.
 - A profile with tables is tested by a round trip (`dt_color_gamut_new()`).
@@ -378,7 +378,8 @@ python3 src/tests/test-color-output-cli.py --cli build/bin/darktable-cli --workd
 python3 src/tests/test-cmyk-cli.py --cli build/bin/darktable-cli --workdir build --profile /path/to/press.icc
 ```
 
-Repeat both with `--opencl`. The CMYK check compares the TIFF's ink values
+Repeat both with `--backend Vulkan` or `--backend OpenCL` on a build that
+includes that backend. The CMYK check compares the TIFF's ink values
 with a separate LittleCMS conversion. For a profile without a relative
 colorimetric table add `--perceptual-only`.
 
@@ -447,13 +448,15 @@ The noise of a screen that nobody touches gives the hysteresis.
 ## Frames
 
 Gamma writes float RGBA in the screen pipe. The final host stage
-(`_show_output()`) reproduces the composed image on the device of a soft
+(`_proof_output()`) reproduces the composed image on the device of a soft
 proof before publishing the frame. Mask and channel views retain their own UI
 colors. The pipe publishes `pipe->frame` under `backbuf_mutex`.
 Take a reference with `dt_dev_pixelpipe_frame()`.
 
-A frame is a copy, because the cache line it comes from is not pinned. It
-never changes after it is made. It holds:
+The frame and cache share immutable delivery pixels. The worker can
+reuse the cache slot while a display still holds the old frame. A
+device proof has its own writable copy before publication. Each
+frame holds:
 
 - the pixels, float RGBA;
 - the encoding of the published pixels (`dt_frame_encoding()`);
@@ -476,7 +479,9 @@ Their pipes keep `pipe->backbuf`, the output of the last module.
 `dt_frame_surface()` (RGB24) and `dt_frame_float()` return a rendition.
 
 - A rendition is made from the frame's own pixels when it is first asked
-  for, never from another rendition. It is kept with the frame.
+  for, never from another rendition. A new publication of the same
+  pixels for the same output, dimensions and encoding shares these
+  renditions. Its frame id and observations are still independent.
 - Any thread can ask.
 - In the frame's own profile, the float rendition is the frame's pixels,
   and the RGB24 rendition packs them unconverted, whatever the headroom

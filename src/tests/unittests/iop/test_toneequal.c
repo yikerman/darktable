@@ -84,8 +84,8 @@ static void test_luminance_outputs(void **state)
   // the observed plane is the boosted value before display normalization
   piece.plan.readout = TRUE;
   dt_halide_bind(&dst, &roi, out);
-  assert_int_equal(process_halide(&piece, &call), 0);
-  assert_int_equal(piece.record_readout(&piece, &call), 0);
+  piece.process_halide = process_halide;
+  assert_int_equal(dt_iop_run_halide(&piece, call), 0);
   assert_memory_equal(plain, out, sizeof(out));
   assert_non_null(piece.readout);
   const float *const mask = g_bytes_get_data(piece.readout->value, NULL);

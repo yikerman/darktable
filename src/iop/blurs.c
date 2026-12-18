@@ -111,8 +111,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
 {
   const dt_iop_blurs_params_t *const p = (const dt_iop_blurs_params_t *)params;
   *(dt_iop_blurs_params_t *)piece->data = *p;
-  // the recursive Gaussian needs both endpoints of every row and column
-  piece->region = p->type == DT_BLUR_GAUSSIAN ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_WINDOW;
+  piece->region = p->type == DT_BLUR_GAUSSIAN ? DT_DEV_REGION_FULL_FILTER : DT_DEV_REGION_FILTER;
 }
 
 static int _radius(const dt_dev_pixelpipe_iop_t *piece, const float scale)
@@ -423,7 +422,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   if(kernel && taps)
   {
     const int n = _build_taps(p, radius, kernel, taps);
-    dt_halide_buffer_t *const table = dt_halide_table(taps, n);
+    dt_halide_buffer_t *const table = dt_halide_coefficients(call, taps, n);
     err = call->backend->blurs_convolve(call->input, &table->buffer, call->output);
     dt_halide_free(table);
   }

@@ -1003,7 +1003,7 @@ static int _tone_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
   const gboolean nonlinear = need_luma && work && work->nonlinearlut;
   dt_halide_trc_t trc;
   if(nonlinear)
-    trc = dt_halide_trc(DT_HALIDE_RGB(work->lut_in), work->lutsize);
+    trc = dt_halide_profile_trc(&piece->pipe->profile_tables, work, TRUE);
 
 #define FILMIC_CURVE input, d->grey_source, d->black_source, d->dynamic_range, d->output_power, \
                      s->latitude_min, s->latitude_max, s->type[0] == DT_FILMIC_CURVE_RATIONAL, \
@@ -1040,7 +1040,6 @@ static int _tone_map(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t
 #undef FILMIC_DISPLAY
   }
 #undef FILMIC_CURVE
-  if(nonlinear) dt_halide_trc_free(trc);
   return err;
 }
 
@@ -1124,8 +1123,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     int clipped;
     halide_buffer_t count = { .host = (uint8_t *)&clipped, .type = { .code = halide_type_int, .bits = 32 } };
     int err = call->backend->filmicrgb_clipping(call->input, d->normalize, d->reconstruct_feather, &count);
-    if(!err) err = halide_copy_to_host(NULL, &count);
-    halide_device_free(NULL, &count);
+    err = dt_halide_readback(err, &count);
     if(err) return err;
     if(clipped > 9) return _reconstruct(piece, call);
   }
@@ -1671,8 +1669,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   piece->region = d->enable_highlight_reconstruction ? DT_DEV_REGION_WHOLE : DT_DEV_REGION_POINTWISE;
 
   // the newer gamut mapping uses the actual output profile
-  piece->resolved = &pipe->image_profile_info;
-  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->image_profile_info) : 0;
+  piece->resolved = &pipe->image_profile_key;
+  piece->resolved_size = d->version >= DT_FILMIC_COLORSCIENCE_V4 ? sizeof(pipe->image_profile_key) : 0;
 }
 
 void gui_focus(dt_iop_module_t *self, gboolean in)

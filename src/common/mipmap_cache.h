@@ -134,6 +134,9 @@ void dt_mipmap_cache_get_with_caller(
     const char *file,
     int line);
 
+// session identity of a locked full-resolution decode, including its embedded profiles
+uint32_t dt_mipmap_cache_decode_id(const dt_mipmap_buffer_t *buf);
+
 // drop a lock
 #define dt_mipmap_cache_release(A ) dt_mipmap_cache_release_with_caller(A, __FILE__, __LINE__)
 void dt_mipmap_cache_release_with_caller(dt_mipmap_buffer_t *buf, const char *file, int line);

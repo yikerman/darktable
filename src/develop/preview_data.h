@@ -48,7 +48,7 @@ typedef struct dt_preview_data_t
 
 // measure runs on the preview worker. GTK applies the owned result only
 // for the same request, module settings, image and accepted frame
-typedef GBytes *(*dt_preview_measure_t)(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+typedef GBytes *(*dt_preview_measure_t)(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                         const dt_iop_params_t *params, const void *request);
 typedef void (*dt_preview_apply_t)(dt_iop_module_t *module, const void *request, GBytes *result);
 
@@ -57,8 +57,8 @@ void dt_preview_request_measurement(dt_iop_module_t *module, gboolean output,
                                     dt_preview_measure_t measure, dt_preview_apply_t apply);
 void dt_preview_cancel_measurement(dt_iop_module_t *module);
 
-typedef void (*dt_preview_adjust_t)(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
-                                    int *box, int channel, dt_iop_params_t *params);
+typedef int (*dt_preview_adjust_t)(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                                   const int *box, int channel, dt_iop_params_t *params);
 
 // map four normalized preview corners to the pixels seen by a measurement
 void dt_preview_map_box(const dt_dev_pixelpipe_iop_t *piece, gboolean output,
@@ -80,6 +80,7 @@ gboolean dt_preview_data_get(const dt_preview_data_t *pd, size_t x, size_t y, si
 // transfers an aligned buffer to the current preview attempt
 void dt_preview_data_record(dt_dev_pixelpipe_iop_t *piece, float *pixels,
                             size_t width, size_t height, size_t components);
+dt_hash_t dt_dev_readout_key(const dt_dev_pixelpipe_iop_t *piece);
 void dt_dev_readout_free(gpointer data);
 void dt_preview_data_apply(dt_preview_data_t *pd, const dt_dev_readout_t *plane);
 

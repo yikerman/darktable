@@ -251,6 +251,61 @@ static void _create_disabled_nodes(dt_dev_pixelpipe_t *pipe)
     ((dt_dev_pixelpipe_iop_t *)it->data)->enabled = FALSE;
 }
 
+static void _proof_delivery(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
+  dt_dev_pixelpipe_set_input(pipe, &dev, input, 8, 8, 1.f);
+  _create_disabled_nodes(pipe);
+  dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, colorout);
+  piece->enabled = TRUE;
+  pipe->output.image.type = DT_COLORSPACE_SRGB;
+  pipe->proof = DT_PROOF_NONE;
+  pipe->gamut_warning.enabled = FALSE;
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_get_dimensions(pipe, &dev, 8, 8, &pipe->processed_width, &pipe->processed_height);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  const dt_hash_t delivered = piece->plan.output;
+
+  // a proof display has its own peak, independent of the image target
+  pipe->proof.device = (dt_color_target_t){ .type = DT_COLORSPACE_DISPLAY_P3,
+                                           .peak = 2.f * DT_HDR_REFERENCE_WHITE_NITS };
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_non_null(pipe->resolved_proof.profile);
+  assert_int_equal(piece->plan.output, delivered);
+  assert_float_equal(pipe->resolved_proof.headroom, 2.f, 1e-6f);
+  assert_float_equal(pipe->image_headroom, 1.f, 1e-6f);
+  assert_int_equal(pipe->delivery.target.type, DT_COLORSPACE_SRGB);
+  assert_int_equal(pipe->colorout_encoding.type, DT_COLORSPACE_SRGB);
+
+  pipe->proof = DT_PROOF_NONE;
+  pipe->gamut_warning = (dt_color_warning_t){ .enabled = TRUE, .upper = 1.f };
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, delivered);
+  assert_true(dt_pipe_gamut_marks(pipe));
+  const dt_hash_t marked = piece->plan.output;
+  pipe->gamut_warning.upper = .95f;
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, marked);
+
+  pipe->gamut_warning.enabled = FALSE;
+  const dt_color_target_t override = { .type = DT_COLORSPACE_LIN_REC2020, .peak = DT_HDR_REFERENCE_WHITE_NITS };
+  dt_dev_pixelpipe_set_icc(pipe, &override);
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_not_equal(piece->plan.output, delivered);
+  assert_int_equal(pipe->colorout_encoding.type, DT_COLORSPACE_LIN_REC2020);
+  const dt_hash_t linear = piece->plan.output;
+  pipe->gamut_warning = (dt_color_warning_t){ .enabled = TRUE, .upper = 1.f };
+  _commit_output(pipe, DT_COLORSPACE_SRGB, 1.f);
+  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+  assert_int_equal(piece->plan.output, linear);
+  assert_false(dt_pipe_gamut_marks(pipe));
+  dt_dev_pixelpipe_cleanup_nodes(pipe);
+}
+
 static void _gamut_profile(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -265,6 +320,8 @@ static void _gamut_profile(void **state)
   dt_iop_module_t *const modules[] = { balance, equalizer, curve };
   for(int i = 0; i < G_N_ELEMENTS(modules); i++)
   {
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
     dt_iop_module_t *const m = modules[i];
     dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, pipe, m);
     piece->enabled = TRUE;
@@ -272,6 +329,39 @@ static void _gamut_profile(void **state)
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     memcpy(reference, pipe->backbuf, sizeof(reference));
+    if(dt_halide_on_device(pipe->halide))
+    {
+      // the unfiltered equalizer does not consume the filter weights
+      int resident = 0;
+      for(GSList *l = piece->tables; l; l = l->next)
+        if(((dt_halide_buffer_t *)l->data)->buffer.device) resident++;
+      assert_true(resident > 0);
+      dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+      int kept = 0;
+      for(const GSList *l = piece->tables; l; l = l->next)
+      {
+        const dt_halide_buffer_t *const t = l->data;
+        if(t->buffer.device && !t->buffer.flags) kept++;
+        assert_null(t->storage);
+      }
+      assert_int_equal(kept, resident);
+
+      if(m == equalizer)
+      {
+        // only the saturation curve changes. The other uploaded curves remain readable
+        *(float *)m->get_p(m->default_params, "sat_red") = 1.5f;
+        dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
+        int changed = 0;
+        for(const GSList *l = piece->tables; l; l = l->next)
+        {
+          const dt_halide_buffer_t *const t = l->data;
+          if(t->buffer.device && (t->buffer.flags & halide_buffer_flag_host_dirty)) changed++;
+        }
+        assert_int_equal(changed, 1);
+        _render(piece);
+        memcpy(reference, pipe->backbuf, sizeof(reference));
+      }
+    }
 
     // replay may commit colorin after this module, or change only colorin
     dt_ioppr_set_pipe_work_profile_info(&dev, pipe, DT_COLORSPACE_LIN_REC709, "", INTENT_RELATIVE_COLORIMETRIC);
@@ -279,11 +369,32 @@ static void _gamut_profile(void **state)
     assert_memory_not_equal(pipe->backbuf, reference, sizeof(reference));
     const dt_hash_t key = piece->plan.output;
     memcpy(reference, pipe->backbuf, sizeof(reference));
+    // a fresh binding with reuse disabled must give the same updated colors
+    dt_dev_pixelpipe_cache_cleanup(pipe);
+    assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
     dt_iop_commit_params(m, m->default_params, m->default_blendop_params, pipe, piece);
     _render(piece);
     assert_int_equal(piece->plan.output, key);
+    for(GSList *l = piece->tables; l; l = l->next)
+      assert_false(((dt_halide_buffer_t *)l->data)->buffer.device);
     for(int k = 0; k < G_N_ELEMENTS(reference); k++)
       assert_float_equal(((float *)pipe->backbuf)[k], reference[k], 1e-4f);
+    if(m == equalizer)
+    {
+      dt_halide_buffer_t *const src = dt_halide_wrap(&piece->processed_roi_in, input, &piece->dsc_in);
+      dt_halide_buffer_t *const dst = dt_halide_alloc(pipe->halide, &piece->processed_roi_out);
+      assert_non_null(dst);
+      const dt_halide_call_t call = { pipe->halide, &src->buffer, &dst->buffer };
+      piece->plan.readout = TRUE;
+      assert_int_equal(dt_iop_run_halide(piece, call), 0);
+      assert_non_null(piece->readout);
+      assert_int_equal(piece->readout->components, 3);
+      assert_int_equal(g_bytes_get_size(piece->readout->value), 8 * 8 * 3 * sizeof(float));
+      if(dt_halide_on_device(pipe->halide)) assert_null(dst->buffer.host);
+      assert_memory_equal(dt_halide_host(dst), reference, sizeof(reference));
+      dt_halide_free(dst);
+      dt_halide_free(src);
+    }
     piece->enabled = FALSE;
   }
 }
@@ -654,6 +765,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_live_profile),
     cmocka_unit_test(_override),
     cmocka_unit_test(_headroom),
+    cmocka_unit_test(_proof_delivery),
     cmocka_unit_test(_mask_profile),
     cmocka_unit_test(_saturation_histogram),
     cmocka_unit_test(_saturation_window),

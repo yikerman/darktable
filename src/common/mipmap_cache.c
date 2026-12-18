@@ -17,9 +17,11 @@
 */
 
 #include "common/mipmap_cache.h"
+#include "common/atomic.h"
 #include "common/interpolation.h"
 #include "common/darktable.h"
 #include "common/debug.h"
+#include "common/dng_opcode.h"
 #include "common/exif.h"
 #include "common/file_location.h"
 #include "common/grealpath.h"
@@ -184,6 +186,7 @@ typedef struct dt_mipmap_buffer_dsc_t
   size_t size;
   dt_mipmap_buffer_dsc_flags flags;
   dt_colorspaces_color_profile_type_t color_space;
+  uint32_t decode_id;
 
 #if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__)
   // do not touch!
@@ -980,6 +983,9 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         dt_image_t DT_ALIGNED_ARRAY buffered_image;
         const dt_image_t *cimg = dt_image_cache_get(imgid, 'r');
         buffered_image = *cimg;
+        // raw loaders read fresh opcodes, including when a map has disappeared
+        buffered_image.dng_gain_maps = NULL;
+        buffered_image.dng_gain_maps_opcode3 = NULL;
         buffered_image.profile_hsm_data = NULL;
         buffered_image.profile_hsm_data_size = buffered_image.profile_hsm_hue_div = buffered_image.profile_hsm_sat_div = buffered_image.profile_hsm_val_div = buffered_image.profile_hsm_encoding = 0;
         // dt_image_t *img = dt_image_cache_write_get(cimg);
@@ -1004,6 +1010,8 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         dsc = (dt_mipmap_buffer_dsc_t *)buf->cache_entry->data;
         if(ret == DT_IMAGEIO_OK)
         {
+          static dt_atomic_int serial;
+          dsc->decode_id = (uint32_t)dt_atomic_add_int(&serial, 1) + 1;
           // swap back new image data:
           dt_image_t *img = dt_image_cache_get(imgid, 'w');
           if(buffered_image.profile_hsm_data)
@@ -1018,6 +1026,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
             buffered_image.profile_hsm_val_div = img->profile_hsm_val_div;
             buffered_image.profile_hsm_encoding = img->profile_hsm_encoding;
           }
+          dt_dng_clear_gain_maps(img);
           *img = buffered_image;
           img->load_status = DT_IMAGEIO_OK;
           // dt_print(DT_DEBUG_ALWAYS, "[mipmap read get] initializing full buffer img %u with %u %u -> %d %d (%p)",
@@ -1027,6 +1036,7 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
         }
         else
         {
+          dt_dng_clear_gain_maps(&buffered_image);
           g_free(buffered_image.profile_hsm_data);
           dt_print(DT_DEBUG_PIPE, "[mipmap read get] error loading ID=%d", imgid);
           //
@@ -1239,6 +1249,13 @@ void dt_mipmap_cache_get_with_caller(dt_mipmap_buffer_t *buf,
            flags == DT_MIPMAP_BLOCKING ? "DT_MIPMAP_BLOCKING" : "",
            flags == DT_MIPMAP_BEST_EFFORT ? "DT_MIPMAP_BEST_EFFORT" : "",
            imgid, mip, mode, (buf ? buf->buf : NULL));
+}
+
+uint32_t dt_mipmap_cache_decode_id(const dt_mipmap_buffer_t *buf)
+{
+  assert(buf->size == DT_MIPMAP_FULL);
+  const dt_mipmap_buffer_dsc_t *const dsc = buf->cache_entry->data;
+  return dsc->decode_id;
 }
 
 void dt_mipmap_cache_release_with_caller(dt_mipmap_buffer_t *buf,

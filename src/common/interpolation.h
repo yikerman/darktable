@@ -38,20 +38,12 @@ enum dt_interpolation_type
   DT_INTERPOLATION_DEFAULT_WARP = DT_INTERPOLATION_BICUBIC,
 };
 
-/** Interpolation function */
-typedef void (*dt_interpolation_func)(float *taps,
-                                       size_t num_taps,
-                                       float width,
-                                       float first_tap,
-                                       float interval);
-
 /** Interpolation structure */
 typedef struct dt_interpolation_t
 {
   enum dt_interpolation_type id;     /**< Id such as defined by the dt_interpolation_type */
   const char *name;                  /**< internal name  */
   size_t width;                      /**< Half width of its kernel support */
-  dt_interpolation_func maketaps;    /**< Kernel function */
 } dt_interpolation_t;
 
 /** Get an interpolator from type
@@ -70,10 +62,6 @@ int dt_interpolation_resample_halide(const dt_interpolation_t *itor, const dt_ha
 // decoded sources use the full image grid and may need linearization before filtering
 int dt_interpolation_resample_source(const dt_interpolation_t *itor, const dt_halide_call_t *call,
                                      float scale, gboolean gamma);
-
-void dt_interpolation_resample_roi_mask(const dt_interpolation_t *itor,
-                                      float *out, const dt_iop_roi_t *const roi_out,
-                                      const float *const in, const dt_iop_roi_t *const roi_in);
 
 G_END_DECLS
 

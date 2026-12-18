@@ -11,6 +11,7 @@
 #include "pointwise.h"
 
 #include <array>
+#include <type_traits>
 
 namespace
 {
@@ -70,7 +71,7 @@ static Expr _xtrans_ratio(Func raw, Expr x, Expr y)
              _ratio(c, at(0, 3), square && below_left), _ratio(d, at(3, 3), square && below_right));
 }
 
-class CaptureRatio : public Generator<CaptureRatio>
+class CaptureRadius : public Generator<CaptureRadius>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
@@ -78,7 +79,7 @@ public:
   Input<float[3]> wb{ "wb" };
   Input<int> left{ "left" }, top{ "top" }, width{ "width" }, height{ "height" };
   Input<int> sgx{ "sgx" }, sgy{ "sgy" };
-  Output<Buffer<float, 0>> peak{ "peak" };
+  Output<Buffer<float, 0>> radius{ "radius" };
 
   void generate()
   {
@@ -99,14 +100,16 @@ public:
     const Expr u = left + sx + dx * x + select(xt, 0, dt::bayer_color(left, v, sensor.filters) & 1);
     const Expr ratio = select(xt, _xtrans_ratio(raw, u, v), _bayer_ratio(raw, u, v));
     column(x) = maximum(select(u < left + width - 4, ratio, 1.f));
-    peak() = maximum(column(rx));
+    const Expr peak = maximum(column(rx));
+    const Expr correction = select(xt, .2f, 0.f);
+    radius() = select(peak > 1.f, min(1.5f, correction + sqrt(1.f / log(peak))), 1.5f);
 
     column.compute_root();
     if(get_target().has_gpu_feature())
     {
       Var xi;
       column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      peak.gpu_single_thread();
+      radius.gpu_single_thread();
     }
     else
       column.vectorize(x, get_target().natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(x);
@@ -153,16 +156,18 @@ static Expr _contrast(Expr value, Expr offset)
   return clamp(1.01011f * (weight - .01f), 0.f, 1.f);
 }
 
-class CapturePrepare : public Generator<CapturePrepare>
+template<typename Radius>
+class CapturePrepare : public Generator<CapturePrepare<Radius>>
 {
 public:
-  Input<Buffer<float, 3>> input{ "input" }, cfa{ "cfa" };
+  GeneratorInput<Buffer<float, 3>> input{ "input" }, cfa{ "cfa" };
   dt::Sensor sensor;
-  Input<float[3]> white{ "white" };
-  Input<float> offset{ "offset" }, cutoff{ "cutoff" };
-  Input<int> cx{ "cx" }, cy{ "cy" };
-  Input<float> radius{ "radius" }, boost{ "boost" }, center{ "center" };
-  Output<Buffer<float, 3>> luminance{ "luminance" }, mask{ "mask" }, index{ "index" };
+  GeneratorInput<float[3]> white{ "white" };
+  GeneratorInput<float> offset{ "offset" }, cutoff{ "cutoff" };
+  GeneratorInput<int> cx{ "cx" }, cy{ "cy" };
+  GeneratorInput<Radius> radius{ "radius" };
+  GeneratorInput<float> boost{ "boost" }, center{ "center" };
+  GeneratorOutput<Buffer<float, 3>> luminance{ "luminance" }, mask{ "mask" }, index{ "index" };
 
   void generate()
   {
@@ -210,17 +215,20 @@ public:
     const Expr dx = cast<float>(x-cx), dy = cast<float>(y-cy);
     const Expr distance = sqrt(dx*dx + dy*dy) / max(1, min(cx, cy));
     const Expr corner = max(0.f, distance - .5f - center);
-    const Expr sigma = (radius + boost * corner * corner) * (.125f * min(8, edge));
+    Expr base;
+    if constexpr(std::is_same_v<Radius, float>) base = radius;
+    else base = radius();
+    const Expr sigma = (base + boost * corner * corner) * (.125f * min(8, edge));
     index(x, y, c) = clamp(floor(sigma / .01f), 0.f, 255.f);
 
     dt::interleaved_rgba(input);
     _sensor_layout(cfa, sensor.filters);
-    _schedule(get_target(), samples.compute_root(), x, y);
-    _schedule(get_target(), contrast.compute_root(), x, y);
+    _schedule(this->get_target(), samples.compute_root(), x, y);
+    _schedule(this->get_target(), contrast.compute_root(), x, y);
     for(auto *plane : { &luminance, &mask, &index })
     {
       plane->dim(2).set_bounds(0, 1).set_stride(1);
-      _schedule(get_target(), plane->bound(c, 0, 1), x, y);
+      _schedule(this->get_target(), plane->bound(c, 0, 1), x, y);
     }
   }
 };
@@ -266,10 +274,13 @@ public:
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
+
+using CaptureAuto = CapturePrepare<Buffer<float, 0>>;
 }
 
-HALIDE_REGISTER_GENERATOR(CaptureRatio, dt_capture_ratio)
-HALIDE_REGISTER_GENERATOR(CapturePrepare, dt_capture_prepare)
+HALIDE_REGISTER_GENERATOR(CaptureRadius, dt_capture_radius)
+HALIDE_REGISTER_GENERATOR(CapturePrepare<float>, dt_capture_prepare)
+HALIDE_REGISTER_GENERATOR(CaptureAuto, dt_capture_prepare_auto)
 HALIDE_REGISTER_GENERATOR(CaptureStep, dt_capture_step)
 HALIDE_REGISTER_GENERATOR(CaptureResult, dt_capture_result)
 // clang-format off

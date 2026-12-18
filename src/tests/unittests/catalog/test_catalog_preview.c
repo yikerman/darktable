@@ -95,6 +95,7 @@ static int _setup(void **state)
   assert_false(dt_iop_load_module_by_so(exposure, dt_iop_get_module_so("exposure"), &dev));
   exposure->enabled = TRUE;
   exposure->expanded = TRUE;
+  exposure->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dev.iop = g_list_append(NULL, exposure);
   dt_iop_module_t *const display = calloc(1, sizeof(*display));
   assert_false(dt_iop_load_module_by_so(display, dt_iop_get_module_so("gamma"), &dev));
@@ -119,7 +120,7 @@ static int _setup(void **state)
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   exposure->commit_params(exposure, exposure->default_params, pipe, piece);
   piece->process_halide = _process;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   *state = pipe;
   return 0;
 }
@@ -136,7 +137,7 @@ static int _teardown(void **state)
 static void _render(dt_dev_pixelpipe_t *pipe, const gboolean cancel)
 {
   interrupt = cancel;
-  dt_dev_pixelpipe_capture_observations(&dev);
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -154,6 +155,12 @@ static void _attempt(dt_dev_pixelpipe_t *pipe, const float value, const gboolean
   _render(pipe, cancel);
 }
 
+static int _unexpected_display(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  fail_msg("a superseded request reached the display kernel");
+  return -1;
+}
+
 static void _superseded(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -167,7 +174,10 @@ static void _superseded(void **state)
   uint32_t bins[4 * 256];
   memcpy(bins, exposure->histogram, sizeof(bins));
 
+  dt_dev_pixelpipe_iop_t *const gamma = g_list_last(pipe->nodes)->data;
+  gamma->process_halide = _unexpected_display;
   _attempt(pipe, .75f, TRUE);
+  gamma->process_halide = gamma->module->process_halide;
   assert_int_equal(dt_frame_id(pipe->frame), frame);
   assert_false(pipe->plan_complete);
   dt_dev_pixelpipe_apply_observations(&dev);
@@ -194,14 +204,16 @@ static void _received(dt_iop_module_t *module)
   if(module->preview_data->buf) received++;
 }
 
-static void _adjust(const dt_dev_pixelpipe_iop_t *piece, const float *input,
-                    int *box, int channel, dt_iop_params_t *params)
+static int _adjust(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                   const int *box, int channel, dt_iop_params_t *params)
 {
   const int expected[4] = { 2, 3, 5, 6 };
   const int whole[4] = { 0, 0, 7, 7 };
   assert_memory_equal(box, channel ? expected : whole, sizeof(expected));
   const int k = box[1] * piece->processed_roi_in.width + box[0];
+  const float *const input = dt_dev_pixelpipe_host(piece->pipe, image);
   *(float *)exposure->get_p(params, "exposure") = input[4*k+channel];
+  return 0;
 }
 
 static void _adjustment(void **state)
@@ -240,11 +252,12 @@ static void _adjustment(void **state)
 static int selected[4];
 static int selections;
 
-static void _select(const dt_dev_pixelpipe_iop_t *piece, const float *input,
-                    int *box, int channel, dt_iop_params_t *params)
+static int _select(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
+                   const int *box, int channel, dt_iop_params_t *params)
 {
   selections++;
   memcpy(selected, box, sizeof(selected));
+  return 0;
 }
 
 static gboolean _rotate(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -281,15 +294,24 @@ static void _selection(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_int_equal(selections, 1);
   assert_null(exposure->preview_measurement);
+
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_request_adjustment(exposure, NULL, 0, _select);
+  piece->enabled = FALSE;
+  _attempt(pipe, .5f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(selections, 1);
+  assert_null(exposure->preview_measurement);
+  piece->enabled = TRUE;
 }
 
 static float values[2];
 static int applied;
 
-static GBytes *_measure_pixel(const dt_dev_pixelpipe_iop_t *piece, const float *input,
+static GBytes *_measure_pixel(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                              const dt_iop_params_t *params, const void *request)
 {
-  return g_bytes_new(input, sizeof(float));
+  return g_bytes_new(dt_dev_pixelpipe_host(piece->pipe, image), sizeof(float));
 }
 
 static void _apply_pixel(dt_iop_module_t *module, const void *request, GBytes *answer)
@@ -325,7 +347,7 @@ static void _measurements(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   *ev = 0.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   // the first answer used the unblended output. Its application superseded this frame
   assert_float_equal(values[0], .25f, 1e-6f);
   assert_int_equal(applied, 1);
@@ -341,7 +363,10 @@ static void _measurements(void **state)
 static int _record_plane(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
   assert_non_null(call->output);
-  const float *const input = (const float *)call->input->host;
+  float input[G_N_ELEMENTS(pixels)] DT_ALIGNED_ARRAY;
+  const dt_halide_buffer_t view = { .buffer = *call->input };
+  const int err = dt_halide_download(&view, input);
+  if(err) return err;
   const dt_iop_roi_t *const roi = &piece->processed_roi_in;
   const size_t count = (size_t)roi->width * roi->height;
   float *const plane = dt_alloc_align_float(count);
@@ -409,28 +434,114 @@ static void _preview_plane(void **state)
   dt_preview_data_free(&pd);
 }
 
-static void _input_plane(void **state)
+static void _guide_identity(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
   dt_preview_data_alloc(&pd, exposure);
-  piece->readout_source = DT_DEV_READOUT_PREVIEW_INPUT;
+  piece->readout_source = DT_DEV_READOUT_PREVIEW;
+  piece->record_readout = _record_plane;
+  piece->guide = 1;
+  _attempt(pipe, .125f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  GBytes *const first = g_bytes_ref(pd.value);
+
+  // the rendered pixels change while the guide's inputs are identical
+  float *const ev = exposure->get_p(exposure->params, "exposure");
+  *ev = 1.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+  assert_ptr_equal(pd.value, first);
+
+  piece->guide++;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_ptr_not_equal(pd.value, first);
+  g_bytes_unref(first);
+  dt_preview_data_free(&pd);
+  piece->guide = 0;
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  piece->record_readout = NULL;
+  *ev = 0.f;
+  dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
+}
+
+static void _input_geometry(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_data_alloc(&pd, exposure);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY;
   *(float *)exposure->get_p(exposure->params, "exposure") = 1.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
-  assert_int_equal(pd.components, 4);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
+  assert_null(piece->readout);
+  assert_int_equal(pd.components, 0);
   assert_int_equal(pd.frame_width, 8);
   assert_int_equal(pd.frame_height, 8);
-  assert_float_equal(pd.buf[0], .125f, 0.f);
+  assert_int_equal(pd.roi.width, 8);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
-  pixels[0] = .75f;
-  assert_float_equal(pd.buf[0], .125f, 0.f);
+
+  // a new grid can describe the same empty payload
+  dt_dev_readout_t next = { .value = g_bytes_new(NULL, 0), .iop_order = 25,
+                             .roi = { .x = 3, .y = 1, .width = 4, .height = 3, .scale = .5f } };
+  dt_preview_data_apply(&pd, &next);
+  assert_int_equal(pd.iop_order, 25);
+  assert_memory_equal(&pd.roi, &next.roi, sizeof(pd.roi));
+  g_bytes_unref(next.value);
   dt_preview_data_free(&pd);
   piece->readout_source = DT_DEV_READOUT_NONE;
   *(float *)exposure->get_p(exposure->params, "exposure") = 0.f;
   dt_iop_commit_params(exposure, exposure->params, exposure->blend_params, pipe, piece);
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
+}
+
+static void _panel_demand(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  dt_preview_data_alloc(&pd, exposure);
+  piece->readout_source = DT_DEV_READOUT_PREVIEW_GEOMETRY;
+  exposure->expanded = FALSE;
+  _attempt(pipe, .375f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  const dt_hash_t key = pipe->backbuf_hash;
+  assert_null(pd.value);
+  assert_null(piece->readout);
+  assert_null(exposure->histogram);
+
+  // opening the panel adds consumers without changing the photograph
+  exposure->expanded = TRUE;
+  const int before = runs;
+  _render(pipe, FALSE);
+  assert_null(pd.value);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_int_equal(pipe->backbuf_hash, key);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
+  assert_null(piece->readout);
+  assert_int_equal(runs, before);
+  assert_non_null(exposure->histogram);
+
+  exposure->expanded = FALSE;
+  _attempt(pipe, .625f, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_null(pd.value);
+  assert_null(exposure->histogram);
+  dev.gui_module = exposure;
+  _render(pipe, FALSE);
+  dt_dev_pixelpipe_apply_observations(&dev);
+  assert_non_null(pd.value);
+  assert_null(pd.buf);
+  dev.gui_module = NULL;
+  exposure->expanded = TRUE;
+  piece->readout_source = DT_DEV_READOUT_NONE;
+  dt_preview_data_free(&pd);
 }
 
 static int _fail_process(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -450,7 +561,7 @@ static void _failed_analysis(void **state)
 
   dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
   producer->process_halide = _fail_process;
-  dt_dev_pixelpipe_capture_observations(&dev);
+  dt_dev_pixelpipe_capture_observations(&dev, pipe);
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
   const gboolean stopped = dt_dev_pixelpipe_process(pipe, &dev, 0, 0, 8, 8, 1.f);
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -564,7 +675,7 @@ static void _without_gamma(void **state)
   for(int enabled = 1; enabled >= 0; enabled--)
   {
     gamma->enabled = enabled;
-    dt_dev_pixelpipe_capture_observations(&dev);
+    dt_dev_pixelpipe_capture_observations(&dev, pipe);
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
     assert_false(dt_dev_pixelpipe_process_no_gamma(pipe, &dev, 0, 0, 8, 8, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
@@ -666,7 +777,11 @@ static void _restriction(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_int_equal(publications, before);
 
-  _attempt(pipe, .25f, FALSE);
+  const int processed = runs;
+  const uint64_t hits = pipe->cache.hits;
+  _render(pipe, FALSE);
+  assert_true(pipe->cache.hits > hits);
+  assert_int_equal(runs, processed);
   assert_int_equal(pipe->backbuf_hash, hash);
   assert_int_equal(measured.crop_x, 2);
   lib.proxy.colorpicker.restrict_histogram = FALSE;
@@ -720,7 +835,7 @@ static void _uncached_preview(void **state)
 
   const int entries = pipe->cache.entries;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 32));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   _attempt(pipe, .25f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_memory_not_equal(bins, exposure->histogram, sizeof(bins));
@@ -732,7 +847,7 @@ static void _uncached_preview(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   const uint64_t hits = pipe->cache.hits;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, entries, 0, 32));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, entries));
   assert_int_equal(hits, 0);
   assert_int_not_equal(previous, dt_frame_id(pipe->frame));
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
@@ -864,7 +979,7 @@ static void _cached_input(void **state)
   dt_iop_commit_params(exposure, exposure->default_params, &blend, pipe, second);
   dev.gui_attached = TRUE;
   lib.proxy.colorpicker.picker_proxy = NULL;
-  // only an explicitly retained input crosses back from a device chain
+  // keep the edited operation's input on its processing target
   pipe->edit = second;
   _attempt(pipe, .125f, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
@@ -873,13 +988,18 @@ static void _cached_input(void **state)
 
   // ask for a histogram and input sample after the image was cached
   const uint64_t hits = pipe->cache.hits;
-  second->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  const int before = runs;
+  second->process_halide = _process;
+  dt_dev_pixelpipe_iop_t *const third = pipe->nodes->next->next->data;
+  third->process_halide = _process;
+  second->histogram_bins = 256;
   _arm_picker();
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_color[0], .25f, 1e-6f);
   assert_int_equal(exposure->histogram_stats.pixels, 64);
   assert_true(pipe->cache.hits > hits);
+  assert_int_equal(runs, before);
 
   // the cached blended result is .25, the requested pre-blend value is .5
   sample.pick_output = TRUE;
@@ -887,11 +1007,13 @@ static void _cached_input(void **state)
   dt_dev_pixelpipe_apply_observations(&dev);
   assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .25f, 1e-6f);
+  assert_int_equal(runs, before + 1);
 
   // repeated sampling must preserve the retained input
   dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, second);
   _render(pipe, FALSE);
   dt_dev_pixelpipe_apply_observations(&dev);
+  const int changed = runs;
   for(int i = 0; i < 8; i++)
   {
     sample.point[0] = (i + .5f) / 8.f;
@@ -901,6 +1023,7 @@ static void _cached_input(void **state)
     assert_float_equal(exposure->picked_output_color[0], .5f, 1e-6f);
     assert_true(dt_dev_pixelpipe_cache_available(pipe, key, sizeof(pixels)));
   }
+  assert_int_equal(runs, changed + 8);
 }
 
 int main(int argc, char *argv[])
@@ -910,7 +1033,9 @@ int main(int argc, char *argv[])
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_superseded),
     cmocka_unit_test(_preview_plane),
-    cmocka_unit_test(_input_plane),
+    cmocka_unit_test(_guide_identity),
+    cmocka_unit_test(_input_geometry),
+    cmocka_unit_test(_panel_demand),
     cmocka_unit_test(_adjustment),
     cmocka_unit_test(_selection),
     cmocka_unit_test(_measurements),

@@ -29,6 +29,7 @@
 #include "develop/frame.h"
 #include "develop/masks.h"
 #include "develop/pixelpipe.h"
+#include "halide/kernels.h"
 
 #ifdef _WIN32
 #include "win/main_wrapper.h"
@@ -71,7 +72,6 @@ static void _init_pipe(dt_dev_pixelpipe_t *pipe)
 
 static int _setup(void **state)
 {
-  if(dt_test_catalog_setup(state)) return -1;
   saved = darktable.develop;
   dt_dev_init(&dev, TRUE);
   dev.gui_attached = FALSE;
@@ -91,7 +91,7 @@ static int _setup(void **state)
 
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   _init_pipe(pipe);
   *state = pipe;
   return 0;
@@ -101,7 +101,7 @@ static int _teardown(void **state)
 {
   dt_dev_cleanup(&dev);
   darktable.develop = saved;
-  return dt_test_catalog_teardown(state);
+  return 0;
 }
 
 static void _commit(dt_dev_pixelpipe_t *pipe, const float offset, const float ev,
@@ -148,7 +148,17 @@ static void _check(dt_dev_pixelpipe_t *pipe, const int instance, const float cov
 {
   dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
   const dt_dev_pixelpipe_iop_t *const src = dt_dev_pixelpipe_raster_source(sink, source->op, instance);
-  const float *const mask = dt_dev_get_raster_mask(src, BLEND_RASTER_ID, sink);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
+  dt_halide_buffer_t *const plane = dt_dev_get_raster_mask(src, BLEND_RASTER_ID, sink);
+  assert_non_null(plane);
+  if(dt_halide_on_device(pipe->halide))
+  {
+    const dt_halide_buffer_t *const original = g_hash_table_lookup(src->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+    assert_non_null(original);
+    assert_null(original->buffer.host);
+    assert_null(plane->buffer.host);
+  }
+  const float *const mask = dt_halide_host(plane);
   assert_non_null(mask);
   const float *const pixels = dt_frame_pixels(pipe->frame);
   for(int k = 0; k < 64; k++)
@@ -156,6 +166,7 @@ static void _check(dt_dev_pixelpipe_t *pipe, const int instance, const float cov
     assert_float_equal(mask[k], coverage, 1e-6f);
     assert_float_equal(pixels[4*k], .125f * (1.f + (gain - 1.f) * coverage), 1e-6f);
   }
+  dt_halide_free(plane);
 }
 
 static void _sequence(dt_dev_pixelpipe_t *pipe, const dt_mask_id_t group)
@@ -228,6 +239,7 @@ static void _flexi(void **state)
   assert_null(_process(pipe));
   const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
   const dt_hash_t original = sink->plan.output;
+  assert_null(sink->drawn);
   const dt_hash_t operation = sink->plan.operation;
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
   link->opacity = .25f;
@@ -250,21 +262,60 @@ static void _flexi(void **state)
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .21875f, 1e-6f);
 }
 
+static dt_masks_form_t *_circle(const float radius)
+{
+  dt_masks_form_t *const circle = dt_masks_create(DT_MASKS_CIRCLE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  *point = (dt_masks_point_circle_t){ .center = { .25f, .5f }, .radius = radius, .border = .05f };
+  circle->points = g_list_append(NULL, point);
+  dev.forms = g_list_append(dev.forms, circle);
+  return circle;
+}
+
+static dt_masks_form_t *_group(const dt_masks_state_t op)
+{
+  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
+  dev.forms = g_list_append(dev.forms, group);
+  group->points = g_list_append(NULL, dt_masks_marker_new(dev.forms, group, op));
+  return group;
+}
+
+static dt_halide_buffer_t *_drawn(const dt_dev_pixelpipe_iop_t *piece, const dt_masks_form_t *form)
+{
+  const dt_dev_drawn_t *const d = g_hash_table_lookup(piece->drawn, GINT_TO_POINTER(form->formid));
+  assert_non_null(d);
+  assert_non_null(d->value->plane);
+  return d->value->plane;
+}
+
 static void _drawn_crop(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
-  dt_masks_form_t *const circle = dt_masks_create(DT_MASKS_CIRCLE);
-  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
-  *point = (dt_masks_point_circle_t){ .center = { .25f, .5f }, .radius = .25f, .border = .05f };
-  circle->points = g_list_append(NULL, point);
-  dt_masks_form_t *const group = dt_masks_create(DT_MASKS_GROUP);
-  dev.forms = g_list_append(dev.forms, circle);
-  dev.forms = g_list_append(dev.forms, group);
-  group->points = g_list_append(NULL, dt_masks_marker_new(dev.forms, group, 0));
+  dt_masks_form_t *const circle = _circle(.25f);
+  dt_masks_point_circle_t *const point = circle->points->data;
+  dt_masks_form_t *const group = _group(0);
   dt_masks_group_add_form(group, circle)->opacity = 1.f;
 
   // the circle covers the center of the left crop and lies outside the right crop
   const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  assert_int_equal(g_hash_table_size(sink->drawn), 1);
+  dt_halide_buffer_t *const original = dt_halide_ref(_drawn(sink, group));
+  _commit(pipe, 0.f, 2.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_ptr_equal(_drawn(sink, group), original);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .5f, 1e-6f);
+
+  point->center[0] = .75f;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_ptr_not_equal(_drawn(sink, group), original);
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
+  dt_halide_free(original);
+  point->center[0] = .25f;
   _commit(pipe, 0.f, 1.f, 0, group->formid);
   assert_null(_process(pipe));
   assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
@@ -277,6 +328,135 @@ static void _drawn_crop(void **state)
   assert_null(_process(pipe));
   assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
   assert_float_equal(warm, dt_frame_pixels(pipe->frame)[center], 1e-6f);
+
+  // an off-window drawing contributes zero. It still participates in inversion
+  point->center[0] = .95f;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f, 1e-6f);
+  assert_ptr_equal(pipe->halide, darktable.compute_backend);
+  if(dt_halide_on_device(pipe->halide))
+    assert_null(_drawn(g_list_last(pipe->nodes)->data, group)->buffer.host);
+  dt_masks_group_marker(group)->state |= DT_MASKS_STATE_OP_INVERT;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .25f, 1e-6f);
+}
+
+static void _mixed_drawings(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_masks_form_t *const group = _group(DT_MASKS_STATE_FLEXI_EXCLUSION);
+  dt_masks_group_add_form(group, _circle(.25f))->opacity = .8f;
+  dt_masks_group_add_form(group, _circle(.25f))->opacity = .2f;
+  dt_masks_form_t *const guide = _circle(1.f);
+  dt_masks_point_group_t *const refined = dt_masks_group_add_form(group, guide);
+  refined->opacity = .25f;
+  refined->refinement = (dt_masks_refinement_t){
+    .enabled = DT_MASKS_REFINE_ELEMENT, .feathering_radius = 1.f,
+    .feathering_guide = DEVELOP_MASK_GUIDE_OUT_BEFORE_BLUR
+  };
+  dt_masks_form_t *const shape = _circle(.25f);
+  dt_masks_group_add_form(group, shape)->opacity = .5f;
+  dt_masks_form_t *const nested = _group(0);
+  dt_masks_group_add_form(nested, _circle(.25f))->opacity = .75f;
+  dt_masks_group_add_form(nested, _circle(.25f))->opacity = .5f;
+  dt_masks_group_add_form(group, nested)->opacity = 1.f;
+
+  // ordered exclusion at the center gives .8 -> .64 -> .48 -> .26 -> .555
+  const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.555f, 1e-6f);
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  const dt_masks_form_t *const forms[] = { group, guide, shape, nested };
+  dt_halide_buffer_t *planes[G_N_ELEMENTS(forms)];
+  assert_int_equal(g_hash_table_size(sink->drawn), G_N_ELEMENTS(forms));
+  assert_int_equal(pipe->mask_cache_size, G_N_ELEMENTS(forms) * 8 * 8 * sizeof(float));
+  for(size_t i = 0; i < G_N_ELEMENTS(forms); i++)
+  {
+    planes[i] = dt_halide_ref(_drawn(sink, forms[i]));
+    if(dt_halide_on_device(pipe->halide)) assert_true(planes[i]->buffer.device);
+  }
+
+  _commit(pipe, 0.f, 2.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * (1.f + 3.f * .555f), 1e-6f);
+  for(size_t i = 0; i < G_N_ELEMENTS(forms); i++)
+    assert_ptr_equal(_drawn(sink, forms[i]), planes[i]);
+
+  // an active group at zero opacity contributes zero, even when inverted
+  dt_masks_group_marker(nested)->state |= DT_MASKS_STATE_OP_INVERT;
+  dt_masks_group_marker(nested)->group_opacity = 0.f;
+  _commit(pipe, 0.f, 1.f, 0, group->formid);
+  assert_null(_process(pipe));
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.26f, 1e-6f);
+  assert_ptr_not_equal(_drawn(sink, nested), planes[3]);
+  for(size_t i = 0; i < 3; i++) assert_ptr_equal(_drawn(sink, forms[i]), planes[i]);
+  for(size_t i = 0; i < G_N_ELEMENTS(forms); i++) dt_halide_free(planes[i]);
+
+  float warm[8 * 8 * 4];
+  memcpy(warm, dt_frame_pixels(pipe->frame), sizeof(warm));
+  dt_dev_pixelpipe_cache_flush(pipe);
+  assert_null(sink->drawn);
+  assert_int_equal(pipe->mask_cache_size, 0);
+  assert_null(_process(pipe));
+  assert_non_null(sink->drawn);
+  assert_memory_equal(warm, dt_frame_pixels(pipe->frame), sizeof(warm));
+}
+
+static void _shared_drawing(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  dt_masks_form_t *const shape = _circle(.25f);
+  dt_masks_form_t *const mixed = _group(DT_MASKS_STATE_FLEXI_EXCLUSION);
+  dt_masks_group_add_form(mixed, shape)->opacity = 1.f;
+  dt_masks_point_group_t *const guided = dt_masks_group_add_form(mixed, _circle(1.f));
+  guided->opacity = .25f;
+  guided->refinement = (dt_masks_refinement_t){
+    .enabled = DT_MASKS_REFINE_ELEMENT, .feathering_radius = 1.f,
+    .feathering_guide = DEVELOP_MASK_GUIDE_OUT_BEFORE_BLUR
+  };
+  dt_masks_form_t *const plain = _group(0);
+  dt_masks_group_add_form(plain, shape)->opacity = 1.f;
+  dt_masks_form_t *const both = _group(DT_MASKS_STATE_FLEXI_EXCLUSION);
+  dt_masks_group_add_form(both, mixed)->opacity = 1.f;
+  dt_masks_group_add_form(both, plain)->opacity = 1.f;
+
+  // one drawing is both the initial value of a mixed group and a complete mask
+  const int center = 4 * (4 * 8 + 4);
+  _commit(pipe, 0.f, 1.f, 0, both->formid);
+  assert_null(_process(pipe));
+  const dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.25f, 1e-6f);
+  assert_ptr_equal(_drawn(sink, mixed), _drawn(sink, plain));
+  assert_int_equal(pipe->mask_cache_size, 2 * 8 * 8 * sizeof(float));
+
+  // the circle samples every fourth pixel at native scale
+  dt_halide_buffer_t *const whole = dt_halide_ref(_drawn(sink, mixed));
+  const float expected = dt_frame_pixels(pipe->frame)[center];
+  for(int x = 4; x > 0; x -= 2)
+  {
+    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
+    assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, 0, 4, 8, 1.f));
+    dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
+    assert_ptr_equal(pipe->halide, darktable.compute_backend);
+    if(x == 4)
+    {
+      assert_ptr_equal(_drawn(sink, mixed), whole);
+      assert_float_equal(dt_frame_pixels(pipe->frame)[4 * 4 * 4], expected, 1e-6f);
+    }
+    else
+      assert_ptr_not_equal(_drawn(sink, mixed), whole);
+  }
+  dt_halide_free(whole);
+
+  dt_masks_group_marker(plain)->group_opacity = .5f;
+  _commit(pipe, 0.f, 1.f, 0, both->formid);
+  assert_null(_process(pipe));
+  // exclusion of .75 and .5 gives max(.25 * .5, .75 * .5)
+  assert_float_equal(dt_frame_pixels(pipe->frame)[center], .125f * 1.375f, 1e-6f);
+  assert_ptr_not_equal(_drawn(sink, mixed), _drawn(sink, plain));
 }
 
 static void _pan(void **state)
@@ -290,7 +470,9 @@ static void _pan(void **state)
     g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
     assert_false(dt_dev_pixelpipe_process(pipe, &dev, x, 0, 4, 8, 1.f));
     dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-    const float *const mask = dt_dev_get_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, sink);
+    dt_halide_buffer_t *const plane = dt_dev_get_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, sink);
+    assert_non_null(plane);
+    const float *const mask = dt_halide_host(plane);
     assert_non_null(mask);
     const float expected = x ? .75f : .25f;
     for(int k = 0; k < 32; k++)
@@ -298,15 +480,15 @@ static void _pan(void **state)
       assert_float_equal(mask[k], expected, 1e-6f);
       assert_float_equal(dt_frame_pixels(pipe->frame)[4*k], .125f * (1.f + expected), 1e-6f);
     }
+    dt_halide_free(plane);
   }
 }
 
-static void _interrupt(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                       const void *input_pixels, void *output,
-                       const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _interrupt(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  self->process_plain(self, piece, input_pixels, output, roi_in, roi_out);
+  const int err = piece->module->process_halide(piece, call);
   dt_pipe_request(piece->pipe);
+  return err;
 }
 
 static void _cancel(void **state)
@@ -317,10 +499,10 @@ static void _cancel(void **state)
   _commit(pipe, .5f, 3.f, 0, NO_MASKID);
   dt_dev_pixelpipe_iop_t *const src = pipe->nodes->data;
   const uint32_t frame = dt_frame_id(pipe->frame);
-  __typeof__(exposure->process) const process = exposure->process;
-  exposure->process = _interrupt;
+  dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  sink->process_halide = _interrupt;
   gpointer failed = _process(pipe);
-  exposure->process = process;
+  sink->process_halide = exposure->process_halide;
   assert_non_null(failed);
   assert_int_equal(dt_frame_id(pipe->frame), frame);
   assert_int_equal(src->raster_bytes, 0);
@@ -391,7 +573,7 @@ static void _eviction(void **state)
   assert_true(pipe->mask_cache_size >= src->raster_bytes);
 
   // the producer's plane can be missing even with a complete image
-  dt_iop_piece_clear_raster(src, NULL);
+  dt_iop_piece_set_raster(src, BLEND_RASTER_ID, NULL);
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, pipe->backbuf_hash, 8 * 8 * 4 * sizeof(float)));
   assert_null(_process(pipe));
@@ -402,27 +584,22 @@ static void _eviction(void **state)
   assert_true(pipe->cache.hits > hits);
   _check(pipe, 0, .75f, 2.f);
 
-  // a zero budget can drop both results once the frame owns its pixels
+  // releasing reusable storage leaves the published frame intact
   float frame[8 * 8 * 4];
   memcpy(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
-  pipe->cache.mem_fraction = SIZE_MAX;
-  assert_null(_process(pipe));
-  assert_int_equal(src->raster_bytes, 0);
-  assert_int_equal(g_hash_table_size(src->raster_masks), 0);
+  dt_dev_pixelpipe_cache_flush(pipe);
   assert_int_equal(pipe->cache.allmem, 0);
   assert_memory_equal(frame, dt_frame_pixels(pipe->frame), sizeof(frame));
-  pipe->cache.mem_fraction = 8;
   assert_null(_process(pipe));
   _check(pipe, 0, .75f, 2.f);
 }
 
 // a producer can return valid pixels even when it cannot allocate its mask
-static void _drop_mask(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
-                       const void *input_pixels, void *output,
-                       const dt_iop_roi_t *roi_in, const dt_iop_roi_t *roi_out)
+static int _drop_mask(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  self->process_plain(self, piece, input_pixels, output, roi_in, roi_out);
-  dt_iop_piece_clear_raster(piece, NULL);
+  const int err = piece->module->process_halide(piece, call);
+  dt_iop_piece_set_raster(piece, BLEND_RASTER_ID, NULL);
+  return err;
 }
 
 static void _retry(void **state)
@@ -430,10 +607,10 @@ static void _retry(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
   dt_dev_pixelpipe_cache_flush(pipe);
-  __typeof__(source->process) const process = source->process;
-  source->process = _drop_mask;
+  dt_dev_pixelpipe_iop_t *const src = pipe->nodes->data;
+  src->process_halide = _drop_mask;
   gpointer failed = _process(pipe);
-  source->process = process;
+  src->process_halide = source->process_halide;
   assert_null(failed);
   assert_float_equal(dt_frame_pixels(pipe->frame)[0], .125f, 1e-6f);
   assert_null(_process(pipe));
@@ -504,7 +681,7 @@ static void _uncached(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN));
   for(int i = 0; i < 3; i++)
   {
     const gboolean right = i == 1;
@@ -522,9 +699,11 @@ static void _export(void **state)
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .5f, 1.f, 0, NO_MASKID);
   assert_null(_process(pipe));
-  gboolean own_a, own_b;
-  float *const a = dt_dev_export_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, &own_a);
-  float *const b = dt_dev_export_raster_mask(pipe->nodes->next->data, BLEND_RASTER_ID, &own_b);
+  assert_true(g_slist_length(pipe->layers) >= 2);
+  const dt_dev_layer_t *const first = pipe->layers->data;
+  const dt_dev_layer_t *const second_layer = pipe->layers->next->data;
+  const float *const a = first->pixels;
+  const float *const b = second_layer->pixels;
   assert_non_null(a);
   assert_non_null(b);
   for(int k = 0; k < 64; k++)
@@ -532,25 +711,58 @@ static void _export(void **state)
     assert_float_equal(a[k], .75f, 1e-6f);
     assert_float_equal(b[k], .5f, 1e-6f);
   }
-  if(own_a) dt_free_align(a);
-  if(own_b) dt_free_align(b);
+}
+
+static int layer_calls;
+
+static int _fail_second_layer(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
+{
+  if(dt_halide_on_device(call->backend) && ++layer_calls == 2)
+    return halide_error_code_device_run_failed;
+  return piece->module->process_halide(piece, call);
+}
+
+static void _layer_retry(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  pipe->store_all_raster_masks = TRUE;
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+  // without a blend consumer, only the encoder needs the two transformed layers
+  dt_dev_pixelpipe_iop_t *const sink = g_list_last(pipe->nodes)->data;
+  dt_iop_commit_params(exposure, exposure->default_params, exposure->default_blendop_params, pipe, sink);
+  dt_dev_pixelpipe_iop_t *const mapping = dt_dev_distort_get_iop_pipe(&dev, pipe, crop);
+  mapping->process_mask = _fail_second_layer;
+  layer_calls = 0;
+  assert_null(_process(pipe));
+  mapping->process_mask = crop->process_halide;
+  assert_int_equal(layer_calls, dt_halide_on_device(darktable.compute_backend) ? 2 : 0);
+  assert_false(dt_halide_on_device(pipe->halide));
+  assert_int_equal(g_slist_length(pipe->layers), 2);
+  const dt_dev_layer_t *const a = pipe->layers->data;
+  const dt_dev_layer_t *const b = pipe->layers->next->data;
+  for(int i = 0; i < 64; i++)
+  {
+    assert_float_equal(a->pixels[i], .75f, 1e-6f);
+    assert_float_equal(b->pixels[i], .5f, 1e-6f);
+  }
 }
 
 static void _check_window_mask(dt_dev_pixelpipe_t *pipe)
 {
   pipe->store_all_raster_masks = TRUE;
   _commit(pipe, .25f, 1.f, 0, NO_MASKID);
+  // a filter margin cannot restrict the tonemapper's image-wide peak
+  const dt_dev_render_request_t request = { .roi = { 3, 2, 4, 3, 1.f }, .filter_margin = 1 };
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-  assert_false(dt_dev_pixelpipe_process(pipe, &dev, 3, 2, 4, 3, 1.f));
+  assert_false(dt_dev_pixelpipe_render(pipe, &dev, &request));
   dt_atomic_set_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
   const dt_dev_pixelpipe_iop_t *const last = g_list_last(pipe->nodes)->data;
   assert_int_equal(last->processed_roi_in.width, 8);
-  gboolean own;
-  float *const mask = dt_dev_export_raster_mask(pipe->nodes->data, BLEND_RASTER_ID, &own);
+  assert_non_null(pipe->layers);
+  const float *const mask = ((dt_dev_layer_t *)pipe->layers->data)->pixels;
   assert_non_null(mask);
   for(int i = 0; i < 12; i++)
     assert_float_equal(mask[i], (i % 4 == 0 ? .25f : .75f), 1e-6f);
-  if(own) dt_free_align(mask);
 }
 
 static void _analysis_window(void **state)
@@ -561,13 +773,13 @@ static void _analysis_window(void **state)
   dt_test_catalog_create_nodes(pipe, &dev);
   _check_window_mask(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   pipe->store_all_raster_masks = FALSE;
   _commit(pipe, 0.f, 1.f, 0, NO_MASKID);
-  __typeof__(source->process) const process = source->process;
-  source->process = _drop_mask;
+  dt_dev_pixelpipe_iop_t *const src = pipe->nodes->data;
+  src->process_halide = _drop_mask;
   gpointer failed = _process(pipe);
-  source->process = process;
+  src->process_halide = source->process_halide;
   assert_null(failed);
 
   // Drago's peak must describe the recovered input on the very next frame
@@ -595,7 +807,7 @@ static void _detail_undo(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   dt_dev_pixelpipe_cleanup_nodes(pipe);
   dt_dev_pixelpipe_cache_cleanup(pipe);
-  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1, 0, 8));
+  assert_true(dt_dev_pixelpipe_cache_init(pipe, DT_PIPECACHE_MIN + 1));
   pipe->store_all_raster_masks = FALSE;
   for(GList *n = dev.iop; n; n = n->next)
     ((dt_iop_module_t *)n->data)->enabled = n->data == exposure;
@@ -630,11 +842,15 @@ static void _detail_undo(void **state)
 
 int main(int argc, char *argv[])
 {
+  const int init = dt_test_catalog_init(argc > 1 ? argv[1] : NULL);
+  if(init) return init;
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(_isolated_commit),
     cmocka_unit_test(_classic),
     cmocka_unit_test(_flexi),
     cmocka_unit_test(_drawn_crop),
+    cmocka_unit_test(_mixed_drawings),
+    cmocka_unit_test(_shared_drawing),
     cmocka_unit_test(_pan),
     cmocka_unit_test(_cancel),
     cmocka_unit_test(_eviction),
@@ -645,10 +861,13 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_mask_view),
     cmocka_unit_test(_uncached),
     cmocka_unit_test(_export),
+    cmocka_unit_test(_layer_retry),
     cmocka_unit_test(_analysis_window),
     cmocka_unit_test(_detail_undo)
   };
-  return cmocka_run_group_tests(tests, _setup, _teardown);
+  const int result = cmocka_run_group_tests(tests, _setup, _teardown);
+  dt_test_catalog_teardown(NULL);
+  return result;
 }
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py

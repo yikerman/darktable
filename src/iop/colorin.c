@@ -113,6 +113,8 @@ typedef struct dt_iop_colorin_data_t
   cmsHTRANSFORM *xform_cam_nrgb;
   cmsHTRANSFORM *xform_nrgb_out;
   float lut[3][LUT_SAMPLES];
+  dt_halide_trc_t shaper;
+  dt_halide_buffer_t *map;
   float unbounded_coeffs[3][3]; // approximation for extrapolation of shaper curves
   gboolean blue_mapping;
   gboolean nonlinearlut;
@@ -783,39 +785,29 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return call->backend->colorin_hdr(COLORIN_ARGS, d->hdr_transfer, lab, work_hdr, call->output);
   }
 
-  dt_halide_trc_t input, output;
-  if(decode) input = dt_halide_trc(d->lut[0], d->lut[1], d->lut[2], LUT_SAMPLES);
-  if(encode) output = dt_halide_trc(work->lut_out[0], work->lut_out[1], work->lut_out[2], work->lutsize);
+  dt_halide_trc_t output;
+  if(encode) output = dt_halide_profile_trc(&piece->pipe->profile_tables, work, FALSE);
   int err;
   if(d->hsm)
   {
-    // the DNG map packs correction triples with saturation advancing first
-    const int ns = d->sat_div, nh = d->hue_div;
-    halide_dimension_t shape[] = { { 0, 3, 1, 0 }, { 0, ns, 3, 0 }, { 0, nh, 3 * ns, 0 },
-                                   { 0, d->val_div, 3 * ns * nh, 0 } };
-    halide_buffer_t map = { .host = (uint8_t *)d->hsm, .type = { .code = halide_type_float, .bits = 32 },
-                            .dimensions = 4, .dim = shape, .flags = halide_buffer_flag_host_dirty };
-#define DNG_ARGS COLORIN_ARGS, &map, DT_HALIDE_MATRIX(d->from_prophoto), \
+#define DNG_ARGS COLORIN_ARGS, &d->map->buffer, DT_HALIDE_MATRIX(d->from_prophoto), \
                  dt_iop_get_processed_maximum(piece), d->hsm_encode
     err = encode
       ? call->backend->colorin_dng_trc(DNG_ARGS, DT_HALIDE_TRC(output, work->unbounded_coeffs_out),
                                        call->output)
       : call->backend->colorin_dng(DNG_ARGS, work_hdr, call->output);
 #undef DNG_ARGS
-    halide_device_free(NULL, &map);
   }
   else if(decode && encode)
-    err = call->backend->colorin_curves(COLORIN_ARGS, DT_HALIDE_TRC(input, d->unbounded_coeffs),
+    err = call->backend->colorin_curves(COLORIN_ARGS, DT_HALIDE_TRC(d->shaper, d->unbounded_coeffs),
                                          DT_HALIDE_TRC(output, work->unbounded_coeffs_out), call->output);
   else if(decode)
-    err = call->backend->colorin_decode(COLORIN_ARGS, DT_HALIDE_TRC(input, d->unbounded_coeffs),
+    err = call->backend->colorin_decode(COLORIN_ARGS, DT_HALIDE_TRC(d->shaper, d->unbounded_coeffs),
                                         work_hdr, call->output);
   else
     err = call->backend->colorin_encode(COLORIN_ARGS, d->hdr_transfer, lab,
                                         DT_HALIDE_TRC(output, work->unbounded_coeffs_out), call->output);
 #undef COLORIN_ARGS
-  if(encode) dt_halide_trc_free(output);
-  if(decode) dt_halide_trc_free(input);
   return err;
 }
 
@@ -1262,6 +1254,14 @@ void commit_params(dt_iop_module_t *self,
 
     piece->process_halide = process_halide;
   }
+
+  if(d->hsm)
+  {
+    d->map = dt_halide_volume(d->hsm, d->sat_div, d->hue_div, d->val_div);
+    piece->tables = g_slist_prepend(piece->tables, d->map);
+  }
+  else if(!d->hdr_transfer && d->nonlinearlut)
+    d->shaper = dt_halide_bind_trc(&piece->tables, DT_HALIDE_RGB(d->lut), LUT_SAMPLES);
 
   // commit color profiles to pipeline
   if(!d->output_rgb)

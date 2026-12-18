@@ -186,6 +186,19 @@ static void _plan_format(dt_dev_pixelpipe_iop_t *piece)
   output_format(&module, piece->pipe, piece, &piece->plan.format);
 }
 
+static void _bind(dt_dev_pixelpipe_iop_t *piece, dt_iop_colorin_params_t *p)
+{
+  dt_halide_clear_tables(&piece->tables);
+  commit_params(&module, (dt_iop_params_t *)p, piece->pipe, piece);
+}
+
+static void _cleanup(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_halide_clear_tables(&piece->tables);
+  dt_halide_clear_tables(&piece->pipe->profile_tables);
+  cleanup_pipe(&module, piece->pipe, piece);
+}
+
 static void init_piece(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
                         dt_iop_colorin_params_t *p)
 {
@@ -199,7 +212,7 @@ static void init_piece(dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece,
     pipe->image.buf_dsc.processed_maximum[c] = 1.0f;
   *piece = (dt_dev_pixelpipe_iop_t) { .pipe = pipe, .module = &module, .colors = 4 };
   init_pipe(&module, pipe, piece);
-  commit_params(&module, (dt_iop_params_t *)p, pipe, piece);
+  _bind(piece, p);
   _plan_format(piece);
 }
 
@@ -250,7 +263,7 @@ static void compare_legacy(dt_iop_colorin_params_t *p)
   process(&module, &piece, pixels, direct, &roi, &roi);
   assert_int_equal(output_colorspace(&module, &pipe, &piece), IOP_CS_RGB);
   p->output_rgb = FALSE;
-  commit_params(&module, (dt_iop_params_t *)p, &pipe, &piece);
+  _bind(&piece, p);
   _plan_format(&piece);
   assert_int_equal(output_colorspace(&module, &pipe, &piece), IOP_CS_LAB);
   process(&module, &piece, pixels, lab, &roi, &roi);
@@ -267,7 +280,7 @@ static void compare_legacy(dt_iop_colorin_params_t *p)
   assert_pixels((float *)direct, (float *)expected, 8e-4f);
   for(int k = 0; k < 6; k++) assert_float_equal(direct[k][3], pixels[k][3], 0.0f);
   assert_non_null(d);
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
   p->output_rgb = TRUE;
 }
 
@@ -317,13 +330,13 @@ static void test_lcms_fallback(void **state)
 
     dt_iop_colorin_params_t matrix = params();
     matrix.type = DT_COLORSPACE_SRGB;
-    commit_params(&module, (dt_iop_params_t *)&matrix, &pipe, &piece);
+    _bind(&piece, &matrix);
     assert_non_null(piece.process_halide);
     assert_null(d->xform_cam_out);
-    commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+    _bind(&piece, &p);
     assert_null(piece.process_halide);
     assert_non_null(d->xform_cam_out);
-    cleanup_pipe(&module, &pipe, &piece);
+    _cleanup(&piece);
     compare_legacy(&p);
   }
 }
@@ -363,7 +376,7 @@ static void test_lab_input(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(work); i++)
   {
     p.type_work = work[i];
-    commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+    _bind(&piece, &p);
     _plan_format(&piece);
     _halide_pixels(&piece, lab, actual);
     dt_aligned_pixel_t expected[6];
@@ -378,12 +391,12 @@ static void test_lab_input(void **state)
     assert_pixels((float *)actual, (float *)expected, 8e-4f);
   }
   p.output_rgb = FALSE;
-  commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+  _bind(&piece, &p);
   _plan_format(&piece);
   assert_false(piece.enabled);
   process(&module, &piece, lab, actual, &roi, &roi);
   assert_memory_equal(lab, actual, sizeof(lab));
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
 }
 
 static void test_white_balance_and_blue_mapping(void **state)
@@ -422,15 +435,15 @@ static void test_white_balance_and_blue_mapping(void **state)
   assert_pixels((float *)actual, (float *)expected, 2e-5f);
   assert_memory_equal(piece.plan.format.processed_maximum, maximum, sizeof(maximum));
   assert_memory_equal(&pipe.image.buf_dsc, &piece.dsc_in, sizeof(pipe.image.buf_dsc));
-  cleanup_pipe(&module, &other_pipe, &other_piece);
+  _cleanup(&other_piece);
   p.blue_mapping = TRUE;
-  commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+  _bind(&piece, &p);
   _plan_format(&piece);
   process(&module, &piece, pixels, actual, &roi, &roi);
   for(int k = 0; k < 6; k++) _apply_blue_mapping(expected[k], expected[k]);
   assert_pixels((float *)actual, (float *)expected, 2e-5f);
   pipe.wb.late_correction = FALSE;
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
 }
 
 static void test_dng_look(void **state)
@@ -455,7 +468,7 @@ static void test_dng_look(void **state)
     for(int mode = 0; mode < 2; mode++)
     {
       p.output_rgb = mode;
-      commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+      _bind(&piece, &p);
       const dt_iop_colorin_data_t *const d = piece.data;
       assert_non_null(d->hsm);
       _plan_format(&piece);
@@ -473,7 +486,7 @@ static void test_dng_look(void **state)
     assert_pixels((float *)rgb, (float *)expected, 8e-4f);
   }
   dev.image_storage.profile_hsm_data = NULL;
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
 }
 
 static void test_dng_interpolation(void **state)
@@ -494,7 +507,7 @@ static void test_dng_interpolation(void **state)
   pipe.image.buf_dsc.processed_maximum[0] = 2.f;
   memcpy(pipe.image.dng_forward_matrix, srgb_to_xyz_d65, sizeof(srgb_to_xyz_d65));
   p.type = DT_COLORSPACE_FORWARD_MATRIX;
-  commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+  _bind(&piece, &p);
   dev.image_storage.profile_hsm_data = NULL;
   _plan_format(&piece);
 
@@ -509,7 +522,7 @@ static void test_dng_interpolation(void **state)
   dt_aligned_pixel_t actual[6];
   _halide_pixels(&piece, input, actual);
   assert_pixels((float *)actual, (const float *)expected, 2e-5f);
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
 }
 
 static void test_halide_profiles(void **state)
@@ -556,7 +569,7 @@ static void test_halide_profiles(void **state)
           p.output_rgb = rgb;
           p.normalize = clip ? profiles[i].clip : DT_NORMALIZE_OFF;
           p.blue_mapping = blue;
-          commit_params(&module, (dt_iop_params_t *)&p, &pipe, &piece);
+          _bind(&piece, &p);
           _plan_format(&piece);
           dt_aligned_pixel_t actual[6], expected[6];
           _halide_pixels(&piece, pixels, actual);
@@ -594,7 +607,7 @@ static void test_halide_profiles(void **state)
     dt_ioppr_free_profile_info(source);
     if(hdr) cmsCloseProfile(profile);
   }
-  cleanup_pipe(&module, &pipe, &piece);
+  _cleanup(&piece);
 }
 
 int main(int argc, char *argv[])

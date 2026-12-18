@@ -1979,7 +1979,6 @@ static void _dt_pref_change_callback(gpointer instance, dt_thumbtable_t *table)
   // adjust the act_on algo class if needed
   dt_act_on_set_class(table->widget);
 
-  dt_get_sysresource_level();
   dt_configure_ppd_dpi(darktable.gui);
 
   _thumbs_ask_for_discard(table);

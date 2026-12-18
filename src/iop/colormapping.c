@@ -118,6 +118,7 @@ typedef struct dt_iop_colormapping_data_t
   float equalization;
   float histogram[HISTN];
   float clusters[6 * MAXN];
+  dt_halide_buffer_t *histogram_lut, *cluster_lut;
 } dt_iop_colormapping_data_t;
 
 typedef struct dt_iop_colormapping_gui_data_t
@@ -397,26 +398,21 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_colormapping_data_t *const d = piece->data;
   if(!d->apply) return call->backend->copy_window(call->input, 0, 0, call->output);
 
-  dt_halide_buffer_t *const histogram = dt_halide_table(d->histogram, HISTN);
-  dt_halide_buffer_t *const clusters = dt_halide_table(d->clusters, 6 * MAXN);
-  int err;
+  halide_buffer_t *const histogram = &d->histogram_lut->buffer;
+  halide_buffer_t *const clusters = &d->cluster_lut->buffer;
   if(d->smooth)
   {
     const float scale = piece->iscale / piece->processed_roi_in.scale;
     dt_bilateral_t grid;
     dt_bilateral_grid_size(&grid, call->input->dim[0].extent, call->input->dim[1].extent,
                            100.f, 50.f / scale, 8.f);
-    err = call->backend->colormapping_smooth(call->input, &histogram->buffer, &clusters->buffer,
+    return call->backend->colormapping_smooth(call->input, histogram, clusters,
                                              d->n, d->equalization, grid.size_x, grid.size_y,
                                              grid.size_z, grid.sigma_s, grid.sigma_s_inv,
                                              grid.sigma_r_inv, .04f * grid.sigma_r, call->output);
   }
-  else
-    err = call->backend->colormapping(call->input, &histogram->buffer, &clusters->buffer,
-                                      d->n, d->equalization, call->output);
-  dt_halide_free(clusters);
-  dt_halide_free(histogram);
-  return err;
+  return call->backend->colormapping(call->input, histogram, clusters,
+                                    d->n, d->equalization, call->output);
 }
 
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
@@ -437,6 +433,8 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   for(int k = 0; k < HISTN; k++)
     d->histogram[k] = p->source_ihist[CLAMP(p->target_hist[k], 0, HISTN - 1)];
   _map_clusters(p, d);
+  d->histogram_lut = dt_iop_bind_table(piece, d->histogram, G_N_ELEMENTS(d->histogram));
+  d->cluster_lut = dt_iop_bind_table(piece, d->clusters, G_N_ELEMENTS(d->clusters));
 }
 
 void gui_changed(dt_iop_module_t *self, GtkWidget *w, void *previous)
@@ -554,9 +552,11 @@ static gboolean cluster_preview_draw(GtkWidget *widget, cairo_t *crf, dt_iop_mod
 }
 
 
-static GBytes *_measure_clusters(const dt_dev_pixelpipe_iop_t *piece, const float *pixels,
+static GBytes *_measure_clusters(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t *image,
                                  const dt_iop_params_t *params, const void *request)
 {
+  const float *const pixels = dt_dev_pixelpipe_host(piece->pipe, image);
+  if(!pixels) return NULL;
   const dt_iop_colormapping_request_t *const q = request;
   dt_iop_colormapping_params_t *const p = g_new(dt_iop_colormapping_params_t, 1);
   memcpy(p, params, sizeof(*p));

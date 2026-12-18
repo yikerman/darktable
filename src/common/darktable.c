@@ -753,27 +753,21 @@ static inline size_t _get_total_memory()
 #endif
 }
 
-static size_t _get_mipmap_size()
+static void _configure_memory(void)
 {
-  dt_sys_resources_t *res = &darktable.dtresources;
-  const int level = res->level;
-  if(level < 0)
-    return res->refresource[-level-1].mipmap * DT_MEGA;
-  const int fraction = res->fractions[level].mipmap;
-  return res->total_memory / 1024lu * fraction;
-}
-
-static void _check_resourcelevel(const char *key, dt_resource_limits_t *limits)
-{
-  if(!dt_conf_key_exists(key))
-  {
-    gchar out[128];
-    g_snprintf(out, sizeof(out), "%i %i %i", limits->available, limits->singlebuffer, limits->mipmap);
-    dt_conf_set_string(key, out);
-  }
-  else
-    sscanf(dt_conf_get_string_const(key), "%i %i %i",
-           &limits->available, &limits->singlebuffer, &limits->mipmap);
+  size_t total_mb = _get_total_memory() / 1024;
+  if(total_mb > 1024 && total_mb < 8192) total_mb -= 1024;
+  const size_t mem = total_mb * DT_MEGA;
+  const gboolean small = total_mb < 4096 || dt_get_num_procs() < 2;
+  darktable.dtresources = (dt_sys_resources_t){
+    .available = MAX(512lu * DT_MEGA, mem / (small ? 8 : 2)),
+    .singlebuffer = MAX(2lu * DT_MEGA, mem / (small ? 256 : 128)),
+    .mipmap_memory = mem / (small ? 16 : 8)
+  };
+  dt_print(DT_DEBUG_MEMORY | DT_DEBUG_DEV,
+           "[memory] host %zu MiB, processing %zu MiB, single buffer %zu MiB, mipmaps %zu MiB",
+           total_mb, darktable.dtresources.available / DT_MEGA,
+           darktable.dtresources.singlebuffer / DT_MEGA, darktable.dtresources.mipmap_memory / DT_MEGA);
 }
 
 void dt_dump_pfm_file(
@@ -883,8 +877,7 @@ void dt_start_backthumbs_crawler(void)
       dt_view_get_current() == DT_VIEW_LIGHTTABLE
       // not in gimp mode or if using a memory database or on very simple CPUs
       && darktable.backthumbs.capable
-      // allow on 8GB systems with default memory preferences
-      && (dt_get_available_mem() / DT_MEGA) > 3000lu;
+      && darktable.dtresources.available > 3000lu * DT_MEGA;
   if(!possible || darktable.backthumbs.state == DT_JOB_STATE_RUNNING)
     return;
 
@@ -2158,29 +2151,7 @@ int dt_init(int argc,
     }
   }
 
-  // negative resource levels select fixed budgets in MiB
-  static const dt_resource_limits_t ref_resources[] = {
-    { 8192, 32, 512 },    // reference
-    { 1024,  2, 128 },    // mini
-    { 4096, 32, 512 },    // notebook
-    { 16384, 64, 1024 },  // common2026
-  };
-  static dt_resource_limits_t fractions[] = {
-    { 128, 4, 64 },
-    { 512, 8, 128 },
-    { 700, 16, 128 },
-    { 16384, 1024, 128 },
-  };
-  _check_resourcelevel("resource_small", &fractions[0]);
-  _check_resourcelevel("resource_default", &fractions[1]);
-  _check_resourcelevel("resource_large", &fractions[2]);
-  _check_resourcelevel("resource_unrestricted", &fractions[3]);
-  dt_sys_resources_t *res = &darktable.dtresources;
-  res->fractions = fractions;
-  res->refresource = ref_resources;
-  size_t total_mb = _get_total_memory() / 1024lu;
-  if(total_mb < 8192) total_mb -= 1024;
-  res->total_memory = total_mb * DT_MEGA;
+  _configure_memory();
 
   char *config_info = calloc(1, DT_PERF_INFOSIZE);
   if(last_configure_version != DT_CURRENT_PERFORMANCE_CONFIGURE_VERSION
@@ -2189,10 +2160,6 @@ int dt_init(int argc,
     dt_configure_runtime_performance(last_configure_version, config_info);
   }
 
-  dt_get_sysresource_level();
-  res->mipmap_memory = _get_mipmap_size();
-  dt_print(DT_DEBUG_MEMORY | DT_DEBUG_DEV,
-    "  mipmap cache:    %luMB", res->mipmap_memory / DT_MEGA);
   // initialize collection query
   darktable.collection = dt_collection_new(NULL);
 
@@ -2519,47 +2486,6 @@ int dt_init(int argc,
   return 0;
 }
 
-void dt_get_sysresource_level()
-{
-  static int oldlevel = -999;
-
-  dt_sys_resources_t *res = &darktable.dtresources;
-  int level = 1;
-  const char *config = dt_conf_get_string_const("resourcelevel");
-  /** These levels must correspond with preferences in xml.in
-      modes available in the ui have levsls >= 0 **and** fractions
-      modes available for debugging / reference have negative levels and **and** ref_resources
-      If we want a new setting here, we must
-        - add a string->level conversion here
-        - add a line of fraction in fractions[] or ref_resources[] above
-        - add a line in darktableconfig.xml.in if available via UI
-  */
-  if(config && !dt_gimpmode())
-  {
-         if(!strcmp(config, "default"))      level = 1;
-    else if(!strcmp(config, "small"))        level = 0;
-    else if(!strcmp(config, "large"))        level = 2;
-    else if(!strcmp(config, "unrestricted")) level = 3;
-    else if(!strcmp(config, "reference"))    level = -1;
-    else if(!strcmp(config, "mini"))         level = -2;
-    else if(!strcmp(config, "notebook"))     level = -3;
-    else if(!strcmp(config, "common2026"))   level = -4;
-  }
-
-  if(level != oldlevel)
-  {
-    oldlevel = res->level = level;
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
-             "[dt_get_sysresource_level] switched to `%s'\n", config);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
-             "  total mem:       %luMB\n", res->total_memory / DT_MEGA);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
-             "  available mem:   %luMB\n", dt_get_available_mem() / DT_MEGA);
-    dt_print_nts(DT_DEBUG_MEMORY | DT_DEBUG_PIPE,
-             "  singlebuff:      %luMB\n", dt_get_singlebuffer_mem() / DT_MEGA);
-  }
-}
-
 void dt_cleanup()
 {
   const gboolean init_gui = (darktable.gui != NULL);
@@ -2883,52 +2809,8 @@ int dt_worker_threads()
   return wthreads;
 }
 
-size_t dt_get_available_mem()
-{
-  dt_sys_resources_t *res = &darktable.dtresources;
-  const int level = res->level;
-  if(level < 0)
-    return res->refresource[-level-1].available * DT_MEGA;
-
-  const int fraction = res->fractions[level].available;
-  return MAX(512lu * DT_MEGA, res->total_memory / 1024lu * fraction);
-}
-
-size_t dt_get_singlebuffer_mem()
-{
-  dt_sys_resources_t *res = &darktable.dtresources;
-  const int level = res->level;
-  if(level < 0)
-    return res->refresource[-level-1].singlebuffer * DT_MEGA;
-
-  const int fraction = res->fractions[level].singlebuffer;
-  return MAX(2lu * DT_MEGA, res->total_memory / 1024lu * fraction);
-}
-
 void dt_configure_runtime_performance(const int old, char *info)
 {
-  const size_t threads = dt_get_num_procs();
-  const size_t mem = darktable.dtresources.total_memory / DT_MEGA;
-  const size_t bits = CHAR_BIT * sizeof(void *);
-  const gboolean sufficient = mem >= 4096 && threads >= 2;
-
-  dt_print(DT_DEBUG_DEV,
-           "[dt_configure_runtime_performance] found a %s %zu-bit"
-           " system with %zu Mb ram and %zu cores",
-           (sufficient) ? "sufficient" : "low performance",
-           bits, mem, threads);
-
-  // All runtime conf settings only write data if there is no valid
-  // data found in conf
-
-  if(!dt_conf_key_not_empty("resourcelevel"))
-  {
-    dt_conf_set_string("resourcelevel", (sufficient) ? "default" : "small");
-    dt_print(DT_DEBUG_DEV,
-             "[dt_configure_runtime_performance] resourcelevel=%s",
-             (sufficient) ? "default" : "small");
-  }
-
   if(!dt_conf_key_not_empty("cache_disk_backend_full"))
   {
     char cachedir[PATH_MAX] = { 0 };

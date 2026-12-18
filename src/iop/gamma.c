@@ -75,6 +75,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_dev_pixelpipe_display_mask_t view = _display(pipe);
   if(view == DT_DEV_PIXELPIPE_DISPLAY_NONE || view == DT_DEV_PIXELPIPE_DISPLAY_PASSTHRU)
     return call->backend->gamma(call->input, view == DT_DEV_PIXELPIPE_DISPLAY_NONE && pipe->output_clip,
+                                view == DT_DEV_PIXELPIPE_DISPLAY_NONE && dt_pipe_gamut_marks(pipe),
                                 call->output);
 
   const dt_colormatrix_t *const to_rgb = view == DT_DEV_PIXELPIPE_DISPLAY_JzCzhz_hz

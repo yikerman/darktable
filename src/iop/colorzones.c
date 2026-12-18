@@ -126,6 +126,7 @@ typedef struct dt_iop_colorzones_data_t
   dt_iop_colorzones_channel_t channel;
   dt_iop_colorzones_modes_t mode;
   float lut[DT_IOP_COLORZONES_MAX_CHANNELS][DT_IOP_COLORZONES_LUT_RES];
+  dt_halide_buffer_t *curves[DT_IOP_COLORZONES_MAX_CHANNELS];
 } dt_iop_colorzones_data_t;
 
 const char *name()
@@ -418,10 +419,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const dt_iop_colorzones_data_t *const d = piece->data;
   if(piece->plan.display)
   {
-    const float *const curve = d->lut[piece->plan.display - 1];
-    dt_halide_buffer_t *const table = dt_halide_table(curve, DT_IOP_COLORZONES_LUT_RES);
-    const int err = call->backend->colorzones_display(call->input, &table->buffer, d->channel, call->output);
-    dt_halide_free(table);
+    dt_halide_buffer_t *const curve = d->curves[piece->plan.display - 1];
+    const int err = call->backend->colorzones_display(call->input, &curve->buffer, d->channel, call->output);
     if(!err)
     {
       piece->pipe->mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
@@ -430,12 +429,9 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
     return err;
   }
 
-  const dt_halide_trc_t curves = dt_halide_trc(d->lut[0], d->lut[1], d->lut[2], DT_IOP_COLORZONES_LUT_RES);
-  const int err = call->backend->colorzones(call->input, &curves.lut[0]->buffer, &curves.lut[1]->buffer,
-                                          &curves.lut[2]->buffer, d->channel,
-                                          d->mode == DT_IOP_COLORZONES_MODE_SMOOTH, call->output);
-  dt_halide_trc_free(curves);
-  return err;
+  return call->backend->colorzones(call->input, &d->curves[0]->buffer, &d->curves[1]->buffer,
+                                    &d->curves[2]->buffer, d->channel,
+                                    d->mode == DT_IOP_COLORZONES_MODE_SMOOTH, call->output);
 }
 
 void init_presets(dt_iop_module_so_t *self)
@@ -2384,6 +2380,7 @@ void gui_focus(dt_iop_module_t *self, gboolean in)
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_PREVIEW;
   dt_iop_colorzones_gui_data_t *g = IOP_GUI_ALLOC(colorzones);
   const dt_iop_colorzones_params_t *const p = self->default_params;
 
@@ -2565,7 +2562,7 @@ void commit_params(dt_iop_module_t *self,
   dt_iop_colorzones_data_t *const d = piece->data;
   const dt_iop_colorzones_params_t *const p = (const dt_iop_colorzones_params_t *)p1;
   piece->region = DT_DEV_REGION_POINTWISE;
-  piece->histogram_domain = DT_DEV_HISTOGRAM_PREVIEW;
+  piece->histogram_bins = 256;
   piece->histogram_cst = IOP_CS_LCH;
   d->channel = p->channel;
   d->mode = p->mode;
@@ -2593,6 +2590,7 @@ void commit_params(dt_iop_module_t *self,
     else
       dt_draw_curve_calc_values_V2(curve, 0.f, 1.f, DT_IOP_COLORZONES_LUT_RES, NULL, d->lut[ch], periodic);
     dt_draw_curve_destroy(curve);
+    d->curves[ch] = dt_iop_bind_table(piece, d->lut[ch], DT_IOP_COLORZONES_LUT_RES);
   }
 }
 

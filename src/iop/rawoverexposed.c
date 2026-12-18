@@ -50,6 +50,8 @@ static const float dt_iop_rawoverexposed_colors[4][4] __attribute__((aligned(64)
 typedef struct dt_iop_rawoverexposed_data_t
 {
   float threshold;
+  dt_hash_t key;
+  dt_halide_buffer_t *markers;
   dt_dev_rawoverexposed_mode_t mode;
   dt_dev_rawoverexposed_colorscheme_t colorscheme;
   struct
@@ -155,25 +157,30 @@ static int _raw_markers(const dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t 
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
 {
-  const dt_iop_rawoverexposed_data_t *const d = piece->data;
+  dt_iop_rawoverexposed_data_t *const d = piece->data;
   const halide_dimension_t *const dim = call->output->dim;
   const dt_iop_roi_t roi = { dim[0].min, dim[1].min, dim[0].extent, dim[1].extent,
                              piece->processed_roi_out.scale };
-  uint16_t *const samples = dt_alloc_align_type(uint16_t, (size_t)roi.width * roi.height);
-  if(!samples) return halide_error_code_out_of_memory;
-  dt_halide_buffer_t mask;
-  dt_halide_bind_image(&mask, &roi, samples, &piece->pipe->image.buf_dsc);
-  int err = _raw_markers(piece, &roi, &mask.buffer);
-  if(!err)
+  // the sensor threshold fixes the markers. UI colors only affect their display
+  dt_hash_t key = dt_hash(piece->plan.geometry, &d->resolved.level, sizeof(d->resolved.level));
+  key = dt_hash(key, &roi, sizeof(roi));
+  if(!d->markers || d->key != key)
   {
-    const float *const last = d->resolved.colors[3];
-    mask.buffer.flags = halide_buffer_flag_host_dirty;
-    err = call->backend->rawoverexposed(call->input, &mask.buffer, DT_HALIDE_MATRIX(d->resolved.colors),
-                                         last[0], last[1], last[2], d->resolved.false_color, call->output);
+    g_clear_pointer(&d->markers, dt_halide_free);
+    d->markers = dt_halide_alloc_image(dt_halide_backend(NULL), &roi, &piece->pipe->image.buf_dsc);
+    if(!d->markers) return halide_error_code_out_of_memory;
+    const int err = _raw_markers(piece, &roi, &d->markers->buffer);
+    if(err)
+    {
+      g_clear_pointer(&d->markers, dt_halide_free);
+      return err;
+    }
+    d->markers->buffer.flags = halide_buffer_flag_host_dirty;
+    d->key = key;
   }
-  halide_device_free(NULL, &mask.buffer);
-  dt_free_align(samples);
-  return err;
+  const float *const last = d->resolved.colors[3];
+  return call->backend->rawoverexposed(call->input, &d->markers->buffer, DT_HALIDE_MATRIX(d->resolved.colors),
+                                        last[0], last[1], last[2], d->resolved.false_color, call->output);
 }
 
 void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
@@ -184,6 +191,12 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   tiling->factor += .625f;
 }
 
+static void _clear_markers(dt_dev_pixelpipe_iop_t *piece)
+{
+  dt_iop_rawoverexposed_data_t *const d = piece->data;
+  g_clear_pointer(&d->markers, dt_halide_free);
+}
+
 void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_t *pipe,
                    dt_dev_pixelpipe_iop_t *piece)
 {
@@ -192,7 +205,11 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   piece->enabled = dt_pipe_is_full(pipe) && dev->gui_attached && dev->rawoverexposed.enabled
     && !(image->flags & DT_IMAGE_4BAYER) && image->buf_dsc.datatype == TYPE_UINT16
     && image->buf_dsc.filters;
-  if(!piece->enabled) return;
+  if(!piece->enabled)
+  {
+    _clear_markers(piece);
+    return;
+  }
   dt_iop_rawoverexposed_data_t *const d = piece->data;
   piece->region = DT_DEV_REGION_POINTWISE;
   d->threshold = dev->rawoverexposed.threshold;
@@ -205,12 +222,14 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
   dt_iop_rawoverexposed_data_t *const d = dt_calloc1_align_type(dt_iop_rawoverexposed_data_t);
   piece->data = d;
   piece->resolve = _resolve;
+  piece->release_device = _clear_markers;
   piece->resolved = &d->resolved;
   piece->resolved_size = sizeof(d->resolved);
 }
 
 void cleanup_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe_iop_t *piece)
 {
+  _clear_markers(piece);
   dt_free_align(piece->data);
   piece->data = NULL;
 }

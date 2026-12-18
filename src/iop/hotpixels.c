@@ -142,8 +142,7 @@ static int _record_count(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   uint32_t count;
   halide_buffer_t result = { .host = (uint8_t *)&count, .type = { .code = halide_type_uint, .bits = 32 } };
   int err = call->backend->hotpixels_count(call->input, DETECTOR_ARGS(d), call->output, &result);
-  if(!err) err = halide_copy_to_host(NULL, &result);
-  halide_device_free(NULL, &result);
+  err = dt_halide_readback(err, &result);
   if(!err) dt_dev_pixelpipe_record_result(piece, &count, sizeof(count));
   return err;
 }
@@ -185,7 +184,7 @@ void init_pipe(dt_iop_module_t *self, dt_dev_pixelpipe_t *pipe, dt_dev_pixelpipe
   piece->resolve = _resolve;
   piece->resolved = d;
   piece->resolved_size = sizeof(*d);
-  piece->readout_source = DT_DEV_READOUT_FULL;
+  piece->readout_source = DT_DEV_READOUT_FULL_PANEL;
   piece->record_readout = _record_count;
 }
 
@@ -219,6 +218,7 @@ static void _ui_pipe_done(gpointer instance, dt_iop_module_t *self)
 
 void gui_init(dt_iop_module_t *self)
 {
+  self->readout_pipe = DT_DEV_PIXELPIPE_FULL;
   dt_iop_hotpixels_gui_data_t *g = IOP_GUI_ALLOC(hotpixels);
 
   GtkWidget *box_raw = self->widget = dt_gui_vbox();
