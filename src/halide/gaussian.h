@@ -40,23 +40,39 @@ struct Gaussian
     const Expr a0 = coefficients[0], a1 = coefficients[1], a2 = coefficients[2], a3 = coefficients[3];
     const Expr b1 = coefficients[4], b2 = coefficients[5], first = coefficients[6], last = coefficients[7];
     Var x, y, c;
-    RDom r(0, extent);
+    RDom seed(-2, 2), r(0, extent);
     const Expr end = origin + extent - 1;
-    Func bounded, scan, result;
+    Func bounded, forward, backward, result;
     bounded(x, y, c) = limit(src(x, y, c), c);
-    scan(x, y, c) = Tuple(first * bounded(x, origin, c), last * bounded(x, end, c));
-    const Expr forward = a0 * bounded(x, origin + r, c) + a1 * bounded(x, max(origin, origin + r - 1), c);
-    const Expr backward = a2 * bounded(x, min(end, end - r + 1), c) + a3 * bounded(x, min(end, end - r + 2), c);
-    scan(x, r, c) = Tuple(forward - b1 * scan(x, r - 1, c)[0] - b2 * scan(x, r - 2, c)[0],
-                          backward - b1 * scan(x, r - 1, c)[1] - b2 * scan(x, r - 2, c)[1]);
-    result(y, x, c) = scan(x, y - origin, c)[0] + scan(x, end - y, c)[1];
+
+    // disjoint channel ranges let compute_with assign the two directions
+    // to different workgroups in one launch, keeping separate allocations
+    const Expr reverse_channel = c - channels;
+    forward(x, y, c) = undef<float>();
+    backward(x, y, c) = undef<float>();
+    forward(x, seed, c) = first * bounded(x, origin, c);
+    backward(x, seed, c) = last * bounded(x, end, reverse_channel);
+    const Expr left = a0 * bounded(x, origin + r, c) + a1 * bounded(x, max(origin, origin + r - 1), c);
+    const Expr right = a2 * bounded(x, min(end, end - r + 1), reverse_channel)
+                     + a3 * bounded(x, min(end, end - r + 2), reverse_channel);
+    forward(x, r, c) = left - b1 * forward(x, r - 1, c) - b2 * forward(x, r - 2, c);
+    backward(x, r, c) = right - b1 * backward(x, r - 1, c) - b2 * backward(x, r - 2, c);
+    result(y, x, c) = forward(x, y - origin, c) + backward(x, end - y, c + channels);
 
     Var xi;
+    forward.bound(c, 0, channels);
+    backward.bound(c, channels, channels);
     if(target.has_gpu_feature())
     {
-      scan.compute_root().bound(c, 0, channels).reorder(c, y, x).unroll(c)
-          .gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      scan.update().reorder(c, r, x).unroll(c).gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+      for(Func scan : { forward, backward })
+      {
+        scan.compute_root();
+        scan.update(0).split(x, x, xi, 128, TailStrategy::GuardWithIf)
+            .reorder(seed, xi, x, c).gpu_blocks(x, c).gpu_threads(xi);
+        scan.update(1).split(x, x, xi, 128, TailStrategy::GuardWithIf)
+            .reorder(r, xi, x, c).gpu_blocks(x, c).gpu_threads(xi);
+      }
+      for(int i : { 0, 1 }) backward.update(i).compute_with(forward.update(i), x);
     }
     else
     {
@@ -64,9 +80,12 @@ struct Gaussian
       const int lanes = target.natural_vector_size<float>();
       result.compute_root().bound(c, 0, channels).split(x, x, xi, lanes, TailStrategy::GuardWithIf)
             .reorder(c, y, xi, x).unroll(c).parallel(x);
-      scan.compute_at(result, x).bound(c, 0, channels).reorder(c, x, y).unroll(c)
-          .vectorize(x, lanes, TailStrategy::GuardWithIf);
-      scan.update().reorder(c, x, r).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+      for(Func scan : { forward, backward })
+      {
+        scan.compute_at(result, x);
+        scan.update(0).reorder(c, x, seed).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+        scan.update(1).reorder(c, x, r).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+      }
     }
     return result;
   }
