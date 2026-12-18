@@ -8,47 +8,61 @@
 #pragma once
 
 #include "../common/box_filters.h"
-
-#include <Halide.h>
+#include "model_grid.h"
 
 namespace dt
 {
-// each pass averages only the intersection of the window with the image
-// transpose the result so the next axis can use the same scan
-inline Halide::Func box_rows(const Halide::Target &target, Halide::Func src,
-                             Halide::Expr first, Halide::Expr extent, Halide::Expr radius,
-                             const int channels)
+// transpose each mean so both scans read adjacent columns together
+inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
+                                Halide::Expr first, Halide::Expr extent, Halide::Expr radius,
+                                const int channels)
 {
   using namespace Halide;
-  Var x, y, c;
+  Var x, y, c, block, xi, bi;
+  const bool gpu = target.has_gpu_feature();
   const Expr last = first + extent - 1;
-  RDom seed(first, min(extent, radius + 1));
-  RDom r(first + 1, extent - 1);
-  const Expr left = r - radius - 1, right = r + radius;
-  const Expr leaving = select(left >= first, src(max(first, left), y, c), 0.f);
-  const Expr entering = select(right <= last, src(min(last, right), y, c), 0.f);
+  radius = min(radius, extent - 1);
 
-  Func rolling, mean;
-  rolling(x, y, c) = undef<float>();
-  rolling(first, y, c) = sum(src(seed, y, c));
-  rolling(r, y, c) = rolling(r - 1, y, c) - leaving + entering;
-  const Expr count = min(last, x + radius) - max(first, x - radius) + 1;
-  mean(y, x, c) = rolling(x, y, c) / count;
-
-  rolling.compute_root().bound(c, 0, channels);
-  rolling.update(0).reorder(c, y).unroll(c);
-  rolling.update(1).reorder(c, r, y).unroll(c);
-  if(target.has_gpu_feature())
+  // keep the cost of seeding independent scans linear in the image size.
+  // balance their lengths to pad at most one extra row per block
+  const Expr blocks = max(1, extent / max(128, 2 * radius + 1));
+  const Expr span = gpu ? (extent + blocks - 1) / blocks : extent;
+  const Expr start = first + block * span;
+  const auto sample = [&](const Expr &row)
   {
-    Var yi;
-    rolling.reorder_storage(y, x, c);
-    rolling.update(0).gpu_tile(y, yi, 128, TailStrategy::GuardWithIf);
-    rolling.update(1).gpu_tile(y, yi, 128, TailStrategy::GuardWithIf);
+    return select(row >= first && row <= last, src(x, clamp(row, first, last), c), 0.f);
+  };
+
+  Func initial, rolling, mean;
+  RDom window(-radius, 2 * radius + 1), r(0, span);
+  initial(x, c, block) = sum(sample(start + window));
+  rolling(x, y, c, block) = undef<float>();
+  const Expr prev = rolling(x, max(r - 1, 0), c, block);
+  rolling(x, r, c, block) = select(r == 0, initial(x, c, block),
+                                    prev - sample(start + r - radius - 1) + sample(start + r + radius));
+
+  const Expr count = min(last, y + radius) - max(first, y - radius) + 1;
+  const Expr i = y - first;
+  mean(y, x, c) = rolling(x, gpu ? i % span : i, c, gpu ? i / span : Expr(0)) / count;
+
+  rolling.bound(c, 0, channels);
+  initial.bound(c, 0, channels).reorder(c, x, block).unroll(c);
+  if(gpu)
+  {
+    rolling.compute_root();
+    rolling.update().reorder(c, r, x, block).unroll(c)
+           .gpu_tile(x, block, xi, bi, 128, 1, TailStrategy::GuardWithIf);
+    initial.compute_at(rolling, xi);
+    schedule_channels(target, mean, y, x, c, channels);
   }
   else
   {
-    rolling.update(0).parallel(y);
-    rolling.update(1).parallel(y);
+    const int lanes = target.natural_vector_size<float>();
+    mean.compute_root().bound(c, 0, channels).split(x, x, xi, lanes, TailStrategy::GuardWithIf)
+        .reorder(c, y, xi, x).unroll(c).parallel(x);
+    rolling.compute_at(mean, x);
+    rolling.update().reorder(c, x, r, block).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+    initial.compute_at(mean, x).vectorize(x, lanes, TailStrategy::GuardWithIf);
   }
   return mean;
 }
@@ -59,8 +73,8 @@ Halide::Func box_mean(const Halide::Target &target, const Image &image, Halide::
 {
   for(int i = 0; i < passes; i++)
   {
-    src = box_rows(target, src, image.dim(0).min(), image.dim(0).extent(), radius, channels);
-    src = box_rows(target, src, image.dim(1).min(), image.dim(1).extent(), radius, channels);
+    src = box_columns(target, src, image.dim(1).min(), image.dim(1).extent(), radius, channels);
+    src = box_columns(target, src, image.dim(0).min(), image.dim(0).extent(), radius, channels);
   }
   return src;
 }
