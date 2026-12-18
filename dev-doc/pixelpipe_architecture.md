@@ -289,8 +289,9 @@ Build Halide from its development branch. The [tested revision](https://github.c
 reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
-Each build includes CPU and one GPU backend. The default is Vulkan on Linux,
-Direct3D 12 on Windows and Metal on macOS. The processing preference
+Every build includes CPU. Linux defaults to Vulkan and also offers OpenCL.
+Windows defaults to Direct3D 12 and also offers Vulkan. macOS uses Metal.
+The processing preference
 `compute_backend` is read once at startup. Pass `--core --conf compute_backend=CPU`
 to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
 the same plan. The next request uses the configured backend again.

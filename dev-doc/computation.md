@@ -257,7 +257,8 @@ GPU operation uploads the blended pixels. A device failure discards the
 unpublished results and retries the same plan on CPU. The
 [conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
 inject failures around a Lab conversion. The catalog tests use CPU by
-default. Pass `vulkan`, `metal` or `d3d12` for the GPU compiled on that platform.
+default. Pass `vulkan` or `opencl` on Linux, `metal` on macOS or `d3d12`
+or `vulkan` on Windows.
 
 Halide device contexts outlive individual pipes. In the GUI, all Vulkan
 renders share one idle interval. A background job can return unused

@@ -21,7 +21,6 @@ add_cmocka_test(test_colorin_rgb
 add_cmocka_test(test_computation
                 SOURCES test_computation.c
                 LINK_LIBRARIES lib_darktable cmocka)
-target_compile_definitions(test_computation PRIVATE DT_TEST_GPU="${DT_GPU}")
 
 add_cmocka_test(test_toneequal
                 SOURCES test_toneequal.c
@@ -39,10 +38,7 @@ add_cmocka_test(test_output_readouts
                 SOURCES test_output_readouts.c
                 LINK_LIBRARIES lib_darktable cmocka)
 
-foreach(suite IN ITEMS test_colorin_rgb test_output_readouts)
-  add_test(NAME ${suite}_${DT_GPU} COMMAND ${suite} ${DT_GPU})
-  set_tests_properties(${suite}_${DT_GPU} PROPERTIES SKIP_RETURN_CODE 77)
-endforeach()
+dt_add_gpu_tests(test_colorin_rgb test_output_readouts)
 
 # Windows: libs have to be copied next to the executable
 if(WIN32)

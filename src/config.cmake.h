@@ -71,7 +71,7 @@ static const char *dt_supported_extensions[] __attribute__((unused)) = {"@DT_SUP
 #cmakedefine HAVE___GET_CPUID 1
 #cmakedefine HAVE_PTHREAD_NP_H 1
 
-#define DT_GPU_LABEL "@DT_GPU_LABEL@"
+#define DT_GPU_NAMES "@DT_GPU_NAMES@"
 
 #cmakedefine HAVE_OMP_FIRSTPRIVATE_WITH_CONST 1
 

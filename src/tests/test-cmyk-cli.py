@@ -80,7 +80,7 @@ def main():
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--workdir", required=True, type=Path)
-    parser.add_argument("--backend", choices=("CPU", "Vulkan", "Metal", "D3D12"), default="CPU")
+    parser.add_argument("--backend", choices=("CPU", "Vulkan", "OpenCL", "Metal", "D3D12"), default="CPU")
     parser.add_argument("--perceptual-only", action="store_true",
                         help="for profiles without a relative colorimetric output table")
     args = parser.parse_args()

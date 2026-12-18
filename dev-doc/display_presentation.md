@@ -319,8 +319,8 @@ the supplied separation profile.
 
 To verify separation without a printer, supply a local CMYK output profile
 with perceptual and relative colorimetric tables. For perceptual-only
-profiles add `--perceptual-only`. On Linux, repeat with `--backend Vulkan` to exercise GPU
-processing before the CPU separation.
+profiles add `--perceptual-only`. On Linux, repeat with `--backend Vulkan`
+and `--backend OpenCL` to exercise GPU processing before the CPU separation.
 
 ```sh
 python3 src/tests/test-cmyk-cli.py --cli build/bin/darktable-cli --workdir build --profile /path/to/press.icc

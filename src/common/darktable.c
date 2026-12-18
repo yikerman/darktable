@@ -942,7 +942,7 @@ char *version = g_strdup_printf(
                "  OpenMP                 -> DISABLED\n"
 #endif
 
-               "  Halide                 -> CPU and " DT_GPU_LABEL "\n"
+               "  Halide                 -> CPU, " DT_GPU_NAMES "\n"
 
 #ifdef HAVE_OPENCV
                "  OpenCV                 -> ENABLED  - HDR bracket auto-alignment is available\n"

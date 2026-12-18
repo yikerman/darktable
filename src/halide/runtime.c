@@ -11,7 +11,9 @@
 #include "halide/kernels.h"
 
 // the platform runtime headers also declare C++-only convenience APIs
-extern const struct halide_device_interface_t *DT_HALIDE_INTERFACE(void);
+#define DECLARE_DEVICE(target, api) extern const struct halide_device_interface_t *api(void);
+DT_HALIDE_DEVICES(DECLARE_DEVICE)
+#undef DECLARE_DEVICE
 
 // the default AOT error handler aborts the process. Let the pipe discard the attempt
 static void _error(void *context, const char *message)
@@ -20,10 +22,12 @@ static void _error(void *context, const char *message)
 }
 
 #define KERNEL(op, target) .op = dt_hl_##op##_##target,
+#define DEVICE(target, api) { #target, api, DT_HALIDE_KERNELS(KERNEL, target) },
 static const dt_halide_backend_t _backends[] = {
   { "cpu", NULL, DT_HALIDE_KERNELS(KERNEL, cpu) },
-  { G_STRINGIFY(DT_HALIDE_GPU), DT_HALIDE_INTERFACE, DT_HALIDE_KERNELS(KERNEL, DT_HALIDE_GPU) }
+  DT_HALIDE_DEVICES(DEVICE)
 };
+#undef DEVICE
 #undef KERNEL
 
 const dt_halide_backend_t *dt_halide_backend(const char *name)

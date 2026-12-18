@@ -195,19 +195,27 @@ static void _device_identity(void **state)
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   const dt_hash_t semantic = dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE);
   const dt_hash_t cpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
-  pipe->halide = dt_halide_backend(DT_TEST_GPU);
-  assert_non_null(pipe->halide);
-  assert_true(dt_halide_on_device(pipe->halide));
-  dt_dev_pixelpipe_plan(pipe, &dev, NULL);
-  const dt_hash_t gpu = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
-  assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
-  assert_int_not_equal(cpu, gpu);
-
-  // the next render's preference must leave the completed preview's key unchanged
+#define DEVICE_NAME(target, api) #target,
+  const char *const devices[] = { DT_HALIDE_DEVICES(DEVICE_NAME) };
+#undef DEVICE_NAME
+  dt_hash_t keys[G_N_ELEMENTS(devices)];
   const dt_halide_backend_t *const selected = darktable.compute_backend;
-  darktable.compute_backend = dt_halide_backend(NULL);
-  assert_int_equal(gpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
-  pipe->halide = darktable.compute_backend;
+  for(size_t i = 0; i < G_N_ELEMENTS(devices); i++)
+  {
+    pipe->halide = darktable.compute_backend = dt_halide_backend(devices[i]);
+    assert_non_null(pipe->halide);
+    assert_true(dt_halide_on_device(pipe->halide));
+    dt_dev_pixelpipe_plan(pipe, &dev, NULL);
+    keys[i] = dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE);
+    assert_int_equal(semantic, dt_dev_pixelpipe_piece_hash(&piece, NULL, TRUE));
+    assert_int_not_equal(cpu, keys[i]);
+    for(size_t j = 0; j < i; j++) assert_int_not_equal(keys[j], keys[i]);
+
+    // the next render's preference must leave the completed preview's key unchanged
+    darktable.compute_backend = dt_halide_backend(NULL);
+    assert_int_equal(keys[i], dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
+  }
+  pipe->halide = dt_halide_backend(NULL);
   darktable.compute_backend = selected;
   dt_dev_pixelpipe_plan(pipe, &dev, NULL);
   assert_int_equal(cpu, dt_dev_pixelpipe_piece_hash(&piece, &roi, TRUE));
