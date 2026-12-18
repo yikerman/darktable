@@ -56,12 +56,15 @@ inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
   }
   else
   {
+    // keep just one segment of a vector of columns in scratch
     const int lanes = target.natural_vector_size<float>();
+    Var yi;
     mean.compute_root().bound(c, 0, channels).split(x, x, xi, lanes, TailStrategy::GuardWithIf)
-        .reorder(c, y, xi, x).unroll(c).parallel(x);
-    rolling.compute_at(mean, x);
+        .split(y, y, yi, span, TailStrategy::GuardWithIf)
+        .reorder(c, xi, yi, y, x).unroll(c).vectorize(xi).parallel(x);
+    rolling.compute_at(mean, y);
     rolling.update().reorder(c, x, r, block).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
-    initial.compute_at(mean, x).vectorize(x, lanes, TailStrategy::GuardWithIf);
+    initial.compute_at(mean, y).vectorize(x, lanes, TailStrategy::GuardWithIf);
   }
   return mean;
 }
