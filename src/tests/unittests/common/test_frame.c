@@ -141,6 +141,26 @@ static void test_refcount(void **state)
   assert_null(dt_frame_ref(NULL));
 }
 
+static void test_republish(void **state)
+{
+  const _fixture_t *f = *state;
+  dt_frame_t *first = _frame(f);
+  const dt_frame_geometry_t geometry = *dt_frame_geometry(first);
+  const float *const converted = dt_frame_float(first, &f->rec2020_encoding);
+  assert_non_null(converted);
+  dt_frame_t *next = dt_frame_take(g_bytes_ref(first->image->pixels), &geometry, &f->srgb_encoding,
+                                   5, NULL, first);
+  dt_frame_unref(first);
+  assert_ptr_equal(dt_frame_float(next, &f->rec2020_encoding), converted);
+
+  // a different interpretation of the same samples requires a new conversion
+  dt_frame_t *other = dt_frame_take(g_bytes_ref(next->image->pixels), &geometry, &f->rec2020_encoding,
+                                    5, NULL, next);
+  assert_ptr_not_equal(dt_frame_surface(next, &f->srgb_encoding), dt_frame_surface(other, &f->srgb_encoding));
+  dt_frame_unref(other);
+  dt_frame_unref(next);
+}
+
 static void test_identity_is_own_pixels(void **state)
 {
   const _fixture_t *f = *state;
@@ -157,7 +177,7 @@ static void test_identity_is_own_pixels(void **state)
   cairo_surface_t *surface = dt_frame_surface(flt, NULL);
   assert_non_null(surface);
   assert_ptr_equal(dt_frame_surface(flt, &other), surface);
-  assert_int_equal(g_list_length(flt->renditions), 1);
+  assert_int_equal(g_list_length(flt->image->renditions), 1);
   dt_frame_unref(flt);
 }
 
@@ -175,12 +195,12 @@ static void test_windows_share_profile_content(void **state)
   // one the frame's own
   assert_ptr_equal(dt_frame_float(flt, &second), dt_frame_pixels(flt));
   assert_ptr_equal(dt_frame_surface(flt, &second), dt_frame_surface(flt, NULL));
-  assert_int_equal(g_list_length(flt->renditions), 1);
+  assert_int_equal(g_list_length(flt->image->renditions), 1);
 
   // the same profile with PQ's transfer function is other content
   const dt_color_encoding_t pq = _encoding(DT_COLORSPACE_PQ_REC2020, f->srgb);
   assert_ptr_not_equal(dt_frame_surface(flt, &pq), dt_frame_surface(flt, NULL));
-  assert_int_equal(g_list_length(flt->renditions), 2);
+  assert_int_equal(g_list_length(flt->image->renditions), 2);
   dt_frame_unref(flt);
 }
 
@@ -333,6 +353,7 @@ int main(int argc, char *argv[])
 {
   const struct CMUnitTest tests[] = {
     cmocka_unit_test(test_refcount),
+    cmocka_unit_test(test_republish),
     cmocka_unit_test(test_identity_is_own_pixels),
     cmocka_unit_test(test_windows_share_profile_content),
     cmocka_unit_test(test_rgb24_packs_as_display_to_8bit),

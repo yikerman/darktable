@@ -29,6 +29,15 @@ typedef struct _rendition_t
   cairo_surface_t *surface;
 } _rendition_t;
 
+// picker changes can publish fresh observations of the same immutable image
+typedef struct _frame_image_t
+{
+  dt_atomic_int refs;
+  GBytes *pixels;
+  dt_pthread_mutex_t lock;
+  GList *renditions;
+} _frame_image_t;
+
 struct dt_frame_t
 {
   dt_atomic_int refs;
@@ -37,12 +46,7 @@ struct dt_frame_t
   dt_frame_geometry_t geometry;
   dt_frame_proof_t proof;
   dt_color_encoding_t encoding;
-  // the frame's own pixels, float RGBA: an 8-bit window gets a rendition,
-  // so that its pixels are quantized once, in its own encoding
-  GBytes *pixels;
-  // renditions are made on demand, by any thread
-  dt_pthread_mutex_t lock;
-  GList *renditions;
+  _frame_image_t *image;
 };
 
 static const cairo_user_data_key_t _data_key;
@@ -100,15 +104,29 @@ dt_frame_t *dt_frame_new(const float *pixels,
   const size_t size = sizeof(float) * 4 * width * height;
   memcpy(copy, pixels, size);
   return dt_frame_take(g_bytes_new_with_free_func(copy, size, dt_free_align_ptr, copy),
-                       geometry, encoding, made_for, proof);
+                       geometry, encoding, made_for, proof, NULL);
 }
 
 dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
                           const dt_color_encoding_t *encoding, const uint32_t made_for,
-                          const dt_frame_proof_t *proof)
+                          const dt_frame_proof_t *proof, const dt_frame_t *previous)
 {
   dt_frame_t *const f = g_malloc0(sizeof(dt_frame_t));
-  f->pixels = pixels;
+  if(previous && previous->image->pixels == pixels && previous->made_for == made_for
+     && previous->geometry.width == geometry->width && previous->geometry.height == geometry->height
+     && dt_color_encoding_equal(&previous->encoding, encoding))
+  {
+    f->image = previous->image;
+    dt_atomic_incr_int(&f->image->refs);
+    g_bytes_unref(pixels);
+  }
+  else
+  {
+    f->image = g_malloc0(sizeof(_frame_image_t));
+    f->image->pixels = pixels;
+    dt_atomic_set_int(&f->image->refs, 1);
+    dt_pthread_mutex_init(&f->image->lock);
+  }
   static dt_atomic_int id;
   f->id = (uint32_t)dt_atomic_add_int(&id, 1) + 1;
   dt_atomic_set_int(&f->refs, 1);
@@ -116,7 +134,6 @@ dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
   f->geometry = *geometry;
   if(proof) f->proof = *proof;
   f->encoding = *encoding;
-  dt_pthread_mutex_init(&f->lock);
   return f;
 }
 
@@ -130,17 +147,20 @@ void dt_frame_unref(dt_frame_t *frame)
 {
   if(!frame || dt_atomic_sub_int(&frame->refs, 1) != 1) return;
 
-  for(GList *l = frame->renditions; l; l = g_list_next(l))
+  _frame_image_t *const image = frame->image;
+  g_free(frame);
+  if(dt_atomic_sub_int(&image->refs, 1) != 1) return;
+  for(GList *l = image->renditions; l; l = g_list_next(l))
   {
     _rendition_t *r = l->data;
     if(r->surface) cairo_surface_destroy(r->surface);
     dt_free_align(r->pixels);
     g_free(r);
   }
-  g_list_free(frame->renditions);
-  g_bytes_unref(frame->pixels);
-  dt_pthread_mutex_destroy(&frame->lock);
-  g_free(frame);
+  g_list_free(image->renditions);
+  g_bytes_unref(image->pixels);
+  dt_pthread_mutex_destroy(&image->lock);
+  g_free(image);
 }
 
 uint32_t dt_frame_id(const dt_frame_t *frame)
@@ -170,7 +190,7 @@ const dt_color_encoding_t *dt_frame_encoding(const dt_frame_t *frame)
 
 const float *dt_frame_pixels(const dt_frame_t *frame)
 {
-  return g_bytes_get_data(frame->pixels, NULL);
+  return g_bytes_get_data(frame->image->pixels, NULL);
 }
 
 // profile infos for conversions, built from the profile an encoding names.
@@ -356,9 +376,10 @@ static const _rendition_t *_rendition(dt_frame_t *f,
                                       const dt_frame_format_t format,
                                       const dt_color_encoding_t *encoding)
 {
-  dt_pthread_mutex_lock(&f->lock);
+  _frame_image_t *const image = f->image;
+  dt_pthread_mutex_lock(&image->lock);
   const _rendition_t *found = NULL;
-  for(GList *l = f->renditions; l && !found; l = g_list_next(l))
+  for(GList *l = image->renditions; l && !found; l = g_list_next(l))
   {
     const _rendition_t *r = l->data;
     if(r->format == format && r->encoding.intent == encoding->intent
@@ -368,10 +389,10 @@ static const _rendition_t *_rendition(dt_frame_t *f,
   if(!found)
   {
     _rendition_t *r = _render(f, format, encoding);
-    if(r) f->renditions = g_list_prepend(f->renditions, r);
+    if(r) image->renditions = g_list_prepend(image->renditions, r);
     found = r;
   }
-  dt_pthread_mutex_unlock(&f->lock);
+  dt_pthread_mutex_unlock(&image->lock);
   return found;
 }
 

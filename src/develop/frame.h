@@ -70,10 +70,11 @@ dt_frame_t *dt_frame_new(const float *pixels,
                          const uint32_t made_for,
                          const dt_frame_proof_t *proof);
 
-/** take one reference to immutable, aligned float RGBA pixels */
+/** take ownership of one reference to immutable float RGBA pixels.
+ * a previous frame may supply matching renditions */
 dt_frame_t *dt_frame_take(GBytes *pixels, const dt_frame_geometry_t *geometry,
                           const dt_color_encoding_t *encoding, uint32_t made_for,
-                          const dt_frame_proof_t *proof);
+                          const dt_frame_proof_t *proof, const dt_frame_t *previous);
 
 /** take a reference; NULL is passed through */
 dt_frame_t *dt_frame_ref(dt_frame_t *frame);

@@ -456,7 +456,9 @@ Their pipes keep `pipe->backbuf`, the output of the last module.
 `dt_frame_surface()` (RGB24) and `dt_frame_float()` return a rendition.
 
 - A rendition is made from the frame's own pixels when it is first asked
-  for, never from another rendition. It is kept with the frame.
+  for, never from another rendition. A new publication of the same
+  pixels for the same output, dimensions and encoding shares these
+  renditions. Its frame id and observations are still independent.
 - Any thread can ask.
 - In the frame's own profile, the float rendition is the frame's pixels,
   and the RGB24 rendition packs them unconverted, whatever the headroom

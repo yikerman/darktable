@@ -2638,7 +2638,9 @@ static dt_frame_t *_make_frame(dt_dev_pixelpipe_t *pipe,
     pipe->mask_display ? &pipe->output_encoding : &pipe->view_encoding;
   GBytes *const pixels = _frame_pixels(pipe, image, readout);
   if(!pixels) return NULL;
-  dt_frame_t *const frame = dt_frame_take(pixels, &geometry, encoding, pipe->output.serial, &proof);
+  dt_frame_t *const previous = dt_dev_pixelpipe_frame(pipe);
+  dt_frame_t *const frame = dt_frame_take(pixels, &geometry, encoding, pipe->output.serial, &proof, previous);
+  dt_frame_unref(previous);
   // the renditions the GUI draws, made here rather than in its draw: the
   // output's, and GTK's for navigation, the filmstrip and focus peaking
   if(frame)

@@ -141,7 +141,11 @@ static void _frame_storage(void **state)
     dt_dev_pixelpipe_cache_read(pipe, pipe->backbuf_hash, sizeof(pixels), &format);
   assert_non_null(delivery);
   assert_ptr_equal(original, delivery->buffer.host);
+  cairo_surface_t *const surface = dt_frame_surface(held, NULL);
+  assert_non_null(surface);
   assert_ptr_equal(_render(pipe, 0, 0, 32, 16, 1.f), original);
+  assert_int_not_equal(dt_frame_id(held), dt_frame_id(pipe->frame));
+  assert_ptr_equal(dt_frame_surface(pipe->frame, NULL), surface);
 
   // rotate both working slots, then drop the cache while the display still owns a frame
   float expected[32 * 16 * 4];
