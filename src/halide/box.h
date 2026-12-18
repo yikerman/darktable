@@ -19,14 +19,13 @@ inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
 {
   using namespace Halide;
   Var x, y, c, block, xi, bi;
-  const bool gpu = target.has_gpu_feature();
   const Expr last = first + extent - 1;
   radius = min(radius, extent - 1);
 
   // keep the cost of seeding independent scans linear in the image size.
   // balance their lengths to pad at most one extra row per block
   const Expr blocks = max(1, extent / max(128, 2 * radius + 1));
-  const Expr span = gpu ? (extent + blocks - 1) / blocks : extent;
+  const Expr span = (extent + blocks - 1) / blocks;
   const Expr start = first + block * span;
   const auto sample = [&](const Expr &row)
   {
@@ -43,11 +42,11 @@ inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
 
   const Expr count = min(last, y + radius) - max(first, y - radius) + 1;
   const Expr i = y - first;
-  mean(y, x, c) = rolling(x, gpu ? i % span : i, c, gpu ? i / span : Expr(0)) / count;
+  mean(y, x, c) = rolling(x, i % span, c, i / span) / count;
 
   rolling.bound(c, 0, channels);
   initial.bound(c, 0, channels).reorder(c, x, block).unroll(c);
-  if(gpu)
+  if(target.has_gpu_feature())
   {
     rolling.compute_root();
     rolling.update().reorder(c, r, x, block).unroll(c)
