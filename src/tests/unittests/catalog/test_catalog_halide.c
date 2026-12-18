@@ -33,6 +33,7 @@
 #include "develop/blend.h"
 #include "develop/imageop_math.h"
 #include "develop/pixelpipe.h"
+#include "halide/filters.h"
 #include "halide/trc.h"
 
 #ifdef _WIN32
@@ -784,6 +785,30 @@ static void _sample_storage(void **state)
   halide_device_free(NULL, &dst.buffer);
 }
 
+static void _gaussian_window(void **state)
+{
+  const dt_iop_roi_t grid = { 17, 29, W, H, 1.f };
+  const dt_iop_roi_t column = { grid.x + W - 2, grid.y + 2, 1, H - 5, 1.f };
+  float pixels[4 * W * H] DT_ALIGNED_ARRAY;
+  float full[4 * W * H] DT_ALIGNED_ARRAY;
+  float strip[4 * H] DT_ALIGNED_ARRAY;
+  for(size_t i = 0; i < G_N_ELEMENTS(pixels); i++) pixels[i] = (i % 103) / 103.f;
+  const dt_halide_gaussian_t g = dt_halide_gaussian(3.f, DT_IOP_GAUSSIAN_ZERO);
+  dt_halide_buffer_t src, dst;
+  dt_halide_bind(&src, &grid, pixels);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+  for(int i = 0; i < 2; i++)
+  {
+    dt_halide_bind(&dst, i ? &column : &grid, i ? strip : full);
+    assert_int_equal(backend->gaussian_lab(&src.buffer, DT_HALIDE_GAUSSIAN(g), TRUE, &dst.buffer), 0);
+    assert_int_equal(dt_halide_readback(0, &dst.buffer), 0);
+  }
+  halide_device_free(NULL, &src.buffer);
+  for(int y = 0; y < column.height; y++)
+    for_four_channels(c)
+      assert_float_equal(strip[4*y+c], full[4*((y+2)*W+W-2)+c], 1e-5f);
+}
+
 static void _orient_windows(void **state)
 {
   const dt_iop_roi_t in = { 17, 29, 5, 3, 1.f };
@@ -1431,6 +1456,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_curve_bindings),
     cmocka_unit_test(_coefficients),
     cmocka_unit_test(_sample_storage),
+    cmocka_unit_test(_gaussian_window),
     cmocka_unit_test(_orient_windows),
     cmocka_unit_test(_projective_edges),
     cmocka_unit_test(_vignette_dither),

@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include <Halide.h>
+#include "model_grid.h"
 
 namespace dt
 {
@@ -51,18 +51,22 @@ struct Gaussian
                           backward - b1 * scan(x, r - 1, c)[1] - b2 * scan(x, r - 2, c)[1]);
     result(y, x, c) = scan(x, y - origin, c)[0] + scan(x, end - y, c)[1];
 
-    scan.compute_root().bound(c, 0, channels).reorder(c, y, x).unroll(c);
-    scan.update().reorder(c, r, x).unroll(c);
+    Var xi;
     if(target.has_gpu_feature())
     {
-      Var xi;
-      scan.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      scan.update().gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+      scan.compute_root().bound(c, 0, channels).reorder(c, y, x).unroll(c)
+          .gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
+      scan.update().reorder(c, r, x).unroll(c).gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
     }
     else
     {
-      scan.parallel(x);
-      scan.update().parallel(x);
+      // independent columns share a vector. Only that strip needs both directions
+      const int lanes = target.natural_vector_size<float>();
+      result.compute_root().bound(c, 0, channels).split(x, x, xi, lanes, TailStrategy::GuardWithIf)
+            .reorder(c, y, xi, x).unroll(c).parallel(x);
+      scan.compute_at(result, x).bound(c, 0, channels).reorder(c, x, y).unroll(c)
+          .vectorize(x, lanes, TailStrategy::GuardWithIf);
+      scan.update().reorder(c, x, r).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
     }
     return result;
   }
@@ -71,7 +75,14 @@ struct Gaussian
   Halide::Func blur(const Halide::Target &target, const Image &image, Halide::Func src,
                     const int channels, Clamp limit)
   {
-    const Halide::Func vertical = columns(target, src, image.dim(1).min(), image.dim(1).extent(), channels, limit);
+    // sum the opposing scans before starting the other axis so their two
+    // planes can retire and the next scan reads contiguous columns
+    Halide::Func vertical = columns(target, src, image.dim(1).min(), image.dim(1).extent(), channels, limit);
+    if(target.has_gpu_feature())
+    {
+      const auto axes = vertical.args();
+      schedule_channels(target, vertical, axes[0], axes[1], axes[2], channels);
+    }
     return columns(target, vertical, image.dim(0).min(), image.dim(0).extent(), channels, limit);
   }
 
