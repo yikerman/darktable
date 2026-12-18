@@ -233,6 +233,7 @@ static void _publication(void **state)
   float *const data = _reserve(pipe, 7, size, &format);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 7, size));
   data[0] = .25f;
+  pipe->backbuf_hash = 7;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 7, size));
 
@@ -263,9 +264,11 @@ static void _working_buffers(void **state)
   void *const b = _reserve(pipe, 3, size, &format);
   assert_ptr_not_equal(a, b);
   assert_ptr_equal(_reserve(pipe, 4, size, &format), a);
+  pipe->backbuf_hash = 4;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 2, size));
-  assert_true(dt_dev_pixelpipe_cache_available(pipe, 3, size));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 3, size));
+  assert_int_equal(pipe->cache.allmem, 2 * size);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 4, size));
 
   // moving focus cannot overwrite the current input, even on cancellation
@@ -280,6 +283,38 @@ static void _working_buffers(void **state)
   assert_false(dt_dev_pixelpipe_cache_available(pipe, 5, size));
 }
 
+static void _delivery_as_input(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  const size_t size = 4 * sizeof(float);
+  dt_iop_buffer_dsc_t format = rgb;
+  dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 1;
+  _reserve(pipe, 1, size, &format);
+  void *const a = _reserve(pipe, 4, size, &format);
+  pipe->backbuf_hash = 4;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+
+  // adding steps can turn the previous delivery into the new edit input
+  dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 4;
+  dt_halide_buffer_t *const delivery = dt_dev_pixelpipe_cache_read(pipe, 4, size, &format);
+  assert_non_null(delivery);
+  assert_ptr_equal(dt_halide_host(delivery), a);
+  for(int k = 6; k <= 9; k++)
+    assert_ptr_not_equal(_reserve(pipe, k, size, &format), a);
+  pipe->backbuf_hash = 9;
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_true(dt_dev_pixelpipe_cache_available(pipe, 4, size));
+  assert_false(dt_dev_pixelpipe_cache_available(pipe, 1, size));
+  assert_int_equal(pipe->cache.allmem, 2 * size);
+
+  dt_dev_pixelpipe_cache_begin(pipe);
+  assert_non_null(dt_dev_pixelpipe_cache_read(pipe, 9, size, &format));
+  dt_dev_pixelpipe_cache_finish(pipe, TRUE);
+  assert_int_equal(pipe->cache.allmem, size);
+}
+
 static void _flush_storage(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = *state;
@@ -290,8 +325,9 @@ static void _flush_storage(void **state)
     dt_dev_pixelpipe_cache_begin(pipe);
     for(int k = 1; k <= 4; k++)
       _reserve(pipe, k, 64, &rgb);
+    pipe->backbuf_hash = 4;
     dt_dev_pixelpipe_cache_finish(pipe, TRUE);
-    assert_true(pipe->cache.allmem > 0);
+    assert_int_equal(pipe->cache.allmem, pipe->nocache ? 0 : 64);
     dt_dev_pixelpipe_cache_flush(pipe);
     assert_int_equal(pipe->cache.allmem, 0);
   }
@@ -302,12 +338,14 @@ static void _pending_refresh(void **state)
   dt_dev_pixelpipe_t *const pipe = *state;
   const size_t size = 4 * sizeof(float);
   dt_dev_pixelpipe_cache_begin(pipe);
+  pipe->cache.retain = 7;
   piece.iop_order = 100;
   _reserve(pipe, 7, size, &rgb);
   dt_dev_pixelpipe_cache_request(pipe, 200);
   piece.iop_order = 200;
   _reserve(pipe, 8, size, &rgb);
   dt_dev_pixelpipe_cache_request(pipe, 300);
+  pipe->backbuf_hash = 8;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_true(dt_dev_pixelpipe_cache_available(pipe, 8, size));
 
@@ -326,6 +364,7 @@ static void _exact_region(void **state)
   const dt_hash_t key = dt_dev_pixelpipe_piece_hash(&piece, &full, TRUE);
   const dt_hash_t other = dt_dev_pixelpipe_piece_hash(&piece, &moved, TRUE);
   void *const pixels = _reserve(pipe, key, size, &format);
+  pipe->backbuf_hash = key;
   dt_dev_pixelpipe_cache_finish(pipe, TRUE);
   assert_null(dt_dev_pixelpipe_cache_read(pipe, other, size, &format));
   assert_null(dt_dev_pixelpipe_cache_read(pipe, key, size / 4, &format));
@@ -402,6 +441,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_device_identity, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_working_buffers, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_delivery_as_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_flush_storage, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_pending_refresh, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_exact_region, _setup, _teardown),

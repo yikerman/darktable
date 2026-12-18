@@ -188,9 +188,14 @@ void dt_dev_pixelpipe_cache_finish(dt_dev_pixelpipe_t *pipe, const gboolean succ
     cache->source->buffer.host = NULL;
   for(int k = 0; k < cache->entries; k++)
   {
-    if(!cache->lines[k].pending) continue;
-    if(!success) _free_cacheline(cache, k);
-    cache->lines[k].pending = FALSE;
+    dt_dev_pixelpipe_cacheline_t *const line = &cache->lines[k];
+    // only the selected input and the unproofed delivery have screen consumers across frames
+    const gboolean keep = !dt_pipe_is_screen(pipe)
+      || (line->hash && (line->hash == cache->retain || line->hash == pipe->backbuf_hash));
+    if(success ? !keep : line->pending)
+      _free_cacheline(cache, k);
+    else
+      line->pending = FALSE;
   }
 }
 
@@ -223,9 +228,17 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const 
 {
   dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
   cache->tests++;
-  const int hit = _find(pipe, hash, size);
+  int hit = _find(pipe, hash, size);
   if(hit < 0) return NULL;
 
+  // a previous delivery can become the selected input when the chain grows
+  if(hash == cache->retain && hit != DT_PIPECACHE_MIN)
+  {
+    _free_cacheline(cache, DT_PIPECACHE_MIN);
+    cache->lines[DT_PIPECACHE_MIN] = cache->lines[hit];
+    cache->lines[hit] = (dt_dev_pixelpipe_cacheline_t){ 0 };
+    hit = DT_PIPECACHE_MIN;
+  }
   cache->hits++;
   cache->lastline = hit;
   *format = cache->lines[hit].dsc;
