@@ -54,6 +54,16 @@ changes (where available).
   shown in HDR where the screen supports it. Both *sigmoid* and *AgX*
   follow the target peak.
 
+- Image processing now uses Halide. New configurations default to OpenCL
+  on Linux and Windows and Metal on macOS. You can also choose Vulkan
+  on Linux and Windows, Direct3D 12 on Windows or CPU on any platform.
+  If a GPU render fails, darktable discards the incomplete result and
+  retries the same edit on the CPU.
+
+- The darkroom keeps the last completed image visible when a render is
+  interrupted. The replacement image, histograms and picker readings
+  come from the same render.
+
 ## UI/UX Improvements
 
 - Soft proof now simulates a display with its peak brightness, or a
@@ -70,9 +80,66 @@ changes (where available).
 - The working profile menu only lists linear RGB profiles. Existing edits
   keep theirs, labeled as legacy.
 
+- Choose the image processing backend in preferences > processing and
+  restart darktable to apply the change. This replaces the OpenCL
+  device settings. If you previously disabled OpenCL and want to keep
+  using the CPU, select CPU here. For a single command-line export,
+  append `--core --conf compute_backend=CPU` to `darktable-cli`.
+
 ## Performance Improvements
 
-- N/A
+- darktable now sizes the thumbnail cache and CPU processing tiles
+  automatically. The "darktable resources" preference has been removed.
+  Zooming and panning can keep the processed image needed for the next
+  view even on systems with less memory.
+
+- Moving a color picker over an unchanged image reuses the display
+  conversion.
+
+- The darkroom reuses processed pixels when you zoom, pan, adjust
+  settings or undo and redo an edit.
+
+- When you pan a zoomed image, darktable can finish rendering a sharp
+  frame while you move. It prepares more pixels in the direction of
+  travel and refreshes exposed edges even without a navigation preview.
+
+- Undo and redo respond faster in the darkroom.
+
+- Local contrast reconstructs only the area needed for a zoomed view.
+  Local contrast and mask feathering use fewer temporary GPU buffers.
+
+- When you change a setting during mask processing, darktable can skip
+  the remaining mask refinements and start rendering the new edit sooner.
+
+- Reduced processing time for diffuse or sharpen, denoise (profiled),
+  highlight reconstruction, the color and contrast equalizers, mask
+  feathering and healing in retouch.
+
+- Diffuse or sharpen can skip the largest blur scale when it has very
+  little effect on the darkroom view. This saves memory and speeds up
+  editing. High quality processing and exports keep all scales.
+
+- The darkroom updates at reduced resolution while you drag a module
+  slider. When you release it, darktable restores full detail in the
+  main view before refreshing the navigation preview and scopes.
+
+- In a zoomed view, filters such as diffuse or sharpen limit
+  how far they sample outside the view to reduce memory
+  use and processing time. This can cause slight differences near the
+  edges. High quality processing and exports use the full filter range.
+
+- Capture sharpening uses less temporary memory on large images.
+  The Vulkan backend releases unused GPU memory when editing pauses
+  and between images in a batch export.
+
+- Consecutive GPU operations can keep the image in graphics memory
+  through demosaicing, color conversion, masking and blending. This
+  also applies to tone equalizer, grain, surface blur, retouch healing
+  and highlight reconstruction for linear raw images.
+
+- Lens correction requests a grid of corrections from Lensfun and
+  interpolates between the samples. This reduces the amount of data
+  transferred to the GPU.
 
 ## Documentation updates
 
@@ -88,6 +155,17 @@ changes (where available).
   with darktable-cli's `--icc-type` now replaces all settings of *output
   color profile*. `--icc-intent` and `--pq-peak` need `--icc-type`, which
   no longer accepts "work", "export" and "softproof".
+
+- Module histograms and color pickers can compute their statistics on
+  the GPU. Sampling a single point no longer requires copying a full
+  image back to the CPU.
+
+- Moving a module color picker can now reuse cached pixels. Module
+  histograms also reuse their results when the input is unchanged.
+
+- Matrix-based color profiles, including profiles with tone curves,
+  can run on the GPU. Color conversions that require LittleCMS still
+  run on the CPU.
 
 - PQ and HLG can only be exported to file formats that support them, with
   at least 10 bits. A linear profile with a target peak above 203 nits
@@ -120,6 +198,132 @@ changes (where available).
 
 ## Bug Fixes
 
+- Cropping or changing lens and perspective correction no longer shifts
+  the sampling grid used by RCD and AMaZE demosaicing. Fixed isolated
+  black pixels along the edges of perspective-corrected images.
+
+- Fixed raw chromatic aberration correction near saturated highlights
+  and for shifts of one pixel or more.
+
+- Fixed abrupt changes in opacity along narrow parametric mask ramps
+  and unstable hue selection close to neutral colors. Edits using
+  these masks may look different.
+
+- Haze removal now estimates atmospheric light consistently for older
+  edits. This can change their appearance.
+
+- Fixed isolated bright specks in film grain and color casts in black
+  areas clipped by the lowpass module.
+
+- Fixed LUT 3D reusing a different embedded color table with the same
+  name.
+
+- Starting a new edit after undo now keeps the selected raw crop.
+  Removing a module instance after undo also preserves unrelated edits.
+
+- Applying a style that initializes a module from the image defaults
+  now preserves the module's earlier settings in the history stack.
+
+- Fixed automatic capture sharpening changing in a pinned view after
+  saving an edit to the original image.
+
+- Fixed the tone equalizer using a newer slider value while rendering
+  an earlier edit.
+
+- Fixed drawn masks remaining in their old positions after a crop
+  change.
+
+- Fixed misplaced borders and enlarged canvases when zoomed in, and
+  seams in resized exports processed in tiles.
+
+- Fixed control points shifting away from the image when adding a
+  frame or enlarging the canvas after a crop.
+
+- Fixed sharpening changing at the edges of a zoomed view. Film grain
+  and vignette dithering now stay aligned when panning or processing
+  tiles. Existing vignettes with dithering can show a different noise
+  pattern.
+
+- Fixed filmic RGB highlight reconstruction changing the texture of
+  bright areas when panning or processing an image in tiles.
+
+- Fixed denoised color picker readings when GPU processing falls
+  back to the CPU.
+
+- Fixed module color pickers reporting values in the wrong color space
+  when the module and its blend use different color spaces.
+
+- Fixed stale previews after editing a linked mask, moving a clone
+  source or temporarily suppressing a module's mask.
+
+- Fixed highlight reconstruction changing colors while panning on
+  linear raws. The inpaint opposed method now detects clipped pixels
+  at the edges of the sensor. Canceling a render can no longer cause
+  it to switch itself off on a later edit.
+
+- Fixed highlight reconstruction using a different clipping threshold
+  for its raster mask on OpenCL than on the CPU.
+
+- Fixed stale colors after changing the working profile or the output
+  profile used by AgX. Color balance RGB, color equalizer and saturation
+  curve now use the new gamut on the first render after a change.
+
+- Fixed the saturation curve picker giving different readings before
+  the main darkroom image finished rendering.
+
+- Fixed stale clipping indicators after changing their settings. The
+  solid color RAW clipping indicator now runs on the GPU, and running
+  out of memory while drawing the indicators no longer drops the
+  markers or crashes the darkroom.
+
+- Fixed changes in brightness and color while panning with global
+  tonemap, haze removal or color reconstruction. These modules now
+  use the whole image at the current scale.
+
+- Fixed a crash in haze removal when memory was scarce and invalid
+  colors after a failed OpenCL calculation. If an analysis runs out
+  of memory, the darkroom keeps the last successfully rendered image.
+
+- Fixed a redraw sometimes canceling a pending darkroom update and
+  leaving an outdated image on screen.
+
+- Fixed a new color calibration instance sometimes applying chromatic
+  adaptation a second time after a preview refresh.
+
+- Fixed a background render overwriting the blend settings being
+  edited. Raster mask references now follow a renumbered instance
+  in both classic and flexi masks.
+
+- Fixed automatic levels changing as you pan and producing invalid
+  values when the black and white points coincide. The levels module
+  also preserves alpha and handles near-black colors consistently on
+  CPU and GPU.
+
+- Fixed color conversions changing the source image during export
+  or leaving incorrect colors when processing retried on the CPU.
+
+- Fixed raster masks using the previous crop after undoing a change
+  and editing a module that uses the mask.
+
+- Fixed live color samples and scopes showing stale measurements when
+  you move, lock or remove a sample while the preview is rendering.
+  A histogram restricted to a point now counts the selected pixel.
+
+- Fixed an outdated preview replacing the current image or updating
+  module histograms during a rapid edit. Moving a color picker now
+  discards pending measurements from its previous position.
+
+- Fixed raster masks disappearing or coming from a different edit
+  when multiple views render at the same time. Replacing an external
+  mask file now updates the mask on the next render.
+
+- Fixed previews reusing cached pixels from another processing device
+  when switching between CPU and GPU.
+
+- Automatic exposure now shows the computed correction when darktable
+  reuses a cached preview. Interrupted renders no longer publish new
+  pixel cache entries.
+
 - Fixed high memory use when dragging sliders in the darkroom, which could
   get darktable killed on large screens.
 
@@ -133,6 +337,9 @@ changes (where available).
   the print view are the same.
 
 - Fixed exported files tagged with the profile of an undone history step.
+
+- Watermarks now pick up changes to SVG and PNG files on the next render.
+  Changing tags or metadata keeps earlier processing steps cached.
 
 ## Lua
 
@@ -187,7 +394,9 @@ changes (where available).
 
 ### Mandatory
 
-- N/A
+- Building darktable now requires CMake 3.28 or later and Halide 23
+  from the development branch to compile image processing kernels
+  ahead of time. The generated runtime is included in darktable.
 
 ### Optional
 
