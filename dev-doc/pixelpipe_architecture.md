@@ -19,6 +19,12 @@ Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single inst
 - `dev->preview2.pipe`: Second darkroom window (via `dt_dev_viewport_t preview2`).
 - Export pipes are created on the fly.
 
+A pan moves the viewport on the same sampling grid. A pending render
+can finish. Each redraw checks whether the accepted frame covers the
+visible part of the image at the requested scale. Missing coverage
+requests the latest window even if there is no overview to fill the gap.
+Snapshots and duplicate previews never determine that window.
+
 During a darkroom slider drag, the widget keeps the latest position until
 the main pipe can accept another change. The viewport requests one third
 of its normal sample density along each axis. This changes the sampling

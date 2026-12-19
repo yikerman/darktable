@@ -953,7 +953,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   }
 
   const gboolean port_loading = port && pipe->loading;
-  const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
+  const gboolean require_zoom_test = pipe->changed || initial_change;
 
   dt_dev_pixelpipe_change(pipe, dev);
 
@@ -975,8 +975,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
     // if just changed to an image with a different aspect ratio or
     // altered image orientation, the prior zoom xy could now be beyond
     // the image boundary. Worker-side _dev_zoom_move() updates port in place
-    // right before the viewport parameters are read below, without marking
-    // DT_DEV_PIPE_ZOOMED or queuing a widget redraw
+    // right before the viewport parameters are read below
     if(port->restore_zoom && port_loading && pipe->processed_width && pipe->processed_height)
     {
       /* An image switch just happened. port->zoom_x/zoom_y are in input pixel
@@ -1227,7 +1226,6 @@ void dt_dev_configure(dt_dev_viewport_t *port)
   {
     port->width = wd;
     port->height = ht;
-    port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
     dt_dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 1, 0.0f, 0.0f, TRUE);
   }
 }
@@ -3571,7 +3569,7 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   dt_pthread_mutex_unlock(&darktable.control->global_mutex);
 
   if(!has_moved
-     && fabsf(old_zoom_scale - port->zoom_scale) < 0.01f
+     && old_zoom_scale == port->zoom_scale
      && old_zoom == port->zoom
      && old_closeup == port->closeup)
     return;
@@ -3584,18 +3582,12 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
     return;
   }
 
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_CONTROL | DT_DEBUG_VERBOSE,
-    "dt_dev_zoom_move", port->pipe, NULL, NULL, NULL,
-      "set DT_DEV_PIPE_ZOOMED%s%s",
-      port->widget ? ", redraw_widget" : "",
-      port == &dev->full ? ", navigation_redraw" : "");
-  // Mark pipe as needing zoom update
-  port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
-
   if(port->widget)
   {
-    // an accepted frame can already cover a small pan
-    if(!dev->gui_attached || dt_pipe_pending(port->pipe)) dt_pipe_request(port->pipe);
+    // a pan leaves the sampling grid intact. The redraw after publication
+    // checks the new frame against the latest viewport
+    if(zoom != DT_ZOOM_MOVE && zoom != DT_ZOOM_POSITION && dt_pipe_pending(port->pipe))
+      dt_pipe_request(port->pipe);
     dt_control_queue_redraw_widget(port->widget);
   }
   if(port == &dev->full)
@@ -3610,10 +3602,6 @@ void dt_dev_zoom_move(dt_dev_viewport_t *port,
                       const float y,
                       const gboolean constrain)
 {
-  // Public callers are GUI/input paths and retain off-image mask-handle
-  // panning. Worker-side viewport validation calls _dev_zoom_move() directly
-  // with from_worker=TRUE so it updates port in place without setting
-  // DT_DEV_PIPE_ZOOMED.
   _dev_zoom_move(port, zoom, scale, closeup, x, y, constrain, FALSE, FALSE);
 }
 

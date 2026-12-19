@@ -237,8 +237,7 @@ typedef enum dt_dev_pixelpipe_change_t
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
-  DT_DEV_PIPE_ZOOMED      = 1 << 3, // zoom event, preview pipe does not need changes
-  DT_DEV_PIPE_OUTPUT      = 1 << 4  // proof or window profile
+  DT_DEV_PIPE_OUTPUT      = 1 << 3  // proof or window profile
 } dt_dev_pixelpipe_change_t;
 
 typedef enum dt_dev_pixelpipe_status_t
