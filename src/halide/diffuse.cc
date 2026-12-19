@@ -152,6 +152,13 @@ public:
     dt::interleaved_rgba(high);
     dt::interleaved_rgba(original);
     _schedule(get_target(), output, x, y, c);
+
+    // without luminance masking the original image need not be sampled.
+    // Share equal diffusion tensors or drop unused stencil terms
+    auto unmasked = output.specialize(threshold <= 0.f);
+    unmasked.specialize(anisotropy[0] == anisotropy[2] && anisotropy[1] == anisotropy[3]);
+    unmasked.specialize(speed[1] == 0.f && speed[2] == 0.f);
+    unmasked.specialize(speed[2] == 0.f && speed[3] == 0.f);
   }
 };
 }
