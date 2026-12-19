@@ -83,9 +83,7 @@ public:
       pyramid_layout(input);
       fine(x, y, k) = edge(x, y, k);
     }
-    // the outermost coarse row and column repeat the first complete stencil
-    const Expr u = 2 * clamp(x, output.dim(0).min() + 1, output.dim(0).max() - 1);
-    const Expr v = 2 * clamp(y, output.dim(1).min() + 1, output.dim(1).max() - 1);
+    const Expr u = 2 * x, v = 2 * y;
     vertical(x, y, k) = (fine(x, v - 2, k) + fine(x, v + 2, k)
                         + 4.f * (fine(x, v - 1, k) + fine(x, v + 1, k)) + 6.f * fine(x, v, k)) / 16.f;
     output(x, y, k) = (vertical(u - 2, y, k) + vertical(u + 2, y, k)
@@ -93,15 +91,22 @@ public:
                       + 6.f * vertical(u, y, k)) / 16.f;
     pyramid_layout(output);
     output.bound(k, 0, samples + 1).reorder(k, x, y).unroll(k);
-    schedule_plane(this->get_target(), output, x, y);
     if(this->get_target().has_gpu_feature())
     {
-      vertical.compute_root().bound(k, 0, samples + 1).reorder(k, x, y).unroll(k);
-      schedule_plane(this->get_target(), vertical, x, y);
+      Var xi, yi;
+      constexpr int w = 32, h = 4;
+      output.gpu_tile(x, y, xi, yi, w, h, TailStrategy::GuardWithIf);
+      // w coarse samples span 2 * (w - 1) fine intervals plus the five taps
+      vertical.compute_at(output, x).bound(k, 0, samples + 1).reorder(k, x, y).unroll(k)
+              .bound_extent(x, 2 * w + 3).bound_extent(y, h)
+              .tile(x, y, xi, yi, w, h, TailStrategy::GuardWithIf).gpu_threads(xi, yi);
     }
     else
+    {
+      schedule_plane(this->get_target(), output, x, y);
       vertical.compute_at(output, y).vectorize(x, this->get_target().template natural_vector_size<float>(),
                                                TailStrategy::GuardWithIf);
+    }
   }
 };
 
@@ -132,15 +137,16 @@ public:
     base.dim(2).set_min(0).set_stride(1);
     const Expr u = finest ? x - fine.dim(0).min() : Expr(x);
     const Expr v = finest ? y - fine.dim(1).min() : Expr(y);
-    const Expr px = clamp(u, 2 * coarse.dim(0).min() + 1, 2 * coarse.dim(0).max() - 1);
-    const Expr py = clamp(v, 2 * coarse.dim(1).min() + 1, 2 * coarse.dim(1).max() - 1);
-    const auto upsample = [&](const auto &image, Expr channel) {
-      return expand(py, [&](Expr j) {
-        return expand(px, [&](Expr i) { return image(i, j, channel); });
+    const Func detail = BoundaryConditions::repeat_edge(fine);
+    const Func levels = BoundaryConditions::repeat_edge(coarse);
+    const Func previous = BoundaryConditions::repeat_edge(base);
+    const auto upsample = [&](const Func &image, Expr channel) {
+      return expand(v, [&](Expr j) {
+        return expand(u, [&](Expr i) { return image(i, j, channel); });
       });
     };
 
-    const Expr light = fine(x, y, 0) * (finest ? .01f : 1.f);
+    const Expr light = detail(x, y, 0) * (finest ? .01f : 1.f);
     const Expr bin = clamp(light * samples + .5f, 1.f, float(samples));
     const Expr lo = min(cast<int>(bin), samples - 1);
     const auto laplacian = [&](Expr k) {
@@ -148,10 +154,10 @@ public:
       if constexpr(finest)
         value = curve(light, k);
       else
-        value = fine(x, y, k);
-      return value - upsample(coarse, k);
+        value = detail(x, y, k);
+      return value - upsample(levels, k);
     };
-    const Expr result = upsample(base, 0) + lerp(laplacian(lo), laplacian(lo + 1), bin - lo);
+    const Expr result = upsample(previous, 0) + lerp(laplacian(lo), laplacian(lo + 1), bin - lo);
     if constexpr(finest)
     {
       output(x, y, c) = select(c == 0, result * 100.f, fine(x, y, c));

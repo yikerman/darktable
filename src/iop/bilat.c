@@ -201,7 +201,8 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_bilat_params_t *const d = piece->data;
   const dt_halide_backend_t *const backend = call->backend;
-  const int width = call->input->dim[0].extent, height = call->input->dim[1].extent;
+  const halide_dimension_t *const in = call->input->dim;
+  const int width = in[0].extent, height = in[1].extent;
   if(d->mode == s_mode_bilateral)
   {
     const float scale = fmaxf(piece->iscale / piece->processed_roi_in.scale, 1.f);
@@ -215,24 +216,32 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const int last = 30 - __builtin_clz(MIN(width, height));
   if(last < 1) return backend->copy_window(call->input, 0, 0, call->output);
 
-  // each reduction halves distances and reaches two fine samples on either side.
-  // four padding samples per level suffice, including the replicated outer sample
-  dt_iop_roi_t roi[30];
+  const halide_dimension_t *const out = call->output->dim;
+  dt_iop_roi_t window[30] = { { out[0].min - in[0].min, out[1].min - in[1].min,
+                                out[0].extent, out[1].extent, 1.f } };
   dt_halide_buffer_t *pyramid[30] = { NULL };
   dt_halide_buffer_t *base = NULL;
   int err = 0;
   for(int l = 1; l <= last && !err; l++)
   {
-    const int pad = MIN(4, 1 << (last - l));
-    roi[l] = (dt_iop_roi_t){ -pad, -pad, ((width - 1) >> l) + 1 + 2 * pad,
-                              ((height - 1) >> l) + 1 + 2 * pad, 1.f };
-    pyramid[l] = dt_halide_alloc_channels(backend, &roi[l], 7);
+    // keep the complete stencils. Consumers repeat the outer sample
+    const int pad = MIN(4, 1 << (last - l)) - 1;
+    const dt_iop_roi_t roi = { -pad, -pad, ((width - 1) >> l) + 1 + 2 * pad,
+                               ((height - 1) >> l) + 1 + 2 * pad, 1.f };
+    pyramid[l] = dt_halide_alloc_channels(backend, &roi, 7);
     if(!pyramid[l]) err = halide_error_code_out_of_memory;
     else if(l == 1)
       err = backend->bilat_start(call->input, d->midtone, d->sigma_s, d->sigma_r, d->detail,
                                  &pyramid[l]->buffer);
     else
       err = backend->bilat_reduce(&pyramid[l-1]->buffer, &pyramid[l]->buffer);
+
+    // expansion reads floor((p - 1) / 2) through floor(p / 2) + 1.
+    // The first index can reach -1, so divide before subtracting one
+    const dt_iop_roi_t *const fine = &window[l-1];
+    const int x = (fine->x + 1) / 2 - 1, y = (fine->y + 1) / 2 - 1;
+    window[l] = (dt_iop_roi_t){ x, y, (fine->x + fine->width - 1) / 2 + 2 - x,
+                               (fine->y + fine->height - 1) / 2 + 2 - y, 1.f };
   }
 
   for(int l = last - 1; l >= 0 && !err; l--)
@@ -244,7 +253,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
                                   d->sigma_r, d->detail, call->output);
     else
     {
-      dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, &roi[l], 1);
+      dt_halide_buffer_t *const next = dt_halide_alloc_channels(backend, &window[l], 1);
       err = next ? backend->bilat_expand(&pyramid[l]->buffer, coarse, previous, &next->buffer)
                  : halide_error_code_out_of_memory;
       dt_halide_free(base);
