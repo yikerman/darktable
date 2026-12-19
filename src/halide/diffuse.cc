@@ -52,7 +52,7 @@ public:
 
 // the stencils act on independent channels. Keep neighboring lanes on
 // consecutive floats, including when both bands are written together
-static void _schedule(const Target &target, Func result, Var x, Var y, Var c)
+static void _schedule(const Target &target, Func result, Var x, Var y, Var c, Expr step)
 {
   auto buffers = result.output_buffers();
   buffers.front().dim(2).set_bounds(0, 4);
@@ -62,13 +62,25 @@ static void _schedule(const Target &target, Func result, Var x, Var y, Var c)
     buffer.dim(2).set_stride(1);
   }
   result.bound(c, 0, 4).reorder(c, x, y);
+  // rows one stencil step apart share input rows. Visit them consecutively
+  // on the CPU and let each OpenCL lane reuse samples across four outputs
+  Var position, phase;
   if(target.has_gpu_feature())
   {
+    if(target.has_feature(Target::OpenCL))
+    {
+      Var row;
+      result.split(y, position, phase, step, TailStrategy::GuardWithIf)
+            .split(position, position, row, 4, TailStrategy::GuardWithIf)
+            .reorder(row, c, x, phase, position).unroll(row).fuse(phase, position, y);
+    }
     Var xi, yi;
     result.fuse(c, x, x).gpu_tile(x, y, xi, yi, 128, 1, TailStrategy::GuardWithIf);
   }
   else
-    result.vectorize(c).vectorize(x, target.natural_vector_size<float>() / 4, TailStrategy::GuardWithIf)
+    result.split(y, position, phase, step, TailStrategy::GuardWithIf)
+          .reorder(c, x, position, phase).fuse(position, phase, y)
+          .vectorize(c).vectorize(x, target.natural_vector_size<float>() / 4, TailStrategy::GuardWithIf)
           .parallel(y);
 }
 
@@ -86,7 +98,7 @@ public:
     const Expr low = blur(x, y, c);
     bands(x, y, c) = Tuple(low, input(x, y, c) - low);
     dt::interleaved_rgba(input);
-    _schedule(get_target(), bands, x, y, c);
+    _schedule(get_target(), bands, x, y, c, step);
   }
 };
 
@@ -151,7 +163,7 @@ public:
     dt::interleaved_rgba(low);
     dt::interleaved_rgba(high);
     dt::interleaved_rgba(original);
-    _schedule(get_target(), output, x, y, c);
+    _schedule(get_target(), output, x, y, c, step);
 
     // without luminance masking the original image need not be sampled.
     // Share equal diffusion tensors or drop unused stencil terms
