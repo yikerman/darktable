@@ -2295,18 +2295,31 @@ dt_masks_form_t *dt_masks_create_ext(const dt_masks_type_t type)
   return form;
 }
 
+// undo can replace a snapshot without moving the cursor. Compare the
+// document fields, including names and markers omitted from the pixel hash
+static gboolean _same_forms(const GList *a, const GList *b)
+{
+  for(; a && b; a = a->next, b = b->next)
+  {
+    const dt_masks_form_t *const left = a->data;
+    const dt_masks_form_t *const right = b->data;
+    if(left->formid != right->formid || left->type != right->type || left->version != right->version
+       || strcmp(left->name, right->name) || memcmp(left->source, right->source, sizeof(left->source)))
+      return FALSE;
+    const GList *p = left->points, *q = right->points;
+    for(; p && q; p = p->next, q = q->next)
+      if(memcmp(p->data, q->data, left->functions->point_struct_size)) return FALSE;
+    if(p || q) return FALSE;
+  }
+  return !a && !b;
+}
+
 void dt_masks_replace_current_forms(dt_develop_t *dev, GList *forms)
 {
-  GList *forms_tmp = dt_masks_dup_forms_deep(forms, NULL);
-
-  while(dev->forms)
-  {
-    darktable.develop->allforms =
-      g_list_append(darktable.develop->allforms, dev->forms->data);
-    dev->forms = g_list_delete_link(dev->forms, dev->forms);
-  }
-
-  dev->forms = forms_tmp;
+  if(_same_forms(dev->forms, forms)) return;
+  // GUI selections can still refer to the previous forms
+  dev->allforms = g_list_concat(dev->allforms, dev->forms);
+  dev->forms = dt_masks_dup_forms_deep(forms, NULL);
 }
 
 dt_masks_form_t *dt_masks_get_from_id_ext(GList *forms, const dt_mask_id_t id)

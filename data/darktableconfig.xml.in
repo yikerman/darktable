@@ -307,11 +307,11 @@
     <name>compute_backend</name>
     <type>
       <enum>
-        <option>${DT_GPU_LABEL}</option>
+        <option>${DT_GPU_OPTIONS}</option>
         <option>CPU</option>
       </enum>
     </type>
-    <default>${DT_GPU_LABEL}</default>
+    <default>${DT_DEFAULT_GPU}</default>
     <shortdescription>image processing backend</shortdescription>
     <longdescription>use the graphics processor or CPU for image processing. if a GPU render fails, darktable retries it on the CPU</longdescription>
   </dtconfig>

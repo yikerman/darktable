@@ -132,7 +132,7 @@ public:
         norm += w;
       }
     coarse(x, y, c) = mux(c, { sum[0] / norm, sum[1] / norm, sum[2] / norm, input(x, y, 3) });
-    dt::schedule_rgba(get_target(), input, coarse, x, y, c);
+    dt::schedule_weighted_wavelet(get_target(), input, coarse, x, y, c);
   }
 };
 

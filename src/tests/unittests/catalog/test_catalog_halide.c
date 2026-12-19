@@ -1177,6 +1177,40 @@ static void _sharpen_window(void **state)
   }
 }
 
+static void _local_contrast_window(void **state)
+{
+  _add("bilat", 100);
+  dt_test_catalog_create_nodes(&pipe_data, &dev);
+  dt_dev_pixelpipe_change(&pipe_data, &dev);
+  const dt_dev_pixelpipe_iop_t *const piece = pipe_data.nodes->data;
+  const dt_iop_roi_t grid = { 13, -7, W, H, 1.f };
+  for(int i = 0; i < W * H; i++) input[4 * i] = (i * 37) % 101;
+  dt_halide_buffer_t src;
+  dt_halide_bind(&src, &grid, input);
+  src.buffer.flags = halide_buffer_flag_host_dirty;
+
+  const dt_iop_roi_t windows[] = {
+    grid, { grid.x + 5, grid.y + 3, 19, 14, 1.f }, { grid.x, grid.y, 1, 1, 1.f },
+    { grid.x + W - 1, grid.y + H - 1, 1, 1, 1.f }
+  };
+  for(size_t i = 0; i < G_N_ELEMENTS(windows); i++)
+  {
+    const dt_iop_roi_t r = windows[i];
+    dt_halide_buffer_t *const dst = dt_halide_alloc(backend, &r);
+    const dt_halide_call_t call = { backend, &src.buffer, &dst->buffer };
+    assert_int_equal(piece->process_halide(piece, &call), 0);
+    const float *const pixels = dt_halide_host(dst);
+    if(!i) memcpy(reference, pixels, sizeof(reference));
+    else
+      for(int y = 0; y < r.height; y++)
+        for(int x = 0; x < r.width; x++)
+          assert_float_equal(pixels[4 * (y * r.width + x)],
+                             reference[4 * ((r.y - grid.y + y) * W + r.x - grid.x + x)], 1e-4f);
+    dt_halide_free(dst);
+  }
+  halide_device_free(NULL, &src.buffer);
+}
+
 static void _heal_stop(void **state)
 {
   // the next checkerboard sweep has a nonzero correction. A converged
@@ -1467,6 +1501,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_shared_decode, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_retained_input, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_sharpen_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_local_contrast_window, _setup, _teardown),
     cmocka_unit_test(_heal_stop),
     cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),

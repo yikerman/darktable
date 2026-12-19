@@ -28,6 +28,7 @@
 #include "common/image_cache.h"
 #include "common/interpolation.h"
 #include "develop/blend.h"
+#include "develop/masks.h"
 #include "develop/pixelpipe.h"
 
 #ifdef _WIN32
@@ -177,14 +178,63 @@ static void _details(void **state)
   _edit(exposure, 2.f, 0.f);
   assert_int_equal(dev.history_end, first + 1);
   _sync();
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
 
   dt_dev_pop_history_items_ext(&dev, first);
   _sync();
-  assert_true(pipe_data.want_detail_mask);
+  assert_ptr_equal(pipe_data.detail_sink, dt_dev_distort_get_iop_pipe(&dev, &pipe_data, exposure));
   dt_dev_pop_history_items_ext(&dev, first + 1);
   _sync();
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
+}
+
+static void _restore_inputs(void **state)
+{
+  _edit(exposure, 1.f, 0.f);
+  const int first = dev.history_end;
+  dt_dev_history_seal(&dev, TRUE);
+  _edit(exposure, 2.f, 0.f);
+  dt_dev_pixelpipe_change(&pipe_data, &dev);
+  dt_iop_module_t *const raw = dt_iop_get_module_by_op_priority(dev.iop, "rawprepare", 0);
+  const dt_dev_pixelpipe_iop_t *const sensor = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, raw);
+  const dt_dev_pixelpipe_iop_t *const gain = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, exposure);
+  const uint64_t revision = sensor->edit_revision;
+
+  for(int i = 0; i < 2; i++)
+  {
+    dt_dev_pop_history_items_ext(&dev, first + i);
+    dt_dev_pixelpipe_change(&pipe_data, &dev);
+    assert_ptr_equal(dt_dev_distort_get_iop_pipe(&dev, &pipe_data, raw), sensor);
+    assert_int_equal(sensor->edit_revision, revision);
+    assert_float_equal(gain->linear.scale, i ? 4.f : 2.f, 1e-6f);
+  }
+}
+
+static void _restore_shapes(void **state)
+{
+  _edit(exposure, 1.f, 0.f);
+  dt_dev_history_item_t *const row = g_list_last(dev.history)->data;
+  dt_masks_form_t *const circle = dt_masks_create(DT_MASKS_CIRCLE);
+  dt_masks_point_circle_t *const point = calloc(1, sizeof(*point));
+  point->radius = .25f;
+  circle->points = g_list_append(NULL, point);
+  row->forms = g_list_append(NULL, circle);
+  dt_masks_replace_current_forms(&dev, row->forms);
+  GList *const live = dev.forms;
+
+  // undo can replace the whole history at the same cursor position
+  GList *const current = dev.history;
+  dev.history = dt_history_duplicate(current);
+  dt_dev_pop_history_items_ext(&dev, dev.history_end);
+  assert_ptr_equal(dev.forms, live);
+  dt_dev_history_item_t *const other = g_list_last(dev.history)->data;
+  dt_masks_form_t *const changed = other->forms->data;
+  ((dt_masks_point_circle_t *)changed->points->data)->radius = .5f;
+  dt_dev_pop_history_items_ext(&dev, dev.history_end);
+  const dt_masks_form_t *const restored = dev.forms->data;
+  assert_float_equal(((dt_masks_point_circle_t *)restored->points->data)->radius, .5f, 0.f);
+  assert_float_equal(point->radius, .25f, 0.f);
+  g_list_free_full(current, dt_dev_free_history_item);
 }
 
 static void _update_top(void **state)
@@ -193,13 +243,13 @@ static void _update_top(void **state)
   _edit(exposure, 1.f, .5f);
   const int end = dev.history_end;
   _sync();
-  assert_true(pipe_data.want_detail_mask);
+  assert_non_null(pipe_data.detail_sink);
 
   _edit(exposure, 2.f, 0.f);
   assert_int_equal(dev.history_end, end);
   dt_dev_pixelpipe_change(&pipe_data, &dev);
   dt_dev_pixelpipe_plan(&pipe_data, &dev, NULL);
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
   const dt_dev_pixelpipe_iop_t *const piece = dt_dev_distort_get_iop_pipe(&dev, &pipe_data, exposure);
   assert_float_equal(piece->linear.scale, 4.f, 1e-6f);
 }
@@ -598,7 +648,7 @@ static void _headless(void **state)
   dt_dev_pop_history_items_ext(&dev, end + 1);
   _sync();
   assert_false(piece->enabled);
-  assert_false(pipe_data.want_detail_mask);
+  assert_null(pipe_data.detail_sink);
   assert_float_equal(*(float *)exposure->get_p(exposure->params, "exposure"), 3.f, 0.f);
   assert_float_equal(exposure->blend_params->details, .5f, 0.f);
 
@@ -618,6 +668,8 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_publication, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_defaults, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_details, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_restore_inputs, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_restore_shapes, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_update_top, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_instances, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_remove_with_redo, _setup, _teardown),

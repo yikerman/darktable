@@ -64,11 +64,12 @@ of the parameters of its consumers.
 
 ### Pipe status
 
-Use `dt_pipe_status()` to read a screen pipe's atomic state. A request sets
-`DIRTY`. The job enters `RUNNING` before synchronizing and can publish a frame
-only if it can still transition from `RUNNING` to `VALID`. A newer request
-leaves the pipe dirty, even if the worker finishes every pixel. `INVALID`
-means the job could not produce a result.
+Use `dt_pipe_status()` to read a screen pipe's atomic state. An edit sets
+`DIRTY`. GTK captures the view and observations and sets `QUEUED`. Only one
+worker can claim that request and enter `RUNNING`. It can publish a frame
+only if it can still transition from `RUNNING` to `VALID`. A superseded
+worker leaves its successor's state intact. `INVALID` means the job could
+not produce a result.
 
 ### `focus_hash`
 
@@ -276,19 +277,22 @@ toward the reduction in `history_end`. The screen pipes rebuild their nodes.
 `dt_dev_pop_history_items_ext()` selects the cursor and calls `_restore_edits()`.
 Each module gets its committed settings or defaults. Extra instances absent at
 this position get `iop_order = INT_MAX` and stay outside the active chain.
-Moving across a mask snapshot replaces the live forms with a copy of the latest
-snapshot below the new cursor. Parameter-only moves preserve the live shapes.
+The latest shape snapshot below the cursor supplies the forms. A different
+history can have the same cursor position. Compare the forms, including
+their names, before replacing the live shapes.
 
-The darkroom wrapper `dt_dev_pop_history_items()` also updates the widgets,
-requests a full synchronization or topology rebuild and marks the pipes dirty.
+The darkroom wrapper `dt_dev_pop_history_items()` also updates the widgets
+and marks the pipes dirty. Unchanged instances keep their revisions. A
+change to the shared forms requests a full synchronization.
 
 **Clicking an entry in the history panel** (`libs/history.c`) calls
 `dt_dev_pop_history_items(dev, num)` directly, with the clicked position.
 
 **Undo and redo** (`_pop_undo()` in `libs/history.c`) swap in the saved history,
-cursor and module order, mark the pipes for a rebuild and write the history
-to the database. `dt_dev_reload_history_items()` clears the previous settings
-and history, reloads the document and restores the widgets at the saved cursor.
+cursor and module order. When the instances and order match, restore the
+document in memory through the same path as the history panel. An instance
+or order change can require recreating widgets. Stop the workers, restore
+the instances and reload the saved topology before restarting them.
 
 ---
 
@@ -379,7 +383,7 @@ section above.
 | `dt_dev_reset_chroma` | Resets shared white balance state before the reverse default-load |
 | `dt_dev_add_history_item` / `_dev_add_history_item_ext` | Publish the edit and record the history step |
 | `dt_dev_pop_history_items` / `_ext` | Restore the selected document and editable settings |
-| `dt_dev_reload_history_items` | Reload the document and update the darkroom after undo or redo |
+| `dt_dev_reload_history_items` | Reload the document and update the darkroom after structural changes |
 | `dt_dev_module_remove` | Removes a module instance and prunes its history entries |
 | `dt_dev_invalidate_all` | Requests each screen pipe independently |
 | `_dev_auto_apply_presets` | Auto-presets; gated on `DT_IMAGE_AUTO_PRESETS_APPLIED` |

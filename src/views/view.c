@@ -1878,19 +1878,12 @@ static void _match_rotation(cairo_t *cr,
   cairo_translate(cr, dx - 0.5 * cx, dy - 0.5 * cy);
 }
 
-// own_frame: the frame is the port's pipe's. Otherwise it comes from another
-// render, as a snapshot's or a duplicate's preview does, painted with this
-// port's view. Its scale and coverage say nothing of the port's pipe: it is
-// painted as it is, neither replaced by the preview nor taken as a reason to
-// run the pipe again, or each paint would make the pipe dirty and its next
-// run the next paint, endlessly
-static void _paint_surface(cairo_t *cr,
+void dt_view_paint_surface(cairo_t *cr,
                            const size_t width,
                            const size_t height,
                            dt_dev_viewport_t *port,
                            const dt_window_t window,
-                           dt_frame_t *frame,
-                           const gboolean own_frame)
+                           dt_frame_t *frame)
 {
   // Use the viewport's develop if available, otherwise fall back to global
   dt_develop_t *dev = port->dev ? port->dev : darktable.develop;
@@ -1902,12 +1895,19 @@ static void _paint_surface(cairo_t *cr,
   if(!processed_width || !processed_height)
     return;
 
+  // only the port's own frame can tell us whether the pipe needs work.
+  // A worker publishing after this check will queue its own redraw
+  const gboolean own_frame = !frame;
+  const gboolean ready = own_frame && dt_pipe_status(port->pipe) == DT_DEV_PIXELPIPE_VALID;
+  if(own_frame) frame = dt_dev_pixelpipe_frame(port->pipe);
+  if(!frame) return;
+
   const dt_frame_geometry_t *g = dt_frame_geometry(frame);
   const float buf_scale = g->scale;
   const int buf_width = g->width;
   const int buf_height = g->height;
   // the preview's frame, if there is one, and the geometry it was made with
-  dt_frame_t *preview = dt_dev_pixelpipe_frame(pp);
+  dt_frame_t *preview = own_frame && dev == darktable.develop ? dt_dev_pixelpipe_frame(pp) : NULL;
   const dt_frame_geometry_t no_preview = { 0 };
   const dt_frame_geometry_t *pg = preview ? dt_frame_geometry(preview) : &no_preview;
 
@@ -1978,11 +1978,7 @@ static void _paint_surface(cairo_t *cr,
   // deliberately in view. In normal use the pan clamp keeps the viewport inside
   // the picture, so this is FALSE; it only becomes TRUE while editing a mask,
   // where the clamp is relaxed to reach handles outside the image (see
-  // _clamp_zoom_to_mask). We keep darktable's original clip and coverage
-  // behaviour in the normal case so a stale backbuf lagging a drag can't leave a
-  // grey seam at the border (#21606) or a growing frame over the grey
-  // background (#21594); the viewport-centre-driven geometry is used only for
-  // the off-image mask-editing case it was introduced for.
+  // _clamp_zoom_to_mask)
   const float halfw_img = img_w > 0 ? 0.5f * port->width / (float)img_w : 0.5f;
   const float halfh_img = img_h > 0 ? 0.5f * port->height / (float)img_h : 0.5f;
   const gboolean off_image =
@@ -2066,45 +2062,17 @@ static void _paint_surface(cairo_t *cr,
   const double trans_x = (offset_x - zoom_x) * processed_width * buf_scale - 0.5 * buf_width;
   const double trans_y = (offset_y - zoom_y) * processed_height * buf_scale - 0.5 * buf_height;
 
-  // The coverage test below must measure the pan the renderer can still fix, not
-  // the raw one. The render ROI is clamped to the image (see dt_dev_process_image),
-  // so when the viewport is panned outside the picture to reach off-image mask
-  // handles, the backbuf centre (offset) can get no closer to the viewport centre
-  // (zoom) than the image edge. Measuring against the raw zoom centre would keep
-  // reporting the off-image (background) margin as "not covered" and re-trigger
-  // the pipe every frame. So in that case measure against the closest centre the
-  // renderer can actually reach. In normal use we measure against the real zoom
-  // centre, so a drag that brings the border into view still re-renders to fill
-  // it instead of leaving it grey.
-  float cov_zoom_x = zoom_x, cov_zoom_y = zoom_y;
-  if(off_image)
+  // compare the frame with the visible part of the image. Ignore rounding
+  // at the two ends of the transform and any background beyond the image
+  const gboolean uncovered =
+    port->pipe->output_imgid != dev->image_storage.id
+    || (!port->interaction && backbuf_scale != buf_scale)
+    || (trans_x - 2) * back_scale > vis_x0 || (trans_x + buf_width + 2) * back_scale < vis_x1
+    || (trans_y - 2) * back_scale > vis_y0 || (trans_y + buf_height + 2) * back_scale < vis_y1;
+  if(ready && uncovered) dt_pipe_request(port->pipe);
+
+  if(uncovered && preview && pp->output_imgid == dev->image_storage.id)
   {
-    const float rhx = 0.5f * buf_width / fmaxf(1.0f, (float)processed_width * buf_scale);
-    const float rhy = 0.5f * buf_height / fmaxf(1.0f, (float)processed_height * buf_scale);
-    cov_zoom_x = rhx >= 0.5f ? 0.0f : CLAMP(zoom_x, -(0.5f - rhx), 0.5f - rhx);
-    cov_zoom_y = rhy >= 0.5f ? 0.0f : CLAMP(zoom_y, -(0.5f - rhy), 0.5f - rhy);
-  }
-  const double cov_trans_x = (offset_x - cov_zoom_x) * processed_width * buf_scale - 0.5 * buf_width;
-  const double cov_trans_y = (offset_y - cov_zoom_y) * processed_height * buf_scale - 0.5 * buf_height;
-
-  // Check if we should use the preview pipe for fallback rendering
-  // This is only valid for the main develop (not for pinned images which have dev != darktable.develop)
-  const gboolean use_preview_fallback =
-    own_frame && (dev == darktable.develop) && preview && pp->output_imgid == dev->image_storage.id &&
-    (port->pipe->output_imgid != dev->image_storage.id ||
-     (!port->interaction && fabsf(backbuf_scale / buf_scale - 1.0f) > .09f) ||
-     floor(maxw / 2 / back_scale) - 1 > MIN(-cov_trans_x, cov_trans_x + buf_width) ||
-     floor(maxh / 2 / back_scale) - 1 > MIN(-cov_trans_y, cov_trans_y + buf_height)) &&
-    (port == &dev->full || port == &dev->preview2);
-
-  if(use_preview_fallback)
-  {
-    dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_EXPOSE | DT_DEBUG_VERBOSE,
-      "dt_view_paint_surface", port->pipe, NULL, NULL, NULL, "preview fallback set DT_DEV_PIPE_ZOOMED");
-    port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
-    if(dt_pipe_status(port->pipe) == DT_DEV_PIXELPIPE_VALID)
-      dt_pipe_request(port->pipe);
-
     // draw preview
     const int full_pipe_width = dev->full.pipe ? dev->full.pipe->processed_width : 1;
     const float wd = processed_width * pp->processed_width / MAX(1, full_pipe_width);
@@ -2158,22 +2126,7 @@ static void _paint_surface(cairo_t *cr,
   }
 
   cairo_restore(cr);
-}
-
-void dt_view_paint_surface(cairo_t *cr,
-                           const size_t width,
-                           const size_t height,
-                           dt_dev_viewport_t *port,
-                           const dt_window_t window,
-                           dt_frame_t *frame)
-{
-  // NULL is the port's pipe's own frame, taken once, here: compared with a
-  // second take, it could look foreign when the pipe publishes a newer one
-  // in between
-  dt_frame_t *own = frame ? NULL : dt_dev_pixelpipe_frame(port->pipe);
-  if(frame || own)
-    _paint_surface(cr, width, height, port, window, frame ? frame : own, !frame);
-  dt_frame_unref(own);
+  if(own_frame) dt_frame_unref(frame);
 }
 
 dt_view_context_t dt_view_get_context_hash(void)

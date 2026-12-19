@@ -509,6 +509,21 @@ static void _cancel(void **state)
   assert_int_equal(g_hash_table_size(src->raster_masks), 0);
   assert_null(_process(pipe));
   _check(pipe, 0, .75f, 8.f);
+
+  // a canceled downstream edit leaves an already accepted mask intact
+  _commit(pipe, .5f, 2.f, 0, NO_MASKID);
+  pipe->edit = sink;
+  assert_null(_process(pipe));
+  dt_halide_buffer_t *const plane = g_hash_table_lookup(src->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID));
+  assert_non_null(plane);
+  _commit(pipe, .5f, 1.f, 0, NO_MASKID);
+  pipe->edit = sink;
+  sink->process_halide = _interrupt;
+  assert_non_null(_process(pipe));
+  sink->process_halide = exposure->process_halide;
+  assert_ptr_equal(g_hash_table_lookup(src->raster_masks, GINT_TO_POINTER(BLEND_RASTER_ID)), plane);
+  assert_null(_process(pipe));
+  _check(pipe, 0, .75f, 2.f);
 }
 
 static void _capture_view(dt_dev_pixelpipe_t *pipe)
@@ -687,6 +702,8 @@ static void _uncached(void **state)
     const gboolean right = i == 1;
     _commit(pipe, right ? .5f : 0.f, 1.f, 0, NO_MASKID);
     assert_null(_process(pipe));
+    const dt_dev_pixelpipe_iop_t *const producer = pipe->nodes->data;
+    assert_ptr_equal(producer->plan.raster_sink, g_list_last(pipe->nodes)->data);
     const float *const pixels = dt_frame_pixels(pipe->frame);
     assert_float_equal(pixels[0], .125f * (right ? 1.75f : 1.25f), 1e-6f);
     assert_int_equal(pipe->mask_cache_size, 0);

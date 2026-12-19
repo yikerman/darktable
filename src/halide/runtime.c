@@ -11,7 +11,9 @@
 #include "halide/kernels.h"
 
 // the platform runtime headers also declare C++-only convenience APIs
-extern const struct halide_device_interface_t *DT_HALIDE_INTERFACE(void);
+#define DECLARE_DEVICE(target, api) extern const struct halide_device_interface_t *api(void);
+DT_HALIDE_DEVICES(DECLARE_DEVICE)
+#undef DECLARE_DEVICE
 
 // the default AOT error handler aborts the process. Let the pipe discard the attempt
 static void _error(void *context, const char *message)
@@ -20,10 +22,12 @@ static void _error(void *context, const char *message)
 }
 
 #define KERNEL(op, target) .op = dt_hl_##op##_##target,
+#define DEVICE(target, api) { #target, api, DT_HALIDE_KERNELS(KERNEL, target) },
 static const dt_halide_backend_t _backends[] = {
   { "cpu", NULL, DT_HALIDE_KERNELS(KERNEL, cpu) },
-  { G_STRINGIFY(DT_HALIDE_GPU), DT_HALIDE_INTERFACE, DT_HALIDE_KERNELS(KERNEL, DT_HALIDE_GPU) }
+  DT_HALIDE_DEVICES(DEVICE)
 };
+#undef DEVICE
 #undef KERNEL
 
 const dt_halide_backend_t *dt_halide_backend(const char *name)
@@ -87,11 +91,13 @@ static gboolean _idle(gpointer data)
   return G_SOURCE_REMOVE;
 }
 
-gboolean dt_halide_render_begin(const dt_halide_backend_t *backend)
+gboolean dt_halide_render_begin(const dt_halide_backend_t *backend, const gboolean exporting)
 {
 #ifdef DT_HALIDE_VULKAN
   if(backend->device != halide_vulkan_device_interface) return FALSE;
   G_LOCK(pool);
+  // a full-size export can start before the editor's idle collection
+  if(!_renders && exporting && darktable.gui) dt_halide_release_unused();
   _renders++;
   G_UNLOCK(pool);
   return TRUE;
@@ -100,10 +106,14 @@ gboolean dt_halide_render_begin(const dt_halide_backend_t *backend)
 #endif
 }
 
-void dt_halide_render_end(void)
+void dt_halide_render_end(const gboolean exported)
 {
   G_LOCK(pool);
-  if(!--_renders)
+  _renders--;
+  // the next image can need an entirely different set of allocation sizes
+  if(!_renders && exported)
+    dt_halide_release_unused();
+  else if(!_renders && darktable.gui)
   {
     _idle_since = g_get_monotonic_time();
     if(!_timer) _timer = g_timeout_add_seconds(IDLE_SECONDS, _idle, NULL);

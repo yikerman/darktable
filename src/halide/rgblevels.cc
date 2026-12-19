@@ -66,8 +66,7 @@ public:
     output.dim(0).set_bounds(0, 2);
     output.bound(k, 0, 2).unroll(k);
     column.compute_root();
-    const Target target = this->get_target();
-    if(target.has_gpu_feature())
+    if(this->get_target().has_gpu_feature())
     {
       Var xi;
       column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);

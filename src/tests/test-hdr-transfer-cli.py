@@ -163,7 +163,7 @@ def main() -> int:
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true", help="AVIF Rec2020 only")
-    parser.add_argument("--clipping-gpu", choices=("Vulkan", "Metal", "D3D12"),
+    parser.add_argument("--clipping-gpu", choices=("Vulkan", "OpenCL", "Metal", "D3D12"),
                         help="also check the four gamut-clipping cases on the specified GPU backend")
     args = parser.parse_args()
     if args.smoke and args.clipping_gpu:

@@ -193,6 +193,7 @@ foreach(DT_PLUGIN_IOP IN LISTS DT_PLUGIN_IOPS_VISIBLE_BY_DEFAULT)
   </dtconfig>")
 endforeach()
 
+list(JOIN DT_GPU_LABELS "</option>\n        <option>" DT_GPU_OPTIONS)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/darktableconfig.xml.in ${CMAKE_CURRENT_BINARY_DIR}/darktableconfig.xml)
 
 if(USE_XMLLINT)

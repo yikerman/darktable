@@ -136,6 +136,7 @@ body:
         - "I don't know"
         - 'CPU'
         - 'Vulkan'
+        - 'OpenCL'
         - 'Metal'
         - 'D3D12'
 

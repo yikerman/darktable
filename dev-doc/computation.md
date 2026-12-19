@@ -257,12 +257,15 @@ GPU operation uploads the blended pixels. A device failure discards the
 unpublished results and retries the same plan on CPU. The
 [conversion tests](../src/tests/unittests/catalog/test_catalog_conversion.c)
 inject failures around a Lab conversion. The catalog tests use CPU by
-default. Pass `vulkan`, `metal` or `d3d12` for the GPU compiled on that platform.
+default. Pass `opencl` or `vulkan` on Linux and Windows, or `metal` on macOS.
+Windows also accepts `d3d12`.
 
-Halide device contexts outlive individual pipes. In the GUI, all Vulkan
-renders share one idle interval. A background job can return unused
+Halide device contexts outlive individual pipes. All Vulkan renders
+share one allocation pool. An export returns unused
 [allocation blocks](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/internal/block_allocator.h#L229-L261)
-after rendering stops. Live values keep their device allocations.
+when no other render is active. Interactive renders collect on a
+background worker after a quiet interval. Starting an export in the
+editor can end that interval early. Live values keep their allocations.
 Release the contexts once in
 `dt_cleanup()`, after the render workers finish and before driver teardown.
 The [AOT runtime contract](https://github.com/halide/Halide/blob/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466/src/runtime/HalideRuntime.h#L970-L977)
@@ -278,14 +281,21 @@ histogram and picker values. A layered export still owns the mask planes
 the encoder needs. Reusing an allocation does not validate its contents.
 Module-private state outside this contract is discussed [below](#what-remains).
 
-A screen pipe with reuse enabled has one extra slot. While editing it
-holds the input to the current edit. A module picker selects that edit
-while sampling. Before an edit the native input to the scaler can serve
-the first zoom. During navigation the slot holds the last complete
-image before the moving window. The scaler can separate resampling
-from the crop when the reduced image and its horizontal pass together
-take no more space than the native input. A mask samples the consumer's
-window on that same grid.
+The canvas keeps its last full quality rectangle while it covers the
+viewport on the requested grid. A screen pipe can retain the input to
+the current edit. A module picker selects that edit while sampling.
+If the viewport moves and a later operation reads the complete image,
+the same slot holds that operation's input for the next pan. The first
+edit after a pan may need to start earlier. Reduced feedback has a
+separate input that expires on release. Canceling an edit preserves
+previously accepted masks in the skipped prefix.
+
+The native input to the scaler can serve multiple grids. For a moving
+window, retain a complete reduced image instead when it and the
+horizontal pass together take no more space than the native input.
+The consumer samples its window and masks on that same grid. At native
+size the complete grid passes through unchanged. If the edit and scaler
+need the same input they share one value.
 
 Retaining a result extends the lifetime of its buffer without reading
 it back. A device copy of the decoded source can also survive a job.
@@ -295,7 +305,7 @@ the duration of its job. The first device consumer uploads the samples.
 The last reader to release the decode frees the allocation. A new
 decode under the same image id has its own identity.
 Across accepted screen frames the image slots keep only the selected
-input and the unproofed delivery. If a new operation consumes the old
+inputs and the unproofed delivery. If a new operation consumes the old
 delivery as its edit input, the cache moves that value out of the
 rotating pair without copying it. A device-only intermediate needs no
 host slot.
@@ -318,11 +328,14 @@ Automatic levels reduces the lightness distribution on the processing
 target. Only a requested preview histogram crosses to GTK.
 
 The host tiler accounts for retained storage when sizing tiles. Keep
-the selected input across frames because evicting it can force a pan
+the prepared input across frames because evicting it can force a pan
 to repeat full-size reconstruction and raise peak usage.
-Leaving darkroom releases the working slots, retained input and source.
-The accepted frame owns its pixels. An export borrows its final buffer
-until the encoder has consumed it.
+Leaving darkroom releases the working slots, retained inputs and source.
+The accepted frame owns its pixels. In a single-use render, release the
+decoded input after its consumer and the detail and raster planes after
+the last requesting blend. Layered export and preview hover extend the
+lifetime of raster planes. Only the host result remains in the export
+slots for the encoder.
 
 ## Whole-image analysis
 
@@ -399,8 +412,13 @@ bin counts.
 
 ## Render completion
 
-Each screen pipe has one worker at a time under its job mutex. A
-request marks just the affected pipe dirty. A worker can exchange
+Each screen pipe has one worker and one replaceable queue entry.
+An edit marks just the affected pipes dirty. GTK captures sampling
+quality, view controls and observations before queuing work. A
+worker claims a queued request under the job mutex, binds the document
+and resolves the viewport against the resulting geometry. Only GTK
+can queue a successor. The main frame requests a redraw that services
+the pending overview and its observations. A worker can exchange
 `RUNNING` for `VALID` only if no newer request has marked it dirty.
 The check happens at the frame swap after device completion and
 frame construction. Cancellation ends the attempt regardless of which
@@ -444,8 +462,8 @@ swap. GTK matches each live sample by its creation id and selection.
 A locked sample keeps its values and profile. Vectorscope markers use
 those profiles at draw time, so changing the selected marker needs
 only a redraw. A split scope requests waveform and vectorscope results
-together. Parade uses the same data as waveform. If a worker restarted
-before GTK queued the latest selection, GTK requests the missing
+together. Parade uses the same data as waveform. If the selection
+changes before GTK receives the result, GTK requests the missing
 measurement on the next preview.
 
 The [preview tests](../src/tests/unittests/catalog/test_catalog_preview.c)

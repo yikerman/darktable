@@ -19,6 +19,14 @@ Defined in `src/develop/pixelpipe_hb.h`. This structure represents a single inst
 - `dev->preview2.pipe`: Second darkroom window (via `dt_dev_viewport_t preview2`).
 - Export pipes are created on the fly.
 
+A pan moves the viewport on the same sampling grid. A pending render
+can finish. Each redraw checks whether the accepted frame covers the
+visible part of the image at the requested scale. Missing coverage
+requests the latest window even if there is no overview to fill the gap.
+Relative panning places the existing margin along the direction of travel,
+keeping room for a step back up to the usual centered margin.
+Snapshots and duplicate previews never determine that window.
+
 During a darkroom slider drag, the widget keeps the latest position until
 the main pipe can accept another change. The viewport requests one third
 of its normal sample density along each axis. This changes the sampling
@@ -214,8 +222,8 @@ Choose the dependency's owner according to its lifetime.
 
 ### Cache Storage (`dt_dev_pixelpipe_cache_t`)
 Two working buffers rotate through host operations. Screen pipes can
-retain an input for [editing or navigation](computation.md#reading-retained-values)
-in a third slot on its processing target.
+retain distinct inputs for [resampling, editing and drag feedback](computation.md#reading-retained-values)
+on the processing target.
 The source upload is shared while the decoded image stays current.
 A read requires an exact
 key and byte count. See [reading retained values](computation.md#reading-retained-values).
@@ -292,8 +300,9 @@ Build Halide from its development branch. The [tested revision](https://github.c
 reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 
-Each build includes CPU and one GPU backend. The default is Vulkan on Linux,
-Direct3D 12 on Windows and Metal on macOS. The processing preference
+Every build includes CPU. Linux and Windows default to OpenCL and also
+offer Vulkan. Windows also supports Direct3D 12. macOS uses Metal.
+The processing preference
 `compute_backend` is read once at startup. Pass `--core --conf compute_backend=CPU`
 to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
 the same plan. The next request uses the configured backend again.

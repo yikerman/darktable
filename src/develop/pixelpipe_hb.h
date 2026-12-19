@@ -33,8 +33,6 @@
 
 G_BEGIN_DECLS
 
-#define DT_PIPECACHE_MIN 2
-
 /** the pipe's snapshot of the refinements previewed as off. The set itself
  *  (dt_iop_gui_blend_data_t.masks_refine_bypassed) changes on the GTK thread,
  *  where the renderer must not read it, so dt_masks_refine_bypass_commit()
@@ -101,10 +99,12 @@ typedef struct dt_dev_pixelpipe_plan_t
   // legacy RGB operators use fixed coefficients outside the working space
   const struct dt_iop_order_iccprofile_info_t *work_profile;
   dt_iop_roi_t domain; // full delivery on the output grid of this operation
-  gboolean picker, preview_histogram, readout, retain_input;
+  gboolean picker, preview_histogram, readout;
+  int retain_input;
   gboolean crop_input;
   dt_hash_t drawn_grid;
   GBytes *info; // resolved for the frame before any execution attempt
+  const struct dt_dev_pixelpipe_iop_t *raster_sink;
   GSList *raster_ids; // mask outputs requested by this chain
   int (*distort_mask)(const struct dt_dev_pixelpipe_iop_t *, const dt_halide_call_t *);
   dt_iop_colorspace_type_t input_cst, blend_cst;
@@ -238,16 +238,16 @@ typedef enum dt_dev_pixelpipe_change_t
   DT_DEV_PIPE_REMOVE      = 1 << 1, // possibly elements of the pipe have to be removed
   DT_DEV_PIPE_SYNCH       = 1 << 2, // all nodes up to end need to be synched,
                                     // but no removal of module pieces is necessary
-  DT_DEV_PIPE_ZOOMED      = 1 << 3, // zoom event, preview pipe does not need changes
-  DT_DEV_PIPE_OUTPUT      = 1 << 4  // proof or window profile
+  DT_DEV_PIPE_OUTPUT      = 1 << 3  // proof or window profile
 } dt_dev_pixelpipe_change_t;
 
 typedef enum dt_dev_pixelpipe_status_t
 {
   DT_DEV_PIXELPIPE_DIRTY = 0,   // history stack changed or image new
-  DT_DEV_PIXELPIPE_RUNNING = 1, // pixelpipe is running
-  DT_DEV_PIXELPIPE_VALID = 2,   // pixelpipe has finished; valid result
-  DT_DEV_PIXELPIPE_INVALID = 3  // pixelpipe has finished; invalid result
+  DT_DEV_PIXELPIPE_QUEUED,      // GTK has captured the requested view and observations
+  DT_DEV_PIXELPIPE_RUNNING,     // one worker owns this request
+  DT_DEV_PIXELPIPE_VALID,   // pixelpipe has finished; valid result
+  DT_DEV_PIXELPIPE_INVALID  // pixelpipe has finished; invalid result
 } dt_dev_pixelpipe_status_t;
 
 // the first cancellation request ends the attempt and records its reason
@@ -256,8 +256,6 @@ typedef enum dt_dev_pixelpipe_stopper_t
   DT_DEV_PIXELPIPE_STOP_NO = 0,
   DT_DEV_PIXELPIPE_PROCESSING,
   DT_DEV_PIXELPIPE_STOP_NODES,
-  DT_DEV_PIXELPIPE_STOP_ZOOM,
-  DT_DEV_PIXELPIPE_STOP_DATA,
 } dt_dev_pixelpipe_stopper_t;
 
 typedef struct dt_dev_detail_mask_t
@@ -370,7 +368,7 @@ typedef struct dt_dev_pixelpipe_t
   int final_width, final_height;
 
   // the demand and its active producer are determined before evaluation
-  gboolean want_detail_mask;
+  const dt_dev_pixelpipe_iop_t *detail_sink;
   dt_dev_pixelpipe_iop_t *detail_source;
   struct dt_dev_detail_mask_t scharr;
 
@@ -382,6 +380,7 @@ typedef struct dt_dev_pixelpipe_t
   gboolean device_error; // retry this plan on the host
   // running in a tiling context?
   gboolean tiling;
+  dt_iop_roi_t settled; // last full quality viewport on this worker
   dt_dev_pixelpipe_view_t requested_view; // protected by history_mutex
   dt_dev_pixelpipe_view_t view; // owned by the rendering worker
   // should this pixelpipe display a mask in the end?
@@ -406,7 +405,6 @@ typedef struct dt_dev_pixelpipe_t
 
   // bytes held by raster producers and independent drawn groups
   size_t mask_cache_size;
-  gint64 started_time; // monotonic timestamp (in microseconds) when the pipe started
 } dt_dev_pixelpipe_t;
 
 struct dt_develop_t;
@@ -419,6 +417,13 @@ static inline dt_dev_pixelpipe_status_t dt_pipe_status(const dt_dev_pixelpipe_t 
 static inline void dt_pipe_request(dt_dev_pixelpipe_t *pipe)
 {
   g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_DIRTY);
+}
+
+static inline gboolean dt_pipe_pending(const dt_dev_pixelpipe_t *pipe)
+{
+  const dt_dev_pixelpipe_status_t status = dt_pipe_status(pipe);
+  return status == DT_DEV_PIXELPIPE_DIRTY || status == DT_DEV_PIXELPIPE_QUEUED
+         || status == DT_DEV_PIXELPIPE_RUNNING;
 }
 
 gboolean dt_pipe_accept(dt_dev_pixelpipe_t *pipe);
@@ -502,10 +507,6 @@ static inline gboolean dt_pipe_gamut_marks(const dt_dev_pixelpipe_t *pipe)
 static inline gboolean dt_pipe_processing(dt_dev_pixelpipe_t *pipe)
 {
   return dt_atomic_get_int(&pipe->shutdown) == DT_DEV_PIXELPIPE_PROCESSING;
-}
-static inline gboolean dt_pipe_started(dt_dev_pixelpipe_t *pipe)
-{
-  return dt_atomic_get_int(&pipe->shutdown) >= DT_DEV_PIXELPIPE_PROCESSING;
 }
 
 dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_plan(dt_dev_pixelpipe_t *pipe,
@@ -598,7 +599,6 @@ typedef struct dt_dev_render_request_t
   gboolean omit_gamma;
   gboolean omit_finalscale;
   int filter_margin; // shared by spatial filters, zero requests exact support
-  gboolean navigating;
 } dt_dev_render_request_t;
 
 // returns TRUE if the request could not be published

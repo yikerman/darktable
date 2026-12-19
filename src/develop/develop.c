@@ -129,6 +129,11 @@ static void _set_edit(dt_develop_t *dev, dt_dev_module_edit_t *edit,
                       const dt_develop_blend_params_t *blend,
                       const gboolean enabled, const char *name, const gboolean hand_edited)
 {
+  if(edit->revision && edit->enabled == enabled && edit->default_enabled == edit->module->default_enabled
+     && edit->multi_name_hand_edited == hand_edited && !strcmp(edit->multi_name, name)
+     && !memcmp(edit->params, params, edit->module->params_size)
+     && !memcmp(edit->blend_params, blend, sizeof(*blend))) return;
+
   edit->revision = ++dev->revision;
   memcpy(edit->params, params, edit->module->params_size);
   *edit->blend_params = *blend;
@@ -195,15 +200,17 @@ static GList *_restore_edits(dt_develop_t *dev)
     if(h->forms) forms = h->forms;
   }
 
-  g_list_free_full(dev->edits, _free_edit);
-  dev->edits = NULL;
+  GList *restored = NULL;
   dev->last_edit = NULL;
   const dt_dev_module_edit_t *raw = NULL;
   for(GList *n = dev->iop; n; n = n->next)
   {
     dt_iop_module_t *const module = n->data;
     const dt_dev_history_item_t *const h = g_hash_table_lookup(selected, module);
-    dt_dev_module_edit_t *const edit = _new_edit(module);
+    GList *const existing = _find_edit(dev, module);
+    dt_dev_module_edit_t *const edit = existing ? existing->data : _new_edit(module);
+    if(existing) dev->edits = g_list_delete_link(dev->edits, existing);
+    const uint64_t revision = edit->revision;
     if(h)
       _set_edit(dev, edit, h->params, h->blend_params, h->enabled, h->multi_name, h->multi_name_hand_edited);
     else
@@ -213,10 +220,12 @@ static GList *_restore_edits(dt_develop_t *dev)
       : dt_ioppr_get_iop_order(dev->iop_order_list, module->op, 0);
     edit->multi_priority = module->multi_priority;
     if(dt_iop_module_is(module, "rawprepare")) raw = edit;
-    dev->edits = g_list_prepend(dev->edits, edit);
+    if(revision && edit->revision != revision) dev->last_edit = module;
+    restored = g_list_prepend(restored, edit);
   }
   g_hash_table_destroy(selected);
-  dev->edits = g_list_reverse(dev->edits);
+  g_list_free_full(dev->edits, _free_edit);
+  dev->edits = g_list_reverse(restored);
   if(raw) _resolve_sensor_size(dev, raw);
   return forms;
 }
@@ -428,19 +437,6 @@ void dt_dev_cleanup(dt_develop_t *dev)
   g_list_free(dev->module_filter_out);
 }
 
-/** How do we handle UI responsiveness for pipes getting a changed parameter?
-    1. We know from pixelpipe started_time when last piperun started
-    2. For fast UI visualizing of processed pipe data we don't shutdown a running
-       pipe if the timespan from last start is less than half of averaged pipe runtime.
-       This possibly avoids superfluous piperuns thus less cache pressure.
-    3. Otherwise it's worth to do a shutdown to avoid further processing.
-*/
-static inline gboolean _inside_pipe_ui_frame(const dt_dev_pixelpipe_t *pipe)
-{
-  const gint64 elapsed = g_get_monotonic_time() - pipe->started_time;
-  return elapsed < pipe->average_delay/2;
-}
-
 void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
 {
   dt_dev_pixelpipe_view_t view = { .late_scaling = dt_pipe_is_canvas(pipe) && dev->late_scaling.enabled };
@@ -484,45 +480,42 @@ void dt_dev_pixelpipe_capture_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe)
   dt_pthread_mutex_unlock(&dev->history_mutex);
 }
 
+// each reserved worker has one replaceable job. Only GTK can turn a dirty
+// view into a request, including the change of sampling grid on release
+static void _queue_view(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe, dt_job_t *job, const int worker)
+{
+  dt_dev_pixelpipe_capture_view(dev, pipe);
+  if(dt_pipe_is_basic(pipe)) dt_dev_pixelpipe_capture_observations(dev, pipe);
+  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_QUEUED);
+  if(dt_control_add_job_res(job, worker))
+  {
+    dt_pipe_request(pipe);
+    dt_print(DT_DEBUG_ALWAYS, "[develop] could not queue screen render");
+  }
+}
+
 void dt_dev_process_image(dt_develop_t *dev)
 {
-  if(!dev->gui_attached) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
-  dt_dev_pixelpipe_capture_observations(dev, dev->full.pipe);
-  if(dt_pipe_processing(dev->full.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->full.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->full.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
-
-  const gboolean err = dt_control_add_job_res(dt_dev_process_image_job_create(dev), DT_CTL_WORKER_ZOOM_1);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_image] job queue exceeded!");
+  if(dev->gui_attached)
+    _queue_view(dev, dev->full.pipe, dt_dev_process_image_job_create(dev), DT_CTL_WORKER_ZOOM_1);
 }
 
 void dt_dev_process_preview(dt_develop_t *dev)
 {
-  if(!dev->gui_attached || dev->full.interaction) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
-  dt_dev_pixelpipe_capture_observations(dev, dev->preview_pipe);
-  const gboolean err = dt_control_add_job_res(dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview] job queue exceeded!");
+  if(!dev->gui_attached) return;
+  // the main frame queues a redraw. Leave the overview pending until then
+  if(dev->full.interaction || dt_pipe_pending(dev->full.pipe))
+  {
+    dt_pipe_request(dev->preview_pipe);
+    return;
+  }
+  _queue_view(dev, dev->preview_pipe, dt_dev_process_preview_job_create(dev), DT_CTL_WORKER_ZOOM_FILL);
 }
 
 void dt_dev_process_preview2(dt_develop_t *dev)
 {
-  if(!dev->gui_attached && !dev->preview2.widget) return;
-  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
-  if(dt_pipe_processing(dev->preview2.pipe))
-  {
-    if(_inside_pipe_ui_frame(dev->preview2.pipe))
-      return;
-    else
-      dt_dev_pixelpipe_set_shutdown(dev->preview2.pipe, DT_DEV_PIXELPIPE_STOP_DATA);
-  }
-  const gboolean err = dt_control_add_job_res(dt_dev_process_preview2_job_create(dev), DT_CTL_WORKER_ZOOM_2);
-  if(err) dt_print(DT_DEBUG_ALWAYS, "[dev_process_preview2] job queue exceeded!");
+  if(!dev->preview2.widget || dev->full.pipe->loading) return;
+  _queue_view(dev, dev->preview2.pipe, dt_dev_process_preview2_job_create(dev), DT_CTL_WORKER_ZOOM_2);
 }
 
 void dt_dev_invalidate(dt_develop_t *dev)
@@ -841,33 +834,25 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
                            const gboolean from_worker,
                            const gboolean center_fit);
 
+static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev_pixelpipe_t *pipe);
+
 void dt_dev_process_image_job(dt_develop_t *dev,
                               dt_dev_viewport_t *port,
                               dt_dev_pixelpipe_t *pipe,
                               dt_signal_t signal)
 {
-  if(dev->full.pipe->loading && pipe != dev->full.pipe)
-  {
-    // raw is already loading, no use starting another file access, we wait.
-    return;
-  }
-
-  if(port == &dev->preview2 && !(port->widget && GTK_IS_WIDGET(port->widget)))
-  {
-    return;
-  }
-
   dt_pthread_mutex_lock(&pipe->mutex);
-
-  if(dev->gui_leaving || dt_pipe_started(pipe))
+  // a job can outlive its request in the queue
+  // synchronous snapshots have no GTK producer
+  const int expected = dt_pipe_is_image(pipe) ? DT_DEV_PIXELPIPE_DIRTY : DT_DEV_PIXELPIPE_QUEUED;
+  if(dev->gui_leaving
+     || !g_atomic_int_compare_and_exchange(&pipe->status, expected, DT_DEV_PIXELPIPE_RUNNING))
   {
     dt_pthread_mutex_unlock(&pipe->mutex);
     return;
   }
 
   dt_control_busy_enter();
-  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-
   dt_times_t start;
   dt_get_perf_times(&start);
 
@@ -884,11 +869,19 @@ void dt_dev_process_image_job(dt_develop_t *dev,
   if(!buf.buf)
   {
     dt_control_busy_leave();
-    dt_pipe_request(pipe);
+    g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING, DT_DEV_PIXELPIPE_DIRTY);
     dt_pthread_mutex_unlock(&pipe->mutex);
     dev->image_invalid_cnt++;
     return; // not loaded yet. load will issue a gtk redraw on
             // completion, which in turn will trigger us again later.
+  }
+
+  if(dt_pipe_status(pipe) != DT_DEV_PIXELPIPE_RUNNING || dev->gui_leaving)
+  {
+    dt_mipmap_cache_release(&buf);
+    dt_control_busy_leave();
+    dt_pthread_mutex_unlock(&pipe->mutex);
+    return;
   }
 
   dt_dev_pixelpipe_set_input(pipe, dev, (float *)buf.buf, buf.width, buf.height,
@@ -896,7 +889,7 @@ void dt_dev_process_image_job(dt_develop_t *dev,
 
   if(buf.size == DT_MIPMAP_FULL) pipe->decode_id = dt_mipmap_cache_decode_id(&buf);
 
-  gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
+  const gboolean initial_change = pipe->loading || dev->image_force_reload || pipe->input_changed;
 
   if(pipe->loading)
   {
@@ -942,21 +935,6 @@ void dt_dev_process_image_job(dt_develop_t *dev,
     pipe->input_changed = FALSE;
   }
 
-  int restarts = 0; // to check looping
-
-restart:
-  if(dev->gui_leaving)
-  {
-    dt_mipmap_cache_release(&buf);
-    dt_control_busy_leave();
-    g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
-    dt_pthread_mutex_unlock(&pipe->mutex);
-    return;
-  }
-
-  // requests made during loading are covered by the following synchronization
-  g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_RUNNING);
-
   // dt_dev_image() fixes the output of its pipe itself
   if(!dt_pipe_is_image(pipe))
   {
@@ -973,21 +951,9 @@ restart:
   }
 
   const gboolean port_loading = port && pipe->loading;
-  const gboolean require_zoom_test = (pipe->changed & ~DT_DEV_PIPE_ZOOMED) || initial_change;
-  initial_change = FALSE;
-
-  const gboolean navigating = pipe->changed & DT_DEV_PIPE_ZOOMED;
-  const float anticipate_move = navigating
-              ? dt_conf_get_float("darkroom/ui/anticipate_move")
-              : 1.0f;
+  const gboolean require_zoom_test = pipe->changed || initial_change;
 
   dt_dev_pixelpipe_change(pipe, dev);
-
-  float scale = 1.0f;
-  int window_width = G_MAXINT;
-  int window_height = G_MAXINT;
-  float zoom_x  = 0.0f;
-  float zoom_y = 0.0f;
 
   if(port)
   {
@@ -1007,8 +973,7 @@ restart:
     // if just changed to an image with a different aspect ratio or
     // altered image orientation, the prior zoom xy could now be beyond
     // the image boundary. Worker-side _dev_zoom_move() updates port in place
-    // right before the viewport parameters are read below, without marking
-    // DT_DEV_PIPE_ZOOMED or queuing a widget redraw
+    // right before the viewport parameters are read below
     if(port->restore_zoom && port_loading && pipe->processed_width && pipe->processed_height)
     {
       /* An image switch just happened. port->zoom_x/zoom_y are in input pixel
@@ -1040,108 +1005,18 @@ restart:
       // Clamp to image geometry only; mask overlays are mutable GUI state.
       _dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 0, 0.0f, 0.0f, TRUE, TRUE, port_loading);
     }
-
-    // determine scale according to current dimensions
-    dt_dev_zoom_t zoom;
-    int closeup;
-    dt_dev_get_viewport_params(port, &zoom, &closeup, &zoom_x, &zoom_y);
-    // change sample density without moving the viewport or bypassing any operations
-    const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
-    scale = dt_dev_get_zoom_scale(port, zoom, 1.0f, FALSE) * density;
-    // Make sure we always have enough data for the port's width & height
-    const int cscale = 1 << closeup;
-    window_width = port->width * density * anticipate_move / cscale + 2*cscale;
-    window_height = port->height * density * anticipate_move / cscale + 2*cscale;
   }
 
-  const int pipe_width = MAX(1, (int)(scale * pipe->processed_width));
-  const int pipe_height = MAX(1, (int)(scale * pipe->processed_height));
-  const int wd = MIN(window_width, pipe_width);
-  const int ht = MIN(window_height, pipe_height);
-  const int x = port ? CLAMP(pipe_width  * (.5 + zoom_x) - wd / 2, 0, pipe_width  - wd) : 0;
-  const int y = port ? CLAMP(pipe_height * (.5 + zoom_y) - ht / 2, 0, pipe_height - ht) : 0;
-
+  const dt_dev_render_request_t request = _viewport_request(port, pipe);
   dt_get_perf_times(&start);
-  pipe->started_time = g_get_monotonic_time();
-  const gboolean window = port && !dt_pipe_is_image(pipe) && (wd < pipe_width || ht < pipe_height);
-  const dt_dev_render_request_t request = {
-    .roi = { x, y, wd, ht, scale },
-    .filter_margin = window && !pipe->view.late_scaling ? 256 : 0,
-    .navigating = window && navigating
-  };
-  const gboolean early = dt_dev_pixelpipe_render(pipe, dev, &request);
+  const gint64 started = g_get_monotonic_time();
+  const gboolean stopped = dt_dev_pixelpipe_render(pipe, dev, &request);
   const dt_dev_pixelpipe_stopper_t shutdown = dt_atomic_exch_int(&pipe->shutdown, DT_DEV_PIXELPIPE_STOP_NO);
-  const gboolean stopped = early || shutdown > DT_DEV_PIXELPIPE_PROCESSING;
-
   dt_print_pipe(DT_DEBUG_PIPE, stopped ? "pixelpipe_process stopped" : "pixelpipe_process good",
-              pipe, NULL, &request.roi, NULL, "%s%s %s%s%s%s%s",
-                restarts > 5 ? "LOOPING " : "",
-                dt_dev_pixelpipe_shutdown_to_str(shutdown),
-                dev->image_force_reload ? "image_force_reload " : "",
-                pipe->loading ? "pipe_loading " : "",
-                pipe->input_changed ? "pipe_input_changed " : "",
-                pipe->changed & DT_DEV_PIPE_ZOOMED ? "zoomed " : "",
-                pipe->changed & DT_DEV_PIPE_SYNCH ? "synch" : "");
-  if(shutdown <= DT_DEV_PIXELPIPE_PROCESSING)
-    restarts++;
-
+                pipe, NULL, &request.roi, NULL, "%s", dt_dev_pixelpipe_shutdown_to_str(shutdown));
   if(stopped)
   {
-    // In some cases we don't restart the pipe but exit with DT_DEV_PIXELPIPE_INVALID status, see _dev_pixelpipe_early_exit()
-    const gboolean img_changed = dev->image_force_reload || pipe->loading || pipe->input_changed;
-    if(img_changed)
-    {
-      if(dev->image_force_reload)
-      {
-        dt_dev_pixelpipe_cache_flush(pipe);
-        dev->image_force_reload = FALSE;
-      }
-      dt_mipmap_cache_release(&buf);
-      dt_control_busy_leave();
-      g_atomic_int_set(&pipe->status, DT_DEV_PIXELPIPE_INVALID);
-      dt_pthread_mutex_unlock(&pipe->mutex);
-      return;
-    }
-
-    // pixelpipe stopped due to a shutdown request, all modes require a pipe restart as pipe status is not valid.
-    if(shutdown > DT_DEV_PIXELPIPE_PROCESSING || dt_pipe_status(pipe) == DT_DEV_PIXELPIPE_DIRTY)
-    {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
-      goto restart;
-    }
-  }
-
-  /* Restarts are required because of
-     - DT_DEV_PIPE_SYNCH, DT_DEV_PIPE_TOP_CHANGED or DT_DEV_PIPE_REMOVE if there was
-       a history change without taken dt_dev_pixelpipe_change()
-     - DT_DEV_PIPE_ZOOMED if we miss pixelpipe dimension.
-  */
-  if(pipe->changed != DT_DEV_PIPE_UNCHANGED)
-  {
-    /* A "special case" handling
-        If a non-image pixelpipe finished with `stopped == FALSE` and `changed == DT_DEV_PIPE_ZOOMED`
-        we don't have to restart but only have to calculate it's dimension and clear pipe->changed
-        avoiding superfluous pixelpipe runs.
-
-        With every restart - even without UI actions - we update zoom, x, y, wd and ht, results can
-        oscillate and might never converge resulting in lots of restarts or even infinite loops.
-    */
-    if(pipe->changed == DT_DEV_PIPE_ZOOMED && !stopped && !dt_pipe_is_image(pipe))
-    {
-      dt_dev_pixelpipe_get_dimensions(pipe, dev, pipe->iwidth, pipe->iheight,
-                                      &pipe->processed_width,
-                                      &pipe->processed_height);
-      pipe->changed = DT_DEV_PIPE_UNCHANGED;
-    }
-    else
-    {
-      dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_VERBOSE, "image_job restart", pipe, NULL, &request.roi, NULL);
-      goto restart;
-    }
-  }
-
-  if(stopped)
-  {
+    // an invalidation or queued successor owns the status once it supersedes us
     g_atomic_int_compare_and_exchange(&pipe->status, DT_DEV_PIXELPIPE_RUNNING, DT_DEV_PIXELPIPE_INVALID);
     dt_mipmap_cache_release(&buf);
     dt_control_busy_leave();
@@ -1153,7 +1028,7 @@ restart:
                   "[dev_process_image] pixel pipeline", "processing `%s'",
                   dev->image_storage.filename);
 
-  const gint64 elapsed = MAX(0, g_get_monotonic_time() - pipe->started_time);
+  const gint64 elapsed = MAX(0, g_get_monotonic_time() - started);
   _dev_average_delay_update(elapsed, &pipe->average_delay);
 
   dt_print_pipe(DT_DEBUG_PIPE, "process_image_job done",
@@ -1349,7 +1224,6 @@ void dt_dev_configure(dt_dev_viewport_t *port)
   {
     port->width = wd;
     port->height = ht;
-    port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
     dt_dev_zoom_move(port, DT_ZOOM_MOVE, 0.0f, 1, 0.0f, 0.0f, TRUE);
   }
 }
@@ -1536,6 +1410,13 @@ static void _dev_auto_module_label(dt_develop_t *dev,
     dt_iop_gui_update_header(module);
 }
 
+static void _mark_changed(dt_develop_t *dev, const dt_dev_pixelpipe_change_t change)
+{
+  if(dev->full.pipe) dev->full.pipe->changed |= change;
+  if(dev->preview_pipe) dev->preview_pipe->changed |= change;
+  if(dev->preview2.pipe) dev->preview2.pipe->changed |= change;
+}
+
 static void _record_edit(dt_develop_t *dev, const dt_dev_module_edit_t *edit,
                          const gboolean new_item, const gboolean include_masks)
 {
@@ -1636,12 +1517,7 @@ static void _dev_add_history_item_ext(dt_develop_t *dev,
   _discard_redo(dev, edit);
   _record_edit(dev, edit, new_item, include_masks);
 
-  if(!no_image)
-  {
-    dev->full.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-    dev->preview_pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-    dev->preview2.pipe->changed |= DT_DEV_PIPE_TOP_CHANGED;
-  }
+  if(!no_image) _mark_changed(dev, DT_DEV_PIPE_TOP_CHANGED);
 
   // possibly save database and sidecar file
   if(dev->autosaving)
@@ -1828,12 +1704,7 @@ void dt_dev_add_masks_history_item_ext(dt_develop_t *dev,
 
 void dt_dev_pipe_synch_all(dt_develop_t *dev)
 {
-  if(dev->full.pipe)
-    dev->full.pipe->changed |= DT_DEV_PIPE_SYNCH;
-  if(dev->preview_pipe)
-    dev->preview_pipe->changed |= DT_DEV_PIPE_SYNCH;
-  if(dev->preview2.pipe)
-    dev->preview2.pipe->changed |= DT_DEV_PIPE_SYNCH;
+  _mark_changed(dev, DT_DEV_PIPE_SYNCH);
 }
 
 void dt_dev_add_masks_history_item(dt_develop_t *dev,
@@ -1925,8 +1796,7 @@ void dt_dev_reload_history_items(dt_develop_t *dev)
 
   dt_lock_image(dev->image_storage.id);
 
-  // an already running worker can restart during reload. Keep the reset
-  // and the replacement, including new instances, in one publication
+  // publish the replacement, including new instances, in one step
   dt_pthread_mutex_lock(&dev->history_mutex);
   dt_dev_pop_history_items(dev, 0);
   dt_dev_clear_document(dev);
@@ -1984,7 +1854,6 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
 {
   dt_ioppr_check_iop_order(dev, 0, "dt_dev_pop_history_items_ext begin");
 
-  const int end_prev = dev->history_end;
   dev->history_end = cnt;
 
   GList *const forms = _restore_edits(dev);
@@ -2000,17 +1869,9 @@ void dt_dev_pop_history_items_ext(dt_develop_t *dev, const int32_t cnt)
 
   dt_ioppr_check_iop_order(dev, 0, "dt_dev_pop_history_items_ext end");
 
-  // keep the live shape objects when moving across parameter edits only
-  GList *row = g_list_nth(dev->history, MIN(cnt, end_prev));
-  for(int i = MIN(cnt, end_prev); row && i < MAX(cnt, end_prev); i++, row = row->next)
-  {
-    const dt_dev_history_item_t *const h = row->data;
-    if(h->forms)
-    {
-      dt_masks_replace_current_forms(dev, forms);
-      break;
-    }
-  }
+  GList *const previous = dev->forms;
+  dt_masks_replace_current_forms(dev, forms);
+  if(dev->forms != previous) dt_dev_pipe_synch_all(dev);
 }
 
 // compress (or, with compress FALSE, truncate at history_end) the history
@@ -2069,7 +1930,9 @@ void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt)
   dt_pthread_mutex_lock(&dev->history_mutex);
   DT_ENTER_GUI_UPDATE();
 
+  GList *const previous = dev->forms;
   dt_dev_pop_history_items_ext(dev, cnt);
+  const gboolean forms_changed = dev->forms != previous;
 
   darktable.develop->history_updating = TRUE;
 
@@ -2079,12 +1942,13 @@ void dt_dev_pop_history_items(dt_develop_t *dev, const int32_t cnt)
   {
     dt_iop_module_t *module = modules->data;
     dt_iop_gui_update(module);
+    if(forms_changed) dt_iop_gui_blend_forms_reloaded(module);
     modules = g_list_next(modules);
   }
 
   darktable.develop->history_updating = FALSE;
 
-  dt_dev_pipe_synch_all(dev);
+  _mark_changed(dev, DT_DEV_PIPE_TOP_CHANGED);
   DT_LEAVE_GUI_UPDATE();
   dt_dev_invalidate_all(dev);
   dt_pthread_mutex_unlock(&dev->history_mutex);
@@ -3700,6 +3564,11 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   const float moved_threshold = (zoom == DT_ZOOM_MOVE && !x && !y && !fit_center) ? 3.0f : 0.5f;
   const gboolean has_moved = fabsf(pts[0] - old_pts0) + fabsf(pts[1] - old_pts1) > moved_threshold
     || (zoom == DT_ZOOM_MOVE && (x || y));
+  if(!from_worker)
+  {
+    port->pan_dx = zoom == DT_ZOOM_MOVE ? scale * x : 0.f;
+    port->pan_dy = zoom == DT_ZOOM_MOVE ? scale * y : 0.f;
+  }
   if(has_moved)
   {
     dt_dev_pixelpipe_transform(port->pipe, TRUE, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
@@ -3711,35 +3580,25 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   dt_pthread_mutex_unlock(&darktable.control->global_mutex);
 
   if(!has_moved
-     && fabsf(old_zoom_scale - port->zoom_scale) < 0.01f
+     && old_zoom_scale == port->zoom_scale
      && old_zoom == port->zoom
      && old_closeup == port->closeup)
     return;
 
   if(from_worker)
   {
-    // the worker is about to read the updated viewport and run
-    // dt_dev_pixelpipe_process() immediately: setting DT_DEV_PIPE_ZOOMED
-    // here would make _dev_pixelpipe_early_exit() abort this run (and
-    // loop forever while pipe->loading is set if distort round-trip
-    // error exceeds moved_threshold)
+    // validation belongs to the current request
     if(dev->gui_attached && port == &dev->full)
       dt_control_navigation_redraw();
     return;
   }
 
-  dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_CONTROL | DT_DEBUG_VERBOSE,
-    "dt_dev_zoom_move", port->pipe, NULL, NULL, NULL,
-      "set DT_DEV_PIPE_ZOOMED%s%s",
-      port->widget ? ", redraw_widget" : "",
-      port == &dev->full ? ", navigation_redraw" : "");
-  // Mark pipe as needing zoom update
-  port->pipe->changed |= DT_DEV_PIPE_ZOOMED;
-
   if(port->widget)
   {
-    if(dt_pipe_processing(port->pipe) && port == &dev->full)
-      dt_dev_pixelpipe_set_shutdown(port->pipe, DT_DEV_PIXELPIPE_STOP_ZOOM);
+    // a pan leaves the sampling grid intact. The redraw after publication
+    // checks the new frame against the latest viewport
+    if(zoom != DT_ZOOM_MOVE && zoom != DT_ZOOM_POSITION && dt_pipe_pending(port->pipe))
+      dt_pipe_request(port->pipe);
     dt_control_queue_redraw_widget(port->widget);
   }
   if(port == &dev->full)
@@ -3754,10 +3613,6 @@ void dt_dev_zoom_move(dt_dev_viewport_t *port,
                       const float y,
                       const gboolean constrain)
 {
-  // Public callers are GUI/input paths and retain off-image mask-handle
-  // panning. Worker-side viewport validation calls _dev_zoom_move() directly
-  // with from_worker=TRUE so it updates port in place without setting
-  // DT_DEV_PIPE_ZOOMED.
   _dev_zoom_move(port, zoom, scale, closeup, x, y, constrain, FALSE, FALSE);
 }
 
@@ -3811,23 +3666,14 @@ void dt_dev_get_pointer_zoom_pos_from_bounds(dt_dev_viewport_t *port,
   *zoom_scale = dt_dev_get_zoom_scale(port, zoom, 1<<closeup, TRUE);
 }
 
-void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
-                                dt_dev_zoom_t *zoom,
-                                int *closeup,
-                                float *x,
-                                float *y)
+static void _viewport_center(dt_dev_viewport_t *port, float *x, float *y)
 {
-  dt_pthread_mutex_lock(&(darktable.control->global_mutex));
-
-  if(zoom)    *zoom = port->zoom;
-  if(closeup) *closeup = port->closeup;
-
-  if(x && y && port->pipe)
+  if(x && y)
   {
     // A pipe that hasn't produced dimensions yet (never processed, or in the
     // middle of an image switch) would turn the normalisation below into a
     // division by zero and send the viewport off to infinity.
-    if(port->pipe->processed_width && port->pipe->processed_height)
+    if(port->pipe && port->pipe->processed_width && port->pipe->processed_height)
     {
       float pts[2] = { port->zoom_x, port->zoom_y };
       dt_dev_distort_transform_plus(port->dev ? port->dev : darktable.develop,
@@ -3842,7 +3688,69 @@ void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
     else
       *x = *y = 0.0f;
   }
-  dt_pthread_mutex_unlock(&(darktable.control->global_mutex));
+}
+
+void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
+                                dt_dev_zoom_t *zoom,
+                                int *closeup,
+                                float *x,
+                                float *y)
+{
+  dt_pthread_mutex_lock(&darktable.control->global_mutex);
+  if(zoom) *zoom = port->zoom;
+  if(closeup) *closeup = port->closeup;
+  _viewport_center(port, x, y);
+  dt_pthread_mutex_unlock(&darktable.control->global_mutex);
+}
+
+// leave room for one step back and put the rest of the margin ahead
+// of the pan. Center the frame for a jump larger than the usual margin
+static double _pan_offset(const double step, const double spare)
+{
+  return step ? copysign(MAX(0.0, spare * 0.5 - fabs(step)), step) : 0.0;
+}
+
+static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev_pixelpipe_t *pipe)
+{
+  if(!port)
+    return (dt_dev_render_request_t){ .roi = { 0, 0, pipe->processed_width, pipe->processed_height, 1.f } };
+
+  float zx, zy;
+  dt_pthread_mutex_lock(&darktable.control->global_mutex);
+  _viewport_center(port, &zx, &zy);
+  const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
+  const float scale = dt_dev_get_zoom_scale(port, port->zoom, 1, FALSE) * density;
+  const int closeup = 1 << port->closeup;
+  const float samples = density / closeup;
+  const float width = port->width * samples, height = port->height * samples;
+  const float dx = port->pan_dx * samples, dy = port->pan_dy * samples;
+  dt_pthread_mutex_unlock(&darktable.control->global_mutex);
+
+  const int w = MAX(1, (int)(scale * pipe->processed_width));
+  const int h = MAX(1, (int)(scale * pipe->processed_height));
+  const gboolean screen = !dt_pipe_is_image(pipe);
+  const float margin = screen && !pipe->view.interactive
+    ? dt_conf_get_float("darkroom/ui/anticipate_move") : 1.f;
+  const int wd = MIN((int)(width * margin) + 2 * closeup, w);
+  const int ht = MIN((int)(height * margin) + 2 * closeup, h);
+  const double x = w * (.5 + zx), y = h * (.5 + zy);
+  const dt_iop_roi_t *const old = &pipe->settled;
+  const gboolean same_grid = margin > 1.f && !pipe->loading && old->scale == scale
+    && old->width == wd && old->height == ht && old->x + wd <= w && old->y + ht <= h;
+  dt_iop_roi_t roi;
+  if(same_grid
+     && old->x <= MAX(0, x - width / 2) && old->x + wd >= MIN(w, x + width / 2)
+     && old->y <= MAX(0, y - height / 2) && old->y + ht >= MIN(h, y + height / 2))
+    roi = *old;
+  else
+  {
+    const double cx = x + (same_grid ? _pan_offset(dx, wd - width) : 0.0);
+    const double cy = y + (same_grid ? _pan_offset(dy, ht - height) : 0.0);
+    roi = (dt_iop_roi_t){ CLAMP(cx - wd / 2, 0, w - wd), CLAMP(cy - ht / 2, 0, h - ht), wd, ht, scale };
+  }
+
+  const gboolean window = screen && (wd < w || ht < h);
+  return (dt_dev_render_request_t){ .roi = roi, .filter_margin = window && !pipe->view.late_scaling ? 256 : 0 };
 }
 
 void dt_dev_snapshot_zoom_pos(dt_dev_viewport_t *port)

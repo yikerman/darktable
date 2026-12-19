@@ -69,7 +69,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", required=True, type=Path)
     parser.add_argument("--workdir", required=True, type=Path)
-    parser.add_argument("--backend", choices=("CPU", "Vulkan", "Metal", "D3D12"), default="CPU")
+    parser.add_argument("--backend", choices=("CPU", "OpenCL", "Vulkan", "Metal", "D3D12"), default="CPU")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=args.workdir) as tmp:
         root = Path(tmp).resolve()

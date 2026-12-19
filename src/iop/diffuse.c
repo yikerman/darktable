@@ -732,18 +732,30 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *params, dt_dev_pixelp
   piece->resolved_size = p->threshold > 0.f ? sizeof(piece->plan.domain) : 0;
 }
 
-static int _scales(const dt_iop_diffuse_params_t *p, const float zoom)
+static int _scales(const dt_dev_pixelpipe_iop_t *piece, const float zoom)
 {
+  const dt_iop_diffuse_params_t *const p = piece->data;
   const float radius = (p->radius + p->radius_center) * 2.f / zoom;
-  const int scales = num_steps_to_reach_equivalent_sigma(B_SPLINE_SIGMA, radius);
-  return CLAMP(scales, 1, MAX_NUM_SCALES);
+  const int steps = num_steps_to_reach_equivalent_sigma(B_SPLINE_SIGMA, radius);
+  const int scales = MIN(steps, MAX_NUM_SCALES);
+  const dt_dev_pixelpipe_t *const pipe = piece->pipe;
+  if(scales > 1 && p->threshold == 0.f && dt_pipe_is_canvas(pipe)
+     && !dt_pipe_is_image(pipe) && !pipe->view.late_scaling)
+  {
+    // at zero weight the coarsest blur and residual reconstruct their input.
+    // On the canvas omit one outer scale below a Gaussian weight of 0.0001
+    const float outer = equivalent_sigma_at_step(B_SPLINE_SIGMA, scales - 1) * zoom;
+    if(outer - p->radius_center > sqrtf(-logf(1e-4f)) * p->radius)
+      return scales - 1;
+  }
+  return scales;
 }
 
 void modify_roi_in(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
                    const dt_iop_roi_t *roi_out, dt_iop_roi_t *roi_in)
 {
   const dt_iop_diffuse_params_t *const p = piece->data;
-  const int scales = _scales(p, fmaxf(piece->iscale / roi_out->scale, 1.f));
+  const int scales = _scales(piece, fmaxf(piece->iscale / roi_out->scale, 1.f));
   // each scale needs two steps for the spline and one more for diffusion
   const int radius = 3 * ((1 << scales) - 1) * MAX(p->iterations, 1);
   *roi_in = dt_iop_window_input(piece, roi_out, dt_pipe_is_fast(piece->pipe) ? 0 : radius);
@@ -757,7 +769,7 @@ void tiling_callback(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece,
   if(!dt_pipe_is_fast(piece->pipe))
   {
     // a padded tile needs both low-frequency planes even when the full frame can reuse its output
-    tiling->factor = 4.f + _scales(piece->data, fmaxf(piece->iscale / roi_in->scale, 1.f));
+    tiling->factor = 4.f + _scales(piece, fmaxf(piece->iscale / roi_in->scale, 1.f));
   }
 }
 
@@ -771,7 +783,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   const halide_dimension_t *const in = call->input->dim;
   const dt_iop_roi_t roi = { in[0].min, in[1].min, in[0].extent, in[1].extent, piece->processed_roi_in.scale };
   const float zoom = fmaxf(piece->iscale / roi.scale, 1.f);
-  const int scales = _scales(p, zoom);
+  const int scales = _scales(piece, zoom);
   const int iterations = MAX(p->iterations, 1);
   const float regularization = powf(10.f, p->regularization) - 1.f;
   const float variance = powf(10.f, p->variance_threshold);

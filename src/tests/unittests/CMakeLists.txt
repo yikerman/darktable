@@ -1,3 +1,12 @@
+function(dt_add_gpu_tests)
+  foreach(suite IN LISTS ARGN)
+    foreach(gpu IN LISTS DT_GPUS)
+      add_test(NAME ${suite}_${gpu} COMMAND ${suite} ${gpu})
+      set_tests_properties(${suite}_${gpu} PROPERTIES SKIP_RETURN_CODE 77)
+    endforeach()
+  endforeach()
+endfunction()
+
 add_subdirectory(catalog)
 add_subdirectory(common)
 add_subdirectory(hdr)

@@ -1596,8 +1596,6 @@ static void _request_readout(GtkWidget *widget, dt_iop_module_t *module)
   if(!module->enabled || !dev->gui_attached || dev->gui_leaving) return;
   dt_dev_pixelpipe_t *const pipe = module->readout_pipe == DT_DEV_PIXELPIPE_FULL
     ? dev->full.pipe : dev->preview_pipe;
-  // a running worker can restart before GTK handles the redraw
-  dt_dev_pixelpipe_capture_observations(dev, pipe);
   dt_pipe_request(pipe);
   dt_control_queue_redraw_center();
 }
@@ -2757,11 +2755,6 @@ void dt_iop_request_focus(dt_iop_module_t *module)
 
   dev->gui_module = module;
   dev->focus_hash = TRUE;
-
-  // a worker may restart on this focus change before the next expose
-  dt_dev_pixelpipe_capture_view(dev, dev->full.pipe);
-  dt_dev_pixelpipe_capture_view(dev, dev->preview_pipe);
-  dt_dev_pixelpipe_capture_view(dev, dev->preview2.pipe);
 
   /* lets lose the focus of previous focus module*/
   if(out_focus_module)
@@ -4384,7 +4377,6 @@ void dt_iop_request_operation_display(dt_iop_module_t *module, const int mode)
 {
   if(module->request_operation_display == mode) return;
   module->request_operation_display = mode;
-  dt_dev_pixelpipe_capture_view(module->dev, module->dev->full.pipe);
   dt_dev_invalidate(module->dev);
   dt_control_queue_redraw_center();
 }

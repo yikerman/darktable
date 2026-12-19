@@ -37,17 +37,19 @@ endif()
 
 include(DefineOptions.cmake)
 
-# the renderer and processing preferences expose the same platform backend
+# the first GPU is the default in preferences
 if(APPLE)
-  set(DT_GPU metal)
-  set(DT_GPU_LABEL Metal)
+  set(DT_GPU_LABELS Metal)
 elseif(WIN32)
-  set(DT_GPU d3d12)
-  set(DT_GPU_LABEL D3D12)
+  set(DT_GPU_LABELS OpenCL D3D12 Vulkan)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(DT_GPU_LABELS OpenCL Vulkan)
 else()
-  set(DT_GPU vulkan)
-  set(DT_GPU_LABEL Vulkan)
+  set(DT_GPU_LABELS Vulkan OpenCL)
 endif()
+list(GET DT_GPU_LABELS 0 DT_DEFAULT_GPU)
+list(JOIN DT_GPU_LABELS ", " DT_GPU_NAMES)
+string(TOLOWER "${DT_GPU_LABELS}" DT_GPUS)
 
 # Include GNUInstallDirs, which sets sensible defaults for install directories.
 # See https://cmake.org/cmake/help/v3.0/module/GNUInstallDirs.html for further information.
