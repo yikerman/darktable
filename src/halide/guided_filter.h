@@ -55,19 +55,7 @@ Halide::Func guided_filter(const Halide::Target &target, const Image &image,
   filtered(x, y) = clamp(r * coefficients(x, y, 0) + g * coefficients(x, y, 1)
                           + b * coefficients(x, y, 2) + coefficients(x, y, 3), low, high);
 
-  model.compute_root().bound(c, 0, 4).reorder(c, x, y).unroll(c);
-  filtered.compute_root();
-  if(target.has_gpu_feature())
-  {
-    Var xi, yi;
-    model.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-    filtered.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-  }
-  else
-  {
-    model.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
-    filtered.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
-  }
+  schedule_channels(target, model, x, y, c, 4);
   return filtered;
 }
 }

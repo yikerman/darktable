@@ -15,7 +15,7 @@ namespace dt
 // transpose each mean so both scans read adjacent columns together
 inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
                                 Halide::Expr first, Halide::Expr extent, Halide::Expr radius,
-                                const int channels)
+                                const int channels, const bool next_scan)
 {
   using namespace Halide;
   Var x, y, c, block, xi, bi;
@@ -52,7 +52,9 @@ inline Halide::Func box_columns(const Halide::Target &target, Halide::Func src,
     rolling.update().reorder(c, r, x, block).unroll(c)
            .gpu_tile(x, block, xi, bi, 128, 1, TailStrategy::GuardWithIf);
     initial.compute_at(rolling, xi);
-    schedule_channels(target, mean, y, x, c, channels);
+    // only the next scan needs a contiguous transpose. Let the final
+    // consumer read and normalize the running sum directly
+    if(next_scan) schedule_channels(target, mean, y, x, c, channels);
   }
   else
   {
@@ -75,8 +77,8 @@ Halide::Func box_mean(const Halide::Target &target, const Image &image, Halide::
 {
   for(int i = 0; i < passes; i++)
   {
-    src = box_columns(target, src, image.dim(1).min(), image.dim(1).extent(), radius, channels);
-    src = box_columns(target, src, image.dim(0).min(), image.dim(0).extent(), radius, channels);
+    src = box_columns(target, src, image.dim(1).min(), image.dim(1).extent(), radius, channels, true);
+    src = box_columns(target, src, image.dim(0).min(), image.dim(0).extent(), radius, channels, i + 1 < passes);
   }
   return src;
 }

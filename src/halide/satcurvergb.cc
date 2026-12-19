@@ -114,27 +114,32 @@ struct Guided
     guide(x, y, c) = mux(c, { jch[0] * scale, jch[1] * cos(jch[2]) * scale,
                                jch[1] * sin(jch[2]) * scale, source.ucs_coordinate(jch) });
     raw(x, y) = guide(x, y, 3);
-    guide.compute_root().bound(c, 0, 4).reorder(c, x, y).unroll(c);
+    dt::schedule_channels(target, guide, x, y, c, 4);
+
+    const Func filtered = dt::guided_filter(target, source.input, guide, raw, radius,
+                                            feathering, 1.f, 0.f, 1.f);
+    // the same correction contributes to all nine neighboring noise estimates
+    Func correction;
+    correction(x, y) = filtered(x, y) - raw(x, y);
+    correction.compute_root();
     if(target.has_gpu_feature())
     {
       Var xi, yi;
-      guide.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      correction.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
     }
     else
-      guide.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+      correction.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
 
-    const Func filtered = dt::guided_filter(target, source.input, guide, raw, radius,
-                                             feathering, 1.f, 0.f, 1.f);
     const Expr value = raw(x, y);
     const Expr weight = _smoothstep(protect_from, protect_to, value);
-    coordinate = value + weight * (filtered(x, y) - value);
+    coordinate = value + weight * correction(x, y);
     Expr residual = 0.f, edge = 0.f;
     for(int dy = -1; dy <= 1; dy++)
       for(int dx = -1; dx <= 1; dx++)
       {
         const Expr i = clamp(x + dx, source.input.dim(0).min(), source.input.dim(0).max());
         const Expr j = clamp(y + dy, source.input.dim(1).min(), source.input.dim(1).max());
-        const Expr diff = raw(i, j) - filtered(i, j);
+        const Expr diff = correction(i, j);
         residual += diff * diff;
         for(int ch = 0; ch < 3; ch++)
         {
