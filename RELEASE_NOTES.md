@@ -344,6 +344,15 @@ changes (where available).
 - The darkroom reuses processed pixels when you zoom, pan, adjust
   settings or undo and redo an edit.
 
+- When you pan a zoomed image, darktable can finish rendering a sharp
+  frame while you move. It prepares more pixels in the direction of
+  travel and refreshes exposed edges even without a navigation preview.
+
+- Undo and redo respond faster in the darkroom.
+
+- Local contrast reconstructs only the area needed for a zoomed view.
+  Local contrast and mask feathering use fewer temporary GPU buffers.
+
 - Reduced processing time for diffuse or sharpen, denoise (profiled),
   highlight reconstruction, the color and contrast equalizers, mask
   feathering and healing in retouch.
