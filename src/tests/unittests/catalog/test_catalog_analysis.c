@@ -542,6 +542,44 @@ static void _diffuse_window(void **state)
   assert_true(frame.factor >= tile.factor);
 }
 
+static void _diffuse_support(void **state)
+{
+  dt_dev_pixelpipe_t *const pipe = *state;
+  _load(pipe, "diffuse");
+  dt_dev_pixelpipe_iop_t *const piece = pipe->nodes->data;
+  piece->plan.domain = (dt_iop_roi_t){ 0, 0, W, H, 1.f };
+  const dt_iop_roi_t point = { W/2, H/2, 1, 1, 1.f };
+
+  // spans of 3 and 4 both reach the fourth scale, but only the former
+  // gives it negligible weight. Each step adds three taps of support
+  const struct
+  {
+    dt_dev_pixelpipe_type_t type;
+    gboolean hq;
+    int span;
+    float threshold;
+    int radius;
+  } cases[] = {
+    { DT_DEV_PIXELPIPE_FULL, FALSE, 3, 0.f, 21 },
+    { DT_DEV_PIXELPIPE_FULL, FALSE, 4, 0.f, 45 },
+    { DT_DEV_PIXELPIPE_FULL, FALSE, 3, .5f, 45 },
+    { DT_DEV_PIXELPIPE_FULL, TRUE, 3, 0.f, 45 },
+    { DT_DEV_PIXELPIPE_FULL | DT_DEV_PIXELPIPE_IMAGE, FALSE, 3, 0.f, 45 },
+    { DT_DEV_PIXELPIPE_EXPORT, FALSE, 3, 0.f, 45 },
+  };
+  for(size_t i = 0; i < G_N_ELEMENTS(cases); i++)
+  {
+    pipe->type = cases[i].type;
+    pipe->view.late_scaling = cases[i].hq;
+    *(int *)module->get_p(module->params, "radius") = cases[i].span;
+    *(float *)module->get_p(module->params, "threshold") = cases[i].threshold;
+    dt_iop_commit_params(module, module->params, module->blend_params, pipe, piece);
+    dt_iop_roi_t input;
+    module->modify_roi_in(module, piece, &point, &input);
+    assert_int_equal(input.width, 1 + 2 * cases[i].radius);
+  }
+}
+
 static void _filter_margin(void **state)
 {
   dt_dev_pixelpipe_t *const pipe = dev.full.pipe;
@@ -1265,6 +1303,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test_setup_teardown(_wavelet_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_wavelet_scales, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_diffuse_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_diffuse_support, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filter_margin, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_zone_pair, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_filmic, _setup, _teardown),
