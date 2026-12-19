@@ -2157,7 +2157,7 @@ static gboolean _finish_operation(dt_dev_pixelpipe_iop_t *piece,
     if(!result || dt_develop_blend_halide(piece, &images, result, in, out))
     {
       dt_halide_free(result);
-      pipe->device_error = TRUE;
+      if(_attempt_live(pipe)) pipe->device_error = TRUE;
       return FALSE;
     }
     dt_halide_free(output->pixels);

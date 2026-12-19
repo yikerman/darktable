@@ -519,6 +519,7 @@ static int _refine_plane(dt_dev_pixelpipe_iop_t *piece, const dt_iop_roi_t *roi,
   const size_t n = _get_post_operations(r, piece->colors, opacity, ops);
   for(size_t i = 0; i < n; i++)
   {
+    if(dt_dev_piece_shutdown(piece, TRUE)) return halide_error_code_generic_error;
     dt_halide_buffer_t *const result = dt_halide_alloc_channels(backend, roi, 1);
     if(!result) return halide_error_code_out_of_memory;
     const int err = _mask_step(piece, roi, r, opacity, ops[i], backend, &(*plane)->buffer, &result->buffer);
