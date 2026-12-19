@@ -186,6 +186,11 @@ static void _undo_do_undo_redo(dt_undo_t *self,
 {
   if(!self) return;
 
+  // the darkroom queues its render. Reserve the modal grab for actions
+  // that can operate on a selection of images
+  const gboolean modal = filter != DT_UNDO_DEVELOP;
+  if(modal) dt_gui_cursor_set_busy();
+
   LOCK;
 
   // we take/remove item from the FROM list and add them into the TO list:
@@ -295,20 +300,17 @@ static void _undo_do_undo_redo(dt_undo_t *self,
 
   dt_collection_update_query(darktable.collection,
                              DT_COLLECTION_CHANGE_RELOAD, DT_COLLECTION_PROP_UNDEF, imgs);
+  if(modal) dt_gui_cursor_clear_busy();
 }
 
 void dt_undo_do_redo(dt_undo_t *self, const uint32_t filter)
 {
-  dt_gui_cursor_set_busy();
   _undo_do_undo_redo(self, filter, DT_ACTION_REDO);
-  dt_gui_cursor_clear_busy();
 }
 
 void dt_undo_do_undo(dt_undo_t *self, const uint32_t filter)
 {
-  dt_gui_cursor_set_busy();
   _undo_do_undo_redo(self, filter, DT_ACTION_UNDO);
-  dt_gui_cursor_clear_busy();
 }
 
 static void _undo_clear_list(GList **list, const uint32_t filter)
