@@ -360,6 +360,10 @@ changes (where available).
   highlight reconstruction, the color and contrast equalizers, mask
   feathering and healing in retouch.
 
+- Diffuse or sharpen can skip the largest blur scale when it has very
+  little effect on the darkroom view. This saves memory and speeds up
+  editing. High quality processing and exports keep all scales.
+
 - The darkroom updates at reduced resolution while you drag a module
   slider. When you release it, darktable restores full detail in the
   main view before refreshing the navigation preview and scopes.
