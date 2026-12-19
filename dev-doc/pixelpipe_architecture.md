@@ -23,6 +23,8 @@ A pan moves the viewport on the same sampling grid. A pending render
 can finish. Each redraw checks whether the accepted frame covers the
 visible part of the image at the requested scale. Missing coverage
 requests the latest window even if there is no overview to fill the gap.
+Relative panning places the existing margin along the direction of travel,
+keeping room for a step back up to the usual centered margin.
 Snapshots and duplicate previews never determine that window.
 
 During a darkroom slider drag, the widget keeps the latest position until

@@ -3558,6 +3558,11 @@ static void _dev_zoom_move(dt_dev_viewport_t *port,
   const float moved_threshold = (zoom == DT_ZOOM_MOVE && !x && !y && !fit_center) ? 3.0f : 0.5f;
   const gboolean has_moved = fabsf(pts[0] - old_pts0) + fabsf(pts[1] - old_pts1) > moved_threshold
     || (zoom == DT_ZOOM_MOVE && (x || y));
+  if(!from_worker)
+  {
+    port->pan_dx = zoom == DT_ZOOM_MOVE ? scale * x : 0.f;
+    port->pan_dy = zoom == DT_ZOOM_MOVE ? scale * y : 0.f;
+  }
   if(has_moved)
   {
     dt_dev_pixelpipe_transform(port->pipe, TRUE, 0, DT_DEV_TRANSFORM_DIR_ALL_GEOMETRY, pts, 1);
@@ -3692,6 +3697,13 @@ void dt_dev_get_viewport_params(dt_dev_viewport_t *port,
   dt_pthread_mutex_unlock(&darktable.control->global_mutex);
 }
 
+// leave room for one step back and put the rest of the margin ahead
+// of the pan. Center the frame for a jump larger than the usual margin
+static double _pan_offset(const double step, const double spare)
+{
+  return step ? copysign(MAX(0.0, spare * 0.5 - fabs(step)), step) : 0.0;
+}
+
 static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev_pixelpipe_t *pipe)
 {
   if(!port)
@@ -3703,8 +3715,9 @@ static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev
   const float density = port->ppd / (pipe->view.interactive ? 3.f : 1.f);
   const float scale = dt_dev_get_zoom_scale(port, port->zoom, 1, FALSE) * density;
   const int closeup = 1 << port->closeup;
-  const float width = port->width * density / closeup;
-  const float height = port->height * density / closeup;
+  const float samples = density / closeup;
+  const float width = port->width * samples, height = port->height * samples;
+  const float dx = port->pan_dx * samples, dy = port->pan_dy * samples;
   dt_pthread_mutex_unlock(&darktable.control->global_mutex);
 
   const int w = MAX(1, (int)(scale * pipe->processed_width));
@@ -3715,16 +3728,20 @@ static dt_dev_render_request_t _viewport_request(dt_dev_viewport_t *port, dt_dev
   const int wd = MIN((int)(width * margin) + 2 * closeup, w);
   const int ht = MIN((int)(height * margin) + 2 * closeup, h);
   const double x = w * (.5 + zx), y = h * (.5 + zy);
-  dt_iop_roi_t roi = { CLAMP(x - wd / 2, 0, w - wd), CLAMP(y - ht / 2, 0, h - ht), wd, ht, scale };
-
-  // a small pan can move the viewport inside the accepted frame. Preserve
-  // that sampling rectangle through edits and temporary drag feedback
   const dt_iop_roi_t *const old = &pipe->settled;
-  if(margin > 1.f && !pipe->loading && old->scale == scale && old->width == wd && old->height == ht
-     && old->x + wd <= w && old->y + ht <= h
+  const gboolean same_grid = margin > 1.f && !pipe->loading && old->scale == scale
+    && old->width == wd && old->height == ht && old->x + wd <= w && old->y + ht <= h;
+  dt_iop_roi_t roi;
+  if(same_grid
      && old->x <= MAX(0, x - width / 2) && old->x + wd >= MIN(w, x + width / 2)
      && old->y <= MAX(0, y - height / 2) && old->y + ht >= MIN(h, y + height / 2))
     roi = *old;
+  else
+  {
+    const double cx = x + (same_grid ? _pan_offset(dx, wd - width) : 0.0);
+    const double cy = y + (same_grid ? _pan_offset(dy, ht - height) : 0.0);
+    roi = (dt_iop_roi_t){ CLAMP(cx - wd / 2, 0, w - wd), CLAMP(cy - ht / 2, 0, h - ht), wd, ht, scale };
+  }
 
   const gboolean window = screen && (wd < w || ht < h);
   return (dt_dev_render_request_t){ .roi = roi, .filter_margin = window && !pipe->view.late_scaling ? 256 : 0 };

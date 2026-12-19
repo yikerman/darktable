@@ -156,6 +156,7 @@ typedef struct dt_dev_viewport_t
   dt_dev_zoom_t zoom;
   int closeup;
   float zoom_x, zoom_y;
+  float pan_dx, pan_dy; // last relative move in viewport pixels
   float zoom_scale;
 
   /* Viewport centre carried over to the next image, as a fraction of the
