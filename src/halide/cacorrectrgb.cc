@@ -61,9 +61,9 @@ public:
   {
     Var x, y, c;
     const Target device_target = this->get_target();
-    Func mean, samples;
-    mean(x, y, c) = gaussian.blur(device_target, grid, source, 3)(x, y, c);
-    dt::schedule_channels(device_target, mean, x, y, c, 3);
+    Func samples;
+    const Func mean = gaussian.blur(device_target, grid, source, 3);
+    dt::Gaussian::store_sum(device_target, mean, 3);
 
     const Expr g = source(x, y, 0), avg = mean(x, y, 0);
     const Expr value = max(g, 1e-6f);

@@ -90,6 +90,17 @@ struct Gaussian
     return result;
   }
 
+  // the CPU scan already stores the sum of both directions. On the GPU
+  // materialize it when another scan or several consumers will read it
+  static void store_sum(const Halide::Target &target, Halide::Func sum, const int channels)
+  {
+    if(target.has_gpu_feature())
+    {
+      const auto axes = sum.args();
+      schedule_channels(target, sum, axes[0], axes[1], axes[2], channels);
+    }
+  }
+
   template<typename Image, typename Clamp>
   Halide::Func blur(const Halide::Target &target, const Image &image, Halide::Func src,
                     const int channels, Clamp limit)
@@ -97,11 +108,7 @@ struct Gaussian
     // sum the opposing scans before starting the other axis so their two
     // planes can retire and the next scan reads contiguous columns
     Halide::Func vertical = columns(target, src, image.dim(1).min(), image.dim(1).extent(), channels, limit);
-    if(target.has_gpu_feature())
-    {
-      const auto axes = vertical.args();
-      schedule_channels(target, vertical, axes[0], axes[1], axes[2], channels);
-    }
+    store_sum(target, vertical, channels);
     return columns(target, vertical, image.dim(0).min(), image.dim(0).extent(), channels, limit);
   }
 

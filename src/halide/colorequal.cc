@@ -52,9 +52,8 @@ struct ChromaGuide
     Var c;
     const bool prefilter = !brightness;
     const auto average = [&](Func values, int channels) {
-      Func mean;
-      mean(x, y, c) = gaussian.blur(device_target, grid, values, channels)(x, y, c);
-      dt::schedule_channels(device_target, mean, x, y, c, channels);
+      const Func mean = gaussian.blur(device_target, grid, values, channels);
+      dt::Gaussian::store_sum(device_target, mean, channels);
       return mean;
     };
 
