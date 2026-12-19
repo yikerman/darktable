@@ -353,6 +353,9 @@ changes (where available).
 - Local contrast reconstructs only the area needed for a zoomed view.
   Local contrast and mask feathering use fewer temporary GPU buffers.
 
+- When you change a setting during mask processing, darktable can skip
+  the remaining mask refinements and start rendering the new edit sooner.
+
 - Reduced processing time for diffuse or sharpen, denoise (profiled),
   highlight reconstruction, the color and contrast equalizers, mask
   feathering and healing in retouch.
