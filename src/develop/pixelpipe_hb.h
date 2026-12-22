@@ -378,6 +378,7 @@ typedef struct dt_dev_pixelpipe_t
   dt_imgid_t output_imgid;
   dt_atomic_int shutdown;
   gboolean device_error; // retry this plan on the host
+  const struct dt_iop_module_t *device_error_module; // where it happened, NULL outside a module
   // running in a tiling context?
   gboolean tiling;
   dt_iop_roi_t settled; // last full quality viewport on this worker

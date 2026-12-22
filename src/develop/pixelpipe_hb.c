@@ -2086,7 +2086,11 @@ static gboolean _execute_range(dt_dev_pixelpipe_t *pipe, dt_pipe_range_t range,
   {
     if(!_attempt_live(pipe)) return FALSE;
     const dt_pipe_stage_t stage = p == range.last ? range.stage : DT_PIPE_RESULT;
-    if(!_execute_step(p, image, readout, stage)) return FALSE;
+    if(!_execute_step(p, image, readout, stage))
+    {
+      if(pipe->device_error) pipe->device_error_module = p->module;
+      return FALSE;
+    }
     if(pipe->nocache)
     {
       if(!p->plan.previous) dt_dev_pixelpipe_cache_release_source(pipe);
@@ -2295,6 +2299,7 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   pipe->mask_display_empty = FALSE;
   pipe->bypass_blendif = FALSE;
   pipe->device_error = FALSE;
+  pipe->device_error_module = NULL;
 
   dt_pipe_pixels_t image = { 0 };
   dt_pipe_outputs_t readout = { .observations = dt_dev_observations_new(measurements) };
@@ -2320,6 +2325,19 @@ static gboolean _attempt(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   dt_free_align(readout.inks);
   dt_free_align(readout.scratch);
   return complete;
+}
+
+static void _report_device_error(const dt_dev_pixelpipe_t *pipe)
+{
+  const dt_iop_module_t *const module = pipe->device_error_module;
+  dt_print(DT_DEBUG_ALWAYS, "[halide] %s failed, retrying on CPU: `%s' [%s] %s", dt_halide_name(pipe->halide),
+           module ? module->op : "source", dt_dev_pixelpipe_type_to_str(pipe->type), pipe->image.filename);
+  // the other pipes render thumbnails and previews nobody is waiting for
+  if(!dt_pipe_is_export(pipe) && !dt_pipe_is_full(pipe)) return;
+  if(module)
+    dt_control_log(_("GPU processing failed in `%s', using the CPU"), module->name());
+  else
+    dt_control_log(_("GPU processing failed, using the CPU"));
 }
 
 gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
@@ -2363,7 +2381,7 @@ gboolean dt_dev_pixelpipe_render(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev,
   gboolean complete = _attempt(pipe, dev, roi, pts, last, preview);
   if(pipe->device_error && _attempt_live(pipe))
   {
-    dt_print(DT_DEBUG_ALWAYS, "[halide] %s failed, retrying on CPU", dt_halide_name(pipe->halide));
+    _report_device_error(pipe);
     pipe->halide = dt_halide_backend(NULL);
     dt_dev_pixelpipe_cache_flush(pipe);
     dt_dev_pixelpipe_cache_begin(pipe);
