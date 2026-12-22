@@ -146,6 +146,7 @@ FILE(GLOB SOURCE_FILES
   "develop/masks/undo.c"
   "develop/masks/verify.c"
   "develop/pixelpipe.c"
+  "develop/pixelpipe_cache.c"
   "develop/preview_data.c"
   "develop/tiling.c"
   "dtgtk/button.c"

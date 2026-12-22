@@ -17,8 +17,12 @@
 */
 
 #include "develop/pixelpipe_cache.h"
+#include "develop/develop.h"
 #include "develop/format.h"
-#include "develop/pixelpipe.h"
+#include "develop/pixelpipe_hb.h"
+#include "develop/preview_data.h"
+#include "halide/kernels.h"
+
 #include <stdlib.h>
 
 typedef struct dt_dev_pixelpipe_cacheline_t
@@ -31,7 +35,7 @@ typedef struct dt_dev_pixelpipe_cacheline_t
   gboolean pending;
 } dt_dev_pixelpipe_cacheline_t;
 
-static inline size_t _get_pipe_cache_mem(const dt_dev_pixelpipe_t *pipe)
+size_t dt_dev_pixelpipe_cache_bytes(const dt_dev_pixelpipe_t *pipe)
 {
   return  pipe->cache.allmem
         + pipe->cache.source_bytes
@@ -228,12 +232,6 @@ gboolean dt_dev_pixelpipe_cache_available(dt_dev_pixelpipe_t *pipe,
   return _find(pipe, hash, size) >= 0;
 }
 
-static size_t _planned_bytes(const dt_dev_pixelpipe_iop_t *piece)
-{
-  const dt_iop_roi_t *const roi = &piece->processed_roi_out;
-  return piece->plan.bpp * roi->width * roi->height;
-}
-
 dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const dt_hash_t hash,
                                                 const size_t size, dt_iop_buffer_dsc_t *format)
 {
@@ -255,6 +253,22 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(dt_dev_pixelpipe_t *pipe, const 
   cache->lastline = hit;
   *format = cache->lines[hit].dsc;
   return cache->lines[hit].pixels;
+}
+
+dt_halide_buffer_t *dt_dev_pixelpipe_cache_take(dt_dev_pixelpipe_t *pipe, const dt_hash_t key,
+                                                const size_t size, dt_iop_buffer_dsc_t *format)
+{
+  dt_halide_buffer_t *const hit = dt_dev_pixelpipe_cache_read(pipe, key, size, format);
+  if(!hit) return NULL;
+  dt_halide_ref(hit);
+  // when the reuse point moves, only this reader still needs the old input
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  if(cache->lastline >= DT_PIPECACHE_MIN && _retained_slot(cache, key) < 0)
+  {
+    _free_cacheline(cache, cache->lastline);
+    cache->lastline = -1;
+  }
+  return hit;
 }
 
 static int _write_slot(const dt_dev_pixelpipe_t *pipe, const dt_hash_t key)
@@ -297,6 +311,84 @@ dt_halide_buffer_t *dt_dev_pixelpipe_cache_reserve(
   return pixels;
 }
 
+void dt_dev_pixelpipe_cache_store(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                                  const dt_hash_t key, const size_t size,
+                                  const dt_iop_buffer_dsc_t *format, dt_halide_buffer_t *pixels)
+{
+  if(!pixels->buffer.device)
+  {
+    // processing can still change the format and request a mask display
+    dt_dev_pixelpipe_cacheline_t *const reserved = &pipe->cache.lines[pipe->cache.lastline];
+    reserved->dsc = *format;
+    if(pipe->mask_display) reserved->hash = DT_INVALID_HASH;
+  }
+  else if(!pipe->nocache && !pipe->mask_display && _retained_slot(&pipe->cache, key) >= 0)
+    _stage(pipe, piece, key, size, format, dt_halide_ref(pixels));
+}
+
+void dt_dev_pixelpipe_cache_keep(dt_dev_pixelpipe_t *pipe, const dt_dev_pixelpipe_iop_t *piece,
+                                 const dt_hash_t key, const size_t size,
+                                 const dt_iop_buffer_dsc_t *format, dt_halide_buffer_t *pixels)
+{
+  if(_find(pipe, key, size) < 0) _stage(pipe, piece, key, size, format, dt_halide_ref(pixels));
+}
+
+void dt_dev_pixelpipe_cache_release_source(dt_dev_pixelpipe_t *pipe)
+{
+  _release_source(&pipe->cache);
+}
+
+// the first worker uploads the decode, the others wait for it
+static gboolean _upload_decode(dt_dev_decode_t *d, void *samples, const dt_iop_roi_t *roi,
+                               const dt_iop_buffer_dsc_t *format)
+{
+  g_mutex_lock(&d->upload);
+  if(!d->pixels)
+  {
+    dt_halide_buffer_t *const src = dt_halide_wrap(roi, samples, format);
+    if(halide_copy_to_device(NULL, &src->buffer, d->target->device()))
+      dt_halide_free(src);
+    else
+    {
+      src->buffer.host = NULL;
+      d->pixels = src;
+    }
+  }
+  const gboolean uploaded = d->pixels != NULL;
+  g_mutex_unlock(&d->upload);
+  return uploaded;
+}
+
+dt_halide_buffer_t *dt_dev_pixelpipe_cache_source(dt_dev_pixelpipe_t *pipe, dt_hash_t key,
+                                                  const dt_iop_roi_t *roi, const dt_iop_buffer_dsc_t *format)
+{
+  dt_dev_pixelpipe_cache_t *const cache = &pipe->cache;
+  dt_dev_decode_t *const d = cache->decode;
+  if(!d && pipe->nocache) return dt_halide_wrap(roi, pipe->input, format);
+
+  key = dt_hash(key, &pipe->halide, sizeof(pipe->halide));
+  if(!d && cache->source_key != key) _release_source(cache);
+  if(!cache->source)
+  {
+    if(d && !_upload_decode(d, pipe->input, roi, format))
+    {
+      pipe->device_error = TRUE;
+      return NULL;
+    }
+    cache->source = dt_halide_wrap(roi, pipe->input, format);
+    if(d)
+    {
+      cache->source->buffer.device = d->pixels->buffer.device;
+      cache->source->buffer.device_interface = d->pixels->buffer.device_interface;
+      cache->source->buffer.flags = 0;
+    }
+    cache->source_key = key;
+    cache->source_bytes = dt_iop_buffer_dsc_to_bpp(format) * roi->width * roi->height;
+  }
+  cache->source->buffer.host = (uint8_t *)pipe->input;
+  return dt_halide_ref(cache->source);
+}
+
 void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
                                              const int32_t order,
                                              const char *info)
@@ -305,7 +397,7 @@ void dt_dev_pixelpipe_cache_invalidate_later(dt_dev_pixelpipe_t *pipe,
   if(!order)
   {
     _release_source(cache);
-    _discard_all_drawn(pipe);
+    dt_dev_pixelpipe_discard_drawn(pipe);
   }
   int invalidated = 0;
   for(int k = 0; k < cache->entries; k++)
@@ -349,7 +441,7 @@ void dt_dev_pixelpipe_cache_report(dt_dev_pixelpipe_t *pipe)
   dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MEMORY, "cache report", pipe, NULL, NULL, NULL,
     "working %zu MB, retained %zu MB, auxiliary %zu MB, peak pixel storage %zu MB, hits/run %.2f, hits/test %.3f",
     working / DT_MEGA, (cache->allmem - working) / DT_MEGA,
-    (_get_pipe_cache_mem(pipe) - cache->allmem) / DT_MEGA, cache->max_allmem / DT_MEGA,
+    (dt_dev_pixelpipe_cache_bytes(pipe) - cache->allmem) / DT_MEGA, cache->max_allmem / DT_MEGA,
     (double)cache->hits / MAX(1, pipe->runs), (double)cache->hits / MAX(1, cache->tests));
 }
 

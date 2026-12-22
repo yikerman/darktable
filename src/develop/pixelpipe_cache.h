@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "common/darktable.h"
 #include <inttypes.h>
 
 struct dt_dev_pixelpipe_t;
@@ -74,6 +75,30 @@ struct dt_halide_buffer_t *dt_dev_pixelpipe_cache_read(struct dt_dev_pixelpipe_t
 struct dt_halide_buffer_t *dt_dev_pixelpipe_cache_reserve(
     struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece, dt_hash_t hash,
     const struct dt_iop_roi_t *roi, const struct dt_iop_buffer_dsc_t *format);
+
+/** read a value into a reference of its own, freeing a slot that no later frame needs */
+struct dt_halide_buffer_t *dt_dev_pixelpipe_cache_take(struct dt_dev_pixelpipe_t *pipe,
+                                                        dt_hash_t hash, size_t size,
+                                                        struct dt_iop_buffer_dsc_t *format);
+
+/** complete the reserved host slot, or retain a device image that a later frame needs */
+void dt_dev_pixelpipe_cache_store(struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece,
+                                  dt_hash_t hash, size_t size, const struct dt_iop_buffer_dsc_t *format,
+                                  struct dt_halide_buffer_t *pixels);
+
+/** put a value back if other writes have rotated it out */
+void dt_dev_pixelpipe_cache_keep(struct dt_dev_pixelpipe_t *pipe, const struct dt_dev_pixelpipe_iop_t *piece,
+                                 dt_hash_t hash, size_t size, const struct dt_iop_buffer_dsc_t *format,
+                                 struct dt_halide_buffer_t *pixels);
+
+/** reference the pipe's input for a device, sharing one upload between the pipes of an image */
+struct dt_halide_buffer_t *dt_dev_pixelpipe_cache_source(struct dt_dev_pixelpipe_t *pipe, dt_hash_t hash,
+                                                         const struct dt_iop_roi_t *roi,
+                                                         const struct dt_iop_buffer_dsc_t *format);
+void dt_dev_pixelpipe_cache_release_source(struct dt_dev_pixelpipe_t *pipe);
+
+/** all pixel and mask storage held for later frames */
+size_t dt_dev_pixelpipe_cache_bytes(const struct dt_dev_pixelpipe_t *pipe);
 
 /** test availability of a cache line without destroying another, if it is not found. */
 gboolean dt_dev_pixelpipe_cache_available(struct dt_dev_pixelpipe_t *pipe, const dt_hash_t hash, const size_t size);

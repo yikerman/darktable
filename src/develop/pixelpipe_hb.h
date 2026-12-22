@@ -629,6 +629,8 @@ dt_dev_pixelpipe_iop_t *dt_dev_pixelpipe_raster_source(const dt_dev_pixelpipe_io
                                                        const char *operation,
                                                        int instance);
 gboolean dt_dev_pixelpipe_writes_raster(const dt_dev_pixelpipe_iop_t *piece);
+/** release the drawn masks shared by the last attempt */
+void dt_dev_pixelpipe_discard_drawn(dt_dev_pixelpipe_t *pipe);
 void dt_dev_pixelpipe_retain_drawn(dt_dev_coverage_t *drawing, dt_halide_buffer_t *plane);
 // the caller owns one reference on the consumer's grid
 dt_halide_buffer_t *dt_dev_get_raster_mask(const dt_dev_pixelpipe_iop_t *source, dt_mask_id_t id,
