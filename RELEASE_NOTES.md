@@ -86,7 +86,9 @@ changes (where available).
   using the CPU, select CPU here. For a single command-line export,
   append `--core --conf compute_backend=CPU` to `darktable-cli`.
   A discrete GPU is preferred over an integrated one. To use another
-  device with OpenCL or Vulkan, choose it below the backend.
+  device with OpenCL or Vulkan, choose it below the backend. If the GPU
+  fails during an export or in the darkroom, a message names the module
+  and the image is processed on the CPU.
 
 ## Performance Improvements
 
