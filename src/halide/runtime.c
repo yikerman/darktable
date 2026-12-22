@@ -48,12 +48,14 @@ const dt_halide_backend_t *dt_halide_backend(const char *name)
 }
 
 // the other backends keep the device that Halide chooses
-static const struct
+typedef struct _choice_t
 {
   const struct halide_device_interface_t *(*api)(void);
   GPtrArray *(*list)(void);
   void (*use)(const dt_halide_device_t *device);
-} _choices[] = {
+} _choice_t;
+
+static const _choice_t _choices[] = {
 #ifdef DT_HALIDE_OPENCL
   { halide_opencl_device_interface, dt_halide_opencl_devices, dt_halide_opencl_use },
 #endif
@@ -63,11 +65,11 @@ static const struct
   { NULL }
 };
 
-static int _choice(const dt_halide_backend_t *backend)
+static const _choice_t *_choice(const dt_halide_backend_t *backend)
 {
-  int i = 0;
-  while(_choices[i].api && _choices[i].api != backend->device) i++;
-  return i;
+  for(const _choice_t *c = _choices; c->api; c++)
+    if(c->api == backend->device) return c;
+  return NULL;
 }
 
 const dt_halide_backend_t *dt_halide_init(const char *name)
@@ -77,19 +79,19 @@ const dt_halide_backend_t *dt_halide_init(const char *name)
   if(!backend || !dt_halide_on_device(backend)) return cpu;
 
   const char *const wanted = dt_conf_get_string_const("gpu_device");
-  const int choice = _choice(backend);
-  if(!_choices[choice].api)
+  const _choice_t *const choice = _choice(backend);
+  if(!choice)
   {
     if(*wanted)
       dt_print(DT_DEBUG_ALWAYS, "[halide] can't choose a device for %s, using its default", backend->name);
     return backend;
   }
 
-  GPtrArray *const devices = _choices[choice].list();
+  GPtrArray *const devices = choice->list();
   const dt_halide_device_t *const device = dt_halide_devices_select(devices, wanted);
   dt_halide_devices_print(devices, device, wanted);
   if(device)
-    _choices[choice].use(device);
+    choice->use(device);
   else
     dt_print(DT_DEBUG_ALWAYS, "[halide] no GPU found for %s, processing on the CPU", backend->name);
   g_ptr_array_free(devices, TRUE);
@@ -99,9 +101,9 @@ const dt_halide_backend_t *dt_halide_init(const char *name)
 GPtrArray *dt_halide_device_names(const char *backend_name)
 {
   const dt_halide_backend_t *const backend = dt_halide_backend(backend_name);
-  const int choice = backend ? _choice(backend) : G_N_ELEMENTS(_choices) - 1;
-  if(!_choices[choice].api) return NULL;
-  GPtrArray *const devices = _choices[choice].list();
+  const _choice_t *const choice = backend ? _choice(backend) : NULL;
+  if(!choice) return NULL;
+  GPtrArray *const devices = choice->list();
   GPtrArray *const names = g_ptr_array_new_with_free_func(g_free);
   for(guint i = 0; i < devices->len; i++)
     g_ptr_array_add(names, g_strdup(((const dt_halide_device_t *)g_ptr_array_index(devices, i))->name));
