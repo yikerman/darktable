@@ -85,6 +85,8 @@ changes (where available).
   device settings. If you previously disabled OpenCL and want to keep
   using the CPU, select CPU here. For a single command-line export,
   append `--core --conf compute_backend=CPU` to `darktable-cli`.
+  A discrete GPU is preferred over an integrated one. To use another
+  device with OpenCL or Vulkan, choose it below the backend.
 
 ## Performance Improvements
 
