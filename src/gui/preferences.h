@@ -27,6 +27,8 @@ GtkWidget *dt_gui_preferences_bool(GtkGrid *grid, const char *key, const guint c
 GtkWidget *dt_gui_preferences_int(GtkGrid *grid, const char *key, const guint col,
                                   const guint line);
 GtkWidget *dt_gui_preferences_enum(dt_action_t *action, const char *key);
+/** choose a device of the processing backend that another preference selects */
+GtkWidget *dt_gui_preferences_device(const char *key, GtkWidget *backend);
 GtkWidget *dt_gui_preferences_string(GtkGrid *grid, const char *key, const guint col,
                                      const guint line);
 

@@ -36,6 +36,17 @@ if(WIN32)
     _copy_required_library(test_sample lib_darktable)
 endif(WIN32)
 
+# OpenCL device selection on simulated systems. The test supplies the Halide
+# hooks and #includes the implementation to reset its state.
+if("opencl" IN_LIST DT_GPUS)
+  add_cmocka_test(test_halide_opencl
+                  SOURCES test_halide_opencl.c
+                  LINK_LIBRARIES lib_darktable cmocka)
+  if(WIN32)
+    _copy_required_library(test_halide_opencl lib_darktable)
+  endif(WIN32)
+endif()
+
 # HDR exposure-bracket auto-alignment. Calls the public dt_hdr_alignment_* API
 # exported from lib_darktable (which carries the OpenCV-linked objects); the test
 # itself adapts at runtime to OpenCV-present / -absent builds.

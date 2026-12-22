@@ -36,6 +36,7 @@
 #include "gui/preferences_ai.h"
 #endif
 #include "gui/presets.h"
+#include "halide/runtime.h"
 #include "libs/lib.h"
 #include "preferences_gen.h"
 #ifdef USE_LUA
@@ -1647,6 +1648,51 @@ GtkWidget *dt_gui_preferences_enum(dt_action_t *action,
 
   g_signal_connect(G_OBJECT(w), "value-changed",
                    G_CALLBACK(_gui_preferences_enum_callback), (gpointer)key);
+  return w;
+}
+
+static void _device_changed(GtkWidget *widget, gpointer key)
+{
+  // the first entry is the automatic choice
+  dt_conf_set_string(key, dt_bauhaus_combobox_get(widget) > 0 ? dt_bauhaus_combobox_get_text(widget) : "");
+}
+
+// a name unknown to the backend stays stored, and is processed as automatic
+static void _list_devices(GtkWidget *widget)
+{
+  const char *key = g_object_get_data(G_OBJECT(widget), "key");
+  gchar *current = dt_conf_get_string(key);
+  GPtrArray *names = dt_halide_device_names(dt_conf_get_string_const("compute_backend"));
+
+  dt_bauhaus_combobox_clear(widget);
+  dt_bauhaus_combobox_add_aligned(widget, _("automatic"), DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  for(guint i = 0; names && i < names->len; i++)
+  {
+    const char *name = g_ptr_array_index(names, i);
+    dt_bauhaus_combobox_add_aligned(widget, name, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+    if(!g_ascii_strcasecmp(name, current)) dt_bauhaus_combobox_set(widget, i + 1);
+  }
+  gtk_widget_set_sensitive(widget, names != NULL);
+  gtk_widget_queue_draw(widget);
+
+  if(names) g_ptr_array_free(names, TRUE);
+  g_free(current);
+}
+
+static void _device_backend_changed(GtkWidget *backend, gpointer widget)
+{
+  _list_devices(widget);
+}
+
+GtkWidget *dt_gui_preferences_device(const char *key, GtkWidget *backend)
+{
+  GtkWidget *w = dt_bauhaus_combobox_new_action(NULL);
+  dt_bauhaus_combobox_set_selected_text_align(w, DT_BAUHAUS_COMBOBOX_ALIGN_LEFT);
+  g_object_set_data(G_OBJECT(w), "key", (gpointer)key);
+  _list_devices(w);
+  g_signal_connect(G_OBJECT(w), "value-changed", G_CALLBACK(_device_changed), (gpointer)key);
+  // the backend has stored its own setting by then: it connected first
+  g_signal_connect_object(G_OBJECT(backend), "value-changed", G_CALLBACK(_device_backend_changed), w, 0);
   return w;
 }
 

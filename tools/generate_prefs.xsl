@@ -516,7 +516,16 @@ static void init_tab_generated(GtkWidget *dialog, GtkWidget *stack)
     g_free(path);</xsl:text>
   </xsl:template>
 
+  <xsl:template match="dtconfig[type='device']" mode="reset">
+    <xsl:text>
+    dt_bauhaus_widget_reset(widget);</xsl:text>
+  </xsl:template>
+
 <!-- CHANGE -->
+  <!-- the widget stores a choice itself, so closing the dialog keeps the name of
+       a device that is not connected -->
+  <xsl:template match="dtconfig[type='device']" mode="change"/>
+
   <xsl:template match="dtconfig[type='string']" mode="change">
   <xsl:text>
     dt_conf_set_string("</xsl:text><xsl:value-of select="name"/><xsl:text>", gtk_entry_get_text(GTK_ENTRY(widget)));</xsl:text>
@@ -599,6 +608,19 @@ static void init_tab_generated(GtkWidget *dialog, GtkWidget *stack)
     g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(preferences_response_callback_</xsl:text><xsl:value-of select="generate-id(.)"/><xsl:text>), widget);
     snprintf(tooltip, 1024, _("double click to reset to `%s'"), "</xsl:text><xsl:value-of select="default"/><xsl:text>");
     gtk_widget_set_tooltip_text(labelev,  tooltip);</xsl:text>
+  </xsl:template>
+
+  <!-- the backend that lists the devices is the setting in the row above -->
+  <xsl:template match="dtconfig[type='device']" mode="tab">
+    <xsl:text>
+    widget = dt_gui_preferences_device("</xsl:text><xsl:value-of select="name"/><xsl:text>",
+                                       gtk_grid_get_child_at(GTK_GRID(grid), 2, line - 1));
+    gtk_widget_set_halign(widget, GTK_ALIGN_START);
+    gtk_size_group_add_widget(widget_group, widget);
+    g_signal_connect(G_OBJECT(widget), "value-changed", G_CALLBACK(preferences_changed_callback_</xsl:text><xsl:value-of select="generate-id(.)"/><xsl:text>), labdef);
+    g_signal_connect(G_OBJECT(dialog), "response", G_CALLBACK(preferences_response_callback_</xsl:text><xsl:value-of select="generate-id(.)"/><xsl:text>), widget);
+    snprintf(tooltip, 1024, _("double click to reset to `%s'"), _("automatic"));
+    gtk_widget_set_tooltip_text(labelev, tooltip);</xsl:text>
   </xsl:template>
 
   <xsl:template match="dtconfig[type='dir']" mode="tab">

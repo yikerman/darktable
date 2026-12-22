@@ -1993,8 +1993,7 @@ int dt_init(int argc,
 
   dt_conf_init(darktable.conf, darktablerc, FALSE, config_override);
 
-  darktable.compute_backend = dt_halide_backend(force_cpu ? NULL : dt_conf_get_string_const("compute_backend"));
-  if(!darktable.compute_backend) darktable.compute_backend = dt_halide_backend(NULL);
+  darktable.compute_backend = dt_halide_init(force_cpu ? NULL : dt_conf_get_string_const("compute_backend"));
   dt_print(DT_DEBUG_PIPE, "[halide] processing backend %s", dt_halide_name(darktable.compute_backend));
 
   g_slist_free_full(config_override, dt_conf_string_entry_free);

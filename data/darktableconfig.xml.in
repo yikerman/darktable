@@ -315,6 +315,13 @@
     <shortdescription>image processing backend</shortdescription>
     <longdescription>use the graphics processor or CPU for image processing. if a GPU render fails, darktable retries it on the CPU</longdescription>
   </dtconfig>
+  <dtconfig prefs="processing" section="cpugpu" restart="true">
+    <name>gpu_device</name>
+    <type>device</type>
+    <default/>
+    <shortdescription>image processing device</shortdescription>
+    <longdescription>device for the OpenCL or Vulkan backend. automatic prefers a discrete graphics processor</longdescription>
+  </dtconfig>
   <dtconfig>
     <name>backthumbs_inactivity</name>
     <type>float</type>

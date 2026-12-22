@@ -8,6 +8,7 @@
 #include "common/darktable.h"
 #include "control/control.h"
 #include "develop/pixelpipe.h"
+#include "halide/device.h"
 #include "halide/kernels.h"
 
 // the platform runtime headers also declare C++-only convenience APIs
@@ -44,6 +45,68 @@ const dt_halide_backend_t *dt_halide_backend(const char *name)
     if(!g_ascii_strcasecmp(name, _backends[i].name)) return &_backends[i];
   dt_print(DT_DEBUG_ALWAYS, "[halide] unknown target '%s'", name);
   return NULL;
+}
+
+// the other backends keep the device that Halide chooses
+static const struct
+{
+  const struct halide_device_interface_t *(*api)(void);
+  GPtrArray *(*list)(void);
+  void (*use)(const dt_halide_device_t *device);
+} _choices[] = {
+#ifdef DT_HALIDE_OPENCL
+  { halide_opencl_device_interface, dt_halide_opencl_devices, dt_halide_opencl_use },
+#endif
+#ifdef DT_HALIDE_VULKAN
+  { halide_vulkan_device_interface, dt_halide_vulkan_devices, dt_halide_vulkan_use },
+#endif
+  { NULL }
+};
+
+static int _choice(const dt_halide_backend_t *backend)
+{
+  int i = 0;
+  while(_choices[i].api && _choices[i].api != backend->device) i++;
+  return i;
+}
+
+const dt_halide_backend_t *dt_halide_init(const char *name)
+{
+  const dt_halide_backend_t *const cpu = &_backends[0];
+  const dt_halide_backend_t *const backend = dt_halide_backend(name);
+  if(!backend || !dt_halide_on_device(backend)) return cpu;
+
+  const char *const wanted = dt_conf_get_string_const("gpu_device");
+  const int choice = _choice(backend);
+  if(!_choices[choice].api)
+  {
+    if(*wanted)
+      dt_print(DT_DEBUG_ALWAYS, "[halide] can't choose a device for %s, using its default", backend->name);
+    return backend;
+  }
+
+  GPtrArray *const devices = _choices[choice].list();
+  const dt_halide_device_t *const device = dt_halide_devices_select(devices, wanted);
+  dt_halide_devices_print(devices, device, wanted);
+  if(device)
+    _choices[choice].use(device);
+  else
+    dt_print(DT_DEBUG_ALWAYS, "[halide] no GPU found for %s, processing on the CPU", backend->name);
+  g_ptr_array_free(devices, TRUE);
+  return device ? backend : cpu;
+}
+
+GPtrArray *dt_halide_device_names(const char *backend_name)
+{
+  const dt_halide_backend_t *const backend = dt_halide_backend(backend_name);
+  const int choice = backend ? _choice(backend) : G_N_ELEMENTS(_choices) - 1;
+  if(!_choices[choice].api) return NULL;
+  GPtrArray *const devices = _choices[choice].list();
+  GPtrArray *const names = g_ptr_array_new_with_free_func(g_free);
+  for(guint i = 0; i < devices->len; i++)
+    g_ptr_array_add(names, g_strdup(((const dt_halide_device_t *)g_ptr_array_index(devices, i))->name));
+  g_ptr_array_free(devices, TRUE);
+  return names;
 }
 
 #ifdef DT_HALIDE_VULKAN
@@ -127,6 +190,9 @@ void dt_halide_cleanup(void)
   // release shared contexts after all pipes finish, while the drivers are still loaded
   for(size_t i = 0; i < G_N_ELEMENTS(_backends); i++)
     if(_backends[i].device) halide_device_release(NULL, _backends[i].device());
+#ifdef DT_HALIDE_OPENCL
+  dt_halide_opencl_cleanup();
+#endif
   halide_shutdown_thread_pool();
 }
 

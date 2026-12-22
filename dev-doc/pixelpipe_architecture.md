@@ -304,7 +304,20 @@ Every build includes CPU. Linux and Windows default to OpenCL and also
 offer Vulkan. Windows also supports Direct3D 12. macOS uses Metal.
 The processing preference
 `compute_backend` is read once at startup. Pass `--core --conf compute_backend=CPU`
-to darktable-cli for a CPU render. A failed GPU attempt retries on CPU using
+to darktable-cli for a CPU render.
+
+One device serves the whole process. `dt_halide_devices_select()` prefers a
+discrete GPU, then the vendor's driver over Mesa's OpenCL, then the most
+memory. A driver translating to Direct3D 12 comes last. The preference
+`gpu_device` can name another device, including a software one, as listed by
+`-d pipe`. A name unknown to the backend means automatic.
+If there is no GPU, the CPU backend is used from the start.
+
+`opencl.c` and `vulkan.c` list the devices and bind the selected one.
+Halide has no usable override for Direct3D 12, where it takes the adapter with
+the most dedicated memory. Metal uses the system default.
+
+A failed GPU attempt retries on CPU using
 the same plan. The next request uses the configured backend again.
 
 A legacy edit can request Lab output from colorin. Color calibration then

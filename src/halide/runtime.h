@@ -25,6 +25,10 @@ typedef struct dt_halide_arguments_t
 } dt_halide_arguments_t;
 
 const dt_halide_backend_t *dt_halide_backend(const char *name);
+/** choose the backend and its device at startup, or the CPU if it is unavailable */
+const dt_halide_backend_t *dt_halide_init(const char *name);
+/** the devices `gpu_device' can name for a backend, NULL if it offers no choice */
+GPtrArray *dt_halide_device_names(const char *backend);
 gboolean dt_halide_render_begin(const dt_halide_backend_t *backend, gboolean exporting);
 void dt_halide_render_end(gboolean exported);
 void dt_halide_release_unused(void);
