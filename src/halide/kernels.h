@@ -46,6 +46,18 @@ static inline const float *dt_halide_image_samples(halide_buffer_t *image)
   return (const float *)dt_halide_host((dt_halide_buffer_t *)image);
 }
 
+// after the CPU writes, the host samples are the only current copy
+static inline void dt_halide_host_written(dt_halide_buffer_t *image)
+{
+  image->buffer.flags = halide_buffer_flag_host_dirty;
+}
+
+G_BEGIN_DECLS
+/** view caller-owned 32-bit values as a dense array, the fastest axis first, or as a scalar without extents */
+void dt_halide_bind_array(dt_halide_buffer_t *array, void *values, halide_type_code_t code,
+                          int dimensions, const int *extents);
+G_END_DECLS
+
 static inline dt_halide_buffer_t *dt_halide_float_window(const dt_halide_backend_t *backend,
                                                          dt_halide_buffer_t *source,
                                                          const struct dt_iop_roi_t *roi)

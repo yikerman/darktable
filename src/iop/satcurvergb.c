@@ -261,12 +261,11 @@ static int _sat_readout(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *c
   const dt_iop_satcurve_data_t *const d = piece->data;
   float *const counts = dt_alloc_align_float(DT_IOP_SATCURVE_HIST_RES);
   if(!counts) return halide_error_code_out_of_memory;
-  halide_dimension_t shape = { 0, DT_IOP_SATCURVE_HIST_RES, 1, 0 };
-  halide_buffer_t bins = { .host = (uint8_t *)counts, .type = { .code = halide_type_float, .bits = 32 },
-                           .dimensions = 1, .dim = &shape };
+  dt_halide_buffer_t bins;
+  dt_halide_bind_array(&bins, counts, halide_type_float, 1, (int[]){ DT_IOP_SATCURVE_HIST_RES });
   int err = call->backend->satcurve_histogram(call->input, &d->gamut->buffer, DT_HALIDE_MATRIX(d->from_pipe),
-                                             Y_to_dt_UCS_L_star(1.f), d->formula == DT_IOP_SATCURVE_DTUCS, &bins);
-  err = dt_halide_readback(err, &bins);
+                                             Y_to_dt_UCS_L_star(1.f), d->formula == DT_IOP_SATCURVE_DTUCS, &bins.buffer);
+  err = dt_halide_readback(err, &bins.buffer);
   if(err) dt_free_align(counts);
   else dt_preview_data_record(piece, counts, DT_IOP_SATCURVE_HIST_RES, 1, 1);
   return err;
@@ -387,7 +386,7 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
   dt_iop_satcurve_data_t *const d = piece->data;
   const dt_iop_order_iccprofile_info_t *const profile = piece->plan.profile;
   if(dt_gamut_resolve(&piece->analysis_hash, profile, _gamut_builder(d->formula), d->gamut_lut))
-    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(d->gamut);
   dt_colormatrix_mul(d->from_pipe, profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->to_pipe, XYZ_D65_to_D50_CAT16_trans, profile->matrix_out_transposed);
 }

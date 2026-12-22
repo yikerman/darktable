@@ -919,7 +919,7 @@ static dt_halide_buffer_t *_leaf_plane(const dt_iop_module_t *module, dt_dev_pix
     if(dt_masks_get_mask_roi(module, piece, form, roi, member->storage, state->uniform ? &extent : NULL))
     {
       if(extent.x0 < extent.x1 && extent.y0 < extent.y1) state->uniform = FALSE;
-      member->buffer.flags = halide_buffer_flag_host_dirty;
+      dt_halide_host_written(member);
       return member;
     }
     if(form->type & DT_MASKS_PIXEL_FORMS) state->missing = TRUE;
@@ -1006,7 +1006,7 @@ static int _fold(const dt_halide_backend_t *target, const dt_iop_roi_t *roi,
         : backend->blend_opacity(&member->buffer, opacity, invert, &next->buffer);
     else
       err = backend->mask_combine(&(*acc)->buffer, &member->buffer, op, opacity, invert, &next->buffer);
-    if(!err && next->storage) next->buffer.flags = halide_buffer_flag_host_dirty;
+    if(!err && next->storage) dt_halide_host_written(next);
   }
   dt_halide_free(*acc);
   dt_halide_free(member);
@@ -1037,7 +1037,7 @@ static int _fold_stamp(dt_halide_buffer_t *acc, dt_halide_buffer_t *stamp, const
     dt_halide_bind_channels(&window, &area, acc->storage + (size_t)e->y0 * roi->width + e->x0, 1);
     window.shape[1].stride = roi->width;
     err = cpu->copy_window(&result->buffer, 0, 0, &window.buffer);
-    acc->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(acc);
   }
   dt_halide_free(result);
   return err;

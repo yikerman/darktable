@@ -231,6 +231,22 @@ void dt_halide_bind_image(dt_halide_buffer_t *image, const dt_iop_roi_t *roi, vo
     image->buffer.type = (struct halide_type_t){ .code = halide_type_uint, .bits = 16 };
 }
 
+void dt_halide_bind_array(dt_halide_buffer_t *array, void *values, const halide_type_code_t code,
+                          const int dimensions, const int *extents)
+{
+  *array = (dt_halide_buffer_t){
+    .refs = 1,
+    .buffer = { .host = values, .type = { .code = code, .bits = 32 },
+                .dimensions = dimensions, .dim = array->shape }
+  };
+  int stride = 1;
+  for(int i = 0; i < dimensions; i++)
+  {
+    array->shape[i] = (halide_dimension_t){ 0, extents[i], stride, 0 };
+    stride *= extents[i];
+  }
+}
+
 dt_halide_buffer_t *dt_halide_ref(dt_halide_buffer_t *image)
 {
   image->refs++;
@@ -251,19 +267,15 @@ dt_halide_buffer_t *dt_halide_wrap(const dt_iop_roi_t *roi, void *host,
 {
   dt_halide_buffer_t *const image = g_new(dt_halide_buffer_t, 1);
   dt_halide_bind_image(image, roi, host, format);
-  image->buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_host_written(image);
   return image;
 }
 
 dt_halide_buffer_t *dt_halide_table(const float *values, int length)
 {
   dt_halide_buffer_t *const table = g_new(dt_halide_buffer_t, 1);
-  *table = (dt_halide_buffer_t){
-    .refs = 1,
-    .buffer = { .host = (uint8_t *)values, .type = { .code = halide_type_float, .bits = 32 },
-                .dimensions = 1, .dim = table->shape, .flags = halide_buffer_flag_host_dirty },
-    .shape = { { 0, length, 1, 0 } }
-  };
+  dt_halide_bind_array(table, (void *)values, halide_type_float, 1, &length);
+  dt_halide_host_written(table);
   return table;
 }
 
@@ -276,7 +288,7 @@ dt_halide_buffer_t *dt_halide_bind_table(GSList **bindings, const float *values,
     if(table->storage)
     {
       if(memcmp(table->storage, values, sizeof(float) * length))
-        table->buffer.flags = halide_buffer_flag_host_dirty;
+        dt_halide_host_written(table);
       g_clear_pointer(&table->storage, dt_free_align_ptr);
     }
     return table;
@@ -319,7 +331,7 @@ void dt_halide_release_device(dt_halide_buffer_t *input)
   if(input && input->buffer.device)
   {
     halide_device_free(NULL, &input->buffer);
-    input->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(input);
   }
 }
 

@@ -635,12 +635,11 @@ static int _auto_exposure(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_
   enum { histcompr = 3, imax = 65536 >> histcompr };
 
   uint32_t histogram[imax] DT_ALIGNED_ARRAY;
-  halide_dimension_t dim = { 0, imax, 1, 0 };
-  halide_buffer_t bins = { .host = (uint8_t *)histogram, .dimensions = 1, .dim = &dim,
-                           .type = { .code = halide_type_uint, .bits = 32 } };
+  dt_halide_buffer_t bins;
+  dt_halide_bind_array(&bins, histogram, halide_type_uint, 1, (int[]){ imax });
   const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
-  const int status = backend->basicadj_histogram(&image->buffer, box[0], box[1], box[2], box[3], &bins);
-  const int err = dt_halide_readback(status, &bins);
+  const int status = backend->basicadj_histogram(&image->buffer, box[0], box[1], box[2], box[3], &bins.buffer);
+  const int err = dt_halide_readback(status, &bins.buffer);
   if(err) return err;
 
   float expcomp = 0.f;

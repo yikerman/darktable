@@ -689,7 +689,7 @@ static dt_halide_buffer_t *_blend_lab_guide(dt_dev_pixelpipe_iop_t *piece, const
     dt_halide_free(lab);
     return NULL;
   }
-  lab->buffer.flags = halide_buffer_flag_host_dirty;
+  dt_halide_host_written(lab);
   piece->blend_lab[output] = lab;
   return lab;
 }

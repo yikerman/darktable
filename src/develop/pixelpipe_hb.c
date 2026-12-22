@@ -1850,7 +1850,7 @@ static gboolean _convert(dt_dev_pixelpipe_iop_t *piece, dt_pipe_pixels_t *image,
     dt_ioppr_transform_image_colorspace(piece->module, input, (float *)converted->buffer.host,
                                         roi->width, roi->height, *space, target, space,
                                         dt_ioppr_get_pipe_work_profile_info(pipe));
-    converted->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(converted);
   }
   dt_halide_free(image->pixels);
   image->pixels = converted;

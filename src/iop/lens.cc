@@ -1213,7 +1213,7 @@ static gboolean _lens_grid_build(const lfModifier *modifier,
 
     if(finite)
     {
-      samples->buffer.flags = halide_buffer_flag_host_dirty;
+      dt_halide_host_written(samples);
       *grid = { samples, step };
       return TRUE;
     }

@@ -4155,7 +4155,7 @@ void dt_iop_piece_set_raster(const dt_dev_pixelpipe_iop_t *piece, const dt_mask_
 {
   if(mask && dt_iop_is_raster_mask_stored(piece, id))
   {
-    if(!mask->buffer.device) mask->buffer.flags = halide_buffer_flag_host_dirty;
+    if(!mask->buffer.device) dt_halide_host_written(mask);
     g_hash_table_replace(piece->raster_masks, GINT_TO_POINTER(id), dt_halide_ref(mask));
     dt_print_pipe(DT_DEBUG_PIPE | DT_DEBUG_MASKS, "write raster mask", piece->pipe, piece->module,
                   &piece->processed_roi_in, &piece->processed_roi_out);

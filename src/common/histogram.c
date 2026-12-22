@@ -90,12 +90,11 @@ int dt_histogram_collect(dt_halide_call_t call,
     stats->buf_size = size;
   }
 
-  halide_dimension_t shape[] = { { 0, stride, 1, 0 }, { 0, bins_count, stride, 0 } };
-  halide_buffer_t bins = { .host = (uint8_t *)*histogram, .type = { .code = halide_type_uint, .bits = 32 },
-                           .dimensions = 2, .dim = shape };
-  call.output = &bins;
+  dt_halide_buffer_t bins;
+  dt_halide_bind_array(&bins, *histogram, halide_type_uint, 2, (int[]){ stride, bins_count });
+  call.output = &bins.buffer;
   int err = _count(&call, cst, cst_to, compensation);
-  err = dt_halide_readback(err, &bins);
+  err = dt_halide_readback(err, &bins.buffer);
   if(err) return err;
 
   stats->ch = cst == IOP_CS_RAW ? 1 : 3;

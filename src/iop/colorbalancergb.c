@@ -718,7 +718,7 @@ static void _resolve(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_dsc_t *i
   const dt_gamut_builder_t build = d->saturation_formula == DT_COLORBALANCE_SATURATION_JZAZBZ
     ? _build_jzazbz : dt_UCS_22_build_gamut_LUT;
   if(dt_gamut_resolve(&piece->analysis_hash, profile, build, d->gamut_LUT))
-    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(d->gamut);
 
   piece->resolved = &d->checker;
   piece->resolved_size = piece->plan.display ? sizeof(d->checker) : 0;

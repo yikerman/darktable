@@ -205,7 +205,7 @@ static void _resolve_gamut(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_ds
   dt_colormatrix_mul(d->to_xyz, d->work_profile->matrix_in_transposed, XYZ_D50_to_D65_CAT16_trans);
   dt_colormatrix_mul(d->from_xyz, XYZ_D65_to_D50_CAT16_trans, d->work_profile->matrix_out_transposed);
   if(dt_gamut_resolve(&piece->analysis_hash, d->work_profile, dt_UCS_22_build_gamut_LUT, d->gamut_LUT))
-    d->gamut->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(d->gamut);
 }
 
 int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *call)
@@ -921,13 +921,12 @@ static GBytes *_measure_harmony(const dt_dev_pixelpipe_iop_t *piece, dt_halide_b
 
   const int num_bins = COLORHARMONIZER_HUE_BINS;
   float histogram[COLORHARMONIZER_HUE_BINS];
-  halide_dimension_t shape = { 0, num_bins, 1, 0 };
-  halide_buffer_t bins = { .host = (uint8_t *)histogram, .type = { .code = halide_type_float, .bits = 32 },
-                           .dimensions = 1, .dim = &shape };
+  dt_halide_buffer_t bins;
+  dt_halide_bind_array(&bins, histogram, halide_type_float, 1, &num_bins);
   const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
   const int err = backend->harmony_histogram(&image->buffer, DT_HALIDE_MATRIX(d->to_xyz),
-                                              Y_to_dt_UCS_L_star(1.f), &bins);
-  if(dt_halide_readback(err, &bins)) return NULL;
+                                              Y_to_dt_UCS_L_star(1.f), &bins.buffer);
+  if(dt_halide_readback(err, &bins.buffer)) return NULL;
 
   // suppress noise from individual pixels before scoring
   for(int pass = 0; pass < 3; pass++)

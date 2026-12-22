@@ -965,24 +965,23 @@ static int _auto_levels(const dt_dev_pixelpipe_iop_t *piece, dt_halide_buffer_t 
   const dt_iop_order_iccprofile_info_t *const profile = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
   const float *const weights = dt_halide_luma_weights(profile);
   float extrema[2];
-  halide_dimension_t dim = { 0, 2, 1, 0 };
-  halide_buffer_t result = { .host = (uint8_t *)extrema, .dimensions = 1, .dim = &dim,
-                             .type = { .code = halide_type_float, .bits = 32 } };
+  dt_halide_buffer_t result;
+  dt_halide_bind_array(&result, extrema, halide_type_float, 1, (int[]){ 2 });
   int status;
   if(norm == DT_RGB_NORM_NONE)
     status = backend->rgblevels_measure(&image->buffer, box[0], box[1], box[2], box[3],
-                                         channel, linked ? 3 : 1, &result);
+                                         channel, linked ? 3 : 1, &result.buffer);
   else if(norm == DT_RGB_NORM_LUMINANCE && profile && profile->nonlinearlut)
   {
     const dt_halide_trc_t trc = dt_halide_profile_trc(&piece->pipe->profile_tables, profile, TRUE);
     status = backend->rgblevels_measure_trc(&image->buffer, box[0], box[1], box[2], box[3],
                                              DT_HALIDE_RGB(weights), DT_HALIDE_TRC(trc, profile->unbounded_coeffs_in),
-                                             &result);
+                                             &result.buffer);
   }
   else
     status = backend->rgblevels_measure_norm(&image->buffer, box[0], box[1], box[2], box[3],
-                                              norm, DT_HALIDE_RGB(weights), &result);
-  const int err = dt_halide_readback(status, &result);
+                                              norm, DT_HALIDE_RGB(weights), &result.buffer);
+  const int err = dt_halide_readback(status, &result.buffer);
   if(err) return err;
 
   const float black = CLIP(extrema[0]);

@@ -140,9 +140,10 @@ static int _record_count(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
 {
   const dt_iop_hotpixels_data_t *const d = piece->data;
   uint32_t count;
-  halide_buffer_t result = { .host = (uint8_t *)&count, .type = { .code = halide_type_uint, .bits = 32 } };
-  int err = call->backend->hotpixels_count(call->input, DETECTOR_ARGS(d), call->output, &result);
-  err = dt_halide_readback(err, &result);
+  dt_halide_buffer_t result;
+  dt_halide_bind_array(&result, &count, halide_type_uint, 0, NULL);
+  int err = call->backend->hotpixels_count(call->input, DETECTOR_ARGS(d), call->output, &result.buffer);
+  err = dt_halide_readback(err, &result.buffer);
   if(!err) dt_dev_pixelpipe_record_result(piece, &count, sizeof(count));
   return err;
 }

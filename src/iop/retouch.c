@@ -2772,11 +2772,10 @@ static int _preview_levels(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_
 
   if(d->result.auto_scale)
   {
-    halide_dimension_t dim = { 0, 3, 1, 0 };
-    halide_buffer_t stats = { .host = (uint8_t *)d->result.levels, .dimensions = 1, .dim = &dim,
-                              .type = { .code = halide_type_float, .bits = 32 } };
-    err = backend->retouch_measure(lab, &stats);
-    err = dt_halide_readback(err, &stats);
+    dt_halide_buffer_t stats;
+    dt_halide_bind_array(&stats, d->result.levels, halide_type_float, 1, (int[]){ 3 });
+    err = backend->retouch_measure(lab, &stats.buffer);
+    err = dt_halide_readback(err, &stats.buffer);
     if(err) return err;
     _clamp_levels(d->result.levels);
     levels = d->result.levels;
@@ -2827,9 +2826,8 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   // the number of checks and the number of steps after convergence by sqrt(n)
   const int interval = dt_halide_on_device(backend) ? (int)ceilf(sqrtf(MAX(1, iterations))) : 1;
   float error[2];
-  halide_buffer_t residual[2];
-  for(int k = 0; k < 2; k++)
-    residual[k] = (halide_buffer_t){ .host = (uint8_t *)&error[k], .type = { .code = halide_type_float, .bits = 32 } };
+  dt_halide_buffer_t residual[2];
+  for(int k = 0; k < 2; k++) dt_halide_bind_array(&residual[k], &error[k], halide_type_float, 0, NULL);
   dt_halide_buffer_t *const diff[] = { dt_halide_alloc(backend, roi), dt_halide_alloc(backend, roi) };
   int err = halide_error_code_out_of_memory;
   if(!diff[0] || !diff[1]) goto cleanup;
@@ -2845,10 +2843,10 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
     }
     halide_buffer_t *const src = &diff[current]->buffer;
     halide_buffer_t *const dst = &diff[1 - current]->buffer;
-    halide_buffer_t *const next = &residual[1 - current];
+    halide_buffer_t *const next = &residual[1 - current].buffer;
     err = i % interval == 0
       ? backend->retouch_heal(src, mask, weight, dst, next)
-      : backend->retouch_heal_next(src, mask, weight, &residual[current], threshold, dst, next);
+      : backend->retouch_heal_next(src, mask, weight, &residual[current].buffer, threshold, dst, next);
     current = 1 - current;
     if(!err && i + 1 < iterations && (i + 1) % interval == 0)
     {
@@ -2859,7 +2857,7 @@ static int _heal(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_backend_t 
   if(!err) err = backend->retouch_combine(source, &diff[current]->buffer, 1.f, patch);
 
 cleanup:
-  for(int k = 0; k < 2; k++) halide_device_free(NULL, &residual[k]);
+  for(int k = 0; k < 2; k++) halide_device_free(NULL, &residual[k].buffer);
   dt_halide_free(diff[0]);
   dt_halide_free(diff[1]);
   return err;

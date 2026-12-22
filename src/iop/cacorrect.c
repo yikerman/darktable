@@ -415,7 +415,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
       }
       destination = &raw[next]->buffer;
     }
-    field.buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(&field);
     err = backend->cacorrect_apply(current, &residual->buffer, &field.buffer, filters, scale, destination);
     if(err) goto cleanup;
     current = destination;

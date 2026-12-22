@@ -894,11 +894,11 @@ static int _render_map(const dt_halide_backend_t *backend,
   }
 
   dt_halide_buffer_t *const table = dt_halide_table(data, size);
-  halide_dimension_t shape = { 0, index[tiles], 1, 0 };
-  halide_buffer_t bins = { .host = (uint8_t *)index, .type = { .code = halide_type_int, .bits = 32 },
-                           .dimensions = 1, .dim = &shape, .flags = halide_buffer_flag_host_dirty };
-  const int err = backend->liquify_map(&table->buffer, &bins, side, LOOKUP_OVERSAMPLE, &map->buffer);
-  halide_device_free(NULL, &bins);
+  dt_halide_buffer_t bins;
+  dt_halide_bind_array(&bins, index, halide_type_int, 1, &index[tiles]);
+  dt_halide_host_written(&bins);
+  const int err = backend->liquify_map(&table->buffer, &bins.buffer, side, LOOKUP_OVERSAMPLE, &map->buffer);
+  halide_device_free(NULL, &bins.buffer);
   dt_halide_free(table);
   return err;
 }

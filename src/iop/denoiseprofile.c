@@ -177,8 +177,7 @@ typedef struct dt_iop_denoiseprofile_data_t
   gboolean use_new_vst;                   // backward compatibility options
   dt_iop_denoiseprofile_wavelet_mode_t wavelet_color_mode; // switch between RGB and Y0U0V0 modes.
   gboolean analyzed;
-  halide_dimension_t channels;
-  halide_buffer_t thresholds[DT_IOP_DENOISE_PROFILE_BANDS];
+  dt_halide_buffer_t thresholds[DT_IOP_DENOISE_PROFILE_BANDS];
   float limits[DT_IOP_DENOISE_PROFILE_BANDS][3];
 } dt_iop_denoiseprofile_data_t;
 
@@ -1101,12 +1100,11 @@ static int _measure_variance(dt_dev_pixelpipe_iop_t *piece, const dt_halide_call
   if(!signal) return halide_error_code_out_of_memory;
 
   float rgb[3];
-  halide_dimension_t dim = { 0, 3, 1, 0 };
-  halide_buffer_t variance = { .host = (uint8_t *)rgb, .type = { .code = halide_type_float, .bits = 32 },
-                               .dimensions = 1, .dim = &dim };
+  dt_halide_buffer_t variance;
+  dt_halide_bind_array(&variance, rgb, halide_type_float, 1, (int[]){ 3 });
   int err = _precondition(call, &t, &signal->buffer);
-  if(!err) err = call->backend->denoiseprofile_variance(&signal->buffer, &variance);
-  err = dt_halide_readback(err, &variance);
+  if(!err) err = call->backend->denoiseprofile_variance(&signal->buffer, &variance.buffer);
+  err = dt_halide_readback(err, &variance.buffer);
   if(!err) dt_dev_pixelpipe_record_result(piece, rgb, sizeof(rgb));
   dt_halide_free(signal);
   return err;
@@ -1132,7 +1130,7 @@ static void _release_thresholds(dt_dev_pixelpipe_iop_t *piece)
 {
   dt_iop_denoiseprofile_data_t *const d = piece->data;
   for(int s = 0; s < DT_IOP_DENOISE_PROFILE_BANDS; s++)
-    halide_device_free(NULL, &d->thresholds[s]);
+    halide_device_free(NULL, &d->thresholds[s].buffer);
   d->analyzed = FALSE;
 }
 
@@ -1168,7 +1166,7 @@ static int _process_wavelets(const dt_dev_pixelpipe_iop_t *piece, const dt_halid
     const float variance = powf(70.f / 256.f, s);
     halide_buffer_t *const next = images[(scales - s) % 2];
     halide_buffer_t *const fine = low[s % 2], *const coarse = low[(s + 1) % 2];
-    halide_buffer_t *const threshold = &d->thresholds[s];
+    halide_buffer_t *const threshold = &d->thresholds[s].buffer;
     err = call->backend->denoiseprofile_wavelet(fine, 1 << s, variance, coarse);
     if(err) break;
     if(!d->analyzed)
@@ -1570,12 +1568,8 @@ void init_pipe(dt_iop_module_t *self,
 
   piece->data = (void *)d;
   piece->release_device = _release_thresholds;
-  d->channels = (halide_dimension_t){ 0, 3, 1, 0 };
   for(int s = 0; s < DT_IOP_DENOISE_PROFILE_BANDS; s++)
-    d->thresholds[s] = (halide_buffer_t){
-      .host = (uint8_t *)d->limits[s], .type = { .code = halide_type_float, .bits = 32 },
-      .dimensions = 1, .dim = &d->channels
-    };
+    dt_halide_bind_array(&d->thresholds[s], d->limits[s], halide_type_float, 1, (int[]){ 3 });
   for(int ch = 0; ch < DT_DENOISE_PROFILE_NONE; ch++)
   {
     d->curve[ch] = dt_draw_curve_new(0.0, 1.0, CATMULL_ROM);

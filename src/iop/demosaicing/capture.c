@@ -137,9 +137,10 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece, const dt_halide
   dt_iop_demosaic_data_t *const d = piece->data;
   const dt_halide_backend_t *const backend = call->backend;
   dt_capture_settings_t capture = d->run.capture;
-  halide_buffer_t radius = { .host = (uint8_t *)&capture.radius, .type = { .code = halide_type_float, .bits = 32 } };
+  dt_halide_buffer_t radius;
+  dt_halide_bind_array(&radius, &capture.radius, halide_type_float, 0, NULL);
   // fit the original sensor once. Reconstruction and clipping use the corrected greens
-  int err = d->run.automatic ? _capture_radius(piece, backend, raw, grid, &radius) : 0;
+  int err = d->run.automatic ? _capture_radius(piece, backend, raw, grid, &radius.buffer) : 0;
 
   // each iteration has two four-pixel blurs. The mask reaches six pixels
   // and the PSF tapers over the outer eight samples. Keep reconstruction
@@ -180,7 +181,7 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece, const dt_halide
       dt_halide_bind(&view, &strip, host ? host + (size_t)y * output->dim[1].stride : NULL);
       if(output->device) err = halide_device_crop(NULL, output, &view.buffer);
       const dt_halide_call_t sharpen = { backend, &rgb->buffer, &view.buffer };
-      if(!err) err = _capture_band(piece, &sharpen, &work, call->input, &radius);
+      if(!err) err = _capture_band(piece, &sharpen, &work, call->input, &radius.buffer);
       if(view.buffer.device)
       {
         // the crop borrows storage but has its own dirty flags
@@ -193,10 +194,10 @@ static int _capture_sharpen(const dt_dev_pixelpipe_iop_t *piece, const dt_halide
   }
   if(!err && piece->plan.readout)
   {
-    err = halide_copy_to_host(NULL, &radius);
+    err = halide_copy_to_host(NULL, &radius.buffer);
     if(!err) d->capture_result = capture;
   }
-  halide_device_free(NULL, &radius);
+  halide_device_free(NULL, &radius.buffer);
   return err;
 }
 // clang-format off

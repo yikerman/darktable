@@ -1204,15 +1204,14 @@ static gboolean _sample_checker(const dt_dev_pixelpipe_iop_t *piece, dt_halide_b
   }
 
   dt_halide_buffer_t *const boxes = dt_halide_table(bounds, 6 * checker->patches);
-  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, checker->patches, 4, 0 } };
-  halide_buffer_t sums = { .host = (uint8_t *)patches, .type = { .code = halide_type_float, .bits = 32 },
-                           .dimensions = 2, .dim = shape };
+  dt_halide_buffer_t sums;
+  dt_halide_bind_array(&sums, patches, halide_type_float, 2, (int[]){ 4, checker->patches });
   const dt_halide_backend_t *const backend = dt_dev_pixelpipe_reader(piece->pipe, image);
   const float *const h = inverse_homography;
   const int err = backend->checker_patches(&image->buffer, &boxes->buffer,
                                             h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8],
-                                            radius_x, radius_y, &sums);
-  *error = dt_halide_readback(err, &sums);
+                                            radius_x, radius_y, &sums.buffer);
+  *error = dt_halide_readback(err, &sums.buffer);
   dt_halide_free(boxes);
   if(*error) return FALSE;
 

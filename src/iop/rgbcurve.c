@@ -1633,7 +1633,7 @@ static void _resolve_curves(dt_dev_pixelpipe_iop_t *piece, const dt_iop_buffer_d
     for(int i = 0; i < 4; i++)
       y[i] = d->table[ch][CLAMP((int)(x[i] * 0x10000), 0, 0xffff)];
     dt_iop_estimate_exp(x, y, 4, d->unbounded_coeffs[ch]);
-    d->curves.lut[ch]->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(d->curves.lut[ch]);
   }
   d->curve_profile = profile;
   d->curves_ready = TRUE;

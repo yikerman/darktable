@@ -240,9 +240,9 @@ int dt_color_picker_collect(dt_halide_call_t call,
                               .width = box[2] - box[0], .height = box[3] - box[1] };
   dt_picker_row_t *const stats = dt_alloc_aligned(sizeof(*stats) * area.height);
   if(!stats) return halide_error_code_out_of_memory;
-  halide_dimension_t shape[] = { { 0, 4, 1, 0 }, { 0, 4, 4, 0 }, { area.y, area.height, 16, 0 } };
-  halide_buffer_t rows = { .host = (uint8_t *)stats, .type = { .code = halide_type_float, .bits = 32 },
-                           .dimensions = 3, .dim = shape };
+  dt_halide_buffer_t rows;
+  dt_halide_bind_array(&rows, stats, halide_type_float, 3, (int[]){ 4, 4, area.height });
+  rows.shape[2].min = area.y;
 
   const gboolean blur = denoise && dsc->channels == 4;
   const gboolean icc = cst == IOP_CS_JZCZHZ && profile && !dt_is_valid_colormatrix(profile->matrix_in[0][0]);
@@ -259,10 +259,10 @@ int dt_color_picker_collect(dt_halide_call_t call,
   if(!err)
   {
     if(window) call.input = &window->buffer;
-    call.output = &rows;
-    err = icc ? _icc_pick(call.input, &area, profile, &rows) : _measure(&call, &area, dsc, cst, profile);
+    call.output = &rows.buffer;
+    err = icc ? _icc_pick(call.input, &area, profile, &rows.buffer) : _measure(&call, &area, dsc, cst, profile);
   }
-  err = dt_halide_readback(err, &rows);
+  err = dt_halide_readback(err, &rows.buffer);
   dt_halide_free(window);
   if(!err)
     for(int c = 0; c < 4; c++)

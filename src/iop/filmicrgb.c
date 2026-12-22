@@ -1121,9 +1121,10 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
   {
     // only the whole-frame clipping count is needed to decide whether to run the wavelets
     int clipped;
-    halide_buffer_t count = { .host = (uint8_t *)&clipped, .type = { .code = halide_type_int, .bits = 32 } };
-    int err = call->backend->filmicrgb_clipping(call->input, d->normalize, d->reconstruct_feather, &count);
-    err = dt_halide_readback(err, &count);
+    dt_halide_buffer_t count;
+    dt_halide_bind_array(&count, &clipped, halide_type_int, 0, NULL);
+    int err = call->backend->filmicrgb_clipping(call->input, d->normalize, d->reconstruct_feather, &count.buffer);
+    err = dt_halide_readback(err, &count.buffer);
     if(err) return err;
     if(clipped > 9) return _reconstruct(piece, call);
   }

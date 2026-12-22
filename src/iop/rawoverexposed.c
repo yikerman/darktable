@@ -175,7 +175,7 @@ int process_halide(const dt_dev_pixelpipe_iop_t *piece, const dt_halide_call_t *
       g_clear_pointer(&d->markers, dt_halide_free);
       return err;
     }
-    d->markers->buffer.flags = halide_buffer_flag_host_dirty;
+    dt_halide_host_written(d->markers);
     d->key = key;
   }
   const float *const last = d->resolved.colors[3];

@@ -223,9 +223,7 @@ static int _parametric_get_mask_roi(const dt_iop_module_t *module,
   }
   dt_halide_buffer_t result;
   dt_halide_bind_channels(&result, roi, buffer, 1);
-  int err = dt_masks_parametric_plane(pc, form, roi, &result);
-  if(!err) err = halide_copy_to_host(NULL, &result.buffer);
-  halide_device_free(NULL, &result.buffer);
+  const int err = dt_halide_readback(dt_masks_parametric_plane(pc, form, roi, &result), &result.buffer);
   if(err) pc->process_failed = TRUE;
   return !err;
 }
