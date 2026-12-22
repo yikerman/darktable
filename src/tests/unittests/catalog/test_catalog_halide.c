@@ -1384,6 +1384,44 @@ static void _profile_window(void **state)
   }
 }
 
+// a conversion that can't be done passes the pixels through, whatever the output held
+static void _failed_conversion(void **state)
+{
+  dt_iop_module_t *const module = _add("exposure", 200);
+  const dt_iop_order_iccprofile_info_t *const matrix =
+    dt_ioppr_add_profile_info_to_list(&dev, DT_COLORSPACE_LIN_REC2020, "", INTENT_RELATIVE_COLORIMETRIC);
+  assert_true(dt_halide_matrix_profile(matrix));
+  // LittleCMS rejects an unknown intent
+  dt_iop_order_iccprofile_info_t icc = *matrix;
+  icc.matrix_in[0][0] = NAN;
+  icc.intent = 99;
+  assert_false(dt_halide_matrix_profile(&icc));
+
+  const struct
+  {
+    const dt_iop_order_iccprofile_info_t *profile;
+    dt_iop_colorspace_type_t from, to;
+  } cases[] = { { matrix, IOP_CS_RGB, IOP_CS_LCH }, { &icc, IOP_CS_RGB, IOP_CS_LCH },
+                { &icc, IOP_CS_RGB, IOP_CS_LAB }, { &icc, IOP_CS_LAB, IOP_CS_RGB } };
+  const dt_aligned_pixel_t pixels[] = { { .2f, .3f, .4f, .5f }, { 1.1f, .7f, .45f, .75f } };
+  dt_aligned_pixel_t output[G_N_ELEMENTS(pixels)];
+  for(size_t i = 0; i < G_N_ELEMENTS(cases); i++)
+  {
+    memset(output, 0xff, sizeof(output));
+    dt_iop_colorspace_type_t space = cases[i].to;
+    dt_ioppr_transform_image_colorspace(module, pixels[0], output[0], G_N_ELEMENTS(pixels), 1,
+                                        cases[i].from, cases[i].to, &space, cases[i].profile);
+    assert_int_equal(space, cases[i].from);
+    assert_memory_equal(output, pixels, sizeof(pixels));
+  }
+
+  const dt_iop_order_iccprofile_info_t *const srgb =
+    dt_ioppr_add_profile_info_to_list(&dev, DT_COLORSPACE_SRGB, "", INTENT_RELATIVE_COLORIMETRIC);
+  memset(output, 0xff, sizeof(output));
+  dt_ioppr_transform_image_colorspace_rgb(pixels[0], output[0], G_N_ELEMENTS(pixels), 1, srgb, &icc, "test");
+  assert_memory_equal(output, pixels, sizeof(pixels));
+}
+
 static void _rgb_profiles(void **state)
 {
   const dt_colorspaces_color_profile_type_t pairs[][2] = {
@@ -1506,6 +1544,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_particle_tail),
     cmocka_unit_test_setup_teardown(_grain_window, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_profile_window, _setup, _teardown),
+    cmocka_unit_test_setup_teardown(_failed_conversion, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_rgb_profiles, _setup, _teardown),
     cmocka_unit_test_setup_teardown(_color_path, _setup, _teardown)
   };

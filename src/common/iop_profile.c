@@ -52,15 +52,15 @@ static void _clear_lut_curves(dt_iop_order_iccprofile_info_t *const profile_info
   }
 }
 
-static void _transform_hdr_lcms(cmsHTRANSFORM xform,
-                                const float *const image_in,
-                                float *const image_out,
-                                const int width, const int height,
-                                const int hdr_from, const int hdr_to)
+static gboolean _transform_hdr_lcms(cmsHTRANSFORM xform,
+                                    const float *const image_in,
+                                    float *const image_out,
+                                    const int width, const int height,
+                                    const int hdr_from, const int hdr_to)
 {
   size_t padded_size = 0;
   float *scratchlines = hdr_from ? dt_alloc_perthread_float(4 * width, &padded_size) : NULL;
-  if(hdr_from && !scratchlines) return;
+  if(hdr_from && !scratchlines) return FALSE;
   DT_OMP_FOR()
   for(int y = 0; y < height; y++)
   {
@@ -82,6 +82,7 @@ static void _transform_hdr_lcms(cmsHTRANSFORM xform,
       for(int x = 0; x < width; x++) dt_hdr_encode(out + 4*x, hdr_to);
   }
   dt_free_align(scratchlines);
+  return TRUE;
 }
 
 // a Lab or XYZ output (allow_lab_output) holds littlecms' float encoding
@@ -97,7 +98,7 @@ static cmsUInt32Number _float_format(const cmsColorSpaceSignature space)
   }
 }
 
-static void _transform_from_to_rgb_lab_lcms2(const float *const image_in,
+static gboolean _transform_from_to_rgb_lab_lcms2(const float *const image_in,
                                              float *const image_out,
                                              const int width,
                                              const int height,
@@ -167,19 +168,21 @@ static void _transform_from_to_rgb_lab_lcms2(const float *const image_in,
 
   xform = cmsCreateTransform(input_profile, input_format, output_profile, output_format, intent, cmsFLAGS_COPY_ALPHA);
 
+  gboolean done = FALSE;
   if(xform)
-    _transform_hdr_lcms(xform, image_in, image_out, width, height,
-                        direction == 1 ? hdr : DT_HDR_NONE,
-                        direction == 1 ? DT_HDR_NONE : hdr);
+    done = _transform_hdr_lcms(xform, image_in, image_out, width, height,
+                               direction == 1 ? hdr : DT_HDR_NONE,
+                               direction == 1 ? DT_HDR_NONE : hdr);
   else
     dt_print(DT_DEBUG_ALWAYS,
              "[_transform_from_to_rgb_lab_lcms2] cannot create transform");
 
   if(xform) cmsDeleteTransform(xform);
   dt_colorspaces_cleanup_profile(linear);
+  return done;
 }
 
-static void _transform_rgb_to_rgb_lcms2
+static gboolean _transform_rgb_to_rgb_lcms2
   (const float *const image_in,
    float *const image_out,
    const int width,
@@ -262,14 +265,16 @@ static void _transform_rgb_to_rgb_lcms2
     xform = cmsCreateTransform(from_rgb_profile, from_format, to_rgb_profile, to_format, intent, cmsFLAGS_COPY_ALPHA);
   }
 
+  gboolean done = FALSE;
   if(xform)
-    _transform_hdr_lcms(xform, image_in, image_out, width, height, hdr_from, hdr_to);
+    done = _transform_hdr_lcms(xform, image_in, image_out, width, height, hdr_from, hdr_to);
   else
     dt_print(DT_DEBUG_ALWAYS, "[_transform_rgb_to_rgb_lcms2] cannot create transform");
 
   if(xform) cmsDeleteTransform(xform);
   dt_colorspaces_cleanup_profile(linear_from);
   dt_colorspaces_cleanup_profile(linear_to);
+  return done;
 }
 
 static void _transform_lcms2(struct dt_iop_module_t *self,
@@ -282,41 +287,41 @@ static void _transform_lcms2(struct dt_iop_module_t *self,
                              int *converted_cst,
                              const dt_iop_order_iccprofile_info_t *const profile_info)
 {
-  *converted_cst = cst_to;
+  gboolean done = FALSE;
 
   if(cst_from == IOP_CS_RGB && cst_to == IOP_CS_LAB)
   {
     dt_print(DT_DEBUG_DEV,
              "[_transform_lcms2] transfoming from RGB to Lab (%s %s)",
              self->op, self->multi_name);
-    _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info, 1);
+    done = _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info, 1);
   }
   else if(cst_from == IOP_CS_LAB && cst_to == IOP_CS_RGB)
   {
     dt_print(DT_DEBUG_DEV,
              "[_transform_lcms2] transfoming from Lab to RGB (%s %s)",
              self->op, self->multi_name);
-    _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info, -1);
+    done = _transform_from_to_rgb_lab_lcms2(image_in, image_out, width, height, profile_info, -1);
   }
   else
   {
-    *converted_cst = cst_from;
     dt_print(DT_DEBUG_ALWAYS,
              "[_transform_lcms2] invalid conversion from %s to %s",
              dt_colorspaces_get_name(cst_from, NULL),
              dt_colorspaces_get_name(cst_to, NULL));
   }
+  *converted_cst = done ? cst_to : cst_from;
 }
 
-static inline void _transform_lcms2_rgb(const float *const image_in,
-                                        float *const image_out,
-                                        const int width,
-                                        const int height,
-                                        const dt_iop_order_iccprofile_info_t *const profile_info_from,
-                                        const dt_iop_order_iccprofile_info_t *const profile_info_to)
+static inline gboolean _transform_lcms2_rgb(const float *const image_in,
+                                            float *const image_out,
+                                            const int width,
+                                            const int height,
+                                            const dt_iop_order_iccprofile_info_t *const profile_info_from,
+                                            const dt_iop_order_iccprofile_info_t *const profile_info_to)
 {
-  _transform_rgb_to_rgb_lcms2(image_in, image_out, width, height,
-                              profile_info_from, profile_info_to, profile_info_to->intent);
+  return _transform_rgb_to_rgb_lcms2(image_in, image_out, width, height,
+                                     profile_info_from, profile_info_to, profile_info_to->intent);
 }
 
 
@@ -1012,6 +1017,7 @@ void dt_ioppr_transform_image_colorspace(struct dt_iop_module_t *self,
 
   if(*converted_cst == cst_from)
   {
+    if(!inplace) dt_iop_image_copy_by_size(image_out, image_in, width, height, 4);
     dt_print(DT_DEBUG_ALWAYS,
         "[dt_ioppr_transform_image_colorspace%s] in `%s%s', profile `%s',"
         " can't %s from %s to %s",
@@ -1070,13 +1076,14 @@ void dt_ioppr_transform_image_colorspace_rgb
 
   const gboolean no_lcms = dt_halide_matrix_profile(profile_info_from)
                         && dt_halide_matrix_profile(profile_info_to);
-  if(no_lcms)
+  const gboolean done = no_lcms
+    ? _transform_matrix(image_in, image_out, width, height, profile_info_from, profile_info_to)
+    : _transform_lcms2_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
+  if(!done)
   {
-    if(!_transform_matrix(image_in, image_out, width, height, profile_info_from, profile_info_to))
-      dt_print(DT_DEBUG_ALWAYS, "[dt_ioppr_transform_image_colorspace_rgb] conversion failed");
+    dt_print(DT_DEBUG_ALWAYS, "[dt_ioppr_transform_image_colorspace_rgb] conversion failed");
+    if(image_in != image_out) dt_iop_image_copy_by_size(image_out, image_in, width, height, 4);
   }
-  else
-    _transform_lcms2_rgb(image_in, image_out, width, height, profile_info_from, profile_info_to);
 
   dt_print(DT_DEBUG_PIPE,
     "dt_ioppr_transform_image_colorspace_rgb%s `%s' -> `%s' [%s]",

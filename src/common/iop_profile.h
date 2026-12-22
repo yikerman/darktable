@@ -218,7 +218,8 @@ dt_color_target_t dt_ioppr_get_image_output(const struct dt_develop_t *dev);
 */
 gchar *dt_ioppr_get_location_tooltip(const char *subdir, const char *for_name);
 
-/** transforms image from cst_from to cst_to colorspace using profile_info */
+/** transforms image from cst_from to cst_to colorspace using profile_info.
+    image_out always holds a complete image in converted_cst: the input if the conversion fails */
 void dt_ioppr_transform_image_colorspace
   (struct dt_iop_module_t *self,
    const float *const image_in,
@@ -230,6 +231,7 @@ void dt_ioppr_transform_image_colorspace
    dt_iop_colorspace_type_t *converted_cst,
    const dt_iop_order_iccprofile_info_t *const profile_info);
 
+/** the RGB counterpart. it also passes the input through if the conversion fails */
 void dt_ioppr_transform_image_colorspace_rgb
   (const float *const image_in,
    float *const image_out,
