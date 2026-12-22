@@ -145,6 +145,7 @@ FILE(GLOB SOURCE_FILES
   "develop/masks/styleapply.c"
   "develop/masks/undo.c"
   "develop/masks/verify.c"
+  "develop/observations.c"
   "develop/pixelpipe.c"
   "develop/pixelpipe_cache.c"
   "develop/preview_data.c"
