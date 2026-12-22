@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     halide = {
-      url = "github:halide/Halide/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466";
+      url = "github:halide/Halide/6e4f6288e54e1024f96b915ccbf87ebfc94faf87";
       flake = false;
     };
     utils.url = "github:numtide/flake-utils";

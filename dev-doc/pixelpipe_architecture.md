@@ -296,7 +296,7 @@ An exact crop propagates its placement through the same grid instead.
 
 The build uses [Halide generators](https://halide-lang.org/docs/HalideCMakePackage.html)
 to compile the [registered operations](../src/halide/operations.cmake) ahead of time.
-Build Halide from its development branch. The [tested revision](https://github.com/halide/Halide/commit/5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
+Build Halide from its development branch. The [tested revision](https://github.com/halide/Halide/commit/6e4f6288e54e1024f96b915ccbf87ebfc94faf87)
 reports version 23. Set `CMAKE_PREFIX_PATH` to the Halide installation if CMake cannot find it.
 The generated functions share one runtime in libdarktable.
 

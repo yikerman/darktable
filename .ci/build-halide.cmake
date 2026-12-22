@@ -1,7 +1,7 @@
 # build the compiler used by the generators, outside darktable's install tree
 cmake_minimum_required(VERSION 3.28)
 
-set(revision 5d95a5ab2fbb8187f44f2dc6d1a1a6b1a417d466)
+set(revision 6e4f6288e54e1024f96b915ccbf87ebfc94faf87)
 file(TO_CMAKE_PATH "${CMAKE_ARGV3}" prefix)
 if(NOT prefix)
   message(FATAL_ERROR "usage: cmake -P build-halide.cmake <install-prefix>")
