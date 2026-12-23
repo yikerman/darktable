@@ -142,17 +142,21 @@ static void _compensation(void **state)
   }
 }
 
+// only what is lost: below 8-bit sRGB's first code, and above white
+static const dt_color_warning_t limits = { .enabled = TRUE, .lower = 1.5e-4f, .upper = 1.f };
+
 static dt_color_fit_t _fit(const float r, const float g, const float b, const float peak, const int transfer)
 {
-  dt_color_range_t range = { .tolerance = 1e-4f, .black = 1e-6f, .transfer = transfer };
-  for(int c = 0; c < 3; c++) range.high[c] = peak;
+  dt_color_range_t range = { .lower = limits.lower, .tolerance = 1e-4f, .black = 1e-6f, .transfer = transfer };
+  for(int c = 0; c < 3; c++) range.high[c] = dt_color_highest(&limits, peak, range.tolerance);
   const dt_aligned_pixel_t rgb = { r, g, b, 0.f };
   return dt_color_range_fit(rgb, &range);
 }
 
 static void _range(void **state)
 {
-  assert_int_equal(_fit(0.f, 0.f, 0.f, 1.f, DT_HDR_NONE), DT_COLOR_FITS);
+  assert_int_equal(_fit(0.f, 0.f, 0.f, 1.f, DT_HDR_NONE), DT_COLOR_TOO_DARK);
+  assert_int_equal(_fit(2e-4f, 0.f, 0.f, 1.f, DT_HDR_NONE), DT_COLOR_FITS);
   assert_int_equal(_fit(1.f, 1.f, 1.f, 1.f, DT_HDR_NONE), DT_COLOR_FITS);
   assert_int_equal(_fit(1.f, 0.f, 0.f, 1.f, DT_HDR_NONE), DT_COLOR_FITS);
   assert_int_equal(_fit(1.01f, .5f, .5f, 1.f, DT_HDR_NONE), DT_COLOR_TOO_BRIGHT);
@@ -169,7 +173,7 @@ static void _reproduce(const dt_color_delivery_t *delivery, const dt_color_proof
                        const dt_color_encoding_t *source, cmsHPROFILE view, float *const pixels,
                        const dt_color_readout_t *readout, const size_t count)
 {
-  dt_color_reproduction_t *r = dt_color_reproduction_new(delivery, proof, source, view, 0.f);
+  dt_color_reproduction_t *r = dt_color_reproduction_new(delivery, proof, source, view, &limits);
   assert_non_null(r);
   dt_color_reproduction_run(r, pixels, readout, count);
   dt_color_reproduction_free(r);
@@ -202,7 +206,7 @@ static void _capable_device(void **state)
     _reproduce(&delivery, &proof, &source, linear.profile, pixels[0], &readout, PATCHES);
     for(size_t k = 0; k < PATCHES; k++)
     {
-      assert_int_equal(fits[k], DT_COLOR_FITS);
+      assert_int_equal(fits[k], k ? DT_COLOR_FITS : DT_COLOR_TOO_DARK);
       for(int c = 0; c < 3; c++)
       {
         assert_float_equal(pixels[k][c], patches[k][c] * cases[i].scale, .002f);
@@ -342,8 +346,8 @@ static void _monitor_profiles(void **state)
     assert_float_equal(pixels[1][1], MIN(2.f, peak), .02f);
     assert_float_equal(pixels[2][1], peak, .02f);
     assert_int_equal(fits[0], DT_COLOR_FITS);
-    assert_int_equal(fits[1] == DT_COLOR_FITS, !forms[i].tables);
-    assert_int_not_equal(fits[2], DT_COLOR_FITS);
+    assert_int_equal(fits[1], forms[i].tables ? DT_COLOR_TOO_BRIGHT : DT_COLOR_FITS);
+    assert_int_equal(fits[2], DT_COLOR_TOO_BRIGHT);
     assert_int_equal(fits[3], DT_COLOR_TOO_SATURATED);
 
     // an image in the profile of the display is on it already
@@ -414,7 +418,9 @@ static void _same_look(void **state)
       const dt_color_readout_t readout = { .seen = seen[0], .fits = fits };
       _reproduce(&delivery, &proof, &source, linear.profile, pixels[0], &readout, COLORS);
       if(devices[d] == &linear || devices[d] == &srgb)
-        for(size_t k = 0; k < COLORS; k++) assert_int_equal(fits[k], DT_COLOR_FITS);
+        // the black of ink and of a real monitor has some light
+        for(size_t k = 0; k < COLORS; k++)
+          assert_int_equal(fits[k], k || dt_color_profile_has_intents(outputs[i]) ? DT_COLOR_FITS : DT_COLOR_TOO_DARK);
       cmsCIELab shown[COLORS], measured;
       cmsDoTransform(to_lab, pixels, shown, COLORS);
       for(size_t k = 0; k < COLORS; k++)
@@ -493,6 +499,26 @@ static void _nothing_to_reproduce(void **state)
   const dt_color_proof_t proof = dt_color_proof_resolve(&delivery, &DT_PROOF_NONE);
   assert_false(dt_color_proof_converts(&delivery, &proof));
   assert_int_equal(dt_color_proof_channels(&delivery, &proof), 0);
+}
+
+// a profile with tables takes the thresholds for luminance
+static void _table_thresholds(void **state)
+{
+  const dt_color_warning_t warning = { .enabled = TRUE, .lower = exp2f(-5.3f), .upper = .9f };
+  const struct { float luminance; dt_color_fit_t fit; } grays[] = {
+    { exp2f(-12.f), DT_COLOR_TOO_DARK }, { exp2f(-5.4f), DT_COLOR_TOO_DARK }, { exp2f(-5.2f), DT_COLOR_FITS },
+    { .89f, DT_COLOR_FITS }, { .91f, DT_COLOR_TOO_BRIGHT }, { 1.f, DT_COLOR_TOO_BRIGHT } };
+  dt_color_gamut_t *gamut = dt_color_gamut_new(srgb.profile, &warning);
+  for(size_t k = 0; k < G_N_ELEMENTS(grays); k++)
+  {
+    dt_aligned_pixel_t lab;
+    dt_XYZ_to_Lab((dt_aligned_pixel_t){ 0.f, grays[k].luminance, 0.f, 0.f }, lab);
+    lab[1] = lab[2] = 0.f;
+    int8_t fit = DT_COLOR_FITS;
+    dt_color_gamut_check(gamut, lab, &fit, 1);
+    assert_int_equal(fit, grays[k].fit);
+  }
+  dt_color_gamut_free(gamut);
 }
 
 static void _printer_gamut(void **state)
@@ -581,7 +607,7 @@ int main(int argc, char *argv[])
     cmocka_unit_test(_printer),
     cmocka_unit_test(_nothing_to_reproduce),
 
-    cmocka_unit_test(_printer_gamut),
+    cmocka_unit_test(_table_thresholds), cmocka_unit_test(_printer_gamut),
     cmocka_unit_test(_area_mean),
     cmocka_unit_test(_lab_is_fixed),
     cmocka_unit_test(_profile_identity)

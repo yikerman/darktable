@@ -278,8 +278,7 @@ typedef struct dt_dev_pixelpipe_t
       screen reaches its device, both resolved by colorout **/
   dt_color_delivery_t delivery;
   dt_color_proof_t resolved_proof;
-  /** of the gamut warning, negative without one **/
-  float gamut_margin;
+  dt_color_warning_t gamut_warning;
   /** what colorout was asked to render to, hashed by its commit_params():
       the resolved target, a soft proof's included, which the params of a
       presented pipe do not hold **/

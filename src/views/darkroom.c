@@ -2306,10 +2306,17 @@ static void _gamut_warning_colorscheme_callback(GtkWidget *combo,
   _gamut_warning_changed(d);
 }
 
-static void _gamut_warning_margin_callback(GtkWidget *slider,
-                                           dt_develop_t *d)
+static void _gamut_warning_lower_callback(GtkWidget *slider,
+                                          dt_develop_t *d)
 {
-  d->gamut_warning.margin = dt_bauhaus_slider_get(slider);
+  d->gamut_warning.lower = dt_bauhaus_slider_get(slider);
+  _gamut_warning_changed(d);
+}
+
+static void _gamut_warning_upper_callback(GtkWidget *slider,
+                                          dt_develop_t *d)
+{
+  d->gamut_warning.upper = dt_bauhaus_slider_get(slider);
   _gamut_warning_changed(d);
 }
 
@@ -3344,15 +3351,34 @@ void gui_init(dt_view_t *self)
                                  N_("red, blue & cyan"),
                                  N_("purple, green & orange"));
 
-    /* margin */
-    GtkWidget *margin = dt_bauhaus_slider_new_action(DT_ACTION(self), 0.0f, 0.1f, 0.001f, 0.0f, 3);
-    dt_bauhaus_slider_set_format(margin, "%");
-    dt_bauhaus_widget_set_label(margin, N_("overexposed"), N_("clipping threshold"));
-    dt_bauhaus_slider_set(margin, dev->gamut_warning.margin);
-    gtk_widget_set_tooltip_text(margin, _("distance from clipping at which colors are marked"));
-    g_signal_connect(margin, "value-changed", G_CALLBACK(_gamut_warning_margin_callback), dev);
+    /* lower */
+    GtkWidget *lower = dt_bauhaus_slider_new_action(DT_ACTION(self),
+                                                    -32., -4., 1., -12.69, 2);
+    dt_bauhaus_slider_set(lower, dev->gamut_warning.lower);
+    dt_bauhaus_slider_set_format(lower, _(" EV"));
+    dt_bauhaus_widget_set_label(lower, N_("overexposed"), N_("lower threshold"));
+    gtk_widget_set_tooltip_text(lower, _("clipping threshold for the black point,\n"
+                                         "in EV, relatively to white (0 EV).\n"
+                                         "8 bits sRGB clips blacks at -12.69 EV,\n"
+                                         "8 bits Adobe RGB clips blacks at -19.79 EV,\n"
+                                         "16 bits sRGB clips blacks at -20.69 EV,\n"
+                                         "typical fine-art mat prints produce black at -5.30 EV,\n"
+                                         "typical color glossy prints produce black at -8.00 EV,\n"
+                                         "typical B&W glossy prints produce black at -9.00 EV."
+                                         ));
+    g_signal_connect(lower, "value-changed", G_CALLBACK(_gamut_warning_lower_callback), dev);
 
-    GtkWidget *vbox = dt_gui_vbox(colorscheme, margin);
+    /* upper */
+    GtkWidget *upper = dt_bauhaus_slider_new_action(DT_ACTION(self), 0.0, 100.0, 0.1, 99.99, 2);
+    dt_bauhaus_slider_set(upper, dev->gamut_warning.upper);
+    dt_bauhaus_slider_set_format(upper, "%");
+    dt_bauhaus_widget_set_label(upper, N_("overexposed"), N_("upper threshold"));
+    /* xgettext:no-c-format */
+    gtk_widget_set_tooltip_text(upper, _("clipping threshold for the white point.\n"
+                                         "100% is peak medium luminance."));
+    g_signal_connect(upper, "value-changed", G_CALLBACK(_gamut_warning_upper_callback), dev);
+
+    GtkWidget *vbox = dt_gui_vbox(colorscheme, lower, upper);
     gtk_container_add(GTK_CONTAINER(dev->gamut_warning.floating_window), vbox);
     gtk_widget_show_all(vbox);
   }

@@ -486,7 +486,7 @@ int process_cl(dt_iop_module_t *self, dt_dev_pixelpipe_iop_t *piece, cl_mem dev_
   err = dt_opencl_enqueue_kernel_2d_args(devid, gd->kernel_colorout, width, height,
     CLARG(dev_in), CLARG(dev_out), CLARG(width), CLARG(height), CLARG(dev_m), CLARG(dev_r), CLARG(dev_g),
     CLARG(dev_b), CLARG(dev_coeffs), CLARG(d->hdr_transfer), CLARG(warn),
-    CLARRAY(4, d->range.low), CLARRAY(4, d->range.high), CLARG(d->range.tolerance), CLARG(d->range.black));
+    CLARRAY(4, d->range.high), CLARG(d->range.lower), CLARG(d->range.tolerance), CLARG(d->range.black));
 
 error:
   dt_opencl_release_mem_object(dev_m);
@@ -752,35 +752,33 @@ static gboolean _matrix_path(dt_iop_colorout_data_t *d,
 }
 
 // the linear value at which channel c of the matrix path's encoding exceeds
-// signal: the curve's table up to 1, its extrapolation above
-static float _signal_light(const dt_iop_colorout_data_t *const d,
-                           const int c,
-                           const float signal)
+// 1: the curve's table up to 1, its extrapolation above
+static float _most_light(const dt_iop_colorout_data_t *const d,
+                         const int c)
 {
   const float *const lut = d->lut[c];
-  if(lut[0] < 0.0f) return signal;
-  if(lut[0] > signal) return 0.0f;
-  if(lut[LUT_SAMPLES - 1] > signal)
+  if(lut[0] < 0.0f) return 1.0f;
+  if(lut[LUT_SAMPLES - 1] > 1.0f)
   {
     int lo = 0, hi = LUT_SAMPLES - 1;
     while(hi - lo > 1)
     {
       const int mid = (lo + hi) / 2;
-      if(lut[mid] > signal)
+      if(lut[mid] > 1.0f)
         hi = mid;
       else
         lo = mid;
     }
-    const float f = (signal - lut[lo]) / (lut[hi] - lut[lo]);
+    const float f = (1.0f - lut[lo]) / (lut[hi] - lut[lo]);
     return (lo + f) / (LUT_SAMPLES - 1);
   }
   // dt_iop_eval_exp(): a[1] * (x * a[0])^a[2]
   const float *const a = d->unbounded_coeffs[c];
   if(!(a[0] > 0.0f && a[1] > 0.0f && a[2] > 0.0f)) return INFINITY;
-  return MAX(1.0f, powf(signal / a[1], 1.0f / a[2]) / a[0]);
+  return MAX(1.0f, powf(1.0f / a[1], 1.0f / a[2]) / a[0]);
 }
 
-// the light an encoding holds, a margin of its signal inwards. profiles
+// the light an encoding holds, within the thresholds of the warning. profiles
 // store their primaries as s15Fixed16 numbers, rounded by up to half a
 // 2^-16 step: a primary the input and the output share comes out up to
 // 2^-16 times a row of |M^-1| off the range, relative to the color's
@@ -790,32 +788,29 @@ static float _signal_light(const dt_iop_colorout_data_t *const d,
 // row of |M^-1|: neither is outside
 static void _output_range(dt_iop_colorout_data_t *const d,
                           const cmsHPROFILE output,
-                          const float margin)
+                          const dt_color_warning_t *const warning)
 {
-  dt_color_range_t *const range = &d->range;
-  *range = (dt_color_range_t){ .transfer = d->hdr_transfer };
-  for(int c = 0; c < 3; c++)
-  {
-    const float signals[2] = { margin, 1.0f - margin };
-    float light[2];
-    for(int k = 0; k < 2; k++)
-      light[k] = d->hdr_transfer == DT_HDR_PQ ? dt_hdr_pq_decode(signals[k])
-                 : d->hdr_transfer            ? dt_hdr_hlg_decode(signals[k])
-                                              : _signal_light(d, c, signals[k]);
-    range->low[c] = light[0];
-    range->high[c] = light[1];
-  }
-
   dt_colormatrix_t to_rgb;
+  float rows = 0.0f;
   if(dt_is_valid_colormatrix(d->cmatrix[0][0]))
     memcpy(to_rgb, d->cmatrix, sizeof(to_rgb));
   else if(dt_colorspaces_get_matrix_from_output_profile(output, to_rgb, NULL, NULL, NULL, 0))
-    return;
-  float rows = 0.0f;
+    memset(to_rgb, 0, sizeof(to_rgb));
   for(int k = 0; k < 3; k++)
     rows = MAX(rows, fabsf(to_rgb[k][0]) + fabsf(to_rgb[k][1]) + fabsf(to_rgb[k][2]));
-  range->tolerance = rows / 65536.0f;
-  range->black = rows * (27.0f / 24389.0f) / 262144.0f;
+
+  dt_color_range_t *const range = &d->range;
+  *range = (dt_color_range_t){ .lower = warning->lower,
+                               .tolerance = rows / 65536.0f,
+                               .black = rows * (27.0f / 24389.0f) / 262144.0f,
+                               .transfer = d->hdr_transfer };
+  for(int c = 0; c < 3; c++)
+  {
+    const float most = d->hdr_transfer == DT_HDR_PQ ? dt_hdr_pq_decode(1.0f)
+                       : d->hdr_transfer            ? dt_hdr_hlg_decode(1.0f)
+                                                    : _most_light(d, c);
+    range->high[c] = dt_color_highest(warning, most, range->tolerance);
+  }
 }
 
 static void _delete_transforms(dt_iop_colorout_data_t *d)
@@ -852,8 +847,7 @@ typedef struct dt_iop_colorout_request_t
   // a file holds the output clipped to [0, 1]
   gboolean clip;
   gboolean presented;
-  // of the gamut warning, negative without
-  float margin;
+  dt_color_warning_t warning;
 } dt_iop_colorout_request_t;
 
 // what _build_transforms() built
@@ -900,7 +894,8 @@ static void _request_output(dt_iop_colorout_request_t *const req,
   // a linear output is for another editor and holds any color. PQ and HLG
   // clip in their transfer function
   req->clip = space == cmsSigRgbData && !dt_color_profile_is_linear_rgb(profile);
-  req->margin = req->clip || delivery->separation.profile ? pipe->gamut_margin : -1.0f;
+  req->warning = pipe->gamut_warning;
+  req->warning.enabled &= req->clip || delivery->separation.profile;
 
   // borders and watermarks still operate on RGB. Separate after them,
   // using the same wide linear intermediate for the file and the screen
@@ -921,7 +916,7 @@ static void _build_transforms(dt_iop_colorout_data_t *const d,
   const gboolean bpc = req->target.bpc;
   const gboolean force_lcms2 = req->force_lcms2;
 
-  d->warn = req->margin >= 0.0f;
+  d->warn = req->warning.enabled;
   _delete_transforms(d);
   dt_mark_colormatrix_invalid(&d->cmatrix[0][0]);
   d->lut[0][0] = -1.0f;
@@ -1057,12 +1052,12 @@ done:
     const cmsHPROFILE separation = pipe->delivery.separation.profile;
     if(separation || (d->xform && !d->hdr_transfer))
     {
-      d->gamut = dt_color_gamut_new(separation ? separation : b->profile, req->margin);
+      d->gamut = dt_color_gamut_new(separation ? separation : b->profile, &req->warning);
       b->cl_ready = FALSE;
       d->warn = d->gamut != NULL;
     }
     else
-      _output_range(d, output, req->margin);
+      _output_range(d, output, &req->warning);
   }
 
   dt_colorspaces_cleanup_profile(hdr_linear);
@@ -1136,7 +1131,7 @@ void commit_params(dt_iop_module_t *self, dt_iop_params_t *p1, dt_dev_pixelpipe_
   dt_hash_t request = dt_color_target_hash(DT_INITHASH, &req.target);
   request = dt_hash(request, &req.force_lcms2, sizeof(req.force_lcms2));
   request = dt_hash(request, &req.clip, sizeof(req.clip));
-  request = dt_hash(request, &req.margin, sizeof(req.margin));
+  request = dt_hash(request, &req.warning, sizeof(req.warning));
   request = dt_color_target_hash(request, &pipe->delivery.target);
   request = dt_color_target_hash(request, &pipe->proof.device);
   request = dt_hash(request, &pipe->proof.paper, sizeof(pipe->proof.paper));

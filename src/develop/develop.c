@@ -158,7 +158,8 @@ void dt_dev_init(dt_develop_t *dev,
 
   dev->gamut_warning.enabled = FALSE;
   dev->gamut_warning.colorscheme = CLAMP(dt_conf_get_int("darkroom/ui/overexposed/colorscheme"), 0, 2);
-  dev->gamut_warning.margin = dt_conf_get_float("darkroom/ui/overexposed/margin");
+  dev->gamut_warning.lower = dt_conf_get_float("darkroom/ui/overexposed/lower");
+  dev->gamut_warning.upper = dt_conf_get_float("darkroom/ui/overexposed/upper");
 
   dev->full.color_assessment = dt_conf_get_bool("full_window/color_assessment");
   dev->preview2.color_assessment = dt_conf_get_bool("second_window/color_assessment");
@@ -276,7 +277,8 @@ void dt_dev_cleanup(dt_develop_t *dev)
                     dev->rawoverexposed.threshold);
 
   dt_conf_set_int("darkroom/ui/overexposed/colorscheme", dev->gamut_warning.colorscheme);
-  dt_conf_set_float("darkroom/ui/overexposed/margin", dev->gamut_warning.margin);
+  dt_conf_set_float("darkroom/ui/overexposed/lower", dev->gamut_warning.lower);
+  dt_conf_set_float("darkroom/ui/overexposed/upper", dev->gamut_warning.upper);
 
   g_list_free(dev->module_filter_out);
 }

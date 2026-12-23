@@ -3144,13 +3144,12 @@ monochrome(read_only image2d_t in,
 /* keep in sync with dt_color_range_fit() in src/common/color_output.h */
 static inline float
 color_range_fit(const float rgb[3],
-                const float4 low4,
                 const float4 high4,
+                const float lower,
                 const float tolerance,
                 const float black,
                 const int transfer)
 {
-  const float low[3] = { low4.x, low4.y, low4.z };
   const float high[3] = { high4.x, high4.y, high4.z };
   float scale = 1.0f;
   if(transfer == DT_HDR_HLG_REC2020 || transfer == DT_HDR_HLG_P3)
@@ -3160,13 +3159,14 @@ color_range_fit(const float rgb[3],
     if(luminance > 0.0f) scale = dt_hdr_hlg_scene_scale(luminance);
   }
   const float slack = tolerance * fmax(fmax(fmax(rgb[0], rgb[1]), rgb[2]), 0.0f) + black;
-  int below = 0;
+  int dark = 0, negative = 0;
   for(int c = 0; c < 3; c++)
   {
-    if(rgb[c] * scale > high[c] * (1.0f + tolerance)) return -1.0f;
-    below += rgb[c] * scale < low[c] - slack;
+    if(rgb[c] * scale > high[c]) return -1.0f;
+    dark += rgb[c] <= lower;
+    negative += rgb[c] < -slack;
   }
-  return below == 3 ? -2.0f : below ? -3.0f : 0.0f;
+  return dark == 3 ? -2.0f : negative ? -3.0f : 0.0f;
 }
 
 /* kernel for the plugin colorout, fast matrix + shaper path only */
@@ -3181,8 +3181,8 @@ colorout (read_only image2d_t in,
           read_only image2d_t lutb,
           global const float (*const a)[3], const int hdr_transfer,
           const int warn,
-          const float4 range_low,
           const float4 range_high,
+          const float range_lower,
           const float range_tolerance,
           const float range_black)
 {
@@ -3203,7 +3203,7 @@ colorout (read_only image2d_t in,
     for(int j=0;j<3;j++) rgb[i] += mat[3*i+j]*XYZ[j];
   }
   if(warn)
-    pixel.w = color_range_fit(rgb, range_low, range_high, range_tolerance, range_black, hdr_transfer);
+    pixel.w = color_range_fit(rgb, range_high, range_lower, range_tolerance, range_black, hdr_transfer);
   dt_hdr_encode(rgb, hdr_transfer);
   pixel.x = lerp_lookup_unbounded0(lutr, rgb[0], a[0]);
   pixel.y = lerp_lookup_unbounded0(lutg, rgb[1], a[1]);

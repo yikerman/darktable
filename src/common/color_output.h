@@ -93,12 +93,31 @@ void dt_color_delivery_resolve(dt_color_delivery_t *delivery,
                                const dt_color_target_t *image,
                                const dt_color_target_t *override);
 
-/* the volume of an RGB encoding, for colors in its linear light. low and
- * high are the light of the lowest and the highest signal it holds. a margin
- * moves both signals inwards */
+/* what the gamut warning marks besides the colors outside. the lower
+ * threshold is light, the same for every encoding: a part of its signal
+ * would be another shadow in each. the upper one is a part of the most
+ * light the encoding holds */
+typedef struct dt_color_warning_t
+{
+  gboolean enabled;
+  float lower, upper;
+} dt_color_warning_t;
+
+// a full upper threshold marks what clips, which rounding does not
+static inline float dt_color_highest(const dt_color_warning_t *warning,
+                                     const float most,
+                                     const float tolerance)
+{
+  return most * (warning->upper < 1.0f ? warning->upper : 1.0f + tolerance);
+}
+
+/* the volume of an RGB encoding, for colors in its linear light. a color is
+ * too dark when no channel is above lower, too bright when one is above
+ * high, and too saturated when one is below zero */
 typedef struct dt_color_range_t
 {
-  dt_aligned_pixel_t low, high;
+  dt_aligned_pixel_t high;
+  float lower;
   // rounding of the primaries in an ICC profile, relative to the color, and
   // of black in float Lab
   float tolerance, black;
@@ -134,26 +153,27 @@ static inline dt_color_fit_t dt_color_range_fit(const float *const rgb,
     if(luminance > 0.0f) scale = dt_hdr_hlg_scene_scale(luminance);
   }
   const float slack = range->tolerance * MAX(MAX(MAX(rgb[0], rgb[1]), rgb[2]), 0.0f) + range->black;
-  int low = 0;
+  int dark = 0, negative = 0;
   for(int c = 0; c < 3; c++)
   {
-    if(rgb[c] * scale > range->high[c] * (1.0f + range->tolerance)) return DT_COLOR_TOO_BRIGHT;
-    low += rgb[c] * scale < range->low[c] - slack;
+    if(rgb[c] * scale > range->high[c]) return DT_COLOR_TOO_BRIGHT;
+    dark += rgb[c] <= range->lower;
+    negative += rgb[c] < -slack;
   }
-  return low == 3 ? DT_COLOR_TOO_DARK : low ? DT_COLOR_TOO_SATURATED : DT_COLOR_FITS;
+  return dark == 3 ? DT_COLOR_TOO_DARK : negative ? DT_COLOR_TOO_SATURATED : DT_COLOR_FITS;
 }
 
 // a printer makes many colors that an image in another RGB profile cannot hold
 gboolean dt_color_printer_exceeds(const dt_colorspaces_color_profile_t *printer,
                                   const dt_colorspaces_color_profile_t *image);
 
-/* the volume of an ICC profile, known only by a colorimetric round trip */
+/* the volume of an ICC profile, known only by a colorimetric round trip. its
+ * thresholds are for luminance, relative to white */
 typedef struct dt_color_gamut_t dt_color_gamut_t;
 
-dt_color_gamut_t *dt_color_gamut_new(cmsHPROFILE profile, float margin);
+dt_color_gamut_t *dt_color_gamut_new(cmsHPROFILE profile, const dt_color_warning_t *warning);
 void dt_color_gamut_free(dt_color_gamut_t *gamut);
-// fits takes DT_COLOR_TOO_SATURATED for each Lab color outside, and keeps
-// what it has for the others
+// fits keeps what it has for the Lab colors that fit
 void dt_color_gamut_check(const dt_color_gamut_t *gamut,
                           const float *lab,
                           int8_t *fits,
@@ -199,15 +219,15 @@ int dt_color_proof_channels(const dt_color_delivery_t *delivery,
                             const dt_color_proof_t *proof);
 
 /* the conversion of the exported image to what the device shows of it, in
- * the profile view. source is what the pixels are in. margin is that of the
- * gamut warning, negative without one. NULL if a profile cannot be used */
+ * the profile view. source is what the pixels are in. NULL if a profile
+ * cannot be used */
 typedef struct dt_color_reproduction_t dt_color_reproduction_t;
 
 dt_color_reproduction_t *dt_color_reproduction_new(const dt_color_delivery_t *delivery,
                                                    const dt_color_proof_t *proof,
                                                    const dt_color_encoding_t *source,
                                                    cmsHPROFILE view,
-                                                   float margin);
+                                                   const dt_color_warning_t *warning);
 void dt_color_reproduction_free(dt_color_reproduction_t *reproduction);
 
 // what else to take from the way to the screen, each NULL if not needed
@@ -215,7 +235,7 @@ typedef struct dt_color_readout_t
 {
   float *seen;    // what the device makes, in the view profile, to measure
   float *samples; // the values sent to the medium, four floats per pixel
-  int8_t *fits;   // adds the dt_color_fit_t of the device. needs a margin
+  int8_t *fits;   // adds the dt_color_fit_t of the device. needs the warning enabled
 } dt_color_readout_t;
 
 void dt_color_reproduction_run(const dt_color_reproduction_t *reproduction,

@@ -37,7 +37,7 @@ static const dt_iop_roi_t roi = { .width = 4, .height = 3, .scale = 1.0f };
 
 // linear Rec2020, and what becomes of it in each output
 static const struct { dt_aligned_pixel_t rgb; dt_color_fit_t srgb, pq, hlg; } patches[COUNT] = {
-  { { 0.f, 0.f, 0.f, 0.f }, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_FITS },
+  { { 0.f, 0.f, 0.f, 0.f }, DT_COLOR_TOO_DARK, DT_COLOR_TOO_DARK, DT_COLOR_TOO_DARK },
   { { .18f, .18f, .18f, 0.f }, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_FITS },
   { { .999f, .999f, .999f, 0.f }, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_FITS },
   { { 1.05f, 1.05f, 1.05f, 0.f }, DT_COLOR_TOO_BRIGHT, DT_COLOR_FITS, DT_COLOR_FITS },
@@ -53,13 +53,17 @@ static const struct { dt_aligned_pixel_t rgb; dt_color_fit_t srgb, pq, hlg; } pa
   { { .5f, .5f, .5f, 0.f }, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_FITS }
 };
 
-static void _render_intent(const dt_colorspaces_color_profile_type_t type, const float peak,
-                           const float margin, const dt_iop_color_intent_t intent,
-                           dt_aligned_pixel_t *const out)
+static const dt_color_warning_t none = { 0 };
+// only what is lost: below 8-bit sRGB's first code, and above the maximum
+static const dt_color_warning_t limits = { .enabled = TRUE, .lower = 1.5e-4f, .upper = 1.f };
+
+static void _render_colors(const dt_colorspaces_color_profile_type_t type, const float peak,
+                           const dt_color_warning_t warning, const dt_iop_color_intent_t intent,
+                           const dt_aligned_pixel_t *const colors, dt_aligned_pixel_t *const out)
 {
   dt_iop_colorout_params_t p = { .type = type, .intent = intent, .peak = peak };
   dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .devid = device, .icc = DT_COLOR_TARGET_NONE,
-                              .proof = DT_PROOF_NONE, .gamut_margin = margin };
+                              .proof = DT_PROOF_NONE, .gamut_warning = warning };
   dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .colors = 4, .enabled = TRUE };
   init_pipe(&module, &pipe, &piece);
   assert_int_equal((uintptr_t)piece.data % _Alignof(dt_iop_colorout_data_t), 0);
@@ -73,7 +77,7 @@ static void _render_intent(const dt_colorspaces_color_profile_type_t type, const
   for(int k = 0; k < COUNT; k++)
   {
     dt_aligned_pixel_t xyz;
-    dt_apply_transposed_color_matrix(patches[k].rgb, work->matrix_in_transposed, xyz);
+    dt_apply_transposed_color_matrix(colors[k], work->matrix_in_transposed, xyz);
     dt_XYZ_to_Lab(xyz, lab[k]);
     lab[k][3] = 0.0f;
   }
@@ -99,10 +103,19 @@ static void _render_intent(const dt_colorspaces_color_profile_type_t type, const
   cleanup_pipe(&module, &pipe, &piece);
 }
 
-static void _render(const dt_colorspaces_color_profile_type_t type, const float peak,
-                    const float margin, dt_aligned_pixel_t *const out)
+static void _render_intent(const dt_colorspaces_color_profile_type_t type, const float peak,
+                           const dt_color_warning_t warning, const dt_iop_color_intent_t intent,
+                           dt_aligned_pixel_t *const out)
 {
-  _render_intent(type, peak, margin, DT_INTENT_RELATIVE_COLORIMETRIC, out);
+  dt_aligned_pixel_t colors[COUNT];
+  for(int k = 0; k < COUNT; k++) copy_pixel(colors[k], patches[k].rgb);
+  _render_colors(type, peak, warning, intent, colors, out);
+}
+
+static void _render(const dt_colorspaces_color_profile_type_t type, const float peak,
+                    const dt_color_warning_t warning, dt_aligned_pixel_t *const out)
+{
+  _render_intent(type, peak, warning, DT_INTENT_RELATIVE_COLORIMETRIC, out);
 }
 
 // the same colors are marked on both paths, and only by their light, which
@@ -110,10 +123,10 @@ static void _render(const dt_colorspaces_color_profile_type_t type, const float 
 static void _warning(void **state)
 {
   dt_aligned_pixel_t srgb[COUNT], pq[COUNT], hlg[COUNT], linear[COUNT];
-  _render(DT_COLORSPACE_SRGB, 203.f, 0.f, srgb);
-  _render(DT_COLORSPACE_PQ_REC2020, 1000.f, 0.f, pq);
-  _render(DT_COLORSPACE_HLG_REC2020, 1000.f, 0.f, hlg);
-  _render(DT_COLORSPACE_LIN_REC2020, 203.f, 0.f, linear);
+  _render(DT_COLORSPACE_SRGB, 203.f, limits, srgb);
+  _render(DT_COLORSPACE_PQ_REC2020, 1000.f, limits, pq);
+  _render(DT_COLORSPACE_HLG_REC2020, 1000.f, limits, hlg);
+  _render(DT_COLORSPACE_LIN_REC2020, 203.f, limits, linear);
   for(int k = 0; k < COUNT; k++)
   {
     print_message("patch %d\n", k);
@@ -133,9 +146,9 @@ static void _marks_only(void **state)
   for(size_t i = 0; i < G_N_ELEMENTS(types); i++)
   {
     dt_aligned_pixel_t plain[COUNT], marked[COUNT], low[COUNT];
-    _render(types[i], 1000.f, -1.f, plain);
-    _render(types[i], 1000.f, 0.f, marked);
-    _render(types[i], 300.f, 0.f, low);
+    _render(types[i], 1000.f, none, plain);
+    _render(types[i], 1000.f, limits, marked);
+    _render(types[i], 300.f, limits, low);
     for(int k = 0; k < COUNT; k++)
     {
       assert_true(plain[k][3] == 0.f);
@@ -145,26 +158,71 @@ static void _marks_only(void **state)
   }
 }
 
-// a margin moves both ends of the signal inwards
-static void _margin(void **state)
+// the lower threshold is the same light in every output, and says nothing
+// about bright colors or about a dark one with a low channel
+static void _lower_threshold(void **state)
 {
-  dt_aligned_pixel_t out[COUNT];
-  _render(DT_COLORSPACE_SRGB, 203.f, .05f, out);
-  assert_int_equal((int)out[0][3], DT_COLOR_TOO_DARK);
-  assert_int_equal((int)out[1][3], DT_COLOR_FITS);
-  // sRGB signal .9996
-  assert_int_equal((int)out[2][3], DT_COLOR_TOO_BRIGHT);
-  assert_int_equal((int)out[11][3], DT_COLOR_FITS);
+  const dt_colorspaces_color_profile_type_t types[] = { DT_COLORSPACE_SRGB, DT_COLORSPACE_ADOBERGB,
+                                                        DT_COLORSPACE_PQ_REC2020, DT_COLORSPACE_HLG_REC2020 };
+  const float levels[] = { -12.69f, -8.f, -5.3f };
+  for(size_t i = 0; i < G_N_ELEMENTS(types); i++)
+    for(size_t l = 0; l < G_N_ELEMENTS(levels); l++)
+    {
+      print_message("profile %d, %.2f EV\n", types[i], levels[l]);
+      const float lower = exp2f(levels[l]), below = lower * .97f, above = lower * 1.03f;
+      const dt_aligned_pixel_t colors[COUNT] = {
+        { 0.f, 0.f, 0.f }, { below, below, below }, { above, above, above },
+        // brown, whose blue is far below the threshold for some levels
+        { .08f, .05f, .012f }, { .99f, .99f, .99f }, { .2f, .3f, -.05f }
+      };
+      dt_aligned_pixel_t out[COUNT];
+      _render_colors(types[i], 1000.f, (dt_color_warning_t){ TRUE, lower, 1.f },
+                     DT_INTENT_RELATIVE_COLORIMETRIC, colors, out);
+      assert_int_equal((int)out[0][3], DT_COLOR_TOO_DARK);
+      assert_int_equal((int)out[1][3], DT_COLOR_TOO_DARK);
+      assert_int_equal((int)out[2][3], DT_COLOR_FITS);
+      assert_int_equal((int)out[3][3], DT_COLOR_FITS);
+      assert_int_equal((int)out[4][3], DT_COLOR_FITS);
+      assert_int_equal((int)out[5][3], DT_COLOR_TOO_SATURATED);
+    }
+}
+
+// the upper threshold is a part of what the output holds: white, 10000 nits
+// or 1000 nits. below 100% it marks the maximum itself, which a tone mapper
+// that clips writes
+static void _upper_threshold(void **state)
+{
+  const struct { dt_colorspaces_color_profile_type_t type; float most; } outputs[] = {
+    { DT_COLORSPACE_SRGB, 1.f }, { DT_COLORSPACE_PQ_REC2020, 10000.f / 203.f }, { DT_COLORSPACE_HLG_REC2020, 1000.f / 203.f } };
+  const struct { float upper; dt_color_fit_t mid, near, most, over; } cases[] = {
+    { 1.f, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_TOO_BRIGHT },
+    { .9999f, DT_COLOR_FITS, DT_COLOR_FITS, DT_COLOR_TOO_BRIGHT, DT_COLOR_TOO_BRIGHT },
+    { .9f, DT_COLOR_FITS, DT_COLOR_TOO_BRIGHT, DT_COLOR_TOO_BRIGHT, DT_COLOR_TOO_BRIGHT } };
+  for(size_t i = 0; i < G_N_ELEMENTS(outputs); i++)
+    for(size_t l = 0; l < G_N_ELEMENTS(cases); l++)
+    {
+      print_message("profile %d, %.2f%%\n", outputs[i].type, 100.f * cases[l].upper);
+      const float parts[] = { .8f, .97f, 1.f, 1.01f };
+      dt_aligned_pixel_t colors[COUNT] = { { 0 } }, out[COUNT];
+      for(size_t k = 0; k < G_N_ELEMENTS(parts); k++)
+        for(int c = 0; c < 3; c++) colors[k][c] = parts[k] * outputs[i].most;
+      _render_colors(outputs[i].type, 1000.f, (dt_color_warning_t){ TRUE, limits.lower, cases[l].upper },
+                     DT_INTENT_RELATIVE_COLORIMETRIC, colors, out);
+      assert_int_equal((int)out[0][3], cases[l].mid);
+      assert_int_equal((int)out[1][3], cases[l].near);
+      assert_int_equal((int)out[2][3], cases[l].most);
+      assert_int_equal((int)out[3][3], cases[l].over);
+    }
 }
 
 // a matrix profile has one conversion. old edits can hold any intent for it
 static void _intents(void **state)
 {
   dt_aligned_pixel_t relative[COUNT], other[COUNT];
-  _render(DT_COLORSPACE_SRGB, 203.f, -1.f, relative);
+  _render(DT_COLORSPACE_SRGB, 203.f, none, relative);
   for(int intent = 0; intent < DT_INTENT_LAST; intent++)
   {
-    _render_intent(DT_COLORSPACE_SRGB, 203.f, -1.f, intent, other);
+    _render_intent(DT_COLORSPACE_SRGB, 203.f, none, intent, other);
     assert_memory_equal(relative, other, sizeof(relative));
   }
 }
@@ -175,7 +233,7 @@ static void _forced_lcms(void **state)
   if(device != DT_DEVICE_CPU) skip();
   dt_conf_set_bool("plugins/lighttable/export/force_lcms2", TRUE);
   dt_aligned_pixel_t linear[COUNT];
-  _render(DT_COLORSPACE_LIN_REC2020, 203.f, 0.f, linear);
+  _render(DT_COLORSPACE_LIN_REC2020, 203.f, limits, linear);
   dt_conf_set_bool("plugins/lighttable/export/force_lcms2", FALSE);
   for(int k = 0; k < COUNT; k++) assert_true(linear[k][3] == 0.f);
 }
@@ -185,7 +243,7 @@ static void _sink_without_encoding(void **state)
 {
   const dt_iop_colorout_params_t p = { .type = DT_COLORSPACE_SRGB, .peak = 203.f };
   dt_dev_pixelpipe_t pipe = { .type = DT_DEV_PIXELPIPE_FULL, .devid = device, .icc = DT_COLOR_TARGET_NONE,
-                              .proof = DT_PROOF_NONE, .gamut_margin = -1.f,
+                              .proof = DT_PROOF_NONE, .gamut_warning = none,
                               .output.image.type = DT_COLORSPACE_NONE };
   dt_dev_pixelpipe_iop_t piece = { .pipe = &pipe, .module = &module, .colors = 4, .enabled = TRUE };
   init_pipe(&module, &pipe, &piece);
@@ -257,7 +315,8 @@ int main(int argc, char *argv[])
     }
 #endif
     const struct CMUnitTest tests[] = {
-      cmocka_unit_test(_warning), cmocka_unit_test(_marks_only), cmocka_unit_test(_margin), cmocka_unit_test(_intents),
+      cmocka_unit_test(_warning), cmocka_unit_test(_marks_only), cmocka_unit_test(_lower_threshold),
+      cmocka_unit_test(_upper_threshold), cmocka_unit_test(_intents),
       cmocka_unit_test(_forced_lcms), cmocka_unit_test(_sink_without_encoding), cmocka_unit_test(_migration)
     };
     result = opencl && device == DT_DEVICE_CPU ? 77 : cmocka_run_group_tests(tests, NULL, NULL);

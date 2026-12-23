@@ -367,7 +367,8 @@ typedef struct dt_develop_t
 
     gboolean enabled;
     dt_dev_overexposed_colorscheme_t colorscheme;
-    float margin; // of the signal range, for colors that almost do not fit
+    float lower; // in EV, relative to white
+    float upper; // in percent
   } gamut_warning;
 
   // for the raw overexposure indicator

@@ -92,7 +92,7 @@ static void _modules(void **state)
     for(int blended = 0; blended < 2; blended++)
     {
       print_message("dither %d, %s\n", methods[i], blended ? "blended" : "alone");
-      pipe_.gamut_margin = 0.0f;
+      pipe_.gamut_warning.enabled = TRUE;
       _run("dither", "dither_type", methods[i], blended ? 50.f : 100.f);
       assert_int_equal(_lost(), 0);
     }
@@ -101,7 +101,7 @@ static void _modules(void **state)
 // the opacity that a mask view shows is not replaced
 static void _mask_view(void **state)
 {
-  pipe_.gamut_margin = 0.0f;
+  pipe_.gamut_warning.enabled = TRUE;
   pipe_.mask_display = DT_DEV_PIXELPIPE_DISPLAY_MASK;
   _run("dither", "dither_type", 0, 100.f);
   pipe_.mask_display = DT_DEV_PIXELPIPE_DISPLAY_NONE;

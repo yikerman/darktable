@@ -1121,7 +1121,7 @@ static gboolean _show_exported(const dt_dev_pixelpipe_t *pipe,
   dt_color_reproduction_t *reproduction =
     dt_color_reproduction_new(&pipe->delivery, &pipe->resolved_proof, &pipe->output_encoding,
                               dt_colorspaces_get_profile(type, "", DT_PROFILE_DIRECTION_OUT
-                                                                   | DT_PROFILE_DIRECTION_DISPLAY)->profile, -1.0f);
+                                                                   | DT_PROFILE_DIRECTION_DISPLAY)->profile, &pipe->gamut_warning);
   pthread_rwlock_unlock(&darktable.color_profiles->xprofile_lock);
   if(!reproduction) return FALSE;
   dt_color_reproduction_run(reproduction, pixels, &(dt_color_readout_t){ 0 }, npixels);

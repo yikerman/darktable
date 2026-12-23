@@ -311,7 +311,7 @@ static gboolean _dev_pixelpipe_init_cached(dt_dev_pixelpipe_t *pipe,
   pipe->delivery = (dt_color_delivery_t){ 0 };
   pipe->resolved_proof = (dt_color_proof_t){ 0 };
   pipe->proof = DT_PROOF_NONE;
-  pipe->gamut_margin = -1.0f;
+  pipe->gamut_warning = (dt_color_warning_t){ 0 };
   pipe->icc = DT_COLOR_TARGET_NONE;
   pipe->iop = NULL;
   pipe->iop_order_list = NULL;
@@ -849,8 +849,10 @@ void dt_dev_pixelpipe_synch_all(dt_dev_pixelpipe_t *pipe, dt_develop_t *dev)
   {
     pipe->proof = dt_color_proof_snapshot(darktable.color_profiles);
     // drawn over the main view only
-    pipe->gamut_margin = dev->gui_attached && pipe == dev->full.pipe && dev->gamut_warning.enabled
-      ? dev->gamut_warning.margin : -1.0f;
+    pipe->gamut_warning = (dt_color_warning_t)
+      { .enabled = dev->gui_attached && pipe == dev->full.pipe && dev->gamut_warning.enabled,
+        .lower = exp2f(dev->gamut_warning.lower),
+        .upper = dev->gamut_warning.upper / 100.0f };
   }
   double start = dt_get_debug_wtime();
 
@@ -1774,7 +1776,7 @@ static gboolean _carries_marks(const dt_dev_pixelpipe_iop_t *piece,
                                const dt_iop_roi_t *roi_out)
 {
   const dt_iop_module_t *module = piece->module;
-  return piece->pipe->gamut_margin >= 0.0f
+  return piece->pipe->gamut_warning.enabled
     && piece->pipe->mask_display == DT_DEV_PIXELPIPE_DISPLAY_NONE
     && !dt_iop_module_is(module, "gamma")
     && module->iop_order > dt_ioppr_get_iop_order(module->dev->iop_order_list, "colorout", 0)
@@ -2364,7 +2366,7 @@ static gboolean _show_output(dt_dev_pixelpipe_t *pipe,
                                     || darktable.lib->proxy.colorpicker.live_samples);
   const gboolean masked = pipe->mask_display != DT_DEV_PIXELPIPE_DISPLAY_NONE;
   const gboolean converts = dt_color_proof_converts(&pipe->delivery, &pipe->resolved_proof);
-  const gboolean warn = pipe->gamut_margin >= 0.0f && !masked;
+  const gboolean warn = pipe->gamut_warning.enabled && !masked;
   if(!measure && !warn && (masked || !converts)) return FALSE;
 
   const size_t npixels = (size_t)roi->width * roi->height;
@@ -2396,7 +2398,7 @@ static gboolean _show_output(dt_dev_pixelpipe_t *pipe,
        && !(samples = dt_alloc_align_float(4 * npixels))) goto done;
     dt_color_reproduction_t *reproduction =
       dt_color_reproduction_new(&pipe->delivery, &pipe->resolved_proof, &pipe->output_encoding,
-                                pipe->view_encoding.profile, warn ? pipe->gamut_margin : -1.0f);
+                                pipe->view_encoding.profile, &pipe->gamut_warning);
     if(!reproduction)
     {
       dt_control_log(_("cannot apply the softproof profile"));

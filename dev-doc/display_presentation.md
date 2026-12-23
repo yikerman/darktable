@@ -366,8 +366,12 @@ and `exported` against the range of the device.
   the kind of a mark on the edge of an area.
 - A profile with tables is tested by a round trip (`dt_color_gamut_new()`).
 - A linear output holds any color, so only a device can add marks.
-- The threshold moves both ends of the range inwards, as a part of the
-  signal.
+- Too dark is a light level in EV below white, so it means the same for every
+  output. All channels have to be at or below it. Too bright is a part of the
+  most light the output holds, reached by any channel. A profile with tables
+  compares the luminance.
+- Too saturated has no threshold: a dark color with one low channel is not
+  near the limit of a gamut.
 
 ### Checks
 

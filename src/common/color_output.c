@@ -156,10 +156,17 @@ cmsHTRANSFORM dt_color_conversion_transform(cmsHPROFILE source,
 struct dt_color_gamut_t
 {
   cmsHTRANSFORM to_device, to_lab;
-  float scale;
+  float lowest, highest; // L of the thresholds
 };
 
-dt_color_gamut_t *dt_color_gamut_new(cmsHPROFILE profile, const float margin)
+static float _lightness(const float luminance)
+{
+  dt_aligned_pixel_t lab;
+  dt_XYZ_to_Lab((dt_aligned_pixel_t){ 0.0f, luminance, 0.0f, 0.0f }, lab);
+  return lab[0];
+}
+
+dt_color_gamut_t *dt_color_gamut_new(cmsHPROFILE profile, const dt_color_warning_t *warning)
 {
   const dt_color_conversion_t device = { .profile = profile, .intent = DT_INTENT_RELATIVE_COLORIMETRIC, .bits = 16 };
   cmsHPROFILE lab = cmsCreateLab4Profile(NULL);
@@ -167,9 +174,8 @@ dt_color_gamut_t *dt_color_gamut_new(cmsHPROFILE profile, const float margin)
   gamut->to_device = dt_color_conversion_transform(lab, TYPE_LabA_FLT, &device);
   gamut->to_lab = cmsCreateTransform(profile, _conversion_format(&device), lab, TYPE_LabA_FLT,
                                      INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
-  // a color fits a smaller volume where the volume holds the color moved
-  // outwards from mid gray
-  gamut->scale = 1.0f / (1.0f - 2.0f * margin);
+  gamut->lowest = _lightness(warning->lower);
+  gamut->highest = _lightness(dt_color_highest(warning, 1.0f, 1e-3f));
   cmsCloseProfile(lab);
   if(gamut->to_device && gamut->to_lab) return gamut;
   dt_color_gamut_free(gamut);
@@ -192,23 +198,21 @@ void dt_color_gamut_check(const dt_color_gamut_t *gamut,
   for(size_t start = 0; start < count; start += BLOCK)
   {
     const size_t n = MIN(count - start, BLOCK);
-    float DT_ALIGNED_ARRAY wanted[4 * BLOCK], made[4 * BLOCK];
+    const float *const wanted = lab + 4 * start;
+    float DT_ALIGNED_ARRAY made[4 * BLOCK];
     uint16_t samples[4 * BLOCK];
-    for(size_t k = 0; k < n; k++)
-    {
-      const float *const in = lab + 4 * (start + k);
-      wanted[4*k] = 50.0f + (in[0] - 50.0f) * gamut->scale;
-      wanted[4*k+1] = in[1] * gamut->scale;
-      wanted[4*k+2] = in[2] * gamut->scale;
-      wanted[4*k+3] = 0.0f;
-    }
     cmsDoTransform(gamut->to_device, wanted, samples, n);
     cmsDoTransform(gamut->to_lab, samples, made, n);
     for(size_t k = 0; k < n; k++)
     {
       float delta = 0.0f;
       for(int c = 0; c < 3; c++) delta += sqf(wanted[4*k+c] - made[4*k+c]);
-      if(!(delta <= sqf(ROUND_TRIP_DELTA_E))) fits[start + k] = DT_COLOR_TOO_SATURATED;
+      if(wanted[4*k] > gamut->highest)
+        fits[start + k] = DT_COLOR_TOO_BRIGHT;
+      else if(wanted[4*k] <= gamut->lowest)
+        fits[start + k] = DT_COLOR_TOO_DARK;
+      else if(!(delta <= sqf(ROUND_TRIP_DELTA_E)))
+        fits[start + k] = DT_COLOR_TOO_SATURATED;
     }
   }
 }
@@ -227,7 +231,7 @@ gboolean dt_color_printer_exceeds(const dt_colorspaces_color_profile_t *printer,
     codes[4*k+2] = (k / STEPS / STEPS) * 65535 / (STEPS - 1);
     codes[4*k+3] = 0;
   }
-  dt_color_gamut_t *gamut = dt_color_gamut_new(image->profile, 0.0f);
+  dt_color_gamut_t *gamut = dt_color_gamut_new(image->profile, &(dt_color_warning_t){ .upper = 1.0f });
   cmsHPROFILE lab_profile = cmsCreateLab4Profile(NULL);
   cmsHTRANSFORM to_lab = cmsCreateTransform(printer->profile, TYPE_RGBA_16, lab_profile, TYPE_LabA_FLT,
                                             INTENT_RELATIVE_COLORIMETRIC, 0);
@@ -322,20 +326,11 @@ int dt_color_proof_channels(const dt_color_delivery_t *delivery,
   return medium ? cmsChannelsOfColorSpace(cmsGetColorSpace(medium)) : 0;
 }
 
-static float _srgb_light(const float signal)
-{
-  return signal <= 0.04045f ? signal / 12.92f : powf((signal + 0.055f) / 1.055f, 2.4f);
-}
-
 // the primaries of ICC profiles are rounded to 2^-16
-static dt_color_range_t _display_range(const float headroom, const float margin)
+static dt_color_range_t _display_range(const float headroom, const dt_color_warning_t *warning)
 {
-  dt_color_range_t range = { .tolerance = 8.0f / 65536.0f, .black = 1e-6f };
-  for_three_channels(c)
-  {
-    range.low[c] = _srgb_light(margin);
-    range.high[c] = headroom * _srgb_light(1.0f - margin);
-  }
+  dt_color_range_t range = { .lower = warning->lower, .tolerance = 8.0f / 65536.0f, .black = 1e-6f };
+  for_three_channels(c) range.high[c] = dt_color_highest(warning, headroom, range.tolerance);
   return range;
 }
 
@@ -377,7 +372,7 @@ dt_color_reproduction_t *dt_color_reproduction_new(const dt_color_delivery_t *de
                                                    const dt_color_proof_t *proof,
                                                    const dt_color_encoding_t *source,
                                                    cmsHPROFILE view,
-                                                   const float margin)
+                                                   const dt_color_warning_t *warning)
 {
   const gboolean separate = delivery->separation.profile != NULL;
   const gboolean convert = proof->conversion.profile != NULL;
@@ -405,12 +400,12 @@ dt_color_reproduction_t *dt_color_reproduction_new(const dt_color_delivery_t *de
   }
   if(convert)
   {
-    if(margin >= 0.0f)
+    if(warning->enabled)
     {
       cmsHPROFILE lab = cmsCreateLab4Profile(NULL);
       r->to_lab = cmsCreateTransform(last, format, lab, TYPE_LabA_FLT, INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
       cmsCloseProfile(lab);
-      r->gamut = dt_color_gamut_new(proof->conversion.profile, margin);
+      r->gamut = dt_color_gamut_new(proof->conversion.profile, warning);
       if(!r->to_lab || !r->gamut) goto done;
     }
     // a device gets integers
@@ -422,13 +417,13 @@ dt_color_reproduction_t *dt_color_reproduction_new(const dt_color_delivery_t *de
   {
     // the real black of ink fits any display. compensated, a tinted one is
     // below zero in a channel
-    if(margin >= 0.0f
+    if(warning->enabled
        && !(r->to_light = cmsCreateTransform(last, format, screen, TYPE_RGBA_FLT,
                                              INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE))) goto done;
     if(!(r->to_screen = cmsCreateTransform(last, format, screen, TYPE_RGBA_FLT,
                                            INTENT_RELATIVE_COLORIMETRIC,
                                            cmsFLAGS_NOCACHE | cmsFLAGS_BLACKPOINTCOMPENSATION))) goto done;
-    r->range = _display_range(proof->headroom, MAX(margin, 0.0f));
+    r->range = _display_range(proof->headroom, warning);
     last = screen;
     format = TYPE_RGBA_FLT;
   }
