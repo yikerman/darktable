@@ -10,6 +10,7 @@
 #include "common/catalog_schema/sql.h"
 #include "control/work_queue.h"
 #include "develop/render/photo.h"
+#include "libs/geotagging.hpp"
 
 #include <algorithm>
 
@@ -25,7 +26,7 @@ photo_import prepare_import(const std::filesystem::path &file, std::stop_token s
   check_canceled(stop);
   const auto decoded = decode_source(*bytes);
   check_canceled(stop);
-  photo_import photo{path, initial_edit(decoded), {}};
+  photo_import photo{path, initial_edit(decoded), geo::read_fields(bytes->bytes())};
   const auto &facts = decoded.facts;
   if(!facts.make.empty()) photo.metadata.emplace("make", facts.make);
   if(!facts.model.empty()) photo.metadata.emplace("model", facts.model);
@@ -61,8 +62,11 @@ std::vector<version_id> import_photos(catalog_store &store, edit_events &events,
     if(added)
     {
       const auto siblings = catalog_detail::affected(tx, source);
+      if(photo.metadata.contains("gps"))
+        for(const auto sibling : siblings.versions) geo::index_import(tx, sibling);
       notice.versions.insert(notice.versions.end(), siblings.versions.begin(), siblings.versions.end());
     }
+    else if(!version.head) geo::index_import(tx, id);
     versions.push_back(id);
   }
 

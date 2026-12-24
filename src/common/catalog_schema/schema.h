@@ -13,7 +13,7 @@ namespace dt
 // disappears. head and source must always refer to the same photograph
 constexpr char catalog_schema[] = R"SQL(
 PRAGMA application_id = 0x4454464B;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE sources(
   id BLOB PRIMARY KEY CHECK(length(id) = 32)
@@ -92,6 +92,12 @@ CREATE TABLE style_refs(
 CREATE TABLE tags(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT UNIQUE NOT NULL
+) STRICT;
+
+CREATE TABLE map_regions(
+  tag INTEGER PRIMARY KEY REFERENCES tags ON DELETE CASCADE,
+  shape INTEGER NOT NULL CHECK(shape BETWEEN 0 AND 2),
+  vertices TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE version_tags(

@@ -115,6 +115,25 @@ static void _publish(catalog_write &tx, edit_events &events, const std::set<vers
   if(!affected.empty()) events.publish(catalog_change{{affected.begin(), affected.end()}});
 }
 
+source_id catalog_detail::change_version(catalog_write &tx, version_id id,
+                                         const facts_patch &patch, facts_change &change)
+{
+  source_id source;
+  auto before = _read(tx, id, &source);
+  auto after = before;
+  if(patch.rating) after.rating = *patch.rating;
+  if(patch.rejected) after.rejected = *patch.rejected;
+  _membership(after.labels, patch.labels);
+  _membership(after.tags, patch.tags);
+  _patch(after.metadata, patch.metadata);
+  if(before != after)
+  {
+    _write(tx, id, before, after);
+    change.versions.emplace(id, facts_change::delta<version_facts>{std::move(before), std::move(after)});
+  }
+  return source;
+}
+
 static facts_change _change(catalog_write &tx, edit_events &events,
                             std::span<const version_id> targets, const facts_patch &patch)
 {
@@ -123,20 +142,8 @@ static facts_change _change(catalog_write &tx, edit_events &events,
   std::set<source_id> sources;
   for(auto id : std::set<version_id>(targets.begin(), targets.end()))
   {
-    source_id source;
-    auto before = _read(tx, id, &source);
-    auto after = before;
-    if(patch.rating) after.rating = *patch.rating;
-    if(patch.rejected) after.rejected = *patch.rejected;
-    _membership(after.labels, patch.labels);
-    _membership(after.tags, patch.tags);
-    _patch(after.metadata, patch.metadata);
-    if(before != after)
-    {
-      _write(tx, id, before, after);
-      affected.insert(id);
-      change.versions.emplace(id, facts_change::delta<version_facts>{std::move(before), std::move(after)});
-    }
+    const auto source = catalog_detail::change_version(tx, id, patch, change);
+    if(change.versions.contains(id)) affected.insert(id);
     if(!patch.source_metadata.empty()) sources.insert(source);
   }
   for(auto source : sources)

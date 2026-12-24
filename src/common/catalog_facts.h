@@ -60,4 +60,9 @@ facts_change change_facts(catalog_store &store, edit_events &events,
                           std::span<const version_id> targets, const facts_patch &patch);
 // fail atomically if a later write has superseded any affected record
 bool undo_facts(catalog_store &store, edit_events &events, const facts_change &change);
+
+namespace catalog_detail
+{
+source_id change_version(catalog_write &tx, version_id id, const facts_patch &patch, facts_change &change);
+}
 }

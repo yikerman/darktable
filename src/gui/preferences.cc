@@ -144,6 +144,7 @@ void _settings(GKeyFile *file, desktop_preferences &p, bool write)
   t.compact = number("ui", "compact", t.compact, 0, 1);
   t.rounded_headers = number("ui", "rounded", t.rounded_headers, 0, 1);
   t.stylesheet = text("ui", "stylesheet", t.stylesheet);
+  p.slideshow_delay = number("ui", "slideshow_delay", p.slideshow_delay, 1, 60);
 }
 }
 
@@ -235,6 +236,7 @@ void show_preferences(GtkWindow *parent, const desktop_preferences &p,
   auto *focused = choice(ui, _("focused module"), accents, unsigned(p.theme.focused));
   auto *expanded = choice(ui, _("expanded module"), accents, unsigned(p.theme.expanded));
   auto *css = path(ui, _("custom stylesheet"), file_choice::open, p.theme.stylesheet);
+  auto *delay = number(ui, _("slideshow delay (seconds)"), 1, 60, p.slideshow_delay);
 
   dialog.accept(_("apply"), [=] {
     desktop_preferences next;
@@ -245,6 +247,7 @@ void show_preferences(GtkWindow *parent, const desktop_preferences &p,
     if(next.monitor.model != color_model::rgb) throw std::invalid_argument(_("the display requires RGB"));
     next.theme = {palette(read(colors)), read(icons), read(compact), read(rounded),
                   accent(read(accent_color)), accent(read(focused)), accent(read(expanded)), read(css)};
+    next.slideshow_delay = read(delay);
     apply(std::move(next));
   });
 }

@@ -1,0 +1,35 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "dtgtk/thumbtable.hpp"
+#include "libs/map_settings.hpp"
+
+namespace dt
+{
+class map_view
+{
+public:
+  map_view(catalog_store &store, edit_events &events, browse_session &browse, work_queue &workers,
+           thumb_table::loader load);
+  ~map_view();
+  map_view(const map_view &) = delete;
+
+  GtkWidget *widget() const;
+  GtkWidget *canvas() const;
+  geo::viewport viewport() const;
+  void refresh();
+  bool busy() const;
+  void local_tiles(std::filesystem::path directory);
+  void load_track(std::filesystem::path path);
+
+private:
+  struct state;
+  std::shared_ptr<state> data;
+};
+}

@@ -20,6 +20,7 @@ struct desktop_preferences
   bound_target monitor = bind_target({DT_COLORSPACE_LIN_REC709, "", DT_INTENT_RELATIVE_COLORIMETRIC,
                                       0, DT_HDR_REFERENCE_WHITE_NITS});
   theme_settings theme{};
+  int slideshow_delay = 5;
 };
 
 desktop_preferences load_preferences();
