@@ -17,7 +17,9 @@ static void _validate(const pinned_export &job)
 {
   const auto &o = job.output;
   const int level = o.compression.value_or(0);
-  if(o.quality || o.discard_alpha || level < 0 || level > 9
+  const auto depth = job.request->options.depth;
+  if((depth != precision::u8 && depth != precision::u16 && depth != precision::f32)
+     || o.quality || o.discard_alpha || level < 0 || level > 9
      || (level && !TIFFIsCODECConfigured(COMPRESSION_ADOBE_DEFLATE))
      || dt_colorspaces_hdr_transfer(job.request->delivery.settings.type))
     throw std::invalid_argument("unsupported TIFF output");

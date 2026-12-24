@@ -64,6 +64,7 @@ struct cache_key::inputs
   std::uint64_t algorithm;
   render_quality quality;
   image_decoder decoder;
+  raw_backend raw;
   decode_quality decoded;
   pixel_rect full, active, decoded_bounds, region;
   sample_grid decoded_grid;
@@ -105,6 +106,7 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   key->algorithm = algorithm;
   key->quality = o.quality;
   key->decoder = f.decoder;
+  key->raw = f.backend;
   key->decoded = f.quality;
   key->full = f.full;
   key->active = f.active;
@@ -176,6 +178,9 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
           }
         }
         if(std::holds_alternative<sigmoid_settings>(op.params)) key->peak = request.delivery.settings.peak;
+        if(auto *local = std::get_if<operation_values>(&op.params);
+           local && operation(local->name).uses_target)
+          key->delivery = _target(request.delivery);
         if(auto *c = std::get_if<calibration>(&op.params); c && !c->illuminant
            && image.source == original.source && key->sensor)
           key->sensor->neutral = f.as_shot_neutral;
@@ -194,7 +199,7 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   if(stage == cache_stage::encoded)
   {
     key->depth = o.depth;
-    if(o.depth != precision::f32) key->dithering = o.dithering;
+    if(!floating_point(o.depth)) key->dithering = o.dithering;
   }
   return cache_key(std::move(key));
 }

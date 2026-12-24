@@ -9,6 +9,7 @@
 
 #include "common/color_types.h"
 #include "common/identity.h"
+#include "develop/edit_binding.h"
 #include "develop/blend_mode.h"
 #include "develop/masks/combine.h"
 
@@ -101,7 +102,8 @@ struct clone_patch
 };
 
 using settings = std::variant<exposure, color_contrast, raw_prepare, white_balance, demosaic,
-                              calibration, crop, overlay, blur, seeded_noise, clone_patch, sigmoid_settings>;
+                              calibration, crop, overlay, blur, seeded_noise, clone_patch, sigmoid_settings,
+                              operation_values>;
 
 enum class guide { input, candidate };
 enum class channel { red, green, blue };

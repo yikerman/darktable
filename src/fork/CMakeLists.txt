@@ -43,6 +43,7 @@ if(BUILD_DESKTOP)
 endif()
 
 include(device.cmake)
+include(operations.cmake)
 
 # Fragments declare targets and link their dependencies by name. They must
 # not rely on another fragment having been evaluated first.
@@ -50,3 +51,4 @@ file(GLOB units CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/units/*.cmake")
 foreach(unit IN LISTS units)
   include("${unit}")
 endforeach()
+dt_bind_operations()

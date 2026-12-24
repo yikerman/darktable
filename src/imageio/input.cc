@@ -5,16 +5,20 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "imageio/input.h"
+#include "imageio/decoders/decoder.h"
+
+#include "dt_hl_hdr_to_hdr_cpu.h"
+#include "dt_hl_restore_alpha_cpu.h"
 
 #include "dt_hl_reorient_cpu.h"
 #include "dt_hl_unpack_f32_cpu.h"
+#include "dt_hl_unpack_f16_cpu.h"
 #include "dt_hl_unpack_u16_cpu.h"
 #include "dt_hl_unpack_u8_cpu.h"
 
 #include <HalideBuffer.h>
 #include <lcms2.h>
-#include <tiffio.h>
+#include <exiv2/exiv2.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -82,279 +86,232 @@ pinned_asset linear_icc(dt_colorspaces_color_profile_type_t working)
   return builtin_icc(working);
 }
 
+pinned_asset input_profile(const std::array<double, 8> &xy, double exponent)
+{
+  // xy pairs in red, green, blue and white order
+  if(!(std::isfinite(exponent) && exponent > 0)
+     || !std::ranges::all_of(xy, [](double v) { return std::isfinite(v); }))
+    throw std::invalid_argument("invalid input chromaticities");
+  return _profile({xy[6], xy[7], 1}, {{xy[0], xy[1], 1}, {xy[2], xy[3], 1}, {xy[4], xy[5], 1}},
+                  cmsBuildGamma(nullptr, exponent));
+}
+
+dt_colorspaces_color_profile_type_t input_cicp(int primaries, int transfer)
+{
+  if(primaries == 1)
+  {
+    if(transfer == 8) return DT_COLORSPACE_LIN_REC709;
+    if(transfer == 13) return DT_COLORSPACE_SRGB;
+    if(transfer == 1) return DT_COLORSPACE_REC709;
+  }
+  if(primaries == 9)
+  {
+    if(transfer == 8) return DT_COLORSPACE_LIN_REC2020;
+    if(transfer == 13) return DT_COLORSPACE_SRGB_TRC_REC2020;
+    if(transfer == 16) return DT_COLORSPACE_PQ_REC2020;
+    if(transfer == 18) return DT_COLORSPACE_HLG_REC2020;
+  }
+  if(primaries == 12)
+  {
+    if(transfer == 13) return DT_COLORSPACE_DISPLAY_P3;
+    if(transfer == 16) return DT_COLORSPACE_PQ_P3;
+    if(transfer == 18) return DT_COLORSPACE_HLG_P3;
+  }
+  throw std::invalid_argument("unsupported CICP primaries or transfer");
+}
+
+void read_exif(input_facts &facts, encoded_bytes bytes)
+{
+  if(bytes.size() >= 6 && !std::memcmp(bytes.data(), "Exif\0\0", 6)) bytes = bytes.subspan(6);
+  Exiv2::ExifData data;
+  if(bytes.size() < 8 || Exiv2::ExifParser::decode(data, bytes.data(), bytes.size()) == Exiv2::invalidByteOrder)
+    throw std::invalid_argument("invalid EXIF metadata");
+  for(const auto &tag : data)
+  {
+    const auto key = tag.key();
+    if(key == "Exif.Image.Orientation")
+    {
+      const auto value = tag.toInt64();
+      if(value < 1 || value > 8) throw std::invalid_argument("invalid EXIF orientation");
+      facts.exif_orientation = int(value);
+    }
+    else if(key == "Exif.Image.Make") facts.make = tag.toString();
+    else if(key == "Exif.Image.Model") facts.model = tag.toString();
+    else if(key == "Exif.Photo.ExposureBiasValue")
+    {
+      facts.camera_bias = tag.toFloat();
+      if(!std::isfinite(facts.camera_bias)) throw std::invalid_argument("invalid EXIF exposure");
+    }
+  }
+}
+
+input_facts decode_context::facts(image_decoder decoder, int width, int height) const
+{
+  if(quality == decode_quality::camera_preview && decoder != image_decoder::camera_jpeg)
+    throw std::invalid_argument("missing camera preview");
+  if(width <= 0 || height <= 0) throw std::invalid_argument("invalid image dimensions");
+  input_facts f{};
+  f.full = f.active = {0, 0, width, height};
+  f.quality = quality;
+  f.decoder = decoder;
+  return f;
+}
+
+void decode_context::admit_rgb(pixel_rect full, std::size_t extra_bytes) const
+{
+  full.validate();
+  const auto pixels = std::size_t(full.width) * full.height;
+  if(pixels > INT_MAX / (4 * sizeof(float))) throw std::length_error("image exceeds Halide buffer limit");
+  const auto peak = 2 * pixels * 4 * sizeof(float);
+  if(extra_bytes > SIZE_MAX - peak) throw std::length_error("invalid decoder allocation");
+  if(admit) admit(peak + extra_bytes);
+}
+
+template<typename T>
+image_buffer unpack_samples(pixel_rect full, std::span<const T> samples, int channels, float scale,
+                            unpack_options options)
+{
+  const auto n = std::size_t(full.width) * full.height;
+  if(channels < 1 || channels > 4 || samples.size() != n * channels
+     || (options.half && !std::is_same_v<T, std::uint16_t>))
+    throw std::invalid_argument("invalid sample layout");
+  auto result = image_buffer::allocate(full, {color_model::rgb, channel_role::alpha});
+  const halide_dimension_t dims[]{
+    {full.x, full.width, options.planar ? 1 : channels, 0},
+    {full.y, full.height, options.planar ? full.width : full.width * channels, 0},
+    {0, channels, options.planar ? int(n) : 1, 0}
+  };
+  Halide::Runtime::Buffer<const T, 3> input(samples.data(), 3, dims);
+  input.set_host_dirty();
+  const auto kernel = options.half ? dt_hl_unpack_f16_cpu : std::is_same_v<T, float> ? dt_hl_unpack_f32_cpu
+                       : std::is_same_v<T, std::uint16_t> ? dt_hl_unpack_u16_cpu : dt_hl_unpack_u8_cpu;
+  if(kernel(input.raw_buffer(), scale, options.premultiplied, options.invert_gray, int(options.lab), result.raw()))
+    throw std::runtime_error("sample unpack failed");
+  return result;
+}
+
+template image_buffer unpack_samples(pixel_rect, std::span<const float>, int, float, unpack_options);
+template image_buffer unpack_samples(pixel_rect, std::span<const std::uint16_t>, int, float, unpack_options);
+template image_buffer unpack_samples(pixel_rect, std::span<const std::uint8_t>, int, float, unpack_options);
+
 static image_buffer _to_working(const image_buffer &image, const pinned_asset &source,
-                                const pinned_asset &target)
+                                const pinned_asset &target, const decode_admission &admit)
 {
   if(source.id() == target.id()) return image;
   auto open = [](const pinned_asset &profile) {
     const auto bytes = profile.bytes();
+    if(bytes.size() > UINT32_MAX) throw std::invalid_argument("invalid ICC length");
     icc_handle handle(cmsOpenProfileFromMem(bytes.data(), bytes.size()), cmsCloseProfile);
-    if(!handle || cmsGetColorSpace(handle.get()) != cmsSigRgbData)
-      throw std::invalid_argument("expected an RGB profile");
+    if(!handle) throw std::invalid_argument("invalid input profile");
     return handle;
   };
   const auto input = open(source), output = open(target);
+  const auto space = cmsGetColorSpace(input.get());
+  const bool gray = space == cmsSigGrayData;
+  if(!gray && space != cmsSigRgbData) throw std::invalid_argument("expected an RGB or gray profile");
+  // gray is replicated to RGB on unpack. skip both copies and restore the original alpha.
+  const auto format = gray ? TYPE_GRAY_FLT | EXTRA_SH(3) : TYPE_RGBA_FLT;
   const std::unique_ptr<void, decltype(&cmsDeleteTransform)> transform(
-      cmsCreateTransform(input.get(), TYPE_RGBA_FLT, output.get(), TYPE_RGBA_FLT,
-                         INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOCACHE),
+      cmsCreateTransform(input.get(), format, output.get(), TYPE_RGBA_FLT,
+                         INTENT_RELATIVE_COLORIMETRIC, (gray ? 0 : cmsFLAGS_COPY_ALPHA) | cmsFLAGS_NOCACHE),
       cmsDeleteTransform);
   if(!transform) throw std::invalid_argument("unsupported input profile transform");
   const auto bounds = image.bounds();
   auto result = image_buffer::allocate(bounds, image.format());
-  cmsDoTransform(transform.get(), image.raw()->host, result.raw()->host, bounds.width * bounds.height);
+  cmsDoTransformLineStride(transform.get(), image.raw()->host, result.raw()->host, bounds.width, bounds.height,
+                           image.row_stride() * sizeof(float), result.row_stride() * sizeof(float), 0, 0);
   result.raw()->set_host_dirty();
-  return result;
+  if(!gray) return result;
+  if(admit) admit(std::size_t(bounds.width) * bounds.height * 4 * sizeof(float));
+  auto rgba = image_buffer::allocate(bounds, image.format());
+  if(dt_hl_restore_alpha_cpu(result.raw(), image.raw(), rgba.raw()))
+    throw std::runtime_error("cannot restore gray alpha");
+  return rgba;
 }
 
-struct tiff_input
+static decoded_image _oriented(source_id id, input_facts f, image_buffer pixels)
 {
-  std::span<const std::uint8_t> bytes;
-  toff_t position = 0;
-};
-
-static TIFF *_open(tiff_input &stream)
-{
-  return TIFFClientOpen("pinned source", "rm", &stream,
-    [](thandle_t h, void *dst, tmsize_t count) -> tmsize_t {
-      auto &s = *static_cast<tiff_input *>(h);
-      const auto n = std::min<std::size_t>(count, s.bytes.size() - s.position);
-      std::memcpy(dst, s.bytes.data() + s.position, n);
-      s.position += n;
-      return n;
-    },
-    [](thandle_t, void *, tmsize_t) -> tmsize_t { return -1; },
-    [](thandle_t h, toff_t offset, int origin) -> toff_t {
-      auto &s = *static_cast<tiff_input *>(h);
-      if(origin == SEEK_CUR) offset += s.position;
-      if(origin == SEEK_END) offset += s.bytes.size();
-      if(offset > s.bytes.size()) return toff_t(-1);
-      return s.position = offset;
-    },
-    [](thandle_t) { return 0; },
-    [](thandle_t h) -> toff_t { return static_cast<tiff_input *>(h)->bytes.size(); },
-    nullptr, nullptr);
+  if(f.exif_orientation != 1)
+  {
+    const grid_map map(f.full, f.exif_orientation);
+    auto oriented = image_buffer::allocate(map.bounds(), pixels.format());
+    if(dt_hl_reorient_cpu(pixels.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
+      throw std::runtime_error("image orientation failed");
+    pixels = std::move(oriented);
+  }
+  return {id, std::move(f), std::move(pixels)};
 }
 
-static void _rows(TIFF *file, pixel_rect bounds, void *dst, std::size_t row_bytes)
+decoded_image decode_context::finish_cmyk(input_facts f, const void *interleaved, int bits, bool inverted) const
 {
-  if(row_bytes != TIFFScanlineSize64(file)) throw std::invalid_argument("invalid TIFF row layout");
-  for(int y = 0; y < bounds.height; ++y)
-    if(TIFFReadScanline(file, static_cast<std::uint8_t *>(dst) + y * row_bytes, y) < 0)
-      throw std::runtime_error("cannot read TIFF scanline");
+  if(!f.embedded_profile) throw std::invalid_argument("CMYK input requires an ICC profile");
+  const auto profile = f.embedded_profile->bytes();
+  const auto working_profile = linear_icc(working);
+  const auto linear = working_profile.bytes();
+  const icc_handle input(cmsOpenProfileFromMem(profile.data(), profile.size()), cmsCloseProfile);
+  const icc_handle output(cmsOpenProfileFromMem(linear.data(), linear.size()), cmsCloseProfile);
+  if(!input || !output || cmsGetColorSpace(input.get()) != cmsSigCmykData)
+    throw std::invalid_argument("invalid CMYK profile");
+
+  const auto format = bits == 16 ? TYPE_CMYK_16 : inverted ? TYPE_CMYK_8_REV : TYPE_CMYK_8;
+  const std::unique_ptr<void, decltype(&cmsDeleteTransform)> transform(
+      cmsCreateTransform(input.get(), format, output.get(), TYPE_RGB_FLT,
+                         INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE), cmsDeleteTransform);
+  if(!transform) throw std::invalid_argument("unsupported CMYK input transform");
+  const auto count = f.full.width * f.full.height;
+  f.working = working;
+  auto convert = [&] {
+    std::vector<float> rgb(3 * count);
+    cmsDoTransform(transform.get(), interleaved, rgb.data(), count);
+    return unpack_samples<float>(f.full, rgb, 3, 1.f);
+  };
+  auto image = convert();
+  return _oriented(source.id(), std::move(f), std::move(image));
 }
 
-static void _camera(TIFF *file, input_facts &facts)
+decoded_image decode_context::finish_rgb(input_facts f, image_buffer pixels,
+                                         dt_colorspaces_color_profile_type_t fallback) const
 {
-  char *value;
-  if(TIFFGetField(file, TIFFTAG_MAKE, &value)) facts.make = value;
-  if(TIFFGetField(file, TIFFTAG_MODEL, &value)) facts.model = value;
-  if(TIFFGetField(file, TIFFTAG_UNIQUECAMERAMODEL, &value)) facts.model = value;
-  TIFFGetField(file, TIFFTAG_BASELINEEXPOSURE, &facts.baseline_exposure);
-  if(!std::isfinite(facts.baseline_exposure)) throw std::invalid_argument("invalid camera exposure");
-  std::uint16_t n;
-  float *coeff;
-  if(TIFFGetField(file, TIFFTAG_ASSHOTNEUTRAL, &n, &coeff))
-  {
-    if(n != 3 || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v) && v > 0; }))
-      throw std::invalid_argument("invalid camera white balance");
-    std::copy_n(coeff, n, facts.as_shot_neutral.emplace().begin());
-  }
-  TIFFGetField(file, TIFFTAG_CALIBRATIONILLUMINANT1, &facts.calibration_illuminant);
-  if(TIFFGetField(file, TIFFTAG_COLORMATRIX1, &n, &coeff))
-  {
-    if(n != 9 || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v); }))
-      throw std::invalid_argument("invalid camera matrix");
-    std::copy_n(coeff, n, facts.xyz_to_camera.emplace().begin());
-  }
-}
-
-static sample_buffer<std::uint16_t> _bayer(TIFF *file, input_facts &facts)
-{
-  facts.decoder = image_decoder::bayer;
-  std::uint32_t *edges;
-  if(TIFFGetField(file, TIFFTAG_ACTIVEAREA, &edges))
-  {
-    if(edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > std::uint32_t(facts.full.height)
-       || edges[3] > std::uint32_t(facts.full.width)) throw std::invalid_argument("invalid active area");
-    facts.active = {int(edges[1]), int(edges[0]), int(edges[3] - edges[1]), int(edges[2] - edges[0])};
-  }
-
-  std::uint16_t *repeat, count, layout = 1;
-  std::uint8_t *pattern, *planes;
-  TIFFGetField(file, TIFFTAG_CFALAYOUT, &layout);
-  if(layout != 1 || !TIFFGetField(file, TIFFTAG_CFAREPEATPATTERNDIM, &repeat)
-     || repeat[0] != 2 || repeat[1] != 2 || !TIFFGetField(file, TIFFTAG_CFAPATTERN, &count, &pattern)
-     || count != 4) throw std::invalid_argument("expected rectangular Bayer pattern");
-  if(TIFFGetField(file, TIFFTAG_CFAPLANECOLOR, &count, &planes)
-     && (count != 3 || planes[0] != 0 || planes[1] != 1 || planes[2] != 2))
-    throw std::invalid_argument("unsupported CFA planes");
-
-  std::uint32_t *white;
-  if(TIFFGetField(file, TIFFTAG_WHITELEVEL, &count, &white))
-  {
-    if(count != 1 || *white > 65535) throw std::invalid_argument("invalid white level");
-    facts.white = *white;
-  }
-  float zero = 0, *levels = &zero;
-  count = 1;
-  if(TIFFGetField(file, TIFFTAG_BLACKLEVEL, &count, &levels) && count != 1
-     && (count != 4 || !TIFFGetField(file, TIFFTAG_BLACKLEVELREPEATDIM, &repeat)
-         || repeat[0] != 2 || repeat[1] != 2))
-    throw std::invalid_argument("unsupported black level pattern");
-
-  // DNG specifies both arrays relative to ActiveArea (imageio_dng.c:414-456)
-  const int phase = (facts.active.x & 1) + 2 * (facts.active.y & 1);
-  for(int i = 0; i < 4; ++i)
-  {
-    facts.cfa.sites[i] = pattern[i ^ phase];
-    facts.black[i] = levels[count == 1 ? 0 : i ^ phase];
-    if(!(facts.black[i] >= 0 && facts.black[i] < facts.white))
-      throw std::invalid_argument("invalid sensor levels");
-  }
-  constexpr std::array<bayer_pattern, 4> patterns{{
-    {{0, 1, 1, 2}}, {{1, 0, 2, 1}}, {{1, 2, 0, 1}}, {{2, 1, 1, 0}}
-  }};
-  if(std::ranges::find(patterns, facts.cfa) == patterns.end())
-    throw std::invalid_argument("not a Bayer mosaic");
-
-  auto raw = sample_buffer<std::uint16_t>::allocate(facts.full, {color_model::none, channel_role::sensor});
-  _rows(file, facts.full, raw.raw()->host, raw.row_stride() * sizeof(std::uint16_t));
-  raw.raw()->set_host_dirty();
-  return raw;
-}
-
-template<typename T>
-static void _unpack(TIFF *file, image_buffer &image, int channels, bool srgb, auto kernel)
-{
-  const auto bounds = image.bounds();
-  auto packed = Halide::Runtime::Buffer<T>::make_interleaved(bounds.width, bounds.height, channels);
-  _rows(file, bounds, packed.data(), std::size_t(bounds.width) * channels * sizeof(T));
-  packed.set_host_dirty();
-  if(kernel(packed.raw_buffer(), srgb, image.raw())) throw std::runtime_error("RGB unpack failed");
-}
-
-static image_buffer _rgb(TIFF *file, input_facts &facts, int bits, int channels,
-                         dt_colorspaces_color_profile_type_t working)
-{
-  if(channels == 4)
-  {
-    std::uint16_t count, *types;
-    if(!TIFFGetField(file, TIFFTAG_EXTRASAMPLES, &count, &types) || count != 1
-       || types[0] != EXTRASAMPLE_UNASSALPHA)
-      throw std::invalid_argument("expected straight TIFF alpha");
-  }
+  if(pixels.bounds() != f.full || pixels.format() != sample_format{color_model::rgb, channel_role::alpha})
+    throw std::invalid_argument("invalid decoded RGB frame");
   const auto target = linear_icc(working);
-  facts.working = working;
-  std::uint32_t length;
-  void *profile;
-  if(TIFFGetField(file, TIFFTAG_ICCPROFILE, &length, &profile))
-    facts.embedded_profile.emplace(std::span(static_cast<const std::uint8_t *>(profile), length));
-
-  auto image = image_buffer::allocate(facts.full, {color_model::rgb, channel_role::alpha});
-  if(bits == 32 && channels == 4)
+  f.working = working;
+  if(fallback == DT_COLORSPACE_LAB)
   {
-    _rows(file, facts.full, image.raw()->host, image.row_stride() * sizeof(float));
-    image.raw()->set_host_dirty();
+    const auto bytes = target.bytes();
+    const icc_handle lab(cmsCreateLab4Profile(nullptr), cmsCloseProfile);
+    const icc_handle linear(cmsOpenProfileFromMem(bytes.data(), bytes.size()), cmsCloseProfile);
+    if(!lab || !linear) throw std::runtime_error("unavailable Lab conversion");
+    const std::unique_ptr<void, decltype(&cmsDeleteTransform)> transform(
+        cmsCreateTransform(lab.get(), TYPE_LabA_FLT, linear.get(), TYPE_RGBA_FLT,
+                           INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOCACHE),
+        cmsDeleteTransform);
+    if(!transform) throw std::invalid_argument("unsupported Lab conversion");
+    auto rgb = image_buffer::allocate(f.full, pixels.format());
+    cmsDoTransform(transform.get(), pixels.raw()->host, rgb.raw()->host, f.full.width * f.full.height);
+    rgb.raw()->set_host_dirty();
+    pixels = std::move(rgb);
   }
-  else if(bits == 32) _unpack<float>(file, image, channels, false, dt_hl_unpack_f32_cpu);
-  else if(bits == 16) _unpack<std::uint16_t>(file, image, channels, !facts.embedded_profile, dt_hl_unpack_u16_cpu);
-  else _unpack<std::uint8_t>(file, image, channels, !facts.embedded_profile, dt_hl_unpack_u8_cpu);
+  else if(f.embedded_profile) pixels = _to_working(pixels, *f.embedded_profile, target, admit);
+  else if(const auto transfer = dt_colorspaces_hdr_transfer(fallback))
+  {
+    auto linear = image_buffer::allocate(f.full, pixels.format());
+    if(dt_hl_hdr_to_hdr_cpu(pixels.raw(), 1, 0, 0, 0, 1, 0, 0, 0, 1, transfer, DT_HDR_NONE, linear.raw()))
+      throw std::runtime_error("HDR input transfer failed");
+    static const auto p3 = input_profile({.68, .32, .265, .69, .15, .06, .31271, .32902}, 1);
+    const bool wide = fallback == DT_COLORSPACE_PQ_REC2020 || fallback == DT_COLORSPACE_HLG_REC2020;
+    pixels = std::move(linear);
+    pixels = _to_working(pixels, wide ? linear_icc(DT_COLORSPACE_LIN_REC2020) : p3, target, admit);
+  }
+  else pixels = _to_working(pixels, builtin_icc(fallback), target, admit);
 
-  image = _to_working(image, facts.embedded_profile.value_or(linear_icc(DT_COLORSPACE_LIN_REC709)), target);
-  if(facts.exif_orientation == 1) return image;
-  const grid_map map(facts.full, facts.exif_orientation);
-  auto oriented = image_buffer::allocate(map.bounds(), image.format());
-  if(dt_hl_reorient_cpu(image.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
-    throw std::runtime_error("image orientation failed");
-  return oriented;
+  return _oriented(source.id(), std::move(f), std::move(pixels));
 }
 
 decoded_image decode_source(const pinned_source &source, decode_quality quality,
                             dt_colorspaces_color_profile_type_t working, const decode_admission &admit)
 {
-  tiff_input stream{source.bytes()};
-  if(stream.bytes.size() < 8 || (std::memcmp(stream.bytes.data(), "II", 2)
-                                  && std::memcmp(stream.bytes.data(), "MM", 2)))
-    throw std::invalid_argument("no decoder for this source");
-  const std::unique_ptr<TIFF, decltype(&TIFFClose)> handle(_open(stream), TIFFClose);
-  auto *file = handle.get();
-  if(!file) throw std::invalid_argument("invalid TIFF");
-  input_facts facts{};
-  facts.quality = quality;
-  toff_t exif;
-  if(TIFFGetField(file, TIFFTAG_EXIFIFD, &exif))
-  {
-    if(!TIFFReadEXIFDirectory(file, exif)) throw std::invalid_argument("invalid EXIF directory");
-    TIFFGetField(file, EXIFTAG_EXPOSUREBIASVALUE, &facts.camera_bias);
-    if(!std::isfinite(facts.camera_bias) || !TIFFSetDirectory(file, 0))
-      throw std::invalid_argument("invalid EXIF exposure");
-  }
-  _camera(file, facts);
-  std::uint16_t orientation = 1;
-  TIFFGetField(file, TIFFTAG_ORIENTATION, &orientation);
-  std::uint32_t subfile = 0;
-  TIFFGetField(file, TIFFTAG_SUBFILETYPE, &subfile);
-  if(quality == decode_quality::full && (subfile & FILETYPE_REDUCEDIMAGE))
-  {
-    std::uint16_t count;
-    toff_t *offsets;
-    if(!TIFFGetField(file, TIFFTAG_SUBIFD, &count, &offsets) || !count
-       || !TIFFSetSubDirectory(file, offsets[0]))
-      throw std::invalid_argument("missing full image");
-    subfile = 0;
-    TIFFGetField(file, TIFFTAG_SUBFILETYPE, &subfile);
-    TIFFGetField(file, TIFFTAG_ORIENTATION, &orientation);
-    _camera(file, facts);
-  }
-
-  std::uint32_t width, height;
-  if(!TIFFGetField(file, TIFFTAG_IMAGEWIDTH, &width) || !TIFFGetField(file, TIFFTAG_IMAGELENGTH, &height)
-     || width > INT_MAX || height > INT_MAX || !width || !height || orientation < 1 || orientation > 8)
-    throw std::invalid_argument("invalid image geometry");
-  facts.full = facts.active = {0, 0, int(width), int(height)};
-  facts.exif_orientation = orientation;
-  std::uint16_t photo, channels, bits, format, planar, codec;
-  TIFFGetFieldDefaulted(file, TIFFTAG_PLANARCONFIG, &planar);
-  TIFFGetFieldDefaulted(file, TIFFTAG_SAMPLEFORMAT, &format);
-  TIFFGetFieldDefaulted(file, TIFFTAG_SAMPLESPERPIXEL, &channels);
-  TIFFGetFieldDefaulted(file, TIFFTAG_BITSPERSAMPLE, &bits);
-  TIFFGetFieldDefaulted(file, TIFFTAG_COMPRESSION, &codec);
-  if(TIFFIsTiled(file) || planar != PLANARCONFIG_CONTIG || !TIFFGetField(file, TIFFTAG_PHOTOMETRIC, &photo)
-     || !TIFFIsCODECConfigured(codec)) throw std::invalid_argument("unsupported TIFF layout or codec");
-
-  const bool reduced = subfile & FILETYPE_REDUCEDIMAGE;
-  if(quality == decode_quality::camera_preview)
-  {
-    if(!reduced || codec != COMPRESSION_JPEG || bits != 8 || channels != 3)
-      throw std::invalid_argument("missing camera preview");
-    facts.decoder = image_decoder::camera_jpeg;
-  }
-  else if(reduced) throw std::invalid_argument("missing full image");
-  else if(photo == PHOTOMETRIC_CFA && bits == 16 && channels == 1 && format == SAMPLEFORMAT_UINT)
-  {
-    if(admit) admit(std::size_t(width) * height * sizeof(std::uint16_t));
-    auto raw = _bayer(file, facts);
-    return {source.id(), std::move(facts), std::move(raw)};
-  }
-  else facts.decoder = image_decoder::tiff;
-
-  if(photo == PHOTOMETRIC_YCBCR && codec == COMPRESSION_JPEG
-     && TIFFSetField(file, TIFFTAG_JPEGCOLORMODE, JPEGCOLORMODE_RGB)) photo = PHOTOMETRIC_RGB;
-  if(photo != PHOTOMETRIC_RGB || (channels != 3 && channels != 4)
-     || !((format == SAMPLEFORMAT_IEEEFP && bits == 32)
-          || (format == SAMPLEFORMAT_UINT && (bits == 8 || bits == 16))))
-    throw std::invalid_argument("unsupported image samples");
-  if(admit)
-  {
-    // the largest overlap is a pair of float RGBA images during conversion or rotation
-    const auto pixels = std::size_t(width) * height;
-    if(pixels > INT_MAX / (4 * sizeof(float))) throw std::length_error("image exceeds Halide buffer limit");
-    std::uint32_t length = 0;
-    void *profile;
-    TIFFGetField(file, TIFFTAG_ICCPROFILE, &length, &profile);
-    admit(2 * pixels * 4 * sizeof(float) + length);
-  }
-  auto rgb = _rgb(file, facts, bits, channels, working);
-  return {source.id(), std::move(facts), std::move(rgb)};
+  const auto &codec = select_decoder(source.bytes());
+  return codec.read({source, quality, working, admit});
 }
 }

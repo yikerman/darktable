@@ -11,12 +11,33 @@
 #include "common/revision_refs.h"
 #include "develop/exposure_edit.h"
 #include "develop/render/buffer.h"
+#include <stdexcept>
 
 namespace dt
 {
 enum class render_purpose { preview, thumbnail, export_file };
 enum class render_quality { full, proxy };
-enum class precision { u8, u16, f32 };
+enum class precision { u8, u10, u12, u16, f16, f32 };
+
+constexpr bool floating_point(precision depth)
+{
+  return depth == precision::f16 || depth == precision::f32;
+}
+
+constexpr int sample_bits(precision depth)
+{
+  switch(depth)
+  {
+    case precision::u8: return 8;
+    case precision::u10: return 10;
+    case precision::u12: return 12;
+    case precision::u16:
+    case precision::f16: return 16;
+    case precision::f32: return 32;
+  }
+  throw std::invalid_argument("unknown sample precision");
+}
+
 enum class dither { none, automatic };
 enum class measurement_kind { picker, histogram, waveform };
 enum class measurement_space { working, delivery, proof };

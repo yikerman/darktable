@@ -12,6 +12,7 @@
 #include "develop/render/secondary.h"
 #include "develop/render/point.h"
 #include "develop/render/support.h"
+#include "develop/render/operation.h"
 
 #include <stdexcept>
 
@@ -100,7 +101,14 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     else if(step.candidate)
     {
       const auto in = _convert(current, step.enter, image.working);
-      if(step.secondary)
+      if(auto *op = std::get_if<operation_values>(&item.params))
+      {
+        const operation_context context{*op, domain, image.working, &request.delivery,
+                                        &request.closure.resources.assets};
+        const auto result = run_operation(in, context, plan.device, memory_budget(SIZE_MAX), plan.stop);
+        candidate = _convert(result.pixels, step.leave, image.working);
+      }
+      else if(step.secondary)
         candidate = apply_overlay(in, domain, layers.at(*step.secondary),
                                   plan.stages[*step.secondary].image->working, image.working);
       else

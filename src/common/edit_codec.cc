@@ -147,6 +147,52 @@ auto _choice(IO &io, V &value, const char (&name)[N])
   }
 }
 
+template<typename IO>
+void _fields(IO &io, auto &values)
+{
+  _text(io, values.name, 128);
+  const auto &spec = operation(values.name);
+  const auto count = _count(io, values.fields.size());
+  _require(count == spec.fields.size());
+  if constexpr(std::is_same_v<IO, reader>) values = defaults(values.name);
+  for(auto &[name, value] : values.fields)
+  {
+    std::string key = name;
+    _text(io, key, 128);
+    _require(key == name);
+    std::visit([&](auto &v) {
+      using T = std::remove_cvref_t<decltype(v)>;
+      if constexpr(std::is_same_v<T, std::string>)
+      {
+        _require(io.tag("text"));
+        _text(io, v, 65536);
+      }
+      else if constexpr(std::is_same_v<T, std::vector<float>>)
+      {
+        _require(io.tag("array"));
+        const auto n = _count(io, v.size());
+        if constexpr(std::is_same_v<IO, reader>) v.resize(n);
+        for(auto &sample : v) _number(io, sample);
+      }
+      else if constexpr(std::is_same_v<T, std::optional<asset_id>>)
+      {
+        _require(io.tag("asset"));
+        if(_present(io, v)) io.bytes(v->bytes.data(), v->bytes.size());
+      }
+      else if constexpr(std::is_same_v<T, bool>)
+      {
+        _require(io.tag("bool"));
+        _flag(io, v);
+      }
+      else
+      {
+        _require(std::is_same_v<T, float> ? io.tag("real") : io.tag("int"));
+        _number(io, v);
+      }
+    }, value);
+  }
+}
+
 void _settings(auto &io, auto &params)
 {
   if(auto e = _choice<exposure>(io, params, "exposure"))
@@ -221,6 +267,8 @@ void _settings(auto &io, auto &params)
     _number(io, p->source_y);
     _require(p->width > 0 && p->height > 0);
   }
+  else if(auto local = _choice<operation_values>(io, params, "operation"))
+    _fields(io, *local);
   else _require(_choice<raw_prepare>(io, params, "rawprepare")
                 || _choice<demosaic>(io, params, "demosaic"));
 }

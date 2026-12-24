@@ -16,14 +16,18 @@
 namespace dt
 {
 enum class decode_quality { full, camera_preview };
-enum class image_decoder { tiff, bayer, camera_jpeg };
+enum class image_decoder
+{
+  tiff, bayer, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
+};
+enum class raw_backend { tiff, rawspeed, libraw };
 
 struct input_facts
 {
   image_decoder decoder;
   decode_quality quality;
   pixel_rect full, active;
-  int exif_orientation;
+  int exif_orientation = 1;
   std::string make, model;
   float baseline_exposure = 0, camera_bias = 0;
 
@@ -37,6 +41,7 @@ struct input_facts
 
   std::optional<pinned_asset> embedded_profile;
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
+  raw_backend backend = raw_backend::tiff;
 };
 
 struct decoded_image

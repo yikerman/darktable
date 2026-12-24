@@ -73,11 +73,12 @@ std::optional<pinned_asset> output_icc(const bound_target &target)
 }
 
 template<typename T>
-static sample_buffer<T> _pack(const image_buffer &image, dither mode, auto kernel)
+static sample_buffer<T> _pack(const image_buffer &image, const render_options &options, auto kernel)
 {
   auto packed = sample_buffer<T>::allocate(image.bounds(), image.format(), image.grid());
   const bool ink = image.format().role == channel_role::ink;
-  if(kernel(image.raw(), mode == dither::automatic, ink, packed.raw()))
+  const int maximum = (1 << sample_bits(options.depth)) - 1;
+  if(kernel(image.raw(), options.dithering == dither::automatic, ink, maximum, packed.raw()))
     throw std::runtime_error("quantization failed");
   return packed;
 }
@@ -87,19 +88,19 @@ encoded_image deliver_pixels(const render_request &request, const evaluated_imag
   const auto &options = request.options;
   if(options.display || request.delivery.model != options.format.model)
     throw std::invalid_argument("delivery and requested encoding disagree");
-  if(options.format.role == channel_role::ink && options.depth == precision::f32)
-    throw std::invalid_argument("ink output requires an integer precision");
+  if(options.format.role == channel_role::ink
+     && options.depth != precision::u8 && options.depth != precision::u16)
+    throw std::invalid_argument("ink output requires 8 or 16 bits");
 
   const auto channels = encode_frame(make_frame(request, image));
   if(channels.format() != options.format) throw std::invalid_argument("unexpected delivery channels");
   const auto icc = output_icc(request.delivery);
   const auto cicp = output_cicp(request.delivery);
-  switch(options.depth)
-  {
-    case precision::f32: return {channels, icc, cicp};
-    case precision::u8: return {_pack<std::uint8_t>(channels, options.dithering, dt_hl_pack_u8_cpu), icc, cicp};
-    case precision::u16: return {_pack<std::uint16_t>(channels, options.dithering, dt_hl_pack_u16_cpu), icc, cicp};
-  }
-  throw std::invalid_argument("unsupported precision");
+  coded_pixels pixels = channels;
+  if(options.depth == precision::u8)
+    pixels = _pack<std::uint8_t>(channels, options, dt_hl_pack_u8_cpu);
+  else if(!floating_point(options.depth))
+    pixels = _pack<std::uint16_t>(channels, options, dt_hl_pack_u16_cpu);
+  return {std::move(pixels), icc, cicp, options.depth, request.delivery.settings.intent};
 }
 }

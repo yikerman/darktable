@@ -39,6 +39,9 @@ struct encoded_image
   coded_pixels pixels;
   std::optional<pinned_asset> icc;
   std::optional<cicp_tags> cicp;
+  // integer codes are right-aligned. float encoders consume unclamped float32.
+  precision depth;
+  dt_iop_color_intent_t intent;
 };
 
 std::optional<cicp_tags> output_cicp(const bound_target &target);

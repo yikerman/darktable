@@ -58,8 +58,13 @@ const encoder *_check(const pinned_export &job)
   const auto name = out.path.filename();
   if(name.empty() || name == "." || name == ".." || out.path.native().find('\0') != std::string::npos)
     throw std::invalid_argument("missing or invalid export filename");
-  if(out.format != export_format::jpeg && out.sampling != jpeg_sampling::automatic)
-    throw std::invalid_argument("subsampling requires JPEG");
+  if(out.format != export_format::jpeg && out.format != export_format::avif
+     && out.format != export_format::heif && out.sampling != jpeg_sampling::automatic)
+    throw std::invalid_argument("unsupported subsampling");
+  if(out.monochrome && out.format != export_format::avif)
+    throw std::invalid_argument("monochrome requires AVIF");
+  if(out.format != export_format::jxl && (out.decoding_speed || !out.keep_profile))
+    throw std::invalid_argument("JPEG XL settings require JPEG XL");
   if(out.format == export_format::copy)
   {
     if(!out.metadata.empty() || out.quality || out.compression || out.mask_name || out.discard_alpha)
@@ -68,12 +73,13 @@ const encoder *_check(const pinned_export &job)
   }
 
   const auto *codec = find_encoder(out.format);
-  if(!codec) throw std::invalid_argument("encoder unavailable");
+  if(!codec || (codec->available && !codec->available())) throw std::invalid_argument("encoder unavailable");
   const bool ink = request.delivery.model == color_model::cmyk;
   const auto format = ink ? sample_format{color_model::cmyk, channel_role::ink}
                           : sample_format{color_model::rgb, channel_role::alpha};
+  const bool ink_depth = options.depth == precision::u8 || options.depth == precision::u16;
   if(options.quality != render_quality::full || options.display || options.uncropped
-     || options.format != format || (ink && (options.depth == precision::f32 || out.discard_alpha)))
+     || options.format != format || (ink && (out.discard_alpha || !ink_depth)))
     throw std::invalid_argument("unsupported file delivery");
   if(out.mask_name && (!options.plane || out.mask_name->empty() || !_text(*out.mask_name)))
     throw std::invalid_argument("a named mask requires a selected coverage plane");
@@ -105,7 +111,8 @@ void _encode(int fd, const encoder &codec, const pinned_export &job, const decod
 
 bool format_available(export_format format)
 {
-  return format == export_format::copy || find_encoder(format);
+  const auto *codec = find_encoder(format);
+  return format == export_format::copy || (codec && (!codec->available || codec->available()));
 }
 
 void validate_export(const pinned_export &job)

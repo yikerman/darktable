@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_metadata STATIC ${DT_SRC}/gui/metadata_tags.cc)
+  target_link_libraries(dt_metadata PUBLIC dt_library dt_dialogs)
+  dt_gtk_test(GTK_METADATA ${DT_TESTS}/GTK_METADATA/edit.cc dt_metadata dt_theme TIFF::TIFF)
+endif()

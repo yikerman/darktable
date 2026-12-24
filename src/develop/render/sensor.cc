@@ -7,6 +7,7 @@
 
 #include "develop/render/sensor.h"
 #include "develop/render/point.h"
+#include "develop/render/operation.h"
 
 #include "dt_hl_demosaic_ppg_cpu.h"
 #include "dt_hl_primaries_cpu.h"
@@ -151,7 +152,13 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
        || op.opacity != 1 || op.mode != DEVELOP_BLEND_NORMAL2)
       throw std::invalid_argument("unsupported sensor side output or blend");
     if(std::holds_alternative<raw_prepare>(op.params)) continue;
-    if(const auto *wb = std::get_if<white_balance>(&op.params))
+    if(const auto *local = std::get_if<operation_values>(&op.params))
+    {
+      const operation_context context{*local, input.facts.active, stage.image->working,
+                                      nullptr, nullptr, &input.facts};
+      mosaic = run_operation(mosaic, context, backend::cpu, memory_budget(SIZE_MAX)).pixels;
+    }
+    else if(const auto *wb = std::get_if<white_balance>(&op.params))
     {
       mosaic = apply_white_balance(mosaic, *wb, cfa);
       for(int c = 0; c < 3; ++c) applied.gains[c] *= wb->gains[c];

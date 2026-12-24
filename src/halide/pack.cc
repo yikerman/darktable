@@ -16,7 +16,7 @@ template<typename T> class Pack : public Generator<Pack<T>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{"input"};
-  GeneratorInput<int> dither{"dither"}, ink{"ink"};
+  GeneratorInput<int> dither{"dither"}, ink{"ink"}, maximum{"maximum"};
   GeneratorOutput<Buffer<T, 3>> output{"output"};
 
   void generate()
@@ -26,8 +26,8 @@ public:
     const Expr value = select(is_nan(sample), 0.f, clamp(sample, 0.f, 1.f));
     const Expr noise = select(dither != 0 && (ink != 0 || c < 3) && value > 0.f && value < 1.f,
                               dt::tea_noise(x, y), 0.f);
-    const Expr code = value * float(std::numeric_limits<T>::max()) + noise;
-    output(x, y, c) = saturating_cast<T>(floor(code + .5f));
+    const Expr code = floor(value * maximum + noise + .5f);
+    output(x, y, c) = cast<T>(clamp(code, 0.f, cast<float>(maximum)));
     dt::schedule_rgba(this->get_target(), input, output, x, y, c);
   }
 };
@@ -69,6 +69,7 @@ template<typename T> class PqLight : public Generator<PqLight<T>>
 {
 public:
   GeneratorInput<Buffer<T, 3>> input{"input"};
+  GeneratorInput<float> maximum{"maximum"};
   GeneratorOutput<Buffer<float, 1>> output{"output"};
 
   void generate()
@@ -76,8 +77,7 @@ public:
     Var y, c;
     dt::interleaved_rgba(input);
     RDom x(input.dim(0).min(), input.dim(0).extent());
-    const Expr value = cast<float>(max(input(x, y, 0), input(x, y, 1), input(x, y, 2)))
-                       / float(std::numeric_limits<T>::max());
+    const Expr value = cast<float>(max(input(x, y, 0), input(x, y, 1), input(x, y, 2))) / maximum;
     const Expr nits = dt::decode_hdr({value, value, value}, DT_HDR_PQ)[0] * DT_HDR_REFERENCE_WHITE_NITS;
     Func row, total;
     row(y) = Tuple(0.f, 0.f);
@@ -112,5 +112,6 @@ HALIDE_REGISTER_GENERATOR(Netpbm<uint16_t>, dt_ppm_rgb)
 HALIDE_REGISTER_GENERATOR(Netpbm<float>, dt_pfm_rgb)
 HALIDE_REGISTER_GENERATOR(PqLight<uint8_t>, dt_pq_light_u8)
 HALIDE_REGISTER_GENERATOR(PqLight<uint16_t>, dt_pq_light_u16)
+HALIDE_REGISTER_GENERATOR(PqLight<float>, dt_pq_light_f32)
 HALIDE_REGISTER_GENERATOR(Pack<uint8_t>, dt_pack_u8)
 HALIDE_REGISTER_GENERATOR(Pack<uint16_t>, dt_pack_u16)

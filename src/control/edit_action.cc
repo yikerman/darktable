@@ -52,6 +52,9 @@ edit_result edit_actions::apply(const edit_command &command)
     auto item = std::ranges::find(next.stack, change->target, &instance::id);
     if(item == next.stack.end() || change->params.index() != item->params.index())
       return edit_result::rejected;
+    if(const auto *local = std::get_if<operation_values>(&item->params);
+       local && local->name != std::get<operation_values>(change->params).name)
+      return edit_result::rejected;
     item->params = change->params;
     if(validate_order(next) != order_error::none) return edit_result::rejected;
     if(change->drag) return session.update(*change->drag, std::move(next));

@@ -17,8 +17,18 @@ struct encoder
 {
   void (*validate)(const pinned_export &);
   void (*write)(int, const encoded_image &, const image_buffer *, const export_output &, std::stop_token);
+  bool (*available)() = nullptr;
 };
 
 const encoder *find_encoder(export_format format);
+
+struct light_levels { float peak, average; };
+light_levels pq_light(const encoded_image &image);
+// AV1 and HEVC use the same full-range YUV policy
+jpeg_sampling yuv_sampling(const export_output &output);
+cicp_tags yuv_tags(const encoded_image &image, bool lossless);
+void validate_yuv(const pinned_export &job);
+
+std::string xmp_packet(const export_output &output);
 void write_bytes(int fd, std::span<const std::uint8_t> bytes, std::stop_token stop);
 }

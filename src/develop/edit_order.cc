@@ -22,7 +22,15 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
   {
     const instance &item = image.stack[i];
     if(!position.emplace(item.id, i).second) return order_error::duplicate_instance;
-    if(std::holds_alternative<raw_prepare>(item.params))
+    if(auto *local = std::get_if<operation_values>(&item.params))
+    {
+      const auto &spec = operation(local->name);
+      if(!valid_operation(*local) || mosaic != (spec.model == color_model::none))
+        return order_error::wrong_stage;
+      if((!spec.blend || mosaic) && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
+        return order_error::wrong_stage;
+    }
+    else if(std::holds_alternative<raw_prepare>(item.params))
     {
       if(!mosaic || i != 0) return order_error::wrong_stage;
     }

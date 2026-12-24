@@ -42,6 +42,7 @@ public:
   GtkWidget *exposure_slider(instance_id target) const;
   GtkBox *toolbar() const { return tools; }
   GtkBox *footer() const { return bottom; }
+  bool add_operation(std::string_view name);
   void set_panels(std::span<const panel_definition> definitions);
   panel_stack *panels() const { return modules.get(); }
 

@@ -152,7 +152,9 @@ prepared_render prepare_render(request_ptr request)
          && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
         throw std::invalid_argument("geometry cannot blend incompatible grids");
       if(auto *e = std::get_if<exposure>(&p)) _exposure(step, *e, image, options);
-      else if(std::holds_alternative<color_contrast>(p))
+      else if(std::holds_alternative<color_contrast>(p)
+              || (std::holds_alternative<operation_values>(p)
+                  && operation(std::get<operation_values>(p).name).model == color_model::lab))
       {
         step.operation.model = color_model::lab;
         step.enter = color_conversion::rgb_to_lab;

@@ -8,6 +8,8 @@
 #pragma once
 
 #include "develop/render/request.h"
+#include "develop/render/backend.h"
+#include <stop_token>
 
 namespace dt
 {
@@ -44,6 +46,8 @@ struct prepared_render
 {
   request_ptr request;
   std::vector<prepared_stage> stages{}; // in closure order, root last
+  backend device = backend::cpu;
+  std::stop_token stop{};
 };
 
 prepared_render prepare_render(request_ptr request);

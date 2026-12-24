@@ -31,7 +31,7 @@ public:
 
     const Expr delta = mux(c, { r - .5f * (g + b), g - .5f * (b + r), b - .5f * (r + g), 0.f });
     const Expr value = input(x, y, c);
-    output(x, y, c) = select(strength <= 0.f, value,
+    output(x, y, c) = select(c == 3 || strength <= 0.f, value,
                              clamp(value + strength * weight * delta, 0.f, 1.f));
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }

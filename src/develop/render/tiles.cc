@@ -89,6 +89,12 @@ struct footprint
     constexpr auto limit = std::numeric_limits<std::size_t>::max();
     if(count > limit / sizeof(float) / lanes) throw std::bad_alloc();
     auto bytes = count * sizeof(float) * lanes;
+    std::size_t peak = 0;
+    for(const auto &step : stage.steps)
+      if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params))
+        peak = std::max(peak, operation_scratch(*p, count));
+    if(peak > limit - bytes) throw std::bad_alloc();
+    bytes += peak;
     if(options.grid != grid)
     {
       // geometry.cc computes both tap tables and the horizontal rows at root
@@ -149,7 +155,11 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     stats.max_input_pixels = std::max(stats.max_input_pixels, _pixels(source));
   };
 
-  if(options.serial || photo.plan.stages.size() != 1 || !settings.measurements.empty())
+  const bool global = std::ranges::any_of(stage.steps, [&](const auto &step) {
+    const auto *op = std::get_if<operation_values>(&stage.image->stack[step.index].params);
+    return op && (operation(op->name).model == color_model::none || support_for(*op).radius < 0);
+  });
+  if(options.serial || global || photo.plan.stages.size() != 1 || !settings.measurements.empty())
   {
     // scan-ordered operators, secondary renders and offscreen sampling must
     // complete in their original order. never restart a scan at a tile boundary.

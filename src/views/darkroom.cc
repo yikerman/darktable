@@ -95,6 +95,22 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
   button(_("redo"), G_CALLBACK(+[](GtkButton *, darkroom *room) { room->history(true); }));
   button(_("save"), G_CALLBACK(+[](GtkButton *, darkroom *room) { (void)room->save(); }));
   button(_("add exposure"), G_CALLBACK(+[](GtkButton *, darkroom *room) { room->add_exposure(); }));
+  auto *names = gtk_string_list_new(nullptr);
+  for(const auto *spec : operations()) gtk_string_list_append(names, _(spec->label));
+  auto *choices = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(names), nullptr));
+  gtk_accessible_update_property(GTK_ACCESSIBLE(choices), GTK_ACCESSIBLE_PROPERTY_LABEL, _("operation"), -1);
+  gtk_drop_down_set_enable_search(choices, true);
+  gtk_widget_set_size_request(GTK_WIDGET(choices), 110, -1);
+  gtk_box_append(shell.toolbar, GTK_WIDGET(choices));
+  auto *add = gtk_button_new_with_label(_("add"));
+  g_object_set_data(G_OBJECT(add), "dt-operations", choices);
+  g_signal_connect(add, "clicked", G_CALLBACK(+[](GtkButton *button, darkroom *room) {
+    auto *choices = GTK_DROP_DOWN(g_object_get_data(G_OBJECT(button), "dt-operations"));
+    const auto i = gtk_drop_down_get_selected(choices);
+    if(i < operations().size() && !room->add_operation(operations()[i]->name))
+      room->report(_("operation unavailable at this stage"));
+  }), this);
+  gtk_box_append(shell.toolbar, add);
   button(_("fit"), G_CALLBACK(+[](GtkButton *, darkroom *room) {
     if(auto *canvas = room->canvas()) fit_canvas(canvas);
   }));
@@ -266,6 +282,23 @@ void darkroom::add_exposure()
   });
   const auto e = default_exposure(first, root->input == input_kind::bayer, false, source->facts.baseline_exposure);
   image->actions.send(image->document.editor.id(), add_instance{{instance_id{++last_id}, e}});
+}
+
+bool darkroom::add_operation(std::string_view name)
+{
+  const auto image = current();
+  if(!image || last_id == std::numeric_limits<std::int64_t>::max()) return false;
+  const auto root = image->document.editor.current();
+  std::optional<instance_id> before;
+  if(operation(name).model == color_model::none)
+  {
+    auto it = std::ranges::find_if(root->stack, [](const instance &i) { return std::holds_alternative<demosaic>(i.params); });
+    if(it == root->stack.end()) return false;
+    before = it->id;
+  }
+  const auto result = image->actions.send(image->document.editor.id(),
+                                          add_instance{{instance_id{++last_id}, defaults(name)}, before});
+  return result == action_result::changed;
 }
 
 void darkroom::set_panels(std::span<const panel_definition> next)

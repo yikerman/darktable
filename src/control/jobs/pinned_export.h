@@ -32,6 +32,9 @@ struct export_output
   bool discard_alpha = false;
   std::optional<std::string> mask_name{};
   jpeg_sampling sampling = jpeg_sampling::automatic;
+  int decoding_speed = 0;
+  bool keep_profile = true;
+  bool monochrome = false;
 };
 
 struct pinned_export

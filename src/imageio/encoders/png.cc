@@ -7,10 +7,7 @@
 
 #include "imageio/encoders/encoder.h"
 #include "imageio/encoders/stream.h"
-#include "dt_hl_pq_light_u8_cpu.h"
-#include "dt_hl_pq_light_u16_cpu.h"
 
-#include <HalideBuffer.h>
 #include <bit>
 #include <png.h>
 
@@ -20,7 +17,8 @@ static void _validate(const pinned_export &job)
 {
   const auto &o = job.output;
   const int level = o.compression.value_or(6);
-  if(job.request->delivery.model != color_model::rgb || job.request->options.depth == precision::f32
+  const auto depth = job.request->options.depth;
+  if(job.request->delivery.model != color_model::rgb || (depth != precision::u8 && depth != precision::u16)
      || o.mask_name || o.discard_alpha || o.quality || level < 0 || level > 9)
     throw std::invalid_argument("unsupported PNG output");
 }
@@ -38,13 +36,7 @@ static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &i
                   const export_output &output, std::stop_token stop)
 {
   const bool pq = image.cicp && image.cicp->transfer == 16;
-  float levels[2]{};
-  if(pq)
-  {
-    Halide::Runtime::Buffer<float, 1> light(levels, 2);
-    auto measure = sizeof(T) == 1 ? dt_hl_pq_light_u8_cpu : dt_hl_pq_light_u16_cpu;
-    if(measure(pixels.raw(), light.raw_buffer())) throw std::runtime_error("measuring PQ light failed");
-  }
+  const auto levels = pq ? pq_light(image) : light_levels{};
   const auto r = pixels.bounds();
   const auto stream = encoder_stream(fd);
   static const std::map<std::string, const char *> keys{
@@ -62,7 +54,7 @@ static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &i
   png_set_compression_level(p, output.compression.value_or(6));
   if(const auto &t = image.cicp)
     png_set_cICP(p, info, t->primaries, t->transfer, t->matrix, t->full_range);
-  if(pq) png_set_cLLI(p, info, levels[0], levels[1]);
+  if(pq) png_set_cLLI(p, info, levels.peak, levels.average);
   if(image.icc)
   {
     const auto bytes = image.icc->bytes();

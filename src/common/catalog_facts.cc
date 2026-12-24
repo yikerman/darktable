@@ -115,10 +115,9 @@ static void _publish(catalog_write &tx, edit_events &events, const std::set<vers
   if(!affected.empty()) events.publish(catalog_change{{affected.begin(), affected.end()}});
 }
 
-facts_change change_facts(catalog_store &store, edit_events &events,
-                          std::span<const version_id> targets, const facts_patch &patch)
+static facts_change _change(catalog_write &tx, edit_events &events,
+                            std::span<const version_id> targets, const facts_patch &patch)
 {
-  catalog_write tx(store);
   facts_change change;
   std::set<version_id> affected;
   std::set<source_id> sources;
@@ -151,6 +150,36 @@ facts_change change_facts(catalog_store &store, edit_events &events,
   }
   _publish(tx, events, affected);
   return change;
+}
+
+facts_change change_facts(catalog_store &store, edit_events &events,
+                          std::span<const version_id> targets, const facts_patch &patch)
+{
+  catalog_write tx(store);
+  return _change(tx, events, targets, patch);
+}
+
+std::vector<catalog_tag> suggest_tags(catalog_store &store, std::string_view match)
+{
+  statement rows(store, "SELECT id,name FROM tags WHERE instr(lower(name),lower(?))"
+                        " ORDER BY name COLLATE NOCASE,name LIMIT 8", match);
+  std::vector<catalog_tag> suggestions;
+  while(rows.step()) suggestions.push_back({rows.integer(0), rows.text(1)});
+  return suggestions;
+}
+
+facts_change attach_tag(catalog_store &store, edit_events &events, std::span<const version_id> targets,
+                        std::string_view name, const std::optional<catalog_tag> &parent)
+{
+  if(name.empty() || name.find('\0') != name.npos || (parent && name.find('|') != name.npos))
+    throw std::invalid_argument("invalid tag name");
+  catalog_write tx(store);
+  // a new tag can have the same spelling as the parent removed while the prompt was open
+  if(parent && !statement(tx, "SELECT 1 FROM tags WHERE id=? AND name=?", parent->id, parent->name).step())
+    throw std::invalid_argument("parent tag changed");
+  std::string path = parent ? parent->name + "|" : "";
+  path += name;
+  return _change(tx, events, targets, {.tags={{path, true}}});
 }
 
 bool undo_facts(catalog_store &store, edit_events &events, const facts_change &change)

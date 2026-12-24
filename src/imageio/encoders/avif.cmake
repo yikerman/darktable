@@ -1,0 +1,7 @@
+option(USE_AVIF "Use the libavif encoder when available" ON)
+if(USE_AVIF)
+  pkg_check_modules(DT_AVIF QUIET IMPORTED_TARGET libavif>=1.2)
+  if(DT_AVIF_FOUND)
+    dt_encoder(avif PkgConfig::DT_AVIF)
+  endif()
+endif()

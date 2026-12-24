@@ -103,9 +103,15 @@ struct resolver
     }
 
     for(auto item = image.stack.begin(); item != end; ++item)
-      if(const auto *layer = std::get_if<overlay>(&item->params);
-         layer && needed.candidates.contains(item->id))
+    {
+      if(!needed.candidates.contains(item->id)) continue;
+      if(const auto *layer = std::get_if<overlay>(&item->params))
         visit({layer->revision ? layer->revision : stage.revision, layer->through});
+      if(const auto *local = std::get_if<operation_values>(&item->params))
+        for(const auto &[name, field] : local->fields)
+          if(const auto *binding = std::get_if<std::optional<asset_id>>(&field); binding && *binding)
+            asset(**binding);
+    }
 
     visiting.erase(stage);
     result.inputs.emplace(stage, std::move(needed));

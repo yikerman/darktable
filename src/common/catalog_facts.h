@@ -11,6 +11,7 @@
 
 #include <map>
 #include <set>
+#include <string_view>
 
 namespace dt
 {
@@ -42,6 +43,16 @@ struct facts_change
   std::map<version_id, delta<version_facts>> versions;
   std::map<source_id, delta<metadata_fields>> sources;
 };
+
+struct catalog_tag
+{
+  std::int64_t id;
+  std::string name;
+};
+
+std::vector<catalog_tag> suggest_tags(catalog_store &store, std::string_view match);
+facts_change attach_tag(catalog_store &store, edit_events &events, std::span<const version_id> targets,
+                        std::string_view name, const std::optional<catalog_tag> &parent = {});
 
 version_facts read_facts(catalog_store &store, version_id version);
 metadata_fields read_metadata(catalog_store &store, source_id source);

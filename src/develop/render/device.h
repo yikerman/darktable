@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "develop/render/backend.h"
 #include "develop/render/lifetime.h"
 
 #include <HalideBuffer.h>
@@ -18,8 +19,6 @@
 
 namespace dt
 {
-enum class backend { cpu, opencl, vulkan };
-
 bool backend_built(backend target);
 
 template<typename Function>

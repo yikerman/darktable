@@ -6,6 +6,7 @@
 */
 
 #include "libs/modulegroups.hpp"
+#include "develop/operation_gui.hpp"
 #include "gui/desktop/dialogs.h"
 #include "gui/desktop/theme.h"
 #include "gui/desktop/curve.h"
@@ -117,7 +118,8 @@ struct row
 
 std::span<const panel_definition> editor_panels()
 {
-  static const panel_definition definitions[] = {
+  static const auto definitions = [] {
+    std::vector<panel_definition> list{
     {"exposure", N_("exposure"), std::holds_alternative<exposure>, _exposure, _exposure_defaults, _quick_exposure},
     {"colorcontrast", N_("color contrast"), std::holds_alternative<color_contrast>, _contrast,
      [](const panel_context &, instance_id) -> settings { return color_contrast{}; }},
@@ -131,7 +133,10 @@ std::span<const panel_definition> editor_panels()
     {"grain", N_("grain"), std::holds_alternative<seeded_noise>, nullptr},
     {"retouch", N_("retouch"), std::holds_alternative<clone_patch>, nullptr},
     {"sigmoid", N_("sigmoid"), std::holds_alternative<sigmoid_settings>, nullptr}
-  };
+    };
+    append_operation_panels(list);
+    return list;
+  }();
   return definitions;
 }
 
@@ -300,7 +305,10 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   const panel_definition *definition(const settings &params) const
   {
-    auto it = std::ranges::find_if(definitions, [&](const auto &def) { return def.matches(params); });
+    const auto *local = std::get_if<operation_values>(&params);
+    auto it = std::ranges::find_if(definitions, [&](const auto &def) {
+      return def.matches ? def.matches(params) : local && local->name == def.name;
+    });
     return it == definitions.end() ? nullptr : &*it;
   }
 
