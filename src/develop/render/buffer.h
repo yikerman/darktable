@@ -1,0 +1,78 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/color_types.h"
+
+#include <HalideRuntime.h>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <type_traits>
+
+namespace dt
+{
+struct pixel_rect
+{
+  int x, y, width, height;
+  void validate() const;
+  bool operator==(const pixel_rect &) const = default;
+};
+
+// the center of sample x is (x + 0.5) / scale + offset_x in the full image
+struct sample_grid
+{
+  double scale = 1, offset_x = 0, offset_y = 0;
+  void validate() const;
+  bool operator==(const sample_grid &) const = default;
+};
+
+enum class channel_role { alpha, padding, coverage, sensor, ink };
+
+struct sample_format
+{
+  color_model model;
+  channel_role role;
+  int channels() const;
+  bool operator==(const sample_format &) const = default;
+};
+
+// copies share one Halide descriptor, including its device and dirty flags.
+// crop creates a distinct descriptor over the same host samples.
+template<typename T> class sample_buffer
+{
+  static_assert(std::is_same_v<T, float> || std::is_same_v<T, std::uint16_t> || std::is_same_v<T, std::uint8_t>);
+  struct view;
+  std::shared_ptr<view> data;
+  explicit sample_buffer(std::shared_ptr<view> data);
+
+public:
+  static sample_buffer allocate(pixel_rect bounds, sample_format format, sample_grid grid = {},
+                                std::size_t byte_limit = SIZE_MAX);
+
+  // storage keeps the first valid sample alive. capacity and stride are in elements
+  static sample_buffer borrow(std::shared_ptr<T[]> storage, std::size_t capacity, int row_stride,
+                              pixel_rect bounds, sample_format format, sample_grid grid = {});
+
+  pixel_rect bounds() const;
+  sample_grid grid() const;
+  sample_format format() const;
+  int channels() const;
+  int row_stride() const;
+  sample_buffer crop(pixel_rect region) const;
+
+  T &operator()(int x, int y, int c = 0);
+  const T &operator()(int x, int y, int c = 0) const;
+
+  // AOT calls can update residency even on inputs. retain the view through completion.
+  halide_buffer_t *raw() const &;
+  halide_buffer_t *raw() const && = delete;
+};
+
+using image_buffer = sample_buffer<float>;
+}
