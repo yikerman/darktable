@@ -1,0 +1,188 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "develop/edit_order.h"
+
+#include <algorithm>
+#include <limits>
+#include <utility>
+
+namespace dt
+{
+order_error validate_order(const edit &image)
+{
+  std::map<instance_id, std::size_t> position;
+  bool mosaic = image.input == input_kind::bayer;
+  std::size_t rgb_start = 0;
+  for(std::size_t i = 0; i < image.stack.size(); ++i)
+  {
+    const instance &item = image.stack[i];
+    if(!position.emplace(item.id, i).second) return order_error::duplicate_instance;
+    if(std::holds_alternative<raw_prepare>(item.params))
+    {
+      if(!mosaic || i != 0) return order_error::wrong_stage;
+    }
+    else if(std::holds_alternative<white_balance>(item.params))
+    {
+      // white balance can also work on RGB originals, see src/iop/temperature.c:299-304
+      if(!mosaic && image.input == input_kind::bayer) return order_error::wrong_stage;
+    }
+    else if(std::holds_alternative<demosaic>(item.params))
+    {
+      if(!mosaic || !item.enabled || item.coverage) return order_error::wrong_stage;
+      mosaic = false;
+      rgb_start = i;
+    }
+    else if(mosaic) return order_error::wrong_stage;
+
+    if(const auto *layer = std::get_if<overlay>(&item.params); layer && !layer->revision)
+    {
+      if(!layer->through || !position.contains(*layer->through)) return order_error::invalid_overlay;
+      const auto stage = position.at(*layer->through);
+      if(stage < rgb_start || stage >= i) return order_error::invalid_overlay;
+    }
+  }
+  if(mosaic) return order_error::wrong_stage;
+
+  // producer order is independent of enablement. even a bypassed blend may
+  // have a demanded side output, and disabled settings must still round-trip
+  std::map<mask_id, std::size_t> users;
+  for(const auto &[id, part] : image.masks)
+  {
+    if(!position.contains(part.producer)) return order_error::missing_instance;
+    if(const auto *t = std::get_if<threshold>(&part.value))
+    {
+      const auto i = position.at(part.producer);
+      if(i < rgb_start || (image.input == input_kind::bayer && i == rgb_start && t->from == guide::input))
+        return order_error::wrong_stage;
+    }
+    users.emplace(id, 0);
+  }
+  const auto reference = [&](mask_id id, instance_id reader)
+  {
+    auto it = image.masks.find(id);
+    if(it == image.masks.end()) return order_error::missing_mask;
+    if(position.at(it->second.producer) > position.at(reader)) return order_error::forward_mask;
+    return order_error::none;
+  };
+  for(const instance &item : image.stack)
+    if(item.coverage)
+      if(auto error = reference(*item.coverage, item.id); error != order_error::none) return error;
+
+  for(const auto &[id, part] : image.masks)
+    if(const auto *group = std::get_if<mask_group>(&part.value))
+      for(const auto &member : *group)
+      {
+        if(auto error = reference(member.child, part.producer); error != order_error::none) return error;
+        ++users.at(member.child);
+      }
+
+  // peel groups from the outside in, including detached forms. this avoids
+  // recursion on an untrusted document and visits each shared subtree once
+  std::vector<mask_id> ready;
+  for(auto [id, count] : users)
+    if(!count) ready.push_back(id);
+  for(std::size_t i = 0; i < ready.size(); ++i)
+    if(const auto *group = std::get_if<mask_group>(&image.masks.at(ready[i]).value))
+      for(const auto &member : *group)
+        if(--users.at(member.child) == 0) ready.push_back(member.child);
+  return ready.size() == users.size() ? order_error::none : order_error::cyclic_mask;
+}
+
+static order_error _accept(edit &image, edit &&next)
+{
+  const auto error = validate_order(next);
+  if(error == order_error::none) image = std::move(next);
+  return error;
+}
+
+order_error insert_instance(edit &image, instance item, std::optional<instance_id> before,
+                            std::map<mask_id, mask> produced)
+{
+  edit next = image;
+  const auto to = before ? std::ranges::find(next.stack, *before, &instance::id) : next.stack.end();
+  if(before && to == next.stack.end()) return order_error::missing_instance;
+  next.stack.insert(to, std::move(item));
+  next.masks.merge(produced);
+  if(!produced.empty()) return order_error::duplicate_mask;
+  return _accept(image, std::move(next));
+}
+
+order_error remove_instance(edit &image, instance_id id)
+{
+  edit next = image;
+  const auto it = std::ranges::find(next.stack, id, &instance::id);
+  if(it == next.stack.end()) return order_error::missing_instance;
+  next.stack.erase(it);
+  std::erase_if(next.masks, [id](const auto &entry) { return entry.second.producer == id; });
+  return _accept(image, std::move(next));
+}
+
+order_error move_instance(edit &image, instance_id id, std::optional<instance_id> before)
+{
+  edit next = image;
+  const auto from = std::ranges::find(next.stack, id, &instance::id);
+  const auto to = before ? std::ranges::find(next.stack, *before, &instance::id) : next.stack.end();
+  if(from == next.stack.end() || (before && to == next.stack.end())) return order_error::missing_instance;
+  if(from < to) std::rotate(from, from + 1, to);
+  if(from > to) std::rotate(to, from, from + 1);
+  return _accept(image, std::move(next));
+}
+
+template<typename Id>
+static bool _reserve(std::map<Id, Id> &ids, Id original, Id start)
+{
+  if(!std::in_range<std::int64_t>(ids.size())) return false;
+  const auto offset = static_cast<std::int64_t>(ids.size());
+  if(start.value > std::numeric_limits<std::int64_t>::max() - offset) return false;
+  ids.emplace(original, Id{start.value + offset});
+  return true;
+}
+
+order_error duplicate_instances(edit &image, instance_id first, instance_id last,
+                                instance_id first_new, mask_id first_new_mask)
+{
+  const auto begin = std::ranges::find(image.stack, first, &instance::id);
+  const auto end = std::ranges::find(image.stack, last, &instance::id);
+  if(begin == image.stack.end() || end == image.stack.end()) return order_error::missing_instance;
+  if(begin > end) return order_error::invalid_range;
+  std::vector<instance> copies(begin, end + 1);
+  std::map<instance_id, instance_id> instances;
+  std::map<mask_id, mask_id> masks;
+  for(auto &item : copies)
+  {
+    if(!_reserve(instances, item.id, first_new)) return order_error::invalid_range;
+    item.id = instances.at(item.id);
+  }
+  for(const auto &[id, part] : image.masks)
+    if(instances.contains(part.producer) && !_reserve(masks, id, first_new_mask))
+      return order_error::invalid_range;
+
+  // only local references into the copied range change. shared upstream
+  // masks and other revisions retain their original identities
+  edit next = image;
+  for(const auto &[id, replacement] : masks)
+  {
+    auto [it, inserted] = next.masks.emplace(replacement, image.masks.at(id));
+    if(!inserted) return order_error::duplicate_mask;
+    auto &part = it->second;
+    part.producer = instances.at(part.producer);
+    if(auto *group = std::get_if<mask_group>(&part.value))
+      for(auto &member : *group)
+        if(masks.contains(member.child)) member.child = masks.at(member.child);
+  }
+  for(auto &item : copies)
+  {
+    if(item.coverage && masks.contains(*item.coverage)) item.coverage = masks.at(*item.coverage);
+    if(auto *layer = std::get_if<overlay>(&item.params);
+       layer && !layer->revision && layer->through && instances.contains(*layer->through))
+      layer->through = instances.at(*layer->through);
+  }
+  next.stack.insert(next.stack.begin() + (end + 1 - image.stack.begin()), copies.begin(), copies.end());
+  return _accept(image, std::move(next));
+}
+}

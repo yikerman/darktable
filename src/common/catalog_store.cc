@@ -1,0 +1,242 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "common/catalog_store.h"
+#include "common/catalog_schema/schema.h"
+#include "common/catalog_schema/sql.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
+#include <system_error>
+#include <type_traits>
+#include <unistd.h>
+
+namespace dt
+{
+static void _check(sqlite3 *db, int code)
+{
+  if(code != SQLITE_OK)
+    throw catalog_error(code, db ? sqlite3_errmsg(db) : sqlite3_errstr(code));
+}
+
+static void _exec(sqlite3 *db, const char *sql)
+{
+  _check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
+}
+
+void catalog_store::closer::operator()(sqlite3 *db) const
+{
+  sqlite3_close_v2(db);
+}
+
+catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, false) {}
+
+catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
+{
+  sqlite3 *handle;
+  const int flags = read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+  const int code = sqlite3_open_v2(file.c_str(), &handle, flags, nullptr);
+  db.reset(handle);
+  _check(handle, code);
+  _check(handle, sqlite3_busy_timeout(handle, 1000));
+  if(!read_only && sqlite3_db_readonly(handle, "main"))
+    throw catalog_error(SQLITE_READONLY, "catalog is read-only");
+
+  _exec(handle, "PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;");
+  if(!statement(*this, "SELECT 1 FROM pragma_foreign_keys(), pragma_synchronous(), pragma_journal_mode()"
+                       " WHERE foreign_keys=1 AND synchronous=3 AND journal_mode='delete'").step())
+    throw catalog_error(SQLITE_ERROR, "catalog durability settings unavailable");
+
+  // only initialize an empty file. another opener can win the race for the first write
+  if(!read_only && statement(*this, "SELECT 1 FROM pragma_page_count() WHERE page_count=0").step())
+  {
+    catalog_write tx(*this);
+    if(statement(tx, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
+                     " WHERE application_id=0 AND user_version=0 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)").step())
+      _exec(handle, catalog_schema);
+    tx.commit();
+  }
+  if(!statement(*this, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
+                       " WHERE application_id=0x4454464B AND user_version=1").step())
+    throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
+}
+
+sqlite3 *catalog_store::connection() const
+{
+  if(!db) throw catalog_error(SQLITE_ABORT, "catalog unavailable after failed rollback");
+  return db.get();
+}
+
+catalog_write::catalog_write(catalog_store &store) : store(store)
+{
+  _exec(store.connection(), "BEGIN IMMEDIATE");
+}
+
+void catalog_write::require_active() const
+{
+  if(!active) throw catalog_error(SQLITE_ABORT, "catalog write already ended");
+}
+
+void catalog_write::rollback() noexcept
+{
+  if(!active) return;
+  active = false;
+  // SQLite may already have rolled back the transaction after an I/O error
+  sqlite3 *db = store.db.get();
+  if(!sqlite3_get_autocommit(db) && sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr) != SQLITE_OK)
+    store.db.reset();
+}
+
+catalog_write::~catalog_write()
+{
+  rollback();
+}
+
+void catalog_write::commit()
+{
+  require_active();
+  try
+  {
+    _exec(store.connection(), "COMMIT");
+    active = false;
+  }
+  catch(...)
+  {
+    rollback();
+    throw;
+  }
+}
+
+statement::statement(catalog_store &store, catalog_write *tx, const char *sql,
+                     std::initializer_list<value> args) try : writer(tx)
+{
+  if(tx) tx->require_active();
+  sqlite3 *db = store.connection();
+  sqlite3_stmt *query;
+  const char *tail;
+  _check(db, sqlite3_prepare_v2(db, sql, -1, &query, &tail));
+  stmt.reset(query);
+  if(!query || *tail || sqlite3_bind_parameter_count(query) != static_cast<int>(args.size()))
+    throw catalog_error(SQLITE_MISUSE, "expected one catalog statement with all parameters bound");
+  if(!tx && !sqlite3_stmt_readonly(query))
+    throw catalog_error(SQLITE_MISUSE, "mutation requires a catalog write");
+
+  int index = 0;
+  for(const auto &arg : args)
+  {
+    ++index;
+    _check(db, std::visit([&]<typename T>(T v) {
+      if constexpr(std::is_same_v<T, std::nullptr_t>) return sqlite3_bind_null(query, index);
+      if constexpr(std::is_same_v<T, std::int64_t>) return sqlite3_bind_int64(query, index, v);
+      if constexpr(std::is_same_v<T, double>) return sqlite3_bind_double(query, index, v);
+      if constexpr(std::is_same_v<T, std::string_view>)
+        return sqlite3_bind_text64(query, index, v.empty() ? "" : v.data(), v.size(),
+                                   SQLITE_TRANSIENT, SQLITE_UTF8);
+      if constexpr(std::is_same_v<T, bytes>)
+        return v.empty() ? sqlite3_bind_zeroblob(query, index, 0)
+                         : sqlite3_bind_blob64(query, index, v.data(), v.size(), SQLITE_TRANSIENT);
+    }, arg));
+  }
+}
+catch(...)
+{
+  if(tx) tx->rollback();
+  throw;
+}
+
+bool statement::step()
+{
+  if(done) return false;
+  if(writer) writer->require_active();
+  const int code = sqlite3_step(stmt.get());
+  if(code == SQLITE_ROW) return true;
+  done = true;
+  if(code == SQLITE_DONE) return false;
+  catalog_error error(code, sqlite3_errmsg(sqlite3_db_handle(stmt.get())));
+  if(writer) writer->rollback();
+  throw error;
+}
+
+std::int64_t statement::run()
+{
+  if(!writer || done || sqlite3_column_count(stmt.get()))
+  {
+    if(writer) writer->rollback();
+    throw catalog_error(SQLITE_MISUSE, "expected a write without result columns");
+  }
+  step();
+  return sqlite3_changes64(sqlite3_db_handle(stmt.get()));
+}
+
+std::string statement::text(int i) const
+{
+  const auto p = reinterpret_cast<const char *>(sqlite3_column_text(stmt.get(), i));
+  return p ? std::string(p, sqlite3_column_bytes(stmt.get(), i)) : std::string();
+}
+
+statement::bytes statement::blob(int i) const
+{
+  const auto p = static_cast<const std::uint8_t *>(sqlite3_column_blob(stmt.get(), i));
+  return { p, static_cast<std::size_t>(sqlite3_column_bytes(stmt.get(), i)) };
+}
+
+static void _io_check(int result)
+{
+  if(result < 0) throw std::system_error(errno, std::generic_category());
+}
+
+void catalog_store::backup(const std::filesystem::path &destination) const
+{
+  if(!sqlite3_get_autocommit(connection()))
+    throw catalog_error(SQLITE_BUSY, "cannot back up during a catalog write");
+
+  // publish one validated file in the destination directory, without replacing
+  // an existing catalog or making a partially copied file available for restore
+  const auto directory = std::filesystem::absolute(destination).parent_path();
+  auto temp = (directory / ".darktable-XXXXXX").string();
+  const int fd = mkstemp(temp.data());
+  _io_check(fd);
+  try
+  {
+    _io_check(close(fd));
+    {
+      catalog_store copy(temp);
+      auto *out = copy.db.get();
+      auto *backup = sqlite3_backup_init(out, "main", db.get(), "main");
+      if(!backup) throw catalog_error(sqlite3_errcode(out), sqlite3_errmsg(out));
+      const int result = sqlite3_backup_step(backup, -1);
+      _check(out, sqlite3_backup_finish(backup));
+      if(result != SQLITE_DONE) throw catalog_error(result, sqlite3_errstr(result));
+
+      statement integrity(copy, "PRAGMA integrity_check");
+      if(!integrity.step() || integrity.text(0) != "ok"
+         || statement(copy, "PRAGMA foreign_key_check").step())
+        throw catalog_error(SQLITE_CORRUPT, "inconsistent catalog snapshot");
+    }
+    _io_check(renameat2(AT_FDCWD, temp.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE));
+  }
+  catch(...)
+  {
+    unlink(temp.c_str());
+    throw;
+  }
+  const int dir = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  _io_check(dir);
+  const int result = fsync(dir);
+  const int error = errno;
+  _io_check(close(dir));
+  if(result < 0) throw std::system_error(error, std::generic_category());
+}
+
+void catalog_store::restore(const std::filesystem::path &snapshot,
+                            const std::filesystem::path &destination)
+{
+  catalog_store(snapshot, true).backup(destination);
+}
+}

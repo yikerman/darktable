@@ -1,0 +1,61 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+
+struct sqlite3;
+
+namespace dt
+{
+struct catalog_error : std::runtime_error
+{
+  catalog_error(int code, const char *message) : std::runtime_error(message), code(code) {}
+  int code;
+};
+
+// one connection per owner thread. backups and restores require a fresh destination
+class catalog_store
+{
+public:
+  explicit catalog_store(const std::filesystem::path &file);
+  catalog_store(const catalog_store &) = delete;
+  void backup(const std::filesystem::path &destination) const;
+  static void restore(const std::filesystem::path &snapshot,
+                      const std::filesystem::path &destination);
+
+private:
+  friend class catalog_write;
+  friend class statement;
+  catalog_store(const std::filesystem::path &file, bool read_only);
+  sqlite3 *connection() const;
+  struct closer { void operator()(sqlite3 *) const; };
+  std::unique_ptr<sqlite3, closer> db;
+};
+
+// compose writes by passing this owner to each operation. publish the result
+// only after commit returns. any other exit discards the whole change
+class catalog_write
+{
+public:
+  explicit catalog_write(catalog_store &store);
+  catalog_write(const catalog_write &) = delete;
+  ~catalog_write();
+  void commit();
+
+private:
+  friend class statement;
+  void rollback() noexcept;
+  void require_active() const;
+
+  catalog_store &store;
+  bool active = true;
+};
+}
