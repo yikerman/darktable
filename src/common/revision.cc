@@ -16,24 +16,28 @@ namespace dt
 {
 // the ownership tables record the authored closure, including dependencies
 // of disabled operations and stages outside a nested render's requested prefix
-static revision_id _insert(catalog_write &tx, const revision_closure &document)
+void store_resources(catalog_write &tx, const revision_resources &resources)
 {
-  const auto &resources = document.resources;
   for(const auto &[id, image] : resources.revisions)
     if(!statement(tx, "SELECT 1 FROM revisions WHERE id=? AND source=? AND edit=?",
                   id.value, image->source.bytes, encode_edit(*image)).step())
       throw std::invalid_argument("missing or replaced referenced revision");
 
-  const auto bytes = encode_edit(*document.root);
-  std::vector<asset_id> missing;
   for(const auto &[id, asset] : resources.assets)
   {
     statement existing(tx, "SELECT payload FROM assets WHERE id=?", id.bytes);
-    if(!existing.step()) missing.push_back(id);
+    if(!existing.step())
+      statement(tx, "INSERT INTO assets(id,payload) VALUES(?,?)", id.bytes, asset.bytes()).run();
     else if(!std::ranges::equal(existing.blob(0), asset.bytes()))
       throw catalog_error(SQLITE_CORRUPT, "asset content does not match its identity");
   }
+}
 
+static revision_id _insert(catalog_write &tx, const revision_closure &document)
+{
+  const auto &resources = document.resources;
+  const auto bytes = encode_edit(*document.root);
+  store_resources(tx, resources);
   revision_id revision;
   {
     statement add(tx, "INSERT INTO revisions(source,edit) VALUES(?,?) RETURNING id",
@@ -43,9 +47,6 @@ static revision_id _insert(catalog_write &tx, const revision_closure &document)
   }
   for(const auto &[id, image] : resources.revisions)
     statement(tx, "INSERT INTO revision_refs(revision,target) VALUES(?,?)", revision.value, id.value).run();
-  for(auto id : missing)
-    statement(tx, "INSERT INTO assets(id,payload) VALUES(?,?)",
-              id.bytes, resources.assets.at(id).bytes()).run();
   for(const auto &[id, asset] : resources.assets)
     statement(tx, "INSERT INTO revision_assets(revision,asset) VALUES(?,?)", revision.value, id.bytes).run();
   return revision;
@@ -98,43 +99,66 @@ std::optional<revision_id> save_revision(catalog_store &store, edit_events &even
   return id;
 }
 
+static std::shared_ptr<const edit> _read(const statement &row)
+{
+  auto image = std::make_shared<const edit>(decode_edit(row.blob(1)));
+  if(!std::ranges::equal(image->source.bytes, row.blob(0)))
+    throw catalog_error(SQLITE_CORRUPT, "inconsistent revision source");
+  return image;
+}
+
+// both indexes contain transitive references. read each document and asset once.
+static revision_resources _resources(catalog_store &store, std::int64_t key, bool style)
+{
+  revision_resources result;
+  statement rows(store, style ? "SELECT r.source,r.edit,r.id FROM style_refs s"
+                                " JOIN revisions r ON r.id=s.target WHERE s.style=?"
+                              : "SELECT r.source,r.edit,r.id FROM revision_refs ref"
+                                " JOIN revisions r ON r.id=ref.target WHERE ref.revision=?", key);
+  while(rows.step())
+  {
+    auto image = _read(rows);
+    result.originals.try_emplace(image->source);
+    result.revisions.emplace(revision_id{rows.integer(2)}, std::move(image));
+  }
+  statement payloads(store, style ? "SELECT a.id,a.payload FROM style_assets s"
+                                    " JOIN assets a ON a.id=s.asset WHERE s.style=?"
+                                  : "SELECT a.id,a.payload FROM revision_assets r"
+                                    " JOIN assets a ON a.id=r.asset WHERE r.revision=?", key);
+  while(payloads.step())
+  {
+    pinned_asset asset(payloads.blob(1));
+    if(!std::ranges::equal(asset.id().bytes, payloads.blob(0)))
+      throw catalog_error(SQLITE_CORRUPT, "damaged owned asset");
+    result.assets.emplace(asset.id(), std::move(asset));
+  }
+  return result;
+}
+
+revision_resources load_style_resources(catalog_store &store, std::int64_t style)
+{
+  return _resources(store, style, true);
+}
+
+revision_closure load_owned_revision(catalog_store &store, revision_id id)
+{
+  // keep the head statement open to read the complete closure at one snapshot
+  statement head(store, "SELECT source,edit FROM revisions WHERE id=?", id.value);
+  if(!head.step()) throw std::invalid_argument("missing revision");
+  auto root = _read(head);
+  auto available = _resources(store, id.value, false);
+  available.originals.try_emplace(root->source);
+  return resolve_authored(std::move(root), available);
+}
+
 revision_closure load_revision(catalog_store &store, revision_id id)
 {
-  std::shared_ptr<const edit> root;
-  revision_resources available;
-  {
-    // hold a single SQLite read snapshot until every owned value has been
-    // copied. release it before touching any external original.
-    const auto read = [&](const statement &row) {
-      auto image = std::make_shared<const edit>(decode_edit(row.blob(1)));
-      if(!std::ranges::equal(image->source.bytes, row.blob(0)))
-        throw catalog_error(SQLITE_CORRUPT, "inconsistent revision source");
-      available.originals.try_emplace(image->source);
-      return image;
-    };
-    statement head(store, "SELECT source,edit FROM revisions WHERE id=?", id.value);
-    if(!head.step()) throw std::invalid_argument("missing revision");
-    root = read(head);
-    statement rows(store, "SELECT r.source,r.edit,r.id FROM revision_refs ref"
-                          " JOIN revisions r ON r.id=ref.target WHERE ref.revision=?", id.value);
-    while(rows.step()) available.revisions.emplace(revision_id{rows.integer(2)}, read(rows));
-
-    statement payloads(store, "SELECT a.id,a.payload FROM revision_assets r"
-                              " JOIN assets a ON a.id=r.asset WHERE r.revision=?", id.value);
-    while(payloads.step())
-    {
-      pinned_asset asset(payloads.blob(1));
-      if(!std::ranges::equal(asset.id().bytes, payloads.blob(0)))
-        throw catalog_error(SQLITE_CORRUPT, "damaged revision asset");
-      available.assets.emplace(asset.id(), std::move(asset));
-    }
-  }
-
-  for(auto &[source, original] : available.originals)
+  auto document = load_owned_revision(store, id);
+  for(auto &[source, original] : document.resources.originals)
   {
     auto binding = resolve_source(store, source);
     if(auto *resolved = std::get_if<resolved_source>(&binding)) original = std::move(resolved->source);
   }
-  return resolve_authored(std::move(root), available);
+  return document;
 }
 }

@@ -45,6 +45,7 @@ struct render_options
   std::optional<mask_id> plane{};
   std::optional<display_targets> display{};
   std::vector<measurement_request> measurements{};
+  bool detail = false;
 };
 
 struct render_request

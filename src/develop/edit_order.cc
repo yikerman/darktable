@@ -145,14 +145,9 @@ static bool _reserve(std::map<Id, Id> &ids, Id original, Id start)
   return true;
 }
 
-order_error duplicate_instances(edit &image, instance_id first, instance_id last,
-                                instance_id first_new, mask_id first_new_mask)
+static order_error _copy(edit &image, const edit &source, std::vector<instance> copies,
+                         std::size_t position, instance_id first_new, mask_id first_new_mask)
 {
-  const auto begin = std::ranges::find(image.stack, first, &instance::id);
-  const auto end = std::ranges::find(image.stack, last, &instance::id);
-  if(begin == image.stack.end() || end == image.stack.end()) return order_error::missing_instance;
-  if(begin > end) return order_error::invalid_range;
-  std::vector<instance> copies(begin, end + 1);
   std::map<instance_id, instance_id> instances;
   std::map<mask_id, mask_id> masks;
   for(auto &item : copies)
@@ -160,7 +155,7 @@ order_error duplicate_instances(edit &image, instance_id first, instance_id last
     if(!_reserve(instances, item.id, first_new)) return order_error::invalid_range;
     item.id = instances.at(item.id);
   }
-  for(const auto &[id, part] : image.masks)
+  for(const auto &[id, part] : source.masks)
     if(instances.contains(part.producer) && !_reserve(masks, id, first_new_mask))
       return order_error::invalid_range;
 
@@ -169,7 +164,7 @@ order_error duplicate_instances(edit &image, instance_id first, instance_id last
   edit next = image;
   for(const auto &[id, replacement] : masks)
   {
-    auto [it, inserted] = next.masks.emplace(replacement, image.masks.at(id));
+    auto [it, inserted] = next.masks.emplace(replacement, source.masks.at(id));
     if(!inserted) return order_error::duplicate_mask;
     auto &part = it->second;
     part.producer = instances.at(part.producer);
@@ -184,7 +179,23 @@ order_error duplicate_instances(edit &image, instance_id first, instance_id last
        layer && !layer->revision && layer->through && instances.contains(*layer->through))
       layer->through = instances.at(*layer->through);
   }
-  next.stack.insert(next.stack.begin() + (end + 1 - image.stack.begin()), copies.begin(), copies.end());
+  next.stack.insert(next.stack.begin() + position, copies.begin(), copies.end());
   return _accept(image, std::move(next));
+}
+
+order_error append_instances(edit &image, const edit &fragment, instance_id first_new, mask_id first_new_mask)
+{
+  if(const auto error = validate_order(fragment); error != order_error::none) return error;
+  return _copy(image, fragment, fragment.stack, image.stack.size(), first_new, first_new_mask);
+}
+
+order_error duplicate_instances(edit &image, instance_id first, instance_id last,
+                                instance_id first_new, mask_id first_new_mask)
+{
+  const auto begin = std::ranges::find(image.stack, first, &instance::id);
+  const auto end = std::ranges::find(image.stack, last, &instance::id);
+  if(begin == image.stack.end() || end == image.stack.end()) return order_error::missing_instance;
+  if(begin > end) return order_error::invalid_range;
+  return _copy(image, image, {begin, end + 1}, end + 1 - image.stack.begin(), first_new, first_new_mask);
 }
 }

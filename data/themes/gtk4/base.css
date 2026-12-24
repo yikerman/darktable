@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+:root {
+  --dt-accent: #e0e0e0;
+  --dt-space: .42em;
+  --dt-radius: .2em;
+  --dt-edge: 1px;
+}
+
+window, popover > contents, tooltip {
+  background: var(--dt-bar);
+  color: var(--dt-text);
+}
+
+image-canvas {
+  background: var(--dt-surround);
+}
+
+.toolbar {
+  background: var(--dt-bar);
+  padding: var(--dt-space) .55em;
+  border-bottom: var(--dt-edge) solid var(--dt-line);
+}
+
+.sidebar, .sidebar > viewport {
+  color: var(--dt-text);
+  background: var(--dt-panel);
+}
+
+.sidebar > viewport > box, .quick-access {
+  padding: var(--dt-space);
+}
+
+paned > separator {
+  background: var(--dt-line);
+  min-width: var(--dt-edge);
+  min-height: var(--dt-edge);
+}
+
+.module {
+  border: var(--dt-edge) solid transparent;
+  border-radius: var(--dt-radius);
+}
+
+.module.expanded {
+  border-color: var(--dt-expanded);
+}
+
+.module.focused, .module:focus-within {
+  border-color: var(--dt-focused, transparent);
+}
+
+.module.expanded.focused, .module.expanded:focus-within {
+  border-color: var(--dt-focused, var(--dt-expanded));
+}
+
+.module-header {
+  background: var(--dt-bar);
+  border-radius: var(--dt-radius);
+  font-weight: 600;
+  padding: var(--dt-space);
+}
+
+button, entry, spinbutton, textview text, listview, columnview, gridview, notebook > stack {
+  background: var(--dt-field);
+  color: var(--dt-text);
+  box-shadow: none;
+  text-shadow: none;
+}
+
+button, entry, spinbutton {
+  border: var(--dt-edge) solid var(--dt-line);
+  border-radius: .25em;
+  min-height: 1.65em;
+  padding: .16em .5em;
+}
+
+button.image-button, spinbutton > button {
+  min-width: 1.4em;
+  padding: .1em;
+}
+
+button.flat, spinbutton > button {
+  background: transparent;
+  border-color: transparent;
+}
+
+button:hover, button.flat:hover, listview > row:hover, gridview > child:hover,
+popover modelbutton:hover {
+  color: var(--dt-text);
+  background: var(--dt-hover);
+}
+
+button:active, button:checked, listview > row:selected, gridview > child:selected,
+selection, notebook > header tab:checked {
+  color: var(--dt-text);
+  background: var(--dt-selected);
+  box-shadow: inset 0 -2px var(--dt-accent);
+}
+
+button:disabled, entry:disabled, spinbutton:disabled, .bauhaus-slider:disabled,
+.bauhaus-chooser:disabled {
+  color: var(--dt-muted);
+}
+
+.bauhaus-slider {
+  padding: var(--dt-space) .22em;
+}
+
+spinbutton, .bauhaus-slider label {
+  font-feature-settings: "tnum";
+}
+
+.bauhaus-slider spinbutton {
+  padding: 0;
+}
+
+.bauhaus-slider spinbutton > text {
+  padding: 0 .3em;
+}
+
+.bauhaus-track {
+  color: var(--dt-text);
+  border-radius: .2em;
+}
+
+.bauhaus-track:hover, .bauhaus-track:focus-visible {
+  color: var(--dt-accent);
+  background: var(--dt-field);
+}
+
+.bauhaus-track:disabled {
+  color: var(--dt-muted);
+}
+
+button:focus-visible, checkbutton:focus-visible, switch:focus-visible,
+notebook tab:focus-visible, listview > row:focus-visible, gridview > child:focus-visible,
+entry:focus-within, spinbutton:focus-within, image-canvas:focus-visible {
+  outline: 2px solid var(--dt-accent);
+  outline-offset: -2px;
+}

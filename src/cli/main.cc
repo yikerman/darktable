@@ -8,6 +8,7 @@
 #include "common/revision.h"
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
+#include "develop/render/photo.h"
 
 #include <glib/gi18n.h>
 #include <charconv>
@@ -51,10 +52,8 @@ int main(int argc, char **argv)
     const auto &original = document.resources.originals.at(image.source);
     if(!original) throw std::invalid_argument(_("original is offline or has changed"));
     const auto decoded = decode_source(*original, decode_quality::full, image.working);
-    if(decoded.facts.decoder == image_decoder::bayer)
-      throw std::invalid_argument(_("this export requires an RGB original"));
-    render_options options{decoded.rgb().bounds()};
-    options.exposure.emplace(image.source, exposure_facts{decoded.facts.camera_bias});
+    render_options options{photo_bounds(image, decoded)};
+    options.exposure.emplace(image.source, camera_exposure(decoded));
     const auto job = pin_export(document.root, document.resources, options, {argv[3]});
     const auto result = reconcile_file(job.output.path, deliver_decoded(job, decoded));
     if(result.status == file_status::skipped) throw std::runtime_error(_("output already exists"));

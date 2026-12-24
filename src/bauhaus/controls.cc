@@ -29,7 +29,7 @@ struct control
   std::vector<double> reset, values, initial;
   std::vector<stop> gradient;
   std::shared_ptr<const range_change> changed;
-  GtkWidget *track, *bar;
+  GtkWidget *track;
   GtkSpinButton *spin;
   std::size_t selected = 0;
   double start_x = 0;
@@ -59,7 +59,7 @@ struct control
                                    GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, lo,
                                    GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, hi,
                                    GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, values[selected], -1);
-    gtk_widget_queue_draw(bar);
+    gtk_widget_queue_draw(track);
   }
 
   void notify(drag_phase phase)
@@ -221,9 +221,13 @@ static void _unmap(GtkWidget *widget, gpointer)
   _control(widget)->finish(drag_phase::cancel);
 }
 
-static void _state_changed(GtkWidget *, GtkStateFlags, GtkWidget *bar)
+static void _state_changed(GtkWidget *track, GtkStateFlags previous, gpointer)
 {
-  gtk_widget_queue_draw(bar);
+  // an entire panel can become insensitive while the track's own flag stays set
+  if((previous ^ gtk_widget_get_state_flags(track)) & GTK_STATE_FLAG_INSENSITIVE)
+    gtk_accessible_update_state(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_STATE_DISABLED,
+                                !gtk_widget_is_sensitive(track), -1);
+  gtk_widget_queue_draw(track);
 }
 
 static void _spin(GtkSpinButton *spin, GtkWidget *widget)
@@ -322,16 +326,13 @@ GtkWidget *range(const char *label, limits bounds, std::vector<double> reset,
   gtk_box_append(header, button);
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(header));
 
-  state->track = GTK_WIDGET(g_object_new(GTK_TYPE_BOX, "accessible-role", GTK_ACCESSIBLE_ROLE_SLIDER, nullptr));
+  // GTK tab traversal enters a box's children but skips the box itself
+  state->track = drawing_area(label, 32, 20, [state](const paint_context &ctx) { state->paint(ctx); },
+                              GTK_ACCESSIBLE_ROLE_SLIDER);
   gtk_widget_add_css_class(state->track, "bauhaus-track");
   gtk_widget_set_focusable(state->track, true);
-  gtk_accessible_update_property(GTK_ACCESSIBLE(state->track), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  state->bar = drawing_area(nullptr, 32, 20, [state](const paint_context &ctx) { state->paint(ctx); });
-  gtk_widget_set_hexpand(state->bar, true);
-  gtk_widget_set_can_target(state->bar, false);
-  gtk_box_append(GTK_BOX(state->track), state->bar);
-  g_signal_connect_object(state->track, "state-flags-changed", G_CALLBACK(_state_changed),
-                          state->bar, G_CONNECT_DEFAULT);
+  gtk_widget_set_hexpand(state->track, true);
+  g_signal_connect(state->track, "state-flags-changed", G_CALLBACK(_state_changed), nullptr);
   gtk_box_append(GTK_BOX(box), state->track);
   state->refresh();
 
@@ -387,7 +388,7 @@ void set_gradient(GtkWidget *widget, std::vector<stop> gradient)
 {
   auto state = _control(widget);
   state->gradient = std::move(gradient);
-  gtk_widget_queue_draw(state->bar);
+  gtk_widget_queue_draw(state->track);
 }
 
 GtkWidget *chooser(const char *label, const std::vector<option> &options, int selected,

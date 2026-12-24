@@ -12,6 +12,9 @@
 
 namespace dt
 {
+// validate stored revisions and retain any missing owned payloads in the same transaction
+void store_resources(catalog_write &tx, const revision_resources &resources);
+
 // insertion is independent of version visibility. referenced IDs must already
 // name the same edits in this catalog, including on a portable import.
 revision_id insert_revision(catalog_write &tx, std::shared_ptr<const edit> root,
@@ -27,5 +30,8 @@ revision_id insert_revision(catalog_write &tx, std::shared_ptr<const edit> root,
                                                        std::shared_ptr<const edit> root,
                                                        const revision_resources &available);
 
+// catalog-only transformations need the authored values even when originals are offline
+revision_resources load_style_resources(catalog_store &store, std::int64_t style);
+revision_closure load_owned_revision(catalog_store &store, revision_id id);
 revision_closure load_revision(catalog_store &store, revision_id id);
 }

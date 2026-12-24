@@ -20,6 +20,7 @@ struct render_frame
   dt_colorspaces_color_profile_type_t encoding; // linear primaries of pixels
   // the monitor codes cannot be recovered exactly from a round trip through its LUT
   std::optional<image_buffer> monitor_codes{};
+  std::vector<observation> observations{};
 
   const bound_target &target() const { return display ? display->monitor : delivery; }
 };

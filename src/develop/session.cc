@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <utility>
+#include <stdexcept>
 
 namespace dt
 {
@@ -22,6 +23,13 @@ static session_id _next_session()
 edit_session::edit_session(edit initial)
   : identity(_next_session()), history{ std::make_shared<const edit>(std::move(initial)) }
 {
+}
+
+void edit_session::initialize(edit initial)
+{
+  if(active || history.size() != 1 || !accepted()->stack.empty() || initial.source != accepted()->source)
+    throw std::logic_error("cannot replace an active session");
+  history.front() = std::make_shared<const edit>(std::move(initial));
 }
 
 void edit_session::append(snapshot next)

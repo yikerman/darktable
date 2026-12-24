@@ -35,6 +35,7 @@ public:
   snapshot accepted() const { return history[cursor]; }
   std::optional<gesture> dragging() const { return active; }
 
+  void initialize(edit initial);
   edit_result apply(edit next);
   std::optional<gesture> begin(instance_id instance);
   edit_result update(gesture token, edit next);

@@ -75,6 +75,12 @@ struct overlay
   bool operator==(const overlay &) const = default;
 };
 
+struct sigmoid_settings
+{
+  float contrast = 1.5f, skew = 0, white = 1, black = .000152f;
+  bool operator==(const sigmoid_settings &) const = default;
+};
+
 struct blur
 {
   std::int32_t radius = 1;
@@ -95,7 +101,7 @@ struct clone_patch
 };
 
 using settings = std::variant<exposure, color_contrast, raw_prepare, white_balance, demosaic,
-                              calibration, crop, overlay, blur, seeded_noise, clone_patch>;
+                              calibration, crop, overlay, blur, seeded_noise, clone_patch, sigmoid_settings>;
 
 enum class guide { input, candidate };
 enum class channel { red, green, blue };

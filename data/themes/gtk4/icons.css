@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+@import url("symbols.css");
+
+.module-icon {
+  min-width: 1.2em;
+  min-height: 1.2em;
+  background: center / contain no-repeat url("default.svg");
+}
+.module-icon#cacorrectrgb { background-image: url("cacorrect.svg"); }
+.module-icon#crop { background-image: url("clipping.svg"); }
+.module-icon#gamma { background-image: url("profile_gamma.svg"); }
+.module-icon#negadoctor { background-image: url("invert.svg"); }

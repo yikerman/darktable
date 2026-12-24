@@ -148,6 +148,9 @@ prepared_render prepare_render(request_ptr request)
       step.input = step.operation = step.output = format;
       if(!step.candidate) continue;
       const auto &p = item.params;
+      if(std::holds_alternative<crop>(p)
+         && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
+        throw std::invalid_argument("geometry cannot blend incompatible grids");
       if(auto *e = std::get_if<exposure>(&p)) _exposure(step, *e, image, options);
       else if(std::holds_alternative<color_contrast>(p))
       {

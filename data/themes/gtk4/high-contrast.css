@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+:root {
+  --dt-surround: #262626;
+  --dt-panel: #111111;
+  --dt-bar: #121212;
+  --dt-field: #080808;
+  --dt-line: #b9b9b9;
+  --dt-hover: #3b3b3b;
+  --dt-selected: #535353;
+  --dt-text: #ffffff;
+  --dt-muted: #b9b9b9;
+  --dt-accent: #ffffff;
+  --dt-edge: 2px;
+}

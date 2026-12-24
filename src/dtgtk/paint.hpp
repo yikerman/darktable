@@ -26,7 +26,8 @@ struct paint_context
 using painter = std::function<void(const paint_context &)>;
 
 // a null label marks decorative content inside an accessible control
-GtkWidget *drawing_area(const char *label, int width, int height, painter draw);
+GtkWidget *drawing_area(const char *label, int width, int height, painter draw,
+                        GtkAccessibleRole role = GTK_ACCESSIBLE_ROLE_IMG);
 GtkWidget *icon_button(const char *label, painter draw);
 GtkWidget *toggle_button(const char *label, painter draw);
 }

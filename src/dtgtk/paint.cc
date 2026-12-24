@@ -28,9 +28,9 @@ static void _draw(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpoi
   cairo_restore(cr);
 }
 
-GtkWidget *drawing_area(const char *label, int width, int height, painter draw)
+GtkWidget *drawing_area(const char *label, int width, int height, painter draw, GtkAccessibleRole role)
 {
-  const auto role = label ? GTK_ACCESSIBLE_ROLE_IMG : GTK_ACCESSIBLE_ROLE_PRESENTATION;
+  if(!label) role = GTK_ACCESSIBLE_ROLE_PRESENTATION;
   auto *area = GTK_DRAWING_AREA(g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", role,
                                             "content-width", width, "content-height", height, nullptr));
   if(label) gtk_accessible_update_property(GTK_ACCESSIBLE(area), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);

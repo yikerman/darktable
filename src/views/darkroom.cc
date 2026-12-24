@@ -6,6 +6,9 @@
 */
 
 #include "views/darkroom.hpp"
+#include "develop/render/photo.h"
+#include "dtgtk/paint.hpp"
+#include <cmath>
 #include "develop/imageop_gui.hpp"
 #include "gui/workspace.hpp"
 
@@ -34,6 +37,50 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
   layout = gtk_window_get_child(primary.window);
   controls = shell.right;
   center = GTK_BOX(shell.center);
+  const char *items[]{_("scopes off"), _("color picker"), _("histogram"), _("waveform"), nullptr};
+  mode = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(items));
+  gtk_accessible_update_property(GTK_ACCESSIBLE(mode), GTK_ACCESSIBLE_PROPERTY_LABEL, _("scopes"), -1);
+  gtk_box_append(controls, GTK_WIDGET(mode));
+  g_signal_connect(mode, "notify::selected", G_CALLBACK(+[](GtkDropDown *, GParamSpec *, darkroom *room) {
+    room->select_scope();
+  }), this);
+  sample = GTK_LABEL(gtk_label_new(nullptr));
+  gtk_box_append(controls, GTK_WIDGET(sample));
+  apply_sample = gtk_button_new_with_label(_("set exposure to middle gray"));
+  gtk_widget_set_visible(apply_sample, false);
+  gtk_box_append(controls, apply_sample);
+  g_signal_connect(apply_sample, "clicked", G_CALLBACK(+[](GtkButton *, darkroom *room) {
+    auto action = std::exchange(room->suggestion, {});
+    if(action && room->current()) action->accept(*room->primary.view, *room->current());
+  }), this);
+  scope = drawing_area(_("RGB scope"), 140, 104, [this](const paint_context &ctx) {
+    if(!primary.view) return;
+    const auto result = primary.view->accepted();
+    if(!result || result->frame->observations.empty()) return;
+    const auto *counts = std::get_if<scope_counts>(&result->frame->observations.front().values);
+    if(!counts) return;
+    const auto maximum = *std::ranges::max_element(counts->counts);
+    if(!maximum) return;
+    cairo_set_line_width(ctx.cr, 1);
+    for(int c = 0; c < 3; ++c)
+    {
+      cairo_set_source_rgba(ctx.cr, c == 0, c == 1, c == 2, .85);
+      for(int x = 0; x < counts->columns; ++x)
+        for(int bin = 0; bin < counts->bins; ++bin)
+        {
+          const double n = counts->at(c, bin, x);
+          if(counts->columns == 1)
+            cairo_line_to(ctx.cr, bin * (ctx.width - 1.) / 255., (ctx.height - 1.) * (1 - n / maximum));
+          else if(n)
+            cairo_rectangle(ctx.cr, x * double(ctx.width) / counts->columns,
+                            (255 - bin) * (ctx.height - 1.) / 255., 1, 1);
+        }
+      if(counts->columns == 1) cairo_stroke(ctx.cr);
+      else cairo_fill(ctx.cr);
+    }
+  });
+  gtk_widget_set_visible(scope, false);
+  gtk_box_append(controls, scope);
   status = GTK_LABEL(gtk_label_new(nullptr));
   gtk_box_append(shell.bottom, GTK_WIDGET(status));
   const auto button = [&](const char *name, GCallback callback) {
@@ -187,9 +234,24 @@ void darkroom::bind(screen &s)
   {
     s.canvas = image_canvas(&s == &proof ? _("soft proof") : _("photograph"), s.view);
     if(&s == &proof) gtk_window_set_child(s.window, s.canvas);
-    else gtk_box_append(center, s.canvas);
+    else
+    {
+      gtk_box_append(center, s.canvas);
+      auto *click = gtk_gesture_click_new();
+      gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+      gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+      g_signal_connect(click, "pressed", G_CALLBACK(+[](GtkGestureClick *gesture, int, double x, double y,
+                                                        darkroom *room) {
+        if(gtk_drop_down_get_selected(room->mode) != 1) return;
+        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        room->pick(x, y);
+      }), this);
+      gtk_widget_add_controller(s.canvas, GTK_EVENT_CONTROLLER(click));
+    }
   }
-  request(s);
+  s.readings.clear();
+  if(&s == &primary) select_scope();
+  else request(s);
 }
 
 void darkroom::add_exposure()
@@ -255,15 +317,77 @@ void darkroom::set_monitor(bound_target monitor)
   if(current()) request(primary);
 }
 
+void darkroom::observe(std::vector<measurement_request> measurements, bool secondary)
+{
+  auto &s = secondary ? proof : primary;
+  s.readings = std::move(measurements);
+  if(s.view) request(s);
+}
+
+void darkroom::select_scope()
+{
+  const auto selected = gtk_drop_down_get_selected(mode);
+  gtk_widget_set_visible(scope, selected >= 2);
+  gtk_label_set_text(sample, selected == 1 ? _("click the image to sample") : "");
+  gtk_widget_set_visible(apply_sample, false);
+  if(!source) return;
+  if(selected < 2) observe({});
+  else
+  {
+    const auto bounds = photo_bounds(*current()->document.editor.current(), *source);
+    observe({{selected == 2 ? measurement_kind::histogram : measurement_kind::waveform,
+              measurement_space::delivery, bounds}});
+  }
+}
+
+void darkroom::pick(double x, double y)
+{
+  const auto mapping = canvas_mapping(primary.canvas);
+  if(!mapping || !primary.view->accepted() || !primary.view->current(primary.view->accepted()->id)) return;
+  const auto point = mapping->reverse({x, y});
+  const auto &r = mapping->bounds;
+  if(point.x < r.x - .5 || point.y < r.y - .5 || point.x >= r.x + r.width - .5
+     || point.y >= r.y + r.height - .5) return;
+  const auto &stack = current()->document.editor.current()->stack;
+  std::optional<instance_id> through;
+  if(!stack.empty() && std::holds_alternative<exposure>(stack.back().params)) through = stack.back().id;
+  observe({{measurement_kind::picker, measurement_space::working,
+            {int(std::floor(point.x + .5)), int(std::floor(point.y + .5)), 1, 1}, through}});
+}
+
+void darkroom::refresh_readings()
+{
+  gtk_widget_queue_draw(scope);
+  const auto result = primary.view->accepted();
+  if(result->frame->observations.empty()) return;
+  const auto *pick = std::get_if<picker_values>(&result->frame->observations.front().values);
+  if(!pick) return;
+  auto *label = g_strdup_printf("R %.4f   G %.4f   B %.4f", pick->mean[0], pick->mean[1], pick->mean[2]);
+  gtk_label_set_text(sample, label);
+  g_free(label);
+  suggestion = exposure_suggestion::from(*primary.view, 0);
+  gtk_widget_set_visible(apply_sample, suggestion.has_value());
+}
+
 void darkroom::request(screen &s)
 {
   if(!s.window || !gtk_widget_get_visible(GTK_WIDGET(s.window))) return;
   try
   {
     const auto &doc = current()->document;
-    render_options options{source->rgb().bounds()};
+    render_options options{photo_bounds(*doc.editor.current(), *source)};
     options.display = s.targets;
-    options.exposure.emplace(source->source, exposure_facts{source->facts.camera_bias});
+    options.exposure.emplace(source->source, camera_exposure(*source));
+    if(&s == &primary)
+    {
+      suggestion.reset();
+      gtk_widget_set_visible(apply_sample, false);
+    }
+    std::erase_if(s.readings, [&](const auto &reading) {
+      return reading.through && std::ranges::find(doc.editor.current()->stack, *reading.through,
+                                                   &instance::id) == doc.editor.current()->stack.end();
+    });
+    options.measurements = s.readings;
     s.view->request(capture_request(doc.editor.current(), doc.resources, options));
     schedule();
   }
@@ -302,11 +426,11 @@ void darkroom::poll()
     try
     {
       auto decoded = ready.result.get();
-      if(!std::holds_alternative<image_buffer>(decoded.pixels))
-        throw std::invalid_argument(_("expected a decoded RGB image"));
+      if(!ready.image->document.version().head)
+        ready.image->document.editor.initialize(initial_edit(decoded));
       // old controls can cancel their gestures while being detached
       auto previous = current();
-      ready.image->actions.set_exposure_facts({decoded.facts.camera_bias});
+      ready.image->actions.set_exposure_facts(camera_exposure(decoded));
       if(!images.complete(ready.token, ready.image))
         throw std::runtime_error(_("edit changed while opening the image"));
       source = std::move(decoded);
@@ -326,13 +450,16 @@ void darkroom::poll()
     {
       try
       {
-        if(s->view->poll(workers, [input = render_input{source->source, source->rgb()}]
+        if(s->view->poll(workers, [input = *source]
                          (request_ptr request, std::stop_token stop) {
-          const auto image = evaluate_cpu(prepare_render(request), input);
+          const auto image = evaluate_photo(request, input);
           check_canceled(stop);
           return std::make_shared<const render_frame>(make_frame(*request, image));
         }))
+        {
           present_canvas(s->canvas);
+          if(s == &primary) refresh_readings();
+        }
       }
       catch(const std::exception &error) { report(error.what()); }
     }

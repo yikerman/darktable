@@ -9,6 +9,7 @@
 
 #include "develop/render/frame_output.h"
 #include "gui/presenter.hpp"
+#include "gui/color_picker_proxy.hpp"
 #include "imageio/input.h"
 #include "views/edit_switch.h"
 
@@ -29,6 +30,7 @@ public:
   [[nodiscard]] bool save();
   void show_proof(display_targets targets);
   void set_monitor(bound_target monitor);
+  void observe(std::vector<measurement_request> measurements, bool proof = false);
   bool busy() const;
   const std::string &error() const { return message; }
 
@@ -45,6 +47,7 @@ private:
     GtkWidget *canvas = nullptr;
     std::shared_ptr<render_view> view;
     display_targets targets;
+    std::vector<measurement_request> readings{};
   };
   struct loading
   {
@@ -62,6 +65,11 @@ private:
   GtkBox *controls;
   GtkBox *center;
   GtkLabel *status;
+  GtkLabel *sample;
+  GtkWidget *apply_sample;
+  GtkWidget *scope;
+  GtkDropDown *mode;
+  std::optional<exposure_suggestion> suggestion;
   GtkWidget *layout;
   std::vector<std::pair<instance_id, GtkWidget *>> sliders;
   std::optional<loading> pending;
@@ -72,6 +80,9 @@ private:
   std::int64_t last_id = 0;
 
   void report(std::string text);
+  void refresh_readings();
+  void select_scope();
+  void pick(double x, double y);
   void schedule();
   void poll();
   void bind(screen &s);

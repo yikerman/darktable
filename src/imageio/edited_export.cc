@@ -7,6 +7,7 @@
 
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
+#include "develop/render/photo.h"
 #include "develop/render/delivery.h"
 
 #include <fcntl.h>
@@ -99,11 +100,11 @@ void _encode(int fd, const pinned_export &job, const decoded_image *input, std::
   const auto &image = *request.closure.root;
   std::optional<decoded_image> decoded;
   if(!input) input = &decoded.emplace(decode_source(request.original(), decode_quality::full, image.working));
-  if(input->source != image.source || input->facts.working != image.working
+  if(input->source != image.source || (image.input == input_kind::rgb && input->facts.working != image.working)
      || input->facts.quality != decode_quality::full)
     throw std::invalid_argument("decoded image does not match export request");
   check_canceled(stop);
-  auto evaluated = evaluate_cpu(prepare_render(job.request), {input->source, input->rgb()});
+  auto evaluated = evaluate_photo(job.request, *input);
   const auto result = deliver_pixels(request, evaluated);
   check_canceled(stop);
   std::visit([&](const auto &pixels) { _write_tiff(fd, pixels, *result.icc, job.output, stop); },

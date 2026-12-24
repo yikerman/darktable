@@ -7,7 +7,8 @@
 
 #pragma once
 
-#include "develop/render/prepare.h"
+#include "develop/render/analysis.h"
+#include "develop/render/sensor.h"
 
 namespace dt
 {
@@ -15,12 +16,17 @@ struct render_input
 {
   source_id source;
   image_buffer pixels;
+  std::size_t first_step = 0;
+  std::optional<camera_profile> camera{};
+  std::optional<image_buffer> detail{};
 };
 
 struct evaluated_image
 {
   image_buffer pixels;
   std::optional<image_buffer> plane;
+  std::optional<image_buffer> detail{};
+  std::vector<observation> observations{};
 };
 
 // the caller owns decoding. the evaluation has no live catalog or session

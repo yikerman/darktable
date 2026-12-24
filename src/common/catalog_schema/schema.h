@@ -13,7 +13,7 @@ namespace dt
 // disappears. head and source must always refer to the same photograph
 constexpr char catalog_schema[] = R"SQL(
 PRAGMA application_id = 0x4454464B;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 CREATE TABLE sources(
   id BLOB PRIMARY KEY CHECK(length(id) = 32)
@@ -125,7 +125,10 @@ CREATE TABLE file_intents(
   source BLOB NOT NULL REFERENCES sources,
   kind TEXT NOT NULL CHECK(kind IN ('move','copy','delete')),
   old_path TEXT NOT NULL UNIQUE,
-  new_path TEXT,
+  new_path TEXT UNIQUE,
+  token TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16))))
+    CHECK(length(token)=32 AND token NOT GLOB '*[^0-9a-f]*'),
+  cleanup INTEGER NOT NULL DEFAULT 0 CHECK(cleanup IN (0,1)),
   CHECK((kind = 'delete') = (new_path IS NULL))
 ) STRICT;
 

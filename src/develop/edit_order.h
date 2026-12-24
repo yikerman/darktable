@@ -27,6 +27,10 @@ enum class order_error
 [[nodiscard]] order_error move_instance(edit &image, instance_id id,
                                         std::optional<instance_id> before = {});
 
+// a detached fragment must close over its own mask and local stage references
+[[nodiscard]] order_error append_instances(edit &image, const edit &fragment,
+                                           instance_id first_new, mask_id first_new_mask);
+
 // copy [first, last] immediately after last. the caller reserves consecutive fresh
 // IDs across history branches, in stack order for instances and ID order for their masks
 [[nodiscard]] order_error duplicate_instances(edit &image, instance_id first, instance_id last,

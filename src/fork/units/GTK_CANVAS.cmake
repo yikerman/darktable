@@ -1,5 +1,5 @@
 if(BUILD_DESKTOP)
   add_library(dt_canvas STATIC ${DT_SRC}/gui/presenter.cc)
-  target_link_libraries(dt_canvas PUBLIC dt_grid dt_frame dt_input dt_views)
+  target_link_libraries(dt_canvas PUBLIC dt_grid dt_cpu dt_input dt_views)
   dt_gtk_test(GTK_CANVAS ${DT_TESTS}/GTK_CANVAS/canvas.cc dt_canvas)
 endif()

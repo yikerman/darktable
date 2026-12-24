@@ -251,7 +251,7 @@ render_frame make_frame(const render_request &request, const evaluated_image &im
       }
     }
   }
-  return {std::move(pixels), delivery, display, encoding, std::move(monitor_codes)};
+  return {std::move(pixels), delivery, display, encoding, std::move(monitor_codes), image.observations};
 }
 
 image_buffer encode_frame(const render_frame &frame)

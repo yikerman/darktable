@@ -6,6 +6,7 @@
 */
 
 #include "common/catalog_source.h"
+#include "common/catalog_schema/locations.h"
 #include "common/catalog_schema/sql.h"
 
 #include <algorithm>
@@ -59,7 +60,7 @@ std::variant<resolved_source, source_error> resolve_source(catalog_store &store,
   return failure;
 }
 
-static fs::path _location(const fs::path &path)
+fs::path catalog_detail::location(const fs::path &path)
 {
   if(!path.has_filename() || path.native().find('\0') != std::string::npos)
     throw std::invalid_argument("invalid original path");
@@ -67,12 +68,13 @@ static fs::path _location(const fs::path &path)
   return fs::weakly_canonical(fs::absolute(path).parent_path()) / path.filename();
 }
 
-static bool _reserved(catalog_write &tx, const fs::path &path)
+bool catalog_detail::reserved(catalog_write &tx, const fs::path &path)
 {
-  return statement(tx, "SELECT 1 FROM file_intents WHERE old_path=?1 OR new_path=?1", path.native()).step();
+  return statement(tx, "SELECT 1 FROM file_intents WHERE old_path=?1 OR new_path=?1"
+                       " OR ?1 GLOB '*/.darktable-' || token || '/original'", path.native()).step();
 }
 
-static catalog_change _affected(catalog_write &tx, source_id source)
+catalog_change catalog_detail::affected(catalog_write &tx, source_id source)
 {
   catalog_change change;
   statement rows(tx, "SELECT id FROM versions WHERE source=? AND removed=0 ORDER BY id", source.bytes);
@@ -82,13 +84,13 @@ static catalog_change _affected(catalog_write &tx, source_id source)
 
 version_id import_source(catalog_store &store, edit_events &events, const fs::path &path)
 {
-  const auto location = _location(path);
+  const auto location = catalog_detail::location(path);
   const auto file = _regular(location) ? pinned_source::read(location) : std::nullopt;
   if(!file) throw std::invalid_argument("original unavailable");
   const auto source = file->id();
 
   catalog_write tx(store);
-  if(_reserved(tx, location)) throw std::invalid_argument("pending file operation");
+  if(catalog_detail::reserved(tx, location)) throw std::invalid_argument("pending file operation");
   statement(tx, "INSERT INTO sources(id) VALUES(?) ON CONFLICT DO NOTHING", source.bytes).run();
   const auto added = statement(tx, "INSERT INTO locations(path,source) VALUES(?,?)"
                                    " ON CONFLICT(path) DO NOTHING", location.native(), source.bytes).run();
@@ -96,7 +98,7 @@ version_id import_source(catalog_store &store, edit_events &events, const fs::pa
                           location.native(), source.bytes).step())
     throw std::invalid_argument("original path belongs to different content");
 
-  auto change = _affected(tx, source);
+  auto change = catalog_detail::affected(tx, source);
   const bool create = change.versions.empty();
   if(create)
   {
@@ -144,12 +146,12 @@ bool remove_version(catalog_store &store, edit_events &events, version_id id)
 bool relink_source(catalog_store &store, edit_events &events, source_id source,
                    const fs::path &old_path, const fs::path &new_path)
 {
-  const auto destination = _location(new_path);
+  const auto destination = catalog_detail::location(new_path);
   if(!_regular(destination) || std::holds_alternative<source_error>(resolve_source(source, destination)))
     return false;
 
   catalog_write tx(store);
-  if(_reserved(tx, destination)
+  if(catalog_detail::reserved(tx, destination)
      || statement(tx, "SELECT 1 FROM locations WHERE path=?", destination.native()).step()) return false;
   if(old_path.empty())
   {
@@ -159,12 +161,12 @@ bool relink_source(catalog_store &store, edit_events &events, source_id source,
   }
   else
   {
-    const auto previous = _location(old_path);
-    if(_reserved(tx, previous)
+    const auto previous = catalog_detail::location(old_path);
+    if(catalog_detail::reserved(tx, previous)
        || !statement(tx, "UPDATE locations SET path=? WHERE source=? AND path=? AND offline=0",
                      destination.native(), source.bytes, previous.native()).run()) return false;
   }
-  auto change = _affected(tx, source);
+  auto change = catalog_detail::affected(tx, source);
   tx.commit();
   events.publish(std::move(change));
   return true;

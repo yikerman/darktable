@@ -11,12 +11,6 @@
 
 namespace dt
 {
-struct sigmoid_settings
-{
-  float contrast = 1.5f, skew = 0, white = 1, black = .000152f;
-  bool operator==(const sigmoid_settings &) const = default;
-};
-
 struct sigmoid_curve
 {
   float white, relation, fog, film_power, paper_power, black;

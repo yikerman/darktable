@@ -191,6 +191,15 @@ void _settings(auto &io, auto &params)
     if(_present(io, layer->revision)) _number(io, layer->revision->value);
     if(_present(io, layer->through)) _number(io, layer->through->value);
   }
+  else if(auto s = _choice<sigmoid_settings>(io, params, "sigmoid"))
+  {
+    _number(io, s->contrast);
+    _number(io, s->skew);
+    _number(io, s->white);
+    _number(io, s->black);
+    _require(s->contrast >= .1f && s->contrast <= 10 && std::abs(s->skew) <= 1
+             && s->white >= .2f && s->white <= 16 && s->black >= 0 && s->black <= .15f);
+  }
   else if(auto b = _choice<blur>(io, params, "blur"))
   {
     _number(io, b->radius);
