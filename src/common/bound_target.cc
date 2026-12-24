@@ -38,8 +38,7 @@ bound_target bind_target(dt_color_target_t t, std::optional<pinned_asset> profil
 {
   if(t.intent < DT_INTENT_PERCEPTUAL || t.intent >= DT_INTENT_LAST)
     throw std::invalid_argument("invalid rendering intent");
-  const bool external = t.type == DT_COLORSPACE_FILE || t.type == DT_COLORSPACE_DISPLAY
-                        || t.type == DT_COLORSPACE_DISPLAY2 || t.type == DT_COLORSPACE_EMBEDDED_ICC;
+  const bool external = dt_color_target_uses_profile(t.type);
   if(external != profile.has_value())
     throw std::invalid_argument("missing or unexpected ICC profile");
   auto model = color_model::rgb;
@@ -60,19 +59,8 @@ bound_target bind_target(dt_color_target_t t, std::optional<pinned_asset> profil
     if(!cmsIsIntentSupported(icc.get(), t.intent, LCMS_USED_AS_OUTPUT))
       throw std::invalid_argument("unsupported ICC output intent");
   }
-  else if(!linear && !dt_colorspaces_hdr_transfer(t.type))
-  {
-    switch(t.type)
-    {
-      case DT_COLORSPACE_SRGB:
-      case DT_COLORSPACE_ADOBERGB:
-      case DT_COLORSPACE_REC709:
-      case DT_COLORSPACE_PROPHOTO_RGB:
-      case DT_COLORSPACE_DISPLAY_P3:
-      case DT_COLORSPACE_SRGB_TRC_REC2020: break;
-      default: throw std::invalid_argument("unsupported output profile");
-    }
-  }
+  else if(!dt_color_output_supported(t.type))
+    throw std::invalid_argument("unsupported output profile");
 
   const auto transfer = dt_colorspaces_hdr_transfer(t.type);
   if(transfer == DT_HDR_PQ)

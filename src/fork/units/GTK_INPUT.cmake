@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_input STATIC ${DT_SRC}/gui/desktop/input.cc)
+  target_link_libraries(dt_input PUBLIC PkgConfig::GTK4)
+  dt_gtk_test(GTK_INPUT ${DT_TESTS}/GTK_INPUT/input.cc dt_input)
+endif()

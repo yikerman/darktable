@@ -108,6 +108,28 @@ typedef struct dt_color_target_t
 static const dt_color_target_t DT_COLOR_TARGET_NONE
   = { DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 0, 0.f };
 
+static inline int dt_color_target_uses_profile(dt_colorspaces_color_profile_type_t type)
+{
+  return type == DT_COLORSPACE_FILE || type == DT_COLORSPACE_DISPLAY
+         || type == DT_COLORSPACE_DISPLAY2 || type == DT_COLORSPACE_EMBEDDED_ICC;
+}
+
+static inline int dt_color_output_supported(dt_colorspaces_color_profile_type_t type)
+{
+  switch(type)
+  {
+    case DT_COLORSPACE_LIN_REC709:
+    case DT_COLORSPACE_LIN_REC2020:
+    case DT_COLORSPACE_SRGB:
+    case DT_COLORSPACE_ADOBERGB:
+    case DT_COLORSPACE_REC709:
+    case DT_COLORSPACE_PROPHOTO_RGB:
+    case DT_COLORSPACE_DISPLAY_P3:
+    case DT_COLORSPACE_SRGB_TRC_REC2020: return 1;
+    default: return dt_color_target_uses_profile(type) || dt_colorspaces_hdr_transfer(type);
+  }
+}
+
 static inline dt_color_target_t dt_color_target_select(const dt_color_target_t *image,
                                                        const dt_color_target_t *replacement)
 {

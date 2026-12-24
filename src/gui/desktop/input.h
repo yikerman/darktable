@@ -1,0 +1,39 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <gtk/gtk.h>
+#include <functional>
+
+namespace dt
+{
+enum class drag_phase { begin, update, end, cancel };
+
+struct pointer_sample
+{
+  double x, y; // logical coordinates in the receiving widget
+  double pressure = 1;
+  GdkModifierType modifiers{};
+  GdkInputSource source = GDK_SOURCE_MOUSE;
+  GdkScrollUnit unit = GDK_SCROLL_UNIT_WHEEL;
+};
+
+struct input_handlers
+{
+  std::function<void(drag_phase, pointer_sample)> drag{};
+  std::function<void(pointer_sample)> motion{};
+  std::function<void(pointer_sample)> secondary{};
+  std::function<bool(pointer_sample, double, double)> scroll{};
+  std::function<bool(guint, GdkModifierType)> key{};
+};
+
+// one binding per widget. callbacks capture their action target by value.
+// unbinding or hiding ends an active gesture with cancel.
+void bind_input(GtkWidget *widget, input_handlers handlers);
+void unbind_input(GtkWidget *widget);
+}

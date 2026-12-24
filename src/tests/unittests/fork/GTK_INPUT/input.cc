@@ -1,0 +1,160 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "gui/desktop/input.h"
+
+#include <string>
+#include <vector>
+
+using namespace dt;
+
+static void _send(const std::string &sequence)
+{
+  const auto command = "xdotool " + sequence;
+  int status;
+  if(!g_spawn_command_line_sync(command.c_str(), nullptr, nullptr, &status, nullptr) || status)
+    g_error("could not replay %s", sequence.c_str());
+}
+
+static void _wait(auto ready)
+{
+  const auto deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+  while(!ready() && g_get_monotonic_time() < deadline)
+  {
+    while(g_main_context_iteration(nullptr, false)) {}
+    g_usleep(1000);
+  }
+  if(!ready()) g_error("input timed out");
+}
+
+static GtkGesture *_pen(GtkWidget *widget)
+{
+  GListModel *controllers = gtk_widget_observe_controllers(widget);
+  GtkGesture *pen = nullptr;
+  for(guint i = 0; i < g_list_model_get_n_items(controllers); ++i)
+  {
+    auto *controller = g_list_model_get_item(controllers, i);
+    if(GTK_IS_GESTURE_STYLUS(controller)) pen = GTK_GESTURE(controller);
+    else g_object_unref(controller);
+  }
+  g_object_unref(controllers);
+  return pen;
+}
+
+int main()
+{
+  g_setenv("GTK_IM_MODULE", "gtk-im-context-simple", true);
+  gtk_init();
+  auto *window = GTK_WINDOW(gtk_window_new());
+  gtk_window_set_title(window, "dt-input");
+  gtk_window_set_decorated(window, false);
+  auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_window_set_child(window, box);
+  auto *label = gtk_label_new("gesture");
+  gtk_widget_set_size_request(label, 240, 100);
+  gtk_widget_set_margin_start(label, 30);
+  gtk_widget_set_margin_top(label, 20);
+  gtk_box_append(GTK_BOX(box), label);
+  auto *control = gtk_drawing_area_new();
+  gtk_widget_set_size_request(control, 240, 60);
+  gtk_widget_set_focusable(control, true);
+  gtk_box_append(GTK_BOX(box), control);
+  auto *entry = gtk_entry_new();
+  gtk_box_append(GTK_BOX(box), entry);
+
+  int keys = 0, secondary = 0, scroll = 0, motion = 0;
+  std::vector<drag_phase> phases;
+  std::vector<pointer_sample> samples;
+  bind_input(label, {
+    .drag = [&](drag_phase phase, pointer_sample point) {
+      phases.push_back(phase);
+      samples.push_back(point);
+    },
+    .motion = [&](pointer_sample) { ++motion; },
+    .secondary = [&](pointer_sample point) {
+      if(point.x != 80 || point.y != 50 || point.modifiers != GDK_SHIFT_MASK)
+        g_error("secondary click in wrong space");
+      ++secondary;
+    },
+    .scroll = [&](pointer_sample point, double dx, double dy) {
+      if(point.x != 80 || point.y != 50 || dx != 0 || dy != -1 || point.unit != GDK_SCROLL_UNIT_WHEEL)
+        g_error("unexpected scroll at %.1f %.1f by %.1f %.1f", point.x, point.y, dx, dy);
+      ++scroll;
+      return true;
+    }
+  });
+  bind_input(GTK_WIDGET(window), {.key = [&](guint key, GdkModifierType mods) {
+    if(key != GDK_KEY_k || mods != GDK_CONTROL_MASK) return false;
+    ++keys;
+    return true;
+  }});
+  gtk_window_present(window);
+  gtk_widget_grab_focus(control);
+  gtk_test_widget_wait_for_draw(label);
+  _send("search --onlyvisible --name ^dt-input$ windowfocus --sync");
+  _wait([&] { return gtk_window_is_active(window); });
+
+  const int scale = gtk_widget_get_scale_factor(label);
+  auto move = [scale](int x, int y) {
+    return "mousemove " + std::to_string(x * scale) + " " + std::to_string(y * scale);
+  };
+  _send("key ctrl+k " + move(50, 30) + " mousedown 1");
+  _wait([&] { return !phases.empty() && keys; });
+  _send(move(110, 70));
+  _wait([&] { return phases.size() >= 2; });
+  _send("mouseup 1 keydown Shift click 3 keyup Shift click 4");
+  _wait([&] { return secondary && scroll; });
+  if(!motion || keys != 1 || secondary != 1 || scroll != 1
+     || phases != std::vector{drag_phase::begin, drag_phase::update, drag_phase::end}
+     || samples.front().x != 20 || samples.front().y != 10
+     || samples.back().x != 80 || samples.back().y != 50) return 1;
+
+  phases.clear();
+  bind_input(control, {.drag = [&](drag_phase phase, pointer_sample) { phases.push_back(phase); }});
+  _send(move(50, 150) + " mousedown 1 key Escape mouseup 1");
+  _wait([&] { return phases.size() >= 2; });
+  if(phases != std::vector{drag_phase::begin, drag_phase::cancel}) return 6;
+
+  gtk_widget_grab_focus(entry);
+  _send("key ctrl+shift+u 4 1 Return ctrl+k");
+  _wait([&] { return gtk_editable_get_text(GTK_EDITABLE(entry))[0]; });
+  if(std::string(gtk_editable_get_text(GTK_EDITABLE(entry))) != "A" || keys != 1) return 2;
+
+  if(phases.size() != 2) return 7;
+  // replay tablet signals through the installed gesture on displays without a tablet
+  auto *pen = _pen(label);
+  phases.clear();
+  g_signal_emit_by_name(pen, "down", 8., 9.);
+  g_signal_emit_by_name(pen, "motion", 13., 14.);
+  g_signal_emit_by_name(pen, "cancel", nullptr);
+  g_signal_emit_by_name(pen, "up", 15., 16.);
+  if(phases != std::vector{drag_phase::begin, drag_phase::update, drag_phase::cancel}
+     || samples.back().source != GDK_SOURCE_PEN || samples.back().x != 13) return 3;
+
+  phases.clear();
+  g_signal_emit_by_name(pen, "down", 1., 2.);
+  unbind_input(label);
+  g_signal_emit_by_name(pen, "motion", 3., 4.);
+  if(phases != std::vector{drag_phase::begin, drag_phase::cancel}) return 4;
+  g_object_unref(pen);
+
+  // a canceled edit may immediately rebind to the newly selected instance
+  bind_input(label, {.drag = [&](drag_phase phase, pointer_sample) {
+    if(phase == drag_phase::cancel)
+      bind_input(label, {.drag = [&](drag_phase, pointer_sample) { ++keys; }});
+  }});
+  pen = _pen(label);
+  g_signal_emit_by_name(pen, "down", 5., 6.);
+  bind_input(label, {});
+  g_object_unref(pen);
+  pen = _pen(label);
+  if(!pen) return 8;
+  gtk_window_destroy(window);
+  g_signal_emit_by_name(pen, "down", 8., 9.);
+  g_object_unref(pen);
+  return keys == 1 ? 0 : 5;
+}
