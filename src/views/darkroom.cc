@@ -7,6 +7,7 @@
 
 #include "views/darkroom.hpp"
 #include "develop/render/photo.h"
+#include "develop/render/spatial.h"
 #include "dtgtk/paint.hpp"
 #include <cmath>
 #include "gui/workspace.hpp"
@@ -24,8 +25,9 @@ static bound_target _profile(dt_colorspaces_color_profile_type_t type)
 }
 
 darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &events, work_queue &workers,
-                   GtkWindow *host)
-  : store(store), events(events), workers(workers), images(events), owned(!host),
+                   GtkWindow *host, std::shared_ptr<render_dispatch> engine)
+  : store(store), events(events), workers(workers),
+    execution(engine ? std::move(engine) : std::make_shared<render_dispatch>()), images(events), owned(!host),
     primary{host ? host : open_window(app, "darktable"), nullptr, {},
             {_profile(DT_COLORSPACE_LIN_REC709), {}}},
     proof{nullptr, nullptr, {}, {primary.targets.monitor, _profile(DT_COLORSPACE_SRGB)}}
@@ -130,6 +132,8 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
     if(!change || !primary.window || !current() || change->session != current()->document.editor.id())
       return;
     for(const auto &item : change->root->stack) last_id = std::max(last_id, item.id.value);
+    if(picker && picker->pending) primary.readings.clear();
+    picker.reset();
     request(primary);
     if(!proof.reference) request(proof);
   });
@@ -314,7 +318,12 @@ void darkroom::bind_panels()
     last_id = std::max(last_id, item.id.value);
   modules = std::make_unique<panel_stack>(controls, store, current(), events, camera_exposure(*source),
                                           source->facts.baseline_exposure, definitions,
-                                          [this](auto reference) { show_reference(std::move(reference)); });
+                                          [this](auto reference) { show_reference(std::move(reference)); },
+      [this](instance_id id, auto receive) {
+        gtk_drop_down_set_selected(mode, 1);
+        picker = sample_target{id, std::move(receive)};
+        gtk_label_set_text(sample, _("click the image to pick a color"));
+      });
 }
 
 void darkroom::show_proof(display_targets targets)
@@ -359,6 +368,7 @@ void darkroom::observe(std::vector<measurement_request> measurements, bool secon
 
 void darkroom::select_scope()
 {
+  picker.reset();
   const auto selected = gtk_drop_down_get_selected(mode);
   gtk_widget_set_visible(scope, selected >= 2);
   gtk_label_set_text(sample, selected == 1 ? _("click the image to sample") : "");
@@ -377,11 +387,32 @@ void darkroom::pick(double x, double y)
 {
   const auto mapping = canvas_mapping(primary.canvas);
   if(!mapping || !primary.view->accepted() || !primary.view->current(primary.view->accepted()->id)) return;
-  const auto point = mapping->reverse({x, y});
+  auto point = mapping->reverse({x, y});
   const auto &r = mapping->bounds;
   if(point.x < r.x - .5 || point.y < r.y - .5 || point.x >= r.x + r.width - .5
      || point.y >= r.y + r.height - .5) return;
   const auto &stack = current()->document.editor.current()->stack;
+  if(picker)
+  {
+    const auto &root = *current()->document.editor.current();
+    auto frame = root.input == input_kind::bayer
+      ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
+    bool after = false;
+    for(const auto &item : stack)
+    {
+      if(item.id == picker->instance) after = true;
+      if(!item.enabled) continue;
+      if(const auto *edges = std::get_if<crop>(&item.params))
+      {
+        const grid_map mapping(crop_area(frame, *edges), 1);
+        if(after) point = mapping.reverse(point);
+        frame = mapping.bounds();
+      }
+    }
+    observe({{measurement_kind::picker, measurement_space::linear_rec709,
+              {int(std::floor(point.x + .5)), int(std::floor(point.y + .5)), 1, 1}, picker->instance, true}});
+    return;
+  }
   std::optional<instance_id> through;
   if(!stack.empty() && std::holds_alternative<exposure>(stack.back().params)) through = stack.back().id;
   observe({{measurement_kind::picker, measurement_space::working,
@@ -398,6 +429,14 @@ void darkroom::refresh_readings()
   auto *label = g_strdup_printf("R %.4f   G %.4f   B %.4f", pick->mean[0], pick->mean[1], pick->mean[2]);
   gtk_label_set_text(sample, label);
   g_free(label);
+  if(picker && picker->pending == result->id && primary.view->current(result->id)
+     && current()->document.editor.current() == result->request->closure.root)
+  {
+    auto target = std::exchange(picker, {});
+    primary.readings.clear();
+    target->receive(pick->mean);
+    return;
+  }
   suggestion = exposure_suggestion::from(*primary.view, 0);
   gtk_widget_set_visible(apply_sample, suggestion.has_value());
 }
@@ -421,7 +460,9 @@ void darkroom::request(screen &s)
       return reading.through && std::ranges::find(root->stack, *reading.through, &instance::id) == root->stack.end();
     });
     options.measurements = s.readings;
-    s.view->request(capture_request(root, doc.resources, options));
+    const auto id = s.view->request(capture_request(root, doc.resources, options));
+    if(&s == &primary && picker && !s.readings.empty() && s.readings.front().before)
+      picker->pending = id;
     schedule();
   }
   catch(const std::exception &error)
@@ -484,9 +525,9 @@ void darkroom::poll()
     {
       try
       {
-        if(s->view->poll(workers, [input = *source]
+        if(s->view->poll(workers, [input = *source, engine = execution]
                          (request_ptr request, std::stop_token stop) {
-          const auto image = evaluate_photo(request, input);
+          const auto image = engine->render(request, input, stop);
           check_canceled(stop);
           return std::make_shared<const render_frame>(make_frame(*request, image));
         }))

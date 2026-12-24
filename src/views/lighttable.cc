@@ -81,11 +81,11 @@ void lighttable::report(const std::string &message)
 
 void lighttable::mount()
 {
-  auto load = [path = database](const browse_page &row, int size, std::stop_token stop) {
+  auto load = [path = database, engine = execution](const browse_page &row, int size, std::stop_token stop) {
     auto store = catalog_store::read_only(path);
     auto ticket = capture_thumbnail(store, row, 0, thumbnail_kind::edited, size,
         bind_target({DT_COLORSPACE_LIN_REC709, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203}));
-    return render_thumbnail(std::move(ticket), stop);
+    return render_thumbnail(std::move(ticket), stop, engine);
   };
   grid = std::make_unique<thumb_table>(browse, workers, std::move(load),
                                        [this](version_id id) { edit_image(id); });
@@ -257,7 +257,7 @@ bool lighttable::edit_image(version_id id)
     grid.reset();
     empty = nullptr;
     status = nullptr;
-    room = std::make_unique<darkroom>(gtk_window_get_application(host), store, events, workers, host);
+    room = std::make_unique<darkroom>(gtk_window_get_application(host), store, events, workers, host, execution);
     mount();
   }
   return room->open(id);

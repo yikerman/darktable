@@ -42,7 +42,8 @@ thumbnail_ticket capture_thumbnail(catalog_store &store, const browse_page &page
   return std::make_shared<const thumbnail_request>(std::move(request));
 }
 
-thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop)
+thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop,
+                                  std::shared_ptr<render_dispatch> execution)
 {
   check_canceled(stop);
   const auto &source = *ticket->resources.originals.at(ticket->version.source);
@@ -63,9 +64,10 @@ thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop)
   options.exposure.emplace(root->source, camera_exposure(decoded));
   const auto request = capture_request(root, ticket->resources, options);
 
+  if(!execution) execution = std::make_shared<render_dispatch>();
   evaluated_image image = embedded
     ? evaluated_image{transport({decoded.rgb(), {}}, grid_map(full, 1, options.grid))->pixels, {}}
-    : evaluate_photo(request, decoded);
+    : execution->render(request, decoded, stop);
   check_canceled(stop);
   return {std::move(ticket), make_frame(*request, image)};
 }

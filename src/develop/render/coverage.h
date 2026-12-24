@@ -12,13 +12,14 @@
 
 namespace dt
 {
+class device_chain;
 // an inactive member contributes nothing to a fold. an active zero plane
 // participates like any other plane. every referenced ID must be bound.
 using coverage_planes = std::map<mask_id, std::optional<image_buffer>>;
 
 std::optional<image_buffer> make_coverage(const mask &part, const image_buffer &input,
                                           const image_buffer *candidate, const coverage_planes &planes,
-                                          const image_buffer *raster = nullptr);
+                                          const image_buffer *raster = nullptr, device_chain *chain = nullptr);
 image_buffer blend_scene(const image_buffer &input, const image_buffer &candidate, const instance &item,
-                         const coverage_planes &planes);
+                         const coverage_planes &planes, device_chain *chain = nullptr);
 }

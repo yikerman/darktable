@@ -35,6 +35,7 @@ private:
   std::filesystem::path database;
   catalog_store store;
   edit_events events;
+  std::shared_ptr<render_dispatch> execution = std::make_shared<render_dispatch>();
   work_queue workers{3};
   browse_session browse;
   GtkWindow *host;

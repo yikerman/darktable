@@ -8,6 +8,7 @@
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
 #include "develop/render/photo.h"
+#include "develop/render/dispatch.h"
 #include "imageio/encoders/encoder.h"
 
 #include <fcntl.h>
@@ -105,7 +106,8 @@ void _encode(int fd, const encoder &codec, const pinned_export &job, const decod
      || input->facts.quality != decode_quality::full)
     throw std::invalid_argument("decoded image does not match export request");
   check_canceled(stop);
-  auto evaluated = evaluate_photo(job.request, *input);
+  auto dispatch = job.execution ? job.execution : std::make_shared<render_dispatch>();
+  auto evaluated = dispatch->render(job.request, *input, stop);
   if(job.output.mask_name && !evaluated.plane) throw std::invalid_argument("inactive export mask");
   const auto result = deliver_pixels(request, evaluated);
   check_canceled(stop);

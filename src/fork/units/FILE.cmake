@@ -3,7 +3,7 @@ find_package(PNG 1.6.45 REQUIRED)
 find_package(JPEG REQUIRED)
 
 add_library(dt_file STATIC ${DT_SRC}/imageio/edited_export.cc ${DT_SRC}/imageio/encoders/metadata.cc)
-target_link_libraries(dt_file PUBLIC dt_pin dt_cpu dt_input_image PRIVATE PkgConfig::GLIB
+target_link_libraries(dt_file PUBLIC dt_pin dt_cpu dt_dispatch dt_input_image PRIVATE PkgConfig::GLIB
   dt_hl_pq_light_u8_cpu dt_hl_pq_light_u16_cpu dt_hl_pq_light_f32_cpu)
 
 # Each optional codec fragment contributes a checked pair of entry points.

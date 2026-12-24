@@ -19,34 +19,34 @@
 namespace dt
 {
 static image_buffer _convert(const image_buffer &input, color_conversion conversion,
-                             dt_colorspaces_color_profile_type_t working)
+                             dt_colorspaces_color_profile_type_t working, device_chain *chain)
 {
   switch(conversion)
   {
     case color_conversion::none: return input;
-    case color_conversion::rgb_to_lab: return rgb_to_lab(input, working);
-    case color_conversion::lab_to_rgb: return lab_to_rgb(input, working);
+    case color_conversion::rgb_to_lab: return rgb_to_lab(input, working, chain);
+    case color_conversion::lab_to_rgb: return lab_to_rgb(input, working, chain);
   }
   throw std::invalid_argument("unknown conversion");
 }
 
 static image_buffer _apply(const image_buffer &input, const prepared_step &step, const settings &params,
                            const render_input &source, const edit &image, const bound_target &target,
-                           pixel_rect domain)
+                           pixel_rect domain, device_chain *chain)
 {
-  if(step.transform) return apply_exposure(input, *step.transform);
-  if(auto *contrast = std::get_if<color_contrast>(&params)) return apply_color_contrast(input, *contrast);
+  if(step.transform) return apply_exposure(input, *step.transform, chain);
+  if(auto *contrast = std::get_if<color_contrast>(&params)) return apply_color_contrast(input, *contrast, chain);
   if(auto *balance = std::get_if<white_balance>(&params)) return apply_white_balance(input, *balance, {});
   if(auto *adapt = std::get_if<calibration>(&params))
     return apply_calibration(input, image.working, *adapt, step.followed_balance,
                              source.camera.value_or(camera_profile{}));
   if(auto *tone = std::get_if<sigmoid_settings>(&params)) return apply_sigmoid_ratio(input, target, *tone);
-  if(auto *filter = std::get_if<blur>(&params)) return apply_blur(input, *filter, input.bounds());
-  if(auto *noise = std::get_if<seeded_noise>(&params)) return apply_noise(input, *noise, input.bounds());
+  if(auto *filter = std::get_if<blur>(&params)) return apply_blur(input, *filter, input.bounds(), chain);
+  if(auto *noise = std::get_if<seeded_noise>(&params)) return apply_noise(input, *noise, input.bounds(), chain);
   if(auto *patch = std::get_if<clone_patch>(&params))
   {
     required_input(params, domain, input.bounds());
-    return apply_clone(input, *patch, input.bounds());
+    return apply_clone(input, *patch, input.bounds(), chain);
   }
   throw std::invalid_argument("operation unavailable for this input");
 }
@@ -55,6 +55,13 @@ static observation _observe(const render_request &request, const image_buffer &i
                              const measurement_request &measurement)
 {
   if(measurement.space == measurement_space::working) return measure(image, measurement);
+  if(measurement.space == measurement_space::linear_rec709)
+  {
+    const auto working = request.closure.root->working;
+    if(working == DT_COLORSPACE_LIN_REC709) return measure(image, measurement);
+    auto patch = image.crop(measurement.region);
+    return measure(lab_to_rgb(rgb_to_lab(patch, working), DT_COLORSPACE_LIN_REC709), measurement);
+  }
   if(measurement.space == measurement_space::proof)
     return measure(make_frame(request, {image, {}}).pixels, measurement);
   auto delivery = request;
@@ -64,7 +71,7 @@ static observation _observe(const render_request &request, const image_buffer &i
 
 static evaluated_image _stage(const prepared_render &plan, const prepared_stage &stage,
                               const render_input &input, const std::map<std::size_t, image_buffer> &layers,
-                              pixel_rect region)
+                              pixel_rect region, device_chain *chain = nullptr)
 {
   const auto &request = *plan.request;
   const auto &options = request.options;
@@ -85,9 +92,13 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
   };
   for(std::size_t i = input.first_step; i < stage.steps.size(); ++i)
   {
+    check_canceled(plan.stop);
     const auto &step = stage.steps[i];
     if(current.format() != step.input) throw std::invalid_argument("wrong input sample format");
     const instance &item = image.stack[step.index];
+    for(auto index : step.measurements)
+      if(options.measurements[index].before)
+        readings[index] = _observe(request, current, options.measurements[index]);
     const auto *edges = std::get_if<crop>(&item.params);
     if(edges && step.apply)
     {
@@ -100,20 +111,21 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     if(edges) candidate = current;
     else if(step.candidate)
     {
-      const auto in = _convert(current, step.enter, image.working);
+      const auto in = _convert(current, step.enter, image.working, chain);
       if(auto *op = std::get_if<operation_values>(&item.params))
       {
         const operation_context context{*op, domain, image.working, &request.delivery,
                                         &request.closure.resources.assets};
-        const auto result = run_operation(in, context, plan.device, memory_budget(SIZE_MAX), plan.stop);
-        candidate = _convert(result.pixels, step.leave, image.working);
+        const auto result = chain ? kernel_for(op->name)(*chain, in, context)
+                                  : run_operation(in, context, plan.device, memory_budget(SIZE_MAX), plan.stop).pixels;
+        candidate = _convert(result, step.leave, image.working, chain);
       }
       else if(step.secondary)
         candidate = apply_overlay(in, domain, layers.at(*step.secondary),
                                   plan.stages[*step.secondary].image->working, image.working);
       else
-        candidate = _convert(_apply(in, step, item.params, input, image, request.delivery, domain),
-                             step.leave, image.working);
+        candidate = _convert(_apply(in, step, item.params, input, image, request.delivery, domain, chain),
+                             step.leave, image.working, chain);
     }
     for(const auto id : step.produce)
     {
@@ -122,17 +134,19 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
       if(const auto *asset = std::get_if<asset_id>(&part.value))
         raster = decode_raster(request.closure.resources.assets.at(*asset), current.bounds());
       planes.emplace(id, make_coverage(part, current, candidate ? &*candidate : nullptr, planes,
-                                       raster ? &*raster : nullptr));
+                                       raster ? &*raster : nullptr, chain));
     }
     if(step.apply)
       current = !item.coverage && item.opacity == 1 && item.mode == DEVELOP_BLEND_NORMAL2
-                  ? *candidate : blend_scene(current, *candidate, item, planes);
+                  ? *candidate : blend_scene(current, *candidate, item, planes, chain);
     for(const auto id : step.release) planes.erase(id);
-    for(auto index : step.measurements) readings[index] = _observe(request, current, options.measurements[index]);
+    for(auto index : step.measurements)
+      if(!options.measurements[index].before)
+        readings[index] = _observe(request, current, options.measurements[index]);
   }
 
   if(current.format().model != color_model::rgb) throw std::invalid_argument("expected working RGB");
-  if(!root) return {current, {}};
+  if(!root || chain) return {current, {}};
   if(current.grid() != options.grid)
   {
     const grid_map mapping(domain, 1, options.grid);
@@ -152,9 +166,37 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
   return {current.crop(region), plane, detail, std::move(readings)};
 }
 
-evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region)
+static bool _resident(const prepared_render &plan, const render_input &input)
 {
-  return _stage(plan, plan.stages.back(), input, {}, region);
+  const auto &options = plan.request->options;
+  if(plan.device == backend::cpu || options.plane || options.detail || options.grid != input.pixels.grid())
+    return false;
+  const auto &stage = plan.stages.back();
+  bool writes = false;
+  for(std::size_t i = input.first_step; i < stage.steps.size(); ++i)
+  {
+    const auto &step = stage.steps[i];
+    writes |= step.apply;
+    if(!step.candidate) continue;
+    const auto &p = stage.image->stack[step.index].params;
+    if(!step.transform && !std::holds_alternative<operation_values>(p)
+       && !std::holds_alternative<color_contrast>(p) && !std::holds_alternative<blur>(p)
+       && !std::holds_alternative<seeded_noise>(p) && !std::holds_alternative<clone_patch>(p))
+      return false;
+  }
+  return writes;
+}
+
+evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region,
+                                device_stats *execution, std::size_t device_limit)
+{
+  const auto &stage = plan.stages.back();
+  if(!_resident(plan, input)) return _stage(plan, stage, input, {}, region);
+  auto result = run_device(plan.device, memory_budget(device_limit), plan.stop, [&](device_chain &chain) {
+    return _stage(plan, stage, input, {}, region, &chain).pixels;
+  });
+  if(execution) *execution = result.stats;
+  return {result.pixels.crop(region), {}};
 }
 
 evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,

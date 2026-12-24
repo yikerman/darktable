@@ -16,6 +16,8 @@ struct tile_stats
 {
   std::size_t tiles = 0, max_input_pixels = 0;
   bool whole_frame = false;
+  std::size_t device_tiles = 0, submitted = 0, uploaded = 0, downloaded = 0;
+  int retry_code = 0;
 };
 
 struct tile_options
@@ -23,6 +25,7 @@ struct tile_options
   int width = 512, height = 512;
   bool serial = false;
   tile_stats *stats = nullptr;
+  backend device = backend::cpu;
 };
 
 // the caller owns the decoded original. all jobs sharing the pool compete

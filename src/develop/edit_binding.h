@@ -42,6 +42,7 @@ struct field_spec
   double min = 0, max = 1, step = .01;
   unsigned digits = 2;
   std::vector<const char *> choices{};
+  double display_scale = 1; // min, max and step are in authored units
 };
 
 struct operation_support

@@ -20,6 +20,8 @@ struct panel_context
   edit_events &events;
   exposure_facts facts;
   float baseline = 0;
+  // request one sample before this instance, expressed in linear Rec.709
+  std::function<void(instance_id, std::function<void(std::array<float, 3>)>)> pick{};
 };
 
 // a panel is bound to one instance. release subscriptions and cancel active
@@ -52,7 +54,8 @@ public:
   panel_stack(GtkBox *parent, catalog_store &store, std::shared_ptr<bound_image> image,
               edit_events &events, exposure_facts facts, float baseline,
               std::span<const panel_definition> definitions,
-              std::function<void(edit_session::snapshot)> compare);
+              std::function<void(edit_session::snapshot)> compare,
+              decltype(panel_context::pick) pick = {});
   ~panel_stack();
   panel_stack(const panel_stack &) = delete;
 

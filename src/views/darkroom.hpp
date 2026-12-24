@@ -8,6 +8,7 @@
 #pragma once
 
 #include "develop/render/frame_output.h"
+#include "develop/render/dispatch.h"
 #include "gui/presenter.hpp"
 #include "gui/color_picker_proxy.hpp"
 #include "imageio/input.h"
@@ -22,7 +23,7 @@ class darkroom
 {
 public:
   darkroom(GtkApplication *app, catalog_store &store, edit_events &events, work_queue &workers,
-           GtkWindow *host = nullptr);
+           GtkWindow *host = nullptr, std::shared_ptr<render_dispatch> engine = {});
   ~darkroom();
   darkroom(const darkroom &) = delete;
 
@@ -66,6 +67,7 @@ private:
   catalog_store &store;
   edit_events &events;
   work_queue &workers;
+  std::shared_ptr<render_dispatch> execution;
   edit_switch images;
   bool owned;
   screen primary, proof;
@@ -78,6 +80,13 @@ private:
   GtkWidget *scope;
   GtkDropDown *mode;
   std::optional<exposure_suggestion> suggestion;
+  struct sample_target
+  {
+    instance_id instance;
+    std::function<void(std::array<float, 3>)> receive;
+    std::optional<request_id> pending{};
+  };
+  std::optional<sample_target> picker;
   GtkWidget *layout;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;

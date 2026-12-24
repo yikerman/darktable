@@ -173,4 +173,18 @@ auto run_device(backend target, const memory_budget &budget, std::stop_token sto
   stats.target = backend::cpu;
   return attempt();
 }
+
+// the same invocation can stand alone or append a resident output to a chain
+template<typename F, typename... Args>
+image_buffer invoke_image(device_chain *chain, pixel_rect bounds, sample_format format,
+                          sample_grid grid, const kernel_set<F> &kernels, const Args &...args)
+{
+  auto run = [&](device_chain &attempt) {
+    auto out = attempt.allocate(bounds, format, grid);
+    attempt.submit(kernels, args..., out);
+    return out;
+  };
+  if(chain) return run(*chain);
+  return run_device(backend::cpu, memory_budget(SIZE_MAX), {}, run).pixels;
+}
 }

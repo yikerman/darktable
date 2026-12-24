@@ -7,10 +7,10 @@
 
 #include "develop/render/point.h"
 
-#include "dt_hl_colorcontrast_cpu.h"
-#include "dt_hl_exposure_cpu.h"
-#include "dt_hl_lab_to_rgb_cpu.h"
-#include "dt_hl_rgb_to_lab_cpu.h"
+#include "kernels/colorcontrast.h"
+#include "kernels/exposure.h"
+#include "kernels/lab_to_rgb.h"
+#include "kernels/rgb_to_lab.h"
 
 #include <stdexcept>
 
@@ -45,36 +45,34 @@ const working_matrices &working_profile(dt_colorspaces_color_profile_type_t work
 }
 
 static image_buffer _point(const image_buffer &input, color_model from, color_model to,
-                           auto kernel, auto... args)
+                           device_chain *chain, const auto &kernel, auto... args)
 {
   if(input.format().model != from) throw std::invalid_argument("wrong point operation color model");
-  auto output = image_buffer::allocate(input.bounds(), {to, input.format().role}, input.grid());
-  if(kernel(input.raw(), args..., output.raw())) throw std::runtime_error("Halide point operation failed");
-  return output;
+  return invoke_image(chain, input.bounds(), {to, input.format().role}, input.grid(), kernel, input, args...);
 }
 
-image_buffer apply_exposure(const image_buffer &input, exposure_transform p)
+image_buffer apply_exposure(const image_buffer &input, exposure_transform p, device_chain *chain)
 {
-  return _point(input, color_model::rgb, color_model::rgb, dt_hl_exposure_cpu, p.black, p.scale);
+  return _point(input, color_model::rgb, color_model::rgb, chain, kernels::exposure, p.black, p.scale);
 }
 
-image_buffer apply_color_contrast(const image_buffer &lab, color_contrast p)
+image_buffer apply_color_contrast(const image_buffer &lab, color_contrast p, device_chain *chain)
 {
-  return _point(lab, color_model::lab, color_model::lab, dt_hl_colorcontrast_cpu,
+  return _point(lab, color_model::lab, color_model::lab, chain, kernels::colorcontrast,
                 p.a_scale, p.a_offset, p.b_scale, p.b_offset, p.unbound);
 }
 
-image_buffer rgb_to_lab(const image_buffer &rgb, dt_colorspaces_color_profile_type_t working)
+image_buffer rgb_to_lab(const image_buffer &rgb, dt_colorspaces_color_profile_type_t working, device_chain *chain)
 {
   const auto &m = working_profile(working).to_xyz;
-  return _point(rgb, color_model::rgb, color_model::lab, dt_hl_rgb_to_lab_cpu,
+  return _point(rgb, color_model::rgb, color_model::lab, chain, kernels::rgb_to_lab,
                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
 }
 
-image_buffer lab_to_rgb(const image_buffer &lab, dt_colorspaces_color_profile_type_t working)
+image_buffer lab_to_rgb(const image_buffer &lab, dt_colorspaces_color_profile_type_t working, device_chain *chain)
 {
   const auto &m = working_profile(working).from_xyz;
-  return _point(lab, color_model::lab, color_model::rgb, dt_hl_lab_to_rgb_cpu,
+  return _point(lab, color_model::lab, color_model::rgb, chain, kernels::lab_to_rgb,
                 m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]);
 }
 }

@@ -1,0 +1,41 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "develop/render/dispatch.h"
+
+namespace dt
+{
+render_dispatch::render_dispatch(execution_options options)
+  : options(options), work(options.work_bytes), storage(options.cache_bytes), cache(storage)
+{
+  if(!backend_built(options.device) || options.edge <= 0)
+    throw std::invalid_argument("unavailable render configuration");
+}
+
+evaluated_image render_dispatch::render(request_ptr request, const decoded_image &original,
+                                        std::stop_token stop, render_stats *stats)
+{
+  check_canceled(stop);
+  const auto key = make_cache_key(*request, original, cache_stage::working, options.device);
+  if(options.cache_bytes)
+    if(auto hit = cache.reuse(key, *request))
+    {
+      check_canceled(stop);
+      if(stats) *stats = {{}, true};
+      return std::move(*hit);
+    }
+
+  tile_stats tiles;
+  const tile_options policy{options.edge, options.edge, false, &tiles, options.device};
+  auto result = evaluate_tiled(request, original, work, policy, stop);
+  check_canceled(stop);
+  // a failed device result must never populate the device cache with replay pixels
+  if(options.cache_bytes && !tiles.retry_code) cache.publish(key, result, stop);
+  if(stats) *stats = {tiles, false};
+  return result;
+}
+}

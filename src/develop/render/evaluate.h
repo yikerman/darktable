@@ -8,6 +8,7 @@
 #pragma once
 
 #include "develop/render/analysis.h"
+#include "develop/render/device.h"
 #include "develop/render/sensor.h"
 
 namespace dt
@@ -31,7 +32,8 @@ struct evaluated_image
 };
 
 // single-stage execution on a source window including its full support
-evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region);
+evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region,
+                                device_stats *execution = nullptr, std::size_t device_limit = SIZE_MAX);
 
 // the caller owns decoding. the evaluation has no live catalog or session
 evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,

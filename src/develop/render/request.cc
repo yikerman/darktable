@@ -43,6 +43,7 @@ request_ptr capture_request(std::shared_ptr<const edit> root, const revision_res
   for(const auto &m : options.measurements)
   {
     m.region.validate();
+    if(m.before && !m.through) throw std::invalid_argument("missing measurement stage");
     if(m.through && std::ranges::find(stack.begin(), end, *m.through, &instance::id) == end)
       throw std::invalid_argument("measurement outside requested stages");
     if(m.space == measurement_space::proof && !(options.display && options.display->proof))

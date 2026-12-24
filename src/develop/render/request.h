@@ -40,7 +40,7 @@ constexpr int sample_bits(precision depth)
 
 enum class dither { none, automatic };
 enum class measurement_kind { picker, histogram, waveform };
-enum class measurement_space { working, delivery, proof };
+enum class measurement_space { working, delivery, proof, linear_rec709 };
 
 struct measurement_request
 {
@@ -48,6 +48,7 @@ struct measurement_request
   measurement_space space;
   pixel_rect region;
   std::optional<instance_id> through{};
+  bool before = false;
   bool operator==(const measurement_request &) const = default;
 };
 

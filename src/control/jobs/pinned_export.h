@@ -53,10 +53,13 @@ struct export_output
   cinema_preset cinema = cinema_preset::none;
 };
 
+class render_dispatch;
+
 struct pinned_export
 {
   request_ptr request;
   export_output output;
+  std::shared_ptr<render_dispatch> execution{};
 };
 
 pinned_export pin_export(edit_session::snapshot root, const revision_resources &available,

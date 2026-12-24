@@ -129,10 +129,11 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
   std::vector<memory_budget::claim> pending;
   const auto admit = [&](std::size_t bytes) { pending.push_back(budget.reserve(bytes, stop)); };
   std::vector<memory_budget::claim> reductions;
-  const auto photo = prepare_photo(request, original, admit, [&](std::size_t bytes) {
+  auto photo = prepare_photo(request, original, admit, [&](std::size_t bytes) {
     reductions.push_back(budget.reserve(bytes, stop));
   });
   reductions.clear();
+  photo.plan.stop = stop;
   const auto &stage = photo.plan.stages.back();
   footprint support(stage, original);
   const bool mask = settings.format.role == channel_role::coverage;
@@ -200,11 +201,28 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
   }
   else
   {
+    photo.plan.device = options.device;
     const auto render = [&](auto &self, pixel_rect tile) -> void {
       check_canceled(stop);
       const auto source = support.source(tile, settings);
       memory_budget::claim scratch;
-      try { scratch = budget.reserve(support.scratch(source, tile, settings), stop); }
+      auto bytes = support.scratch(source, tile, settings);
+      if(options.device != backend::cpu)
+      {
+        // a resident chain holds every submitted image and its private
+        // device view until the last fence, including padded input spans
+        const auto frames = 2 + stage.steps.size() * 4 + support.planes * 2;
+        const auto pixels = _pixels(source);
+        if(frames > SIZE_MAX / pixels / 32) throw std::bad_alloc();
+        bytes = std::max(bytes, pixels * frames * 32);
+        if(!support.first)
+        {
+          const auto span = std::size_t(original.rgb().row_stride()) * sizeof(float) * source.height;
+          if(span > SIZE_MAX - bytes) throw std::bad_alloc();
+          bytes += span;
+        }
+      }
+      try { scratch = budget.reserve(bytes, stop); }
       catch(const std::bad_alloc &)
       {
         if(tile.width == 1 && tile.height == 1) throw;
@@ -226,7 +244,13 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
         return;
       }
       const auto input = prepare_input(stage, original, settings.detail, source);
-      collect(evaluate_window(photo.plan, input, tile), source);
+      device_stats device{backend::cpu};
+      collect(evaluate_window(photo.plan, input, tile, &device, bytes), source);
+      stats.device_tiles += device.target != backend::cpu;
+      stats.submitted += device.submitted;
+      stats.uploaded += device.uploaded;
+      stats.downloaded += device.downloaded;
+      if(device.retry_code) stats.retry_code = device.retry_code;
     };
     for(int y = 0; y < region.height;)
     {

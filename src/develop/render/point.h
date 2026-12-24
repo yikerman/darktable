@@ -14,6 +14,7 @@
 
 namespace dt
 {
+class device_chain;
 // XYZ D50, with each input's three contributions adjacent as in halide/color.h
 struct working_matrices
 {
@@ -23,8 +24,11 @@ struct working_matrices
 const working_matrices &working_profile(dt_colorspaces_color_profile_type_t working);
 
 // preserve the grid and fourth lane, whether alpha or padding
-image_buffer apply_exposure(const image_buffer &input, exposure_transform params);
-image_buffer apply_color_contrast(const image_buffer &lab, color_contrast params);
-image_buffer rgb_to_lab(const image_buffer &rgb, dt_colorspaces_color_profile_type_t working);
-image_buffer lab_to_rgb(const image_buffer &lab, dt_colorspaces_color_profile_type_t working);
+image_buffer apply_exposure(const image_buffer &input, exposure_transform params, device_chain *chain = nullptr);
+image_buffer apply_color_contrast(const image_buffer &lab, color_contrast params,
+                                  device_chain *chain = nullptr);
+image_buffer rgb_to_lab(const image_buffer &rgb, dt_colorspaces_color_profile_type_t working,
+                        device_chain *chain = nullptr);
+image_buffer lab_to_rgb(const image_buffer &lab, dt_colorspaces_color_profile_type_t working,
+                        device_chain *chain = nullptr);
 }

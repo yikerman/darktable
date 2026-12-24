@@ -11,6 +11,7 @@
 #include "common/revision.h"
 #include "control/work_queue.h"
 #include "develop/render/frame_output.h"
+#include "develop/render/dispatch.h"
 
 namespace dt
 {
@@ -36,7 +37,8 @@ struct thumbnail_result
 
 thumbnail_ticket capture_thumbnail(catalog_store &store, const browse_page &page, std::size_t index,
                                    thumbnail_kind kind, int extent, bound_target monitor);
-thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop = {});
+thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop = {},
+                                  std::shared_ptr<render_dispatch> execution = {});
 bool current_thumbnail(const browse_session &session, const thumbnail_ticket &binding,
                        const thumbnail_result &reply);
 }

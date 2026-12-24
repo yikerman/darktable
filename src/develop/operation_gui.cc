@@ -48,6 +48,7 @@ struct fields
     if(phase == drag_phase::begin) active = context.actions.begin(session, id);
     else if(active && phase == drag_phase::update)
     {
+      value /= field.display_scale;
       if(std::holds_alternative<float>(field.initial)) replace(field.key, float(value));
       else replace(field.key, std::int32_t(std::lround(value)));
     }
@@ -65,8 +66,8 @@ struct fields
       const auto &v = params.fields.at(spec->key);
       if(!spec->choices.empty()) bauhaus::set_choice(widget, std::get<std::int32_t>(v));
       else if(auto *b = std::get_if<bool>(&v)) bauhaus::set_choice(widget, int(*b));
-      else if(auto *i = std::get_if<std::int32_t>(&v)) bauhaus::set_value(widget, *i);
-      else bauhaus::set_value(widget, std::get<float>(v));
+      else if(auto *i = std::get_if<std::int32_t>(&v)) bauhaus::set_value(widget, *i * spec->display_scale);
+      else bauhaus::set_value(widget, std::get<float>(v) * spec->display_scale);
     }
   }
 
@@ -116,7 +117,10 @@ panel_content field_panel(const panel_context &context, instance_id id, bool qui
       if(!f && !i) continue;
       const double reset = f ? double(*f) : *i;
       const double value = f ? double(params.get(field.key)) : params.get<std::int32_t>(field.key);
-      widget = bauhaus::slider(_(field.label), {field.min, field.max, field.step, reset, field.digits}, value,
+      const auto scale = field.display_scale;
+      const bauhaus::limits range{field.min * scale, field.max * scale, field.step * scale,
+                                  reset * scale, field.digits};
+      widget = bauhaus::slider(_(field.label), range, value * scale,
                                [owner, &field](drag_phase phase, double v) { owner->drag(field, phase, v); });
     }
     gtk_box_append(GTK_BOX(box), widget);
