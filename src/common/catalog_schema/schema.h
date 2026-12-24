@@ -13,7 +13,7 @@ namespace dt
 // disappears. head and source must always refer to the same photograph
 constexpr char catalog_schema[] = R"SQL(
 PRAGMA application_id = 0x4454464B;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE sources(
   id BLOB PRIMARY KEY CHECK(length(id) = 32)
@@ -38,7 +38,8 @@ CREATE TABLE versions(
   source BLOB NOT NULL REFERENCES sources,
   head INTEGER,
   removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
-  rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN -1 AND 5),
+  rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
+  rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1)),
   FOREIGN KEY(head, source) REFERENCES revisions(id, source)
 ) STRICT;
 CREATE INDEX versions_by_source ON versions(source);
@@ -97,7 +98,7 @@ CREATE TABLE version_tags(
 
 CREATE TABLE version_labels(
   version INTEGER NOT NULL REFERENCES versions ON DELETE CASCADE,
-  label INTEGER NOT NULL,
+  label INTEGER NOT NULL CHECK(label BETWEEN 0 AND 4),
   PRIMARY KEY(version, label)
 ) STRICT;
 

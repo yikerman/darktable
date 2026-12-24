@@ -1,0 +1,57 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/source.h"
+#include "develop/render/grid.h"
+
+#include <string>
+
+namespace dt
+{
+enum class decode_quality { full, camera_preview };
+enum class image_decoder { tiff, bayer, camera_jpeg };
+
+struct input_facts
+{
+  image_decoder decoder;
+  decode_quality quality;
+  pixel_rect full, active;
+  int exif_orientation;
+  std::string make, model;
+  float baseline_exposure = 0, camera_bias = 0;
+
+  // absolute sensor coordinates, including optical black margins
+  bayer_pattern cfa{};
+  std::array<float, 4> black{};
+  float white = 65535;
+  std::optional<std::array<float, 3>> as_shot_neutral;
+  std::optional<std::array<float, 9>> xyz_to_camera;
+  std::uint16_t calibration_illuminant = 0;
+
+  std::optional<pinned_asset> embedded_profile;
+  dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
+};
+
+struct decoded_image
+{
+  source_id source;
+  input_facts facts;
+  std::variant<image_buffer, sample_buffer<std::uint16_t>> pixels;
+
+  // RGB is oriented. RAW retains the original sensor lattice until demosaic.
+  const image_buffer &rgb() const { return std::get<image_buffer>(pixels); }
+  const sample_buffer<std::uint16_t> &raw() const { return std::get<sample_buffer<std::uint16_t>>(pixels); }
+};
+
+pinned_asset linear_icc(dt_colorspaces_color_profile_type_t working);
+
+// untagged float TIFF uses linear Rec.709, untagged integer RGB uses sRGB
+decoded_image decode_source(const pinned_source &source, decode_quality quality = decode_quality::full,
+                            dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709);
+}

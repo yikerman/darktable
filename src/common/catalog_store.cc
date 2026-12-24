@@ -63,7 +63,7 @@ catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
     tx.commit();
   }
   if(!statement(*this, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
-                       " WHERE application_id=0x4454464B AND user_version=1").step())
+                       " WHERE application_id=0x4454464B AND user_version=2").step())
     throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
 }
 

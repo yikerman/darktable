@@ -107,8 +107,8 @@ version_id duplicate_version(catalog_store &store, edit_events &events, version_
   catalog_write tx(store);
   version_id copy;
   {
-    statement insert(tx, "INSERT INTO versions(source,head,rating)"
-                         " SELECT source,CASE WHEN ? THEN head END,rating FROM versions"
+    statement insert(tx, "INSERT INTO versions(source,head,rating,rejected)"
+                         " SELECT source,CASE WHEN ? THEN head END,rating,rejected FROM versions"
                          " WHERE id=? AND removed=0 RETURNING id", int(copy_edit), id.value);
     if(!insert.step()) throw std::invalid_argument("missing version");
     copy = version_id{insert.integer(0)};

@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_control STATIC ${DT_SRC}/develop/imageop_gui.cc)
+  target_link_libraries(dt_control PUBLIC dt_bauhaus dt_action)
+  dt_gtk_test(CONTROL ${DT_TESTS}/CONTROL/exposure.cc dt_control)
+endif()
