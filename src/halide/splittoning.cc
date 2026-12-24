@@ -33,7 +33,7 @@ public:
                                         select(shadow, shadow_saturation, highlight_saturation), lightness);
     const Expr original = input(x, y, c);
     const Expr color = mux(c, { tone[0], tone[1], tone[2], 0.f });
-    output(x, y, c) = select(distance > 0.f, clamp(lerp(original, color, weight), 0.f, 1.f), original);
+    output(x, y, c) = select(c < 3 && distance > 0.f, clamp(lerp(original, color, weight), 0.f, 1.f), original);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };

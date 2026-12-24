@@ -16,22 +16,15 @@ class Colisa : public Generator<Colisa>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<Buffer<float, 1>> contrast{ "contrast" };
-  Input<float[3]> contrast_coeff{ "contrast_coeff" };
-  Input<Buffer<float, 1>> brightness{ "brightness" };
-  Input<float[3]> brightness_coeff{ "brightness_coeff" };
+  Input<float> contrast{ "contrast" }, brightness{ "brightness" };
   Input<float> saturation{ "saturation" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
     Var x, y, c;
-    contrast.dim(0).set_bounds(0, 65536);
-    brightness.dim(0).set_bounds(0, 65536);
-    const Expr adjusted = dt::curve(contrast, contrast_coeff, input(x, y, 0) / 100.f);
-    const Expr lightness = dt::curve(brightness, brightness_coeff, adjusted / 100.f);
-    output(x, y, c) = mux(c, { lightness, input(x, y, 1) * saturation,
-                               input(x, y, 2) * saturation, input(x, y, 3) });
+    const Expr lightness = dt::adjust_lightness(input(x, y, 0), 1.f + contrast, 2.f * brightness, 20.f);
+    output(x, y, c) = select(c == 0, lightness, c == 3, input(x, y, c), input(x, y, c) * (1.f + saturation));
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
