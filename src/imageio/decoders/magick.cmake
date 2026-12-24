@@ -1,0 +1,7 @@
+option(USE_GRAPHICSMAGICK "Use GraphicsMagick for additional raster formats" ON)
+if(USE_GRAPHICSMAGICK)
+  pkg_check_modules(DT_MAGICK_INPUT QUIET IMPORTED_TARGET GraphicsMagick)
+  if(DT_MAGICK_INPUT_FOUND)
+    dt_decoder(magick 15 PkgConfig::DT_MAGICK_INPUT)
+  endif()
+endif()

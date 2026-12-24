@@ -1,0 +1,7 @@
+option(USE_JXL "Use libjxl when available" ON)
+if(USE_JXL)
+  pkg_check_modules(DT_READ_JXL QUIET IMPORTED_TARGET libjxl>=0.11)
+  if(DT_READ_JXL_FOUND)
+    dt_decoder(jxl 10 PkgConfig::DT_READ_JXL)
+  endif()
+endif()

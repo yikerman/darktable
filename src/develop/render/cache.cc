@@ -73,6 +73,7 @@ struct cache_key::inputs
   int orientation;
   std::optional<sensor_key> sensor;
   std::optional<asset_id> embedded;
+  std::optional<dt_colorspaces_color_profile_type_t> cicp;
   sample_format format;
   sample_grid grid;
   std::optional<mask_id> plane;
@@ -125,6 +126,7 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   key->plane = o.plane;
   key->detail = o.detail;
   if(f.embedded_profile) key->embedded = f.embedded_profile->id();
+  key->cicp = f.cicp;
   if(f.decoder == image_decoder::bayer || f.decoder == image_decoder::xtrans)
     key->sensor = sensor_key{f.cfa, f.xtrans, f.black, f.white, f.xyz_to_camera, f.calibration_illuminant, {}};
 

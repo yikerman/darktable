@@ -1,0 +1,8 @@
+option(USE_OPENEXR "Use OpenEXR when available" ON)
+if(USE_OPENEXR)
+  find_package(OpenEXR 3.4 CONFIG QUIET)
+  if(OpenEXR_FOUND)
+    set(DT_READ_EXR ON)
+    dt_decoder(exr 10 OpenEXR::OpenEXR)
+  endif()
+endif()

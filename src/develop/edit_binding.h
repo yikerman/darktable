@@ -43,6 +43,7 @@ struct field_spec
   unsigned digits = 2;
   std::vector<const char *> choices{};
   double display_scale = 1; // min, max and step are in authored units
+  const char *tooltip = nullptr;
 };
 
 struct operation_support

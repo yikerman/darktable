@@ -167,7 +167,7 @@ int main()
      || !_near(p.rgb()(0, 0, 0), .5f) || !_near(p.rgb()(0, 0, 3), .25f)
      || !_near(p.rgb()(0, 1, 1), 45678.f/65535, .00001f)) return 2;
   const auto hdr = decode_source(pq, decode_quality::full, DT_COLORSPACE_LIN_REC2020);
-  if(!_near(hdr.rgb()(0, 2, 0), 10000.f / 203, .002f)) return 3;
+  if(hdr.facts.cicp != DT_COLORSPACE_PQ_REC2020 || !_near(hdr.rgb()(0, 2, 0), 10000.f / 203, .002f)) return 3;
   const auto t = decode_source(tile);
   if(t.rgb().bounds() != pixel_rect{0, 0, 19, 17} || !_near(t.rgb()(18, 0, 0), .214041f)
      || t.rgb()(15, 0, 0) != 0 || !_near(t.rgb()(18, 0, 3), .5f)) return 4;

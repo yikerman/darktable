@@ -96,6 +96,7 @@ decoded_image _read(const decode_context &ctx)
   {
     if(m || !range) throw std::invalid_argument("expected full-range RGB in PNG");
     encoding = input_cicp(p, t);
+    facts.cicp = encoding;
   }
   else if(profile) facts.embedded_profile.emplace(encoded_bytes{profile, length});
   else if(!png_get_valid(png, info, PNG_INFO_sRGB))

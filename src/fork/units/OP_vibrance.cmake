@@ -1,0 +1,5 @@
+dt_operation(vibrance KERNELS vibrance)
+dt_test(OP_vibrance ${DT_TESTS}/OP_vibrance/values.cc dt_operations dt_codec)
+if(BUILD_DESKTOP)
+  dt_gtk_test(OP_vibrance_PANEL ${DT_TESTS}/OP_vibrance/panel.cc dt_panels)
+endif()

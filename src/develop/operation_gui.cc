@@ -123,6 +123,7 @@ panel_content field_panel(const panel_context &context, instance_id id, bool qui
       widget = bauhaus::slider(_(field.label), range, value * scale,
                                [owner, &field](drag_phase phase, double v) { owner->drag(field, phase, v); });
     }
+    if(field.tooltip) gtk_widget_set_tooltip_text(widget, _(field.tooltip));
     gtk_box_append(GTK_BOX(box), widget);
     owner->widgets.emplace_back(&field, widget);
     if(quick) break;

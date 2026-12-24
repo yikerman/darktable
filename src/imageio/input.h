@@ -40,6 +40,7 @@ struct input_facts
   std::optional<std::array<float, 9>> xyz_to_camera;
   std::uint16_t calibration_illuminant = 0;
 
+  std::optional<dt_colorspaces_color_profile_type_t> cicp{};
   std::optional<pinned_asset> embedded_profile;
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
   raw_backend backend = raw_backend::tiff;

@@ -48,6 +48,9 @@ int main()
 
   const auto a = capture();
   const auto ka = key();
+  auto tagged = input;
+  tagged.facts.cicp = DT_COLORSPACE_PQ_REC2020;
+  if(make_cache_key(*a, tagged) == ka) return 40;
   auto pixels = evaluate_photo(a, input);
   constexpr std::size_t bytes = 5 * 3 * 5 * sizeof(float);
   memory_budget memory(2 * bytes);

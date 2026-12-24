@@ -8,7 +8,9 @@
 #include "gui/accelerators.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <glib/gi18n.h>
+#include <utility>
 
 namespace dt
 {
@@ -68,6 +70,33 @@ bool activate_shortcut(std::span<const exposure_shortcut> shortcuts, guint key, 
     if(!e) return false;
     const auto value = exposure_value(*e, field) + shortcut.steps * _field(field).limits.step;
     return actions.send(editor.id(), set_exposure{id, field, float(value)}) != action_result::rejected;
+  }
+  return false;
+}
+
+bool activate_shortcut(std::span<const operation_shortcut> shortcuts, guint key, GdkModifierType modifiers,
+                       edit_session &editor, edit_actions &actions)
+{
+  for(const auto &shortcut : shortcuts)
+  {
+    if(shortcut.key != key || shortcut.modifiers != modifiers) continue;
+    const auto root = editor.current();
+    const auto item = std::ranges::find(root->stack, shortcut.instance, &instance::id);
+    if(item == root->stack.end()) return false;
+    const auto *params = std::get_if<operation_values>(&item->params);
+    if(!params || params->name != shortcut.operation) return false;
+    const auto &fields = operation(params->name).fields;
+    const auto field = std::ranges::find(fields, shortcut.field, &field_spec::key);
+    if(field == fields.end()) return false;
+    const auto adjust = [&](double x) {
+      return std::clamp(x + shortcut.steps * field->step, field->min, field->max);
+    };
+    auto next = *params;
+    auto &value = next.fields.at(shortcut.field);
+    if(auto *f = std::get_if<float>(&value)) *f = float(adjust(*f));
+    else if(auto *i = std::get_if<std::int32_t>(&value)) *i = std::int32_t(std::lround(adjust(*i)));
+    else return false;
+    return actions.send(editor.id(), replace_settings{item->id, std::move(next)}) != action_result::rejected;
   }
   return false;
 }
