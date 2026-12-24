@@ -1,0 +1,7 @@
+find_package(Threads REQUIRED)
+add_library(dt_queue STATIC ${DT_SRC}/control/work_queue.cc)
+target_link_libraries(dt_queue PUBLIC Threads::Threads)
+dt_test(QUEUE ${DT_TESTS}/QUEUE/queue.cc dt_queue)
+if(BUILD_TESTING)
+  set_tests_properties(QUEUE PROPERTIES TIMEOUT 30)
+endif()

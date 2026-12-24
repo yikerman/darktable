@@ -1,0 +1,137 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/color_types.h"
+#include "common/identity.h"
+#include "develop/blend_mode.h"
+#include "develop/masks/combine.h"
+
+#include <array>
+#include <map>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace dt
+{
+struct exposure
+{
+  float ev = 0, black = 0;
+  bool deflicker = false;
+  float percentile = 50, target = -4;
+  bool compensate_bias = false, compensate_highlights = true;
+  bool operator==(const exposure &) const = default;
+};
+
+struct color_contrast
+{
+  float a_scale = 1, a_offset = 0, b_scale = 1, b_offset = 0;
+  bool unbound = true;
+  bool operator==(const color_contrast &) const = default;
+};
+
+struct raw_prepare
+{
+  bool operator==(const raw_prepare &) const = default;
+};
+
+struct white_balance
+{
+  std::array<float, 4> gains{1, 1, 1, 1};
+  bool operator==(const white_balance &) const = default;
+};
+
+struct demosaic
+{
+  bool operator==(const demosaic &) const = default;
+};
+
+struct calibration
+{
+  // absent means follow the effective white balance at this stage
+  std::optional<std::array<float, 3>> illuminant;
+  bool operator==(const calibration &) const = default;
+};
+
+struct crop
+{
+  // half-open edges in the input's normalized coordinates
+  float left = 0, top = 0, right = 1, bottom = 1;
+  bool operator==(const crop &) const = default;
+};
+
+struct overlay
+{
+  // no revision denotes this edit. no stage denotes the final working image.
+  std::optional<revision_id> revision;
+  std::optional<instance_id> through;
+  bool operator==(const overlay &) const = default;
+};
+
+using settings = std::variant<exposure, color_contrast, raw_prepare, white_balance, demosaic,
+                              calibration, crop, overlay>;
+
+enum class guide { input, candidate };
+enum class channel { red, green, blue };
+
+struct threshold
+{
+  guide from;
+  channel component;
+  float minimum;
+  bool operator==(const threshold &) const = default;
+};
+
+struct mask_member
+{
+  mask_id child;
+  dt_masks_combine_t combine;
+  bool operator==(const mask_member &) const = default;
+};
+
+using mask_group = std::vector<mask_member>;
+
+struct mask
+{
+  // shared masks are evaluated on the producer's grid, before its blend
+  instance_id producer;
+  std::variant<float, threshold, asset_id, mask_group> value;
+  float opacity = 1;
+  bool invert = false;
+  bool operator==(const mask &) const = default;
+};
+
+struct instance
+{
+  instance_id id;
+  settings params;
+  bool enabled = true;
+  std::optional<mask_id> coverage{};
+  float opacity = 1;
+  dt_develop_blend_mode_t mode = DEVELOP_BLEND_NORMAL2;
+  std::string name{};
+  bool operator==(const instance &) const = default;
+};
+
+enum class input_kind { rgb, bayer };
+
+struct edit
+{
+  source_id source{};
+  input_kind input = input_kind::rgb;
+  dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709;
+  std::vector<instance> stack;
+  std::map<mask_id, mask> masks;
+  dt_color_target_t output{ DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0,
+                            DT_HDR_REFERENCE_WHITE_NITS };
+  std::optional<asset_id> output_profile;
+  bool operator==(const edit &) const = default;
+};
+}
