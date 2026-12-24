@@ -42,6 +42,8 @@ if(BUILD_DESKTOP)
   endfunction()
 endif()
 
+include(device.cmake)
+
 # Fragments declare targets and link their dependencies by name. They must
 # not rely on another fragment having been evaluated first.
 file(GLOB units CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/units/*.cmake")

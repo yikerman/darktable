@@ -1,0 +1,43 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <gtk/gtk.h>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace dt
+{
+struct menu_action
+{
+  std::string label;
+  std::function<void()> activate;
+};
+
+// the receiver owns one pending interaction. capture action targets by value
+// and cancel on rebinding. unmapping also revokes the continuation.
+void cancel_dialog(GtkWidget *receiver);
+GtkPopover *popup_menu(GtkWidget *receiver, std::vector<menu_action> actions,
+                       const GdkRectangle *point = nullptr);
+void ask(GtkWidget *receiver, const char *message, std::vector<menu_action> answers,
+         std::function<void()> dismissed = {});
+
+enum class file_choice { open, open_many, folder, save };
+
+struct file_reply
+{
+  // both fields empty means the user dismissed the chooser
+  std::vector<std::filesystem::path> paths;
+  std::string error;
+};
+
+void choose_files(GtkWidget *receiver, file_choice choice, const char *title,
+                  std::function<void(file_reply)> respond, const std::filesystem::path &initial = {});
+}

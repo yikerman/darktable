@@ -48,6 +48,14 @@ std::variant<resolved_source, source_error> resolve_source(catalog_store &store,
       return resolved_source{std::move(file->source), offline};
     if(std::get<source_error>(found) == source_error::changed) failure = source_error::changed;
   }
+  statement embedded(store, "SELECT payload FROM embedded_originals JOIN assets ON assets.id=source"
+                            " WHERE source=?", source.bytes);
+  if(embedded.step())
+  {
+    pinned_source copy(embedded.blob(0));
+    if(copy.id() != source) throw catalog_error(SQLITE_CORRUPT, "damaged embedded original");
+    return resolved_source{std::move(copy), true};
+  }
   return failure;
 }
 

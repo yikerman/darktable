@@ -13,7 +13,7 @@ namespace dt
 // disappears. head and source must always refer to the same photograph
 constexpr char catalog_schema[] = R"SQL(
 PRAGMA application_id = 0x4454464B;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE sources(
   id BLOB PRIMARY KEY CHECK(length(id) = 32)
@@ -47,6 +47,10 @@ CREATE INDEX versions_by_source ON versions(source);
 CREATE TABLE assets(
   id BLOB PRIMARY KEY CHECK(length(id) = 32),
   payload BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE embedded_originals(
+  source BLOB PRIMARY KEY REFERENCES sources REFERENCES assets
 ) STRICT;
 
 CREATE TRIGGER immutable_revision BEFORE UPDATE ON revisions
@@ -133,4 +137,10 @@ CREATE TABLE handoffs(
   status TEXT NOT NULL CHECK(status IN ('pending','unknown','delivered','undelivered'))
 ) STRICT;
 )SQL";
+
+constexpr char portable_schema[] = R"SQL(
+CREATE TABLE portable_document(
+  root INTEGER PRIMARY KEY REFERENCES revisions,
+  embedded INTEGER NOT NULL CHECK(embedded IN (0,1))
+) STRICT)SQL";
 }

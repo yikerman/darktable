@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_dialogs STATIC ${DT_SRC}/gui/desktop/dialogs.cc)
+  target_link_libraries(dt_dialogs PUBLIC PkgConfig::GTK4 PRIVATE dt_input)
+  dt_gtk_test(GTK_MENU ${DT_TESTS}/GTK_MENU/prompts.cc dt_dialogs dt_shell)
+endif()

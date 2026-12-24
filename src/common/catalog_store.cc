@@ -35,6 +35,12 @@ void catalog_store::closer::operator()(sqlite3 *db) const
   sqlite3_close_v2(db);
 }
 
+static void _require_catalog(catalog_store &store)
+{
+  if(statement(store, "SELECT 1 FROM sqlite_schema WHERE name='portable_document'").step())
+    throw catalog_error(SQLITE_READONLY, "import a portable document into a catalog");
+}
+
 catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, false) {}
 
 catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
@@ -63,8 +69,9 @@ catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
     tx.commit();
   }
   if(!statement(*this, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
-                       " WHERE application_id=0x4454464B AND user_version=2").step())
+                       " WHERE application_id=0x4454464B AND user_version=3").step())
     throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
+  if(!read_only) _require_catalog(*this);
 }
 
 sqlite3 *catalog_store::connection() const
@@ -237,6 +244,8 @@ void catalog_store::backup(const std::filesystem::path &destination) const
 void catalog_store::restore(const std::filesystem::path &snapshot,
                             const std::filesystem::path &destination)
 {
-  catalog_store(snapshot, true).backup(destination);
+  auto source = read_only(snapshot);
+  _require_catalog(source);
+  source.backup(destination);
 }
 }

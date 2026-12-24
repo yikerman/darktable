@@ -1,0 +1,28 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/revision.h"
+
+namespace dt
+{
+enum class portable_originals { reference, embed };
+
+struct portable_import
+{
+  version_id version;
+  revision_id head;
+  std::vector<source_id> missing;
+};
+
+// source references identify content only. a document never directs the importer
+// to open a file on the receiving machine.
+void export_portable(const std::filesystem::path &path, const revision_closure &document,
+                     portable_originals originals);
+portable_import import_portable(catalog_store &store, edit_events &events, const std::filesystem::path &path);
+}
