@@ -49,6 +49,11 @@ int main(int argc, char **argv)
   const memory_budget pool(65536);
   const auto working = DT_COLORSPACE_LIN_REC709;
   const operation_context context{p, bounds, working};
+  for(const auto bad : {pixel_rect{7, 13, 0, 9}, pixel_rect{8, 13, 17, 9}})
+  {
+    try { run_operation(image, {p, bad, working}, target, pool); return 24; }
+    catch(const std::invalid_argument &) {}
+  }
   {
     const auto result = run_operation(image, context, target, pool);
     if(result.stats.target != target || result.stats.submitted != 1) return 1;

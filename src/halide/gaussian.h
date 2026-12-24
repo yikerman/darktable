@@ -52,11 +52,19 @@ struct Gaussian
     backward(x, y, c) = undef<float>();
     forward(x, seed, c) = first * bounded(x, origin, c);
     backward(x, seed, c) = last * bounded(x, end, reverse_channel);
-    const Expr left = a0 * bounded(x, origin + r, c) + a1 * bounded(x, max(origin, origin + r - 1), c);
-    const Expr right = a2 * bounded(x, min(end, end - r + 1), reverse_channel)
-                     + a3 * bounded(x, min(end, end - r + 2), reverse_channel);
-    forward(x, r, c) = left - b1 * forward(x, r - 1, c) - b2 * forward(x, r - 2, c);
-    backward(x, r, c) = right - b1 * backward(x, r - 1, c) - b2 * backward(x, r - 2, c);
+    // 1 + b1 + b2 = (1 - exp(-alpha))^2. write the recurrence as
+    // increments so a flat line stays at its steady state even at large sigma
+    const Expr decay = 1.f + .5f * b1;
+    const auto step = [&](Func scan, Expr a, Expr b, Expr dc, Expr p, Expr q) {
+      const Expr previous = scan(x, r - 1, c), older = scan(x, r - 2, c);
+      const Expr error = dc * (.5f * p + .5f * q) - previous;
+      const Expr delta = .5f * (a - b) * (p - q) + decay * decay * error;
+      return strict_float(previous + (b2 * (previous - older) + delta));
+    };
+    forward(x, r, c) = step(forward, a0, a1, first, bounded(x, origin + r, c),
+                            bounded(x, max(origin, origin + r - 1), c));
+    backward(x, r, c) = step(backward, a2, a3, last, bounded(x, min(end, end - r + 1), reverse_channel),
+                             bounded(x, min(end, end - r + 2), reverse_channel));
     result(y, x, c) = forward(x, y - origin, c) + backward(x, end - y, c + channels);
 
     Var xi;

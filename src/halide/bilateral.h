@@ -15,6 +15,7 @@ struct Bilateral
 {
   Halide::GeneratorInput<int> width{ "grid_width" }, height{ "grid_height" }, depth{ "grid_depth" };
   Halide::GeneratorInput<float> sigma{ "sigma" }, spatial{ "spatial" }, range{ "range" }, gain{ "gain" };
+  Halide::GeneratorInput<int> dx{ "grid_dx" }, dy{ "grid_dy" };
 
   struct Coordinate
   {
@@ -54,6 +55,8 @@ struct Bilateral
     Var i, j, k;
     const Expr x0 = image.dim(0).min(), y0 = image.dim(1).min();
     const Expr w = image.dim(0).extent(), h = image.dim(1).extent();
+    // evaluate tent weights on the full image's lattice for every tile
+    const Expr first_x = cast<int>(dx * spatial), first_y = cast<int>(dy * spatial);
 
     // each spatial column owns its range bins. Gather the support of its
     // two tent weights so no two threads add to the same bin
@@ -61,15 +64,18 @@ struct Bilateral
     grid(i, j, k) = 0.f;
     const Expr radius = cast<int>(ceil(sigma));
     RDom r(-radius, 2 * radius + 1, -radius, 2 * radius + 1, 0, 2);
-    const Expr px = cast<int>(i * sigma) + r.x;
-    const Expr py = cast<int>(j * sigma) + r.y;
-    const Expr inside = px >= 0 && px < w && py >= 0 && py < h;
-    const Expr value = guide(x0 + clamp(px, 0, w - 1), y0 + clamp(py, 0, h - 1));
+    const Expr gx = first_x + i, gy = first_y + j;
+    const Expr px = cast<int>(gx * sigma) + r.x;
+    const Expr py = cast<int>(gy * sigma) + r.y;
+    const Expr inside = px >= dx && px < dx + w && py >= dy && py < dy + h;
+    const Expr value = guide(x0 + clamp(px - dx, 0, w - 1), y0 + clamp(py - dy, 0, h - 1));
     const Coordinate z(value * range, depth);
-    const Expr wx = max(1.f - abs(px * spatial - i), 0.f);
-    const Expr wy = max(1.f - abs(py * spatial - j), 0.f);
+    const auto position = [&](Expr p, Expr origin) { return strict_float(p * spatial) - origin; };
+    const Expr wx = max(1.f - abs(position(px, gx)), 0.f);
+    const Expr wy = max(1.f - abs(position(py, gy)), 0.f);
     const Expr wz = select(r.z == 0, 1.f - z.fraction, z.fraction);
-    grid(i, j, z.cell + r.z) += select(inside, wx * wy * 100.f / (sigma * sigma) * wz, 0.f);
+    const Expr weight = strict_float(wx * wy * 100.f / (sigma * sigma) * wz);
+    grid(i, j, z.cell + r.z) += select(inside, weight, 0.f);
 
     const Region bounds = { { 0, width }, { 0, height }, { 0, depth } };
     Func horizontal, vertical, derivative;
@@ -100,8 +106,8 @@ struct Bilateral
     else
       grid.update().parallel(j);
 
-    const Coordinate u((x - x0) * spatial, width);
-    const Coordinate v((y - y0) * spatial, height);
+    const Coordinate u(position(x - x0 + dx, first_x), width);
+    const Coordinate v(position(y - y0 + dy, first_y), height);
     const Coordinate t(guide(x, y) * range, depth);
     return gain * slice(u, v, t, derivative);
   }
