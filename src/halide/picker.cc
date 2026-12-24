@@ -62,14 +62,14 @@ struct LabJz
   }
 };
 
-template<typename Space>
-class Picker : public Generator<Picker<Space>>
+template<typename Space, bool Summary = false>
+class Picker : public Generator<Picker<Space, Summary>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
   GeneratorInput<int> left{ "left" }, width{ "width" };
   Space space;
-  GeneratorOutput<Buffer<float, 3>> output{ "output" };
+  GeneratorOutput<Buffer<float, Summary ? 2 : 3>> output{ "output" };
 
   void generate()
   {
@@ -101,21 +101,58 @@ public:
                       min(row(c, y)[1], select(valid, value, FLT_MAX)),
                       max(row(c, y)[2], select(valid, value, -FLT_MAX)),
                       row(c, y)[3] + select(valid, 1.f, 0.f));
-    output(c, k, y) = mux(k, { row(c, y)[0], row(c, y)[1], row(c, y)[2], row(c, y)[3] });
-    output.dim(0).set_bounds(0, 4);
-    output.dim(1).set_bounds(0, 4);
-    output.bound(c, 0, 4).bound(k, 0, 4).unroll(c).unroll(k);
-    Var yi;
-    if(this->get_target().has_gpu_feature())
-      output.gpu_tile(y, yi, 64, TailStrategy::GuardWithIf);
+    if constexpr(Summary)
+    {
+      // straight RGB or Lab observations exclude the alpha or padding lane
+      RDom lines(input.dim(1).min(), input.dim(1).extent());
+      Func total;
+      total(c) = Tuple(0.f, FLT_MAX, -FLT_MAX);
+      total(c) = Tuple(total(c)[0] + row(c, lines)[0], min(total(c)[1], row(c, lines)[1]),
+                       max(total(c)[2], row(c, lines)[2]));
+      const Expr mean = total(c)[0] / cast<float>(width * input.dim(1).extent());
+      output(c, k) = mux(k, {mean, total(c)[1], total(c)[2]});
+      output.dim(0).set_bounds(0, 3);
+      output.dim(1).set_bounds(0, 3);
+      output.bound(c, 0, 3).bound(k, 0, 3).unroll(c).unroll(k);
+      row.compute_root().bound(c, 0, 3).unroll(c);
+      row.update().reorder(c, x, y).unroll(c);
+      total.compute_root().bound(c, 0, 3).unroll(c);
+      total.update().reorder(c, lines).unroll(c);
+      if(this->get_target().has_gpu_feature())
+      {
+        Var yi;
+        row.gpu_tile(y, yi, 64, TailStrategy::GuardWithIf);
+        row.update().gpu_tile(y, yi, 64, TailStrategy::GuardWithIf);
+        total.gpu_single_thread();
+        total.update().gpu_single_thread();
+        output.gpu_single_thread();
+      }
+      else
+      {
+        row.parallel(y);
+        row.update().parallel(y);
+      }
+    }
     else
-      output.parallel(y);
-    row.compute_at(output, this->get_target().has_gpu_feature() ? yi : y).bound(c, 0, 4).unroll(c);
-    row.update().reorder(c, x).unroll(c);
+    {
+      output(c, k, y) = mux(k, { row(c, y)[0], row(c, y)[1], row(c, y)[2], row(c, y)[3] });
+      output.dim(0).set_bounds(0, 4);
+      output.dim(1).set_bounds(0, 4);
+      output.bound(c, 0, 4).bound(k, 0, 4).unroll(c).unroll(k);
+      Var yi;
+      if(this->get_target().has_gpu_feature())
+        output.gpu_tile(y, yi, 64, TailStrategy::GuardWithIf);
+      else
+        output.parallel(y);
+      row.compute_at(output, this->get_target().has_gpu_feature() ? yi : y).bound(c, 0, 4).unroll(c);
+      row.update().reorder(c, x).unroll(c);
+    }
   }
 };
 }
 
+using PickerSummary = Picker<Values, true>;
+HALIDE_REGISTER_GENERATOR(PickerSummary, dt_picker_summary)
 HALIDE_REGISTER_GENERATOR(PickerBlur, dt_picker_blur)
 HALIDE_REGISTER_GENERATOR(Picker<Values>, dt_picker_values)
 HALIDE_REGISTER_GENERATOR(Picker<Hsl>, dt_picker_hsl)

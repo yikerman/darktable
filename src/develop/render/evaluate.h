@@ -24,5 +24,7 @@ struct evaluated_image
 };
 
 // the caller owns decoding. the evaluation has no live catalog or session
-evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input);
+evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,
+                             const std::map<revision_id, render_input> &secondary = {},
+                             std::size_t retained_limit = 512u * 1024 * 1024);
 }

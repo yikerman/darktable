@@ -69,6 +69,6 @@ bool document_session::save(catalog_store &store, edit_events &events)
   tx.commit();
   acknowledge(saved, *head);
   events.publish(saved_edit{binding.id, *head});
-  return true;
+  return !editor.dragging() && !dirty();
 }
 }

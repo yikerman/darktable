@@ -7,6 +7,7 @@
 
 #include "develop/render/evaluate.h"
 #include "develop/render/coverage.h"
+#include "develop/render/secondary.h"
 #include "develop/render/point.h"
 
 #include <stdexcept>
@@ -32,18 +33,13 @@ static image_buffer _apply(const image_buffer &input, const prepared_step &step,
   throw std::invalid_argument("operation unavailable for this input");
 }
 
-evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input)
+static evaluated_image _stage(const prepared_render &plan, const prepared_stage &stage,
+                              const render_input &input, const std::map<std::size_t, image_buffer> &layers,
+                              pixel_rect window, std::optional<mask_id> requested)
 {
-  const auto &request = *plan.request;
-  const auto &options = request.options;
-  if(input.source != request.closure.root->source || input.pixels.grid() != options.grid)
-    throw std::invalid_argument("input does not match render request");
-  if(plan.stages.size() != 1 || !options.measurements.empty())
-    throw std::invalid_argument("additional render inputs required");
-
-  const auto &stage = plan.stages.back();
   const edit &image = *stage.image;
-  auto current = input.pixels.crop(options.region);
+  if(input.source != image.source) throw std::invalid_argument("wrong source for stage");
+  auto current = input.pixels.crop(window);
   coverage_planes planes;
   for(const auto &step : stage.steps)
   {
@@ -53,7 +49,11 @@ evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &in
     if(step.candidate)
     {
       const auto in = _convert(current, step.enter, image.working);
-      candidate = _convert(_apply(in, step, item.params), step.leave, image.working);
+      if(step.secondary)
+        candidate = apply_overlay(in, input.pixels.bounds(), layers.at(*step.secondary),
+                                  plan.stages[*step.secondary].image->working, image.working);
+      else
+        candidate = _convert(_apply(in, step, item.params), step.leave, image.working);
     }
 
     for(const auto id : step.produce)
@@ -64,8 +64,8 @@ evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &in
     for(const auto id : step.release) planes.erase(id);
   }
 
-  const auto plane = options.plane ? planes.at(*options.plane) : std::nullopt;
-  if(options.format.role == channel_role::coverage)
+  const auto plane = requested ? planes.at(*requested) : std::nullopt;
+  if(requested && plan.request->options.format.role == channel_role::coverage)
   {
     if(!plane) throw std::invalid_argument("requested coverage is inactive");
     return {*plane, plane};
@@ -73,5 +73,38 @@ evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &in
   if(current.format().model != color_model::rgb)
     throw std::invalid_argument("expected working RGB");
   return {current, plane};
+}
+
+evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,
+                             const std::map<revision_id, render_input> &secondary,
+                             std::size_t retained_limit)
+{
+  const auto &options = plan.request->options;
+  if(input.pixels.grid() != options.grid) throw std::invalid_argument("wrong sampling grid");
+  if(!options.measurements.empty()) throw std::invalid_argument("measurements unavailable");
+
+  // stages are already in dependency order. a local self-view reads the same
+  // original at an earlier stage without recursively reopening its version
+  std::map<std::size_t, image_buffer> layers;
+  for(std::size_t i = 0; i + 1 < plan.stages.size(); ++i)
+  {
+    const auto &stage = plan.stages[i];
+    if(stage.key.revision && !secondary.contains(*stage.key.revision))
+      throw std::invalid_argument("missing secondary input");
+    const auto &source = stage.key.revision ? secondary.at(*stage.key.revision) : input;
+    const auto region = source.pixels.bounds();
+    const auto bytes = source.pixels.raw()->size_in_bytes();
+    if(bytes > retained_limit) throw std::bad_alloc();
+    retained_limit -= bytes;
+    layers.emplace(i, _stage(plan, stage, source, layers, region, {}).pixels);
+    std::erase_if(layers, [&](const auto &entry) {
+      if(plan.stages[entry.first].last_reader != i) return false;
+      const auto &key = plan.stages[entry.first].key;
+      const auto &original = key.revision ? secondary.at(*key.revision) : input;
+      retained_limit += original.pixels.raw()->size_in_bytes();
+      return true;
+    });
+  }
+  return _stage(plan, plan.stages.back(), input, layers, options.region, options.plane);
 }
 }

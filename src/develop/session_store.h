@@ -28,6 +28,7 @@ public:
   bool dirty() const;
   save_snapshot capture_save() const;
   bool acknowledge(const save_snapshot &saved, revision_id head);
+  // safe to leave only if the session is still clean after notifying observers
   [[nodiscard]] bool save(catalog_store &store, edit_events &events);
 
   edit_session editor;

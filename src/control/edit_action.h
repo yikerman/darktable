@@ -44,6 +44,7 @@ class edit_actions
 {
 public:
   edit_actions(edit_session &session, edit_events &events, exposure_facts facts = {});
+  void set_exposure_facts(exposure_facts input) { facts = input; }
   std::optional<gesture> begin(session_id id, instance_id target, exposure_field field);
   action_result send(session_id id, edit_command command);
 

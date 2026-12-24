@@ -1,0 +1,84 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "develop/render/frame_output.h"
+#include "gui/presenter.hpp"
+#include "imageio/input.h"
+#include "views/edit_switch.h"
+
+namespace dt
+{
+// the application owns catalog, events and workers. an optional host is
+// borrowed for this workspace and remains open when the darkroom leaves.
+class darkroom
+{
+public:
+  darkroom(GtkApplication *app, catalog_store &store, edit_events &events, work_queue &workers,
+           GtkWindow *host = nullptr);
+  ~darkroom();
+  darkroom(const darkroom &) = delete;
+
+  // keep the old session bound until decoding succeeds on a worker
+  [[nodiscard]] bool open(version_id version);
+  [[nodiscard]] bool save();
+  void show_proof(display_targets targets);
+  void set_monitor(bound_target monitor);
+  bool busy() const;
+  const std::string &error() const { return message; }
+
+  std::shared_ptr<bound_image> current() const { return images.current(); }
+  GtkWindow *window(bool proof = false) const;
+  GtkWidget *canvas(bool proof = false) const;
+  std::shared_ptr<render_view> view(bool proof = false) const;
+  GtkWidget *exposure_slider(instance_id target) const;
+
+private:
+  struct screen
+  {
+    GtkWindow *window = nullptr;
+    GtkWidget *canvas = nullptr;
+    std::shared_ptr<render_view> view;
+    display_targets targets;
+  };
+  struct loading
+  {
+    image_request token;
+    std::shared_ptr<bound_image> image;
+    job<decoded_image> result;
+  };
+
+  catalog_store &store;
+  edit_events &events;
+  work_queue &workers;
+  edit_switch images;
+  bool owned;
+  screen primary, proof;
+  GtkBox *controls;
+  GtkBox *center;
+  GtkLabel *status;
+  GtkWidget *layout;
+  std::vector<std::pair<instance_id, GtkWidget *>> sliders;
+  std::optional<loading> pending;
+  std::optional<decoded_image> source;
+  edit_events::subscription listener;
+  std::string message;
+  guint timer = 0;
+  std::int64_t last_id = 0;
+
+  void report(std::string text);
+  void schedule();
+  void poll();
+  void bind(screen &s);
+  void refresh_controls(bool rebind = false);
+  void add_exposure();
+  void request(screen &s);
+  void disconnect();
+  void history(bool redo);
+};
+}

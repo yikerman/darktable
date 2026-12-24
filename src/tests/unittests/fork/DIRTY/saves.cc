@@ -58,4 +58,13 @@ int main()
     return 11;
   reopened.editor.cancel(drag);
   if(reopened.dirty()) return 12;
+
+  // publication may start a gesture even before its first value arrives
+  reopened.editor.apply(*b);
+  auto begin = events.subscribe([&](const edit_event &e) {
+    if(std::holds_alternative<saved_edit>(e)) reopened.editor.begin(first);
+  });
+  if(reopened.save(store, events) || reopened.dirty() || !reopened.editor.dragging()) return 13;
+  reopened.editor.cancel(reopened.editor.dragging().value());
+  if(!reopened.save(store, events)) return 14;
 }

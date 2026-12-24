@@ -29,8 +29,11 @@ public:
 
     // coverage falls from one at the outer pixel centers to zero one pixel beyond
     const auto coverage = [](Expr p, Expr extent) { return clamp(min(p + 1.f, extent - p), 0.f, 1.f); };
-    const Expr alpha = coverage(u, layer.dim(0).extent()) * coverage(v, layer.dim(1).extent()) * opacity;
-    const Expr color = dt::warp(layer, u, v, c, 2, cast<bool>(0));
+    const Expr i = u + layer.dim(0).min(), j = v + layer.dim(1).min();
+    const Expr matte = dt::warp(layer, i, j, 3, 2, cast<bool>(0));
+    const Expr alpha = coverage(u, layer.dim(0).extent()) * coverage(v, layer.dim(1).extent())
+                       * clamp(matte, 0.f, 1.f) * opacity;
+    const Expr color = dt::warp(layer, i, j, c, 2, cast<bool>(0));
     const Expr base = input(x, y, c);
     output(x, y, c) = select(c == 3, base, (1.f - alpha) * base + alpha * color);
 
