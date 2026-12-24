@@ -270,7 +270,7 @@ static image_buffer _rgb(TIFF *file, input_facts &facts, int bits, int channels,
 }
 
 decoded_image decode_source(const pinned_source &source, decode_quality quality,
-                            dt_colorspaces_color_profile_type_t working)
+                            dt_colorspaces_color_profile_type_t working, const decode_admission &admit)
 {
   tiff_input stream{source.bytes()};
   if(stream.bytes.size() < 8 || (std::memcmp(stream.bytes.data(), "II", 2)
@@ -332,6 +332,7 @@ decoded_image decode_source(const pinned_source &source, decode_quality quality,
   else if(reduced) throw std::invalid_argument("missing full image");
   else if(photo == PHOTOMETRIC_CFA && bits == 16 && channels == 1 && format == SAMPLEFORMAT_UINT)
   {
+    if(admit) admit(std::size_t(width) * height * sizeof(std::uint16_t));
     auto raw = _bayer(file, facts);
     return {source.id(), std::move(facts), std::move(raw)};
   }
@@ -343,6 +344,16 @@ decoded_image decode_source(const pinned_source &source, decode_quality quality,
      || !((format == SAMPLEFORMAT_IEEEFP && bits == 32)
           || (format == SAMPLEFORMAT_UINT && (bits == 8 || bits == 16))))
     throw std::invalid_argument("unsupported image samples");
+  if(admit)
+  {
+    // the largest overlap is a pair of float RGBA images during conversion or rotation
+    const auto pixels = std::size_t(width) * height;
+    if(pixels > INT_MAX / (4 * sizeof(float))) throw std::length_error("image exceeds Halide buffer limit");
+    std::uint32_t length = 0;
+    void *profile;
+    TIFFGetField(file, TIFFTAG_ICCPROFILE, &length, &profile);
+    admit(2 * pixels * 4 * sizeof(float) + length);
+  }
   auto rgb = _rgb(file, facts, bits, channels, working);
   return {source.id(), std::move(facts), std::move(rgb)};
 }

@@ -16,6 +16,21 @@ pixel_rect photo_bounds(const edit &image, const decoded_image &original,
                         const render_options &options = {});
 exposure_facts camera_exposure(const decoded_image &image);
 
+struct prepared_photo
+{
+  using binding = std::pair<source_id, dt_colorspaces_color_profile_type_t>;
+  prepared_render plan;
+  std::map<binding, decoded_image> inputs;
+
+  const decoded_image &source(const prepared_stage &stage) const;
+};
+
+// resolve nested originals and full-domain analysis once, before selecting windows
+prepared_photo prepare_photo(request_ptr request, const decoded_image &original,
+                             const decode_admission &admit = {}, const decode_admission &analysis = {});
+render_input prepare_input(const prepared_stage &stage, const decoded_image &input, bool detail,
+                           std::optional<pixel_rect> window = {});
+evaluated_image evaluate_photo(const prepared_photo &photo, std::size_t retained_limit);
 evaluated_image evaluate_photo(request_ptr request, const decoded_image &original,
                                std::size_t retained_limit = 512u * 1024 * 1024);
 }

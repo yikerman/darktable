@@ -1,0 +1,33 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "develop/render/lifetime.h"
+#include "develop/render/photo.h"
+
+namespace dt
+{
+struct tile_stats
+{
+  std::size_t tiles = 0, max_input_pixels = 0;
+  bool whole_frame = false;
+};
+
+struct tile_options
+{
+  int width = 512, height = 512;
+  bool serial = false;
+  tile_stats *stats = nullptr;
+};
+
+// the caller owns the decoded original. all jobs sharing the pool compete
+// for its capacity, including pending scratch and retained result buffers.
+evaluated_image evaluate_tiled(request_ptr request, const decoded_image &original,
+                              const memory_budget &budget, tile_options options = {},
+                              std::stop_token stop = {});
+}

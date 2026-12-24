@@ -85,18 +85,18 @@ static scope_counts _scope(const image_buffer &region, bool waveform)
   constexpr int bins = scope_counts::bins;
   constexpr int max_columns = INT_MAX / (4 * bins * sizeof(std::uint32_t));
   if(columns > max_columns) throw std::length_error("scope too wide");
-  std::vector<std::uint32_t> counts(columns * 4 * bins);
+  auto counts = std::make_shared_for_overwrite<std::uint32_t[]>(columns * 4 * bins);
   int error;
   if(waveform)
   {
-    Buffer<std::uint32_t, 3> out(counts.data(), 4, bins, columns);
+    Buffer<std::uint32_t, 3> out(counts.get(), 4, bins, columns);
     out.set_min(0, 0, region.bounds().x);
     const auto kernel = rgb ? dt_hl_waveform_rgb_cpu : dt_hl_waveform_lab_cpu;
     error = kernel(region.raw(), out.raw_buffer());
   }
   else
   {
-    Buffer<std::uint32_t, 2> out(counts.data(), 4, bins);
+    Buffer<std::uint32_t, 2> out(counts.get(), 4, bins);
     const auto kernel = rgb ? dt_hl_histogram_rgb_cpu : dt_hl_histogram_lab_cpu;
     error = kernel(region.raw(), out.raw_buffer());
   }

@@ -42,7 +42,8 @@ pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect o
   }
   if(std::holds_alternative<exposure>(params) || std::holds_alternative<color_contrast>(params)
      || std::holds_alternative<seeded_noise>(params) || std::holds_alternative<calibration>(params)
-     || std::holds_alternative<white_balance>(params)) return output;
+     || std::holds_alternative<white_balance>(params)
+     || std::holds_alternative<sigmoid_settings>(params)) return output;
   return frame;
 }
 

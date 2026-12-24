@@ -19,6 +19,7 @@ struct render_input
   std::size_t first_step = 0;
   std::optional<camera_profile> camera{};
   std::optional<image_buffer> detail{};
+  std::optional<pixel_rect> domain{}; // complete stage bounds for a partial source
 };
 
 struct evaluated_image
@@ -28,6 +29,9 @@ struct evaluated_image
   std::optional<image_buffer> detail{};
   std::vector<observation> observations{};
 };
+
+// single-stage execution on a source window including its full support
+evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region);
 
 // the caller owns decoding. the evaluation has no live catalog or session
 evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,

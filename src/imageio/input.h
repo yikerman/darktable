@@ -10,6 +10,7 @@
 #include "common/source.h"
 #include "develop/render/grid.h"
 
+#include <functional>
 #include <string>
 
 namespace dt
@@ -52,7 +53,11 @@ struct decoded_image
 pinned_asset builtin_icc(dt_colorspaces_color_profile_type_t type);
 pinned_asset linear_icc(dt_colorspaces_color_profile_type_t working);
 
+// invoked before allocating decoded samples, including peak unpacking space
+using decode_admission = std::function<void(std::size_t)>;
+
 // untagged float TIFF uses linear Rec.709, untagged integer RGB uses sRGB
 decoded_image decode_source(const pinned_source &source, decode_quality quality = decode_quality::full,
-                            dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709);
+                            dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709,
+                            const decode_admission &admit = {});
 }

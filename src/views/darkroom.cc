@@ -59,7 +59,7 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
     if(!result || result->frame->observations.empty()) return;
     const auto *counts = std::get_if<scope_counts>(&result->frame->observations.front().values);
     if(!counts) return;
-    const auto maximum = *std::ranges::max_element(counts->counts);
+    const auto maximum = *std::ranges::max_element(counts->values());
     if(!maximum) return;
     cairo_set_line_width(ctx.cr, 1);
     for(int c = 0; c < 3; ++c)

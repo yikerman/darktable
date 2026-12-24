@@ -10,6 +10,8 @@
 #include "develop/render/request.h"
 #include "imageio/input.h"
 
+#include <span>
+
 namespace dt
 {
 struct raw_histogram
@@ -32,7 +34,11 @@ struct scope_counts
 {
   static constexpr int bins = 256;
   int columns;
-  std::vector<std::uint32_t> counts;
+  std::shared_ptr<const std::uint32_t[]> counts;
+  std::span<const std::uint32_t> values() const
+  {
+    return {counts.get(), std::size_t(columns) * bins * 4};
+  }
 
   // histogram uses one column. waveform columns are relative to the requested region.
   std::uint32_t at(int channel, int bin, int column = 0) const;

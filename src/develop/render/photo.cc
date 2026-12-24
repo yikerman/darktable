@@ -50,7 +50,8 @@ pixel_rect photo_bounds(const edit &image, const decoded_image &original, const 
   return options.grid == sample_grid{} ? r : grid_map(r, 1, options.grid).bounds();
 }
 
-static render_input _prepare(const prepared_stage &stage, const decoded_image &input, bool detail)
+render_input prepare_input(const prepared_stage &stage, const decoded_image &input, bool detail,
+                           std::optional<pixel_rect> window)
 {
   const auto &image = *stage.image;
   if(input.source != image.source || input.facts.quality != decode_quality::full
@@ -59,56 +60,82 @@ static render_input _prepare(const prepared_stage &stage, const decoded_image &i
   if(image.input == input_kind::rgb)
   {
     if(input.facts.working != image.working) throw std::invalid_argument("wrong working space");
-    return {input.source, input.rgb()};
+    return {input.source, window ? input.rgb().crop(*window) : input.rgb(), 0, {}, {}, input.rgb().bounds()};
   }
 
-  auto sensor = render_sensor(stage, input, detail);
-  return {input.source, std::move(sensor.pixels), sensor.next_step, sensor.camera, std::move(sensor.detail)};
+  auto sensor = render_sensor(stage, input, detail, window);
+  const auto bounds = grid_map(input.facts.active, input.facts.exif_orientation).bounds();
+  return {input.source, std::move(sensor.pixels), sensor.next_step, sensor.camera, std::move(sensor.detail), bounds};
 }
 
-evaluated_image evaluate_photo(request_ptr request, const decoded_image &original,
-                               std::size_t retained_limit)
+const decoded_image &prepared_photo::source(const prepared_stage &stage) const
+{
+  return inputs.at({stage.image->source, stage.image->working});
+}
+
+prepared_photo prepare_photo(request_ptr request, const decoded_image &original,
+                             const decode_admission &admit, const decode_admission &analysis)
 {
   // decode each demanded source in its requested space once. a nested stage
   // never follows a filename or a catalog head after submission.
   const auto &closure = request->closure;
-  using key = std::pair<source_id, dt_colorspaces_color_profile_type_t>;
+  using key = prepared_photo::binding;
   std::map<key, decoded_image> inputs;
+  if(original.source != closure.root->source) throw std::invalid_argument("wrong source for edit");
   inputs.emplace(key{original.source, closure.root->working}, original);
   for(const auto &[id, image] : closure.resources.revisions)
   {
     const key binding{image->source, image->working};
     if(!inputs.contains(binding))
       inputs.emplace(binding, decode_source(*closure.resources.originals.at(image->source),
-                                           decode_quality::full, image->working));
+                                           decode_quality::full, image->working, admit));
   }
 
   auto captured = std::make_shared<render_request>(*request);
   for(const auto &[binding, input] : inputs)
     captured->options.exposure.try_emplace(input.source, camera_exposure(input));
   auto plan = prepare_render(std::move(captured));
-  std::map<revision_id, render_input> nested;
   std::map<source_id, raw_histogram> histograms;
   for(auto &stage : plan.stages)
   {
     const auto &image = *stage.image;
     const auto &decoded = inputs.at({image.source, image.working});
-    if(stage.key.revision && !nested.contains(*stage.key.revision))
-      nested.emplace(*stage.key.revision, _prepare(stage, decoded, false));
     // self-views and external overlays can demand different prefixes of
     // the same revision. share the measurement, resolve each use separately.
     for(auto &step : stage.steps)
       if(step.analysis == analysis_domain::full_raw)
       {
         if(!histograms.contains(image.source))
+        {
+          // histogram_raw keeps a 65536-bin partial per 64-row stripe on CPU
+          if(analysis) analysis((1 + (std::size_t(decoded.facts.active.height) + 63) / 64)
+                                * 65536 * sizeof(std::uint32_t));
           histograms.emplace(image.source, analyze_raw(decoded));
+        }
         const auto &params = std::get<exposure>(image.stack[step.index].params);
         const auto ev = deflicker_ev(histograms.at(image.source), image.source, params);
         step.transform = resolve_exposure(params, camera_exposure(decoded), ev);
         if(!step.transform) throw std::invalid_argument("invalid measured exposure");
       }
   }
-  auto root = _prepare(plan.stages.back(), original, request->options.detail);
-  return evaluate_cpu(plan, root, nested, retained_limit);
+  return {std::move(plan), std::move(inputs)};
+}
+
+evaluated_image evaluate_photo(const prepared_photo &photo, std::size_t retained_limit)
+{
+  const auto &plan = photo.plan;
+  std::map<revision_id, render_input> nested;
+  for(const auto &stage : plan.stages)
+    if(stage.key.revision && !nested.contains(*stage.key.revision))
+      nested.emplace(*stage.key.revision, prepare_input(stage, photo.source(stage), false));
+  const auto &root = plan.stages.back();
+  auto input = prepare_input(root, photo.source(root), plan.request->options.detail);
+  return evaluate_cpu(plan, input, nested, retained_limit);
+}
+
+evaluated_image evaluate_photo(request_ptr request, const decoded_image &original,
+                               std::size_t retained_limit)
+{
+  return evaluate_photo(prepare_photo(std::move(request), original), retained_limit);
 }
 }

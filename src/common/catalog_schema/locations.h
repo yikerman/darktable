@@ -14,4 +14,6 @@ namespace dt::catalog_detail
 std::filesystem::path location(const std::filesystem::path &path);
 bool reserved(catalog_write &tx, const std::filesystem::path &path);
 catalog_change affected(catalog_write &tx, source_id source);
+version_id bind_source(catalog_write &tx, source_id source, const std::filesystem::path &location,
+                       catalog_change &notice);
 }

@@ -29,7 +29,8 @@ struct sensor_image
 
 image_buffer normalize_bayer(const decoded_image &input);
 image_buffer apply_white_balance(const image_buffer &input, white_balance wb, bayer_pattern cfa);
-sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail = false);
+sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail = false,
+                           std::optional<pixel_rect> window = {});
 
 std::array<float, 3> camera_illuminant(const camera_profile &camera, white_balance effective);
 image_buffer apply_calibration(const image_buffer &input, dt_colorspaces_color_profile_type_t working,

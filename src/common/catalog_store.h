@@ -28,6 +28,10 @@ public:
   explicit catalog_store(const std::filesystem::path &file);
   catalog_store(const catalog_store &) = delete;
   static catalog_store read_only(const std::filesystem::path &file) { return catalog_store(file, true); }
+  static catalog_store maintenance(const std::filesystem::path &file)
+  {
+    return catalog_store(file, false, true);
+  }
   void backup(const std::filesystem::path &destination) const;
   static void restore(const std::filesystem::path &snapshot,
                       const std::filesystem::path &destination);
@@ -35,7 +39,9 @@ public:
 private:
   friend class catalog_write;
   friend class statement;
-  catalog_store(const std::filesystem::path &file, bool read_only);
+  catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive = false);
+  struct workspace_lock;
+  std::shared_ptr<workspace_lock> workspace;
   sqlite3 *connection() const;
   struct closer { void operator()(sqlite3 *) const; };
   std::unique_ptr<sqlite3, closer> db;

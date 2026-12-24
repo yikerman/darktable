@@ -42,11 +42,18 @@ std::optional<pixel_rect> intersection(pixel_rect a, pixel_rect b)
 
 static image_buffer _map(const image_buffer &input, const grid_map &map, pixel_rect window)
 {
-  const auto source = input.crop(map.area);
-  const auto full = map.transpose ? pixel_rect{0, 0, map.area.height, map.area.width}
-                                  : pixel_rect{0, 0, map.area.width, map.area.height};
-  auto oriented = image_buffer::allocate(full, input.format());
-  if(dt_hl_reorient_cpu(source.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
+  // an available input can be a halo around a small output tile. keep its
+  // coordinates on the full oriented lattice so taps agree across tile boundaries.
+  const auto r = intersection(input.bounds(), map.area).value();
+  const auto source = input.crop(r);
+  int x = r.x - map.area.x, y = r.y - map.area.y;
+  if(map.dx < 0) x = map.area.width - r.width - x;
+  if(map.dy < 0) y = map.area.height - r.height - y;
+  const pixel_rect rect = map.transpose ? pixel_rect{y, x, r.height, r.width}
+                                        : pixel_rect{x, y, r.width, r.height};
+  auto oriented = image_buffer::allocate(rect, input.format());
+  if(dt_hl_reorient_cpu(source.raw(), map.transpose, map.dx < 0 ? r.width - 1 : 0,
+                        map.dy < 0 ? r.height - 1 : 0, map.dx, map.dy, oriented.raw()))
     throw std::runtime_error("orientation failed");
   if(map.grid == sample_grid{}) return oriented.crop(window);
 

@@ -1,0 +1,237 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "develop/render/tiles.h"
+#include "develop/render/support.h"
+#include "dt_hl_copy_window_cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace dt
+{
+namespace
+{
+std::size_t _pixels(pixel_rect r)
+{
+  return std::size_t(r.width) * r.height;
+}
+
+struct footprint
+{
+  const prepared_stage &stage;
+  std::vector<pixel_rect> domains; // full bounds before each step, then before final resampling
+  std::size_t first = 0;
+  sample_grid grid;
+  std::size_t planes = 0;
+
+  footprint(const prepared_stage &stage, const decoded_image &original) : stage(stage)
+  {
+    const auto &facts = original.facts;
+    const bool raw = facts.decoder == image_decoder::bayer;
+    auto frame = raw ? grid_map(facts.active, facts.exif_orientation).bounds() : original.rgb().bounds();
+    if(!raw) grid = original.rgb().grid();
+    for(const auto &step : stage.steps)
+    {
+      domains.push_back(frame);
+      if(step.input.role == channel_role::sensor) ++first;
+      planes += step.produce.size();
+      const auto &p = stage.image->stack[step.index].params;
+      if(const auto *edges = std::get_if<crop>(&p); edges && step.apply)
+      {
+        frame = grid_map(crop_area(frame, *edges), 1).bounds();
+        grid = {};
+      }
+    }
+    domains.push_back(frame);
+  }
+
+  pixel_rect source(pixel_rect wanted, const render_options &options) const
+  {
+    // preserve the sampling phase of the complete image. the tent broadens
+    // for minification and the input window must enclose both edge taps.
+    if(options.grid != grid)
+      wanted = grid_map(domains.back(), 1, options.grid)
+                 .required(wanted, std::max(1., 1. / options.grid.scale)).value();
+    for(std::size_t i = stage.steps.size(); i > first; --i)
+    {
+      const auto &step = stage.steps[i - 1];
+      if(!step.candidate) continue;
+      const auto &params = stage.image->stack[step.index].params;
+      if(const auto *edges = std::get_if<crop>(&params))
+      {
+        if(step.apply) wanted = grid_map(crop_area(domains[i - 1], *edges), 1).required(wanted).value();
+      }
+      else wanted = required_input(params, domains[i - 1], wanted);
+    }
+    if(first)
+    {
+      // PPG interpolates one neighbor's radius-three green estimate.
+      // Scharr also needs two samples at the outermost edge.
+      const auto frame = domains.front();
+      const auto halo = options.detail ? 6 : 4;
+      wanted = grid_map(frame, 1).required(wanted, halo).value();
+    }
+    return wanted;
+  }
+
+  std::size_t scratch(pixel_rect input, pixel_rect output, const render_options &options) const
+  {
+    // conservative peak across the step loop: source, current, converted
+    // input, candidate and converted output, plus scalar planes during transport.
+    const auto count = std::max(_pixels(input), _pixels(output));
+    const auto lanes = 5 * 4 + 2 * (planes + 2);
+    constexpr auto limit = std::numeric_limits<std::size_t>::max();
+    if(count > limit / sizeof(float) / lanes) throw std::bad_alloc();
+    auto bytes = count * sizeof(float) * lanes;
+    if(options.grid != grid)
+    {
+      // geometry.cc computes both tap tables and the horizontal rows at root
+      const auto pitch = std::ceil(2. / std::min(1., options.grid.scale));
+      const auto extra = pitch * 8 * (double(output.width) + output.height)
+                         + 16. * output.width * input.height;
+      if(extra >= double(limit - bytes)) throw std::bad_alloc();
+      bytes += std::size_t(extra);
+    }
+    return bytes;
+  }
+};
+
+void _copy(const image_buffer &tile, image_buffer &target)
+{
+  auto destination = target.crop(tile.bounds());
+  if(dt_hl_copy_window_cpu(tile.raw(), 0, 0, destination.raw()))
+    throw std::runtime_error("tile assembly failed");
+}
+}
+
+evaluated_image evaluate_tiled(request_ptr request, const decoded_image &original,
+                              const memory_budget &budget, tile_options options, std::stop_token stop)
+{
+  check_canceled(stop);
+  if(options.width <= 0 || options.height <= 0) throw std::invalid_argument("invalid tile size");
+  const auto &settings = request->options;
+  const auto region = settings.region;
+  const auto full = photo_bounds(*request->closure.root, original, settings);
+  if(intersection(region, full) != region) throw std::invalid_argument("tile region outside photograph");
+
+  std::vector<memory_budget::claim> pending;
+  const auto admit = [&](std::size_t bytes) { pending.push_back(budget.reserve(bytes, stop)); };
+  std::vector<memory_budget::claim> reductions;
+  const auto photo = prepare_photo(request, original, admit, [&](std::size_t bytes) {
+    reductions.push_back(budget.reserve(bytes, stop));
+  });
+  reductions.clear();
+  const auto &stage = photo.plan.stages.back();
+  footprint support(stage, original);
+  const bool mask = settings.format.role == channel_role::coverage;
+  const auto format = settings.format.model == color_model::cmyk
+                      ? sample_format{color_model::rgb, channel_role::alpha} : settings.format;
+  const auto allocate = [&](sample_format f) { return budget.allocate(region, f, settings.grid, stop); };
+  const sample_format scalar{color_model::none, channel_role::coverage};
+  evaluated_image result{allocate(format), {}};
+  if(settings.plane) result.plane = mask ? result.pixels : allocate(scalar);
+  if(settings.detail && support.first) result.detail = allocate(scalar);
+
+  tile_stats stats;
+  const auto collect = [&](const evaluated_image &part, pixel_rect source) {
+    check_canceled(stop);
+    _copy(part.pixels, result.pixels);
+    if(!part.plane) result.plane.reset();
+    else if(!mask) _copy(*part.plane, *result.plane);
+    if(part.detail) _copy(*part.detail, *result.detail);
+    ++stats.tiles;
+    stats.max_input_pixels = std::max(stats.max_input_pixels, _pixels(source));
+  };
+
+  if(options.serial || photo.plan.stages.size() != 1 || !settings.measurements.empty())
+  {
+    // scan-ordered operators, secondary renders and offscreen sampling must
+    // complete in their original order. never restart a scan at a tile boundary.
+    stats.whole_frame = true;
+    for(const auto &s : photo.plan.stages)
+    {
+      const footprint f(s, photo.source(s));
+      admit(f.scratch(f.domains.front(), &s == &stage ? full : f.domains.front(), settings));
+    }
+    std::vector<memory_budget::claim> readings;
+    for(const auto &m : settings.measurements)
+    {
+      const auto height = std::size_t(m.region.height);
+      if(m.kind == measurement_kind::picker) admit(height * 3 * 4 * sizeof(float));
+      else
+      {
+        constexpr std::size_t column = scope_counts::bins * 4 * sizeof(std::uint32_t);
+        const auto histogram = m.kind == measurement_kind::histogram;
+        if(histogram) admit((height + 63) / 64 * column);
+        readings.push_back(budget.reserve((histogram ? 1 : m.region.width) * column, stop));
+      }
+    }
+    auto image = evaluate_photo(photo, budget.capacity());
+    collect(image, support.domains.front());
+    result.observations = std::move(image.observations);
+    auto held = readings.begin();
+    for(auto &reading : result.observations)
+      if(auto *scope = std::get_if<scope_counts>(&reading.values))
+      {
+        struct storage
+        {
+          memory_budget::claim memory;
+          std::shared_ptr<const std::uint32_t[]> data;
+        };
+        auto owner = std::make_shared<storage>(*held++, scope->counts);
+        scope->counts = {owner, owner->data.get()};
+      }
+  }
+  else
+  {
+    const auto render = [&](auto &self, pixel_rect tile) -> void {
+      check_canceled(stop);
+      const auto source = support.source(tile, settings);
+      memory_budget::claim scratch;
+      try { scratch = budget.reserve(support.scratch(source, tile, settings), stop); }
+      catch(const std::bad_alloc &)
+      {
+        if(tile.width == 1 && tile.height == 1) throw;
+        auto a = tile, b = tile;
+        if(tile.width >= tile.height)
+        {
+          a.width /= 2;
+          b.x += a.width;
+          b.width -= a.width;
+        }
+        else
+        {
+          a.height /= 2;
+          b.y += a.height;
+          b.height -= a.height;
+        }
+        self(self, a);
+        self(self, b);
+        return;
+      }
+      const auto input = prepare_input(stage, original, settings.detail, source);
+      collect(evaluate_window(photo.plan, input, tile), source);
+    };
+    for(int y = 0; y < region.height;)
+    {
+      const auto height = std::min(options.height, region.height - y);
+      for(int x = 0; x < region.width;)
+      {
+        const auto width = std::min(options.width, region.width - x);
+        render(render, {region.x + x, region.y + y, width, height});
+        x += width;
+      }
+      y += height;
+    }
+  }
+  check_canceled(stop);
+  if(options.stats) *options.stats = stats;
+  return result;
+}
+}

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <system_error>
 #include <type_traits>
 #include <unistd.h>
@@ -43,10 +44,34 @@ static void _require_catalog(catalog_store &store)
 
 catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, false) {}
 
-catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
+// an idle editor can retain undo roots between SQLite transactions. serialize
+// offline collection against the workspace without opening extra descriptors
+// on the database itself (which would interfere with SQLite's record locks).
+struct catalog_store::workspace_lock
 {
+  int fd;
+  workspace_lock(const std::filesystem::path &file, bool exclusive)
+  {
+    const auto dir = std::filesystem::weakly_canonical(std::filesystem::absolute(file)).parent_path();
+    fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if(fd < 0) throw std::system_error(errno, std::generic_category());
+    if(flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB))
+    {
+      const int code = errno;
+      close(fd);
+      if(code == EWOULDBLOCK) throw catalog_error(SQLITE_BUSY, "catalog workspace in use");
+      throw std::system_error(code, std::generic_category());
+    }
+  }
+  ~workspace_lock() { close(fd); }
+};
+
+catalog_store::catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive)
+{
+  if(!file.empty()) workspace = std::make_shared<workspace_lock>(file, exclusive);
   sqlite3 *handle;
-  const int flags = read_only ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+  const int flags = read_only ? SQLITE_OPEN_READONLY
+                              : SQLITE_OPEN_READWRITE | (exclusive ? 0 : SQLITE_OPEN_CREATE);
   const int code = sqlite3_open_v2(file.c_str(), &handle, flags, nullptr);
   db.reset(handle);
   _check(handle, code);
@@ -60,7 +85,7 @@ catalog_store::catalog_store(const std::filesystem::path &file, bool read_only)
     throw catalog_error(SQLITE_ERROR, "catalog durability settings unavailable");
 
   // only initialize an empty file. another opener can win the race for the first write
-  if(!read_only && statement(*this, "SELECT 1 FROM pragma_page_count() WHERE page_count=0").step())
+  if(!read_only && !exclusive && statement(*this, "SELECT 1 FROM pragma_page_count() WHERE page_count=0").step())
   {
     catalog_write tx(*this);
     if(statement(tx, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"

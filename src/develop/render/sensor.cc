@@ -127,14 +127,21 @@ image_buffer apply_white_balance(const image_buffer &input, white_balance wb, ba
   return output;
 }
 
-sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail)
+sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail,
+                           std::optional<pixel_rect> window)
 {
   if(input.source != stage.image->source || stage.image->input != input_kind::bayer)
     throw std::invalid_argument("sensor input does not match edit");
-  const auto &facts = input.facts;
+  // retain the sensor origin for black levels and CFA parity. the complete
+  // orientation determines which raw sites back this output window.
+  auto patch = input;
+  auto &facts = patch.facts;
+  const grid_map full(facts.active, facts.exif_orientation);
+  const auto output = window.value_or(full.bounds());
+  facts.active = full.required(output).value();
   const auto cfa = facts.cfa;
   // sensor codes always enter the floating point stack as calibrated fractions
-  auto mosaic = normalize_bayer(input);
+  auto mosaic = normalize_bayer(patch);
   white_balance applied;
   for(std::size_t i = 0; i < stage.steps.size(); ++i)
   {
@@ -157,7 +164,7 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
         throw std::runtime_error("PPG demosaic failed");
 
       const grid_map map(facts.active, facts.exif_orientation);
-      auto oriented = image_buffer::allocate(map.bounds(), step.output);
+      auto oriented = image_buffer::allocate(output, step.output);
       if(dt_hl_reorient_cpu(rgb.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
         throw std::runtime_error("sensor orientation failed");
 
@@ -166,7 +173,7 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
       {
         // detail measures the camera signal before white balance (develop/masks/detail.c:128)
         const auto &g = applied.gains;
-        detail = image_buffer::allocate(map.bounds(), {color_model::none, channel_role::coverage});
+        detail = image_buffer::allocate(output, {color_model::none, channel_role::coverage});
         if(dt_hl_scharr_cpu(oriented.raw(), 1/g[0], 1/g[1], 1/g[2], detail->raw()))
           throw std::runtime_error("sensor detail extraction failed");
       }

@@ -29,7 +29,8 @@ static image_buffer _convert(const image_buffer &input, color_conversion convers
 }
 
 static image_buffer _apply(const image_buffer &input, const prepared_step &step, const settings &params,
-                           const render_input &source, const edit &image, const bound_target &target)
+                           const render_input &source, const edit &image, const bound_target &target,
+                           pixel_rect domain)
 {
   if(step.transform) return apply_exposure(input, *step.transform);
   if(auto *contrast = std::get_if<color_contrast>(&params)) return apply_color_contrast(input, *contrast);
@@ -42,7 +43,7 @@ static image_buffer _apply(const image_buffer &input, const prepared_step &step,
   if(auto *noise = std::get_if<seeded_noise>(&params)) return apply_noise(input, *noise, input.bounds());
   if(auto *patch = std::get_if<clone_patch>(&params))
   {
-    required_input(params, input.bounds(), input.bounds());
+    required_input(params, domain, input.bounds());
     return apply_clone(input, *patch, input.bounds());
   }
   throw std::invalid_argument("operation unavailable for this input");
@@ -60,7 +61,8 @@ static observation _observe(const render_request &request, const image_buffer &i
 }
 
 static evaluated_image _stage(const prepared_render &plan, const prepared_stage &stage,
-                              const render_input &input, const std::map<std::size_t, image_buffer> &layers)
+                              const render_input &input, const std::map<std::size_t, image_buffer> &layers,
+                              pixel_rect region)
 {
   const auto &request = *plan.request;
   const auto &options = request.options;
@@ -68,14 +70,16 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
   const edit &image = *stage.image;
   if(input.source != image.source) throw std::invalid_argument("wrong source for stage");
   auto current = input.pixels;
+  auto domain = input.domain.value_or(current.bounds());
   auto detail = input.detail;
   coverage_planes planes;
   std::vector<observation> readings(root ? options.measurements.size() : 0);
-  auto map_to = [&](const grid_map &map) {
-    auto result = transport({current, planes}, map).value();
+  auto map_to = [&](const grid_map &map, pixel_rect window) {
+    auto result = transport({current, planes}, map, window).value();
     current = std::move(result.pixels);
     planes = std::move(result.masks);
-    if(detail) detail = transport({*detail, {}}, map)->pixels;
+    if(detail) detail = transport({*detail, {}}, map, window)->pixels;
+    domain = map.bounds();
   };
   for(std::size_t i = input.first_step; i < stage.steps.size(); ++i)
   {
@@ -83,7 +87,12 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     if(current.format() != step.input) throw std::invalid_argument("wrong input sample format");
     const instance &item = image.stack[step.index];
     const auto *edges = std::get_if<crop>(&item.params);
-    if(edges && step.apply) map_to({crop_area(current.bounds(), *edges), 1});
+    if(edges && step.apply)
+    {
+      const auto area = crop_area(domain, *edges);
+      const auto part = intersection(current.bounds(), area).value();
+      map_to({area, 1}, {part.x - area.x, part.y - area.y, part.width, part.height});
+    }
 
     std::optional<image_buffer> candidate;
     if(edges) candidate = current;
@@ -91,10 +100,10 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     {
       const auto in = _convert(current, step.enter, image.working);
       if(step.secondary)
-        candidate = apply_overlay(in, current.bounds(), layers.at(*step.secondary),
+        candidate = apply_overlay(in, domain, layers.at(*step.secondary),
                                   plan.stages[*step.secondary].image->working, image.working);
       else
-        candidate = _convert(_apply(in, step, item.params, input, image, request.delivery),
+        candidate = _convert(_apply(in, step, item.params, input, image, request.delivery, domain),
                              step.leave, image.working);
     }
     for(const auto id : step.produce)
@@ -109,19 +118,27 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
   if(current.format().model != color_model::rgb) throw std::invalid_argument("expected working RGB");
   if(!root) return {current, {}};
   if(current.grid() != options.grid)
-    map_to({current.bounds(), 1, options.grid});
+  {
+    const grid_map mapping(domain, 1, options.grid);
+    map_to(mapping, options.measurements.empty() ? region : mapping.bounds());
+  }
   for(std::size_t i = 0; i < options.measurements.size(); ++i)
     if(!options.measurements[i].through) readings[i] = _observe(request, current, options.measurements[i]);
 
   auto plane = options.plane ? planes.at(*options.plane) : std::nullopt;
-  if(plane) plane = plane->crop(options.region);
-  if(detail) detail = detail->crop(options.region);
+  if(plane) plane = plane->crop(region);
+  if(detail) detail = detail->crop(region);
   if(options.format.role == channel_role::coverage)
   {
     if(!plane) throw std::invalid_argument("requested coverage is inactive");
     return {*plane, plane, detail, std::move(readings)};
   }
-  return {current.crop(options.region), plane, detail, std::move(readings)};
+  return {current.crop(region), plane, detail, std::move(readings)};
+}
+
+evaluated_image evaluate_window(const prepared_render &plan, const render_input &input, pixel_rect region)
+{
+  return _stage(plan, plan.stages.back(), input, {}, region);
 }
 
 evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &input,
@@ -140,7 +157,7 @@ evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &in
     const auto bytes = source.pixels.raw()->size_in_bytes();
     if(bytes > retained_limit) throw std::bad_alloc();
     retained_limit -= bytes;
-    layers.emplace(i, _stage(plan, stage, source, layers).pixels);
+    layers.emplace(i, _stage(plan, stage, source, layers, source.pixels.bounds()).pixels);
     std::erase_if(layers, [&](const auto &entry) {
       if(plan.stages[entry.first].last_reader != i) return false;
       const auto &key = plan.stages[entry.first].key;
@@ -149,6 +166,6 @@ evaluated_image evaluate_cpu(const prepared_render &plan, const render_input &in
       return true;
     });
   }
-  return _stage(plan, plan.stages.back(), input, layers);
+  return _stage(plan, plan.stages.back(), input, layers, plan.request->options.region);
 }
 }

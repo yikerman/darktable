@@ -87,9 +87,17 @@ version_id import_source(catalog_store &store, edit_events &events, const fs::pa
   const auto location = catalog_detail::location(path);
   const auto file = _regular(location) ? pinned_source::read(location) : std::nullopt;
   if(!file) throw std::invalid_argument("original unavailable");
-  const auto source = file->id();
-
   catalog_write tx(store);
+  catalog_change change;
+  const auto result = catalog_detail::bind_source(tx, file->id(), location, change);
+  tx.commit();
+  if(!change.versions.empty()) events.publish(std::move(change));
+  return result;
+}
+
+version_id catalog_detail::bind_source(catalog_write &tx, source_id source,
+                                       const fs::path &location, catalog_change &notice)
+{
   if(catalog_detail::reserved(tx, location)) throw std::invalid_argument("pending file operation");
   statement(tx, "INSERT INTO sources(id) VALUES(?) ON CONFLICT DO NOTHING", source.bytes).run();
   const auto added = statement(tx, "INSERT INTO locations(path,source) VALUES(?,?)"
@@ -106,10 +114,9 @@ version_id import_source(catalog_store &store, edit_events &events, const fs::pa
     insert.step();
     change.versions.push_back(version_id{insert.integer(0)});
   }
-  const auto result = change.versions.front();
-  tx.commit();
-  if(create || added) events.publish(std::move(change));
-  return result;
+  if(create || added)
+    notice.versions.insert(notice.versions.end(), change.versions.begin(), change.versions.end());
+  return change.versions.front();
 }
 
 version_id duplicate_version(catalog_store &store, edit_events &events, version_id id, bool copy_edit)
