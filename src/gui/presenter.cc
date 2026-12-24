@@ -1,0 +1,233 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "gui/presenter.hpp"
+#include "develop/render/frame_output.h"
+#include "gui/desktop/input.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
+namespace dt
+{
+pixel_point canvas_transform::forward(pixel_point p) const
+{
+  return {origin.x + (p.x - bounds.x + .5) * scale, origin.y + (p.y - bounds.y + .5) * scale};
+}
+
+pixel_point canvas_transform::reverse(pixel_point p) const
+{
+  return {bounds.x + (p.x - origin.x) / scale - .5, bounds.y + (p.y - origin.y) / scale - .5};
+}
+
+namespace
+{
+struct canvas_state
+{
+  std::shared_ptr<render_view> view;
+  std::shared_ptr<const view_frame> displayed;
+  GdkTexture *texture = nullptr;
+  canvas_overlay overlay;
+  double zoom = 1;
+  pixel_point pan{}, initial{}, start{};
+
+  ~canvas_state() { hide(); }
+
+  void hide()
+  {
+    if(view) view->hide();
+    displayed.reset();
+    g_clear_object(&texture);
+  }
+};
+
+struct DtCanvas
+{
+  GtkWidget parent;
+  canvas_state *state;
+};
+
+using DtCanvasClass = GtkWidgetClass;
+G_DEFINE_FINAL_TYPE(DtCanvas, dt_canvas, GTK_TYPE_WIDGET)
+
+static canvas_state &_state(GtkWidget *widget)
+{
+  return *reinterpret_cast<DtCanvas *>(widget)->state;
+}
+
+static GdkTexture *_texture(const render_frame &frame)
+{
+  const auto &pixels = frame.pixels;
+  if(pixels.format() != sample_format{color_model::rgb, channel_role::alpha})
+    throw std::invalid_argument("display requires straight RGBA");
+  const auto bounds = pixels.bounds();
+  const auto *host = &pixels(bounds.x, bounds.y);
+  GdkColorState *color;
+  switch(frame.encoding)
+  {
+    case DT_COLORSPACE_LIN_REC709: color = gdk_color_state_get_srgb_linear(); break;
+    case DT_COLORSPACE_LIN_REC2020: color = gdk_color_state_get_rec2100_linear(); break;
+    default: throw std::invalid_argument("unsupported linear display encoding");
+  }
+
+  // a snapshot can outlive both its window and the job. retain exactly
+  // the valid span, including row padding but no trailing crop overread.
+  const auto stride = pixels.row_stride() * sizeof(float);
+  const auto length = (bounds.height - 1) * stride + bounds.width * 4 * sizeof(float);
+  auto *bytes = g_bytes_new_with_free_func(host, length,
+    [](gpointer data) { delete static_cast<image_buffer *>(data); }, new image_buffer(pixels));
+  auto *builder = gdk_memory_texture_builder_new();
+  gdk_memory_texture_builder_set_width(builder, bounds.width);
+  gdk_memory_texture_builder_set_height(builder, bounds.height);
+  gdk_memory_texture_builder_set_stride(builder, stride);
+  gdk_memory_texture_builder_set_bytes(builder, bytes);
+  gdk_memory_texture_builder_set_format(builder, GDK_MEMORY_R32G32B32A32_FLOAT);
+  gdk_memory_texture_builder_set_color_state(builder, color);
+  gdk_color_state_unref(color);
+  auto *texture = gdk_memory_texture_builder_build(builder);
+  g_bytes_unref(bytes);
+  g_object_unref(builder);
+  return texture;
+}
+
+static void _snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  const auto map = canvas_mapping(widget);
+  if(!map) return;
+  auto &state = _state(widget);
+  graphene_rect_t rect;
+  graphene_rect_init(&rect, map->origin.x, map->origin.y, map->bounds.width * map->scale,
+                     map->bounds.height * map->scale);
+  gtk_snapshot_append_texture(snapshot, state.texture, &rect);
+  if(state.overlay) state.overlay(snapshot, *map);
+}
+
+static void dt_canvas_class_init(DtCanvasClass *type)
+{
+  type->snapshot = _snapshot;
+  gtk_widget_class_set_css_name(type, "image-canvas");
+  gtk_widget_class_set_accessible_role(type, GTK_ACCESSIBLE_ROLE_IMG);
+  G_OBJECT_CLASS(type)->finalize = [](GObject *obj) {
+    delete reinterpret_cast<DtCanvas *>(obj)->state;
+    G_OBJECT_CLASS(dt_canvas_parent_class)->finalize(obj);
+  };
+}
+
+static void dt_canvas_init(DtCanvas *canvas)
+{
+  canvas->state = new canvas_state;
+  auto *widget = GTK_WIDGET(canvas);
+  gtk_widget_set_overflow(widget, GTK_OVERFLOW_HIDDEN);
+  gtk_widget_set_focusable(widget, true);
+  gtk_widget_set_hexpand(widget, true);
+  gtk_widget_set_vexpand(widget, true);
+  g_signal_connect(widget, "map", G_CALLBACK(+[](GtkWidget *w, gpointer) { _state(w).view->show(); }), nullptr);
+  g_signal_connect(widget, "unmap", G_CALLBACK(+[](GtkWidget *w, gpointer) { _state(w).hide(); }), nullptr);
+}
+}
+
+std::optional<canvas_transform> canvas_mapping(GtkWidget *canvas)
+{
+  const auto &state = _state(canvas);
+  const double w = gtk_widget_get_width(canvas), h = gtk_widget_get_height(canvas);
+  if(!state.displayed || !w || !h) return {};
+  const auto &pixels = state.displayed->frame->pixels;
+  const auto bounds = pixels.bounds();
+  const double factor = state.zoom * std::min(w / bounds.width, h / bounds.height);
+  const pixel_point origin{(w - factor * bounds.width) * .5 + state.pan.x,
+                           (h - factor * bounds.height) * .5 + state.pan.y};
+  return canvas_transform{bounds, pixels.grid(), origin, factor};
+}
+
+void pan_canvas(GtkWidget *canvas, double dx, double dy)
+{
+  auto &state = _state(canvas);
+  state.pan.x += dx;
+  state.pan.y += dy;
+  gtk_widget_queue_draw(canvas);
+}
+
+void zoom_canvas(GtkWidget *canvas, pixel_point anchor, double factor)
+{
+  const auto before = canvas_mapping(canvas);
+  if(!before) return;
+  auto &state = _state(canvas);
+  state.zoom = std::clamp(state.zoom * factor, .125, 256.);
+  const auto moved = canvas_mapping(canvas)->forward(before->reverse(anchor));
+  pan_canvas(canvas, anchor.x - moved.x, anchor.y - moved.y);
+}
+
+void fit_canvas(GtkWidget *canvas)
+{
+  auto &state = _state(canvas);
+  state.pan = {};
+  state.zoom = 1;
+  gtk_widget_queue_draw(canvas);
+}
+
+void set_canvas_overlay(GtkWidget *canvas, canvas_overlay overlay)
+{
+  _state(canvas).overlay = std::move(overlay);
+  gtk_widget_queue_draw(canvas);
+}
+
+bool present_canvas(GtkWidget *canvas)
+{
+  auto &state = _state(canvas);
+  auto current = state.view->accepted();
+  if(!current || current == state.displayed || !state.view->current(current->id)) return false;
+  auto *texture = _texture(*current->frame);
+  g_clear_object(&state.texture);
+  state.texture = texture;
+  state.displayed = std::move(current);
+  gtk_widget_queue_draw(canvas);
+  return true;
+}
+
+void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view)
+{
+  auto &state = _state(canvas);
+  if(state.view)
+  {
+    unbind_input(canvas);
+    state.hide();
+    state.overlay = {};
+  }
+  state.view = std::move(view);
+  state.view->show();
+  fit_canvas(canvas);
+  bind_input(canvas, {
+    .drag = [canvas](drag_phase phase, pointer_sample point) {
+      auto &s = _state(canvas);
+      if(phase == drag_phase::begin)
+      {
+        gtk_widget_grab_focus(canvas);
+        s.start = {point.x, point.y};
+        s.initial = s.pan;
+      }
+      s.pan = s.initial;
+      if(phase != drag_phase::cancel) pan_canvas(canvas, point.x - s.start.x, point.y - s.start.y);
+      else gtk_widget_queue_draw(canvas);
+    },
+    .scroll = [canvas](pointer_sample point, double, double dy) {
+      const double step = point.unit == GDK_SCROLL_UNIT_WHEEL ? .25 : .01;
+      zoom_canvas(canvas, {point.x, point.y}, std::exp2(-dy * step));
+      return true;
+    }
+  });
+}
+
+GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view)
+{
+  auto *canvas = GTK_WIDGET(g_object_new(dt_canvas_get_type(), nullptr));
+  gtk_accessible_update_property(GTK_ACCESSIBLE(canvas), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+  bind_canvas(canvas, std::move(view));
+  return canvas;
+}
+}

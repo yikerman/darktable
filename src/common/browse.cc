@@ -1,0 +1,192 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "common/browse.h"
+#include "common/catalog_schema/sql.h"
+
+#include <algorithm>
+#include <atomic>
+#include <utility>
+
+namespace dt
+{
+void browse_session::refresh(catalog_store &store, browse_query next)
+{
+  if(next.minimum_rating < 0 || next.minimum_rating > 5
+     || (next.label && (*next.label < 0 || *next.label > 4)))
+    throw std::invalid_argument("invalid collection filter");
+
+  std::string sql = "SELECT id,source,head,rating,rejected FROM versions v"
+                    " WHERE removed=0 AND (?1=0 OR rejected=0) AND rating>=?2"
+                    " AND (?3='' OR EXISTS(SELECT 1 FROM version_tags JOIN tags ON tag=tags.id"
+                    " WHERE version=v.id AND name=?3))"
+                    " AND (?4=-1 OR EXISTS(SELECT 1 FROM version_labels WHERE version=v.id AND label=?4))"
+                    " ORDER BY ";
+  if(next.sort == browse_sort::rating) sql += next.descending ? "rating DESC," : "rating,";
+  sql += next.descending ? "id DESC" : "id";
+
+  statement result(store, sql.c_str(), int(next.hide_rejected), next.minimum_rating,
+                   next.tag, next.label.value_or(-1));
+  std::vector<browse_row> rows;
+  while(result.step())
+  {
+    browse_row row{{result.integer(0)}, {}, {}, int(result.integer(3)), bool(result.integer(4))};
+    std::ranges::copy(result.blob(1), row.source.bytes.begin());
+    if(!result.is_null(2)) row.head = revision_id{result.integer(2)};
+    rows.push_back(row);
+  }
+  project(std::move(rows), next.group_sources);
+  query = std::move(next);
+}
+
+void browse_session::project(std::vector<browse_row> rows, bool grouped)
+{
+  std::vector<std::size_t> display;
+  std::map<version_id, std::size_t> index;
+  std::map<source_id, std::size_t> leaders, sizes;
+  for(std::size_t i = 0; i < rows.size(); ++i)
+  {
+    auto &row = rows[i];
+    row.expanded = grouped && expanded.contains(row.source);
+    if(grouped) ++sizes[row.source];
+    if(grouped && !row.expanded)
+    {
+      auto [leader, first] = leaders.emplace(row.source, display.size());
+      if(!first)
+      {
+        index.emplace(row.id, leader->second);
+        continue;
+      }
+    }
+    index.emplace(row.id, display.size());
+    display.push_back(i);
+  }
+  if(grouped)
+    for(auto i : display) rows[i].group_size = sizes.at(rows[i].source);
+
+  // if several rows disappear together their old positions are meaningless.
+  // prefer the next surviving identity, then the preceding one at the end.
+  if(active)
+  {
+    const auto here = visible.begin() + positions.at(*active);
+    const auto kept = [&](std::size_t row) { return index.contains(ordered[row].id); };
+    const auto forward = std::find_if(here, visible.end(), kept);
+    if(forward != visible.end()) active = ordered[*forward].id;
+    else
+    {
+      const auto back = std::find_if(std::make_reverse_iterator(here), visible.rend(), kept);
+      active = back == visible.rend() ? std::nullopt : std::optional(ordered[*back].id);
+    }
+  }
+  if(!display.empty()) active = rows[display[active ? index.at(*active) : 0]].id;
+
+  static std::atomic<std::uint64_t> generations{1};
+  serial = generations.fetch_add(1, std::memory_order_relaxed);
+  ordered = std::move(rows);
+  visible = std::move(display);
+  positions = std::move(index);
+  hovered.reset();
+  std::erase_if(selected, [&](version_id id) { return !position(id); });
+  if(pivot && !position(*pivot)) pivot.reset();
+}
+
+browse_page browse_session::page(std::size_t offset, std::size_t count) const
+{
+  browse_page result{serial, offset, {}};
+  if(offset >= size()) return result;
+  const auto length = std::min(count, size() - offset);
+  result.rows.reserve(length);
+  for(std::size_t i = 0; i < length; ++i) result.rows.push_back(ordered[visible[offset + i]]);
+  return result;
+}
+
+std::optional<std::size_t> browse_session::position(version_id id) const
+{
+  const auto it = positions.find(id);
+  if(it == positions.end() || ordered[visible[it->second]].id != id) return {};
+  return it->second;
+}
+
+bool browse_session::current(browse_cell cell) const
+{
+  return cell.generation == serial && position(cell.id).has_value();
+}
+
+bool browse_session::focus(browse_cell cell)
+{
+  if(!current(cell)) return false;
+  active = cell.id;
+  return true;
+}
+
+bool browse_session::step(int delta)
+{
+  if(!active) return false;
+  const auto next = static_cast<std::int64_t>(positions.at(*active)) + delta;
+  if(next < 0 || std::size_t(next) >= size()) return false;
+  active = ordered[visible[next]].id;
+  return true;
+}
+
+bool browse_session::hover(std::optional<browse_cell> cell)
+{
+  if(cell && !current(*cell)) return false;
+  hovered = cell ? std::optional(cell->id) : std::nullopt;
+  return true;
+}
+
+bool browse_session::expand(browse_cell cell, bool open)
+{
+  if(!query.group_sources || !current(cell)) return false;
+  const auto &row = ordered[visible[positions.at(cell.id)]];
+  if(row.expanded == open) return true;
+  if(open) expanded.insert(row.source);
+  else expanded.erase(row.source);
+  project(ordered, true);
+  return true;
+}
+
+bool browse_session::select(browse_cell cell, selection_mode mode)
+{
+  if(!focus(cell)) return false;
+  if(mode != selection_mode::extend || !pivot) pivot = cell.id;
+  if(mode == selection_mode::toggle)
+  {
+    if(!selected.erase(cell.id)) selected.insert(cell.id);
+  }
+  else
+  {
+    selected.clear();
+    const auto [first, last] = std::minmax(positions.at(*pivot), positions.at(cell.id));
+    for(auto i = first; i <= last; ++i) selected.insert(ordered[visible[i]].id);
+  }
+  return true;
+}
+
+void browse_session::clear_selection()
+{
+  selected.clear();
+  pivot.reset();
+}
+
+browse_targets browse_session::freeze(bool include_group) const
+{
+  browse_targets result{serial, {}};
+  const auto single = hovered && !selected.contains(*hovered) ? hovered
+                      : selected.empty() ? active : std::nullopt;
+  if(single && (!include_group || !query.group_sources))
+    return {serial, {*single}};
+  for(const auto &row : ordered)
+  {
+    const auto leader = ordered[visible[positions.at(row.id)]].id;
+    if(!include_group && leader != row.id) continue;
+    if(single ? *single == leader : selected.contains(leader))
+      result.versions.push_back(row.id);
+  }
+  return result;
+}
+}
