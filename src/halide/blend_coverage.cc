@@ -50,6 +50,24 @@ public:
   }
 };
 
+class Threshold : public Generator<Threshold>
+{
+public:
+  Image source{ "source" };
+  Input<int> channel{ "channel" };
+  Input<float> minimum{ "minimum" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    const Expr value = mux(channel, { source(x, y, 0), source(x, y, 1), source(x, y, 2) });
+    output(x, y, c) = select(value >= minimum, 1.f, 0.f);
+    dt::interleaved_rgba(source);
+    _schedule_plane(get_target(), output, x, y, c);
+  }
+};
+
 class Opacity : public Generator<Opacity>
 {
 public:
@@ -236,6 +254,7 @@ public:
 }
 
 HALIDE_REGISTER_GENERATOR(Fill, dt_blend_fill)
+HALIDE_REGISTER_GENERATOR(Threshold, dt_blend_threshold)
 HALIDE_REGISTER_GENERATOR(Opacity, dt_blend_opacity)
 HALIDE_REGISTER_GENERATOR(Coverage<Lab>, dt_blend_mask_lab)
 HALIDE_REGISTER_GENERATOR(Coverage<RGBChannels<Linear>>, dt_blend_mask_rgb)

@@ -21,7 +21,8 @@ public:
   void generate()
   {
     Var x, y, c;
-    output(x, y, c) = (input(x, y, c) - offset) * scale;
+    const Expr value = input(x, y, c);
+    output(x, y, c) = select(c == 3, value, (value - offset) * scale);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };

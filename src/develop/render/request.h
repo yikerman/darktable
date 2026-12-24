@@ -39,7 +39,7 @@ struct render_options
   sample_format format{color_model::rgb, channel_role::alpha};
   precision depth = precision::f32;
   dither dithering = dither::none;
-  exposure_facts exposure{};
+  std::map<source_id, exposure_facts> exposure{};
   std::optional<instance_id> through{};
   std::optional<instance_id> uncropped{};
   std::optional<mask_id> plane{};

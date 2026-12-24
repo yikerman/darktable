@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_shell STATIC ${DT_SRC}/gui/workspace.cc)
+  target_link_libraries(dt_shell PUBLIC PkgConfig::GTK4)
+  dt_gtk_test(GTK_SHELL ${DT_TESTS}/GTK_SHELL/windows.cc dt_shell)
+endif()

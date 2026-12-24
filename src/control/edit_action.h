@@ -1,0 +1,58 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "control/edit_events.h"
+#include "develop/edit_order.h"
+#include "develop/exposure_edit.h"
+#include "develop/session.h"
+
+namespace dt
+{
+struct set_exposure
+{
+  instance_id target;
+  exposure_field field;
+  float value;
+  std::optional<gesture> drag{};
+};
+struct end_drag { gesture token; bool cancel = false; };
+struct set_enabled { instance_id target; bool enabled; };
+struct add_instance
+{
+  instance item;
+  std::optional<instance_id> before{};
+  std::map<mask_id, mask> masks{};
+};
+struct delete_instance { instance_id target; };
+struct reorder { instance_id target; std::optional<instance_id> before{}; };
+struct duplicate_group { instance_id first, last, new_first; mask_id new_mask; };
+struct undo {};
+struct redo {};
+
+using edit_command = std::variant<set_exposure, end_drag, set_enabled, add_instance, delete_instance,
+                                  reorder, duplicate_group, undo, redo>;
+
+enum class action_result { rejected, unchanged, changed, queued };
+
+class edit_actions
+{
+public:
+  edit_actions(edit_session &session, edit_events &events, exposure_facts facts = {});
+  std::optional<gesture> begin(session_id id, instance_id target, exposure_field field);
+  action_result send(session_id id, edit_command command);
+
+private:
+  edit_result apply(const edit_command &command);
+  edit_session &session;
+  edit_events &events;
+  exposure_facts facts;
+  std::optional<exposure_field> active_field;
+  std::deque<edit_command> pending;
+};
+}

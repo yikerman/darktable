@@ -13,7 +13,7 @@
 
 namespace dt
 {
-order_error validate_order(const edit &image)
+order_error validate_order(const edit &image, std::vector<mask_id> *children_first)
 {
   std::map<instance_id, std::size_t> position;
   bool mosaic = image.input == input_kind::bayer;
@@ -90,7 +90,9 @@ order_error validate_order(const edit &image)
     if(const auto *group = std::get_if<mask_group>(&image.masks.at(ready[i]).value))
       for(const auto &member : *group)
         if(--users.at(member.child) == 0) ready.push_back(member.child);
-  return ready.size() == users.size() ? order_error::none : order_error::cyclic_mask;
+  if(ready.size() != users.size()) return order_error::cyclic_mask;
+  if(children_first) children_first->assign(ready.rbegin(), ready.rend());
+  return order_error::none;
 }
 
 static order_error _accept(edit &image, edit &&next)

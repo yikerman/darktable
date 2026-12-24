@@ -17,7 +17,7 @@ enum class order_error
   missing_mask, duplicate_mask, forward_mask, cyclic_mask, invalid_range
 };
 
-[[nodiscard]] order_error validate_order(const edit &image);
+[[nodiscard]] order_error validate_order(const edit &image, std::vector<mask_id> *children_first = nullptr);
 
 // a missing destination means the end of the stack. rejected changes leave the edit intact
 [[nodiscard]] order_error insert_instance(edit &image, instance item,
