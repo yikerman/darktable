@@ -1,0 +1,6 @@
+add_library(dt_views STATIC ${DT_SRC}/views/render_view.cc)
+target_link_libraries(dt_views PUBLIC dt_request dt_queue dt_events)
+dt_test(VIEWS ${DT_TESTS}/VIEWS/preview.cc dt_views dt_session)
+if(BUILD_TESTING)
+  set_tests_properties(VIEWS PROPERTIES TIMEOUT 30)
+endif()

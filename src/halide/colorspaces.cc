@@ -22,6 +22,22 @@ struct ToLab
   dt::RGB operator()(const dt::RGB &xyz) const { return dt::xyz_to_lab(xyz); }
 };
 
+struct FrameTransfer
+{
+  GeneratorInput<float> headroom{ "headroom" };
+  GeneratorInput<int> srgb{ "srgb" };
+
+  dt::RGB operator()(dt::RGB rgb) const
+  {
+    for(auto &v : rgb)
+    {
+      v = select(headroom > 0.f, clamp(v, 0.f, headroom), v);
+      v = select(srgb != 0, dt::encode_srgb(v), v);
+    }
+    return rgb;
+  }
+};
+
 template<typename Decode, typename Encode>
 class Convert : public Generator<Convert<Decode, Encode>>
 {
@@ -42,6 +58,7 @@ public:
   }
 };
 
+using FrameRGB = Convert<dt::LinearRGB, FrameTransfer>;
 using RGBToLab = Convert<dt::LinearRGB, ToLab>;
 using LabToRGB = Convert<FromLab, dt::LinearRGB>;
 using HDRToLab = Convert<dt::HDRTransfer<true>, ToLab>;
@@ -54,6 +71,7 @@ using HDRToTRC = Convert<dt::HDRTransfer<true>, dt::ProfileCurves<false>>;
 using TRCToTRC = Convert<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
 }
 
+HALIDE_REGISTER_GENERATOR(FrameRGB, dt_frame_rgb)
 HALIDE_REGISTER_GENERATOR(RGBToLab, dt_rgb_to_lab)
 HALIDE_REGISTER_GENERATOR(LabToRGB, dt_lab_to_rgb)
 HALIDE_REGISTER_GENERATOR(HDRToLab, dt_hdr_to_lab)

@@ -26,7 +26,7 @@ endfunction()
 option(BUILD_DESKTOP "Build the darktable desktop" ON)
 if(BUILD_DESKTOP)
   find_package(PkgConfig REQUIRED)
-  pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+  pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4>=4.16)
 
   function(dt_gtk_run name)
     add_test(NAME ${name} COMMAND sh "${DT_TESTS}/GTK_BUILD/run.sh" ${ARGN})

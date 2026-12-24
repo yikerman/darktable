@@ -5,16 +5,15 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include <gtk/gtk.h>
+#include "gui/workspace.hpp"
 
 static void _activate(GtkApplication *application, gpointer)
 {
   GtkWindow *window = gtk_application_get_active_window(application);
   if(!window)
   {
-    window = GTK_WINDOW(gtk_application_window_new(application));
-    gtk_window_set_title(window, "darktable");
-    gtk_window_set_default_size(window, 1024, 720);
+    window = dt::open_window(application, "darktable");
+    dt::show_workspace(window, gtk_drawing_area_new());
   }
   gtk_window_present(window);
 }

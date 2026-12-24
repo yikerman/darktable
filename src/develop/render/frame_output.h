@@ -1,0 +1,27 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "develop/render/evaluate.h"
+
+namespace dt
+{
+// linear RGB, straight alpha or padding, 1.0 at reference white
+struct render_frame
+{
+  image_buffer pixels;
+  bound_target delivery;
+  std::optional<display_targets> display;
+  dt_colorspaces_color_profile_type_t encoding;
+
+  const bound_target &target() const { return display ? display->monitor : delivery; }
+};
+
+render_frame make_frame(const render_request &request, const evaluated_image &image);
+image_buffer encode_frame(const render_frame &frame);
+}

@@ -1,6 +1,6 @@
 if(BUILD_DESKTOP)
   add_executable(darktable ${DT_SRC}/gui/desktop/entry.cc)
-  target_link_libraries(darktable PRIVATE PkgConfig::GTK4)
+  target_link_libraries(darktable PRIVATE dt_shell)
   if(BUILD_TESTING)
     dt_gtk_run(GTK_BUILD sh ${DT_TESTS}/GTK_BUILD/window.sh $<TARGET_FILE:darktable>)
   endif()
