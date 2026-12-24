@@ -1,0 +1,70 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/edit_style.h"
+#include "gui/accelerators.hpp"
+#include "views/edit_switch.h"
+
+namespace dt
+{
+struct panel_context
+{
+  edit_session &editor;
+  edit_actions &actions;
+  edit_events &events;
+  exposure_facts facts;
+  float baseline = 0;
+};
+
+// a panel is bound to one instance. release subscriptions and cancel active
+// gestures in unbind, even if a child widget has an independent reference.
+struct panel_content
+{
+  GtkWidget *widget;
+  std::function<void()> unbind{};
+  std::function<void(const instance &)> refresh{};
+  GtkWidget *primary = nullptr;
+};
+
+struct panel_definition
+{
+  const char *name;
+  const char *label;
+  bool (*matches)(const settings &);
+  panel_content (*build)(const panel_context &, instance_id);
+  settings (*defaults)(const panel_context &, instance_id) = nullptr;
+  panel_content (*quick)(const panel_context &, instance_id) = nullptr;
+};
+
+std::span<const panel_definition> editor_panels();
+
+enum class panel_page { modules, quick, history, masks };
+
+class panel_stack
+{
+public:
+  panel_stack(GtkBox *parent, catalog_store &store, std::shared_ptr<bound_image> image,
+              edit_events &events, exposure_facts facts, float baseline,
+              std::span<const panel_definition> definitions,
+              std::function<void(edit_session::snapshot)> compare);
+  ~panel_stack();
+  panel_stack(const panel_stack &) = delete;
+
+  GtkWidget *control(instance_id id) const;
+  void show(panel_page page);
+  bool focus(instance_id id);
+  bool reset(instance_id id);
+  bool preset(instance_id id, const std::string &name);
+  GtkPopover *menu(instance_id id);
+
+private:
+  struct state;
+  std::shared_ptr<state> binding;
+};
+}

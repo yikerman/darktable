@@ -1,0 +1,7 @@
+dt_halide_kernels(${DT_SRC}/halide/material.cc invalid_coverage)
+add_library(dt_material STATIC ${DT_SRC}/common/render_assets.cc)
+target_link_libraries(dt_material PUBLIC dt_source dt_buffer PRIVATE dt_hl_invalid_coverage_cpu PkgConfig::GLIB)
+dt_test(MATERIAL ${DT_TESTS}/MATERIAL/assets.cc dt_material dt_revision dt_tiles TIFF::TIFF)
+if(BUILD_TESTING)
+  target_compile_definitions(test_MATERIAL PRIVATE DT_MODEL_FIXTURE="${DT_SRC}/tests/unittests/ai/models/test-multiply")
+endif()

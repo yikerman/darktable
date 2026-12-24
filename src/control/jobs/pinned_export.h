@@ -18,7 +18,8 @@
 
 namespace dt
 {
-enum class export_format { tiff };
+enum class export_format { tiff, png, jpeg, ppm, pfm, copy, pdf, jxl, heif, webp, exr, j2k, avif, xcf };
+enum class jpeg_sampling { automatic, yuv444, yuv440, yuv422, yuv420 };
 enum class collision_policy { skip, replace };
 
 struct export_output
@@ -27,6 +28,10 @@ struct export_output
   export_format format = export_format::tiff;
   collision_policy collision = collision_policy::skip;
   std::map<std::string, std::string> metadata{};
+  std::optional<int> quality{}, compression{};
+  bool discard_alpha = false;
+  std::optional<std::string> mask_name{};
+  jpeg_sampling sampling = jpeg_sampling::automatic;
 };
 
 struct pinned_export

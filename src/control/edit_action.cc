@@ -15,12 +15,13 @@ namespace dt
 edit_actions::edit_actions(edit_session &session, edit_events &events, exposure_facts facts)
   : session(session), events(events), facts(facts) {}
 
-std::optional<gesture> edit_actions::begin(session_id id, instance_id target, exposure_field field)
+std::optional<gesture> edit_actions::begin(session_id id, instance_id target,
+                                           std::optional<exposure_field> field)
 {
   if(id != session.id() || !pending.empty()) return {};
   const auto &stack = session.current()->stack;
   const auto item = std::ranges::find(stack, target, &instance::id);
-  if(item == stack.end() || !std::holds_alternative<exposure>(item->params)) return {};
+  if(item == stack.end() || (field && !std::holds_alternative<exposure>(item->params))) return {};
   auto token = session.begin(target);
   if(token) active_field = field;
   return token;
@@ -39,7 +40,23 @@ edit_result edit_actions::apply(const edit_command &command)
   if(std::holds_alternative<redo>(command))
     return session.redo() ? edit_result::changed : edit_result::rejected;
 
+  if(const auto *select = std::get_if<select_revision>(&command))
+    return session.select(select->root);
+
   edit next = *session.current();
+  if(const auto *change = std::get_if<replace_settings>(&command))
+  {
+    if(change->drag != session.dragging()
+       || (change->drag && (active_field || change->target != change->drag->instance)))
+      return edit_result::rejected;
+    auto item = std::ranges::find(next.stack, change->target, &instance::id);
+    if(item == next.stack.end() || change->params.index() != item->params.index())
+      return edit_result::rejected;
+    item->params = change->params;
+    if(validate_order(next) != order_error::none) return edit_result::rejected;
+    if(change->drag) return session.update(*change->drag, std::move(next));
+    return session.apply(std::move(next));
+  }
   if(const auto *set = std::get_if<set_exposure>(&command))
   {
     if(set->drag != session.dragging()

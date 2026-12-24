@@ -6,6 +6,7 @@
 */
 
 #include "develop/render/evaluate.h"
+#include "common/render_assets.h"
 #include "develop/render/coverage.h"
 #include "develop/render/delivery.h"
 #include "develop/render/secondary.h"
@@ -107,7 +108,14 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
                              step.leave, image.working);
     }
     for(const auto id : step.produce)
-      planes.emplace(id, make_coverage(image.masks.at(id), current, candidate ? &*candidate : nullptr, planes));
+    {
+      const auto &part = image.masks.at(id);
+      std::optional<image_buffer> raster;
+      if(const auto *asset = std::get_if<asset_id>(&part.value))
+        raster = decode_raster(request.closure.resources.assets.at(*asset), current.bounds());
+      planes.emplace(id, make_coverage(part, current, candidate ? &*candidate : nullptr, planes,
+                                       raster ? &*raster : nullptr));
+    }
     if(step.apply)
       current = !item.coverage && item.opacity == 1 && item.mode == DEVELOP_BLEND_NORMAL2
                   ? *candidate : blend_scene(current, *candidate, item, planes);

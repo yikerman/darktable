@@ -20,7 +20,9 @@ void browse_session::refresh(catalog_store &store, browse_query next)
      || (next.label && (*next.label < 0 || *next.label > 4)))
     throw std::invalid_argument("invalid collection filter");
 
-  std::string sql = "SELECT id,source,head,rating,rejected FROM versions v"
+  std::string sql = "SELECT id,source,head,rating,rejected,"
+                    " (SELECT path FROM locations WHERE source=v.source ORDER BY offline,path LIMIT 1)"
+                    " FROM versions v"
                     " WHERE removed=0 AND (?1=0 OR rejected=0) AND rating>=?2"
                     " AND (?3='' OR EXISTS(SELECT 1 FROM version_tags JOIN tags ON tag=tags.id"
                     " WHERE version=v.id AND name=?3))"
@@ -37,7 +39,8 @@ void browse_session::refresh(catalog_store &store, browse_query next)
     browse_row row{{result.integer(0)}, {}, {}, int(result.integer(3)), bool(result.integer(4))};
     std::ranges::copy(result.blob(1), row.source.bytes.begin());
     if(!result.is_null(2)) row.head = revision_id{result.integer(2)};
-    rows.push_back(row);
+    row.filename = std::filesystem::path(result.text(5)).filename();
+    rows.push_back(std::move(row));
   }
   project(std::move(rows), next.group_sources);
   query = std::move(next);

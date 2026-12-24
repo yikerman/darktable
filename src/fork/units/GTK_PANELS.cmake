@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_panels STATIC ${DT_SRC}/libs/lib.cc ${DT_SRC}/gui/desktop/curve.cc)
+  target_link_libraries(dt_panels PUBLIC dt_quick dt_switch dt_style dt_theme dt_dialogs dt_paint)
+  dt_gtk_test(GTK_PANELS ${DT_TESTS}/GTK_PANELS/panels.cc dt_darkroom TIFF::TIFF)
+endif()

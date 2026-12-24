@@ -1,0 +1,98 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "imageio/encoders/encoder.h"
+#include "imageio/encoders/stream.h"
+#include "dt_hl_pq_light_u8_cpu.h"
+#include "dt_hl_pq_light_u16_cpu.h"
+
+#include <HalideBuffer.h>
+#include <bit>
+#include <png.h>
+
+namespace dt
+{
+static void _validate(const pinned_export &job)
+{
+  const auto &o = job.output;
+  const int level = o.compression.value_or(6);
+  if(job.request->delivery.model != color_model::rgb || job.request->options.depth == precision::f32
+     || o.mask_name || o.discard_alpha || o.quality || level < 0 || level > 9)
+    throw std::invalid_argument("unsupported PNG output");
+}
+
+struct png_writer
+{
+  png_struct *png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  png_info *info = png ? png_create_info_struct(png) : nullptr;
+
+  ~png_writer() { png_destroy_write_struct(&png, &info); }
+};
+
+template<typename T>
+static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &image,
+                  const export_output &output, std::stop_token stop)
+{
+  const bool pq = image.cicp && image.cicp->transfer == 16;
+  float levels[2]{};
+  if(pq)
+  {
+    Halide::Runtime::Buffer<float, 1> light(levels, 2);
+    auto measure = sizeof(T) == 1 ? dt_hl_pq_light_u8_cpu : dt_hl_pq_light_u16_cpu;
+    if(measure(pixels.raw(), light.raw_buffer())) throw std::runtime_error("measuring PQ light failed");
+  }
+  const auto r = pixels.bounds();
+  const auto stream = encoder_stream(fd);
+  static const std::map<std::string, const char *> keys{
+    {"artist", "Author"}, {"title", "Title"}, {"description", "Description"}, {"copyright", "Copyright"}
+  };
+  png_writer writer;
+  auto *p = writer.png;
+  auto *info = writer.info;
+  if(!info) throw std::bad_alloc();
+  if(setjmp(png_jmpbuf(p))) throw std::runtime_error("PNG encoding failed");
+
+  png_init_io(p, stream.get());
+  png_set_IHDR(p, info, r.width, r.height, 8 * sizeof(T), PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+               PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  png_set_compression_level(p, output.compression.value_or(6));
+  if(const auto &t = image.cicp)
+    png_set_cICP(p, info, t->primaries, t->transfer, t->matrix, t->full_range);
+  if(pq) png_set_cLLI(p, info, levels[0], levels[1]);
+  if(image.icc)
+  {
+    const auto bytes = image.icc->bytes();
+    png_set_iCCP(p, info, "ICC", PNG_COMPRESSION_TYPE_BASE, bytes.data(), bytes.size());
+  }
+  for(const auto &[key, value] : output.metadata)
+  {
+    png_text text{};
+    text.compression = PNG_ITXT_COMPRESSION_NONE;
+    text.key = const_cast<char *>(keys.at(key));
+    text.text = const_cast<char *>(value.c_str());
+    png_set_text(p, info, &text, 1);
+  }
+  png_write_info(p, info);
+  if constexpr(sizeof(T) == 2 && std::endian::native == std::endian::little) png_set_swap(p);
+  for(int y = 0; y < r.height; ++y)
+  {
+    check_canceled(stop);
+    png_write_row(p, pixels.raw()->host + std::size_t(y) * pixels.row_stride() * sizeof(T));
+  }
+  png_write_end(p, info);
+  if(fflush(stream.get())) throw std::system_error(errno, std::generic_category());
+}
+
+static void _write(int fd, const encoded_image &image, const image_buffer *,
+                   const export_output &output, std::stop_token stop)
+{
+  if(auto *p = std::get_if<sample_buffer<std::uint8_t>>(&image.pixels)) _rows(fd, *p, image, output, stop);
+  else _rows(fd, std::get<sample_buffer<std::uint16_t>>(image.pixels), image, output, stop);
+}
+
+extern const encoder png_encoder{_validate, _write};
+}

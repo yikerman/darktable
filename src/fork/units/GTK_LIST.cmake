@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  add_library(dt_thumbtable STATIC ${DT_SRC}/dtgtk/thumbtable.cc)
+  target_link_libraries(dt_thumbtable PUBLIC dt_thumbnails dt_canvas)
+  dt_gtk_test(GTK_LIST ${DT_TESTS}/GTK_LIST/recycle.cc dt_thumbtable dt_library dt_theme TIFF::TIFF)
+endif()

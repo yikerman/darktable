@@ -22,6 +22,15 @@ struct set_exposure
   std::optional<gesture> drag{};
 };
 struct end_drag { gesture token; bool cancel = false; };
+// operation-local correction produces one complete replacement, including
+// any coupled fields. preserve the target instance and its mask bindings.
+struct replace_settings
+{
+  instance_id target;
+  settings params;
+  std::optional<gesture> drag{};
+};
+struct select_revision { edit_session::snapshot root; };
 struct set_enabled { instance_id target; bool enabled; };
 struct add_instance
 {
@@ -36,7 +45,7 @@ struct undo {};
 struct redo {};
 
 using edit_command = std::variant<set_exposure, end_drag, set_enabled, add_instance, delete_instance,
-                                  reorder, duplicate_group, undo, redo>;
+                                  reorder, duplicate_group, undo, redo, replace_settings, select_revision>;
 
 enum class action_result { rejected, unchanged, changed, queued };
 
@@ -45,7 +54,8 @@ class edit_actions
 public:
   edit_actions(edit_session &session, edit_events &events, exposure_facts facts = {});
   void set_exposure_facts(exposure_facts input) { facts = input; }
-  std::optional<gesture> begin(session_id id, instance_id target, exposure_field field);
+  std::optional<gesture> begin(session_id id, instance_id target,
+                               std::optional<exposure_field> field = {});
   action_result send(session_id id, edit_command command);
 
 private:

@@ -8,10 +8,11 @@
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
 #include "develop/render/photo.h"
-#include "develop/render/delivery.h"
+#include "imageio/encoders/encoder.h"
 
 #include <fcntl.h>
-#include <tiffio.h>
+#include <glib.h>
+#include <algorithm>
 #include <unistd.h>
 
 #include <cerrno>
@@ -41,60 +42,50 @@ struct temporary
   temporary(const temporary &) = delete;
 };
 
-template<typename T>
-void _write_tiff(int fd, const sample_buffer<T> &pixels, const pinned_asset &profile,
-                 const export_output &output, std::stop_token stop)
+bool _text(const std::string &value)
 {
-  const int copy = dup(fd);
-  if(copy < 0) throw std::system_error(errno, std::generic_category());
-  std::unique_ptr<TIFF, decltype(&TIFFClose)> t(TIFFFdOpen(copy, "output", "w"), TIFFClose);
-  if(!t)
-  {
-    close(copy);
-    throw std::runtime_error("cannot open TIFF");
-  }
-  const auto tag = [&](ttag_t id, auto... args) {
-    if(!TIFFSetField(t.get(), id, args...)) throw std::runtime_error("cannot set TIFF field");
-  };
-  const auto r = pixels.bounds();
-  tag(TIFFTAG_IMAGEWIDTH, r.width);
-  tag(TIFFTAG_IMAGELENGTH, r.height);
-  tag(TIFFTAG_BITSPERSAMPLE, int(sizeof(T) * 8));
-  tag(TIFFTAG_SAMPLEFORMAT, std::is_same_v<T, float> ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
-  tag(TIFFTAG_SAMPLESPERPIXEL, 4);
-  const bool inks = pixels.format().role == channel_role::ink;
-  tag(TIFFTAG_PHOTOMETRIC, inks ? PHOTOMETRIC_SEPARATED : PHOTOMETRIC_RGB);
-  tag(TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-  tag(TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
-  tag(TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(t.get(), 0));
-  if(inks) tag(TIFFTAG_INKSET, INKSET_CMYK);
-  else
-  {
-    std::uint16_t alpha = EXTRASAMPLE_UNASSALPHA;
-    tag(TIFFTAG_EXTRASAMPLES, 1, &alpha);
-  }
-  tag(TIFFTAG_ICCPROFILE, std::uint32_t(profile.bytes().size()), profile.bytes().data());
-  tag(TIFFTAG_SOFTWARE, "darktable");
-  static const std::map<std::string, ttag_t> fields{
-    {"artist", TIFFTAG_ARTIST}, {"title", TIFFTAG_DOCUMENTNAME},
-    {"description", TIFFTAG_IMAGEDESCRIPTION}, {"copyright", TIFFTAG_COPYRIGHT}
-  };
-  for(const auto &[key, value] : output.metadata)
-  {
-    if(!fields.contains(key) || value.find('\0') != std::string::npos)
-      throw std::invalid_argument("unsupported TIFF metadata field");
-    tag(fields.at(key), value.c_str());
-  }
-  for(int y = 0; y < r.height; ++y)
-  {
-    check_canceled(stop);
-    auto *row = pixels.raw()->host + std::size_t(y) * pixels.row_stride() * sizeof(T);
-    if(TIFFWriteScanline(t.get(), row, y) < 0) throw std::runtime_error("cannot write TIFF row");
-  }
-  if(!TIFFWriteDirectory(t.get()) || !TIFFFlush(t.get())) throw std::runtime_error("cannot finish TIFF");
+  if(!g_utf8_validate(value.data(), value.size(), nullptr)) return false;
+  return std::ranges::none_of(value, [](unsigned char c) {
+    return c < 0x20 && c != '\n' && c != '\r' && c != '\t';
+  });
 }
 
-void _encode(int fd, const pinned_export &job, const decoded_image *input, std::stop_token stop)
+const encoder *_check(const pinned_export &job)
+{
+  const auto &out = job.output;
+  const auto &request = *job.request;
+  const auto &options = request.options;
+  const auto name = out.path.filename();
+  if(name.empty() || name == "." || name == ".." || out.path.native().find('\0') != std::string::npos)
+    throw std::invalid_argument("missing or invalid export filename");
+  if(out.format != export_format::jpeg && out.sampling != jpeg_sampling::automatic)
+    throw std::invalid_argument("subsampling requires JPEG");
+  if(out.format == export_format::copy)
+  {
+    if(!out.metadata.empty() || out.quality || out.compression || out.mask_name || out.discard_alpha)
+      throw std::invalid_argument("a copy preserves the original bytes");
+    return nullptr;
+  }
+
+  const auto *codec = find_encoder(out.format);
+  if(!codec) throw std::invalid_argument("encoder unavailable");
+  const bool ink = request.delivery.model == color_model::cmyk;
+  const auto format = ink ? sample_format{color_model::cmyk, channel_role::ink}
+                          : sample_format{color_model::rgb, channel_role::alpha};
+  if(options.quality != render_quality::full || options.display || options.uncropped
+     || options.format != format || (ink && (options.depth == precision::f32 || out.discard_alpha)))
+    throw std::invalid_argument("unsupported file delivery");
+  if(out.mask_name && (!options.plane || out.mask_name->empty() || !_text(*out.mask_name)))
+    throw std::invalid_argument("a named mask requires a selected coverage plane");
+  for(const auto &[key, value] : out.metadata)
+    if((key != "artist" && key != "title" && key != "description" && key != "copyright") || !_text(value))
+      throw std::invalid_argument("invalid export metadata");
+  codec->validate(job);
+  return codec;
+}
+
+void _encode(int fd, const encoder &codec, const pinned_export &job, const decoded_image *input,
+             std::stop_token stop)
 {
   const auto &request = *job.request;
   const auto &image = *request.closure.root;
@@ -105,11 +96,33 @@ void _encode(int fd, const pinned_export &job, const decoded_image *input, std::
     throw std::invalid_argument("decoded image does not match export request");
   check_canceled(stop);
   auto evaluated = evaluate_photo(job.request, *input);
+  if(job.output.mask_name && !evaluated.plane) throw std::invalid_argument("inactive export mask");
   const auto result = deliver_pixels(request, evaluated);
   check_canceled(stop);
-  std::visit([&](const auto &pixels) { _write_tiff(fd, pixels, *result.icc, job.output, stop); },
-             result.pixels);
+  codec.write(fd, result, job.output.mask_name ? &*evaluated.plane : nullptr, job.output, stop);
 }
+}
+
+bool format_available(export_format format)
+{
+  return format == export_format::copy || find_encoder(format);
+}
+
+void validate_export(const pinned_export &job)
+{
+  _check(job);
+}
+
+void write_bytes(int fd, std::span<const std::uint8_t> bytes, std::stop_token stop)
+{
+  while(!bytes.empty())
+  {
+    check_canceled(stop);
+    const auto n = write(fd, bytes.data(), std::min<std::size_t>(bytes.size(), 1 << 20));
+    if(n < 0 && errno == EINTR) continue;
+    if(n <= 0) throw std::system_error(n ? errno : EIO, std::generic_category());
+    bytes = bytes.subspan(n);
+  }
 }
 
 file_result reconcile_file(const std::filesystem::path &path, file_result result)
@@ -126,18 +139,11 @@ static file_result _deliver(const pinned_export &job, const decoded_image *input
   check_canceled(stop);
   try
   {
-    const auto &request = *job.request;
-    const auto &options = request.options;
-    const bool ink = request.delivery.model == color_model::cmyk;
-    const auto format = ink ? sample_format{color_model::cmyk, channel_role::ink}
-                            : sample_format{color_model::rgb, channel_role::alpha};
-    if(job.output.format != export_format::tiff || options.quality != render_quality::full
-       || options.format != format || (ink && options.depth == precision::f32)
-       || dt_colorspaces_hdr_transfer(request.delivery.settings.type))
-      throw std::invalid_argument("unsupported TIFF output");
+    const auto *codec = _check(job);
     const auto parent = path.parent_path();
     temporary temp(parent);
-    _encode(temp.fd, job, input, stop);
+    if(codec) _encode(temp.fd, *codec, job, input, stop);
+    else write_bytes(temp.fd, job.request->original().bytes(), stop);
     if(fsync(temp.fd)) throw std::system_error(errno, std::generic_category());
     const auto bytes = pinned_source::read(temp.path);
     if(!bytes) throw std::runtime_error("cannot verify encoded file");

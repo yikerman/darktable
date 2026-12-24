@@ -11,6 +11,7 @@
 #include "gui/presenter.hpp"
 #include "gui/color_picker_proxy.hpp"
 #include "imageio/input.h"
+#include "libs/modulegroups.hpp"
 #include "views/edit_switch.h"
 
 namespace dt
@@ -39,6 +40,10 @@ public:
   GtkWidget *canvas(bool proof = false) const;
   std::shared_ptr<render_view> view(bool proof = false) const;
   GtkWidget *exposure_slider(instance_id target) const;
+  GtkBox *toolbar() const { return tools; }
+  GtkBox *footer() const { return bottom; }
+  void set_panels(std::span<const panel_definition> definitions);
+  panel_stack *panels() const { return modules.get(); }
 
 private:
   struct screen
@@ -48,6 +53,7 @@ private:
     std::shared_ptr<render_view> view;
     display_targets targets;
     std::vector<measurement_request> readings{};
+    edit_session::snapshot reference{};
   };
   struct loading
   {
@@ -62,6 +68,7 @@ private:
   edit_switch images;
   bool owned;
   screen primary, proof;
+  GtkBox *tools, *bottom;
   GtkBox *controls;
   GtkBox *center;
   GtkLabel *status;
@@ -71,7 +78,8 @@ private:
   GtkDropDown *mode;
   std::optional<exposure_suggestion> suggestion;
   GtkWidget *layout;
-  std::vector<std::pair<instance_id, GtkWidget *>> sliders;
+  std::vector<panel_definition> definitions;
+  std::unique_ptr<panel_stack> modules;
   std::optional<loading> pending;
   std::optional<decoded_image> source;
   edit_events::subscription listener;
@@ -86,7 +94,8 @@ private:
   void schedule();
   void poll();
   void bind(screen &s);
-  void refresh_controls(bool rebind = false);
+  void bind_panels();
+  void show_reference(edit_session::snapshot reference);
   void add_exposure();
   void request(screen &s);
   void disconnect();

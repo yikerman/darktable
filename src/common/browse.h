@@ -34,6 +34,7 @@ struct browse_row
   bool rejected;
   std::size_t group_size = 1;
   bool expanded = false;
+  std::string filename{};
 };
 
 struct browse_cell

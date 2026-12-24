@@ -83,6 +83,16 @@ edit_result edit_session::cancel(gesture token)
   return changed ? edit_result::changed : edit_result::unchanged;
 }
 
+edit_result edit_session::select(const snapshot &revision)
+{
+  if(active) return edit_result::rejected;
+  if(revision == accepted()) return edit_result::unchanged;
+  const auto item = std::ranges::find(history, revision);
+  if(item == history.end()) return edit_result::rejected;
+  cursor = item - history.begin();
+  return edit_result::changed;
+}
+
 bool edit_session::undo()
 {
   if(active || cursor == 0) return false;

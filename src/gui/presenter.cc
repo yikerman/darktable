@@ -61,7 +61,9 @@ static canvas_state &_state(GtkWidget *widget)
   return *reinterpret_cast<DtCanvas *>(widget)->state;
 }
 
-static GdkTexture *_texture(const render_frame &frame)
+}
+
+GdkTexture *frame_texture(const render_frame &frame)
 {
   const auto &pixels = frame.pixels;
   if(pixels.format() != sample_format{color_model::rgb, channel_role::alpha})
@@ -96,6 +98,8 @@ static GdkTexture *_texture(const render_frame &frame)
   return texture;
 }
 
+namespace
+{
 static void _snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
 {
   const auto map = canvas_mapping(widget);
@@ -182,7 +186,7 @@ bool present_canvas(GtkWidget *canvas)
   auto &state = _state(canvas);
   auto current = state.view->accepted();
   if(!current || current == state.displayed || !state.view->current(current->id)) return false;
-  auto *texture = _texture(*current->frame);
+  auto *texture = frame_texture(*current->frame);
   g_clear_object(&state.texture);
   state.texture = texture;
   state.displayed = std::move(current);

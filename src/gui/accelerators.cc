@@ -35,9 +35,10 @@ static field_view _field(exposure_field field)
 }
 
 GtkWidget *exposure_control(exposure_target target, edit_session &editor, edit_actions &actions,
-                            edit_events &events)
+                            edit_events &events, std::optional<exposure> defaults)
 {
-  const auto field = _field(target.field);
+  auto field = _field(target.field);
+  if(defaults) field.limits.reset = exposure_value(*defaults, target.field);
   const auto root = editor.current();
   const auto item = std::ranges::find(root->stack, target.instance, &instance::id);
   std::string label = field.label;

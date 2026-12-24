@@ -9,6 +9,7 @@
 
 #include "develop/edit.h"
 #include <memory>
+#include <span>
 
 namespace dt
 {
@@ -41,6 +42,8 @@ public:
   edit_result update(gesture token, edit next);
   edit_result finish(gesture token);
   edit_result cancel(gesture token);
+  std::span<const snapshot> revisions() const { return history; }
+  edit_result select(const snapshot &revision);
   bool undo();
   bool redo();
 

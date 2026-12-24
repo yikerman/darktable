@@ -1,5 +1,5 @@
 if(BUILD_DESKTOP)
   add_library(dt_darkroom STATIC ${DT_SRC}/views/darkroom.cc)
-  target_link_libraries(dt_darkroom PUBLIC dt_switch dt_control dt_canvas dt_shell dt_input_image dt_picker)
+  target_link_libraries(dt_darkroom PUBLIC dt_switch dt_control dt_canvas dt_shell dt_input_image dt_picker dt_panels)
   dt_gtk_test(DARKROOM ${DT_TESTS}/DARKROOM/editor.cc dt_darkroom TIFF::TIFF)
 endif()
