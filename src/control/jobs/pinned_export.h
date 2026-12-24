@@ -1,0 +1,50 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "control/work_queue.h"
+#include "develop/render/request.h"
+#include "develop/session.h"
+
+#include <filesystem>
+#include <map>
+#include <string>
+#include <utility>
+
+namespace dt
+{
+enum class export_format { tiff };
+enum class collision_policy { skip, replace };
+
+struct export_output
+{
+  std::filesystem::path path;
+  export_format format = export_format::tiff;
+  collision_policy collision = collision_policy::skip;
+  std::map<std::string, std::string> metadata{};
+};
+
+struct pinned_export
+{
+  request_ptr request;
+  export_output output;
+};
+
+pinned_export pin_export(edit_session::snapshot root, const revision_resources &available,
+                         render_options options, export_output output,
+                         std::optional<bound_target> replacement = {});
+
+[[nodiscard]] auto submit_export(work_queue &queue, pinned_export input, auto deliver)
+{
+  return queue.submit([input = std::move(input), deliver = std::move(deliver)](std::stop_token stop) {
+    check_canceled(stop);
+    // only the destination knows when cancellation gives way to publication
+    return deliver(input, stop);
+  });
+}
+}
