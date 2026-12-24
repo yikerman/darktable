@@ -22,7 +22,8 @@ pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect o
   if(std::holds_alternative<blur>(params) || std::holds_alternative<operation_values>(params))
   {
     const auto *filter = std::get_if<blur>(&params);
-    const std::int64_t r = filter ? filter->radius : support_for(std::get<operation_values>(params), scale).radius;
+    const std::int64_t r = filter ? filter->radius : support_for(
+        std::get<operation_values>(params), {frame.width, frame.height, scale}).radius;
     if(r < 0) return frame;
     if(!r) return output;
     const auto x = std::max<std::int64_t>(frame.x, output.x - r);

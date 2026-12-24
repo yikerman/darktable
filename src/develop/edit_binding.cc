@@ -60,16 +60,18 @@ bool valid_operation(const operation_values &values)
   return !spec.valid || spec.valid(values);
 }
 
-operation_support support_for(const operation_values &values, double scale)
+operation_support support_for(const operation_values &values, operation_grid grid)
 {
   const auto support = operation(values.name).support;
-  return support ? support(values, scale) : operation_support{};
+  return support ? support(values, grid) : operation_support{};
 }
 
-std::size_t operation_scratch(const operation_values &values, std::size_t pixels, double scale)
+std::size_t operation_scratch(const operation_values &values, std::size_t pixels, operation_grid grid)
 {
-  const auto s = support_for(values, scale);
-  if(pixels && s.bytes_per_pixel > (SIZE_MAX - s.fixed_bytes) / pixels) throw std::bad_alloc();
-  return s.fixed_bytes + s.bytes_per_pixel * pixels;
+  const auto s = support_for(values, grid);
+  if(s.bytes_per_pixel > SIZE_MAX - s.managed_bytes_per_pixel) throw std::bad_alloc();
+  const auto per_pixel = s.bytes_per_pixel + s.managed_bytes_per_pixel;
+  if(pixels && per_pixel > (SIZE_MAX - s.fixed_bytes) / pixels) throw std::bad_alloc();
+  return s.fixed_bytes + per_pixel * pixels;
 }
 }

@@ -20,7 +20,10 @@ device_result<image_buffer> run_operation(const image_buffer &input, const opera
 
   const auto &kernel = kernel_for(context.params.name);
   const auto pixels = input.raw()->number_of_elements() / input.channels();
-  const auto scratch = budget.reserve(operation_scratch(context.params, pixels, input.grid().scale), stop);
+  const operation_grid grid{context.domain.width, context.domain.height, input.grid().scale};
+  const auto bytes = operation_scratch(context.params, pixels, grid);
+  const auto managed = support_for(context.params, grid).managed_bytes_per_pixel * pixels;
+  const auto scratch = budget.reserve(bytes - managed, stop);
   return run_device(target, budget, stop, [&](device_chain &chain) {
     return kernel(chain, input, context);
   });

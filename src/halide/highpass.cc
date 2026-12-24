@@ -28,7 +28,8 @@ public:
     inverted(x, y, c) = 100.f - clamp(lightness, 0.f, 100.f);
     const Func blurred = dt::box_mean(get_target(), input, inverted, radius, 1);
     const Expr detail = lightness + blurred(x, y, 0) - 100.f;
-    output(x, y, c) = select(c == 0, clamp(50.f + contrast * detail, 0.f, 100.f), 0.f);
+    output(x, y, c) = select(c == 0, clamp(50.f + contrast * detail, 0.f, 100.f),
+                              c == 3, input(x, y, 3), 0.f);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };

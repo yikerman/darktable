@@ -46,11 +46,19 @@ struct field_spec
   const char *tooltip = nullptr;
 };
 
+// dimensions cover the full operation input, even for a partial realization
+struct operation_grid
+{
+  int width, height;
+  double scale = 1;
+};
+
 struct operation_support
 {
   // negative radius means the whole domain, including scan-ordered work
   int radius = 0;
   std::size_t bytes_per_pixel = 0, fixed_bytes = 0;
+  std::size_t managed_bytes_per_pixel = 0; // reserved by device_chain on allocation
 };
 
 struct operation_preset
@@ -64,7 +72,7 @@ struct operation_spec
   const char *name, *label;
   color_model model;
   std::vector<field_spec> fields;
-  operation_support (*support)(const operation_values &, double scale) = nullptr;
+  operation_support (*support)(const operation_values &, operation_grid grid) = nullptr;
   bool (*valid)(const operation_values &) = nullptr;
   bool uses_target = false;
   bool blend = true;
@@ -76,6 +84,6 @@ const operation_spec &operation(std::string_view name);
 operation_values defaults(std::string_view name);
 operation_values preset(std::string_view name, const operation_preset &choice);
 bool valid_operation(const operation_values &values);
-operation_support support_for(const operation_values &values, double scale = 1);
-std::size_t operation_scratch(const operation_values &values, std::size_t pixels, double scale = 1);
+operation_support support_for(const operation_values &values, operation_grid grid);
+std::size_t operation_scratch(const operation_values &values, std::size_t pixels, operation_grid grid);
 }

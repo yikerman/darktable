@@ -48,7 +48,7 @@ struct footprint
       planes += step.produce.size();
       const auto &p = stage.image->stack[step.index].params;
       if(const auto *op = std::get_if<operation_values>(&p); op && step.candidate)
-        whole |= operation(op->name).model == color_model::none || support_for(*op, grid.scale).radius < 0;
+        whole |= operation(op->name).model == color_model::none || support_for(*op, {frame.width, frame.height, grid.scale}).radius < 0;
       if(const auto *edges = std::get_if<crop>(&p); edges && step.apply)
       {
         frame = grid_map(crop_area(frame, *edges), 1).bounds();
@@ -102,7 +102,10 @@ struct footprint
     {
       const auto &step = stage.steps[i];
       if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params); p && step.candidate)
-        peak = std::max(peak, operation_scratch(*p, count, domains[i].grid.scale));
+      {
+        const auto &d = domains[i];
+        peak = std::max(peak, operation_scratch(*p, count, {d.bounds.width, d.bounds.height, d.grid.scale}));
+      }
     }
     if(peak > limit - bytes) throw std::bad_alloc();
     bytes += peak;

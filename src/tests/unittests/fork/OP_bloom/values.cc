@@ -41,7 +41,7 @@ int main(int argc, char **argv)
     return result.pixels;
   };
 
-  if(support_for(params).radius != 8 * 53 || support_for(params, .5).radius != 8 * 27) return 1;
+  if(support_for(params, {9, 7}).radius != 8 * 53 || support_for(params, {9, 7, .5}).radius != 8 * 27) return 1;
   auto swatch = image_buffer::allocate({0, 0, 1, 1}, lab);
   for(int c = 0; c < 4; ++c) swatch(0, 0, c) = 0;
   swatch(0, 0) = 75;
@@ -52,7 +52,7 @@ int main(int argc, char **argv)
   params.fields.at("size") = 100.f;
   params.fields.at("strength") = 99.f;
   params.fields.at("threshold") = 80.f;
-  if(support_for(params, 2).radius != 8 * 256) return 2;
+  if(support_for(params, {9, 7, 2}).radius != 8 * 256) return 2;
   swatch(0, 0) = 125;
   _expect(apply(swatch)(0, 0), 62.5);
 
@@ -91,7 +91,7 @@ int main(int argc, char **argv)
     _expect(filtered(reach, 4), 100. / paths);
     _expect(filtered(-reach - 1, 4), 0);
   }
-  const auto scratch = operation_scratch(params, 3);
+  const auto scratch = operation_scratch(params, 3, {3, 1});
   if(!scratch) return 5;
   try
   {
