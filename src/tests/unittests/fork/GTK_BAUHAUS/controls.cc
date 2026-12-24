@@ -192,6 +192,28 @@ int main()
   g_object_unref(tool);
   if(!removed || !canceled) return 16;
 
+  auto *soft = slider("radius", {0, 50, .1, 15, 2, 1, 30}, 15, {});
+  gtk_box_append(box, soft);
+  auto *surface = track(soft);
+  gtk_test_widget_wait_for_draw(surface);
+  auto *stylus = _stylus(surface);
+  const double right = gtk_widget_get_width(surface) - 7.;
+  auto *spin = entry(soft);
+  gtk_spin_button_set_value(spin, 45);
+  g_signal_emit_by_name(stylus, "down", 7., 9.);
+  if(gtk_spin_button_get_value(spin) != 1) return 18;
+  g_signal_emit_by_name(stylus, "motion", (7. + right) / 2, 9.);
+  if(gtk_spin_button_get_value(spin) != 23) return 19;
+  g_signal_emit_by_name(stylus, "up", right, 9.);
+  if(gtk_spin_button_get_value(spin) != 45) return 20;
+  set_value(soft, .5);
+  g_signal_emit_by_name(stylus, "down", 7., 9.);
+  if(gtk_spin_button_get_value(spin) != .5) return 21;
+  g_signal_emit_by_name(stylus, "up", right + 10, 9.);
+  if(gtk_spin_button_get_value(spin) != 30) return 22;
+  g_object_unref(stylus);
+  gtk_box_remove(box, soft);
+
   auto token = std::make_shared<int>();
   std::weak_ptr<int> alive = token;
   set_change(field, [token, &phases](drag_phase phase, double) { phases.push_back(phase); });

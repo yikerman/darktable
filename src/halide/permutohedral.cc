@@ -39,16 +39,15 @@ public:
     // the common spatial normalization cancels in the quotient
     const Expr w = exp(-distance);
     Func accum;
-    accum(x, y) = Tuple(0.f, 0.f, 0.f, 0.f, 0.f);
+    accum(x, y) = Tuple(0.f, 0.f, 0.f, 0.f);
     accum(x, y) = Tuple(accum(x, y)[0] + w * src(sx, sy, 0),
                         accum(x, y)[1] + w * src(sx, sy, 1),
                         accum(x, y)[2] + w * src(sx, sy, 2),
-                        accum(x, y)[3] + w * src(sx, sy, 3),
-                        accum(x, y)[4] + w);
+                        accum(x, y)[3] + w);
     const Expr interior = x >= input.dim(0).min() + radius && x <= input.dim(0).max() - radius
                        && y >= input.dim(1).min() + radius && y <= input.dim(1).max() - radius;
-    const Expr value = mux(c, { accum(x, y)[0], accum(x, y)[1], accum(x, y)[2], accum(x, y)[3] });
-    output(x, y, c) = select(interior, value / accum(x, y)[4], input(x, y, c));
+    const Expr value = mux(c, { accum(x, y)[0], accum(x, y)[1], accum(x, y)[2] });
+    output(x, y, c) = select(interior && c < 3, value / accum(x, y)[3], input(x, y, c));
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
@@ -73,12 +72,17 @@ struct Project
       elevated[i] = elevated[i + 1] - i * p[i - 1] * scale[i - 1] + (i + 2) * p[i] * scale[i];
     elevated[0] = elevated[1] + 2 * p[0] * scale[0];
 
-    Expr total = 0;
+    const Expr reciprocal = D == 5 ? Expr(1. / n) : Expr(1.f / n);
+    Expr total = cast<int64_t>(0);
     for(int i = 0; i < n; ++i)
     {
-      const Expr v = elevated[i] * (1.f / n);
+      const Expr v = elevated[i] * reciprocal;
       const Expr lo = floor(v) * n, hi = ceil(v) * n;
-      greedy[i] = cast<int>(select(hi - elevated[i] < elevated[i] - lo, hi, lo));
+      Expr nearest = select(hi - elevated[i] < elevated[i] - lo, hi, lo);
+      if constexpr(D == 5)
+        // reserve room for the rank correction, simplex offsets and neighbor lookup
+        nearest = require(abs(nearest) < INT32_MAX - 3 * n, nearest, "bilateral lattice key out of range");
+      greedy[i] = cast<int>(nearest);
       total += greedy[i];
       residual[i] = elevated[i] - greedy[i];
       rank[i] = 0;
@@ -96,11 +100,11 @@ struct Project
     Expr order = 0;
     for(int i = 0; i < n; ++i)
     {
-      const Expr shifted = rank[i] + total / n;
+      const Expr shifted = rank[i] + cast<int>(total / n);
       greedy[i] -= (shifted / n) * n;
       rank[i] = shifted % n;
       order += i << (3 * (D - rank[i]));
-      residual[i] = (elevated[i] - greedy[i]) * (1.f / n);
+      residual[i] = (elevated[i] - greedy[i]) * reciprocal;
     }
 
     Expr sorted[n];
@@ -108,7 +112,7 @@ struct Project
     {
       sorted[j] = 0.f;
       for(int i = 0; i < n; ++i)
-        sorted[j] += select(rank[i] == D - j, residual[i], 0.f);
+        sorted[j] += select(rank[i] == D - j, residual[i], cast(reciprocal.type(), 0));
     }
     std::vector<Expr> keys(greedy, greedy + D), weights{ sorted[0] + (1.f - sorted[D]) };
     keys.push_back(order);
@@ -116,7 +120,7 @@ struct Project
       weights.push_back(sorted[j] - sorted[j - 1]);
     // the residual comparisons must agree for every coordinate and weight.
     // reassociation can break ties differently and disconnect the simplex
-    simplex(k, x, y) = strict_float(Tuple(mux(k, keys), mux(k, weights)));
+    simplex(k, x, y) = strict_float(Tuple(mux(k, keys), cast<float>(mux(k, weights))));
 
     const int lanes = target.natural_vector_size<float>();
     simplex.bound(k, 0, n).unroll(k).vectorize(x, lanes, TailStrategy::GuardWithIf).parallel(y);
@@ -135,9 +139,13 @@ public:
   {
     Var x, y;
     dt::interleaved_rgba(input);
-    // the lattice phase is fixed to the image, including for a tile or viewport
-    project(get_target(), x, y, { x * spatial, y * spatial, input(x, y, 0) * range[0],
-                                  input(x, y, 1) * range[1], input(x, y, 2) * range[2] });
+    // absolute positions preserve the same lattice phase on every tile.
+    // at small range sigmas, HDR colors can exceed 2^24 lattice units.
+    // keep the fractional part until the simplex weights have been formed
+    project(get_target(), x, y, { cast<double>(x) * spatial, cast<double>(y) * spatial,
+                                  cast<double>(input(x, y, 0)) * range[0],
+                                  cast<double>(input(x, y, 1)) * range[1],
+                                  cast<double>(input(x, y, 2)) * range[2] });
   }
 };
 
@@ -235,14 +243,14 @@ class BilateralSlice : public Generator<BilateralSlice>
 {
 public:
   Slice<5> base;
+  Input<Buffer<float, 3>> input{ "input" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
     Var x, y, c;
-    output(x, y, c) = select(c == 3, 1.f, base(x, y, c));
-    dt::interleaved_rgba(output);
-    output.bound(c, 0, 4).reorder(c, x, y).vectorize(c).parallel(y);
+    output(x, y, c) = select(c == 3, input(x, y, 3), base(x, y, c));
+    dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
 

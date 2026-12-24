@@ -44,6 +44,7 @@ struct field_spec
   std::vector<const char *> choices{};
   double display_scale = 1; // min, max and step are in authored units
   const char *tooltip = nullptr;
+  double soft_min = min, soft_max = max;
 };
 
 // dimensions cover the full operation input, even for a partial realization

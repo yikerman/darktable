@@ -246,7 +246,8 @@ panel_content field_panel(const panel_context &context, instance_id id, bool qui
       const double value = f ? double(params.get(field.key)) : params.get<std::int32_t>(field.key);
       const auto scale = field.display_scale;
       const bauhaus::limits range{field.min * scale, field.max * scale, field.step * scale,
-                                  reset * scale, field.digits};
+                                  reset * scale, field.digits,
+                                  field.soft_min * scale, field.soft_max * scale};
       widget = bauhaus::slider(_(field.label), range, value * scale,
                                [owner, &field](drag_phase phase, double v) { owner->drag(field, phase, v); });
     }

@@ -18,6 +18,7 @@ struct limits
 {
   double min, max, step, reset;
   unsigned digits;
+  double soft_min = min, soft_max = max;
 };
 
 struct stop

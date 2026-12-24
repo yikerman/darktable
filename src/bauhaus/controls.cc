@@ -35,9 +35,18 @@ struct control
   double start_x = 0;
   bool syncing = false;
 
+  std::pair<double, double> track_limits() const
+  {
+    // numeric entry can extend the track, but a drag must keep its
+    // original coordinate system until release, including on refresh
+    const auto &v = initial.empty() ? values : initial;
+    return {std::min(bounds.soft_min, v.front()), std::max(bounds.soft_max, v.back())};
+  }
+
   double fraction(double value) const
   {
-    return (value - bounds.min) / (bounds.max - bounds.min);
+    const auto [lo, hi] = track_limits();
+    return std::clamp((value - lo) / (hi - lo), 0., 1.);
   }
 
   void check(const std::vector<double> &v) const
@@ -127,12 +136,13 @@ struct control
     if(initial.empty()) return;
     if(phase != drag_phase::cancel)
     {
-      const double span = bounds.max - bounds.min;
+      const auto [lo, hi] = track_limits();
+      const double span = hi - lo;
       const double x = sample.modifiers & GDK_CONTROL_MASK
                      ? initial[selected] + (sample.x - start_x) * span / (width * 10)
-                     : bounds.min + (sample.x - margin) * span / width;
+                     : lo + (sample.x - margin) * span / width;
       const double scale = std::pow(10., bounds.digits);
-      update(adjusted(std::round(x * scale) / scale));
+      update(adjusted(std::clamp(std::round(x * scale) / scale, lo, hi)));
     }
     if(phase == drag_phase::end || phase == drag_phase::cancel) finish(phase);
   }
@@ -285,7 +295,8 @@ GtkWidget *range(const char *label, limits bounds, std::vector<double> reset,
                  std::vector<double> values, range_change changed, std::vector<stop> gradient)
 {
   if(!std::isfinite(bounds.max - bounds.min) || !std::isfinite(bounds.step)
-     || !(bounds.min < bounds.max && bounds.step > 0) || bounds.digits > 20)
+     || !(bounds.min <= bounds.soft_min && bounds.soft_min < bounds.soft_max && bounds.soft_max <= bounds.max)
+     || !(bounds.step > 0) || bounds.digits > 20)
     throw std::invalid_argument("invalid slider limits");
   auto state = std::make_shared<control>();
   state->bounds = bounds;
