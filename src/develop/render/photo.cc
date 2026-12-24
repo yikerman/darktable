@@ -15,6 +15,8 @@ namespace dt
 {
 edit initial_edit(const decoded_image &image)
 {
+  if(image.facts.decoder == image_decoder::xtrans)
+    throw std::invalid_argument("X-Trans demosaic unavailable");
   edit value{};
   value.source = image.source;
   if(image.facts.decoder == image_decoder::bayer)

@@ -18,7 +18,7 @@ namespace dt
 enum class decode_quality { full, camera_preview };
 enum class image_decoder
 {
-  tiff, bayer, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
+  tiff, bayer, xtrans, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
 };
 enum class raw_backend { tiff, rawspeed, libraw };
 
@@ -33,6 +33,7 @@ struct input_facts
 
   // absolute sensor coordinates, including optical black margins
   bayer_pattern cfa{};
+  std::optional<std::array<std::uint8_t, 36>> xtrans{};
   std::array<float, 4> black{};
   float white = 65535;
   std::optional<std::array<float, 3>> as_shot_neutral;

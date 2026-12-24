@@ -101,6 +101,6 @@ encoded_image deliver_pixels(const render_request &request, const evaluated_imag
     pixels = _pack<std::uint8_t>(channels, options, dt_hl_pack_u8_cpu);
   else if(!floating_point(options.depth))
     pixels = _pack<std::uint16_t>(channels, options, dt_hl_pack_u16_cpu);
-  return {std::move(pixels), icc, cicp, options.depth, request.delivery.settings.intent};
+  return {std::move(pixels), icc, cicp, options.depth, request.delivery.settings.intent, request.delivery.linear_rgb};
 }
 }

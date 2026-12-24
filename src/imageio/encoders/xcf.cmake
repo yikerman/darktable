@@ -1,0 +1,13 @@
+option(USE_XCF "Build the XCF encoder when available" ON)
+set(xcf_src "${DT_SRC}/external/libxcf")
+if(USE_XCF AND EXISTS "${xcf_src}/xcf.c")
+  find_package(ZLIB QUIET)
+  if(ZLIB_FOUND)
+    # the vendored standalone CMake project forces the parent build configurations
+    add_library(dt_xcf STATIC "${xcf_src}/xcf.c" "${xcf_src}/xcf_names.c")
+    target_include_directories(dt_xcf PUBLIC "${xcf_src}")
+    target_compile_definitions(dt_xcf PRIVATE _DEFAULT_SOURCE)
+    target_link_libraries(dt_xcf PUBLIC ZLIB::ZLIB m)
+    dt_encoder(xcf dt_xcf dt_hl_layer_u8_cpu dt_hl_layer_u16_cpu dt_hl_layer_f16_cpu dt_hl_layer_f32_cpu)
+  endif()
+endif()

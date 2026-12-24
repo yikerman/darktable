@@ -22,6 +22,19 @@ enum class export_format { tiff, png, jpeg, ppm, pfm, copy, pdf, jxl, heif, webp
 enum class jpeg_sampling { automatic, yuv444, yuv440, yuv422, yuv420 };
 enum class collision_policy { skip, replace };
 
+enum class webp_hint { automatic, picture, photo, graphic };
+enum class cinema_preset { none, cinema2k_24, cinema2k_48, cinema4k_24 };
+
+enum class pdf_mode { image, draft, debug };
+
+struct pdf_page
+{
+  double width_points = 210 * 72. / 25.4, height_points = 297 * 72. / 25.4;
+  double margin_points = 0, dpi = 300;
+  bool rotate_to_fit = false;
+  pdf_mode mode = pdf_mode::image;
+};
+
 struct export_output
 {
   std::filesystem::path path;
@@ -35,6 +48,9 @@ struct export_output
   int decoding_speed = 0;
   bool keep_profile = true;
   bool monochrome = false;
+  std::optional<pdf_page> pdf{};
+  webp_hint webp = webp_hint::automatic;
+  cinema_preset cinema = cinema_preset::none;
 };
 
 struct pinned_export

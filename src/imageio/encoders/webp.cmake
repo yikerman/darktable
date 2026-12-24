@@ -1,0 +1,7 @@
+option(USE_WEBP "Use libwebp for WebP export" ON)
+if(USE_WEBP)
+  pkg_check_modules(DT_WEBP QUIET IMPORTED_TARGET libwebp>=1.0 libwebpmux)
+  if(DT_WEBP_FOUND)
+    dt_encoder(webp PkgConfig::DT_WEBP)
+  endif()
+endif()

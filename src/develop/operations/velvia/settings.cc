@@ -11,7 +11,7 @@ namespace dt::ops
 {
 extern const operation_spec velvia_spec{
   "velvia", "velvia", color_model::rgb,
-  {{"strength", "strength", 25.f, 0, 100, 1, 0},
-   {"bias", "mid-tones bias", 1.f, 0, 1, .01, 3}}
+  {{"strength", "strength (%)", 25.f, 0, 100, 1, 2},
+   {"bias", "mid-tones bias", 1.f, 0, 1, .01, 2}}
 };
 }

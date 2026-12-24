@@ -48,6 +48,7 @@ struct branch
 struct sensor_key
 {
   bayer_pattern cfa;
+  std::optional<std::array<std::uint8_t, 36>> xtrans;
   std::array<float, 4> black;
   float white;
   std::optional<std::array<float, 9>> xyz_to_camera;
@@ -124,8 +125,8 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   key->plane = o.plane;
   key->detail = o.detail;
   if(f.embedded_profile) key->embedded = f.embedded_profile->id();
-  if(f.decoder == image_decoder::bayer)
-    key->sensor = sensor_key{f.cfa, f.black, f.white, f.xyz_to_camera, f.calibration_illuminant, {}};
+  if(f.decoder == image_decoder::bayer || f.decoder == image_decoder::xtrans)
+    key->sensor = sensor_key{f.cfa, f.xtrans, f.black, f.white, f.xyz_to_camera, f.calibration_illuminant, {}};
 
   // closure order identifies each overlay's exact prefix, including local
   // self-views. the nested source ID fixes its intrinsic decoder facts.

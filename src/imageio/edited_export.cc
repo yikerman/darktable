@@ -65,6 +65,10 @@ const encoder *_check(const pinned_export &job)
     throw std::invalid_argument("monochrome requires AVIF");
   if(out.format != export_format::jxl && (out.decoding_speed || !out.keep_profile))
     throw std::invalid_argument("JPEG XL settings require JPEG XL");
+  if((out.pdf && out.format != export_format::pdf)
+     || (out.webp != webp_hint::automatic && out.format != export_format::webp)
+     || (out.cinema != cinema_preset::none && out.format != export_format::j2k))
+    throw std::invalid_argument("settings do not match the selected format");
   if(out.format == export_format::copy)
   {
     if(!out.metadata.empty() || out.quality || out.compression || out.mask_name || out.discard_alpha)

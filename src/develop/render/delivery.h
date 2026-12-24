@@ -42,6 +42,7 @@ struct encoded_image
   // integer codes are right-aligned. float encoders consume unclamped float32.
   precision depth;
   dt_iop_color_intent_t intent;
+  bool linear_rgb = false;
 };
 
 std::optional<cicp_tags> output_cicp(const bound_target &target);

@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "imageio/decoders/decoder.h"
+#include "imageio/decoders/raw.h"
 
 #include <tiffio.h>
 #include <algorithm>
@@ -154,14 +154,8 @@ static sample_buffer<std::uint16_t> _bayer(TIFF *file, input_facts &facts)
   {
     facts.cfa.sites[i] = pattern[i ^ phase];
     facts.black[i] = levels[count == 1 ? 0 : i ^ phase];
-    if(!(facts.black[i] >= 0 && facts.black[i] < facts.white))
-      throw std::invalid_argument("invalid sensor levels");
   }
-  constexpr std::array<bayer_pattern, 4> patterns{{
-    {{0, 1, 1, 2}}, {{1, 0, 2, 1}}, {{1, 2, 0, 1}}, {{2, 1, 1, 0}}
-  }};
-  if(std::ranges::find(patterns, facts.cfa) == patterns.end())
-    throw std::invalid_argument("not a Bayer mosaic");
+  validate_mosaic(facts);
 
   auto raw = sample_buffer<std::uint16_t>::allocate(facts.full, {color_model::none, channel_role::sensor});
   _rows(file, facts.full, raw.raw()->host, sizeof(std::uint16_t));
