@@ -14,27 +14,12 @@ namespace dt
 {
 static constexpr char _subscription[] = "dt-exposure-subscription";
 
-static double _value(const exposure &e, exposure_field field)
-{
-  switch(field)
-  {
-    case exposure_field::ev: return e.ev;
-    case exposure_field::black: return e.black;
-    case exposure_field::compensate_bias: return e.compensate_bias;
-    case exposure_field::compensate_highlights: return e.compensate_highlights;
-    case exposure_field::deflicker: return e.deflicker;
-    case exposure_field::percentile: return e.percentile;
-    case exposure_field::target: return e.target;
-  }
-  g_assert_not_reached();
-}
-
 static void _refresh(GtkWidget *slider, const edit &image, instance_id target, exposure_field field)
 {
   const auto item = std::ranges::find(image.stack, target, &instance::id);
   const auto *e = item == image.stack.end() ? nullptr : std::get_if<exposure>(&item->params);
   gtk_widget_set_sensitive(slider, e != nullptr);
-  if(e) bauhaus::set_value(slider, _value(*e, field));
+  if(e) bauhaus::set_value(slider, exposure_value(*e, field));
 }
 
 void unbind_exposure(GtkWidget *slider)

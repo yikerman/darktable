@@ -86,8 +86,9 @@ int main()
     return 8;
   try
   {
-    auto unsupported = bind_target({DT_COLORSPACE_ADOBERGB, "", DT_INTENT_PERCEPTUAL, 0, 203});
-    make_frame(*capture_request(root, resources, options, unsupported), scene);
+    options.purpose = render_purpose::preview;
+    options.display = display_targets{narrow, srgb, true};
+    make_frame(*capture_request(root, resources, options), scene);
     return 9;
   }
   catch(const std::invalid_argument &) {}

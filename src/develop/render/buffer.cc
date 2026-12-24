@@ -17,7 +17,8 @@ namespace dt
 {
 int sample_format::channels() const
 {
-  if(model == color_model::none && (role == channel_role::sensor || role == channel_role::coverage))
+  if(model == color_model::none
+     && (role == channel_role::sensor || role == channel_role::coverage || role == channel_role::gamut))
     return 1;
   if((model == color_model::rgb || model == color_model::lab)
       && (role == channel_role::alpha || role == channel_role::padding))

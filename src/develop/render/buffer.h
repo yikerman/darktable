@@ -32,7 +32,7 @@ struct sample_grid
   bool operator==(const sample_grid &) const = default;
 };
 
-enum class channel_role { alpha, padding, coverage, sensor, ink };
+enum class channel_role { alpha, padding, coverage, sensor, ink, gamut };
 
 struct sample_format
 {

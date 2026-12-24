@@ -49,6 +49,7 @@ struct decoded_image
   const sample_buffer<std::uint16_t> &raw() const { return std::get<sample_buffer<std::uint16_t>>(pixels); }
 };
 
+pinned_asset builtin_icc(dt_colorspaces_color_profile_type_t type);
 pinned_asset linear_icc(dt_colorspaces_color_profile_type_t working);
 
 // untagged float TIFF uses linear Rec.709, untagged integer RGB uses sRGB

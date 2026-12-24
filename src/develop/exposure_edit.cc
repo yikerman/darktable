@@ -9,9 +9,25 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace dt
 {
+float exposure_value(const exposure &e, exposure_field field)
+{
+  switch(field)
+  {
+    case exposure_field::ev: return e.ev;
+    case exposure_field::black: return e.black;
+    case exposure_field::compensate_bias: return e.compensate_bias;
+    case exposure_field::compensate_highlights: return e.compensate_highlights;
+    case exposure_field::deflicker: return e.deflicker;
+    case exposure_field::percentile: return e.percentile;
+    case exposure_field::target: return e.target;
+  }
+  throw std::invalid_argument("unknown exposure field");
+}
+
 exposure default_exposure(bool first, bool scene_raw, bool monochrome, float baseline)
 {
   exposure defaults;

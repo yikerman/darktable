@@ -14,7 +14,7 @@ namespace dt
 {
 bool bound_target::operator==(const bound_target &other) const
 {
-  return settings == other.settings && model == other.model
+  return settings == other.settings && model == other.model && linear_rgb == other.linear_rgb
          && profile.has_value() == other.profile.has_value()
          && (!profile || profile->id() == other.profile->id());
 }
@@ -42,7 +42,8 @@ bound_target bind_target(dt_color_target_t t, std::optional<pinned_asset> profil
   if(external != profile.has_value())
     throw std::invalid_argument("missing or unexpected ICC profile");
   auto model = color_model::rgb;
-  bool linear = t.type == DT_COLORSPACE_LIN_REC709 || t.type == DT_COLORSPACE_LIN_REC2020;
+  bool linear = t.type == DT_COLORSPACE_LIN_REC709 || t.type == DT_COLORSPACE_LIN_REC2020
+                || t.type == DT_COLORSPACE_PROPHOTO_RGB;
   if(profile)
   {
     const auto bytes = profile->bytes();
@@ -72,7 +73,7 @@ bound_target bind_target(dt_color_target_t t, std::optional<pinned_asset> profil
   else if(!linear || !(t.peak >= DT_HDR_REFERENCE_WHITE_NITS && t.peak <= DT_HDR_PQ_PEAK_NITS))
     t.peak = DT_HDR_REFERENCE_WHITE_NITS;
   t.bpc = t.bpc && t.intent == DT_INTENT_RELATIVE_COLORIMETRIC;
-  return {t, std::move(profile), model};
+  return {t, std::move(profile), model, linear};
 }
 
 bound_target bind_delivery(dt_color_target_t image, std::optional<pinned_asset> profile,

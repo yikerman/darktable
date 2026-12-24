@@ -22,6 +22,7 @@ enum class exposure_field
   ev, black, compensate_bias, compensate_highlights, deflicker, percentile, target
 };
 
+float exposure_value(const exposure &e, exposure_field field);
 exposure default_exposure(bool first, bool scene_raw, bool monochrome, float baseline);
 std::optional<exposure> change_exposure(exposure current, exposure_field field, float value,
                                         exposure_facts facts);

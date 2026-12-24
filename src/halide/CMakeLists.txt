@@ -42,7 +42,7 @@ function(dt_halide_kernels source)
     foreach(backend IN ITEMS cpu ${DT_GPUS})
       set(kernel "dt_hl_${op}_${backend}")
       add_halide_library(${kernel} FROM ${generator} GENERATOR dt_${op}
-                         USE_RUNTIME dt_halide_runtime FEATURES ${features_${backend}})
+                         USE_RUNTIME dt_halide_runtime FEATURES ${features_${backend}} ${dt_features_${backend}_${op}})
       dt_halide_mingw(${kernel})
       target_link_libraries(dt_halide INTERFACE ${kernel})
     endforeach()

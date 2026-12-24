@@ -17,6 +17,7 @@ struct bound_target
   dt_color_target_t settings;
   std::optional<pinned_asset> profile;
   color_model model;
+  bool linear_rgb = false;
 
   bool operator==(const bound_target &other) const;
 };

@@ -75,8 +75,27 @@ struct overlay
   bool operator==(const overlay &) const = default;
 };
 
+struct blur
+{
+  std::int32_t radius = 1;
+  bool operator==(const blur &) const = default;
+};
+
+struct seeded_noise
+{
+  std::uint32_t seed;
+  float amplitude;
+  bool operator==(const seeded_noise &) const = default;
+};
+
+struct clone_patch
+{
+  std::int32_t x, y, width, height, source_x, source_y;
+  bool operator==(const clone_patch &) const = default;
+};
+
 using settings = std::variant<exposure, color_contrast, raw_prepare, white_balance, demosaic,
-                              calibration, crop, overlay>;
+                              calibration, crop, overlay, blur, seeded_noise, clone_patch>;
 
 enum class guide { input, candidate };
 enum class channel { red, green, blue };

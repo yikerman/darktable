@@ -1,6 +1,7 @@
 find_package(TIFF REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LCMS2 REQUIRED IMPORTED_TARGET lcms2)
+set(dt_features_vulkan_unpack_u8 vk_int8)
 dt_halide_kernels(${DT_SRC}/halide/input.cc unpack_f32 unpack_u8 unpack_u16)
 
 add_library(dt_input_image STATIC ${DT_SRC}/imageio/input.cc)

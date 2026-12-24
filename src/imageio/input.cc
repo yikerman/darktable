@@ -27,14 +27,12 @@ namespace dt
 {
 using icc_handle = std::unique_ptr<void, decltype(&cmsCloseProfile)>;
 
-static pinned_asset _profile(const cmsCIExyYTRIPLE &primaries)
+static pinned_asset _profile(const cmsCIExyY &white, const cmsCIExyYTRIPLE &primaries, cmsToneCurve *curve)
 {
-  constexpr cmsCIExyY d65{.31271, .32902, 1};
-  auto *linear = cmsBuildGamma(nullptr, 1);
-  if(!linear) throw std::bad_alloc();
-  cmsToneCurve *curves[]{linear, linear, linear};
-  const icc_handle icc(cmsCreateRGBProfile(&d65, &primaries, curves), cmsCloseProfile);
-  cmsFreeToneCurve(linear);
+  if(!curve) throw std::bad_alloc();
+  cmsToneCurve *curves[]{curve, curve, curve};
+  const icc_handle icc(cmsCreateRGBProfile(&white, &primaries, curves), cmsCloseProfile);
+  cmsFreeToneCurve(curve);
   cmsUInt32Number length = 0;
   if(!icc || !cmsSaveProfileToMem(icc.get(), nullptr, &length))
     throw std::runtime_error("cannot create working profile");
@@ -50,13 +48,38 @@ static pinned_asset _profile(const cmsCIExyYTRIPLE &primaries)
   return pinned_asset(bytes);
 }
 
+pinned_asset builtin_icc(dt_colorspaces_color_profile_type_t type)
+{
+  // primaries and shapers from common/colorspaces.c:55-96,403-482
+  constexpr cmsCIExyY d65{.31271, .32902, 1}, d50{.34567, .35850, 1};
+  constexpr cmsCIExyYTRIPLE rec709{{.64,.33,1},{.30,.60,1},{.15,.06,1}};
+  constexpr cmsCIExyYTRIPLE rec2020{{.708,.292,1},{.17,.797,1},{.131,.046,1}};
+  constexpr cmsCIExyYTRIPLE p3{{.68,.32,1},{.265,.69,1},{.15,.06,1}};
+  constexpr cmsCIExyYTRIPLE adobe{{.64,.33,1},{.21,.71,1},{.15,.06,1}};
+  constexpr cmsCIExyYTRIPLE photo{{.734699,.265301,1},{.159597,.840403,1},{.036598,.000105,1}};
+  constexpr double srgb[]{2.4, 1/1.055, .055/1.055, 1/12.92, .04045};
+  constexpr double video[]{1/.45, 1/1.099, .099/1.099, 1/4.5, .081};
+  const auto curve = [](const double *parameters) { return cmsBuildParametricToneCurve(nullptr, 4, parameters); };
+  static const std::pair<dt_colorspaces_color_profile_type_t, pinned_asset> profiles[]{
+    {DT_COLORSPACE_LIN_REC709, _profile(d65, rec709, cmsBuildGamma(nullptr, 1))},
+    {DT_COLORSPACE_LIN_REC2020, _profile(d65, rec2020, cmsBuildGamma(nullptr, 1))},
+    {DT_COLORSPACE_SRGB, _profile(d65, rec709, curve(srgb))},
+    {DT_COLORSPACE_SRGB_TRC_REC2020, _profile(d65, rec2020, curve(srgb))},
+    {DT_COLORSPACE_DISPLAY_P3, _profile(d65, p3, curve(srgb))},
+    {DT_COLORSPACE_REC709, _profile(d65, rec709, curve(video))},
+    {DT_COLORSPACE_ADOBERGB, _profile(d65, adobe, cmsBuildGamma(nullptr, 2.19921875))},
+    {DT_COLORSPACE_PROPHOTO_RGB, _profile(d50, photo, cmsBuildGamma(nullptr, 1))}
+  };
+  for(const auto &[id, profile] : profiles)
+    if(id == type) return profile;
+  throw std::invalid_argument("unsupported built-in ICC profile");
+}
+
 pinned_asset linear_icc(dt_colorspaces_color_profile_type_t working)
 {
-  static const auto rec709 = _profile({{.64, .33, 1}, {.30, .60, 1}, {.15, .06, 1}});
-  static const auto rec2020 = _profile({{.708, .292, 1}, {.170, .797, 1}, {.131, .046, 1}});
-  if(working == DT_COLORSPACE_LIN_REC709) return rec709;
-  if(working == DT_COLORSPACE_LIN_REC2020) return rec2020;
-  throw std::invalid_argument("unsupported linear working profile");
+  if(working != DT_COLORSPACE_LIN_REC709 && working != DT_COLORSPACE_LIN_REC2020)
+    throw std::invalid_argument("unsupported linear working profile");
+  return builtin_icc(working);
 }
 
 static image_buffer _to_working(const image_buffer &image, const pinned_asset &source,

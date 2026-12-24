@@ -1,0 +1,90 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "develop/render/support.h"
+#include "dt_hl_blurs_convolve_cpu.h"
+#include "dt_hl_clone_patch_cpu.h"
+#include "dt_hl_seeded_noise_cpu.h"
+
+#include <HalideBuffer.h>
+#include <algorithm>
+#include <stdexcept>
+
+namespace dt
+{
+pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect output)
+{
+  if(intersection(frame, output) != output) throw std::invalid_argument("request outside frame");
+  if(const auto *filter = std::get_if<blur>(&params))
+  {
+    const auto r = std::int64_t(filter->radius);
+    if(r < 1) throw std::invalid_argument("invalid filter radius");
+    const auto x = std::max<std::int64_t>(frame.x, output.x - r);
+    const auto y = std::max<std::int64_t>(frame.y, output.y - r);
+    const auto end = std::min<std::int64_t>(frame.x + frame.width, output.x + output.width + r);
+    const auto bottom = std::min<std::int64_t>(frame.y + frame.height, output.y + output.height + r);
+    return {int(x), int(y), int(end - x), int(bottom - y)};
+  }
+  if(const auto *patch = std::get_if<clone_patch>(&params))
+  {
+    const pixel_rect source{patch->source_x, patch->source_y, patch->width, patch->height};
+    if(intersection(frame, source) != source) throw std::invalid_argument("clone source outside frame");
+    auto hit = intersection(output, {patch->x, patch->y, patch->width, patch->height});
+    if(!hit) return output;
+    const int sx = source.x + (hit->x - patch->x), sy = source.y + (hit->y - patch->y);
+    const int x = std::min(output.x, sx), y = std::min(output.y, sy);
+    return {x, y, std::max(output.x + output.width, sx + hit->width) - x,
+                  std::max(output.y + output.height, sy + hit->height) - y};
+  }
+  if(std::holds_alternative<exposure>(params) || std::holds_alternative<color_contrast>(params)
+     || std::holds_alternative<seeded_noise>(params) || std::holds_alternative<calibration>(params)
+     || std::holds_alternative<white_balance>(params)) return output;
+  return frame;
+}
+
+static image_buffer _result(const image_buffer &input, pixel_rect output)
+{
+  if(input.format().model != color_model::rgb || intersection(input.bounds(), output) != output)
+    throw std::invalid_argument("expected an RGB window");
+  return image_buffer::allocate(output, input.format(), input.grid());
+}
+
+image_buffer apply_blur(const image_buffer &input, blur params, pixel_rect output)
+{
+  auto result = _result(input, output);
+  if(params.radius < 1) throw std::invalid_argument("invalid filter radius");
+  Halide::Runtime::Buffer<float, 1> taps(27);
+  int i = 0;
+  for(int y = -1; y <= 1; ++y)
+    for(int x = -1; x <= 1; ++x)
+    {
+      taps(i++) = x * params.radius;
+      taps(i++) = y * params.radius;
+      taps(i++) = (x ? .25f : .5f) * (y ? .25f : .5f);
+    }
+  if(dt_hl_blurs_convolve_cpu(input.raw(), taps.raw_buffer(), result.raw()))
+    throw std::runtime_error("convolution failed");
+  return result;
+}
+
+image_buffer apply_clone(const image_buffer &input, clone_patch p, pixel_rect output)
+{
+  auto result = _result(input, output);
+  if(dt_hl_clone_patch_cpu(input.raw(), p.x, p.y, p.width, p.height,
+                           p.source_x, p.source_y, result.raw()))
+    throw std::runtime_error("clone failed");
+  return result;
+}
+
+image_buffer apply_noise(const image_buffer &input, seeded_noise params, pixel_rect output)
+{
+  auto result = _result(input, output);
+  if(dt_hl_seeded_noise_cpu(input.raw(), params.seed, params.amplitude, result.raw()))
+    throw std::runtime_error("noise failed");
+  return result;
+}
+}

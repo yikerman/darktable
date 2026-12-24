@@ -30,13 +30,15 @@ static RGB _desaturate_negative(const RGB &v)
 
 struct Curve
 {
-  Expr white, exposure, fog, film_power, paper_power;
+  Expr white, relation, fog, film_power, paper_power;
 
   Expr operator()(Expr value) const
   {
-    const Expr film = pow(fog + max(value, 0.f), film_power);
-    const Expr paper = white * pow(film / (exposure + film), paper_power);
-    return select(is_nan(paper), white, paper);
+    // normalize at middle gray before exponentiation. raising both terms
+    // first can overflow or underflow even when the ratio is near one.
+    const Expr density = fog + max(value, 0.f);
+    const Expr inverse = pow((fog + .1845f) / density, film_power);
+    return select(density == 0.f, 0.f, white * pow(1.f / (1.f + relation * inverse), paper_power));
   }
 };
 
@@ -44,14 +46,14 @@ class SigmoidRatio : public Generator<SigmoidRatio>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<float> white{ "white" }, exposure{ "exposure" }, fog{ "fog" };
+  Input<float> white{ "white" }, relation{ "relation" }, fog{ "fog" };
   Input<float> film_power{ "film_power" }, paper_power{ "paper_power" }, black{ "black" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
     Var x, y, c;
-    const Curve curve{ white, exposure, fog, film_power, paper_power };
+    const Curve curve{ white, relation, fog, film_power, paper_power };
     const RGB rgb = _desaturate_negative({ input(x, y, 0), input(x, y, 1), input(x, y, 2) });
     const Expr luma = _average(rgb);
     const Expr mapped = curve(luma);
@@ -111,7 +113,7 @@ class SigmoidChannels : public Generator<SigmoidChannels>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<float> white{ "white" }, exposure{ "exposure" }, fog{ "fog" };
+  Input<float> white{ "white" }, relation{ "relation" }, fog{ "fog" };
   Input<float> film_power{ "film_power" }, paper_power{ "paper_power" }, hue{ "hue" };
   Input<float[9]> to_base{ "to_base" }, to_rendering{ "to_rendering" }, to_pipe{ "to_pipe" };
   Output<Buffer<float, 3>> output{ "output" };
@@ -119,7 +121,7 @@ public:
   void generate()
   {
     Var x, y, c;
-    const Curve curve{ white, exposure, fog, film_power, paper_power };
+    const Curve curve{ white, relation, fog, film_power, paper_power };
     const RGB base = dt::transform(to_base, { input(x, y, 0), input(x, y, 1), input(x, y, 2) });
     const RGB rendering = dt::transform(to_rendering, _desaturate_negative(base));
     const RGB result = dt::transform(to_pipe, _preserve_hue(rendering, curve, hue));

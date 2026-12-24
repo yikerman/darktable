@@ -7,12 +7,9 @@
 
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
-#include "develop/render/frame_output.h"
-#include "dt_hl_pack_u8_cpu.h"
-#include "dt_hl_pack_u16_cpu.h"
+#include "develop/render/delivery.h"
 
 #include <fcntl.h>
-#include <lcms2.h>
 #include <tiffio.h>
 #include <unistd.h>
 
@@ -43,29 +40,6 @@ struct temporary
   temporary(const temporary &) = delete;
 };
 
-pinned_asset _icc(const bound_target &target)
-{
-  if(target.profile) return *target.profile;
-  if(target.settings.type != DT_COLORSPACE_SRGB) return linear_icc(target.settings.type);
-  std::unique_ptr<void, decltype(&cmsCloseProfile)> profile(cmsCreate_sRGBProfile(), cmsCloseProfile);
-  cmsUInt32Number n = 0;
-  if(!profile || !cmsSaveProfileToMem(profile.get(), nullptr, &n))
-    throw std::runtime_error("cannot create sRGB profile");
-  std::vector<std::uint8_t> data(n);
-  if(!cmsSaveProfileToMem(profile.get(), data.data(), &n))
-    throw std::runtime_error("cannot encode sRGB profile");
-  return pinned_asset(data);
-}
-
-template<typename T>
-sample_buffer<T> _pack(const image_buffer &image, dither mode, auto kernel)
-{
-  auto packed = sample_buffer<T>::allocate(image.bounds(), image.format(), image.grid());
-  if(kernel(image.raw(), mode == dither::automatic, packed.raw()))
-    throw std::runtime_error("quantization failed");
-  return packed;
-}
-
 template<typename T>
 void _write_tiff(int fd, const sample_buffer<T> &pixels, const pinned_asset &profile,
                  const export_output &output, std::stop_token stop)
@@ -87,12 +61,17 @@ void _write_tiff(int fd, const sample_buffer<T> &pixels, const pinned_asset &pro
   tag(TIFFTAG_BITSPERSAMPLE, int(sizeof(T) * 8));
   tag(TIFFTAG_SAMPLEFORMAT, std::is_same_v<T, float> ? SAMPLEFORMAT_IEEEFP : SAMPLEFORMAT_UINT);
   tag(TIFFTAG_SAMPLESPERPIXEL, 4);
-  tag(TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+  const bool inks = pixels.format().role == channel_role::ink;
+  tag(TIFFTAG_PHOTOMETRIC, inks ? PHOTOMETRIC_SEPARATED : PHOTOMETRIC_RGB);
   tag(TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   tag(TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
   tag(TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(t.get(), 0));
-  std::uint16_t alpha = EXTRASAMPLE_UNASSALPHA;
-  tag(TIFFTAG_EXTRASAMPLES, 1, &alpha);
+  if(inks) tag(TIFFTAG_INKSET, INKSET_CMYK);
+  else
+  {
+    std::uint16_t alpha = EXTRASAMPLE_UNASSALPHA;
+    tag(TIFFTAG_EXTRASAMPLES, 1, &alpha);
+  }
   tag(TIFFTAG_ICCPROFILE, std::uint32_t(profile.bytes().size()), profile.bytes().data());
   tag(TIFFTAG_SOFTWARE, "darktable");
   static const std::map<std::string, ttag_t> fields{
@@ -117,10 +96,6 @@ void _write_tiff(int fd, const sample_buffer<T> &pixels, const pinned_asset &pro
 void _encode(int fd, const pinned_export &job, const decoded_image *input, std::stop_token stop)
 {
   const auto &request = *job.request;
-  const auto &options = request.options;
-  if(job.output.format != export_format::tiff || options.quality != render_quality::full
-     || options.format != sample_format{color_model::rgb, channel_role::alpha})
-    throw std::invalid_argument("unsupported TIFF output");
   const auto &image = *request.closure.root;
   std::optional<decoded_image> decoded;
   if(!input) input = &decoded.emplace(decode_source(request.original(), decode_quality::full, image.working));
@@ -129,21 +104,10 @@ void _encode(int fd, const pinned_export &job, const decoded_image *input, std::
     throw std::invalid_argument("decoded image does not match export request");
   check_canceled(stop);
   auto evaluated = evaluate_cpu(prepare_render(job.request), {input->source, input->rgb()});
-  auto pixels = encode_frame(make_frame(request, evaluated));
-  const auto icc = _icc(request.delivery);
+  const auto result = deliver_pixels(request, evaluated);
   check_canceled(stop);
-  switch(options.depth)
-  {
-    case precision::f32: _write_tiff(fd, pixels, icc, job.output, stop); break;
-    case precision::u8:
-      _write_tiff(fd, _pack<std::uint8_t>(pixels, options.dithering, dt_hl_pack_u8_cpu),
-                  icc, job.output, stop);
-      break;
-    case precision::u16:
-      _write_tiff(fd, _pack<std::uint16_t>(pixels, options.dithering, dt_hl_pack_u16_cpu),
-                  icc, job.output, stop);
-      break;
-  }
+  std::visit([&](const auto &pixels) { _write_tiff(fd, pixels, *result.icc, job.output, stop); },
+             result.pixels);
 }
 }
 
@@ -161,6 +125,15 @@ static file_result _deliver(const pinned_export &job, const decoded_image *input
   check_canceled(stop);
   try
   {
+    const auto &request = *job.request;
+    const auto &options = request.options;
+    const bool ink = request.delivery.model == color_model::cmyk;
+    const auto format = ink ? sample_format{color_model::cmyk, channel_role::ink}
+                            : sample_format{color_model::rgb, channel_role::alpha};
+    if(job.output.format != export_format::tiff || options.quality != render_quality::full
+       || options.format != format || (ink && options.depth == precision::f32)
+       || dt_colorspaces_hdr_transfer(request.delivery.settings.type))
+      throw std::invalid_argument("unsupported TIFF output");
     const auto parent = path.parent_path();
     temporary temp(parent);
     _encode(temp.fd, job, input, stop);

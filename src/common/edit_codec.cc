@@ -71,7 +71,7 @@ void _number(IO &io, T &value)
 {
   using U = std::remove_const_t<T>;
   static_assert(std::is_same_v<U, std::uint8_t> || std::is_same_v<U, std::uint32_t>
-                || std::is_same_v<U, std::int64_t> || std::is_same_v<U, float>);
+                || std::is_same_v<U, std::int32_t> || std::is_same_v<U, std::int64_t> || std::is_same_v<U, float>);
   auto bytes = std::bit_cast<std::array<std::uint8_t, sizeof(U)>>(value);
   if constexpr(std::endian::native == std::endian::big) std::ranges::reverse(bytes);
   io.bytes(bytes.data(), bytes.size());
@@ -190,6 +190,27 @@ void _settings(auto &io, auto &params)
   {
     if(_present(io, layer->revision)) _number(io, layer->revision->value);
     if(_present(io, layer->through)) _number(io, layer->through->value);
+  }
+  else if(auto b = _choice<blur>(io, params, "blur"))
+  {
+    _number(io, b->radius);
+    _require(b->radius >= 1);
+  }
+  else if(auto n = _choice<seeded_noise>(io, params, "noise"))
+  {
+    _number(io, n->seed);
+    _number(io, n->amplitude);
+    _require(n->amplitude >= 0);
+  }
+  else if(auto p = _choice<clone_patch>(io, params, "clone"))
+  {
+    _number(io, p->x);
+    _number(io, p->y);
+    _number(io, p->width);
+    _number(io, p->height);
+    _number(io, p->source_x);
+    _number(io, p->source_y);
+    _require(p->width > 0 && p->height > 0);
   }
   else _require(_choice<raw_prepare>(io, params, "rawprepare")
                 || _choice<demosaic>(io, params, "demosaic"));
