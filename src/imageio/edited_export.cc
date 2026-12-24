@@ -114,16 +114,21 @@ void _write_tiff(int fd, const sample_buffer<T> &pixels, const pinned_asset &pro
   if(!TIFFWriteDirectory(t.get()) || !TIFFFlush(t.get())) throw std::runtime_error("cannot finish TIFF");
 }
 
-void _encode(int fd, const pinned_export &job, std::stop_token stop)
+void _encode(int fd, const pinned_export &job, const decoded_image *input, std::stop_token stop)
 {
   const auto &request = *job.request;
   const auto &options = request.options;
   if(job.output.format != export_format::tiff || options.quality != render_quality::full
      || options.format != sample_format{color_model::rgb, channel_role::alpha})
     throw std::invalid_argument("unsupported TIFF output");
-  auto decoded = decode_source(request.original(), decode_quality::full, request.closure.root->working);
+  const auto &image = *request.closure.root;
+  std::optional<decoded_image> decoded;
+  if(!input) input = &decoded.emplace(decode_source(request.original(), decode_quality::full, image.working));
+  if(input->source != image.source || input->facts.working != image.working
+     || input->facts.quality != decode_quality::full)
+    throw std::invalid_argument("decoded image does not match export request");
   check_canceled(stop);
-  auto evaluated = evaluate_cpu(prepare_render(job.request), {decoded.source, decoded.rgb()});
+  auto evaluated = evaluate_cpu(prepare_render(job.request), {input->source, input->rgb()});
   auto pixels = encode_frame(make_frame(request, evaluated));
   const auto icc = _icc(request.delivery);
   check_canceled(stop);
@@ -150,7 +155,7 @@ file_result reconcile_file(const std::filesystem::path &path, file_result result
   return result;
 }
 
-file_result deliver_file(const pinned_export &job, std::stop_token stop)
+static file_result _deliver(const pinned_export &job, const decoded_image *input, std::stop_token stop)
 {
   const auto &path = job.output.path;
   check_canceled(stop);
@@ -158,7 +163,7 @@ file_result deliver_file(const pinned_export &job, std::stop_token stop)
   {
     const auto parent = path.parent_path();
     temporary temp(parent);
-    _encode(temp.fd, job, stop);
+    _encode(temp.fd, job, input, stop);
     if(fsync(temp.fd)) throw std::system_error(errno, std::generic_category());
     const auto bytes = pinned_source::read(temp.path);
     if(!bytes) throw std::runtime_error("cannot verify encoded file");
@@ -190,5 +195,15 @@ file_result deliver_file(const pinned_export &job, std::stop_token stop)
   }
   catch(const job_canceled &) { throw; }
   catch(const std::exception &error) { return {file_status::failed, {}, error.what()}; }
+}
+
+file_result deliver_file(const pinned_export &job, std::stop_token stop)
+{
+  return _deliver(job, nullptr, stop);
+}
+
+file_result deliver_decoded(const pinned_export &job, const decoded_image &input, std::stop_token stop)
+{
+  return _deliver(job, &input, stop);
 }
 }

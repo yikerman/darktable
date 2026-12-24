@@ -103,7 +103,8 @@ class Resample : public Generator<Resample<Gamma>>
 {
 public:
   GeneratorInput<Buffer<float, 3>> input{ "input" };
-  GeneratorInput<int> src_x{ "src_x" }, src_y{ "src_y" }, dst_x{ "dst_x" }, dst_y{ "dst_y" };
+  GeneratorInput<int> src_x{ "src_x" }, src_y{ "src_y" };
+  GeneratorInput<float> offset_x{ "offset_x" }, offset_y{ "offset_y" };
   GeneratorInput<float> scale{ "scale" };
   GeneratorInput<int> width{ "width" }, lanczos{ "lanczos" }, pitch{ "pitch" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
@@ -114,20 +115,16 @@ public:
     return select(value < 0.f, -1.f, 1.f) * pow(abs(value), exponent);
   }
 
-  Func _axis(Expr src, Expr dst)
+  Func _axis(Expr src, Expr offset)
   {
     // the phase depends on the image grid. Only edge extension uses the available window
     Var k, x;
-    const Expr p = cast<float>(x - dst), up = scale > 1.f;
-    const Expr first = cast<int>(strict_float(select(up, floor(p / scale) - width + 1, ceil((p - width) / scale))));
-    // the rounded start of the filter determines its discrete support.
-    // keep it in the left half of the kernel before subtracting the center
-    const Expr start = clamp(strict_float(first * scale), p - width, p);
-    const Expr t = strict_float(select(up, p / scale - first, start - p));
-    const Expr count = select(up, pitch, cast<int>(strict_float((width - t) / scale)));
-    const Expr distance = t + k * select(up, -1.f, scale);
+    const Expr rate = min(1.f, scale);
+    const Expr center = strict_float((x + .5f) / scale + offset - .5f);
+    const Expr first = cast<int>(floor(strict_float(center - width / rate))) + 1;
+    const Expr distance = strict_float((center - (first + k)) * rate);
     Func weight, norm, taps;
-    weight(k, x) = select(k < count, dt::warp_weight(distance, width, lanczos != 0), 0.f);
+    weight(k, x) = select(abs(distance) < width, dt::warp_weight(distance, width, lanczos != 0), 0.f);
     RDom r(0, pitch);
     norm(x) = 1.f / sum(weight(r, x));
     taps(k, x) = Tuple(src + first + k, weight(k, x) * norm(x));
@@ -146,7 +143,7 @@ public:
   void generate()
   {
     Var x, y, c;
-    Func h = _axis(src_x, dst_x), v = _axis(src_y, dst_y);
+    Func h = _axis(src_x, offset_x), v = _axis(src_y, offset_y);
     RDom i(0, pitch), j(0, pitch);
     const Expr sx = clamp(h(i, x)[0], input.dim(0).min(), input.dim(0).max());
     const Expr sy = clamp(v(j, y)[0], input.dim(1).min(), input.dim(1).max());

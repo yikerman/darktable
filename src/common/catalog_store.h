@@ -27,6 +27,7 @@ class catalog_store
 public:
   explicit catalog_store(const std::filesystem::path &file);
   catalog_store(const catalog_store &) = delete;
+  static catalog_store read_only(const std::filesystem::path &file) { return catalog_store(file, true); }
   void backup(const std::filesystem::path &destination) const;
   static void restore(const std::filesystem::path &snapshot,
                       const std::filesystem::path &destination);

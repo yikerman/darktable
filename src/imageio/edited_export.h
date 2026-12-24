@@ -11,6 +11,8 @@
 
 namespace dt
 {
+struct decoded_image;
+
 enum class file_status { delivered, skipped, failed, unknown };
 
 struct file_result
@@ -22,5 +24,6 @@ struct file_result
 
 // cancellation can throw job_canceled only before atomic publication
 file_result deliver_file(const pinned_export &job, std::stop_token stop = {});
+file_result deliver_decoded(const pinned_export &job, const decoded_image &input, std::stop_token stop = {});
 file_result reconcile_file(const std::filesystem::path &path, file_result result);
 }

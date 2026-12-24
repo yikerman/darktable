@@ -63,7 +63,7 @@ public:
     median(x, y) = select(green && edge(x, y) >= 3, _median(raw, x, y, threshold), raw(x, y));
     samples(x, y) = select(threshold > 0.f, median(x, y), raw(x, y));
     const dt::Ppg ppg(x, y, c, raw, color, edge, samples);
-    output(x, y, c) = ppg.pixel;
+    output(x, y, c) = select(c == 3, 1.f, ppg.pixel);
 
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);
