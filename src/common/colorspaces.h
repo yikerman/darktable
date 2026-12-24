@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "common/color_types.h"
 #include "common/hdr-transfer.h"
 
 #include "common/darktable.h"
@@ -58,19 +59,6 @@ typedef enum dt_iop_colorspace_type_t
   IOP_CS_JZCZHZ = 5,
 } dt_iop_colorspace_type_t;
 
-// max iccprofile file name length
-#define DT_IOP_COLOR_ICC_LEN 512
-
-// constants fit to the ones from lcms.h:
-typedef enum dt_iop_color_intent_t
-{
-  DT_INTENT_PERCEPTUAL = INTENT_PERCEPTUAL,                       // 0
-  DT_INTENT_RELATIVE_COLORIMETRIC = INTENT_RELATIVE_COLORIMETRIC, // 1
-  DT_INTENT_SATURATION = INTENT_SATURATION,                       // 2
-  DT_INTENT_ABSOLUTE_COLORIMETRIC = INTENT_ABSOLUTE_COLORIMETRIC, // 3
-  DT_INTENT_LAST
-} dt_iop_color_intent_t;
-
 typedef enum dt_colorspaces_profile_type_t
 {
   DT_COLORSPACES_PROFILE_TYPE_INPUT = 1,
@@ -80,56 +68,6 @@ typedef enum dt_colorspaces_profile_type_t
   DT_COLORSPACES_PROFILE_TYPE_SOFTPROOF = 5,
   DT_COLORSPACES_PROFILE_TYPE_DISPLAY2 = 7
 } dt_colorspaces_profile_type_t;
-
-typedef enum dt_colorspaces_color_profile_type_t
-{
-  DT_COLORSPACE_NONE = -1,
-  DT_COLORSPACE_FILE = 0,
-  DT_COLORSPACE_SRGB = 1,
-  DT_COLORSPACE_ADOBERGB = 2,
-  DT_COLORSPACE_LIN_REC709 = 3,
-  DT_COLORSPACE_LIN_REC2020 = 4,
-  DT_COLORSPACE_XYZ = 5,
-  DT_COLORSPACE_LAB = 6,
-  DT_COLORSPACE_INFRARED = 7,
-  DT_COLORSPACE_DISPLAY = 8,
-  DT_COLORSPACE_EMBEDDED_ICC = 9,
-  DT_COLORSPACE_EMBEDDED_MATRIX = 10,
-  DT_COLORSPACE_STANDARD_MATRIX = 11,
-  DT_COLORSPACE_ENHANCED_MATRIX = 12,
-  DT_COLORSPACE_VENDOR_MATRIX = 13,
-  DT_COLORSPACE_ALTERNATE_MATRIX = 14,
-  DT_COLORSPACE_BRG = 15,
-  DT_COLORSPACE_DISPLAY2 = 19,
-  DT_COLORSPACE_REC709 = 20,
-  DT_COLORSPACE_PROPHOTO_RGB = 21,
-  DT_COLORSPACE_PQ_REC2020 = 22,
-  DT_COLORSPACE_HLG_REC2020 = 23,
-  DT_COLORSPACE_PQ_P3 = 24,
-  DT_COLORSPACE_HLG_P3 = 25,
-  DT_COLORSPACE_DISPLAY_P3 = 26,
-  DT_COLORSPACE_FORWARD_MATRIX = 27,
-  DT_COLORSPACE_DNG_LOOK = 28,
-  DT_COLORSPACE_SRGB_TRC_REC2020 = 29,
-  DT_COLORSPACE_LAST = 30
-} dt_colorspaces_color_profile_type_t;
-
-/* Built-in CICP HDR profiles use RGB transfer functions, not ICC shapers. */
-static inline int dt_colorspaces_hdr_transfer(const dt_colorspaces_color_profile_type_t type)
-{
-  switch(type)
-  {
-    case DT_COLORSPACE_PQ_REC2020:
-    case DT_COLORSPACE_PQ_P3:
-      return DT_HDR_PQ;
-    case DT_COLORSPACE_HLG_REC2020:
-      return DT_HDR_HLG_REC2020;
-    case DT_COLORSPACE_HLG_P3:
-      return DT_HDR_HLG_P3;
-    default:
-      return DT_HDR_NONE;
-  }
-}
 
 /* Owned copy of a matrix profile with linear shapers, for HDR RGB math. */
 cmsHPROFILE dt_colorspaces_linearize_profile(cmsHPROFILE profile);

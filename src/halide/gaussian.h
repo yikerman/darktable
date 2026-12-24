@@ -1,0 +1,126 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "model_grid.h"
+
+namespace dt
+{
+struct LabClamp
+{
+  Halide::Expr unbound;
+
+  Halide::Expr operator()(Halide::Expr value, Halide::Expr c) const
+  {
+    using namespace Halide;
+    const Expr low = select(c == 0 || c == 3, 0.f, -128.f);
+    const Expr high = select(c == 0, 100.f, c == 3, 1.f, 128.f);
+    return select(unbound != 0, value, clamp(value, low, high));
+  }
+};
+
+struct Gaussian
+{
+  Halide::GeneratorInput<float[8]> coefficients;
+
+  explicit Gaussian(const char *name = "gaussian") : coefficients(name) {}
+
+  // the two recurrences traverse a column from opposite ends. Transposing
+  // the result lets the second axis reuse the same scan
+  template<typename Clamp>
+  Halide::Func columns(const Halide::Target &target, Halide::Func src,
+                       Halide::Expr origin, Halide::Expr extent, const int channels, Clamp limit)
+  {
+    using namespace Halide;
+    const Expr a0 = coefficients[0], a1 = coefficients[1], a2 = coefficients[2], a3 = coefficients[3];
+    const Expr b1 = coefficients[4], b2 = coefficients[5], first = coefficients[6], last = coefficients[7];
+    Var x, y, c;
+    RDom seed(-2, 2), r(0, extent);
+    const Expr end = origin + extent - 1;
+    Func bounded, forward, backward, result;
+    bounded(x, y, c) = limit(src(x, y, c), c);
+
+    // disjoint channel ranges let compute_with assign the two directions
+    // to different workgroups in one launch, keeping separate allocations
+    const Expr reverse_channel = c - channels;
+    forward(x, y, c) = undef<float>();
+    backward(x, y, c) = undef<float>();
+    forward(x, seed, c) = first * bounded(x, origin, c);
+    backward(x, seed, c) = last * bounded(x, end, reverse_channel);
+    const Expr left = a0 * bounded(x, origin + r, c) + a1 * bounded(x, max(origin, origin + r - 1), c);
+    const Expr right = a2 * bounded(x, min(end, end - r + 1), reverse_channel)
+                     + a3 * bounded(x, min(end, end - r + 2), reverse_channel);
+    forward(x, r, c) = left - b1 * forward(x, r - 1, c) - b2 * forward(x, r - 2, c);
+    backward(x, r, c) = right - b1 * backward(x, r - 1, c) - b2 * backward(x, r - 2, c);
+    result(y, x, c) = forward(x, y - origin, c) + backward(x, end - y, c + channels);
+
+    Var xi;
+    forward.bound(c, 0, channels);
+    backward.bound(c, channels, channels);
+    if(target.has_gpu_feature())
+    {
+      for(Func scan : { forward, backward })
+      {
+        scan.compute_root();
+        scan.update(0).split(x, x, xi, 128, TailStrategy::GuardWithIf)
+            .reorder(seed, xi, x, c).gpu_blocks(x, c).gpu_threads(xi);
+        scan.update(1).split(x, x, xi, 128, TailStrategy::GuardWithIf)
+            .reorder(r, xi, x, c).gpu_blocks(x, c).gpu_threads(xi);
+      }
+      for(int i : { 0, 1 }) backward.update(i).compute_with(forward.update(i), x);
+    }
+    else
+    {
+      // independent columns share a vector. Only that strip needs both directions
+      const int lanes = target.natural_vector_size<float>();
+      result.compute_root().bound(c, 0, channels).split(x, x, xi, lanes, TailStrategy::GuardWithIf)
+            .reorder(c, y, xi, x).unroll(c).parallel(x);
+      for(Func scan : { forward, backward })
+      {
+        scan.compute_at(result, x);
+        scan.update(0).reorder(c, x, seed).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+        scan.update(1).reorder(c, x, r).unroll(c).vectorize(x, lanes, TailStrategy::GuardWithIf);
+      }
+    }
+    return result;
+  }
+
+  // the CPU scan already stores the sum of both directions. On the GPU
+  // materialize it when another scan or several consumers will read it
+  static void store_sum(const Halide::Target &target, Halide::Func sum, const int channels)
+  {
+    if(target.has_gpu_feature())
+    {
+      const auto axes = sum.args();
+      schedule_channels(target, sum, axes[0], axes[1], axes[2], channels);
+    }
+  }
+
+  template<typename Image, typename Clamp>
+  Halide::Func blur(const Halide::Target &target, const Image &image, Halide::Func src,
+                    const int channels, Clamp limit)
+  {
+    // sum the opposing scans before starting the other axis so their two
+    // planes can retire and the next scan reads contiguous columns
+    Halide::Func vertical = columns(target, src, image.dim(1).min(), image.dim(1).extent(), channels, limit);
+    store_sum(target, vertical, channels);
+    return columns(target, vertical, image.dim(0).min(), image.dim(0).extent(), channels, limit);
+  }
+
+  template<typename Image>
+  Halide::Func blur(const Halide::Target &target, const Image &image, Halide::Func src, const int channels)
+  {
+    return blur(target, image, src, channels, [](Halide::Expr value, Halide::Expr) { return value; });
+  }
+};
+}
+// clang-format off
+// modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
+// vim: shiftwidth=2 expandtab tabstop=2 cindent
+// kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
+// clang-format on

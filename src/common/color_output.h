@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "common/color_types.h"
 #include "common/colorspaces.h"
 #include "common/dttypes.h"
 #include "common/hdr-transfer.h"
@@ -25,20 +26,6 @@
 /* how the colors of a finished picture reach a file, a device and the screen.
  * light is relative to reference white, 1.0. nits, 203 at reference white,
  * are for parameters and the interface */
-
-// a profile and all that is chosen with it: the image output of an edit, the
-// one that replaces it for an export, or the device of a soft proof. it is
-// passed on as a whole, never merged with another one
-typedef struct dt_color_target_t
-{
-  dt_colorspaces_color_profile_type_t type; // DT_COLORSPACE_NONE: no target
-  char filename[DT_IOP_COLOR_ICC_LEN];
-  dt_iop_color_intent_t intent;
-  gboolean bpc;
-  float peak; // nits
-} dt_color_target_t;
-
-#define DT_COLOR_TARGET_NONE ((dt_color_target_t){ .type = DT_COLORSPACE_NONE })
 
 dt_hash_t dt_color_target_hash(dt_hash_t hash, const dt_color_target_t *target);
 
@@ -178,15 +165,6 @@ void dt_color_gamut_check(const dt_color_gamut_t *gamut,
                           const float *lab,
                           int8_t *fits,
                           size_t count);
-
-// what a soft proof is set to
-typedef struct dt_proof_settings_t
-{
-  dt_color_target_t device; // DT_COLORSPACE_NONE: no proof
-  gboolean paper;           // show paper white and black as they are
-} dt_proof_settings_t;
-
-#define DT_PROOF_NONE ((dt_proof_settings_t){ .device = DT_COLOR_TARGET_NONE })
 
 // a proof can show the profile as a display or a printer
 gboolean dt_color_device_available(const dt_colorspaces_color_profile_t *profile);
