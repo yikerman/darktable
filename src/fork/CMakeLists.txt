@@ -23,6 +23,25 @@ function(dt_test name source)
   endif()
 endfunction()
 
+option(BUILD_DESKTOP "Build the darktable desktop" ON)
+if(BUILD_DESKTOP)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+
+  function(dt_gtk_run name)
+    add_test(NAME ${name} COMMAND sh "${DT_TESTS}/GTK_BUILD/run.sh" ${ARGN})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+  endfunction()
+
+  function(dt_gtk_test name source)
+    if(BUILD_TESTING)
+      add_executable(test_${name} "${source}")
+      target_link_libraries(test_${name} PRIVATE PkgConfig::GTK4 ${ARGN})
+      dt_gtk_run(${name} $<TARGET_FILE:test_${name}>)
+    endif()
+  endfunction()
+endif()
+
 # Fragments declare targets and link their dependencies by name. They must
 # not rely on another fragment having been evaluated first.
 file(GLOB units CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/units/*.cmake")
