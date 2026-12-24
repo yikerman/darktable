@@ -28,12 +28,26 @@ lighttable::lighttable(GtkApplication *app, std::filesystem::path path)
 {
   g_object_add_weak_pointer(G_OBJECT(host), reinterpret_cast<gpointer *>(&host));
   gtk_window_set_default_size(host, 1160, 760);
+  std::string warning;
+  try
+  {
+    preferences = load_preferences();
+    execution = std::make_shared<render_dispatch>(preferences.execution);
+    warning = apply_theme(gtk_widget_get_display(GTK_WIDGET(host)), preferences.theme);
+  }
+  catch(const std::exception &error)
+  {
+    preferences = {};
+    execution = std::make_shared<render_dispatch>();
+    warning = error.what();
+  }
   const auto unresolved = recover_file_ops(store, events);
   browse.refresh(store);
   listener = events.subscribe([this](const edit_event &event) {
     if(!std::holds_alternative<live_edit>(event) && host) refresh();
   });
   bind_input(GTK_WIDGET(host), {.key = [this](guint key, GdkModifierType modifiers) {
+    if(key == GDK_KEY_e && modifiers == GDK_CONTROL_MASK) { select_export(); return true; }
     if(room)
     {
       if(key == GDK_KEY_Escape) return return_to_library();
@@ -55,6 +69,7 @@ lighttable::lighttable(GtkApplication *app, std::filesystem::path path)
     return false;
   }});
   mount();
+  if(!warning.empty()) report(warning);
   if(!unresolved.empty()) report(_("file operations need attention"));
   gtk_window_present(host);
 }
@@ -76,15 +91,17 @@ lighttable::~lighttable()
 
 void lighttable::report(const std::string &message)
 {
-  if(host && status) gtk_label_set_text(status, message.c_str());
+  if(!host || !status) return;
+  g_autofree char *text = g_utf8_make_valid(message.c_str(), message.size());
+  gtk_label_set_text(status, text);
 }
 
 void lighttable::mount()
 {
-  auto load = [path = database, engine = execution](const browse_page &row, int size, std::stop_token stop) {
+  auto load = [path = database, engine = execution, monitor = preferences.monitor]
+              (const browse_page &row, int size, std::stop_token stop) {
     auto store = catalog_store::read_only(path);
-    auto ticket = capture_thumbnail(store, row, 0, thumbnail_kind::edited, size,
-        bind_target({DT_COLORSPACE_LIN_REC709, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203}));
+    auto ticket = capture_thumbnail(store, row, 0, thumbnail_kind::edited, size, monitor);
     return render_thumbnail(std::move(ticket), stop, engine);
   };
   grid = std::make_unique<thumb_table>(browse, workers, std::move(load),
@@ -98,6 +115,8 @@ void lighttable::mount()
       self->return_to_library();
     }), this);
     gtk_box_prepend(room->toolbar(), back);
+    room->set_monitor(preferences.monitor);
+    mount_jobs(room->footer());
     return;
   }
 
@@ -114,6 +133,9 @@ void lighttable::mount()
   gtk_widget_add_css_class(add, "suggested-action");
   _button(shell.toolbar, _("darkroom"), G_CALLBACK(+[](GtkButton *, lighttable *s) {
     if(auto id = s->browse.anchor()) s->edit_image(*id);
+  }), this);
+  _button(shell.toolbar, _("preferences"), G_CALLBACK(+[](GtkButton *, lighttable *s) {
+    s->configure();
   }), this);
   auto *rejected = gtk_check_button_new_with_label(_("hide rejected"));
   gtk_check_button_set_active(GTK_CHECK_BUTTON(rejected), browse.filter().hide_rejected);
@@ -169,56 +191,38 @@ void lighttable::mount()
   gtk_widget_set_hexpand(GTK_WIDGET(status), true);
   gtk_box_append(shell.bottom, GTK_WIDGET(status));
   gtk_box_append(shell.bottom, gtk_label_new(_("0–5 rate    R reject    enter open")));
+  mount_jobs(shell.bottom);
   refresh();
 }
 
-void lighttable::select_files()
+void lighttable::configure()
 {
-  choose_files(GTK_WIDGET(host), file_choice::open_many, _("import photographs"), [this](file_reply reply) {
-    if(!reply.error.empty()) report(reply.error);
-    else if(!reply.paths.empty()) import_files(std::move(reply.paths));
+  show_preferences(host, preferences, [this](desktop_preferences next) {
+    auto engine = std::make_shared<render_dispatch>(next.execution);
+    auto *display = gtk_widget_get_display(GTK_WIDGET(host));
+    const auto error = apply_theme(display, next.theme);
+    if(!error.empty()) throw std::invalid_argument(error);
+    try { save_preferences(next); }
+    catch(...)
+    {
+      (void)apply_theme(display, preferences.theme);
+      throw;
+    }
+    preferences = std::move(next);
+    execution = std::move(engine);
+    grid.reset();
+    mount();
   });
 }
 
 bool lighttable::busy() const
 {
-  return importing || (room && room->busy()) || (grid && grid->busy());
+  return importing || !exporting.empty() || (room && room->busy()) || (grid && grid->busy());
 }
 
 bool lighttable::import_files(std::vector<std::filesystem::path> files, bool edit_single)
 {
-  if(importing || files.empty() || room) return false;
-  jump = edit_single && files.size() == 1;
-  importing = workers.submit([files = std::move(files)](std::stop_token stop) {
-    std::vector<photo_import> batch;
-    for(const auto &file : files) batch.push_back(prepare_import(file, stop));
-    return batch;
-  });
-  if(!importing) return false;
-  report(_("importing photographs…"));
-  timer = g_timeout_add(16, [](gpointer data) -> gboolean {
-    auto *s = static_cast<lighttable *>(data);
-    if(s->host) s->poll();
-    if(s->host && s->importing) return G_SOURCE_CONTINUE;
-    s->timer = 0;
-    return G_SOURCE_REMOVE;
-  }, this);
-  return true;
-}
-
-void lighttable::poll()
-{
-  const auto state = importing->status();
-  if(state == job_status::accepted || state == job_status::running) return;
-  auto job = std::move(*importing);
-  importing.reset();
-  try
-  {
-    const auto ids = import_photos(store, events, job.get());
-    if(jump) edit_image(ids.front());
-    else refresh();
-  }
-  catch(const std::exception &error) { report(error.what()); }
+  return start_import(std::move(files), preferences.imports, edit_single);
 }
 
 void lighttable::filter(browse_query next)

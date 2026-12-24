@@ -40,6 +40,33 @@ struct export_batch
   std::vector<batch_item> items;
 };
 
+// full-photo delivery freezes the edit and originals before queuing. the
+// worker resolves crop, orientation and size against one decoded input at a time.
+struct photo_delivery
+{
+  std::optional<bound_target> profile{};
+  precision depth = precision::u16;
+  dither dithering = dither::none;
+  std::optional<mask_id> plane{};
+  int max_width = 0, max_height = 0;
+  bool upscale = false;
+};
+
+struct photo_export
+{
+  version_id version;
+  std::shared_ptr<const edit> root;
+  revision_resources resources;
+  export_output output;
+};
+
+struct photo_batch
+{
+  std::vector<photo_export> items;
+  photo_delivery delivery;
+  std::shared_ptr<render_dispatch> execution{};
+};
+
 struct batch_outcome
 {
   version_id version;
@@ -54,5 +81,7 @@ export_batch capture_batch(const browse_targets &targets,
 using file_handoff = std::function<handoff_status(const batch_item &, const file_result &,
                                                   std::stop_token)>;
 std::vector<batch_outcome> run_batch(const export_batch &batch, std::stop_token stop = {},
+                                    const file_handoff &after_file = {});
+std::vector<batch_outcome> run_batch(const photo_batch &batch, std::stop_token stop = {},
                                     const file_handoff &after_file = {});
 }

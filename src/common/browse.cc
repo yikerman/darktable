@@ -114,6 +114,14 @@ std::optional<std::size_t> browse_session::position(version_id id) const
   return it->second;
 }
 
+std::string browse_session::filename(version_id id) const
+{
+  // hidden versions share their visible representative's original
+  const auto it = positions.find(id);
+  if(it == positions.end()) return {};
+  return ordered[visible[it->second]].filename;
+}
+
 bool browse_session::current(browse_cell cell) const
 {
   return cell.generation == serial && position(cell.id).has_value();

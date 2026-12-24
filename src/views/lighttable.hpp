@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "common/library.h"
+#include "gui/preferences.hpp"
 #include "dtgtk/thumbtable.hpp"
 #include "views/darkroom.hpp"
 
@@ -35,7 +35,8 @@ private:
   std::filesystem::path database;
   catalog_store store;
   edit_events events;
-  std::shared_ptr<render_dispatch> execution = std::make_shared<render_dispatch>();
+  desktop_preferences preferences;
+  std::shared_ptr<render_dispatch> execution;
   work_queue workers{3};
   browse_session browse;
   GtkWindow *host;
@@ -43,13 +44,32 @@ private:
   GtkWidget *empty = nullptr;
   std::unique_ptr<darkroom> room;
   std::unique_ptr<thumb_table> grid;
-  std::optional<job<std::vector<photo_import>>> importing;
+  std::optional<job<import_result>> importing;
+  struct pending_export
+  {
+    job<std::vector<batch_outcome>> task;
+    std::vector<batch_outcome> items;
+    bool clipboard;
+  };
+  std::vector<pending_export> exporting;
+  std::vector<std::string> results;
+  export_settings destination;
+  GtkWidget *cancel = nullptr;
+  bool discard_import = false;
   guint timer = 0;
   bool jump = false;
   edit_events::subscription listener;
 
   void mount();
   void select_files();
+  void select_export();
+  void configure();
+  bool start_import(local_files files, const import_options &settings, bool edit_single);
+  void queue_export(browse_targets targets, const std::shared_ptr<bound_image> &live,
+                    export_settings settings);
+  void mount_jobs(GtkBox *parent);
+  void schedule();
+  void cancel_jobs();
   void report(const std::string &message);
   void refresh();
   void poll();

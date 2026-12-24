@@ -145,6 +145,7 @@ class TonemapProject : public Generator<TonemapProject>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
+  Input<int> x0{"x0"}, y0{"y0"};
   Input<float> spatial{ "spatial" };
   Output<Buffer<float, 3>> log_luminance{ "log_luminance" };
   Project<3> project;
@@ -160,7 +161,7 @@ public:
     log_luminance(x, y, c) = strict_float(log(select(L <= 0.f, 1e-6f, L)));
     const int lanes = get_target().natural_vector_size<float>();
     log_luminance.bound(c, 0, 1).vectorize(x, lanes, TailStrategy::GuardWithIf).parallel(y);
-    project(get_target(), x, y, { x * spatial, y * spatial, log_luminance(x, y, 0) * 2.5f });
+    project(get_target(), x, y, { (x - x0) * spatial, (y - y0) * spatial, log_luminance(x, y, 0) * 2.5f });
   }
 };
 
@@ -200,7 +201,13 @@ public:
     Var c, v;
     const Func src = BoundaryConditions::constant_exterior(values, 0.f);
     output(c, v) = .25f * src(c, neighbors(0, v)) + .5f * values(c, v) + .25f * src(c, neighbors(1, v));
-    output.bound(c, 0, D - 1).vectorize(c).parallel(v, 256, TailStrategy::GuardWithIf);
+    output.bound(c, 0, D - 1).vectorize(c);
+    if(this->get_target().has_gpu_feature())
+    {
+      Var vi;
+      output.gpu_tile(v, vi, 128, TailStrategy::GuardWithIf);
+    }
+    else output.parallel(v, 256, TailStrategy::GuardWithIf);
   }
 };
 
@@ -256,9 +263,7 @@ public:
     const Expr gain = exp(low * (compression - 1.f) + detail - 1.f);
     const Expr value = input(x, y, c);
     output(x, y, c) = select(c == 3, value, value * gain);
-    dt::interleaved_rgba(input);
-    dt::interleaved_rgba(output);
-    output.bound(c, 0, 4).reorder(c, x, y).vectorize(c).parallel(y);
+    dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };
 }

@@ -1,5 +1,5 @@
 if(BUILD_DESKTOP)
-  add_library(dt_lighttable STATIC ${DT_SRC}/views/lighttable.cc)
-  target_link_libraries(dt_lighttable PUBLIC dt_library dt_thumbtable dt_darkroom dt_transfer)
+  add_library(dt_lighttable STATIC ${DT_SRC}/views/lighttable.cc ${DT_SRC}/libs/backgroundjobs.cc)
+  target_link_libraries(dt_lighttable PUBLIC dt_library dt_thumbtable dt_darkroom dt_files)
   dt_gtk_test(NAV ${DT_TESTS}/NAV/workspace.cc dt_lighttable dt_theme TIFF::TIFF)
 endif()

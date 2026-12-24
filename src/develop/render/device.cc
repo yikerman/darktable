@@ -76,7 +76,14 @@ halide_buffer_t *device_chain::lookup(halide_buffer_t *image, bool output)
   if(output != (entry.use == binding::state::empty))
     throw std::invalid_argument("invalid kernel buffer lifetime");
   if(output) entry.use = binding::state::written;
+  else if(interface && entry.view.host_dirty()) upload(entry.view);
   return &entry.view;
+}
+
+void device_chain::upload(halide_buffer_t &view)
+{
+  check(halide_copy_to_device(nullptr, &view, interface));
+  stats.uploaded += view.number_of_elements() * view.type.bytes();
 }
 
 halide_buffer_t *device_chain::bind(halide_buffer_t *image, std::shared_ptr<void> owner, bool output)
@@ -91,13 +98,19 @@ halide_buffer_t *device_chain::bind(halide_buffer_t *image, std::shared_ptr<void
   if(interface)
   {
     entry.memory = budget.reserve(view.size_in_bytes(), stop);
-    if(!output)
-    {
-      check(halide_copy_to_device(nullptr, &view, interface));
-      stats.uploaded += view.number_of_elements() * view.type.bytes();
-    }
+    if(!output) upload(view);
   }
   return &view;
+}
+
+void device_chain::read_host(halide_buffer_t *input)
+{
+  check_canceled(stop);
+  if(!input->host || input->device_dirty()) throw std::invalid_argument("unavailable host input");
+  const auto it = buffers.find(input);
+  if(it == buffers.end()) return;
+  if(it->second.use == binding::state::empty) throw std::invalid_argument("unwritten host input");
+  if(it->second.view.device_dirty()) finish(input);
 }
 
 int device_chain::synchronize()

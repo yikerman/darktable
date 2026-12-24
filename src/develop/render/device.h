@@ -96,6 +96,13 @@ public:
     finish(result->raw_buffer());
   }
 
+  // sparse topology planning can consume an external input or a completed intermediate
+  template<typename T> void read_host(const sample_buffer<T> &input) { read_host(input.raw()); }
+  template<typename T> void read_host(const std::shared_ptr<Halide::Runtime::Buffer<T>> &input)
+  {
+    read_host(input->raw_buffer());
+  }
+
   struct failure { int code; };
 
 private:
@@ -125,6 +132,8 @@ private:
 
   halide_buffer_t *lookup(halide_buffer_t *image, bool output);
   halide_buffer_t *bind(halide_buffer_t *image, std::shared_ptr<void> owner, bool output);
+  void upload(halide_buffer_t &view);
+  void read_host(halide_buffer_t *input);
   void check(int status) const;
   int synchronize();
   void finish(halide_buffer_t *result);

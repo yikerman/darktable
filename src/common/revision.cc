@@ -153,11 +153,22 @@ revision_closure load_owned_revision(catalog_store &store, revision_id id)
 
 revision_closure load_revision(catalog_store &store, revision_id id)
 {
+  original_bindings originals;
+  return load_revision(store, id, originals);
+}
+
+revision_closure load_revision(catalog_store &store, revision_id id, original_bindings &originals)
+{
   auto document = load_owned_revision(store, id);
   for(auto &[source, original] : document.resources.originals)
   {
-    auto binding = resolve_source(store, source);
-    if(auto *resolved = std::get_if<resolved_source>(&binding)) original = std::move(resolved->source);
+    auto [it, first] = originals.try_emplace(source);
+    if(first)
+    {
+      auto binding = resolve_source(store, source);
+      if(auto *resolved = std::get_if<resolved_source>(&binding)) it->second = std::move(resolved->source);
+    }
+    original = it->second;
   }
   return document;
 }

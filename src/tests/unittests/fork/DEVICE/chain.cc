@@ -109,6 +109,31 @@ int main(int argc, char **argv)
   }
   if(pool.used()) return 8;
 
+  fences = 0;
+  {
+    auto result = run_device(target, pool, {}, [&](device_chain &chain) {
+      chain.read_host(input);
+      auto first = chain.allocate(bounds, rgba, grid);
+      try { chain.read_host(first); throw std::logic_error("unwritten input accepted"); }
+      catch(const std::invalid_argument &) {}
+      auto missing = std::make_shared<Halide::Runtime::Buffer<float>>();
+      try { chain.read_host(missing); throw std::logic_error("missing input accepted"); }
+      catch(const std::invalid_argument &) {}
+      chain.submit(kernels::exposure, input, 0.f, 2.f, first);
+      chain.read_host(first);
+      chain.read_host(first);
+      if(std::as_const(first)(20, 13, 0) != 1.75f) throw std::runtime_error("stale host image");
+      auto histogram = chain.array<std::uint32_t>({4, 256});
+      chain.submit(kernels::histogram_rgb, first, histogram);
+      chain.read_host(histogram);
+      chain.read_host(histogram);
+      return histogram;
+    });
+    if(result.stats.target != target || result.stats.downloaded != (gpu ? bytes + 4096 : 0)
+       || result.stats.uploaded != (gpu ? bytes : 0) || fences != 2 * int(gpu)) return 20;
+  }
+  if(pool.used()) return 21;
+
   // rejection and cancellation must never become retries
   std::stop_source cancel;
   attempts = fences = 0;

@@ -104,8 +104,9 @@ static void _sync(const fs::path &directory)
   descriptor(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)).sync();
 }
 
-static void _copy(const fs::path &destination, std::span<const std::uint8_t> remaining, std::stop_token stop)
+void copy_original(const fs::path &destination, const pinned_source &source, std::stop_token stop)
 {
+  auto remaining = source.bytes();
   // unnamed until published. interruption cannot leave a partial destination
   const auto directory = destination.parent_path();
   descriptor output(open(directory.c_str(), O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600));
@@ -143,7 +144,7 @@ void apply_file_op(const file_intent &item, std::stop_token stop)
   }
   if(item.operation != file_operation::erase)
   {
-    _copy(item.to, bytes->bytes(), stop);
+    copy_original(item.to, *bytes, stop);
     if(item.operation == file_operation::copy) return;
     if(!_matches(item.to, item.source)) throw std::runtime_error("copy verification failed");
   }

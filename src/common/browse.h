@@ -73,6 +73,7 @@ public:
 
   std::optional<version_id> anchor() const { return active; }
   std::optional<std::size_t> position(version_id id) const;
+  std::string filename(version_id id) const;
   bool focus(browse_cell cell);
   bool step(int delta);
   bool hover(std::optional<browse_cell> cell);

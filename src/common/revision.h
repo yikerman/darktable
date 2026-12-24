@@ -33,5 +33,9 @@ revision_id insert_revision(catalog_write &tx, std::shared_ptr<const edit> root,
 // catalog-only transformations need the authored values even when originals are offline
 revision_resources load_style_resources(catalog_store &store, std::int64_t style);
 revision_closure load_owned_revision(catalog_store &store, revision_id id);
+
+// freeze each source once for a single submission, including offline bindings
+using original_bindings = decltype(revision_resources::originals);
+revision_closure load_revision(catalog_store &store, revision_id id, original_bindings &originals);
 revision_closure load_revision(catalog_store &store, revision_id id);
 }

@@ -6,7 +6,11 @@
 */
 
 #include "control/jobs/export_batch.h"
+#include "develop/render/photo.h"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <set>
 
 namespace dt
@@ -72,34 +76,93 @@ export_batch capture_batch(const browse_targets &targets,
   return batch;
 }
 
+static std::vector<batch_outcome> _run(std::vector<batch_outcome> results, std::stop_token stop,
+                                       const file_handoff &after_file, auto prepare)
+{
+  for(std::size_t i = 0; i < results.size() && !stop.stop_requested(); ++i)
+  {
+    auto &out = results[i];
+    try
+    {
+      std::optional<decoded_image> decoded;
+      const batch_item &item = prepare(i, decoded);
+      const auto &job = item.submission;
+      auto file = decoded ? deliver_decoded(job, *decoded, stop) : deliver_file(job, stop);
+      out.file = reconcile_file(out.path, std::move(file));
+      if(!after_file || out.file->status != file_status::delivered || stop.stop_requested()) continue;
+      try { out.handoff = after_file(item, *out.file, stop); }
+      catch(...) { out.handoff = handoff_status::unknown; }
+    }
+    catch(const job_canceled &) { break; }
+    catch(const std::exception &e) { out.file = file_result{file_status::failed, {}, e.what()}; }
+  }
+  return results;
+}
+
 std::vector<batch_outcome> run_batch(const export_batch &batch, std::stop_token stop,
                                     const file_handoff &after_file)
 {
   std::vector<batch_outcome> results;
-  results.reserve(batch.items.size());
   for(const auto &item : batch.items)
     results.push_back({item.version, item.submission.output.path});
+  return _run(std::move(results), stop, after_file, [&](std::size_t i, auto &) -> const batch_item & {
+    return batch.items[i];
+  });
+}
 
-  for(std::size_t i = 0; i < batch.items.size() && !stop.stop_requested(); ++i)
+static render_options _options(const photo_delivery &delivery, const edit &image,
+                               const decoded_image &original, color_model model)
+{
+  const auto full = photo_bounds(image, original);
+  render_options options{full};
+  options.depth = delivery.depth;
+  options.dithering = delivery.dithering;
+  options.plane = delivery.plane;
+  options.exposure.emplace(image.source, camera_exposure(original));
+  if(model == color_model::cmyk) options.format = {model, channel_role::ink};
+  if(delivery.max_width || delivery.max_height)
   {
-    auto &out = results[i];
-    const auto &item = batch.items[i];
-    try
-    {
-      out.file = reconcile_file(out.path, deliver_file(item.submission, stop));
-    }
-    catch(const job_canceled &) { break; }
-
-    if(!after_file || out.file->status != file_status::delivered || stop.stop_requested()) continue;
-    try
-    {
-      out.handoff = after_file(item, *out.file, stop);
-    }
-    catch(...)
-    {
-      out.handoff = handoff_status::unknown;
-    }
+    const auto scale = [](int limit, int extent) {
+      if(!limit) return std::numeric_limits<double>::infinity();
+      // the output grid rounds up, so a one-ulp overshoot adds a whole pixel
+      const auto ratio = double(limit) / extent;
+      return ratio * extent > limit ? std::nextafter(ratio, 0.) : ratio;
+    };
+    options.grid.scale = std::min(scale(delivery.max_width, full.width), scale(delivery.max_height, full.height));
+    if(!delivery.upscale) options.grid.scale = std::min(options.grid.scale, 1.);
+    options.region = photo_bounds(image, original, options);
   }
-  return results;
+  return options;
+}
+
+std::vector<batch_outcome> run_batch(const photo_batch &batch, std::stop_token stop,
+                                    const file_handoff &after_file)
+{
+  std::set<std::filesystem::path> paths;
+  std::vector<batch_outcome> results;
+  for(const auto &item : batch.items)
+  {
+    const auto path = std::filesystem::absolute(item.output.path);
+    if(!paths.insert(path.lexically_normal()).second)
+      throw std::invalid_argument("duplicate batch output path");
+    results.push_back({item.version, path});
+  }
+  const auto &delivery = batch.delivery;
+  return _run(std::move(results), stop, after_file, [&](std::size_t i, auto &decoded) {
+    const auto &item = batch.items[i];
+    const auto &image = *item.root;
+    const auto &resources = item.resources;
+    const auto &source = resources.originals.at(image.source);
+    if(!source) throw std::invalid_argument("original is offline or has changed");
+    std::optional<pinned_asset> profile;
+    if(!delivery.profile && image.output_profile) profile = resources.assets.at(*image.output_profile);
+    const auto target = bind_delivery(image.output, std::move(profile), delivery.profile);
+    decoded = decode_source(*source, decode_quality::full, image.working);
+    check_canceled(stop);
+    const auto options = _options(delivery, image, *decoded, target.model);
+    auto job = pin_export(item.root, resources, options, item.output, target);
+    job.execution = batch.execution;
+    return batch_item{item.version, std::move(job)};
+  });
 }
 }
