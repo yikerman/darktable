@@ -1,0 +1,57 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "develop/render/request.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace dt
+{
+const pinned_source &render_request::original() const
+{
+  return *closure.resources.originals.at(closure.root->source);
+}
+
+request_ptr capture_request(std::shared_ptr<const edit> root, const revision_resources &available,
+                            render_options options, std::optional<bound_target> replacement)
+{
+  options.region.validate();
+  options.grid.validate();
+  options.format.channels();
+  if(options.purpose == render_purpose::export_file && (options.display || options.uncropped))
+    throw std::invalid_argument("view-only options on an export");
+  if(options.display && options.display->monitor.model != color_model::rgb)
+    throw std::invalid_argument("display requires RGB");
+
+  auto closure = resolve_render(std::move(root), available,
+                                {options.through, options.plane, !replacement});
+  const edit &image = *closure.root;
+  const auto &stack = image.stack;
+  auto end = stack.end();
+  if(options.through) end = std::ranges::find(stack, *options.through, &instance::id) + 1;
+  if(options.uncropped)
+  {
+    const auto item = std::ranges::find(stack.begin(), end, *options.uncropped, &instance::id);
+    if(item == end || !std::holds_alternative<crop>(item->params))
+      throw std::invalid_argument("missing crop tool stage");
+  }
+  for(const auto &m : options.measurements)
+  {
+    m.region.validate();
+    if(m.through && std::ranges::find(stack.begin(), end, *m.through, &instance::id) == end)
+      throw std::invalid_argument("measurement outside requested stages");
+    if(m.space == measurement_space::proof && !(options.display && options.display->proof))
+      throw std::invalid_argument("proof measurement without a proof target");
+  }
+
+  std::optional<pinned_asset> profile;
+  if(!replacement && image.output_profile) profile = closure.resources.assets.at(*image.output_profile);
+  auto target = bind_delivery(image.output, std::move(profile), replacement);
+  return std::make_shared<const render_request>(std::move(closure), std::move(target), std::move(options));
+}
+}

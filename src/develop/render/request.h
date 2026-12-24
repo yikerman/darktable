@@ -1,0 +1,63 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "common/bound_target.h"
+#include "common/revision_refs.h"
+#include "develop/exposure_edit.h"
+#include "develop/render/buffer.h"
+
+namespace dt
+{
+enum class render_purpose { preview, thumbnail, export_file };
+enum class render_quality { full, proxy };
+enum class precision { u8, u16, f32 };
+enum class dither { none, automatic };
+enum class measurement_kind { picker, histogram, waveform };
+enum class measurement_space { working, delivery, proof };
+
+struct measurement_request
+{
+  measurement_kind kind;
+  measurement_space space;
+  pixel_rect region;
+  std::optional<instance_id> through{};
+  bool operator==(const measurement_request &) const = default;
+};
+
+struct render_options
+{
+  pixel_rect region;
+  sample_grid grid{};
+  render_purpose purpose = render_purpose::preview;
+  render_quality quality = render_quality::full;
+  sample_format format{color_model::rgb, channel_role::alpha};
+  precision depth = precision::f32;
+  dither dithering = dither::none;
+  exposure_facts exposure{};
+  std::optional<instance_id> through{};
+  std::optional<instance_id> uncropped{};
+  std::optional<mask_id> plane{};
+  std::optional<display_targets> display{};
+  std::vector<measurement_request> measurements{};
+};
+
+struct render_request
+{
+  revision_closure closure;
+  bound_target delivery;
+  render_options options;
+
+  const pinned_source &original() const;
+};
+
+// a view owns its request_id separately. reusing a render never authorizes a callback.
+using request_ptr = std::shared_ptr<const render_request>;
+request_ptr capture_request(std::shared_ptr<const edit> root, const revision_resources &available,
+                            render_options options, std::optional<bound_target> replacement = {});
+}
