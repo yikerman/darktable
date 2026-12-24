@@ -19,8 +19,8 @@ device_result<image_buffer> run_operation(const image_buffer &input, const opera
     throw std::invalid_argument("operation input requirements not met");
 
   const auto &kernel = kernel_for(context.params.name);
-  const auto scratch = budget.reserve(operation_scratch(context.params, input.raw()->number_of_elements()
-                                                        / input.channels()), stop);
+  const auto pixels = input.raw()->number_of_elements() / input.channels();
+  const auto scratch = budget.reserve(operation_scratch(context.params, pixels, input.grid().scale), stop);
   return run_device(target, budget, stop, [&](device_chain &chain) {
     return kernel(chain, input, context);
   });

@@ -53,21 +53,29 @@ struct operation_support
   std::size_t bytes_per_pixel = 0, fixed_bytes = 0;
 };
 
+struct operation_preset
+{
+  const char *label;
+  std::map<std::string, field_value, std::less<>> fields;
+};
+
 struct operation_spec
 {
   const char *name, *label;
   color_model model;
   std::vector<field_spec> fields;
-  operation_support (*support)(const operation_values &) = nullptr;
+  operation_support (*support)(const operation_values &, double scale) = nullptr;
   bool (*valid)(const operation_values &) = nullptr;
   bool uses_target = false;
   bool blend = true;
+  std::vector<operation_preset> presets{};
 };
 
 std::span<const operation_spec *const> operations();
 const operation_spec &operation(std::string_view name);
 operation_values defaults(std::string_view name);
+operation_values preset(std::string_view name, const operation_preset &choice);
 bool valid_operation(const operation_values &values);
-operation_support support_for(const operation_values &values);
-std::size_t operation_scratch(const operation_values &values, std::size_t pixels);
+operation_support support_for(const operation_values &values, double scale = 1);
+std::size_t operation_scratch(const operation_values &values, std::size_t pixels, double scale = 1);
 }

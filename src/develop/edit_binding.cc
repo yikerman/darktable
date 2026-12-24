@@ -30,6 +30,14 @@ operation_values defaults(std::string_view name)
   return out;
 }
 
+operation_values preset(std::string_view name, const operation_preset &choice)
+{
+  auto out = defaults(name);
+  for(const auto &[key, value] : choice.fields) out.fields.at(key) = value;
+  if(!valid_operation(out)) throw std::logic_error("invalid operation preset");
+  return out;
+}
+
 bool valid_operation(const operation_values &values)
 {
   const auto &spec = operation(values.name);
@@ -52,15 +60,15 @@ bool valid_operation(const operation_values &values)
   return !spec.valid || spec.valid(values);
 }
 
-operation_support support_for(const operation_values &values)
+operation_support support_for(const operation_values &values, double scale)
 {
   const auto support = operation(values.name).support;
-  return support ? support(values) : operation_support{};
+  return support ? support(values, scale) : operation_support{};
 }
 
-std::size_t operation_scratch(const operation_values &values, std::size_t pixels)
+std::size_t operation_scratch(const operation_values &values, std::size_t pixels, double scale)
 {
-  const auto s = support_for(values);
+  const auto s = support_for(values, scale);
   if(pixels && s.bytes_per_pixel > (SIZE_MAX - s.fixed_bytes) / pixels) throw std::bad_alloc();
   return s.fixed_bytes + s.bytes_per_pixel * pixels;
 }

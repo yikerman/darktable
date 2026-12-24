@@ -7,11 +7,13 @@
 
 #include "common/edit_codec.h"
 #include "develop/render/operation.h"
+#include "develop/render/support.h"
 #include "develop/render/tiles.h"
 #include "kernels/blurs_convolve.h"
 #include "kernels/histogram_rgb.h"
 
 #include <cmath>
+#include <set>
 
 using namespace dt;
 
@@ -32,6 +34,18 @@ int main(int argc, char **argv)
     }
   image(8, 13, 0) = .3f;
   auto p = defaults("velvia");
+  if(required_input(p, bounds, {9, 14, 2, 3}, .5) != pixel_rect{9, 14, 2, 3}) return 20;
+  const auto muted = preset("velvia", {"muted", {{"strength", 5.f}}});
+  if(muted.get("strength") != 5 || muted.get("bias") != p.get("bias")) return 21;
+  try { preset("velvia", {"bad", {{"bias", 2.f}}}); return 22; }
+  catch(const std::logic_error &) {}
+  for(const auto *op : operations())
+  {
+    std::set<std::string_view> names;
+    for(const auto &choice : op->presets)
+      if(!*choice.label || !names.insert(choice.label).second
+         || !valid_operation(preset(op->name, choice))) return 23;
+  }
   const memory_budget pool(65536);
   const auto working = DT_COLORSPACE_LIN_REC709;
   const operation_context context{p, bounds, working};

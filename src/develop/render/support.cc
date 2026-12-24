@@ -16,13 +16,13 @@
 
 namespace dt
 {
-pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect output)
+pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect output, double scale)
 {
   if(intersection(frame, output) != output) throw std::invalid_argument("request outside frame");
   if(std::holds_alternative<blur>(params) || std::holds_alternative<operation_values>(params))
   {
     const auto *filter = std::get_if<blur>(&params);
-    const std::int64_t r = filter ? filter->radius : support_for(std::get<operation_values>(params)).radius;
+    const std::int64_t r = filter ? filter->radius : support_for(std::get<operation_values>(params), scale).radius;
     if(r < 0) return frame;
     if(!r) return output;
     const auto x = std::max<std::int64_t>(frame.x, output.x - r);

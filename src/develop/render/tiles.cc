@@ -25,9 +25,14 @@ std::size_t _pixels(pixel_rect r)
 struct footprint
 {
   const prepared_stage &stage;
-  std::vector<pixel_rect> domains; // full bounds before each step, then before final resampling
+  struct domain
+  {
+    pixel_rect bounds;
+    sample_grid grid;
+  };
+  std::vector<domain> domains; // before each step, then before final resampling
   std::size_t first = 0;
-  sample_grid grid;
+  bool whole = false;
   std::size_t planes = 0;
 
   footprint(const prepared_stage &stage, const decoded_image &original) : stage(stage)
@@ -35,45 +40,48 @@ struct footprint
     const auto &facts = original.facts;
     const bool raw = facts.decoder == image_decoder::bayer;
     auto frame = raw ? grid_map(facts.active, facts.exif_orientation).bounds() : original.rgb().bounds();
-    if(!raw) grid = original.rgb().grid();
+    auto grid = raw ? sample_grid{} : original.rgb().grid();
     for(const auto &step : stage.steps)
     {
-      domains.push_back(frame);
+      domains.push_back({frame, grid});
       if(step.input.role == channel_role::sensor) ++first;
       planes += step.produce.size();
       const auto &p = stage.image->stack[step.index].params;
+      if(const auto *op = std::get_if<operation_values>(&p); op && step.candidate)
+        whole |= operation(op->name).model == color_model::none || support_for(*op, grid.scale).radius < 0;
       if(const auto *edges = std::get_if<crop>(&p); edges && step.apply)
       {
         frame = grid_map(crop_area(frame, *edges), 1).bounds();
         grid = {};
       }
     }
-    domains.push_back(frame);
+    domains.push_back({frame, grid});
   }
 
   pixel_rect source(pixel_rect wanted, const render_options &options) const
   {
     // preserve the sampling phase of the complete image. the tent broadens
     // for minification and the input window must enclose both edge taps.
-    if(options.grid != grid)
-      wanted = grid_map(domains.back(), 1, options.grid)
+    if(options.grid != domains.back().grid)
+      wanted = grid_map(domains.back().bounds, 1, options.grid)
                  .required(wanted, std::max(1., 1. / options.grid.scale)).value();
     for(std::size_t i = stage.steps.size(); i > first; --i)
     {
       const auto &step = stage.steps[i - 1];
       if(!step.candidate) continue;
       const auto &params = stage.image->stack[step.index].params;
+      const auto &[frame, grid] = domains[i - 1];
       if(const auto *edges = std::get_if<crop>(&params))
       {
-        if(step.apply) wanted = grid_map(crop_area(domains[i - 1], *edges), 1).required(wanted).value();
+        if(step.apply) wanted = grid_map(crop_area(frame, *edges), 1).required(wanted).value();
       }
-      else wanted = required_input(params, domains[i - 1], wanted);
+      else wanted = required_input(params, frame, wanted, grid.scale);
     }
     if(first)
     {
       // PPG interpolates one neighbor's radius-three green estimate.
       // Scharr also needs two samples at the outermost edge.
-      const auto frame = domains.front();
+      const auto frame = domains.front().bounds;
       const auto halo = options.detail ? 6 : 4;
       wanted = grid_map(frame, 1).required(wanted, halo).value();
     }
@@ -90,12 +98,15 @@ struct footprint
     if(count > limit / sizeof(float) / lanes) throw std::bad_alloc();
     auto bytes = count * sizeof(float) * lanes;
     std::size_t peak = 0;
-    for(const auto &step : stage.steps)
-      if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params))
-        peak = std::max(peak, operation_scratch(*p, count));
+    for(std::size_t i = 0; i < stage.steps.size(); ++i)
+    {
+      const auto &step = stage.steps[i];
+      if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params); p && step.candidate)
+        peak = std::max(peak, operation_scratch(*p, count, domains[i].grid.scale));
+    }
     if(peak > limit - bytes) throw std::bad_alloc();
     bytes += peak;
-    if(options.grid != grid)
+    if(options.grid != domains.back().grid)
     {
       // geometry.cc computes both tap tables and the horizontal rows at root
       const auto pitch = std::ceil(2. / std::min(1., options.grid.scale));
@@ -156,11 +167,7 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     stats.max_input_pixels = std::max(stats.max_input_pixels, _pixels(source));
   };
 
-  const bool global = std::ranges::any_of(stage.steps, [&](const auto &step) {
-    const auto *op = std::get_if<operation_values>(&stage.image->stack[step.index].params);
-    return op && (operation(op->name).model == color_model::none || support_for(*op).radius < 0);
-  });
-  if(options.serial || global || photo.plan.stages.size() != 1 || !settings.measurements.empty())
+  if(options.serial || support.whole || photo.plan.stages.size() != 1 || !settings.measurements.empty())
   {
     // scan-ordered operators, secondary renders and offscreen sampling must
     // complete in their original order. never restart a scan at a tile boundary.
@@ -168,7 +175,8 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     for(const auto &s : photo.plan.stages)
     {
       const footprint f(s, photo.source(s));
-      admit(f.scratch(f.domains.front(), &s == &stage ? full : f.domains.front(), settings));
+      const auto frame = f.domains.front().bounds;
+      admit(f.scratch(frame, &s == &stage ? full : frame, settings));
     }
     std::vector<memory_budget::claim> readings;
     for(const auto &m : settings.measurements)
@@ -184,7 +192,7 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
       }
     }
     auto image = evaluate_photo(photo, budget.capacity());
-    collect(image, support.domains.front());
+    collect(image, support.domains.front().bounds);
     result.observations = std::move(image.observations);
     auto held = readings.begin();
     for(auto &reading : result.observations)
