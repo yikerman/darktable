@@ -52,7 +52,21 @@ public:
   {
     Var x, y, c;
     const dt::RGB v = { input(x, y, 0), input(x, y, 1), input(x, y, 2) };
-    const dt::RGB result = encode(dt::transform(matrix, decode(v)));
+    const auto decoded = decode(v);
+    auto result = encode(dt::transform(matrix, decoded));
+    // the working matrices preserve the neutral axis. a rounding residual
+    // in a* or b* would assign an arbitrary hue to a neutral sample
+    if constexpr(std::is_same_v<Decode, dt::LinearRGB> && std::is_same_v<Encode, ToLab>)
+    {
+      const Expr neutral = v[0] == v[1] && v[1] == v[2];
+      result[1] = select(neutral, 0.f, result[1]);
+      result[2] = select(neutral, 0.f, result[2]);
+    }
+    if constexpr(std::is_same_v<Decode, FromLab> && std::is_same_v<Encode, dt::LinearRGB>)
+    {
+      const Expr neutral = v[1] == 0.f && v[2] == 0.f;
+      for(auto &lane : result) lane = select(neutral, decoded[1], lane);
+    }
     output(x, y, c) = mux(c, { result[0], result[1], result[2], input(x, y, 3) });
     dt::schedule_rgba(this->get_target(), input, output, x, y, c);
   }

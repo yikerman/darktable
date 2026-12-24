@@ -90,6 +90,24 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     if(detail) detail = transport({*detail, {}}, map, window)->pixels;
     domain = map.bounds();
   };
+  const auto produce = [&](const prepared_step &step, const image_buffer *candidate) {
+    const mask_domain frame{domain, image.working, detail ? &*detail : nullptr};
+    for(const auto id : step.produce)
+    {
+      const auto &part = image.masks.at(id);
+      std::optional<image_buffer> raster;
+      if(const auto *asset = std::get_if<asset_id>(&part.value); asset && part.enabled)
+        raster = decode_raster(request.closure.resources.assets.at(*asset), current.bounds());
+      planes.emplace(id, make_coverage(part, current, candidate, planes,
+                                      raster ? &*raster : nullptr, chain, frame));
+    }
+  };
+  if(input.first_step)
+  {
+    const auto &demosaiced = stage.steps[input.first_step - 1];
+    produce(demosaiced, &current);
+    for(auto id : demosaiced.release) planes.erase(id);
+  }
   for(std::size_t i = input.first_step; i < stage.steps.size(); ++i)
   {
     check_canceled(plan.stop);
@@ -127,18 +145,10 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
         candidate = _convert(_apply(in, step, item.params, input, image, request.delivery, domain, chain),
                              step.leave, image.working, chain);
     }
-    for(const auto id : step.produce)
-    {
-      const auto &part = image.masks.at(id);
-      std::optional<image_buffer> raster;
-      if(const auto *asset = std::get_if<asset_id>(&part.value))
-        raster = decode_raster(request.closure.resources.assets.at(*asset), current.bounds());
-      planes.emplace(id, make_coverage(part, current, candidate ? &*candidate : nullptr, planes,
-                                       raster ? &*raster : nullptr, chain));
-    }
+    produce(step, candidate ? &*candidate : nullptr);
     if(step.apply)
       current = !item.coverage && item.opacity == 1 && item.mode == DEVELOP_BLEND_NORMAL2
-                  ? *candidate : blend_scene(current, *candidate, item, planes, chain);
+                  ? *candidate : blend_scene(current, *candidate, item, planes, chain, image.working);
     for(const auto id : step.release) planes.erase(id);
     for(auto index : step.measurements)
       if(!options.measurements[index].before)
@@ -157,6 +167,7 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
 
   auto plane = options.plane ? planes.at(*options.plane) : std::nullopt;
   if(plane) plane = plane->crop(region);
+  if(!options.detail) detail.reset();
   if(detail) detail = detail->crop(region);
   if(options.format.role == channel_role::coverage)
   {

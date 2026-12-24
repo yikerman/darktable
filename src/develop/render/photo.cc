@@ -65,6 +65,12 @@ render_input prepare_input(const prepared_stage &stage, const decoded_image &inp
     return {input.source, window ? input.rgb().crop(*window) : input.rgb(), 0, {}, {}, input.rgb().bounds()};
   }
 
+  for(const auto &step : stage.steps)
+    for(auto id : step.produce)
+    {
+      const auto &part = image.masks.at(id);
+      detail |= part.enabled && part.refine.details != 0;
+    }
   auto sensor = render_sensor(stage, input, detail, window);
   const auto bounds = grid_map(input.facts.active, input.facts.exif_orientation).bounds();
   return {input.source, std::move(sensor.pixels), sensor.next_step, sensor.camera, std::move(sensor.detail), bounds};

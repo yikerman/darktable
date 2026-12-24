@@ -95,11 +95,12 @@ struct resolver
       if(requested && id == render->plane
          && std::ranges::find(image.stack.begin(), end, part.producer, &instance::id) == end)
         throw std::invalid_argument("mask after requested stage");
+      if(render && !part.enabled) continue;
       if(const auto *group = std::get_if<mask_group>(&part.value))
-        for(const auto &member : *group) masks.push_back(member.child);
+        for(const auto &member : *group)
+          if(member.enabled || !render) masks.push_back(member.child);
       if(const auto *p = std::get_if<asset_id>(&part.value)) asset(*p);
-      if(const auto *t = std::get_if<threshold>(&part.value); t && t->from == guide::candidate)
-        needed.candidates.insert(part.producer);
+      if(part.reads(guide::candidate)) needed.candidates.insert(part.producer);
     }
 
     for(auto item = image.stack.begin(); item != end; ++item)

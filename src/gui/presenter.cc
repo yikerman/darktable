@@ -34,6 +34,8 @@ struct canvas_state
   std::shared_ptr<const view_frame> displayed;
   GdkTexture *texture = nullptr;
   canvas_overlay overlay;
+  canvas_drag tool;
+  bool drawing = false;
   double zoom = 1;
   pixel_point pan{}, initial{}, start{};
 
@@ -181,6 +183,13 @@ void set_canvas_overlay(GtkWidget *canvas, canvas_overlay overlay)
   gtk_widget_queue_draw(canvas);
 }
 
+void set_canvas_drag(GtkWidget *canvas, canvas_drag tool)
+{
+  auto &state = _state(canvas);
+  auto previous = std::exchange(state.tool, std::move(tool));
+  if(std::exchange(state.drawing, false)) previous(drag_phase::cancel, {});
+}
+
 bool present_canvas(GtkWidget *canvas)
 {
   auto &state = _state(canvas);
@@ -202,6 +211,7 @@ void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view)
     unbind_input(canvas);
     state.hide();
     state.overlay = {};
+    state.tool = {};
   }
   state.view = std::move(view);
   state.view->show();
@@ -212,14 +222,25 @@ void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view)
       if(phase == drag_phase::begin)
       {
         gtk_widget_grab_focus(canvas);
+        auto tool = s.tool;
+        s.drawing = tool && tool(phase, point);
+        if(s.drawing) return;
         s.start = {point.x, point.y};
         s.initial = s.pan;
+      }
+      else if(s.drawing)
+      {
+        if(phase == drag_phase::cancel || phase == drag_phase::end) s.drawing = false;
+        auto tool = s.tool;
+        tool(phase, point);
+        return;
       }
       s.pan = s.initial;
       if(phase != drag_phase::cancel) pan_canvas(canvas, point.x - s.start.x, point.y - s.start.y);
       else gtk_widget_queue_draw(canvas);
     },
     .scroll = [canvas](pointer_sample point, double, double dy) {
+      if(_state(canvas).drawing) return true;
       const double step = point.unit == GDK_SCROLL_UNIT_WHEEL ? .25 : .01;
       zoom_canvas(canvas, {point.x, point.y}, std::exp2(-dy * step));
       return true;

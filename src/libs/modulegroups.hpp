@@ -20,7 +20,7 @@ struct panel_context
   edit_events &events;
   exposure_facts facts;
   float baseline = 0;
-  // request one sample before this instance, expressed in linear Rec.709
+  // pre-operation sample in working RGB, or linear Rec.709 for Lab controls
   std::function<void(instance_id, std::function<void(std::array<float, 3>)>)> pick{};
 };
 
@@ -60,6 +60,7 @@ public:
   panel_stack(const panel_stack &) = delete;
 
   GtkWidget *control(instance_id id) const;
+  GtkBox *mask_tools() const;
   void show(panel_page page);
   bool focus(instance_id id);
   bool reset(instance_id id);

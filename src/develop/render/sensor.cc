@@ -148,7 +148,8 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
   {
     const auto &step = stage.steps[i];
     const auto &op = stage.image->stack[step.index];
-    if(!step.produce.empty() || !step.measurements.empty() || op.coverage
+    if((!step.produce.empty() && !std::holds_alternative<demosaic>(op.params))
+       || !step.measurements.empty() || op.coverage
        || op.opacity != 1 || op.mode != DEVELOP_BLEND_NORMAL2)
       throw std::invalid_argument("unsupported sensor side output or blend");
     if(std::holds_alternative<raw_prepare>(op.params)) continue;

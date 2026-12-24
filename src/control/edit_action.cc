@@ -44,6 +44,25 @@ edit_result edit_actions::apply(const edit_command &command)
     return session.select(select->root);
 
   edit next = *session.current();
+  if(const auto *change = std::get_if<set_masks>(&command))
+  {
+    if(change->drag != session.dragging()
+       || (change->drag && (active_field || change->target != change->drag->instance)))
+      return edit_result::rejected;
+    auto item = std::ranges::find(next.stack, change->target, &instance::id);
+    if(item == next.stack.end()) return edit_result::rejected;
+    if(change->remove && !next.masks.erase(*change->remove)) return edit_result::rejected;
+    for(const auto &[id, part] : change->changes)
+    {
+      const auto existing = next.masks.find(id);
+      if(part.producer != (existing == next.masks.end() ? change->target : existing->second.producer))
+        return edit_result::rejected;
+      next.masks.insert_or_assign(id, part);
+    }
+    item->coverage = change->coverage;
+    if(validate_order(next) != order_error::none) return edit_result::rejected;
+    return change->drag ? session.update(*change->drag, std::move(next)) : session.apply(std::move(next));
+  }
   if(const auto *change = std::get_if<replace_settings>(&command))
   {
     if(change->drag != session.dragging()
@@ -78,7 +97,17 @@ edit_result edit_actions::apply(const edit_command &command)
   if(session.dragging()) return edit_result::rejected;
 
   order_error error;
-  if(const auto *change = std::get_if<set_enabled>(&command))
+  if(const auto *change = std::get_if<set_blend>(&command))
+  {
+    auto item = std::ranges::find(next.stack, change->target, &instance::id);
+    if(item == next.stack.end()) return edit_result::rejected;
+    item->opacity = change->opacity;
+    item->mode = change->mode;
+    item->space = change->space;
+    item->blend_ev = change->gain_ev;
+    error = validate_order(next);
+  }
+  else if(const auto *change = std::get_if<set_enabled>(&command))
   {
     auto item = std::ranges::find(next.stack, change->target, &instance::id);
     if(item == next.stack.end()) return edit_result::rejected;
@@ -103,8 +132,9 @@ edit_result edit_actions::apply(const edit_command &command)
 static std::vector<instance_id> _affected(const edit &before, const edit &after)
 {
   std::vector<instance_id> result;
+  const bool forms = before.masks != after.masks;
   for(std::size_t i = 0; i < after.stack.size(); ++i)
-    if(i >= before.stack.size() || before.stack[i] != after.stack[i])
+    if(i >= before.stack.size() || before.stack[i] != after.stack[i] || (forms && after.stack[i].coverage))
       result.push_back(after.stack[i].id);
   if(before.stack.size() > after.stack.size())
     for(const auto &item : before.stack)

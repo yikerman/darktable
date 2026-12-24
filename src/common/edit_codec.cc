@@ -282,9 +282,20 @@ void _opacity(auto &io, auto &value)
 template<typename IO>
 void _mask(IO &io, auto &part)
 {
+  const auto point = [&](auto &p) { _number(io, p.x); _number(io, p.y); };
   _number(io, part.producer.value);
   _opacity(io, part.opacity);
   _flag(io, part.invert);
+  _flag(io, part.enabled);
+  _text(io, part.name, 1024);
+  auto &r = part.refine;
+  _enum(io, r.from, 1);
+  _number(io, r.feather);
+  _number(io, r.blur);
+  _number(io, r.contrast);
+  _number(io, r.brightness);
+  _number(io, r.details);
+  _flag(io, r.feather_first);
   if(auto constant = _choice<float>(io, part.value, "constant")) _opacity(io, *constant);
   else if(auto t = _choice<threshold>(io, part.value, "threshold"))
   {
@@ -294,6 +305,44 @@ void _mask(IO &io, auto &part)
   }
   else if(auto id = _choice<asset_id>(io, part.value, "raster"))
     io.bytes(id->bytes.data(), id->bytes.size());
+  else if(auto band = _choice<parametric>(io, part.value, "parametric"))
+  {
+    _enum(io, band->from, 1);
+    _enum(io, band->component, std::uint32_t(mask_channel::lab_hue));
+    for(auto &v : band->limits) _number(io, v);
+  }
+  else if(auto e = _choice<ellipse>(io, part.value, "ellipse"))
+  {
+    point(e->center);
+    _number(io, e->rx);
+    _number(io, e->ry);
+    _number(io, e->angle);
+    _number(io, e->border);
+    _flag(io, e->proportional);
+  }
+  else if(auto g = _choice<gradient>(io, part.value, "gradient"))
+  {
+    point(g->center);
+    _number(io, g->angle);
+    _number(io, g->width);
+    _number(io, g->curvature);
+    _flag(io, g->sigmoid);
+  }
+  else if(auto s = _choice<stroke>(io, part.value, "stroke"))
+  {
+    _flag(io, s->closed);
+    const auto n = _count(io, s->knots.size());
+    if constexpr(std::is_same_v<IO, reader>) s->knots.resize(n);
+    for(auto &k : s->knots)
+    {
+      point(k.point);
+      _number(io, k.radius);
+      _opacity(io, k.hardness);
+      _opacity(io, k.density);
+      if(_present(io, k.in)) point(*k.in);
+      if(_present(io, k.out)) point(*k.out);
+    }
+  }
   else if(auto group = _choice<mask_group>(io, part.value, "group"))
   {
     const auto n = _count(io, group->size());
@@ -302,6 +351,9 @@ void _mask(IO &io, auto &part)
     {
       _number(io, member.child.value);
       _enum(io, member.combine, DT_MASKS_COMBINE_SCREEN);
+      _flag(io, member.enabled);
+      _opacity(io, member.opacity);
+      _flag(io, member.invert);
     }
   }
   else _require(false);
@@ -342,10 +394,8 @@ void _edit(IO &io, auto &image)
     if(_present(io, item.coverage)) _number(io, item.coverage->value);
     _opacity(io, item.opacity);
     _enum(io, item.mode, UINT32_MAX);
-    const auto mode = static_cast<std::uint32_t>(item.mode) & ~DEVELOP_BLEND_REVERSE;
-    _require(mode >= DEVELOP_BLEND_LIGHTEN && mode <= DEVELOP_BLEND_HARMONIC_MEAN
-             && mode != DEVELOP_BLEND_INVERSE_OBSOLETE && mode != DEVELOP_BLEND_UNBOUNDED_OBSOLETE
-             && mode != DEVELOP_BLEND_MULTIPLY_REVERSE_OBSOLETE);
+    _enum(io, item.space, std::uint32_t(blend_space::lab));
+    _number(io, item.blend_ev);
     _text(io, item.name, 4096);
   }
 

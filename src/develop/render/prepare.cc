@@ -62,17 +62,13 @@ static void _dependencies(prepared_stage &stage, const stage_inputs &needed,
     auto &step = stage.steps[i];
     step.produce.push_back(id);
     last[id] = i;
-    if(auto *t = std::get_if<threshold>(&part.value))
-    {
-      if(t->from == guide::input) step.guide_input = true;
-      else
-      {
-        step.guide_candidate = true;
-        step.candidate = true;
-      }
-    }
+    if(!part.enabled) continue;
+    step.guide_input |= part.reads(guide::input);
+    step.guide_candidate |= part.reads(guide::candidate);
+    step.candidate |= step.guide_candidate;
     if(auto *group = std::get_if<mask_group>(&part.value))
-      for(const auto &member : *group) last.at(member.child) = std::max(last.at(member.child), i);
+      for(const auto &member : *group)
+        if(member.enabled) last.at(member.child) = std::max(last.at(member.child), i);
   }
   if(root)
     for(std::size_t i = 0; i < options.measurements.size(); ++i)

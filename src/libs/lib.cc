@@ -149,7 +149,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::function<void(edit_session::snapshot)> compare;
   GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
   GtkStack *tabs = GTK_STACK(gtk_stack_new());
-  GtkBox *modules, *quick, *history, *masks;
+  GtkBox *modules, *quick, *history, *masks, *forms;
   std::vector<row> rows;
   std::vector<edit_session::snapshot> snapshots;
   edit_events::subscription subscription;
@@ -178,6 +178,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     quick = page("quick", _("quick access"), "starred-symbolic");
     history = page("history", _("history"), "document-open-recent-symbolic");
     masks = page("masks", _("masks"), "edit-select-all-symbolic");
+    forms = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 4));
+    gtk_box_append(masks, GTK_WIDGET(forms));
     gtk_widget_add_css_class(GTK_WIDGET(quick), "quick-access");
   }
 
@@ -444,13 +446,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   void show_masks()
   {
-    _clear(masks);
+    _clear(forms);
     const auto image = context.editor.current();
     for(const auto &[id, part] : image->masks)
     {
       const auto producer = std::ranges::find(image->stack, part.producer, &instance::id);
-      const auto title = std::string(_("mask")) + " " + std::to_string(id.value) + "   " + label(*producer);
-      gtk_box_append(masks, _button(title, run([producer = part.producer](state &s) { s.focus(producer); })));
+      const auto title = (part.name.empty() ? std::string(_("mask")) + " " + std::to_string(id.value)
+                                            : part.name) + "   " + label(*producer);
+      gtk_box_append(forms, _button(title, run([producer = part.producer](state &s) { s.focus(producer); })));
     }
   }
 };
@@ -476,6 +479,8 @@ GtkWidget *panel_stack::control(instance_id id) const
   const auto *r = binding->find(id);
   return r ? r->content.primary : nullptr;
 }
+
+GtkBox *panel_stack::mask_tools() const { return binding->masks; }
 
 void panel_stack::show(panel_page page)
 {

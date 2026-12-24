@@ -8,6 +8,7 @@
 #pragma once
 
 #include "develop/render/grid.h"
+#include "gui/desktop/input.h"
 #include "views/render_view.h"
 
 #include <gtk/gtk.h>
@@ -33,6 +34,8 @@ GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view);
 void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view);
 bool present_canvas(GtkWidget *canvas);
 void set_canvas_overlay(GtkWidget *canvas, canvas_overlay overlay);
+using canvas_drag = std::function<bool(drag_phase, pointer_sample)>;
+void set_canvas_drag(GtkWidget *canvas, canvas_drag tool);
 std::optional<canvas_transform> canvas_mapping(GtkWidget *canvas);
 void pan_canvas(GtkWidget *canvas, double dx, double dy);
 void zoom_canvas(GtkWidget *canvas, pixel_point anchor, double factor);

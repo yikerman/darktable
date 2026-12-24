@@ -31,6 +31,22 @@ struct replace_settings
   std::optional<gesture> drag{};
 };
 struct select_revision { edit_session::snapshot root; };
+struct set_masks
+{
+  instance_id target;
+  std::optional<mask_id> coverage;
+  std::map<mask_id, mask> changes{};
+  std::optional<mask_id> remove{};
+  std::optional<gesture> drag{};
+};
+struct set_blend
+{
+  instance_id target;
+  float opacity;
+  dt_develop_blend_mode_t mode;
+  blend_space space = blend_space::scene;
+  float gain_ev = 0;
+};
 struct set_enabled { instance_id target; bool enabled; };
 struct add_instance
 {
@@ -45,7 +61,8 @@ struct undo {};
 struct redo {};
 
 using edit_command = std::variant<set_exposure, end_drag, set_enabled, add_instance, delete_instance,
-                                  reorder, duplicate_group, undo, redo, replace_settings, select_revision>;
+                                  reorder, duplicate_group, undo, redo, replace_settings, select_revision,
+                                  set_masks, set_blend>;
 
 enum class action_result { rejected, unchanged, changed, queued };
 

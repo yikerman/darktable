@@ -6,13 +6,26 @@
 */
 
 #include "develop/render/coverage.h"
+#include "develop/masks/draw.h"
+#include "develop/render/gaussian.h"
+#include "develop/render/point.h"
 
 #include "kernels/blend_fill.h"
+#include "kernels/blend_display.h"
+#include "kernels/blend_lab.h"
+#include "kernels/blend_mask_lab.h"
+#include "kernels/blend_mask_rgb.h"
 #include "kernels/blend_opacity.h"
 #include "kernels/blend_scene.h"
 #include "kernels/blend_threshold.h"
 #include "kernels/mask_combine.h"
+#include "kernels/mask_blur.h"
+#include "kernels/mask_feather.h"
+#include "kernels/mask_tone.h"
+#include "kernels/detail_mask.h"
+#include "kernels/scharr.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -53,79 +66,130 @@ static const std::optional<image_buffer> &_lookup(const image_buffer &input,
   return it->second;
 }
 
+static image_buffer _band(const parametric &band, const image_buffer &guide, const mask_domain &domain,
+                          device_chain *chain)
+{
+  constexpr int slots[]{0, 1, 2, 3, 8, 9, 10, 8, 9, 10, 0, 1, 2, 8, 9};
+  const int channel = slots[int(band.component)];
+  const auto flags = std::uint32_t(1) << channel;
+  auto table = std::make_shared<Halide::Runtime::Buffer<float>>(DEVELOP_BLENDIF_SIZE * DEVELOP_BLENDIF_PARAMETER_ITEMS);
+  table->fill(0.f);
+  auto *v = table->data() + channel * DEVELOP_BLENDIF_PARAMETER_ITEMS;
+  std::ranges::copy(band.limits, v);
+  if(v[1] > v[0]) v[4] = 1.f / (v[1] - v[0]);
+  if(v[3] > v[2]) v[5] = 1.f / (v[3] - v[2]);
+  auto full = _fill(guide, 1.f, chain);
+  if(band.component >= mask_channel::lab_l)
+  {
+    const auto lab = rgb_to_lab(guide, domain.working, chain);
+    return invoke_image(chain, guide.bounds(), _coverage, guide.grid(), kernels::blend_mask_lab,
+                        lab, lab, full, table, flags, 0, 0, 1.f);
+  }
+  const auto &m = working_profile(domain.working).to_xyz;
+  return invoke_image(chain, guide.bounds(), _coverage, guide.grid(), kernels::blend_mask_rgb,
+                      guide, guide, full, table, flags, 0, 0, 1.f, m[1], m[4], m[7],
+                      m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
+                      int(band.component >= mask_channel::jz));
+}
+
+int feather_radius(float radius, double scale, pixel_rect frame)
+{
+  const double size = std::ceil(2. * radius * std::sqrt(scale));
+  return int(std::clamp(size, 1., double(std::max(frame.width, frame.height))));
+}
+
 std::optional<image_buffer> make_coverage(const mask &part, const image_buffer &input,
                                           const image_buffer *candidate, const coverage_planes &planes,
-                                          const image_buffer *raster, device_chain *chain)
+                                          const image_buffer *raster, device_chain *chain,
+                                          std::optional<mask_domain> domain)
 {
+  if(!part.enabled) return {};
+  const auto frame = domain.value_or(mask_domain{input.bounds(), DT_COLORSPACE_LIN_REC709});
+  const auto guided = [&](guide side) -> const image_buffer & {
+    const auto *source = side == guide::candidate ? candidate : &input;
+    if(!source || source->format().model != color_model::rgb)
+      throw std::invalid_argument("mask requires an RGB guide");
+    _check_grid(input, *source);
+    return *source;
+  };
+  const auto apply = [&](const auto &kernel, const auto &...args) {
+    return invoke_image(chain, input.bounds(), _coverage, input.grid(), kernel, args...);
+  };
   std::optional<image_buffer> plane;
   if(const auto *value = std::get_if<float>(&part.value)) plane = _fill(input, *value, chain);
   else if(const auto *t = std::get_if<threshold>(&part.value))
-  {
-    const auto *source = t->from == guide::candidate ? candidate : &input;
-    if(!source || source->format().model != color_model::rgb)
-      throw std::invalid_argument("threshold requires an RGB guide");
-    _check_grid(input, *source);
-    plane = invoke_image(chain, input.bounds(), _coverage, input.grid(), kernels::blend_threshold,
-                         *source, int(t->component), t->minimum);
-  }
+    plane = apply(kernels::blend_threshold, guided(t->from), int(t->component), t->minimum);
+  else if(const auto *p = std::get_if<parametric>(&part.value))
+    plane = _band(*p, guided(p->from), frame, chain);
   else if(const auto *group = std::get_if<mask_group>(&part.value))
   {
     for(const auto &member : *group)
     {
+      if(!member.enabled) continue;
       const auto &child = _lookup(input, planes, member.child);
       if(!child) continue;
-      if(!plane || member.combine == DT_MASKS_COMBINE_REPLACE) plane = child;
-      else
-      {
-        plane = invoke_image(chain, input.bounds(), _coverage, input.grid(), kernels::mask_combine,
-                             *plane, *child, member.combine, 1.f, 0);
-      }
+      if(!plane || member.combine == DT_MASKS_COMBINE_REPLACE)
+        plane = _opacity(*child, member.opacity, member.invert, chain);
+      else plane = apply(kernels::mask_combine, *plane, *child, member.combine, member.opacity, int(member.invert));
     }
   }
-  else
+  else if(std::holds_alternative<asset_id>(part.value))
   {
     if(!raster) throw std::invalid_argument("missing raster mask");
     _check_plane(input, *raster);
     plane = *raster;
   }
+  else plane = draw_shape(part, frame.bounds, input, chain);
   if(!plane) return {};
+  const auto &r = part.refine;
+  if(r.details != 0)
+  {
+    const auto detail = frame.detail ? *frame.detail : apply(kernels::scharr, input, 1.f, 1.f, 1.f);
+    const float level = .005f * (r.details > 0 ? r.details * r.details : 1.f - std::sqrt(-r.details));
+    const auto weights = apply(kernels::detail_mask, detail, level, int(r.details > 0));
+    plane = apply(kernels::mask_combine, *plane, weights, DT_MASKS_COMBINE_PRODUCT, 1.f, 0);
+  }
+  const auto feather = [&] {
+    const int radius = feather_radius(r.feather, input.grid().scale, frame.bounds);
+    plane = apply(kernels::mask_feather, *plane, guided(r.from), radius, .5f, 10.f);
+  };
+  if(r.feather > 0 && r.feather_first) feather();
+  if(r.blur > 0)
+  {
+    if(frame.bounds != input.bounds()) throw std::invalid_argument("recursive mask blur needs full frame");
+    const auto k = gaussian_coefficients(r.blur * input.grid().scale);
+    plane = apply(kernels::mask_blur, *plane, k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]);
+  }
+  if(r.feather > 0 && !r.feather_first) feather();
+  if(r.contrast != 0 || r.brightness != 0)
+    plane = apply(kernels::mask_tone, *plane, std::exp(3.f * r.contrast), r.brightness, 1.f);
   return _opacity(*plane, part.opacity, part.invert, chain);
 }
 
 image_buffer blend_scene(const image_buffer &input, const image_buffer &candidate, const instance &item,
-                         const coverage_planes &planes, device_chain *chain)
+                         const coverage_planes &planes, device_chain *chain,
+                         dt_colorspaces_color_profile_type_t working)
 {
   if(!item.enabled) return input;
   if(input.format().model != color_model::rgb || candidate.format() != input.format())
     throw std::invalid_argument("scene blend requires matching RGB images");
   _check_grid(input, candidate);
 
-  // reject a display or Lab blend before the scene kernel's default (normal) branch
-  switch(item.mode & ~DEVELOP_BLEND_REVERSE)
-  {
-    case DEVELOP_BLEND_NORMAL2:
-    case DEVELOP_BLEND_MULTIPLY:
-    case DEVELOP_BLEND_AVERAGE:
-    case DEVELOP_BLEND_ADD:
-    case DEVELOP_BLEND_SUBTRACT:
-    case DEVELOP_BLEND_SUBTRACT_INVERSE:
-    case DEVELOP_BLEND_DIFFERENCE:
-    case DEVELOP_BLEND_DIFFERENCE2:
-    case DEVELOP_BLEND_DIVIDE:
-    case DEVELOP_BLEND_DIVIDE_INVERSE:
-    case DEVELOP_BLEND_LIGHTNESS:
-    case DEVELOP_BLEND_CHROMATICITY:
-    case DEVELOP_BLEND_RGB_R:
-    case DEVELOP_BLEND_RGB_G:
-    case DEVELOP_BLEND_RGB_B:
-    case DEVELOP_BLEND_GEOMETRIC_MEAN:
-    case DEVELOP_BLEND_HARMONIC_MEAN: break;
-    default: throw std::invalid_argument("unsupported scene blend mode");
-  }
+  if(!supports_blend(item.space, item.mode)) throw std::invalid_argument("invalid blend mode");
   const auto plane = item.coverage ? _lookup(input, planes, *item.coverage) : std::nullopt;
   const auto coverage = plane ? _opacity(*plane, item.opacity, false, chain)
                               : _fill(input, item.opacity, chain);
+  if(item.space == blend_space::lab)
+  {
+    const auto a = rgb_to_lab(input, working, chain), b = rgb_to_lab(candidate, working, chain);
+    auto out = invoke_image(chain, a.bounds(), a.format(), a.grid(), kernels::blend_lab,
+                            a, b, coverage, item.mode, 1);
+    return lab_to_rgb(out, working, chain);
+  }
+  if(item.space == blend_space::display)
+    return invoke_image(chain, input.bounds(), input.format(), input.grid(), kernels::blend_display,
+                        input, candidate, coverage, item.mode, 1);
   return invoke_image(chain, input.bounds(), input.format(), input.grid(), kernels::blend_scene,
-                      input, candidate, coverage, item.mode, 1.f, 1);
+                      input, candidate, coverage, item.mode, std::exp2(item.blend_ev), 1);
 }
 }

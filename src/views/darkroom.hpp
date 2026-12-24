@@ -17,6 +17,7 @@
 
 namespace dt
 {
+class mask_editor;
 // the application owns catalog, events and workers. an optional host is
 // borrowed for this workspace and remains open when the darkroom leaves.
 class darkroom
@@ -90,6 +91,7 @@ private:
   GtkWidget *layout;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
+  std::unique_ptr<mask_editor> masks;
   std::optional<loading> pending;
   std::optional<decoded_image> source;
   edit_events::subscription listener;

@@ -148,7 +148,7 @@ struct RGBChannels
   Channels operator()(const RGB &rgb, Var, Var, int) const
   {
     const RGB linear = decode(rgb);
-    const RGB jch = dt::xyz_to_jzczhz(dt::transform(matrix, linear));
+    const RGB jch = dt::xyz_to_jzczhz(dt::xyz_d50_to_d65(dt::transform(matrix, linear)));
     RGB polar = dt::blend_hsl(rgb);
     for(int i = 0; i < 3; i++) polar[i] = select(scene != 0, jch[i], polar[i]);
     return _rgb(rgb, dt::luminance(linear, weights), polar);
@@ -186,7 +186,7 @@ public:
   {
     const int i = DEVELOP_BLENDIF_PARAMETER_ITEMS * channel;
     const Expr a = parameters(i), b = parameters(i+1), c = parameters(i+2), d = parameters(i+3);
-    const Expr f = select(value <= a, 0.f, value < b, (value - a) * parameters(i+4),
+    const Expr f = select(value < a, 0.f, value < b, (value - a) * parameters(i+4),
                           value <= c, 1.f, value < d, 1.f - (value - c) * parameters(i+5), 0.f);
     const Expr bit = Expr(1u << channel);
     return select((flags & bit) == 0, 1.f, ((flags >> 16) & bit) != 0, 1.f - f, f);

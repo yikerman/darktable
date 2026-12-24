@@ -6,6 +6,7 @@
 */
 
 #include "views/darkroom.hpp"
+#include "develop/masks/editor.hpp"
 #include "develop/render/photo.h"
 #include "develop/render/spatial.h"
 #include "dtgtk/paint.hpp"
@@ -151,6 +152,7 @@ void darkroom::disconnect()
   if(timer) g_source_remove(std::exchange(timer, 0));
   if(pending) pending->result.cancel();
   pending.reset();
+  masks.reset();
   modules.reset();
   if(primary.view) primary.view->hide();
   if(proof.view) proof.view->hide();
@@ -313,6 +315,7 @@ void darkroom::set_panels(std::span<const panel_definition> next)
 
 void darkroom::bind_panels()
 {
+  masks.reset();
   modules.reset();
   for(const auto &item : current()->document.editor.current()->stack)
     last_id = std::max(last_id, item.id.value);
@@ -324,6 +327,10 @@ void darkroom::bind_panels()
         picker = sample_target{id, std::move(receive)};
         gtk_label_set_text(sample, _("click the image to pick a color"));
       });
+  const auto frame = current()->document.editor.current()->input == input_kind::bayer
+    ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
+  masks = std::make_unique<mask_editor>(modules->mask_tools(), primary.canvas, current(), events, frame,
+    [this] { gtk_drop_down_set_selected(mode, 0); });
 }
 
 void darkroom::show_proof(display_targets targets)
@@ -397,19 +404,13 @@ void darkroom::pick(double x, double y)
     const auto &root = *current()->document.editor.current();
     auto frame = root.input == input_kind::bayer
       ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
-    bool after = false;
-    for(const auto &item : stack)
-    {
-      if(item.id == picker->instance) after = true;
-      if(!item.enabled) continue;
-      if(const auto *edges = std::get_if<crop>(&item.params))
-      {
-        const grid_map mapping(crop_area(frame, *edges), 1);
-        if(after) point = mapping.reverse(point);
-        frame = mapping.bounds();
-      }
-    }
-    observe({{measurement_kind::picker, measurement_space::linear_rec709,
+    point = edit_projection(root, picker->instance, frame).reverse(point);
+    const auto item = std::ranges::find(stack, picker->instance, &instance::id);
+    if(item == stack.end()) return;
+    const auto *op = std::get_if<operation_values>(&item->params);
+    const auto space = op && operation(op->name).model == color_model::lab
+      ? measurement_space::linear_rec709 : measurement_space::working;
+    observe({{measurement_kind::picker, space,
               {int(std::floor(point.x + .5)), int(std::floor(point.y + .5)), 1, 1}, picker->instance, true}});
     return;
   }
@@ -508,8 +509,9 @@ void darkroom::poll()
       if(!images.complete(ready.token, ready.image))
         throw std::runtime_error(_("edit changed while opening the image"));
       source = std::move(decoded);
-      bind_panels();
+      masks.reset();
       bind(primary);
+      bind_panels();
       proof.reference.reset();
       if(proof.window) bind(proof);
     }

@@ -7,6 +7,7 @@
 
 #include "develop/render/tiles.h"
 #include "develop/render/support.h"
+#include "develop/masks/draw.h"
 #include "dt_hl_copy_window_cpu.h"
 
 #include <algorithm>
@@ -29,11 +30,14 @@ struct footprint
   {
     pixel_rect bounds;
     sample_grid grid;
+    int mask_radius = 0;
   };
   std::vector<domain> domains; // before each step, then before final resampling
   std::size_t first = 0;
   bool whole = false;
   std::size_t planes = 0;
+  std::size_t mask_scratch = 0, mask_tables = 0;
+  bool detail = false;
 
   footprint(const prepared_stage &stage, const decoded_image &original) : stage(stage)
   {
@@ -54,6 +58,39 @@ struct footprint
         frame = grid_map(crop_area(frame, *edges), 1).bounds();
         grid = {};
       }
+      for(const auto id : step.produce)
+      {
+        const auto &part = stage.image->masks.at(id);
+        if(!part.enabled) continue;
+        const auto &r = part.refine;
+        const int side = std::max(frame.width, frame.height);
+        auto &radius = domains.back().mask_radius;
+        if(r.feather > 0)
+        {
+          radius = std::min<std::int64_t>(side, radius + 2LL * feather_radius(r.feather, grid.scale, frame));
+          // guided_filter.h materializes 13 moment planes, their transposes and the coefficient means
+          mask_scratch = std::max(mask_scratch, 64 * sizeof(float));
+        }
+        if(r.details != 0)
+        {
+          detail = true;
+          radius = std::min<std::int64_t>(side, radius + 6LL);
+          mask_scratch = std::max(mask_scratch, 4 * sizeof(float));
+        }
+        if(r.blur > 0)
+        {
+          whole = true;
+          mask_scratch = std::max(mask_scratch, 10 * sizeof(float));
+        }
+        if(auto *s = std::get_if<stroke>(&part.value))
+          mask_tables += 5 * sizeof(float) * stroke_vertices(*s, frame);
+        if(auto *band = std::get_if<parametric>(&part.value))
+        {
+          mask_tables += DEVELOP_BLENDIF_PARAMETER_ITEMS * DEVELOP_BLENDIF_SIZE * sizeof(float);
+          if(band->component >= mask_channel::lab_l)
+            mask_scratch = std::max(mask_scratch, 4 * sizeof(float));
+        }
+      }
     }
     domains.push_back({frame, grid});
   }
@@ -65,12 +102,17 @@ struct footprint
     if(options.grid != domains.back().grid)
       wanted = grid_map(domains.back().bounds, 1, options.grid)
                  .required(wanted, std::max(1., 1. / options.grid.scale)).value();
-    for(std::size_t i = stage.steps.size(); i > first; --i)
+    for(std::size_t i = stage.steps.size(); i > 0; --i)
     {
       const auto &step = stage.steps[i - 1];
+      if(const int radius = domains[i - 1].mask_radius)
+        wanted = grid_map(domains[i].bounds, 1).required(
+            {wanted.x - domains[i].bounds.x, wanted.y - domains[i].bounds.y, wanted.width, wanted.height},
+            radius).value();
+      if(i <= first) break;
       if(!step.candidate) continue;
       const auto &params = stage.image->stack[step.index].params;
-      const auto &[frame, grid] = domains[i - 1];
+      const auto &[frame, grid, radius] = domains[i - 1];
       if(const auto *edges = std::get_if<crop>(&params))
       {
         if(step.apply) wanted = grid_map(crop_area(frame, *edges), 1).required(wanted).value();
@@ -82,7 +124,7 @@ struct footprint
       // PPG interpolates one neighbor's radius-three green estimate.
       // Scharr also needs two samples at the outermost edge.
       const auto frame = domains.front().bounds;
-      const auto halo = options.detail ? 6 : 4;
+      const auto halo = options.detail || detail ? 6 : 4;
       wanted = grid_map(frame, 1).required(wanted, halo).value();
     }
     return wanted;
@@ -97,6 +139,8 @@ struct footprint
     constexpr auto limit = std::numeric_limits<std::size_t>::max();
     if(count > limit / sizeof(float) / lanes) throw std::bad_alloc();
     auto bytes = count * sizeof(float) * lanes;
+    if(mask_tables > limit - bytes || mask_scratch > (limit - bytes - mask_tables) / count) throw std::bad_alloc();
+    bytes += mask_tables + count * mask_scratch;
     std::size_t peak = 0;
     for(std::size_t i = 0; i < stage.steps.size(); ++i)
     {

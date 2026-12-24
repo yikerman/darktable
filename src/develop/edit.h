@@ -12,6 +12,7 @@
 #include "develop/edit_binding.h"
 #include "develop/blend_mode.h"
 #include "develop/masks/combine.h"
+#include "develop/masks/shape.h"
 
 #include <array>
 #include <map>
@@ -105,7 +106,6 @@ using settings = std::variant<exposure, color_contrast, raw_prepare, white_balan
                               calibration, crop, overlay, blur, seeded_noise, clone_patch, sigmoid_settings,
                               operation_values>;
 
-enum class guide { input, candidate };
 enum class channel { red, green, blue };
 
 struct threshold
@@ -120,6 +120,9 @@ struct mask_member
 {
   mask_id child;
   dt_masks_combine_t combine;
+  bool enabled = true;
+  float opacity = 1;
+  bool invert = false;
   bool operator==(const mask_member &) const = default;
 };
 
@@ -129,11 +132,40 @@ struct mask
 {
   // shared masks are evaluated on the producer's grid, before its blend
   instance_id producer;
-  std::variant<float, threshold, asset_id, mask_group> value;
+  std::variant<float, threshold, asset_id, mask_group, ellipse, gradient, stroke, parametric> value;
   float opacity = 1;
   bool invert = false;
+  bool enabled = true;
+  refinement refine{};
+  std::string name{};
+  bool reads(guide side) const
+  {
+    if(!enabled) return false;
+    if(refine.feather > 0 && refine.from == side) return true;
+    if(const auto *t = std::get_if<threshold>(&value)) return t->from == side;
+    if(const auto *p = std::get_if<parametric>(&value)) return p->from == side;
+    return false;
+  }
   bool operator==(const mask &) const = default;
 };
+
+enum class blend_space { scene, display, lab };
+
+inline bool supports_blend(blend_space space, dt_develop_blend_mode_t flags)
+{
+  const auto m = unsigned(flags) & ~unsigned(DEVELOP_BLEND_REVERSE);
+  if(m == DEVELOP_BLEND_NORMAL2 || m == DEVELOP_BLEND_DIFFERENCE2
+     || (m >= DEVELOP_BLEND_MULTIPLY && m <= DEVELOP_BLEND_DIFFERENCE)
+     || m == DEVELOP_BLEND_LIGHTNESS || m == DEVELOP_BLEND_CHROMATICITY) return true;
+  if(space != blend_space::lab && m >= DEVELOP_BLEND_RGB_R && m <= DEVELOP_BLEND_RGB_B) return true;
+  if(space == blend_space::scene)
+    return m >= DEVELOP_BLEND_SUBTRACT_INVERSE && m <= DEVELOP_BLEND_HARMONIC_MEAN;
+  if((m >= DEVELOP_BLEND_LIGHTEN && m <= DEVELOP_BLEND_COLOR)
+     || m == DEVELOP_BLEND_COLORADJUST || m == DEVELOP_BLEND_BOUNDED) return true;
+  if(space == blend_space::display) return m == DEVELOP_BLEND_HSV_VALUE || m == DEVELOP_BLEND_HSV_COLOR;
+  return m == DEVELOP_BLEND_LAB_LIGHTNESS || m == DEVELOP_BLEND_LAB_COLOR
+         || (m >= DEVELOP_BLEND_LAB_L && m <= DEVELOP_BLEND_LAB_B);
+}
 
 struct instance
 {
@@ -144,6 +176,8 @@ struct instance
   float opacity = 1;
   dt_develop_blend_mode_t mode = DEVELOP_BLEND_NORMAL2;
   std::string name{};
+  blend_space space = blend_space::scene;
+  float blend_ev = 0;
   bool operator==(const instance &) const = default;
 };
 

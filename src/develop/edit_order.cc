@@ -8,11 +8,45 @@
 #include "develop/edit_order.h"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <utility>
 
 namespace dt
 {
+static bool _valid(const mask &m)
+{
+  const auto unit = [](float x) { return x >= 0 && x <= 1; };
+  const auto finite = [](float x) { return std::isfinite(x); };
+  const auto point = [&](mask_point p) { return finite(p.x) && finite(p.y); };
+  const auto &r = m.refine;
+  if(!unit(m.opacity) || !(r.feather >= 0 && r.feather <= 1000 && r.blur >= 0 && r.blur <= 1000)
+     || !unit(std::abs(r.contrast)) || !unit(std::abs(r.brightness)) || !unit(std::abs(r.details))
+     || m.name.size() > 1024 || m.name.find('\0') != std::string::npos) return false;
+  if(auto *e = std::get_if<ellipse>(&m.value))
+    return point(e->center) && e->rx > 0 && e->ry > 0 && e->border >= 0
+           && finite(e->rx) && finite(e->ry) && finite(e->angle) && finite(e->border);
+  if(auto *g = std::get_if<gradient>(&m.value))
+    return point(g->center) && finite(g->angle) && g->width > 0 && finite(g->width)
+           && std::abs(g->curvature) <= 2;
+  if(auto *p = std::get_if<parametric>(&m.value))
+    return p->component >= mask_channel::gray && p->component <= mask_channel::lab_hue
+           && std::ranges::is_sorted(p->limits) && std::ranges::all_of(p->limits, finite);
+  if(auto *s = std::get_if<stroke>(&m.value))
+    return s->knots.size() >= (s->closed ? 3u : 1u) && s->knots.size() <= 65536
+           && std::ranges::all_of(s->knots, [&](const mask_knot &k) {
+             return point(k.point) && (s->closed ? k.radius >= 0 : k.radius > 0) && finite(k.radius)
+                    && unit(k.hardness) && unit(k.density) && (!k.in || point(*k.in)) && (!k.out || point(*k.out));
+           });
+  if(auto *group = std::get_if<mask_group>(&m.value))
+    return std::ranges::all_of(*group, [&](const mask_member &child) {
+      return unit(child.opacity) && child.combine >= DT_MASKS_COMBINE_REPLACE && child.combine <= DT_MASKS_COMBINE_SCREEN;
+    });
+  if(auto *v = std::get_if<float>(&m.value)) return unit(*v);
+  if(auto *t = std::get_if<threshold>(&m.value)) return finite(t->minimum);
+  return true;
+}
+
 order_error validate_order(const edit &image, std::vector<mask_id> *children_first)
 {
   std::map<instance_id, std::size_t> position;
@@ -22,6 +56,11 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
   {
     const instance &item = image.stack[i];
     if(!position.emplace(item.id, i).second) return order_error::duplicate_instance;
+    if(!(item.opacity >= 0 && item.opacity <= 1 && std::abs(item.blend_ev) <= 18)
+       || !supports_blend(item.space, item.mode)) return order_error::invalid_range;
+    if((mosaic || std::holds_alternative<crop>(item.params))
+       && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
+      return order_error::wrong_stage;
     if(auto *local = std::get_if<operation_values>(&item.params))
     {
       const auto &spec = operation(local->name);
@@ -62,12 +101,10 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
   for(const auto &[id, part] : image.masks)
   {
     if(!position.contains(part.producer)) return order_error::missing_instance;
-    if(const auto *t = std::get_if<threshold>(&part.value))
-    {
-      const auto i = position.at(part.producer);
-      if(i < rgb_start || (image.input == input_kind::bayer && i == rgb_start && t->from == guide::input))
-        return order_error::wrong_stage;
-    }
+    if(!_valid(part)) return order_error::invalid_range;
+    const auto i = position.at(part.producer);
+    if(i < rgb_start || (image.input == input_kind::bayer && i == rgb_start && part.reads(guide::input)))
+      return order_error::wrong_stage;
     users.emplace(id, 0);
   }
   const auto reference = [&](mask_id id, instance_id reader)

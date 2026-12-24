@@ -164,6 +164,8 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
           op.coverage = item.coverage;
           op.opacity = item.opacity;
           op.mode = item.mode;
+          op.space = item.space;
+          op.blend_ev = item.blend_ev;
         }
         if(auto *e = std::get_if<exposure>(&op.params))
         {
