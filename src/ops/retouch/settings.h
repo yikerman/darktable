@@ -25,36 +25,37 @@ constexpr int residual = 16;
 
 struct retouch_stroke
 {
-  const drawn_shape &shape;
-  repair algorithm;
-  int layer;
-  float opacity;
+  drawn_shape shape = ellipse{ { .5f, .5f }, .02f, .02f };
+  repair algorithm = repair::heal;
+  std::int32_t layer = 0;
+  float opacity = 1;
   // the source is offset by a fraction of the full image and turned around
   // the center of the shape
-  mask_point source;
-  float angle;
-  bool bilateral;
-  float radius; // samples at full resolution
-  std::array<float, 3> color;
+  mask_point source{ 0, 0 };
+  float angle = 0;
+  bool bilateral = false;
+  float radius = 10;    // samples at full resolution
+  bool colored = false; // or erased to the brightness alone
+  std::array<float, 3> color{};
+  float brightness = 0;
+  bool operator== (const retouch_stroke &) const = default;
 
-  explicit retouch_stroke (const operation_record &entry);
+  std::array<float, 3> fill () const;
 };
 
 struct retouch_settings
 {
-  std::vector<retouch_stroke> strokes; // refer to the shapes in the values
-  int scales, merge;
-
-  explicit retouch_settings (const operation_values &values);
+  static constexpr auto name = "retouch";
+  std::vector<retouch_stroke> strokes{};
+  std::int32_t scales = 0, merge = 0;
+  bool operator== (const retouch_settings &) const = default;
 };
 
 struct retouch_view
 {
-  int layer;
-  bool isolate, coverage, suppress;
-  std::vector<float> levels; // black, gray and white, measured if empty
-
-  explicit retouch_view (const operation_fields &fields);
+  std::int32_t layer = 0;
+  bool isolate = false, coverage = false, suppress = false;
+  std::vector<float> levels{}; // black, gray and white, measured if empty
 };
 
 // everything about one stroke that follows from the full image alone, so

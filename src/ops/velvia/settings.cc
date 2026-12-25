@@ -5,15 +5,16 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "ir/edit_binding.h"
+#include "ops/velvia/settings.h"
+#include "ir/operation_definition.hpp"
 
 namespace dt::ops
 {
-extern const operation_spec velvia_spec{
-  "velvia",
-  "velvia",
-  color_model::rgb,
-  { { "strength", "strength (%)", 25.f, 0, 100, 1, 2 },
-    { "bias", "mid-tones bias", 1.f, 0, 1, .01, 2 } }
+using s = velvia_settings;
+extern const operation_spec velvia_spec = operation_definition<s>{
+  .label = "velvia",
+  .model = color_model::rgb,
+  .fields = { { "strength", &s::strength, "strength (%)", 0, 100, 1 },
+              { "bias", &s::bias, "mid-tones bias" } }
 };
 }

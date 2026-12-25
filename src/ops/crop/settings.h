@@ -35,8 +35,11 @@ enum class crop_aspect
   fixed
 };
 
+namespace ops
+{
 struct crop_settings
 {
+  static constexpr auto name = "crop";
   // half-open edges in fractions of the input frame
   float left = 0, top = 0, right = 1, bottom = 1;
   // only constrains later changes of the edges
@@ -44,11 +47,10 @@ struct crop_settings
   proportion ratio{}; // for a fixed aspect
   bool operator== (const crop_settings &) const = default;
 
-  static crop_settings from (const operation_values &values);
-  operation_values values () const;
-
   // the visible part of the input, at least one sample
   pixel_rect area (pixel_rect input) const;
   void set_area (pixel_rect input, pixel_rect area);
 };
+}
+using ops::crop_settings;
 }

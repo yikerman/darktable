@@ -47,7 +47,7 @@ main ()
     { instance_id{ 8 }, calibration{} },
     { instance_id{ 9 }, calibration{ std::array{ .9f, 1.f, .8f } } },
     { instance_id{ 10 }, color_contrast{ 1.4f, -2, .7f, 3, false } },
-    { instance_id{ 11 }, crop_settings{ .25f, .125f, .75f, .625f }.values () },
+    { instance_id{ 11 }, crop_settings{ .25f, .125f, .75f, .625f } },
     { instance_id{ 12 }, overlay{ {}, first } },
     { instance_id{ 13 }, overlay{ revision_id{ 27 }, instance_id{ 200 } } }
   };

@@ -118,20 +118,12 @@ struct checker : std::enable_shared_from_this<checker>
       }
   }
 
-  const operation_values *
-  current () const
-  {
-    return context.find<operation_values> (id);
-  }
-
   bool
   commit (const std::vector<patch> &next)
   {
-    const auto *now = current ();
-    if (!now)
+    if (!context.find (id))
       return false;
-    auto p = *now;
-    p.fields.at ("patches") = checker_values (next);
+    operation_values p = colorchecker_settings (next);
     if (!valid_operation (p))
       return false;
     return context.actions.send (context.editor.id (),
@@ -176,8 +168,9 @@ struct checker : std::enable_shared_from_this<checker>
               target[j]
                   = std::clamp (initial.reference[j] * scale, -128., 128.);
           }
-        if (const auto *kept = commit (next) ? nullptr : current ())
-          refresh (*kept);
+        if (!commit (next))
+          if (const auto kept = context.find<colorchecker_settings> (id))
+            refresh (*kept);
       }
     else
       finish (phase == drag_phase::cancel);
@@ -246,12 +239,12 @@ struct checker : std::enable_shared_from_this<checker>
   }
 
   void
-  refresh (const operation_values &params)
+  refresh (const colorchecker_settings &params)
   {
     ++epoch;
     sample.reset ();
     gtk_label_set_text (status, "");
-    auto next = checker_patches (params);
+    auto next = params.patches;
     if (!std::ranges::equal (next, patches, {}, &patch::source,
                              &patch::source))
       {
@@ -510,7 +503,7 @@ colorchecker_panel (const panel_context &context, instance_id id)
   s->status = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_wrap (s->status, true);
   gtk_box_append (box, GTK_WIDGET (s->status));
-  s->refresh (present (s->current ()));
+  s->refresh (present (context.find<colorchecker_settings> (id)));
   panel.primary = GTK_WIDGET (s->choice);
   panel.unbind = [s, release = std::move (panel.unbind)]
     {
@@ -521,7 +514,8 @@ colorchecker_panel (const panel_context &context, instance_id id)
       = [s, refresh = std::move (panel.refresh)] (const instance &item)
     {
       refresh (item);
-      s->refresh (std::get<operation_values> (item.params));
+      s->refresh (std::get<operation_values> (item.params)
+                      .as<colorchecker_settings> ());
     };
   return panel;
 }

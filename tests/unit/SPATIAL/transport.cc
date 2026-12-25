@@ -71,7 +71,7 @@ main ()
   resources.originals.emplace (original.id (), original);
   auto value = std::make_shared<edit> ();
   value->source = original.id ();
-  value->stack = { { instance_id{ 3 }, crop_settings{ .2f }.values () } };
+  value->stack = { { instance_id{ 3 }, crop_settings{ .2f } } };
   render_options tool{ full };
   tool.unframed = { instance_id{ 3 } };
   const auto preview

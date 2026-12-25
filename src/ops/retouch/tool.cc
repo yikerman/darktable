@@ -6,7 +6,6 @@
 */
 
 #include "ops/retouch/tool.h"
-#include "ops/retouch/settings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,35 +13,10 @@
 
 namespace dt::ops
 {
-retouch_template::retouch_template ()
-    : values{ defaults (operation ("retouch").fields.front ().record) }
-{
-}
-
-std::vector<operation_record> &
-retouch_strokes (operation_values &values)
-{
-  return std::get<std::vector<operation_record>> (
-      values.fields.at ("strokes"));
-}
-
-const std::vector<operation_record> &
-retouch_strokes (const operation_values &values)
-{
-  return values.get<std::vector<operation_record>> ("strokes");
-}
-
 bool
-copies (const operation_record &stroke)
+copies (const retouch_stroke &stroke)
 {
-  const auto algorithm = repair (stroke.get<std::int32_t> ("algorithm"));
-  return algorithm == repair::clone || algorithm == repair::heal;
-}
-
-static drawn_shape &
-_shape (operation_record &stroke)
-{
-  return std::get<drawn_shape> (stroke.fields.at ("shape"));
+  return stroke.algorithm == repair::clone || stroke.algorithm == repair::heal;
 }
 
 static float
@@ -79,28 +53,27 @@ _turn (drawn_shape &shape, pixel_rect domain, float angle)
 }
 
 drawn_shape
-source_shape (const operation_record &stroke, pixel_rect domain)
+source_shape (const retouch_stroke &stroke, pixel_rect domain)
 {
-  auto shape = stroke.get<drawn_shape> ("shape");
-  _turn (shape, domain, stroke.get ("angle"));
-  move_shape (shape, stroke.get ("source_x"), stroke.get ("source_y"));
+  auto shape = stroke.shape;
+  _turn (shape, domain, stroke.angle);
+  move_shape (shape, stroke.source.x, stroke.source.y);
   return shape;
 }
 
 std::optional<retouch_hit>
-hit_stroke (const operation_values &values, int layer, pixel_rect domain,
+hit_stroke (const retouch_settings &values, int layer, pixel_rect domain,
             mask_point p)
 {
-  const auto &strokes = retouch_strokes (values);
+  const auto &strokes = values.strokes;
   for (const auto part : { retouch_part::shape, retouch_part::source })
     for (std::size_t i = strokes.size (); i-- > 0;)
       {
         const auto &s = strokes[i];
-        if (s.get<std::int32_t> ("layer") != layer
-            || (part == retouch_part::source && !copies (s)))
+        if (s.layer != layer || (part == retouch_part::source && !copies (s)))
           continue;
         if (shape_covers (part == retouch_part::shape
-                              ? s.get<drawn_shape> ("shape")
+                              ? s.shape
                               : source_shape (s, domain),
                           domain, p))
           return retouch_hit{ i, part };
@@ -108,15 +81,14 @@ hit_stroke (const operation_values &values, int layer, pixel_rect domain,
   return {};
 }
 
-retouch_gesture::retouch_gesture (operation_values values, pixel_rect domain,
+retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
                                   const retouch_template &next, mask_point at)
     : base (std::move (values)), domain (domain), origin (at),
-      grabbed{ retouch_strokes (base).size (), retouch_part::shape },
-      drawing (next)
+      grabbed{ base.strokes.size (), retouch_part::shape }, drawing (next)
 {
 }
 
-retouch_gesture::retouch_gesture (operation_values values, pixel_rect domain,
+retouch_gesture::retouch_gesture (retouch_settings values, pixel_rect domain,
                                   retouch_hit grabbed, mask_point at,
                                   retouch_motion motion)
     : base (std::move (values)), domain (domain), origin (at),
@@ -124,11 +96,11 @@ retouch_gesture::retouch_gesture (operation_values values, pixel_rect domain,
 {
 }
 
-std::optional<operation_values>
+std::optional<retouch_settings>
 retouch_gesture::update (mask_point p, float pressure)
 {
   auto result = base;
-  auto &strokes = retouch_strokes (result);
+  auto &strokes = result.strokes;
   if (!drawing)
     {
       auto &s = strokes.at (grabbed.index);
@@ -136,7 +108,7 @@ retouch_gesture::update (mask_point p, float pressure)
         {
           const bool source = grabbed.part == retouch_part::source;
           const auto center = shape_center (
-              source ? source_shape (s, domain) : _shape (s), domain);
+              source ? source_shape (s, domain) : s.shape, domain);
           const auto direction = [&] (mask_point q)
             {
               return std::atan2 ((q.y - center.y) * domain.height,
@@ -147,17 +119,15 @@ retouch_gesture::update (mask_point p, float pressure)
             turn_stroke (s, domain, angle);
           // the angle of the source counts from the shape
           if (motion == retouch_motion::turn)
-            s.fields.at ("angle")
-                = _angle (s.get ("angle") + (source ? angle : -angle));
+            s.angle = _angle (s.angle + (source ? angle : -angle));
           return result;
         }
       const float dx = p.x - origin.x, dy = p.y - origin.y;
       if (grabbed.part == retouch_part::shape)
-        move_shape (_shape (s), dx, dy);
+        move_shape (s.shape, dx, dy);
       else
-        for (const auto &[key, d] :
-             { std::pair ("source_x", dx), std::pair ("source_y", dy) })
-          s.fields.at (key) = std::clamp (s.get (key) + d, -1.f, 1.f);
+        s.source = { std::clamp (s.source.x + dx, -1.f, 1.f),
+                     std::clamp (s.source.y + dy, -1.f, 1.f) };
       return result;
     }
 
@@ -166,7 +136,7 @@ retouch_gesture::update (mask_point p, float pressure)
   const float dx = std::abs (p.x - origin.x) * domain.width / side,
               dy = std::abs (p.y - origin.y) * domain.height / side;
   auto s = t.values;
-  auto &shape = _shape (s);
+  auto &shape = s.shape;
   // a click uses the size of the template, a drag draws the size
   const float sample = 1 / side;
   if (t.kind == retouch_drawing::circle)
@@ -200,17 +170,17 @@ retouch_gesture::update (mask_point p, float pressure)
       const float beside = 1.5f * area.width / domain.width;
       const auto offset = t.source.value_or (mask_point{
           shape_center (shape, domain).x < .5f ? beside : -beside, 0 });
-      s.fields.at ("source_x") = std::clamp (offset.x, -1.f, 1.f);
-      s.fields.at ("source_y") = std::clamp (offset.y, -1.f, 1.f);
+      s.source = { std::clamp (offset.x, -1.f, 1.f),
+                   std::clamp (offset.y, -1.f, 1.f) };
     }
   strokes.push_back (std::move (s));
   return result;
 }
 
 void
-resize_stroke (operation_record &stroke, pixel_rect domain, float factor)
+resize_stroke (retouch_stroke &stroke, pixel_rect domain, float factor)
 {
-  auto &shape = _shape (stroke);
+  auto &shape = stroke.shape;
   // stop where a shape covers the image or little more than a sample
   const auto area = shape_area (shape, domain);
   if (!area
@@ -220,10 +190,10 @@ resize_stroke (operation_record &stroke, pixel_rect domain, float factor)
 }
 
 void
-soften_stroke (operation_record &stroke, float factor)
+soften_stroke (retouch_stroke &stroke, float factor)
 {
   constexpr float least = .0005f, most = 1;
-  auto &shape = _shape (stroke);
+  auto &shape = stroke.shape;
   if (auto *e = std::get_if<ellipse> (&shape))
     e->border = std::clamp (std::max (e->border, least) * factor, least, most);
   else if (auto *line = std::get_if<dt::stroke> (&shape))
@@ -239,8 +209,8 @@ soften_stroke (operation_record &stroke, float factor)
 }
 
 void
-turn_stroke (operation_record &stroke, pixel_rect domain, float angle)
+turn_stroke (retouch_stroke &stroke, pixel_rect domain, float angle)
 {
-  _turn (_shape (stroke), domain, angle);
+  _turn (stroke.shape, domain, angle);
 }
 }

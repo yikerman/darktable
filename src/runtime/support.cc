@@ -24,7 +24,7 @@ required_input (const settings &params, const operation_frame &frame,
   if (!contains (change_of_frame (params, frame).bounds, window))
     throw std::invalid_argument ("request outside frame");
   if (const auto *op = std::get_if<operation_values> (&params))
-    return needed_input (*op, frame, window);
+    return present (bind_operation (*op)).needs (frame, window);
   if (const auto *filter = std::get_if<blur> (&params))
     return around (window, filter->radius, frame);
   if (const auto *patch = std::get_if<clone_patch> (&params))

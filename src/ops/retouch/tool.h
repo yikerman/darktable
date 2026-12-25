@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "ir/edit_binding.h"
+#include "ops/retouch/settings.h"
 
 namespace dt::ops
 {
@@ -24,10 +24,8 @@ struct retouch_template
 {
   retouch_drawing kind = retouch_drawing::circle;
   float radius = .02f, border = .02f, hardness = .5f;
-  operation_record values;            // everything but the shape
+  retouch_stroke values{};            // everything but the shape
   std::optional<mask_point> source{}; // offset chosen for an earlier shape
-
-  retouch_template ();
 };
 
 enum class retouch_part
@@ -50,14 +48,11 @@ enum class retouch_motion
   turn_both
 };
 
-std::vector<operation_record> &retouch_strokes (operation_values &values);
-const std::vector<operation_record> &
-retouch_strokes (const operation_values &values);
-bool copies (const operation_record &stroke); // clone and heal have a source
+bool copies (const retouch_stroke &stroke); // clone and heal have a source
 // the shape from which the samples are taken
-drawn_shape source_shape (const operation_record &stroke, pixel_rect domain);
+drawn_shape source_shape (const retouch_stroke &stroke, pixel_rect domain);
 // the last shape of a scale is on top, any shape is above any source
-std::optional<retouch_hit> hit_stroke (const operation_values &values,
+std::optional<retouch_hit> hit_stroke (const retouch_settings &values,
                                        int layer, pixel_rect domain,
                                        mask_point p);
 
@@ -66,14 +61,14 @@ std::optional<retouch_hit> hit_stroke (const operation_values &values,
 class retouch_gesture
 {
 public:
-  retouch_gesture (operation_values base, pixel_rect domain,
+  retouch_gesture (retouch_settings base, pixel_rect domain,
                    const retouch_template &next, mask_point at);
-  retouch_gesture (operation_values base, pixel_rect domain,
+  retouch_gesture (retouch_settings base, pixel_rect domain,
                    retouch_hit grabbed, mask_point at,
                    retouch_motion motion = retouch_motion::move);
 
   // nothing as long as the drawing is not a shape yet
-  std::optional<operation_values> update (mask_point p, float pressure = 1);
+  std::optional<retouch_settings> update (mask_point p, float pressure = 1);
   std::size_t
   index () const
   {
@@ -81,7 +76,7 @@ public:
   }
 
 private:
-  operation_values base;
+  retouch_settings base;
   pixel_rect domain;
   mask_point origin;
   retouch_hit grabbed;
@@ -91,7 +86,7 @@ private:
 };
 
 // adjustments of one shape. they keep its center and stay in the valid range
-void resize_stroke (operation_record &stroke, pixel_rect domain, float factor);
-void soften_stroke (operation_record &stroke, float factor);
-void turn_stroke (operation_record &stroke, pixel_rect domain, float angle);
+void resize_stroke (retouch_stroke &stroke, pixel_rect domain, float factor);
+void soften_stroke (retouch_stroke &stroke, float factor);
+void turn_stroke (retouch_stroke &stroke, pixel_rect domain, float angle);
 }

@@ -19,23 +19,30 @@ makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<cons
 
 ## Registered operations
 
-An `operation_spec` declares the fields of an operation with their ranges, and what the runtime needs to know:
+The settings of an operation are a plain struct `NAME_settings` with their defaults. An `operation_definition` lists
+its fields once, with the key in saved edits, the member, the label and the limits. Reading, writing, checking and
+the controls follow from that list. The range of a choice is that of its names. What else the runtime needs to know:
 
 - `needs` answers which input samples decide a window of the output. Without it each sample needs only itself.
   `around()` is the answer of a filter, `source_area()` that of a changed frame, and the whole frame that of an
   operation that depends on everything. Too much is correct, too little is not.
 - `memory` states the scratch memory.
 - `geometry` is for an operation whose output has another frame. It returns the new bounds with `forward` and
-  `reverse`, which are inverse to each other and continuous, but may bend lines. Such an operation does not blend.
-  Its kernel computes `context.window`, and also runs on each mask and detail plane, so that they follow the
-  photograph. A mask is 0 beside it.
+  `reverse`. Both are continuous but may bend lines, and `forward(reverse(q)) == q` for every point of the new
+  frame. `source_area()` relies on that. An operation whose `reverse` can fold, such as a strong liquify, states its
+  own `needs`. An operation with geometry does not blend. Its kernel also runs on each mask and detail plane, so that
+  they follow the photograph. A mask is 0 beside it.
 - `view` declares the settings of a diagnostic picture. They never belong to an edit.
 - `uses_target` is set if the result depends on the output.
 
 A tool on the photograph whose view a later change of frame could hide calls `unframe()` for its request.
 
-`operation_values::get()` ends the process on a field that does not exist. `valid_operation()` checks values from
-outside. Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
+`operation_values` is the saved and transmitted form: a name and a map of fields. A settings struct converts to it,
+and `values.as<NAME_settings>()` reads it back. `valid_operation()` checks values from outside, and
+`bind_operation()` parses them once for the runtime. Kernels, tools and panels only see the struct. A definition
+that cannot work, such as a preset out of range, ends the program when it starts.
+
+Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
 the operation says otherwise.
 
 ## Coordinates

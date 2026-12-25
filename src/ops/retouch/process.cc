@@ -38,11 +38,10 @@ struct painter
 {
   device_chain &chain;
   const image_buffer &input;
+  const retouch_settings &settings;
   const operation_context &context;
-  const retouch_settings settings{ context.params };
-  const std::optional<retouch_view> view{
-    context.view ? std::optional<retouch_view> (*context.view) : std::nullopt
-  };
+  const retouch_view *view
+      = context.view ? &context.view->as<retouch_view> () : nullptr;
 
   image_buffer
   image (pixel_rect area)
@@ -184,9 +183,10 @@ struct painter
     // finish reading the source before writing any part of an overlapping
     // destination
     const auto result = image (placed->area);
+    const auto color = s.fill ();
     chain.submit (kernels::retouch_mix, layer, patch, mask, s.opacity,
-                  int (cover), int (s.algorithm == repair::fill), s.color[0],
-                  s.color[1], s.color[2], result);
+                  int (cover), int (s.algorithm == repair::fill), color[0],
+                  color[1], color[2], result);
     chain.reuse (layer);
     chain.submit (kernels::retouch_stamp, result, layer);
     chain.release (result);
@@ -287,9 +287,9 @@ struct painter
 
 image_buffer
 retouch (device_chain &chain, const image_buffer &input,
-         const operation_context &context)
+         const retouch_settings &settings, const operation_context &context)
 {
-  painter p{ chain, input, context };
+  painter p{ chain, input, settings, context };
   const auto layer = p.compose ();
   auto output = p.image (input.bounds ());
   if (p.view && p.view->coverage)

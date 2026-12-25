@@ -128,7 +128,7 @@ main ()
   image.input = input_kind::rgb;
   image.stack = { { first, exposure{} },
                   { second, overlay{ other, {} } },
-                  { last, crop_settings{ .25f }.values () } };
+                  { last, crop_settings{ .25f } } };
   options.exposure[b.id ()] = { 0, 1, false };
   auto composite = prepare ();
   const auto &layers = composite.stages;

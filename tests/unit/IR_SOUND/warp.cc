@@ -22,20 +22,19 @@ main (int argc, char **argv)
     {
       const cases::labels photo (29, 23, scale);
       cases::check_geometry (defaults ("bend"), photo);
-      cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }.values (),
-                             photo);
+      cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }, photo);
 
       // two curved changes with a crop between them, a shape that belongs to
       // the first picture and is used in the last one
       const instance_id first{ 1 }, bend{ 2 }, trim{ 3 }, again{ 4 },
           last{ 5 };
       const mask_id shape{ 6 };
-      auto image = photo.photo (
-          { { first, exposure{ 0 } },
-            { bend, defaults ("bend") },
-            { trim, crop_settings{ .2f, .1f, .9f, .85f }.values () },
-            { again, defaults ("bend") },
-            { last, exposure{ 1 }, true, shape } });
+      auto image
+          = photo.photo ({ { first, exposure{ 0 } },
+                           { bend, defaults ("bend") },
+                           { trim, crop_settings{ .2f, .1f, .9f, .85f } },
+                           { again, defaults ("bend") },
+                           { last, exposure{ 1 }, true, shape } });
       image.masks = {
         { shape,
           { first, ellipse{ .center = { .5f, .5f }, .rx = .2f, .ry = .2f } } }

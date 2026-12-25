@@ -6,19 +6,18 @@
 */
 
 #include "kernels/velvia.h"
+#include "ops/velvia/settings.h"
 #include "runtime/operation.h"
 
 namespace dt::ops
 {
 image_buffer
 velvia (device_chain &chain, const image_buffer &input,
-        const operation_context &context)
+        const velvia_settings &p, const operation_context &)
 {
-  const auto &p = context.params;
   auto output
       = chain.allocate (input.bounds (), input.format (), input.grid ());
-  chain.submit (kernels::velvia, input, p.get ("strength") / 100.f,
-                p.get ("bias"), output);
+  chain.submit (kernels::velvia, input, p.strength / 100.f, p.bias, output);
   return output;
 }
 }

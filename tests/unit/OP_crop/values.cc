@@ -36,7 +36,9 @@ _bounds (const cases::labels &photo)
 {
   const auto crop = [&] (crop_settings s)
     {
-      return photo.render (photo.photo ({ { instance_id{ 1 }, s.values () } }))
+      return photo
+          .render (
+              photo.photo ({ { instance_id{ 1 }, operation_values (s) } }))
           .pixels;
     };
   _pixels (crop ({}), 37, 23, 0, 0);
@@ -53,18 +55,19 @@ _bounds (const cases::labels &photo)
               area{ x - 7, x + 11, size, size };
           crop_settings s;
           s.set_area (input, area);
-          check (s.area (input) == area && valid_operation (s.values ()));
+          check (s.area (input) == area
+                 && valid_operation (operation_values (s)));
         }
 
-  const auto valid
-      = [] (crop_settings s) { return valid_operation (s.values ()); };
+  const auto valid = [] (crop_settings s)
+    { return valid_operation (operation_values (s)); };
   check (!valid ({ .5f, 0, .5f, 1 }) && !valid ({ 0, .6f, 1, .5f })
          && !valid ({ -.1f }) && !valid ({ 0, 0, 1.1f, 1 }) && !valid ({ NAN })
          && !valid ({ 0, 0, 1, 1, crop_aspect::fixed, { 0, 1 } }));
   const crop_settings s{ .25f,        .125f, .75f, .5f, crop_aspect::fixed,
                          { 239, 100 } };
-  check (crop_settings::from (s.values ()) == s
-         && crop_settings::from (defaults ("crop")) == crop_settings{});
+  check (operation_values (s).as<crop_settings> () == s
+         && defaults ("crop").as<crop_settings> () == crop_settings{});
 }
 
 static std::vector<std::uint8_t>
@@ -110,10 +113,9 @@ _view (const cases::labels &photo, backend device)
 {
   const instance_id first{ 1 }, frame{ 2 }, last{ 3 };
   const mask_id bright{ 4 };
-  auto image = photo.photo (
-      { { first, exposure{ 0 } },
-        { frame, crop_settings{ .2f, .1f, .8f, .9f }.values () },
-        { last, exposure{ 1 }, true, bright } });
+  auto image = photo.photo ({ { first, exposure{ 0 } },
+                              { frame, crop_settings{ .2f, .1f, .8f, .9f } },
+                              { last, exposure{ 1 }, true, bright } });
   image.masks
       = { { bright,
             { first, threshold{ guide::input, channel::red, 1000 } } } };
@@ -202,25 +204,30 @@ _history ()
     auto doc = document_session::open (store, version);
     edit_actions actions (doc.editor, events);
     const auto session = doc.editor.id ();
-    check (actions.send (session, add_instance{ { id, before.values () }, {} })
+    check (actions.send (session,
+                         add_instance{ { id, operation_values (before) }, {} })
            == action_result::changed);
-    check (actions.send (session, replace_settings{ id, after.values () })
+    check (actions.send (session,
+                         replace_settings{ id, operation_values (after) })
            == action_result::changed);
     check (actions.send (session, undo{}) == action_result::changed);
-    check (crop_settings::from (std::get<operation_values> (
-               doc.editor.current ()->stack.at (0).params))
-           == before);
+    check (
+        std::get<operation_values> (doc.editor.current ()->stack.at (0).params)
+            .as<crop_settings> ()
+        == before);
     check (actions.send (session, redo{}) == action_result::changed
            && doc.save (store, events));
     auto broken = after;
     broken.right = broken.left;
-    check (actions.send (session, replace_settings{ id, broken.values () })
+    check (actions.send (session,
+                         replace_settings{ id, operation_values (broken) })
            == action_result::rejected);
   }
   const auto doc = document_session::open (store, version);
-  check (crop_settings::from (std::get<operation_values> (
-             doc.editor.current ()->stack.at (0).params))
-         == after);
+  check (
+      std::get<operation_values> (doc.editor.current ()->stack.at (0).params)
+          .as<crop_settings> ()
+      == after);
 }
 
 int
@@ -238,7 +245,7 @@ main (int argc, char **argv)
   for (const auto *spec : operations ())
     if (spec->geometry)
       cases::check_geometry (defaults (spec->name), photo);
-  cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }.values (), photo);
-  cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }.values (),
+  cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }, photo);
+  cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f },
                          cases::labels (13, 9, .5));
 }

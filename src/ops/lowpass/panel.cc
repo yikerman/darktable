@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/lowpass/settings.h"
 #include "ui/panels/operation_gui.hpp"
 
 namespace dt::ops
@@ -22,8 +23,9 @@ lowpass_panel (const panel_context &context, instance_id id)
     {
       refresh (item);
       gtk_widget_set_sensitive (order, std::get<operation_values> (item.params)
-                                               .get<std::int32_t> ("algorithm")
-                                           == 0);
+                                               .as<lowpass_settings> ()
+                                               .algorithm
+                                           == lowpass_filter::gaussian);
     };
   return panel;
 }

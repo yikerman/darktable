@@ -119,11 +119,11 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
         detail = transport ({ *detail, {} }, map, window)->pixels;
       domain = map.bounds ();
     };
-  const auto run
-      = [&] (const image_buffer &in, const operation_context &context)
+  const auto run = [&] (const image_buffer &in, const bound_operation &op,
+                        const operation_context &context)
     {
-      return chain ? apply_operation (*chain, in, context)
-                   : run_operation (in, context, plan.device,
+      return chain ? apply_operation (*chain, in, op, context)
+                   : run_operation (in, op, context, plan.device,
                                     memory_budget (SIZE_MAX), plan.stop)
                          .pixels;
     };
@@ -165,29 +165,28 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
         if (options.measurements[index].before)
           readings[index]
               = _observe (request, current, options.measurements[index]);
-      const auto *op = std::get_if<operation_values> (&item.params);
-      const bool moves = reframes (item.params);
+      const auto &op = step.bound;
+      const bool moves = op && op->spec->geometry;
       const operation_frame frame{ tag<space::input> (domain),
                                    current.grid ().scale };
       if (moves && step.apply)
         {
           // masks and detail follow the photograph into the new frame
-          const auto to = change_of_frame (item.params, frame).bounds;
+          const auto to = op->geometry (frame).bounds;
           const operation_context context{
-            .params = *op,
             .frame = frame,
-            .working = image.working,
-            .delivery = &request.delivery,
             .window = input.windows.empty ()
                           ? to
-                          : tag<space::output> (input.windows[i + 1])
+                          : tag<space::output> (input.windows[i + 1]),
+            .working = image.working,
+            .delivery = &request.delivery
           };
-          current = run (current, context);
+          current = run (current, *op, context);
           for (auto &[id, plane] : planes)
             if (plane)
-              plane = run (*plane, context);
+              plane = run (*plane, *op, context);
           if (detail)
-            detail = run (*detail, context);
+            detail = run (*detail, *op, context);
           domain = to;
         }
 
@@ -200,16 +199,14 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
           if (op)
             {
               const operation_context context{
-                *op,
-                frame,
-                image.working,
-                &request.delivery,
-                &request.closure.resources.assets,
-                nullptr,
-                {},
-                viewed ? &options.view->fields : nullptr
+                .frame = frame,
+                .window = tag<space::output> (in.bounds ()),
+                .working = image.working,
+                .delivery = &request.delivery,
+                .assets = &request.closure.resources.assets,
+                .view = viewed ? &*plan.view : nullptr
               };
-              candidate = _convert (run (in, context), step.leave,
+              candidate = _convert (run (in, *op, context), step.leave,
                                     image.working, chain);
             }
           else if (step.secondary)

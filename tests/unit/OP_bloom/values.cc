@@ -43,8 +43,7 @@ main (int argc, char **argv)
   const memory_budget budget (2 * 1024 * 1024);
   const auto apply = [&] (const image_buffer &in)
     {
-      const auto context = cases::context_of (params, in);
-      auto result = run_operation (in, context, device, budget);
+      auto result = cases::apply (params, in, device, budget);
       if (result.stats.target != device || result.pixels.grid () != in.grid ())
         throw std::runtime_error ("unexpected bloom backend or grid");
       return result.pixels;
@@ -109,14 +108,13 @@ main (int argc, char **argv)
       _expect (filtered (reach, 4), 100. / paths);
       _expect (filtered (-reach - 1, 4), 0);
     }
-  const auto scratch
-      = operation_scratch (params, 3, cases::frame_of (peaks.bounds ()));
+  const auto scratch = cases::scratch (params, 3, peaks.bounds ());
   if (!scratch)
     return 5;
   try
     {
-      run_operation (peaks, cases::context_of (params, peaks), backend::cpu,
-                     memory_budget (scratch + 3 * 4 * sizeof (float) - 1));
+      cases::apply (params, peaks, backend::cpu,
+                    memory_budget (scratch + 3 * 4 * sizeof (float) - 1));
       return 6;
     }
   catch (const std::bad_alloc &)
@@ -172,7 +170,7 @@ main (int argc, char **argv)
       for (int c = 0; c < 4; ++c)
         small (x, y, c) = rgb (x, y, c);
   image.stack.push_back (
-      { instance_id{ 2 }, crop_settings{ .1f, .05f, .9f, .95f }.values () });
+      { instance_id{ 2 }, crop_settings{ .1f, .05f, .9f, .95f } });
   image.stack.push_back ({ instance_id{ 3 }, params });
   const decoded_image scaled{ source.id (), facts, small };
   request = capture_request (std::make_shared<const edit> (image), available,
@@ -187,12 +185,7 @@ main (int argc, char **argv)
       for (int c = 0; c < 4; ++c)
         _expect (center.pixels (x, y, c), whole.pixels (x, y, c));
   params.fields.at ("threshold") = 101.f;
-  try
-    {
-      apply (peaks);
-      return 10;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  // such settings never reach the operation
+  if (valid_operation (params))
+    return 10;
 }

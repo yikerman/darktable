@@ -39,16 +39,21 @@ _remove_mode (operation_fields &fields)
 static operation_spec
 _sample (std::uint32_t version)
 {
-  operation_spec spec{
-    "sample",
-    "sample",
-    color_model::rgb,
-    { { .key = "clip", .label = "clip", .initial = false },
-      { .key = "curve",
-        .label = "curve",
-        .initial = std::vector<float>{ 0, 1 } },
-      { .key = "lut", .label = "lut", .initial = std::optional<asset_id>{} },
-      { .key = "note", .label = "note", .initial = std::string ("plain") } }
+  // no struct fits all versions, so the settings are the fields themselves
+  operation_spec spec;
+  spec.name = spec.label = "sample";
+  spec.model = color_model::rgb;
+  spec.read = [] (const operation_fields &saved)
+    { return std::optional (typed_settings (saved)); };
+  spec.write
+      = [] (const typed_settings &x) { return x.as<operation_fields> (); };
+  spec.fields = {
+    { .key = "clip", .label = "clip", .initial = false },
+    { .key = "curve",
+      .label = "curve",
+      .initial = std::vector<float>{ 0, 1 } },
+    { .key = "lut", .label = "lut", .initial = std::optional<asset_id>{} },
+    { .key = "note", .label = "note", .initial = std::string ("plain") }
   };
   if (version < 3)
     spec.fields.push_back (

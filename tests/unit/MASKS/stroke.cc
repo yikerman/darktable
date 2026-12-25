@@ -94,9 +94,8 @@ main ()
     const instance_id operation{ 1 };
     auto doc = document_session::open (store, a);
     auto initial = *doc.editor.current ();
-    initial.stack
-        = { { operation, exposure{ 1 } },
-            { instance_id{ 2 }, crop_settings{ .2f, 0, .8f, 1 }.values () } };
+    initial.stack = { { operation, exposure{ 1 } },
+                      { instance_id{ 2 }, crop_settings{ .2f, 0, .8f, 1 } } };
     doc.editor.apply (initial);
     if (!doc.save (store, events))
       return 2;

@@ -102,8 +102,7 @@ main (int argc, char **argv)
     return 1;
   const auto apply = [&] (const image_buffer &input, std::size_t calls)
     {
-      const auto context = cases::context_of (p, input);
-      auto result = run_operation (input, context, target, budget);
+      auto result = cases::apply (p, input, target, budget);
       if (result.stats.target != target || result.stats.submitted != calls
           || result.pixels.grid () != input.grid ()
           || result.pixels.bounds () != input.bounds ()
@@ -229,25 +228,19 @@ main (int argc, char **argv)
               _expect (edited.pixels (x, y, c), whole.pixels (x, y, c));
             }
     }
-  if (budget.used ()
-      || !operation_scratch (p, 83 * 67, cases::frame_of (frame)))
+  if (budget.used () || !cases::scratch (p, 83 * 67, frame))
     return 10;
   try
     {
-      run_operation (rgb, cases::context_of (p, rgb), backend::cpu,
-                     memory_budget (rgb.raw ()->size_in_bytes ()));
+      cases::apply (p, rgb, backend::cpu,
+                    memory_budget (rgb.raw ()->size_in_bytes ()));
       return 11;
     }
   catch (const std::bad_alloc &)
     {
     }
   red = 0;
-  try
-    {
-      apply (rgb, 9);
-      return 12;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  // such settings never reach the operation
+  if (valid_operation (p))
+    return 12;
 }

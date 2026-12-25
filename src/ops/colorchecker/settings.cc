@@ -6,15 +6,15 @@
 */
 
 #include "settings.h"
+#include "ir/operation_definition.hpp"
 #include "presets.h"
 #include <algorithm>
 
 namespace dt::ops
 {
 std::vector<chart::patch>
-checker_patches (const operation_values &values)
+checker_patches (const std::vector<float> &data)
 {
-  const auto &data = values.get<std::vector<float>> ("patches");
   std::vector<chart::patch> patches;
   patches.reserve (data.size () / 6);
   for (std::size_t i = 0; i < data.size (); i += 6)
@@ -37,23 +37,28 @@ checker_values (std::span<const chart::patch> patches)
   return data;
 }
 
-static bool
-_valid (const operation_values &values)
+colorchecker_settings::colorchecker_settings ()
+    : patches (checker_patches (checker_defaults ()))
 {
-  const auto &p = values.get<std::vector<float>> ("patches");
-  if (p.size () % 6 || p.size () > 6 * checker_limit)
+}
+
+static bool
+_valid (const colorchecker_settings &s)
+{
+  const auto &p = s.patches;
+  if (p.size () > checker_limit)
     return false;
-  for (std::size_t i = 0; i < p.size (); i += 6)
-    for (std::size_t j = 0; j < i; j += 6)
-      if (std::equal (p.data () + i, p.data () + i + 3, p.data () + j))
+  for (std::size_t i = 0; i < p.size (); ++i)
+    for (std::size_t j = 0; j < i; ++j)
+      if (p[i].source == p[j].source)
         return false;
   return true;
 }
 
 static operation_memory
-_memory (const operation_values &values, const operation_frame &)
+_memory (const colorchecker_settings &s, const operation_frame &)
 {
-  const auto n = values.get<std::vector<float>> ("patches").size () / 6;
+  const auto n = s.patches.size ();
   // augmented spline system, four orthogonal columns and the two table copies
   const auto rows
       = (n + 4) * ((n + 7) * sizeof (double) + sizeof (std::vector<double>));
@@ -61,13 +66,38 @@ _memory (const operation_values &values, const operation_frame &)
                   + 2 * (6 * n + 12) * sizeof (float) };
 }
 
-extern const operation_spec colorchecker_spec{
-  .name = "colorchecker",
+using definition = operation_definition<colorchecker_settings>;
+
+static std::vector<definition::preset>
+_presets ()
+{
+  std::vector<definition::preset> result;
+  for (const auto &[label, fields] : checker_presets ())
+    result.push_back (
+        { label, colorchecker_settings (checker_patches (
+                     field_of<std::vector<float>> (fields, "patches"))) });
+  return result;
+}
+
+static bool
+_load (const std::vector<float> &saved, std::vector<chart::patch> &patches)
+{
+  if (saved.size () % 6)
+    return false;
+  patches = checker_patches (saved);
+  return true;
+}
+
+extern const operation_spec colorchecker_spec = definition{
   .label = "color look up table",
   .model = color_model::lab,
-  .fields = { { "patches", "Lab patches", checker_defaults () } },
+  .fields = { { .key = "patches",
+                .value = { &colorchecker_settings::patches,
+                           [] (const std::vector<chart::patch> &patches)
+                             { return checker_values (patches); }, _load },
+                .label = "Lab patches" } },
   .memory = _memory,
   .valid = _valid,
-  .presets = checker_presets ()
+  .presets = _presets ()
 };
 }

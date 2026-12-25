@@ -15,9 +15,9 @@ namespace dt::ops
 {
 image_buffer
 colorchecker (device_chain &chain, const image_buffer &input,
-              const operation_context &context)
+              const colorchecker_settings &p, const operation_context &)
 {
-  const auto patches = checker_patches (context.params);
+  const auto &patches = p.patches;
   const auto coefficients = chart::checker_table (patches);
   auto table = std::make_shared<Halide::Runtime::Buffer<float>> (
       int (coefficients.size ()));

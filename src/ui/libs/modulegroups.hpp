@@ -52,6 +52,13 @@ struct panel_context
     const auto *item = find (id);
     return item ? std::get_if<T> (&item->params) : nullptr;
   }
+  template <operation_settings T>
+  std::optional<T>
+  find (instance_id id) const
+  {
+    const auto *values = find<operation_values> (id);
+    return values ? std::optional (values->as<T> ()) : std::nullopt;
+  }
 };
 
 // a panel is bound to one instance. release subscriptions and cancel active

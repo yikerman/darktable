@@ -21,7 +21,7 @@ main ()
   edit image{};
   image.source = source.id ();
   image.stack = { { instance_id{ 5 }, exposure{ 1 } },
-                  { instance_id{ 7 }, crop_settings{ .25f }.values () } };
+                  { instance_id{ 7 }, crop_settings{ .25f } } };
   auto root = std::make_shared<const edit> (image);
 
   render_options options{ { 7, 13, 5, 3 } };

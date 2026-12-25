@@ -48,8 +48,7 @@ main (int argc, char **argv)
   auto input = image_buffer::allocate (strip, lab, { .05 });
   const auto apply = [&]
     {
-      const auto actual = run_operation (input, cases::context_of (p, input),
-                                         device, budget);
+      const auto actual = cases::apply (p, input, device, budget);
       if (actual.stats.target != device || actual.stats.submitted != 1
           || actual.pixels.grid () != input.grid ())
         throw std::runtime_error ("unexpected monochrome execution");
@@ -99,13 +98,11 @@ main (int argc, char **argv)
       || cases::needs (p, { 0, 0, 200, 100 }, { 50, 50, 1, 1 }, .5)
              != pixel_rect{ 10, 10, 81, 81 })
     return 3;
-  const auto scratch
-      = operation_scratch (p, 81 * 9, cases::frame_of (strip, .05));
+  const auto scratch = cases::scratch (p, 81 * 9, strip, .05);
   try
     {
-      run_operation (
-          input, cases::context_of (p, input), backend::cpu,
-          memory_budget (scratch + 81 * 9 * 4 * sizeof (float) - 1));
+      cases::apply (p, input, backend::cpu,
+                    memory_budget (scratch + 81 * 9 * 4 * sizeof (float) - 1));
       return 4;
     }
   catch (const std::bad_alloc &)
@@ -154,12 +151,7 @@ main (int argc, char **argv)
       for (int c = 0; c < 4; ++c)
         _near (tiled.pixels (x, y, c), reference.pixels (x, y, c), .00008);
   p.fields.at ("size") = 0.f;
-  try
-    {
-      apply ();
-      return 7;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  // such settings never reach the operation
+  if (valid_operation (p))
+    return 7;
 }

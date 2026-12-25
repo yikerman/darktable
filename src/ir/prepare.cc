@@ -176,12 +176,18 @@ prepare_render (request_ptr request)
           if (!step.candidate)
             continue;
           const auto &p = item.params;
+          if (const auto *op = std::get_if<operation_values> (&p))
+            {
+              step.bound = bind_operation (*op);
+              if (root && options.view && options.view->id == item.id)
+                plan.view
+                    = step.bound->spec->view->parse (options.view->fields);
+            }
           if (auto *e = std::get_if<exposure> (&p))
             _exposure (step, *e, image, options);
           else if (std::holds_alternative<color_contrast> (p)
-                   || (std::holds_alternative<operation_values> (p)
-                       && operation (std::get<operation_values> (p).name).model
-                              == color_model::lab))
+                   || (step.bound
+                       && step.bound->spec->model == color_model::lab))
             {
               step.operation.model = color_model::lab;
               step.enter = color_conversion::rgb_to_lab;

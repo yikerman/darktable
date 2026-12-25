@@ -148,9 +148,10 @@ grown (rect_in<Space> r, std::int64_t radius,
   return { int (x), int (y), int (right - x), int (bottom - y) };
 }
 
-// how one frame becomes another.
-// laws: reverse(forward(p)) == p for each point that the new frame shows.
-// both are continuous, so the edge of an area encloses what lies inside
+// how one frame becomes another. both functions are continuous.
+// law: forward(reverse(q)) == q for each point q of the new frame. so reverse
+// takes no two of them to one place, and the edge of a window encloses the
+// source of everything inside it
 template <coordinate_space From, coordinate_space To> struct transform
 {
   rect_in<To> bounds; // the complete new frame
@@ -197,8 +198,11 @@ unchanged (rect_in<space::input> frame)
 
 // the part of a frame that a window of its transform shows, and as many more
 // samples as an interpolation reaches. a window beside the picture still
-// receives the nearest sample. the edge of the window is followed sample by
-// sample, so a curved transform needs a reach of at least one
+// receives the nearest sample. it follows the edge of the window sample by
+// sample, so a curved transform needs a reach of at least one. it relies on
+// the law above: where reverse can fold, as with a strong liquify, samples
+// inside the window can come from elsewhere, and the operation has to state
+// its needs itself
 template <class From, class To>
 rect_in<From>
 source_area (const transform<From, To> &change, rect_in<From> frame,

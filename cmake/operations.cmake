@@ -1,8 +1,9 @@
 # dt_operation(NAME [PANEL [QUICK]] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
 #              [PANEL_LIBRARIES libraries])
 # registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
-# extern const operation_spec dt::ops::NAME_spec, process.cc the operation_kernel
-# dt::ops::NAME, SOURCES are headless helpers. panel.cc defines
+# extern const operation_spec dt::ops::NAME_spec, process.cc the function
+# dt::ops::NAME of the struct NAME_settings, see runtime/operation.h. SOURCES
+# are headless helpers. panel.cc defines
 # dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
 function(dt_operation name)
   cmake_parse_arguments(OP "PANEL;QUICK" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
@@ -44,15 +45,22 @@ function(dt_write_operations specs_file kernels_file)
   set(lookups "")
   foreach(name IN LISTS names)
     string(APPEND declarations "extern const operation_spec ${name}_spec;\n")
-    string(APPEND specs "  &ops::${name}_spec,\n")
-    string(APPEND kernels "extern operation_kernel ${name};\n")
-    string(APPEND lookups "  if(name == \"${name}\") return ops::${name};\n")
+    string(APPEND specs "    &named(ops::${name}_spec, \"${name}\"),\n")
+    string(APPEND kernels "struct ${name}_settings;\n"
+      "image_buffer ${name}(device_chain &, const image_buffer &, const ${name}_settings &, const operation_context &);\n")
+    string(APPEND lookups "  if(name == \"${name}\") return erased_kernel<ops::${name}>::run;\n")
   endforeach()
   file(CONFIGURE OUTPUT "${specs_file}" CONTENT
 "#include \"ir/edit_binding.h\"
 namespace dt::ops {
 @declarations@}
 namespace dt {
+// kernel_for() finds an operation by the name of its directory
+static const operation_spec &named(const operation_spec &spec, std::string_view directory)
+{
+  pre(spec.name == directory);
+  return spec;
+}
 std::span<const operation_spec *const> operations()
 {
   static const operation_spec *const entries[]{

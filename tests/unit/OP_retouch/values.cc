@@ -133,7 +133,7 @@ _retouch (std::vector<operation_record> strokes, int scales = 0, int merge = 0,
 operation_fields
 _view (operation_fields changes)
 {
-  auto view = defaults (operation ("retouch").view);
+  auto view = defaults (operation ("retouch").view->fields);
   for (auto &[key, value] : changes)
     view.at (key) = value;
   return view;
@@ -147,12 +147,14 @@ _apply (const image_buffer &input, const operation_values &p,
   // the declared scratch has to be enough on its own
   const auto b = frame.value_or (input.bounds ());
   const auto size = input.raw ()->number_of_elements () / 4;
-  const memory_budget pool (
-      operation_scratch (p, size, cases::frame_of (b, input.grid ().scale))
-      + 4096);
-  auto context = cases::context_of (p, input, b);
-  context.view = view;
-  auto result = run_operation (input, context, device, pool);
+  const memory_budget pool (cases::scratch (p, size, b, input.grid ().scale)
+                            + 4096);
+  auto context = cases::context_of (input, b);
+  const auto shown
+      = view ? operation ("retouch").view->parse (*view) : std::nullopt;
+  context.view = shown ? &*shown : nullptr;
+  auto result = run_operation (input, present (bind_operation (p)), context,
+                               device, pool);
   _check (result.stats.target == device);
   return result.pixels;
 }
@@ -171,7 +173,7 @@ _same (const image_buffer &a, const image_buffer &b, pixel_rect area,
 settings
 _crop (float left, float top, float right, float bottom)
 {
-  return crop_settings{ left, top, right, bottom }.values ();
+  return crop_settings{ left, top, right, bottom };
 }
 
 struct photograph

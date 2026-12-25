@@ -34,9 +34,7 @@ main ()
   auto &p = std::get<operation_values> (image.stack.front ().params);
   auto apply = [&]
     {
-      return run_operation (lab, cases::context_of (p, lab), backend::cpu,
-                            memory_budget{ 4096 })
-          .pixels;
+      return cases::apply (p, lab, backend::cpu, memory_budget{ 4096 }).pixels;
     };
 
   // LittleCMS linear Rec.709 -> D50 Lab reference tints for cyan, gray and RGB

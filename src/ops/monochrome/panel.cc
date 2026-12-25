@@ -6,6 +6,7 @@
 */
 
 #include "dt_hl_monochrome_swatch_cpu.h"
+#include "ops/monochrome/settings.h"
 #include "runtime/analysis.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
@@ -42,12 +43,12 @@ struct filter
   gtk::connection picking{};
 
   void
-  refresh (const operation_values &p)
+  refresh (const monochrome_settings &p)
   {
     pending.reset ();
-    a = p.get ("a");
-    b = p.get ("b");
-    size = p.get ("size");
+    a = p.a;
+    b = p.b;
+    size = p.size;
     gtk_widget_queue_draw (area);
   }
 
@@ -102,15 +103,15 @@ struct filter
   void
   change (float x, float y, float width)
   {
-    const auto *now = context.find<operation_values> (id);
-    if (!now)
+    auto next = context.find<monochrome_settings> (id);
+    if (!next)
       return;
-    auto next = *now;
-    next.fields.at ("a") = x;
-    next.fields.at ("b") = y;
-    next.fields.at ("size") = std::clamp (width, .5f, 3.f);
-    context.actions.send (context.editor.id (),
-                          replace_settings{ id, std::move (next), active });
+    next->a = x;
+    next->b = y;
+    next->size = std::clamp (width, .5f, 3.f);
+    context.actions.send (
+        context.editor.id (),
+        replace_settings{ id, operation_values (*next), active });
   }
 
   void
@@ -202,7 +203,7 @@ monochrome_panel (const panel_context &context, instance_id id)
                              [state] (const paint_context &ctx)
                                { state->draw (ctx); });
   state->area = area;
-  state->refresh (present (context.find<operation_values> (id)));
+  state->refresh (present (context.find<monochrome_settings> (id)));
   gtk_widget_set_focusable (area, true);
   gtk_widget_set_vexpand (area, true);
   gtk_widget_set_tooltip_text (area,
@@ -235,7 +236,8 @@ monochrome_panel (const panel_context &context, instance_id id)
       = [refresh = std::move (panel.refresh), state] (const instance &item)
     {
       refresh (item);
-      state->refresh (std::get<operation_values> (item.params));
+      state->refresh (
+          std::get<operation_values> (item.params).as<monochrome_settings> ());
     };
   panel.unbind = [unbind = std::move (panel.unbind), state]
     {

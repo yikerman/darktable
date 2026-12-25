@@ -213,15 +213,13 @@ struct footprint
     for (std::size_t i = 0; i < stage.steps.size (); ++i)
       {
         const auto &step = stage.steps[i];
-        if (auto *p = std::get_if<operation_values> (
-                &stage.image->stack[step.index].params);
-            p && step.candidate && step.input.role != channel_role::sensor)
+        if (step.bound && step.candidate
+            && step.input.role != channel_role::sensor)
           {
             const auto &d = domains[i];
-            peak = std::max (peak,
-                             operation_scratch (*p, count,
-                                                { tag<space::input> (d.bounds),
-                                                  d.grid.scale }));
+            peak = std::max (peak, step.bound->scratch (
+                                       count, { tag<space::input> (d.bounds),
+                                                d.grid.scale }));
           }
       }
     if (peak > limit - bytes)

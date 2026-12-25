@@ -11,6 +11,12 @@
 
 namespace dt::ops
 {
+struct monochrome_settings
+{
+  static constexpr auto name = "monochrome";
+  float highlights = 0, a = 0, b = 0, size = 2;
+};
+
 inline bilateral_grid
 monochrome_grid (operation_frame frame)
 {

@@ -75,9 +75,8 @@ main ()
     auto doc = document_session::open (store, version);
     auto image = *doc.editor.current ();
     const instance_id id{ 7 };
-    image.stack
-        = { { id, defaults ("monochrome") },
-            { instance_id{ 8 }, crop_settings{ .2f, 0, .8f, 1 }.values () } };
+    image.stack = { { id, defaults ("monochrome") },
+                    { instance_id{ 8 }, crop_settings{ .2f, 0, .8f, 1 } } };
     doc.editor.apply (image);
     if (!doc.save (store, events))
       return 2;

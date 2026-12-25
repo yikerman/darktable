@@ -62,8 +62,8 @@ capture_request (std::shared_ptr<const edit> root,
       const auto *op = item == end || !item->enabled
                            ? nullptr
                            : std::get_if<operation_values> (&item->params);
-      if (!op || operation (op->name).view.empty ()
-          || !valid_fields (options.view->fields, operation (op->name).view))
+      const auto *spec = op ? &operation (op->name) : nullptr;
+      if (!spec || !spec->view || !spec->view->parse (options.view->fields))
         throw std::invalid_argument ("missing or invalid operation view");
     }
   for (const auto &m : options.measurements)

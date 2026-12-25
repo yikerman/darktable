@@ -19,11 +19,8 @@ namespace dt
 frame_change
 change_of_frame (const settings &params, const operation_frame &input)
 {
-  if (reframes (params))
-    {
-      const auto &op = std::get<operation_values> (params);
-      return operation (op.name).geometry (op, input);
-    }
+  if (const auto *op = std::get_if<operation_values> (&params))
+    return present (bind_operation (*op)).geometry (input);
   return unchanged (input.bounds);
 }
 

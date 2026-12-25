@@ -6,6 +6,7 @@
 */
 
 #include "ops/retouch/settings.h"
+#include "ir/operation_definition.hpp"
 #include "runtime/bilateral.h"
 
 #include <algorithm>
@@ -15,45 +16,21 @@
 
 namespace dt::ops
 {
-retouch_stroke::retouch_stroke (const operation_record &entry)
-    : shape (entry.get<drawn_shape> ("shape")),
-      algorithm (repair (entry.get<std::int32_t> ("algorithm"))),
-      layer (entry.get<std::int32_t> ("layer")),
-      opacity (entry.get ("opacity")),
-      source{ entry.get ("source_x"), entry.get ("source_y") },
-      angle (entry.get ("angle")),
-      bilateral (entry.get<std::int32_t> ("blur") == 1),
-      radius (entry.get ("radius"))
+std::array<float, 3>
+retouch_stroke::fill () const
 {
-  color.fill (entry.get ("brightness"));
-  if (entry.get<std::int32_t> ("fill") == 1)
-    {
-      color[0] += entry.get ("red");
-      color[1] += entry.get ("green");
-      color[2] += entry.get ("blue");
-    }
+  auto result = colored ? color : std::array<float, 3>{};
+  for (auto &c : result)
+    c += brightness;
+  return result;
 }
 
-retouch_settings::retouch_settings (const operation_values &values)
-    : scales (values.get<std::int32_t> ("scales")),
-      merge (values.get<std::int32_t> ("merge"))
+static bool
+_valid_view (const retouch_view &v)
 {
-  for (const auto &entry :
-       values.get<std::vector<operation_record>> ("strokes"))
-    strokes.emplace_back (entry);
-}
-
-retouch_view::retouch_view (const operation_fields &fields)
-    : layer (std::get<std::int32_t> (fields.at ("layer"))),
-      isolate (std::get<bool> (fields.at ("isolate"))),
-      coverage (std::get<bool> (fields.at ("coverage"))),
-      suppress (std::get<bool> (fields.at ("suppress"))),
-      levels (std::get<std::vector<float>> (fields.at ("levels")))
-{
-  if (!levels.empty ()
-      && !(levels.size () == 3 && levels[0] < levels[1]
-           && levels[1] < levels[2]))
-    throw std::invalid_argument ("invalid preview levels");
+  return v.levels.empty ()
+         || (v.levels.size () == 3 && v.levels[0] < v.levels[1]
+             && v.levels[1] < v.levels[2]);
 }
 
 static pixel_rect
@@ -147,10 +124,9 @@ detail_layers (int requested, const operation_frame &frame)
 // walk the repairs backwards from the output. what a repair reads before it
 // writes adds to the samples that earlier repairs must supply
 static input_area
-_needs (const operation_values &values, const operation_frame &input,
+_needs (const retouch_settings &p, const operation_frame &input,
         output_area window)
 {
-  const retouch_settings p (values);
   const pixel_rect frame = input.bounds;
   pixel_rect output = window;
   std::vector<pixel_rect> needed{ output };
@@ -200,9 +176,8 @@ _needs (const operation_values &values, const operation_frame &input,
 }
 
 static operation_memory
-_memory (const operation_values &values, const operation_frame &input)
+_memory (const retouch_settings &p, const operation_frame &input)
 {
-  const retouch_settings p (values);
   const auto frame = input.bounds;
   operation_memory s;
   // working layer and output. details add the low pass, two sums and three
@@ -235,105 +210,119 @@ _memory (const operation_values &values, const operation_frame &input)
 }
 
 constexpr float pi = std::numbers::pi_v<float>;
+// a switch that is saved as one of two choices
+static member_of<retouch_stroke>
+_choice (bool retouch_stroke::*value)
+{
+  return { value, [] (bool v) { return std::int32_t (v); },
+           [] (std::int32_t saved, bool &v)
+             {
+               v = saved == 1;
+               return true;
+             } };
+}
+
 constexpr double brightest = 65504; // fill colors are unbounded working RGB
 
-extern const operation_spec retouch_spec{
-  .name = "retouch",
+static std::vector<field<retouch_stroke>>
+_stroke_fields ()
+{
+  using s = retouch_stroke;
+  return { { .key = "shape", .value = &s::shape, .label = "shape" },
+           { .key = "algorithm",
+             .value = &s::algorithm,
+             .label = "algorithm",
+             .choices = { "clone", "heal", "blur", "fill" } },
+           { .key = "layer",
+             .value = &s::layer,
+             .label = "scale",
+             .max = residual,
+             .step = 1 },
+           { .key = "opacity", .value = &s::opacity, .label = "mask opacity" },
+           { .key = "source_x",
+             .value = [] (auto &p) -> auto & { return p.source.x; },
+             .label = "horizontal source offset",
+             .min = -1 },
+           { .key = "source_y",
+             .value = [] (auto &p) -> auto & { return p.source.y; },
+             .label = "vertical source offset",
+             .min = -1 },
+           { .key = "angle",
+             .value = &s::angle,
+             .label = "source rotation",
+             .min = -pi,
+             .max = pi },
+           { .key = "blur",
+             .value = _choice (&s::bilateral),
+             .label = "blur type",
+             .choices = { "gaussian", "bilateral" } },
+           { .key = "radius",
+             .value = &s::radius,
+             .label = "blur radius",
+             .min = .1f,
+             .max = 200,
+             .step = .1 },
+           { .key = "fill",
+             .value = _choice (&s::colored),
+             .label = "fill mode",
+             .choices = { "erase", "color" } },
+           { .key = "red",
+             .value = [] (auto &p) -> auto & { return p.color[0]; },
+             .label = "red",
+             .min = -brightest,
+             .max = brightest },
+           { .key = "green",
+             .value = [] (auto &p) -> auto & { return p.color[1]; },
+             .label = "green",
+             .min = -brightest,
+             .max = brightest },
+           { .key = "blue",
+             .value = [] (auto &p) -> auto & { return p.color[2]; },
+             .label = "blue",
+             .min = -brightest,
+             .max = brightest },
+           { .key = "brightness",
+             .value = &s::brightness,
+             .label = "brightness",
+             .min = -1 } };
+}
+
+using s = retouch_settings;
+using v = retouch_view;
+extern const operation_spec retouch_spec = operation_definition<s>{
   .label = "retouch",
   .model = color_model::rgb,
-  .fields
-  = { { .key = "strokes",
-        .label = "shapes",
-        .initial = std::vector<operation_record>{},
-        .record
-        = { { .key = "shape",
-              .label = "shape",
-              .initial = drawn_shape (ellipse{ { .5f, .5f }, .02f, .02f }) },
-            { .key = "algorithm",
-              .label = "algorithm",
-              .initial = 1,
-              .max = 3,
-              .step = 1,
-              .choices = { "clone", "heal", "blur", "fill" } },
-            { .key = "layer",
-              .label = "scale",
-              .initial = 0,
-              .max = residual,
-              .step = 1 },
-            { .key = "opacity", .label = "mask opacity", .initial = 1.f },
-            { .key = "source_x",
-              .label = "horizontal source offset",
-              .initial = 0.f,
-              .min = -1 },
-            { .key = "source_y",
-              .label = "vertical source offset",
-              .initial = 0.f,
-              .min = -1 },
-            { .key = "angle",
-              .label = "source rotation",
-              .initial = 0.f,
-              .min = -pi,
-              .max = pi },
-            { .key = "blur",
-              .label = "blur type",
-              .initial = 0,
-              .step = 1,
-              .choices = { "gaussian", "bilateral" } },
-            { .key = "radius",
-              .label = "blur radius",
-              .initial = 10.f,
-              .min = .1f,
-              .max = 200,
-              .step = .1 },
-            { .key = "fill",
-              .label = "fill mode",
-              .initial = 0,
-              .step = 1,
-              .choices = { "erase", "color" } },
-            { .key = "red",
-              .label = "red",
-              .initial = 0.f,
-              .min = -brightest,
-              .max = brightest },
-            { .key = "green",
-              .label = "green",
-              .initial = 0.f,
-              .min = -brightest,
-              .max = brightest },
-            { .key = "blue",
-              .label = "blue",
-              .initial = 0.f,
-              .min = -brightest,
-              .max = brightest },
-            { .key = "brightness",
-              .label = "brightness",
-              .initial = 0.f,
-              .min = -1 } } },
-      { .key = "scales",
-        .label = "number of scales",
-        .initial = 0,
-        .max = residual - 1,
-        .step = 1,
-        .digits = 0 },
-      { .key = "merge",
-        .label = "merge from scale",
-        .initial = 0,
-        .max = residual - 1,
-        .step = 1,
-        .digits = 0 } },
+  .fields = { { .key = "strokes",
+                .value = { &s::strokes, _stroke_fields () },
+                .label = "shapes" },
+              { .key = "scales",
+                .value = &s::scales,
+                .label = "number of scales",
+                .max = residual - 1,
+                .step = 1,
+                .digits = 0 },
+              { .key = "merge",
+                .value = &s::merge,
+                .label = "merge from scale",
+                .max = residual - 1,
+                .step = 1,
+                .digits = 0 } },
   .needs = _needs,
   .memory = _memory,
-  .view
-  = { { .key = "layer",
-        .label = "scale",
-        .initial = 0,
-        .max = residual,
-        .step = 1 },
-      { .key = "isolate", .label = "display wavelet scale", .initial = false },
-      { .key = "coverage", .label = "display masks", .initial = false },
-      { .key = "suppress", .label = "switch off shapes", .initial = false },
-      { .key = "levels",
-        .label = "preview levels",
-        .initial = std::vector<float>{} } }
+  .view = parameters<v> (
+      { { .key = "layer",
+          .value = &v::layer,
+          .label = "scale",
+          .max = residual,
+          .step = 1 },
+        { .key = "isolate",
+          .value = &v::isolate,
+          .label = "display wavelet scale" },
+        { .key = "coverage", .value = &v::coverage, .label = "display masks" },
+        { .key = "suppress",
+          .value = &v::suppress,
+          .label = "switch off shapes" },
+        { .key = "levels", .value = &v::levels, .label = "preview levels" } },
+      _valid_view)
 };
 }

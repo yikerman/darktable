@@ -35,6 +35,15 @@ struct operation_view
   bool operator== (const operation_view &) const = default;
 };
 
+// a view of the operation with the settings S
+template <operation_settings S>
+operation_view
+view_of (instance_id id, const auto &view)
+{
+  return { id,
+           present (operation (S::name).view).write (typed_settings (view)) };
+}
+
 enum class dither
 {
   none,

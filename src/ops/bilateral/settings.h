@@ -11,6 +11,12 @@
 
 namespace dt::ops
 {
+struct bilateral_settings
+{
+  static constexpr auto name = "bilateral";
+  float radius = 15, red = .005f, green = .005f, blue = .005f;
+};
+
 struct bilateral_filter
 {
   float sigma;

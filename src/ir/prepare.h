@@ -32,6 +32,7 @@ struct prepared_step
   sample_format input, operation, output;
   color_conversion enter = color_conversion::none,
                    leave = color_conversion::none;
+  std::optional<bound_operation> bound{}; // of a registered operation
   std::optional<exposure_transform> transform{};
   analysis_domain analysis = analysis_domain::none;
   std::optional<white_balance> followed_balance{};
@@ -67,6 +68,7 @@ struct prepared_render
 {
   request_ptr request;
   std::vector<prepared_stage> stages{}; // in closure order, root last
+  std::optional<typed_settings> view{}; // of render_options::view
   backend device = backend::cpu;
   std::stop_token stop{};
 };

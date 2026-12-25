@@ -43,8 +43,7 @@ main (int argc, char **argv)
   auto &algorithm = std::get<std::int32_t> (p.fields.at ("algorithm"));
   const auto run = [&] (const image_buffer &in, pixel_rect frame)
     {
-      const auto result = run_operation (in, cases::context_of (p, in, frame),
-                                         device, budget);
+      const auto result = cases::apply (p, in, device, budget, frame);
       if (result.stats.target != device || result.stats.submitted != 2
           || result.pixels.grid () != in.grid ())
         throw std::runtime_error ("unexpected lowpass execution");
@@ -53,7 +52,6 @@ main (int argc, char **argv)
   const auto apply
       = [&] (const image_buffer &in) { return run (in, in.bounds ()); };
   constexpr pixel_rect step{ 7, -13, 31, 13 };
-  const auto grid = cases::frame_of (step, .5);
   auto input = image_buffer::allocate (step, lab, { .5 });
   const auto fill = [&] (float left, float right)
     {
@@ -168,11 +166,11 @@ main (int argc, char **argv)
            100 * std::sqrt (std::floor (65536 * high / 100) / 65536));
   _expect (reversed (37, -7),
            100 * std::sqrt (std::floor (65536 * (100 - high) / 100) / 65536));
-  const auto scratch = operation_scratch (p, 31 * 13, grid);
+  const auto scratch = cases::scratch (p, 31 * 13, step, .5);
   try
     {
-      run_operation (
-          input, cases::context_of (p, input), backend::cpu,
+      cases::apply (
+          p, input, backend::cpu,
           memory_budget (scratch + 31 * 13 * 4 * sizeof (float) - 1));
       return 7;
     }

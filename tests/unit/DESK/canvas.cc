@@ -151,7 +151,7 @@ main ()
   auto doc = document_session::open (store, photo);
   auto initial = *doc.editor.current ();
   initial.stack = { { light, exposure{ 1 } },
-                    { frame, crop_settings{ .2f, 0, .8f, 1 }.values () } };
+                    { frame, crop_settings{ .2f, 0, .8f, 1 } } };
   doc.editor.apply (initial);
   _check (doc.save (store, events));
 
@@ -214,9 +214,8 @@ main ()
     b.claim = panel->take_canvas (b.tool ());
     _check (a.ended == 1 && !a.claim->active () && b.claim->active ()
             && !b.ended);
-    actions.send (
-        editor.id (),
-        replace_settings{ frame, crop_settings{ .4f, 0, .8f, 1 }.values () });
+    actions.send (editor.id (),
+                  replace_settings{ frame, crop_settings{ .4f, 0, .8f, 1 } });
     _check (room.busy () && shown () == pixel_rect{ 0, 0, 5, 3 });
     _send (at ({ 4, 1 }) + "click 1");
     _wait ([&] { return b.finished == 1; });

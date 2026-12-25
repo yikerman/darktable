@@ -29,8 +29,7 @@ main ()
   auto &params = std::get<operation_values> (image.stack.front ().params);
   const auto apply = [&]
     {
-      return run_operation (input, cases::context_of (params, input),
-                            backend::cpu, memory_budget (1024))
+      return cases::apply (params, input, backend::cpu, memory_budget (1024))
           .pixels;
     };
   for (float bias : { 0.f, 1.f })

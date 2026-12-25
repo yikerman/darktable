@@ -131,7 +131,7 @@ struct controls : std::enable_shared_from_this<controls>
   crop_settings
   current () const
   {
-    return crop_settings::from (present (context.find<operation_values> (id)));
+    return present (context.find<crop_settings> (id));
   }
   pixel_rect
   input () const
@@ -142,8 +142,9 @@ struct controls : std::enable_shared_from_this<controls>
   void
   send (const crop_settings &crop, std::optional<gesture> token = {})
   {
-    context.actions.send (context.editor.id (),
-                          replace_settings{ id, crop.values (), token });
+    context.actions.send (
+        context.editor.id (),
+        replace_settings{ id, operation_values (crop), token });
   }
 
   bool

@@ -102,8 +102,7 @@ main ()
   value.stack.push_back ({ instance_id{ 7 }, blur{} });
   value.stack.push_back (
       { instance_id{ 8 }, clone_patch{ 0, 0, 1, 1, 2, 4 } });
-  value.stack.push_back (
-      { instance_id{ 9 }, crop_settings{ 0, 0, 1, .8f }.values () });
+  value.stack.push_back ({ instance_id{ 9 }, crop_settings{ 0, 0, 1, .8f } });
   value.stack.push_back (
       { instance_id{ 10 }, exposure{ -.2f }, true, shared });
   doc.editor.apply (value);

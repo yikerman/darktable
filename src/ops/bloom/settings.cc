@@ -5,46 +5,48 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/bloom/settings.h"
+#include "ir/operation_definition.hpp"
 #include "runtime/box.h"
 
 namespace dt::ops
 {
 static input_area
-_needs (const operation_values &params, const operation_frame &frame,
+_needs (const bloom_settings &params, const operation_frame &frame,
         output_area window)
 {
-  return bloom_blur.needs (params.get ("size"), frame, window);
+  return bloom_blur.needs (params.size, frame, window);
 }
 
 static operation_memory
-_memory (const operation_values &, const operation_frame &)
+_memory (const bloom_settings &, const operation_frame &)
 {
   return bloom_blur.memory;
 }
 
-extern const operation_spec bloom_spec{
-  "bloom",
-  "bloom",
-  color_model::lab,
-  { { .key = "size",
-      .label = "size (%)",
-      .initial = 20.f,
-      .max = 100,
-      .step = 1,
-      .tooltip = "the size of bloom" },
-    { .key = "threshold",
-      .label = "threshold (%)",
-      .initial = 90.f,
-      .max = 100,
-      .step = 1,
-      .tooltip = "the threshold of light" },
-    { .key = "strength",
-      .label = "strength (%)",
-      .initial = 25.f,
-      .max = 100,
-      .step = 1,
-      .tooltip = "the strength of bloom" } },
-  _needs,
-  _memory
-};
+using s = bloom_settings;
+extern const operation_spec bloom_spec
+    = operation_definition<s>{ .label = "bloom",
+                               .model = color_model::lab,
+                               .fields
+                               = { { .key = "size",
+                                     .value = &s::size,
+                                     .label = "size (%)",
+                                     .max = 100,
+                                     .step = 1,
+                                     .tooltip = "the size of bloom" },
+                                   { .key = "threshold",
+                                     .value = &s::threshold,
+                                     .label = "threshold (%)",
+                                     .max = 100,
+                                     .step = 1,
+                                     .tooltip = "the threshold of light" },
+                                   { .key = "strength",
+                                     .value = &s::strength,
+                                     .label = "strength (%)",
+                                     .max = 100,
+                                     .step = 1,
+                                     .tooltip = "the strength of bloom" } },
+                               .needs = _needs,
+                               .memory = _memory };
 }

@@ -128,10 +128,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   {
     return context.find (id);
   }
-  const operation_values &
+  retouch_settings
   values () const
   {
-    return present (context.find<operation_values> (id));
+    return present (context.find<retouch_settings> (id));
   }
 
   // the selection, unless its shape or the instance has gone. an undo applies
@@ -139,18 +139,15 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   std::optional<std::size_t>
   chosen () const
   {
-    const auto *now = context.find<operation_values> (id);
-    if (!now)
-      return {};
-    const auto &strokes = retouch_strokes (*now);
-    return selected && *selected < strokes.size ()
-                   && strokes[*selected].get<std::int32_t> ("layer") == layer
+    const auto now = context.find<retouch_settings> (id);
+    return now && selected && *selected < now->strokes.size ()
+                   && now->strokes[*selected].layer == layer
                ? selected
                : std::nullopt;
   }
 
   void
-  send (operation_values v)
+  send (retouch_settings v)
   {
     context.actions.send (context.editor.id (),
                           replace_settings{ id, std::move (v), token });
@@ -289,15 +286,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     const auto *entry = item ();
     if (!entry || !entry->enabled || !(isolate || coverage || suppress))
       return;
-    auto fields = defaults (operation ("retouch").view);
-    fields.at ("layer") = std::int32_t (layer);
-    fields.at ("isolate") = isolate;
-    fields.at ("coverage") = coverage;
-    fields.at ("suppress") = suppress;
+    retouch_view shown{ layer, isolate, coverage, suppress };
     if (!automatic)
-      fields.at ("levels")
-          = std::vector<float> (levels.begin (), levels.end ());
-    options.view = operation_view{ id, std::move (fields) };
+      shown.levels.assign (levels.begin (), levels.end ());
+    options.view = view_of<retouch_settings> (id, shown);
     // later operations expect a photograph, not one of its scales
     if (isolate && layer)
       options.through = id;
@@ -329,12 +321,13 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         if (!shown || !item () || !entry)
           return false;
         const auto at = shown->normalize (f.map.reverse ({ p.x, p.y }));
-        const auto &base = std::get<operation_values> (entry->params);
+        const auto base = std::get<operation_values> (entry->params)
+                              .as<retouch_settings> ();
         if (tool == mode::draw)
           {
             if (at.x < 0 || at.y < 0 || at.x >= 1 || at.y >= 1)
               return false;
-            next.values.fields.at ("layer") = std::int32_t (layer);
+            next.values.layer = layer;
             motion.emplace (base, shown->bounds, next, at);
           }
         else
@@ -374,11 +367,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       {
         const auto index = motion->index ();
         finish (false);
-        const auto &strokes = retouch_strokes (values ());
+        const auto strokes = values ().strokes;
         if (tool == mode::edit && index < strokes.size ()
             && copies (strokes[index]))
-          next.source = mask_point{ strokes[index].get ("source_x"),
-                                    strokes[index].get ("source_y") };
+          next.source = strokes[index].source;
         if (tool == mode::draw && index < strokes.size () && !repeat)
           {
             set_tool (mode::edit);
@@ -412,7 +404,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       {
         if (control)
           {
-            auto &v = std::get<float> (next.values.fields.at ("opacity"));
+            auto &v = next.values.opacity;
             v = std::clamp (v - .05f * float (dy), 0.f, 1.f);
           }
         else if (!shift)
@@ -431,13 +423,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     if (!found || !shown)
       return false;
     auto v = values ();
-    auto &s = retouch_strokes (v)[found->index];
+    auto &s = v.strokes[found->index];
     const auto domain = shown->bounds;
     if (control && shift)
       turn_stroke (s, domain, float (-dy * std::numbers::pi / 36));
     else if (control)
-      s.fields.at ("opacity")
-          = std::clamp (s.get ("opacity") - .05f * float (dy), 0.f, 1.f);
+      s.opacity = std::clamp (s.opacity - .05f * float (dy), 0.f, 1.f);
     else if (shift)
       soften_stroke (s, factor);
     else
@@ -467,10 +458,10 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         = GRAPHENE_RECT_INIT (float (top.x), float (top.y),
                               float (end.x - top.x), float (end.y - top.y));
     auto *cr = gtk_snapshot_append_cairo (snapshot, &area);
-    const auto draw = [&] (const operation_record &s, double strength)
+    const auto draw = [&] (const retouch_stroke &s, double strength)
       {
-        const auto &shape = s.get<drawn_shape> ("shape");
-        trace_shape (cr, shape, *shown, f.map);
+        const auto &outline = s.shape;
+        trace_shape (cr, outline, *shown, f.map);
         paint_trace (cr, strength);
         if (!copies (s))
           return;
@@ -482,55 +473,52 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         const auto a = f.map.forward (
             shown->forward (shape_center (source, shown->bounds)));
         const auto b = f.map.forward (
-            shown->forward (shape_center (shape, shown->bounds)));
+            shown->forward (shape_center (outline, shown->bounds)));
         cairo_move_to (cr, a.x, a.y);
         cairo_line_to (cr, b.x, b.y);
         paint_trace (cr, strength / 2);
         cairo_set_dash (cr, nullptr, 0, 0);
       };
-    const auto &strokes = retouch_strokes (values ());
+    const auto strokes = values ().strokes;
     for (std::size_t i = 0; i < strokes.size (); ++i)
-      if (strokes[i].get<std::int32_t> ("layer") == layer)
+      if (strokes[i].layer == layer)
         draw (strokes[i],
               i == selected || i == hovered || tool == mode::draw ? 1 : .5);
     if (tool == mode::draw && !motion && pointer)
       {
         const auto at = shown->normalize (f.map.reverse (*pointer));
         if (auto preview
-            = retouch_gesture (defaults ("retouch"), shown->bounds, next, at)
-                  .update (at))
-          draw (retouch_strokes (*preview)[0], 1);
+            = retouch_gesture ({}, shown->bounds, next, at).update (at))
+          draw (preview->strokes[0], 1);
       }
     cairo_destroy (cr);
   }
 
   // what the controls below the list refer to
-  const operation_record &
+  retouch_stroke
   subject () const
   {
     const auto index = chosen ();
-    return index ? retouch_strokes (values ())[*index] : next.values;
+    return index ? values ().strokes[*index] : next.values;
   }
 
   // a control changes the selected shape and those drawn later
   void
-  change (const std::vector<std::pair<const char *, field_value>> &fields)
+  change (auto update)
   {
     if (!attached || !item ())
       return;
-    for (const auto &[key, v] : fields)
-      next.values.fields.at (key) = v;
+    update (next.values);
     const auto index = chosen ();
     if (!index)
       return sync ();
     auto v = values ();
-    for (const auto &[key, value] : fields)
-      retouch_strokes (v)[*index].fields.at (key) = value;
+    update (v.strokes[*index]);
     send (std::move (v));
   }
 
   bauhaus::change
-  slide (const char *key, double scale = 1)
+  slide (float retouch_stroke::*key, double scale = 1)
   {
     return
         [weak = weak_from_this (), key, scale] (drag_phase phase, double value)
@@ -545,7 +533,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
                   = s->context.actions.begin (s->context.editor.id (), s->id);
           }
         else if (phase == drag_phase::update)
-          s->change ({ { key, float (value / scale) } });
+          s->change ([&] (auto &stroke)
+                       { stroke.*key = float (value / scale); });
         else
           s->finish (phase == drag_phase::cancel);
       };
@@ -556,9 +545,9 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   {
     // the choice is for new shapes unless control asks for the selected one
     if (selected && _control_held (algorithms[n]))
-      change ({ { "algorithm", std::int32_t (n) } });
+      change ([n] (auto &s) { s.algorithm = repair (n); });
     else
-      next.values.fields.at ("algorithm") = std::int32_t (n);
+      next.values.algorithm = repair (n);
     sync ();
     if (claim)
       claim->redraw ();
@@ -567,10 +556,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   apply_color (rgb v)
   {
-    change ({ { "fill", std::int32_t (1) },
-              { "red", v[0] },
-              { "green", v[1] },
-              { "blue", v[2] } });
+    change (
+        [&] (auto &s)
+          {
+            s.colored = true;
+            s.color = v;
+          });
   }
 
   void
@@ -591,7 +582,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     if (!attached || !item ())
       return;
     auto v = values ();
-    action (retouch_strokes (v));
+    action (v.strokes);
     if (v != values ())
       send (std::move (v));
     sync ();
@@ -630,8 +621,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         [&] (auto &list, std::size_t index)
           {
             auto copy = list[index];
-            move_shape (std::get<drawn_shape> (copy.fields.at ("shape")), .02f,
-                        .02f);
+            move_shape (copy.shape, .02f, .02f);
             selected = list.size ();
             list.push_back (std::move (copy));
           });
@@ -646,7 +636,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           {
             for (auto i = std::ptrdiff_t (index) + step;
                  i >= 0 && i < std::ptrdiff_t (list.size ()); i += step)
-              if (list[i].template get<std::int32_t> ("layer") == layer)
+              if (list[i].layer == layer)
                 {
                   std::swap (list[i], list[index]);
                   selected = i;
@@ -663,8 +653,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           [&] (auto &list)
             {
               for (auto &s : list)
-                if (s.template get<std::int32_t> ("layer") == *from)
-                  s.fields.at ("layer") = std::int32_t (layer);
+                if (s.layer == *from)
+                  s.layer = layer;
             });
   }
 
@@ -673,9 +663,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   {
     if (!attached || !item ())
       return;
-    const auto &p = values ();
-    const int scales = p.get<std::int32_t> ("scales"),
-              merge = p.get<std::int32_t> ("merge");
+    const auto p = values ();
+    const int scales = p.scales, merge = p.merge;
     const double w = double (ctx.width) / (residual + 1), h = ctx.height;
     auto *cr = ctx.cr;
     const auto box
@@ -696,9 +685,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         box (i, 5, h - 10, gray, gray, gray);
         if (detail && std::ldexp (zoom, i - 1) >= 1)
           box (i, 0, 3, .5, .5, .5);
-        if (std::ranges::any_of (
-                retouch_strokes (p), [i] (const auto &s)
-                  { return s.template get<std::int32_t> ("layer") == i; }))
+        if (std::ranges::any_of (p.strokes,
+                                 [i] (const auto &s) { return s.layer == i; }))
           box (i, h - 3, 3, .75, .5, 0);
       }
     const double dot = layer == residual ? .15 : .8;
@@ -714,7 +702,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     if (!attached || !entry)
       return;
     updating = true;
-    const auto &strokes = retouch_strokes (values ());
+    const auto strokes = values ().strokes;
     selected = chosen ();
     if (hovered && *hovered >= strokes.size ())
       hovered.reset ();
@@ -725,22 +713,17 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       {
         press (drawings[i],
                tool == mode::draw && next.kind == retouch_drawing (i));
-        press (algorithms[i],
-               next.values.get<std::int32_t> ("algorithm") == i);
+        press (algorithms[i], next.values.algorithm == repair (i));
       }
     press (isolated, isolate);
     press (covered, coverage);
     press (suppressed, suppress);
     press (cut_button, cut.has_value ());
     gtk_widget_set_sensitive (
-        cut_button, cut
-                        || std::ranges::any_of (
-                            strokes,
-                            [&] (const auto &s)
-                              {
-                                return s.template get<std::int32_t> ("layer")
-                                       == layer;
-                              }));
+        cut_button,
+        cut
+            || std::ranges::any_of (strokes, [&] (const auto &s)
+                                      { return s.layer == layer; }));
     gtk_widget_set_sensitive (paste_button, cut.has_value ());
     gtk_widget_set_visible (preview, isolate && layer > 0 && layer < residual);
     press (measured, automatic);
@@ -752,24 +735,23 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     text (current, std::string (_ ("current:")) + " "
                        + (layer == residual ? std::string (_ ("residual"))
                                             : std::to_string (layer)));
-    const auto &s = subject ();
-    const int algorithm = s.get<std::int32_t> ("algorithm");
+    const auto s = subject ();
+    const int algorithm = int (s.algorithm);
     text (shape, std::string (_ ("shape selected:")) + " "
                      + (selected ? std::string (_ (algorithm_names[algorithm]))
                                        + " " + std::to_string (*selected + 1)
                                  : _ ("none")));
     gtk_widget_set_sensitive (list_tools, selected.has_value ());
-    bauhaus::set_value (opacity, 100 * s.get ("opacity"));
+    bauhaus::set_value (opacity, 100 * s.opacity);
     gtk_widget_set_visible (blur, algorithm == int (repair::blur));
-    bauhaus::set_choice (blur_type, s.get<std::int32_t> ("blur"));
-    bauhaus::set_value (radius, s.get ("radius"));
+    bauhaus::set_choice (blur_type, int (s.bilateral));
+    bauhaus::set_value (radius, s.radius);
     gtk_widget_set_visible (fill, algorithm == int (repair::fill));
-    const int kind = s.get<std::int32_t> ("fill");
+    const int kind = s.colored;
     bauhaus::set_choice (fill_mode, kind);
     gtk_widget_set_visible (color, kind == 1);
-    bauhaus::set_value (brightness, s.get ("brightness"));
-    shown = _displayed ({ s.get ("red"), s.get ("green"), s.get ("blue") },
-                        context.editor.current ()->working);
+    bauhaus::set_value (brightness, s.brightness);
+    shown = _displayed (s.color, context.editor.current ()->working);
     gtk_color_dialog_button_set_rgba (GTK_COLOR_DIALOG_BUTTON (swatch),
                                       &shown);
     gtk_widget_queue_draw (bar);
@@ -967,35 +949,37 @@ retoucher::build (GtkWidget *root)
   button (list_tools, _ ("down"), _ ("move down"),
           [] (retoucher &s) { s.shift (1); });
   opacity = bauhaus::slider (_ ("mask opacity"), { 0, 100, 1, 100, 0 }, 100,
-                             slide ("opacity", 100));
+                             slide (&retouch_stroke::opacity, 100));
   gtk_box_append (GTK_BOX (box), opacity);
 
   const auto choose
       = [weak] (const char *name, std::vector<bauhaus::option> options,
-                const char *key)
+                bool retouch_stroke::*key)
     {
       return bauhaus::chooser (name, options, 0,
                                [weak, key] (int n)
                                  {
                                    if (const auto s = weak.lock ();
                                        s && !s->updating)
-                                     s->change ({ { key, std::int32_t (n) } });
+                                     s->change ([&] (auto &stroke)
+                                                  { stroke.*key = n == 1; });
                                  });
     };
   blur = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk_box_append (GTK_BOX (box), blur);
-  blur_type
-      = choose (_ ("blur type"),
-                { { 0, _ ("gaussian") }, { 1, _ ("bilateral") } }, "blur");
+  blur_type = choose (_ ("blur type"),
+                      { { 0, _ ("gaussian") }, { 1, _ ("bilateral") } },
+                      &retouch_stroke::bilateral);
   radius = bauhaus::slider (_ ("blur radius"), { .1, 200, .1, 10, 1 }, 10,
-                            slide ("radius"));
+                            slide (&retouch_stroke::radius));
   gtk_box_append (GTK_BOX (blur), blur_type);
   gtk_box_append (GTK_BOX (blur), radius);
 
   fill = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   gtk_box_append (GTK_BOX (box), fill);
-  fill_mode = choose (_ ("fill mode"),
-                      { { 0, _ ("erase") }, { 1, _ ("color") } }, "fill");
+  fill_mode
+      = choose (_ ("fill mode"), { { 0, _ ("erase") }, { 1, _ ("color") } },
+                &retouch_stroke::colored);
   gtk_widget_set_tooltip_text (
       fill_mode, _ ("erase the detail or fills with chosen color"));
   gtk_box_append (GTK_BOX (fill), fill_mode);
@@ -1024,7 +1008,7 @@ retoucher::build (GtkWidget *root)
                          [] (retoucher &s) { s.pick (); });
   gtk_widget_set_sensitive (picker, bool (context.pick));
   brightness = bauhaus::slider (_ ("brightness"), { -1, 1, .01, 0, 2 }, 0,
-                                slide ("brightness"));
+                                slide (&retouch_stroke::brightness));
   gtk_box_append (GTK_BOX (fill), brightness);
   sync ();
 }

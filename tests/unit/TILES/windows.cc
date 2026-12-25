@@ -143,7 +143,7 @@ main ()
   image.stack.resize (5);
   image.stack.insert (
       image.stack.begin () + 2,
-      { instance_id{ 8 }, crop_settings{ .11f, .17f, .93f, .89f }.values () });
+      { instance_id{ 8 }, crop_settings{ .11f, .17f, .93f, .89f } });
   for (double scale : { .375, 1., 1.75 })
     {
       options.grid = { scale, .25, -.125 };

@@ -93,13 +93,42 @@ Every addition has a file of its own. No list needs an edit, because CMake finds
 
 **An operation** is `src/ops/NAME/` with a `CMakeLists.txt` that calls `dt_operation(NAME KERNELS kernels)`:
 
-- `settings.cc` defines `extern const operation_spec dt::ops::NAME_spec`, see `src/ir/edit_binding.h`.
-- `process.cc` defines `dt::ops::NAME`, an `operation_kernel` that submits kernels to the `device_chain`.
+- `settings.h` holds the struct `dt::ops::NAME_settings` with its `name` and the defaults.
+- `settings.cc` defines `extern const operation_spec dt::ops::NAME_spec` from an `operation_definition`, see
+  `src/ir/operation_definition.hpp`.
+- `process.cc` defines `dt::ops::NAME`, a function of these settings that submits kernels to the `device_chain`.
 - Numbers, switches and choices get controls without more code. `PANEL` adds a `panel.cc` that defines
   `dt::ops::NAME_panel`, `QUICK` adds `NAME_quick` for the quick access page.
 - `SOURCES` are headless helpers for the panel and the tests, such as the tool of the crop.
 
-`src/ops/velvia` is the smallest example, `src/ops/crop` has a tool on the photograph and changes the frame.
+All of an operation, here `src/ops/velvia`:
+
+```cpp
+struct velvia_settings                                                     // settings.h
+{
+  static constexpr auto name = "velvia";
+  float strength = 25, bias = 1;
+};
+
+using s = velvia_settings;                                                 // settings.cc
+extern const operation_spec velvia_spec = operation_definition<s>{
+  .label = "velvia",
+  .model = color_model::rgb,
+  .fields = { { "strength", &s::strength, "strength (%)", 0, 100, 1 },
+              { "bias", &s::bias, "mid-tones bias" } }
+};
+
+image_buffer                                                               // process.cc
+velvia (device_chain &chain, const image_buffer &input, const velvia_settings &p, const operation_context &)
+{
+  auto output = chain.allocate (input.bounds (), input.format (), input.grid ());
+  chain.submit (kernels::velvia, input, p.strength / 100.f, p.bias, output);
+  return output;
+}
+```
+
+A filter adds `.needs` and perhaps `.memory`, see `src/ops/bloom`. `src/ops/crop` has a tool on the photograph and
+changes the frame.
 
 **A kernel** is a Halide generator in `src/kernels/`. `HALIDE_REGISTER_GENERATOR (Class, dt_NAME)`
 declares the kernel `NAME`. Host code lists it in `KERNELS` or `dt_device_kernels()` and includes the generated

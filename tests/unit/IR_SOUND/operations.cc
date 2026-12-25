@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ir/operation_definition.hpp"
 #include "kernels/liquify.h"
 #include "runtime/operation.h"
 
@@ -15,14 +16,21 @@
 namespace dt::ops
 {
 extern const operation_spec crop_spec;
-extern operation_kernel crop;
+struct crop_settings;
+image_buffer crop (device_chain &, const image_buffer &, const crop_settings &,
+                   const operation_context &);
+
+struct bend_settings
+{
+  static constexpr auto name = "bend";
+  float depth = 2.5f, rate = .3f;
+};
 
 static frame_change
-_bend (const operation_values &v, const operation_frame &input)
+_bend (const bend_settings &b, const operation_frame &input)
 {
   const auto in = input.bounds;
-  const double depth = v.get ("depth") * input.scale,
-               rate = v.get ("rate") / input.scale;
+  const double depth = b.depth * input.scale, rate = b.rate / input.scale;
   const int margin = int (std::ceil (depth));
   return { .bounds = { 0, 0, in.width + 2 * margin, in.height + 2 * margin },
            .forward = [=] (point_in<space::input> p) -> point_in<space::output>
@@ -40,26 +48,27 @@ _bend (const operation_values &v, const operation_frame &input)
 }
 
 static input_area
-_needs (const operation_values &v, const operation_frame &input,
+_needs (const bend_settings &b, const operation_frame &input,
         output_area window)
 {
-  return source_area (_bend (v, input), input.bounds, window, 1);
+  return source_area (_bend (b, input), input.bounds, window, 1);
 }
 
-extern const operation_spec bend_spec{ .name = "bend",
-                                       .label = "bend",
-                                       .model = color_model::rgb,
-                                       .fields
-                                       = { { "depth", "depth", 2.5f, 0, 100 },
-                                           { "rate", "rate", .3f, 0, 1 } },
-                                       .needs = _needs,
-                                       .geometry = _bend };
+using s = bend_settings;
+extern const operation_spec bend_spec
+    = operation_definition<s>{ .label = "bend",
+                               .model = color_model::rgb,
+                               .fields
+                               = { { "depth", &s::depth, "depth", 0, 100 },
+                                   { "rate", &s::rate, "rate" } },
+                               .needs = _needs,
+                               .geometry = _bend };
 
 image_buffer
-bend (device_chain &chain, const image_buffer &input,
+bend (device_chain &chain, const image_buffer &input, const bend_settings &b,
       const operation_context &context)
 {
-  const auto change = _bend (context.params, context.frame);
+  const auto change = _bend (b, context.frame);
   const auto r = context.window;
   auto map = std::make_shared<Halide::Runtime::Buffer<float>> (
       Halide::Runtime::Buffer<float>::make_interleaved (r.width, r.height, 2));
@@ -90,6 +99,7 @@ operations ()
 operation_kernel &
 kernel_for (std::string_view name)
 {
-  return name == "crop" ? ops::crop : ops::bend;
+  return name == "crop" ? erased_kernel<ops::crop>::run
+                        : erased_kernel<ops::bend>::run;
 }
 }

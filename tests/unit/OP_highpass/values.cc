@@ -42,8 +42,7 @@ main (int argc, char **argv)
   const memory_budget budget (4 * 1024 * 1024);
   const auto apply = [&] (const image_buffer &in)
     {
-      auto result
-          = run_operation (in, cases::context_of (params, in), device, budget);
+      auto result = cases::apply (params, in, device, budget);
       if (result.stats.target != device || result.pixels.grid () != in.grid ()
           || result.pixels.format () != lab)
         throw std::runtime_error ("unexpected highpass backend or grid");
@@ -102,14 +101,13 @@ main (int argc, char **argv)
   _expect (blurred (1, 7), 27.5);
   contrast = 0;
   _expect (apply (pair) (0, 7), 50);
-  const auto scratch
-      = operation_scratch (params, 2, cases::frame_of (pair.bounds (), .5));
+  const auto scratch = cases::scratch (params, 2, pair.bounds (), .5);
   if (!scratch)
     return 7;
   try
     {
-      run_operation (pair, cases::context_of (params, pair), backend::cpu,
-                     memory_budget (scratch + 8 * sizeof (float) - 1));
+      cases::apply (params, pair, backend::cpu,
+                    memory_budget (scratch + 8 * sizeof (float) - 1));
       return 8;
     }
   catch (const std::bad_alloc &)
@@ -159,12 +157,7 @@ main (int argc, char **argv)
       for (int c = 0; c < 4; ++c)
         _expect (tiled.pixels (x, y, c), expected.pixels (x, y, c));
   sharpness = -1;
-  try
-    {
-      apply (pair);
-      return 12;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  // such settings never reach the operation
+  if (valid_operation (params))
+    return 12;
 }

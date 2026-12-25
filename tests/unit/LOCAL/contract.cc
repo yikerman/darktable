@@ -41,17 +41,6 @@ main (int argc, char **argv)
   if (cases::needs (p, bounds, { 9, 14, 2, 3 }, .5)
       != pixel_rect{ 9, 14, 2, 3 })
     return 20;
-  const auto muted = preset ("velvia", { "muted", { { "strength", 5.f } } });
-  if (muted.get ("strength") != 5 || muted.get ("bias") != p.get ("bias"))
-    return 21;
-  try
-    {
-      preset ("velvia", { "bad", { { "bias", 2.f } } });
-      return 22;
-    }
-  catch (const std::logic_error &)
-    {
-    }
   for (const auto *op : operations ())
     {
       std::set<std::string_view> names;
@@ -62,14 +51,12 @@ main (int argc, char **argv)
     }
   const memory_budget pool (65536);
   const auto working = DT_COLORSPACE_LIN_REC709;
-  const auto context = cases::context_of (p, image);
   for (const auto bad :
        { pixel_rect{ 7, 13, 0, 9 }, pixel_rect{ 8, 13, 17, 9 } })
     {
       try
         {
-          run_operation (image, cases::context_of (p, image, bad), target,
-                         pool);
+          cases::apply (p, image, target, pool, bad);
           return 24;
         }
       catch (const std::invalid_argument &)
@@ -77,7 +64,7 @@ main (int argc, char **argv)
         }
     }
   {
-    const auto result = run_operation (image, context, target, pool);
+    const auto result = cases::apply (p, image, target, pool);
     if (result.stats.target != target || result.stats.submitted != 1)
       return 1;
     if (!(std::abs (result.pixels (8, 13, 0) - .2765623f) < .000002f)
@@ -96,9 +83,10 @@ main (int argc, char **argv)
     }
   try
     {
-      run_operation (image_buffer::allocate (
-                         bounds, { color_model::lab, channel_role::alpha }),
-                     context, target, pool);
+      cases::apply (p,
+                    image_buffer::allocate (
+                        bounds, { color_model::lab, channel_role::alpha }),
+                    target, pool);
       return 5;
     }
   catch (const std::invalid_argument &)

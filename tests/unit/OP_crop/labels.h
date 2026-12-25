@@ -126,16 +126,17 @@ inline void
 check_geometry (const operation_values &op, const labels &photo)
 {
   const auto &spec = operation (op.name);
-  check (spec.geometry && spec.needs && valid_operation (op));
+  const auto bound = present (bind_operation (op));
+  check (spec.geometry && spec.needs);
   const auto &image = photo.image.rgb ();
-  auto context = context_of (op, image);
+  auto context = context_of (image);
   const auto frame = context.frame.bounds;
-  const auto change = spec.geometry (op, context.frame);
+  const auto change = bound.geometry (context.frame);
   const auto output = change.bounds;
   const memory_budget pool (1 << 20);
   context.window = output;
   const auto run = [&] (const image_buffer &in)
-    { return run_operation (in, context, backend::cpu, pool).pixels; };
+    { return run_operation (in, bound, context, backend::cpu, pool).pixels; };
   const auto picture = run (image);
   check (picture.bounds () == output
          && picture.grid ().scale == image.grid ().scale);
@@ -180,7 +181,7 @@ check_geometry (const operation_values &op, const labels &photo)
          { output.x, output.y + output.height - 2, output.width, 2 } })
     {
       const auto part = intersection (output, window).value ();
-      const auto source = needed_input (op, context.frame, part);
+      const auto source = bound.needs (context.frame, part);
       check (contains (frame, source));
       context.window = part;
       check (same (run (image.crop (source)), picture.crop (part))

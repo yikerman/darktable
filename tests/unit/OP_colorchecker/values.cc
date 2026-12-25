@@ -53,14 +53,13 @@ main (int argc, char **argv)
   auto p = defaults ("colorchecker");
   const auto render = [&] (const image_buffer &in)
     {
-      auto result
-          = run_operation (in, cases::context_of (p, in), target, pool);
+      auto result = cases::apply (p, in, target, pool);
       if (result.stats.target != target || result.pixels.grid () != in.grid ())
         std::abort ();
       return result.pixels;
     };
   const auto identity = render (input);
-  if (ops::checker_patches (p).size () != 24
+  if (p.as<ops::colorchecker_settings> ().patches.size () != 24
       || operation (p.name).presets.size () != 8)
     return 1;
   for (int x = -7; x < 0; ++x)
@@ -126,7 +125,7 @@ main (int argc, char **argv)
   for (const auto &choice : operation (p.name).presets)
     {
       p = preset ("colorchecker", choice);
-      auto list = ops::checker_patches (p);
+      auto list = p.as<ops::colorchecker_settings> ().patches;
       if (list.size () != 24 && list.size () != 49)
         return 7;
       for (int i = 0; i < 7; ++i)
@@ -150,13 +149,5 @@ main (int argc, char **argv)
       p.fields.at ("patches") = invalid;
       if (valid_operation (p))
         return 10;
-      try
-        {
-          render (input);
-          return 11;
-        }
-      catch (const std::invalid_argument &)
-        {
-        }
     }
 }

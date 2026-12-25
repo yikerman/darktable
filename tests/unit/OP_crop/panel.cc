@@ -186,8 +186,9 @@ main ()
     const pixel_rect input{ 0, 0, width, height };
     const auto crop = [&]
       {
-        return crop_settings::from (std::get<operation_values> (
-            editor.current ()->stack.at (1).params));
+        return std::get<operation_values> (
+                   editor.current ()->stack.at (1).params)
+            .as<crop_settings> ();
       };
     const auto area = [&] { return crop ().area (input); };
     const auto shown = [&] { return canvas_mapping (canvas)->bounds; };

@@ -86,7 +86,8 @@ main ()
       return std::get<operation_values> (
           editor.current ()->stack.front ().params);
     };
-  const auto patches = [&] { return ops::checker_patches (values ()); };
+  const auto patches
+      = [&] { return values ().as<ops::colorchecker_settings> ().patches; };
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_title (window, "dt-colorchecker");

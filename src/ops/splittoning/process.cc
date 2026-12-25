@@ -6,25 +6,24 @@
 */
 
 #include "kernels/splittoning.h"
+#include "ops/splittoning/settings.h"
 #include "runtime/operation.h"
 
 namespace dt::ops
 {
 image_buffer
 splittoning (device_chain &chain, const image_buffer &input,
-             const operation_context &context)
+             const splittoning_settings &p, const operation_context &)
 {
-  const auto &p = context.params;
   // balance is the percentage toward highlights, so increasing it lowers the
   // pivot
-  const float center = (100.f - p.get ("balance")) / 100.f;
-  const float half_width = p.get ("compress") / 220.f;
+  const float center = (100.f - p.balance) / 100.f;
+  const float half_width = p.compress / 220.f;
   auto output
       = chain.allocate (input.bounds (), input.format (), input.grid ());
   chain.submit (kernels::splittoning, input, center - half_width,
-                center + half_width, p.get ("shadow_hue"),
-                p.get ("shadow_saturation"), p.get ("highlight_hue"),
-                p.get ("highlight_saturation"), output);
+                center + half_width, p.shadow_hue, p.shadow_saturation,
+                p.highlight_hue, p.highlight_saturation, output);
   return output;
 }
 }

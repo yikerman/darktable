@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ir/operation_definition.hpp"
 #include "kernels/copy_window.h"
 #include "kernels/reorient.h"
 #include "ops/crop/settings.h"
@@ -15,80 +16,88 @@
 // any operation declares: one grows the frame, the other exchanges its axes
 namespace dt::ops
 {
-static int
-_margin (const operation_values &v, const char *side)
+struct margins_settings
 {
-  return v.get<std::int32_t> (side);
-}
+  static constexpr auto name = "margins";
+  std::int32_t left = 3, bottom = 2;
+};
+struct quarter_turn_settings
+{
+  static constexpr auto name = "quarter_turn";
+};
 
 static frame_change
-_shift (const operation_values &v, const operation_frame &input)
+_shift (const margins_settings &m, const operation_frame &input)
 {
   const auto in = input.bounds;
-  const int left = _margin (v, "left"), bottom = _margin (v, "bottom");
-  return { .bounds = { 0, 0, in.width + left, in.height + bottom },
-           .forward = [=] (point_in<space::input> p) -> point_in<space::output>
-             { return { p.x - in.x + left, p.y - in.y }; },
-           .reverse = [=] (point_in<space::output> p) -> point_in<space::input>
-             { return { p.x + in.x - left, p.y + in.y }; } };
+  return { .bounds = { 0, 0, in.width + m.left, in.height + m.bottom },
+           .forward
+           = [in, m] (point_in<space::input> p) -> point_in<space::output>
+             { return { p.x - in.x + m.left, p.y - in.y }; },
+           .reverse
+           = [in, m] (point_in<space::output> p) -> point_in<space::input>
+             { return { p.x + in.x - m.left, p.y + in.y }; } };
 }
 
 static frame_change
-_turn (const operation_values &, const operation_frame &input)
+_turn (const quarter_turn_settings &, const operation_frame &input)
 {
   const auto in = input.bounds;
   return { .bounds = { 0, 0, in.height, in.width },
-           .forward = [=] (point_in<space::input> p) -> point_in<space::output>
+           .forward
+           = [in] (point_in<space::input> p) -> point_in<space::output>
              { return { in.height - 1 - (p.y - in.y), p.x - in.x }; },
-           .reverse = [=] (point_in<space::output> p) -> point_in<space::input>
+           .reverse
+           = [in] (point_in<space::output> p) -> point_in<space::input>
              { return { in.x + p.y, in.y + in.height - 1 - p.x }; } };
 }
 
-template <auto Geometry>
+template <class S,
+          frame_change (*Geometry) (const S &, const operation_frame &)>
 static input_area
-_needs (const operation_values &v, const operation_frame &input,
-        output_area window)
+_needs (const S &settings, const operation_frame &input, output_area window)
 {
-  return source_area (Geometry (v, input), input.bounds, window);
+  return source_area (Geometry (settings, input), input.bounds, window);
 }
 
-extern const operation_spec margins_spec{
-  .name = "margins",
+using s = margins_settings;
+extern const operation_spec margins_spec = operation_definition<s>{
   .label = "margins",
   .model = color_model::rgb,
-  .fields
-  = { { "left", "left", 3, 0, 100 }, { "bottom", "bottom", 2, 0, 100 } },
-  .needs = _needs<_shift>,
+  .fields = { { "left", &s::left, "left", 0, 100 },
+              { "bottom", &s::bottom, "bottom", 0, 100 } },
+  .needs = _needs<s, _shift>,
   .geometry = _shift
 };
 
 // the margin is transparent black
 image_buffer
 margins (device_chain &chain, const image_buffer &input,
-         const operation_context &context)
+         const margins_settings &m, const operation_context &context)
 {
   auto out = chain.allocate (context.window, input.format (),
                              { context.frame.scale });
-  chain.submit (kernels::copy_window, input,
-                context.frame.bounds.x - _margin (context.params, "left"),
+  chain.submit (kernels::copy_window, input, context.frame.bounds.x - m.left,
                 context.frame.bounds.y, out);
   return out;
 }
 
-extern const operation_spec quarter_turn_spec{ .name = "quarter_turn",
-                                               .label = "quarter turn",
-                                               .model = color_model::rgb,
-                                               .needs = _needs<_turn>,
-                                               .geometry = _turn };
+extern const operation_spec quarter_turn_spec
+    = operation_definition<quarter_turn_settings>{
+        .label = "quarter turn",
+        .model = color_model::rgb,
+        .needs = _needs<quarter_turn_settings, _turn>,
+        .geometry = _turn
+      };
 
 image_buffer
 quarter_turn (device_chain &chain, const image_buffer &input,
-              const operation_context &context)
+              const quarter_turn_settings &p, const operation_context &context)
 {
   // offsets rather than input.crop(), whose host samples a device chain never
   // sees
-  const auto source
-      = needed_input (context.params, context.frame, context.window);
+  const auto source = _needs<quarter_turn_settings, _turn> (p, context.frame,
+                                                            context.window);
   const int x = source.x - input.bounds ().x,
             y = source.y + source.height - 1 - input.bounds ().y;
   auto out = chain.allocate (context.window, input.format (),
@@ -121,7 +130,7 @@ main (int argc, char **argv)
   auto image = photo.photo ({ { first, exposure{ 0 } },
                               { turn, defaults ("quarter_turn") },
                               { canvas, defaults ("margins") },
-                              { trim, edges.values () },
+                              { trim, edges },
                               { last, exposure{ 1 }, true, bright } });
   image.masks
       = { { bright,

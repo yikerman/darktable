@@ -11,20 +11,18 @@
 #include "kernels/permutohedral_project.h"
 #include "kernels/permutohedral_slice.h"
 #include "kernels/permutohedral_splat.h"
+#include "ops/bilateral/settings.h"
 #include "runtime/lattice_filter.h"
 #include "runtime/operation.h"
-#include "settings.h"
 
 namespace dt::ops
 {
 image_buffer
 bilateral (device_chain &chain, const image_buffer &input,
-           const operation_context &context)
+           const bilateral_settings &p, const operation_context &context)
 {
-  const auto &params = context.params;
-  const bilateral_filter filter (params.get ("radius"), context.frame);
-  const float red = params.get ("red"), green = params.get ("green"),
-              blue = params.get ("blue");
+  const bilateral_filter filter (p.radius, context.frame);
+  const float red = p.red, green = p.green, blue = p.blue;
   auto output
       = chain.allocate (input.bounds (), input.format (), input.grid ());
   if (!filter.radius)

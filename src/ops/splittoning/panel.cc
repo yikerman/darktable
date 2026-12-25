@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/splittoning/settings.h"
 #include "ui/panels/operation_gui.hpp"
 
 #include <algorithm>
@@ -24,10 +25,10 @@ splittoning_panel (const panel_context &context, instance_id id)
   auto update
       = [balance = field_control (panel, "balance")] (const instance &item)
     {
-      const auto &p = std::get<operation_values> (item.params);
-      bauhaus::set_gradient (balance,
-                             { { 0, tint_color (p.get ("shadow_hue")) },
-                               { 1, tint_color (p.get ("highlight_hue")) } });
+      const auto p = std::get<operation_values> (item.params)
+                         .as<splittoning_settings> ();
+      bauhaus::set_gradient (balance, { { 0, tint_color (p.shadow_hue) },
+                                        { 1, tint_color (p.highlight_hue) } });
     };
   update (present (context.find (id)));
   panel.refresh

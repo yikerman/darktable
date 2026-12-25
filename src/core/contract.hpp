@@ -8,8 +8,10 @@
 #pragma once
 
 #include <cstdio>
+#include <optional>
 #include <source_location>
 #include <string_view>
+#include <utility>
 
 namespace dt
 {
@@ -58,5 +60,15 @@ present (const T *found,
   if (!found)
     broken_contract ("a required value is missing", at);
   return *found;
+}
+
+template <class T>
+constexpr T
+present (std::optional<T> found,
+         std::source_location at = std::source_location::current ())
+{
+  if (!found)
+    broken_contract ("a required value is missing", at);
+  return *std::move (found);
 }
 }

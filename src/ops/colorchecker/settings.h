@@ -16,6 +16,18 @@ constexpr std::size_t checker_limit = 49;
 
 // each pair holds source and target D50 Lab. selected swatches and display
 // units are properties of an editor, never of the saved photograph
-std::vector<chart::patch> checker_patches (const operation_values &values);
+std::vector<chart::patch> checker_patches (const std::vector<float> &values);
 std::vector<float> checker_values (std::span<const chart::patch> patches);
+
+struct colorchecker_settings
+{
+  static constexpr auto name = "colorchecker";
+  std::vector<chart::patch> patches;
+
+  colorchecker_settings (); // the unchanged colors of a common chart
+  explicit colorchecker_settings (std::vector<chart::patch> patches)
+      : patches (std::move (patches))
+  {
+  }
+};
 }

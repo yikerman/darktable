@@ -42,12 +42,7 @@ defaults (std::string_view name)
 operation_values
 preset (std::string_view name, const operation_preset &choice)
 {
-  auto out = defaults (name);
-  for (const auto &[key, value] : choice.fields)
-    out.fields.at (key) = value;
-  if (!valid_operation (out))
-    throw std::logic_error ("invalid operation preset");
-  return out;
+  return { std::string (name), choice.fields };
 }
 
 bool
@@ -66,14 +61,9 @@ valid_fields (const operation_fields &values,
       if (const auto *x = std::get_if<float> (&v);
           x && !(*x >= field.min && *x <= field.max))
         return false;
-      if (const auto *i = std::get_if<std::int32_t> (&v))
-        {
-          if (*i < field.min || *i > field.max)
-            return false;
-          if (!field.choices.empty ()
-              && (*i < 0 || std::size_t (*i) >= field.choices.size ()))
-            return false;
-        }
+      if (const auto *i = std::get_if<std::int32_t> (&v);
+          i && (*i < field.min || *i > field.max))
+        return false;
       if (const auto *a = std::get_if<std::vector<float>> (&v))
         if (!std::ranges::all_of (*a,
                                   [] (float x) { return std::isfinite (x); }))
@@ -95,12 +85,26 @@ valid_fields (const operation_fields &values,
   return true;
 }
 
+std::optional<typed_settings>
+parameter_spec::parse (const operation_fields &saved) const
+{
+  return valid_fields (saved, fields) ? read (saved) : std::nullopt;
+}
+
+std::optional<bound_operation>
+bind_operation (const operation_values &values)
+{
+  const auto &spec = operation (values.name);
+  auto settings = spec.parse (values.fields);
+  if (!settings)
+    return {};
+  return bound_operation{ &spec, *std::move (settings) };
+}
+
 bool
 valid_operation (const operation_values &values)
 {
-  const auto &spec = operation (values.name);
-  return valid_fields (values.fields, spec.fields)
-         && (!spec.valid || spec.valid (values));
+  return bind_operation (values).has_value ();
 }
 
 void
@@ -140,28 +144,29 @@ upgrade_operation (operation_values &values, std::uint32_t version)
 }
 
 input_area
-needed_input (const operation_values &values, const operation_frame &frame,
-              output_area window)
+bound_operation::needs (const operation_frame &frame, output_area window) const
 {
-  const auto &spec = operation (values.name);
-  if (spec.needs)
-    return spec.needs (values, frame, window);
-  pre (!spec.geometry);
-  return tag<space::input> (window);
+  return spec->needs ? spec->needs (settings, frame, window) : next (window);
 }
 
 operation_memory
-memory_for (const operation_values &values, const operation_frame &frame)
+bound_operation::memory (const operation_frame &frame) const
 {
-  const auto memory = operation (values.name).memory;
-  return memory ? memory (values, frame) : operation_memory{};
+  return spec->memory ? spec->memory (settings, frame) : operation_memory{};
+}
+
+frame_change
+bound_operation::geometry (const operation_frame &frame) const
+{
+  return spec->geometry ? spec->geometry (settings, frame)
+                        : unchanged (frame.bounds);
 }
 
 std::size_t
-operation_scratch (const operation_values &values, std::size_t pixels,
-                   const operation_frame &frame)
+bound_operation::scratch (std::size_t pixels,
+                          const operation_frame &frame) const
 {
-  const auto s = memory_for (values, frame);
+  const auto s = memory (frame);
   if (s.bytes_per_pixel > SIZE_MAX - s.managed_bytes_per_pixel)
     throw std::bad_alloc ();
   const auto per_pixel = s.bytes_per_pixel + s.managed_bytes_per_pixel;

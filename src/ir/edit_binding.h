@@ -11,7 +11,11 @@
 #include "core/contract.hpp"
 #include "core/identity.h"
 #include "ir/masks/shape.h"
+
+#include <concepts>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -61,12 +65,31 @@ operation_record::operator== (const operation_record &other) const
   return fields == other.fields;
 }
 
-// only the operation name and its authored values are part of a revision
+// the settings of an operation, a plain struct with the name it is registered
+// under. see ir/operation_definition.hpp
+template <class T>
+concept operation_settings = requires {
+  { T::name } -> std::convertible_to<const char *>;
+};
+
+// the saved and transmitted form. only the operation name and its authored
+// values are part of a revision
 struct operation_values
 {
-  std::string name;
+  std::string name{};
   operation_fields fields{};
+
+  operation_values () = default;
+  operation_values (std::string name, operation_fields fields)
+      : name (std::move (name)), fields (std::move (fields))
+  {
+  }
+  template <operation_settings T> operation_values (const T &settings);
+
   bool operator== (const operation_values &) const = default;
+
+  // the settings themselves. valid values of this operation are a contract
+  template <operation_settings T> T as () const;
 
   template <typename T = float>
   const T &
@@ -117,10 +140,49 @@ around (output_area window, std::int64_t reach, const operation_frame &frame)
   return grown (next (window), reach, frame.bounds);
 }
 
+// settings with their real type, which only their operation knows
+class typed_settings
+{
+  template <class T> static constexpr char identity = 0;
+  std::shared_ptr<const void> data;
+  const char *type;
+
+public:
+  template <class T>
+    requires (!std::same_as<std::remove_cvref_t<T>, typed_settings>)
+  explicit typed_settings (T &&settings)
+      : data (std::make_shared<const std::remove_cvref_t<T>> (
+            std::forward<T> (settings))),
+        type (&identity<std::remove_cvref_t<T>>)
+  {
+  }
+
+  template <class T>
+  const T &
+  as () const
+  {
+    pre (type == &identity<T>);
+    return *static_cast<const T *> (data.get ());
+  }
+};
+
+// settings that are saved as named fields, of an operation or of its view
+struct parameter_spec
+{
+  std::vector<field_spec> fields{};
+  // the names, types and ranges of the fields have been checked
+  std::function<std::optional<typed_settings> (const operation_fields &)>
+      read{};
+  std::function<operation_fields (const typed_settings &)> write{};
+
+  // empty if any rule is broken
+  std::optional<typed_settings> parse (const operation_fields &saved) const;
+};
+
 struct operation_preset
 {
   const char *label;
-  operation_fields fields;
+  operation_fields fields; // complete
 };
 
 // takes the fields of one saved version to the next, preserving the result.
@@ -130,26 +192,28 @@ using operation_upgrade = void (*) (operation_fields &);
 void rename_field (operation_fields &fields, const std::string &from,
                    std::string to);
 
-struct operation_spec
+// what the program knows about an operation. authors write an
+// operation_definition instead
+struct operation_spec : parameter_spec
 {
-  const char *name, *label;
-  color_model model;
-  std::vector<field_spec> fields{};
+  const char *name = nullptr, *label = nullptr;
+  color_model model = color_model::none;
   // the input samples that decide a window of the output, both in their
   // complete frames. too many are correct, too few are not. without it, each
   // sample needs only itself. an operation that depends on everything returns
   // the frame
-  input_area (*needs) (const operation_values &, const operation_frame &,
-                       output_area window) = nullptr;
-  operation_memory (*memory) (const operation_values &,
-                              const operation_frame &) = nullptr;
+  std::function<input_area (const typed_settings &, const operation_frame &,
+                            output_area window)>
+      needs{};
+  std::function<operation_memory (const typed_settings &,
+                                  const operation_frame &)>
+      memory{};
   // for an operation whose output has another frame than its input. it states
   // its needs as well, and never blends. its kernel computes the window in
   // operation_context::window, and runs on each mask and detail plane too, so
   // that they follow the photograph. what a mask shows beside it is 0
-  frame_change (*geometry) (const operation_values &, const operation_frame &)
-      = nullptr;
-  bool (*valid) (const operation_values &) = nullptr;
+  std::function<frame_change (const typed_settings &, const operation_frame &)>
+      geometry{};
   bool uses_target = false;
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
@@ -157,13 +221,26 @@ struct operation_spec
   // settings of a diagnostic picture that a view can request in place of the
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
-  std::vector<field_spec> view{};
+  std::optional<parameter_spec> view{};
 
   std::uint32_t
   version () const
   {
     return 1 + upgrades.size ();
   }
+};
+
+// an operation with its settings, parsed once
+struct bound_operation
+{
+  const operation_spec *spec;
+  typed_settings settings;
+
+  input_area needs (const operation_frame &frame, output_area window) const;
+  operation_memory memory (const operation_frame &frame) const;
+  // all memory of a call that reads the given number of samples
+  std::size_t scratch (std::size_t pixels, const operation_frame &frame) const;
+  frame_change geometry (const operation_frame &frame) const;
 };
 
 // the generated list of src/ops, linked by the program. a test can define its
@@ -179,12 +256,23 @@ bool valid_fields (const operation_fields &values,
 bool valid_operation (const operation_values &values);
 // bring saved values to the current version. they still need validation
 void upgrade_operation (operation_values &values, std::uint32_t version);
-input_area needed_input (const operation_values &values,
-                         const operation_frame &frame, output_area window);
-operation_memory memory_for (const operation_values &values,
-                             const operation_frame &frame);
-// all memory of a call that reads the given number of samples
-std::size_t operation_scratch (const operation_values &values,
-                               std::size_t pixels,
-                               const operation_frame &frame);
+// empty if a setting is missing, has another type or is out of range
+std::optional<bound_operation> bind_operation (const operation_values &values);
+
+template <operation_settings T>
+operation_values::operation_values (const T &settings)
+    : name (T::name),
+      fields (operation (T::name).write (typed_settings (settings)))
+{
+}
+
+template <operation_settings T>
+T
+operation_values::as () const
+{
+  pre (name == T::name);
+  const auto parsed = operation (name).parse (fields);
+  pre (parsed.has_value ());
+  return parsed->as<T> ();
+}
 }
