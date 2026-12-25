@@ -311,7 +311,7 @@ void darkroom::add_exposure()
   const bool first = std::ranges::none_of(root->stack, [](const instance &i) {
     return std::holds_alternative<exposure>(i.params);
   });
-  const auto e = default_exposure(first, root->input == input_kind::bayer, false, source->facts.baseline_exposure);
+  const auto e = default_exposure(first, root->input != input_kind::rgb, false, source->facts.baseline_exposure);
   image->actions.send(image->document.editor.id(), add_instance{{instance_id{++last_id}, e}});
 }
 
@@ -359,8 +359,8 @@ void darkroom::bind_panels()
       },
       [this](instance_id id, measurement_space space, sample_receiver receive) {
         start_sample(id, space, std::move(receive), true);
-      });
-  const auto frame = current()->document.editor.current()->input == input_kind::bayer
+      }, std::make_shared<const input_facts>(source->facts));
+  const auto frame = current()->document.editor.current()->input != input_kind::rgb
     ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
   masks = std::make_unique<mask_editor>(modules->mask_tools(), primary.canvas, current(), events, frame,
     [this] { gtk_drop_down_set_selected(mode, 0); });
@@ -479,7 +479,7 @@ void darkroom::pick(drag_phase phase, pointer_sample p)
   const auto &stack = root.stack;
   if(picker)
   {
-    const auto frame = root.input == input_kind::bayer
+    const auto frame = root.input != input_kind::rgb
       ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
     const edit_projection projection(root, picker->instance, frame);
     start = projection.reverse(start);

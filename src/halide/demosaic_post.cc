@@ -56,7 +56,7 @@ public:
         total += select(use, max(0.f, samples(u, v, 0)), 0.f);
         count += select(use, 1.f, 0.f);
       }
-    output(x, y, c) = total / max(1.f, count);
+    output(x, y, c) = select(c == 3, 1.f, total / max(1.f, count));
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);
     output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
@@ -82,7 +82,7 @@ public:
     Var x, y, c;
     const Expr w = mask(x, y, 0);
     const Expr value = select(display != 0, high(x, y, c), lerp(low(x, y, c), high(x, y, c), w));
-    output(x, y, c) = select(c == 3, select(display != 0, w, 0.f), value);
+    output(x, y, c) = select(c == 3, select(display != 0, w, high(x, y, 3)), value);
     dt::interleaved_rgba(low);
     mask.dim(2).set_bounds(0, 1).set_stride(1);
     dt::schedule_rgba(get_target(), high, output, x, y, c);

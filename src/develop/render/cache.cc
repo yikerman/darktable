@@ -54,6 +54,7 @@ struct sensor_key
   std::optional<std::array<float, 9>> xyz_to_camera;
   std::uint16_t illuminant;
   std::optional<std::array<float, 3>> neutral;
+  float iso;
   bool operator==(const sensor_key &) const = default;
 };
 }
@@ -127,8 +128,8 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   key->detail = o.detail;
   if(f.embedded_profile) key->embedded = f.embedded_profile->id();
   key->cicp = f.cicp;
-  if(f.decoder == image_decoder::bayer || f.decoder == image_decoder::xtrans)
-    key->sensor = sensor_key{f.cfa, f.xtrans, f.black, f.white, f.xyz_to_camera, f.calibration_illuminant, {}};
+  if(f.mosaic())
+    key->sensor = sensor_key{f.cfa, f.xtrans, f.black, f.white, f.xyz_to_camera, f.calibration_illuminant, {}, f.iso};
 
   // closure order identifies each overlay's exact prefix, including local
   // self-views. the nested source ID fixes its intrinsic decoder facts.

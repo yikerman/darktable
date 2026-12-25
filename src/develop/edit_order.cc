@@ -50,7 +50,7 @@ static bool _valid(const mask &m)
 order_error validate_order(const edit &image, std::vector<mask_id> *children_first)
 {
   std::map<instance_id, std::size_t> position;
-  bool mosaic = image.input == input_kind::bayer;
+  bool mosaic = image.input != input_kind::rgb;
   std::size_t rgb_start = 0;
   for(std::size_t i = 0; i < image.stack.size(); ++i)
   {
@@ -76,11 +76,12 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
     else if(std::holds_alternative<white_balance>(item.params))
     {
       // white balance can also work on RGB originals, see src/iop/temperature.c:299-304
-      if(!mosaic && image.input == input_kind::bayer) return order_error::wrong_stage;
+      if(!mosaic && image.input != input_kind::rgb) return order_error::wrong_stage;
     }
-    else if(std::holds_alternative<demosaic>(item.params))
+    else if(const auto *d = std::get_if<demosaic>(&item.params))
     {
-      if(!mosaic || !item.enabled || item.coverage) return order_error::wrong_stage;
+      if(!mosaic || !item.enabled || !d->valid(image.input == input_kind::xtrans))
+        return order_error::wrong_stage;
       mosaic = false;
       rgb_start = i;
     }
@@ -103,7 +104,7 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
     if(!position.contains(part.producer)) return order_error::missing_instance;
     if(!_valid(part)) return order_error::invalid_range;
     const auto i = position.at(part.producer);
-    if(i < rgb_start || (image.input == input_kind::bayer && i == rgb_start && part.reads(guide::input)))
+    if(i < rgb_start || (image.input != input_kind::rgb && i == rgb_start && part.reads(guide::input)))
       return order_error::wrong_stage;
     users.emplace(id, 0);
   }

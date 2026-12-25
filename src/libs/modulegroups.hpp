@@ -14,6 +14,7 @@
 namespace dt
 {
 struct picker_values;
+struct input_facts;
 enum class measurement_space;
 using sample_receiver = std::function<void(const picker_values &)>;
 
@@ -27,6 +28,7 @@ struct panel_context
   // pre-operation sample in working RGB, or linear Rec.709 for Lab controls
   std::function<void(instance_id, std::function<void(std::array<float, 3>)>)> pick{};
   std::function<void(instance_id, measurement_space, sample_receiver)> pick_area{};
+  std::shared_ptr<const input_facts> source{};
 };
 
 // a panel is bound to one instance. release subscriptions and cancel active
@@ -60,7 +62,8 @@ public:
               edit_events &events, exposure_facts facts, float baseline,
               std::span<const panel_definition> definitions,
               std::function<void(edit_session::snapshot)> compare,
-              decltype(panel_context::pick) pick = {}, decltype(panel_context::pick_area) pick_area = {});
+              decltype(panel_context::pick) pick = {}, decltype(panel_context::pick_area) pick_area = {},
+              std::shared_ptr<const input_facts> source = {});
   ~panel_stack();
   panel_stack(const panel_stack &) = delete;
 

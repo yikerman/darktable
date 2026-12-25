@@ -319,7 +319,7 @@ void mask_editor::refresh(std::optional<mask_id> focus)
   updating = true;
   std::vector<std::string> names;
   targets.clear();
-  bool sensor = doc.input == input_kind::bayer;
+  bool sensor = doc.input != input_kind::rgb;
   for(const auto &entry : doc.stack)
   {
     if(std::holds_alternative<demosaic>(entry.params)) { sensor = false; continue; }

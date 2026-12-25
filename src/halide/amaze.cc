@@ -327,7 +327,7 @@ public:
     Func rgb;
     rgb(x, y, i, j) = Tuple(channel(0), final_green, channel(1));
     const auto pixel = rgb(x % block + halo, y % block + halo, x / block, y / block);
-    const Expr value = mux(c, { pixel[0], pixel[1], pixel[2], 0.f });
+    const Expr value = mux(c, { pixel[0], pixel[1], pixel[2], 1.f });
     output(x, y, c) = select(is_nan(value), .5f, is_inf(value), clamp(value, 0.f, 1.f), value);
 
     input.dim(2).set_bounds(0, 1).set_stride(1);

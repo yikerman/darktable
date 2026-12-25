@@ -20,11 +20,6 @@ struct Estimate
   Expr red, blue, cost;
 };
 
-static Expr _square(Expr a)
-{
-  return a * a;
-}
-
 static Estimate _solitary(Func raw, Func green, Expr x, Expr y, Expr d, Expr near_red, int dx, int dy)
 {
   Expr value[2], cost = 0.f;
@@ -35,14 +30,15 @@ static Estimate _solitary(Func raw, Func green, Expr x, Expr y, Expr d, Expr nea
     const Expr p = raw(x+u, y+v), q = raw(x-u, y-v);
     const Expr diff = 2.f * raw(x, y) - a - b;
     value[i] = .5f * (diff + p + q);
-    cost += _square(a - b - p + q) + _square(diff);
+    const Expr delta = a - b - p + q;
+    cost = fma(delta, delta, fma(diff, diff, cost));
   }
   return { select(near_red, value[0], value[1]), select(near_red, value[1], value[0]), cost };
 }
 
 static dt::RGB _ypbpr(Expr red, Expr green, Expr blue)
 {
-  const Expr luma = .2627f * red + .6780f * green + .0593f * blue;
+  const Expr luma = fma(.2627f, red, fma(.6780f, green, .0593f * blue));
   return { luma, (blue - luma) * .56433f, (red - luma) * .67815f };
 }
 
@@ -123,7 +119,8 @@ struct Xtrans
         sum += select(same, input(p, q, 0), 0.f);
         count += select(same, 1.f, 0.f);
       }
-    return select(likely(sensor.color(u, v) == color), input(u, v, 0), strict_float(sum / max(1.f, count)));
+    const Expr reciprocal = mux(cast<int>(count), { 0.f, 1.f, .5f, 1.f/3, .25f, .2f, 1.f/6, 1.f/7, .125f, 1.f/9 });
+    return select(likely(sensor.color(u, v) == color), input(u, v, 0), strict_float(sum * reciprocal));
   }
 
   dt::RGB frequency_chroma(Var x, Var y, Var d, Func raw, Expr direction, dt::RGB mean, Expr pure,
@@ -147,7 +144,8 @@ struct Xtrans
         if(i) samples += carrier(x-i, y+j, d);
         if(j) samples += carrier(x+i, y-j, d);
         if(i && j) samples += carrier(x-i, y-j, d);
-        sum += mux(d, { filters[0][j][i], filters[1][j][i], filters[2][j][i], filters[3][j][i] }) * samples;
+        const Expr tap = mux(d, { filters[0][j][i], filters[1][j][i], filters[2][j][i], filters[3][j][i] });
+        sum = fma(tap, samples, sum);
       }
     filtered(x, y, d) = sum;
     directional.insert(directional.end(), { carrier, filtered });
@@ -197,11 +195,10 @@ struct Xtrans
     const Expr qx = select(d < 2, -px, d == 2, px+py, px-py);
     const Expr qy = select(d < 2, -py, d == 2, py+px, py-px);
     const auto diagonal = [&](int i) { return raw(x+i*qx, y+i*qy); };
-    const Expr perpendicular = .6796875f * (across(1) + across(-1))
-                             - .1796875f * (across(2) + across(-2));
-    const Expr axial = .87109375f * along(-1) + .13f * along(2) + .359375f * (center - along(-2));
-    const Expr oblique = .640625f * diagonal(1) + .359375f * diagonal(-2)
-                       + .12890625f * (2.f * center - diagonal(3) - diagonal(-3));
+    const Expr perpendicular = fma(.6796875f, across(1) + across(-1), -.1796875f * (across(2) + across(-2)));
+    const Expr axial = fma(.87109375f, along(-1), fma(.13f, along(2), .359375f * (center - along(-2))));
+    const Expr oblique = fma(.640625f, diagonal(1), fma(.359375f, diagonal(-2),
+                           .12890625f * (2.f * center - diagonal(3) - diagonal(-3))));
     const Expr estimate = select(transverse, perpendicular, d < 2, axial, oblique);
     std::vector<Func> directional;
     Func first, last;
@@ -215,8 +212,7 @@ struct Xtrans
           const auto v = last(x+i*qx, y+i*qy, d);
           return select(red, v[0], v[2]);
         };
-        const Expr corrected = diagonal(-2) + 2.f * diagonal(1) - sample(-2) - 2.f * sample(1)
-                             + 3.f * center;
+        const Expr corrected = fma(3.f, center, diagonal(-2) + 2.f * diagonal(1) - sample(-2) - 2.f * sample(1));
         value = select(transverse, perpendicular, corrected * (1.f / 3.f));
       }
       // rounding before a comparison can change which directions contribute
@@ -225,7 +221,10 @@ struct Xtrans
       const Expr near_red = color(x+1, y) == 0;
       const auto h = _solitary(raw, green, x, y, d, near_red, 1, 0);
       const auto v = _solitary(raw, green, x, y, d, !near_red, 0, 1);
-      const Expr horizontal = d == 0 || (d > 1 && h.cost < v.cost);
+      // compare distances, not squared costs, when resolving near ties. a
+      // one-ulp difference in green must not flip the interpolated direction
+      const Expr resolution = 0x1p-20f * max(1.f, abs(center));
+      const Expr horizontal = d == 0 || (d > 1 && sqrt(v.cost) - sqrt(h.cost) > resolution);
       isolated(x, y, d) = strict_float(Tuple(select(horizontal, h.red, v.red), select(horizontal, h.blue, v.blue)));
 
       const Expr g = green(x, y, d);
@@ -233,7 +232,7 @@ struct Xtrans
       const Expr a = green(x+ax, y+ay, d), b = green(x-ax, y-ay, d);
       const Expr u = green(x+3*ay, y+3*ax, d), w = green(x-3*ay, y-3*ax, d);
       const Expr near = select(red, isolated(x-px, y-py, d)[1], isolated(x-px, y-py, d)[0]);
-      const Expr use_pair = !transverse || abs(g-a) + abs(g-b) < 2.f * (abs(g-u) + abs(g-w));
+      const Expr use_pair = !transverse || 2.f * (abs(g-u) + abs(g-w)) - (abs(g-a) + abs(g-b)) > resolution;
       const Expr opposite = .5f * strict_float(select(use_pair, along(1) + near + 2.f*g - a - b,
                                         across(3) + across(-3) + 2.f*g - u - w));
       paired(x, y, d) = Tuple(select(!side, isolated(x, y, d)[0], red, center, opposite),
@@ -247,7 +246,7 @@ struct Xtrans
       const Expr gx = green(x+dx, y+dy, d), gy = green(x+step*dx, y+step*dy, d);
       const auto complete = [&](int channel) {
         const Expr p = paired(x+dx, y+dy, d)[channel], q = paired(x+step*dx, y+step*dy, d)[channel];
-        const Expr interp = select(asymmetric, (3.f*g - 2.f*gx - gy + 2.f*p + q) * (1.f / 3.f),
+        const Expr interp = select(asymmetric, (fma(3.f, g, -2.f*gx) - gy + 2.f*p + q) * (1.f / 3.f),
                                    .5f * (2.f*g - gx - gy + p + q));
         return select(corner, select(refine || d < 2, interp, 0.f), paired(x, y, d)[channel]);
       };
@@ -278,14 +277,19 @@ struct Xtrans
       const dt::RGB p = _ypbpr(rgb, x, y, dir);
       Expr cost = 0.f;
       for(int i = 0; i < 3; i++)
-        cost += _square(2.f*p[i] - a[i] - b[i]);
+      {
+        const Expr delta = 2.f*p[i] - a[i] - b[i];
+        cost = fma(delta, delta, cost);
+      }
       return cost;
     };
     derivative(x, y, d) = strict_float(select(d < 4, curvature(first), curvature(last)));
     Expr smallest = derivative(x, y, 0);
     for(int i = 1; i < ndir; i++)
       smallest = min(smallest, derivative(x, y, i));
-    threshold(x, y) = max(8.f * smallest, fdc ? 0.f : 1e-10f);
+    // a flat region can leave squared roundoff in any of the directions.
+    // use the same noise floor when FDC consumes these homogeneity scores
+    threshold(x, y) = max(8.f * smallest, 1e-10f);
     Expr count = 0;
     for(int j = -1; j <= 1; j++)
       for(int i = -1; i <= 1; i++)
@@ -326,7 +330,7 @@ struct Xtrans
       const Expr interior = edge(x, y) >= (refine ? 17 : 12);
       result = select(likely(interior), result, border);
     }
-    output(x, y, c) = select(c == 3, 0.f, result);
+    output(x, y, c) = select(c == 3, 1.f, result);
 
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);

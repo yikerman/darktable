@@ -136,6 +136,7 @@ int main()
     for(int x = 0; x < 36; ++x) raw(x, y) = 64 + ((113 * x + 7 * y + x * y) % 920);
   decoded.pixels = raw;
   image = initial_edit(decoded);
+  image.stack[2].params = demosaic{reconstruction::ppg};
   image.stack.back().params = exposure{0, 0, true, 45, -3};
   image.stack.push_back({instance_id{5}, blur{}});
   options = {};

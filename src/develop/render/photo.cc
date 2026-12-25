@@ -6,6 +6,7 @@
 */
 
 #include "develop/render/photo.h"
+#include "develop/operations/demosaic/process.h"
 #include "develop/render/spatial.h"
 
 #include <algorithm>
@@ -15,18 +16,19 @@ namespace dt
 {
 edit initial_edit(const decoded_image &image)
 {
-  if(image.facts.decoder == image_decoder::xtrans)
-    throw std::invalid_argument("X-Trans demosaic unavailable");
   edit value{};
   value.source = image.source;
-  if(image.facts.decoder == image_decoder::bayer)
+  if(image.facts.mosaic())
   {
-    value.input = input_kind::bayer;
+    const bool xtrans = image.facts.decoder == image_decoder::xtrans;
+    value.input = xtrans ? input_kind::xtrans : input_kind::bayer;
+    auto method = default_demosaic(xtrans);
+    method.sensitivity = capture_sensitivity(image.facts);
     white_balance wb;
     if(auto neutral = image.facts.as_shot_neutral)
       for(int c = 0; c < 3; ++c) wb.gains[c] = (*neutral)[1] / (*neutral)[c];
     value.stack = {{instance_id{1}, raw_prepare{}}, {instance_id{2}, wb},
-                   {instance_id{3}, demosaic{}},
+                   {instance_id{3}, method},
                    {instance_id{4}, default_exposure(true, true, false, image.facts.baseline_exposure)}};
   }
   else value.working = image.facts.working;
@@ -35,12 +37,12 @@ edit initial_edit(const decoded_image &image)
 
 exposure_facts camera_exposure(const decoded_image &image)
 {
-  return {image.facts.camera_bias, 0, image.facts.decoder == image_decoder::bayer};
+  return {image.facts.camera_bias, 0, image.facts.mosaic()};
 }
 
 pixel_rect photo_bounds(const edit &image, const decoded_image &original, const render_options &options)
 {
-  auto r = image.input == input_kind::bayer
+  auto r = image.input != input_kind::rgb
     ? grid_map(original.facts.active, original.facts.exif_orientation).bounds()
     : original.rgb().bounds();
   for(const auto &item : image.stack)
@@ -53,11 +55,11 @@ pixel_rect photo_bounds(const edit &image, const decoded_image &original, const 
 }
 
 render_input prepare_input(const prepared_stage &stage, const decoded_image &input, bool detail,
-                           std::optional<pixel_rect> window)
+                           std::optional<pixel_rect> window, sensor_execution execution)
 {
   const auto &image = *stage.image;
   if(input.source != image.source || input.facts.quality != decode_quality::full
-     || (input.facts.decoder == image_decoder::bayer) != (image.input == input_kind::bayer))
+     || input.facts.mosaic() != (image.input != input_kind::rgb))
     throw std::invalid_argument("wrong source or quality for edit");
   if(image.input == input_kind::rgb)
   {
@@ -71,7 +73,7 @@ render_input prepare_input(const prepared_stage &stage, const decoded_image &inp
       const auto &part = image.masks.at(id);
       detail |= part.enabled && part.refine.details != 0;
     }
-  auto sensor = render_sensor(stage, input, detail, window);
+  auto sensor = render_sensor(stage, input, detail, window, execution);
   const auto bounds = grid_map(input.facts.active, input.facts.exif_orientation).bounds();
   return {input.source, std::move(sensor.pixels), sensor.next_step, sensor.camera, std::move(sensor.detail), bounds};
 }
@@ -82,7 +84,7 @@ const decoded_image &prepared_photo::source(const prepared_stage &stage) const
 }
 
 prepared_photo prepare_photo(request_ptr request, const decoded_image &original,
-                             const decode_admission &admit, const decode_admission &analysis)
+                             const decode_admission &admit, const decode_admission &analysis, std::stop_token stop)
 {
   // decode each demanded source in its requested space once. a nested stage
   // never follows a filename or a catalog head after submission.
@@ -103,11 +105,13 @@ prepared_photo prepare_photo(request_ptr request, const decoded_image &original,
   for(const auto &[binding, input] : inputs)
     captured->options.exposure.try_emplace(input.source, camera_exposure(input));
   auto plan = prepare_render(std::move(captured));
+  plan.stop = stop;
   std::map<source_id, raw_histogram> histograms;
   for(auto &stage : plan.stages)
   {
     const auto &image = *stage.image;
     const auto &decoded = inputs.at({image.source, image.working});
+    if(decoded.facts.mosaic()) prepare_sensor(stage, decoded, admit, analysis, stop);
     // self-views and external overlays can demand different prefixes of
     // the same revision. share the measurement, resolve each use separately.
     for(auto &step : stage.steps)
@@ -137,7 +141,8 @@ evaluated_image evaluate_photo(const prepared_photo &photo, std::size_t retained
     if(stage.key.revision && !nested.contains(*stage.key.revision))
       nested.emplace(*stage.key.revision, prepare_input(stage, photo.source(stage), false));
   const auto &root = plan.stages.back();
-  auto input = prepare_input(root, photo.source(root), plan.request->options.detail);
+  auto input = prepare_input(root, photo.source(root), plan.request->options.detail, {},
+                             {plan.device, retained_limit, plan.stop});
   return evaluate_cpu(plan, input, nested, retained_limit);
 }
 

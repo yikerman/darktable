@@ -6,6 +6,7 @@
 */
 
 #include "imageio/decoders/raw.h"
+#include "imageio/decoders/dng.h"
 #include "dt_hl_reorient_cpu.h"
 
 #include <exiv2/exiv2.hpp>
@@ -83,6 +84,8 @@ void _metadata(const Exiv2::ExifData &tags, input_facts &f)
     if(orientation) f.exif_orientation = int(orientation);
   }
   if(auto v = tag("Exif.Photo.ExposureBiasValue"); v != tags.end()) f.camera_bias = v->toFloat();
+  if(auto v = tag("Exif.Photo.ISOSpeedRatings"); v != tags.end()) f.iso = v->toFloat();
+  if(!(f.iso >= 0 && std::isfinite(f.iso))) throw std::invalid_argument("invalid camera ISO");
   if(auto v = tag("Exif.Image.BaselineExposure"); v != tags.end()) f.baseline_exposure = v->toFloat();
   if(!std::isfinite(f.camera_bias) || !std::isfinite(f.baseline_exposure))
     throw std::invalid_argument("invalid camera exposure");
@@ -261,8 +264,16 @@ decoded_image _read([[maybe_unused]] const decode_context &ctx)
 #endif
   }();
 
-  const auto &facts = decoded.facts;
+  auto &facts = decoded.facts;
   validate_mosaic(facts);
+  for(const auto &tag : file->exifData())
+    if(tag.tag() == 51022 && tag.typeId() == Exiv2::undefined)
+    {
+      if(ctx.admit) ctx.admit(tag.size());
+      std::vector<Exiv2::byte> bytes(tag.size());
+      tag.copy(bytes.data(), Exiv2::bigEndian);
+      read_post_gain(facts, bytes, ctx.admit);
+    }
   if(!std::ranges::all_of(*facts.as_shot_neutral, [](float n) { return n > 0 && std::isfinite(n); })
      || !std::ranges::all_of(*facts.xyz_to_camera, [](float n) { return std::isfinite(n); })
      || std::ranges::all_of(*facts.xyz_to_camera, [](float n) { return n == 0; }))

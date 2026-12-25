@@ -27,9 +27,10 @@ struct prepared_photo
 
 // resolve nested originals and full-domain analysis once, before selecting windows
 prepared_photo prepare_photo(request_ptr request, const decoded_image &original,
-                             const decode_admission &admit = {}, const decode_admission &analysis = {});
+                             const decode_admission &admit = {}, const decode_admission &analysis = {},
+                             std::stop_token stop = {});
 render_input prepare_input(const prepared_stage &stage, const decoded_image &input, bool detail,
-                           std::optional<pixel_rect> window = {});
+                           std::optional<pixel_rect> window = {}, sensor_execution execution = {});
 evaluated_image evaluate_photo(const prepared_photo &photo, std::size_t retained_limit);
 evaluated_image evaluate_photo(request_ptr request, const decoded_image &original,
                                std::size_t retained_limit = 512u * 1024 * 1024);

@@ -13,6 +13,7 @@
 #include "develop/blend_mode.h"
 #include "develop/masks/combine.h"
 #include "develop/masks/shape.h"
+#include "develop/operations/demosaic/settings.h"
 
 #include <array>
 #include <map>
@@ -48,11 +49,6 @@ struct white_balance
 {
   std::array<float, 4> gains{1, 1, 1, 1};
   bool operator==(const white_balance &) const = default;
-};
-
-struct demosaic
-{
-  bool operator==(const demosaic &) const = default;
 };
 
 struct calibration
@@ -181,7 +177,7 @@ struct instance
   bool operator==(const instance &) const = default;
 };
 
-enum class input_kind { rgb, bayer };
+enum class input_kind { rgb, bayer, xtrans };
 
 struct edit
 {

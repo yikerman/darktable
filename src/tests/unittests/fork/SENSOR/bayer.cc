@@ -60,7 +60,7 @@ int main()
   image.input = input_kind::bayer;
   image.stack = {{instance_id{3}, raw_prepare{}}, {instance_id{6}, white_balance{}},
                  {instance_id{4}, demosaic{}}, {instance_id{5}, calibration{}}};
-  const auto raw = normalize_bayer(sensor);
+  const auto raw = normalize_mosaic(sensor);
   if(raw.bounds() != pixel_rect{1, 1, 5, 3} || raw.format().role != channel_role::sensor
      || !_near(raw(1, 1), 236.f / 959) || !_near(raw(2, 1), 136.f / 958)
      || !_near(raw(1, 2), 37.f / 957) || !_near(raw(2, 2), 1.f / 956) || raw(4, 2) != 1) return 1;
@@ -144,9 +144,9 @@ int main()
           return 10;
   }
   mosaic(3, 1) = 0;
-  if(!_near(normalize_bayer(sensor)(3, 1), -128.f / (2048 - 128))) return 11;
+  if(!_near(normalize_mosaic(sensor)(3, 1), -128.f / (2048 - 128))) return 11;
   if(!_rejects([&] { camera_illuminant({}, custom); })
-     || !_rejects([&] { apply_white_balance(raw, {{1, 0, 1, 1}}, sensor.facts.cfa); })) return 12;
+     || !_rejects([&] { apply_white_balance(raw, {{1, 0, 1, 1}}, mosaic_pattern(sensor.facts)); })) return 12;
   auto rgb = image_buffer::allocate({0, 0, 1, 1}, {color_model::rgb, channel_role::alpha});
   for(int c = 0; c < 4; ++c) rgb(0, 0, c) = .25f;
   const auto balanced = apply_white_balance(rgb, {{2, 1, 3, 0}}, {});

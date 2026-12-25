@@ -34,12 +34,21 @@ struct prepared_step
   std::vector<std::size_t> measurements{}; // indices in render_options
 };
 
+struct prepared_mosaic
+{
+  image_buffer pixels;
+  white_balance balance;
+  demosaic method;
+  std::size_t step;
+};
+
 struct prepared_stage
 {
   revision_stage key;
   std::shared_ptr<const edit> image;
   std::vector<prepared_step> steps{};
   std::optional<std::size_t> last_reader{}; // stage consuming the nested result
+  std::optional<prepared_mosaic> sensor{};
 };
 
 struct prepared_render

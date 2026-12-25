@@ -71,7 +71,7 @@ static int _camera(const std::filesystem::path &dir)
      || preview.facts.quality != decode_quality::camera_preview
      || preview.rgb().bounds() != pixel_rect{0, 0, 1936, 1288}) return 16;
 
-  const auto normalized = normalize_bayer(decoded);
+  const auto normalized = normalize_mosaic(decoded);
   if(!_near(normalized(100, 100), (2814.f - f.black[0]) / (f.white - f.black[0]))) return 23;
   auto root = std::make_shared<const edit>(initial_edit(decoded));
   const auto &wb = std::get<white_balance>(root->stack.at(1).params);
@@ -104,6 +104,19 @@ static int _camera(const std::filesystem::path &dir)
     };
     if(x.facts.decoder != image_decoder::xtrans || x.facts.xtrans != sites
        || x.facts.black[0] != 1022 || x.raw()(100, 100) != 1060) return 22;
+    const auto root = std::make_shared<const edit>(initial_edit(x));
+    if(root->input != input_kind::xtrans
+       || std::get<demosaic>(root->stack[2].params).method != reconstruction::markesteijn) return 25;
+    available.originals.emplace(x.source, *fuji);
+    const auto frame = photo_bounds(*root, x);
+    const pixel_rect center{frame.width / 2 - 20, frame.height / 2 - 20, 41, 41};
+    const auto request = capture_request(root, available, {center});
+    const auto prepared = prepare_photo(request, x);
+    const auto window = prepare_input(prepared.plan.stages.back(), x, false, center);
+    const auto output = evaluate_window(prepared.plan, window, center);
+    if(output.pixels.bounds() != center || output.pixels(center.x + 20, center.y + 20, 3) != 1) return 26;
+    for(int c = 0; c < 3; ++c)
+      if(!std::isfinite(output.pixels(center.x + 20, center.y + 20, c))) return 27;
   }
   return 0;
 }

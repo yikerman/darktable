@@ -132,7 +132,7 @@ public:
     // PPG supplies the nine-pixel margin where RCD lacks support
     const dt::Ppg ppg(x, y, c, raw, color, edge);
     const Expr interior = edge(x, y) >= 9 && input.dim(0).extent() >= 20 && input.dim(1).extent() >= 20;
-    output(x, y, c) = select(likely(interior), rcd, ppg.pixel);
+    output(x, y, c) = select(c == 3, 1.f, likely(interior), rcd, ppg.pixel);
 
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);

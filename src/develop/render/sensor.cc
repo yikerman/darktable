@@ -9,7 +9,7 @@
 #include "develop/render/point.h"
 #include "develop/render/operation.h"
 
-#include "dt_hl_demosaic_ppg_cpu.h"
+#include "develop/operations/demosaic/process.h"
 #include "dt_hl_primaries_cpu.h"
 #include "dt_hl_rawprepare_u16_cpu.h"
 #include "dt_hl_reorient_cpu.h"
@@ -100,10 +100,10 @@ static camera_profile _profile(const input_facts &facts)
   return result;
 }
 
-image_buffer normalize_bayer(const decoded_image &input)
+image_buffer normalize_mosaic(const decoded_image &input)
 {
   const auto &facts = input.facts;
-  if(facts.decoder != image_decoder::bayer) throw std::invalid_argument("expected a Bayer original");
+  if(!facts.mosaic()) throw std::invalid_argument("expected a sensor mosaic");
   const auto &b = facts.black;
   const float w = facts.white;
   // keep absolute coordinates for both black-level parity and every later CFA lookup
@@ -114,7 +114,7 @@ image_buffer normalize_bayer(const decoded_image &input)
   return output;
 }
 
-image_buffer apply_white_balance(const image_buffer &input, white_balance wb, bayer_pattern cfa)
+image_buffer apply_white_balance(const image_buffer &input, white_balance wb, mosaic_pattern cfa)
 {
   const bool rgb = input.format().model == color_model::rgb;
   if(!rgb && input.format().role != channel_role::sensor)
@@ -123,26 +123,20 @@ image_buffer apply_white_balance(const image_buffer &input, white_balance wb, ba
   for(int c = 0; c < 3; ++c)
     if(!(g[c] > 0 && std::isfinite(g[c]))) throw std::invalid_argument("invalid white balance");
   auto output = image_buffer::allocate(input.bounds(), input.format(), input.grid());
-  if(dt_hl_temperature_cpu(input.raw(), rgb ? 0 : cfa.filters(), 0, 0, 0, g[0], g[1], g[2], 1.f, output.raw()))
+  const auto [a, b, c] = cfa.words;
+  if(dt_hl_temperature_cpu(input.raw(), rgb ? 0 : cfa.filters, a, b, c, g[0], g[1], g[2], 1.f, output.raw()))
     throw std::runtime_error("white balance failed");
   return output;
 }
 
-sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail,
-                           std::optional<pixel_rect> window)
+static prepared_mosaic _mosaic(const prepared_stage &stage, const decoded_image &input,
+                               pixel_rect window, sensor_execution execution)
 {
-  if(input.source != stage.image->source || stage.image->input != input_kind::bayer)
-    throw std::invalid_argument("sensor input does not match edit");
-  // retain the sensor origin for black levels and CFA parity. the complete
-  // orientation determines which raw sites back this output window.
   auto patch = input;
-  auto &facts = patch.facts;
-  const grid_map full(facts.active, facts.exif_orientation);
-  const auto output = window.value_or(full.bounds());
-  facts.active = full.required(output).value();
-  const auto cfa = facts.cfa;
+  patch.facts.active = window;
+  const mosaic_pattern cfa(input.facts);
   // sensor codes always enter the floating point stack as calibrated fractions
-  auto mosaic = normalize_bayer(patch);
+  auto mosaic = normalize_mosaic(patch);
   white_balance applied;
   for(std::size_t i = 0; i < stage.steps.size(); ++i)
   {
@@ -157,41 +151,88 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
     {
       const operation_context context{*local, input.facts.active, stage.image->working,
                                       nullptr, nullptr, &input.facts};
-      mosaic = run_operation(mosaic, context, backend::cpu, memory_budget(SIZE_MAX)).pixels;
+      mosaic = run_operation(mosaic, context, execution.device, memory_budget(execution.limit), execution.stop).pixels;
     }
     else if(const auto *wb = std::get_if<white_balance>(&op.params))
     {
       mosaic = apply_white_balance(mosaic, *wb, cfa);
       for(int c = 0; c < 3; ++c) applied.gains[c] *= wb->gains[c];
     }
-    else if(std::holds_alternative<demosaic>(op.params))
-    {
-      const auto camera = _profile(facts);
-      auto rgb = image_buffer::allocate(facts.active, step.output);
-      if(dt_hl_demosaic_ppg_cpu(mosaic.raw(), cfa.filters(), 0.f, rgb.raw()))
-        throw std::runtime_error("PPG demosaic failed");
-
-      const grid_map map(facts.active, facts.exif_orientation);
-      auto oriented = image_buffer::allocate(output, step.output);
-      if(dt_hl_reorient_cpu(rgb.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
-        throw std::runtime_error("sensor orientation failed");
-
-      std::optional<image_buffer> detail;
-      if(want_detail)
-      {
-        // detail measures the camera signal before white balance (develop/masks/detail.c:128)
-        const auto &g = applied.gains;
-        detail = image_buffer::allocate(output, {color_model::none, channel_role::coverage});
-        if(dt_hl_scharr_cpu(oriented.raw(), 1/g[0], 1/g[1], 1/g[2], detail->raw()))
-          throw std::runtime_error("sensor detail extraction failed");
-      }
-      const auto &working = working_profile(stage.image->working);
-      auto pixels = _convert(oriented, _product(_rows(working.from_xyz), _rows(camera.to_xyz)));
-      return {std::move(pixels), std::move(detail), camera, i + 1};
-    }
-    else throw std::invalid_argument("unsupported Bayer operation");
+    else if(const auto *d = std::get_if<demosaic>(&op.params))
+      return {std::move(mosaic), applied, *d, i};
+    else throw std::invalid_argument("unsupported mosaic operation");
   }
   throw std::invalid_argument("sensor stage ends before demosaic");
+}
+
+void prepare_sensor(prepared_stage &stage, const decoded_image &input, const decode_admission &admit,
+                    const decode_admission &scratch, std::stop_token stop)
+{
+  const auto frame = input.facts.active;
+  const auto count = std::size_t(frame.width) * frame.height;
+  std::size_t extra = 0;
+  bool global = false;
+  for(const auto &step : stage.steps)
+  {
+    if(step.input.role != channel_role::sensor) break;
+    const auto &params = stage.image->stack[step.index].params;
+    if(auto *op = std::get_if<operation_values>(&params))
+    {
+      global = true;
+      extra = std::max(extra, operation_scratch(*op, count, {frame.width, frame.height}));
+    }
+    if(auto *d = std::get_if<demosaic>(&params)) global |= demosaic_support(*d, false).radius < 0;
+  }
+  if(!global) return;
+  // only the calibrated sensor plane survives global analysis. RGB stages
+  // can still process small windows with the resolved parameters
+  if(admit) admit(count * sizeof(float));
+  if(extra > SIZE_MAX - 2 * count * sizeof(float)) throw std::bad_alloc();
+  if(scratch) scratch(extra + 2 * count * sizeof(float));
+  check_canceled(stop);
+  stage.sensor = _mosaic(stage, input, frame, {backend::cpu, SIZE_MAX, stop});
+  resolve_sensor(*stage.sensor, input.facts, stop);
+}
+
+sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail,
+                           std::optional<pixel_rect> window, sensor_execution execution)
+{
+  if(input.source != stage.image->source || !input.facts.mosaic()
+     || stage.image->input != (input.facts.xtrans ? input_kind::xtrans : input_kind::bayer))
+    throw std::invalid_argument("sensor input does not match edit");
+  // retain the sensor origin for black levels and CFA parity. the complete
+  // orientation determines which raw sites back this output window.
+  const auto &facts = input.facts;
+  const grid_map full(facts.active, facts.exif_orientation);
+  const auto output = window.value_or(full.bounds());
+  const auto area = full.required(output).value();
+  auto sensor = stage.sensor ? *stage.sensor : _mosaic(stage, input, area, execution);
+  if(stage.sensor && area != facts.active) sensor.pixels = sensor.pixels.crop(area);
+  const auto &step = stage.steps[sensor.step];
+  const auto camera = _profile(facts);
+  const auto result = run_device(execution.device, memory_budget(execution.limit), execution.stop,
+    [&](device_chain &chain) {
+      return reconstruct(chain, sensor.pixels, input.facts, sensor.method, sensor.balance, step.output);
+    });
+  if(execution.stats) *execution.stats = result.stats;
+
+  const grid_map map(area, facts.exif_orientation);
+  auto oriented = image_buffer::allocate(output, step.output);
+  if(dt_hl_reorient_cpu(result.pixels.raw(), map.transpose, map.x0, map.y0, map.dx, map.dy, oriented.raw()))
+    throw std::runtime_error("sensor orientation failed");
+
+  std::optional<image_buffer> detail;
+  if(want_detail)
+  {
+    // detail measures the camera signal before white balance (develop/masks/detail.c:128)
+    const auto &g = sensor.balance.gains;
+    detail = image_buffer::allocate(output, {color_model::none, channel_role::coverage});
+    if(dt_hl_scharr_cpu(oriented.raw(), 1/g[0], 1/g[1], 1/g[2], detail->raw()))
+      throw std::runtime_error("sensor detail extraction failed");
+  }
+  const auto &working = working_profile(stage.image->working);
+  auto pixels = _convert(oriented, _product(_rows(working.from_xyz), _rows(camera.to_xyz)));
+  return {std::move(pixels), std::move(detail), camera, sensor.step + 1};
 }
 
 std::array<float, 3> camera_illuminant(const camera_profile &camera, white_balance effective)

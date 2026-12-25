@@ -8,6 +8,7 @@
 #include "develop/render/tiles.h"
 #include "develop/render/support.h"
 #include "develop/masks/draw.h"
+#include "develop/operations/demosaic/process.h"
 #include "dt_hl_copy_window_cpu.h"
 
 #include <algorithm>
@@ -38,11 +39,12 @@ struct footprint
   std::size_t planes = 0;
   std::size_t mask_scratch = 0, mask_tables = 0;
   bool detail = false;
+  operation_support reconstruction{};
 
   footprint(const prepared_stage &stage, const decoded_image &original) : stage(stage)
   {
     const auto &facts = original.facts;
-    const bool raw = facts.decoder == image_decoder::bayer;
+    const bool raw = facts.mosaic();
     auto frame = raw ? grid_map(facts.active, facts.exif_orientation).bounds() : original.rgb().bounds();
     auto grid = raw ? sample_grid{} : original.rgb().grid();
     for(const auto &step : stage.steps)
@@ -51,8 +53,8 @@ struct footprint
       if(step.input.role == channel_role::sensor) ++first;
       planes += step.produce.size();
       const auto &p = stage.image->stack[step.index].params;
-      if(const auto *op = std::get_if<operation_values>(&p); op && step.candidate)
-        whole |= operation(op->name).model == color_model::none || support_for(*op, {frame.width, frame.height, grid.scale}).radius < 0;
+      if(const auto *op = std::get_if<operation_values>(&p); op && step.candidate && step.input.role != channel_role::sensor)
+        whole |= support_for(*op, {frame.width, frame.height, grid.scale}).radius < 0;
       if(const auto *edges = std::get_if<crop>(&p); edges && step.apply)
       {
         frame = grid_map(crop_area(frame, *edges), 1).bounds();
@@ -93,6 +95,14 @@ struct footprint
       }
     }
     domains.push_back({frame, grid});
+    if(first)
+    {
+      const auto &step = stage.steps[first - 1];
+      const auto &d = stage.sensor ? stage.sensor->method : std::get<demosaic>(stage.image->stack[step.index].params);
+      reconstruction = demosaic_support(d, detail);
+      whole |= reconstruction.radius < 0;
+      if(d.gain_map && facts.post_gain) mask_tables += 2 * sizeof(float) * facts.post_gain->values.size();
+    }
   }
 
   pixel_rect source(pixel_rect wanted, const render_options &options) const
@@ -121,10 +131,8 @@ struct footprint
     }
     if(first)
     {
-      // PPG interpolates one neighbor's radius-three green estimate.
-      // Scharr also needs two samples at the outermost edge.
       const auto frame = domains.front().bounds;
-      const auto halo = options.detail || detail ? 6 : 4;
+      const auto halo = reconstruction.radius + (options.detail && !detail ? 2 : 0);
       wanted = grid_map(frame, 1).required(wanted, halo).value();
     }
     return wanted;
@@ -141,11 +149,13 @@ struct footprint
     auto bytes = count * sizeof(float) * lanes;
     if(mask_tables > limit - bytes || mask_scratch > (limit - bytes - mask_tables) / count) throw std::bad_alloc();
     bytes += mask_tables + count * mask_scratch;
-    std::size_t peak = 0;
+    if(count > limit / std::max<std::size_t>(1, reconstruction.bytes_per_pixel)) throw std::bad_alloc();
+    std::size_t peak = count * reconstruction.bytes_per_pixel;
     for(std::size_t i = 0; i < stage.steps.size(); ++i)
     {
       const auto &step = stage.steps[i];
-      if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params); p && step.candidate)
+      if(auto *p = std::get_if<operation_values>(&stage.image->stack[step.index].params);
+         p && step.candidate && step.input.role != channel_role::sensor)
       {
         const auto &d = domains[i];
         peak = std::max(peak, operation_scratch(*p, count, {d.bounds.width, d.bounds.height, d.grid.scale}));
@@ -189,9 +199,8 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
   std::vector<memory_budget::claim> reductions;
   auto photo = prepare_photo(request, original, admit, [&](std::size_t bytes) {
     reductions.push_back(budget.reserve(bytes, stop));
-  });
+  }, stop);
   reductions.clear();
-  photo.plan.stop = stop;
   const auto &stage = photo.plan.stages.back();
   footprint support(stage, original);
   const bool mask = settings.format.role == channel_role::coverage;
@@ -270,7 +279,14 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
         const auto pixels = _pixels(source);
         if(frames > SIZE_MAX / pixels / 32) throw std::bad_alloc();
         bytes = std::max(bytes, pixels * frames * 32);
-        if(!support.first)
+        if(stage.sensor)
+        {
+          const auto span = std::size_t(stage.sensor->pixels.row_stride()) * sizeof(float)
+                          * (original.facts.exif_orientation >= 5 ? source.width : source.height);
+          if(span > SIZE_MAX - bytes) throw std::bad_alloc();
+          bytes += span;
+        }
+        else if(!support.first)
         {
           const auto span = std::size_t(original.rgb().row_stride()) * sizeof(float) * source.height;
           if(span > SIZE_MAX - bytes) throw std::bad_alloc();
@@ -298,14 +314,19 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
         self(self, b);
         return;
       }
-      const auto input = prepare_input(stage, original, settings.detail, source);
+      device_stats sensor{backend::cpu};
+      const auto input = prepare_input(stage, original, settings.detail, source,
+                                       {options.device, bytes, stop, &sensor});
       device_stats device{backend::cpu};
       collect(evaluate_window(photo.plan, input, tile, &device, bytes), source);
-      stats.device_tiles += device.target != backend::cpu;
-      stats.submitted += device.submitted;
-      stats.uploaded += device.uploaded;
-      stats.downloaded += device.downloaded;
-      if(device.retry_code) stats.retry_code = device.retry_code;
+      stats.device_tiles += device.target != backend::cpu || sensor.target != backend::cpu;
+      for(const auto &pass : {sensor, device})
+      {
+        stats.submitted += pass.submitted;
+        stats.uploaded += pass.uploaded;
+        stats.downloaded += pass.downloaded;
+        if(pass.retry_code) stats.retry_code = pass.retry_code;
+      }
     };
     for(int y = 0; y < region.height;)
     {

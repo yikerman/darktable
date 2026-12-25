@@ -8,6 +8,8 @@
 #pragma once
 
 #include "develop/render/prepare.h"
+#include "develop/render/device.h"
+#include "develop/render/mosaic.h"
 #include "imageio/input.h"
 
 namespace dt
@@ -27,10 +29,20 @@ struct sensor_image
   std::size_t next_step; // index in prepared_stage::steps, immediately after demosaic
 };
 
-image_buffer normalize_bayer(const decoded_image &input);
-image_buffer apply_white_balance(const image_buffer &input, white_balance wb, bayer_pattern cfa);
+struct sensor_execution
+{
+  backend device = backend::cpu;
+  std::size_t limit = SIZE_MAX;
+  std::stop_token stop{};
+  device_stats *stats = nullptr;
+};
+
+image_buffer normalize_mosaic(const decoded_image &input);
+image_buffer apply_white_balance(const image_buffer &input, white_balance wb, mosaic_pattern cfa);
+void prepare_sensor(prepared_stage &stage, const decoded_image &input, const decode_admission &admit,
+                    const decode_admission &scratch, std::stop_token stop);
 sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail = false,
-                           std::optional<pixel_rect> window = {});
+                           std::optional<pixel_rect> window = {}, sensor_execution execution = {});
 
 std::array<float, 3> camera_illuminant(const camera_profile &camera, white_balance effective);
 image_buffer apply_calibration(const image_buffer &input, dt_colorspaces_color_profile_type_t working,

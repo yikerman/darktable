@@ -35,7 +35,7 @@ struct Ppg
           sum += select(present, raw(x + i, y + j), 0.f);
           count += select(present, 1.f, 0.f);
         }
-      return select(color(x, y) == channel || count == 0.f, raw(x, y), sum / max(1.f, count));
+      return select(color(x, y) == channel || count == 0.f, raw(x, y), strict_float(sum / max(1.f, count)));
     };
     // only the interior green estimate uses the filtered mosaic
     const Func samples = filtered.defined() ? filtered : raw;
@@ -45,19 +45,23 @@ struct Ppg
       const Expr value = .25f * (2.f * (a + p + b) - sample(2) - sample(-2));
       const Expr grad = 3.f * (abs(sample(-2) - p) + abs(sample(2) - p) + abs(a - b))
                       + 2.f * (abs(sample(3) - b) + abs(sample(-3) - a));
-      return Estimate{ clamp(value, min(a, b), max(a, b)), grad };
+      return Estimate{ clamp(strict_float(value), min(a, b), max(a, b)), strict_float(grad) };
     };
     const Estimate gx = guess(1, 0), gy = guess(0, 1);
+    // gradient differences below the arithmetic resolution of the local
+    // signal are ties, even when a device contracts an intermediate
+    const Expr epsilon = 0x1p-20f * max(1.f, abs(samples(x, y)));
     green(x, y) = max(0.f, select(edge(x, y) < 3, border(1), is_green, samples(x, y),
-                                  gx.gradient > gy.gradient, gy.value, gx.value));
+                                  gx.gradient - gy.gradient > epsilon, gy.value, gx.value));
     const auto interpolate = [&](int dx, int dy) {
       const Expr a = max(0.f, raw(x - dx, y - dy)), b = max(0.f, raw(x + dx, y + dy));
       const Expr u = green(x - dx, y - dy), v = green(x + dx, y + dy);
       const Expr g = green(x, y);
-      return Estimate{ .5f * (a + b + 2.f * g - u - v), abs(a - b) + abs(u - g) + abs(v - g) };
+      return Estimate{ .5f * (a + b + 2.f * g - u - v), strict_float(abs(a - b) + abs(u - g) + abs(v - g)) };
     };
     const Estimate p = interpolate(1, 1), q = interpolate(-1, 1);
-    const Expr cross = select(p.gradient > q.gradient, q.value, p.gradient < q.gradient, p.value,
+    const Expr difference = p.gradient - q.gradient;
+    const Expr cross = select(difference > epsilon, q.value, difference < -epsilon, p.value,
                               .5f * (p.value + q.value));
     const auto ppg_color = [&](int channel) {
       const Expr same_row = channel == 0 ? red_row : !red_row;

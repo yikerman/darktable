@@ -6,6 +6,7 @@
 */
 
 #include "imageio/decoders/raw.h"
+#include "imageio/decoders/dng.h"
 
 #include <tiffio.h>
 #include <algorithm>
@@ -114,7 +115,7 @@ static void _camera(TIFF *file, input_facts &facts)
   }
 }
 
-static sample_buffer<std::uint16_t> _bayer(TIFF *file, input_facts &facts)
+static sample_buffer<std::uint16_t> _mosaic(TIFF *file, input_facts &facts)
 {
   facts.decoder = image_decoder::bayer;
   std::uint32_t *edges;
@@ -129,8 +130,10 @@ static sample_buffer<std::uint16_t> _bayer(TIFF *file, input_facts &facts)
   std::uint8_t *pattern, *planes;
   TIFFGetField(file, TIFFTAG_CFALAYOUT, &layout);
   if(layout != 1 || !TIFFGetField(file, TIFFTAG_CFAREPEATPATTERNDIM, &repeat)
-     || repeat[0] != 2 || repeat[1] != 2 || !TIFFGetField(file, TIFFTAG_CFAPATTERN, &count, &pattern)
-     || count != 4) throw std::invalid_argument("expected rectangular Bayer pattern");
+     || repeat[0] != repeat[1] || (repeat[0] != 2 && repeat[0] != 6)
+     || !TIFFGetField(file, TIFFTAG_CFAPATTERN, &count, &pattern)
+     || count != repeat[0] * repeat[1]) throw std::invalid_argument("unsupported rectangular sensor pattern");
+  const bool xtrans = repeat[0] == 6;
   if(TIFFGetField(file, TIFFTAG_CFAPLANECOLOR, &count, &planes)
      && (count != 3 || planes[0] != 0 || planes[1] != 1 || planes[2] != 2))
     throw std::invalid_argument("unsupported CFA planes");
@@ -152,8 +155,15 @@ static sample_buffer<std::uint16_t> _bayer(TIFF *file, input_facts &facts)
   const int phase = (facts.active.x & 1) + 2 * (facts.active.y & 1);
   for(int i = 0; i < 4; ++i)
   {
-    facts.cfa.sites[i] = pattern[i ^ phase];
+    if(!xtrans) facts.cfa.sites[i] = pattern[i ^ phase];
     facts.black[i] = levels[count == 1 ? 0 : i ^ phase];
+  }
+  if(xtrans)
+  {
+    facts.decoder = image_decoder::xtrans;
+    auto &sites = facts.xtrans.emplace();
+    for(int i = 0; i < 36; ++i)
+      sites[(facts.active.y + i / 6) % 6 * 6 + (facts.active.x + i % 6) % 6] = pattern[i];
   }
   validate_mosaic(facts);
 
@@ -232,6 +242,8 @@ static decoded_image _read(const decode_context &ctx)
   {
     if(!TIFFReadEXIFDirectory(file, exif)) throw std::invalid_argument("invalid EXIF directory");
     TIFFGetField(file, EXIFTAG_EXPOSUREBIASVALUE, &facts.camera_bias);
+    std::uint16_t count = 0, *iso = nullptr;
+    if(TIFFGetField(file, EXIFTAG_ISOSPEEDRATINGS, &count, &iso) && count) facts.iso = iso[0];
     if(!std::isfinite(facts.camera_bias) || !TIFFSetDirectory(file, 0))
       throw std::invalid_argument("invalid EXIF exposure");
   }
@@ -285,7 +297,11 @@ static decoded_image _read(const decode_context &ctx)
   else if(photo == PHOTOMETRIC_CFA && bits == 16 && channels == 1 && format == SAMPLEFORMAT_UINT)
   {
     if(ctx.admit) ctx.admit(std::size_t(width) * height * sizeof(std::uint16_t) + _tile_bytes(file));
-    auto raw = _bayer(file, facts);
+    auto raw = _mosaic(file, facts);
+    std::uint32_t size = 0;
+    std::uint8_t *data = nullptr;
+    if(TIFFGetField(file, TIFFTAG_OPCODELIST3, &size, &data))
+      read_post_gain(facts, {data, size}, ctx.admit);
     return {ctx.source.id(), std::move(facts), std::move(raw)};
   }
   else facts.decoder = image_decoder::tiff;

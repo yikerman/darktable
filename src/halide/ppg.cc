@@ -98,7 +98,7 @@ public:
   {
     Var x, y, c;
     const Expr active = select(color != 0, c == sensor.color(x, y), c < 3);
-    output(x, y, c) = select(active, input(x, y, 0), 0.f);
+    output(x, y, c) = select(c == 3, 1.f, active, input(x, y, 0), 0.f);
 
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);

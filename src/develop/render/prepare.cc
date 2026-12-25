@@ -18,7 +18,7 @@ static void _exposure(prepared_step &step, const exposure &e, const edit &image,
                       const render_options &options)
 {
   const auto it = options.exposure.find(image.source);
-  if(it == options.exposure.end() && image.input == input_kind::bayer
+  if(it == options.exposure.end() && image.input != input_kind::rgb
      && (e.compensate_bias || e.compensate_highlights))
     throw std::invalid_argument("missing camera exposure facts");
   const auto facts = it == options.exposure.end() ? exposure_facts{} : it->second;
@@ -136,7 +136,7 @@ prepared_render prepare_render(request_ptr request)
       throw std::invalid_argument("unsupported working profile");
 
     _dependencies(stage, needed, options, root);
-    auto format = image.input == input_kind::bayer ? raw : rgb;
+    auto format = image.input != input_kind::rgb ? raw : rgb;
     white_balance effective;
     for(auto &step : stage.steps)
     {

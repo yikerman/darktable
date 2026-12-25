@@ -193,7 +193,7 @@ public:
     const Expr green = center - select(is_green, 0.f, is_red, red, blue);
     const Expr pixel = scale * _decode(mux(c, { green + red, green, green + blue, 0.f }));
     const dt::Ppg ppg(x, y, c, raw, color, edge);
-    output(x, y, c) = select(likely(interior), pixel, ppg.pixel);
+    output(x, y, c) = select(c == 3, 1.f, likely(interior), pixel, ppg.pixel);
 
     stages.push_back(ppg.green);
     input.dim(2).set_bounds(0, 1).set_stride(1);

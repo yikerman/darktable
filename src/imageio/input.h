@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace dt
 {
@@ -21,6 +22,13 @@ enum class image_decoder
   tiff, bayer, xtrans, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
 };
 enum class raw_backend { tiff, rawspeed, libraw };
+
+struct gain_map
+{
+  int width, height, channels;
+  float origin_x, origin_y, scale_x, scale_y;
+  std::vector<float> values;
+};
 
 struct input_facts
 {
@@ -44,6 +52,10 @@ struct input_facts
   std::optional<pinned_asset> embedded_profile;
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
   raw_backend backend = raw_backend::tiff;
+  float iso = 0;
+  std::shared_ptr<const gain_map> post_gain{};
+
+  bool mosaic() const { return decoder == image_decoder::bayer || decoder == image_decoder::xtrans; }
 };
 
 struct decoded_image

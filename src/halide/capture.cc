@@ -270,7 +270,8 @@ public:
     const Expr value = lerp(old, estimate(x, y, 0), amount);
     const Expr factor = select(amount > 0.f, value / max(old, minimum_y), 1.f);
     const Expr original = input(x, y, c);
-    output(x, y, c) = select(display > 0.f, select(c == 3, amount * display, original), original * factor);
+    output(x, y, c) = select(c == 3, select(display > 0.f, amount * display, original),
+                             display > 0.f, original, original * factor);
     dt::schedule_rgba(get_target(), input, output, x, y, c);
   }
 };

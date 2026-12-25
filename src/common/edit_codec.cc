@@ -269,8 +269,24 @@ void _settings(auto &io, auto &params)
   }
   else if(auto local = _choice<operation_values>(io, params, "operation"))
     _fields(io, *local);
-  else _require(_choice<raw_prepare>(io, params, "rawprepare")
-                || _choice<demosaic>(io, params, "demosaic"));
+  else if(auto d = _choice<demosaic>(io, params, "demosaic"))
+  {
+    _enum(io, d->method, std::uint32_t(reconstruction::photosites));
+    _enum(io, d->greens, std::uint32_t(green_match::both));
+    _number(io, d->median);
+    _number(io, d->dual_threshold);
+    _number(io, d->smooth);
+    _number(io, d->refine);
+    _number(io, d->fdc_iso);
+    _flag(io, d->sharpen);
+    _number(io, d->radius);
+    _number(io, d->sensitivity);
+    _number(io, d->boost);
+    _number(io, d->center);
+    _number(io, d->iterations);
+    _flag(io, d->gain_map);
+  }
+  else _require(_choice<raw_prepare>(io, params, "rawprepare"));
 }
 
 void _opacity(auto &io, auto &value)
@@ -364,7 +380,7 @@ void _edit(IO &io, auto &image)
 {
   _require(io.tag("darktable-edit") && io.tag("source"));
   io.bytes(image.source.bytes.data(), image.source.bytes.size());
-  _enum(io, image.input, 1);
+  _enum(io, image.input, std::uint32_t(input_kind::xtrans));
   _enum(io, image.working, DT_COLORSPACE_LAST - 1);
   _require(image.working == DT_COLORSPACE_LIN_REC709 || image.working == DT_COLORSPACE_LIN_REC2020);
   auto &t = image.output;

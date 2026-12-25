@@ -59,7 +59,7 @@ public:
       const Expr inside = x >= left+2 && y >= top+2 && x <= right-2 && y <= bottom-2;
       const Expr match = site && inside && center < .95f && diag.mean > 0.f && cross.mean > 0.f
         && diag.mean < 2.f * cross.mean && diag.contrast < threshold && cross.contrast < threshold;
-      output(x, y, c) = select(match, max(0.f, center * diag.mean / cross.mean), center);
+      output(x, y, c) = select(match, max(0.f, strict_float(center * diag.mean / cross.mean)), center);
     }
 
     input.dim(2).set_bounds(0, 1).set_stride(1);

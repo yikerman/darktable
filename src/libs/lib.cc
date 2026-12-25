@@ -7,6 +7,7 @@
 
 #include "libs/modulegroups.hpp"
 #include "develop/operation_gui.hpp"
+#include "develop/operations/demosaic/panel.hpp"
 #include "gui/desktop/dialogs.h"
 #include "gui/desktop/theme.h"
 #include "gui/desktop/curve.h"
@@ -51,7 +52,7 @@ settings _exposure_defaults(const panel_context &c, instance_id id)
   const auto first = std::ranges::find_if(image->stack, [](const instance &i) {
     return std::holds_alternative<exposure>(i.params);
   });
-  return default_exposure(first->id == id, image->input == input_kind::bayer, false, c.baseline);
+  return default_exposure(first->id == id, image->input != input_kind::rgb, false, c.baseline);
 }
 
 panel_content _quick_exposure(const panel_context &c, instance_id id)
@@ -125,7 +126,7 @@ std::span<const panel_definition> editor_panels()
      [](const panel_context &, instance_id) -> settings { return color_contrast{}; }},
     {"rawprepare", N_("raw black/white point"), std::holds_alternative<raw_prepare>, nullptr},
     {"temperature", N_("white balance"), std::holds_alternative<white_balance>, nullptr},
-    {"demosaic", N_("demosaic"), std::holds_alternative<demosaic>, nullptr},
+    demosaic_panel(),
     {"channelmixerrgb", N_("color calibration"), std::holds_alternative<calibration>, nullptr},
     {"crop", N_("crop"), std::holds_alternative<crop>, nullptr},
     {"overlay", N_("overlay"), std::holds_alternative<overlay>, nullptr},
@@ -330,6 +331,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     auto *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     gtk_widget_add_css_class(header, "module-header");
     auto *enabled = gtk_check_button_new();
+    gtk_widget_set_sensitive(enabled, !std::holds_alternative<demosaic>(item.params));
     const auto title = label(item);
     const auto description = title + " - " + _("enabled");
     gtk_accessible_update_property(GTK_ACCESSIBLE(enabled), GTK_ACCESSIBLE_PROPERTY_LABEL,
@@ -461,12 +463,14 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 panel_stack::panel_stack(GtkBox *parent, catalog_store &store, std::shared_ptr<bound_image> image,
                          edit_events &events, exposure_facts facts, float baseline,
                          std::span<const panel_definition> definitions, std::function<void(edit_session::snapshot)> compare,
-                         decltype(panel_context::pick) pick, decltype(panel_context::pick_area) pick_area)
+                         decltype(panel_context::pick) pick, decltype(panel_context::pick_area) pick_area,
+                         std::shared_ptr<const input_facts> source)
   : binding(std::make_shared<state>(store, std::move(image), events, facts, baseline, definitions,
                                     std::move(compare)))
 {
   binding->context.pick = std::move(pick);
   binding->context.pick_area = std::move(pick_area);
+  binding->context.source = std::move(source);
   binding->attach(parent);
 }
 

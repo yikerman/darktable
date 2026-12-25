@@ -139,7 +139,7 @@ struct Mosaic
   void write(GeneratorOutput<Buffer<float, 3>> &output, const Target &target,
              const Pixel &result, bool full)
   {
-    output(x, y, c) = mux(c, { result[0], result[1], result[2], result[3] });
+    output(x, y, c) = mux(c, { result[0], result[1], result[2], 1.f });
     dt::interleaved_rgba(output);
     output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
     Var xi, yi;
@@ -192,7 +192,6 @@ public:
     const Expr fourth = max(0.f, p[3]);
     for(int k = 0; k < 3; k++)
       result[k] = select(four != 0, rgb[k] + camera[9+k] * fourth, result[k]);
-    result[3] = select(four != 0, fourth, 0.f);
     mosaic.write(output, get_target(), result, true);
   }
 };
