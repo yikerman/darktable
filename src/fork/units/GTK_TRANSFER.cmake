@@ -1,5 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_transfer STATIC ${DT_SRC}/gui/desktop/transfer.cc)
-  target_link_libraries(dt_transfer PUBLIC PkgConfig::GTK4)
-  dt_gtk_test(GTK_TRANSFER ${DT_TESTS}/GTK_TRANSFER/exchange.cc dt_transfer dt_shell)
-endif()

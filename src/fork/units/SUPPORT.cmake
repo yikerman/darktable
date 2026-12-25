@@ -1,5 +1,0 @@
-dt_halide_kernels(${DT_SRC}/halide/support.cc clone_patch seeded_noise)
-add_library(dt_support STATIC ${DT_SRC}/develop/render/support.cc)
-target_link_libraries(dt_support PUBLIC dt_spatial)
-dt_device_kernels(dt_support blurs_convolve clone_patch seeded_noise)
-dt_test(SUPPORT ${DT_TESTS}/SUPPORT/windows.cc dt_support dt_codec)

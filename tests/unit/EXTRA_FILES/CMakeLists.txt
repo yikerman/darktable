@@ -1,0 +1,7 @@
+dt_test(EXTRA_FILES read.cc dt_import dt_cpu PkgConfig::LCMS2)
+foreach(codec IN ITEMS WEBP J2K MAGICK)
+  if(TARGET PkgConfig::DT_${codec}_INPUT)
+    target_compile_definitions(test_EXTRA_FILES PRIVATE DT_TEST_${codec})
+    target_link_libraries(test_EXTRA_FILES PRIVATE PkgConfig::DT_${codec}_INPUT)
+  endif()
+endforeach()

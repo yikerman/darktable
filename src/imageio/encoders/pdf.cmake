@@ -1,7 +1,0 @@
-option(USE_PDF "Build PDF export" ON)
-if(USE_PDF)
-  find_package(ZLIB REQUIRED)
-  set(dt_features_vulkan_pdf_u8 vk_int8)
-  dt_halide_kernels(${DT_SRC}/halide/document_pack.cc pdf_u8 pdf_u16)
-  dt_encoder(pdf ZLIB::ZLIB dt_hl_pdf_u8_cpu dt_hl_pdf_u16_cpu)
-endif()

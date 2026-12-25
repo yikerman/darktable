@@ -1,0 +1,534 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ui/libs/print_settings.hpp"
+
+#include <algorithm>
+#include <format>
+#include <glib/gi18n.h>
+
+namespace dt::printing
+{
+namespace
+{
+constexpr double mm[]{1, 10, 25.4};
+
+void _choices(GtkDropDown *drop, const std::vector<std::string> &labels)
+{
+  auto *items = gtk_string_list_new(nullptr);
+  for(const auto &label : labels) gtk_string_list_append(items, label.c_str());
+  gtk_drop_down_set_model(drop, G_LIST_MODEL(items));
+  g_object_unref(items);
+}
+
+constexpr char current[] = "settings", prefix[] = "preset ";
+
+std::filesystem::path _path()
+{
+  return std::filesystem::path(g_get_user_config_dir()) / "darktable" / "print-gtk4.ini";
+}
+
+std::string _group_name(const std::string &preset)
+{
+  // group names exclude brackets and control characters
+  g_autofree char *safe = g_uri_escape_string(preset.c_str(), " ", true);
+  return prefix + std::string(safe);
+}
+
+std::string _name(const stock &paper)
+{
+  const auto &name = paper.label.empty() ? paper.name : paper.label;
+  return paper.hardware == margins{} ? name + _(" (borderless)") : name;
+}
+
+std::string _name(const medium &m) { return m.label.empty() ? m.name : m.label; }
+std::string _name(const printer &p) { return p.name; }
+
+std::vector<std::string> _names(const auto &items)
+{
+  std::vector<std::string> result;
+  for(const auto &item : items) result.push_back(_name(item));
+  return result;
+}
+
+unsigned _find(const std::vector<std::string> &names, const std::string &name, unsigned missing = 0)
+{
+  const auto it = std::ranges::find(names, name);
+  return it == names.end() ? missing : it - names.begin();
+}
+
+GtkBox *_group(GtkBox *parent, const char *label, bool expanded = false)
+{
+  auto *fold = gtk_expander_new(label);
+  gtk_expander_set_expanded(GTK_EXPANDER(fold), expanded);
+  gtk_box_append(parent, fold);
+  auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_expander_set_child(GTK_EXPANDER(fold), box);
+  return GTK_BOX(box);
+}
+}
+
+controls::controls(GtkBox *root, std::vector<std::string> names, std::function<void(action)> callback)
+  : styles(std::move(names)), respond(std::move(callback))
+{
+  const auto button = [&](GtkBox *row, const char *text, action a) {
+    return files::button(row, text, [a, call = respond] { call(a); });
+  };
+  auto *buttons = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+  gtk_box_append(root, GTK_WIDGET(buttons));
+  submit = button(buttons, _("print"), action::print);
+  gtk_widget_add_css_class(submit, "suggested-action");
+  cancel = button(buttons, _("cancel"), action::cancel);
+  button(buttons, _("refresh proof"), action::preview);
+
+  auto *scroll = GTK_SCROLLED_WINDOW(gtk_scrolled_window_new());
+  gtk_widget_set_vexpand(GTK_WIDGET(scroll), true);
+  gtk_scrolled_window_set_policy(scroll, GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_box_append(root, GTK_WIDGET(scroll));
+  settings = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_scrolled_window_set_child(scroll, settings);
+
+  auto *device = _group(GTK_BOX(settings), _("printer"), true);
+  discover = button(device, _("find printers"), action::discover);
+  queue = files::choice(device, _("printer"), {_("no printer selected")}, 0);
+  paper = files::choice(device, _("paper"), {"A4"}, 0);
+  medium = files::choice(device, _("media"), {_("printer default")}, 0);
+  title = files::text(device, _("job title"), {});
+  gtk_entry_set_placeholder_text(title, _("name of the photo"));
+  dpi = files::number(device, _("resolution (dpi)"), 1, 5000, 300);
+  force = files::toggle(device, _("send orientation to driver"), false);
+
+  auto *sheet = _group(GTK_BOX(settings), _("page"), true);
+  orientation = files::choice(sheet, _("orientation"), {_("portrait"), _("landscape")}, 0);
+  unit = files::choice(sheet, _("unit"), {_("mm"), _("cm"), _("inch")}, 0);
+  lock = files::toggle(sheet, _("link margins"), true);
+  const char *sides[]{_("top margin"), _("right margin"), _("bottom margin"), _("left margin")};
+  for(int i = 0; i < 4; ++i) margin[i] = files::number(sheet, sides[i], 0, 5080, 17);
+  grid = files::toggle(sheet, _("display grid"), false);
+  snap = files::toggle(sheet, _("snap to grid"), false);
+  pitch = files::number(sheet, _("grid spacing"), 1, 5080, 10);
+
+  auto *area = _group(GTK_BOX(settings), _("layout"), true);
+  auto *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+  gtk_box_append(area, GTK_WIDGET(row));
+  button(row, _("use selection"), action::select);
+  button(row, _("add photo"), action::add);
+  gtk_widget_set_tooltip_text(button(row, _("add area"), action::area),
+                              _("or drag on an empty part of the page, then drop a photo on the area"));
+  button(row, _("clear"), action::clear);
+  editing = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  gtk_box_append(area, editing);
+  auto *box = GTK_BOX(editing);
+  row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+  gtk_box_append(box, GTK_WIDGET(row));
+  button(row, _("fill page"), action::full);
+  button(row, _("remove photo"), action::remove);
+  align = files::choice(box, _("alignment"),
+    {_("top left"), _("top"), _("top right"), _("left"), _("center"), _("right"),
+     _("bottom left"), _("bottom"), _("bottom right")}, 4);
+  fill = files::toggle(box, _("crop to fill the box"), false);
+  const char *positions[]{_("left"), _("top"), _("width"), _("height")};
+  for(int i = 0; i < 4; ++i) bounds[i] = files::number(box, positions[i], 0, 5080, 0);
+
+  auto *profile_box = _group(GTK_BOX(settings), _("printer color"));
+  profile = files::path(profile_box, _("printer ICC profile"), file_choice::open, {});
+  gtk_entry_set_placeholder_text(profile, _("managed by driver"));
+  intent = files::choice(profile_box, _("intent"),
+    {_("perceptual"), _("relative colorimetric"), _("saturation"), _("absolute colorimetric")}, 1);
+  bpc = files::toggle(profile_box, _("black point compensation"), true);
+  simulate = files::toggle(profile_box, _("simulate paper"), false);
+  bits = files::choice(profile_box, _("precision"), {_("8 bit"), _("16 bit")}, 1);
+  auto *color = _group(GTK_BOX(settings), _("image output"));
+  output = std::make_unique<files::profile_fields>(color,
+    dt_color_target_t{DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 0, DT_HDR_REFERENCE_WHITE_NITS}, true);
+  std::vector<const char *> choices{_("none")};
+  for(const auto &name : styles) choices.push_back(name.c_str());
+  style = files::choice(color, _("print style"), choices, 0);
+  append = files::toggle(color, _("append style to the edit"), true);
+
+  auto *saved = _group(GTK_BOX(settings), _("presets"));
+  preset = files::choice(saved, _("preset"), {}, 0);
+  row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+  gtk_box_append(saved, GTK_WIDGET(row));
+  recall = button(row, _("apply preset"), action::apply);
+  forget = button(row, _("delete preset"), action::forget);
+  button(row, _("reset"), action::reset);
+  name = files::text(saved, _("preset name"), {});
+  button(saved, _("save preset"), action::store);
+
+  units(0);
+  if(std::filesystem::exists(_path()))
+  {
+    g_autoptr(GError) error = nullptr;
+    if(!g_key_file_load_from_file(file.get(), _path().c_str(), G_KEY_FILE_NONE, &error))
+      g_warning("cannot read print settings - %s", error->message);
+  }
+  exchange(current, false);
+  list_presets();
+  for(auto *c : {queue, paper, medium, orientation, unit, align, intent, bits, style, output->type, output->intent})
+    changed(GTK_WIDGET(c), "notify::selected");
+  for(auto *c : {lock, grid, snap, fill, bpc, simulate, force, append, output->bpc})
+    changed(GTK_WIDGET(c), "toggled");
+  for(auto *c : margin) changed(GTK_WIDGET(c), "value-changed");
+  for(auto *c : bounds) changed(GTK_WIDGET(c), "value-changed");
+  for(auto *c : {dpi, pitch, output->peak}) changed(GTK_WIDGET(c), "value-changed");
+  for(auto *c : {profile, output->icc}) changed(GTK_WIDGET(c), "changed");
+  sensitivity();
+  updating = false;
+}
+
+controls::~controls()
+{
+  // a collapsed expander detaches its children from the widget tree
+  for(auto *field : connected) g_signal_handlers_disconnect_by_data(field, this);
+}
+
+void controls::changed(GtkWidget *field, const char *signal)
+{
+  connected.push_back(field);
+  if(GTK_IS_DROP_DOWN(field))
+    g_signal_connect(field, signal, G_CALLBACK(+[](GtkWidget *w, GParamSpec *, controls *s) { s->change(w); }), this);
+  else g_signal_connect(field, signal, G_CALLBACK(+[](GtkWidget *w, controls *s) { s->change(w); }), this);
+}
+
+void controls::units(unsigned index)
+{
+  const auto set = [&](GtkSpinButton *w, double minimum) {
+    const double value = gtk_spin_button_get_value(w) * mm[current_unit] / mm[index];
+    const double step = .1 / mm[index];
+    gtk_spin_button_set_digits(w, index + 1);
+    gtk_spin_button_set_range(w, minimum / mm[index], 5080 / mm[index]);
+    gtk_spin_button_set_increments(w, step, 10 * step);
+    gtk_spin_button_set_value(w, value);
+  };
+  for(auto *c : margin) set(c, 0);
+  for(auto *c : bounds) set(c, 0);
+  set(pitch, 1);
+  current_unit = index;
+}
+
+void controls::change(GtkWidget *field)
+{
+  if(updating) return;
+  updating = true;
+  if(field == GTK_WIDGET(unit)) units(files::read(unit));
+  if(field == GTK_WIDGET(queue)) choose_printer();
+  if(field == GTK_WIDGET(queue) || field == GTK_WIDGET(paper) || field == GTK_WIDGET(medium)) remember_printer();
+  if(files::read(lock))
+    for(auto *c : margin)
+      if(field == GTK_WIDGET(c))
+        for(auto *other : margin) gtk_spin_button_set_value(other, gtk_spin_button_get_value(c));
+  sensitivity();
+  updating = false;
+  const std::array<void *, 7> passive{grid, pitch, snap, unit, lock, medium, force};
+  if(std::ranges::find(passive, static_cast<void *>(field)) != passive.end()) respond(action::grid);
+  else respond(gtk_widget_is_ancestor(field, editing) ? action::position : action::preview);
+}
+
+void controls::sensitivity()
+{
+  const bool managed = !files::read(profile).empty();
+  gtk_widget_set_sensitive(GTK_WIDGET(intent), managed);
+  gtk_widget_set_sensitive(GTK_WIDGET(bpc), managed && files::read(intent) == DT_INTENT_RELATIVE_COLORIMETRIC);
+  gtk_widget_set_sensitive(GTK_WIDGET(simulate), managed);
+  gtk_widget_set_sensitive(GTK_WIDGET(append), files::read(style) != 0);
+}
+
+void controls::choose_printer()
+{
+  if(files::read(queue) >= devices.size()) return;
+  const auto &device = devices[files::read(queue)];
+  const auto sizes = _names(device.papers);
+  _choices(paper, sizes);
+  gtk_drop_down_set_selected(paper, _find(sizes, wanted.paper));
+  auto media = _names(device.media);
+  media.insert(media.begin(), _("printer default"));
+  _choices(medium, media);
+  gtk_drop_down_set_selected(medium, _find(media, wanted.medium));
+  gtk_spin_button_set_value(dpi, device.dpi);
+}
+
+void controls::remember_printer()
+{
+  if(files::read(queue) >= devices.size()) return;
+  const auto &device = devices[files::read(queue)];
+  const auto coating = files::read(medium);
+  wanted = {device.name, _name(device.papers.at(files::read(paper))),
+            coating ? _name(device.media.at(coating - 1)) : std::string{}};
+}
+
+void controls::select_printer()
+{
+  if(devices.empty()) return;
+  gtk_drop_down_set_selected(queue, _find(_names(devices), wanted.printer));
+  choose_printer();
+}
+
+void controls::exchange(const std::string &group, bool write)
+{
+  auto *f = file.get();
+  const auto *g = group.c_str();
+  const auto known = [&](const char *key) { return g_key_file_has_key(f, g, key, nullptr); };
+  const auto text = [&](const char *key, std::string &value) {
+    if(write) { g_key_file_set_string(f, g, key, value.c_str()); return; }
+    g_autofree char *stored = g_key_file_get_string(f, g, key, nullptr);
+    value = stored ? stored : "";
+  };
+  const auto integer = [&](const char *key, int value, int initial) {
+    if(write) g_key_file_set_integer(f, g, key, value);
+    else value = known(key) ? g_key_file_get_integer(f, g, key, nullptr) : initial;
+    return value;
+  };
+  const auto pick = [&](const char *key, GtkDropDown *w, int initial) {
+    const auto value = integer(key, files::read(w), initial);
+    if(value >= 0 && unsigned(value) < g_list_model_get_n_items(gtk_drop_down_get_model(w)))
+      gtk_drop_down_set_selected(w, value);
+  };
+  const auto flag = [&](const char *key, GtkCheckButton *w, bool initial) {
+    gtk_check_button_set_active(w, integer(key, files::read(w), initial));
+  };
+  const auto length = [&](const char *key, GtkSpinButton *w, double initial) {
+    if(write) g_key_file_set_double(f, g, key, gtk_spin_button_get_value(w) * mm[current_unit]);
+    else gtk_spin_button_set_value(w, (known(key) ? g_key_file_get_double(f, g, key, nullptr) : initial)
+                                      / mm[current_unit]);
+  };
+
+  pick("unit", unit, 0);
+  if(!write) units(files::read(unit));
+  pick("orientation", orientation, 0);
+  flag("link_margins", lock, true);
+  const char *sides[]{"top", "right", "bottom", "left"};
+  for(int i = 0; i < 4; ++i) length(sides[i], margin[i], 17);
+  length("grid", pitch, 10);
+  flag("force_orientation", force, false);
+
+  auto icc = files::read(profile);
+  text("printer_profile", icc);
+  if(!write) gtk_editable_set_text(GTK_EDITABLE(profile), icc.c_str());
+  pick("printer_intent", intent, DT_INTENT_PERCEPTUAL);
+  flag("printer_bpc", bpc, true);
+  flag("paper_white", simulate, false);
+  pick("precision", bits, 1);
+
+  auto image = output->settings();
+  std::string filename = image.filename;
+  text("image_profile", filename);
+  image.type = dt_colorspaces_color_profile_type_t(integer("image_type", image.type, DT_COLORSPACE_NONE));
+  image.intent = dt_iop_color_intent_t(integer("image_intent", image.intent, DT_INTENT_PERCEPTUAL));
+  image.bpc = integer("image_bpc", image.bpc, 0);
+  image.peak = integer("image_peak", image.peak, DT_HDR_REFERENCE_WHITE_NITS);
+  if(!write)
+  {
+    g_strlcpy(image.filename, filename.c_str(), sizeof image.filename);
+    try { output->set(image); }
+    catch(const std::invalid_argument &e) { g_warning("cannot restore print profile - %s", e.what()); }
+  }
+
+  const auto i = files::read(style);
+  std::string applied = i ? styles.at(i - 1) : "";
+  text("style", applied);
+  const auto index = _find(styles, applied, styles.size());
+  gtk_drop_down_set_selected(style, index < styles.size() ? index + 1 : 0);
+  flag("append_style", append, true);
+  text("printer", wanted.printer);
+  text("paper", wanted.paper);
+  text("medium", wanted.medium);
+  if(!write) select_printer();
+}
+
+void controls::list_presets(const std::string &selected)
+{
+  presets.clear();
+  g_auto(GStrv) groups = g_key_file_get_groups(file.get(), nullptr);
+  for(auto **g = groups; *g; ++g)
+    if(g_str_has_prefix(*g, prefix))
+    {
+      g_autofree char *label = g_uri_unescape_string(*g + sizeof prefix - 1, nullptr);
+      if(label) presets.push_back(label);
+    }
+  std::ranges::sort(presets);
+  _choices(preset, presets);
+  gtk_drop_down_set_selected(preset, _find(presets, selected));
+  for(auto *w : {recall, forget}) gtk_widget_set_sensitive(w, !presets.empty());
+}
+
+void controls::save()
+{
+  exchange(current, true);
+  std::filesystem::create_directories(_path().parent_path());
+  g_autoptr(GError) error = nullptr;
+  if(!g_key_file_save_to_file(file.get(), _path().c_str(), &error)) throw std::runtime_error(error->message);
+}
+
+void controls::store_preset(const std::vector<box> &areas)
+{
+  const auto label = files::read(name);
+  if(label.empty()) throw std::invalid_argument(_("enter a preset name"));
+  const auto group = _group_name(label);
+  exchange(group, true);
+  std::vector<double> values;
+  for(const auto &[version, a, anchor, crop] : areas)
+    values.insert(values.end(), {a.x, a.y, a.width, a.height, double(anchor), double(crop)});
+  g_key_file_set_double_list(file.get(), group.c_str(), "areas", values.data(), values.size());
+  save();
+  list_presets(label);
+}
+
+void controls::apply_preset(std::vector<box> &areas)
+{
+  const auto i = files::read(preset);
+  if(i >= presets.size()) return;
+  const auto group = _group_name(presets[i]);
+  gsize count = 0;
+  g_autofree double *values = g_key_file_get_double_list(file.get(), group.c_str(), "areas", &count, nullptr);
+  std::vector<box> next;
+  for(std::size_t k = 0; k + 6 <= count; k += 6)
+  {
+    const auto *v = values + k;
+    box area{{}, {v[0], v[1], v[2], v[3]}, alignment(std::clamp(int(v[4]), 0, 8)), v[5] != 0};
+    physical({1, 1, {0, 0, 1, 1}, false}, area.area);
+    if(next.size() < areas.size()) area.version = areas[next.size()].version;
+    next.push_back(std::move(area));
+  }
+  updating = true;
+  exchange(group, false);
+  sensitivity();
+  updating = false;
+  areas = std::move(next);
+}
+
+void controls::forget_preset()
+{
+  const auto i = files::read(preset);
+  if(i >= presets.size()) return;
+  g_key_file_remove_group(file.get(), _group_name(presets[i]).c_str(), nullptr);
+  save();
+  list_presets();
+}
+
+void controls::reset()
+{
+  const auto destination = wanted;
+  updating = true;
+  exchange("", false);
+  wanted = destination;
+  select_printer();
+  sensitivity();
+  updating = false;
+}
+
+bool controls::orient(bool landscape)
+{
+  if(bool(files::read(orientation)) == landscape) return false;
+  updating = true;
+  gtk_drop_down_set_selected(orientation, landscape);
+  updating = false;
+  return true;
+}
+
+void controls::destinations(std::vector<printer> found)
+{
+  updating = true;
+  devices = std::move(found);
+  auto names = _names(devices);
+  if(names.empty())
+  {
+    names.push_back(_("no printers found"));
+    _choices(paper, {"A4"});
+    _choices(medium, {_("printer default")});
+  }
+  _choices(queue, names);
+  select_printer();
+  remember_printer();
+  updating = false;
+}
+
+page controls::read_page() const
+{
+  page result;
+  const auto selected = files::read(queue);
+  if(selected < devices.size()) result.paper = devices[selected].papers.at(files::read(paper));
+  result.dpi = files::read(dpi);
+  result.landscape = files::read(orientation);
+  const auto edge = [&](int i) { return gtk_spin_button_get_value(margin[i]) * mm[current_unit]; };
+  result.inset = {edge(0), edge(1), edge(2), edge(3)};
+  return result;
+}
+
+layout controls::read_layout(const std::vector<box> &photos) const
+{
+  layout plan;
+  plan.boxes = photos;
+  plan.setup = read_page();
+  plan.color.image = output->target();
+  plan.color.depth = files::read(bits) ? precision::u16 : precision::u8;
+  const auto path = files::read(profile);
+  if(!path.empty())
+  {
+    auto icc = pinned_asset::read(path);
+    if(!icc) throw std::invalid_argument(_("cannot read printer ICC profile"));
+    plan.color.printer = bind_target({DT_COLORSPACE_FILE, "", dt_iop_color_intent_t(files::read(intent)),
+                                     files::read(bpc), DT_HDR_REFERENCE_WHITE_NITS}, std::move(icc));
+    plan.color.paper = files::read(simulate);
+  }
+  if(const auto i = files::read(style)) plan.style = styles.at(i - 1);
+  plan.append = files::read(append);
+  return plan;
+}
+
+ticket controls::destination(const sheet &images) const
+{
+  const auto selected = files::read(queue);
+  if(selected >= devices.size()) throw std::invalid_argument(_("select a printer"));
+  const auto &device = devices[selected];
+  const auto type = files::read(medium);
+  const auto own = files::read(title);
+  return make_ticket(device, images.plan, {type ? device.media.at(type - 1).name : "",
+                     own.empty() ? images.title : own, files::read(force),
+                     dt_iop_color_intent_t(files::read(intent))});
+}
+
+void controls::selection(const box *photo, const geometry &page)
+{
+  updating = true;
+  gtk_widget_set_sensitive(editing, bool(photo));
+  if(photo)
+  {
+    const auto p = physical(page, photo->area);
+    const double values[]{p.x, p.y, p.width, p.height};
+    for(int i = 0; i < 4; ++i) gtk_spin_button_set_value(bounds[i], values[i] / mm[current_unit]);
+    gtk_drop_down_set_selected(align, unsigned(photo->anchor));
+    gtk_check_button_set_active(fill, photo->fill);
+  }
+  updating = false;
+}
+
+void controls::position(box &photo, const geometry &page) const
+{
+  const auto &r = page.printable;
+  const auto value = [&](int i) { return gtk_spin_button_get_value(bounds[i]) * mm[current_unit]; };
+  photo.anchor = alignment(files::read(align));
+  photo.fill = files::read(fill);
+  const auto width = std::clamp(value(2) / r.width, .0001, 1.);
+  const auto height = std::clamp(value(3) / r.height, .0001, 1.);
+  photo.area = {std::clamp((value(0) - r.x) / r.width, 0., 1. - width),
+                std::clamp((value(1) - r.y) / r.height, 0., 1. - height), width, height};
+}
+
+double controls::spacing(bool snapping) const
+{
+  return files::read(snapping ? snap : grid) ? gtk_spin_button_get_value(pitch) * mm[current_unit] : 0;
+}
+
+void controls::availability(bool ready, bool service, bool searching, bool active, bool busy)
+{
+  gtk_widget_set_sensitive(discover, service && !searching);
+  gtk_widget_set_sensitive(submit, ready && service && !searching && !active && !devices.empty());
+  gtk_widget_set_sensitive(settings, !active);
+  gtk_widget_set_sensitive(cancel, busy);
+}
+}

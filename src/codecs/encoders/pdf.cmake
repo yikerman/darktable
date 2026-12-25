@@ -1,0 +1,5 @@
+option(USE_PDF "Build PDF export" ON)
+if(USE_PDF)
+  find_package(ZLIB REQUIRED)
+  dt_encoder(pdf ZLIB::ZLIB dt_hl_pdf_u8_cpu dt_hl_pdf_u16_cpu)
+endif()

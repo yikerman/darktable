@@ -1,7 +1,0 @@
-option(USE_HEIF "Use the HEVC encoder from libheif when available" ON)
-if(USE_HEIF)
-  pkg_check_modules(DT_HEIF QUIET IMPORTED_TARGET libheif>=1.20)
-  if(DT_HEIF_FOUND)
-    dt_encoder(heif PkgConfig::DT_HEIF)
-  endif()
-endif()

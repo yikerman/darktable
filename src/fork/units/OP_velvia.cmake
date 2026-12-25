@@ -1,5 +1,0 @@
-dt_operation(velvia KERNELS velvia)
-dt_test(OP_velvia ${DT_TESTS}/OP_velvia/values.cc dt_operations dt_codec)
-if(BUILD_DESKTOP)
-  dt_gtk_test(OP_velvia_PANEL ${DT_TESTS}/OP_velvia/panel.cc dt_panels)
-endif()

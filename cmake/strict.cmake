@@ -13,6 +13,19 @@ function(dt_compiled_targets result directory)
   set(${result} ${found} PARENT_SCOPE)
 endfunction()
 
+# every target of ours that compiles something, below a directory
+function(dt_own_targets result directory)
+  dt_compiled_targets(found "${directory}")
+  get_property(children DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(child IN LISTS children)
+    if(NOT child MATCHES "/external/")
+      dt_own_targets(below "${child}")
+      list(APPEND found ${below})
+    endif()
+  endforeach()
+  set(${result} ${found} PARENT_SCOPE)
+endfunction()
+
 set(dt_strict_flags -fno-rtti -Wall -Wextra -Wnon-virtual-dtor -Woverloaded-virtual -Wformat=2
     -Wimplicit-fallthrough -Werror=switch -Werror=return-type -Werror=uninitialized)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -26,11 +39,20 @@ function(dt_uses_rtti)
   set_property(SOURCE ${ARGN} APPEND PROPERTY COMPILE_OPTIONS -frtti)
 endfunction()
 
-function(dt_strict directory)
-  dt_compiled_targets(targets "${directory}")
+# call when all targets exist
+function(dt_strict)
+  dt_own_targets(targets "${PROJECT_SOURCE_DIR}")
   foreach(target IN LISTS targets)
     # Halide shows the warnings of its own headers unless told otherwise
     set_target_properties(${target} PROPERTIES NO_SYSTEM_FROM_IMPORTED OFF)
     target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${dt_strict_flags}>")
   endforeach()
+endfunction()
+
+# the target tidy analyzes everything, once the headers that a build generates exist
+function(dt_tidy)
+  dt_own_targets(targets "${PROJECT_SOURCE_DIR}")
+  add_custom_target(tidy COMMAND "${PROJECT_SOURCE_DIR}/tools/tidy.py" -p "${PROJECT_BINARY_DIR}"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}" USES_TERMINAL VERBATIM)
+  add_dependencies(tidy ${targets})
 endfunction()

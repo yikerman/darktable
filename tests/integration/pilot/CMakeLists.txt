@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(PILOT edit.cc dt_darkroom dt_file TIFF::TIFF)
+  add_dependencies(test_PILOT darktable-cli)
+  target_compile_definitions(test_PILOT PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")
+endif()

@@ -1,0 +1,10 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(DESK_CANVAS canvas.cc dt_darkroom TIFF::TIFF)
+  dt_gtk_test(DESK desk.cc dt_backup TIFF::TIFF)
+  dt_gtk_test(DESK_SAVE save.cc TIFF::TIFF)
+  dt_part(probe_part REPLACES culling SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/probe.cc" TEST test_DESK)
+  dt_desktop(test_DESK)
+  dt_desktop(test_DESK_SAVE)
+  # it waits for the bound of automatic saving many times
+  set_tests_properties(DESK_SAVE PROPERTIES TIMEOUT 90)
+endif()

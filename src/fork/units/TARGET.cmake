@@ -1,5 +1,0 @@
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LCMS2 REQUIRED IMPORTED_TARGET lcms2)
-add_library(dt_target STATIC ${DT_SRC}/common/bound_target.cc)
-target_link_libraries(dt_target PUBLIC dt_source PRIVATE PkgConfig::LCMS2)
-dt_test(TARGET ${DT_TESTS}/TARGET/binding.cc dt_target PkgConfig::LCMS2)

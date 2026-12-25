@@ -1,0 +1,57 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "ui/gui/desktop/input.h"
+
+#include <string>
+#include <vector>
+
+namespace dt::bauhaus
+{
+struct limits
+{
+  double min = 0, max = 0, step = 0, reset = 0;
+  unsigned digits = 0;
+  double soft_min = min, soft_max = max;
+};
+
+struct stop
+{
+  double position;
+  GdkRGBA color;
+};
+
+using change = std::function<void(drag_phase, double)>;
+using range_change = std::function<void(drag_phase, const std::vector<double> &)>;
+
+// begin reports the starting value. each edit ends once, or cancels with the original value.
+GtkWidget *slider(const char *label, limits bounds, double value, change changed,
+                  std::vector<stop> gradient = {});
+GtkWidget *range(const char *label, limits bounds, std::vector<double> reset,
+                 std::vector<double> values, range_change changed, std::vector<stop> gradient = {});
+
+// display refreshes are silent. replacing the callback cancels a drag on the old binding.
+void set_value(GtkWidget *slider, double value);
+void set_range(GtkWidget *range, std::vector<double> values);
+void set_change(GtkWidget *slider, change changed);
+void set_range_change(GtkWidget *range, range_change changed);
+void set_gradient(GtkWidget *control, std::vector<stop> gradient);
+GtkWidget *track(GtkWidget *control);
+GtkSpinButton *entry(GtkWidget *control);
+
+struct option
+{
+  int id;
+  std::string label;
+};
+
+GtkWidget *chooser(const char *label, const std::vector<option> &options, int selected,
+                   std::function<void(int)> changed);
+void set_choice(GtkWidget *chooser, int selected);
+}

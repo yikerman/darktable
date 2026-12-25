@@ -1,5 +1,0 @@
-dt_test(RAW ${DT_SRC}/tests/integration_fork/photo/raw.cc dt_cpu dt_document dt_file TIFF::TIFF)
-if(BUILD_TESTING)
-  add_dependencies(test_RAW darktable-cli)
-  target_compile_definitions(test_RAW PRIVATE DT_CLI_PATH="$<TARGET_FILE:darktable-cli>")
-endif()

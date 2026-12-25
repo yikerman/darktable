@@ -1,0 +1,6 @@
+set(dt_features_opencl_unpack_f16 cl_half)
+set(dt_features_opencl_unpack_f16_plane cl_half)
+set(dt_features_vulkan_unpack_f16 vk_float16)
+set(dt_features_vulkan_unpack_f16_plane vk_float16)
+set(dt_features_vulkan_unpack_u8 vk_int8)
+set(dt_features_vulkan_unpack_rgbe vk_int8)

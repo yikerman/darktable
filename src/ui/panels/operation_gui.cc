@@ -1,0 +1,295 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "ui/panels/operation_gui.hpp"
+#include "dt_hl_colorize_pick_cpu.h"
+#include "operation_panels.inc"
+
+#include <HalideBuffer.h>
+#include <algorithm>
+#include <cmath>
+#include <glib/gi18n.h>
+#include <list>
+#include <utility>
+
+namespace dt
+{
+namespace
+{
+struct fields;
+struct tint_picker
+{
+  fields &owner;
+  const char *hue, *saturation;
+  GtkWidget *slider, *button;
+  GtkColorDialogButton *swatch;
+  GdkRGBA shown{};
+
+  void apply(std::array<float, 3> rgb);
+
+  void refresh(const operation_values &values)
+  {
+    const float h = values.get(hue);
+    bauhaus::set_gradient(slider, {{0, {.5f, .5f, .5f, 1}}, {1, tint_color(h)}});
+    if(swatch)
+    {
+      shown = tint_color(h, values.get(saturation));
+      gtk_color_dialog_button_set_rgba(swatch, &shown);
+    }
+  }
+};
+
+struct fields
+{
+  panel_context context;
+  instance_id id;
+  std::optional<gesture> active;
+  bool attached = true;
+  std::vector<std::pair<const field_spec *, GtkWidget *>> widgets;
+  GtkWidget *presets = nullptr;
+  std::list<tint_picker> tints{};
+  // a second picker supersedes the first even when the edit stays the same
+  std::shared_ptr<edit_session::snapshot> pending{};
+
+  void replace(const char *key, field_value value)
+  {
+    const auto *now = attached ? context.find<operation_values>(id) : nullptr;
+    if(!now) return;
+    auto params = *now;
+    params.fields.at(key) = std::move(value);
+    if(!valid_operation(params) || context.actions.send(context.editor.id(),
+         replace_settings{id, std::move(params), active}) == action_result::rejected)
+      if(const auto *kept = context.find<operation_values>(id)) refresh(*kept);
+  }
+
+  void drag(const field_spec &field, drag_phase phase, double value)
+  {
+    if(!attached) return;
+    const auto session = context.editor.id();
+    if(phase == drag_phase::begin) active = context.actions.begin(session, id);
+    else if(active && phase == drag_phase::update)
+    {
+      value /= field.display_scale;
+      if(std::holds_alternative<float>(field.initial)) replace(field.key, float(value));
+      else replace(field.key, std::int32_t(std::lround(value)));
+    }
+    else if(active)
+    {
+      const auto ending = std::exchange(active, {});
+      context.actions.send(session, end_drag{*ending, phase == drag_phase::cancel});
+    }
+  }
+
+  void refresh(const operation_values &params)
+  {
+    pending.reset();
+    for(auto &tint : tints) tint.refresh(params);
+    for(const auto &[spec, widget] : widgets)
+    {
+      const auto &v = params.fields.at(spec->key);
+      if(!spec->choices.empty()) bauhaus::set_choice(widget, std::get<std::int32_t>(v));
+      else if(auto *b = std::get_if<bool>(&v)) bauhaus::set_choice(widget, int(*b));
+      else if(auto *i = std::get_if<std::int32_t>(&v)) bauhaus::set_value(widget, *i * spec->display_scale);
+      else bauhaus::set_value(widget, std::get<float>(v) * spec->display_scale);
+    }
+  }
+
+  void unbind()
+  {
+    attached = false;
+    pending.reset();
+    for(auto &tint : tints)
+    {
+      g_signal_handlers_disconnect_by_data(tint.button, &tint);
+      if(tint.swatch) g_signal_handlers_disconnect_by_data(tint.swatch, &tint);
+    }
+    if(active)
+    {
+      const auto ending = std::exchange(active, {});
+      context.actions.send(context.editor.id(), end_drag{*ending, true});
+    }
+    for(const auto &[spec, widget] : widgets)
+      if(spec->choices.empty() && !std::holds_alternative<bool>(spec->initial))
+        bauhaus::set_change(widget, {});
+  }
+};
+
+fields &_fields(const panel_content &panel)
+{
+  return *static_cast<fields *>(g_object_get_data(G_OBJECT(panel.widget), "dt-operation-fields"));
+}
+
+void tint_picker::apply(std::array<float, 3> rgb)
+{
+  float hs[2];
+  Halide::Runtime::Buffer<float, 1> output(hs, 2);
+  if(dt_hl_colorize_pick_cpu(rgb[0], rgb[1], rgb[2], output)) return;
+  const auto *now = owner.context.find<operation_values>(owner.id);
+  if(!now) return;
+  auto params = *now;
+  if(params.get(hue) == hs[0] && params.get(saturation) == hs[1])
+  {
+    if(swatch) gtk_color_dialog_button_set_rgba(swatch, &shown);
+    return;
+  }
+  params.fields.at(hue) = hs[0];
+  params.fields.at(saturation) = hs[1];
+  owner.context.actions.send(owner.context.editor.id(), replace_settings{owner.id, std::move(params)});
+}
+
+void _pick(GtkButton *, tint_picker *p)
+{
+  auto &owner = p->owner;
+  const auto request = owner.context.pick;
+  owner.pending = std::make_shared<edit_session::snapshot>(owner.context.editor.current());
+  request(owner.id, [weak = std::weak_ptr(owner.pending), p](std::array<float, 3> rgb) {
+    const auto ticket = weak.lock();
+    if(!ticket) return;
+    const auto root = std::exchange(*ticket, {});
+    if(root && root == p->owner.context.editor.current()) p->apply(rgb);
+  });
+}
+
+void _choose(GtkColorDialogButton *button, GParamSpec *, tint_picker *p)
+{
+  const auto *rgba = gtk_color_dialog_button_get_rgba(button);
+  if(!gdk_rgba_equal(rgba, &p->shown)) p->apply({rgba->red, rgba->green, rgba->blue});
+}
+}
+
+GtkWidget *field_control(const panel_content &panel, const char *key)
+{
+  for(const auto &[field, widget] : _fields(panel).widgets)
+    if(field->key == std::string_view(key)) return widget;
+  return nullptr;
+}
+
+GdkRGBA tint_color(float hue, float saturation)
+{
+  // the swatch displays the chosen HSL tint at half lightness
+  GdkRGBA color{0, 0, 0, 1};
+  const float v = .5f * (1 + saturation);
+  gtk_hsv_to_rgb(hue, saturation / v, v, &color.red, &color.green, &color.blue);
+  return color;
+}
+
+void add_tint_picker(const panel_content &panel, const char *hue, const char *saturation,
+                     const char *label, bool dialog)
+{
+  auto &owner = _fields(panel);
+  auto *h = field_control(panel, hue);
+  auto *s = field_control(panel, saturation);
+  bauhaus::set_gradient(h, {{0, {1, 0, 0, 1}}, {1./6, {1, 1, 0, 1}}, {2./6, {0, 1, 0, 1}},
+                            {.5, {0, 1, 1, 1}}, {4./6, {0, 0, 1, 1}}, {5./6, {1, 0, 1, 1}},
+                            {1, {1, 0, 0, 1}}});
+  auto *button = gtk_button_new_with_label(label);
+  gtk_widget_set_sensitive(button, bool(owner.context.pick));
+  GtkColorDialogButton *swatch = nullptr;
+  if(dialog)
+  {
+    auto *chooser = gtk_color_dialog_new();
+    gtk_color_dialog_set_title(chooser, _("select tone color"));
+    gtk_color_dialog_set_with_alpha(chooser, false);
+    swatch = GTK_COLOR_DIALOG_BUTTON(gtk_color_dialog_button_new(chooser));
+    gtk_accessible_update_property(GTK_ACCESSIBLE(swatch), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+    auto *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_hexpand(button, true);
+    gtk_box_append(GTK_BOX(row), button);
+    gtk_box_append(GTK_BOX(row), GTK_WIDGET(swatch));
+    gtk_box_insert_child_after(GTK_BOX(panel.widget), row, s);
+  }
+  else gtk_box_append(GTK_BOX(panel.widget), button);
+  auto &picker = owner.tints.emplace_back(owner, hue, saturation, s, button, swatch);
+  picker.refresh(present(owner.context.find<operation_values>(owner.id)));
+  if(owner.context.pick) g_signal_connect(button, "clicked", G_CALLBACK(_pick), &picker);
+  if(swatch) g_signal_connect(swatch, "notify::rgba", G_CALLBACK(_choose), &picker);
+}
+
+panel_content field_panel(const panel_context &context, instance_id id, bool quick)
+{
+  const auto &params = present(context.find<operation_values>(id));
+  const auto &spec = operation(params.name);
+  if(quick && std::ranges::none_of(spec.fields, [](const field_spec &field) {
+       return std::holds_alternative<float>(field.initial) || std::holds_alternative<std::int32_t>(field.initial)
+              || std::holds_alternative<bool>(field.initial);
+     })) return {};
+  auto owner = std::make_shared<fields>(fields{context, id, {}, true, {}});
+  auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  g_object_set_data(G_OBJECT(box), "dt-operation-fields", owner.get());
+  for(const auto &field : spec.fields)
+  {
+    GtkWidget *widget;
+    const bool flag = std::holds_alternative<bool>(field.initial);
+    if(flag || !field.choices.empty())
+    {
+      std::vector<bauhaus::option> options;
+      if(flag) options = {{0, _("off")}, {1, _("on")}};
+      else
+        for(const auto *name : field.choices) options.push_back({int(options.size()), _(name)});
+      const auto current = flag ? int(params.get<bool>(field.key)) : params.get<std::int32_t>(field.key);
+      auto *label = gtk_label_new(_(field.label));
+      gtk_label_set_xalign(GTK_LABEL(label), 0);
+      gtk_box_append(GTK_BOX(box), label);
+      widget = bauhaus::chooser(_(field.label), options, current, [owner, key = field.key, flag](int value) {
+        owner->replace(key, flag ? field_value(bool(value)) : field_value(std::int32_t(value)));
+      });
+    }
+    else
+    {
+      const auto *f = std::get_if<float>(&field.initial);
+      const auto *i = std::get_if<std::int32_t>(&field.initial);
+      if(!f && !i) continue;
+      const double reset = f ? double(*f) : *i;
+      const double value = f ? double(params.get(field.key)) : params.get<std::int32_t>(field.key);
+      const auto scale = field.display_scale;
+      const bauhaus::limits range{field.min * scale, field.max * scale, field.step * scale,
+                                  reset * scale, field.digits,
+                                  field.soft_min * scale, field.soft_max * scale};
+      widget = bauhaus::slider(_(field.label), range, value * scale,
+                               [owner, &field](drag_phase phase, double v) { owner->drag(field, phase, v); });
+    }
+    if(field.tooltip) gtk_widget_set_tooltip_text(widget, _(field.tooltip));
+    gtk_box_append(GTK_BOX(box), widget);
+    owner->widgets.emplace_back(&field, widget);
+    if(quick) break;
+  }
+  if(!quick && !spec.presets.empty())
+  {
+    std::vector<bauhaus::option> choices{{0, _("apply preset")}};
+    for(const auto &choice : spec.presets) choices.push_back({int(choices.size()), _(choice.label)});
+    owner->presets = bauhaus::chooser(_("apply preset"), choices, 0, [owner, &spec](int index) {
+      if(!owner->attached || !index) return;
+      bauhaus::set_choice(owner->presets, 0);
+      auto params = preset(spec.name, spec.presets[index - 1]);
+      owner->context.actions.send(owner->context.editor.id(), replace_settings{owner->id, std::move(params)});
+    });
+    gtk_box_append(GTK_BOX(box), owner->presets);
+  }
+  return {box, [owner, box] {
+    g_object_set_data(G_OBJECT(box), "dt-operation-fields", nullptr);
+    owner->unbind();
+  }, [owner](const instance &item) {
+    owner->refresh(std::get<operation_values>(item.params));
+  }, gtk_widget_get_first_child(box)};
+}
+
+void append_operation_panels(std::vector<panel_definition> &panels)
+{
+  for(const auto *spec : operations())
+  {
+    auto build = _builder(spec->name);
+    if(!build) build = [](const panel_context &context, instance_id id) { return field_panel(context, id); };
+    auto quick = _quick_builder(spec->name);
+    if(!quick) quick = [](const panel_context &c, instance_id id) { return field_panel(c, id, true); };
+    panels.push_back({spec->name, spec->label, nullptr, build,
+        [](const panel_context &c, instance_id id) -> settings {
+          return defaults(present(c.find<operation_values>(id)).name);
+        },
+        quick});
+  }
+}
+}

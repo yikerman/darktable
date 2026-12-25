@@ -20,8 +20,8 @@ Checks: >
   clang-analyzer-unix.*,
   modernize-use-override
 WarningsAsErrors: ''
-HeaderFilterRegex: '/src/'
-ExcludeHeaderFilterRegex: '/src/(external|iop)/'
+HeaderFilterRegex: '/(src|tests)/'
+ExcludeHeaderFilterRegex: '/src/external/'
 CheckOptions:
   # an exception that leaves main() ends a test or tool with its message
   - key: bugprone-exception-escape.CheckMain

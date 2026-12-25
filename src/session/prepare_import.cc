@@ -1,0 +1,46 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "session/prepare_import.h"
+#include "catalog/catalog_schema/locations.h"
+#include "codecs/geotags.h"
+#include "codecs/input.h"
+#include "core/work_queue.h"
+#include "runtime/photo.h"
+
+namespace dt
+{
+photo_import prepare_import(const std::filesystem::path &file, std::stop_token stop)
+{
+  check_canceled(stop);
+  const auto path = catalog_detail::location(file);
+  if(!std::filesystem::is_regular_file(path)) throw std::invalid_argument("expected an original file");
+  const auto bytes = pinned_source::read(path);
+  if(!bytes) throw std::invalid_argument("unavailable original");
+  check_canceled(stop);
+  const auto decoded = decode_source(*bytes);
+  check_canceled(stop);
+  photo_import photo{path, initial_edit(decoded), read_camera(bytes->bytes())};
+  const auto &facts = decoded.facts;
+  auto &fields = photo.metadata;
+  fields.merge(geo::read_fields(bytes->bytes()));
+  if(!facts.make.empty()) fields["make"] = facts.make;
+  if(!facts.model.empty()) fields["model"] = facts.model;
+  const auto shown = photo_bounds(photo.defaults, decoded);
+  fields["width"] = std::to_string(shown.width);
+  fields["height"] = std::to_string(shown.height);
+  fields["full_width"] = std::to_string(facts.full.width);
+  fields["full_height"] = std::to_string(facts.full.height);
+  fields["monochrome"] = facts.kind() == input_kind::monochrome ? "1" : "0";
+  if(facts.mosaic()) fields["kind"] = "raw";
+  else if(facts.decoder == image_decoder::pfm || facts.decoder == image_decoder::rgbe
+          || facts.decoder == image_decoder::exr
+          || (facts.cicp && dt_colorspaces_hdr_transfer(*facts.cicp) != DT_HDR_NONE)) fields["kind"] = "hdr";
+  else fields.emplace("kind", "standard");
+  return photo;
+}
+}

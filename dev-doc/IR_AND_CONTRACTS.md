@@ -1,0 +1,84 @@
+# The edit and its contracts
+
+## An edit is a value
+
+`dt::edit` in `src/ir/edit.h` says everything about the look of one photograph: the source, an ordered stack of
+instances, masks, the working space and the output target. It holds no widget, path, connection or history. A change
+makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<const edit>`.
+
+- Things are named by identity. `source_id` and `asset_id` are the SHA-256 of the bytes. `instance_id` and `mask_id`
+  stay the same while the stack is reordered or undone.
+- An instance has `settings`: a built-in type such as `exposure` or `demosaic`, or `operation_values` with the name
+  and the fields of a registered operation.
+- `find_instance()` returns null once an instance has left the edit. An edit changes before its event arrives, so
+  every callback has to check.
+- A mask belongs to the instance that produces it. Groups refer to other masks.
+
+`validate_order()` decides whether a stack is valid. `insert_instance()`, `move_instance()` and the others in
+`src/ir/edit_order.h` return an `order_error` and leave the edit alone if the result would be invalid.
+
+## Registered operations
+
+An `operation_spec` declares the fields of an operation with their ranges, and what the runtime needs to know:
+
+- `support` gives the radius around a sample and the scratch memory. A negative radius means the whole image.
+- `region` names the input of an output window, if it is not a uniform radius.
+- `geometry` is for an operation whose output has another frame. Its `forward` and `reverse` are inverse to each
+  other, and straight lines stay straight. Such an operation does not blend.
+- `view` declares the settings of a diagnostic picture. They never belong to an edit.
+- `uses_target` is set if the result depends on the output.
+
+A tool on the photograph whose view a later change of frame could hide calls `unframe()` for its request.
+
+`operation_values::get()` ends the process on a field that does not exist. `valid_operation()` checks values from
+outside. Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
+the operation says otherwise.
+
+## Saved edits stay readable
+
+`encode_edit()` writes the current form and `decode_edit()` reads every earlier one.
+
+- A change of the fields of an operation needs one function at the end of `operation_spec::upgrades`. It takes the
+  fields of the last version to the new one and gives the same result. Never change an earlier step.
+- A change of the built-in settings, blending or masks needs a higher `edit_encoding` and new fixtures in
+  `tests/unit/UPGRADE`.
+- A change of the catalog's tables is one more step in `src/catalog/catalog_schema/steps.cc`. Never edit an earlier
+  one, and never rewrite stored edits.
+- An edit with an operation that this build does not have is refused as a whole, with the name of the operation.
+  The stored bytes stay as they are.
+
+## Requests
+
+`capture_request()` freezes what a render needs: the revision closure, the target and the options. A worker reads
+nothing else. It never opens the catalog, follows a path or asks for the current edit. The closure lists nested
+revisions before their users. Equal requests can share pixels, but only the current `request_id` of a view may
+change that view.
+
+## The catalog
+
+One SQLite file holds a library. A connection belongs to one thread. Pass `catalog_store::file()` to a worker, which
+opens its own. Changes go through a `catalog_write`. It takes effect with `commit()`, and is dropped otherwise.
+
+| Opener | For |
+|---|---|
+| `catalog_store(file)` | may create the catalog. Only the start of the desktop and tests |
+| `existing(file)` | everything else that writes |
+| `read_only(file)` | readers. The file never changes |
+| `maintenance(file)` | needs the catalog alone, such as `collect_unreachable()` |
+| `snapshot(file)` | a finished file that nothing writes, such as a backup |
+
+- The lock is a file `NAME-lock` beside the catalog. It stays there. Code that lists a folder has to skip it.
+- `catalog_error::busy()` tells a catalog that is in use from a broken one.
+- SQL stays in `src/catalog`. Other layers call functions that return values.
+- `edit_events` belongs to the owner's thread. Publish after the commit. A receiver that wants another change waits
+  until `publishing()` is false.
+
+## Errors
+
+- What a caller can expect is a return value: `std::optional`, an enum such as `order_error`, or a result such as
+  `file_result`.
+- What stops the work is an exception: a file, SQLite, a codec, memory, `job_canceled`. Destructors undo what was
+  begun.
+- A broken contract is a defect. `broken_contract()` and `present()` in `src/core/contract.h` end the process with
+  the place, before anything wrong is saved.
+- Check input where it enters. Behind that, rely on it.

@@ -1,0 +1,3 @@
+set(dt_features_opencl_layer_f16 cl_half)
+set(dt_features_vulkan_layer_f16 vk_float16)
+set(dt_features_vulkan_layer_u8 vk_int8)

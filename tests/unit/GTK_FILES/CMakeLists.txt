@@ -1,0 +1,5 @@
+dt_test(GTK_FILES_QUEUE queue.cc dt_import dt_batch TIFF::TIFF)
+if(BUILD_DESKTOP)
+  dt_gtk_test(GTK_FILES files.cc TIFF::TIFF)
+  dt_desktop(test_GTK_FILES)
+endif()

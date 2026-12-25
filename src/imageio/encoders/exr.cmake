@@ -1,8 +1,0 @@
-option(USE_OPENEXR "Build the OpenEXR encoder when available" ON)
-if(USE_OPENEXR)
-  find_package(OpenEXR 3 CONFIG QUIET)
-  if(TARGET OpenEXR::OpenEXR)
-    dt_encoder(exr OpenEXR::OpenEXR PkgConfig::LCMS2 dt_hl_layer_f16_cpu dt_hl_layer_f32_cpu)
-    dt_uses_rtti(${DT_SRC}/imageio/encoders/exr.cc)
-  endif()
-endif()

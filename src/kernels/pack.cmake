@@ -1,0 +1,2 @@
+set(dt_features_vulkan_pack_u8 vk_int8)
+set(dt_features_vulkan_pq_light_u8 vk_int8)

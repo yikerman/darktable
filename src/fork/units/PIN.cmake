@@ -1,6 +1,0 @@
-add_library(dt_pin STATIC ${DT_SRC}/control/jobs/pinned_export.cc)
-target_link_libraries(dt_pin PUBLIC dt_queue dt_request dt_session)
-dt_test(PIN ${DT_TESTS}/PIN/pinned.cc dt_pin)
-if(BUILD_TESTING)
-  set_tests_properties(PIN PROPERTIES TIMEOUT 30)
-endif()

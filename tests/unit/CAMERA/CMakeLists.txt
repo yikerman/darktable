@@ -1,0 +1,5 @@
+dt_test(CAMERA session.cc dt_camera)
+target_compile_definitions(test_CAMERA PRIVATE DT_TEST_CAMERA=$<BOOL:${USE_CAMERA}>)
+set_tests_properties(CAMERA PROPERTIES TIMEOUT 15)
+dt_gtk_test(CAMERA_VIEW desktop.cc dt_tethering)
+dt_gtk_run(CAMERA_VIEW_2X env GDK_SCALE=2 $<TARGET_FILE:test_CAMERA_VIEW>)

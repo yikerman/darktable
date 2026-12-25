@@ -1,0 +1,36 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "core/color_types.h"
+#include "core/source.h"
+
+namespace dt
+{
+struct bound_target
+{
+  dt_color_target_t settings;
+  std::optional<pinned_asset> profile;
+  color_model model;
+  bool linear_rgb = false;
+
+  bool operator==(const bound_target &other) const;
+};
+
+struct display_targets
+{
+  bound_target monitor;
+  std::optional<bound_target> proof{};
+  bool paper = false;
+};
+
+// the caller chooses profile bytes by content. a worker never opens a filename.
+bound_target bind_target(dt_color_target_t settings, std::optional<pinned_asset> profile = {});
+bound_target bind_delivery(dt_color_target_t image, std::optional<pinned_asset> profile,
+                           const std::optional<bound_target> &replacement);
+}

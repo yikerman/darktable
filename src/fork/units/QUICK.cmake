@@ -1,5 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_quick STATIC ${DT_SRC}/gui/accelerators.cc ${DT_SRC}/libs/modulegroups.cc)
-  target_link_libraries(dt_quick PUBLIC dt_control)
-  dt_gtk_test(QUICK ${DT_TESTS}/QUICK/fields.cc dt_quick)
-endif()

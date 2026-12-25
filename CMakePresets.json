@@ -1,0 +1,152 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {"major": 3, "minor": 28, "patch": 0},
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {"BUILD_TESTING": "ON", "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"}
+    },
+    {
+      "name": "dev",
+      "displayName": "everyday build and the whole suite",
+      "inherits": "base",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "", "CMAKE_C_FLAGS": "-O2 -g1", "CMAKE_CXX_FLAGS": "-O2 -g1"}
+    },
+    {
+      "name": "release",
+      "displayName": "as installed",
+      "inherits": "base",
+      "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}
+    },
+    {
+      "name": "headless",
+      "displayName": "without the desktop and GTK",
+      "inherits": "dev",
+      "cacheVariables": {"BUILD_DESKTOP": "OFF"}
+    },
+    {
+      "name": "gpu",
+      "displayName": "kernels for OpenCL and Vulkan devices as well",
+      "inherits": "dev",
+      "cacheVariables": {"DT_GPUS": "opencl;vulkan"}
+    },
+    {
+      "name": "asan",
+      "displayName": "Clang with ASan and UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "",
+        "CMAKE_C_FLAGS": "-O1 -g1",
+        "CMAKE_CXX_FLAGS": "-O1 -g1",
+        "DT_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "Clang with TSan",
+      "inherits": "asan",
+      "cacheVariables": {"DT_SANITIZE": "thread"}
+    },
+    {
+      "name": "tidy",
+      "displayName": "clang-tidy over all sources",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "",
+        "CMAKE_C_FLAGS": "-O0",
+        "CMAKE_CXX_FLAGS": "-O0"
+      }
+    }
+  ],
+  "buildPresets": [
+    {"name": "dev", "configurePreset": "dev"},
+    {"name": "release", "configurePreset": "release"},
+    {"name": "headless", "configurePreset": "headless"},
+    {"name": "gpu", "configurePreset": "gpu"},
+    {"name": "asan", "configurePreset": "asan"},
+    {"name": "tsan", "configurePreset": "tsan"},
+    {"name": "tidy", "configurePreset": "tidy", "targets": ["tidy"]}
+  ],
+  "testPresets": [
+    {"name": "base", "hidden": true, "output": {"outputOnFailure": true}},
+    {"name": "dev", "inherits": "base", "configurePreset": "dev"},
+    {"name": "release", "inherits": "base", "configurePreset": "release"},
+    {"name": "headless", "inherits": "base", "configurePreset": "headless"},
+    {"name": "asan", "inherits": "base", "configurePreset": "asan"},
+    {
+      "name": "gpu",
+      "displayName": "what runs on a device",
+      "inherits": "base",
+      "configurePreset": "gpu",
+      "filter": {"include": {"name": "_(opencl|vulkan|unavailable)$"}}
+    },
+    {
+      "name": "tsan",
+      "displayName": "what runs on more than one thread",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": {"include": {"name": "^(LOAD|SWITCH|LIFECYCLE|QUEUE|CRASH|DESK|DESK_SAVE)$"}}
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "dev",
+      "steps": [
+        {"type": "configure", "name": "dev"},
+        {"type": "build", "name": "dev"},
+        {"type": "test", "name": "dev"}
+      ]
+    },
+    {
+      "name": "release",
+      "steps": [
+        {"type": "configure", "name": "release"},
+        {"type": "build", "name": "release"},
+        {"type": "test", "name": "release"}
+      ]
+    },
+    {
+      "name": "headless",
+      "steps": [
+        {"type": "configure", "name": "headless"},
+        {"type": "build", "name": "headless"},
+        {"type": "test", "name": "headless"}
+      ]
+    },
+    {
+      "name": "gpu",
+      "steps": [
+        {"type": "configure", "name": "gpu"},
+        {"type": "build", "name": "gpu"},
+        {"type": "test", "name": "gpu"}
+      ]
+    },
+    {
+      "name": "asan",
+      "steps": [
+        {"type": "configure", "name": "asan"},
+        {"type": "build", "name": "asan"},
+        {"type": "test", "name": "asan"}
+      ]
+    },
+    {
+      "name": "tsan",
+      "steps": [
+        {"type": "configure", "name": "tsan"},
+        {"type": "build", "name": "tsan"},
+        {"type": "test", "name": "tsan"}
+      ]
+    },
+    {
+      "name": "tidy",
+      "steps": [{"type": "configure", "name": "tidy"}, {"type": "build", "name": "tidy"}]
+    }
+  ]
+}

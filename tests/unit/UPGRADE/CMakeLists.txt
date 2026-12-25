@@ -1,0 +1,10 @@
+dt_test(UPGRADE edits.cc dt_codec dt_operation_specs)
+# these define their own operations in place of the generated list
+dt_test(UPGRADE_OPERATIONS operations.cc dt_portable dt_style dt_document)
+dt_test(UPGRADE_CATALOG catalog.cc dt_portable dt_retention)
+foreach(name IN ITEMS UPGRADE_OPERATIONS UPGRADE_CATALOG)
+  target_sources(test_${name} PRIVATE operation_specs.cc)
+endforeach()
+foreach(name IN ITEMS UPGRADE UPGRADE_OPERATIONS UPGRADE_CATALOG)
+  target_compile_definitions(test_${name} PRIVATE DT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}")
+endforeach()

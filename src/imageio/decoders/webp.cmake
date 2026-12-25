@@ -1,7 +1,0 @@
-option(USE_WEBP "Use libwebp for WebP" ON)
-if(USE_WEBP)
-  pkg_check_modules(DT_WEBP_INPUT QUIET IMPORTED_TARGET libwebp>=1.0 libwebpmux)
-  if(DT_WEBP_INPUT_FOUND)
-    dt_decoder(webp 10 PkgConfig::DT_WEBP_INPUT)
-  endif()
-endif()

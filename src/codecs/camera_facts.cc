@@ -1,0 +1,345 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "codecs/camera_facts.h"
+
+#include <exiv2/exiv2.hpp>
+#include <glib.h>
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <initializer_list>
+#include <locale.h>
+
+namespace dt
+{
+std::span<const camera_field> camera_fields()
+{
+  static constexpr camera_field fields[]{
+    {"make", false}, {"model", false}, {"lens", false}, {"exposure", true}, {"exposure_bias", true},
+    {"aperture", true}, {"iso", true}, {"focal_length", true}, {"crop_factor", true},
+    {"focus_distance", true}, {"flash", false}, {"white_balance", false}, {"exposure_program", false},
+    {"metering_mode", false}, {"capture_time", false}, {"gps", false}, {"kind", false},
+    {"monochrome", true}, {"width", true}, {"height", true}, {"full_width", true}, {"full_height", true},
+    {"artist", false}, {"description", false}, {"copyright", false}};
+  return fields;
+}
+
+std::optional<double> fact_number(std::string_view text)
+{
+  double value;
+  const auto end = text.data() + text.size();
+  const auto result = std::from_chars(text.data(), end, value);
+  if(result.ec != std::errc{} || result.ptr != end || !std::isfinite(value)) return {};
+  return value;
+}
+
+static std::string _text(auto value)
+{
+  char buffer[512]; // the largest double has 309 digits
+  return {buffer, std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed).ptr};
+}
+
+std::string fact_text(float value) { return _text(value); }
+std::string fact_text(double value) { return _text(value); }
+
+static bool _like(std::string_view pattern, std::string_view text)
+{
+  const auto star = pattern.find('*');
+  const auto same = [](std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, {}, g_ascii_tolower, g_ascii_tolower);
+  };
+  if(star == pattern.npos) return same(pattern, text);
+  if(text.size() < star || !same(pattern.substr(0, star), text.substr(0, star))) return false;
+  pattern.remove_prefix(star + 1);
+  for(auto i = star; i <= text.size(); ++i)
+    if(_like(pattern, text.substr(i))) return true;
+  return false;
+}
+
+bool matches(std::span<const fact_condition> rule, const metadata_fields &facts)
+{
+  const auto holds = [&](const fact_condition &condition) {
+    const auto fact = facts.find(condition.key);
+    if(fact == facts.end()) return false;
+    if(condition.pattern) return _like(*condition.pattern, fact->second);
+    const auto value = fact_number(fact->second);
+    return value && (!condition.low || *value >= *condition.low) && (!condition.high || *value <= *condition.high);
+  };
+  return std::ranges::all_of(rule, [&](const fact_condition &required) {
+    return std::ranges::any_of(rule, [&](const fact_condition &other) {
+      return other.key == required.key && holds(other);
+    });
+  });
+}
+
+namespace
+{
+// Exiv2 translates tag values and parses numbers in the locale of the thread
+struct neutral_locale
+{
+  const locale_t own = newlocale(LC_ALL_MASK, "C.UTF-8", nullptr), previous = uselocale(own);
+  ~neutral_locale()
+  {
+    uselocale(previous);
+    freelocale(own);
+  }
+};
+
+struct reader
+{
+  const Exiv2::ExifData &tags;
+  metadata_fields fields{};
+  using tag = const Exiv2::Exifdatum *;
+  using easy_access = Exiv2::ExifData::const_iterator (*)(const Exiv2::ExifData &);
+
+  tag find(std::initializer_list<const char *> names) const
+  {
+    for(const auto *name : names)
+      if(const auto it = tags.findKey(Exiv2::ExifKey(name)); it != tags.end() && it->size()) return &*it;
+    return nullptr;
+  }
+
+  tag find(easy_access search) const
+  {
+    const auto it = search(tags);
+    return it != tags.end() && it->size() ? &*it : nullptr;
+  }
+
+  std::string text(tag value) const
+  {
+    if(!value) return {};
+    auto text = value->print(&tags);
+    text.erase(std::min(text.find('\0'), text.size()));
+    if(!g_utf8_validate(text.data(), text.size(), nullptr))
+    {
+      g_autofree char *converted = g_convert(text.data(), text.size(), "UTF-8", "LATIN1", nullptr, nullptr, nullptr);
+      text = converted ? converted : "";
+    }
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if(first == text.npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+  }
+
+  void put(const char *key, std::string value)
+  {
+    if(!value.empty()) fields.insert_or_assign(key, std::move(value));
+  }
+
+  void put(const char *key, float value)
+  {
+    if(std::isfinite(value) && value > 0) put(key, fact_text(value));
+  }
+
+  // a code without a name prints as the useless "(n)"
+  void put_mode(const char *key, tag value)
+  {
+    if(auto name = text(value); value && name != "(" + std::to_string(value->toInt64()) + ")")
+      put(key, std::move(name));
+  }
+
+  float exposure() const
+  {
+    if(auto t = find(Exiv2::exposureTime)) return t->toFloat();
+    auto t = find({"Exif.Photo.ShutterSpeedValue", "Exif.Image.ShutterSpeedValue"});
+    return t ? std::exp2(-t->toFloat()) : 0;
+  }
+
+  float aperture() const
+  {
+    if(auto t = find(Exiv2::fNumber)) return t->toFloat();
+    auto t = find({"Exif.Photo.ApertureValue", "Exif.Image.ApertureValue"});
+    return t ? std::exp2(t->toFloat() / 2) : 0;
+  }
+
+  float printed(tag value) const
+  {
+    return std::strtof(value->print(&tags).c_str(), nullptr);
+  }
+
+  float iso(const std::string &make) const
+  {
+    float value = 0;
+    if(auto t = find(Exiv2::isoSpeed))
+      // Nikon stores a pair for its Lo and Hi modes
+      value = t->key() == "Exif.Photo.ISOSpeedRatings" ? t->toFloat(t->count() > 1 ? 1 : 0) : printed(t);
+    if(value != 0 && value != 65535) return value;
+    // the standard tag has 16 bits
+    if(auto t = find({"Exif.PentaxDng.ISO", "Exif.Pentax.ISO"})) return printed(t);
+    if(make == "SONY" || make == "Canon")
+      if(auto t = find({"Exif.Photo.RecommendedExposureIndex"})) return t->toFloat();
+    return value;
+  }
+
+  float focal_length() const
+  {
+    const auto t = find(Exiv2::focalLength);
+    if(!t) return 0;
+    if(t->key() != "Exif.Canon.FocalLength" || t->count() != 4) return t->toFloat();
+    // a record in units of the lens, not in mm as common/exif.cc:2325 has it
+    const auto lens = find({"Exif.CanonCs.Lens"});
+    const float units = lens && lens->count() > 2 ? lens->toFloat(2) : 1;
+    return t->toFloat(1) / (units > 0 ? units : 1);
+  }
+
+  float crop_factor(const std::string &model, float focal) const
+  {
+    // cameras whose tags are missing or wrong, see common/exif.cc:93
+    static constexpr std::pair<std::string_view, float> known[]{
+      {"Canon EOS 5D Mark IV", 1.f}, {"Canon EOS 6D Mark II", 1.f}, {"FinePix SL1000", 5.6f},
+      {"FinePix E550", 4.65f}, {"XF10", 1.5f}, {"FinePix S1", 5.6f}, {"FinePix HS10 HS11", 5.64f}};
+    for(const auto &[name, factor] : known)
+      if(model == name) return factor;
+
+    const double full_frame = std::hypot(36., 24.);
+    if(auto t = find({"Exif.Photo.FocalLengthIn35mmFilm"}); t && t->toFloat() > 0 && focal > 0)
+      return t->toFloat() / focal;
+    if(const auto x = find({"Exif.Photo.FocalPlaneXResolution"}), y = find({"Exif.Photo.FocalPlaneYResolution"});
+       x && y)
+    {
+      const auto unit = find({"Exif.Photo.FocalPlaneResolutionUnit"});
+      const auto code = unit ? unit->toInt64() : 1;
+      const double mm = code == 2 ? 25.4 : code == 3 ? 10 : 1;
+      // the resolution refers to these dimensions. in a DNG the plain image
+      // tags can describe the preview, so they come last
+      auto width = find({"Exif.Photo.PixelXDimension"}), height = find({"Exif.Photo.PixelYDimension"});
+      if(!width || !width->toInt64())
+      {
+        const auto primary = find({"Exif.SubImage1.NewSubfileType"});
+        if(primary && primary->toInt64() == 0)
+        {
+          width = find({"Exif.SubImage1.ImageWidth"});
+          height = find({"Exif.SubImage1.ImageLength"});
+        }
+      }
+      if(!width || !width->toInt64())
+      {
+        width = find({"Exif.Image.ImageWidth"});
+        height = find({"Exif.Image.ImageLength"});
+      }
+      if(width && height)
+      {
+        const double w = width->toFloat() / x->toFloat() * mm, h = height->toFloat() / y->toFloat() * mm;
+        const float factor = full_frame / std::hypot(w, h);
+        // the common sensors have rounded factors
+        for(float exact : {1.f, 2.f})
+          if(std::abs(exact - factor) < .1f) return exact;
+        if(std::isfinite(factor) && factor > 0) return factor;
+      }
+    }
+    const auto t = find({"Exif.OlympusEq.FocalPlaneDiagonal", "Exif.Olympus.FocalPlaneDiagonal"});
+    return t ? full_frame / t->toFloat() : 0;
+  }
+
+  float focus_distance() const
+  {
+    const auto nikon = [](float value) { return .01f * std::pow(10.f, value / 40); };
+    if(auto lens = find({"Exif.NikonLd4.LensID"}); lens && lens->toInt64())
+    {
+      const auto t = find({"Exif.NikonLd4.FocusDistance2"});
+      return t ? nikon(t->toFloat() / 256) : 0;
+    }
+    if(auto t = find({"Exif.NikonLd2.FocusDistance", "Exif.NikonLd3.FocusDistance", "Exif.NikonLd4.FocusDistance"}))
+      return nikon(t->toFloat());
+    // the numerator is in mm, some cameras write a wrong denominator
+    if(auto t = find({"Exif.OlympusFi.FocusDistance"})) return .001f * t->toRational(0).first;
+    if(auto upper = find({"Exif.CanonFi.FocusDistanceUpper"}))
+    {
+      const auto known = [](float v) { return v > 0 && v < 0xffff; };
+      const auto lower = find({"Exif.CanonFi.FocusDistanceLower"});
+      const float far = upper->toFloat(), near = lower ? lower->toFloat() : 0;
+      return known(far) ? (known(near) ? (far + near) / 200 : far / 100) : 0;
+    }
+    if(auto t = find({"Exif.CanonSi.SubjectDistance"})) return t->toFloat() / 100;
+    if(auto t = find(Exiv2::subjectDistance)) return t->toFloat();
+    // http://u88.n24.queensu.ca/exiftool/forum/index.php/topic,3688.msg29653.html#msg29653
+    const auto position = find({"Exif.Sony2Fp.FocusPosition2"}), focal = find({"Exif.Photo.FocalLengthIn35mmFilm"});
+    if(position && position->toFloat() != 0 && focal)
+      return (std::exp2(position->toFloat() / 16 - 5) + 1) * focal->toFloat() / 1000;
+    return 0;
+  }
+
+  std::string lens() const
+  {
+    const auto written = [&] { return text(find({"Exif.Photo.LensModel"})); };
+    std::string name;
+    const auto canon = find({"Exif.CanonCs.LensType"});
+    const auto code = canon ? canon->toInt64() : 0;
+    if(code != 0 && code != 61182 && code != 65535) name = text(canon); // the last two are RF and unknown lenses
+    else if(auto t = find({"Exif.Canon.LensModel", "Exif.PentaxDng.LensType", "Exif.Panasonic.LensType"}))
+      name = text(t);
+    else if(auto t = find({"Exif.OlympusEq.LensType"}))
+    {
+      name = text(t);
+      // a lens without electronics, or one that Exiv2 does not know
+      if(t->toString() == "0 0 0 0 0 0")
+      {
+        if(auto typed = written(); !typed.empty()) name = std::move(typed);
+      }
+      else if(name.find_first_not_of(" 1234567890") == name.npos)
+        if(auto t2 = find({"Exif.OlympusEq.LensModel", "Exif.Photo.LensModel"})) name = text(t2);
+    }
+    else if(auto id = find({"Exif.NikonLd4.LensID"}); id && id->toInt64() == 0)
+      name = text(find({"Exif.NikonLd4.LensIDNumber"})); // an F mount lens
+    else name = text(find(Exiv2::lensName));
+
+    // an unknown lens ends with its number in parentheses
+    if(name.ends_with(')'))
+      if(const auto open = name.find_last_not_of("0123456789", name.size() - 2);
+         open != name.npos && name[open] == '(' && open + 2 < name.size())
+        if(auto model = written(); !model.empty()) name = std::move(model);
+
+    if(name == "n/a") return {};
+    if(name.starts_with("RF-S")) name = "Canon RF-S " + name.substr(4);
+    else if(name.starts_with("RF")) name = "Canon RF " + name.substr(2);
+    if(name.starts_with("NIKKOR ") || name.starts_with("TAMRON ") || name.starts_with("VILTROX"))
+      std::transform(name.begin() + 1, name.begin() + 7, name.begin() + 1, g_ascii_tolower);
+    if(auto make = find({"Exif.Photo.LensMake"});
+       make && make->toString() == "SIGMA" && !name.empty() && !_like("sigma*", name)) name = "Sigma " + name;
+    return name;
+  }
+};
+}
+
+metadata_fields read_camera(std::span<const std::uint8_t> original)
+{
+  const neutral_locale scope;
+  try
+  {
+    auto file = Exiv2::ImageFactory::open(original.data(), original.size());
+    file->readMetadata();
+    reader r{file->exifData()};
+    r.put("make", r.text(r.find({"Exif.Image.Make", "Exif.PanasonicRaw.Make"})));
+    r.put("model", r.text(r.find({"Exif.Image.Model", "Exif.PanasonicRaw.Model"})));
+    r.put("exposure", r.exposure());
+    if(auto t = r.find({"Exif.Photo.ExposureBiasValue", "Exif.Image.ExposureBiasValue"});
+       t && std::isfinite(t->toFloat())) r.put("exposure_bias", fact_text(t->toFloat()));
+    r.put("aperture", r.aperture());
+    r.put("iso", r.iso(r.fields["make"]));
+    const auto focal = r.focal_length();
+    r.put("focal_length", focal);
+    r.put("crop_factor", r.crop_factor(r.fields["model"], focal));
+    r.put("focus_distance", r.focus_distance());
+    r.put("lens", r.lens());
+    r.put_mode("white_balance", r.find(Exiv2::whiteBalance));
+    r.put("flash", r.text(r.find({"Exif.Photo.Flash"})));
+    if(auto t = r.find({"Exif.Photo.ExposureProgram"}); t && t->toInt64()) r.put_mode("exposure_program", t);
+    if(auto t = r.find({"Exif.Photo.MeteringMode"}); t && t->toInt64()) r.put_mode("metering_mode", t);
+    r.put("artist", r.text(r.find({"Exif.Image.Artist", "Exif.Canon.OwnerName"})));
+    auto comment = r.text(r.find({"Exif.Photo.UserComment"}));
+    if(comment.empty() || comment == "binary comment") comment = r.text(r.find({"Exif.Image.ImageDescription"}));
+    r.put("description", std::move(comment));
+    r.put("copyright", r.text(r.find({"Exif.Image.Copyright"})));
+    if(auto t = r.find({"Exif.Image.SampleFormat"}); t && t->toInt64() == 3) r.put("kind", "hdr"); // floating TIFF
+    std::erase_if(r.fields, [](const auto &field) { return field.second.empty(); });
+    return std::move(r.fields);
+  }
+  catch(const Exiv2::Error &) {} // decoded formats such as PFM need not have an Exiv2 reader
+  return {};
+}
+}

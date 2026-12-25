@@ -1,0 +1,25 @@
+pkg_get_variable(resources_compiler gio-2.0 glib_compile_resources)
+set(data_root "${PROJECT_SOURCE_DIR}/data")
+file(GLOB palettes CONFIGURE_DEPENDS RELATIVE "${data_root}" "${data_root}/themes/gtk4/*.css")
+file(GLOB icons CONFIGURE_DEPENDS RELATIVE "${data_root}" "${data_root}/pixmaps/plugins/darkroom/*.svg")
+set(resources "<gresources><gresource prefix=\"/org/darktable/themes\">")
+set(icons_css "")
+set(inputs "")
+foreach(file IN LISTS palettes icons)
+  get_filename_component(name "${file}" NAME)
+  string(APPEND resources "<file alias=\"${name}\">${file}</file>")
+  list(APPEND inputs "${data_root}/${file}")
+  if(name MATCHES "^(.+)\\.svg$")
+    string(APPEND icons_css ".module-icon#${CMAKE_MATCH_1} { background-image: url('${name}'); }\n")
+  endif()
+endforeach()
+string(APPEND resources "<file>symbols.css</file></gresource></gresources>")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/symbols.css" CONTENT "${icons_css}" @ONLY)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/theme.xml" CONTENT "${resources}" @ONLY)
+add_custom_command(OUTPUT theme-resources.c
+  COMMAND "${resources_compiler}" --generate-source --manual-register --c-name=dt_theme
+          "--sourcedir=${data_root}" --sourcedir=. --target=theme-resources.c theme.xml
+  DEPENDS ${inputs} "${CMAKE_CURRENT_BINARY_DIR}/symbols.css" "${CMAKE_CURRENT_BINARY_DIR}/theme.xml"
+  VERBATIM)
+add_library(dt_theme STATIC gui/desktop/theme.cc theme-resources.c)
+target_link_libraries(dt_theme PUBLIC PkgConfig::GTK4)

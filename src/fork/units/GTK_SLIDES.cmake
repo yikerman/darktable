@@ -1,8 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_slideshow STATIC ${DT_SRC}/views/slideshow.cc)
-  target_link_libraries(dt_slideshow PUBLIC dt_thumbtable)
-  dt_gtk_test(GTK_SLIDES ${DT_TESTS}/GTK_SLIDES/slides.cc dt_slideshow dt_files TIFF::TIFF)
-  if(BUILD_TESTING)
-    dt_gtk_run(GTK_SLIDES_2X env GDK_SCALE=2 $<TARGET_FILE:test_GTK_SLIDES>)
-  endif()
-endif()

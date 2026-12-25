@@ -1,0 +1,21 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "catalog/browse.h"
+
+#include <gtk/gtk.h>
+#include <functional>
+
+namespace dt
+{
+// the panel owns pending edits and forgets them on unmap. refresh after changing the selection.
+GtkWidget *metadata_panel(catalog_store &store, edit_events &events, browse_session &browse,
+                          std::function<void(std::string)> report = {});
+void refresh_metadata(GtkWidget *panel);
+}

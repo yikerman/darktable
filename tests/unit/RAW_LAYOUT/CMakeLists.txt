@@ -1,0 +1,12 @@
+dt_test(RAW_LAYOUT layouts.cc dt_tiles dt_cache dt_codec dt_input_image dt_operations TIFF::TIFF)
+target_compile_definitions(test_RAW_LAYOUT PRIVATE
+  DT_TEST_RAWSPEED=$<BOOL:${DT_RAWSPEED}> DT_TEST_LIBRAW=$<BOOL:${DT_LIBRAW}>)
+foreach(device IN ITEMS cpu ${DT_GPUS})
+  if(NOT device STREQUAL "cpu")
+    add_test(NAME RAW_LAYOUT_${device} COMMAND test_RAW_LAYOUT ${device})
+  endif()
+  if(EXISTS "${DT_RAW_FIXTURES}/bayer4.crw")
+    add_test(NAME RAW_LAYOUT_camera_${device} COMMAND test_RAW_LAYOUT ${device} "${DT_RAW_FIXTURES}")
+  endif()
+endforeach()
+dt_gtk_test(RAW_LAYOUT_PANEL panel.cc dt_darkroom dt_import TIFF::TIFF)

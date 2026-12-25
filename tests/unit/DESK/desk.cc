@@ -1,0 +1,372 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "catalog/backup.h"
+#include "ui/gui/welcome.hpp"
+#include "ui/libs/file_jobs.hpp"
+#include "tests/unit/DESK/probe.h"
+#include "tests/unit/DESK/steps.h"
+#include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/profile.h"
+
+#include <semaphore>
+
+using namespace dt;
+using namespace dt::cases;
+
+static std::vector<std::string> _order(desk &d)
+{
+  std::vector<std::string> names;
+  for(const auto &p : d.panels().entries())
+    names.push_back(std::string(p.shown ? "" : "-") + (p.expanded ? "" : ">") + p.spec->name);
+  return names;
+}
+
+static void _expect(desk &d, const std::vector<std::string> &order, std::source_location site = std::source_location::current())
+{
+  std::string text;
+  for(const auto &name : _order(d)) text += name + " ";
+  if(_order(d) != order) g_error("order at %u is %s", site.line(), text.c_str());
+}
+
+static int _sidebar(desk &d, const char *panel)
+{
+  return gtk_widget_get_width(gtk_widget_get_ancestor(d.panels().widget(panel), GTK_TYPE_SCROLLED_WINDOW));
+}
+
+static void _registrations(GtkApplication *app, const cases::profile &paths)
+{
+  const auto a = paths.home / "a.tif", b = paths.home / "b.tif";
+  write_chart(a);
+  write_chart(b, 6);
+  {
+    cases::desktop d(app, paths.database);
+    const auto settled = [&] { return !d.busy(); };
+    check(probe.services == 1 && probe.applied == 1 && probe.built == 1);
+    check(d.panels().widget("probe") && !d.panels().widget("second"));
+    // the fragment replaced this part of the application
+    check(!d.actions().find("culling"));
+    import_files(d, {a, b});
+    wait(settled);
+    auto &browse = d.browse();
+    check(browse.size() == 2 && probe.updated > 1);
+    d.panels().expand("second", true);
+    check(probe.built == 2);
+
+    // a key reaches the action with the selection
+    const auto page = browse.page(0, 2);
+    browse.select(page.cell(1));
+    send("windowfocus --sync");
+    wait([&] { return gtk_window_is_active(d.window()); });
+    gtk_widget_grab_focus(d.table()->widget());
+    send("key j");
+    wait([&] { return probe.photos.size() == 1; });
+    check(probe.photos.front() == std::vector{page.cell(1).id});
+    click(GTK_WIDGET(d.window()), "probe action");
+    check(probe.photos.size() == 2);
+    // tab hides the panels from the view, and moves the focus among the panels
+    send("key Tab");
+    wait([&] { return !gtk_widget_get_mapped(d.panels().widget("probe")); });
+    gtk_widget_grab_focus(d.table()->widget());
+    send("key Tab");
+    wait([&] { return gtk_widget_get_mapped(d.panels().widget("probe")); });
+    auto *first = button(GTK_WIDGET(d.window()), "add tag");
+    check(first && gtk_widget_grab_focus(first));
+    send("key Tab");
+    wait([&] { return gtk_window_get_focus(d.window()) != first; });
+    check(gtk_widget_get_mapped(d.panels().widget("probe")));
+    d.run("probe/fail");
+    check(posted(d, "the probe failed") && !d.run("probe/module"));
+
+    // the preferences show the setting. a refused value changes nothing
+    const auto preferences = [&](int level) {
+      d.run("preferences");
+      wait([] { return window("preferences"); });
+      auto *dialog = window("preferences");
+      auto *label = find(GTK_WIDGET(dialog), [](GtkWidget *w) {
+        return GTK_IS_LABEL(w) && !g_strcmp0(gtk_label_get_text(GTK_LABEL(w)), "probe level");
+      });
+      gtk_spin_button_set_value(GTK_SPIN_BUTTON(gtk_label_get_mnemonic_widget(GTK_LABEL(label))), level);
+      click(GTK_WIDGET(dialog), "apply");
+      return dialog;
+    };
+    const auto engine = d.engine();
+    preferences(4);
+    wait([] { return !window("preferences"); });
+    check(probe.applied == 2 && settings_store(d.settings().file()).get(probe_level) == 4 && d.engine() == engine);
+    auto *refused = preferences(7);
+    check(window("preferences") && d.settings().get(probe_level) == 4 && probe.applied == 4);
+    check(settings_store(d.settings().file()).get(probe_level) == 4);
+    gtk_window_destroy(refused);
+
+    // views. one that cannot open leaves the present one, one that has to stay asks
+    check(d.show("probe") && d.view() == "probe" && probe.dropped == 2 && probe.built == 3);
+    check(!d.show("refused") && d.view() == "probe" && posted(d, "the probe is not ready"));
+    check(!d.show("missing"));
+    probe.stay = true;
+    check(!d.show("lighttable") && d.view() == "probe");
+    auto *question = [] {
+      auto *windows = gtk_window_get_toplevels();
+      for(guint i = 0; i < g_list_model_get_n_items(windows); ++i)
+      {
+        g_autoptr(GtkWindow) w = GTK_WINDOW(g_list_model_get_item(windows, i));
+        if(gtk_window_get_transient_for(w) && button(GTK_WIDGET(w), "leave without saving")) return w;
+      }
+      return static_cast<GtkWindow *>(nullptr);
+    }();
+    check(question);
+    click(GTK_WIDGET(question), "leave without saving");
+    wait([&] { return d.view() == "lighttable"; });
+    probe.stay = false;
+
+    // the header and menu of a module
+    check(d.open(page.cell(0).id));
+    wait([&] { return settled() && d.editor()->current(); });
+    d.run("add_exposure");
+    wait(settled);
+    check(probe.headers > 0);
+    const auto id = d.editor()->current()->document.editor.current()->stack.front().id;
+    const auto entries = d.modules().menu(id);
+    check(entries.size() == 1 && entries.front().label == "probe module");
+    entries.front().activate();
+    check(probe.module == id);
+
+    // one that a script adds while its view is on screen
+    auto added = d.panels().add({.name = "late", .label = "late", .views = {}, .side = panel_side::left, .position = 0,
+                                 .build = [](desk &) { return panel_instance{gtk_label_new("late")}; }});
+    check(d.panels().widget("late"));
+    check(d.show("lighttable"));
+    check(d.panels().widget("late"));
+    added.reset();
+    check(d.show("darkroom") && !d.panels().widget("late"));
+  }
+  check(!probe.services && probe.built == probe.dropped);
+}
+
+static void _layout(GtkApplication *app, const cases::profile &paths)
+{
+  std::vector<std::string> library, editor;
+  int width;
+  {
+    cases::desktop d(app, paths.database);
+    wait([&] { return !d.busy(); });
+    auto &panels = d.panels();
+    _expect(d, std::vector<std::string>{"probe", "second", "metadata"}); // expanded by the first test
+    panels.move("probe", 1);
+    panels.expand("probe", false);
+    library = _order(d);
+    check(library == std::vector<std::string>{"second", ">probe", "metadata"});
+    auto *side = gtk_widget_get_ancestor(panels.widget("metadata"), GTK_TYPE_SCROLLED_WINDOW);
+    auto *paned = GTK_PANED(gtk_widget_get_parent(side));
+    wait([&] { return gtk_widget_get_width(side) == 270; }); // the initial one
+    gtk_paned_set_position(paned, gtk_paned_get_position(paned) - 77);
+    run_for(.2);
+    width = _sidebar(d, "metadata");
+    check(width == 347);
+
+    // an idle window draws nothing, once the transitions of the theme have ended
+    run_for(.4);
+    int frames = 0;
+    auto *clock = gtk_widget_get_frame_clock(GTK_WIDGET(d.window()));
+    const auto painting = g_signal_connect(clock, "paint", G_CALLBACK(+[](GdkFrameClock *, int *n) { ++*n; }), &frames);
+    run_for(.5);
+    g_signal_handler_disconnect(clock, painting);
+    if(frames) g_error("%d frames while idle", frames);
+
+    check(d.open(*d.browse().anchor()));
+    wait([&] { return !d.busy(); });
+    panels.show("scopes", false);
+    panels.move("history", 1);
+    d.show_side(panel_side::left, false);
+    editor = _order(d);
+    check(editor[0] == "-scopes" || std::ranges::find(editor, "-scopes") != editor.end());
+    check(d.show("lighttable") && _order(d) == library && d.show("darkroom") && _order(d) == editor);
+    check(!d.side_visible(panel_side::left));
+    d.hide_all(true);
+    check(!gtk_widget_get_mapped(d.panels().widget("modules")));
+    check(d.show("lighttable") && gtk_widget_get_mapped(d.panels().widget("metadata")));
+    gtk_window_close(d.window());
+    check(!d.window());
+  }
+  {
+    cases::desktop d(app, paths.database);
+    wait([&] { return !d.busy() && gtk_widget_get_mapped(d.panels().widget("metadata")); });
+    _expect(d, library);
+    wait([&] { return _sidebar(d, "metadata") == width; });
+    check(d.show("darkroom") && _order(d) == editor && !d.side_visible(panel_side::left));
+    d.show_side(panel_side::left, true);
+    check(d.panels().reveal("scopes") && gtk_widget_get_visible(d.panels().widget("scopes")));
+    d.panels().reset();
+    check(std::ranges::none_of(_order(d), [](const auto &name) { return name[0] == '-'; }));
+    // a panel nobody knew keeps its initial neighbor
+    check(d.show("lighttable"));
+    auto added = d.panels().add({.name = "between", .label = "between", .views = {}, .side = panel_side::right,
+                                 .position = 40, .build = [](desk &) { return panel_instance{gtk_label_new("")}; }});
+    _expect(d, std::vector<std::string>{"second", ">probe", "metadata", "between"});
+  }
+}
+
+static void _jobs(GtkApplication *app, const cases::profile &paths)
+{
+  cases::desktop d(app, paths.database);
+  wait([&] { return !d.busy(); });
+  std::counting_semaphore<2> started{0}, release{0};
+  std::vector<std::pair<int, bool>> finished;
+  const auto start = [&](const char *name, int n) {
+    return d.jobs().start(name, [&, n](std::stop_token stop, job_progress &progress) {
+      progress(1, 4);
+      started.release();
+      if(n == 1) while(!stop.stop_requested()) std::this_thread::yield();
+      else release.acquire();
+      check_canceled(stop);
+      return n;
+    }, [&](std::optional<int> value, bool canceled) -> job_report {
+      finished.emplace_back(value.value_or(0), canceled);
+      return {canceled ? "stopped" : "done", severity::note, {"one detail"}};
+    });
+  };
+  start("first job", 1);
+  start("second job", 2);
+  started.acquire();
+  started.acquire();
+  check(d.jobs().entries().size() == 2 && d.jobs().entries()[1].fraction == .25);
+  auto *bar = find(GTK_WIDGET(d.window()), [](GtkWidget *w) {
+    return GTK_IS_PROGRESS_BAR(w) && !g_strcmp0(gtk_progress_bar_get_text(GTK_PROGRESS_BAR(w)), "first job");
+  });
+  check(bar);
+  g_signal_emit_by_name(gtk_widget_get_next_sibling(bar), "clicked");
+  wait([&] { return d.jobs().entries().size() == 1; });
+  check(finished == std::vector<std::pair<int, bool>>{{0, true}} && d.jobs().entries()[0].label == "second job"
+        && !d.jobs().entries()[0].canceling);
+  release.release();
+  wait([&] { return !d.jobs().busy(); });
+  check(finished.back() == std::pair(2, false) && posted(d, "stopped") && posted(d, "done") && posted(d, "one detail"));
+
+  d.jobs().start("broken job", [](std::stop_token, job_progress &) -> int { throw std::runtime_error("no luck"); },
+                 [](std::optional<int>, bool) -> job_report { return {"never"}; });
+  wait([&] { return !d.jobs().busy(); });
+  check(posted(d, "broken job - no luck") && !posted(d, "never"));
+
+  d.run("backup");
+  wait([&] { return !d.jobs().busy(); });
+  check(posted(d, "catalog backed up"));
+  const auto copies = list_backups(paths.database);
+  check(copies.size() == 1);
+  auto copy = catalog_store::read_only(copies.front().file);
+  browse_session photos;
+  photos.refresh(copy);
+  check(photos.size() == d.browse().size());
+}
+
+static void _catalogs(GtkApplication *app, const cases::profile &paths)
+{
+  {
+    cases::desktop d(app, paths.database);
+    wait([&] { return !d.busy(); });
+    d.browse().select(d.browse().page(0, 1).cell(0));
+    d.filter({.hide_rejected = true});
+    d.report("only here");
+    check(d.browse().size() == 2);
+  }
+  const auto other = paths.home / "other" / "catalog.db";
+  std::filesystem::create_directory(other.parent_path());
+  {
+    cases::desktop d(app, other);
+    wait([&] { return !d.busy(); });
+    check(!d.browse().size() && !d.browse().anchor() && d.browse().selection().empty()
+          && !d.browse().filter().hide_rejected && !posted(d, "only here") && !d.jobs().busy());
+    check(std::filesystem::exists(other));
+  }
+  cases::desktop d(app, paths.database);
+  check(d.browse().size() == 2);
+}
+
+static void _chooser(GtkApplication *app, const cases::profile &paths)
+{
+  const auto config = paths.config / "chooser.ini";
+  const auto other = paths.home / "other" / "catalog.db";
+  std::filesystem::path chosen;
+  {
+    settings_store settings(config);
+    settings.override("ui/welcomed=1");
+    settings.override("backup/days=0");
+    remember_catalog(settings, paths.home / "gone.db");
+    remember_catalog(settings, other);
+    remember_catalog(settings, paths.database);
+    remember_catalog(settings, other);
+    check(known_catalogs(settings) == std::vector{other, paths.database});
+    desk d(app, {other, settings, desktop_parts(), [&](std::filesystem::path path) { chosen = path; }});
+    d.run("catalogs");
+    wait([] { return window("choose a catalog"); });
+    click(GTK_WIDGET(window("choose a catalog")), paths.database.c_str());
+    check(chosen == paths.database && !window("choose a catalog"));
+  }
+  // the overrides of a run are not stored
+  settings_store settings(config);
+  check(settings.text("ui", "welcomed").empty() && known_catalogs(settings).size() == 2);
+  bool dismissed = false;
+  choose_catalog(app, nullptr, settings, [](const auto &) { check(false); }, [&] { dismissed = true; });
+  wait([] { return window("choose a catalog"); });
+  gtk_window_close(window("choose a catalog"));
+  check(dismissed);
+
+  // a file nobody can read is set aside, and its defaults hold until then
+  const auto broken = paths.config / "broken.ini";
+  g_file_set_contents(broken.c_str(), "no group = 1\n", -1, nullptr);
+  settings_store odd(broken);
+  check(!odd.problem().empty() && odd.get(probe_level) == 3);
+  odd.set(probe_level, 5);
+  odd.save();
+  check(std::filesystem::exists(broken.string() + ".unreadable") && settings_store(broken).get(probe_level) == 5);
+  g_file_set_contents(broken.c_str(), "[probe]\nlevel=77\n[other]\nkey=kept\n", -1, nullptr);
+  settings_store range(broken);
+  check(range.get(probe_level) == 3);
+  try { range.set(probe_level, 10); check(false); }
+  catch(const std::invalid_argument &) {}
+  settings_store second(broken);
+  second.set(probe_level, 6);
+  second.save();
+  range.set_text("layout", "width", "900");
+  range.save();
+  settings_store merged(broken);
+  check(merged.get(probe_level) == 6 && merged.text("layout", "width") == "900" && merged.text("other", "key") == "kept");
+}
+
+// due only without a recent copy, and asked for once
+static void _first_start(GtkApplication *app, const cases::profile &paths)
+{
+  const auto config = paths.config / "fresh.ini";
+  const auto catalog = paths.home / "fresh" / "catalog.db";
+  std::filesystem::create_directory(catalog.parent_path());
+  for(int round = 0; round < 2; ++round)
+  {
+    settings_store settings(config);
+    desk d(app, {catalog, settings, desktop_parts()});
+    wait([&] { return !d.busy(); });
+    auto *dialog = window("welcome to darktable");
+    check(bool(dialog) == !round);
+    if(dialog) click(GTK_WIDGET(dialog), "start");
+    check(list_backups(catalog).size() == 1);
+  }
+}
+
+int main()
+{
+  cases::profile paths;
+  g_set_application_name("darktable");
+  auto *app = gtk_application_new("org.darktable.test.desk", G_APPLICATION_NON_UNIQUE);
+  check(g_application_register(G_APPLICATION(app), nullptr, nullptr));
+  _registrations(app, paths);
+  _layout(app, paths);
+  _jobs(app, paths);
+  _catalogs(app, paths);
+  _chooser(app, paths);
+  _first_start(app, paths);
+  while(g_main_context_iteration(nullptr, false)) {}
+  check(!gtk_application_get_windows(app));
+  g_object_unref(app);
+}

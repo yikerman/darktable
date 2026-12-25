@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(GTK_PAINT paint.cc dt_paint)
+  set_tests_properties(GTK_PAINT PROPERTIES ENVIRONMENT GDK_SCALE=1)
+  dt_gtk_run(GTK_PAINT_2X env GDK_SCALE=2 $<TARGET_FILE:test_GTK_PAINT>)
+endif()

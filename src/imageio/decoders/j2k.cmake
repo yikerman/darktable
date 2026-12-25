@@ -1,8 +1,0 @@
-option(USE_OPENJPEG "Use OpenJPEG for JPEG 2000" ON)
-if(USE_OPENJPEG)
-  pkg_check_modules(DT_J2K_INPUT QUIET IMPORTED_TARGET libopenjp2>=2.5)
-  if(DT_J2K_INPUT_FOUND)
-    dt_halide_kernels(${DT_SRC}/halide/extra_files.cc unpack_j2k unpack_j2k_cmyk)
-    dt_decoder(j2k 10 PkgConfig::DT_J2K_INPUT dt_hl_unpack_j2k_cpu dt_hl_unpack_j2k_cmyk_cpu)
-  endif()
-endif()

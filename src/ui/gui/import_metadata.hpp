@@ -1,0 +1,20 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "session/jobs/film_jobs.hpp"
+#include "session/jobs/export_batch.h"
+#include "ui/gui/desktop/transfer.h"
+
+namespace dt
+{
+void show_import(GtkWindow *parent, const import_options &defaults,
+                 std::function<void(local_files, import_options)> submit);
+void show_export(GtkWindow *parent, const export_settings &defaults,
+                 std::function<void(export_settings)> submit);
+}

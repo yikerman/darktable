@@ -1,0 +1,7 @@
+option(USE_JXL "Use the JPEG XL encoder when available" ON)
+if(USE_JXL)
+  pkg_check_modules(DT_JXL QUIET IMPORTED_TARGET GLOBAL libjxl>=0.11)
+  if(DT_JXL_FOUND)
+    dt_encoder(jxl PkgConfig::DT_JXL)
+  endif()
+endif()

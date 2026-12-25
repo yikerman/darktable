@@ -34,3 +34,6 @@ AGENTS.local.md
 
 # cache directories generated for Python tools
 __pycache__/
+
+# where Halide and the compiler cache are on this machine, see dev-doc/ARCHITECTURE.md
+CMakeUserPresets.json

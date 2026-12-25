@@ -1,5 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_canvas STATIC ${DT_SRC}/gui/presenter.cc ${DT_SRC}/develop/masks/outline.cc)
-  target_link_libraries(dt_canvas PUBLIC dt_grid dt_cpu dt_input dt_views dt_native)
-  dt_gtk_test(GTK_CANVAS ${DT_TESTS}/GTK_CANVAS/canvas.cc dt_canvas)
-endif()

@@ -1,0 +1,7 @@
+option(USE_HEIF "Use libheif when available" ON)
+if(USE_HEIF)
+  pkg_check_modules(DT_READ_HEIF QUIET IMPORTED_TARGET GLOBAL libheif>=1.23.7)
+  if(DT_READ_HEIF_FOUND)
+    dt_decoder(heif 10 PkgConfig::DT_READ_HEIF)
+  endif()
+endif()

@@ -1,5 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_bauhaus STATIC ${DT_SRC}/bauhaus/controls.cc)
-  target_link_libraries(dt_bauhaus PUBLIC dt_input PRIVATE dt_paint)
-  dt_gtk_test(GTK_BAUHAUS ${DT_TESTS}/GTK_BAUHAUS/controls.cc dt_bauhaus)
-endif()

@@ -1,0 +1,7 @@
+option(USE_AVIF "Use libavif when available" ON)
+if(USE_AVIF)
+  pkg_check_modules(DT_READ_AVIF QUIET IMPORTED_TARGET GLOBAL libavif>=1.3)
+  if(DT_READ_AVIF_FOUND)
+    dt_decoder(avif 10 PkgConfig::DT_READ_AVIF)
+  endif()
+endif()

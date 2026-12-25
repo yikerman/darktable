@@ -1,0 +1,107 @@
+# dt_operation(NAME [PANEL [QUICK]] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
+#              [PANEL_LIBRARIES libraries])
+# registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
+# extern const operation_spec dt::ops::NAME_spec, process.cc the operation_kernel
+# dt::ops::NAME, SOURCES are headless helpers. panel.cc defines
+# dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
+function(dt_operation name)
+  cmake_parse_arguments(OP "PANEL;QUICK" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
+  if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
+    message(FATAL_ERROR "Invalid operation declaration: ${name}")
+  endif()
+  get_property(names GLOBAL PROPERTY DT_OPERATIONS)
+  if(name IN_LIST names)
+    message(FATAL_ERROR "Duplicate operation: ${name}")
+  endif()
+  set_property(GLOBAL APPEND PROPERTY DT_OPERATIONS "${name}")
+  set(dir "${CMAKE_CURRENT_SOURCE_DIR}")
+  list(TRANSFORM OP_SOURCES PREPEND "${dir}/")
+  target_sources(dt_operation_settings PRIVATE "${dir}/settings.cc" ${OP_SOURCES})
+  target_sources(dt_operation_code PRIVATE "${dir}/process.cc")
+  dt_device_kernels(dt_operation_code ${OP_KERNELS})
+  target_link_libraries(dt_operation_code PRIVATE ${OP_LIBRARIES})
+  if(OP_PANEL)
+    set_property(GLOBAL APPEND PROPERTY DT_CUSTOM_PANELS "${name}")
+    if(OP_QUICK)
+      set_property(GLOBAL APPEND PROPERTY DT_CUSTOM_QUICK "${name}")
+    endif()
+    dt_panel("${dir}/panel.cc" ${OP_PANEL_LIBRARIES})
+  endif()
+endfunction()
+
+# a source for the desktop's panels, with the libraries it needs
+function(dt_panel source)
+  set_property(GLOBAL APPEND PROPERTY DT_PANEL_SOURCES "${source}")
+  set_property(GLOBAL APPEND PROPERTY DT_PANEL_LIBRARIES ${ARGN})
+endfunction()
+
+# writes the lists behind dt::operations() and dt::kernel_for()
+function(dt_write_operations specs_file kernels_file)
+  get_property(names GLOBAL PROPERTY DT_OPERATIONS)
+  set(declarations "")
+  set(specs "")
+  set(kernels "")
+  set(lookups "")
+  foreach(name IN LISTS names)
+    string(APPEND declarations "extern const operation_spec ${name}_spec;\n")
+    string(APPEND specs "  &ops::${name}_spec,\n")
+    string(APPEND kernels "extern operation_kernel ${name};\n")
+    string(APPEND lookups "  if(name == \"${name}\") return ops::${name};\n")
+  endforeach()
+  file(CONFIGURE OUTPUT "${specs_file}" CONTENT
+"#include \"ir/edit_binding.h\"
+namespace dt::ops {
+@declarations@}
+namespace dt {
+std::span<const operation_spec *const> operations()
+{
+  static const operation_spec *const entries[]{
+@specs@  };
+  return entries;
+}
+}
+" @ONLY)
+  file(CONFIGURE OUTPUT "${kernels_file}" CONTENT
+"#include \"runtime/operation.h\"
+#include <stdexcept>
+namespace dt::ops {
+@kernels@}
+namespace dt {
+operation_kernel &kernel_for(std::string_view name)
+{
+@lookups@  throw std::invalid_argument(\"unregistered image operation\");
+}
+}
+" @ONLY)
+endfunction()
+
+# writes the list of the custom panels for ui/panels/operation_gui.cc
+function(dt_write_panels file)
+  get_property(panels GLOBAL PROPERTY DT_CUSTOM_PANELS)
+  get_property(quick GLOBAL PROPERTY DT_CUSTOM_QUICK)
+  set(custom "")
+  set(builders "")
+  set(quick_builders "")
+  foreach(name IN LISTS panels)
+    string(APPEND custom "panel_content ${name}_panel(const panel_context &, instance_id);\n")
+    string(APPEND builders "  if(name == \"${name}\") return ops::${name}_panel;\n")
+  endforeach()
+  foreach(name IN LISTS quick)
+    string(APPEND custom "panel_content ${name}_quick(const panel_context &, instance_id);\n")
+    string(APPEND quick_builders "  if(name == \"${name}\") return ops::${name}_quick;\n")
+  endforeach()
+  file(CONFIGURE OUTPUT "${file}" CONTENT
+"namespace dt::ops {
+@custom@}
+namespace dt {
+static auto _builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::build)
+{
+@builders@  return nullptr;
+}
+static auto _quick_builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::quick)
+{
+@quick_builders@  return nullptr;
+}
+}
+" @ONLY)
+endfunction()

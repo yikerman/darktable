@@ -1,0 +1,5 @@
+dt_test(RECORDS arrange.cc dt_photo_groups)
+dt_test(RECORDS_LIBRARY library.cc dt_import dt_portable dt_retention dt_document TIFF::TIFF JPEG::JPEG PkgConfig::EXIV2)
+dt_test(RECORDS_INTERRUPT interrupt.cc dt_photo_groups dt_backup dt_retention dt_operation_specs)
+dt_test(RECORDS_UPGRADE upgrade.cc dt_library dt_operation_specs)
+target_compile_definitions(test_RECORDS_UPGRADE PRIVATE DT_FIXTURES="${PROJECT_SOURCE_DIR}/tests/unit/UPGRADE")

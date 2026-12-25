@@ -1,0 +1,1 @@
+dt_operation(monochrome PANEL KERNELS monochrome PANEL_LIBRARIES dt_hl_monochrome_swatch_cpu dt_point)

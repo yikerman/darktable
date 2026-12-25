@@ -1,5 +1,0 @@
-if(BUILD_DESKTOP)
-  add_library(dt_picker STATIC ${DT_SRC}/gui/color_picker_proxy.cc)
-  target_link_libraries(dt_picker PUBLIC dt_switch dt_views dt_cpu)
-  dt_gtk_test(PICK ${DT_TESTS}/PICK/probe.cc dt_darkroom TIFF::TIFF)
-endif()

@@ -1,0 +1,1 @@
+set(dt_features_vulkan_gamut_flags vk_int8)

@@ -1,5 +1,0 @@
-set(dt_features_vulkan_gamut_flags vk_int8)
-set(dt_features_vulkan_pack_u8 vk_int8)
-dt_halide_kernels(${DT_SRC}/halide/colorout.cc gamut_flags restore_alpha ink_fraction)
-dt_halide_kernels(${DT_SRC}/halide/pack.cc pack_u8 pack_u16)
-dt_test(OUTPUT ${DT_TESTS}/OUTPUT/delivery.cc dt_file TIFF::TIFF PkgConfig::LCMS2)
