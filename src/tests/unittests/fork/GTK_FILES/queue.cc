@@ -52,7 +52,7 @@ int main()
   if(browse.size() != 1 || browse.position(sibling) || browse.filename(sibling) != "image.tif") return 14;
   original_bindings sources;
   const auto document = load_revision(store, *item.version.head, sources);
-  if(document.root->output.type != defaults.output || item.source_metadata.at("artist") != "initial")
+  if(document.root->output.type != defaults.output || item.facts.metadata.at("artist") != "initial")
     return 7;
 
   const auto a = paths.output / "first.tif", b = paths.output / "other.tif", c = paths.output / "last.tif";

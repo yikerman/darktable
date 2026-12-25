@@ -38,25 +38,25 @@ struct region
   bool operator==(const region &) const = default;
 };
 
+// a photograph is in a region while its position is. this is never stored
 struct saved_region
 {
-  std::int64_t tag;
+  std::int64_t id;
   region value;
 };
 
 std::string encode(point p);
 point parse_point(std::string_view value);
 bool contains(const region &area, point p);
-std::string tag_name(const region &area);
 
 using photographs = std::map<version_id, observation>;
 using edits = std::map<version_id, facts_change::delta<observation>>;
 
 photographs read_photos(catalog_store &store);
+std::vector<version_id> photos_within(catalog_store &store, std::int64_t region);
 std::vector<saved_region> regions(catalog_store &store);
 saved_region save_region(catalog_store &store, edit_events &events, region area,
                           const std::optional<saved_region> &previous = {});
 void delete_region(catalog_store &store, edit_events &events, const saved_region &area);
 facts_change apply(catalog_store &store, edit_events &events, const edits &changes, std::stop_token stop = {});
-void index_import(catalog_write &tx, version_id version);
 }

@@ -56,7 +56,7 @@ ticket make_ticket(const printer &destination, const layout &plan, const job_set
 struct receipt
 {
   handoff_status status;
-  std::vector<version_id> tagged{};
+  std::vector<version_id> recorded{};
 };
 
 // a fresh key represents a deliberate new print action. CUPS does not

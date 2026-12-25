@@ -312,14 +312,14 @@ struct map_view::state : std::enable_shared_from_this<state>
     photos = geo::read_photos(store);
     const auto index = files::read(regions);
     std::optional<std::int64_t> selected;
-    if(index < areas.size()) selected = areas[index].tag;
+    if(index < areas.size()) selected = areas[index].id;
     areas = geo::regions(store);
     auto *names = gtk_string_list_new(nullptr);
     for(const auto &area : areas) gtk_string_list_append(names, area.value.name.c_str());
     gtk_drop_down_set_model(regions, G_LIST_MODEL(names));
     g_object_unref(names);
     if(selected)
-      if(auto it = std::ranges::find(areas, *selected, &geo::saved_region::tag); it != areas.end())
+      if(auto it = std::ranges::find(areas, *selected, &geo::saved_region::id); it != areas.end())
         gtk_drop_down_set_selected(regions, it - areas.begin());
     thumbs.clear();
     strip->refresh();
@@ -580,7 +580,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     auto saved = geo::save_region(store, events, std::move(area), previous);
     history.clear();
     draft.reset();
-    auto it = std::ranges::find(areas, saved.tag, &geo::saved_region::tag);
+    auto it = std::ranges::find(areas, saved.id, &geo::saved_region::id);
     gtk_drop_down_set_selected(regions, it - areas.begin());
     update();
   }
@@ -635,8 +635,8 @@ struct map_view::state : std::enable_shared_from_this<state>
     });
     button(bar, _("filter"), [](state &s) {
       auto query = s.browse.filter();
-      const auto tag = geo::tag_name(s.selected_area().value);
-      query.tag = query.tag == tag ? "" : tag;
+      const auto id = s.selected_area().id;
+      query.region = query.region == id ? 0 : id;
       s.browse.refresh(s.store, query);
       s.refresh();
     });
@@ -646,7 +646,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     button(bar, _("update"), [](state &s) { s.save_area(true); });
     button(bar, _("delete"), [](state &s) {
       const auto area = s.selected_area();
-      ask(s.root, _("delete this location and its tag?"),
+      ask(s.root, _("delete this location?"),
           {{_("delete"), s.action([area](state &s) { geo::delete_region(s.store, s.events, area); s.history.clear(); })}});
     });
     button(bar, _("clear drawing"), [](state &s) {

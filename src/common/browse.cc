@@ -7,6 +7,7 @@
 
 #include "common/browse.h"
 #include "common/catalog_schema/sql.h"
+#include "common/map_regions.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,12 +28,17 @@ void browse_session::refresh(catalog_store &store, browse_query next)
                     " AND (?3='' OR EXISTS(SELECT 1 FROM version_tags JOIN tags ON tag=tags.id"
                     " WHERE version=v.id AND name=?3))"
                     " AND (?4=-1 OR EXISTS(SELECT 1 FROM version_labels WHERE version=v.id AND label=?4))"
+                    " AND (?5=0 OR id IN (SELECT value FROM json_each(?6)))"
                     " ORDER BY ";
   if(next.sort == browse_sort::rating) sql += next.descending ? "rating DESC," : "rating,";
   sql += next.descending ? "id DESC" : "id";
 
+  std::string within = "[";
+  if(next.region)
+    for(const auto id : geo::photos_within(store, next.region))
+      within += (within.size() > 1 ? "," : "") + std::to_string(id.value);
   statement result(store, sql.c_str(), int(next.hide_rejected), next.minimum_rating,
-                   next.tag, next.label.value_or(-1));
+                   next.tag, next.label.value_or(-1), next.region, within + "]");
   std::vector<browse_row> rows;
   while(result.step())
   {

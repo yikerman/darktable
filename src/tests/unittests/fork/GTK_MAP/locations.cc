@@ -124,7 +124,7 @@ int main()
   auto saved = save_region(store, events, box);
   const auto a = import_photos(store, events, std::array{data}).front();
   const auto b = duplicate_version(store, events, a);
-  _check(read_facts(store, a).tags.contains(tag_name(box)));
+  _check(photos_within(store, saved.id) == std::vector{a,b} && read_facts(store, a).tags.empty());
   const auto photos = read_photos(store);
   _check(photos.at(a).gps == original && photos.at(b) == photos.at(a));
   map.fit(std::array{original});
@@ -150,14 +150,14 @@ int main()
   auto listener = events.subscribe([&](const edit_event &) { ++notices; });
   const auto change = geo::apply(store, events, patch);
   _check(notices == 1 && change.versions.size() == 2 && read_photos(store).at(b).gps == mid);
-  _check(!read_facts(store, a).tags.contains(tag_name(box)));
+  _check(photos_within(store, saved.id).empty());
   _check(undo_facts(store, events, change) && read_photos(store) == photos);
   auto erased = photos.at(a);
   erased.gps.reset();
   geo::apply(store, events, {{a, {photos.at(a), erased}}});
   _check(!read_photos(store).at(a).gps && read_photos(store).at(b).gps == original);
   auto renamed = save_region(store, events, polygon, saved);
-  _check(renamed.tag == saved.tag && read_facts(store, b).tags.contains(tag_name(polygon)));
+  _check(renamed.id == saved.id && photos_within(store, saved.id) == std::vector{b});
   _invalid([&] { delete_region(store, events, saved); });
   const auto snapshot = home.home / "snapshot.db", restored = home.home / "restored.db";
   store.backup(snapshot);
@@ -166,5 +166,5 @@ int main()
   _check(regions(second).size() == 1 && regions(second).front().value == polygon);
   _check(read_photos(store) == read_photos(second));
   delete_region(store, events, renamed);
-  _check(regions(store).empty() && read_facts(store, b).tags.empty());
+  _check(regions(store).empty() && photos_within(store, saved.id).empty());
 }

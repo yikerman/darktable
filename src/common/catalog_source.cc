@@ -26,6 +26,19 @@ std::optional<version_info> find_version(catalog_store &store, version_id id)
   return result;
 }
 
+static std::vector<version_id> _versions(auto &db, source_id source)
+{
+  std::vector<version_id> versions;
+  statement rows(db, "SELECT id FROM versions WHERE source=? AND removed=0 ORDER BY id", source.bytes);
+  while(rows.step()) versions.push_back(version_id{rows.integer(0)});
+  return versions;
+}
+
+std::vector<version_id> source_versions(catalog_store &store, source_id source)
+{
+  return _versions(store, source);
+}
+
 static bool _regular(const fs::path &path)
 {
   std::error_code ec;
@@ -65,6 +78,26 @@ std::variant<resolved_source, source_error> resolve_source(catalog_store &store,
   return failure;
 }
 
+std::vector<missing_original> missing_originals(catalog_store &store)
+{
+  std::vector<source_id> sources;
+  {
+    statement rows(store, "SELECT DISTINCT source FROM versions WHERE removed=0"
+                          " EXCEPT SELECT source FROM embedded_originals");
+    while(rows.step()) std::ranges::copy(rows.blob(0), sources.emplace_back().bytes.begin());
+  }
+  std::vector<missing_original> missing;
+  for(const auto &source : sources)
+  {
+    const auto locations = source_locations(store, source);
+    if(std::ranges::any_of(locations, _regular, &source_location::path)) continue;
+    const auto path = locations.empty() ? fs::path{} : locations.front().path;
+    std::error_code ec;
+    missing.push_back({source, path, fs::is_directory(path.parent_path(), ec)});
+  }
+  return missing;
+}
+
 fs::path catalog_detail::location(const fs::path &path)
 {
   if(!path.has_filename() || path.native().find('\0') != std::string::npos)
@@ -81,10 +114,14 @@ bool catalog_detail::reserved(catalog_write &tx, const fs::path &path)
 
 catalog_change catalog_detail::affected(catalog_write &tx, source_id source)
 {
-  catalog_change change;
-  statement rows(tx, "SELECT id FROM versions WHERE source=? AND removed=0 ORDER BY id", source.bytes);
-  while(rows.step()) change.versions.push_back(version_id{rows.integer(0)});
-  return change;
+  return {_versions(tx, source)};
+}
+
+// a path is free again once every version of its earlier content was removed
+static void _vacate(catalog_write &tx, const fs::path &path)
+{
+  statement(tx, "DELETE FROM locations WHERE path=? AND NOT EXISTS"
+                " (SELECT 1 FROM versions WHERE source=locations.source AND removed=0)", path.native()).run();
 }
 
 version_id import_source(catalog_store &store, edit_events &events, const fs::path &path)
@@ -104,6 +141,7 @@ version_id catalog_detail::bind_source(catalog_write &tx, source_id source,
                                        const fs::path &location, catalog_change &notice)
 {
   if(catalog_detail::reserved(tx, location)) throw std::invalid_argument("pending file operation");
+  _vacate(tx, location);
   statement(tx, "INSERT INTO sources(id) VALUES(?) ON CONFLICT DO NOTHING", source.bytes).run();
   const auto added = statement(tx, "INSERT INTO locations(path,source) VALUES(?,?)"
                                    " ON CONFLICT(path) DO NOTHING", location.native(), source.bytes).run();
@@ -124,15 +162,41 @@ version_id catalog_detail::bind_source(catalog_write &tx, source_id source,
   return change.versions.front();
 }
 
-version_id duplicate_version(catalog_store &store, edit_events &events, version_id id, bool copy_edit)
+std::string catalog_detail::order_key(std::string_view previous, std::string_view next)
 {
-  catalog_write tx(store);
+  // digits are 0 to f. g ends the key of an imported photograph, and a key
+  // never ends in 0 because nothing would fit below it
+  static constexpr std::string_view digits = "0123456789abcdefg";
+  std::string key;
+  bool bounded = true;
+  for(std::size_t i = 0;; ++i)
+  {
+    const auto low = i < previous.size() ? digits.find(previous[i]) : 0;
+    const auto high = bounded ? digits.find(next.at(i)) : 16;
+    if(high > low + 1) return key + digits[(low + high) / 2];
+    key += digits[low];
+    bounded = bounded && low == high;
+  }
+}
+
+version_id catalog_detail::duplicate(catalog_write &tx, version_id id, bool copy_edit)
+{
+  std::string key;
+  {
+    statement place(tx, "SELECT sequence,coalesce((SELECT min(sequence) FROM versions"
+                        " WHERE sequence>v.sequence),sequence||'g') FROM versions v WHERE id=? AND removed=0",
+                    id.value);
+    if(!place.step()) throw std::invalid_argument("missing version");
+    key = order_key(place.text(0), place.text(1));
+  }
   version_id copy;
   {
-    statement insert(tx, "INSERT INTO versions(source,head,rating,rejected)"
-                         " SELECT source,CASE WHEN ? THEN head END,rating,rejected FROM versions"
-                         " WHERE id=? AND removed=0 RETURNING id", int(copy_edit), id.value);
-    if(!insert.step()) throw std::invalid_argument("missing version");
+    statement insert(tx, "INSERT INTO versions(source,head,initial,rating,rejected,photo_group,position,"
+                         " imported,changed)"
+                         " SELECT source,CASE WHEN ?1 THEN head ELSE initial END,initial,rating,rejected,"
+                         " photo_group,?2,imported,CASE WHEN ?1 THEN changed END"
+                         " FROM versions WHERE id=?3 RETURNING id", int(copy_edit), key, id.value);
+    insert.step();
     copy = version_id{insert.integer(0)};
   }
   statement(tx, "INSERT INTO version_labels(version,label)"
@@ -141,15 +205,28 @@ version_id duplicate_version(catalog_store &store, edit_events &events, version_
                 " SELECT ?,tag FROM version_tags WHERE version=?", copy.value, id.value).run();
   statement(tx, "INSERT INTO version_metadata(version,key,value)"
                 " SELECT ?,key,value FROM version_metadata WHERE version=?", copy.value, id.value).run();
+  return copy;
+}
+
+version_id duplicate_version(catalog_store &store, edit_events &events, version_id id, bool copy_edit)
+{
+  catalog_write tx(store);
+  const auto copy = catalog_detail::duplicate(tx, id, copy_edit);
   tx.commit();
   events.publish(catalog_change{{copy}});
   return copy;
 }
 
+bool catalog_detail::remove(catalog_write &tx, version_id id)
+{
+  return statement(tx, "UPDATE versions SET removed=1,photo_group=NULL,position=NULL"
+                       " WHERE id=? AND removed=0", id.value).run() != 0;
+}
+
 bool remove_version(catalog_store &store, edit_events &events, version_id id)
 {
   catalog_write tx(store);
-  if(!statement(tx, "UPDATE versions SET removed=1 WHERE id=? AND removed=0", id.value).run()) return false;
+  if(!catalog_detail::remove(tx, id)) return false;
   tx.commit();
   events.publish(catalog_change{{id}});
   return true;
@@ -163,6 +240,7 @@ bool relink_source(catalog_store &store, edit_events &events, source_id source,
     return false;
 
   catalog_write tx(store);
+  _vacate(tx, destination);
   if(catalog_detail::reserved(tx, destination)
      || statement(tx, "SELECT 1 FROM locations WHERE path=?", destination.native()).step()) return false;
   if(old_path.empty())

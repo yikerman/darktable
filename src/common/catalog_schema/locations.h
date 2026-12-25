@@ -14,6 +14,13 @@ namespace dt::catalog_detail
 std::filesystem::path location(const std::filesystem::path &path);
 bool reserved(catalog_write &tx, const std::filesystem::path &path);
 catalog_change affected(catalog_write &tx, source_id source);
+
+// a key of the custom order strictly between two others. it never equals the
+// key an imported photograph starts with
+std::string order_key(std::string_view previous, std::string_view next);
+
+version_id duplicate(catalog_write &tx, version_id id, bool copy_edit);
+bool remove(catalog_write &tx, version_id id);
 version_id bind_source(catalog_write &tx, source_id source, const std::filesystem::path &location,
                        catalog_change &notice);
 }

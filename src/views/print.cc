@@ -401,9 +401,9 @@ struct print_view::state : std::enable_shared_from_this<state>
           message(_("print job was not submitted"));
           break;
         case handoff_status::delivered:
-          message(receipt.tagged.empty() ? _("job accepted - could not update catalog tags")
-                                         : _("job accepted by print queue"));
-          if(!receipt.tagged.empty()) events.publish(catalog_change{receipt.tagged});
+          message(receipt.recorded.empty() ? _("job accepted - could not update the catalog")
+                                           : _("job accepted by print queue"));
+          if(!receipt.recorded.empty()) events.publish(catalog_change{receipt.recorded});
           break;
       }
     }

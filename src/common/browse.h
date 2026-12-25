@@ -20,6 +20,7 @@ struct browse_query
   int minimum_rating = 0;
   std::string tag{};
   std::optional<int> label{};
+  std::int64_t region = 0; // a saved map region, 0 for any place
   browse_sort sort = browse_sort::imported;
   bool descending = false;
   bool group_sources = false;

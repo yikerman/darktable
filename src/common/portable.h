@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "common/catalog_facts.h"
 #include "common/revision.h"
 
 namespace dt
@@ -24,5 +25,11 @@ struct portable_import
 // to open a file on the receiving machine.
 void export_portable(const std::filesystem::path &path, const revision_closure &document,
                      portable_originals originals);
+// a photograph with its description and the facts of its original
+void export_portable(const std::filesystem::path &path, catalog_store &store, version_id version,
+                     portable_originals originals);
+
+// always adds a version. definitions and camera facts that the catalog already
+// has are kept
 portable_import import_portable(catalog_store &store, edit_events &events, const std::filesystem::path &path);
 }

@@ -31,22 +31,30 @@ void retained_work::keep(const style_change &undo)
   }
 }
 
+void retained_work::keep(const facts_change &undo)
+{
+  for(const auto &[id, unused] : undo.places) versions.insert(id);
+}
+
 reclaimed collect_unreachable(const std::filesystem::path &catalog, const retained_work &live)
 {
   auto store = catalog_store::maintenance(catalog);
   catalog_write tx(store);
-  if(statement(tx, "PRAGMA foreign_key_check").step())
-    throw catalog_error(SQLITE_CORRUPT, "inconsistent catalog references");
-
   statement(tx, "CREATE TEMP TABLE keep_revision(id INTEGER PRIMARY KEY)").run();
   statement(tx, "CREATE TEMP TABLE keep_asset(id BLOB PRIMARY KEY)").run();
+  statement(tx, "CREATE TEMP TABLE keep_version(id INTEGER PRIMARY KEY)").run();
+  for(auto id : live.versions)
+    statement(tx, "INSERT INTO keep_version VALUES(?)", id.value).run();
+  const auto versions = statement(tx, "DELETE FROM versions WHERE removed=1"
+                                      " AND id NOT IN (SELECT id FROM keep_version)").run();
   for(auto id : live.revisions)
     statement(tx, "INSERT INTO keep_revision VALUES(?)", id.value).run();
   for(const auto &id : live.assets)
     statement(tx, "INSERT INTO keep_asset VALUES(?)", id.bytes).run();
 
   statement(tx, "INSERT OR IGNORE INTO keep_revision"
-                " SELECT head FROM versions WHERE removed=0 AND head IS NOT NULL"
+                " SELECT head FROM versions WHERE head IS NOT NULL"
+                " UNION SELECT initial FROM versions WHERE initial IS NOT NULL"
                 " UNION SELECT target FROM style_refs"
                 " UNION SELECT revision FROM handoffs WHERE revision IS NOT NULL").run();
   statement(tx, "WITH RECURSIVE reachable(id) AS ("
@@ -60,12 +68,10 @@ reclaimed collect_unreachable(const std::filesystem::path &catalog, const retain
                 " SELECT asset FROM revision_assets JOIN keep_revision ON revision=id"
                 " UNION SELECT asset FROM style_assets"
                 " UNION SELECT source FROM embedded_originals").run();
-  statement(tx, "UPDATE versions SET head=NULL WHERE removed=1"
-                " AND head NOT IN (SELECT id FROM keep_revision)").run();
   const auto revisions = statement(tx, "DELETE FROM revisions WHERE id NOT IN"
                                        " (SELECT id FROM keep_revision)").run();
   const auto assets = statement(tx, "DELETE FROM assets WHERE id NOT IN (SELECT id FROM keep_asset)").run();
   tx.commit();
-  return {revisions, assets};
+  return {revisions, assets, versions};
 }
 }

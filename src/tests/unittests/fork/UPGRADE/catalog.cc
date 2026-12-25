@@ -22,38 +22,45 @@
 using namespace dt;
 namespace fs = std::filesystem;
 
-// replaces the application's steps, which are linked from a library
+// the application's steps are linked from a library. the test replaces them by
+// the same ones followed by its own
+#define catalog_steps released_steps
+#include "common/catalog_schema/steps.cc"
+#undef catalog_steps
+
 static std::vector<const char *> _steps;
 std::span<const char *const> dt::catalog_steps() { return _steps; }
 
 // replacing a table that owns others through ON DELETE CASCADE needs foreign
 // keys off. the large rows make SQLite write to the file before the commit
-static const std::vector<const char *> _test_steps{
-R"SQL(
+static constexpr const char *_replace_tags = R"SQL(
 SELECT interrupt(1);
-CREATE TABLE new_versions(
+CREATE TABLE new_tags(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  source BLOB NOT NULL REFERENCES sources,
-  head INTEGER,
-  removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
-  stars INTEGER NOT NULL DEFAULT 0 CHECK(stars BETWEEN 0 AND 5),
-  rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1)),
-  FOREIGN KEY(head, source) REFERENCES revisions(id, source)
+  name TEXT UNIQUE NOT NULL,
+  category INTEGER NOT NULL DEFAULT 0 CHECK(category IN (0,1)),
+  hidden INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1))
 ) STRICT;
-INSERT INTO new_versions SELECT * FROM versions;
-DROP TABLE versions;
-ALTER TABLE new_versions RENAME TO versions;
-CREATE INDEX versions_by_source ON versions(source);
+INSERT INTO new_tags SELECT * FROM tags;
+DROP TABLE tags;
+ALTER TABLE new_tags RENAME TO tags;
 CREATE TABLE scratch(data BLOB) STRICT;
 INSERT INTO scratch SELECT zeroblob(1000000) FROM (VALUES(1),(2),(3),(4),(5),(6),(7),(8));
 SELECT interrupt(2);
-)SQL",
-R"SQL(
+)SQL";
+static constexpr const char *_annotate_tags = R"SQL(
 DROP TABLE scratch;
-ALTER TABLE versions ADD COLUMN note TEXT NOT NULL DEFAULT '';
-UPDATE versions SET note='stars ' || stars;
+ALTER TABLE tags RENAME COLUMN hidden TO private;
+ALTER TABLE tags ADD COLUMN note TEXT NOT NULL DEFAULT '';
+UPDATE tags SET note='tag ' || name;
 SELECT interrupt(3);
-)SQL"};
+)SQL";
+static const std::vector<const char *> _test_steps = [] {
+  std::vector<const char *> steps(released_steps().begin(), released_steps().end());
+  steps.insert(steps.end(), {_replace_tags, _annotate_tags});
+  return steps;
+}();
+static const int _last = first_catalog + int(_test_steps.size());
 
 static int _interrupted = 0;
 
@@ -104,10 +111,10 @@ static bool _version_is(catalog_store &store, int expected)
 
 static bool _new(catalog_store &store)
 {
-  statement row(store, "SELECT v.head, v.note, t.name FROM versions v JOIN version_tags x ON x.version=v.id"
+  statement row(store, "SELECT v.head, t.note, t.name, v.rating FROM versions v JOIN version_tags x ON x.version=v.id"
                        " JOIN tags t ON t.id=x.tag");
-  return _version_is(store, 7) && row.step() && row.integer(0) == 2 && row.text(1) == "stars 4"
-         && row.text(2) == "garden" && !row.step()
+  return _version_is(store, _last) && row.step() && row.integer(0) == 2 && row.text(1) == "tag garden"
+         && row.text(2) == "garden" && row.integer(3) == 4 && !row.step()
          && !statement(store, "SELECT 1 FROM sqlite_schema WHERE name='scratch'").step()
          && statement(store, "SELECT 1 FROM pragma_foreign_keys() WHERE foreign_keys=1").step()
          && load_owned_revision(store, revision_id{2}).root->stack.size() == 3;
@@ -195,21 +202,21 @@ static int _upgrade(const cases::profile &paths)
   if(cases::read_bytes(w.file) != upgraded || std::distance(fs::directory_iterator(w.directory), {}) != 2) return 12;
   {
     catalog_store fresh(paths.output / "fresh");
-    if(!_version_is(fresh, 7) || _schema(fresh) != schema) return 13;
+    if(!_version_is(fresh, _last) || _schema(fresh) != schema) return 13;
   }
 
   // one step at a time gives the same catalog, and keeps the name of an existing backup
   const workspace two(paths.home / "two");
   cases::write_bytes(two.saved, {1});
-  _steps.resize(1);
-  { catalog_store store(two.file); if(!_version_is(store, 6)) return 14; }
+  _steps.pop_back();
+  { catalog_store store(two.file); if(!_version_is(store, _last - 1)) return 14; }
   _steps = _test_steps;
   {
     catalog_store store(two.file);
     if(!_new(store) || _schema(store) != schema) return 15;
   }
   if(cases::read_bytes(two.saved).size() != 1 || !_old(two.saved.string() + "-2")
-     || !fs::exists(two.file.string() + ".v6")) return 16;
+     || !fs::exists(two.file.string() + ".v" + std::to_string(_last - 1))) return 16;
 
   // offline maintenance already owns the workspace
   const workspace kept(paths.home / "kept");
@@ -237,7 +244,7 @@ static int _upgrade(const cases::profile &paths)
     export_portable(document, load_owned_revision(store, revision_id{2}), portable_originals::reference);
   }
   const auto sealed = cases::read_bytes(document);
-  _steps.resize(1);
+  _steps.pop_back();
   const auto newer = [](auto action) { return _fails(SQLITE_NOTADB, "newer version", action); };
   const auto copy = paths.output / "copy";
   if(!newer([&] { catalog_store store(w.file); })

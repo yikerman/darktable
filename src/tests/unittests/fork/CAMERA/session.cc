@@ -127,8 +127,8 @@ int main()
       const auto &a = received.at(i);
       _require(a.version && pinned_source::read(a.path)->id() == swatch(i+1).id());
       auto item = read_item(store, *a.version);
-      _require(item.version.head && item.source_metadata.at("title") == "indoors");
-      _require(item.source_metadata.at("jobcode") == "winter");
+      _require(item.version.head && item.facts.metadata.at("title") == "indoors");
+      _require(item.facts.metadata.at("jobcode") == "winter");
       _require(load_revision(store, *item.version.head).root->output.type == DT_COLORSPACE_LIN_REC709);
     }
     data->before_shutter = {};

@@ -6,6 +6,7 @@
 */
 
 #include "common/cups_print.hpp"
+#include "common/activity.h"
 #include "common/library.h"
 #include "develop/render/icc.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
@@ -280,12 +281,9 @@ static void _document(const cases::profile &paths, const pinned_asset &ink)
   }
   device.submit = [&](const auto &, const auto &, std::stop_token) { ++submissions; return handoff_status::delivered; };
   const auto result = submit(db, device, "new", ticket, images, engine);
-  _check(result.status == handoff_status::delivered && result.tagged.size() == 2 && submissions == 2);
+  _check(result.status == handoff_status::delivered && result.recorded.size() == 2 && submissions == 2);
   for(auto version : {id, other})
-  {
-    const auto facts = read_facts(db, version);
-    _check(facts.tags.contains("darktable|printed|proof-queue") && !facts.metadata.at("print_time").empty());
-  }
+    _check(read_activity(db, version).printed && read_facts(db, version).tags.empty());
 }
 
 // stand in for the vendor's option dialog

@@ -57,7 +57,7 @@ import_result prepare_imports(const local_files &files, const import_options &se
     {
       auto photo = prepare_import(path, stop);
       photo.defaults.output.type = settings.output;
-      photo.metadata.insert(settings.metadata.begin(), settings.metadata.end());
+      photo.initial.metadata.insert(settings.metadata.begin(), settings.metadata.end());
       if(!settings.copy_to.empty())
       {
         const auto bytes = pinned_source::read(photo.location);

@@ -16,11 +16,11 @@
 namespace dt
 {
 static std::int64_t _store(catalog_write &tx, std::string_view name,
-                           std::span<const std::uint8_t> bytes, bool preset)
+                           std::span<const std::uint8_t> bytes, std::string_view operation)
 {
   if(name.empty() || name.find('\0') != name.npos) throw std::invalid_argument("invalid style name");
-  statement add(tx, "INSERT INTO styles(name,edit,preset) VALUES(?,?,?) RETURNING id",
-                name, bytes, int(preset));
+  statement add(tx, "INSERT INTO styles(name,edit,operation) VALUES(?,?,?) RETURNING id",
+                name, bytes, operation);
   add.step();
   return add.integer(0);
 }
@@ -47,13 +47,13 @@ void save_preset(catalog_store &store, std::string_view name, const exposure_pre
   }
   bytes.push_back(preset.fields.size());
   catalog_write tx(store);
-  _store(tx, name, bytes, true);
+  _store(tx, name, bytes, "exposure");
   tx.commit();
 }
 
 exposure_preset load_preset(catalog_store &store, std::string_view name)
 {
-  statement row(store, "SELECT edit FROM styles WHERE name=? AND preset=1", name);
+  statement row(store, "SELECT edit FROM styles WHERE name=? AND operation='exposure'", name);
   if(!row.step()) throw std::invalid_argument("missing preset");
   const auto bytes = row.blob(0);
   if(bytes.empty() || bytes.back() == 0 || bytes.back() > _fields.size() || bytes.back() >= bytes.size())
@@ -101,7 +101,7 @@ void save_style(catalog_store &store, std::string_view name, const edit &fragmen
   available.originals.try_emplace(detached.source);
   const auto style = resolve_authored(std::make_shared<const edit>(std::move(detached)), available);
   catalog_write tx(store);
-  const auto key = _store(tx, name, bytes, false);
+  const auto key = _store(tx, name, bytes, {});
   store_resources(tx, style.resources);
   for(const auto &[id, asset] : style.resources.assets)
     statement(tx, "INSERT INTO style_assets(style,asset) VALUES(?,?)", key, id.bytes).run();
@@ -112,7 +112,7 @@ void save_style(catalog_store &store, std::string_view name, const edit &fragmen
 
 edit_style load_style(catalog_store &store, std::string_view name)
 {
-  statement row(store, "SELECT id,edit FROM styles WHERE name=? AND preset=0", name);
+  statement row(store, "SELECT id,edit FROM styles WHERE name=? AND operation=''", name);
   if(!row.step()) throw std::invalid_argument("missing style");
   edit_style result{decode_edit(row.blob(1)), load_style_resources(store, row.integer(0))};
   return result;
@@ -121,14 +121,14 @@ edit_style load_style(catalog_store &store, std::string_view name)
 bool remove_style(catalog_store &store, std::string_view name)
 {
   catalog_write tx(store);
-  const bool found = statement(tx, "DELETE FROM styles WHERE name=? AND preset=0", name).run() != 0;
+  const bool found = statement(tx, "DELETE FROM styles WHERE name=? AND operation=''", name).run() != 0;
   tx.commit();
   return found;
 }
 
 std::vector<std::string> style_names(catalog_store &store, bool presets)
 {
-  statement rows(store, "SELECT name FROM styles WHERE preset=? ORDER BY name", int(presets));
+  statement rows(store, "SELECT name FROM styles WHERE operation=? ORDER BY name", presets ? "exposure" : "");
   std::vector<std::string> names;
   while(rows.step()) names.push_back(rows.text(0));
   return names;

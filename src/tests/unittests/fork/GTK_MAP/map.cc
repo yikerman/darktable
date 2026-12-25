@@ -189,7 +189,7 @@ int main()
     gtk_test_widget_wait_for_draw(canvas);
     click("create");
     _check(geo::regions(store).size() == 1);
-    _check(read_facts(store, ids[0]).tags.contains("darktable|locations|home"));
+    _check(geo::photos_within(store, geo::regions(store).front().id) == std::vector{ids[0]});
     gtk_drop_down_set_selected(mode, 0);
     auto *style = GTK_DROP_DOWN(_field(map.widget(), "photo markers"));
     gtk_drop_down_set_selected(style, 1);

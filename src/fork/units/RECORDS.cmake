@@ -1,0 +1,18 @@
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(EXIV2 REQUIRED IMPORTED_TARGET exiv2)
+pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
+
+add_library(dt_camera_facts STATIC ${DT_SRC}/common/camera_facts.cc)
+target_link_libraries(dt_camera_facts PRIVATE PkgConfig::EXIV2 PkgConfig::GLIB)
+add_library(dt_photo_groups STATIC ${DT_SRC}/common/photo_groups.cc ${DT_SRC}/common/activity.cc)
+target_link_libraries(dt_photo_groups PUBLIC dt_facts)
+add_library(dt_backup STATIC ${DT_SRC}/common/backup.cc)
+target_link_libraries(dt_backup PUBLIC dt_store)
+dt_test(RECORDS ${DT_TESTS}/RECORDS/arrange.cc dt_photo_groups)
+dt_test(RECORDS_LIBRARY ${DT_TESTS}/RECORDS/library.cc dt_library dt_portable dt_retention TIFF::TIFF JPEG::JPEG
+  PkgConfig::EXIV2)
+dt_test(RECORDS_INTERRUPT ${DT_TESTS}/RECORDS/interrupt.cc dt_photo_groups dt_backup dt_retention)
+dt_test(RECORDS_UPGRADE ${DT_TESTS}/RECORDS/upgrade.cc dt_library)
+if(BUILD_TESTING)
+  target_compile_definitions(test_RECORDS_UPGRADE PRIVATE DT_FIXTURES="${DT_TESTS}/UPGRADE")
+endif()

@@ -6,6 +6,7 @@
 */
 
 #include "common/cups_print.hpp"
+#include "common/activity.h"
 
 #include <algorithm>
 #include <cmath>
@@ -355,20 +356,15 @@ receipt submit(catalog_store &store, const service &device, const std::string &k
   receipt result{deliver_handoff(store, request, destination, stop)};
   if(sent && result.status == handoff_status::delivered)
   {
-    // marking photos is a separate catalog action. a failure here cannot
+    // recording the print is a separate catalog action. a failure here cannot
     // turn a confirmed handoff into a failed print
     try
     {
       std::vector<version_id> ids;
       for(const auto &[id, photo] : photos.photos) ids.push_back(id);
-      facts_patch patch;
-      patch.tags["darktable|printed|" + settings.queue] = true;
-      g_autoptr(GDateTime) time = g_date_time_new_now_utc();
-      g_autofree char *stamp = g_date_time_format_iso8601(time);
-      patch.metadata["print_time"] = stamp;
       edit_events local;
-      change_facts(store, local, ids, patch);
-      result.tagged = std::move(ids);
+      record_delivery(store, local, ids, delivery::printed);
+      result.recorded = std::move(ids);
     }
     catch(const std::exception &) {}
   }

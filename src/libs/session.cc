@@ -186,8 +186,8 @@ arrival session::receive(catalog_store &store, const object &file, std::stop_tok
     auto photo = prepare_import(path);
     if(photo.defaults.source != original.id()) throw std::runtime_error("transferred file changed");
     photo.defaults.output.type = output.defaults.output;
-    photo.metadata.insert(output.defaults.metadata.begin(), output.defaults.metadata.end());
-    photo.metadata.emplace("jobcode", output.jobcode);
+    photo.initial.metadata.insert(output.defaults.metadata.begin(), output.defaults.metadata.end());
+    photo.initial.metadata.emplace("jobcode", output.jobcode);
     edit_events events;
     const auto version = import_photos(store, events, std::span{&photo, 1}).front();
     return {file, std::move(path), version};

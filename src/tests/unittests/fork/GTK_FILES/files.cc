@@ -137,7 +137,7 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   const auto id = page.cell(0).id;
   auto store = catalog_store::read_only(paths.database);
   const auto item = read_item(store, id);
-  if(item.source_metadata.at("artist") != "first"
+  if(item.facts.metadata.at("artist") != "first"
      || load_revision(store, *item.version.head).root->output.type != DT_COLORSPACE_LIN_REC709) return 6;
 
   const auto second = paths.home / "another.tif";

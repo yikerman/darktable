@@ -1,7 +1,9 @@
 find_package(LibXml2 2.6 REQUIRED)
 
-add_library(dt_geography STATIC ${DT_SRC}/common/map_regions.cc ${DT_SRC}/libs/map_locations.cc
-            ${DT_SRC}/libs/geotagging.cc ${DT_SRC}/libs/location.cc ${DT_SRC}/libs/map_settings.cc)
+add_library(dt_regions STATIC ${DT_SRC}/common/map_regions.cc ${DT_SRC}/libs/map_locations.cc)
+target_link_libraries(dt_regions PUBLIC dt_facts)
+
+add_library(dt_geography STATIC ${DT_SRC}/libs/geotagging.cc ${DT_SRC}/libs/location.cc ${DT_SRC}/libs/map_settings.cc)
 target_link_libraries(dt_geography PUBLIC dt_browse PRIVATE PkgConfig::EXIV2 PkgConfig::GLIB LibXml2::LibXml2)
 dt_test(GTK_MAP_DATA ${DT_TESTS}/GTK_MAP/locations.cc dt_geography dt_library TIFF::TIFF PkgConfig::EXIV2)
 
