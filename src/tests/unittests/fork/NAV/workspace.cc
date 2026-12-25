@@ -5,8 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "views/lighttable.hpp"
+#include "libs/file_jobs.hpp"
 #include "gui/desktop/theme.h"
+#include "tests/unittests/fork/DESK/desktop.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
 
@@ -23,28 +24,29 @@ int main()
   cases::write_chart(a);
   cases::write_bayer(b, true);
   {
-    lighttable library(app, paths.database);
+    cases::desktop library(app, paths.database);
+    const auto rate = [&](const char *action) { library.run(action); };
     const auto wait = [&] {
       while(library.busy()) g_main_context_iteration(nullptr, true);
       if(library.editor() && !library.editor()->error().empty())
         g_error("%s", library.editor()->error().c_str());
     };
-    if(!library.import_files({a, b})) return 3;
+    import_files(library, {a, b});
     wait();
-    auto &browse = library.collection();
-    if(browse.size() != 2 || library.table().rows()[0].filename != "a.tif") return 4;
+    auto &browse = library.browse();
+    if(browse.size() != 2 || library.table()->rows()[0].filename != "a.tif") return 4;
     library.filter({.hide_rejected=true});
     const auto page = browse.page(0, 2);
     browse.select(page.cell(0));
-    auto before = browse.freeze();
-    browse.select(page.cell(1));
-    library.rate(before, -1);
+    rate("rate/reject");
     if(browse.size() != 1 || browse.anchor() != page.cell(1).id) return 5;
     library.filter({});
+    browse.select({browse.generation(), page.cell(0).id});
     wait();
-    if(!library.table().rows()[0].rejected || library.table().rows()[1].rejected) return 6;
-    library.rate(before, 4);
-    auto *picture = library.table().picture(page.cell(1).id);
+    if(!library.table()->rows()[0].rejected || library.table()->rows()[1].rejected) return 6;
+    rate("rate/4");
+    browse.select({browse.generation(), page.cell(1).id});
+    auto *picture = library.table()->picture(page.cell(1).id);
     gtk_test_widget_wait_for_draw(GTK_WIDGET(picture));
     graphene_rect_t bounds;
     if(!gtk_widget_compute_bounds(GTK_WIDGET(picture), GTK_WIDGET(library.window()), &bounds)) return 7;
@@ -66,12 +68,12 @@ int main()
     if(!selected->document.dirty()) return 10;
     selected->actions.send(selected->document.editor.id(), undo{});
     if(selected->document.editor.current() != root || selected->document.dirty()) return 11;
-    if(!library.return_to_library()) return 12;
+    if(!library.show("lighttable")) return 12;
     wait();
-    if(browse.anchor() != page.cell(1).id || !library.table().picture(*browse.anchor())) return 13;
-    if(!library.edit_image(page.cell(0).id)) return 14;
+    if(browse.anchor() != page.cell(1).id || !library.table()->picture(*browse.anchor())) return 13;
+    if(!library.open(page.cell(0).id)) return 14;
     wait();
-    if(!library.edit_image(page.cell(1).id)) return 15;
+    if(!library.open(page.cell(1).id)) return 15;
     wait();
     if(library.editor()->current()->document.version().id != page.cell(1).id) return 16;
     gtk_window_close(library.window());

@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "views/lighttable.hpp"
+#include "control/jobs/export_batch.h"
+#include "libs/file_jobs.hpp"
+#include "tests/unittests/fork/DESK/desktop.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
 
@@ -94,12 +96,17 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
 {
   const auto file = paths.home / "chart.tif";
   cases::write_chart(file);
-  lighttable library(app, paths.database);
+  cases::desktop library(app, paths.database);
   auto *host = library.window();
   gtk_test_widget_wait_for_draw(GTK_WIDGET(host));
   auto wait = [&] { _wait([&] { return !library.busy(); }, "library"); };
 
-  auto *p = _open(host, "preferences", "preferences");
+  const auto preferences_window = [&] {
+    library.run("preferences");
+    _wait([] { return _window("preferences"); }, "preferences");
+    return _window("preferences");
+  };
+  auto *p = preferences_window();
   auto *css = _field(p, "custom stylesheet");
   _click(gtk_widget_get_parent(css), "browse");
   _wait([] { return _window("custom stylesheet"); }, "stylesheet picker");
@@ -107,22 +114,23 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   _wait([] { return !_window("custom stylesheet") && !_window("preferences"); }, "picker teardown");
   if(fs::exists(paths.config / "darktable" / "desktop-gtk4.ini")) return 2;
 
-  p = _open(host, "preferences", "preferences");
+  p = preferences_window();
   _select(p, "output profile", "linear Rec. 709");
   _select(p, "profile", "Display P3");
   _select(p, "theme", "dark");
   gtk_spin_button_set_value(GTK_SPIN_BUTTON(_field(p, "tile size (pixels)")), 256);
   gtk_editable_set_text(GTK_EDITABLE(_field(p, "artist")), "first");
   _click(GTK_WIDGET(p), "apply");
-  const auto preferences = load_preferences();
-  if(preferences.imports.metadata.at("artist") != "first" || preferences.imports.output != DT_COLORSPACE_LIN_REC709
-     || preferences.execution.edge != 256 || preferences.monitor.settings.type != DT_COLORSPACE_DISPLAY_P3
-     || preferences.theme.colors != palette::dark) return 3;
+  const settings_store stored(library.settings().file());
+  if(stored.text("import", "artist") != "first" || stored.text("import", "output") != std::to_string(DT_COLORSPACE_LIN_REC709)
+     || stored.text("processing", "tile") != "256" || stored.text("ui", "palette") != "1"
+     || library.monitor().settings.type != DT_COLORSPACE_DISPLAY_P3) return 3;
 
   auto *dialog = _open(host, "import", "import photographs");
   gtk_window_close(_open(dialog, "choose folder", "choose photographs"));
   _wait([] { return !_window("choose photographs"); }, "folder dismissal");
-  if(library.busy() || library.collection().size()) return 4;
+  wait();
+  if(library.browse().size()) return 4;
   auto *chooser = _open(dialog, "choose files", "choose photographs");
   gtk_test_widget_wait_for_draw(GTK_WIDGET(chooser));
   _send("xdotool search --onlyvisible --name '^choose photographs$' windowfocus --sync key ctrl+l");
@@ -131,9 +139,9 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   _send("xdotool key Return");
   _wait([] { return !_window("import photographs"); }, "chosen file");
   wait();
-  if(library.collection().size() != 1) return 5;
-  const auto page = library.collection().page(0, 1);
-  library.collection().select(page.cell(0));
+  if(library.browse().size() != 1) return 5;
+  const auto page = library.browse().page(0, 1);
+  library.browse().select(page.cell(0));
   const auto id = page.cell(0).id;
   auto store = catalog_store::read_only(paths.database);
   const auto item = read_item(store, id);
@@ -142,15 +150,16 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
 
   const auto second = paths.home / "another.tif";
   cases::write_chart(second, 6);
-  if(!library.import_files({second})) return 7;
-  _click(GTK_WIDGET(host), "cancel file jobs");
+  import_files(library, {second});
+  library.jobs().cancel(library.jobs().entries().front().id);
   wait();
-  if(library.collection().size() != 1 || !library.import_files({second})) return 8;
+  if(library.browse().size() != 1) return 8;
+  import_files(library, {second});
   wait();
-  if(library.collection().size() != 2) return 9;
-  library.collection().select({library.collection().generation(), id});
+  if(library.browse().size() != 2) return 9;
+  library.browse().select({library.browse().generation(), id});
 
-  library.collection().hover({});
+  library.browse().hover({});
   dialog = _open(host, "export", "export photographs");
   auto *format = GTK_DROP_DOWN(_field(dialog, "format"));
   for(unsigned i = 0; i < g_list_model_get_n_items(gtk_drop_down_get_model(format)); ++i)
@@ -165,7 +174,7 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   gtk_check_button_set_active(GTK_CHECK_BUTTON(artist), true);
   _click(GTK_WIDGET(dialog), "export");
 
-  library.collection().hover({});
+  library.browse().hover({});
   dialog = _open(host, "export", "export photographs");
   _select(dialog, "profile", "linear Rec. 2020");
   _select(dialog, "precision", "32-bit float");
@@ -181,11 +190,13 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
        || !TIFFGetField(file.get(), TIFFTAG_ARTIST, &creator) || std::string_view(creator) != "first") return 11;
   }
 
-  library.collection().hover({});
+  library.browse().hover({});
   dialog = _open(host, "export", "export photographs");
   _click(GTK_WIDGET(dialog), "export");
   wait();
-  dialog = _open(host, "job results", "file jobs");
+  library.run("messages");
+  _wait([] { return _window("messages"); }, "messages");
+  dialog = _window("messages");
   auto *text = _find(GTK_WIDGET(dialog), [](GtkWidget *w) { return GTK_IS_TEXT_VIEW(w); });
   auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(text));
   GtkTextIter first, last;
@@ -194,7 +205,7 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   if(!strstr(lines, "delivered") || !strstr(lines, "skipped") || !strstr(lines, "canceled")) return 12;
   gtk_window_close(dialog);
 
-  if(!library.edit_image(id)) return 14;
+  if(!library.open(id)) return 14;
   wait();
   _click(GTK_WIDGET(host), "add exposure");
   const auto live = library.editor()->current();
@@ -207,7 +218,7 @@ static int _workflow(GtkApplication *app, const cases::profile &paths)
   gtk_editable_set_text(GTK_EDITABLE(_field(dialog, "filename")), "live");
   _click(GTK_WIDGET(dialog), "export");
   _click(GTK_WIDGET(host), "undo");
-  if(captured == live->document.editor.current() || !library.return_to_library()) return 17;
+  if(captured == live->document.editor.current() || !library.show("lighttable")) return 17;
   wait();
   const auto direct = paths.output / "direct.tif";
   export_output output{direct};

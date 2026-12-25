@@ -5,201 +5,125 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "views/lighttable.hpp"
+#include "libs/backgroundjobs.hpp"
 #include "gui/preferences_dialogs.hpp"
 
 #include <glib/gi18n.h>
 #include <algorithm>
-#include <utility>
 
 namespace dt
 {
-static std::string _file_message(const batch_outcome &outcome)
+job_board::~job_board()
 {
-  const auto &file = outcome.file;
-  std::string text = !file ? _("canceled") : file->status == file_status::delivered ? _("delivered")
-                   : file->status == file_status::skipped ? _("skipped")
-                   : file->status == file_status::unknown ? _("delivery unknown") : _("failed");
-  text += " - " + outcome.path.string();
-  if(file && !file->message.empty()) text += " - " + file->message;
-  return text;
+  if(timer) g_source_remove(timer);
+  for(const auto &job : running) job.stop();
 }
 
-static void _show_job_results(GtkWindow *parent, const std::vector<std::string> &lines)
+std::uint64_t job_board::add(item job)
 {
-  files::form dialog(parent, _("file jobs"));
-  auto *text = GTK_TEXT_VIEW(gtk_text_view_new());
-  gtk_text_view_set_editable(text, false);
-  gtk_text_view_set_wrap_mode(text, GTK_WRAP_WORD_CHAR);
-  gtk_widget_set_vexpand(GTK_WIDGET(text), true);
-  auto *buffer = gtk_text_view_get_buffer(text);
-  if(lines.empty()) gtk_text_buffer_set_text(buffer, _("no results yet"), -1);
-  for(const auto &line : lines)
+  job.id = ++serial;
+  running.push_back(std::move(job));
+  if(!timer)
+    timer = g_timeout_add(32, [](gpointer data) -> gboolean {
+      auto *board = static_cast<job_board *>(data);
+      board->poll();
+      if(board->busy()) return G_SOURCE_CONTINUE;
+      board->timer = 0;
+      return G_SOURCE_REMOVE;
+    }, this);
+  if(changed) changed();
+  return serial;
+}
+
+void job_board::cancel(std::uint64_t id)
+{
+  const auto it = std::ranges::find(running, id, &item::id);
+  if(it == running.end()) return;
+  it->canceled = true;
+  it->stop();
+  if(changed) changed();
+}
+
+std::vector<job_entry> job_board::entries() const
+{
+  std::vector<job_entry> result;
+  for(const auto &job : running) result.push_back({job.id, job.label, job.progress->fraction, job.canceled});
+  return result;
+}
+
+void job_board::poll()
+{
+  // a finished job can start another one
+  std::vector<item> done;
+  for(auto it = running.begin(); it != running.end();)
   {
-    g_autofree auto *safe = g_utf8_make_valid(line.c_str(), line.size());
-    gtk_text_buffer_insert_at_cursor(buffer, safe, -1);
-    gtk_text_buffer_insert_at_cursor(buffer, "\n", 1);
+    const auto status = it->status();
+    if(status == job_status::accepted || status == job_status::running) { ++it; continue; }
+    done.push_back(std::move(*it));
+    it = running.erase(it);
   }
-  gtk_box_append(dialog.body, GTK_WIDGET(text));
-  auto *close = gtk_widget_get_first_child(GTK_WIDGET(dialog.buttons));
-  gtk_button_set_label(GTK_BUTTON(close), _("close"));
-  gtk_window_present(dialog.window);
-}
-
-void lighttable::mount_jobs(GtkBox *parent)
-{
-  files::button(parent, _("export"), [this] { select_export(); });
-  files::button(parent, _("job results"), [this] { _show_job_results(host, results); });
-  cancel = files::button(parent, _("cancel file jobs"), [this] { cancel_jobs(); });
-  gtk_widget_set_visible(cancel, importing || !exporting.empty());
-}
-
-void lighttable::select_files()
-{
-  if(importing) { report(_("an import is already running")); return; }
-  show_import(host, preferences.imports, [this](local_files files, const import_options &settings) {
-    if(!start_import(std::move(files), settings, false))
-      throw std::runtime_error(_("cannot start import"));
-  });
-}
-
-bool lighttable::start_import(local_files files, const import_options &settings, bool edit_single)
-{
-  if(importing || files.empty() || room) return false;
-  jump = edit_single && files.size() == 1;
-  discard_import = false;
-  importing = workers.submit([files = std::move(files), settings](std::stop_token stop) {
-    return prepare_imports(files, settings, stop);
-  });
-  if(!importing) return false;
-  report(_("importing photographs…"));
-  schedule();
-  return true;
-}
-
-void lighttable::select_export()
-{
-  auto live = room ? room->current() : nullptr;
-  if(room && !live) return;
-  const auto targets = live ? browse_targets{browse.generation(), {live->document.version().id}} : browse.freeze();
-  if(targets.versions.empty()) { report(_("select a photograph")); return; }
-  show_export(host, destination, [this, targets, live](export_settings settings) {
-    queue_export(targets, live, std::move(settings));
-  });
-}
-
-void lighttable::queue_export(browse_targets targets, const std::shared_ptr<bound_image> &live,
-                              export_settings settings)
-{
-  photo_batch batch{{}, settings.delivery, execution};
-  std::vector<batch_outcome> items;
-  original_bindings originals;
-  std::set<std::filesystem::path> paths;
-  for(const auto id : targets.versions)
+  for(auto &job : done)
   {
-    const auto item = read_item(store, id);
-    const auto &version = item.version;
-    auto output = file_destination(settings, item, browse.filename(id));
-    if(!paths.emplace(output.path).second)
-      throw std::invalid_argument(_("duplicate filenames - include {version} in the name"));
-    items.push_back({id, output.path});
-    if(live)
-      batch.items.push_back({id, live->document.editor.current(), live->document.resources, std::move(output)});
-    else
+    job_report report;
+    try { report = job.finish(job.canceled); }
+    catch(const std::exception &error) { report = {job.label + " - " + error.what(), severity::error}; }
+    for(auto &line : report.details) log.post(std::move(line), report.level);
+    log.post(std::move(report.summary), report.level);
+  }
+  if(changed) changed();
+}
+
+namespace
+{
+struct list
+{
+  job_board &board;
+  GtkBox *rows;
+  std::map<std::uint64_t, GtkProgressBar *> bars{};
+
+  void refresh()
+  {
+    const auto entries = board.entries();
+    if(!std::ranges::equal(entries, bars, {}, &job_entry::id, [](const auto &bar) { return bar.first; }))
     {
-      if(!version.head) throw std::invalid_argument(_("version has no saved edit"));
-      auto document = load_revision(store, *version.head, originals);
-      batch.items.push_back({id, std::move(document.root), std::move(document.resources), std::move(output)});
+      bars.clear();
+      while(auto *child = gtk_widget_get_first_child(GTK_WIDGET(rows))) gtk_box_remove(rows, child);
+      for(const auto &job : entries)
+      {
+        auto *row = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6));
+        auto *bar = GTK_PROGRESS_BAR(gtk_progress_bar_new());
+        gtk_progress_bar_set_show_text(bar, true);
+        gtk_progress_bar_set_ellipsize(bar, PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(GTK_WIDGET(bar), true);
+        gtk_box_append(row, GTK_WIDGET(bar));
+        files::button(row, _("cancel"), [this, id = job.id] { board.cancel(id); });
+        gtk_box_append(rows, GTK_WIDGET(row));
+        bars.emplace(job.id, bar);
+      }
+      gtk_widget_set_visible(GTK_WIDGET(rows), !entries.empty());
+    }
+    for(const auto &job : entries)
+    {
+      auto *bar = bars.at(job.id);
+      gtk_progress_bar_set_text(bar, (job.canceling ? job.label + " - " + _("canceling") : job.label).c_str());
+      gtk_widget_set_sensitive(gtk_widget_get_next_sibling(GTK_WIDGET(bar)), !job.canceling);
+      if(job.fraction < 0) gtk_progress_bar_pulse(bar);
+      else gtk_progress_bar_set_fraction(bar, job.fraction);
     }
   }
-  auto task = workers.submit([batch = std::move(batch)](std::stop_token stop) { return run_batch(batch, stop); });
-  if(!task) throw std::runtime_error(_("cannot start export"));
-  exporting.push_back({std::move(*task), std::move(items), settings.clipboard});
-  destination = std::move(settings);
-  report(_("exporting photographs…"));
-  schedule();
+};
 }
 
-void lighttable::schedule()
+GtkWidget *job_list(job_board &board)
 {
-  gtk_widget_set_visible(cancel, true);
-  if(timer) return;
-  timer = g_timeout_add(32, [](gpointer data) -> gboolean {
-    auto *s = static_cast<lighttable *>(data);
-    if(s->host) s->poll();
-    if(s->host && (s->importing || !s->exporting.empty())) return G_SOURCE_CONTINUE;
-    if(s->host) gtk_widget_set_visible(s->cancel, false);
-    s->timer = 0;
-    return G_SOURCE_REMOVE;
-  }, this);
-}
-
-void lighttable::cancel_jobs()
-{
-  if(importing)
-  {
-    // a completed preparation can still be canceled until the catalog write
-    discard_import = true;
-    importing->cancel();
-  }
-  for(auto &pending : exporting)
-  {
-    pending.clipboard = false;
-    pending.task.cancel();
-  }
-  report(_("canceling file jobs…"));
-}
-
-static bool _ready(job_status status)
-{
-  return status != job_status::accepted && status != job_status::running;
-}
-
-void lighttable::poll()
-{
-  if(importing && _ready(importing->status()))
-  {
-    auto task = std::move(*importing);
-    importing.reset();
-    try
-    {
-      if(discard_import) throw job_canceled{};
-      auto batch = task.get();
-      const auto ids = import_photos(store, events, batch.photos);
-      for(const auto &photo : batch.photos)
-        results.push_back(std::string(_("imported")) + " - " + photo.location.string());
-      for(auto &failure : batch.failures) results.push_back(std::move(failure));
-      if(jump && ids.size() == 1) edit_image(ids.front());
-      else if(!batch.failures.empty()) report(_("some files could not be imported - see job results"));
-      else if(ids.empty()) report(_("no photographs found"));
-      else refresh();
-    }
-    catch(const job_canceled &)
-    {
-      results.emplace_back(_("import canceled - completed copies are kept"));
-      report(results.back());
-    }
-    catch(const std::exception &error) { results.emplace_back(error.what()); report(results.back()); }
-  }
-
-  for(auto it = exporting.begin(); it != exporting.end();)
-  {
-    if(!_ready(it->task.status())) { ++it; continue; }
-    auto pending = std::move(*it);
-    it = exporting.erase(it);
-    try { pending.items = pending.task.get(); }
-    catch(const job_canceled &) {}
-    catch(const std::exception &error) { results.emplace_back(error.what()); report(results.back()); continue; }
-    local_files delivered;
-    for(const auto &item : pending.items)
-    {
-      results.push_back(_file_message(item));
-      if(item.file && item.file->status == file_status::delivered) delivered.push_back(item.path);
-    }
-    if(pending.clipboard && !delivered.empty() && !copy_export(GTK_WIDGET(host), delivered))
-      results.emplace_back(_("could not copy files to clipboard"));
-    report(std::to_string(delivered.size()) + " / " + std::to_string(pending.items.size())
-           + " " + _("delivered - see job results"));
-  }
+  auto *l = new list{board, GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 3))};
+  board.changed = [l] { l->refresh(); };
+  g_signal_connect(l->rows, "destroy", G_CALLBACK(+[](GtkWidget *, list *l) {
+    l->board.changed = {};
+    delete l;
+  }), l);
+  gtk_widget_set_visible(GTK_WIDGET(l->rows), false);
+  l->refresh();
+  return GTK_WIDGET(l->rows);
 }
 }

@@ -26,9 +26,12 @@ public:
   GtkPicture *picture(version_id id) const;
   bool busy() const;
   void refresh();
+  void mark(); // the selection or anchor changed elsewhere
+  void reload(version_id id); // its edit changed
   void set_loader(loader load);
   void filmstrip(std::size_t count);
   void cull(std::size_t count);
+  std::size_t culling() const;
   bool step(int delta);
   std::span<const browse_row> rows() const;
 

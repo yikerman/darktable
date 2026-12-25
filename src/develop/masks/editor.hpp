@@ -12,23 +12,10 @@
 
 namespace dt
 {
-// only geometry downstream of the producer moves a point on its mask
-struct edit_projection
-{
-  pixel_rect bounds;
-  std::vector<grid_map> downstream;
-
-  edit_projection(const edit &image, instance_id producer, pixel_rect original);
-  pixel_point reverse(pixel_point p) const;
-  mask_point normalize(pixel_point p) const;
-  pixel_point forward(mask_point p) const;
-};
-
 class mask_editor
 {
 public:
-  mask_editor(GtkBox *page, GtkWidget *canvas, std::shared_ptr<bound_image> image,
-              edit_events &events, pixel_rect original, std::function<void()> activate);
+  mask_editor(GtkBox *page, GtkWidget *canvas, std::shared_ptr<bound_image> image, edit_events &events);
   ~mask_editor();
   mask_editor(const mask_editor &) = delete;
 
@@ -39,13 +26,11 @@ private:
     gesture token;
     tool kind;
     mask_id id, group;
-    edit_projection coordinates;
-    canvas_transform canvas;
+    instance_id anchor; // the producer of the mask
     mask_point origin;
     stroke paint{};
   };
   std::shared_ptr<bound_image> image;
-  pixel_rect original;
   GtkWidget *canvas;
   GtkBox *root;
   GtkDropDown *target, *tools, *operation, *forms, *space, *mode, *channel, *source, *guide, *pressure;
@@ -55,12 +40,12 @@ private:
   GtkCheckButton *enabled, *invert, *first, *reverse;
   GtkEntry *name;
   GtkLabel *error;
-  std::function<void()> activate;
   edit_events::subscription subscription;
   std::vector<instance_id> targets;
   std::vector<mask_id> ids;
   std::vector<dt_develop_blend_mode_t> modes;
   std::optional<drawing> active;
+  std::shared_ptr<canvas_claim> claim;
   std::int64_t last_id = 0;
   bool updating = false;
 
@@ -74,8 +59,9 @@ private:
   void apply();
   void add_band();
   void cancel();
-  void preview(pointer_sample point);
-  bool drag(drag_phase phase, pointer_sample point);
-  void overlay(GtkSnapshot *snapshot, const canvas_transform &map);
+  void take_canvas();
+  void preview(pointer_sample point, const canvas_frame &frame);
+  bool drag(drag_phase phase, pointer_sample point, const canvas_frame &frame);
+  void overlay(GtkSnapshot *snapshot, const canvas_frame &frame);
 };
 }

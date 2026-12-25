@@ -152,9 +152,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
   GtkStack *tabs = GTK_STACK(gtk_stack_new());
   GtkBox *modules, *quick, *history, *masks, *forms;
+  std::function<void(panel_page)> reveal; // set while the pages are placed elsewhere
+  module_hooks hooks;
   std::vector<row> rows;
   std::vector<edit_session::snapshot> snapshots;
   edit_events::subscription subscription;
+  std::weak_ptr<canvas_claim> tool; // of the panel that asked last
   bool attached = true;
   std::uint64_t generation = 0;
 
@@ -203,6 +206,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   void unbind()
   {
     ++generation;
+    if(const auto claim = tool.lock()) claim->end();
     for(auto &r : rows)
     {
       cancel_dialog(r.menu);
@@ -220,8 +224,42 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     subscription.reset();
     g_signal_handlers_disconnect_by_data(tabs, this);
     unbind();
+    if(reveal)
+      for(auto *page : pages())
+      {
+        g_signal_handlers_disconnect_by_data(page, this);
+        gtk_box_remove(GTK_BOX(gtk_widget_get_parent(GTK_WIDGET(page))), GTK_WIDGET(page));
+      }
     if(auto *parent = gtk_widget_get_parent(root)) gtk_box_remove(GTK_BOX(parent), root);
     g_object_unref(root);
+  }
+
+  std::array<GtkBox *, 4> pages() const { return {modules, quick, history, masks}; }
+
+  void place(const std::array<GtkBox *, 4> &boxes, std::function<void(panel_page)> show)
+  {
+    reveal = std::move(show);
+    for(std::size_t i = 0; i < boxes.size(); ++i)
+    {
+      auto *page = GTK_WIDGET(pages()[i]);
+      g_object_ref(page);
+      gtk_stack_remove(tabs, page);
+      g_signal_connect(page, "map", G_CALLBACK(+[](GtkWidget *, state *s) { s->refresh_page(); }), this);
+      gtk_box_append(boxes[i], page);
+      g_object_unref(page);
+    }
+    gtk_widget_set_visible(root, false);
+  }
+
+  void show(panel_page page)
+  {
+    if(reveal) reveal(page);
+    else gtk_stack_set_visible_child(tabs, GTK_WIDGET(pages()[unsigned(page)]));
+  }
+
+  bool visible(GtkBox *page) const
+  {
+    return reveal ? gtk_widget_get_mapped(GTK_WIDGET(page)) : gtk_stack_get_visible_child(tabs) == GTK_WIDGET(page);
   }
 
   action run(auto fn)
@@ -252,7 +290,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     auto *r = find(id);
     if(!r) return false;
-    gtk_stack_set_visible_child(tabs, GTK_WIDGET(modules));
+    show(panel_page::modules);
     if(!r->content.widget) return gtk_widget_grab_focus(r->menu);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(r->heading), true);
     return gtk_widget_grab_focus(r->heading);
@@ -294,6 +332,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
       if(item + 2 != root->stack.end()) before = (item + 2)->id;
       choices.push_back({_("move down"), run([id, before](state &s) { s.send(reorder{id, before}); })});
     }
+    if(hooks.menu)
+      for(auto &entry : hooks.menu(id)) choices.push_back(std::move(entry));
     choices.push_back({_("remove"), run([id](state &s) { s.send(delete_instance{id}); })});
     auto *popover = popup_menu(r->menu, std::move(choices));
     bind_input(GTK_WIDGET(popover), {.key = [weak = weak_from_this(), id, popover](guint key, GdkModifierType mods) {
@@ -352,6 +392,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_widget_set_tooltip_text(menu, _("module actions"));
     _connect(menu, "clicked", run([id](state &s) { s.menu(id); }));
     gtk_box_append(GTK_BOX(header), menu);
+    if(hooks.header) hooks.header(GTK_BOX(header), id);
     gtk_box_append(GTK_BOX(module), header);
     auto content = def && def->build ? def->build(context, id) : panel_content{};
     if(content.widget)
@@ -408,9 +449,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 
   void refresh_page()
   {
-    auto *page = gtk_stack_get_visible_child(tabs);
-    if(page == GTK_WIDGET(history)) show_history();
-    if(page == GTK_WIDGET(masks)) show_masks();
+    if(visible(history)) show_history();
+    if(visible(masks)) show_masks();
   }
 
   void show_history()
@@ -465,13 +505,21 @@ panel_stack::panel_stack(GtkBox *parent, catalog_store &store, std::shared_ptr<b
                          edit_events &events, exposure_facts facts, float baseline,
                          std::span<const panel_definition> definitions, std::function<void(edit_session::snapshot)> compare,
                          decltype(panel_context::pick) pick, decltype(panel_context::pick_area) pick_area,
-                         std::shared_ptr<const input_facts> source)
+                         std::shared_ptr<const input_facts> source,
+                         decltype(panel_context::take_canvas) take_canvas, module_hooks hooks)
   : binding(std::make_shared<state>(store, std::move(image), events, facts, baseline, definitions,
                                     std::move(compare)))
 {
   binding->context.pick = std::move(pick);
   binding->context.pick_area = std::move(pick_area);
   binding->context.source = std::move(source);
+  if(take_canvas)
+    binding->context.take_canvas = [weak = std::weak_ptr(binding), take = std::move(take_canvas)](canvas_tool tool) {
+      auto claim = take(std::move(tool));
+      if(const auto s = weak.lock()) s->tool = claim;
+      return claim;
+    };
+  binding->hooks = std::move(hooks);
   binding->attach(parent);
 }
 
@@ -488,10 +536,10 @@ GtkWidget *panel_stack::control(instance_id id) const
 
 GtkBox *panel_stack::mask_tools() const { return binding->masks; }
 
-void panel_stack::show(panel_page page)
+void panel_stack::show(panel_page page) { binding->show(page); }
+void panel_stack::place(const std::array<GtkBox *, 4> &boxes, std::function<void(panel_page)> reveal)
 {
-  GtkBox *pages[]{binding->modules, binding->quick, binding->history, binding->masks};
-  gtk_stack_set_visible_child(binding->tabs, GTK_WIDGET(pages[unsigned(page)]));
+  binding->place(boxes, std::move(reveal));
 }
 
 bool panel_stack::focus(instance_id id) { return binding->focus(id); }

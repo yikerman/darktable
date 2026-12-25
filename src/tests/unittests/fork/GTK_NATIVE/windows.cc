@@ -9,10 +9,11 @@
 #include "screen.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
-#include "views/lighttable.hpp"
+#include "tests/unittests/fork/DESK/desktop.h"
 
 #include <gdk/wayland/gdkwayland.h>
 #include <lcms2.h>
+#include <cstring>
 #include <X11/Xatom.h>
 #include <X11/extensions/Xrandr.h>
 
@@ -70,8 +71,19 @@ struct color_daemon
   }
 };
 
+// a frame can meet a resize by the X server. GDK then makes a new swapchain and
+// draws again, but warns, which ends a test that runs with fatal warnings
+static GLogWriterOutput _write(GLogLevelFlags level, const GLogField *fields, gsize count, gpointer data)
+{
+  for(gsize i = 0; i < count; ++i)
+    if(!std::strcmp(fields[i].key, "MESSAGE")
+       && std::strstr(static_cast<const char *>(fields[i].value), "VK_ERROR_OUT_OF_DATE_KHR")) return G_LOG_WRITER_HANDLED;
+  return g_log_writer_default(level, fields, count, data);
+}
+
 int main()
 {
+  g_log_set_writer_func(_write, nullptr, nullptr);
   cases::profile paths;
   auto *app = gtk_application_new("org.darktable.test.native", G_APPLICATION_NON_UNIQUE);
   check(g_application_register(G_APPLICATION(app), nullptr, nullptr));
@@ -257,9 +269,9 @@ int main()
   }
   const auto id = import_source(store, events, photo);
   {
-    lighttable library(app, paths.database);
+    cases::desktop library(app, paths.database);
     const auto paintable = [&]() -> GdkPaintable * {
-      auto *picture = library.table().picture(id);
+      auto *picture = library.table()->picture(id);
       return picture ? gtk_picture_get_paintable(picture) : nullptr;
     };
     wait([&] { return !library.busy() && paintable(); });

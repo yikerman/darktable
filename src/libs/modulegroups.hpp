@@ -9,6 +9,8 @@
 
 #include "common/edit_style.h"
 #include "gui/accelerators.hpp"
+#include "gui/desktop/dialogs.h"
+#include "gui/presenter.hpp"
 #include "views/edit_switch.h"
 
 namespace dt
@@ -29,6 +31,8 @@ struct panel_context
   std::function<void(instance_id, std::function<void(std::array<float, 3>)>)> pick{};
   std::function<void(instance_id, measurement_space, sample_receiver)> pick_area{};
   std::shared_ptr<const input_facts> source{};
+  // work on the photograph. unbinding the panel ends the tool
+  std::function<std::shared_ptr<canvas_claim>(canvas_tool)> take_canvas{};
 };
 
 // a panel is bound to one instance. release subscriptions and cancel active
@@ -55,6 +59,14 @@ std::span<const panel_definition> editor_panels();
 
 enum class panel_page { modules, quick, history, masks };
 
+// additions of the application to the header of every module
+struct module_hooks
+{
+  std::function<std::vector<menu_action>(instance_id)> menu{};
+  // once per header, which is built again after a structural change
+  std::function<void(GtkBox *header, instance_id)> header{};
+};
+
 class panel_stack
 {
 public:
@@ -63,13 +75,16 @@ public:
               std::span<const panel_definition> definitions,
               std::function<void(edit_session::snapshot)> compare,
               decltype(panel_context::pick) pick = {}, decltype(panel_context::pick_area) pick_area = {},
-              std::shared_ptr<const input_facts> source = {});
+              std::shared_ptr<const input_facts> source = {},
+              decltype(panel_context::take_canvas) take_canvas = {}, module_hooks hooks = {});
   ~panel_stack();
   panel_stack(const panel_stack &) = delete;
 
   GtkWidget *control(instance_id id) const;
   GtkBox *mask_tools() const;
   void show(panel_page page);
+  // move the pages out of the tabs, by panel_page. reveal then answers show and focus
+  void place(const std::array<GtkBox *, 4> &boxes, std::function<void(panel_page)> reveal);
   bool focus(instance_id id);
   bool reset(instance_id id);
   bool preset(instance_id id, const std::string &name);

@@ -30,6 +30,7 @@ This guide covers building Image Operation (IOP) modules for darktable's darkroo
 | **[Notebook_UI.md](Notebook_UI.md)** | Creating tabbed interfaces with `GtkNotebook` |
 | **[Quick_Access_Panel.md](Quick_Access_Panel.md)** | Quick Access Panel integration for widgets |
 | **[GUI_Recipes.md](GUI_Recipes.md)** | Copy-paste patterns for notebooks, sections, buttons, visibility |
+| **[Desktop_Parts.md](Desktop_Parts.md)** | GTK4 desktop: registering panels, views, actions, settings and services |
 
 ### Display
 | File | Description |

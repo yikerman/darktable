@@ -24,6 +24,9 @@ struct catalog_backup
 // beside the catalog, newest first. copies made by an upgrade are not among them
 std::vector<catalog_backup> list_backups(const std::filesystem::path &catalog);
 
+// no copy is newer than the interval
+bool backup_due(const std::filesystem::path &catalog, std::chrono::seconds interval);
+
 // run on a worker, it opens its own connection. makes a verified copy if the
 // newest is older than the interval, and only then deletes all but the newest
 // `keep`. returns the new file. restore one with catalog_store::restore

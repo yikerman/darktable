@@ -80,9 +80,8 @@ int main()
     request();
     const auto green = _move(canvas, {0, 1}), blue = _move(canvas, {1, 1});
     _send(blue + " mousedown 1");
-    auto *overlay = gtk_widget_get_next_sibling(canvas);
-    auto *controllers = gtk_widget_observe_controllers(overlay);
-    _wait([&] {
+    auto *controllers = gtk_widget_observe_controllers(canvas);
+    const auto dragging = [&] {
       for(guint i = 0; i < g_list_model_get_n_items(controllers); ++i)
       {
         auto *c = g_list_model_get_item(controllers, i);
@@ -91,8 +90,8 @@ int main()
         if(active) return true;
       }
       return false;
-    });
-    g_object_unref(controllers);
+    };
+    _wait(dragging);
     // shifting the canvas mid-drag must not move the blue sample under the first corner
     pan_canvas(canvas, .7 * canvas_mapping(canvas)->scale, 0);
     _send(_move(canvas, {0, 1}) + " mouseup 1");
@@ -109,7 +108,12 @@ int main()
     if(editor.current() != original || editor.revisions().size() != 2) return 6;
     request();
     _send(green + " mousedown 1" + blue + " key Escape mouseup 1");
-    _wait([&] { return !gtk_widget_get_visible(overlay) && !room.busy(); });
+    _wait([&] { return !dragging() && !room.busy(); });
+    g_object_unref(controllers);
+    // the request is gone with the gesture. another click only shows the color
+    _send(green + " click 1");
+    _wait([&] { return room.busy(); });
+    _wait([&] { return !room.busy(); });
     if(editor.current() != original || !room.error().empty()) return 7;
     request();
     _send(green + " click 1");

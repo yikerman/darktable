@@ -19,6 +19,9 @@ struct workspace
   GtkWidget *center;
 
   void show_sidebar(GtkBox *side, bool visible) const;
+  bool sidebar_visible(GtkBox *side) const;
+  int sidebar_width(GtkBox *side) const;
+  void set_sidebar_width(GtkBox *side, int width) const; // at once, or with the first layout
 };
 
 GtkWindow *open_window(GtkApplication *app, const char *title);

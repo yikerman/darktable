@@ -35,6 +35,8 @@ public:
   {
     return catalog_store(file, false, true);
   }
+  // to open another connection on another thread
+  std::filesystem::path file() const;
   void backup(const std::filesystem::path &destination) const;
   static void restore(const std::filesystem::path &snapshot,
                       const std::filesystem::path &destination);

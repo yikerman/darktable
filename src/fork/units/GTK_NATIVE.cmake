@@ -29,7 +29,8 @@ if(BUILD_DESKTOP)
     dt_nested_test(GTK_NATIVE_LAYER wayland test_GTK_NATIVE_LAYER)
 
     add_executable(test_GTK_NATIVE ${DT_TESTS}/GTK_NATIVE/windows.cc)
-    target_link_libraries(test_GTK_NATIVE PRIVATE dt_lighttable TIFF::TIFF PkgConfig::LCMS2 PkgConfig::GTK4_NATIVE)
+    target_link_libraries(test_GTK_NATIVE PRIVATE TIFF::TIFF PkgConfig::LCMS2 PkgConfig::GTK4_NATIVE)
+    dt_desktop(test_GTK_NATIVE)
     dt_nested_test(GTK_NATIVE wayland test_GTK_NATIVE)
     dt_nested_test(GTK_NATIVE_X11 x11 test_GTK_NATIVE)
     dt_gtk_run(GTK_NATIVE_OPEN sh ${DT_TESTS}/GTK_NATIVE/open.sh $<TARGET_FILE:darktable>

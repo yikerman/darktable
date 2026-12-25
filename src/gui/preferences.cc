@@ -7,265 +7,193 @@
 
 #include "gui/preferences.hpp"
 #include "gui/preferences_dialogs.hpp"
+#include "gui/desktop/theme.h"
+#include "gui/view_router.hpp"
 
 #include <glib/gi18n.h>
 #include <algorithm>
+#include <cmath>
 
 namespace dt
 {
 namespace
 {
-struct profile_choice
+std::vector<setting_choice> _choices()
 {
-  dt_colorspaces_color_profile_type_t type;
-  const char *name;
+  std::vector<setting_choice> list;
+  for(auto [type, name] : files::profiles)
+    if(type != DT_COLORSPACE_NONE) list.push_back({type, name});
+  return list;
+}
+
+std::vector<setting_choice> _output_choices()
+{
+  auto list = _choices();
+  std::erase_if(list, [](const auto &c) { return c.value == DT_COLORSPACE_FILE; });
+  return list;
+}
+
+const setting<int> output{"import", "output", N_("output profile"), DT_COLORSPACE_SRGB, 0, 0, _output_choices()};
+const setting<bool> recursive{"import", "recursive", N_("include subfolders")};
+const setting<bool> ignore_jpeg{"import", "ignore_jpeg", N_("ignore JPEG files in folders")};
+const setting<std::string> metadata[]{
+  {"import", "artist", N_("artist")}, {"import", "copyright", N_("copyright")},
+  {"import", "title", N_("title")}, {"import", "description", N_("description")}
 };
 
-constexpr profile_choice profiles[]{
-  {DT_COLORSPACE_SRGB, "sRGB"},
-  {DT_COLORSPACE_LIN_REC709, N_("linear Rec. 709")},
-  {DT_COLORSPACE_LIN_REC2020, N_("linear Rec. 2020")},
-  {DT_COLORSPACE_DISPLAY_P3, "Display P3"},
-  {DT_COLORSPACE_ADOBERGB, "Adobe RGB"},
-  {DT_COLORSPACE_PROPHOTO_RGB, N_("linear ProPhoto RGB")},
-  {DT_COLORSPACE_REC709, "Rec. 709"},
-  {DT_COLORSPACE_SRGB_TRC_REC2020, "Rec. 2020 (sRGB)"},
-  {DT_COLORSPACE_PQ_REC2020, "Rec. 2020 PQ"},
-  {DT_COLORSPACE_PQ_P3, "P3 PQ"},
-  {DT_COLORSPACE_HLG_REC2020, "Rec. 2020 HLG"},
-  {DT_COLORSPACE_HLG_P3, "P3 HLG"},
-  {DT_COLORSPACE_FILE, N_("ICC file")},
-  {DT_COLORSPACE_NONE, N_("image output")}
-};
+const setting<int> device{"processing", "device", N_("device"), int(backend::cpu), 0, 0,
+                          {{0, "CPU"}, {1, "OpenCL"}, {2, "Vulkan"}}, {}, true};
+const setting<int> tile{"processing", "tile", N_("tile size (pixels)"), execution_options{}.edge, 32, 8192};
+const setting<int> work{"processing", "work_mib", N_("working memory (MiB)"),
+                        int(execution_options{}.work_bytes >> 20), 64, 65536};
+const setting<int> cache{"processing", "cache_mib", N_("cache (MiB)"),
+                         int(execution_options{}.cache_bytes >> 20), 0, 65536};
 
-unsigned _index(dt_colorspaces_color_profile_type_t type)
+const setting<int> monitor{"display", "type", N_("profile"), DT_COLORSPACE_LIN_REC709, 0, 0, _choices()};
+const setting<std::string> monitor_icc{"display", "profile", N_("ICC file"), {}, {}, {}, {}, file_choice::open};
+const setting<int> intent{"display", "intent", N_("intent"), DT_INTENT_RELATIVE_COLORIMETRIC, 0, 0,
+                          {{0, N_("perceptual")}, {1, N_("relative colorimetric")}, {2, N_("saturation")},
+                           {3, N_("absolute colorimetric")}}};
+const setting<bool> bpc{"display", "bpc", N_("black point compensation")};
+const setting<int> peak{"display", "peak", N_("peak (nits)"), int(DT_HDR_REFERENCE_WHITE_NITS),
+                        int(DT_HDR_REFERENCE_WHITE_NITS), int(DT_HDR_PQ_PEAK_NITS)};
+
+const std::vector<setting_choice> accents{{0, N_("default")}, {1, N_("light")}, {2, N_("dark")}, {3, N_("green")},
+                                          {4, N_("blue")}, {5, N_("yellow")}, {6, N_("orange")}};
+const setting<int> colors{"ui", "palette", N_("theme"), 0, 0, 0,
+                          {{0, N_("gray")}, {1, N_("dark")}, {2, N_("darker")}, {3, N_("high contrast")}}, {}, true};
+const setting<bool> compact{"ui", "compact", N_("compact spacing")};
+const setting<bool> icons{"ui", "icons", N_("module icons")};
+const setting<bool> rounded{"ui", "rounded", N_("rounded headers")};
+const setting<bool> tooltips{"ui", "tooltips", N_("tooltips"), true};
+const setting<int> highlight{"ui", "accent", N_("accent"), 0, 0, 0, accents};
+const setting<int> focused{"ui", "focused", N_("focused module"), 0, 0, 0, accents};
+const setting<int> expanded{"ui", "expanded", N_("expanded module"), 0, 0, 0, accents};
+const setting<std::string> stylesheet{"ui", "stylesheet", N_("custom stylesheet"), {}, {}, {}, {}, file_choice::open};
+
+void _apply_processing(desk &d)
 {
-  auto it = std::ranges::find(profiles, type, &profile_choice::type);
-  if(it == std::end(profiles)) throw std::invalid_argument(_("unsupported profile"));
-  return it - profiles;
+  const auto &s = d.settings();
+  execution_options options;
+  options.device = backend(s.get(device));
+  options.edge = s.get(tile);
+  options.work_bytes = std::size_t(s.get(work)) << 20;
+  options.cache_bytes = std::size_t(s.get(cache)) << 20;
+  d.set_engine(std::make_shared<render_dispatch>(options));
 }
 
-std::vector<const char *> _names(bool external, bool image)
+void _apply_display(desk &d)
 {
-  std::vector<const char *> names;
-  for(auto [type, name] : profiles)
-    if((external || type != DT_COLORSPACE_FILE) && (image || type != DT_COLORSPACE_NONE))
-      names.push_back(_(name));
-  return names;
+  const auto &s = d.settings();
+  auto target = files::bind_profile({dt_colorspaces_color_profile_type_t(s.get(monitor)), "", dt_iop_color_intent_t(s.get(intent)),
+                       s.get(bpc), float(s.get(peak))}, s.get(monitor_icc));
+  if(target.model != color_model::rgb) throw std::invalid_argument(_("the display requires RGB"));
+  d.set_monitor(std::move(target));
 }
 
-bound_target _bind(dt_color_target_t settings, const std::string &path)
+void _apply_interface(desk &d)
 {
-  if(settings.type != DT_COLORSPACE_FILE) return bind_target(settings);
-  const auto profile = pinned_asset::read(path);
-  if(!profile) throw std::invalid_argument(_("cannot read ICC profile"));
-  if(path.size() >= sizeof settings.filename) throw std::invalid_argument(_("ICC filename too long"));
-  std::ranges::copy(path, settings.filename);
-  settings.filename[path.size()] = 0;
-  return bind_target(settings, profile);
+  const auto &s = d.settings();
+  auto *display = gtk_widget_get_display(GTK_WIDGET(d.window()));
+  const auto error = apply_theme(display, {palette(s.get(colors)), s.get(icons), s.get(compact), s.get(rounded),
+                                           accent(s.get(highlight)), accent(s.get(focused)), accent(s.get(expanded)),
+                                           s.get(stylesheet)});
+  if(!error.empty()) throw std::invalid_argument(error);
+  // GTK 4 has no switch for them
+  static GtkCssProvider *hide = [] {
+    auto *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(css, "tooltip { opacity: 0; }");
+    return css;
+  }();
+  gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(hide));
+  if(!s.get(tooltips))
+    gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(hide), GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+}
 }
 
-std::filesystem::path _config()
+import_options import_defaults(const settings_store &s)
 {
-  return std::filesystem::path(g_get_user_config_dir()) / "darktable" / "desktop-gtk4.ini";
+  import_options options;
+  options.output = dt_colorspaces_color_profile_type_t(s.get(output));
+  options.recursive = s.get(recursive);
+  options.ignore_jpeg = s.get(ignore_jpeg);
+  for(const auto &field : metadata)
+    if(auto value = s.get(field); !value.empty()) options.metadata.emplace(field.key, std::move(value));
+  return options;
 }
 
-[[noreturn]] void _error(GError *error)
-{
-  std::runtime_error failure(error->message);
-  g_error_free(error);
-  throw failure;
-}
-
-void _settings(GKeyFile *file, desktop_preferences &p, bool write)
-{
-  auto number = [=](const char *group, const char *key, int value, int min, int max) -> int {
-    if(write) g_key_file_set_integer(file, group, key, value);
-    else if(g_key_file_has_key(file, group, key, nullptr))
-    {
-      GError *error = nullptr;
-      value = g_key_file_get_integer(file, group, key, &error);
-      if(error) _error(error);
-    }
-    if(value < min || value > max) throw std::invalid_argument(std::string(_("invalid preference")) + " - " + key);
-    return value;
-  };
-  auto text = [=](const char *group, const char *key, const std::string &value) -> std::string {
-    if(write) g_key_file_set_string(file, group, key, value.c_str());
-    else if(g_key_file_has_key(file, group, key, nullptr))
-    {
-      GError *error = nullptr;
-      g_autofree char *s = g_key_file_get_string(file, group, key, &error);
-      if(error) _error(error);
-      return s;
-    }
-    return value;
-  };
-
-  auto &i = p.imports;
-  i.output = dt_colorspaces_color_profile_type_t(number("import", "output", i.output, 1, DT_COLORSPACE_LAST - 1));
-  _index(i.output);
-  i.recursive = number("import", "recursive", i.recursive, 0, 1);
-  i.ignore_jpeg = number("import", "ignore_jpeg", i.ignore_jpeg, 0, 1);
-  for(auto key : {"title", "description", "artist", "copyright"})
-  {
-    auto value = text("import", key, i.metadata[key]);
-    if(value.empty()) i.metadata.erase(key);
-    else i.metadata[key] = std::move(value);
-  }
-
-  constexpr auto mib = 1u << 20;
-  auto &e = p.execution;
-  e.device = backend(number("processing", "device", int(e.device), 0, 2));
-  e.edge = number("processing", "tile", e.edge, 32, 8192);
-  e.work_bytes = std::size_t(number("processing", "work_mib", e.work_bytes / mib, 64, 65536)) * mib;
-  e.cache_bytes = std::size_t(number("processing", "cache_mib", e.cache_bytes / mib, 0, 65536)) * mib;
-
-  auto m = p.monitor.settings;
-  m.type = dt_colorspaces_color_profile_type_t(number("display", "type", m.type, 0, DT_COLORSPACE_LAST - 1));
-  _index(m.type);
-  m.intent = dt_iop_color_intent_t(number("display", "intent", m.intent, 0, DT_INTENT_LAST - 1));
-  m.bpc = number("display", "bpc", m.bpc, 0, 1);
-  m.peak = number("display", "peak", m.peak, DT_HDR_REFERENCE_WHITE_NITS, DT_HDR_PQ_PEAK_NITS);
-  auto path = text("display", "profile", m.filename);
-  if(!write)
-  {
-    m.filename[0] = 0;
-    p.monitor = _bind(m, path);
-  }
-  if(p.monitor.model != color_model::rgb) throw std::invalid_argument(_("the display requires RGB"));
-
-  auto &t = p.theme;
-  t.colors = palette(number("ui", "palette", int(t.colors), 0, 3));
-  t.highlight = accent(number("ui", "accent", int(t.highlight), 0, 6));
-  t.focused = accent(number("ui", "focused", int(t.focused), 0, 6));
-  t.expanded = accent(number("ui", "expanded", int(t.expanded), 0, 6));
-  t.icons = number("ui", "icons", t.icons, 0, 1);
-  t.compact = number("ui", "compact", t.compact, 0, 1);
-  t.rounded_headers = number("ui", "rounded", t.rounded_headers, 0, 1);
-  t.stylesheet = text("ui", "stylesheet", t.stylesheet);
-  p.slideshow_delay = number("ui", "slideshow_delay", p.slideshow_delay, 1, 60);
-}
-}
-
-desktop_preferences load_preferences()
-{
-  desktop_preferences p;
-  const auto path = _config();
-  if(!std::filesystem::exists(path)) return p;
-  g_autoptr(GKeyFile) file = g_key_file_new();
-  GError *error = nullptr;
-  if(!g_key_file_load_from_file(file, path.c_str(), G_KEY_FILE_NONE, &error)) _error(error);
-  _settings(file, p, false);
-  return p;
-}
-
-void save_preferences(const desktop_preferences &preferences)
-{
-  auto p = preferences;
-  g_autoptr(GKeyFile) file = g_key_file_new();
-  _settings(file, p, true);
-  const auto path = _config();
-  std::filesystem::create_directories(path.parent_path());
-  GError *error = nullptr;
-  gsize length;
-  g_autofree char *data = g_key_file_to_data(file, &length, &error);
-  if(!data) _error(error);
-  const auto flags = GFileSetContentsFlags(G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE);
-  if(!g_file_set_contents_full(path.c_str(), data, length, flags, 0600, &error)) _error(error);
-}
-
-files::profile_fields::profile_fields(GtkBox *body, const dt_color_target_t &initial, bool allow_image)
-{
-  type = choice(body, _("profile"), _names(true, allow_image), _index(initial.type));
-  icc = path(body, _("ICC file"), file_choice::open, initial.filename);
-  intent = choice(body, _("intent"), {_("perceptual"), _("relative colorimetric"), _("saturation"),
-                                      _("absolute colorimetric")}, initial.intent);
-  bpc = toggle(body, _("black point compensation"), initial.bpc);
-  peak = number(body, _("peak (nits)"), DT_HDR_REFERENCE_WHITE_NITS, DT_HDR_PQ_PEAK_NITS,
-                initial.peak ? initial.peak : DT_HDR_DEFAULT_PEAK_NITS);
-  changed(intent, [control = bpc](unsigned i) {
-    gtk_widget_set_sensitive(GTK_WIDGET(control), i == DT_INTENT_RELATIVE_COLORIMETRIC);
-  });
-  changed(type, [f = *this](unsigned i) {
-    const auto t = profiles[i].type;
-    const bool own = t != DT_COLORSPACE_NONE;
-    gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(f.icc)), t == DT_COLORSPACE_FILE);
-    gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(f.intent)), own);
-    gtk_widget_set_visible(GTK_WIDGET(f.bpc), own);
-    gtk_widget_set_visible(gtk_widget_get_parent(GTK_WIDGET(f.peak)), t == DT_COLORSPACE_FILE
-       || t == DT_COLORSPACE_LIN_REC709 || t == DT_COLORSPACE_LIN_REC2020 || t == DT_COLORSPACE_PROPHOTO_RGB
-       || dt_colorspaces_hdr_transfer(t) == DT_HDR_PQ);
-  });
-}
-
-std::optional<bound_target> files::profile_fields::target() const
-{
-  const auto profile = profiles[read(type)].type;
-  if(profile == DT_COLORSPACE_NONE) return {};
-  return _bind({profile, "", dt_iop_color_intent_t(read(intent)), read(bpc), float(read(peak))}, read(icc));
-}
-
-dt_color_target_t files::profile_fields::settings() const
-{
-  dt_color_target_t values{profiles[read(type)].type, "", dt_iop_color_intent_t(read(intent)), read(bpc),
-                           float(read(peak))};
-  g_strlcpy(values.filename, read(icc).c_str(), sizeof values.filename);
-  return values;
-}
-
-void files::profile_fields::set(const dt_color_target_t &values) const
-{
-  gtk_drop_down_set_selected(type, _index(values.type));
-  gtk_editable_set_text(GTK_EDITABLE(icc), values.filename);
-  gtk_drop_down_set_selected(intent, values.intent);
-  gtk_check_button_set_active(bpc, values.bpc);
-  gtk_spin_button_set_value(peak, values.peak);
-}
-
-void show_preferences(GtkWindow *parent, const desktop_preferences &p,
-                      std::function<void(desktop_preferences)> apply)
+std::function<void(settings_store &)> edit_settings(GtkBox *body, const std::vector<any_setting> &values,
+                                                    const settings_store &current)
 {
   using namespace files;
-  form dialog(parent, _("preferences"));
-  auto *imports = section(dialog.body, _("defaults for new photographs"));
-  auto *output = choice(imports, _("output profile"), _names(false, false), _index(p.imports.output));
-  auto *recursive = toggle(imports, _("include subfolders"), p.imports.recursive);
-  auto *ignore = toggle(imports, _("ignore JPEG files in folders"), p.imports.ignore_jpeg);
-  metadata_inputs metadata(imports, p.imports.metadata);
+  std::vector<std::function<void(settings_store &)>> stores;
+  const auto add = [&](auto store) { stores.emplace_back(std::move(store)); };
+  for(const auto &any : values)
+    std::visit([&]<typename T>(const setting<T> *v) {
+      const auto value = current.get(*v);
+      if constexpr(std::is_same_v<T, bool>)
+      {
+        auto *control = toggle(body, _(v->label), value);
+        add([=](settings_store &s) { s.set(*v, read(control)); });
+      }
+      else if constexpr(std::is_same_v<T, std::string>)
+      {
+        auto *control = v->path ? path(body, _(v->label), *v->path, value) : text(body, _(v->label), value);
+        add([=](settings_store &s) { s.set(*v, read(control)); });
+      }
+      else if constexpr(std::is_same_v<T, double>)
+      {
+        auto *control = number(body, _(v->label), int(std::floor(v->minimum)), int(std::ceil(v->maximum)), 0);
+        gtk_spin_button_set_digits(control, 2);
+        gtk_spin_button_set_range(control, v->minimum, v->maximum);
+        gtk_spin_button_set_increments(control, (v->maximum - v->minimum) / 100, (v->maximum - v->minimum) / 10);
+        gtk_spin_button_set_value(control, value);
+        add([=](settings_store &s) { s.set(*v, gtk_spin_button_get_value(control)); });
+      }
+      else if(v->choices.empty())
+      {
+        auto *control = number(body, _(v->label), v->minimum, v->maximum, value);
+        add([=](settings_store &s) { s.set(*v, read(control)); });
+      }
+      else
+      {
+        std::vector<const char *> names;
+        for(const auto &c : v->choices) names.push_back(_(c.label));
+        const auto index = std::ranges::find(v->choices, value, &setting_choice::value) - v->choices.begin();
+        auto *control = choice(body, _(v->label), names, index);
+        add([=](settings_store &s) { s.set(*v, v->choices[read(control)].value); });
+      }
+    }, any);
+  return [stores = std::move(stores)](settings_store &s) {
+    for(const auto &store : stores) store(s);
+  };
+}
 
-  auto *execution = section(dialog.body, _("processing"));
-  auto *device = choice(execution, _("device"), {"CPU", "OpenCL", "Vulkan"}, unsigned(p.execution.device));
-  auto *tile = number(execution, _("tile size (pixels)"), 32, 8192, p.execution.edge);
-  auto *work = number(execution, _("working memory (MiB)"), 64, 65536, p.execution.work_bytes >> 20);
-  auto *cache = number(execution, _("cache (MiB)"), 0, 65536, p.execution.cache_bytes >> 20);
-
-  profile_fields display(section(dialog.body, _("display")), p.monitor.settings, false);
-  auto *ui = section(dialog.body, _("interface"));
-  auto *colors = choice(ui, _("theme"), {_("gray"), _("dark"), _("darker"), _("high contrast")},
-                        unsigned(p.theme.colors));
-  auto *compact = toggle(ui, _("compact spacing"), p.theme.compact);
-  auto *icons = toggle(ui, _("module icons"), p.theme.icons);
-  auto *rounded = toggle(ui, _("rounded headers"), p.theme.rounded_headers);
-  const std::vector<const char *> accents{_("default"), _("light"), _("dark"), _("green"), _("blue"),
-                                          _("yellow"), _("orange")};
-  auto *accent_color = choice(ui, _("accent"), accents, unsigned(p.theme.highlight));
-  auto *focused = choice(ui, _("focused module"), accents, unsigned(p.theme.focused));
-  auto *expanded = choice(ui, _("expanded module"), accents, unsigned(p.theme.expanded));
-  auto *css = path(ui, _("custom stylesheet"), file_choice::open, p.theme.stylesheet);
-  auto *delay = number(ui, _("slideshow delay (seconds)"), 1, 60, p.slideshow_delay);
-
-  dialog.accept(_("apply"), [=] {
-    desktop_preferences next;
-    next.imports = {profiles[read(output)].type, metadata.get(), read(recursive), read(ignore)};
-    next.execution = {backend(read(device)), read(tile), std::size_t(read(work)) << 20,
-                      std::size_t(read(cache)) << 20};
-    next.monitor = display.target().value();
-    if(next.monitor.model != color_model::rgb) throw std::invalid_argument(_("the display requires RGB"));
-    next.theme = {palette(read(colors)), read(icons), read(compact), read(rounded),
-                  accent(read(accent_color)), accent(read(focused)), accent(read(expanded)), read(css)};
-    next.slideshow_delay = read(delay);
-    apply(std::move(next));
+void show_preferences(desk &owner)
+{
+  files::form dialog(owner.window(), _("preferences"));
+  std::vector<std::function<void(settings_store &)>> groups;
+  for(const auto *p : owner.opened().parts)
+    for(const auto &group : p->settings)
+      groups.push_back(edit_settings(files::section(dialog.body, _(group.label)), group.values, owner.settings()));
+  dialog.accept(_("apply"), [&owner, groups = std::move(groups)] {
+    owner.change_settings([&](settings_store &s) { for(const auto &store : groups) store(s); });
   });
+}
+
+namespace parts
+{
+extern const part preferences{
+  .actions = {{"preferences", N_("preferences"), [](const action_call &c) { show_preferences(c.host); }, {},
+               {{GDK_KEY_comma, GDK_CONTROL_MASK}}, action_place::menu, 90}},
+  .settings = {
+    {"import", N_("defaults for new photographs"), {&output, &recursive, &ignore_jpeg, &metadata[0], &metadata[1],
+                                                    &metadata[2], &metadata[3]}},
+    {"processing", N_("processing"), {&device, &tile, &work, &cache}, _apply_processing},
+    {"display", N_("display"), {&monitor, &monitor_icc, &intent, &bpc, &peak}, _apply_display},
+    {"interface", N_("interface"), {&colors, &compact, &icons, &rounded, &highlight, &focused, &expanded, &stylesheet,
+                                    &tooltips}, _apply_interface}
+  }
+};
 }
 }

@@ -14,14 +14,19 @@ namespace dt::files
 {
 using action = std::function<void()>;
 
-GtkWidget *button(GtkBox *row, const char *label, action run)
+void clicked(GtkWidget *control, action run)
 {
-  auto *control = gtk_button_new_with_label(label);
   g_signal_connect_data(control, "clicked", G_CALLBACK(+[](GtkButton *, action *callback) {
     auto invoke = *callback;
     invoke();
   }), new action(std::move(run)), [](gpointer p, GClosure *) { delete static_cast<action *>(p); },
   G_CONNECT_DEFAULT);
+}
+
+GtkWidget *button(GtkBox *row, const char *label, action run)
+{
+  auto *control = gtk_button_new_with_label(label);
+  clicked(control, std::move(run));
   gtk_box_append(row, control);
   return control;
 }

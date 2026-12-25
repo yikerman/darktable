@@ -106,6 +106,12 @@ static void _motion(GtkEventControllerMotion *controller, double x, double y, Gt
   if(!state->active && state->handlers.motion) state->handlers.motion(state->cursor);
 }
 
+static void _leave(GtkEventControllerMotion *, GtkWidget *widget)
+{
+  const auto state = _binding(widget);
+  if(!state->active) state->handlers.leave();
+}
+
 static void _secondary(GtkGestureClick *gesture, int, double x, double y, GtkWidget *widget)
 {
   gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
@@ -209,11 +215,13 @@ void bind_input(GtkWidget *widget, input_handlers handlers)
     attach(click, "pressed", G_CALLBACK(_primary));
     if(primary) gtk_gesture_group(primary, click);
   }
-  if(state->handlers.motion || state->handlers.scroll)
+  if(state->handlers.motion || state->handlers.leave || state->handlers.scroll)
   {
     auto *motion = gtk_event_controller_motion_new();
     attach(motion, "motion", G_CALLBACK(_motion));
     g_signal_connect_object(motion, "enter", G_CALLBACK(_motion), widget, G_CONNECT_DEFAULT);
+    if(state->handlers.leave)
+      g_signal_connect_object(motion, "leave", G_CALLBACK(_leave), widget, G_CONNECT_DEFAULT);
   }
   if(state->handlers.secondary)
   {

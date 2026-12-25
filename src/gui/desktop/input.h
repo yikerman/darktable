@@ -27,6 +27,7 @@ struct input_handlers
 {
   std::function<void(drag_phase, pointer_sample)> drag{};
   std::function<void(pointer_sample)> motion{};
+  std::function<void()> leave{};
   std::function<void(pointer_sample)> secondary{};
   std::function<bool(pointer_sample, double, double)> scroll{};
   std::function<bool(guint, GdkModifierType)> key{};

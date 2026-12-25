@@ -6,7 +6,6 @@
 */
 
 #include "develop/masks/editor.hpp"
-#include "develop/render/spatial.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,45 +14,6 @@
 
 namespace dt
 {
-edit_projection::edit_projection(const edit &image, instance_id producer, pixel_rect original)
-    : bounds(original)
-{
-  bool after = false;
-  for(const auto &item : image.stack)
-  {
-    if(item.id == producer)
-    {
-      bounds = original;
-      after = true;
-    }
-    if(auto *p = std::get_if<crop>(&item.params); p && item.enabled)
-    {
-      const grid_map step(crop_area(original, *p), 1);
-      if(after) downstream.push_back(step);
-      original = step.bounds();
-    }
-  }
-}
-
-pixel_point edit_projection::reverse(pixel_point p) const
-{
-  for(auto i = downstream.rbegin(); i != downstream.rend(); ++i) p = i->reverse(p);
-  return p;
-}
-
-mask_point edit_projection::normalize(pixel_point p) const
-{
-  p = reverse(p);
-  return {float((p.x - bounds.x + .5) / bounds.width), float((p.y - bounds.y + .5) / bounds.height)};
-}
-
-pixel_point edit_projection::forward(mask_point p) const
-{
-  pixel_point pos{bounds.x + p.x * bounds.width - .5, bounds.y + p.y * bounds.height - .5};
-  for(const auto &step : downstream) pos = step.forward(pos);
-  return pos;
-}
-
 namespace
 {
 void _options(GtkDropDown *widget, const std::vector<std::string> &items, guint selected)
@@ -144,9 +104,9 @@ void _disconnect(GtkWidget *w, gpointer data)
 }
 
 mask_editor::mask_editor(GtkBox *page, GtkWidget *canvas, std::shared_ptr<bound_image> image,
-                         edit_events &events, pixel_rect original, std::function<void()> activate)
-  : image(std::move(image)), original(original), canvas(GTK_WIDGET(g_object_ref(canvas))),
-    root(GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 5))), activate(std::move(activate))
+                         edit_events &events)
+  : image(std::move(image)), canvas(GTK_WIDGET(g_object_ref(canvas))),
+    root(GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 5)))
 {
   g_object_ref_sink(root);
   gtk_box_prepend(page, GTK_WIDGET(root));
@@ -234,34 +194,31 @@ mask_editor::mask_editor(GtkBox *page, GtkWidget *canvas, std::shared_ptr<bound_
     if(!s->updating) s->refresh();
   }), this);
   g_signal_connect(forms, "notify::selected", G_CALLBACK(+[](GtkDropDown *, GParamSpec *, mask_editor *s) {
-    if(!s->updating) s->refresh(s->form());
+    if(s->updating) return;
+    s->take_canvas();
+    s->refresh(s->form());
   }), this);
   g_signal_connect(space, "notify::selected", G_CALLBACK(+[](GtkDropDown *, GParamSpec *, mask_editor *s) {
     if(!s->updating) s->refresh_modes(DEVELOP_BLEND_NORMAL2);
   }), this);
   g_signal_connect(tools, "notify::selected", G_CALLBACK(+[](GtkDropDown *, GParamSpec *, mask_editor *s) {
     s->cancel();
-    if(gtk_drop_down_get_selected(s->tools)) s->activate();
+    if(gtk_drop_down_get_selected(s->tools)) s->take_canvas();
   }), this);
-  g_signal_connect(root, "unmap", G_CALLBACK(+[](GtkWidget *, mask_editor *s) {
-    s->cancel();
-    gtk_widget_queue_draw(s->canvas);
-  }), this);
+  g_signal_connect(root, "map", G_CALLBACK(+[](GtkWidget *, mask_editor *s) { s->take_canvas(); }), this);
+  g_signal_connect(root, "unmap", G_CALLBACK(+[](GtkWidget *, mask_editor *s) { s->claim.reset(); }), this);
   subscription = events.subscribe([this](const edit_event &event) {
     const auto *change = std::get_if<live_edit>(&event);
     if(change && change->session == this->image->document.editor.id() && !active) refresh();
   });
-  set_canvas_drag(canvas, [this](auto phase, auto p) { return drag(phase, p); });
-  set_canvas_overlay(canvas, [this](auto *snapshot, const auto &map) { overlay(snapshot, map); });
   refresh();
+  take_canvas();
 }
 
 mask_editor::~mask_editor()
 {
   subscription.reset();
-  set_canvas_drag(canvas, {});
-  set_canvas_overlay(canvas, {});
-  cancel();
+  claim.reset();
   _disconnect(GTK_WIDGET(root), this);
   if(auto *page = gtk_widget_get_parent(GTK_WIDGET(root))) gtk_box_remove(GTK_BOX(page), GTK_WIDGET(root));
   g_object_unref(root);
@@ -435,6 +392,16 @@ void mask_editor::add_band()
   send(compose(*id, child, parent, mask{*id, band}));
 }
 
+void mask_editor::take_canvas()
+{
+  if(!gtk_widget_get_mapped(GTK_WIDGET(root)) || (claim && claim->active())) return;
+  claim = claim_canvas(canvas, {
+    .drag = [this](drag_phase phase, pointer_sample p, const canvas_frame &frame) { return drag(phase, p, frame); },
+    .overlay = [this](GtkSnapshot *snapshot, const canvas_frame &frame) { overlay(snapshot, frame); },
+    .ended = [this] { gtk_drop_down_set_selected(tools, 0); }
+  });
+}
+
 void mask_editor::cancel()
 {
   if(auto prior = std::exchange(active, {}))
@@ -444,12 +411,13 @@ void mask_editor::cancel()
   }
 }
 
-void mask_editor::preview(pointer_sample event)
+void mask_editor::preview(pointer_sample event, const canvas_frame &shown)
 {
   auto &d = *active;
   const auto target = d.token.instance;
-  const auto p = d.coordinates.normalize(d.canvas.reverse({event.x, event.y}));
-  const auto frame = d.coordinates.bounds;
+  const auto coordinates = shown.project(d.anchor).value();
+  const auto p = coordinates.normalize(shown.map.reverse({event.x, event.y}));
+  const auto frame = coordinates.bounds;
   const float side = std::min(frame.width, frame.height);
   const float dx = (p.x - d.origin.x) * frame.width / side;
   const float dy = (p.y - d.origin.y) * frame.height / side;
@@ -514,31 +482,30 @@ void mask_editor::preview(pointer_sample event)
   send(std::move(command));
 }
 
-bool mask_editor::drag(drag_phase phase, pointer_sample point)
+bool mask_editor::drag(drag_phase phase, pointer_sample point, const canvas_frame &frame)
 {
   auto &editor = image->document.editor;
   if(phase == drag_phase::begin)
   {
     const auto kind = tool(gtk_drop_down_get_selected(tools));
     const auto target = selected();
-    const auto map = canvas_mapping(canvas);
-    if(!target || !map || !gtk_widget_get_mapped(GTK_WIDGET(root)) || kind == tool::pan
-       || last_id > INT64_MAX - 2) return false;
-    const auto pick = map->reverse({point.x, point.y});
-    const auto b = map->bounds;
+    if(!target || kind == tool::pan || last_id > INT64_MAX - 2) return false;
+    const auto pick = frame.map.reverse({point.x, point.y});
+    const auto b = frame.map.bounds;
     if(pick.x < b.x - .5 || pick.x >= b.x + b.width - .5 || pick.y < b.y - .5 || pick.y >= b.y + b.height - .5)
       return false;
     if(kind == tool::move && !form()) return false;
+    const auto anchor = kind == tool::move ? editor.accepted()->masks.at(*form()).producer : *target;
+    const auto coordinates = frame.project(anchor);
+    if(!coordinates) return false;
     const auto token = image->actions.begin(editor.id(), *target);
     if(!token) return false;
     const auto id = kind == tool::move ? *form() : mask_id{++last_id};
-    const auto anchor = kind == tool::move ? editor.accepted()->masks.at(id).producer : *target;
-    const edit_projection coordinates(*editor.accepted(), anchor, original);
-    active.emplace(*token, kind, id, mask_id{++last_id}, coordinates, *map, coordinates.normalize(pick));
+    active.emplace(*token, kind, id, mask_id{++last_id}, anchor, coordinates->normalize(pick));
   }
   if(!active) return false;
   if(phase == drag_phase::cancel || editor.dragging() != active->token) { cancel(); return true; }
-  if(phase != drag_phase::end || point.pressure > 0) preview(point);
+  if(phase != drag_phase::end || point.pressure > 0) preview(point, frame);
   if(phase == drag_phase::end)
   {
     const auto token = active->token;
@@ -549,16 +516,17 @@ bool mask_editor::drag(drag_phase phase, pointer_sample point)
   return true;
 }
 
-void mask_editor::overlay(GtkSnapshot *snapshot, const canvas_transform &map)
+void mask_editor::overlay(GtkSnapshot *snapshot, const canvas_frame &frame)
 {
-  if(!gtk_widget_get_mapped(GTK_WIDGET(root))) return;
+  const auto &map = frame.map;
   const auto doc = image->document.editor.current();
   auto id = active ? std::optional{active->id} : form();
   if(!id || !doc->masks.contains(*id)) return;
   const auto &part = doc->masks.at(*id);
-  const edit_projection coordinates(*doc, part.producer, original);
-  const auto position = [&](mask_point p) { return map.forward(coordinates.forward(p)); };
-  const double side = std::min(coordinates.bounds.width, coordinates.bounds.height) * map.scale;
+  const auto coordinates = frame.project(part.producer);
+  if(!coordinates) return;
+  const auto position = [&](mask_point p) { return map.forward(coordinates->forward(p)); };
+  const double side = std::min(coordinates->bounds.width, coordinates->bounds.height) * map.scale;
   const auto rect = GRAPHENE_RECT_INIT(0, 0, float(gtk_widget_get_width(canvas)), float(gtk_widget_get_height(canvas)));
   auto *cr = gtk_snapshot_append_cairo(snapshot, &rect);
   if(auto *e = std::get_if<ellipse>(&part.value))

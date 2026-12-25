@@ -301,6 +301,11 @@ static void _io_check(int result)
   if(result < 0) throw std::system_error(errno, std::generic_category());
 }
 
+std::filesystem::path catalog_store::file() const
+{
+  return sqlite3_db_filename(connection(), "main");
+}
+
 void catalog_store::backup(const std::filesystem::path &destination) const
 {
   if(!sqlite3_get_autocommit(connection()))

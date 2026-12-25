@@ -5,8 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "common/library.h"
 #include "views/slideshow.hpp"
-#include "gui/preferences.hpp"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
 
@@ -55,15 +55,6 @@ int main()
 {
   cases::profile paths;
   gtk_init();
-  auto preferences = load_preferences();
-  _check(preferences.slideshow_delay == 5);
-  preferences.slideshow_delay = 1;
-  save_preferences(preferences);
-  _check(load_preferences().slideshow_delay == 1);
-  preferences.slideshow_delay = 61;
-  try { save_preferences(preferences); return 1; }
-  catch(const std::invalid_argument &) {}
-  _check(load_preferences().slideshow_delay == 1);
 
   catalog_store store(paths.database);
   edit_events events;

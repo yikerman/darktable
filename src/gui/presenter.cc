@@ -27,21 +27,35 @@ pixel_point canvas_transform::reverse(pixel_point p) const
   return {bounds.x + (p.x - origin.x) / scale - .5, bounds.y + (p.y - origin.y) / scale - .5};
 }
 
-namespace
+std::optional<edit_projection> canvas_frame::project(instance_id id) const
 {
+  const auto &root = *image->request->closure.root;
+  if(std::ranges::find(root.stack, id, &instance::id) == root.stack.end()) return {};
+  return edit_projection(root, id, original, image->request->options);
+}
+
 struct canvas_state
 {
   std::shared_ptr<render_view> view;
   std::shared_ptr<const view_frame> displayed;
   GdkTexture *texture = nullptr;
-  canvas_overlay overlay;
-  canvas_drag tool;
+  pixel_rect original{};
+  std::function<void()> refresh;
+  canvas_claim *owner = nullptr;
+  struct grab { pointer_sample point; canvas_frame frame; };
+  std::optional<grab> held; // the drag the owner took
   std::unique_ptr<wayland_layer> layer; // while mapped, where the compositor converts
-  bool drawing = false;
+  bool panning = false;
   double zoom = 1;
   pixel_point pan{}, initial{}, start{};
 
   ~canvas_state() { hide(); }
+
+  std::shared_ptr<const canvas_tool> tool() const
+  {
+    static const auto none = std::make_shared<const canvas_tool>();
+    return owner ? owner->tool : none;
+  }
 
   void hide()
   {
@@ -52,6 +66,8 @@ struct canvas_state
   }
 };
 
+namespace
+{
 struct DtCanvas
 {
   GtkWidget parent;
@@ -66,6 +82,19 @@ static canvas_state &_state(GtkWidget *widget)
   return *reinterpret_cast<DtCanvas *>(widget)->state;
 }
 
+static std::optional<canvas_frame> _frame(GtkWidget *widget)
+{
+  const auto map = canvas_mapping(widget);
+  if(!map) return {};
+  const auto &state = _state(widget);
+  return canvas_frame{*map, state.displayed, state.original};
+}
+
+static void _refresh(GtkWidget *widget)
+{
+  // the refresh can bind the canvas again
+  if(const auto refresh = _state(widget).refresh) refresh();
+}
 }
 
 std::shared_ptr<cairo_surface_t> texture_surface(GdkTexture *texture)
@@ -135,7 +164,7 @@ static void _snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
                      map->bounds.height * map->scale);
   if(!state.layer || !state.layer->draw(snapshot, state.texture, *state.displayed->frame, rect))
     gtk_snapshot_append_texture(snapshot, state.texture, &rect);
-  if(state.overlay) state.overlay(snapshot, *map);
+  if(const auto tool = state.tool(); tool->overlay) tool->overlay(snapshot, *_frame(widget));
 }
 
 static void dt_canvas_class_init(DtCanvasClass *type)
@@ -143,6 +172,12 @@ static void dt_canvas_class_init(DtCanvasClass *type)
   type->snapshot = _snapshot;
   gtk_widget_class_set_css_name(type, "image-canvas");
   gtk_widget_class_set_accessible_role(type, GTK_ACCESSIBLE_ROLE_IMG);
+  G_OBJECT_CLASS(type)->dispose = [](GObject *obj) {
+    auto &state = _state(GTK_WIDGET(obj));
+    state.refresh = {};
+    if(state.owner) state.owner->end();
+    G_OBJECT_CLASS(dt_canvas_parent_class)->dispose(obj);
+  };
   G_OBJECT_CLASS(type)->finalize = [](GObject *obj) {
     delete reinterpret_cast<DtCanvas *>(obj)->state;
     G_OBJECT_CLASS(dt_canvas_parent_class)->finalize(obj);
@@ -207,17 +242,65 @@ void fit_canvas(GtkWidget *canvas)
   gtk_widget_queue_draw(canvas);
 }
 
-void set_canvas_overlay(GtkWidget *canvas, canvas_overlay overlay)
+void canvas_claim::detach(bool notify)
 {
-  _state(canvas).overlay = std::move(overlay);
-  gtk_widget_queue_draw(canvas);
+  auto *widget = std::exchange(canvas, nullptr);
+  if(!widget) return;
+  const auto last = tool;
+  auto &state = _state(widget);
+  const auto held = std::exchange(state.held, {});
+  if(state.owner == this)
+  {
+    state.owner = nullptr;
+    gtk_widget_set_cursor(widget, nullptr);
+    gtk_widget_queue_draw(widget);
+  }
+  const bool viewed = bool(last->view);
+  g_object_ref(widget);
+  if(held) last->drag(drag_phase::cancel, held->point, held->frame);
+  if(notify && last->ended) last->ended();
+  if(viewed) _refresh(widget);
+  g_object_unref(widget);
 }
 
-void set_canvas_drag(GtkWidget *canvas, canvas_drag tool)
+void canvas_claim::redraw() const { if(canvas) gtk_widget_queue_draw(canvas); }
+void canvas_claim::render() const { if(canvas) _refresh(canvas); }
+void canvas_claim::set_cursor(const char *name) const
+{
+  if(canvas) gtk_widget_set_cursor_from_name(canvas, name);
+}
+
+std::shared_ptr<canvas_claim> claim_canvas(GtkWidget *canvas, canvas_tool tool)
+{
+  std::shared_ptr<canvas_claim> claim(new canvas_claim(canvas, std::move(tool)));
+  const bool viewed = bool(claim->tool->view);
+  // replace first. the previous tool can claim again from its own end
+  if(auto *previous = std::exchange(_state(canvas).owner, claim.get()))
+  {
+    gtk_widget_set_cursor(canvas, nullptr);
+    previous->end();
+  }
+  claim->redraw();
+  if(viewed) claim->render();
+  return claim;
+}
+
+void adjust_view(GtkWidget *canvas, render_options &options)
+{
+  if(const auto tool = _state(canvas).tool(); tool->view) tool->view(options);
+}
+
+bool canvas_key(GtkWidget *canvas, guint key, GdkModifierType modifiers)
 {
   auto &state = _state(canvas);
-  auto previous = std::exchange(state.tool, std::move(tool));
-  if(std::exchange(state.drawing, false)) previous(drag_phase::cancel, {});
+  const bool accept = key == GDK_KEY_Return || key == GDK_KEY_KP_Enter || key == GDK_KEY_ISO_Enter;
+  if(!state.owner || state.held || modifiers || (!accept && key != GDK_KEY_Escape)) return false;
+  auto *owner = state.owner;
+  const auto tool = state.tool();
+  if(tool->key && tool->key(accept ? tool_key::accept : tool_key::cancel)) return true;
+  if(accept) return false;
+  if(state.owner == owner) owner->end();
+  return true;
 }
 
 bool present_canvas(GtkWidget *canvas)
@@ -233,44 +316,72 @@ bool present_canvas(GtkWidget *canvas)
   return true;
 }
 
-void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view)
+static void _drag(GtkWidget *canvas, drag_phase phase, pointer_sample point)
+{
+  auto &s = _state(canvas);
+  const auto tool = s.tool();
+  if(phase == drag_phase::begin)
+  {
+    gtk_widget_grab_focus(canvas);
+    if(const auto frame = _frame(canvas); frame && tool->drag && tool->drag(phase, point, *frame))
+    {
+      if(s.tool() == tool) s.held.emplace(point, *frame);
+      else tool->drag(drag_phase::cancel, point, *frame);
+      return;
+    }
+    s.panning = true;
+    s.start = {point.x, point.y};
+    s.initial = s.pan;
+    return;
+  }
+  const bool last = phase != drag_phase::update;
+  if(s.held)
+  {
+    if(auto frame = _frame(canvas)) s.held->frame = std::move(*frame);
+    s.held->point = point;
+    const auto held = *s.held;
+    if(last) s.held.reset();
+    tool->drag(phase, point, held.frame);
+    return;
+  }
+  // the tool that took this drag has ended
+  if(!s.panning) return;
+  if(last) s.panning = false;
+  s.pan = s.initial;
+  if(phase != drag_phase::cancel) pan_canvas(canvas, point.x - s.start.x, point.y - s.start.y);
+  else gtk_widget_queue_draw(canvas);
+}
+
+static void _hover(GtkWidget *canvas, std::optional<pointer_sample> point)
+{
+  const auto tool = _state(canvas).tool();
+  if(const auto frame = _frame(canvas); frame && tool->hover) tool->hover(point, *frame);
+}
+
+void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view, pixel_rect original,
+                 std::function<void()> refresh)
 {
   auto &state = _state(canvas);
   if(state.view)
   {
+    state.refresh = {};
+    if(state.owner) state.owner->end();
     unbind_input(canvas);
     state.hide();
-    state.overlay = {};
-    state.tool = {};
   }
+  state.original = original;
+  state.refresh = std::move(refresh);
   state.view = std::move(view);
   state.view->show();
   fit_canvas(canvas);
   bind_input(canvas, {
-    .drag = [canvas](drag_phase phase, pointer_sample point) {
-      auto &s = _state(canvas);
-      if(phase == drag_phase::begin)
-      {
-        gtk_widget_grab_focus(canvas);
-        auto tool = s.tool;
-        s.drawing = tool && tool(phase, point);
-        if(s.drawing) return;
-        s.start = {point.x, point.y};
-        s.initial = s.pan;
-      }
-      else if(s.drawing)
-      {
-        if(phase == drag_phase::cancel || phase == drag_phase::end) s.drawing = false;
-        auto tool = s.tool;
-        tool(phase, point);
-        return;
-      }
-      s.pan = s.initial;
-      if(phase != drag_phase::cancel) pan_canvas(canvas, point.x - s.start.x, point.y - s.start.y);
-      else gtk_widget_queue_draw(canvas);
-    },
-    .scroll = [canvas](pointer_sample point, double, double dy) {
-      if(_state(canvas).drawing) return true;
+    .drag = [canvas](drag_phase phase, pointer_sample point) { _drag(canvas, phase, point); },
+    .motion = [canvas](pointer_sample point) { _hover(canvas, point); },
+    .leave = [canvas] { _hover(canvas, {}); },
+    .scroll = [canvas](pointer_sample point, double dx, double dy) {
+      const auto tool = _state(canvas).tool();
+      if(const auto frame = _frame(canvas); frame && tool->scroll && tool->scroll(point, dx, dy, *frame)) return true;
+      if(_state(canvas).held) return true;
       const double step = point.unit == GDK_SCROLL_UNIT_WHEEL ? .25 : .01;
       zoom_canvas(canvas, {point.x, point.y}, std::exp2(-dy * step));
       return true;
@@ -278,11 +389,12 @@ void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view)
   });
 }
 
-GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view)
+GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view, pixel_rect original,
+                        std::function<void()> refresh)
 {
   auto *canvas = GTK_WIDGET(g_object_new(dt_canvas_get_type(), nullptr));
   gtk_accessible_update_property(GTK_ACCESSIBLE(canvas), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  bind_canvas(canvas, std::move(view));
+  bind_canvas(canvas, std::move(view), original, std::move(refresh));
   return canvas;
 }
 }

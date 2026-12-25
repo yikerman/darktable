@@ -44,6 +44,7 @@ endif()
 
 include(device.cmake)
 include(operations.cmake)
+include(desktop.cmake)
 
 # Fragments declare targets and link their dependencies by name. They must
 # not rely on another fragment having been evaluated first.
@@ -52,3 +53,6 @@ foreach(unit IN LISTS units)
   include("${unit}")
 endforeach()
 dt_bind_operations()
+if(BUILD_DESKTOP)
+  dt_bind_parts()
+endif()

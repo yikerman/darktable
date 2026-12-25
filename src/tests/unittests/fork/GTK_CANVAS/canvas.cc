@@ -114,10 +114,10 @@ int main()
 
   int draws = 0;
   pixel_point observed{};
-  set_canvas_overlay(a, [&](GtkSnapshot *, const canvas_transform &map) {
+  const auto marks = claim_canvas(a, {.overlay = [&](GtkSnapshot *, const canvas_frame &frame) {
     ++draws;
-    observed = map.forward(sample);
-  });
+    observed = frame.map.forward(sample);
+  }});
   gtk_test_widget_wait_for_draw(a);
   if(!draws || !_same(shifted, observed) || editor->busy() || present_canvas(a)) return 6;
   fit_canvas(a);
@@ -150,7 +150,7 @@ int main()
 
   auto replacement = std::make_shared<render_view>(session_id{2}, view_id{1});
   bind_canvas(a, replacement);
-  if(editor->accepted() || canvas_mapping(a) || present_canvas(a)) return 11;
+  if(marks->active() || editor->accepted() || canvas_mapping(a) || present_canvas(a)) return 11;
   gtk_window_destroy(first_window);
 
   // download an old snapshot after the original window and view released it

@@ -5,7 +5,7 @@ set -eu
 mkdir "$HOME/a folder"
 cp "$2" "$HOME/a folder/50% gray.png"
 catalog="$HOME/catalog.db"
-"$1" --catalog "$catalog" "file://$HOME/a%20folder/50%25%20gray.png" &
+"$1" --conf ui/welcomed=1 --catalog "$catalog" "file://$HOME/a%20folder/50%25%20gray.png" &
 pid=$!
 window=$(timeout 5 xdotool search --sync --onlyvisible --name "^darktable$")
 tries=0

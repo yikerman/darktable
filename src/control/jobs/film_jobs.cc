@@ -40,7 +40,8 @@ static void _scan(local_files &candidates, const fs::path &root, const import_op
   std::sort(candidates.begin() + start, candidates.end());
 }
 
-import_result prepare_imports(const local_files &files, const import_options &settings, std::stop_token stop)
+import_result prepare_imports(const local_files &files, const import_options &settings, std::stop_token stop,
+                              const std::function<void(std::size_t, std::size_t)> &progress)
 {
   import_result result;
   local_files candidates;
@@ -50,8 +51,10 @@ import_result prepare_imports(const local_files &files, const import_options &se
     try { _scan(candidates, path, settings, stop); }
     catch(const fs::filesystem_error &error) { result.failures.push_back(error.what()); }
   }
-  for(const auto &path : candidates)
+  for(std::size_t i = 0; i < candidates.size(); ++i)
   {
+    const auto &path = candidates[i];
+    if(progress) progress(i, candidates.size());
     check_canceled(stop);
     try
     {

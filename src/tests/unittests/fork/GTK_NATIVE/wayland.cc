@@ -133,20 +133,20 @@ int main()
   check(verify(dense, codes));
 
   // GTK draws above the image, and nothing of the image leaks around it
-  set_canvas_overlay(dense.canvas, [](GtkSnapshot *snapshot, const canvas_transform &map) {
+  auto marks = claim_canvas(dense.canvas, {.overlay = [](GtkSnapshot *snapshot, const canvas_frame &frame) {
     const GdkRGBA blue{0, 0, 1, 1};
-    const auto p = map.forward({16, 16});
+    const auto p = frame.map.forward({16, 16});
     graphene_rect_t area;
     graphene_rect_init(&area, p.x - 10, p.y - 10, 20, 20);
     gtk_snapshot_append_color(snapshot, &blue, &area);
-  });
+  }});
   cases::pause(300);
   auto marked = codes;
   marked[0] = {0, 0, 255};
   check(verify(dense, marked) && verify(plain, codes));
   const auto beside = cases::screenshot("Virtual-1").at(20, 400);
   check(beside[0] > 200 && beside == cases::screenshot("Virtual-1").at(1000, 400));
-  set_canvas_overlay(dense.canvas, {});
+  marks.reset();
 
   // the same geometry with other pixels, then the same pixels moved
   dense.show(request, 64, 64, [&](int x, int y) { return light[3 - (x >= 32) - 2 * (y >= 32)]; });

@@ -191,14 +191,19 @@ struct thumb_table::state
     gtk_picture_set_alternative_text(picture, label.c_str());
     gtk_widget_set_tooltip_text(box, label.c_str());
 
-    const auto location = page.cell(i);
-    auto work = queue.submit([source = browse_page{page.generation, page.offset+i, {row}},
-                              load = load, edge](std::stop_token stop) {
+    auto &t = bound.emplace(item, tile{page.cell(i), picture, {}, edge}).first->second;
+    mark(item, t);
+    render(i, t);
+  }
+
+  void render(std::size_t i, tile &t)
+  {
+    if(t.result) t.result->cancel();
+    t.result = queue.submit([source = browse_page{page.generation, page.offset + i, {page.rows[i]}},
+                             load = load, edge = t.edge](std::stop_token stop) {
       check_canceled(stop);
       return load(source, edge, stop);
     });
-    auto &t = bound.emplace(item, tile{location, picture, std::move(work), edge}).first->second;
-    mark(item, t);
     if(!timer)
       timer = g_timeout_add(12, [](gpointer data) -> gboolean {
         auto *s = static_cast<state *>(data);
@@ -206,6 +211,16 @@ struct thumb_table::state
         s->timer = 0;
         return G_SOURCE_REMOVE;
       }, this);
+  }
+
+  void reload(version_id id)
+  {
+    const auto row = std::ranges::find(page.rows, id, &browse_row::id);
+    const auto at = session.position(id);
+    if(row == page.rows.end() || !at) return;
+    row->head = session.page(*at, 1).rows.front().head;
+    for(auto &[item, t] : bound)
+      if(t.cell.id == id) render(row - page.rows.begin(), t);
   }
 
   bool poll()
@@ -293,6 +308,9 @@ GtkPicture *thumb_table::picture(version_id id) const
 
 bool thumb_table::busy() const { return data->timer != 0; }
 void thumb_table::refresh() { data->refresh(); }
+void thumb_table::mark() { data->mark(); }
+void thumb_table::reload(version_id id) { data->reload(id); }
+std::size_t thumb_table::culling() const { return data->culling; }
 void thumb_table::set_loader(loader load)
 {
   data->load = std::move(load);

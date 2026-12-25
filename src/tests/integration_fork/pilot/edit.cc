@@ -152,7 +152,7 @@ int main()
       if(!cases::matches(_sample(secondary->frame->pixels, i), patch)) return 14;
     }
 
-    // closing must not discard an edit made in response to the commit
+    // an edit made in response to the commit is saved as well
     const auto image = room.current();
     const auto set = [&](float ev) {
       image->actions.send(image->document.editor.id(), set_exposure{first, exposure_field::ev, ev});
@@ -161,12 +161,21 @@ int main()
     auto edit_again = events.subscribe([&](const edit_event &event) {
       if(std::holds_alternative<saved_edit>(event)) set(3);
     });
-    gtk_window_close(room.window());
-    if(!room.window() || !image->document.dirty() || room.error() != _("new edits remain unsaved"))
-      return 15;
+    if(!room.save() || image->document.dirty() || !room.error().empty()) return 15;
     const auto persisted = document_session::open(store, version);
-    if(std::get<exposure>(persisted.editor.current()->stack[0].params).ev != 2) return 16;
+    if(std::get<exposure>(persisted.editor.current()->stack[0].params).ev != 3) return 16;
     edit_again.reset();
+
+    // one that answers every save is not lost in silence
+    float next = 3;
+    auto endless = events.subscribe([&](const edit_event &event) {
+      if(std::holds_alternative<saved_edit>(event)) set(next += .5f);
+    });
+    set(-1);
+    gtk_window_close(room.window());
+    if(!room.window() || !image->document.dirty() || room.save_error() != _("new edits remain unsaved")) return 21;
+    endless.reset();
+    set(2);
 
     // a listener may also close its receiver before save returns
     auto close = events.subscribe([&](const edit_event &event) {

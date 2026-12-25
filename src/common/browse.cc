@@ -101,6 +101,13 @@ void browse_session::project(std::vector<browse_row> rows, bool grouped)
   hovered.reset();
   std::erase_if(selected, [&](version_id id) { return !position(id); });
   if(pivot && !position(*pivot)) pivot.reset();
+  if(notify) notify();
+}
+
+void browse_session::revise(version_id id, revision_id head)
+{
+  const auto row = std::ranges::find(ordered, id, &browse_row::id);
+  if(row != ordered.end()) row->head = head;
 }
 
 browse_page browse_session::page(std::size_t offset, std::size_t count) const
@@ -136,7 +143,9 @@ bool browse_session::current(browse_cell cell) const
 bool browse_session::focus(browse_cell cell)
 {
   if(!current(cell)) return false;
+  if(active == cell.id) return true;
   active = cell.id;
+  if(notify) notify();
   return true;
 }
 
@@ -146,6 +155,7 @@ bool browse_session::step(int delta)
   const auto next = static_cast<std::int64_t>(positions.at(*active)) + delta;
   if(next < 0 || std::size_t(next) >= size()) return false;
   active = ordered[visible[next]].id;
+  if(notify) notify();
   return true;
 }
 
@@ -181,6 +191,7 @@ bool browse_session::select(browse_cell cell, selection_mode mode)
     const auto [first, last] = std::minmax(positions.at(*pivot), positions.at(cell.id));
     for(auto i = first; i <= last; ++i) selected.insert(ordered[visible[i]].id);
   }
+  if(notify) notify();
   return true;
 }
 
@@ -188,6 +199,7 @@ void browse_session::clear_selection()
 {
   selected.clear();
   pivot.reset();
+  if(notify) notify();
 }
 
 browse_targets browse_session::freeze(bool include_group) const

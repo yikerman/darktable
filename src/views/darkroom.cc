@@ -8,9 +8,9 @@
 #include "views/darkroom.hpp"
 #include "develop/masks/editor.hpp"
 #include "develop/render/photo.h"
-#include "develop/render/spatial.h"
 #include "dtgtk/paint.hpp"
 #include <cmath>
+#include <sqlite3.h>
 #include "gui/workspace.hpp"
 
 #include <glib/gi18n.h>
@@ -25,24 +25,33 @@ static bound_target _profile(dt_colorspaces_color_profile_type_t type)
   return bind_target({type, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, DT_HDR_REFERENCE_WHITE_NITS});
 }
 
+static GtkBox *_column()
+{
+  auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  g_object_ref_sink(box);
+  return GTK_BOX(box);
+}
+
 darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &events, work_queue &workers,
-                   GtkWindow *host, std::shared_ptr<render_dispatch> engine)
-  : store(store), events(events), workers(workers),
-    execution(engine ? std::move(engine) : std::make_shared<render_dispatch>()), images(events), owned(!host),
-    primary{host ? host : open_window(app, "darktable"), nullptr, {}, _profile(DT_COLORSPACE_LIN_REC709)},
-    proof{nullptr, nullptr, {}, primary.monitor, _profile(DT_COLORSPACE_SRGB)}
+                   GtkWindow *window, std::shared_ptr<render_dispatch> engine)
+  : darkroom(editor_host{window ? window : open_window(app, "darktable")}, store, events, workers,
+             engine ? std::move(engine) : std::make_shared<render_dispatch>())
+{
+  owned = !window;
+  arrange();
+}
+
+darkroom::darkroom(editor_host place, catalog_store &store, edit_events &events, work_queue &workers,
+                   std::shared_ptr<render_dispatch> engine)
+  : store(store), events(events), workers(workers), host(std::move(place)), execution(std::move(engine)),
+    images(events), owned(false),
+    primary{host.window, nullptr, {}, _profile(DT_COLORSPACE_LIN_REC709)},
+    proof{nullptr, nullptr, {}, primary.monitor, _profile(DT_COLORSPACE_SRGB)},
+    center(_column()), controls(_column()), pages{_column(), _column(), _column(), _column()}
 {
   g_object_add_weak_pointer(G_OBJECT(primary.window), reinterpret_cast<gpointer *>(&primary.window));
   follow_display(primary);
-  auto shell = show_workspace(primary.window, gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
-  shell.show_sidebar(shell.left, false);
-  layout = gtk_window_get_child(primary.window);
-  tools = shell.toolbar;
-  bottom = shell.bottom;
-  controls = shell.right;
-  gtk_widget_set_size_request(GTK_WIDGET(controls), 266, -1);
   definitions.assign(editor_panels().begin(), editor_panels().end());
-  center = GTK_BOX(shell.center);
   const char *items[]{_("scopes off"), _("color picker"), _("histogram"), _("waveform"), nullptr};
   mode = GTK_DROP_DOWN(gtk_drop_down_new_from_strings(items));
   gtk_accessible_update_property(GTK_ACCESSIBLE(mode), GTK_ACCESSIBLE_PROPERTY_LABEL, _("scopes"), -1);
@@ -87,6 +96,46 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
   });
   gtk_widget_set_visible(scope, false);
   gtk_box_append(controls, scope);
+  auto *adder = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+  auto *names = gtk_string_list_new(nullptr);
+  for(const auto *spec : operations()) gtk_string_list_append(names, _(spec->label));
+  auto *choices = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(names), nullptr));
+  gtk_accessible_update_property(GTK_ACCESSIBLE(choices), GTK_ACCESSIBLE_PROPERTY_LABEL, _("operation"), -1);
+  gtk_drop_down_set_enable_search(choices, true);
+  gtk_widget_set_hexpand(GTK_WIDGET(choices), true);
+  gtk_box_append(GTK_BOX(adder), GTK_WIDGET(choices));
+  auto *add = gtk_button_new_with_label(_("add"));
+  g_object_set_data(G_OBJECT(add), "dt-operations", choices);
+  g_signal_connect(add, "clicked", G_CALLBACK(+[](GtkButton *button, darkroom *room) {
+    auto *choices = GTK_DROP_DOWN(g_object_get_data(G_OBJECT(button), "dt-operations"));
+    const auto i = gtk_drop_down_get_selected(choices);
+    if(i < operations().size() && !room->add_operation(operations()[i]->name))
+      room->report(_("operation unavailable at this stage"));
+  }), this);
+  gtk_box_append(GTK_BOX(adder), add);
+  gtk_box_append(pages[unsigned(panel_page::modules)], adder);
+  listener = events.subscribe([this](const edit_event &event) {
+    const auto *change = std::get_if<live_edit>(&event);
+    if(!change || !primary.window || !current() || change->session != current()->document.editor.id())
+      return;
+    for(const auto &item : change->root->stack) last_id = std::max(last_id, item.id.value);
+    clear_sample();
+    request(primary);
+    if(!proof.reference) request(proof);
+    // the end of a gesture has no event of its own
+    if(current()->document.editor.dragging() || current()->document.unsaved()) plan_save();
+  });
+}
+
+void darkroom::arrange()
+{
+  auto shell = show_workspace(primary.window, gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
+  shell.show_sidebar(shell.left, false);
+  layout = gtk_window_get_child(primary.window);
+  gtk_box_append(GTK_BOX(shell.center), widget());
+  gtk_widget_set_size_request(GTK_WIDGET(shell.right), 266, -1);
+  gtk_box_append(shell.right, scopes());
+  for(auto *page : pages) gtk_box_append(shell.right, GTK_WIDGET(page));
   status = GTK_LABEL(gtk_label_new(nullptr));
   gtk_box_append(shell.bottom, GTK_WIDGET(status));
   const auto button = [&](const char *name, GCallback callback) {
@@ -96,47 +145,15 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
   };
   button(_("undo"), G_CALLBACK(+[](GtkButton *, darkroom *room) { room->history(false); }));
   button(_("redo"), G_CALLBACK(+[](GtkButton *, darkroom *room) { room->history(true); }));
-  button(_("save"), G_CALLBACK(+[](GtkButton *, darkroom *room) { (void)room->save(); }));
   button(_("add exposure"), G_CALLBACK(+[](GtkButton *, darkroom *room) { room->add_exposure(); }));
-  auto *names = gtk_string_list_new(nullptr);
-  for(const auto *spec : operations()) gtk_string_list_append(names, _(spec->label));
-  auto *choices = GTK_DROP_DOWN(gtk_drop_down_new(G_LIST_MODEL(names), nullptr));
-  gtk_accessible_update_property(GTK_ACCESSIBLE(choices), GTK_ACCESSIBLE_PROPERTY_LABEL, _("operation"), -1);
-  gtk_drop_down_set_enable_search(choices, true);
-  gtk_widget_set_size_request(GTK_WIDGET(choices), 110, -1);
-  gtk_box_append(shell.toolbar, GTK_WIDGET(choices));
-  auto *add = gtk_button_new_with_label(_("add"));
-  g_object_set_data(G_OBJECT(add), "dt-operations", choices);
-  g_signal_connect(add, "clicked", G_CALLBACK(+[](GtkButton *button, darkroom *room) {
-    auto *choices = GTK_DROP_DOWN(g_object_get_data(G_OBJECT(button), "dt-operations"));
-    const auto i = gtk_drop_down_get_selected(choices);
-    if(i < operations().size() && !room->add_operation(operations()[i]->name))
-      room->report(_("operation unavailable at this stage"));
-  }), this);
-  gtk_box_append(shell.toolbar, add);
-  button(_("fit"), G_CALLBACK(+[](GtkButton *, darkroom *room) {
-    if(auto *canvas = room->canvas()) fit_canvas(canvas);
-  }));
-  button(_("soft proof"), G_CALLBACK(+[](GtkButton *, darkroom *room) {
-    room->show_reference({});
-  }));
   bind_input(layout, {.key = [this](guint key, GdkModifierType modifiers) {
     if(key == GDK_KEY_z && (modifiers == GDK_CONTROL_MASK
                             || modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)))
       history(modifiers & GDK_SHIFT_MASK);
     else if(key == GDK_KEY_s && modifiers == GDK_CONTROL_MASK) (void)save();
-    else return false;
+    else return this->key(key, modifiers);
     return true;
   }});
-  listener = events.subscribe([this](const edit_event &event) {
-    const auto *change = std::get_if<live_edit>(&event);
-    if(!change || !primary.window || !current() || change->session != current()->document.editor.id())
-      return;
-    for(const auto &item : change->root->stack) last_id = std::max(last_id, item.id.value);
-    clear_sample();
-    request(primary);
-    if(!proof.reference) request(proof);
-  });
   g_signal_connect(primary.window, "close-request", G_CALLBACK(+[](GtkWindow *, darkroom *room) -> gboolean {
     if(!room->save()) return true;
     room->disconnect();
@@ -145,16 +162,18 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
   gtk_window_present(primary.window);
 }
 
+bool darkroom::key(guint key, GdkModifierType modifiers)
+{
+  return primary.canvas && canvas_key(primary.canvas, key, modifiers);
+}
+
 void darkroom::disconnect()
 {
   listener.reset();
-  if(sampling && primary.window)
-  {
-    clear_sample();
-    unbind_input(sampling);
-    sampling = nullptr;
-  }
-  if(timer) g_source_remove(std::exchange(timer, 0));
+  sampling.reset();
+  clear_sample();
+  for(auto *source : {&timer, &save_timer})
+    if(*source) g_source_remove(std::exchange(*source, 0));
   if(pending) pending->result.cancel();
   pending.reset();
   masks.reset();
@@ -171,7 +190,7 @@ void darkroom::disconnect()
   if(primary.window)
   {
     g_signal_handlers_disconnect_by_data(primary.window, this);
-    if(gtk_window_get_child(primary.window) == layout)
+    if(layout && gtk_window_get_child(primary.window) == layout)
     {
       unbind_input(layout);
       gtk_window_set_child(primary.window, nullptr);
@@ -187,13 +206,17 @@ darkroom::~darkroom()
     g_object_remove_weak_pointer(G_OBJECT(primary.window), reinterpret_cast<gpointer *>(&primary.window));
     if(owned) gtk_window_destroy(primary.window);
   }
+  g_object_unref(center);
+  g_object_unref(controls);
+  for(auto *page : pages) g_object_unref(page);
 }
 
 void darkroom::report(std::string text)
 {
   message = std::move(text);
+  if(host.report) host.report(message);
   // a save observer can close the window before save returns
-  if(primary.window && gtk_window_get_child(primary.window) == layout)
+  else if(layout && primary.window && gtk_window_get_child(primary.window) == layout)
     gtk_label_set_text(status, message.c_str());
 }
 
@@ -203,27 +226,104 @@ void darkroom::history(bool forward)
     image->actions.send(image->document.editor.id(), forward ? edit_command{redo{}} : edit_command{undo{}});
 }
 
+// a backup or another window can hold the catalog for longer than one attempt
+// waits. that is not a failure yet
+static std::optional<version_info> _commit(catalog_store &store, const save_snapshot &snapshot)
+{
+  for(int attempt = 1;; ++attempt)
+    try { return save_apart(store, snapshot); }
+    catch(const catalog_error &error) { if(error.code != SQLITE_BUSY || attempt == 3) throw; }
+}
+
+void darkroom::plan_save()
+{
+  // the first change sets the time. later ones must not postpone it
+  if(!save_timer) save_timer = g_timeout_add_once(save_bound, [](gpointer data) {
+    auto *room = static_cast<darkroom *>(data);
+    room->save_timer = 0;
+    room->begin_save();
+  }, this);
+}
+
+void darkroom::begin_save()
+{
+  const auto image = current();
+  if(!image || committing) return;
+  const auto &document = image->document;
+  if(!document.unsaved())
+  {
+    save_failed({});
+    if(document.editor.dragging()) plan_save();
+    return;
+  }
+  const auto snapshot = document.capture_save();
+  auto result = saver.submit([file = store.file(), snapshot](std::stop_token) {
+    catalog_store store(file);
+    return _commit(store, snapshot);
+  });
+  committing.emplace(image, snapshot, std::move(*result));
+  schedule();
+}
+
+void darkroom::finish_save()
+{
+  auto done = std::move(*committing);
+  committing.reset();
+  try { saved(done.snapshot, done.result.get()); }
+  catch(const std::exception &error)
+  {
+    save_failed(error.what());
+    plan_save();
+    return;
+  }
+  const auto &document = done.image->document;
+  if(document.unsaved() || document.editor.dragging()) plan_save();
+}
+
+void darkroom::saved(const save_snapshot &snapshot, const std::optional<version_info> &stored)
+{
+  save_failed({});
+  const auto image = current();
+  if(!stored)
+  {
+    image->document.abandon();
+    report(_("this version was removed - its last changes are not kept"));
+    events.publish(catalog_change{{snapshot.expected.id}});
+    return;
+  }
+  if(!image->document.acknowledge(snapshot, *stored, events) || stored->id == snapshot.expected.id) return;
+  report(_("the edit changed elsewhere - this one is kept as a new version"));
+  if(host.changed) host.changed();
+}
+
+void darkroom::save_failed(std::string reason)
+{
+  if(reason == failure) return;
+  failure = std::move(reason);
+  if(host.unsaved) host.unsaved(failure);
+  else report(failure);
+}
+
 bool darkroom::save()
 {
   const auto image = current();
   if(!image) return true;
+  auto &document = image->document;
+  if(auto drag = document.editor.dragging()) image->actions.send(drag->session, end_drag{*drag, true});
+  if(committing) finish_save();
   try
   {
-    if(auto drag = image->document.editor.dragging())
-      image->actions.send(drag->session, end_drag{*drag, true});
-    const auto previous = image->document.version().head;
-    const bool stored = image->document.save(store, events);
-    if(stored) report({});
-    else if(image->document.version().head != previous || image->document.editor.dragging())
-      report(_("new edits remain unsaved"));
-    else report(_("the edit changed elsewhere"));
-    return stored;
+    // an observer of the save can edit in turn, which has to end somewhere
+    for(int round = 0; document.dirty() && !document.editor.dragging(); ++round)
+    {
+      if(round == 3) throw std::runtime_error(_("new edits remain unsaved"));
+      const auto snapshot = document.capture_save();
+      saved(snapshot, _commit(store, snapshot));
+    }
   }
-  catch(const std::exception &error)
-  {
-    report(error.what());
-    return false;
-  }
+  catch(const std::exception &error) { save_failed(error.what()); }
+  if(!document.dirty()) save_failed({});
+  return !document.dirty() && !document.editor.dragging();
 }
 
 bool darkroom::open(version_id version)
@@ -233,6 +333,7 @@ bool darkroom::open(version_id version)
   try
   {
     report({});
+    if(!save()) throw std::runtime_error(failure.empty() ? _("cannot leave the current edit") : failure);
     auto token = images.request(store, version);
     if(!token) throw std::runtime_error(_("cannot leave the current edit"));
     auto next = std::make_shared<bound_image>(store, version, events);
@@ -260,45 +361,15 @@ bool darkroom::open(version_id version)
 void darkroom::bind(screen &s)
 {
   s.view = std::make_shared<render_view>(current()->document.editor.id(), view_id{&s == &proof ? 2u : 1u});
-  if(s.canvas) bind_canvas(s.canvas, s.view);
+  if(&s == &primary) sampling.reset();
+  const auto frame = photo_frame(*source);
+  const auto refresh = [this, &s] { request(s); };
+  if(s.canvas) bind_canvas(s.canvas, s.view, frame, refresh);
   else
   {
-    s.canvas = image_canvas(&s == &proof ? _("soft proof") : _("photograph"), s.view);
+    s.canvas = image_canvas(&s == &proof ? _("soft proof") : _("photograph"), s.view, frame, refresh);
     if(&s == &proof) gtk_window_set_child(s.window, s.canvas);
-    else
-    {
-      auto *overlay = gtk_overlay_new();
-      gtk_overlay_set_child(GTK_OVERLAY(overlay), s.canvas);
-      gtk_box_append(center, overlay);
-      sampling = drawing_area(_("sample an area"), 0, 0, [this](const paint_context &ctx) {
-        if(!selection) return;
-        const auto map = canvas_mapping(primary.canvas);
-        if(!map) return;
-        const auto start = map->forward(selection->start), end = map->forward(selection->end);
-        cairo_rectangle(ctx.cr, start.x, start.y, end.x - start.x, end.y - start.y);
-        cairo_set_source_rgba(ctx.cr, 0, 0, 0, .8);
-        cairo_set_line_width(ctx.cr, 3);
-        cairo_stroke_preserve(ctx.cr);
-        cairo_set_source_rgb(ctx.cr, 1, 1, 1);
-        cairo_set_line_width(ctx.cr, 1);
-        cairo_stroke(ctx.cr);
-      });
-      gtk_widget_set_visible(sampling, false);
-      gtk_widget_set_focusable(sampling, true);
-      gtk_widget_set_cursor_from_name(sampling, "crosshair");
-      gtk_overlay_add_overlay(GTK_OVERLAY(overlay), sampling);
-      bind_input(sampling, {.drag = [this](drag_phase phase, pointer_sample p) { pick(phase, p); }});
-      auto *click = gtk_gesture_click_new();
-      gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
-      gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
-      g_signal_connect(click, "pressed", G_CALLBACK(+[](GtkGestureClick *gesture, int, double x, double y,
-                                                        darkroom *room) {
-        if(gtk_drop_down_get_selected(room->mode) != 1) return;
-        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-        room->pick(drag_phase::end, {x, y});
-      }), this);
-      gtk_widget_add_controller(s.canvas, GTK_EVENT_CONTROLLER(click));
-    }
+    else gtk_box_append(center, s.canvas);
   }
   s.readings.clear();
   if(&s == &primary) select_scope();
@@ -348,7 +419,7 @@ void darkroom::bind_panels()
   modules.reset();
   for(const auto &item : current()->document.editor.current()->stack)
     last_id = std::max(last_id, item.id.value);
-  modules = std::make_unique<panel_stack>(controls, store, current(), events, camera_exposure(*source),
+  modules = std::make_unique<panel_stack>(layout ? controls : pages[0], store, current(), events, camera_exposure(*source),
                                           source->facts.baseline_exposure, definitions,
                                           [this](auto reference) { show_reference(std::move(reference)); },
       [this](instance_id id, auto receive) {
@@ -362,11 +433,10 @@ void darkroom::bind_panels()
       },
       [this](instance_id id, measurement_space space, sample_receiver receive) {
         start_sample(id, space, std::move(receive), true);
-      }, std::make_shared<const input_facts>(source->facts));
-  const auto frame = current()->document.editor.current()->input != input_kind::rgb
-    ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
-  masks = std::make_unique<mask_editor>(modules->mask_tools(), primary.canvas, current(), events, frame,
-    [this] { gtk_drop_down_set_selected(mode, 0); });
+      }, std::make_shared<const input_facts>(source->facts),
+      [this](canvas_tool tool) { return claim_canvas(primary.canvas, std::move(tool)); }, host.modules);
+  if(!layout) modules->place(pages, host.reveal ? host.reveal : [](panel_page) {});
+  masks = std::make_unique<mask_editor>(modules->mask_tools(), primary.canvas, current(), events);
 }
 
 void darkroom::show_proof(display_targets targets)
@@ -428,20 +498,46 @@ void darkroom::clear_sample()
   if(picker && picker->pending) primary.readings.clear();
   picker.reset();
   selection.reset();
-  if(sampling) gtk_widget_set_visible(sampling, false);
+  if(sampling) sampling->redraw();
+}
+
+void darkroom::take_canvas()
+{
+  if(sampling && sampling->active()) return;
+  sampling = claim_canvas(primary.canvas, {
+    .drag = [this](drag_phase phase, pointer_sample p, const canvas_frame &frame) {
+      pick(phase, p, frame);
+      return true;
+    },
+    .overlay = [this](GtkSnapshot *snapshot, const canvas_frame &frame) { draw_selection(snapshot, frame); },
+    .ended = [this] { gtk_drop_down_set_selected(mode, 0); }
+  });
+  sampling->set_cursor("crosshair");
+}
+
+void darkroom::draw_selection(GtkSnapshot *snapshot, const canvas_frame &frame)
+{
+  if(!selection || !picker || !picker->area) return;
+  const auto start = frame.map.forward(selection->start), end = frame.map.forward(selection->end);
+  const auto area = GRAPHENE_RECT_INIT(0, 0, float(gtk_widget_get_width(primary.canvas)),
+                                       float(gtk_widget_get_height(primary.canvas)));
+  auto *cr = gtk_snapshot_append_cairo(snapshot, &area);
+  cairo_rectangle(cr, start.x, start.y, end.x - start.x, end.y - start.y);
+  cairo_set_source_rgba(cr, 0, 0, 0, .8);
+  cairo_set_line_width(cr, 3);
+  cairo_stroke_preserve(cr);
+  cairo_set_source_rgb(cr, 1, 1, 1);
+  cairo_set_line_width(cr, 1);
+  cairo_stroke(cr);
+  cairo_destroy(cr);
 }
 
 void darkroom::start_sample(instance_id id, measurement_space space, sample_receiver receive, bool area)
 {
   clear_sample();
   gtk_drop_down_set_selected(mode, 1);
-  picker = sample_target{id, space, std::move(receive)};
+  picker = sample_target{id, space, std::move(receive), area};
   gtk_label_set_text(sample, area ? _("drag on the image to sample an area") : _("click the image to pick a color"));
-  if(area)
-  {
-    gtk_widget_set_visible(sampling, true);
-    gtk_widget_grab_focus(sampling);
-  }
 }
 
 void darkroom::select_scope()
@@ -452,55 +548,48 @@ void darkroom::select_scope()
   gtk_label_set_text(sample, selected == 1 ? _("click the image to sample") : "");
   gtk_widget_set_visible(apply_sample, false);
   if(!source) return;
+  if(selected == 1) take_canvas();
+  else sampling.reset();
   if(selected < 2) observe({});
-  else
-  {
-    const auto bounds = photo_bounds(*current()->document.editor.current(), *source);
-    observe({{selected == 2 ? measurement_kind::histogram : measurement_kind::waveform,
-              measurement_space::delivery, bounds}});
-  }
+  else observe({{selected == 2 ? measurement_kind::histogram : measurement_kind::waveform,
+                 measurement_space::delivery, photo_frame(*source)}});
 }
 
-void darkroom::pick(drag_phase phase, pointer_sample p)
+void darkroom::pick(drag_phase phase, pointer_sample p, const canvas_frame &frame)
 {
-  if(phase == drag_phase::cancel)
+  const auto &shown = *frame.image;
+  if(phase == drag_phase::cancel || !primary.view->current(shown.id))
   {
     if(selection) select_scope();
     return;
   }
-  const auto map = canvas_mapping(primary.canvas);
-  if(!map || !primary.view->accepted() || !primary.view->current(primary.view->accepted()->id))
+  const auto &r = frame.map.bounds;
+  auto point = frame.map.reverse({p.x, p.y});
+  if(phase == drag_phase::begin)
   {
-    if(selection) select_scope();
-    return;
+    if(point.x < r.x - .5 || point.y < r.y - .5 || point.x >= r.x + r.width - .5 || point.y >= r.y + r.height - .5)
+      return;
   }
-  const auto &r = map->bounds;
-  auto end = map->reverse({p.x, p.y});
-  if(!selection && (end.x < r.x - .5 || end.y < r.y - .5 || end.x >= r.x + r.width - .5
-                    || end.y >= r.y + r.height - .5)) return;
-  if(phase == drag_phase::begin) selection = sample_box{end, end};
-  end.x = std::clamp(end.x, double(r.x), double(r.x + r.width - 1));
-  end.y = std::clamp(end.y, double(r.y), double(r.y + r.height - 1));
+  else if(!selection) return;
+  point.x = std::clamp(point.x, double(r.x), double(r.x + r.width - 1));
+  point.y = std::clamp(point.y, double(r.y), double(r.y + r.height - 1));
+  if(!selection || !picker || !picker->area) selection = sample_box{point, point};
+  else selection->end = point;
   if(phase != drag_phase::end)
   {
-    if(selection) selection->end = end;
-    gtk_widget_queue_draw(sampling);
+    sampling->redraw();
     return;
   }
-  if(gtk_widget_get_visible(sampling) && !selection) return;
-  auto start = selection ? selection->start : end;
-  selection.reset();
-  gtk_widget_set_visible(sampling, false);
+  auto [start, end] = *std::exchange(selection, {});
+  sampling->redraw();
 
-  const auto &root = *current()->document.editor.current();
-  const auto &stack = root.stack;
+  const auto &stack = shown.request->closure.root->stack;
   if(picker)
   {
-    const auto frame = root.input != input_kind::rgb
-      ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
-    const edit_projection projection(root, picker->instance, frame);
-    start = projection.reverse(start);
-    end = projection.reverse(end);
+    const auto projection = frame.project(picker->instance);
+    if(!projection) return;
+    start = projection->reverse(start);
+    end = projection->reverse(end);
   }
   const auto at = [](double x) { return int(std::floor(x + .5)); };
   const pixel_rect region{at(std::min(start.x, end.x)), at(std::min(start.y, end.y)),
@@ -546,7 +635,14 @@ void darkroom::request(screen &s)
   {
     const auto &doc = current()->document;
     const auto root = s.reference ? s.reference : doc.editor.current();
-    render_options options{photo_bounds(*root, *source)};
+    render_options options{};
+    if(&s == &primary) adjust_view(s.canvas, options);
+    // the panels hear of a removed instance after this view
+    if(options.uncropped && std::ranges::find(root->stack, *options.uncropped, &instance::id) == root->stack.end())
+      options.uncropped.reset();
+    options.region = photo_bounds(*root, *source, options);
+    for(auto &reading : s.readings)
+      if(reading.kind != measurement_kind::picker) reading.region = options.region;
     options.display = display_targets{s.display->output().image};
     if(!s.reference)
     {
@@ -587,7 +683,7 @@ void darkroom::schedule()
   timer = g_timeout_add(8, [](gpointer data) -> gboolean {
     auto &room = *static_cast<darkroom *>(data);
     if(room.primary.window) room.poll();
-    if(room.primary.window && room.busy()) return G_SOURCE_CONTINUE;
+    if(room.primary.window && (room.busy() || room.committing)) return G_SOURCE_CONTINUE;
     room.timer = 0;
     return G_SOURCE_REMOVE;
   }, this);
@@ -595,7 +691,11 @@ void darkroom::schedule()
 
 void darkroom::poll()
 {
-  if(pending && pending->result.status() != job_status::accepted
+  if(committing && committing->result.status() != job_status::accepted
+                && committing->result.status() != job_status::running) finish_save();
+
+  // a gesture on the photograph still shown ends first
+  if(pending && !(current() && current()->document.editor.dragging()) && pending->result.status() != job_status::accepted
              && pending->result.status() != job_status::running)
   {
     auto ready = std::move(*pending);
@@ -608,6 +708,7 @@ void darkroom::poll()
       // old controls can cancel their gestures while being detached
       auto previous = current();
       ready.image->actions.set_exposure_facts(camera_exposure(decoded));
+      (void)save();
       if(!images.complete(ready.token, ready.image))
         throw std::runtime_error(_("edit changed while opening the image"));
       source = std::move(decoded);
@@ -616,11 +717,13 @@ void darkroom::poll()
       bind_panels();
       proof.reference.reset();
       if(proof.window) bind(proof);
+      if(host.changed) host.changed();
     }
     catch(const std::exception &error)
     {
       images.complete(ready.token, {});
       report(error.what());
+      if(host.changed) host.changed();
     }
   }
 

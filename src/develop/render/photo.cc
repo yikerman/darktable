@@ -43,18 +43,73 @@ exposure_facts camera_exposure(const decoded_image &image)
   return {image.facts.camera_bias, 0, image.integer_mosaic()};
 }
 
+pixel_rect photo_frame(const decoded_image &original)
+{
+  return original.facts.mosaic() ? grid_map(original.facts.active, original.facts.exif_orientation).bounds()
+                                 : original.rgb().bounds();
+}
+
+static std::optional<grid_map> _geometry(const instance &item, pixel_rect input, const render_options &options)
+{
+  const auto *s = std::get_if<crop>(&item.params);
+  if(!s || !item.enabled || item.id == options.uncropped) return {};
+  return grid_map(crop_area(input, *s), 1);
+}
+
 pixel_rect photo_bounds(const edit &image, const decoded_image &original, const render_options &options)
 {
-  auto r = image.input != input_kind::rgb
-    ? grid_map(original.facts.active, original.facts.exif_orientation).bounds()
-    : original.rgb().bounds();
+  auto r = photo_frame(original);
   for(const auto &item : image.stack)
   {
-    if(const auto *s = std::get_if<crop>(&item.params); s && item.enabled && item.id != options.uncropped)
-      r = grid_map(crop_area(r, *s), 1).bounds();
+    if(const auto step = _geometry(item, r, options)) r = step->bounds();
     if(item.id == options.through) break;
   }
   return options.grid == sample_grid{} ? r : grid_map(r, 1, options.grid).bounds();
+}
+
+edit_projection::edit_projection(const edit &image, instance_id instance, pixel_rect frame,
+                                 const render_options &options)
+  : bounds(frame)
+{
+  bool after = false;
+  for(const auto &item : image.stack)
+  {
+    if(item.id == instance)
+    {
+      bounds = frame;
+      after = true;
+    }
+    if(const auto step = _geometry(item, frame, options))
+    {
+      if(after) downstream.push_back(*step);
+      frame = step->bounds();
+    }
+    if(item.id == options.through) break;
+  }
+  if(options.grid != sample_grid{}) downstream.emplace_back(frame, 1, options.grid);
+}
+
+pixel_point edit_projection::forward(pixel_point p) const
+{
+  for(const auto &step : downstream) p = step.forward(p);
+  return p;
+}
+
+pixel_point edit_projection::reverse(pixel_point p) const
+{
+  for(auto i = downstream.rbegin(); i != downstream.rend(); ++i) p = i->reverse(p);
+  return p;
+}
+
+pixel_point edit_projection::forward(mask_point p) const
+{
+  return forward(pixel_point{bounds.x + p.x * bounds.width - .5, bounds.y + p.y * bounds.height - .5});
+}
+
+mask_point edit_projection::normalize(pixel_point p) const
+{
+  p = reverse(p);
+  return {float((p.x - bounds.x + .5) / bounds.width), float((p.y - bounds.y + .5) / bounds.height)};
 }
 
 render_input prepare_input(const prepared_stage &stage, const decoded_image &input, bool detail,

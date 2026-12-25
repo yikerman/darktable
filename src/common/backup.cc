@@ -66,14 +66,20 @@ static void _discard_abandoned(const fs::path &directory)
   }
 }
 
+bool backup_due(const fs::path &catalog, seconds interval)
+{
+  const auto existing = list_backups(catalog);
+  const auto now = floor<seconds>(system_clock::now());
+  // a clock that was wrong once must not stop backups
+  return existing.empty() || existing.front().created > now || now - existing.front().created >= interval;
+}
+
 std::optional<fs::path> back_up_catalog(const fs::path &catalog, seconds interval, std::size_t keep)
 {
   if(!keep) throw std::invalid_argument("keep at least one backup");
-  const auto now = floor<seconds>(system_clock::now());
-  const auto existing = list_backups(catalog);
-  // a clock that was wrong once must not stop backups
-  if(!existing.empty() && existing.front().created <= now && now - existing.front().created < interval) return {};
+  if(!backup_due(catalog, interval)) return {};
 
+  const auto now = floor<seconds>(system_clock::now());
   const auto file = _directory(catalog)
                     / std::format("{}.backup-{:%Y%m%dT%H%M%S}Z", catalog.filename().native(), now);
   catalog_store::read_only(catalog).backup(file);

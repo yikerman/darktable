@@ -9,6 +9,8 @@
 
 #include "common/catalog_facts.h"
 
+#include <functional>
+
 namespace dt
 {
 enum class browse_sort { imported, rating };
@@ -83,6 +85,10 @@ public:
   bool select(browse_cell cell, selection_mode mode = selection_mode::replace);
   const std::set<version_id> &selection() const { return selected; }
   void clear_selection();
+  // a saved edit changes neither membership nor order
+  void revise(version_id id, revision_id head);
+  // one observer of the collection, selection and anchor, but not of hovering
+  void observe(std::function<void()> changed) { notify = std::move(changed); }
 
   // hovering an unselected image targets only that row. without a selection
   // or hover the keyboard anchor supplies the current version.
@@ -99,5 +105,6 @@ private:
   std::set<source_id> expanded;
   std::set<version_id> selected;
   std::optional<version_id> active, pivot, hovered;
+  std::function<void()> notify;
 };
 }
