@@ -1,0 +1,100 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "develop/edit.h"
+
+// the values authored in the stored fixtures. they describe files that already
+// exist, so they never follow a change of the application's defaults
+namespace dt::cases
+{
+inline edit authored_photo()
+{
+  const auto id = [](std::int64_t n) { return instance_id{n}; };
+  edit image{};
+  image.source.bytes.fill(0x31);
+  image.working = DT_COLORSPACE_LIN_REC2020;
+  image.output = {DT_COLORSPACE_FILE, "paper.icc", DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203};
+  image.output_profile = asset_id{{0x41, 7}};
+  image.stack = {
+    {id(1), exposure{1.25f, -.125f, true, 30, -2, true, false}, true, mask_id{1}, .75f, DEVELOP_BLEND_ADD,
+     "sky", blend_space::scene, 1.5f},
+    {id(2), color_contrast{1.5f, -2, .75f, 3, false}, false, mask_id{2}, .5f, DEVELOP_BLEND_LAB_L,
+     "", blend_space::lab},
+    {id(3), white_balance{{2, 1, 1.5f, .5f}}},
+    {id(4), calibration{}},
+    {id(5), calibration{std::array{.875f, 1.f, .75f}}, true, {}, 1, DEVELOP_BLEND_HSV_VALUE, "",
+     blend_space::display},
+    {id(6), crop{.25f, .125f, .75f, .625f}},
+    {id(7), overlay{{}, id(5)}},
+    {id(8), overlay{revision_id{27}, id(200)}, false},
+    {id(9), blur{12}},
+    {id(10), seeded_noise{4000000000u, .0625f}},
+    {id(11), clone_patch{-3, 4, 50, 60, 70, -80}},
+    {id(0x102030405060708), sigmoid_settings{2.5f, -.25f, 4, .001f}}
+  };
+  image.masks = {
+    {mask_id{1}, {id(1), mask_group{{mask_id{3}, DT_MASKS_COMBINE_REPLACE},
+                                    {mask_id{4}, DT_MASKS_COMBINE_DIFFERENCE, false, .5f, true},
+                                    {mask_id{5}, DT_MASKS_COMBINE_PRODUCT}}, .875f, true, true, {}, "group"}},
+    {mask_id{2}, {id(2), gradient{{.5f, .25f}, 30, .125f, -1.5f, true}, 1, false, false}},
+    {mask_id{3}, {id(1), ellipse{{.25f, .75f}, .5f, .125f, 45, .0625f, true}, 1, false, true,
+                  {guide::candidate, 8, 2, .25f, -.25f, .5f, false}, "face"}},
+    {mask_id{4}, {id(1), stroke{{{{.125f, .25f}, .5f, .25f, .5f, mask_point{0, .25f}, {}},
+                                 {{.25f, .5f}, .25f}, {{.5f, .125f}, .125f}}, true}}},
+    {mask_id{5}, {id(1), parametric{guide::candidate, mask_channel::lab_hue, {.125f, .25f, .5f, .75f}}}},
+    {mask_id{6}, {id(1), threshold{guide::input, channel::green, -.25f}}},
+    {mask_id{7}, {id(1), asset_id{{0x51, 9}}}},
+    {mask_id{8}, {id(1), .375f}}
+  };
+  return image;
+}
+
+inline edit authored_sensor()
+{
+  edit image{};
+  image.source.bytes.fill(0x32);
+  image.input = input_kind::bayer;
+  image.stack = {
+    {instance_id{1}, raw_prepare{}},
+    {instance_id{2}, white_balance{{2, 1, 1.5f, 1}}},
+    {instance_id{3}, demosaic{reconstruction::amaze_dual, green_match::full, .25f, .5f, 3, 2, 800, true,
+                              .75f, .625f, 1.25f, .125f, 12, false}}
+  };
+  return image;
+}
+
+inline edit authored_operations()
+{
+  using fields = decltype(operation_values::fields);
+  const std::pair<const char *, fields> values[]{
+    {"bilateral", {{"radius", 9.5f}, {"red", .25f}, {"green", .125f}, {"blue", .0625f}}},
+    {"bloom", {{"size", 35.f}, {"threshold", 70.f}, {"strength", 45.f}}},
+    {"colisa", {{"contrast", -.5f}, {"brightness", .25f}, {"saturation", .75f}}},
+    {"colorchecker", {{"patches", std::vector<float>{50, 1, 2, 60, 3, 4, 20, -5, 6, 25, -7, 8}}}},
+    {"colorize", {{"hue", .25f}, {"saturation", .75f}, {"lightness", 40.f}, {"source_mix", 30.f}}},
+    {"highpass", {{"sharpness", 20.f}, {"contrast", 80.f}}},
+    {"lowpass", {{"radius", 75.5f}, {"algorithm", 1}, {"contrast", -1.f}, {"brightness", .5f},
+                 {"saturation", -.25f}, {"unbound", false}, {"order", 2}}},
+    {"monochrome", {{"highlights", .5f}, {"a", 32.f}, {"b", -64.f}, {"size", 2.5f}}},
+    {"splittoning", {{"shadow_hue", .125f}, {"shadow_saturation", .25f}, {"highlight_hue", .375f},
+                     {"highlight_saturation", .625f}, {"balance", 40.f}, {"compress", 10.f}}},
+    {"tonemap", {{"contrast", 3.5f}, {"extent", 60.f}}},
+    {"velvia", {{"strength", 65.f}, {"bias", .5f}}},
+    {"vibrance", {{"amount", 85.f}}}
+  };
+  edit image{};
+  image.source.bytes.fill(0x33);
+  for(const auto &[name, authored] : values)
+  {
+    const auto n = std::int64_t(image.stack.size() + 1);
+    image.stack.push_back({instance_id{n}, operation_values{name, authored}, n % 2 == 0});
+  }
+  return image;
+}
+}

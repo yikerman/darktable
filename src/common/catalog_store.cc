@@ -42,6 +42,35 @@ static void _require_catalog(catalog_store &store)
     throw catalog_error(SQLITE_READONLY, "import a portable document into a catalog");
 }
 
+static int _current_version()
+{
+  return first_catalog + int(catalog_steps().size());
+}
+
+// 0 is an empty database, which becomes a catalog on the first write
+static int _version(auto &source)
+{
+  statement row(source, "SELECT application_id, user_version, EXISTS(SELECT 1 FROM sqlite_schema)"
+                        " FROM pragma_application_id(), pragma_user_version()");
+  row.step();
+  const auto application = row.integer(0), version = row.integer(1);
+  if(!application && !version && !row.integer(2)) return 0;
+  if(application != 0x4454464B || version < first_catalog)
+    throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
+  if(version > _current_version())
+    throw catalog_error(SQLITE_NOTADB, "catalog was saved by a newer version of darktable");
+  return int(version);
+}
+
+static void _copy(sqlite3 *from, sqlite3 *to)
+{
+  auto *backup = sqlite3_backup_init(to, "main", from, "main");
+  if(!backup) throw catalog_error(sqlite3_errcode(to), sqlite3_errmsg(to));
+  const int result = sqlite3_backup_step(backup, -1);
+  _check(to, sqlite3_backup_finish(backup));
+  if(result != SQLITE_DONE) throw catalog_error(result, sqlite3_errstr(result));
+}
+
 catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, false) {}
 
 // an idle editor can retain undo roots between SQLite transactions. serialize
@@ -55,48 +84,97 @@ struct catalog_store::workspace_lock
     const auto dir = std::filesystem::weakly_canonical(std::filesystem::absolute(file)).parent_path();
     fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if(fd < 0) throw std::system_error(errno, std::generic_category());
-    if(flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB))
-    {
-      const int code = errno;
-      close(fd);
-      if(code == EWOULDBLOCK) throw catalog_error(SQLITE_BUSY, "catalog workspace in use");
-      throw std::system_error(code, std::generic_category());
-    }
+    try { hold(exclusive); }
+    catch(...) { close(fd); throw; }
   }
   ~workspace_lock() { close(fd); }
+
+  void hold(bool exclusive)
+  {
+    if(!flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB)) return;
+    if(errno == EWOULDBLOCK) throw catalog_error(SQLITE_BUSY, "catalog workspace in use");
+    throw std::system_error(errno, std::generic_category());
+  }
 };
 
-catalog_store::catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive)
+catalog_store::catalog_store(std::shared_ptr<workspace_lock> lock, const std::filesystem::path &file, int flags)
+  : workspace(std::move(lock))
 {
-  if(!file.empty()) workspace = std::make_shared<workspace_lock>(file, exclusive);
   sqlite3 *handle;
-  const int flags = read_only ? SQLITE_OPEN_READONLY
-                              : SQLITE_OPEN_READWRITE | (exclusive ? 0 : SQLITE_OPEN_CREATE);
   const int code = sqlite3_open_v2(file.c_str(), &handle, flags, nullptr);
   db.reset(handle);
   _check(handle, code);
   _check(handle, sqlite3_busy_timeout(handle, 1000));
-  if(!read_only && sqlite3_db_readonly(handle, "main"))
+  if(!(flags & SQLITE_OPEN_READONLY) && sqlite3_db_readonly(handle, "main"))
     throw catalog_error(SQLITE_READONLY, "catalog is read-only");
 
   _exec(handle, "PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA;");
   if(!statement(*this, "SELECT 1 FROM pragma_foreign_keys(), pragma_synchronous(), pragma_journal_mode()"
                        " WHERE foreign_keys=1 AND synchronous=3 AND journal_mode='delete'").step())
     throw catalog_error(SQLITE_ERROR, "catalog durability settings unavailable");
+}
 
-  // only initialize an empty file. another opener can win the race for the first write
-  if(!read_only && !exclusive && statement(*this, "SELECT 1 FROM pragma_page_count() WHERE page_count=0").step())
+catalog_store::catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive)
+  : catalog_store(file.empty() ? nullptr : std::make_shared<workspace_lock>(file, exclusive), file,
+                  read_only ? SQLITE_OPEN_READONLY
+                            : SQLITE_OPEN_READWRITE | (exclusive ? 0 : SQLITE_OPEN_CREATE))
+{
+  const int version = _version(*this);
+  if(!version && (read_only || exclusive)) throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
+  if(!read_only) _require_catalog(*this);
+  if(version == _current_version()) return;
+
+  if(read_only)
+  {
+    catalog_store copy(nullptr, {}, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+    _copy(connection(), copy.connection());
+    copy.upgrade();
+    _exec(copy.connection(), "PRAGMA query_only=ON");
+    db = std::move(copy.db);
+    return;
+  }
+  if(version)
+  {
+    // connections of an earlier build would not notice the change. the lock
+    // is not converted atomically, so another process can finish the upgrade
+    workspace->hold(true);
+    if(_version(*this) != _current_version())
+    {
+      const auto base = file.string() + ".v" + std::to_string(version);
+      auto name = base;
+      for(int i = 2; std::filesystem::exists(name); ++i) name = base + "-" + std::to_string(i);
+      backup(name);
+    }
+  }
+  upgrade();
+  if(version && !exclusive) workspace->hold(false);
+}
+
+// the caller owns the whole database, except when it is still empty and
+// another opener can win the race for the first write
+void catalog_store::upgrade()
+{
+  auto *handle = connection();
+  // a step can replace a table that others refer to. this has no effect inside a transaction
+  _exec(handle, "PRAGMA foreign_keys=OFF");
   {
     catalog_write tx(*this);
-    if(statement(tx, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
-                     " WHERE application_id=0 AND user_version=0 AND NOT EXISTS(SELECT 1 FROM sqlite_schema)").step())
+    int version = _version(tx);
+    if(!version)
+    {
       _exec(handle, catalog_schema);
+      version = first_catalog;
+    }
+    for(const auto *step : catalog_steps().subspan(version - first_catalog))
+    {
+      _exec(handle, step);
+      _exec(handle, ("PRAGMA user_version=" + std::to_string(++version)).c_str());
+    }
+    if(statement(tx, "PRAGMA foreign_key_check").step())
+      throw catalog_error(SQLITE_CORRUPT, "inconsistent catalog references after upgrade");
     tx.commit();
   }
-  if(!statement(*this, "SELECT 1 FROM pragma_application_id(), pragma_user_version()"
-                       " WHERE application_id=0x4454464B AND user_version=5").step())
-    throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
-  if(!read_only) _require_catalog(*this);
+  _exec(handle, "PRAGMA foreign_keys=ON");
 }
 
 sqlite3 *catalog_store::connection() const
@@ -238,13 +316,8 @@ void catalog_store::backup(const std::filesystem::path &destination) const
   {
     _io_check(close(fd));
     {
-      catalog_store copy(temp);
-      auto *out = copy.db.get();
-      auto *backup = sqlite3_backup_init(out, "main", db.get(), "main");
-      if(!backup) throw catalog_error(sqlite3_errcode(out), sqlite3_errmsg(out));
-      const int result = sqlite3_backup_step(backup, -1);
-      _check(out, sqlite3_backup_finish(backup));
-      if(result != SQLITE_DONE) throw catalog_error(result, sqlite3_errstr(result));
+      catalog_store copy(nullptr, temp, SQLITE_OPEN_READWRITE);
+      _copy(connection(), copy.connection());
 
       statement integrity(copy, "PRAGMA integrity_check");
       if(!integrity.step() || integrity.text(0) != "ok"

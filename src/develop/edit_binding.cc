@@ -18,7 +18,7 @@ const operation_spec &operation(std::string_view name)
 {
   for(const auto *spec : operations())
     if(spec->name == name) return *spec;
-  throw std::invalid_argument("unknown image operation");
+  throw std::invalid_argument("unknown image operation: " + std::string(name));
 }
 
 operation_values defaults(std::string_view name)
@@ -58,6 +58,28 @@ bool valid_operation(const operation_values &values)
     if(const auto *s = std::get_if<std::string>(&v); s && s->find('\0') != s->npos) return false;
   }
   return !spec.valid || spec.valid(values);
+}
+
+void rename_field(operation_fields &fields, const std::string &from, std::string to)
+{
+  auto field = fields.extract(from);
+  if(field.empty()) throw std::out_of_range("missing operation field");
+  field.key() = std::move(to);
+  if(!fields.insert(std::move(field)).inserted) throw std::out_of_range("duplicate operation field");
+}
+
+void upgrade_operation(operation_values &values, std::uint32_t version)
+{
+  const auto &spec = operation(values.name);
+  if(version < 1) throw std::invalid_argument("invalid operation version");
+  if(version > spec.version())
+    throw std::invalid_argument(values.name + " settings were saved by a newer version of darktable");
+  try
+  {
+    for(const auto step : std::span(spec.upgrades).subspan(version - 1)) step(values.fields);
+  }
+  catch(const std::out_of_range &) { throw std::invalid_argument("invalid saved operation fields"); }
+  catch(const std::bad_variant_access &) { throw std::invalid_argument("invalid saved operation fields"); }
 }
 
 operation_support support_for(const operation_values &values, operation_grid grid)

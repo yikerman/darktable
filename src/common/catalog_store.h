@@ -25,8 +25,11 @@ struct catalog_error : std::runtime_error
 class catalog_store
 {
 public:
+  // a catalog of an earlier version is upgraded in place, next to a backup named
+  // after its version. this needs the workspace to itself
   explicit catalog_store(const std::filesystem::path &file);
   catalog_store(const catalog_store &) = delete;
+  // the file is never changed. an earlier version is read from an upgraded private copy
   static catalog_store read_only(const std::filesystem::path &file) { return catalog_store(file, true); }
   static catalog_store maintenance(const std::filesystem::path &file)
   {
@@ -39,8 +42,10 @@ public:
 private:
   friend class catalog_write;
   friend class statement;
-  catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive = false);
   struct workspace_lock;
+  catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive = false);
+  catalog_store(std::shared_ptr<workspace_lock> workspace, const std::filesystem::path &file, int flags);
+  void upgrade();
   std::shared_ptr<workspace_lock> workspace;
   sqlite3 *connection() const;
   struct closer { void operator()(sqlite3 *) const; };

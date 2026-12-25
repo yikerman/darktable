@@ -30,6 +30,7 @@ void _require(bool valid)
 
 struct writer
 {
+  static constexpr auto encoding = edit_encoding;
   std::vector<std::uint8_t> data;
 
   void bytes(const void *source, std::size_t n)
@@ -49,6 +50,7 @@ struct writer
 struct reader
 {
   std::span<const std::uint8_t> data;
+  std::uint32_t encoding = 1;
 
   void bytes(void *dest, std::size_t n)
   {
@@ -148,49 +150,53 @@ auto _choice(IO &io, V &value, const char (&name)[N])
 }
 
 template<typename IO>
-void _fields(IO &io, auto &values)
+void _value(IO &io, auto &value)
+{
+  if(auto real = _choice<float>(io, value, "real")) _number(io, *real);
+  else if(auto integer = _choice<std::int32_t>(io, value, "int")) _number(io, *integer);
+  else if(auto flag = _choice<bool>(io, value, "bool")) _flag(io, *flag);
+  else if(auto text = _choice<std::string>(io, value, "text")) _text(io, *text, 65536);
+  else if(auto array = _choice<std::vector<float>>(io, value, "array"))
+  {
+    const auto n = _count(io, array->size());
+    if constexpr(std::is_same_v<IO, reader>) array->resize(n);
+    for(auto &sample : *array) _number(io, sample);
+  }
+  else if(auto asset = _choice<std::optional<asset_id>>(io, value, "asset"))
+  {
+    if(_present(io, *asset)) io.bytes((*asset)->bytes.data(), (*asset)->bytes.size());
+  }
+  else _require(false);
+}
+
+void _fields(writer &io, const operation_values &values)
 {
   _text(io, values.name, 128);
-  const auto &spec = operation(values.name);
-  const auto count = _count(io, values.fields.size());
-  _require(count == spec.fields.size());
-  if constexpr(std::is_same_v<IO, reader>) values = defaults(values.name);
-  for(auto &[name, value] : values.fields)
+  const auto version = operation(values.name).version();
+  _number(io, version);
+  _count(io, values.fields.size());
+  for(const auto &[key, value] : values.fields)
   {
-    std::string key = name;
     _text(io, key, 128);
-    _require(key == name);
-    std::visit([&](auto &v) {
-      using T = std::remove_cvref_t<decltype(v)>;
-      if constexpr(std::is_same_v<T, std::string>)
-      {
-        _require(io.tag("text"));
-        _text(io, v, 65536);
-      }
-      else if constexpr(std::is_same_v<T, std::vector<float>>)
-      {
-        _require(io.tag("array"));
-        const auto n = _count(io, v.size());
-        if constexpr(std::is_same_v<IO, reader>) v.resize(n);
-        for(auto &sample : v) _number(io, sample);
-      }
-      else if constexpr(std::is_same_v<T, std::optional<asset_id>>)
-      {
-        _require(io.tag("asset"));
-        if(_present(io, v)) io.bytes(v->bytes.data(), v->bytes.size());
-      }
-      else if constexpr(std::is_same_v<T, bool>)
-      {
-        _require(io.tag("bool"));
-        _flag(io, v);
-      }
-      else
-      {
-        _require(std::is_same_v<T, float> ? io.tag("real") : io.tag("int"));
-        _number(io, v);
-      }
-    }, value);
+    _value(io, value);
   }
+}
+
+// the saved fields describe themselves, because an older version may have
+// had other names and types than the current operation
+void _fields(reader &io, operation_values &values)
+{
+  _text(io, values.name, 128);
+  std::uint32_t version = 1;
+  if(io.encoding >= 2) _number(io, version);
+  for(auto n = _count(io, 0); n; --n)
+  {
+    std::string key;
+    _text(io, key, 128);
+    _require(values.fields.empty() || values.fields.rbegin()->first < key);
+    _value(io, values.fields[key]);
+  }
+  upgrade_operation(values, version);
 }
 
 void _settings(auto &io, auto &params)
@@ -378,7 +384,15 @@ void _mask(IO &io, auto &part)
 template<typename IO>
 void _edit(IO &io, auto &image)
 {
-  _require(io.tag("darktable-edit") && io.tag("source"));
+  _require(io.tag("darktable-edit"));
+  if(io.tag("version"))
+  {
+    _number(io, io.encoding);
+    _require(io.encoding >= 2);
+    if(io.encoding > edit_encoding)
+      throw std::invalid_argument("edit was saved by a newer version of darktable");
+  }
+  _require(io.tag("source"));
   io.bytes(image.source.bytes.data(), image.source.bytes.size());
   _enum(io, image.input, std::uint32_t(input_kind::monochrome));
   _enum(io, image.working, DT_COLORSPACE_LAST - 1);

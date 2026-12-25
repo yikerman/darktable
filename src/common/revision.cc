@@ -18,10 +18,13 @@ namespace dt
 // of disabled operations and stages outside a nested render's requested prefix
 void store_resources(catalog_write &tx, const revision_resources &resources)
 {
+  // the stored bytes can predate the current encoding, so compare both edits in it
   for(const auto &[id, image] : resources.revisions)
-    if(!statement(tx, "SELECT 1 FROM revisions WHERE id=? AND source=? AND edit=?",
-                  id.value, image->source.bytes, encode_edit(*image)).step())
+  {
+    statement stored(tx, "SELECT edit FROM revisions WHERE id=? AND source=?", id.value, image->source.bytes);
+    if(!stored.step() || encode_edit(decode_edit(stored.blob(0))) != encode_edit(*image))
       throw std::invalid_argument("missing or replaced referenced revision");
+  }
 
   for(const auto &[id, asset] : resources.assets)
   {

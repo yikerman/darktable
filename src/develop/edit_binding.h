@@ -22,11 +22,13 @@ namespace dt
 using field_value = std::variant<float, std::int32_t, bool, std::string, std::vector<float>,
                                  std::optional<asset_id>>;
 
+using operation_fields = std::map<std::string, field_value, std::less<>>;
+
 // only the operation name and its authored values are part of a revision
 struct operation_values
 {
   std::string name;
-  std::map<std::string, field_value, std::less<>> fields{};
+  operation_fields fields{};
   bool operator==(const operation_values &) const = default;
 
   template<typename T = float> const T &get(std::string_view key) const
@@ -65,8 +67,14 @@ struct operation_support
 struct operation_preset
 {
   const char *label;
-  std::map<std::string, field_value, std::less<>> fields;
+  operation_fields fields;
 };
+
+// takes the fields of one saved version to the next, preserving the result.
+// a missing or differently typed field may throw from at() or std::get, which
+// rejects the edit. a step never changes once an edit was saved with it
+using operation_upgrade = void (*)(operation_fields &);
+void rename_field(operation_fields &fields, const std::string &from, std::string to);
 
 struct operation_spec
 {
@@ -78,6 +86,9 @@ struct operation_spec
   bool uses_target = false;
   bool blend = true;
   std::vector<operation_preset> presets{};
+  std::vector<operation_upgrade> upgrades{}; // from version 1 to 2, 2 to 3 and so on
+
+  std::uint32_t version() const { return 1 + upgrades.size(); }
 };
 
 std::span<const operation_spec *const> operations();
@@ -85,6 +96,8 @@ const operation_spec &operation(std::string_view name);
 operation_values defaults(std::string_view name);
 operation_values preset(std::string_view name, const operation_preset &choice);
 bool valid_operation(const operation_values &values);
+// bring saved values to the current version. they still need validation
+void upgrade_operation(operation_values &values, std::uint32_t version);
 operation_support support_for(const operation_values &values, operation_grid grid);
 std::size_t operation_scratch(const operation_values &values, std::size_t pixels, operation_grid grid);
 }
