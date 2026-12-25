@@ -9,6 +9,7 @@
 
 #include "common/browse.h"
 #include "common/catalog_handoff.h"
+#include "common/library.h"
 #include "imageio/edited_export.h"
 
 namespace dt
@@ -51,6 +52,34 @@ struct photo_delivery
   int max_width = 0, max_height = 0;
   bool upscale = false;
 };
+
+// size, purpose and camera facts for one decoded original
+render_options delivery_options(const photo_delivery &delivery, const edit &image,
+                                const decoded_image &original, color_model model);
+
+struct export_format_info
+{
+  export_format format;
+  const char *name, *extension;
+  std::vector<precision> depths; // preferred first
+  bool opaque = false;
+  // containers that cannot describe an arbitrary output space
+  std::optional<dt_color_target_t> profile{};
+};
+
+std::span<const export_format_info> export_formats();
+
+struct export_settings
+{
+  export_output output{}; // path names the folder
+  photo_delivery delivery{};
+  std::string pattern = "{name}-{version}";
+  std::set<std::string> metadata{};
+  bool clipboard = false;
+};
+
+export_output file_destination(const export_settings &settings, const library_item &item,
+                               const std::filesystem::path &original);
 
 struct photo_export
 {

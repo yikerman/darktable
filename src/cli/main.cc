@@ -6,6 +6,10 @@
 */
 
 #include "common/revision.h"
+#include "mcp/commands.h"
+#ifdef DT_LUA
+#include "lua/runtime.h"
+#endif
 #include "imageio/edited_export.h"
 #include "imageio/input.h"
 #include "develop/render/photo.h"
@@ -32,15 +36,59 @@ static revision_closure _load(const char *catalog, std::string_view version)
   return load_revision(store, *info->head);
 }
 
+// the same commands, checks and outcomes as every other automation client
+static int _automate(std::string_view mode, const char *catalog, std::span<char *const> arguments)
+{
+  catalog_store store(catalog);
+  edit_events events;
+  work_queue workers;
+  automation::command_service service(store, events, workers);
+  if(mode == "--command")
+  {
+    const auto given = arguments.size() > 1 ? automation::parse_json(arguments[1]) : automation::record{};
+    if(!given.as<automation::record>()) throw std::invalid_argument(_("expected a JSON object"));
+    const auto reply = service.run(arguments[0], *given.as<automation::record>());
+    const automation::record result{{"status", automation::outcome_name(reply.status)}, {"message", reply.message},
+                                    {"result", reply.body}};
+    std::puts(automation::write_json(result).c_str());
+    return reply.status == automation::outcome::completed ? 0 : 1;
+  }
+#ifdef DT_LUA
+  bool succeeded = false;
+  automation::lua_runtime lua(service, events);
+  lua.run_file(arguments[0], {arguments.begin() + 1, arguments.end()}, [&](bool ok, const std::string &text) {
+    succeeded = ok;
+    if(!ok) std::fprintf(stderr, "darktable-cli: %s\n", text.c_str());
+  });
+  lua.finish();
+  return succeeded ? 0 : 1;
+#else
+  throw std::runtime_error(_("this build has no Lua"));
+#endif
+}
+
 int main(int argc, char **argv)
 {
   std::setlocale(LC_MESSAGES, "");
   textdomain("darktable");
+  const std::string_view mode = argc > 1 ? argv[1] : "";
+  if((mode == "--command" && (argc == 4 || argc == 5)) || (mode == "--lua" && argc >= 4))
+  {
+    try { return _automate(mode, argv[2], {argv + 3, argv + argc}); }
+    catch(const std::exception &error)
+    {
+      std::fprintf(stderr, "darktable-cli: %s\n", error.what());
+      return 1;
+    }
+  }
   if(argc != 4)
   {
     const bool help = argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h");
     std::fputs(_("usage: darktable-cli CATALOG VERSION_ID OUTPUT.tif\n"
-                 "export the saved edit as a full-resolution float TIFF without replacing existing files\n"),
+                 "       darktable-cli --command CATALOG NAME [JSON]\n"
+                 "       darktable-cli --lua CATALOG SCRIPT [ARGUMENT ...]\n"
+                 "export the saved edit as a full-resolution float TIFF without replacing existing files,\n"
+                 "run one automation command and print its outcome as JSON, or run a script\n"),
                help ? stdout : stderr);
     return help ? 0 : 2;
   }

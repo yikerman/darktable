@@ -118,6 +118,14 @@ edit_style load_style(catalog_store &store, std::string_view name)
   return result;
 }
 
+bool remove_style(catalog_store &store, std::string_view name)
+{
+  catalog_write tx(store);
+  const bool found = statement(tx, "DELETE FROM styles WHERE name=? AND preset=0", name).run() != 0;
+  tx.commit();
+  return found;
+}
+
 std::vector<std::string> style_names(catalog_store &store, bool presets)
 {
   statement rows(store, "SELECT name FROM styles WHERE preset=? ORDER BY name", int(presets));

@@ -32,14 +32,19 @@ static bool _regular(const fs::path &path)
   return fs::is_regular_file(path, ec);
 }
 
+std::vector<source_location> source_locations(catalog_store &store, source_id source)
+{
+  std::vector<source_location> locations;
+  statement rows(store, "SELECT path,offline FROM locations WHERE source=? ORDER BY offline,path",
+                 source.bytes);
+  while(rows.step()) locations.push_back({rows.text(0), rows.integer(1) != 0});
+  return locations;
+}
+
 std::variant<resolved_source, source_error> resolve_source(catalog_store &store, source_id source)
 {
   // release the read transaction before opening potentially slow originals
-  std::vector<std::pair<fs::path, bool>> locations;
-  statement rows(store, "SELECT path,offline FROM locations WHERE source=? ORDER BY offline,path",
-                 source.bytes);
-  while(rows.step()) locations.emplace_back(rows.text(0), rows.integer(1) != 0);
-
+  const auto locations = source_locations(store, source);
   auto failure = source_error::unavailable;
   for(const auto &[path, offline] : locations)
   {

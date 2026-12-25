@@ -20,33 +20,9 @@ using namespace files;
 using enum export_format;
 using enum precision;
 
-struct format_choice
-{
-  export_format format;
-  const char *name, *extension;
-  std::vector<precision> depths;
-};
-
-const format_choice formats[]{
-  {tiff, "TIFF", ".tif", {u16, u8, f32}},
-  {png, "PNG", ".png", {u16, u8}},
-  {jpeg, "JPEG", ".jpg", {u8}},
-  {ppm, "PPM", ".ppm", {u16}},
-  {pfm, "PFM", ".pfm", {f32}},
-  {pdf, "PDF", ".pdf", {u8, u16}},
-  {jxl, "JPEG XL", ".jxl", {u16, u8, u10, u12, f16, f32}},
-  {heif, "HEIF", ".heic", {u10, u8, u12}},
-  {webp, "WebP", ".webp", {u8}},
-  {exr, "OpenEXR", ".exr", {f16, f32}},
-  {j2k, "JPEG 2000", ".jp2", {u16, u8, u10, u12}},
-  {avif, "AVIF", ".avif", {u10, u8, u12}},
-  {xcf, "XCF", ".xcf", {u16, u8, f16, f32}},
-  {copy, N_("copy original"), "", {}}
-};
-
 using configure = std::function<void(export_settings &)>;
 
-configure _format(GtkBox *body, const format_choice &selected, const export_settings &initial)
+configure _format(GtkBox *body, const export_format_info &selected, const export_settings &initial)
 {
   while(auto *child = gtk_widget_get_first_child(GTK_WIDGET(body))) gtk_box_remove(body, child);
   const auto f = selected.format;
@@ -65,7 +41,7 @@ configure _format(GtkBox *body, const format_choice &selected, const export_sett
   auto *depth = choice(group, _("precision"), labels, index);
   auto *dithering = toggle(group, _("automatic dithering"), initial.delivery.dithering == dither::automatic);
   changed(depth, [=](unsigned n) { gtk_widget_set_sensitive(GTK_WIDGET(dithering), !floating_point(selected.depths[n])); });
-  const bool drop_alpha = f == jpeg || f == j2k || f == ppm || f == pfm;
+  const bool drop_alpha = selected.opaque;
   if(drop_alpha) gtk_box_append(group, gtk_label_new(_("this format discards transparency")));
 
   std::vector<configure> settings;
@@ -163,9 +139,7 @@ configure _format(GtkBox *body, const format_choice &selected, const export_sett
   auto *upscale = toggle(size, _("allow enlargement"), initial.delivery.upscale);
   const bool netpbm = f == ppm || f == pfm;
   auto target = initial.delivery.profile ? initial.delivery.profile->settings : DT_COLOR_TARGET_NONE;
-  if(netpbm || (f == exr && !restore))
-    target = {f == ppm ? DT_COLORSPACE_REC709 : DT_COLORSPACE_LIN_REC709, "", DT_INTENT_RELATIVE_COLORIMETRIC,
-              0, DT_HDR_REFERENCE_WHITE_NITS};
+  if(selected.profile && (netpbm || !restore)) target = *selected.profile;
   auto *color = section(body, _("output color"));
   profile_fields profile(color, target, true);
   gtk_widget_set_sensitive(GTK_WIDGET(profile.type), !netpbm);
@@ -199,15 +173,15 @@ void show_export(GtkWindow *parent, const export_settings &initial, std::functio
   gtk_widget_set_tooltip_text(GTK_WIDGET(pattern), _("use {name} and {version}, the extension is added automatically"));
   auto *replace = toggle(destination, _("replace existing exports"), initial.output.collision == collision_policy::replace);
   auto *clipboard = toggle(destination, _("copy delivered files to clipboard"), initial.clipboard);
-  std::vector<const format_choice *> choices;
+  std::vector<const export_format_info *> choices;
   std::vector<const char *> labels;
   unsigned current = 0;
-  for(const auto &f : formats)
+  for(const auto &f : export_formats())
     if(format_available(f.format))
     {
       if(initial.output.format == f.format) current = choices.size();
       choices.push_back(&f);
-      labels.push_back(_(f.name));
+      labels.push_back(f.format == export_format::copy ? _("copy original") : f.name);
     }
   auto *format = choice(destination, _("format"), labels, current);
   auto *body = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 12));
@@ -227,32 +201,5 @@ void show_export(GtkWindow *parent, const export_settings &initial, std::functio
     (*configure)(s);
     submit(std::move(s));
   });
-}
-
-export_output file_destination(const export_settings &settings, const library_item &item,
-                               const std::filesystem::path &original)
-{
-  auto output = settings.output;
-  std::string name;
-  const auto pattern = std::string_view(settings.pattern);
-  for(std::size_t i = 0; i < pattern.size();)
-  {
-    const auto remaining = pattern.substr(i);
-    if(remaining.starts_with("{name}")) { name += original.stem().string(); i += 6; }
-    else if(remaining.starts_with("{version}")) { name += std::to_string(item.version.id.value); i += 9; }
-    else name += pattern[i++];
-  }
-  if(name.empty() || name == "." || name == ".." || name.find('/') != name.npos)
-    throw std::invalid_argument(_("enter a filename without a folder"));
-  const auto &format = *std::ranges::find(formats, output.format, &format_choice::format);
-  output.path /= name + (format.format == export_format::copy ? original.extension().string() : format.extension);
-  for(const auto &key : settings.metadata)
-  {
-    if(auto value = item.facts.metadata.find(key); value != item.facts.metadata.end())
-      output.metadata[key] = value->second;
-    else if(auto value = item.source_metadata.find(key); value != item.source_metadata.end())
-      output.metadata[key] = value->second;
-  }
-  return output;
 }
 }

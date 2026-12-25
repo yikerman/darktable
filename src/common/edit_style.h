@@ -37,6 +37,7 @@ void append_style(edit &image, const edit &fragment);
 void save_style(catalog_store &store, std::string_view name, const edit &fragment,
                 const revision_resources &resources = {});
 edit_style load_style(catalog_store &store, std::string_view name);
+bool remove_style(catalog_store &store, std::string_view name);
 std::vector<std::string> style_names(catalog_store &store, bool presets = false);
 std::vector<version_info> freeze_style_targets(catalog_store &store, const browse_targets &targets);
 

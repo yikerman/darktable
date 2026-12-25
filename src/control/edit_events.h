@@ -51,5 +51,7 @@ public:
   using subscription = std::shared_ptr<const listener>;
   [[nodiscard]] subscription subscribe(listener receive);
   void publish(edit_event event);
+  // a change requested by a receiver must wait until every receiver has seen this one
+  bool publishing() const { return !pending.empty(); }
 };
 }

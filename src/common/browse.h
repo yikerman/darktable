@@ -77,6 +77,7 @@ public:
   bool focus(browse_cell cell);
   bool step(int delta);
   bool hover(std::optional<browse_cell> cell);
+  std::optional<version_id> hovering() const { return hovered; }
   bool expand(browse_cell cell, bool expanded);
   bool select(browse_cell cell, selection_mode mode = selection_mode::replace);
   const std::set<version_id> &selection() const { return selected; }

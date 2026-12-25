@@ -21,6 +21,14 @@ struct version_info
 };
 
 std::optional<version_info> find_version(catalog_store &store, version_id id);
+struct source_location
+{
+  std::filesystem::path path;
+  bool offline; // a cached copy rather than the primary original
+};
+
+// primary locations first
+std::vector<source_location> source_locations(catalog_store &store, source_id source);
 std::variant<resolved_source, source_error> resolve_source(catalog_store &store, source_id source);
 
 // import adds a verified location and returns the oldest active version of the content

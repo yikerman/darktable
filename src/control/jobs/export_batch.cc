@@ -8,6 +8,7 @@
 #include "control/jobs/export_batch.h"
 #include "develop/render/photo.h"
 
+#include <glib/gi18n.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -110,8 +111,61 @@ std::vector<batch_outcome> run_batch(const export_batch &batch, std::stop_token 
   });
 }
 
-static render_options _options(const photo_delivery &delivery, const edit &image,
-                               const decoded_image &original, color_model model)
+std::span<const export_format_info> export_formats()
+{
+  using enum export_format;
+  using enum precision;
+  const auto fixed = [](dt_colorspaces_color_profile_type_t type) {
+    return dt_color_target_t{type, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, DT_HDR_REFERENCE_WHITE_NITS};
+  };
+  static const export_format_info formats[]{
+    {tiff, "TIFF", ".tif", {u16, u8, f32}},
+    {png, "PNG", ".png", {u16, u8}},
+    {jpeg, "JPEG", ".jpg", {u8}, true},
+    {ppm, "PPM", ".ppm", {u16}, true, fixed(DT_COLORSPACE_REC709)},
+    {pfm, "PFM", ".pfm", {f32}, true, fixed(DT_COLORSPACE_LIN_REC709)},
+    {pdf, "PDF", ".pdf", {u8, u16}},
+    {jxl, "JPEG XL", ".jxl", {u16, u8, u10, u12, f16, f32}},
+    {heif, "HEIF", ".heic", {u10, u8, u12}},
+    {webp, "WebP", ".webp", {u8}},
+    {exr, "OpenEXR", ".exr", {f16, f32}, false, fixed(DT_COLORSPACE_LIN_REC709)},
+    {j2k, "JPEG 2000", ".jp2", {u16, u8, u10, u12}, true},
+    {avif, "AVIF", ".avif", {u10, u8, u12}},
+    {xcf, "XCF", ".xcf", {u16, u8, f16, f32}},
+    {copy, "copy", "", {}}
+  };
+  return formats;
+}
+
+export_output file_destination(const export_settings &settings, const library_item &item,
+                               const std::filesystem::path &original)
+{
+  auto output = settings.output;
+  std::string name;
+  const auto pattern = std::string_view(settings.pattern);
+  for(std::size_t i = 0; i < pattern.size();)
+  {
+    const auto remaining = pattern.substr(i);
+    if(remaining.starts_with("{name}")) { name += original.stem().string(); i += 6; }
+    else if(remaining.starts_with("{version}")) { name += std::to_string(item.version.id.value); i += 9; }
+    else name += pattern[i++];
+  }
+  if(name.empty() || name == "." || name == ".." || name.find('/') != name.npos)
+    throw std::invalid_argument(_("enter a filename without a folder"));
+  const auto &format = *std::ranges::find(export_formats(), output.format, &export_format_info::format);
+  output.path /= name + (format.format == export_format::copy ? original.extension().string() : format.extension);
+  for(const auto &key : settings.metadata)
+  {
+    if(auto value = item.facts.metadata.find(key); value != item.facts.metadata.end())
+      output.metadata[key] = value->second;
+    else if(auto value = item.source_metadata.find(key); value != item.source_metadata.end())
+      output.metadata[key] = value->second;
+  }
+  return output;
+}
+
+render_options delivery_options(const photo_delivery &delivery, const edit &image,
+                                const decoded_image &original, color_model model)
 {
   const auto full = photo_bounds(image, original);
   render_options options{full};
@@ -159,7 +213,7 @@ std::vector<batch_outcome> run_batch(const photo_batch &batch, std::stop_token s
     const auto target = bind_delivery(image.output, std::move(profile), delivery.profile);
     decoded = decode_source(*source, decode_quality::full, image.working);
     check_canceled(stop);
-    const auto options = _options(delivery, image, *decoded, target.model);
+    const auto options = delivery_options(delivery, image, *decoded, target.model);
     auto job = pin_export(item.root, resources, options, item.output, target);
     job.execution = batch.execution;
     return batch_item{item.version, std::move(job)};
