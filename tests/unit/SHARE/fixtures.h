@@ -8,6 +8,7 @@
 #pragma once
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/storage/share.hpp"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -57,7 +58,7 @@ pictures (const profile &paths, const char *folder)
   const auto source = pinned_source::read (original).value ();
   auto root = std::make_shared<edit> ();
   root->source = source.id ();
-  root->stack = { { instance_id{ 1 }, exposure{ 1 } } };
+  root->stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
   photo_batch batch{};

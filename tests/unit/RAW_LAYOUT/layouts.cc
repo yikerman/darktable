@@ -9,11 +9,16 @@
 #include "fixtures.h"
 #include "ir/edit_codec.h"
 #include "ir/edit_order.h"
-#include "ops/demosaic/process.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/edit.h"
+#include "ops/temperature/settings.h"
 #include "runtime/analysis.h"
 #include "runtime/cache.h"
+#include "runtime/camera.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <cmath>
 #include <cstdio>
@@ -84,13 +89,18 @@ struct photograph
   {
   }
 
-  demosaic &
+  settings &
   method ()
   {
     for (auto &item : image.stack)
-      if (auto *d = std::get_if<demosaic> (&item.params))
-        return *d;
+      if (item.params.is<demosaic_settings> ())
+        return item.params;
     std::abort ();
+  }
+  void
+  use (reconstruction by)
+  {
+    cases::set (method (), &demosaic_settings::method, by);
   }
 
   request_ptr
@@ -185,8 +195,10 @@ _monochrome (const std::filesystem::path &path, backend device)
         // offset (iop/exposure.c:358-362)
         _check (photo.image.input == input_kind::monochrome
                 && photo.image.stack.size () == 3);
-        _check (photo.method ().method == reconstruction::monochrome);
-        const auto &e = std::get<exposure> (photo.image.stack.back ().params);
+        _check (photo.method ().as<demosaic_settings> ().method
+                == reconstruction::monochrome);
+        const auto &e
+            = photo.image.stack.back ().params.as<exposure_settings> ();
         _check (e.ev == 0 && e.black == 0);
         const auto pixels = _consistent (photo, device, .00001f);
         const bool turned = orientation >= 5;
@@ -207,9 +219,9 @@ _monochrome (const std::filesystem::path &path, backend device)
   photograph photo (path);
   auto invalid = photo.image;
   invalid.stack.insert (invalid.stack.begin () + 1,
-                        { instance_id{ 9 }, white_balance{} });
+                        { instance_id{ 9 }, temperature_settings{} });
   _check (validate_order (invalid) == order_error::wrong_stage);
-  photo.method ().method = reconstruction::vng4;
+  photo.use (reconstruction::vng4);
   _check (validate_order (photo.image) == order_error::wrong_stage);
 }
 
@@ -227,7 +239,7 @@ _floating (const std::filesystem::path &path, backend device)
   photograph photo (path);
   _check (photo.decoded.facts.kind () == input_kind::bayer
           && !photo.decoded.integer_mosaic ());
-  const auto raw = normalize_mosaic (photo.decoded);
+  const auto raw = cases::normalized (photo.decoded);
   const auto r = raw.bounds ();
   _check (r
           == pixel_rect{ sensor_left, sensor_top,
@@ -241,7 +253,8 @@ _floating (const std::filesystem::path &path, backend device)
   // the histogram counts integer codes, see iop/rawprepare.c:849-854
   _rejects ([&] { analyze_raw (photo.decoded); });
   _check (!camera_exposure (photo.decoded).raw_histogram);
-  std::get<exposure> (photo.image.stack.back ().params).deflicker = true;
+  cases::set (photo.image.stack.back ().params, &exposure_settings::deflicker,
+              true);
   _rejects ([&] { evaluate_photo (photo.request (), photo.decoded); });
 
   write_sensor (path, { input_kind::monochrome });
@@ -268,7 +281,7 @@ _floating (const std::filesystem::path &path, backend device)
               && !packed.decoded.integer_mosaic ());
       _check (f.white == 1 && f.black == _absolute (float_black)
               && f.exif_orientation == 6 && f.active == active);
-      const auto plane = normalize_mosaic (packed.decoded);
+      const auto plane = cases::normalized (packed.decoded);
       for (int y = active.y; y < active.y + active.height; ++y)
         for (int x = active.x; x < active.x + active.width; ++x)
           _close (plane (x, y), sensor_signal (x, y));
@@ -292,25 +305,26 @@ _four_color (const std::filesystem::path &path, backend device)
   _check (f.fourth && f.fourth->neutral == .625f);
   for (int i = 0; i < 3; ++i)
     _close (f.fourth->xyz[i], four_matrix[9 + i]);
-  const auto &wb = std::get<white_balance> (photo.image.stack[1].params);
+  const auto &wb = photo.image.stack[1].params.as<temperature_settings> ();
   constexpr float gains[]{ 2, 1, 4 / 3.f, 1.6f };
+  const float authored[]{ wb.red, wb.green, wb.blue, wb.various };
   for (int c = 0; c < 4; ++c)
-    _close (wb.gains[c], gains[c]);
-  const auto balanced = apply_white_balance (normalize_mosaic (photo.decoded),
-                                             wb, mosaic_pattern (f));
+    _close (authored[c], gains[c]);
+  const auto balanced
+      = on_sensor (wb, normalized (photo.decoded), photo.decoded, device);
   for (int y = 20; y < 22; ++y)
     for (int x = 20; x < 22; ++x)
       _close (balanced (x, y), sensor_signal (x, y) * gains[f.cfa.at (x, y)]);
   auto broken = wb;
-  broken.gains[3] = 0;
-  _rejects ([&]
-              { apply_white_balance (balanced, broken, mosaic_pattern (f)); });
+  broken.various = 0;
+  _check (!valid_operation (broken));
 
   // from a separate evaluation of iop/demosaicing/vng.c:20-335 followed by the
   // pseudoinverse of common/colorspaces.c:2495-2645, relative to the active
   // origin
   photo.image.stack.back ().enabled = false;
-  _check (photo.method ().method == reconstruction::vng4);
+  _check (photo.method ().as<demosaic_settings> ().method
+          == reconstruction::vng4);
   const auto pixels = _consistent (photo, device, .0002f);
   constexpr struct
   {
@@ -327,7 +341,7 @@ _four_color (const std::filesystem::path &path, backend device)
               site.rgb[c], .002);
 
   // every filter reaches the picture. the fourth is not an opacity
-  photo.method ().method = reconstruction::photosites;
+  photo.use (reconstruction::photosites);
   const auto sites = _consistent (photo, device, .00001f);
   // columns of the pseudoinverse
   constexpr float columns[4][3]{ { -1.71971f, .68266f, .16827f },
@@ -339,7 +353,7 @@ _four_color (const std::filesystem::path &path, backend device)
       for (int c = 0; c < 3; ++c)
         _close (sites (x - sensor_left, y - sensor_top, c),
                 balanced (x, y) * columns[f.cfa.at (x, y)][c], .002);
-  photo.method ().method = reconstruction::monochrome;
+  photo.use (reconstruction::monochrome);
   const auto gray = _consistent (photo, device, .00001f);
   for (int c = 0; c < 3; ++c)
     _close (gray (17, 19, c), balanced (20, 20));
@@ -347,12 +361,13 @@ _four_color (const std::filesystem::path &path, backend device)
   for (auto method : { reconstruction::rcd, reconstruction::ppg,
                        reconstruction::markesteijn })
     {
-      photo.method ().method = method;
+      photo.use (method);
       _check (validate_order (photo.image) == order_error::wrong_stage);
     }
-  photo.method () = { .method = reconstruction::vng4, .sharpen = true };
+  photo.method ()
+      = demosaic_settings{ .method = reconstruction::vng4, .sharpen = true };
   _check (validate_order (photo.image) == order_error::wrong_stage);
-  photo.method () = { .method = reconstruction::vng4 };
+  photo.method () = demosaic_settings{ .method = reconstruction::vng4 };
 
   // a uniform patch returns its own linear Rec. 709 color, scaled by the green
   // response to white
@@ -376,9 +391,9 @@ _four_color (const std::filesystem::path &path, backend device)
       photograph patch (path);
       patch.image.working = working;
       patch.image.stack.back ().enabled = false;
-      white_balance daylight;
-      for (int c = 0; c < 4; ++c)
-        daylight.gains[c] = white[1] / white[c];
+      const temperature_settings daylight{ white[1] / white[0], 1,
+                                           white[1] / white[2],
+                                           white[1] / white[3] };
       patch.image.stack[1].params = daylight;
       const auto result = _consistent (patch, device, .00001f);
       // ITU-R BT.2087, linear BT.709 to BT.2020
@@ -397,17 +412,24 @@ _four_color (const std::filesystem::path &path, backend device)
         }
       // the as-shot neutral is the camera's response to its illuminant. an
       // exact match for daylight adapts D65 to the D50 connection space
-      auto stage = prepare_photo (patch.request (), patch.decoded);
-      auto neutral = patch.decoded;
-      neutral.facts.as_shot_neutral = { white[0], white[1], white[2] };
-      neutral.facts.fourth->neutral = white[3];
-      const auto camera
-          = render_sensor (stage.plan.stages.back (), neutral, true);
-      const auto scene = camera_illuminant (camera.camera, daylight);
+      auto neutral = patch.decoded.facts;
+      neutral.as_shot_neutral = { white[0], white[1], white[2] };
+      neutral.fourth->neutral = white[3];
+      const auto scene = camera_illuminant (
+          read_camera (neutral),
+          { daylight.red, daylight.green, daylight.blue, daylight.various });
       _close (scene[0], .9642, .001);
       _close (scene[2], .8249, .001);
-      _check (camera.detail.has_value ());
-      _close ((*camera.detail) (40, 40), 0);
+      revision_resources available;
+      available.originals.emplace (patch.source.id (), patch.source);
+      render_options options{ photo_bounds (patch.image, patch.decoded) };
+      options.detail = true;
+      const auto flat = evaluate_photo (
+          capture_request (std::make_shared<const edit> (patch.image),
+                           available, options),
+          patch.decoded);
+      _check (flat.detail.has_value ());
+      _close ((*flat.detail) (40, 40), 0);
     }
 
   // a calibration change cannot reuse earlier pixels
@@ -461,11 +483,13 @@ _camera (const std::filesystem::path &dir, backend device)
             _close (i < 9 ? (*f.xyz_to_camera)[i] : f.fourth->xyz[i - 9],
                     expected[i]);
           _check (f.fourth->neutral > 0
-                  && photo.method ().method == reconstruction::vng4);
+                  && photo.method ().as<demosaic_settings> ().method
+                         == reconstruction::vng4);
         }
       else
         _check (f.kind () == input_kind::xtrans
-                && photo.method ().method == reconstruction::markesteijn);
+                && photo.method ().as<demosaic_settings> ().method
+                       == reconstruction::markesteijn);
       const auto pixels
           = _consistent (photo, device, .002f,
                          _center (photo_bounds (photo.image, photo.decoded)));

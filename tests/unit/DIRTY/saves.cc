@@ -6,8 +6,10 @@
 */
 
 #include "catalog/catalog_facts.h"
+#include "ops/exposure/settings.h"
 #include "session/edit_action.h"
 #include "session/session_store.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -28,7 +30,7 @@ main ()
   edit_actions actions (doc.editor, events);
   const instance_id first{ 1 };
   if (!doc.dirty ()
-      || actions.send (id, add_instance{ { first, exposure{ 1 } } })
+      || actions.send (id, add_instance{ { first, exposure_settings{ 1 } } })
              != action_result::changed)
     return 1;
   const auto a = doc.capture_save ();
@@ -52,7 +54,7 @@ main ()
       || competitor.acknowledge (a, *stored, events))
     return 6;
   auto other = *competitor.editor.current ();
-  std::get<exposure> (other.stack.front ().params).ev = 3;
+  cases::set (other.stack.front ().params, &exposure_settings::ev, 3);
   competitor.editor.apply (other);
   int published = 0;
   auto watch = events.subscribe (
@@ -109,7 +111,7 @@ main ()
   if (!rival.save (store, events))
     return 15;
   auto mine = *stale.editor.current ();
-  std::get<exposure> (mine.stack.front ().params).ev = -1;
+  cases::set (mine.stack.front ().params, &exposure_settings::ev, -1);
   stale.editor.apply (mine);
   const auto lost = stale.capture_save ();
   if (commit_save (store, lost))

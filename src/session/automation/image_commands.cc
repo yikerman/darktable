@@ -6,6 +6,7 @@
 */
 
 #include "codecs/input.h"
+#include "ops/sigmoid/settings.h"
 #include "runtime/dispatch.h"
 #include "runtime/photo.h"
 #include "session/automation/handlers.h"
@@ -90,19 +91,16 @@ adjusted (const photo &p, const record &a)
       reject ("the edit cannot be shown at this point of its history");
   if (get (a, "disable_tone_mappers", false))
     for (auto &item : next.stack)
-      if (std::holds_alternative<sigmoid_settings> (item.params))
+      if (item.params.is<sigmoid_settings> ())
         item.enabled = false;
   const auto changes = get<list> (a, "changes");
   if (changes.empty ())
     return std::make_shared<const edit> (std::move (next));
 
-  const auto facts = next.input == input_kind::rgb
-                         ? exposure_facts{}
-                         : camera_facts (original (p));
   edit_session session (std::move (next));
   edit_events unheard;
-  edit_actions actions (session, unheard, facts);
-  change (session, actions, changes, facts);
+  edit_actions actions (session, unheard);
+  change (session, actions, changes);
   return session.current ();
 }
 
@@ -121,12 +119,6 @@ preview (const record &a, int extent)
     delivery.max_width = delivery.max_height = extent;
   return delivery;
 }
-}
-
-exposure_facts
-camera_facts (const pinned_source &bytes)
-{
-  return camera_exposure (decode_source (bytes));
 }
 
 step

@@ -18,9 +18,6 @@ struct spatial_image
   coverage_planes masks;
 };
 
-// what an enabled operation does to the frame of its input
-frame_change change_of_frame (const settings &params,
-                              const operation_frame &input);
 std::optional<spatial_image> transport (const spatial_image &image,
                                         const grid_map &map,
                                         std::optional<pixel_rect> window = {});

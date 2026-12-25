@@ -127,7 +127,6 @@ main (int argc, char **argv)
       const auto decoded
           = decode_source (*original, decode_quality::full, image.working);
       render_options options{ photo_bounds (image, decoded) };
-      options.exposure.emplace (image.source, camera_exposure (decoded));
       const auto job = pin_export (document.root, document.resources, options,
                                    { argv[3] });
       const auto result

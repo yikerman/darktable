@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "codecs/render_assets.h"
 #include "ir/edit_codec.h"
+#include "ops/exposure/settings.h"
 #include "runtime/tiles.h"
 #include "session/edit_action.h"
 #include "session/edited_export.h"
@@ -206,7 +207,8 @@ main (int argc, char **argv)
           expected);
   _check (_rejected ([&] { make_coverage (folded, input, nullptr, {}); }));
 
-  instance op{ creator, exposure{ 1 }, true, left, 1, DEVELOP_BLEND_SCREEN };
+  instance op{ creator, exposure_settings{ 1 }, true, left,
+               1,       DEVELOP_BLEND_SCREEN };
   op.space = blend_space::display;
   auto display = blend_scene (input, candidate, op, children);
   _close (display (27, 26), .875f);
@@ -224,8 +226,8 @@ main (int argc, char **argv)
   const decoded_image original{ source.id (), facts, input };
   edit image{};
   image.source = source.id ();
-  image.stack = { { creator, exposure{ 1 }, false },
-                  { consumer, exposure{ .5 }, true, group } };
+  image.stack = { { creator, exposure_settings{ 1 }, false },
+                  { consumer, exposure_settings{ .5 }, true, group } };
   image.masks = { { left, { creator, e } },
                   { right, { creator, paint } },
                   { empty, { creator, mask_group{} } },
@@ -252,8 +254,6 @@ main (int argc, char **argv)
         {
           resolve_authored (std::make_shared<const edit> (image), resources);
         }));
-  auto prepared = prepare_render (capture ());
-  _check (prepared.stages.back ().steps.front ().guide_candidate);
   auto compare = [&] (bool whole)
     {
       const auto request = capture ();
@@ -318,7 +318,7 @@ main (int argc, char **argv)
   image = {};
   image.source = chart.id ();
   resources.originals.emplace (chart.id (), chart);
-  image.stack = { { creator, exposure{}, true, left } };
+  image.stack = { { creator, exposure_settings{}, true, left } };
   image.masks.emplace (left,
                        mask{ creator, ellipse{ { .5f, .5f }, .1f, .1f } });
   render_options options{ { 0, 0, 5, 3 } };

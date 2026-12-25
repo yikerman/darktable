@@ -7,8 +7,8 @@
 
 #include "dt_hl_permutohedral_project_cpu.h"
 #include "ir/edit_codec.h"
+#include "ops/exposure/settings.h"
 #include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/operations.h"
 
@@ -200,7 +200,7 @@ main (int argc, char **argv)
       if (cases::needs (p, frame, { 40, 30, 1, 1 })
           != pixel_rect{ 40 - halo, 30 - halo, 1 + 2 * halo, 1 + 2 * halo })
         return 7;
-      image.stack = { { instance_id{ 1 }, exposure{ .25f } },
+      image.stack = { { instance_id{ 1 }, exposure_settings{ .25f } },
                       { instance_id{ 2 }, p, true, mask_id{ 1 } } };
       auto saved
           = std::make_shared<const edit> (decode_edit (encode_edit (image)));

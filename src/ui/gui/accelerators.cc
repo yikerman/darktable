@@ -46,7 +46,7 @@ _field (exposure_field field)
 GtkWidget *
 exposure_control (exposure_target target, edit_session &editor,
                   edit_actions &actions, edit_events &events,
-                  std::optional<exposure> defaults)
+                  std::optional<exposure_settings> defaults)
 {
   auto field = _field (target.field);
   if (defaults)
@@ -61,7 +61,7 @@ exposure_control (exposure_target target, edit_session &editor,
         label += " (" + item->name + ")";
       else if (std::ranges::count_if (
                    root->stack, [] (const instance &i)
-                     { return std::holds_alternative<exposure> (i.params); })
+                     { return i.params.is<exposure_settings> (); })
                > 1)
         label += " " + std::to_string (target.instance.value);
     }
@@ -86,7 +86,7 @@ activate_shortcut (std::span<const exposure_shortcut> shortcuts, guint key,
       const auto item = std::ranges::find (root->stack, id, &instance::id);
       if (item == root->stack.end ())
         return false;
-      const auto *e = std::get_if<exposure> (&item->params);
+      const auto e = item->params.find<exposure_settings> ();
       if (!e)
         return false;
       const auto value = exposure_value (*e, field)
@@ -112,10 +112,9 @@ activate_shortcut (std::span<const operation_shortcut> shortcuts, guint key,
           = std::ranges::find (root->stack, shortcut.instance, &instance::id);
       if (item == root->stack.end ())
         return false;
-      const auto *params = std::get_if<operation_values> (&item->params);
-      if (!params || params->name != shortcut.operation)
+      if (item->params.name != shortcut.operation)
         return false;
-      const auto &fields = operation (params->name).fields;
+      const auto &fields = operation (item->params.name).fields;
       const auto field
           = std::ranges::find (fields, shortcut.field, &field_spec::key);
       if (field == fields.end ())
@@ -125,7 +124,7 @@ activate_shortcut (std::span<const operation_shortcut> shortcuts, guint key,
           return std::clamp (x + shortcut.steps * field->step, field->min,
                              field->max);
         };
-      auto next = *params;
+      auto next = item->params;
       auto &value = next.fields.at (shortcut.field);
       if (auto *f = std::get_if<float> (&value))
         *f = float (adjust (*f));

@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -68,7 +70,7 @@ main ()
       || read_item (other, ids[1]).facts.rating != 2)
     return 7;
   edit fragment{};
-  fragment.stack = { { instance_id{ 7 }, exposure{ 2 } } };
+  fragment.stack = { { instance_id{ 7 }, exposure_settings{ 2 } } };
   save_style (store, "push", fragment);
   const auto style = load_style (other, "push");
   const auto frozen = freeze_style_targets (store, { 1, ids });
@@ -79,8 +81,8 @@ main ()
     return 9;
   const auto raw = load_revision (other, batch->updates[1].after);
   if (raw.root->input != input_kind::bayer
-      || !std::holds_alternative<demosaic> (raw.root->stack[2].params)
-      || std::get<exposure> (raw.root->stack.back ().params).ev != 2)
+      || !raw.root->stack[2].params.is<demosaic_settings> ()
+      || raw.root->stack.back ().params.as<exposure_settings> ().ev != 2)
     return 10;
   if (!undo_style (store, events, *batch))
     return 11;

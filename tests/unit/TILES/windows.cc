@@ -6,7 +6,12 @@
 */
 
 #include "codecs/input.h"
+#include "ops/blurs/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/retouch/settings.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -84,11 +89,12 @@ main ()
   auto image = initial_edit (original);
   const instance_id producer{ 1 };
   const mask_id shared{ 1 };
-  image.stack = { { producer, exposure{ .25f }, true, shared },
-                  { instance_id{ 2 }, blur{ 2 } },
-                  { instance_id{ 3 }, seeded_noise{ 13, .02f } },
-                  { instance_id{ 4 }, color_contrast{ .9f, 1, 1.1f, 0 } },
-                  { instance_id{ 5 }, exposure{ -.25f }, true, shared } };
+  image.stack
+      = { { producer, exposure_settings{ .25f }, true, shared },
+          { instance_id{ 2 }, blurs_settings{ 2 } },
+          { instance_id{ 3 }, defaults ("velvia") },
+          { instance_id{ 4 }, defaults ("colorize") },
+          { instance_id{ 5 }, exposure_settings{ -.25f }, true, shared } };
   image.masks.emplace (
       shared, mask{ producer,
                     threshold{ guide::candidate, channel::red, .75f }, .5f });
@@ -125,10 +131,23 @@ main ()
       return 4;
   }
 
-  image.stack.push_back (
-      { instance_id{ 6 }, clone_patch{ 35, 28, 5, 4, 7, 13 } });
-  image.stack.push_back (
-      { instance_id{ 7 }, clone_patch{ 53, 49, 5, 4, 35, 28 } });
+  // the second repair copies what the first has copied from far away
+  const auto repair = [&] (pixel_rect to, pixel_rect from)
+    {
+      const float width = frame.width, height = frame.height;
+      return ops::retouch_settings{
+        { { .shape = ellipse{ { (to.x - frame.x + .5f) / width,
+                                (to.y - frame.y + .5f) / height },
+                              .06f,
+                              .06f },
+            .algorithm = ops::repair::clone,
+            .source = { (from.x - to.x) / width, (from.y - to.y) / height } } }
+      };
+    };
+  constexpr pixel_rect near{ 9, 15, 1, 1 }, middle{ 37, 30, 1, 1 },
+      far{ 55, 51, 1, 1 };
+  image.stack.push_back ({ instance_id{ 6 }, repair (middle, near) });
+  image.stack.push_back ({ instance_id{ 7 }, repair (far, middle) });
   options.region = { 54, 48, 4, 5 };
   request = capture (options);
   const auto remote
@@ -137,7 +156,9 @@ main ()
       || stats.max_input_pixels < 40 * 30)
     return 5;
   for (int c = 0; c < 3; ++c)
-    if (remote.pixels (54, 49, c) != cold.pixels (8, 13, c))
+    if (std::abs (remote.pixels (far.x, far.y, c)
+                  - cold.pixels (near.x, near.y, c))
+        > 1e-5f)
       return 6;
 
   image.stack.resize (5);
@@ -185,9 +206,9 @@ main ()
       raw (x, y) = 64 + ((113 * x + 7 * y + x * y) % 920);
   decoded.pixels = raw;
   image = initial_edit (decoded);
-  image.stack[2].params = demosaic{ reconstruction::ppg };
-  image.stack.back ().params = exposure{ 0, 0, true, 45, -3 };
-  image.stack.push_back ({ instance_id{ 5 }, blur{} });
+  image.stack[2].params = demosaic_settings{ reconstruction::ppg };
+  image.stack.back ().params = exposure_settings{ 0, 0, true, 45, -3 };
+  image.stack.push_back ({ instance_id{ 5 }, blurs_settings{} });
   options = {};
   options.detail = true;
   for (int orientation = 1; orientation <= 8; ++orientation)
@@ -238,8 +259,11 @@ main ()
   }
   if (measured.used ())
     return 16;
-  image.stack.push_back (
-      { instance_id{ 6 }, overlay{ {}, instance_id{ 4 } }, true, {}, .2f });
+  image.stack.push_back ({ instance_id{ 6 },
+                           overlay_settings{ { {}, instance_id{ 4 } } },
+                           true,
+                           {},
+                           .2f });
   options.measurements.clear ();
   request = capture (options);
   const auto layered
@@ -258,7 +282,7 @@ main ()
   available.revisions.emplace (revision_id{ 7 }, other);
   image = initial_edit (original);
   image.stack.push_back (
-      { instance_id{ 9 }, overlay{ revision_id{ 7 }, {} } });
+      { instance_id{ 9 }, overlay_settings{ { revision_id{ 7 }, {} } } });
   request = capture ({ frame });
   const memory_budget denied (479);
   if (!_too_small ([&] { evaluate_tiled (request, original, denied); })

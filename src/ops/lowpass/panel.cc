@@ -22,10 +22,9 @@ lowpass_panel (const panel_context &context, instance_id id)
       = [refresh = std::move (panel.refresh), order] (const instance &item)
     {
       refresh (item);
-      gtk_widget_set_sensitive (order, std::get<operation_values> (item.params)
-                                               .as<lowpass_settings> ()
-                                               .algorithm
-                                           == lowpass_filter::gaussian);
+      gtk_widget_set_sensitive (order,
+                                item.params.as<lowpass_settings> ().algorithm
+                                    == lowpass_filter::gaussian);
     };
   return panel;
 }

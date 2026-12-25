@@ -30,11 +30,7 @@ main ()
   const instance_id id{ 8 };
   actions.send (editor.id (),
                 add_instance{ { id, defaults ("splittoning") } });
-  auto values = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  auto values = [&] { return editor.current ()->stack.front ().params; };
   std::function<void (std::array<float, 3>)> sample;
   panel_context context{ editor,
                          actions,

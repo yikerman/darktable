@@ -46,21 +46,16 @@ analyze_raw (const decoded_image &input)
   const auto black = std::round ((b[0] + b[1] + b[2] + b[3]) * .25f);
   if (!(black < facts.white))
     throw std::invalid_argument ("invalid deflicker range");
-  return { input.source, facts.active, black, facts.white,
-           std::move (counts) };
+  return { facts.active, black, facts.white, std::move (counts) };
 }
 
 float
-deflicker_ev (const raw_histogram &h, source_id expected, const exposure &e)
+deflicker_ev (const raw_histogram &h, float percentile, float target)
 {
-  if (h.source != expected)
-    throw std::invalid_argument ("histogram belongs to another source");
-  if (!(e.percentile >= 0 && e.percentile <= 100))
-    throw std::invalid_argument ("invalid percentile");
   // integer ceil preserves the exact cumulative threshold even above 2^24
   // samples
   const auto samples = double (h.domain.width) * h.domain.height;
-  const auto rank = std::uint32_t (std::ceil (samples * e.percentile / 100.));
+  const auto rank = std::uint32_t (std::ceil (samples * percentile / 100.));
   Buffer<const std::uint32_t, 2> counts (h.counts.data (), 1,
                                          int (h.counts.size ()));
   Buffer<int, 1> code (1);
@@ -68,7 +63,7 @@ deflicker_ev (const raw_histogram &h, source_id expected, const exposure &e)
     throw std::runtime_error ("deflicker percentile failed");
 
   // below-black codes remain valid. one sensor code is the lower EV bound.
-  return e.target
+  return target
          - std::log2 (std::max (1.f, code (0) - h.black)
                       / (h.white - h.black));
 }

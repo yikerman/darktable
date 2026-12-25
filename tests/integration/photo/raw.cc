@@ -7,7 +7,14 @@
 
 #include "codecs/input.h"
 #include "ir/edit_codec.h"
+#include "ops/blurs/settings.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/exposure/edit.h"
+#include "ops/overlay/settings.h"
+#include "ops/retouch/settings.h"
+#include "ops/sigmoid/settings.h"
+#include "ops/temperature/settings.h"
 #include "runtime/delivery.h"
 #include "runtime/photo.h"
 #include "session/edited_export.h"
@@ -52,10 +59,10 @@ main ()
   const auto decoded = decode_source (original);
   auto value = initial_edit (decoded);
   if (value.input != input_kind::bayer || value.stack.size () != 4
-      || std::get<exposure> (value.stack.back ().params).ev != .95f)
+      || value.stack.back ().params.as<exposure_settings> ().ev != .95f)
     return 1;
-  value.stack[1].params = white_balance{};
-  value.stack[3].params = calibration{};
+  value.stack[1].params = temperature_settings{};
+  value.stack[3].params = channelmixerrgb_settings{};
   value.output.type = DT_COLORSPACE_LIN_REC709;
   doc.editor.apply (value);
   const auto full = photo_bounds (value, decoded);
@@ -82,7 +89,7 @@ main ()
     return 3;
 
   auto updated = value;
-  updated.stack[1].params = white_balance{ { 1.5f, 1, 1.25f, 1 } };
+  updated.stack[1].params = temperature_settings{ 1.5f, 1, 1.25f };
   doc.editor.apply (updated);
   const auto changed = evaluate_photo (capture (), decoded);
   if (!(std::abs (changed.pixels (2, 0, 0) + .25511507f) < 5e-6f)
@@ -95,20 +102,22 @@ main ()
   const instance_id effect{ 6 };
   const mask_id shared{ 1 };
   value.stack.push_back (
-      { effect, exposure{ .5f, 0, true, 40, -2 }, true, shared });
+      { effect, exposure_settings{ .5f, 0, true, 40, -2 }, true, shared });
   value.masks.emplace (
       shared,
       mask{ effect, threshold{ guide::candidate, channel::red, .25f } });
-  value.stack.push_back ({ instance_id{ 7 }, blur{} });
+  value.stack.push_back ({ instance_id{ 7 }, blurs_settings{} });
   value.stack.push_back (
-      { instance_id{ 8 }, clone_patch{ 0, 0, 1, 1, 2, 4 } });
+      { instance_id{ 8 },
+        ops::retouch_settings{ { { .shape = ellipse{ { .2f, .1f }, .1f, .1f },
+                                   .algorithm = ops::repair::clone,
+                                   .source = { .7f, .8f } } } } });
   value.stack.push_back ({ instance_id{ 9 }, crop_settings{ 0, 0, 1, .8f } });
   value.stack.push_back (
-      { instance_id{ 10 }, exposure{ -.2f }, true, shared });
+      { instance_id{ 10 }, exposure_settings{ -.2f }, true, shared });
   doc.editor.apply (value);
   options.plane = shared;
   options.region = photo_bounds (value, decoded);
-  options.exposure.emplace (value.source, camera_exposure (decoded));
   const auto cropped = evaluate_photo (capture (), decoded);
   if (!cropped.plane || cropped.plane->bounds () != pixel_rect{ 0, 0, 3, 4 }
       || cropped.detail->bounds () != cropped.plane->bounds ())
@@ -126,8 +135,11 @@ main ()
   if (!_same (cropped.pixels.crop (options.region), partial.pixels))
     return 8;
 
-  value.stack.push_back (
-      { instance_id{ 11 }, overlay{ {}, instance_id{ 7 } }, true, {}, .25f });
+  value.stack.push_back ({ instance_id{ 11 },
+                           overlay_settings{ { {}, instance_id{ 7 } } },
+                           true,
+                           {},
+                           .25f });
   value.stack.push_back ({ instance_id{ 12 }, sigmoid_settings{} });
   doc.editor.apply (value);
   if (!doc.save (store, events) || doc.dirty ())

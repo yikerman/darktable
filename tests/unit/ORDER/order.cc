@@ -6,7 +6,13 @@
 */
 
 #include "ir/edit_order.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
+#include "ops/temperature/settings.h"
 #include <limits>
 
 using namespace dt;
@@ -20,12 +26,13 @@ main ()
   constexpr auto ok = order_error::none;
 
   edit image;
-  image.stack = { { upstream, exposure{} },
-                  { producer, exposure{ 1 }, false, group },
-                  { trim, crop_settings{ .25f, .25f, .75f, .75f } },
-                  { consumer, exposure{ -1 }, true, group },
-                  { self, overlay{ {}, trim } },
-                  { external, overlay{ revision_id{ 19 }, trim } } };
+  image.stack
+      = { { upstream, exposure_settings{} },
+          { producer, exposure_settings{ 1 }, false, group },
+          { trim, crop_settings{ .25f, .25f, .75f, .75f } },
+          { consumer, exposure_settings{ -1 }, true, group },
+          { self, overlay_settings{ { {}, trim } } },
+          { external, overlay_settings{ { revision_id{ 19 }, trim } } } };
   image.masks = {
     { shared, { upstream, .5f } },
     { group,
@@ -52,27 +59,27 @@ main ()
 
   constexpr instance_id added{ 7 };
   constexpr mask_id extra{ 8 };
-  if (insert_instance (image, { added, exposure{}, true, extra })
+  if (insert_instance (image, { added, exposure_settings{}, true, extra })
           != order_error::missing_mask
       || image != original)
     return 6;
   if (insert_instance (
-          image, { added, exposure{}, true, extra }, {},
+          image, { added, exposure_settings{}, true, extra }, {},
           { { extra,
               { added, mask_group{ { extra, DT_MASKS_COMBINE_REPLACE } } } } })
           != order_error::cyclic_mask
       || image != original)
     return 7;
   if (insert_instance (
-          image, { added, exposure{}, true, extra }, upstream,
+          image, { added, exposure_settings{}, true, extra }, upstream,
           { { extra,
               { added,
                 mask_group{ { shared, DT_MASKS_COMBINE_REPLACE } } } } })
           != order_error::forward_mask
       || image != original)
     return 8;
-  if (insert_instance (image, { added, exposure{}, true, extra }, consumer,
-                       { { extra, { added, .8f } } })
+  if (insert_instance (image, { added, exposure_settings{}, true, extra },
+                       consumer, { { extra, { added, .8f } } })
           != ok
       || image.stack[3].id != added || remove_instance (image, added) != ok
       || image != original)
@@ -114,7 +121,8 @@ main ()
                  .child
              != mask_id{ 11 })
     return 15;
-  if (std::get<overlay> (image.stack[9].params).through != instance_id{ 81 }
+  if (image.stack[9].params.as<overlay_settings> ().layer.through
+          != instance_id{ 81 }
       || image.stack[10].params != original.stack[5].params)
     return 16;
   for (int id : { 84, 83, 82, 81, 80 })
@@ -128,23 +136,25 @@ main ()
   if (validate_order (image) != order_error::cyclic_mask)
     return 19;
   image = original;
-  if (insert_instance (image, { added, overlay{} }, {})
+  if (insert_instance (image, { added, overlay_settings{} }, {})
           != order_error::invalid_overlay
       || image != original)
     return 20;
-  if (insert_instance (image, { added, overlay{ {}, added } })
+  if (insert_instance (image, { added, overlay_settings{ { {}, added } } })
           != order_error::invalid_overlay
       || image != original)
     return 21;
-  if (insert_instance (image, { added, white_balance{} }) != ok)
+  if (insert_instance (image, { added, temperature_settings{} })
+          != order_error::wrong_stage
+      || image != original)
     return 22;
 
   edit raw;
   raw.input = input_kind::bayer;
-  raw.stack = { { upstream, raw_prepare{} },
-                { producer, white_balance{} },
-                { trim, demosaic{} },
-                { consumer, calibration{} } };
+  raw.stack = { { upstream, rawprepare_settings{} },
+                { producer, temperature_settings{} },
+                { trim, demosaic_settings{} },
+                { consumer, channelmixerrgb_settings{} } };
   if (validate_order (raw) != ok)
     return 23;
   const edit baseline = raw;
@@ -157,12 +167,12 @@ main ()
   if (remove_instance (raw, trim) != order_error::wrong_stage
       || raw != baseline)
     return 26;
-  if (insert_instance (raw, { added, overlay{ {}, producer } })
+  if (insert_instance (raw, { added, overlay_settings{ { {}, producer } } })
           != order_error::invalid_overlay
       || raw != baseline)
     return 27;
   if (insert_instance (
-          raw, { added, exposure{}, true, extra }, {},
+          raw, { added, exposure_settings{}, true, extra }, {},
           { { extra,
               { trim, threshold{ guide::input, channel::blue, .1f } } } })
           != order_error::wrong_stage

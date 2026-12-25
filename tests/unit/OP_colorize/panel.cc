@@ -65,11 +65,7 @@ main ()
   auto *mix = gtk_widget_get_next_sibling (lightness);
   auto *button = gtk_widget_get_last_child (panel.widget);
   gtk_spin_button_set_value (bauhaus::entry (hue), 180);
-  auto values = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  auto values = [&] { return editor.current ()->stack.front ().params; };
   if (values ().get ("hue") != .5f
       || gtk_spin_button_get_value (bauhaus::entry (quick.primary)) != 180)
     return 2;

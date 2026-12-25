@@ -5,7 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "ir/exposure_edit.h"
+#include "ops/exposure/edit.h"
 #include <cmath>
 #include <limits>
 
@@ -24,10 +24,9 @@ main ()
   if (second.ev != 0 || second.compensate_bias || second.compensate_highlights)
     return 2;
 
-  instance disabled{ instance_id{ 1 }, defaults, false };
-  auto &e = std::get<exposure> (disabled.params);
+  auto e = defaults;
   e = change_exposure (e, black, .49f, facts).value ();
-  if (e.black != .49f || e.ev != 0 || disabled.enabled)
+  if (e.black != .49f || e.ev != 0)
     return 3;
   e = change_exposure (e, ev, 1, facts).value ();
   if (e.ev != 1 || e.black != .25f - .01f)
@@ -40,9 +39,9 @@ main ()
     return 6;
   e = change_exposure (e, deflicker, 1, facts).value ();
   e = change_exposure (e, black, .75f, facts).value ();
-  if (e.black != .75f || e.ev != 1 || resolve_exposure (e, facts))
+  if (e.black != .75f || e.ev != 1)
     return 7;
-  const auto measured = resolve_exposure (e, facts, -1).value ();
+  const auto measured = resolve_exposure (e, facts, -1);
   if (measured.black != .75f || std::abs (measured.scale - .8f) > 1e-6f)
     return 8;
   e = change_exposure (e, deflicker, 0, facts).value ();
@@ -50,6 +49,6 @@ main ()
     return 9;
   if (change_exposure (e, ev, std::numeric_limits<float>::quiet_NaN (), facts))
     return 10;
-  if (std::abs (resolve_exposure (e, facts)->scale - 100) > .001f)
+  if (std::abs (resolve_exposure (e, facts).scale - 100) > .001f)
     return 11;
 }

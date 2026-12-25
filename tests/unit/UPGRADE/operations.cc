@@ -9,6 +9,8 @@
 #include "catalog/edit_style.h"
 #include "catalog/portable.h"
 #include "ir/edit_codec.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "session/session_store.h"
 #include "tests/unit/UPGRADE/stored.h"
 #include "tests/unit/support/profile.h"
@@ -81,10 +83,8 @@ _decode ()
                          _current (.4f, 1, .6f, .75f),
                          _current (.3f, 1, .2f, .75f),
                          _current (.3f, .25f, .2f, .75f) };
-  if (decode_edit (cases::read_bytes (dir / "encoding-1/sample-1.edit"))
-      != expected[0])
-    return 1;
-  for (std::uint32_t encoding = 2; encoding <= edit_encoding; ++encoding)
+  for (std::uint32_t encoding = oldest_encoding; encoding <= edit_encoding;
+       ++encoding)
     for (std::uint32_t version = 1; version <= cases::last_sample; ++version)
       {
         const auto stored = cases::read_bytes (
@@ -116,7 +116,7 @@ _decode ()
       }
 
   // a damaged field is an invalid edit in every step that meets it
-  auto damaged = cases::read_bytes (dir / "encoding-2/sample-1.edit");
+  auto damaged = cases::read_bytes (dir / "encoding-3/sample-1.edit");
   *std::ranges::search (damaged, std::string_view ("amount")).begin () = 'b';
   if (_failure ([&] { decode_edit (damaged); }).empty ())
     return 6;
@@ -133,7 +133,8 @@ _decode ()
   return 0;
 }
 
-// a catalog and a portable document written before operations had versions
+// a catalog and a portable document of an earlier schema, with operations at
+// their first version
 static int
 _catalog (const cases::profile &paths)
 {
@@ -146,9 +147,9 @@ _catalog (const cases::profile &paths)
   const version_id photo{ 1 };
   const auto old = _current (.4f, 1, .6f, 0);
   auto latest = old;
-  std::get<operation_values> (latest.stack[0].params).fields["strength"] = .8f;
+  latest.stack[0].params.fields["strength"] = .8f;
   latest.stack.push_back (
-      { instance_id{ 9 }, overlay{ first, instance_id{ 4 } } });
+      { instance_id{ 9 }, overlay_settings{ { first, instance_id{ 4 } } } });
 
   edit_events events;
   catalog_store store (paths.database);
@@ -186,8 +187,8 @@ _catalog (const cases::profile &paths)
   if (style.fragment != fragment)
     return 15;
   const auto boost = load_preset (store, "boost");
-  if (boost.params != exposure{ 2, -.5f }
-      || boost.fields != std::vector{ exposure_field::ev })
+  if (boost.values != exposure_settings{ 2, -.5f }
+      || boost.keys != std::vector<std::string>{ "ev" })
     return 16;
   save_style (store, "again", style.fragment, style.resources);
   if (load_style (store, "again").fragment != fragment)
@@ -214,8 +215,8 @@ _catalog (const cases::profile &paths)
 
   const auto imported = import_portable (store, events, portable);
   const auto received = load_revision (store, imported.head);
-  auto &link = std::get<overlay> (next.stack[2].params).revision;
-  link = std::get<overlay> (received.root->stack[2].params).revision;
+  const auto link = layer_of (received.root->stack[2].params)->revision;
+  layer_of (next.stack[2].params)->revision = link;
   next.stack[1].enabled = false;
   if (*received.root != next || *received.resources.revisions.at (*link) != old
       || !received.resources.originals.at (old.source))

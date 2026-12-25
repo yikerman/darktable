@@ -31,11 +31,7 @@ main ()
       != action_result::changed)
     return 1;
   const auto initial = editor.current ();
-  const auto read = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  const auto read = [&] { return editor.current ()->stack.front ().params; };
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_child (window, GTK_WIDGET (host));

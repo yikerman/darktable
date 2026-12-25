@@ -7,6 +7,8 @@
 
 #include "ir/operation_definition.hpp"
 #include "kernels/liquify.h"
+#include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "runtime/operation.h"
 
 #include <cmath>
@@ -15,10 +17,11 @@
 // shears have an exact inverse, although no straight line stays straight
 namespace dt::ops
 {
-extern const operation_spec crop_spec;
-struct crop_settings;
+extern const operation_spec crop_spec, exposure_spec;
 image_buffer crop (device_chain &, const image_buffer &, const crop_settings &,
                    const operation_context &);
+image_buffer exposure (device_chain &, const image_buffer &,
+                       const exposure_settings &, const operation_context &);
 
 struct bend_settings
 {
@@ -92,6 +95,7 @@ std::span<const operation_spec *const>
 operations ()
 {
   static const operation_spec *const entries[]{ &ops::crop_spec,
+                                                &ops::exposure_spec,
                                                 &ops::bend_spec };
   return entries;
 }
@@ -99,7 +103,14 @@ operations ()
 operation_kernel &
 kernel_for (std::string_view name)
 {
-  return name == "crop" ? erased_kernel<ops::crop>::run
-                        : erased_kernel<ops::bend>::run;
+  return name == "crop"       ? erased_kernel<ops::crop>::run
+         : name == "exposure" ? erased_kernel<ops::exposure>::run
+                              : erased_kernel<ops::bend>::run;
+}
+
+operation_resolver *
+resolver_for (std::string_view)
+{
+  return nullptr;
 }
 }

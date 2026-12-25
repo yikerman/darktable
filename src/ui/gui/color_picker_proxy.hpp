@@ -15,8 +15,8 @@ namespace dt
 class exposure_suggestion
 {
 public:
-  static std::optional<exposure_suggestion> from (const render_view &view,
-                                                  std::size_t reading);
+  static std::optional<exposure_suggestion>
+  from (const render_view &view, std::size_t reading, exposure_facts facts);
   bool accept (const render_view &view, bound_image &image);
   float
   ev () const

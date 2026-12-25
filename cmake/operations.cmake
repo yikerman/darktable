@@ -1,12 +1,13 @@
-# dt_operation(NAME [PANEL [QUICK]] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
+# dt_operation(NAME [PANEL [QUICK]] [RESOLVE] [KERNELS kernels] [SOURCES files] [LIBRARIES libraries]
 #              [PANEL_LIBRARIES libraries])
 # registers src/ops/NAME from its CMakeLists.txt. settings.cc defines
 # extern const operation_spec dt::ops::NAME_spec, process.cc the function
-# dt::ops::NAME of the struct NAME_settings, see runtime/operation.h. SOURCES
+# dt::ops::NAME of the struct NAME_settings and, with RESOLVE, NAME_resolve,
+# see runtime/operation.h. SOURCES
 # are headless helpers. panel.cc defines
 # dt::ops::NAME_panel, and with QUICK also NAME_quick. The desktop compiles it.
 function(dt_operation name)
-  cmake_parse_arguments(OP "PANEL;QUICK" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
+  cmake_parse_arguments(OP "PANEL;QUICK;RESOLVE" "" "KERNELS;SOURCES;LIBRARIES;PANEL_LIBRARIES" ${ARGN})
   if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
     message(FATAL_ERROR "Invalid operation declaration: ${name}")
   endif()
@@ -15,6 +16,9 @@ function(dt_operation name)
     message(FATAL_ERROR "Duplicate operation: ${name}")
   endif()
   set_property(GLOBAL APPEND PROPERTY DT_OPERATIONS "${name}")
+  if(OP_RESOLVE)
+    set_property(GLOBAL APPEND PROPERTY DT_RESOLVED "${name}")
+  endif()
   set(dir "${CMAKE_CURRENT_SOURCE_DIR}")
   list(TRANSFORM OP_SOURCES PREPEND "${dir}/")
   target_sources(dt_operation_settings PRIVATE "${dir}/settings.cc" ${OP_SOURCES})
@@ -36,19 +40,29 @@ function(dt_panel source)
   set_property(GLOBAL APPEND PROPERTY DT_PANEL_LIBRARIES ${ARGN})
 endfunction()
 
-# writes the lists behind dt::operations() and dt::kernel_for()
+# writes the lists behind dt::operations(), dt::kernel_for() and
+# dt::resolver_for()
 function(dt_write_operations specs_file kernels_file)
   get_property(names GLOBAL PROPERTY DT_OPERATIONS)
+  get_property(resolved GLOBAL PROPERTY DT_RESOLVED)
   set(declarations "")
   set(specs "")
   set(kernels "")
   set(lookups "")
+  set(resolvers "")
+  set(includes "")
   foreach(name IN LISTS names)
     string(APPEND declarations "extern const operation_spec ${name}_spec;\n")
     string(APPEND specs "    &named(ops::${name}_spec, \"${name}\"),\n")
     string(APPEND kernels "struct ${name}_settings;\n"
       "image_buffer ${name}(device_chain &, const image_buffer &, const ${name}_settings &, const operation_context &);\n")
     string(APPEND lookups "  if(name == \"${name}\") return erased_kernel<ops::${name}>::run;\n")
+  endforeach()
+  foreach(name IN LISTS resolved)
+    string(APPEND includes "#include \"ops/${name}/settings.h\"\n")
+    string(APPEND kernels
+      "${name}_settings ${name}_resolve(const image_buffer &, const ${name}_settings &, const operation_context &);\n")
+    string(APPEND resolvers "  if(name == \"${name}\") return erased_resolver<ops::${name}_resolve>::run;\n")
   endforeach()
   file(CONFIGURE OUTPUT "${specs_file}" CONTENT
 "#include \"ir/edit_binding.h\"
@@ -70,7 +84,7 @@ std::span<const operation_spec *const> operations()
 }
 " @ONLY)
   file(CONFIGURE OUTPUT "${kernels_file}" CONTENT
-"#include \"runtime/operation.h\"
+"@includes@#include \"runtime/operation.h\"
 #include <stdexcept>
 namespace dt::ops {
 @kernels@}
@@ -78,6 +92,10 @@ namespace dt {
 operation_kernel &kernel_for(std::string_view name)
 {
 @lookups@  throw std::invalid_argument(\"unregistered image operation\");
+}
+operation_resolver *resolver_for([[maybe_unused]] std::string_view name)
+{
+@resolvers@  return nullptr;
 }
 }
 " @ONLY)

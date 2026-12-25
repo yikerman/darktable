@@ -6,8 +6,10 @@
 */
 
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 #include "ui/views/darkroom.hpp"
 
 #include <cmath>
@@ -167,7 +169,8 @@ main ()
   const auto photo = import_source (store, events, file);
   auto doc = document_session::open (store, photo);
   auto initial = *doc.editor.current ();
-  initial.stack = { { light, exposure{ 0 } }, { frame, defaults ("crop") } };
+  initial.stack
+      = { { light, exposure_settings{ 0 } }, { frame, defaults ("crop") } };
   doc.editor.apply (initial);
   _check (doc.save (store, events));
 
@@ -185,11 +188,7 @@ main ()
     auto &actions = room.current ()->actions;
     const pixel_rect input{ 0, 0, width, height };
     const auto crop = [&]
-      {
-        return std::get<operation_values> (
-                   editor.current ()->stack.at (1).params)
-            .as<crop_settings> ();
-      };
+      { return editor.current ()->stack.at (1).params.as<crop_settings> (); };
     const auto area = [&] { return crop ().area (input); };
     const auto shown = [&] { return canvas_mapping (canvas)->bounds; };
     const auto undone = [&]
@@ -340,11 +339,10 @@ main ()
             && room.current ()->document.save (store, events));
 
     // an unbound panel is inert, even with a drag in progress
-    const auto original = std::make_shared<const decoded_image> (decoded_image{
-        {},
-        { .decoder = image_decoder::tiff, .full = input, .active = input },
-        image_buffer::allocate (input,
-                                { color_model::rgb, channel_role::alpha }) });
+    const auto original
+        = std::make_shared<const decoded_image> (cases::rgb_original (
+            {}, image_buffer::allocate (
+                    input, { color_model::rgb, channel_role::alpha })));
     const panel_context context{ editor, actions, events, {},
                                  0,      {},      {},     original };
     const auto definition = std::ranges::find (
@@ -377,8 +375,8 @@ main ()
     _check (room.open (photo));
     _wait ([&] { return !room.busy () && room.error ().empty (); });
     const widgets ui (room.panels ()->control (frame));
-    const auto &values = std::get<operation_values> (
-        room.current ()->document.editor.current ()->stack.at (1).params);
+    const auto &values
+        = room.current ()->document.editor.current ()->stack.at (1).params;
     _check (values.get<std::int32_t> ("aspect_width") == 2
             && values.get<std::int32_t> ("aspect_height") == 5
             && ui.shown () == "2:5" && ui.choice () == "custom");

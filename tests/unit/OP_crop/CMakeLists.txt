@@ -1,5 +1,4 @@
 dt_test(OP_crop values.cc dt_tiles dt_cache dt_operations dt_codec dt_action dt_document dt_import TIFF::TIFF)
-target_compile_definitions(test_OP_crop PRIVATE DT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}")
 # defines its own operations in place of the generated lists
 dt_test(OP_crop_FRAMES frames.cc dt_tiles dt_cache dt_operation_code)
 target_sources(test_OP_crop_FRAMES PRIVATE operation_specs.cc operation_kernels.cc)

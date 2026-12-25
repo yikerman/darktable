@@ -74,7 +74,6 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
   options.grid.scale = scale;
   options.region = photo_bounds (*root, decoded, options);
   options.display = display_targets{ ticket->monitor, {} };
-  options.exposure.emplace (root->source, camera_exposure (decoded));
   const auto request = capture_request (root, ticket->resources, options);
 
   if (!execution)

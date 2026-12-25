@@ -7,6 +7,7 @@
 
 #include "catalog/portable.h"
 #include "catalog/retention.h"
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -46,8 +47,9 @@ main ()
     auto doc = document_session::open (store, a);
     original = doc.version ().source;
     auto value = *doc.editor.current ();
-    value.stack = { { instance_id{ 1 }, exposure{ 2 }, false, matte },
-                    { instance_id{ 2 }, exposure{ -1 }, false, matte } };
+    value.stack
+        = { { instance_id{ 1 }, exposure_settings{ 2 }, false, matte },
+            { instance_id{ 2 }, exposure_settings{ -1 }, false, matte } };
     value.masks.emplace (matte, mask{ instance_id{ 1 }, pixels.id () });
     doc.resources.assets.emplace (pixels.id (), pixels);
     doc.editor.apply (value);

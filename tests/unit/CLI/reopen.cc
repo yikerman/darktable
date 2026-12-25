@@ -6,6 +6,7 @@
 */
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -59,9 +60,9 @@ main ()
     image.output.type = DT_COLORSPACE_LIN_REC709;
     constexpr mask_id shared{ 3 };
     image.stack
-        = { { instance_id{ 2 }, exposure{ 1 }, true, shared },
-            { instance_id{ 9 }, exposure{ -1 }, true, shared },
-            { instance_id{ 1 }, color_contrast{ .5f, 2, 1.25f, -3 } } };
+        = { { instance_id{ 2 }, exposure_settings{ 1 }, true, shared },
+            { instance_id{ 9 }, exposure_settings{ -1 }, true, shared },
+            { instance_id{ 1 }, exposure_settings{ 0, .02f } } };
     image.masks
         = { { shared,
               { instance_id{ 2 },
@@ -108,9 +109,8 @@ main ()
   if (decoded.facts.embedded_profile->id ()
       != linear_icc (DT_COLORSPACE_LIN_REC709).id ())
     return 8;
-  // independent linear Rec.709 red patch after the masked edit and Lab
-  // adjustment
-  constexpr cases::rgba red{ .712248385f, .130095482f, -.023717444f, .25f };
+  // the red patch at 1.125 of its light, then a black level of .02
+  constexpr cases::rgba red{ 1.105f / .98f, -.02f / .98f, -.02f / .98f, .25f };
   for (int c = 0; c < 4; ++c)
     if (!(std::abs (decoded.rgb () (0, 1, c) - red[c]) < .000005f))
       return 9;

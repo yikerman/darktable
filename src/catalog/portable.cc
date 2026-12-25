@@ -70,7 +70,7 @@ _copy (catalog_write &tx, const revision_closure &document, bool embed,
     {
       auto &count = pending[id];
       for (const auto &item : image->stack)
-        if (const auto *layer = std::get_if<overlay> (&item.params);
+        if (const auto *layer = layer_of (item.params);
             layer && layer->revision)
           {
             users[*layer->revision].push_back (id);
@@ -86,8 +86,7 @@ _copy (catalog_write &tx, const revision_closure &document, bool embed,
     {
       auto copy = std::make_shared<edit> (image);
       for (auto &item : copy->stack)
-        if (auto *layer = std::get_if<overlay> (&item.params);
-            layer && layer->revision)
+        if (auto *layer = layer_of (item.params); layer && layer->revision)
           layer->revision = ids.at (*layer->revision);
       const auto id = insert_revision (tx, copy, local);
       local.revisions.emplace (id, std::move (copy));

@@ -107,11 +107,7 @@ main ()
                     add_instance{ { id, defaults ("monochrome") } })
       != action_result::changed)
     return 1;
-  const auto read = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  const auto read = [&] { return editor.current ()->stack.front ().params; };
   sample_receiver pending;
   auto *window = GTK_WINDOW (gtk_window_new ());
   gtk_window_set_title (window, "dt-grid");

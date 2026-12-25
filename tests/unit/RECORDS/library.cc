@@ -9,6 +9,7 @@
 #include "catalog/photo_groups.h"
 #include "catalog/portable.h"
 #include "catalog/retention.h"
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -272,7 +273,9 @@ _library (const cases::profile &paths, edit_events &events)
     {
       auto document = document_session::open (store, id);
       auto image = *document.editor.current ();
-      std::get<exposure> (image.stack.back ().params).ev += .125f;
+      auto light = image.stack.back ().params.as<exposure_settings> ();
+      light.ev += .125f;
+      image.stack.back ().params = light;
       document.editor.apply (image);
       check (document.save (store, events));
       return *document.version ().head;

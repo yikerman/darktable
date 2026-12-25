@@ -6,9 +6,11 @@
 */
 
 #include "catalog/catalog_schema/sql.h"
+#include "ops/exposure/settings.h"
 #include "session/jobs/export_batch.h"
 #include "tests/unit/DESK/steps.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/welcome.hpp"
@@ -26,7 +28,7 @@ static const instance_id light{ 1 };
 static float
 _ev (const edit &image)
 {
-  return std::get<exposure> (image.stack.front ().params).ev;
+  return image.stack.front ().params.as<exposure_settings> ().ev;
 }
 
 static float
@@ -89,7 +91,8 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   auto &actions = d.editor ()->current ()->actions;
   const auto session = d.editor ()->current ()->document.editor.id ();
   const auto drag = actions.begin (session, light).value ();
-  actions.send (session, replace_settings{ light, exposure{ 2.5f }, drag });
+  actions.send (session,
+                replace_settings{ light, exposure_settings{ 2.5f }, drag });
   run_for (1.5 * bound);
   check (_stored (other, id) == 2
          && d.editor ()->current ()->document.editor.dragging ());
@@ -257,7 +260,7 @@ _conflict (GtkApplication *app, const std::filesystem::path &catalog,
     edit_events events;
     auto rival = document_session::open (store, id);
     auto image = *rival.editor.current ();
-    std::get<exposure> (image.stack.front ().params).ev = -2;
+    cases::set (image.stack.front ().params, &exposure_settings::ev, -2);
     rival.editor.apply (image);
     check (rival.save (store, events));
   }
@@ -409,7 +412,7 @@ main (int argc, char **argv)
     id = import_source (store, events, file);
     auto doc = document_session::open (store, id);
     auto image = *doc.editor.current ();
-    image.stack = { { light, exposure{} } };
+    image.stack = { { light, exposure_settings{} } };
     doc.editor.apply (image);
     check (doc.save (store, events));
   }

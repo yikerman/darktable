@@ -27,7 +27,7 @@ template <class T> class typed_panel
     std::vector<std::function<void (const T &)>> refresh{};
     bool attached = true;
 
-    const T *
+    std::optional<T>
     current () const
     {
       return context.find<T> (id);
@@ -50,7 +50,7 @@ template <class T> class typed_panel
         drag = context.actions.begin (session, id);
       else if (phase == drag_phase::update)
         {
-          const auto *now = current ();
+          const auto now = current ();
           if (!drag || !now)
             return;
           auto p = *now;
@@ -96,7 +96,7 @@ public:
         [weak = std::weak_ptr (owner), field] (int value)
           {
             auto s = weak.lock ();
-            const auto *now = s && s->attached ? s->current () : nullptr;
+            const auto now = s && s->attached ? s->current () : std::nullopt;
             if (!now)
               return;
             auto params = *now;
@@ -151,7 +151,7 @@ public:
                {
                  if (s->attached)
                    for (auto &refresh : s->refresh)
-                     refresh (std::get<T> (entry.params));
+                     refresh (entry.params.as<T> ());
                },
              primary };
   }

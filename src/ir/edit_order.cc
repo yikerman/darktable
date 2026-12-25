@@ -54,8 +54,9 @@ order_error
 validate_order (const edit &image, std::vector<mask_id> *children_first)
 {
   std::map<instance_id, std::size_t> position;
-  bool mosaic = image.input != input_kind::rgb;
-  std::size_t rgb_start = 0;
+  auto now = picture_of (image.input);
+  std::size_t rgb_start = 0;                  // the first step that gives rgb
+  const bool rgb_input = now == picture::rgb; // or the original is rgb
   for (std::size_t i = 0; i < image.stack.size (); ++i)
     {
       const instance &item = image.stack[i];
@@ -65,45 +66,24 @@ validate_order (const edit &image, std::vector<mask_id> *children_first)
             && std::abs (item.blend_ev) <= 18)
           || !supports_blend (item.space, item.mode))
         return order_error::invalid_range;
-      if (mosaic
-          && (item.coverage || item.opacity != 1
-              || item.mode != DEVELOP_BLEND_NORMAL2))
+
+      const auto op = bind_operation (item.params);
+      if (!op || op->spec->reads != now
+          || (now != picture::rgb && !op->accepts (image.input)))
         return order_error::wrong_stage;
-      if (auto *local = std::get_if<operation_values> (&item.params))
+      const bool plain = !item.coverage && item.opacity == 1
+                         && item.mode == DEVELOP_BLEND_NORMAL2;
+      if (!plain && (now != picture::rgb || op->spec->geometry))
+        return order_error::wrong_stage;
+      if (op->spec->gives != now)
         {
-          const auto &spec = operation (local->name);
-          if (!valid_operation (*local)
-              || mosaic != (spec.model == color_model::none))
+          if (!item.enabled)
             return order_error::wrong_stage;
-          if ((spec.geometry || mosaic)
-              && (item.coverage || item.opacity != 1
-                  || item.mode != DEVELOP_BLEND_NORMAL2))
-            return order_error::wrong_stage;
-        }
-      else if (std::holds_alternative<raw_prepare> (item.params))
-        {
-          if (!mosaic || i != 0)
-            return order_error::wrong_stage;
-        }
-      else if (std::holds_alternative<white_balance> (item.params))
-        {
-          // white balance can also work on RGB originals, see
-          // src/iop/temperature.c:299-304
-          if (image.input == input_kind::monochrome
-              || (!mosaic && image.input != input_kind::rgb))
-            return order_error::wrong_stage;
-        }
-      else if (const auto *d = std::get_if<demosaic> (&item.params))
-        {
-          if (!mosaic || !item.enabled || !d->valid (image.input))
-            return order_error::wrong_stage;
-          mosaic = false;
+          now = op->spec->gives;
           rgb_start = i;
         }
-      else if (mosaic)
-        return order_error::wrong_stage;
 
-      if (const auto *layer = std::get_if<overlay> (&item.params);
+      if (const auto *layer = layer_of (item.params);
           layer && !layer->revision)
         {
           if (!layer->through || !position.contains (*layer->through))
@@ -113,7 +93,7 @@ validate_order (const edit &image, std::vector<mask_id> *children_first)
             return order_error::invalid_overlay;
         }
     }
-  if (mosaic)
+  if (now != picture::rgb)
     return order_error::wrong_stage;
 
   // producer order is independent of enablement. even a bypassed blend may
@@ -127,8 +107,7 @@ validate_order (const edit &image, std::vector<mask_id> *children_first)
         return order_error::invalid_range;
       const auto i = position.at (part.producer);
       if (i < rgb_start
-          || (image.input != input_kind::rgb && i == rgb_start
-              && part.reads (guide::input)))
+          || (!rgb_input && i == rgb_start && part.reads (guide::input)))
         return order_error::wrong_stage;
       users.emplace (id, 0);
     }
@@ -174,6 +153,27 @@ validate_order (const edit &image, std::vector<mask_id> *children_first)
   if (children_first)
     children_first->assign (ready.rbegin (), ready.rend ());
   return order_error::none;
+}
+
+std::size_t
+sensor_steps (const edit &image)
+{
+  if (picture_of (image.input) == picture::rgb)
+    return 0;
+  const auto last = std::ranges::find_if (
+      image.stack, [] (const instance &item)
+        { return operation (item.params.name).gives == picture::rgb; });
+  return last - image.stack.begin () + (last != image.stack.end ());
+}
+
+std::optional<instance_id>
+place_for (const edit &image, const operation_spec &added)
+{
+  for (const auto &item : image.stack)
+    if (const auto &spec = operation (item.params.name);
+        spec.reads == added.reads && spec.gives != spec.reads)
+      return item.id;
+  return {};
 }
 
 static order_error
@@ -282,7 +282,7 @@ _copy (edit &image, const edit &source, std::vector<instance> copies,
     {
       if (item.coverage && masks.contains (*item.coverage))
         item.coverage = masks.at (*item.coverage);
-      if (auto *layer = std::get_if<overlay> (&item.params);
+      if (auto *layer = layer_of (item.params);
           layer && !layer->revision && layer->through
           && instances.contains (*layer->through))
         layer->through = instances.at (*layer->through);

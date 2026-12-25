@@ -14,8 +14,9 @@ namespace dt
 edit initial_edit (const decoded_image &image);
 pixel_rect photo_bounds (const edit &image, const decoded_image &original,
                          const render_options &options = {});
-exposure_facts camera_exposure (const decoded_image &image);
-// the picture before the first geometry step of the stack
+// the complete input of a stack, which is the whole sensor or the picture
+operation_frame original_frame (const decoded_image &original);
+// the picture once it is rgb, before any change of its frame
 operation_frame photo_frame (const decoded_image &original);
 
 // between the full input of one instance and the picture that options show.
@@ -38,23 +39,24 @@ struct edit_projection
 struct prepared_photo
 {
   using binding = std::pair<source_id, dt_colorspaces_color_profile_type_t>;
+  // the plan points to the facts of these originals
+  std::map<binding, std::shared_ptr<const decoded_image>> inputs;
   prepared_render plan;
-  std::map<binding, decoded_image> inputs;
 
   const decoded_image &source (const prepared_stage &stage) const;
 };
 
-// resolve nested originals and full-domain analysis once, before selecting
-// windows
+// resolve nested originals and everything that is measured in complete ones
+// once, before selecting windows
 prepared_photo prepare_photo (request_ptr request,
                               const decoded_image &original,
                               const decode_admission &admit = {},
                               const decode_admission &analysis = {},
                               std::stop_token stop = {});
+// the windows are those of render_input, or none for complete frames
 render_input prepare_input (const prepared_stage &stage,
-                            const decoded_image &input, bool detail,
-                            std::optional<pixel_rect> window = {},
-                            sensor_execution execution = {});
+                            const decoded_image &input,
+                            std::vector<pixel_rect> windows = {});
 evaluated_image evaluate_photo (const prepared_photo &photo,
                                 std::size_t retained_limit);
 evaluated_image

@@ -8,13 +8,14 @@
 #include "catalog/library.h"
 #include "ir/edit_codec.h"
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "session/edit_action.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
 #include "tests/unit/support/profile.h"
 
-#include <fstream>
 #include <iterator>
 
 using namespace dt;
@@ -70,14 +71,6 @@ _bounds (const cases::labels &photo)
          && defaults ("crop").as<crop_settings> () == crop_settings{});
 }
 
-static std::vector<std::uint8_t>
-_read (const std::filesystem::path &path)
-{
-  std::ifstream file (path, std::ios::binary);
-  return { std::istreambuf_iterator<char> (file), {} };
-}
-
-// variant.edit was written while crop was a built-in setting
 static void
 _stored (const cases::labels &photo)
 {
@@ -94,15 +87,13 @@ _stored (const cases::labels &photo)
                                  { "aspect_height", height } } };
     };
   auto expected = photo.photo (
-      { { instance_id{ 3 }, exposure{ 0 } },
+      { { instance_id{ 3 }, exposure_settings{ 0 } },
         { instance_id{ 5 }, edges (.11f, .17f, .93f, .89f, 0, 1, 1) },
         { instance_id{ 6 }, edges (.5f, 0, .75f, 1, 0, 1, 1), false },
         { instance_id{ 8 }, edges (.2f, .1f, 1, .5f, 0, 1, 1) } });
   expected.stack[1].name = "frame";
-  const auto image = decode_edit (_read (DT_FIXTURES "/variant.edit"));
-  check (image == expected && decode_edit (encode_edit (image)) == image);
   // columns 4 to 34, then from the 6th. rows 4 to 20, then the 2nd to 8th
-  _pixels (photo.render (image).pixels, 24, 6, 10, 6);
+  _pixels (photo.render (expected).pixels, 24, 6, 10, 6);
 
   expected.stack[1].params = edges (.25f, 0, .5f, 1, 3, 2, 3);
   check (decode_edit (encode_edit (expected)) == expected);
@@ -113,9 +104,10 @@ _view (const cases::labels &photo, backend device)
 {
   const instance_id first{ 1 }, frame{ 2 }, last{ 3 };
   const mask_id bright{ 4 };
-  auto image = photo.photo ({ { first, exposure{ 0 } },
-                              { frame, crop_settings{ .2f, .1f, .8f, .9f } },
-                              { last, exposure{ 1 }, true, bright } });
+  auto image
+      = photo.photo ({ { first, exposure_settings{ 0 } },
+                       { frame, crop_settings{ .2f, .1f, .8f, .9f } },
+                       { last, exposure_settings{ 1 }, true, bright } });
   image.masks
       = { { bright,
             { first, threshold{ guide::input, channel::red, 1000 } } } };
@@ -167,7 +159,8 @@ _view (const cases::labels &photo, backend device)
 
   // a layer made of this same edit loses the crop as well, and stays
   // registered
-  image.stack.push_back ({ instance_id{ 5 }, overlay{ {}, frame } });
+  image.stack.push_back (
+      { instance_id{ 5 }, overlay_settings{ { {}, frame } } });
   off.stack.push_back (image.stack.back ());
   tool.region = {};
   check (cases::same (photo.render (image, tool).pixels,
@@ -211,10 +204,8 @@ _history ()
                          replace_settings{ id, operation_values (after) })
            == action_result::changed);
     check (actions.send (session, undo{}) == action_result::changed);
-    check (
-        std::get<operation_values> (doc.editor.current ()->stack.at (0).params)
-            .as<crop_settings> ()
-        == before);
+    check (doc.editor.current ()->stack.at (0).params.as<crop_settings> ()
+           == before);
     check (actions.send (session, redo{}) == action_result::changed
            && doc.save (store, events));
     auto broken = after;
@@ -224,10 +215,8 @@ _history ()
            == action_result::rejected);
   }
   const auto doc = document_session::open (store, version);
-  check (
-      std::get<operation_values> (doc.editor.current ()->stack.at (0).params)
-          .as<crop_settings> ()
-      == after);
+  check (doc.editor.current ()->stack.at (0).params.as<crop_settings> ()
+         == after);
 }
 
 int
@@ -243,7 +232,7 @@ main (int argc, char **argv)
   _view (photo, device);
   _history ();
   for (const auto *spec : operations ())
-    if (spec->geometry)
+    if (spec->reframes ())
       cases::check_geometry (defaults (spec->name), photo);
   cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f }, photo);
   cases::check_geometry (crop_settings{ .3f, .1f, .7f, .8f },

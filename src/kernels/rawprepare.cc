@@ -36,11 +36,26 @@ _phase (Expr x, Expr y, Expr left, Expr top)
   return ((x + left) & 1) + 2 * ((y + top) & 1);
 }
 
-template <typename T, int N>
-class RawPrepare : public Generator<RawPrepare<T, N>>
+class SensorCodes : public Generator<SensorCodes>
 {
 public:
-  GeneratorInput<Buffer<T, 3>> input{ "input" };
+  Input<Buffer<uint16_t, 3>> input{ "input" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void
+  generate ()
+  {
+    Var x, y, c;
+    output (x, y, c) = cast<float> (input (x, y, c));
+    input.dim (2).set_bounds (0, 1).set_stride (1);
+    _schedule<1> (get_target (), output, x, y, c);
+  }
+};
+
+template <int N> class RawPrepare : public Generator<RawPrepare<N>>
+{
+public:
+  GeneratorInput<Buffer<float, 3>> input{ "input" };
   GeneratorInput<int> dx{ "dx" }, dy{ "dy" }, left{ "left" }, top{ "top" };
   GeneratorInput<float[4]> black{ "black" }, range{ "range" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
@@ -51,7 +66,7 @@ public:
     Var x, y, c;
     // the black level belongs to a sensor site even on a scaled crop
     const Expr site = N == 1 ? _phase (x, y, left, top) : Expr (c);
-    const Expr sample = cast<float> (input (x + dx, y + dy, c));
+    const Expr sample = input (x + dx, y + dy, c);
     const Expr base = mux (site, { black[0], black[1], black[2], black[3] });
     const Expr span = mux (site, { range[0], range[1], range[2], range[3] });
     // correct the quotient before demosaicing compares nearby gradients
@@ -93,13 +108,12 @@ public:
   }
 };
 
-using Mosaic = RawPrepare<uint16_t, 1>;
-using FloatMosaic = RawPrepare<float, 1>;
-using Linear = RawPrepare<float, 4>;
+using Mosaic = RawPrepare<1>;
+using Linear = RawPrepare<4>;
 }
 
-HALIDE_REGISTER_GENERATOR (Mosaic, dt_rawprepare_u16)
-HALIDE_REGISTER_GENERATOR (FloatMosaic, dt_rawprepare_float)
+HALIDE_REGISTER_GENERATOR (SensorCodes, dt_sensor_codes)
+HALIDE_REGISTER_GENERATOR (Mosaic, dt_rawprepare_mosaic)
 HALIDE_REGISTER_GENERATOR (Linear, dt_rawprepare_linear)
 HALIDE_REGISTER_GENERATOR (GainMap, dt_rawprepare_gain)
 // clang-format off

@@ -29,6 +29,13 @@ enum class order_error
                                           std::vector<mask_id> *children_first
                                           = nullptr);
 
+// the leading instances that turn the codes of a sensor into rgb
+[[nodiscard]] std::size_t sensor_steps (const edit &image);
+// the instance before which an operation finds the picture that it reads, or
+// none for the end of the stack
+[[nodiscard]] std::optional<instance_id>
+place_for (const edit &image, const operation_spec &added);
+
 // a missing destination means the end of the stack. rejected changes leave the
 // edit intact
 [[nodiscard]] order_error

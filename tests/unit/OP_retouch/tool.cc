@@ -43,10 +43,7 @@ main ()
   image.stack = { { id, defaults ("retouch") } };
   edit_session session (image);
   const auto values = [&] (const edit &e)
-    {
-      return std::get<operation_values> (e.stack[0].params)
-          .as<retouch_settings> ();
-    };
+    { return e.stack[0].params.as<retouch_settings> (); };
   const auto change = [&] (const retouch_settings &v)
     {
       auto next = *session.accepted ();

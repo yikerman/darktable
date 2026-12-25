@@ -9,6 +9,11 @@
 // test
 #include "tests/unit/UPGRADE/sample.h"
 
+namespace dt::ops
+{
+extern const operation_spec exposure_spec, overlay_spec;
+}
+
 namespace dt
 {
 std::uint32_t cases::sample_version = last_sample;
@@ -79,8 +84,9 @@ operations ()
 {
   static const operation_spec versions[]{ _sample (1), _sample (2),
                                           _sample (3), _sample (4) };
-  static const operation_spec *const entries[]{ &versions[0], &versions[1],
-                                                &versions[2], &versions[3] };
-  return std::span (entries).subspan (cases::sample_version - 1, 1);
+  static std::array entries{ &versions[0], &ops::exposure_spec,
+                             &ops::overlay_spec };
+  entries[0] = &versions[cases::sample_version - 1];
+  return entries;
 }
 }

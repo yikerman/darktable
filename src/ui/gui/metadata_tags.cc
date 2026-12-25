@@ -7,6 +7,7 @@
 
 #include "ui/gui/metadata_tags.hpp"
 #include "catalog/library.h"
+#include "ir/edit_order.h"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
 
@@ -344,11 +345,8 @@ struct panel : std::enable_shared_from_this<panel>
     auto owned = load_owned_revision (store, *version->head);
     edit body = *owned.root;
     // the destination retains its own sensor setup
-    auto sensor = std::ranges::find_if (
-        body.stack, [] (const instance &item)
-          { return std::holds_alternative<demosaic> (item.params); });
-    if (sensor != body.stack.end ())
-      body.stack.erase (body.stack.begin (), sensor + 1);
+    body.stack.erase (body.stack.begin (),
+                      body.stack.begin () + sensor_steps (body));
     if (body.stack.empty ())
       throw std::invalid_argument (_ ("no edits to copy"));
     return std::make_shared<const edit_style> (std::move (body),

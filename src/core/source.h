@@ -35,6 +35,11 @@ public:
   {
     return { data.get (), size };
   }
+  bool
+  operator== (const pinned_bytes &other) const
+  {
+    return identity == other.identity;
+  }
 
 private:
   pinned_bytes (std::shared_ptr<const std::uint8_t[]> data, std::size_t size);

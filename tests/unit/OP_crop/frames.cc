@@ -8,7 +8,9 @@
 #include "ir/operation_definition.hpp"
 #include "kernels/copy_window.h"
 #include "kernels/reorient.h"
+#include "ops/blurs/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "runtime/operation.h"
 #include "tests/unit/OP_crop/labels.h"
 
@@ -119,7 +121,8 @@ main (int argc, char **argv)
                           : backend::opencl;
   const cases::labels photo (13, 9);
   for (const auto *spec : operations ())
-    cases::check_geometry (defaults (spec->name), photo);
+    if (spec->reframes ())
+      cases::check_geometry (defaults (spec->name), photo);
 
   // 13x9 becomes 9x13, then 12x15 with the picture from column 3, then rows 1
   // to 15 and columns 1 to 11 of that
@@ -127,11 +130,12 @@ main (int argc, char **argv)
   const mask_id bright{ 6 };
   crop_settings edges;
   edges.set_area ({ 0, 0, 12, 15 }, { 1, 1, 10, 14 });
-  auto image = photo.photo ({ { first, exposure{ 0 } },
-                              { turn, defaults ("quarter_turn") },
-                              { canvas, defaults ("margins") },
-                              { trim, edges },
-                              { last, exposure{ 1 }, true, bright } });
+  auto image
+      = photo.photo ({ { first, exposure_settings{ 0 } },
+                       { turn, defaults ("quarter_turn") },
+                       { canvas, defaults ("margins") },
+                       { trim, edges },
+                       { last, exposure_settings{ 1 }, true, bright } });
   image.masks
       = { { bright,
             { first, threshold{ guide::input, channel::red, 500 } } } };
@@ -163,7 +167,7 @@ main (int argc, char **argv)
     }
   // samples around an edge of the picture are needed across all three frames
   auto soft = image;
-  soft.stack.push_back ({ instance_id{ 7 }, blur{ 2 } });
+  soft.stack.push_back ({ instance_id{ 7 }, blurs_settings{ 2 } });
   soft.masks.at (bright).refine = { guide::input, 3 };
   check (cases::same (photo.render (soft).pixels,
                       evaluate_tiled (photo.request (soft), photo.image,

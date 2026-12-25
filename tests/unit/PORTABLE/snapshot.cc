@@ -7,6 +7,9 @@
 
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/portable.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <algorithm>
@@ -71,7 +74,7 @@ main ()
   const instance_id first{ 9 };
   edit child{};
   child.source = c.id ();
-  child.stack = { { first, exposure{ 2 }, false, mask_id{ 3 } } };
+  child.stack = { { first, exposure_settings{ 2 }, false, mask_id{ 3 } } };
   child.masks = {
     { mask_id{ 2 }, { first, raster.id () } },
     { mask_id{ 3 },
@@ -79,14 +82,14 @@ main ()
   };
   edit layer{};
   layer.source = b.id ();
-  layer.stack
-      = { { first, exposure{ -1 } },
-          { instance_id{ 4 }, overlay{ revision_id{ 90 }, first }, false } };
+  layer.stack = { { first, exposure_settings{ -1 } },
+                  { instance_id{ 4 },
+                    overlay_settings{ revision_id{ 90 }, first }, false } };
   edit root{};
   root.source = a.id ();
-  root.stack
-      = { { first, overlay{ revision_id{ 1 }, first } },
-          { instance_id{ 4 }, overlay{ revision_id{ 1 }, first }, false } };
+  root.stack = { { first, overlay_settings{ revision_id{ 1 }, first } },
+                 { instance_id{ 4 },
+                   overlay_settings{ revision_id{ 1 }, first }, false } };
   root.output = { DT_COLORSPACE_FILE, "proof.icc",
                   DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   root.output_profile = profile.id ();
@@ -224,17 +227,16 @@ main ()
       || result.resources.assets.size () != 2)
     return 15;
 
-  const auto middle
-      = *std::get<overlay> (result.root->stack.front ().params).revision;
+  const auto middle = *layer_of (result.root->stack.front ().params)->revision;
   const auto inner
-      = *std::get<overlay> (
+      = *layer_of (
              result.resources.revisions.at (middle)->stack.back ().params)
-             .revision;
+             ->revision;
   if (middle == existing || inner == existing || inner == middle)
     return 16;
   for (auto &item : root.stack)
-    std::get<overlay> (item.params).revision = middle;
-  std::get<overlay> (layer.stack.back ().params).revision = inner;
+    layer_of (item.params)->revision = middle;
+  layer_of (layer.stack.back ().params)->revision = inner;
   if (*result.root != root || *result.resources.revisions.at (middle) != layer
       || *result.resources.revisions.at (inner) != child)
     return 17;

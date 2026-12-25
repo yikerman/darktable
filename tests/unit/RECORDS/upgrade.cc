@@ -100,7 +100,8 @@ main ()
          && !read_activity (store, other).edited);
   check (!read_facts (store, second).metadata.contains ("print_time"));
   check (style_names (store) == std::vector<std::string>{ "look" }
-         && style_names (store, true) == std::vector<std::string>{ "boost" });
+         && preset_names (store, "exposure")
+                == std::vector<std::string>{ "boost" });
 
   // identities given before the upgrade are not used again
   const auto copy = duplicate_version (store, events, first);

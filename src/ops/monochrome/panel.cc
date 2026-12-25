@@ -236,8 +236,7 @@ monochrome_panel (const panel_context &context, instance_id id)
       = [refresh = std::move (panel.refresh), state] (const instance &item)
     {
       refresh (item);
-      state->refresh (
-          std::get<operation_values> (item.params).as<monochrome_settings> ());
+      state->refresh (item.params.as<monochrome_settings> ());
     };
   panel.unbind = [unbind = std::move (panel.unbind), state]
     {

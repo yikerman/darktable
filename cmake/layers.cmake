@@ -13,11 +13,6 @@ set(dt_uses_session core ir kernels codecs runtime ops catalog)
 set(dt_uses_ui core ir kernels codecs runtime ops catalog session)
 set(dt_uses_app core ir kernels codecs runtime ops catalog session ui)
 
-# The one edge upward. The runtime calls the demosaic operation directly,
-# because it changes a sensor mosaic into a picture and does not fit
-# operation_kernel, and the edit holds its settings as a type of its own.
-set(dt_layer_exceptions ir:ops/demosaic runtime:ops/demosaic)
-
 # src/ops/NAME/panel.* is the desktop's part of an operation
 set(dt_panel_files "^ops/[^/]+/panel\\.(cc|hpp)$")
 
@@ -73,8 +68,7 @@ function(_dt_check_target target place layer)
     get_target_property(directory ${item} SOURCE_DIR)
     cmake_path(RELATIVE_PATH directory BASE_DIRECTORY "${DT_SRC}")
     _dt_layer_of(owner "${directory}")
-    if(owner AND NOT owner STREQUAL layer AND NOT owner IN_LIST dt_uses_${layer}
-       AND NOT "${layer}:${directory}" IN_LIST dt_layer_exceptions)
+    if(owner AND NOT owner STREQUAL layer AND NOT owner IN_LIST dt_uses_${layer})
       message(FATAL_ERROR "${target} is in the layer ${layer} and cannot link ${item} of ${owner}")
     endif()
   endforeach()

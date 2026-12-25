@@ -12,6 +12,10 @@
 
 namespace dt
 {
+struct input_facts;
+
+namespace ops
+{
 enum class reconstruction
 {
   ppg,
@@ -38,8 +42,9 @@ enum class green_match
   both
 };
 
-struct demosaic
+struct demosaic_settings
 {
+  static constexpr auto name = "demosaic";
   reconstruction method = reconstruction::ppg;
   green_match greens = green_match::none;
   float median = 0, dual_threshold = .2f;
@@ -48,7 +53,10 @@ struct demosaic
   float radius = .5f, sensitivity = .4f, boost = 0, center = 0;
   std::int32_t iterations = 8;
   bool gain_map = true;
-  bool operator== (const demosaic &) const = default;
+  // between both greens of the complete sensor. measured by demosaic_resolve
+  // and not a part of the edit
+  float green_ratio = 0;
+  bool operator== (const demosaic_settings &) const = default;
 
   bool
   dual () const
@@ -66,42 +74,29 @@ struct demosaic
   }
 
   bool
-  valid (input_kind input) const
+  full_greens () const
   {
-    if (input == input_kind::rgb)
-      return false;
-    if (input == input_kind::monochrome
-        && method != reconstruction::monochrome)
-      return false;
-    if (input == input_kind::four_color
-        && ((!passthrough () && method != reconstruction::vng4) || sharpen
-            || smooth))
-      return false;
-    const auto unit = [] (float v) { return v >= 0 && v <= 1; };
-    return method >= reconstruction::ppg
-           && method <= reconstruction::photosites
-           && (passthrough ()
-               || (input == input_kind::xtrans)
-                      == (method >= reconstruction::vng))
-           && greens >= green_match::none && greens <= green_match::both
-           && (input == input_kind::bayer || greens == green_match::none)
-           && unit (median) && unit (dual_threshold) && smooth >= 0
-           && smooth <= 5 && refine >= 0 && refine <= 4 && fdc_iso >= 0
-           && fdc_iso <= 10000000 && radius >= 0 && radius <= 1.5f
-           && unit (sensitivity) && boost >= 0 && boost <= 1.5f
-           && unit (center) && iterations >= 1 && iterations <= 25;
+    return greens == green_match::full || greens == green_match::both;
   }
+
+  // whether something is still to be measured in the complete sensor
+  bool
+  measures () const
+  {
+    return !passthrough ()
+           && ((full_greens () && !green_ratio) || (sharpen && !radius));
+  }
+
+  bool valid (input_kind input) const;
 };
 
-inline demosaic
-default_demosaic (input_kind input)
-{
-  if (input == input_kind::xtrans)
-    return { reconstruction::markesteijn };
-  if (input == input_kind::four_color)
-    return { reconstruction::vng4 };
-  if (input == input_kind::monochrome)
-    return { reconstruction::monochrome };
-  return { reconstruction::rcd };
+demosaic_settings default_demosaic (input_kind input);
+float capture_sensitivity (const input_facts &facts);
 }
+
+using ops::capture_sensitivity;
+using ops::default_demosaic;
+using ops::demosaic_settings;
+using ops::green_match;
+using ops::reconstruction;
 }

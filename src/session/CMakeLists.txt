@@ -4,7 +4,7 @@ add_library(dt_document STATIC session_store.cc)
 target_link_libraries(dt_document PUBLIC dt_revision dt_session)
 
 add_library(dt_action STATIC edit_action.cc)
-target_link_libraries(dt_action PUBLIC dt_order dt_field dt_session dt_events)
+target_link_libraries(dt_action PUBLIC dt_order dt_operation_settings dt_session dt_events)
 
 add_library(dt_switch STATIC edit_switch.cc)
 target_link_libraries(dt_switch PUBLIC dt_document dt_action)

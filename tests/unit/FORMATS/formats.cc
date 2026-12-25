@@ -6,6 +6,7 @@
 */
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -194,7 +195,8 @@ main (int argc, char **argv)
   auto edit_value = std::make_shared<edit> ();
   edit_value->source = source.id ();
   edit_value->output.type = DT_COLORSPACE_LIN_REC709;
-  edit_value->stack = { { instance_id{ 1 }, exposure{}, true, mask_id{ 2 } } };
+  edit_value->stack
+      = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 2 } } };
   edit_value->masks
       = { { mask_id{ 2 },
             { instance_id{ 1 },

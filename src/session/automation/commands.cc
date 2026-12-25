@@ -549,14 +549,9 @@ step
 list_modules (context &, const record &)
 {
   list modules;
-  for (const auto &name : operation_names ())
-    {
-      record module{ { "operation", name } };
-      const auto params = default_settings (name);
-      if (std::holds_alternative<operation_values> (params))
-        module.emplace ("label", operation (name).label);
-      modules.push_back (std::move (module));
-    }
+  for (const auto *spec : operations ())
+    modules.push_back (
+        record{ { "operation", spec->name }, { "label", spec->label } });
   return reply{ .body = std::move (modules) };
 }
 
@@ -610,10 +605,10 @@ commit_edit (context &c, live_document open, const list &changes)
   {
     edit_session scratch (*document.editor.current ());
     edit_events unheard;
-    edit_actions actions (scratch, unheard, open.facts);
-    change (scratch, actions, changes, open.facts);
+    edit_actions actions (scratch, unheard);
+    change (scratch, actions, changes);
   }
-  change (document.editor, open.actions, changes, open.facts);
+  change (document.editor, open.actions, changes);
   const auto id = document.version ().id;
   reply result;
   if (!document.save (c.store, c.events))
@@ -641,24 +636,10 @@ change_edit (context &c, const record &a)
     }
   if (!version.head)
     reject ("the image has no saved edit, use reset_history first");
-  auto document = std::shared_ptr<document_session> (
-      new document_session (document_session::open (c.store, version.id)));
-  const auto root = document->editor.current ();
-  const auto &original = document->resources.originals.at (root->source);
-  const auto commit = [=] (context &now, exposure_facts facts)
-    {
-      edit_events unheard;
-      edit_actions actions (document->editor, unheard, facts);
-      return commit_edit (now, { *document, actions, facts }, changes);
-    };
-  if (root->input == input_kind::rgb || !original)
-    return commit (c, {});
-  // exposure limits on RAW depend on what the camera recorded
-  return work{ [=, source = *original] (std::stop_token) -> finish
-                 {
-                   const auto facts = camera_facts (source);
-                   return [=] (context &now) { return commit (now, facts); };
-                 } };
+  auto document = document_session::open (c.store, version.id);
+  edit_events unheard;
+  edit_actions actions (document.editor, unheard);
+  return commit_edit (c, { document, actions }, changes);
 }
 
 step
@@ -709,11 +690,8 @@ save_style (context &c, const record &a)
   const auto document = load_owned_revision (c.store, *version.head);
   edit fragment = *document.root;
   // sensor stages belong to the original. a target always keeps its own.
-  const auto sensor = std::ranges::find_if (
-      fragment.stack, [] (const instance &i)
-        { return std::holds_alternative<demosaic> (i.params); });
-  if (sensor != fragment.stack.end ())
-    fragment.stack.erase (fragment.stack.begin (), sensor + 1);
+  fragment.stack.erase (fragment.stack.begin (),
+                        fragment.stack.begin () + sensor_steps (fragment));
   if (fragment.stack.empty ())
     reject ("the edit has nothing to save as a style");
   dt::save_style (c.store, name, fragment, document.resources);

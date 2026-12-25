@@ -16,7 +16,8 @@
 namespace dt
 {
 std::optional<exposure_suggestion>
-exposure_suggestion::from (const render_view &view, std::size_t index)
+exposure_suggestion::from (const render_view &view, std::size_t index,
+                           exposure_facts facts)
 {
   const auto result = view.accepted ();
   if (!result || !view.current (result->id)
@@ -33,21 +34,18 @@ exposure_suggestion::from (const render_view &view, std::size_t index)
   if (item == root.stack.end () || !item->enabled || item->coverage
       || item->opacity != 1 || item->mode != DEVELOP_BLEND_NORMAL2)
     return {};
-  const auto *params = std::get_if<exposure> (&item->params);
+  const auto params = item->params.find<exposure_settings> ();
   if (!params || params->deflicker)
     return {};
   const auto &m = working_profile (root.working).to_xyz;
   const auto &v = pick->mean;
   const auto y = m[1] * v[0] + m[4] * v[1] + m[7] * v[2];
-  const auto &facts = result->request->options.exposure;
-  const auto transform = resolve_exposure (
-      *params, facts.contains (root.source) ? facts.at (root.source)
-                                            : exposure_facts{});
-  if (!transform || !(y > 0))
+  const auto transform = resolve_exposure (*params, facts);
+  if (!(y > 0))
     return {};
   // invert the same black-offset exposure that produced the observed patch
-  const float white = transform->black + 1.f / transform->scale;
-  const float next = transform->black + y / (.1845f * transform->scale);
+  const float white = transform.black + 1.f / transform.scale;
+  const float next = transform.black + y / (.1845f * transform.scale);
   if (!(next > 0 && std::isfinite (next)))
     return {};
   return exposure_suggestion (

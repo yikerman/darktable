@@ -26,7 +26,7 @@ main ()
       input (x, 0, c) = source[x][c];
   edit image{};
   image.stack = { { instance_id{ 8 }, defaults ("velvia") } };
-  auto &params = std::get<operation_values> (image.stack.front ().params);
+  auto &params = image.stack.front ().params;
   const auto apply = [&]
     {
       return cases::apply (params, input, backend::cpu, memory_budget (1024))

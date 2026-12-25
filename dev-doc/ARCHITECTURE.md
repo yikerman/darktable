@@ -19,7 +19,7 @@ every `#include`.
 | `ir` | the edit, its masks and order, saved form, operation fields, render requests and plans | core |
 | `kernels` | Halide generators for all pixel work | core, ir |
 | `codecs` | decoders, encoders, ICC, camera metadata, inference | core, kernels |
-| `runtime` | evaluation: sensor, stack, masks, tiles, cache, devices, analysis, frames | core, ir, kernels, codecs |
+| `runtime` | evaluation: stack, masks, tiles, cache, devices, analysis, frames | core, ir, kernels, codecs |
 | `ops` | one directory for each operation | all above |
 | `catalog` | the SQLite store: versions, revisions, facts, styles, files | core, ir, codecs |
 | `session` | open documents, undo, saving, jobs, export, print, capture, automation, Lua | all above |
@@ -28,10 +28,8 @@ every `#include`.
 
 - GTK and GDK are only for `ui` and `app`. `sqlite3.h` and what includes it are only for `catalog`.
 - `src/ops/NAME/panel.*` belongs to `ui`, although it lies beside its operation.
-- One edge goes upward, named in `dt_layer_exceptions`. The runtime calls `ops/demosaic` directly, because it turns
-  a sensor mosaic into a picture and does not fit `operation_kernel`. The edit holds its settings as their own type.
-- `ir` declares `operations()` and `runtime` declares `kernel_for()`. CMake writes both lists from the directories in
-  `src/ops`. A program gets them by linking `dt_operations`, or `dt_operation_specs` for the fields alone.
+- `ir` declares `operations()`, and `runtime` declares `kernel_for()` and `resolver_for()`. No lower layer names an
+  operation. CMake writes the lists from the directories in `src/ops`. A program gets them by linking `dt_operations`, or `dt_operation_specs` for the fields alone.
 - Other people's code is in `src/external`. It keeps its own compiler flags.
 
 ## From a file to pixels

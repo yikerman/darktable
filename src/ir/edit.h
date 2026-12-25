@@ -14,10 +14,8 @@
 #include "ir/edit_binding.h"
 #include "ir/masks/combine.h"
 #include "ir/masks/shape.h"
-#include "ops/demosaic/settings.h"
 
 #include <algorithm>
-#include <array>
 #include <map>
 #include <optional>
 #include <string>
@@ -26,85 +24,8 @@
 
 namespace dt
 {
-struct exposure
-{
-  float ev = 0, black = 0;
-  bool deflicker = false;
-  float percentile = 50, target = -4;
-  bool compensate_bias = false, compensate_highlights = true;
-  bool operator== (const exposure &) const = default;
-};
-
-struct color_contrast
-{
-  float a_scale = 1, a_offset = 0, b_scale = 1, b_offset = 0;
-  bool unbound = true;
-  bool operator== (const color_contrast &) const = default;
-};
-
-struct raw_prepare
-{
-  bool operator== (const raw_prepare &) const = default;
-};
-
-struct white_balance
-{
-  std::array<float, 4> gains{ 1, 1, 1, 1 };
-  bool operator== (const white_balance &) const = default;
-};
-
-struct calibration
-{
-  // absent means follow the effective white balance at this stage
-  std::optional<std::array<float, 3>> illuminant;
-  bool operator== (const calibration &) const = default;
-};
-
-struct overlay
-{
-  // no revision denotes this edit. no stage denotes the final working image.
-  std::optional<revision_id> revision;
-  std::optional<instance_id> through;
-  bool operator== (const overlay &) const = default;
-};
-
-struct sigmoid_settings
-{
-  float contrast = 1.5f, skew = 0, white = 1, black = .000152f;
-  bool operator== (const sigmoid_settings &) const = default;
-};
-
-struct blur
-{
-  std::int32_t radius = 1;
-  bool operator== (const blur &) const = default;
-};
-
-struct seeded_noise
-{
-  std::uint32_t seed;
-  float amplitude;
-  bool operator== (const seeded_noise &) const = default;
-};
-
-struct clone_patch
-{
-  std::int32_t x, y, width, height, source_x, source_y;
-  bool operator== (const clone_patch &) const = default;
-};
-
-using settings
-    = std::variant<exposure, color_contrast, raw_prepare, white_balance,
-                   demosaic, calibration, overlay, blur, seeded_noise,
-                   clone_patch, sigmoid_settings, operation_values>;
-
-// whether the output has another frame than the input
-inline bool
-reframes (const settings &params)
-{
-  const auto *op = std::get_if<operation_values> (&params);
-  return op && operation (op->name).geometry;
-}
+// the name of the saved values where they are the settings of an instance
+using settings = operation_values;
 
 enum class channel
 {

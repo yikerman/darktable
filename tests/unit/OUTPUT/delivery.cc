@@ -7,8 +7,10 @@
 
 #include "runtime/delivery.h"
 #include "codecs/input.h"
+#include "ops/sigmoid/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/operations.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
 #include <lcms2.h>
@@ -102,8 +104,17 @@ _transfers (const image_buffer &ramp)
     }
   const auto sdr = _target (DT_COLORSPACE_SRGB),
              hdr = _target (DT_COLORSPACE_PQ_REC2020, 1000);
-  const auto low = apply_sigmoid_ratio (ramp, sdr);
-  const auto high = apply_sigmoid_ratio (ramp, hdr);
+  const auto tone
+      = [&] (const bound_target &target, const sigmoid_settings &p = {})
+    {
+      auto context = cases::context_of (ramp);
+      context.delivery = &target;
+      return run_operation (ramp, present (bind_operation (p)), context,
+                            backend::cpu, memory_budget (1 << 20))
+          .pixels;
+    };
+  const auto low = tone (sdr);
+  const auto high = tone (hdr);
   if (!_near (low (2, 3), .000152f) || !_near (high (2, 3), .000152f)
       || !_near (low (9, 3), .1845f) || !_near (high (9, 3), .1845f)
       || !(low (8, 3) < 1 && high (8, 3) > 4 && high (8, 3) < 1000.f / 203)
@@ -114,8 +125,7 @@ _transfers (const image_buffer &ramp)
   for (float black : { 0.f, .15f })
     for (float skew : { -1.f, 1.f })
       {
-        const auto edge
-            = apply_sigmoid_ratio (ramp, sdr, { 10.f, skew, .2f, black });
+        const auto edge = tone (sdr, { 10.f, skew, .2f, black });
         if (!_near (edge (2, 3), black) || !_near (edge (9, 3), .1845f)
             || !(edge (8, 3) >= .1845f && edge (8, 3) <= .2f))
           return 14;

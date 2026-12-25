@@ -6,6 +6,8 @@
 */
 
 #include "ir/revision_refs.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 
 #include <stdexcept>
 
@@ -36,11 +38,13 @@ main ()
   constexpr mask_id shape{ 13 };
   edit nested{};
   nested.source = b.id ();
-  nested.stack = { { first, exposure{} }, { last, exposure{}, true, shape } };
+  nested.stack = { { first, exposure_settings{} },
+                   { last, exposure_settings{}, true, shape } };
   nested.masks = { { shape, { first, matte.id () } } };
   edit main{};
   main.source = a.id ();
-  main.stack = { { first, exposure{} }, { last, overlay{ other, {} } } };
+  main.stack = { { first, exposure_settings{} },
+                 { last, overlay_settings{ { other, {} } } } };
   revision_resources all{ { { other, std::make_shared<const edit> (nested) } },
                           { { matte.id (), matte } },
                           { { a.id (), a }, { b.id (), b } } };
@@ -63,7 +67,7 @@ main ()
   if (!_rejects ([&] { resolve_render (captured.root, all); }))
     return 4;
 
-  main.stack.back () = { last, overlay{ other, first } };
+  main.stack.back () = { last, overlay_settings{ { other, first } } };
   root = std::make_shared<const edit> (main);
   all.originals.at (b.id ()) = b;
   all.assets.clear ();
@@ -72,14 +76,14 @@ main ()
   if (!_rejects ([&] { resolve_authored (root, all); }))
     return 6;
 
-  nested.stack = { { first, overlay{ third, {} } } };
+  nested.stack = { { first, overlay_settings{ { third, {} } } } };
   nested.masks.clear ();
   all.revisions[other] = std::make_shared<const edit> (nested);
-  nested.stack = { { last, overlay{ other, first } } };
+  nested.stack = { { last, overlay_settings{ { other, first } } } };
   all.revisions[third] = std::make_shared<const edit> (nested);
   if (!_rejects ([&] { resolve_render (root, all); }))
     return 7;
-  main.stack.back () = { last, overlay{ {}, first } };
+  main.stack.back () = { last, overlay_settings{ { {}, first } } };
   all.revisions.clear ();
   if (resolve_render (std::make_shared<const edit> (main), all).order.size ()
       != 2)

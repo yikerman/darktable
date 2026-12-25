@@ -1,0 +1,1 @@
+dt_operation(rawprepare KERNELS rawprepare_mosaic)

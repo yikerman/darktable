@@ -8,6 +8,7 @@
 #include "catalog/revision.h"
 #include "codecs/input.h"
 #include "codecs/render_assets.h"
+#include "ops/exposure/settings.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -172,7 +173,7 @@ main ()
     const auto raster = encode_raster (plane);
     auto image = std::make_shared<edit> ();
     image->source = version.source;
-    image->stack = { { producer, exposure{ 1 }, true, selected } };
+    image->stack = { { producer, exposure_settings{ 1 }, true, selected } };
     image->masks.emplace (selected, mask{ producer, raster.id () });
     revision_resources resources;
     resources.originals.emplace (version.source, pinned_source::read (file));

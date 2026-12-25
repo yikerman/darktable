@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "session/thumbnail.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -53,7 +54,7 @@ main ()
           return render_thumbnail (edited, stop);
         });
   auto updated = std::make_shared<edit> (*edited->root);
-  updated->stack.push_back ({ instance_id{ 50 }, exposure{ 2 } });
+  updated->stack.push_back ({ instance_id{ 50 }, exposure_settings{ 2 } });
   const auto head = save_revision (store, events, edited->version, updated,
                                    edited->resources);
   cases::write_chart (a);

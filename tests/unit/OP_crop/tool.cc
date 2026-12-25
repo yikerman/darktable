@@ -6,6 +6,7 @@
 */
 
 #include "ops/crop/tool.h"
+#include "ops/crop/settings.h"
 
 #include <cmath>
 #include <cstdio>

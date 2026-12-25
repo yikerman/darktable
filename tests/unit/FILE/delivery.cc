@@ -6,6 +6,7 @@
 */
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -43,7 +44,7 @@ main ()
   auto value = std::make_shared<edit> ();
   value->source = source.id ();
   value->output.type = DT_COLORSPACE_LIN_REC709;
-  value->stack = { { instance_id{ 1 }, exposure{ 1 } } };
+  value->stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
   revision_resources available;
   available.originals.emplace (source.id (), source);
   render_options options{ { 0, 0, 5, 3 } };

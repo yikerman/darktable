@@ -25,8 +25,7 @@ splittoning_panel (const panel_context &context, instance_id id)
   auto update
       = [balance = field_control (panel, "balance")] (const instance &item)
     {
-      const auto p = std::get<operation_values> (item.params)
-                         .as<splittoning_settings> ();
+      const auto p = item.params.as<splittoning_settings> ();
       bauhaus::set_gradient (balance, { { 0, tint_color (p.shadow_hue) },
                                         { 1, tint_color (p.highlight_hue) } });
     };

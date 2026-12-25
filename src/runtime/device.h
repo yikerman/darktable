@@ -29,6 +29,20 @@ struct device_stats
   std::size_t submitted = 0, uploaded = 0, downloaded = 0;
   int retry_code
       = 0; // Halide failure of the first attempt, if replayed on CPU
+
+  // of several chains, some of which may have been replayed
+  device_stats &
+  operator+= (const device_stats &other)
+  {
+    if (other.target != backend::cpu)
+      target = other.target;
+    submitted += other.submitted;
+    uploaded += other.uploaded;
+    downloaded += other.downloaded;
+    if (other.retry_code)
+      retry_code = other.retry_code;
+    return *this;
+  }
 };
 
 class device_chain

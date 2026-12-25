@@ -8,7 +8,6 @@
 #include "ir/edit_codec.h"
 #include "ops/crop/settings.h"
 #include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/operations.h"
 

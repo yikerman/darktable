@@ -81,11 +81,7 @@ main ()
   if (field_panel ({ editor, actions, events, {} }, id, true).widget)
     return 30;
   const auto original = editor.current ();
-  const auto values = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  const auto values = [&] { return editor.current ()->stack.front ().params; };
   const auto patches
       = [&] { return values ().as<ops::colorchecker_settings> ().patches; };
   auto *host = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));

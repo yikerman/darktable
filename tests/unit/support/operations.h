@@ -8,14 +8,14 @@
 #pragma once
 
 #include "runtime/operation.h"
-#include "runtime/support.h"
 
 namespace dt::cases
 {
 inline operation_frame
 frame_of (pixel_rect bounds, double scale = 1)
 {
-  return { tag<space::input> (bounds), scale };
+  static const input_facts facts{};
+  return { tag<space::input> (bounds), scale, &facts };
 }
 
 // an operation on an image that covers its frame, or a part of the given one
@@ -47,16 +47,16 @@ scratch (const operation_values &op, std::size_t pixels, pixel_rect frame,
 }
 
 inline pixel_rect
-needs (const settings &op, pixel_rect frame, pixel_rect window,
+needs (const operation_values &op, pixel_rect frame, pixel_rect window,
        double scale = 1)
 {
-  return required_input (op, frame_of (frame, scale),
-                         tag<space::output> (window));
+  return present (bind_operation (op))
+      .needs (frame_of (frame, scale), tag<space::output> (window));
 }
 
 // how far the sample in the middle of a frame looks to the left
 inline int
-reach (const settings &op, int width, int height, double scale = 1)
+reach (const operation_values &op, int width, int height, double scale = 1)
 {
   const pixel_rect frame{ 0, 0, width, height },
       center{ width / 2, height / 2, 1, 1 };

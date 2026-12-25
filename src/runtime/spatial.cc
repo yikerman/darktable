@@ -16,14 +16,6 @@
 
 namespace dt
 {
-frame_change
-change_of_frame (const settings &params, const operation_frame &input)
-{
-  if (const auto *op = std::get_if<operation_values> (&params))
-    return present (bind_operation (*op)).geometry (input);
-  return unchanged (input.bounds);
-}
-
 static image_buffer
 _map (const image_buffer &input, const grid_map &map, pixel_rect window)
 {

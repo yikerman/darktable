@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/edit_switch.h"
 #include "tests/unit/support/profile.h"
 
@@ -28,7 +29,7 @@ main ()
   const auto first = active.current ();
   const auto id = first->document.editor.id ();
   const instance_id op{ 1 };
-  first->actions.send (id, add_instance{ { op, exposure{ 1 } } });
+  first->actions.send (id, add_instance{ { op, exposure_settings{ 1 } } });
   const auto drag = first->actions.begin (id, op, exposure_field::ev);
   first->actions.send (id, set_exposure{ op, exposure_field::ev, 2, drag });
   const auto slow = active.request (store, b).value ();
@@ -50,8 +51,9 @@ main ()
     return 4;
   const auto now = reopened->document.editor.id ();
   if (now == id
-      || std::get<exposure> (
-             reopened->document.editor.current ()->stack[0].params)
+      || reopened->document.editor.current ()
+                 ->stack[0]
+                 .params.as<exposure_settings> ()
                  .ev
              != 1)
     return 5;

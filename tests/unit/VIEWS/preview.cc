@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/edit_session.h"
 #include "session/render_view.h"
 
@@ -32,11 +33,11 @@ main ()
   resources.originals.emplace (source.id (), source);
   edit image{};
   image.source = source.id ();
-  image.stack = { { instance_id{ 5 }, exposure{ 1 } } };
+  image.stack = { { instance_id{ 5 }, exposure_settings{ 1 } } };
   edit_session session (image);
   const auto a
       = capture_request (session.current (), resources, { { 7, 13, 5, 3 } });
-  image.stack[0].params = exposure{ 2 };
+  image.stack[0].params = exposure_settings{ 2 };
   session.apply (image);
   const auto b
       = capture_request (session.current (), resources, { { 7, 13, 5, 3 } });

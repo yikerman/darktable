@@ -45,12 +45,12 @@ struct panel_context
   {
     return find_instance (*editor.current (), id);
   }
-  template <class T>
+  template <std::same_as<operation_values> T>
   const T *
   find (instance_id id) const
   {
     const auto *item = find (id);
-    return item ? std::get_if<T> (&item->params) : nullptr;
+    return item ? &item->params : nullptr;
   }
   template <operation_settings T>
   std::optional<T>
@@ -75,7 +75,6 @@ struct panel_definition
 {
   const char *name;
   const char *label;
-  bool (*matches) (const settings &);
   panel_content (*build) (const panel_context &, instance_id);
   settings (*defaults) (const panel_context &, instance_id) = nullptr;
   panel_content (*quick) (const panel_context &, instance_id) = nullptr;

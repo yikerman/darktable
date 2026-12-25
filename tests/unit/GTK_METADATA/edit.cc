@@ -6,6 +6,7 @@
 */
 
 #include "catalog/catalog_schema/sql.h"
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -86,7 +87,7 @@ main ()
   change_facts (store, events, std::array{ b },
                 { .metadata = { { "title", "evening" } } });
   edit fragment{};
-  fragment.stack = { { instance_id{ 1 }, exposure{ 1 } } };
+  fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
   save_style (store, "dusk_2", fragment);
 
   std::vector<catalog_change> notices;

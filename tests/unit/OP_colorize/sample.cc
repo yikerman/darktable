@@ -73,8 +73,7 @@ main ()
     while (editor.current () == original)
       g_main_context_iteration (nullptr, true);
     wait ();
-    const auto &picked
-        = std::get<operation_values> (editor.current ()->stack.back ().params);
+    const auto &picked = editor.current ()->stack.back ().params;
     if (std::abs (picked.get ("hue") - 1.f / 3) > 1e-6f
         || picked.get ("saturation") != 1)
       return 7;

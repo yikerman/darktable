@@ -6,9 +6,15 @@
 */
 
 #include "codecs/input.h"
+#include "ops/channelmixerrgb/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/sigmoid/settings.h"
+#include "ops/temperature/settings.h"
 #include "runtime/cache.h"
 #include "runtime/delivery.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <barrier>
@@ -38,14 +44,14 @@ main ()
   const auto chart = paths.home / "chart.tif";
   cases::write_chart (chart);
   const auto source = pinned_source::read (chart).value ();
-  const auto input = decode_source (source);
+  auto input = decode_source (source);
   revision_resources available;
   available.originals.emplace (source.id (), source);
   const instance_id first{ 3 }, second{ 4 };
   const mask_id shared{ 8 };
   auto image = initial_edit (input);
-  image.stack = { { first, exposure{ 1 }, true, shared },
-                  { second, exposure{ -1 }, true, shared } };
+  image.stack = { { first, exposure_settings{ 1 }, true, shared },
+                  { second, exposure_settings{ -1 }, true, shared } };
   image.masks.emplace (
       shared,
       mask{ first, threshold{ guide::candidate, channel::red, .5f }, .5f });
@@ -81,13 +87,14 @@ main ()
       || held->plane.value () (0, 0) != .5f)
     return 3;
 
-  auto &ev = std::get<exposure> (image.stack[1].params).ev;
-  ev = 1;
+  const auto light = [&] (float ev)
+    { cases::set (image.stack[1].params, &exposure_settings::ev, ev); };
+  light (1);
   const auto kb = key ();
   if (cache.find (kb)
       || !cache.publish (kb, evaluate_photo (capture (), input)))
     return 4;
-  ev = -1;
+  light (-1);
   const auto cold = evaluate_photo (capture (), input);
   if (key () != ka || !_same (cache.find (key ())->pixels, cold.pixels)
       || !_same (*held->plane, *cold.plane))
@@ -112,7 +119,6 @@ main ()
   options.measurements.clear ();
   options.purpose = render_purpose::export_file;
   image.stack[0].name = "renamed";
-  std::get<exposure> (image.stack[0].params).percentile = 83;
   if (key () != ka
       || make_cache_key (*capture (), input, cache_stage::working,
                          backend::opencl)
@@ -121,6 +127,12 @@ main ()
                          backend::cpu, 2)
              == ka)
     return 8;
+  // settings count even where they have no effect
+  const auto unused = image.stack[0].params;
+  cases::set (image.stack[0].params, &exposure_settings::percentile, 83);
+  if (key () == ka)
+    return 37;
+  image.stack[0].params = unused;
   image.masks.at (shared).invert = true;
   if (key () == ka)
     return 9;
@@ -135,7 +147,7 @@ main ()
   options.grid = {};
 
   auto pin_b = cache.find (kb);
-  ev = 2;
+  light (2);
   const auto kc = key ();
   const auto c = evaluate_photo (capture (), input);
   if (cache.publish (kc, c) || memory.used () != 2 * bytes)
@@ -163,7 +175,7 @@ main ()
     return 17;
 
   // profile replacement changes the delivery identically named on disk.
-  // only a peak change enters the working stack, first at the sigmoid.
+  // it enters the working stack only with an operation that uses the target.
   const auto path = paths.home / "print.icc";
   auto bind = [&] (dt_colorspaces_color_profile_type_t type)
     {
@@ -226,26 +238,33 @@ main ()
       || _same (evaluate_photo (requested (one), input).pixels,
                 evaluate_photo (requested (high), input).pixels))
     return 22;
+  // a change of a later operation leaves the pixels of the earlier ones valid
   options.through = second;
   if (differs (one, high, cache_stage::working) || key () != kc)
     return 23;
+  cases::set (image.stack.back ().params, &sigmoid_settings::contrast, 2);
+  if (key () != kc || !cache.publish (kc, c)
+      || !cache.reuse (key (), *capture ()))
+    return 42;
+  cache.clear ();
 
   options = { input.rgb ().bounds () };
   image = initial_edit (input);
   const revision_id nested{ 12 };
-  image.stack = { { first, overlay{ nested, first } } };
+  image.stack = { { first, overlay_settings{ { nested, first } } } };
   auto layer = initial_edit (input);
-  layer.stack = { { first, exposure{ 1 } }, { second, exposure{ 2 } } };
+  layer.stack = { { first, exposure_settings{ 1 } },
+                  { second, exposure_settings{ 2 } } };
   auto nested_key = [&]
     {
       available.revisions[nested] = std::make_shared<const edit> (layer);
       return key ();
     };
   const auto kl = nested_key ();
-  layer.stack.back ().params = exposure{ 4 };
+  layer.stack.back ().params = exposure_settings{ 4 };
   if (kl != nested_key ())
     return 24;
-  layer.stack.front ().params = exposure{ 4 };
+  layer.stack.front ().params = exposure_settings{ 4 };
   if (kl == nested_key ())
     return 25;
   image.stack.front ().enabled = false;
@@ -261,8 +280,9 @@ main ()
   const auto raw = decode_source (raw_source);
   available.originals.emplace (raw.source, raw_source);
   image = initial_edit (raw);
-  image.stack.back ().params = calibration{};
-  image.stack.push_back ({ instance_id{ 5 }, exposure{ 0, 0, true, 40 } });
+  image.stack.back ().params = channelmixerrgb_settings{};
+  image.stack.push_back (
+      { instance_id{ 5 }, exposure_settings{ 0, 0, true, 40 } });
   options = { photo_bounds (image, raw) };
   options.detail = true;
   auto raw_key = [&] { return make_cache_key (*capture (), raw); };
@@ -275,13 +295,12 @@ main ()
   other.facts.active.width--;
   if (original == make_cache_key (*capture (), other))
     return 28;
-  auto &balance = std::get<white_balance> (image.stack[1].params);
-  const auto saved = balance;
-  balance.gains[0] = 1.25f;
+  const auto saved = image.stack[1].params;
+  cases::set (image.stack[1].params, &temperature_settings::red, 1.25f);
   if (cache.find (raw_key ())
       || _same (raw_image.pixels, evaluate_photo (capture (), raw).pixels))
     return 29;
-  balance = saved;
+  image.stack[1].params = saved;
   if (!_same (cache.find (raw_key ())->pixels,
               evaluate_photo (capture (), raw).pixels))
     return 30;
@@ -308,9 +327,11 @@ main ()
 
   options = { { 1, 1, 2, 1 } };
   image = initial_edit (input);
-  image.stack.push_back ({ first, exposure{ .compensate_bias = true } });
+  image.stack.push_back (
+      { first, exposure_settings{ .compensate_bias = true } });
   const auto manual = key ();
-  options.exposure[input.source].camera_bias = 1;
+  auto &recorded = input.facts.camera_bias;
+  recorded = 1;
   const auto compensated = key ();
   if (compensated == manual)
     return 34;
@@ -326,13 +347,14 @@ main ()
 
   // a disabled candidate is still live when it feeds another instance's mask
   options = { input.rgb ().bounds () };
-  image.stack = { { first, exposure{ 1 }, false },
-                  { second, exposure{ -1 }, true, shared } };
+  image.stack = { { first, exposure_settings{ 1 }, false },
+                  { second, exposure_settings{ -1 }, true, shared } };
   image.masks.emplace (
       shared, mask{ first, threshold{ guide::candidate, channel::red, .5f } });
+  recorded = 0;
   const auto enabled = key ();
   const auto guided = evaluate_photo (capture (), input);
-  image.stack.front ().params = exposure{ -1 };
+  image.stack.front ().params = exposure_settings{ -1 };
   if (key () == enabled
       || _same (guided.pixels, evaluate_photo (capture (), input).pixels))
     return 37;
@@ -346,8 +368,9 @@ main ()
   image.masks.at (shared).value = mask_b.id ();
   if (raster == key ())
     return 38;
+  // a disabled producer of a mask that never reads its settings
   const auto irrelevant = key ();
-  image.stack.front ().params = exposure{ 5 };
+  image.stack.front ().params = exposure_settings{ 5 };
   if (irrelevant != key ())
     return 39;
 

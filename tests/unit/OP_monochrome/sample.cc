@@ -123,10 +123,7 @@ main ()
     _send (_move (canvas, { 0, 1 }) + " mouseup 1");
     _wait ([&] { return editor.current () != original && !room.busy (); });
     fit_canvas (canvas);
-    auto read = [&]
-      {
-        return std::get<operation_values> (editor.current ()->stack[0].params);
-      };
+    auto read = [&] { return editor.current ()->stack[0].params; };
     const auto p = read ();
     // linear Rec.709 primaries converted individually to Lab D50 by LittleCMS
     if (std::abs (p.get ("a") - (-79.27312 + 68.28760) / 2) > .001

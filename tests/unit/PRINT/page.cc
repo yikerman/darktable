@@ -8,6 +8,7 @@
 #include "catalog/activity.h"
 #include "codecs/icc.h"
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/cups_print.hpp"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -276,7 +277,7 @@ _document (const cases::profile &paths, const pinned_asset &ink)
              b = find_version (db, other).value ();
   const auto prior = load_owned_revision (db, *a.head).root;
   edit fragment{};
-  fragment.stack = { { instance_id{ 1 }, exposure{ 1.f } } };
+  fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1.f } } };
   save_style (db, "raise", fragment);
 
   layout plan;

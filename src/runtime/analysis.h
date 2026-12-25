@@ -16,15 +16,15 @@ namespace dt
 {
 struct raw_histogram
 {
-  source_id source;
   pixel_rect domain;
   float black, white;
   std::vector<std::uint32_t> counts;
 };
 
 raw_histogram analyze_raw (const decoded_image &input);
-float deflicker_ev (const raw_histogram &histogram, source_id expected,
-                    const exposure &settings);
+// the correction that brings a percentile of the codes to a level
+float deflicker_ev (const raw_histogram &histogram, float percentile,
+                    float target);
 
 struct picker_values
 {

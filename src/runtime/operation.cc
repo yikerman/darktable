@@ -13,6 +13,7 @@ image_buffer
 apply_operation (device_chain &chain, const image_buffer &input,
                  const bound_operation &op, const operation_context &context)
 {
+  pre (context.frame.facts);
   const auto &spec = *op.spec;
   const bool plane
       = spec.geometry && input.format ().role == channel_role::coverage;
@@ -25,7 +26,7 @@ apply_operation (device_chain &chain, const image_buffer &input,
               ? !contains (op.geometry (context.frame).bounds, context.window)
               : context.window != tag<space::output> (input.bounds ()))
       || (spec.uses_target && !context.delivery)
-      || (spec.model == color_model::none && !context.sensor))
+      || (op.histogram () && !context.histogram))
     throw std::invalid_argument ("operation input requirements not met");
   return kernel_for (spec.name) (chain, input, op.settings, context);
 }

@@ -26,10 +26,10 @@ _refresh (GtkWidget *slider, const edit &image, instance_id target,
           exposure_field field)
 {
   const auto item = std::ranges::find (image.stack, target, &instance::id);
-  const auto *e = item == image.stack.end ()
-                      ? nullptr
-                      : std::get_if<exposure> (&item->params);
-  gtk_widget_set_sensitive (slider, e != nullptr);
+  const auto e = item == image.stack.end ()
+                     ? std::nullopt
+                     : item->params.find<exposure_settings> ();
+  gtk_widget_set_sensitive (slider, e.has_value ());
   if (e)
     bauhaus::set_value (slider, exposure_value (*e, field));
 }

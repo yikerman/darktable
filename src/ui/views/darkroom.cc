@@ -493,9 +493,9 @@ darkroom::add_exposure ()
     return;
   const auto &[image, source] = *shown;
   const auto root = image->document.editor.current ();
-  const bool first = std::ranges::none_of (
-      root->stack, [] (const instance &i)
-        { return std::holds_alternative<exposure> (i.params); });
+  const bool first
+      = std::ranges::none_of (root->stack, [] (const instance &i)
+                                { return i.params.is<exposure_settings> (); });
   const auto e = default_exposure (first, root->input != input_kind::rgb,
                                    root->input == input_kind::monochrome,
                                    source.facts.baseline_exposure);
@@ -510,19 +510,10 @@ darkroom::add_operation (std::string_view name)
   if (!image || last_id == std::numeric_limits<std::int64_t>::max ())
     return false;
   const auto root = image->document.editor.current ();
-  std::optional<instance_id> before;
-  if (operation (name).model == color_model::none)
-    {
-      auto it = std::ranges::find_if (
-          root->stack, [] (const instance &i)
-            { return std::holds_alternative<demosaic> (i.params); });
-      if (it == root->stack.end ())
-        return false;
-      before = it->id;
-    }
   const auto result = image->actions.send (
       image->document.editor.id (),
-      add_instance{ { instance_id{ ++last_id }, defaults (name) }, before });
+      add_instance{ { instance_id{ ++last_id }, defaults (name) },
+                    place_for (*root, operation (name)) });
   return result == action_result::changed;
 }
 
@@ -553,9 +544,8 @@ darkroom::bind_panels ()
           const auto item = std::ranges::find (stack, id, &instance::id);
           if (item == stack.end ())
             return;
-          const auto *op = std::get_if<operation_values> (&item->params);
           const auto space
-              = op && operation (op->name).model == color_model::lab
+              = operation (item->params.name).model == color_model::lab
                     ? measurement_space::linear_rec709
                     : measurement_space::working;
           start_sample (
@@ -792,8 +782,7 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
   else
     {
       std::optional<instance_id> through;
-      if (!stack.empty ()
-          && std::holds_alternative<exposure> (stack.back ().params))
+      if (!stack.empty () && stack.back ().params.is<exposure_settings> ())
         through = stack.back ().id;
       observe ({ { measurement_kind::picker, measurement_space::working,
                    region, through } });
@@ -829,7 +818,8 @@ darkroom::refresh_readings ()
       receive (*pick);
       return;
     }
-  suggestion = exposure_suggestion::from (*primary.view, 0);
+  suggestion = exposure_suggestion::from (*primary.view, 0,
+                                          camera_exposure (shown->source));
   gtk_widget_set_visible (apply_sample, suggestion.has_value ());
 }
 
@@ -857,7 +847,6 @@ darkroom::request (screen &s)
           options.display->proof = s.simulation;
           options.display->paper = s.paper;
         }
-      options.exposure.emplace (source.source, camera_exposure (source));
       if (&s == &primary)
         {
           suggestion.reset ();
@@ -994,8 +983,7 @@ darkroom::exposure_slider (instance_id target) const
     return nullptr;
   const auto &stack = current ()->document.editor.current ()->stack;
   const auto item = std::ranges::find (stack, target, &instance::id);
-  return item != stack.end ()
-                 && std::holds_alternative<exposure> (item->params)
+  return item != stack.end () && item->params.is<exposure_settings> ()
              ? modules->control (target)
              : nullptr;
 }

@@ -7,6 +7,7 @@
 
 #include "runtime/frame_output.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/render.h"
 #include "ui/gui/presenter.hpp"
 
 #include <cmath>
@@ -80,9 +81,11 @@ main ()
   for (int i = 0; i < 15; ++i)
     for (int c = 0; c < 4; ++c)
       pixels (7 + i % 5, 13 + i / 5, c) = cases::chart[i][c];
-  auto render = [pixels, id = source.id ()] (request_ptr request)
+  const auto original
+      = cases::rgb_original (source.id (), pixels, DT_COLORSPACE_LIN_REC2020);
+  auto render = [original] (request_ptr request)
     {
-      auto out = evaluate_cpu (prepare_render (request), { id, pixels });
+      auto out = evaluate_photo (request, original);
       return std::make_shared<const render_frame> (make_frame (*request, out));
     };
 
@@ -98,9 +101,7 @@ main ()
   // an odd-origin crop ending on the last physical row has no trailing padding
   const auto padded = [&]
     {
-      auto frame
-          = make_frame (*preview, evaluate_cpu (prepare_render (preview),
-                                                { source.id (), pixels }));
+      auto frame = make_frame (*preview, evaluate_photo (preview, original));
       auto storage = image_buffer::allocate ({ 5, 13, 7, 3 },
                                              frame.pixels.format (), grid);
       for (int y = 13; y < 16; ++y)

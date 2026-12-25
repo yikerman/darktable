@@ -87,16 +87,11 @@ void require_closed (context &c, std::span<const version_info> versions);
 
 value describe (const settings &params);
 record describe (const instance &item);
-const char *operation_name (const settings &params);
 value operation_schema (std::string_view name);
-std::vector<std::string> operation_names ();
 settings default_settings (std::string_view name);
-settings patch (settings params, const record &fields,
-                exposure_facts facts = {});
-void change (edit_session &session, edit_actions &actions, const list &changes,
-             exposure_facts facts = {});
-
-exposure_facts camera_facts (const pinned_source &source);
+settings patch (settings params, const record &fields);
+void change (edit_session &session, edit_actions &actions,
+             const list &changes);
 
 step import_images (context &, const record &);
 step render (context &, const record &);

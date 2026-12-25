@@ -8,6 +8,8 @@
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/portable.h"
 #include "catalog/retention.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "session/jobs/pinned_export.h"
 #include "session/session_store.h"
 #include "tests/unit/support/profile.h"
@@ -37,7 +39,7 @@ main ()
     auto child = document_session::open (store, b);
     edit value = *child.editor.current ();
     value.stack.push_back (
-        { instance_id{ 1 }, exposure{}, true, mask_id{ 3 } });
+        { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 3 } });
     value.masks.emplace (mask_id{ 3 },
                          mask{ instance_id{ 1 }, mask_data.id () });
     child.resources.assets.emplace (mask_data.id (), mask_data);
@@ -47,7 +49,8 @@ main ()
     nested = *child.version ().head;
     auto parent = document_session::open (store, a);
     auto next = *parent.editor.current ();
-    next.stack.push_back ({ instance_id{ 9 }, overlay{ nested, {} } });
+    next.stack.push_back (
+        { instance_id{ 9 }, overlay_settings{ nested, {} } });
     parent.resources.assets = child.resources.assets;
     parent.resources.revisions.emplace (nested, child.editor.current ());
     parent.editor.apply (next);

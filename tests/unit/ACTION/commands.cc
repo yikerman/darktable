@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/edit_action.h"
 using namespace dt;
 
@@ -14,8 +15,8 @@ main ()
   constexpr instance_id a{ 31 }, b{ 12 };
   constexpr mask_id shared{ 2 };
   edit image{};
-  image.stack
-      = { { a, exposure{}, true, shared }, { b, exposure{}, true, shared } };
+  image.stack = { { a, exposure_settings{}, true, shared },
+                  { b, exposure_settings{}, true, shared } };
   image.masks
       = { { shared,
             { a, threshold{ guide::candidate, channel::red, .5f } } } };
@@ -76,6 +77,6 @@ main ()
         { stable &= std::get<live_edit> (e).root == session.current (); });
   if (actions.send (id, set_exposure{ a, exposure_field::ev, 1 }) != changed
       || !stable || received.back ().affected != std::vector{ b }
-      || std::get<exposure> (session.current ()->stack[1].params).ev != -1)
+      || session.current ()->stack[1].params.as<exposure_settings> ().ev != -1)
     return 7;
 }

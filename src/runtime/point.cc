@@ -7,9 +7,8 @@
 
 #include "runtime/point.h"
 
-#include "kernels/colorcontrast.h"
-#include "kernels/exposure.h"
 #include "kernels/lab_to_rgb.h"
+#include "kernels/primaries.h"
 #include "kernels/rgb_to_lab.h"
 
 #include <stdexcept>
@@ -57,20 +56,12 @@ _point (const image_buffer &input, color_model from, color_model to,
 }
 
 image_buffer
-apply_exposure (const image_buffer &input, exposure_transform p,
-                device_chain *chain)
+apply_matrix (const image_buffer &rgb, const std::array<float, 9> &m,
+              device_chain *chain)
 {
-  return _point (input, color_model::rgb, color_model::rgb, chain,
-                 kernels::exposure, p.black, p.scale);
-}
-
-image_buffer
-apply_color_contrast (const image_buffer &lab, color_contrast p,
-                      device_chain *chain)
-{
-  return _point (lab, color_model::lab, color_model::lab, chain,
-                 kernels::colorcontrast, p.a_scale, p.a_offset, p.b_scale,
-                 p.b_offset, p.unbound);
+  return _point (rgb, color_model::rgb, color_model::rgb, chain,
+                 kernels::primaries, m[0], m[1], m[2], m[3], m[4], m[5], m[6],
+                 m[7], m[8]);
 }
 
 image_buffer

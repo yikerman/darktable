@@ -18,10 +18,9 @@ TOOLKIT = re.compile(r"(gtk|gdk|gsk|gdk-pixbuf|adwaita)(/|\.h)")
 
 
 class Rules:
-    def __init__(self, uses, panel, exceptions):
+    def __init__(self, uses, panel):
         self.uses = {layer: set(filter(None, lower.split(","))) for layer, lower in (u.split(":") for u in uses)}
         self.panel = re.compile(panel)
-        self.exceptions = {tuple(e.split(":")) for e in exceptions}
 
     def layer(self, path):
         first = path.split("/")[0]
@@ -36,7 +35,7 @@ def violations(root, rules):
         if path.suffix in (".cc", ".c", ".h", ".hpp", ".inc") and not name.startswith(("external/", "tests/")):
             files[name] = INCLUDE.findall(path.read_text(errors="replace"))
 
-    found, used, edges, system = [], set(), {}, {}
+    found, edges, system = [], {}, {}
     for name, includes in files.items():
         layer = rules.layer(name)
         if not layer:
@@ -57,11 +56,7 @@ def violations(root, rules):
             owner = rules.layer(resolved or "kernels") if resolved or GENERATED.fullmatch(target) else layer
             if not owner or owner == layer or owner in rules.uses[layer]:
                 continue
-            exception = (layer, Path(resolved or target).parent.as_posix())
-            if exception in rules.exceptions:
-                used.add(exception)
-            else:
-                found.append(f"{name}: {layer} includes {target} of {owner}")
+            found.append(f"{name}: {layer} includes {target} of {owner}")
 
     for what, allowed in (("GTK", {"ui", "app"}), ("sqlite3.h", {"catalog"})):
         for name in edges:
@@ -75,17 +70,15 @@ def violations(root, rules):
                     if follow not in seen:
                         seen.add(follow)
                         queue.append((*chain, follow))
-    found += [f"the exception {a}:{b} is not needed any more" for a, b in sorted(rules.exceptions - used)]
     return found
 
 
 CLEAN = {
     "core/value.h": "",
-    "ir/edit.h": '#include "core/value.h"\n#include "ops/sensor/settings.h"',
-    "runtime/evaluate.cc": '#include "ir/edit.h"\n#include "kernels/blur.h"\n#include "ops/sensor/process.h"',
-    "ops/sensor/settings.h": "",
-    "ops/sensor/process.h": '#include "settings.h"',
-    "ops/other/process.h": "",
+    "ir/edit.h": '#include "core/value.h"',
+    "runtime/evaluate.cc": '#include "ir/edit.h"\n#include "kernels/blur.h"',
+    "ops/other/settings.h": "",
+    "ops/other/process.h": '#include "settings.h"',
     "ops/other/panel.cc": '#include "ui/panel.hpp"\n#include <gtk/gtk.h>',
     "catalog/sql.h": "#include <sqlite3.h>",
     "catalog/store.h": "",
@@ -113,7 +106,7 @@ def write(root, files):
 
 
 def check_planted(uses, panel):
-    rules = Rules(uses, panel, ["ir:ops/sensor", "runtime:ops/sensor"])
+    rules = Rules(uses, panel)
     with tempfile.TemporaryDirectory() as where:
         root = Path(where)
         write(root, CLEAN)
@@ -124,16 +117,13 @@ def check_planted(uses, panel):
             found = violations(root, rules)
             assert any(f.startswith(name) and reason in f for f in found), (name, line, found)
             write(root, {name: before}) if before is not None else (root / name).unlink()
-        write(root, {"runtime/evaluate.cc": ""})
-        assert violations(root, rules) == ["the exception runtime:ops/sensor is not needed any more"]
 
 
 def check_configure(cmake, table):
-    layers = {"core": "low", "catalog": "store", "ops/demosaic": "demosaic", "ops": "code", "runtime": "run", "ui": "top"}
+    layers = {"core": "low", "catalog": "store", "ops": "code", "runtime": "run", "ui": "top"}
     links = {
         "": None,
         "target_link_libraries(top INTERFACE low store)": None,
-        "target_link_libraries(run INTERFACE demosaic)": None,
         "target_link_libraries(low INTERFACE run)": "low is in the layer core and cannot link run of runtime",
         "target_link_libraries(run INTERFACE code)": "run is in the layer runtime and cannot link code of ops",
         "target_link_libraries(store INTERFACE $<TARGET_OBJECTS:top>)": "cannot link top of ui",
@@ -162,13 +152,12 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--uses", nargs="+")
     parser.add_argument("--panel")
-    parser.add_argument("--exceptions", nargs="*", default=[])
     parser.add_argument("--cmake")
     parser.add_argument("--table")
     args = parser.parse_args()
     check_planted(args.uses, args.panel)
     check_configure(args.cmake, args.table)
-    found = violations(args.source, Rules(args.uses, args.panel, args.exceptions))
+    found = violations(args.source, Rules(args.uses, args.panel))
     print("\n".join(found))
     return bool(found)
 

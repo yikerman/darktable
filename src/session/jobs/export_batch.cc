@@ -226,7 +226,6 @@ delivery_options (const photo_delivery &delivery, const edit &image,
   options.depth = delivery.depth;
   options.dithering = delivery.dithering;
   options.plane = delivery.plane;
-  options.exposure.emplace (image.source, camera_exposure (original));
   if (model == color_model::cmyk)
     options.format = { model, channel_role::ink };
   if (delivery.max_width || delivery.max_height)

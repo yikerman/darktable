@@ -10,7 +10,8 @@
 
 namespace dt::ops
 {
-extern const operation_spec crop_spec, margins_spec, quarter_turn_spec;
+extern const operation_spec blurs_spec, crop_spec, exposure_spec, margins_spec,
+    quarter_turn_spec;
 }
 
 namespace dt
@@ -18,9 +19,10 @@ namespace dt
 std::span<const operation_spec *const>
 operations ()
 {
-  static const operation_spec *const entries[]{ &ops::crop_spec,
-                                                &ops::margins_spec,
-                                                &ops::quarter_turn_spec };
+  static const operation_spec *const entries[]{
+    &ops::blurs_spec, &ops::crop_spec, &ops::exposure_spec, &ops::margins_spec,
+    &ops::quarter_turn_spec
+  };
   return entries;
 }
 }

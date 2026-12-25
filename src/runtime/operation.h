@@ -14,6 +14,8 @@
 
 namespace dt
 {
+struct raw_histogram;
+
 struct operation_context
 {
   operation_frame frame; // of the complete input
@@ -21,9 +23,14 @@ struct operation_context
   // operation has geometry
   output_area window;
   dt_colorspaces_color_profile_type_t working;
+  // of a picture that an operation makes from a mosaic
+  sample_format rgb{ color_model::rgb, channel_role::alpha };
+  sensor_levels saturation{ 1, 1, 1, 1 }; // of the input
   const bound_target *delivery = nullptr;
   const std::map<asset_id, pinned_asset> *assets = nullptr;
-  const input_facts *sensor = nullptr;
+  const raw_histogram *histogram = nullptr; // see operation_spec::histogram
+  // the picture of a layer_source, complete and in the working space
+  const image_buffer *layer = nullptr;
   const typed_settings *view = nullptr; // see operation_spec::view
 };
 
@@ -48,8 +55,33 @@ struct erased_kernel<Function>
   }
 };
 
+// an operation before rgb that measures its complete input puts the result
+// into settings that a window needs no more than itself for. it is declared
+// with RESOLVE and defines
+// NAME_settings NAME_resolve (const image_buffer &complete,
+//                             const NAME_settings &,
+//                             const operation_context &);
+// NAME of the resolved settings on a window equals this window of the whole
+using operation_resolver
+    = typed_settings (const image_buffer &, const typed_settings &,
+                      const operation_context &);
+
+template <auto Function> struct erased_resolver;
+template <class T, T (*Function) (const image_buffer &, const T &,
+                                  const operation_context &)>
+struct erased_resolver<Function>
+{
+  static typed_settings
+  run (const image_buffer &complete, const typed_settings &settings,
+       const operation_context &context)
+  {
+    return typed_settings (Function (complete, settings.as<T> (), context));
+  }
+};
+
 // from the generated list of src/ops, like operations()
 operation_kernel &kernel_for (std::string_view name);
+operation_resolver *resolver_for (std::string_view name); // or null
 image_buffer apply_operation (device_chain &chain, const image_buffer &input,
                               const bound_operation &op,
                               const operation_context &context);

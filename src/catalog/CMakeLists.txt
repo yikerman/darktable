@@ -22,7 +22,7 @@ add_library(dt_revision STATIC revision.cc)
 target_link_libraries(dt_revision PUBLIC dt_versions dt_refs dt_codec)
 
 add_library(dt_style STATIC edit_style.cc)
-target_link_libraries(dt_style PUBLIC dt_revision dt_browse dt_field)
+target_link_libraries(dt_style PUBLIC dt_revision dt_browse dt_codec)
 
 add_library(dt_file_ops STATIC file_ops.cc)
 target_link_libraries(dt_file_ops PUBLIC dt_versions PRIVATE dt_queue)

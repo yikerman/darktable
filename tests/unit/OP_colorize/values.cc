@@ -31,7 +31,7 @@ main ()
 
   edit image{};
   image.stack.push_back ({ instance_id{ 5 }, defaults ("colorize") });
-  auto &p = std::get<operation_values> (image.stack.front ().params);
+  auto &p = image.stack.front ().params;
   auto apply = [&]
     {
       return cases::apply (p, lab, backend::cpu, memory_budget{ 4096 }).pixels;

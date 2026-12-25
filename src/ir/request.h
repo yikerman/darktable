@@ -9,7 +9,6 @@
 
 #include "core/bound_target.h"
 #include "core/encoded_image.h"
-#include "ir/exposure_edit.h"
 #include "ir/revision_refs.h"
 #include <set>
 
@@ -83,7 +82,6 @@ struct render_options
   sample_format format{ color_model::rgb, channel_role::alpha };
   precision depth = precision::f32;
   dither dithering = dither::none;
-  std::map<source_id, exposure_facts> exposure{};
   std::optional<instance_id> through{};
   // instances of this edit whose change of frame the view leaves out, such as
   // a crop while its edges are adjusted

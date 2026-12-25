@@ -9,7 +9,7 @@
 
 #include "ir/edit_events.h"
 #include "ir/edit_order.h"
-#include "ir/exposure_edit.h"
+#include "ops/exposure/edit.h"
 #include "session/edit_session.h"
 
 namespace dt

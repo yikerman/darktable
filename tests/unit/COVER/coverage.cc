@@ -7,6 +7,7 @@
 
 #include "runtime/coverage.h"
 #include "dt_hl_exposure_cpu.h"
+#include "ops/exposure/settings.h"
 #include "tests/unit/support/cases.h"
 
 #include <stdexcept>
@@ -49,8 +50,9 @@ main ()
 
   const instance_id producer{ 3 };
   const mask_id shared{ 10 }, a{ 11 }, b{ 12 }, zero{ 13 }, inactive{ 14 };
-  instance plus{ producer, exposure{ 1 }, true, shared };
-  const instance minus{ instance_id{ 9 }, exposure{ -1 }, true, shared };
+  instance plus{ producer, exposure_settings{ 1 }, true, shared };
+  const instance minus{ instance_id{ 9 }, exposure_settings{ -1 }, true,
+                        shared };
   auto candidate = image_buffer::allocate (bounds, rgba, grid);
   if (dt_hl_exposure_cpu (input.raw (), 0.f, 2.f, candidate.raw ()))
     return 1;

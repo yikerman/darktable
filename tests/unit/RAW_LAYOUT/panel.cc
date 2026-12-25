@@ -6,6 +6,8 @@
 */
 
 #include "fixtures.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -41,7 +43,7 @@ main ()
       {
         for (const auto &item :
              room.current ()->document.editor.current ()->stack)
-          if (auto *d = std::get_if<demosaic> (&item.params))
+          if (const auto d = item.params.find<demosaic_settings> ())
             return std::pair{ item.id, *d };
         g_error ("missing demosaic");
       };
@@ -75,14 +77,15 @@ main ()
     // reset restores the monochrome exposure defaults
     auto &image = *room.current ();
     const auto last = image.document.editor.current ()->stack.back ();
-    auto changed = std::get<exposure> (last.params);
+    auto changed = last.params.as<exposure_settings> ();
     changed.ev = 1;
     image.actions.send (image.document.editor.id (),
                         replace_settings{ last.id, changed });
     if (!room.panels ()->reset (last.id))
       return 6;
-    const auto &e = std::get<exposure> (
-        image.document.editor.current ()->stack.back ().params);
+    const auto &e = image.document.editor.current ()
+                        ->stack.back ()
+                        .params.as<exposure_settings> ();
     if (e.ev != 0 || e.black != 0 || !e.compensate_bias)
       return 7;
     wait ();

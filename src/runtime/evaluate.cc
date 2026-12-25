@@ -1,68 +1,34 @@
-/*
-    This file is part of darktable,
-    Copyright (C) 2026 darktable developers.
-
-    SPDX-License-Identifier: GPL-3.0-or-later
-*/
-
 #include "runtime/evaluate.h"
 #include "codecs/render_assets.h"
+#include "kernels/scharr.h"
+#include "runtime/camera.h"
 #include "runtime/coverage.h"
 #include "runtime/delivery.h"
-#include "runtime/operation.h"
 #include "runtime/point.h"
-#include "runtime/secondary.h"
-#include "runtime/support.h"
+#include "runtime/spatial.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace dt
 {
-static image_buffer
-_convert (const image_buffer &input, color_conversion conversion,
-          dt_colorspaces_color_profile_type_t working, device_chain *chain)
+operation_context
+context_of (const prepared_render &plan, const prepared_stage &stage,
+            const prepared_step &step, pixel_rect window)
 {
-  switch (conversion)
-    {
-    case color_conversion::none:
-      return input;
-    case color_conversion::rgb_to_lab:
-      return rgb_to_lab (input, working, chain);
-    case color_conversion::lab_to_rgb:
-      return lab_to_rgb (input, working, chain);
-    }
-  throw std::invalid_argument ("unknown conversion");
-}
-
-static image_buffer
-_apply (const image_buffer &input, const prepared_step &step,
-        const settings &params, const render_input &source, const edit &image,
-        const bound_target &target, pixel_rect domain, device_chain *chain)
-{
-  if (step.transform)
-    return apply_exposure (input, *step.transform, chain);
-  if (auto *contrast = std::get_if<color_contrast> (&params))
-    return apply_color_contrast (input, *contrast, chain);
-  if (auto *balance = std::get_if<white_balance> (&params))
-    return apply_white_balance (input, *balance, {});
-  if (auto *adapt = std::get_if<calibration> (&params))
-    return apply_calibration (input, image.working, *adapt,
-                              step.followed_balance,
-                              source.camera.value_or (camera_profile{}));
-  if (auto *tone = std::get_if<sigmoid_settings> (&params))
-    return apply_sigmoid_ratio (input, target, *tone);
-  if (auto *filter = std::get_if<blur> (&params))
-    return apply_blur (input, *filter, input.bounds (), chain);
-  if (auto *noise = std::get_if<seeded_noise> (&params))
-    return apply_noise (input, *noise, input.bounds (), chain);
-  if (auto *patch = std::get_if<clone_patch> (&params))
-    {
-      required_input (params,
-                      { tag<space::input> (domain), input.grid ().scale },
-                      tag<space::output> (input.bounds ()));
-      return apply_clone (input, *patch, input.bounds (), chain);
-    }
-  throw std::invalid_argument ("operation unavailable for this input");
+  const auto &request = *plan.request;
+  const bool viewed
+      = plan.view && &stage == &plan.stages.back ()
+        && stage.image->stack[step.index].id == request.options.view->id;
+  return { .frame = step.frame,
+           .window = tag<space::output> (window),
+           .working = stage.image->working,
+           .rgb = step.output,
+           .saturation = step.saturation,
+           .delivery = &request.delivery,
+           .assets = &request.closure.resources.assets,
+           .histogram = stage.histogram.get (),
+           .view = viewed ? &*plan.view : nullptr };
 }
 
 static observation
@@ -93,44 +59,68 @@ _observe (const render_request &request, const image_buffer &image,
                   measurement);
 }
 
+static image_buffer
+_in_working_space (const image_buffer &layer,
+                   dt_colorspaces_color_profile_type_t from,
+                   dt_colorspaces_color_profile_type_t to, device_chain *chain)
+{
+  return from == to ? layer
+                    : lab_to_rgb (rgb_to_lab (layer, from, chain), to, chain);
+}
+
 static evaluated_image
 _stage (const prepared_render &plan, const prepared_stage &stage,
-        const render_input &input,
-        const std::map<std::size_t, image_buffer> &layers, pixel_rect region,
-        device_chain *chain = nullptr)
+        render_input input, const std::map<std::size_t, image_buffer> &layers,
+        pixel_rect region, device_chain *chain = nullptr,
+        device_stats *execution = nullptr)
 {
   const auto &request = *plan.request;
   const auto &options = request.options;
   const bool root = &stage == &plan.stages.back ();
   const edit &image = *stage.image;
-  if (input.source != image.source)
-    throw std::invalid_argument ("wrong source for stage");
-  auto current = input.pixels;
-  auto domain = input.domain.value_or (current.bounds ());
-  auto detail = input.detail;
+  auto current = std::move (input.pixels);
+  std::optional<image_buffer> detail;
   coverage_planes planes;
   std::vector<observation> readings (root ? options.measurements.size () : 0);
-  auto map_to = [&] (const grid_map &map, pixel_rect window)
-    {
-      auto result = transport ({ current, planes }, map, window).value ();
-      current = std::move (result.pixels);
-      planes = std::move (result.masks);
-      if (detail)
-        detail = transport ({ *detail, {} }, map, window)->pixels;
-      domain = map.bounds ();
-    };
-  const auto run = [&] (const image_buffer &in, const bound_operation &op,
+  const auto run = [&] (const image_buffer &in, const prepared_step &step,
                         const operation_context &context)
     {
-      return chain ? apply_operation (*chain, in, op, context)
-                   : run_operation (in, op, context, plan.device,
-                                    memory_budget (SIZE_MAX), plan.stop)
-                         .pixels;
+      if (chain)
+        return apply_operation (*chain, in, step.op, context);
+      const auto result = run_operation (in, step.op, context, plan.device,
+                                         memory_budget (SIZE_MAX), plan.stop);
+      if (execution)
+        *execution += result.stats;
+      return result.pixels;
+    };
+  // the picture of the camera becomes one in the working space
+  const auto enter_rgb = [&] (const prepared_step &step)
+    {
+      const auto &facts = *step.frame.facts;
+      const bool combined = combined_colors (facts.kind ());
+      if (stage.detail)
+        {
+          // detail measures the camera signal before white balance
+          // (develop/masks/detail.c:128). those gains no longer correspond to
+          // the channels of combined sensor colors
+          const auto g
+              = combined ? sensor_levels{ 1, 1, 1, 1 } : step.saturation;
+          detail = invoke_image (chain, current.bounds (),
+                                 { color_model::none, channel_role::coverage },
+                                 current.grid (), kernels::scharr, current,
+                                 1 / g[0], 1 / g[1], 1 / g[2]);
+        }
+      if (combined)
+        return;
+      const auto matrix = camera_to_working (facts, image.working);
+      std::array<float, 9> columns;
+      std::copy_n (matrix.begin (), columns.size (), columns.begin ());
+      current = apply_matrix (current, columns, chain);
     };
   const auto produce
       = [&] (const prepared_step &step, const image_buffer *candidate)
     {
-      const mask_domain frame{ domain, image.working,
+      const mask_domain frame{ step.change.bounds, image.working,
                                detail ? &*detail : nullptr };
       for (const auto id : step.produce)
         {
@@ -146,13 +136,7 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
                                              chain, frame));
         }
     };
-  if (input.first_step)
-    {
-      const auto &demosaiced = stage.steps[input.first_step - 1];
-      produce (demosaiced, &current);
-      for (auto id : demosaiced.release)
-        planes.erase (id);
-    }
+
   for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
     {
       check_canceled (plan.stop);
@@ -160,67 +144,53 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
       if (current.format () != step.input)
         throw std::invalid_argument ("wrong input sample format");
       const instance &item = image.stack[step.index];
-      const bool viewed = root && options.view && options.view->id == item.id;
       for (auto index : step.measurements)
         if (options.measurements[index].before)
           readings[index]
               = _observe (request, current, options.measurements[index]);
-      const auto &op = step.bound;
-      const bool moves = op && op->spec->geometry;
-      const operation_frame frame{ tag<space::input> (domain),
-                                   current.grid ().scale };
-      if (moves && step.apply)
+      auto context
+          = context_of (plan, stage, step,
+                        !step.moves ()           ? current.bounds ()
+                        : input.windows.empty () ? step.change.bounds
+                                                 : input.windows[i + 1]);
+      std::optional<image_buffer> candidate;
+      if (step.replaces ())
         {
-          // masks and detail follow the photograph into the new frame
-          const auto to = op->geometry (frame).bounds;
-          const operation_context context{
-            .frame = frame,
-            .window = input.windows.empty ()
-                          ? to
-                          : tag<space::output> (input.windows[i + 1]),
-            .working = image.working,
-            .delivery = &request.delivery
-          };
-          current = run (current, *op, context);
+          current = run (current, step, context);
           for (auto &[id, plane] : planes)
             if (plane)
-              plane = run (*plane, *op, context);
+              plane = run (*plane, step, context);
           if (detail)
-            detail = run (*detail, *op, context);
-          domain = to;
+            detail = run (*detail, step, context);
+          if (step.input.model != step.output.model)
+            enter_rgb (step);
+          candidate = current;
         }
-
-      std::optional<image_buffer> candidate;
-      if (moves)
-        candidate = current;
+      else if (step.op.spec->geometry)
+        candidate = current; // what a mask of a bypassed one can compare
       else if (step.candidate)
         {
-          const auto in = _convert (current, step.enter, image.working, chain);
-          if (op)
+          std::optional<image_buffer> layer;
+          if (step.layer)
             {
-              const operation_context context{
-                .frame = frame,
-                .window = tag<space::output> (in.bounds ()),
-                .working = image.working,
-                .delivery = &request.delivery,
-                .assets = &request.closure.resources.assets,
-                .view = viewed ? &*plan.view : nullptr
-              };
-              candidate = _convert (run (in, *op, context), step.leave,
-                                    image.working, chain);
+              layer
+                  = _in_working_space (layers.at (*step.layer),
+                                       plan.stages[*step.layer].image->working,
+                                       image.working, chain);
+              if (layer->grid () != current.grid ())
+                throw std::invalid_argument ("incompatible overlay samples");
+              context.layer = &*layer;
             }
-          else if (step.secondary)
-            candidate = apply_overlay (
-                in, domain, layers.at (*step.secondary),
-                plan.stages[*step.secondary].image->working, image.working);
-          else
-            candidate = _convert (_apply (in, step, item.params, input, image,
-                                          request.delivery, domain, chain),
-                                  step.leave, image.working, chain);
+          candidate = step.op.spec->model == color_model::lab
+                          ? lab_to_rgb (run (rgb_to_lab (current,
+                                                         image.working, chain),
+                                             step, context),
+                                        image.working, chain)
+                          : run (current, step, context);
         }
       produce (step, candidate ? &*candidate : nullptr);
-      if (step.apply)
-        current = viewed
+      if (step.apply && !step.replaces ())
+        current = context.view
                           || (!item.coverage && item.opacity == 1
                               && item.mode == DEVELOP_BLEND_NORMAL2)
                       ? *candidate
@@ -240,9 +210,14 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
     return { current, {} };
   if (current.grid () != options.grid)
     {
-      const grid_map mapping (domain, 1, options.grid);
-      map_to (mapping,
-              options.measurements.empty () ? region : mapping.bounds ());
+      const grid_map map (stage.frame.bounds, 1, options.grid);
+      const auto window
+          = options.measurements.empty () ? region : map.bounds ();
+      auto result = transport ({ current, planes }, map, window).value ();
+      current = std::move (result.pixels);
+      planes = std::move (result.masks);
+      if (detail)
+        detail = transport ({ *detail, {} }, map, window)->pixels;
     }
   for (std::size_t i = 0; i < options.measurements.size (); ++i)
     if (!options.measurements[i].through)
@@ -264,40 +239,22 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
   return { current.crop (region), plane, detail, std::move (readings) };
 }
 
-static bool
-_resident (const prepared_render &plan, const render_input &input)
-{
-  const auto &options = plan.request->options;
-  if (plan.device == backend::cpu || options.plane || options.detail
-      || options.grid != input.pixels.grid ())
-    return false;
-  const auto &stage = plan.stages.back ();
-  bool writes = false;
-  for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
-    {
-      const auto &step = stage.steps[i];
-      writes |= step.apply;
-      if (!step.candidate)
-        continue;
-      const auto &p = stage.image->stack[step.index].params;
-      if (!step.transform && !std::holds_alternative<operation_values> (p)
-          && !std::holds_alternative<color_contrast> (p)
-          && !std::holds_alternative<blur> (p)
-          && !std::holds_alternative<seeded_noise> (p)
-          && !std::holds_alternative<clone_patch> (p))
-        return false;
-    }
-  return writes;
-}
-
 evaluated_image
-evaluate_window (const prepared_render &plan, const render_input &input,
+evaluate_window (const prepared_render &plan, render_input input,
                  pixel_rect region, device_stats *execution,
                  std::size_t device_limit)
 {
   const auto &stage = plan.stages.back ();
-  if (!_resident (plan, input))
-    return _stage (plan, stage, input, {}, region);
+  const auto &options = plan.request->options;
+  // planes and resampling are still computed on the host
+  const bool resident
+      = plan.device != backend::cpu && !options.plane && !options.detail
+        && options.grid == sample_grid{ stage.frame.scale }
+        && std::ranges::any_of (stage.steps.begin () + input.first_step,
+                                stage.steps.end (), &prepared_step::apply);
+  if (!resident)
+    return _stage (plan, stage, std::move (input), {}, region, nullptr,
+                   execution);
   auto result = run_device (
       plan.device, memory_budget (device_limit), plan.stop,
       [&] (device_chain &chain)
@@ -308,9 +265,10 @@ evaluate_window (const prepared_render &plan, const render_input &input,
 }
 
 evaluated_image
-evaluate_cpu (const prepared_render &plan, const render_input &input,
-              const std::map<revision_id, render_input> &secondary,
-              std::size_t retained_limit)
+evaluate_frame (
+    const prepared_render &plan,
+    const std::function<render_input (const prepared_stage &)> &load,
+    std::size_t retained_limit)
 {
   // dependency order makes a local self-view an earlier evaluation of the same
   // original. no recursive renderer or lookup of a live version is needed.
@@ -318,31 +276,27 @@ evaluate_cpu (const prepared_render &plan, const render_input &input,
   for (std::size_t i = 0; i + 1 < plan.stages.size (); ++i)
     {
       const auto &stage = plan.stages[i];
-      if (stage.key.revision && !secondary.contains (*stage.key.revision))
-        throw std::invalid_argument ("missing secondary input");
-      const auto &source
-          = stage.key.revision ? secondary.at (*stage.key.revision) : input;
-      const auto bytes = source.pixels.raw ()->size_in_bytes ();
+      const pixel_rect frame = stage.frame.bounds;
+      const auto bytes
+          = std::size_t (frame.width) * frame.height * 4 * sizeof (float);
       if (bytes > retained_limit)
         throw std::bad_alloc ();
       retained_limit -= bytes;
       layers.emplace (
-          i, _stage (plan, stage, source, layers, source.pixels.bounds ())
-                 .pixels);
-      std::erase_if (
-          layers,
-          [&] (const auto &entry)
-            {
-              if (plan.stages[entry.first].last_reader != i)
-                return false;
-              const auto &key = plan.stages[entry.first].key;
-              const auto &original
-                  = key.revision ? secondary.at (*key.revision) : input;
-              retained_limit += original.pixels.raw ()->size_in_bytes ();
-              return true;
-            });
+          i, _stage (plan, stage, load (stage), layers, frame).pixels);
+      std::erase_if (layers,
+                     [&] (const auto &entry)
+                       {
+                         if (plan.stages[entry.first].last_reader != i)
+                           return false;
+                         retained_limit
+                             += entry.second.raw ()->number_of_elements ()
+                                * sizeof (float);
+                         return true;
+                       });
     }
-  return _stage (plan, plan.stages.back (), input, layers,
+  const auto &root = plan.stages.back ();
+  return _stage (plan, root, load (root), layers,
                  plan.request->options.region);
 }
 }

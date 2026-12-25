@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "ui/panels/imageop_gui.hpp"
 
 #include <source_location>
@@ -64,7 +65,8 @@ main ()
   gtk_init ();
   const instance_id a{ 9 }, b{ 2 };
   edit initial{};
-  initial.stack = { { a, exposure{ 1 } }, { b, exposure{ -1 } } };
+  initial.stack
+      = { { a, exposure_settings{ 1 } }, { b, exposure_settings{ -1 } } };
   edit_session session (initial), reopened (initial);
   edit_events events;
   edit_actions actions (session, events), other (reopened, events);
@@ -108,7 +110,7 @@ main ()
   _send (_move (first, 70) + " mouseup 1");
   _wait ([&] { return !session.dragging (); });
   const auto committed = session.accepted ();
-  if (std::get<exposure> (committed->stack[0].params).ev != _shown (first)
+  if (committed->stack[0].params.as<exposure_settings> ().ev != _shown (first)
       || committed->stack[1] != initial.stack[1] || _shown (second) != -1)
     return 3;
 

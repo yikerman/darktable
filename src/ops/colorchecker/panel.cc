@@ -514,8 +514,7 @@ colorchecker_panel (const panel_context &context, instance_id id)
       = [s, refresh = std::move (panel.refresh)] (const instance &item)
     {
       refresh (item);
-      s->refresh (std::get<operation_values> (item.params)
-                      .as<colorchecker_settings> ());
+      s->refresh (item.params.as<colorchecker_settings> ());
     };
   return panel;
 }

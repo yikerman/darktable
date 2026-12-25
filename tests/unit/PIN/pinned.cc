@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "session/jobs/pinned_export.h"
 #include "tests/unit/support/profile.h"
 
@@ -29,11 +31,11 @@ _inspect (const pinned_export &input, std::stop_token)
          && request.delivery.settings.type == DT_COLORSPACE_PQ_REC2020
          && request.delivery.settings.peak == 1500
          && request.original ().bytes ().front () == 11
-         && std::get<exposure> (closure.root->stack.at (0).params).ev == 1
+         && closure.root->stack.at (0).params.as<exposure_settings> ().ev == 1
          && closure.order.front () == revision_stage{ layer, first }
          && closure.resources.originals.at (other.source)->bytes ().front ()
                 == 22
-         && std::get<exposure> (other.stack.at (0).params).ev == -1
+         && other.stack.at (0).params.as<exposure_settings> ().ev == -1
          && closure.resources.assets.at (asset).bytes ().front () == 33
          && input.output.format == export_format::tiff
          && input.output.collision == collision_policy::skip
@@ -60,11 +62,11 @@ main ()
     const pinned_asset asset (std::array<std::uint8_t, 1>{ 33 });
     edit foreground{}, background{};
     foreground.source = a.id ();
-    foreground.stack
-        = { { first, exposure{} }, { second, overlay{ layer, first } } };
+    foreground.stack = { { first, exposure_settings{} },
+                         { second, overlay_settings{ layer, first } } };
     background.source = b.id ();
-    background.stack = { { first, exposure{ -1 }, true, raster },
-                         { second, exposure{ 2 } } };
+    background.stack = { { first, exposure_settings{ -1 }, true, raster },
+                         { second, exposure_settings{ 2 } } };
     background.masks = { { raster, { first, asset.id () } } };
     edit_session editor (foreground), other (background);
     revision_resources available{ { { layer, other.accepted () } },
@@ -72,7 +74,7 @@ main ()
                                   { { a.id (), a }, { b.id (), b } } };
     auto *selected = &editor;
     const auto drag = editor.begin (first).value ();
-    foreground.stack.front ().params = exposure{ 1 };
+    foreground.stack.front ().params = exposure_settings{ 1 };
     editor.update (drag, foreground);
     live = editor.current ();
     nested = other.current ();
@@ -91,7 +93,7 @@ main ()
 
     selected = &other;
     editor.cancel (drag);
-    background.stack.front ().params = exposure{ 4 };
+    background.stack.front ().params = exposure_settings{ 4 };
     selected->apply (background);
     options.depth = precision::u8;
     output.path = paths.output / "B.tiff";

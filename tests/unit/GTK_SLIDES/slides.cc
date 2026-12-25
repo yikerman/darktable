@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -89,7 +90,8 @@ main ()
   cases::write_chart (b);
   cases::write_chart (c, 6);
   auto edited = prepare_import (b);
-  edited.defaults.stack.push_back ({ instance_id{ 1 }, exposure{ 1 } });
+  edited.defaults.stack.push_back (
+      { instance_id{ 1 }, exposure_settings{ 1 } });
   auto ids = import_photos (
       store, events,
       std::array{ prepare_import (a), edited, prepare_import (c) });

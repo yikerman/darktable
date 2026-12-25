@@ -7,61 +7,68 @@
 
 #pragma once
 
+#include "core/buffer.h"
 #include "ir/backend.h"
 #include "ir/request.h"
 #include <stop_token>
 
 namespace dt
 {
-enum class analysis_domain
-{
-  none,
-  full_raw
-};
-enum class color_conversion
-{
-  none,
-  rgb_to_lab,
-  lab_to_rgb
-};
+struct raw_histogram;
 
 struct prepared_step
 {
   std::size_t index; // in the immutable edit's stack
   bool apply, candidate;
-  sample_format input, operation, output;
-  color_conversion enter = color_conversion::none,
-                   leave = color_conversion::none;
-  std::optional<bound_operation> bound{}; // of a registered operation
-  std::optional<exposure_transform> transform{};
-  analysis_domain analysis = analysis_domain::none;
-  std::optional<white_balance> followed_balance{};
-  std::optional<std::size_t> secondary{}; // index into prepared_render::stages
-
-  // null selects the complete input where local bounds are not known
-  std::optional<pixel_rect> input_window{};
+  bound_operation op;
+  operation_frame frame; // of the complete input
+  // to the complete output. the frame stays if the step does not apply
+  frame_change change;
+  sensor_levels saturation; // of the input
+  sample_format input, output;
+  std::optional<std::size_t> layer{}; // index into prepared_render::stages
   std::vector<mask_id> produce{},
       release{}; // children first, release after blending
-  bool guide_input = false, guide_candidate = false;
   std::vector<std::size_t> measurements{}; // indices in render_options
+
+  // masks and the detail plane follow the photograph into another frame
+  bool
+  moves () const
+  {
+    return apply && op.spec->geometry;
+  }
+
+  // its output takes the place of the picture and is never blended
+  bool
+  replaces () const
+  {
+    return apply && (op.spec->geometry || op.spec->reads != op.spec->gives);
+  }
+
+  // whether one sample needs all of the input, so that no part of the frame
+  // is cheaper than the frame
+  bool needs_everything () const;
 };
 
-struct prepared_mosaic
+// the complete input of a step before rgb, if a window of it cannot be
+// computed from a window of the original
+struct retained_input
 {
+  std::size_t step; // in prepared_stage::steps
   image_buffer pixels;
-  white_balance balance;
-  demosaic method;
-  std::size_t step;
 };
 
 struct prepared_stage
 {
   revision_stage key;
   std::shared_ptr<const edit> image;
+  operation_frame frame; // of the complete result
+  bool detail = false;   // whether the sensor's detail plane is needed
   std::vector<prepared_step> steps{};
   std::optional<std::size_t>
       last_reader{}; // stage consuming the nested result
-  std::optional<prepared_mosaic> sensor{};
+  std::optional<retained_input> retained{};
+  std::shared_ptr<const raw_histogram> histogram{};
 };
 
 struct prepared_render
@@ -73,5 +80,9 @@ struct prepared_render
   std::stop_token stop{};
 };
 
-prepared_render prepare_render (request_ptr request);
+// takes the frame of the original of an edit. its facts must live as long as
+// the result
+prepared_render
+prepare_render (request_ptr request,
+                const std::function<operation_frame (const edit &)> &original);
 }

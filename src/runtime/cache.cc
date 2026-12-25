@@ -42,23 +42,7 @@ struct branch
   dt_colorspaces_color_profile_type_t working;
   std::vector<instance> stack;
   std::map<mask_id, mask> masks;
-  std::optional<float> camera_bias, highlight_bias;
-  std::optional<bool> histogram;
   bool operator== (const branch &) const = default;
-};
-
-struct sensor_key
-{
-  bayer_pattern cfa;
-  std::optional<std::array<std::uint8_t, 36>> xtrans;
-  std::array<float, 4> black;
-  float white;
-  std::optional<std::array<float, 9>> xyz_to_camera;
-  std::uint16_t illuminant;
-  std::optional<std::array<float, 3>> neutral;
-  float iso;
-  std::optional<fourth_channel> fourth;
-  bool operator== (const sensor_key &) const = default;
 };
 }
 
@@ -68,23 +52,16 @@ struct cache_key::inputs
   backend target;
   std::uint64_t algorithm;
   render_quality quality;
-  image_decoder decoder;
-  raw_backend raw;
-  decode_quality decoded;
-  pixel_rect full, active, decoded_bounds, region;
+  input_facts facts;
+  pixel_rect decoded_bounds, region;
   sample_grid decoded_grid;
   sample_format decoded_format;
-  int orientation;
-  std::optional<sensor_key> sensor;
-  std::optional<asset_id> embedded;
-  std::optional<dt_colorspaces_color_profile_type_t> cicp;
   sample_format format;
   sample_grid grid;
   std::optional<mask_id> plane;
   std::optional<operation_view> view;
   bool detail;
   std::vector<branch> upstream;
-  std::optional<float> peak;
   std::optional<target_key> delivery, proof, monitor;
   bool paper = false;
   precision depth = precision::f32;
@@ -115,12 +92,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
   key->target = target;
   key->algorithm = algorithm;
   key->quality = o.quality;
-  key->decoder = f.decoder;
-  key->raw = f.backend;
-  key->decoded = f.quality;
-  key->full = f.full;
-  key->active = f.active;
-  key->orientation = f.exif_orientation;
+  key->facts = f;
   std::visit (
       [&] (const auto &pixels)
         {
@@ -137,14 +109,6 @@ make_cache_key (const render_request &request, const decoded_image &original,
   key->plane = o.plane;
   key->view = o.view;
   key->detail = o.detail;
-  if (f.embedded_profile)
-    key->embedded = f.embedded_profile->id ();
-  key->cicp = f.cicp;
-  if (f.mosaic ())
-    key->sensor
-        = sensor_key{ f.cfa,   f.xtrans,        f.black,
-                      f.white, f.xyz_to_camera, f.calibration_illuminant,
-                      {},      f.iso,           f.fourth };
 
   // closure order identifies each overlay's exact prefix, including local
   // self-views. the nested source ID fixes its intrinsic decoder facts.
@@ -167,12 +131,6 @@ make_cache_key (const render_request &request, const decoded_image &original,
           part.masks.emplace (id, m);
           producers.insert (m.producer);
         }
-      std::optional<exposure_facts> facts;
-      if (auto it = o.exposure.find (image.source); it != o.exposure.end ())
-        facts = it->second;
-      else if (image.source == original.source)
-        facts = camera_exposure (original);
-
       for (const auto &item : image.stack)
         {
           const bool bypass
@@ -190,36 +148,11 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   op.space = item.space;
                   op.blend_ev = item.blend_ev;
                 }
-              if (auto *e = std::get_if<exposure> (&op.params))
-                {
-                  if (e->deflicker)
-                    {
-                      e->ev = 0;
-                      e->compensate_bias = e->compensate_highlights = false;
-                      if (facts)
-                        part.histogram = facts->raw_histogram;
-                    }
-                  else
-                    {
-                      e->percentile = e->target = 0;
-                      if (facts && e->compensate_bias)
-                        part.camera_bias = facts->camera_bias;
-                      if (facts && e->compensate_highlights)
-                        part.highlight_bias = facts->highlight_bias;
-                    }
-                }
-              if (std::holds_alternative<sigmoid_settings> (op.params))
-                key->peak = request.delivery.settings.peak;
-              if (auto *local = std::get_if<operation_values> (&op.params);
-                  local && operation (local->name).uses_target)
+              if (operation (item.params.name).uses_target)
                 key->delivery = _target (request.delivery);
-              if (auto *c = std::get_if<calibration> (&op.params);
-                  c && !c->illuminant && image.source == original.source
-                  && key->sensor)
-                key->sensor->neutral = f.as_shot_neutral;
             }
           else if (producers.contains (item.id))
-            part.stack.push_back ({ item.id, exposure{}, false });
+            part.stack.push_back ({ item.id, {}, false });
           if (item.id == prefix.through)
             break;
         }
@@ -301,7 +234,8 @@ render_cache::publish (const cache_key &key, const evaluated_image &result,
     throw std::invalid_argument ("unexpected cache output");
   // an absent requested plane may represent an inactive mask. never retain
   // a partial result in its place.
-  if ((k.plane && !result.plane) || (k.detail && k.sensor && !result.detail))
+  if ((k.plane && !result.plane)
+      || (k.detail && k.facts.mosaic () && !result.detail))
     return false;
   const bool scalar = k.format.role == channel_role::coverage;
   const auto lanes = k.format.channels () + int (!scalar && result.plane)

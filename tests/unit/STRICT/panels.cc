@@ -6,8 +6,11 @@
 */
 
 #include "codecs/input.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
 #include "runtime/photo.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/panels/operation_gui.hpp"
 
@@ -112,26 +115,27 @@ static void
 _controls (photograph &photo)
 {
   const pixel_rect frame{ 0, 0, 60, 40 };
-  const auto source = std::make_shared<const decoded_image> (decoded_image{
-      {},
-      { .decoder = image_decoder::bayer, .full = frame, .active = frame },
-      image_buffer::allocate (frame,
-                              { color_model::none, channel_role::sensor }) });
+  auto original = cases::rgb_original (
+      {}, image_buffer::allocate (frame,
+                                  { color_model::rgb, channel_role::alpha }));
+  original.facts.decoder = image_decoder::bayer;
+  const auto source
+      = std::make_shared<const decoded_image> (std::move (original));
   for (const auto *name :
        { "splittoning", "monochrome", "colorchecker", "crop", "retouch",
-         "velvia", "demosaic", "colorcontrast" })
+         "velvia", "demosaic", "temperature", "exposure" })
     {
       auto document = document_session::open (photo.store, photo.version);
       auto &editor = document.editor;
       edit_actions actions (editor, photo.events);
       const instance_id id{ 8 };
-      const instance other{ instance_id{ 7 }, exposure{} };
+      const instance other{ instance_id{ 7 }, exposure_settings{} };
       const auto original = editor.current ();
-      if (name == std::string_view ("demosaic"))
+      if (operation (name).reads != picture::rgb)
         {
           auto raw = *original;
           raw.input = input_kind::bayer;
-          raw.stack = { { id, demosaic{} }, other };
+          raw.stack = { { id, defaults (name) }, other };
           editor.apply (raw);
           raw.stack.erase (raw.stack.begin ());
           const panel_context context{ editor, actions, photo.events, {},
@@ -146,13 +150,11 @@ _controls (photograph &photo)
           g_object_unref (panel.widget);
           continue;
         }
-      const settings params = name == std::string_view ("colorcontrast")
-                                  ? settings (color_contrast{})
-                                  : settings (defaults (name));
       check (actions.send (editor.id (), add_instance{ other })
              == action_result::changed);
-      check (actions.send (editor.id (), add_instance{ { id, params } })
-             == action_result::changed);
+      check (
+          actions.send (editor.id (), add_instance{ { id, defaults (name) } })
+          == action_result::changed);
       std::function<void (std::array<float, 3>)> color;
       sample_receiver area;
       const panel_context context{
@@ -172,12 +174,12 @@ _controls (photograph &photo)
 
       check (!context.find (instance_id{ 9 })
              && context.find (id) == &editor.current ()->stack.back ()
-             && !context.find<exposure> (id));
+             && !context.find (instance_id{ 9 }));
       check (actions.send (editor.id (), undo{}) == action_result::changed
              && !context.find (id));
       const auto before = editor.current ();
       const int used = _operate (panel.widget);
-      check (used > 0 || name == std::string_view ("colorcontrast"));
+      check (used > 0);
       if (color)
         color ({ .2f, .4f, .1f });
       if (area)
@@ -197,9 +199,10 @@ _stack (photograph &photo)
                                               photo.events);
   auto &editor = image->document.editor;
   const instance_id id{ 8 };
+  image->actions.send (
+      editor.id (), add_instance{ { instance_id{ 7 }, exposure_settings{} } });
   image->actions.send (editor.id (),
-                       add_instance{ { instance_id{ 7 }, exposure{} } });
-  image->actions.send (editor.id (), add_instance{ { id, exposure{} } });
+                       add_instance{ { id, exposure_settings{} } });
   auto *window = GTK_WINDOW (gtk_window_new ());
   auto *box = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
   gtk_window_set_child (window, GTK_WIDGET (box));

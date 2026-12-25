@@ -27,12 +27,19 @@ edit_actions::begin (session_id id, instance_id target,
   const auto &stack = session.current ()->stack;
   const auto item = std::ranges::find (stack, target, &instance::id);
   if (item == stack.end ()
-      || (field && !std::holds_alternative<exposure> (item->params)))
+      || (field && !item->params.is<exposure_settings> ()))
     return {};
   auto token = session.begin (target);
   if (token)
     active_field = field;
   return token;
+}
+
+static bool
+_suits (const settings &params, input_kind input)
+{
+  const auto op = bind_operation (params);
+  return op && op->accepts (input);
 }
 
 edit_result
@@ -95,13 +102,11 @@ edit_actions::apply (const edit_command &command)
       auto item
           = std::ranges::find (next.stack, change->target, &instance::id);
       if (item == next.stack.end ()
-          || change->params.index () != item->params.index ())
-        return edit_result::rejected;
-      if (const auto *local = std::get_if<operation_values> (&item->params);
-          local
-          && local->name != std::get<operation_values> (change->params).name)
+          || change->params.name != item->params.name)
         return edit_result::rejected;
       item->params = change->params;
+      if (!_suits (item->params, next.input))
+        return edit_result::rejected;
       if (validate_order (next) != order_error::none)
         return edit_result::rejected;
       if (change->drag)
@@ -118,14 +123,14 @@ edit_actions::apply (const edit_command &command)
       auto item = std::ranges::find (next.stack, set->target, &instance::id);
       if (item == next.stack.end ())
         return edit_result::rejected;
-      auto *params = std::get_if<exposure> (&item->params);
+      const auto params = item->params.find<exposure_settings> ();
       if (!params)
         return edit_result::rejected;
       const auto value
           = change_exposure (*params, set->field, set->value, facts);
       if (!value)
         return edit_result::rejected;
-      *params = *value;
+      item->params = *value;
       if (set->drag)
         return session.update (*set->drag, std::move (next));
       return session.apply (std::move (next));
@@ -156,7 +161,9 @@ edit_actions::apply (const edit_command &command)
       error = validate_order (next);
     }
   else if (const auto *add = std::get_if<add_instance> (&command))
-    error = insert_instance (next, add->item, add->before, add->masks);
+    error = _suits (add->item.params, next.input)
+                ? insert_instance (next, add->item, add->before, add->masks)
+                : order_error::wrong_stage;
   else if (const auto *remove = std::get_if<delete_instance> (&command))
     error = remove_instance (next, remove->target);
   else if (const auto *move = std::get_if<reorder> (&command))

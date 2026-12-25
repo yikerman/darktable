@@ -77,7 +77,6 @@ struct live_document
 {
   document_session &document;
   edit_actions &actions;
-  exposure_facts facts{};
 };
 
 struct delivered_file

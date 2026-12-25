@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -30,7 +31,7 @@ main ()
   {
     auto doc = document_session::open (store, a);
     edit value = *doc.editor.current ();
-    value.stack.push_back ({ target, exposure{} });
+    value.stack.push_back ({ target, exposure_settings{} });
     doc.editor.apply (value);
     if (!doc.save (store, events))
       return 1;
@@ -86,7 +87,7 @@ main ()
     if (proof.request.space != measurement_space::proof
         || first->document.dirty ())
       return 6;
-    auto proposed = exposure_suggestion::from (*view, 0).value ();
+    auto proposed = exposure_suggestion::from (*view, 0, {}).value ();
     auto stale = proposed;
     if (!(std::abs (proposed.ev () - std::log2 (.1845f / .5f)) < .00001f)
         || !proposed.accept (*view, *first) || proposed.accept (*view, *first))
@@ -96,7 +97,7 @@ main ()
         || stale.accept (*view, *first))
       return 8;
     settle ();
-    auto prior = exposure_suggestion::from (*view, 0).value ();
+    auto prior = exposure_suggestion::from (*view, 0, {}).value ();
     if (!room.open (a))
       return 9;
     settle ();

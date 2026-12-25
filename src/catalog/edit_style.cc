@@ -7,7 +7,6 @@
 
 #include "catalog/edit_style.h"
 #include "catalog/catalog_schema/sql.h"
-#include "ir/edit_codec.h"
 #include "ir/edit_order.h"
 
 #include <algorithm>
@@ -28,88 +27,39 @@ _store (catalog_write &tx, std::string_view name,
   return add.integer (0);
 }
 
-// field order matters when the black and white points would cross
-static constexpr std::array _fields{ exposure_field::ev,
-                                     exposure_field::black,
-                                     exposure_field::compensate_bias,
-                                     exposure_field::compensate_highlights,
-                                     exposure_field::deflicker,
-                                     exposure_field::percentile,
-                                     exposure_field::target };
-
 void
 save_preset (catalog_store &store, std::string_view name,
-             const exposure_preset &preset)
+             const partial_settings &preset)
 {
-  if (preset.fields.empty () || preset.fields.size () > _fields.size ())
-    throw std::invalid_argument ("invalid field selection");
-  edit value{};
-  value.stack.push_back ({ instance_id{ 1 }, preset.params });
-  auto bytes = encode_edit (value);
-  std::set<exposure_field> seen;
-  for (auto field : preset.fields)
-    {
-      const auto code = std::ranges::find (_fields, field);
-      if (code == _fields.end () || !seen.insert (field).second)
-        throw std::invalid_argument ("invalid exposure field");
-      bytes.push_back (code - _fields.begin ());
-    }
-  bytes.push_back (preset.fields.size ());
+  const auto bytes = encode_settings (preset);
   catalog_write tx (store);
-  _store (tx, name, bytes, "exposure");
+  _store (tx, name, bytes, preset.values.name);
   tx.commit ();
 }
 
-exposure_preset
+partial_settings
 load_preset (catalog_store &store, std::string_view name)
 {
   statement row (
-      store, "SELECT edit FROM styles WHERE name=? AND operation='exposure'",
-      name);
+      store, "SELECT edit FROM styles WHERE name=? AND operation<>''", name);
   if (!row.step ())
     throw std::invalid_argument ("missing preset");
-  const auto bytes = row.blob (0);
-  if (bytes.empty () || bytes.back () == 0 || bytes.back () > _fields.size ()
-      || bytes.back () >= bytes.size ())
-    throw std::invalid_argument ("invalid preset");
-  const auto body = bytes.first (bytes.size () - 1 - bytes.back ());
-  const auto value = decode_edit (body);
-  if (value.stack.size () != 1
-      || !std::holds_alternative<exposure> (value.stack.front ().params))
-    throw std::invalid_argument ("unsupported preset");
-  exposure_preset preset{ std::get<exposure> (value.stack.front ().params),
-                          {} };
-  for (auto code : bytes.subspan (body.size (), bytes.back ()))
-    {
-      if (code >= _fields.size ()
-          || std::ranges::find (preset.fields, _fields[code])
-                 != preset.fields.end ())
-        throw std::invalid_argument ("invalid exposure field");
-      preset.fields.push_back (_fields[code]);
-    }
-  return preset;
+  return decode_settings (row.blob (0));
 }
 
 bool
-apply_preset (edit &image, instance_id target, const exposure_preset &preset,
-              exposure_facts facts)
+apply_preset (edit &image, instance_id target, const partial_settings &preset)
 {
   const auto item = std::ranges::find (image.stack, target, &instance::id);
-  if (item == image.stack.end ())
+  if (item == image.stack.end () || item->params.name != preset.values.name)
     return false;
-  auto *params = std::get_if<exposure> (&item->params);
-  if (!params)
+  auto next = item->params;
+  for (const auto &key : preset.keys)
+    next.fields.at (key) = preset.values.fields.at (key);
+  const auto op = bind_operation (next);
+  if (!op || !op->accepts (image.input))
     return false;
-  auto next = *params;
-  for (auto field : preset.fields)
-    {
-      auto changed = change_exposure (
-          next, field, exposure_value (preset.params, field), facts);
-      if (!changed)
-        return false;
-      next = *changed;
-    }
-  *params = next;
+  item->params = std::move (next);
   return true;
 }
 
@@ -167,15 +117,21 @@ remove_style (catalog_store &store, std::string_view name)
 }
 
 std::vector<std::string>
-style_names (catalog_store &store, bool presets)
+preset_names (catalog_store &store, std::string_view operation)
 {
   statement rows (store,
                   "SELECT name FROM styles WHERE operation=? ORDER BY name",
-                  presets ? "exposure" : "");
+                  operation);
   std::vector<std::string> names;
   while (rows.step ())
     names.push_back (rows.text (0));
   return names;
+}
+
+std::vector<std::string>
+style_names (catalog_store &store)
+{
+  return preset_names (store, "");
 }
 
 std::vector<version_info>

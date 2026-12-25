@@ -8,6 +8,9 @@
 #include "runtime/analysis.h"
 #include "codecs/input.h"
 #include "ir/prepare.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/edit.h"
+#include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 
@@ -24,9 +27,9 @@ _raw (const cases::profile &paths)
   const auto original = pinned_source::read (path).value ();
   const auto decoded = decode_source (original);
   const auto h = analyze_raw (decoded);
-  if (h.source != original.id () || h.domain != pixel_rect{ 1, 1, 5, 3 }
-      || h.counts.at (64) || h.counts.at (100) || h.counts.at (200)
-      || h.counts.at (68) != 1 || h.counts.at (1023) != 1)
+  if (h.domain != pixel_rect{ 1, 1, 5, 3 } || h.counts.at (64)
+      || h.counts.at (100) || h.counts.at (200) || h.counts.at (68) != 1
+      || h.counts.at (1023) != 1)
     return 1;
   try
     {
@@ -37,18 +40,15 @@ _raw (const cases::profile &paths)
     {
     }
 
-  exposure e{ .ev = 3, .deflicker = true, .percentile = 40, .target = -2 };
-  try
-    {
-      deflicker_ev (h, source_id{}, e);
-      return 3;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  exposure_settings e{
+    .ev = 3, .deflicker = true, .percentile = 40, .target = -2
+  };
   // the sixth and seventh of 15 active codes are 202 and 204
   const auto near = [&] (float expected)
-    { return std::abs (deflicker_ev (h, h.source, e) - expected) < 1e-6f; };
+    {
+      return std::abs (deflicker_ev (h, e.percentile, e.target) - expected)
+             < 1e-6f;
+    };
   if (!near (-2.f - std::log2 (138.f / 959.f)))
     return 4;
   e.percentile = std::nextafter (40.f, 100.f);
@@ -58,30 +58,26 @@ _raw (const cases::profile &paths)
   if (!near (-2.f))
     return 6;
 
-  edit image{};
-  image.source = original.id ();
-  image.input = input_kind::bayer;
-  image.stack = { { instance_id{ 1 }, demosaic{} }, { instance_id{ 2 }, e } };
+  // the measurement covers the whole sensor, whatever a view shows
+  auto image = initial_edit (decoded);
+  image.stack.back ().params = e;
   revision_resources available;
   available.originals.emplace (image.source, original);
+  auto recorded = decoded;
+  recorded.facts.highlight_bias = 1;
   for (auto view : { pixel_rect{ 0, 0, 3, 5 }, pixel_rect{ 1, 2, 1, 1 } })
     {
-      render_options options{ view };
-      options.exposure[image.source] = { 0, 1, true };
-      const auto request = capture_request (
-          std::make_shared<const edit> (image), available, options);
-      const auto plan = prepare_render (request);
-      const auto &stage = plan.stages.back ();
-      const auto &step = stage.steps.back ();
-      const auto &settings
-          = std::get<exposure> (stage.image->stack[step.index].params);
-      if (step.analysis != analysis_domain::full_raw || step.transform
-          || step.input_window != view)
+      const auto photo = prepare_photo (
+          capture_request (std::make_shared<const edit> (image), available,
+                           { view }),
+          recorded);
+      const auto &stage = photo.plan.stages.back ();
+      if (!stage.histogram || stage.histogram->counts != h.counts)
         return 7;
-      const auto correction = deflicker_ev (h, stage.image->source, settings);
       const auto transform = resolve_exposure (
-          settings, options.exposure.at (image.source), correction);
-      if (!transform || transform->scale != .25f || settings.ev != 3)
+          e, camera_exposure (recorded),
+          deflicker_ev (*stage.histogram, e.percentile, e.target));
+      if (transform.scale != .25f)
         return 8;
     }
   return 0;

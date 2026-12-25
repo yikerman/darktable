@@ -5,7 +5,6 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "ops/demosaic/panel.hpp"
 #include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
@@ -46,9 +45,9 @@ settings
 _exposure_defaults (const panel_context &c, instance_id id)
 {
   const auto image = c.editor.current ();
-  const auto first = std::ranges::find_if (
-      image->stack, [] (const instance &i)
-        { return std::holds_alternative<exposure> (i.params); });
+  const auto first
+      = std::ranges::find_if (image->stack, [] (const instance &i)
+                                { return i.params.is<exposure_settings> (); });
   return default_exposure (first != image->stack.end () && first->id == id,
                            image->input != input_kind::rgb,
                            image->input == input_kind::monochrome, c.baseline);
@@ -57,7 +56,7 @@ _exposure_defaults (const panel_context &c, instance_id id)
 panel_content
 _quick_exposure (const panel_context &c, instance_id id)
 {
-  const auto defaults = std::get<exposure> (_exposure_defaults (c, id));
+  const auto defaults = _exposure_defaults (c, id).as<exposure_settings> ();
   auto *ev = exposure_control ({ id, exposure_field::ev }, c.editor, c.actions,
                                c.events, defaults);
   return { ev, [ev] { unbind_exposure (ev); }, {}, ev };
@@ -67,7 +66,7 @@ panel_content
 _exposure (const panel_context &c, instance_id id)
 {
   auto *body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  const auto defaults = std::get<exposure> (_exposure_defaults (c, id));
+  const auto defaults = _exposure_defaults (c, id).as<exposure_settings> ();
   auto *ev = exposure_control ({ id, exposure_field::ev }, c.editor, c.actions,
                                c.events, defaults);
   auto *black = exposure_control ({ id, exposure_field::black }, c.editor,
@@ -84,54 +83,6 @@ _exposure (const panel_context &c, instance_id id)
            ev };
 }
 
-// show a signed a* interval of -12.8 to 12.8 around the offset, with
-// the output axis spanning -64 to 64. a slope of five spans both corners.
-curve_points
-_response (const color_contrast &p)
-{
-  return { { 0, .5 - .1 * p.a_scale }, { 1, .5 + .1 * p.a_scale } };
-}
-
-panel_content
-_contrast (const panel_context &context, instance_id id)
-{
-  auto *curve = curve_editor (
-      _ ("green-magenta contrast"),
-      _response (present (context.find<color_contrast> (id))),
-      [context, id, token = std::optional<gesture>{}] (
-          drag_phase phase, std::size_t selected,
-          const curve_points &points) mutable
-        {
-          const auto session = context.editor.id ();
-          if (phase == drag_phase::begin)
-            token = context.actions.begin (session, id);
-          else if (token && phase == drag_phase::update)
-            {
-              const auto *now = context.find<color_contrast> (id);
-              if (!now)
-                return;
-              auto params = *now;
-              params.a_scale = std::clamp (
-                  (points[selected].y - .5) * (selected ? 10 : -10), 0., 5.);
-              context.actions.send (session,
-                                    replace_settings{ id, params, token });
-            }
-          else if (token)
-            {
-              const auto end = std::exchange (token, {});
-              context.actions.send (
-                  session, end_drag{ *end, phase == drag_phase::cancel });
-            }
-        });
-  return { curve, [curve] { unbind_curve (curve); },
-           [curve] (const instance &item)
-             {
-               set_curve (curve,
-                          _response (std::get<color_contrast> (item.params)));
-             },
-           curve };
-}
-
 struct row
 {
   instance_id id;
@@ -146,30 +97,9 @@ editor_panels ()
 {
   static const auto definitions = []
     {
-      std::vector<panel_definition> list{
-        { "exposure", N_ ("exposure"), std::holds_alternative<exposure>,
-          _exposure, _exposure_defaults, _quick_exposure },
-        { "colorcontrast", N_ ("color contrast"),
-          std::holds_alternative<color_contrast>, _contrast,
-          [] (const panel_context &, instance_id) -> settings
-            { return color_contrast{}; } },
-        { "rawprepare", N_ ("raw black/white point"),
-          std::holds_alternative<raw_prepare>, nullptr },
-        { "temperature", N_ ("white balance"),
-          std::holds_alternative<white_balance>, nullptr },
-        demosaic_panel (),
-        { "channelmixerrgb", N_ ("color calibration"),
-          std::holds_alternative<calibration>, nullptr },
-        { "overlay", N_ ("overlay"), std::holds_alternative<overlay>,
-          nullptr },
-        { "blurs", N_ ("blurs"), std::holds_alternative<blur>, nullptr },
-        { "grain", N_ ("grain"), std::holds_alternative<seeded_noise>,
-          nullptr },
-        { "retouch", N_ ("retouch"), std::holds_alternative<clone_patch>,
-          nullptr },
-        { "sigmoid", N_ ("sigmoid"), std::holds_alternative<sigmoid_settings>,
-          nullptr }
-      };
+      std::vector<panel_definition> list{ { "exposure", N_ ("exposure"),
+                                            _exposure, _exposure_defaults,
+                                            _quick_exposure } };
       append_operation_panels (list);
       return list;
     }();
@@ -383,7 +313,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   preset (instance_id id, const std::string &name)
   {
     auto next = *context.editor.current ();
-    if (!apply_preset (next, id, load_preset (store, name), context.facts))
+    if (!apply_preset (next, id, load_preset (store, name)))
       return false;
     return send (
         replace_settings{ id, present (find_instance (next, id)).params });
@@ -403,10 +333,9 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (r->definition && r->definition->defaults)
       choices.push_back (
           { _ ("reset"), run ([id] (state &s) { s.reset (id); }) });
-    if (std::holds_alternative<exposure> (item->params))
-      for (const auto &name : style_names (store, true))
-        choices.push_back (
-            { name, run ([id, name] (state &s) { s.preset (id, name); }) });
+    for (const auto &name : preset_names (store, item->params.name))
+      choices.push_back (
+          { name, run ([id, name] (state &s) { s.preset (id, name); }) });
     if (item != &root->stack.front ())
       choices.push_back (
           { _ ("move up"), run ([id, before = (item - 1)->id] (state &s)
@@ -448,14 +377,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   const panel_definition *
   definition (const settings &params) const
   {
-    const auto *local = std::get_if<operation_values> (&params);
-    auto it = std::ranges::find_if (
-        definitions,
-        [&] (const auto &def)
-          {
-            return def.matches ? def.matches (params)
-                               : local && local->name == def.name;
-          });
+    auto it = std::ranges::find_if (definitions, [&] (const auto &def)
+                                      { return params.name == def.name; });
     return it == definitions.end () ? nullptr : &*it;
   }
 
@@ -478,8 +401,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     auto *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3);
     gtk_widget_add_css_class (header, "module-header");
     auto *enabled = gtk_check_button_new ();
-    gtk_widget_set_sensitive (enabled,
-                              !std::holds_alternative<demosaic> (item.params));
+    const auto &spec = operation (item.params.name);
+    gtk_widget_set_sensitive (enabled, spec.reads == spec.gives);
     const auto title = label (item);
     const auto description = title + " - " + _ ("enabled");
     gtk_accessible_update_property (GTK_ACCESSIBLE (enabled),

@@ -321,8 +321,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         if (!shown || !item () || !entry)
           return false;
         const auto at = shown->normalize (f.map.reverse ({ p.x, p.y }));
-        const auto base = std::get<operation_values> (entry->params)
-                              .as<retouch_settings> ();
+        const auto base = entry->params.as<retouch_settings> ();
         if (tool == mode::draw)
           {
             if (at.x < 0 || at.y < 0 || at.x >= 1 || at.y >= 1)

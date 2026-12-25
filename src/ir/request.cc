@@ -23,7 +23,7 @@ unframe (render_options &options, const edit &image, instance_id from)
 {
   const auto first = std::ranges::find (image.stack, from, &instance::id);
   for (const auto &item : std::ranges::subrange (first, image.stack.end ()))
-    if (reframes (item.params))
+    if (operation (item.params.name).reframes ())
       options.unframed.insert (item.id);
 }
 
@@ -52,17 +52,16 @@ capture_request (std::shared_ptr<const edit> root,
   for (const auto id : options.unframed)
     {
       const auto item = std::ranges::find (stack, id, &instance::id);
-      if (item == stack.end () || !reframes (item->params))
+      if (item == stack.end () || !operation (item->params.name).reframes ())
         throw std::invalid_argument ("missing geometry stage");
     }
   if (options.view)
     {
       const auto item = std::ranges::find (stack.begin (), end,
                                            options.view->id, &instance::id);
-      const auto *op = item == end || !item->enabled
-                           ? nullptr
-                           : std::get_if<operation_values> (&item->params);
-      const auto *spec = op ? &operation (op->name) : nullptr;
+      const auto *spec = item == end || !item->enabled
+                             ? nullptr
+                             : &operation (item->params.name);
       if (!spec || !spec->view || !spec->view->parse (options.view->fields))
         throw std::invalid_argument ("missing or invalid operation view");
     }

@@ -192,18 +192,17 @@ _contrast (Expr value, Expr offset)
   return clamp (1.01011f * (weight - .01f), 0.f, 1.f);
 }
 
-template <typename Radius>
-class CapturePrepare : public Generator<CapturePrepare<Radius>>
+class CapturePrepare : public Generator<CapturePrepare>
 {
 public:
-  GeneratorInput<Buffer<float, 3>> input{ "input" }, cfa{ "cfa" };
+  Input<Buffer<float, 3>> input{ "input" }, cfa{ "cfa" };
   dt::Sensor sensor;
-  GeneratorInput<float[3]> white{ "white" };
-  GeneratorInput<float> offset{ "offset" }, cutoff{ "cutoff" };
-  GeneratorInput<int> cx{ "cx" }, cy{ "cy" };
-  GeneratorInput<Radius> radius{ "radius" };
-  GeneratorInput<float> boost{ "boost" }, center{ "center" };
-  GeneratorOutput<Buffer<float, 3>> luminance{ "luminance" }, mask{ "mask" },
+  Input<float[3]> white{ "white" };
+  Input<float> offset{ "offset" }, cutoff{ "cutoff" };
+  Input<int> cx{ "cx" }, cy{ "cy" };
+  Input<float> radius{ "radius" };
+  Input<float> boost{ "boost" }, center{ "center" };
+  Output<Buffer<float, 3>> luminance{ "luminance" }, mask{ "mask" },
       index{ "index" };
 
   void
@@ -264,23 +263,18 @@ public:
     const Expr dx = cast<float> (x - cx), dy = cast<float> (y - cy);
     const Expr distance = sqrt (dx * dx + dy * dy) / max (1, min (cx, cy));
     const Expr corner = max (0.f, distance - .5f - center);
-    Expr base;
-    if constexpr (std::is_same_v<Radius, float>)
-      base = radius;
-    else
-      base = radius ();
     const Expr sigma
-        = (base + boost * corner * corner) * (.125f * min (8, edge));
+        = (radius + boost * corner * corner) * (.125f * min (8, edge));
     index (x, y, c) = clamp (floor (sigma / .01f), 0.f, 255.f);
 
     dt::interleaved_rgba (input);
     _sensor_layout (cfa, sensor.filters);
-    _schedule (this->get_target (), samples.compute_root (), x, y);
-    _schedule (this->get_target (), contrast.compute_root (), x, y);
+    _schedule (get_target (), samples.compute_root (), x, y);
+    _schedule (get_target (), contrast.compute_root (), x, y);
     for (auto *plane : { &luminance, &mask, &index })
       {
         plane->dim (2).set_bounds (0, 1).set_stride (1);
-        _schedule (this->get_target (), plane->bound (c, 0, 1), x, y);
+        _schedule (get_target (), plane->bound (c, 0, 1), x, y);
       }
   }
 };
@@ -335,12 +329,10 @@ public:
   }
 };
 
-using CaptureAuto = CapturePrepare<Buffer<float, 0>>;
 }
 
 HALIDE_REGISTER_GENERATOR (CaptureRadius, dt_capture_radius)
-HALIDE_REGISTER_GENERATOR (CapturePrepare<float>, dt_capture_prepare)
-HALIDE_REGISTER_GENERATOR (CaptureAuto, dt_capture_prepare_auto)
+HALIDE_REGISTER_GENERATOR (CapturePrepare, dt_capture_prepare)
 HALIDE_REGISTER_GENERATOR (CaptureStep, dt_capture_step)
 HALIDE_REGISTER_GENERATOR (CaptureResult, dt_capture_result)
 // clang-format off

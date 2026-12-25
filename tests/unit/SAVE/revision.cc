@@ -7,6 +7,8 @@
 
 #include "catalog/revision.h"
 #include "catalog/catalog_schema/sql.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "tests/unit/support/profile.h"
 
 #include <algorithm>
@@ -66,7 +68,8 @@ _race (const cases::profile &paths, catalog_store &reader,
                   std::get<saved_edit> (e).revision);
             });
       auto next = *image.root;
-      next.stack.push_back ({ instance_id{ 99 }, exposure{ float (index) } });
+      next.stack.push_back (
+          { instance_id{ 99 }, exposure_settings{ float (index) } });
       start.arrive_and_wait ();
       writers[index].revision = save_revision (
           writer, events, expected, std::make_shared<const edit> (next),
@@ -85,7 +88,7 @@ _race (const cases::profile &paths, catalog_store &reader,
   if (find_version (reader, expected.id)->head != id)
     return 42;
   const auto saved = load_revision (reader, id);
-  if (std::get<exposure> (saved.root->stack.back ().params).ev != winner)
+  if (saved.root->stack.back ().params.as<exposure_settings> ().ev != winner)
     return 43;
   if (*load_revision (reader, *expected.head).root != *image.root)
     return 44;
@@ -126,7 +129,7 @@ main ()
   const mask_id shape{ 9 };
   edit nested{};
   nested.source = b.source;
-  nested.stack = { { first, exposure{}, false, shape } };
+  nested.stack = { { first, exposure_settings{}, false, shape } };
   nested.masks = { { shape, { first, matte.id () } } };
   const auto child = std::make_shared<const edit> (nested);
   revision_resources resources;
@@ -158,8 +161,9 @@ main ()
 
   edit parent{};
   parent.source = a.source;
-  parent.stack = { { first, exposure{} },
-                   { instance_id{ 2 }, overlay{ b1, first }, false } };
+  parent.stack
+      = { { first, exposure_settings{} },
+          { instance_id{ 2 }, overlay_settings{ b1, first }, false } };
   const pinned_asset detached (std::array<std::uint8_t, 2>{ 7, 9 });
   parent.masks.emplace (mask_id{ 12 }, mask{ first, detached.id () });
   resources.assets.emplace (detached.id (), detached);
@@ -209,7 +213,7 @@ main ()
     missing = insert_revision (tx, child, resources);
     tx.commit ();
   }
-  parent.stack.back ().params = overlay{ missing, {} };
+  parent.stack.back ().params = overlay_settings{ missing, {} };
   resources.revisions[missing] = child;
   auto pending
       = resolve_authored (std::make_shared<const edit> (parent), resources);

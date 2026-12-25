@@ -11,17 +11,6 @@
 
 namespace dt
 {
-struct sigmoid_curve
-{
-  float white, relation, fog, film_power, paper_power, black;
-};
-
-sigmoid_curve prepare_sigmoid (const bound_target &target,
-                               sigmoid_settings settings = {});
-image_buffer apply_sigmoid_ratio (const image_buffer &input,
-                                  const bound_target &target,
-                                  sigmoid_settings settings = {});
-
 enum class gamut_flag : std::uint8_t
 {
   inside,

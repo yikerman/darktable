@@ -6,6 +6,7 @@
 */
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -269,7 +270,8 @@ main ()
   const auto bytes = pinned_source::read (original).value ();
   auto root = std::make_shared<edit> ();
   root->source = bytes.id ();
-  root->stack = { { instance_id{ 1 }, exposure{}, true, mask_id{ 2 } } };
+  root->stack
+      = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 2 } } };
   root->masks = { { mask_id{ 2 },
                     { instance_id{ 1 },
                       threshold{ guide::input, channel::red, .25f }, .5f } } };

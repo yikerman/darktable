@@ -1,1 +1,1 @@
-dt_test(SUPPORT windows.cc dt_support dt_codec dt_operation_specs)
+dt_test(SUPPORT windows.cc dt_codec dt_operations)

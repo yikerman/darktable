@@ -54,7 +54,6 @@ _render (const sheet &images, const box &item, double density,
   options.purpose = render_purpose::export_file;
   options.depth = plan.color.depth;
   options.grid.scale = p.width * density / full.width;
-  options.exposure.emplace (decoded.source, camera_exposure (decoded));
   const auto &colors = plan.color;
   std::optional<pinned_asset> profile;
   if (photo.root->output_profile && !colors.image)

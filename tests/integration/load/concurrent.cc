@@ -6,11 +6,15 @@
 */
 
 #include "codecs/input.h"
+#include "ops/blurs/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
 #include "runtime/dispatch.h"
 #include "session/edited_export.h"
 #include "session/session_store.h"
 #include "session/thumbnail.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <algorithm>
@@ -42,11 +46,11 @@ _image (source_id source)
   edit image{};
   image.source = source;
   image.output.type = DT_COLORSPACE_LIN_REC709;
-  image.stack = { { a, exposure{ 1 }, true, shared },
-                  { instance_id{ 5 }, exposure{ -1 }, true, shared },
-                  { instance_id{ 6 }, color_contrast{ .5f, 2, 1.25f, -3 } },
+  image.stack = { { a, exposure_settings{ 1 }, true, shared },
+                  { instance_id{ 5 }, exposure_settings{ -1 }, true, shared },
+                  { instance_id{ 6 }, defaults ("colorize") },
                   { instance_id{ 7 }, defaults ("velvia") },
-                  { instance_id{ 8 }, blur{} } };
+                  { instance_id{ 8 }, blurs_settings{} } };
   image.masks.emplace (
       shared,
       mask{ a, threshold{ guide::candidate, channel::red, .5f }, .5f });
@@ -94,7 +98,7 @@ main (int argc, char **argv)
     return 2;
   const auto traffic = stats.tiles;
   auto changed = *editor.current ();
-  std::get<exposure> (changed.stack[0].params).ev = .5f;
+  cases::set (changed.stack[0].params, &exposure_settings::ev, .5f);
   editor.apply (changed);
   auto other = capture_request (editor.current (), available, { region });
   if (_same (engine->render (other, decoded).pixels, cold.pixels))
@@ -150,8 +154,9 @@ main (int argc, char **argv)
     auto unsaved = document_session::open (store, a);
     auto edit = *unsaved.editor.current ();
     edit.output.type = DT_COLORSPACE_LIN_REC709;
-    edit.stack = { { instance_id{ 20 },
-                     overlay{ layer.version ().head, instance_id{ 4 } } } };
+    edit.stack
+        = { { instance_id{ 20 }, overlay_settings{ { layer.version ().head,
+                                                     instance_id{ 4 } } } } };
     unsaved.editor.apply (edit);
     unsaved.resources.revisions.emplace (*layer.version ().head,
                                          layer.editor.current ());

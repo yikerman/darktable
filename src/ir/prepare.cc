@@ -14,30 +14,55 @@
 
 namespace dt
 {
-static void
-_exposure (prepared_step &step, const exposure &e, const edit &image,
-           const render_options &options)
+bool
+prepared_step::needs_everything () const
 {
-  const auto it = options.exposure.find (image.source);
-  if (it == options.exposure.end () && image.input != input_kind::rgb
-      && (e.compensate_bias || e.compensate_highlights))
-    throw std::invalid_argument ("missing camera exposure facts");
-  const auto facts
-      = it == options.exposure.end () ? exposure_facts{} : it->second;
-  if (e.deflicker)
+  const auto &to = change.bounds;
+  return op.needs (frame, { to.x, to.y, 1, 1 }) == frame.bounds;
+}
+
+// the steps up to the requested stage, in their frames and formats
+static void
+_steps (prepared_stage &stage, const stage_inputs &needed,
+        const render_options &options, sample_format rgb)
+{
+  const auto &image = *stage.image;
+  const auto format = [&] (picture p)
     {
-      if (!facts.raw_histogram)
-        throw std::invalid_argument ("deflicker requires a raw histogram");
-      step.analysis = analysis_domain::full_raw;
-    }
-  else
+      return p == picture::rgb
+                 ? rgb
+                 : sample_format{ color_model::none, channel_role::sensor };
+    };
+  sensor_levels saturation{ 1, 1, 1, 1 };
+  for (const auto &item : image.stack)
     {
-      step.transform = resolve_exposure (e, facts);
-      if (!step.transform)
-        throw std::invalid_argument ("invalid manual exposure");
+      const bool bypass
+          = !stage.key.revision && options.unframed.contains (item.id);
+      const bool apply = item.enabled && !bypass;
+      auto op = present (bind_operation (item.params));
+      auto change
+          = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
+      const auto to = next (change.bounds);
+      const auto levels = apply ? op.saturation (saturation) : saturation;
+      const auto &spec = *op.spec;
+      stage.steps.push_back (
+          { .index = stage.steps.size (),
+            .apply = apply,
+            .candidate = needed.candidates.contains (item.id) && !bypass,
+            .op = std::move (op),
+            .frame = stage.frame,
+            .change = std::move (change),
+            .saturation = saturation,
+            .input = format (spec.reads),
+            .output = format (spec.gives) });
+      stage.frame.bounds = to;
+      saturation = levels;
+      if (item.id == stage.key.through)
+        break;
     }
 }
 
+// which step computes, reads and releases each mask and measurement
 static void
 _dependencies (prepared_stage &stage, const stage_inputs &needed,
                const render_options &options, bool root)
@@ -48,22 +73,8 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
     throw std::invalid_argument ("invalid edit order");
 
   std::map<instance_id, std::size_t> position;
-  for (const auto &item : image.stack)
-    {
-      const auto i = stage.steps.size ();
-      position.emplace (item.id, i);
-      const bool bypass
-          = !stage.key.revision && options.unframed.contains (item.id);
-      stage.steps.push_back ({ i,
-                               item.enabled && !bypass,
-                               needed.candidates.contains (item.id) && !bypass,
-                               {},
-                               {},
-                               {} });
-      if (item.id == stage.key.through)
-        break;
-    }
-
+  for (const auto &step : stage.steps)
+    position.emplace (image.stack[step.index].id, step.index);
   std::map<mask_id, std::size_t> last;
   for (auto id : ordered)
     {
@@ -76,9 +87,8 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
       last[id] = i;
       if (!part.enabled)
         continue;
-      step.guide_input |= part.reads (guide::input);
-      step.guide_candidate |= part.reads (guide::candidate);
-      step.candidate |= step.guide_candidate;
+      step.candidate |= part.reads (guide::candidate);
+      stage.detail |= part.refine.details != 0;
       if (auto *group = std::get_if<mask_group> (&part.value))
         for (const auto &member : *group)
           if (member.enabled)
@@ -106,43 +116,9 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                    });
 }
 
-static void
-_include (std::optional<pixel_rect> &window, pixel_rect sample)
-{
-  if (window
-      && (sample.x < window->x || sample.y < window->y
-          || sample.x + sample.width > window->x + window->width
-          || sample.y + sample.height > window->y + window->height))
-    window.reset ();
-}
-
-static void
-_windows (prepared_stage &stage, const render_options &options, bool root)
-{
-  std::optional<pixel_rect> window;
-  if (root)
-    {
-      window = options.region;
-      for (const auto &m : options.measurements)
-        if (!m.through)
-          _include (window, m.region);
-    }
-  for (auto it = stage.steps.rbegin (); it != stage.steps.rend (); ++it)
-    {
-      for (auto index : it->measurements)
-        _include (window, options.measurements[index].region);
-      const auto &params = stage.image->stack[it->index].params;
-      // geometry and sensor support depend on the decoded full frame
-      if (it->candidate
-          && (reframes (params) || std::holds_alternative<raw_prepare> (params)
-              || std::holds_alternative<demosaic> (params)))
-        window.reset ();
-      it->input_window = window;
-    }
-}
-
 prepared_render
-prepare_render (request_ptr request)
+prepare_render (request_ptr request,
+                const std::function<operation_frame (const edit &)> &original)
 {
   prepared_render plan{ std::move (request) };
   const auto &closure = plan.request->closure;
@@ -151,72 +127,45 @@ prepare_render (request_ptr request)
                            options.format.role == channel_role::padding
                                ? channel_role::padding
                                : channel_role::alpha };
-  constexpr sample_format raw{ color_model::none, channel_role::sensor };
   std::map<revision_stage, std::size_t> earlier;
   for (const auto &key : closure.order)
     {
       const bool root = key == closure.order.back ();
-      prepared_stage stage{
-        key, key.revision ? closure.resources.revisions.at (*key.revision)
-                          : closure.root
-      };
+      prepared_stage stage{ key,
+                            key.revision ? closure.resources.revisions.at (
+                                               *key.revision)
+                                         : closure.root,
+                            {} };
       const auto &image = *stage.image;
       const auto &needed = closure.inputs.at (key);
       if (image.working != DT_COLORSPACE_LIN_REC709
           && image.working != DT_COLORSPACE_LIN_REC2020)
         throw std::invalid_argument ("unsupported working profile");
 
+      stage.frame = original (image);
+      stage.detail = root && options.detail;
+      _steps (stage, needed, options, rgb);
+      const auto last
+          = stage.steps.empty ()
+                ? (image.input == input_kind::rgb ? rgb : sample_format{})
+                : stage.steps.back ().output;
       _dependencies (stage, needed, options, root);
-      auto format = image.input != input_kind::rgb ? raw : rgb;
-      white_balance effective;
       for (auto &step : stage.steps)
         {
-          const auto &item = image.stack[step.index];
-          step.input = step.operation = step.output = format;
           if (!step.candidate)
             continue;
-          const auto &p = item.params;
-          if (const auto *op = std::get_if<operation_values> (&p))
+          const auto &item = image.stack[step.index];
+          if (root && options.view && options.view->id == item.id)
+            plan.view = step.op.spec->view->parse (options.view->fields);
+          if (const auto *layer = layer_of (item.params))
             {
-              step.bound = bind_operation (*op);
-              if (root && options.view && options.view->id == item.id)
-                plan.view
-                    = step.bound->spec->view->parse (options.view->fields);
-            }
-          if (auto *e = std::get_if<exposure> (&p))
-            _exposure (step, *e, image, options);
-          else if (std::holds_alternative<color_contrast> (p)
-                   || (step.bound
-                       && step.bound->spec->model == color_model::lab))
-            {
-              step.operation.model = color_model::lab;
-              step.enter = color_conversion::rgb_to_lab;
-              step.leave = color_conversion::lab_to_rgb;
-            }
-          else if (std::holds_alternative<demosaic> (p))
-            step.output = format = rgb;
-          else if (auto *balance = std::get_if<white_balance> (&p);
-                   balance && step.apply)
-            {
-              if (item.coverage || item.opacity != 1
-                  || item.mode != DEVELOP_BLEND_NORMAL2)
-                throw std::invalid_argument ("white balance must be uniform");
-              for (std::size_t c = 0; c < effective.gains.size (); ++c)
-                effective.gains[c] *= balance->gains[c];
-            }
-          else if (auto *c = std::get_if<calibration> (&p);
-                   c && !c->illuminant)
-            step.followed_balance = effective;
-          else if (auto *layer = std::get_if<overlay> (&p))
-            {
-              const revision_stage child{ layer->revision ? layer->revision
-                                                          : key.revision,
-                                          layer->through };
-              step.secondary = earlier.at (child);
-              plan.stages[*step.secondary].last_reader = plan.stages.size ();
+              step.layer = earlier.at (
+                  { layer->revision ? layer->revision : key.revision,
+                    layer->through });
+              plan.stages[*step.layer].last_reader = plan.stages.size ();
             }
         }
-      if (!root && format != rgb)
+      if (!root && last != rgb)
         throw std::invalid_argument ("overlay requires a working RGB stage");
       if (root)
         {
@@ -228,15 +177,14 @@ prepare_render (request_ptr request)
             }
           else if (output.model == color_model::cmyk)
             {
-              if (format != rgb
+              if (last != rgb
                   || plan.request->delivery.model != color_model::cmyk)
                 throw std::invalid_argument (
                     "ink requires CMYK delivery from RGB");
             }
-          else if (output != format)
+          else if (output != last)
             throw std::invalid_argument ("incompatible stage output");
         }
-      _windows (stage, options, root);
       earlier.emplace (key, plan.stages.size ());
       plan.stages.push_back (std::move (stage));
     }

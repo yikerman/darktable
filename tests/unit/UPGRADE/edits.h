@@ -8,6 +8,14 @@
 #pragma once
 
 #include "ir/edit.h"
+#include "ops/blurs/settings.h"
+#include "ops/channelmixerrgb/settings.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
+#include "ops/sigmoid/settings.h"
+#include "ops/temperature/settings.h"
 
 // the values authored in the stored fixtures. they describe files that already
 // exist, so they never follow a change of the application's defaults
@@ -24,14 +32,20 @@ authored_photo ()
                    DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   image.output_profile = asset_id{ { 0x41, 7 } };
   image.stack = {
-    { id (1), exposure{ 1.25f, -.125f, true, 30, -2, true, false }, true,
-      mask_id{ 1 }, .75f, DEVELOP_BLEND_ADD, "sky", blend_space::scene, 1.5f },
-    { id (2), color_contrast{ 1.5f, -2, .75f, 3, false }, false, mask_id{ 2 },
-      .5f, DEVELOP_BLEND_LAB_L, "", blend_space::lab },
-    { id (3), white_balance{ { 2, 1, 1.5f, .5f } } },
-    { id (4), calibration{} },
+    { id (1), exposure_settings{ 1.25f, -.125f, false, 30, -2, true, false },
+      true, mask_id{ 1 }, .75f, DEVELOP_BLEND_ADD, "sky", blend_space::scene,
+      1.5f },
+    { id (2),
+      operation_values{ "colorize",
+                        { { "hue", .125f },
+                          { "saturation", .5f },
+                          { "lightness", 60.f },
+                          { "source_mix", 20.f } } },
+      false, mask_id{ 2 }, .5f, DEVELOP_BLEND_LAB_L, "", blend_space::lab },
+    { id (3), exposure_settings{ -.5f } },
+    { id (4), channelmixerrgb_settings{ scene_illuminant::custom } },
     { id (5),
-      calibration{ std::array{ .875f, 1.f, .75f } },
+      channelmixerrgb_settings{ scene_illuminant::custom, .375f, .25f },
       true,
       {},
       1,
@@ -46,11 +60,9 @@ authored_photo ()
                                   { "aspect", 0 },
                                   { "aspect_width", 1 },
                                   { "aspect_height", 1 } } } },
-    { id (7), overlay{ {}, id (5) } },
-    { id (8), overlay{ revision_id{ 27 }, id (200) }, false },
-    { id (9), blur{ 12 } },
-    { id (10), seeded_noise{ 4000000000u, .0625f } },
-    { id (11), clone_patch{ -3, 4, 50, 60, 70, -80 } },
+    { id (7), overlay_settings{ { {}, id (5) } } },
+    { id (8), overlay_settings{ { revision_id{ 27 }, id (200) } }, false },
+    { id (9), blurs_settings{ 12 } },
     { id (0x102030405060708), sigmoid_settings{ 2.5f, -.25f, 4, .001f } }
   };
   image.masks = {
@@ -101,12 +113,16 @@ authored_sensor ()
   edit image{};
   image.source.bytes.fill (0x32);
   image.input = input_kind::bayer;
-  image.stack = { { instance_id{ 1 }, raw_prepare{} },
-                  { instance_id{ 2 }, white_balance{ { 2, 1, 1.5f, 1 } } },
-                  { instance_id{ 3 },
-                    demosaic{ reconstruction::amaze_dual, green_match::full,
-                              .25f, .5f, 3, 2, 800, true, .75f, .625f, 1.25f,
-                              .125f, 12, false } } };
+  image.stack
+      = { { instance_id{ 1 }, rawprepare_settings{} },
+          { instance_id{ 2 }, temperature_settings{ 2, 1, 1.5f } },
+          { instance_id{ 3 },
+            demosaic_settings{ reconstruction::amaze_dual, green_match::full,
+                               .25f, .5f, 3, 2, 800, true, .75f, .625f, 1.25f,
+                               .125f, 12, false } },
+          { instance_id{ 4 },
+            exposure_settings{ .5f, .125f, true, 30, -2, true, false } },
+          { instance_id{ 5 }, channelmixerrgb_settings{} } };
   return image;
 }
 
@@ -120,8 +136,6 @@ authored_operations ()
     const char *name;
     fields values;
   };
-  // three operations between these were retired, and their entries taken out
-  // of the files
   const saved entries[]{
     { 1,
       "bilateral",
@@ -132,18 +146,18 @@ authored_operations ()
     { 2,
       "bloom",
       { { "size", 35.f }, { "threshold", 70.f }, { "strength", 45.f } } },
-    { 4,
+    { 3,
       "colorchecker",
       { { "patches",
           std::vector<float>{ 50, 1, 2, 60, 3, 4, 20, -5, 6, 25, -7, 8 } } } },
-    { 5,
+    { 4,
       "colorize",
       { { "hue", .25f },
         { "saturation", .75f },
         { "lightness", 40.f },
         { "source_mix", 30.f } } },
-    { 6, "highpass", { { "sharpness", 20.f }, { "contrast", 80.f } } },
-    { 7,
+    { 5, "highpass", { { "sharpness", 20.f }, { "contrast", 80.f } } },
+    { 6,
       "lowpass",
       { { "radius", 75.5f },
         { "algorithm", 1 },
@@ -152,13 +166,13 @@ authored_operations ()
         { "saturation", -.25f },
         { "unbound", false },
         { "order", 2 } } },
-    { 8,
+    { 7,
       "monochrome",
       { { "highlights", .5f },
         { "a", 32.f },
         { "b", -64.f },
         { "size", 2.5f } } },
-    { 9,
+    { 8,
       "splittoning",
       { { "shadow_hue", .125f },
         { "shadow_saturation", .25f },
@@ -166,7 +180,7 @@ authored_operations ()
         { "highlight_saturation", .625f },
         { "balance", 40.f },
         { "compress", 10.f } } },
-    { 11, "velvia", { { "strength", 65.f }, { "bias", .5f } } }
+    { 9, "velvia", { { "strength", 65.f }, { "bias", .5f } } }
   };
   edit image{};
   image.source.bytes.fill (0x33);

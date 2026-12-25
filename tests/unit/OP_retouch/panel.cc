@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -140,8 +141,8 @@ main ()
   {
     auto doc = document_session::open (store, photo);
     auto initial = *doc.editor.current ();
-    initial.stack
-        = { { retouch, defaults ("retouch") }, { light, exposure{ 1 } } };
+    initial.stack = { { retouch, defaults ("retouch") },
+                      { light, exposure_settings{ 1 } } };
     doc.editor.apply (initial);
     _check (doc.save (store, events));
   }
@@ -180,10 +181,7 @@ main ()
             GTK_TOGGLE_BUTTON (_find (panel, label))));
       };
     const auto params = [&] () -> const operation_values &
-      {
-        return std::get<operation_values> (
-            editor.current ()->stack.front ().params);
-      };
+      { return editor.current ()->stack.front ().params; };
     const auto strokes = [&] () -> const std::vector<operation_record> &
       { return params ().get<std::vector<operation_record>> ("strokes"); };
     const auto at = [&] (double x, double y) { return _move (canvas, x, y); };
@@ -452,9 +450,10 @@ main ()
   _check (*document_session::open (store, photo).editor.current () != edit{});
   {
     const auto saved = document_session::open (store, photo);
-    const auto &list = std::get<operation_values> (
-                           saved.editor.current ()->stack.front ().params)
-                           .get<std::vector<operation_record>> ("strokes");
+    const auto &list
+        = saved.editor.current ()
+              ->stack.front ()
+              .params.get<std::vector<operation_record>> ("strokes");
     _check (list.size () == 2 && list[0].get<std::int32_t> ("algorithm") == 1
             && list[1].get<std::int32_t> ("algorithm") == 3);
   }

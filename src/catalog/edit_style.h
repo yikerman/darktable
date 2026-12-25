@@ -9,23 +9,20 @@
 
 #include "catalog/browse.h"
 #include "catalog/revision.h"
-#include "ir/exposure_edit.h"
+#include "ir/edit_codec.h"
 
 #include <string_view>
 
 namespace dt
 {
-struct exposure_preset
-{
-  exposure params;
-  std::vector<exposure_field> fields;
-};
-
+// a preset changes some settings of an instance of its operation
 void save_preset (catalog_store &store, std::string_view name,
-                  const exposure_preset &preset);
-exposure_preset load_preset (catalog_store &store, std::string_view name);
+                  const partial_settings &preset);
+partial_settings load_preset (catalog_store &store, std::string_view name);
 bool apply_preset (edit &image, instance_id target,
-                   const exposure_preset &preset, exposure_facts facts);
+                   const partial_settings &preset);
+std::vector<std::string> preset_names (catalog_store &store,
+                                       std::string_view operation);
 
 struct edit_style
 {
@@ -41,8 +38,7 @@ void save_style (catalog_store &store, std::string_view name,
                  const revision_resources &resources = {});
 edit_style load_style (catalog_store &store, std::string_view name);
 bool remove_style (catalog_store &store, std::string_view name);
-std::vector<std::string> style_names (catalog_store &store,
-                                      bool presets = false);
+std::vector<std::string> style_names (catalog_store &store);
 std::vector<version_info> freeze_style_targets (catalog_store &store,
                                                 const browse_targets &targets);
 

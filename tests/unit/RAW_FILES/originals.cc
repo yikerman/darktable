@@ -6,9 +6,13 @@
 */
 
 #include "codecs/input.h"
+#include "ops/demosaic/settings.h"
+#include "ops/temperature/settings.h"
 #include "runtime/photo.h"
+#include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <algorithm>
 #include <cmath>
@@ -96,14 +100,13 @@ _camera (const std::filesystem::path &dir)
       || preview.rgb ().bounds () != pixel_rect{ 0, 0, 1936, 1288 })
     return 16;
 
-  const auto normalized = normalize_mosaic (decoded);
+  const auto normalized = cases::normalized (decoded);
   if (!_near (normalized (100, 100),
               (2814.f - f.black[0]) / (f.white - f.black[0])))
     return 23;
   auto root = std::make_shared<const edit> (initial_edit (decoded));
-  const auto &wb = std::get<white_balance> (root->stack.at (1).params);
-  if (!_near (wb.gains[0], 2166.f / 1024)
-      || !_near (wb.gains[2], 1432.f / 1024))
+  const auto &wb = root->stack.at (1).params.as<temperature_settings> ();
+  if (!_near (wb.red, 2166.f / 1024) || !_near (wb.blue, 1432.f / 1024))
     return 24;
   revision_resources available;
   available.originals.emplace (canon.id (), canon);
@@ -143,7 +146,7 @@ _camera (const std::filesystem::path &dir)
         return 22;
       const auto root = std::make_shared<const edit> (initial_edit (x));
       if (root->input != input_kind::xtrans
-          || std::get<demosaic> (root->stack[2].params).method
+          || root->stack[2].params.as<demosaic_settings> ().method
                  != reconstruction::markesteijn)
         return 25;
       available.originals.emplace (x.source, *fuji);
@@ -151,10 +154,8 @@ _camera (const std::filesystem::path &dir)
       const pixel_rect center{ frame.width / 2 - 20, frame.height / 2 - 20, 41,
                                41 };
       const auto request = capture_request (root, available, { center });
-      const auto prepared = prepare_photo (request, x);
-      const auto window
-          = prepare_input (prepared.plan.stages.back (), x, false, center);
-      const auto output = evaluate_window (prepared.plan, window, center);
+      const auto output
+          = evaluate_tiled (request, x, memory_budget (std::size_t (1) << 30));
       if (output.pixels.bounds () != center
           || output.pixels (center.x + 20, center.y + 20, 3) != 1)
         return 26;

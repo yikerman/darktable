@@ -9,7 +9,6 @@
 #include "ops/crop/settings.h"
 #include "runtime/cache.h"
 #include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
 #include "session/automation/handlers.h"
 #include "session/edit_session.h"
@@ -251,8 +250,7 @@ _order ()
           _near (shown (0, 0, c), input (36, 5, c), 0);
         }
     }
-  std::get<operation_values> (photo.root.stack[0].params)
-      = _retouch ({ second, first });
+  photo.root.stack[0].params = _retouch ({ second, first });
   _near (photo.render ({ view }) (4, 5, 0), input (12, 20, 0), 1e-6);
 }
 
@@ -676,8 +674,7 @@ _views ()
   const auto l2 = [&] (int x, int y) { return _low (l1, frame, 2, x, y); };
   for (const bool merged : { false, true })
     {
-      std::get<operation_values> (pattern.root.stack[0].params)
-          .fields.at ("merge") = std::int32_t (merged);
+      pattern.root.stack[0].params.fields.at ("merge") = std::int32_t (merged);
       const auto detail = [&] (int x, int y)
         {
           return lightness ((merged ? l0 (x, y) : l1 (x, y)) - l2 (x, y))
@@ -703,10 +700,8 @@ _views ()
               { { "layer", 2 }, { "isolate", true }, { "levels", levels } });
           options.region = { 17, 9, 6, 5 };
           const auto stretched = pattern.render (options, 2, 2);
-          _same (_apply (
-                     gray,
-                     std::get<operation_values> (pattern.root.stack[0].params),
-                     {}, &options.view->fields),
+          _same (_apply (gray, pattern.root.stack[0].params, {},
+                         &options.view->fields),
                  stretched, options.region, 1e-3);
           for (int y = 9; y < 14; ++y)
             for (int x = 17; x < 23; ++x)
@@ -752,7 +747,7 @@ _state ()
   edit_session session (photo.root);
   auto next = photo.root;
   auto &list = std::get<std::vector<operation_record>> (
-      std::get<operation_values> (next.stack[0].params).fields.at ("strokes"));
+      next.stack[0].params.fields.at ("strokes"));
   std::rotate (list.begin (), list.begin () + 3, list.end ());
   list.pop_back ();
   move_shape (std::get<drawn_shape> (list[0].fields.at ("shape")), .1f, 0);
@@ -788,9 +783,7 @@ _state ()
   using namespace dt::automation;
   const auto described = describe (settings (p));
   const auto &fields = *described.as<record> ();
-  _check (
-      std::get<operation_values> (patch (default_settings ("retouch"), fields))
-      == p);
+  _check (patch (default_settings ("retouch"), fields) == p);
   const auto &entry
       = *fields.at ("strokes").as<automation::list> ()->at (0).as<record> ();
   _check (*entry.at ("algorithm").as<std::string> () == "heal");
@@ -805,9 +798,7 @@ _state ()
   std::get<std::vector<operation_record>> (p.fields.at ("strokes"))[0]
       .fields.at ("shape") = drawn_shape (path);
   const auto again = describe (settings (p));
-  _check (std::get<operation_values> (
-              patch (default_settings ("retouch"), *again.as<record> ()))
-          == p);
+  _check (patch (default_settings ("retouch"), *again.as<record> ()) == p);
   const auto refused = [&] (record shape)
     {
       try

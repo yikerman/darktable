@@ -37,14 +37,12 @@ main ()
       = gtk_widget_get_last_child (gtk_widget_get_first_child (strength));
   g_signal_emit_by_name (reset, "clicked");
   const auto root = doc.editor.current ();
-  const auto &values = std::get<operation_values> (root->stack[0].params);
+  const auto &values = root->stack[0].params;
   if (values.get ("strength") != 25 || values.get ("bias") != .99f
       || gtk_spin_button_get_digits (bauhaus::entry (bias)) != 2)
     return 1;
   actions.send (session, undo{});
-  if (std::get<operation_values> (doc.editor.current ()->stack[0].params)
-          .get ("strength")
-      != 60)
+  if (doc.editor.current ()->stack[0].params.get ("strength") != 60)
     return 2;
   actions.send (session, redo{});
   fields.unbind ();

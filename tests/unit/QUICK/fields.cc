@@ -5,6 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
+#include "tests/unit/support/edits.h"
 #include "ui/gui/accelerators.hpp"
 #include <cmath>
 
@@ -20,7 +22,7 @@ main ()
   };
   edit original{};
   for (auto target : targets)
-    original.stack.push_back ({ target.instance, exposure{} });
+    original.stack.push_back ({ target.instance, exposure_settings{} });
   edit_session editor (original);
   edit_events events;
   edit_actions actions (editor, events);
@@ -40,7 +42,7 @@ main ()
       if (full == control || gtk_widget_get_parent (control) != quick)
         return 1;
       auto expected = original;
-      std::get<exposure> (expected.stack[i].params).ev = .1f;
+      cases::set (expected.stack[i].params, &exposure_settings::ev, .1f);
       for (auto *widget :
            { full, control, static_cast<GtkWidget *> (nullptr) })
         {

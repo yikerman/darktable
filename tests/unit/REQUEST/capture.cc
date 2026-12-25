@@ -7,6 +7,7 @@
 
 #include "ir/request.h"
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 
 #include <stdexcept>
 
@@ -20,7 +21,7 @@ main ()
   available.originals.emplace (source.id (), source);
   edit image{};
   image.source = source.id ();
-  image.stack = { { instance_id{ 5 }, exposure{ 1 } },
+  image.stack = { { instance_id{ 5 }, exposure_settings{ 1 } },
                   { instance_id{ 7 }, crop_settings{ .25f } } };
   auto root = std::make_shared<const edit> (image);
 

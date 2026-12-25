@@ -355,8 +355,7 @@ field_panel (const panel_context &context, instance_id id, bool quick)
                gtk::detach<std::shared_ptr<fields>> (box);
                owner->unbind ();
              },
-           [owner] (const instance &item)
-             { owner->refresh (std::get<operation_values> (item.params)); },
+           [owner] (const instance &item) { owner->refresh (item.params); },
            gtk_widget_get_first_child (box) };
 }
 
@@ -365,6 +364,9 @@ append_operation_panels (std::vector<panel_definition> &panels)
 {
   for (const auto *spec : operations ())
     {
+      if (std::ranges::contains (panels, std::string_view (spec->name),
+                                 &panel_definition::name))
+        continue;
       auto build = _builder (spec->name);
       if (!build)
         build = [] (const panel_context &context, instance_id id)
@@ -374,10 +376,16 @@ append_operation_panels (std::vector<panel_definition> &panels)
         quick = [] (const panel_context &c, instance_id id)
           { return field_panel (c, id, true); };
       panels.push_back (
-          { spec->name, spec->label, nullptr, build,
+          { spec->name, spec->label, build,
             [] (const panel_context &c, instance_id id) -> settings
               {
-                return defaults (present (c.find<operation_values> (id)).name);
+                const auto &spec
+                    = operation (present (c.find<operation_values> (id)).name);
+                const auto initial = spec.initial && c.original
+                                         ? spec.initial (c.original->facts)
+                                         : std::nullopt;
+                return initial ? settings (spec.name, spec.write (*initial))
+                               : defaults (spec.name);
               },
             quick });
     }

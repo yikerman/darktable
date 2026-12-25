@@ -59,7 +59,7 @@ valid_fields (const operation_fields &values,
         return false;
       const auto &v = found->second;
       if (const auto *x = std::get_if<float> (&v);
-          x && !(*x >= field.min && *x <= field.max))
+          x && !(*x >= float (field.min) && *x <= float (field.max)))
         return false;
       if (const auto *i = std::get_if<std::int32_t> (&v);
           i && (*i < field.min || *i > field.max))
@@ -99,6 +99,21 @@ bind_operation (const operation_values &values)
   if (!settings)
     return {};
   return bound_operation{ &spec, *std::move (settings) };
+}
+
+const layer_source *
+layer_of (const operation_values &values)
+{
+  for (const auto &[key, value] : values.fields)
+    if (const auto *layer = std::get_if<layer_source> (&value))
+      return layer;
+  return nullptr;
+}
+
+layer_source *
+layer_of (operation_values &values)
+{
+  return const_cast<layer_source *> (layer_of (std::as_const (values)));
 }
 
 bool
@@ -160,6 +175,24 @@ bound_operation::geometry (const operation_frame &frame) const
 {
   return spec->geometry ? spec->geometry (settings, frame)
                         : unchanged (frame.bounds);
+}
+
+bool
+bound_operation::accepts (input_kind input) const
+{
+  return !spec->accepts || spec->accepts (settings, input);
+}
+
+sensor_levels
+bound_operation::saturation (const sensor_levels &input) const
+{
+  return spec->saturation ? spec->saturation (settings, input) : input;
+}
+
+bool
+bound_operation::histogram () const
+{
+  return spec->histogram && spec->histogram (settings);
 }
 
 std::size_t

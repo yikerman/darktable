@@ -6,6 +6,7 @@
 */
 
 #include "catalog/catalog_schema/sql.h"
+#include "ops/exposure/settings.h"
 #include "session/jobs/export_batch.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
@@ -217,7 +218,8 @@ _batch (const cases::profile &paths)
       edit root{};
       root.source = original.id ();
       root.output.type = DT_COLORSPACE_LIN_REC709;
-      root.stack = { { instance_id{ 1 }, exposure{ float (id.value) } } };
+      root.stack
+          = { { instance_id{ 1 }, exposure_settings{ float (id.value) } } };
       return pin_export (std::make_shared<const edit> (std::move (root)),
                          resources, { { 0, 0, 5, 3 } }, { path });
     };

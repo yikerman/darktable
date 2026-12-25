@@ -49,9 +49,7 @@ main ()
       return 4;
     gtk_spin_button_set_value (bauhaus::entry (slider), 66);
     wait ();
-    if (std::get<operation_values> (editor.current ()->stack.back ().params)
-            .get ("strength")
-        != 66)
+    if (editor.current ()->stack.back ().params.get ("strength") != 66)
       return 5;
     if (!room.panels ()->reset (id) || *editor.current () != *root)
       return 6;

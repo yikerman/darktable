@@ -38,7 +38,7 @@ struct operation_shortcut
 
 GtkWidget *exposure_control (exposure_target target, edit_session &editor,
                              edit_actions &actions, edit_events &events,
-                             std::optional<exposure> defaults = {});
+                             std::optional<exposure_settings> defaults = {});
 GtkWidget *quick_access (std::span<const exposure_target> targets,
                          edit_session &editor, edit_actions &actions,
                          edit_events &events);

@@ -212,6 +212,13 @@ template <operation_settings T> struct operation_definition
   frame_change (*geometry) (const T &, const operation_frame &) = nullptr;
   bool (*valid) (const T &) = nullptr;
   bool uses_target = false;
+  // without them, a mosaic for color_model::none and rgb otherwise
+  std::optional<picture> reads{}, gives{};
+  double order = 0;
+  std::optional<T> (*initial) (const input_facts &) = nullptr;
+  bool (*accepts) (const T &, input_kind) = nullptr;
+  sensor_levels (*saturation) (const T &, const sensor_levels &) = nullptr;
+  bool (*histogram) (const T &) = nullptr;
   struct preset
   {
     const char *label;
@@ -231,6 +238,16 @@ template <operation_settings T> struct operation_definition
     spec.name = T::name;
     spec.label = label;
     spec.model = model;
+    spec.reads = reads.value_or (model == color_model::none ? picture::mosaic
+                                                            : picture::rgb);
+    spec.gives = gives.value_or (spec.reads);
+    pre ((spec.reads == picture::rgb) == (model != color_model::none)
+         && spec.reads <= spec.gives);
+    pre (std::ranges::count_if (
+             spec.fields, [] (const field_spec &f)
+               { return std::holds_alternative<layer_source> (f.initial); })
+         <= 1);
+    spec.order = order;
     spec.uses_target = uses_target;
     spec.upgrades = upgrades;
     spec.view = view;
@@ -246,6 +263,26 @@ template <operation_settings T> struct operation_definition
       spec.geometry = [f = geometry] (const typed_settings &x,
                                       const operation_frame &frame)
         { return f (x.as<T> (), frame); };
+    if (initial)
+      spec.initial
+          = [f = initial] (
+                const input_facts &facts) -> std::optional<typed_settings>
+        {
+          auto settings = f (facts);
+          if (!settings)
+            return {};
+          return typed_settings (*std::move (settings));
+        };
+    if (accepts)
+      spec.accepts = [f = accepts] (const typed_settings &x, input_kind kind)
+        { return f (x.as<T> (), kind); };
+    if (saturation)
+      spec.saturation = [f = saturation] (const typed_settings &x,
+                                          const sensor_levels &levels)
+        { return f (x.as<T> (), levels); };
+    if (histogram)
+      spec.histogram = [f = histogram] (const typed_settings &x)
+        { return f (x.as<T> ()); };
     for (const auto &p : presets)
       {
         spec.presets.push_back (

@@ -6,8 +6,10 @@
 */
 
 #include "codecs/input.h"
+#include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/views/darkroom.hpp"
@@ -98,9 +100,9 @@ main ()
     auto seed = document_session::open (store, version);
     saved = *seed.editor.current ();
     saved.output.type = DT_COLORSPACE_LIN_REC709;
-    saved.stack = { { first, exposure{}, true, shared },
-                    { second, exposure{}, true, shared },
-                    { lab, color_contrast{ .5f, 2, 1.25f, -3 }, false } };
+    saved.stack = { { first, exposure_settings{}, true, shared },
+                    { second, exposure_settings{}, true, shared },
+                    { lab, defaults ("colorize"), false } };
     saved.masks = {
       { shared,
         { first, threshold{ guide::candidate, channel::red, .5f }, .5f } }
@@ -121,8 +123,8 @@ main ()
                                1);
     gtk_spin_button_set_value (bauhaus::entry (room.exposure_slider (second)),
                                -1);
-    std::get<exposure> (saved.stack[0].params).ev = 1;
-    std::get<exposure> (saved.stack[1].params).ev = -1;
+    cases::set (saved.stack[0].params, &exposure_settings::ev, 1);
+    cases::set (saved.stack[1].params, &exposure_settings::ev, -1);
     if (!doc.dirty () || *doc.editor.current () != saved)
       return 4;
     pending = doc.editor.current ();
@@ -151,9 +153,9 @@ main ()
 
   _cli (paths.database, version, cli);
   const auto disk = _read (cli);
-  // independent LittleCMS reference for the masked 1.125 red sample through
-  // Lab
-  constexpr cases::rgba red{ .712248385f, .130095482f, -.023717444f, .25f };
+  // the masked 1.125 red sample through Lab, from a separate evaluation of the
+  // tint HSL(0, .5, .5) mixed with half of the lightness
+  constexpr cases::rgba red{ .831526178f, .289293625f, .288235824f, .25f };
   for (int c = 0; c < 3; ++c)
     if (!(std::abs (disk (0, 1, c) - red[c]) < .000005f))
       return 9;
@@ -221,7 +223,10 @@ main ()
     if (!room.save () || image->document.dirty () || !room.error ().empty ())
       return 15;
     const auto persisted = document_session::open (store, version);
-    if (std::get<exposure> (persisted.editor.current ()->stack[0].params).ev
+    if (persisted.editor.current ()
+            ->stack[0]
+            .params.as<exposure_settings> ()
+            .ev
         != 3)
       return 16;
     edit_again.reset ();

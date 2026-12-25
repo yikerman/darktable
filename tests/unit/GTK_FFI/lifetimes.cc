@@ -153,7 +153,8 @@ _switches (GtkApplication *app, const profile &paths)
     const auto session = _document (d).editor.id ();
     const auto drag = actions.begin (session, id);
     check (drag && track);
-    actions.send (session, replace_settings{ id, exposure{ 1.25f }, drag });
+    actions.send (session,
+                  replace_settings{ id, exposure_settings{ 1.25f }, drag });
     blocked.open ();
     // the gesture ends first. nothing but its end can wake the darkroom
     run_for (.4);
@@ -163,13 +164,12 @@ _switches (GtkApplication *app, const profile &paths)
     wait ([&] { return _document (d).version ().id == rows[2].id; });
   }
   wait ([&] { return _idle (d); });
-  check (std::get<exposure> (
-             load_revision (d.store (),
-                            *find_version (d.store (), rows[0].id)->head)
-                 .root->stack.back ()
-                 .params)
-             .ev
-         == 1.25f);
+  check (
+      load_revision (d.store (), *find_version (d.store (), rows[0].id)->head)
+          .root->stack.back ()
+          .params.as<exposure_settings> ()
+          .ev
+      == 1.25f);
 
   // leave the view while a photograph, thumbnails and a rendering are due
   for (int i = 0; i < 8; ++i)
@@ -251,7 +251,7 @@ _closing (GtkApplication *app, const profile &paths)
             auto store = catalog_store::read_only (paths.database);
             const auto image
                 = load_revision (store, *find_version (store, *edited)->head);
-            check (std::get<exposure> (image.root->stack.back ().params).ev
+            check (image.root->stack.back ().params.as<exposure_settings> ().ev
                    == value);
           }
       }

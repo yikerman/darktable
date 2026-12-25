@@ -7,7 +7,6 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/operations.h"
 
@@ -194,7 +193,7 @@ main (int argc, char **argv)
   image.stack
       = { { instance_id{ 1 }, defaults ("lowpass"), true, mask_id{ 2 } } };
   image.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 1 }, .5f });
-  auto &local = std::get<operation_values> (image.stack.front ().params);
+  auto &local = image.stack.front ().params;
   local.fields.at ("radius") = 3.5f;
   revision_resources available;
   available.originals.emplace (source.id (), source);

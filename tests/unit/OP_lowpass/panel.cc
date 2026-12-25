@@ -28,11 +28,7 @@ main ()
   edit_actions actions (editor, events);
   const instance_id id{ 2 };
   actions.send (editor.id (), add_instance{ { id, defaults ("lowpass") } });
-  const auto values = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  const auto values = [&] { return editor.current ()->stack.front ().params; };
   panel_context context{ editor, actions, events, {}, 0 };
   const auto def = std::ranges::find (
       editor_panels (), std::string_view ("lowpass"), &panel_definition::name);

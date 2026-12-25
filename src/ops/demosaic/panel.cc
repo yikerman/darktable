@@ -5,16 +5,15 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-#include "ops/demosaic/panel.hpp"
-#include "ops/demosaic/process.h"
+#include "ops/demosaic/settings.h"
 #include "ui/panels/typed_panel.hpp"
 #include <glib/gi18n.h>
 
-namespace dt
+namespace dt::ops
 {
 namespace
 {
-demosaic
+demosaic_settings
 _defaults (const panel_context &context)
 {
   auto p = default_demosaic (context.editor.current ()->input);
@@ -30,7 +29,7 @@ _build (const panel_context &context, instance_id id, bool quick)
   auto defaults = _defaults (context);
   const auto kind = context.editor.current ()->input;
   const bool xtrans = kind == input_kind::xtrans;
-  typed_panel<demosaic> panel (context, id);
+  typed_panel<demosaic_settings> panel (context, id);
   std::vector<bauhaus::option> options;
   if (xtrans)
     options = { { int (vng), "VNG" },
@@ -51,7 +50,7 @@ _build (const panel_context &context, instance_id id, bool quick)
   options.push_back ({ int (monochrome), _ ("passthrough (monochrome)") });
   if (kind != input_kind::monochrome)
     options.push_back ({ int (photosites), _ ("photosite color") });
-  panel.choose (_ ("method"), &demosaic::method, options);
+  panel.choose (_ ("method"), &demosaic_settings::method, options);
   if (quick)
     return panel.content ();
 
@@ -60,7 +59,8 @@ _build (const panel_context &context, instance_id id, bool quick)
   const auto correct = [&]
     {
       if (context.original && context.original->facts.post_gain)
-        panel.choose (_ ("DNG gain map"), &demosaic::gain_map, toggle);
+        panel.choose (_ ("DNG gain map"), &demosaic_settings::gain_map,
+                      toggle);
     };
   if (kind == input_kind::four_color || kind == input_kind::monochrome)
     {
@@ -71,44 +71,47 @@ _build (const panel_context &context, instance_id id, bool quick)
   GtkWidget *greens = nullptr, *threshold = nullptr, *refine = nullptr,
             *iso = nullptr;
   if (xtrans)
-    iso = panel.slider (_ ("FDC crossover ISO"), &demosaic::fdc_iso,
+    iso = panel.slider (_ ("FDC crossover ISO"), &demosaic_settings::fdc_iso,
                         { 0, 10000000, 100, 1600, 0, 0, 12800 });
   else
     {
-      greens = panel.choose (_ ("match greens"), &demosaic::greens,
+      greens = panel.choose (_ ("match greens"), &demosaic_settings::greens,
                              { { 0, _ ("disabled") },
                                { 1, _ ("local average") },
                                { 2, _ ("full average") },
                                { 3, _ ("full and local average") } });
-      threshold = panel.slider (_ ("edge threshold"), &demosaic::median,
-                                { 0, 1, .001, 0, 3 });
-      refine = panel.choose (_ ("LMMSE refine"), &demosaic::refine,
+      threshold
+          = panel.slider (_ ("edge threshold"), &demosaic_settings::median,
+                          { 0, 1, .001, 0, 3 });
+      refine = panel.choose (_ ("LMMSE refine"), &demosaic_settings::refine,
                              { { 0, _ ("basic") },
                                { 1, _ ("median") },
                                { 2, _ ("3x median") },
                                { 3, _ ("refine and medians") },
                                { 4, _ ("2x refine and medians") } });
     }
-  auto *dual = panel.slider (_ ("dual threshold"), &demosaic::dual_threshold,
-                             { 0, 1, .01, .2, 2 });
-  auto *smooth = panel.slider (_ ("color smoothing"), &demosaic::smooth,
-                               { 0, 5, 1, 0, 0 });
-  auto *sharpen
-      = panel.choose (_ ("capture sharpening"), &demosaic::sharpen, toggle);
-  auto *radius = panel.slider (_ ("radius (0 for automatic)"),
-                               &demosaic::radius, { 0, 1.5, .01, .5, 2 });
-  auto *sensitivity
-      = panel.slider (_ ("contrast sensitivity"), &demosaic::sensitivity,
-                      { 0, 1, .01, defaults.sensitivity, 3 });
-  auto *boost = panel.slider (_ ("corner boost"), &demosaic::boost,
+  auto *dual
+      = panel.slider (_ ("dual threshold"), &demosaic_settings::dual_threshold,
+                      { 0, 1, .01, .2, 2 });
+  auto *smooth = panel.slider (_ ("color smoothing"),
+                               &demosaic_settings::smooth, { 0, 5, 1, 0, 0 });
+  auto *sharpen = panel.choose (_ ("capture sharpening"),
+                                &demosaic_settings::sharpen, toggle);
+  auto *radius
+      = panel.slider (_ ("radius (0 for automatic)"),
+                      &demosaic_settings::radius, { 0, 1.5, .01, .5, 2 });
+  auto *sensitivity = panel.slider (_ ("contrast sensitivity"),
+                                    &demosaic_settings::sensitivity,
+                                    { 0, 1, .01, defaults.sensitivity, 3 });
+  auto *boost = panel.slider (_ ("corner boost"), &demosaic_settings::boost,
                               { 0, 1.5, .01, 0, 2 });
-  auto *center = panel.slider (_ ("sharp center"), &demosaic::center,
+  auto *center = panel.slider (_ ("sharp center"), &demosaic_settings::center,
                                { 0, 1, .01, 0, 2 });
-  auto *iterations = panel.slider (_ ("iterations"), &demosaic::iterations,
-                                   { 1, 25, 1, 8, 0 });
+  auto *iterations = panel.slider (
+      _ ("iterations"), &demosaic_settings::iterations, { 1, 25, 1, 8, 0 });
   correct ();
   return panel.content (
-      [=] (const demosaic &p)
+      [=] (const demosaic_settings &p)
         {
           const bool color = !p.passthrough ();
           const bool active = color && p.sharpen;
@@ -132,17 +135,15 @@ _build (const panel_context &context, instance_id id, bool quick)
 }
 }
 
-panel_definition
-demosaic_panel ()
+panel_content
+demosaic_panel (const panel_context &context, instance_id id)
 {
-  return { "demosaic",
-           N_ ("demosaic"),
-           std::holds_alternative<demosaic>,
-           [] (const panel_context &c, instance_id id)
-             { return _build (c, id, false); },
-           [] (const panel_context &c, instance_id) -> settings
-             { return _defaults (c); },
-           [] (const panel_context &c, instance_id id)
-             { return _build (c, id, true); } };
+  return _build (context, id, false);
+}
+
+panel_content
+demosaic_quick (const panel_context &context, instance_id id)
+{
+  return _build (context, id, true);
 }
 }

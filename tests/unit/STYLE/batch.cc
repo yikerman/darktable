@@ -7,6 +7,10 @@
 
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/edit_style.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -35,8 +39,8 @@ _group (const edit &image, std::size_t base, revision_id layer,
     return false;
   const auto &file = image.masks.at (children[0].child),
              &cut = image.masks.at (children[1].child);
-  const auto &internal = std::get<overlay> (image.stack.at (base + 2).params);
-  const auto &external = std::get<overlay> (image.stack.at (base + 3).params);
+  const auto &internal = *layer_of (image.stack.at (base + 2).params);
+  const auto &external = *layer_of (image.stack.at (base + 3).params);
   return file.producer == producer.id
          && std::get<asset_id> (file.value) == raster
          && cut.producer == producer.id && std::get<float> (cut.value) == .25f
@@ -59,7 +63,8 @@ main ()
   edit base{};
   base.source = initial.source;
   base.output.type = DT_COLORSPACE_LIN_REC2020;
-  base.stack = { { instance_id{ 1 }, exposure{}, true, mask_id{ 1 } } };
+  base.stack
+      = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 1 } } };
   base.masks = { { mask_id{ 1 }, { instance_id{ 1 }, .75f } } };
   revision_resources resources;
   resources.originals.try_emplace (initial.source);
@@ -73,11 +78,11 @@ main ()
 
   auto fragment = base;
   fragment.stack.push_back (
-      { instance_id{ 7 }, exposure{ 1 }, false, mask_id{ 1 } });
+      { instance_id{ 7 }, exposure_settings{ 1 }, false, mask_id{ 1 } });
   fragment.stack.push_back (
-      { instance_id{ 9 }, overlay{ {}, instance_id{ 1 } } });
+      { instance_id{ 9 }, overlay_settings{ { {}, instance_id{ 1 } } } });
   fragment.stack.push_back (
-      { instance_id{ 5 }, overlay{ layer, instance_id{ 1 } } });
+      { instance_id{ 5 }, overlay_settings{ { layer, instance_id{ 1 } } } });
   fragment.masks.at (mask_id{ 1 }).value
       = mask_group{ { mask_id{ 8 }, DT_MASKS_COMBINE_REPLACE },
                     { mask_id{ 3 }, DT_MASKS_COMBINE_DIFFERENCE } };
@@ -85,8 +90,7 @@ main ()
   fragment.masks.emplace (mask_id{ 8 },
                           mask{ instance_id{ 1 }, raster.id () });
   save_style (store, "shared", fragment, resources);
-  save_preset (store, "boost",
-               { exposure{ 2, -.5f }, { exposure_field::ev } });
+  save_preset (store, "boost", { exposure_settings{ 2, -.5f }, { "ev" } });
   try
     {
       save_style (store, "missing", fragment);
@@ -96,7 +100,7 @@ main ()
     {
     }
   auto sensor = fragment;
-  sensor.stack[0].params = raw_prepare{};
+  sensor.stack[0].params = rawprepare_settings{};
   try
     {
       save_style (store, "unsupported", sensor, resources);
@@ -106,7 +110,8 @@ main ()
     {
     }
   if (style_names (store) != std::vector<std::string>{ "shared" }
-      || style_names (store, true) != std::vector<std::string>{ "boost" })
+      || preset_names (store, "exposure")
+             != std::vector<std::string>{ "boost" })
     return 3;
 
   catalog_store reopened (paths.database);
@@ -117,18 +122,16 @@ main ()
     return 4;
   auto preset = load_preset (reopened, "boost");
   auto partial = fragment;
-  if (!apply_preset (partial, instance_id{ 7 }, preset, {}))
+  if (!apply_preset (partial, instance_id{ 7 }, preset))
     return 5;
   auto expected = fragment;
-  std::get<exposure> (expected.stack[1].params).ev = 2;
-  if (partial != expected
-      || apply_preset (partial, instance_id{ 9 }, preset, {}))
+  cases::set (expected.stack[1].params, &exposure_settings::ev, 2);
+  if (partial != expected || apply_preset (partial, instance_id{ 9 }, preset))
     return 6;
-  preset.params.deflicker = true;
-  preset.params.ev = 4;
-  preset.fields.push_back (exposure_field::deflicker);
-  if (apply_preset (partial, instance_id{ 7 }, preset, {})
-      || partial != expected)
+  // an RGB picture has no sensor codes to measure
+  preset.values = exposure_settings{ .ev = 4, .deflicker = true };
+  preset.keys.push_back ("deflicker");
+  if (apply_preset (partial, instance_id{ 7 }, preset) || partial != expected)
     return 7;
 
   browse_session browse;

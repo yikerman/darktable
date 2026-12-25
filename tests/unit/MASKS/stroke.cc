@@ -6,6 +6,7 @@
 */
 
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/masks/editor.hpp"
@@ -94,7 +95,7 @@ main ()
     const instance_id operation{ 1 };
     auto doc = document_session::open (store, a);
     auto initial = *doc.editor.current ();
-    initial.stack = { { operation, exposure{ 1 } },
+    initial.stack = { { operation, exposure_settings{ 1 } },
                       { instance_id{ 2 }, crop_settings{ .2f, 0, .8f, 1 } } };
     doc.editor.apply (initial);
     if (!doc.save (store, events))

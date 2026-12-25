@@ -6,6 +6,7 @@
 */
 
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -150,15 +151,13 @@ main ()
   const instance_id light{ 1 }, frame{ 2 };
   auto doc = document_session::open (store, photo);
   auto initial = *doc.editor.current ();
-  initial.stack = { { light, exposure{ 1 } },
+  initial.stack = { { light, exposure_settings{ 1 } },
                     { frame, crop_settings{ .2f, 0, .8f, 1 } } };
   doc.editor.apply (initial);
   _check (doc.save (store, events));
 
-  const panel_definition panels[]{
-    { "exposure", "exposure", std::holds_alternative<exposure>, nullptr },
-    { "crop", "crop", nullptr, _panel }
-  };
+  const panel_definition panels[]{ { "exposure", "exposure", nullptr },
+                                   { "crop", "crop", _panel } };
   auto *window = GTK_WINDOW (gtk_application_window_new (app));
   gtk_window_set_title (window, "dt-canvas");
   gtk_window_set_decorated (window, false);

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
 
@@ -260,6 +261,13 @@ _value (IO &io, auto &value, bool entry = false)
     _require (_drawing (io, *shape));
   else if (entry)
     _require (false);
+  else if (auto layer = _choice<layer_source> (io, value, "layer"))
+    {
+      if (_present (io, layer->revision))
+        _number (io, layer->revision->value);
+      if (_present (io, layer->through))
+        _number (io, layer->through->value);
+    }
   else if (auto asset = _choice<std::optional<asset_id>> (io, value, "asset"))
     {
       if (_present (io, *asset))
@@ -316,128 +324,10 @@ void
 _operation (reader &io, operation_values &values)
 {
   _text (io, values.name, 128);
-  std::uint32_t version = 1;
-  if (io.encoding >= 2)
-    _number (io, version);
+  std::uint32_t version = 0;
+  _number (io, version);
   _fields (io, values.fields, false);
   upgrade_operation (values, version);
-}
-
-// crop had settings of its own before it was a registered operation
-template <typename IO>
-bool
-_former_crop (IO &io, auto &params)
-{
-  if constexpr (std::is_same_v<IO, reader>)
-    if (io.tag ("crop"))
-      {
-        operation_values values{
-          "crop",
-          { { "aspect", 0 }, { "aspect_width", 1 }, { "aspect_height", 1 } }
-        };
-        for (const auto *edge : { "left", "top", "right", "bottom" })
-          _number (io, std::get<float> (values.fields[edge] = 0.f));
-        upgrade_operation (values, 1);
-        params = std::move (values);
-        return true;
-      }
-  return false;
-}
-
-void
-_settings (auto &io, auto &params)
-{
-  if (auto e = _choice<exposure> (io, params, "exposure"))
-    {
-      _number (io, e->ev);
-      _number (io, e->black);
-      _flag (io, e->deflicker);
-      _number (io, e->percentile);
-      _number (io, e->target);
-      _flag (io, e->compensate_bias);
-      _flag (io, e->compensate_highlights);
-      _require (std::abs (e->ev) <= 18 && std::abs (e->black) <= 1
-                && std::abs (e->target) <= 18 && e->percentile >= 0
-                && e->percentile <= 100);
-    }
-  else if (auto c = _choice<color_contrast> (io, params, "colorcontrast"))
-    {
-      _number (io, c->a_scale);
-      _number (io, c->a_offset);
-      _number (io, c->b_scale);
-      _number (io, c->b_offset);
-      _flag (io, c->unbound);
-      _require (c->a_scale >= 0 && c->a_scale <= 5 && c->b_scale >= 0
-                && c->b_scale <= 5);
-    }
-  else if (auto w = _choice<white_balance> (io, params, "temperature"))
-    for (auto &gain : w->gains)
-      _number (io, gain);
-  else if (auto adapted = _choice<calibration> (io, params, "calibration"))
-    {
-      if (_present (io, adapted->illuminant))
-        for (auto &component : *adapted->illuminant)
-          _number (io, component);
-    }
-  else if (auto layer = _choice<overlay> (io, params, "overlay"))
-    {
-      if (_present (io, layer->revision))
-        _number (io, layer->revision->value);
-      if (_present (io, layer->through))
-        _number (io, layer->through->value);
-    }
-  else if (auto s = _choice<sigmoid_settings> (io, params, "sigmoid"))
-    {
-      _number (io, s->contrast);
-      _number (io, s->skew);
-      _number (io, s->white);
-      _number (io, s->black);
-      _require (s->contrast >= .1f && s->contrast <= 10
-                && std::abs (s->skew) <= 1 && s->white >= .2f && s->white <= 16
-                && s->black >= 0 && s->black <= .15f);
-    }
-  else if (auto b = _choice<blur> (io, params, "blur"))
-    {
-      _number (io, b->radius);
-      _require (b->radius >= 1);
-    }
-  else if (auto n = _choice<seeded_noise> (io, params, "noise"))
-    {
-      _number (io, n->seed);
-      _number (io, n->amplitude);
-      _require (n->amplitude >= 0);
-    }
-  else if (auto p = _choice<clone_patch> (io, params, "clone"))
-    {
-      _number (io, p->x);
-      _number (io, p->y);
-      _number (io, p->width);
-      _number (io, p->height);
-      _number (io, p->source_x);
-      _number (io, p->source_y);
-      _require (p->width > 0 && p->height > 0);
-    }
-  else if (auto local = _choice<operation_values> (io, params, "operation"))
-    _operation (io, *local);
-  else if (auto d = _choice<demosaic> (io, params, "demosaic"))
-    {
-      _enum (io, d->method, std::uint32_t (reconstruction::photosites));
-      _enum (io, d->greens, std::uint32_t (green_match::both));
-      _number (io, d->median);
-      _number (io, d->dual_threshold);
-      _number (io, d->smooth);
-      _number (io, d->refine);
-      _number (io, d->fdc_iso);
-      _flag (io, d->sharpen);
-      _number (io, d->radius);
-      _number (io, d->sensitivity);
-      _number (io, d->boost);
-      _number (io, d->center);
-      _number (io, d->iterations);
-      _flag (io, d->gain_map);
-    }
-  else if (!_former_crop (io, params))
-    _require (_choice<raw_prepare> (io, params, "rawprepare"));
 }
 
 template <typename IO>
@@ -492,19 +382,26 @@ _mask (IO &io, auto &part)
     _require (_drawing (io, part.value));
 }
 
+void
+_version (auto &io)
+{
+  if (io.tag ("version"))
+    _number (io, io.encoding);
+  if (io.encoding > edit_encoding)
+    throw std::invalid_argument (
+        "edit was saved by a newer version of darktable");
+  if (io.encoding < oldest_encoding)
+    throw std::invalid_argument (
+        "edit was saved by an older version of darktable that this one cannot "
+        "read");
+}
+
 template <typename IO>
 void
 _edit (IO &io, auto &image)
 {
   _require (io.tag ("darktable-edit"));
-  if (io.tag ("version"))
-    {
-      _number (io, io.encoding);
-      _require (io.encoding >= 2);
-      if (io.encoding > edit_encoding)
-        throw std::invalid_argument (
-            "edit was saved by a newer version of darktable");
-    }
+  _version (io);
   _require (io.tag ("source"));
   io.bytes (image.source.bytes.data (), image.source.bytes.size ());
   _enum (io, image.input, std::uint32_t (input_kind::monochrome));
@@ -537,7 +434,7 @@ _edit (IO &io, auto &image)
   for (auto &item : image.stack)
     {
       _number (io, item.id.value);
-      _settings (io, item.params);
+      _operation (io, item.params);
       _flag (io, item.enabled);
       if (_present (io, item.coverage))
         _number (io, item.coverage->value);
@@ -568,6 +465,26 @@ _edit (IO &io, auto &image)
       }
   _require (validate_order (image) == order_error::none);
 }
+
+template <typename IO>
+void
+_preset (IO &io, auto &preset)
+{
+  _require (io.tag ("darktable-settings"));
+  _version (io);
+  _operation (io, preset.values);
+  const auto n = _count (io, preset.keys.size ());
+  if constexpr (std::is_same_v<IO, reader>)
+    preset.keys.resize (n);
+  std::set<std::string> seen;
+  for (auto &key : preset.keys)
+    {
+      _text (io, key, 128);
+      _require (preset.values.fields.contains (key)
+                && seen.insert (key).second);
+    }
+  _require (n && valid_operation (preset.values));
+}
 }
 
 std::vector<std::uint8_t>
@@ -587,5 +504,24 @@ decode_edit (std::span<const std::uint8_t> bytes)
   _edit (in, image);
   _require (in.data.empty ());
   return image;
+}
+
+std::vector<std::uint8_t>
+encode_settings (const partial_settings &preset)
+{
+  writer out;
+  _preset (out, preset);
+  return std::move (out.data);
+}
+
+partial_settings
+decode_settings (std::span<const std::uint8_t> bytes)
+{
+  _require (bytes.size () <= max_bytes);
+  reader in{ bytes };
+  partial_settings preset;
+  _preset (in, preset);
+  _require (in.data.empty ());
+  return preset;
 }
 }

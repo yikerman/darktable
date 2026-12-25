@@ -74,10 +74,12 @@ main ()
   value->stack = { { instance_id{ 3 }, crop_settings{ .2f } } };
   render_options tool{ full };
   tool.unframed = { instance_id{ 3 } };
+  const auto frame_of
+      = [&] (const edit &) { return operation_frame{ { 0, 0, 9, 14 } }; };
   const auto preview
-      = prepare_render (capture_request (value, resources, tool));
+      = prepare_render (capture_request (value, resources, tool), frame_of);
   const auto committed = prepare_render (
-      capture_request (value, resources, { mirror.bounds () }));
+      capture_request (value, resources, { mirror.bounds () }), frame_of);
   if (!preview.stages.back ().steps.empty ()
       || !committed.stages.back ().steps.at (0).apply)
     return 8;

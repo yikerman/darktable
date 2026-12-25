@@ -6,6 +6,7 @@
 */
 
 #include "ops/crop/settings.h"
+#include "ops/exposure/settings.h"
 #include "tests/unit/OP_crop/labels.h"
 
 using namespace dt;
@@ -30,11 +31,11 @@ main (int argc, char **argv)
           last{ 5 };
       const mask_id shape{ 6 };
       auto image
-          = photo.photo ({ { first, exposure{ 0 } },
+          = photo.photo ({ { first, exposure_settings{ 0 } },
                            { bend, defaults ("bend") },
                            { trim, crop_settings{ .2f, .1f, .9f, .85f } },
                            { again, defaults ("bend") },
-                           { last, exposure{ 1 }, true, shape } });
+                           { last, exposure_settings{ 1 }, true, shape } });
       image.masks = {
         { shape,
           { first, ellipse{ .center = { .5f, .5f }, .rx = .2f, .ry = .2f } } }

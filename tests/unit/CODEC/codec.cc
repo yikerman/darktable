@@ -6,7 +6,15 @@
 */
 
 #include "ir/edit_codec.h"
+#include "ops/blurs/settings.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
+#include "ops/sigmoid/settings.h"
+#include "ops/temperature/settings.h"
 
 #include <algorithm>
 #include <limits>
@@ -41,15 +49,18 @@ main ()
                    DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   image.output_profile = asset_id{ { 15 } };
   image.stack = {
-    { first, exposure{ 1, -.125f, false, 30, -2, true, false }, true, shared },
-    { second, exposure{ -1, .125f, true, 45, -6 }, false, shared, .4f,
-      DEVELOP_BLEND_ADD, "manual" },
-    { instance_id{ 8 }, calibration{} },
-    { instance_id{ 9 }, calibration{ std::array{ .9f, 1.f, .8f } } },
-    { instance_id{ 10 }, color_contrast{ 1.4f, -2, .7f, 3, false } },
+    { first, exposure_settings{ 1, -.125f, false, 30, -2, true, false }, true,
+      shared },
+    { second, exposure_settings{ -1, .125f, false, 45, -6 }, false, shared,
+      .4f, DEVELOP_BLEND_ADD, "manual" },
+    { instance_id{ 8 }, sigmoid_settings{ 2, .5f } },
+    { instance_id{ 9 },
+      channelmixerrgb_settings{ scene_illuminant::custom, .35f, .375f } },
+    { instance_id{ 10 }, blurs_settings{ 3 } },
     { instance_id{ 11 }, crop_settings{ .25f, .125f, .75f, .625f } },
-    { instance_id{ 12 }, overlay{ {}, first } },
-    { instance_id{ 13 }, overlay{ revision_id{ 27 }, instance_id{ 200 } } }
+    { instance_id{ 12 }, overlay_settings{ { {}, first } } },
+    { instance_id{ 13 },
+      overlay_settings{ { revision_id{ 27 }, instance_id{ 200 } } } }
   };
   image.masks
       = { { shared,
@@ -67,16 +78,18 @@ main ()
   auto decoded = decode_edit (bytes);
   if (decoded != image || encode_edit (decoded) != bytes)
     return 1;
-  if (std::get<calibration> (decoded.stack[2].params).illuminant
+  if (decoded.stack[3].params.as<channelmixerrgb_settings> ().x != .35f
       || decoded.stack[1].enabled
       || decoded.stack[1].coverage != decoded.stack[0].coverage)
     return 2;
 
   edit raw{};
   raw.input = input_kind::bayer;
-  raw.stack = { { instance_id{ 1 }, raw_prepare{} },
-                { instance_id{ 2 }, white_balance{ { 2, 1, 1.5f, 1 } } },
-                { instance_id{ 3 }, demosaic{} } };
+  raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
+                { instance_id{ 2 }, temperature_settings{ 2, 1, 1.5f } },
+                { instance_id{ 3 }, demosaic_settings{} },
+                { instance_id{ 4 }, channelmixerrgb_settings{} },
+                { instance_id{ 5 }, exposure_settings{ .deflicker = true } } };
   if (decode_edit (encode_edit (raw)) != raw
       || decode_edit (encode_edit (edit{})) != edit{})
     return 3;
@@ -99,8 +112,10 @@ main ()
         throw std::logic_error ("missing wire tag");
       return match.begin () - bytes.begin ();
     };
+  // the ID of the first instance precedes the length of its operation's name
   const auto exposure_tag = find ("exposure");
-  if (bytes.at (exposure_tag - 8) != 8 || bytes.at (exposure_tag - 1) != 1)
+  if (bytes.at (exposure_tag - 4) != 8 || bytes.at (exposure_tag - 12) != 8
+      || bytes.at (exposure_tag - 5) != 1)
     return 6;
   bad = bytes;
   bad.at (exposure_tag) = '?';
@@ -149,4 +164,19 @@ main ()
   std::ranges::fill (invalid.output.filename, 'x');
   if (!_rejects ([&] { encode_edit (invalid); }))
     return 17;
+
+  // a preset names some of the complete settings of its operation
+  const partial_settings preset{ exposure_settings{ 2, -.5f },
+                                 { "ev", "black" } };
+  const auto stored = encode_settings (preset);
+  const auto read = decode_settings (stored);
+  if (read.values != preset.values || read.keys != preset.keys)
+    return 19;
+  for (std::size_t n = 0; n < stored.size (); ++n)
+    if (!_rejects ([&] { decode_settings (std::span (stored).first (n)); }))
+      return 20;
+  for (const auto &keys :
+       { std::vector<std::string>{}, { "ev", "ev" }, { "brightness" } })
+    if (!_rejects ([&] { encode_settings ({ preset.values, keys }); }))
+      return 21;
 }

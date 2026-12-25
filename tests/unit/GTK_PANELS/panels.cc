@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/curve.h"
@@ -93,17 +94,16 @@ main ()
   constexpr instance_id curve{ 4 }, first{ 17 }, second{ 2 };
   auto initial = document_session::open (store, version);
   auto image = *initial.editor.current ();
-  image.stack = { { curve, color_contrast{} },
-                  { first, exposure{ 1 } },
-                  { second, exposure{ -1 }, true, mask_id{ 6 } } };
+  image.stack = { { curve, defaults ("velvia") },
+                  { first, exposure_settings{ 1 } },
+                  { second, exposure_settings{ -1 }, true, mask_id{ 6 } } };
   image.stack[1].name = std::string (140, 'x');
   image.masks = { { mask_id{ 6 }, { first, .5f } } };
   initial.editor.apply (image);
   if (!initial.save (store, events))
     return 3;
-  save_preset (
-      store, "raised_light",
-      { exposure{ 2, -.25f }, { exposure_field::ev, exposure_field::black } });
+  save_preset (store, "raised_light",
+               { exposure_settings{ 2, -.25f }, { "ev", "black" } });
 
   auto *host = open_window (app, "dt-panels");
   gtk_window_set_decorated (host, false);
@@ -120,18 +120,18 @@ main ()
     auto &editor = first_image->document.editor;
     auto &actions = first_image->actions;
     auto original = editor.current ();
-    auto *graph = panels->control (curve);
+    auto *graph = bauhaus::track (panels->control (curve));
     gtk_test_widget_wait_for_draw (graph);
     _send ("search --onlyvisible --name ^dt-panels$ windowfocus --sync");
     _wait ([&] { return gtk_window_is_active (host); });
     if (gtk_widget_get_width (GTK_WIDGET (host)) > 610)
       return 6;
-    _send (_move (graph, .78, .4) + " mousedown 1 " + _move (graph, .78, .32));
+    _send (_move (graph, .2, .5) + " mousedown 1 " + _move (graph, .3, .5));
     _wait ([&] { return bool (editor.dragging ()); });
-    _send (_move (graph, .78, .22) + " mouseup 1");
+    _send (_move (graph, .5, .5) + " mouseup 1");
     _wait ([&] { return !editor.dragging (); });
     const auto edited = editor.accepted ();
-    if (!(std::get<color_contrast> (edited->stack[0].params).a_scale > 2)
+    if (edited->stack[0].params == image.stack[0].params
         || editor.revisions ().size () != 2
         || edited->stack[1] != image.stack[1])
       return 7;
@@ -169,7 +169,7 @@ main ()
     const auto changed = editor.current ();
     if (changed->stack[1] != original->stack[1]
         || changed->stack[2].coverage != mask_id{ 6 }
-        || std::get<exposure> (changed->stack[2].params).black != -.25f
+        || changed->stack[2].params.as<exposure_settings> ().black != -.25f
         || gtk_spin_button_get_value (
                bauhaus::entry (panels->control (second)))
                != 2)
@@ -177,11 +177,11 @@ main ()
     if (actions.send (editor.id (), select_revision{ edited })
             != action_result::rejected
         || actions.send (editor.id (),
-                         replace_settings{ first, color_contrast{} })
+                         replace_settings{ first, defaults ("velvia") })
                != action_result::rejected)
       return 13;
     if (!panels->reset (second) || editor.revisions ().size () != 3
-        || std::get<exposure> (editor.current ()->stack[2].params).ev != 0)
+        || editor.current ()->stack[2].params.as<exposure_settings> ().ev != 0)
       return 14;
 
     panels->focus (first);
@@ -202,7 +202,7 @@ main ()
     g_object_unref (controllers);
     gtk_popover_popdown (menu);
     if (!handled || editor.revisions ().size () != 4
-        || std::get<exposure> (editor.current ()->stack[1].params).ev != 0)
+        || editor.current ()->stack[1].params.as<exposure_settings> ().ev != 0)
       return 16;
     _wait ([&] { return !room.busy (); });
 
@@ -214,10 +214,9 @@ main ()
     g_object_unref (stale);
     if (editor.current () != before || room.exposure_slider (first) == stale)
       return 17;
-    auto *active = room.panels ()->control (curve);
+    auto *active = bauhaus::track (room.panels ()->control (curve));
     gtk_test_widget_wait_for_draw (active);
-    _send (_move (active, .78, .4) + " mousedown 1 "
-           + _move (active, .78, .2));
+    _send (_move (active, .2, .5) + " mousedown 1 " + _move (active, .5, .5));
     _wait ([&] { return bool (editor.dragging ()); });
     if (!room.open (other))
       return 18;

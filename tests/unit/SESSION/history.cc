@@ -5,7 +5,9 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "session/edit_session.h"
+#include "tests/unit/support/edits.h"
 using namespace dt;
 
 int
@@ -13,7 +15,7 @@ main ()
 {
   const instance_id target{ 3 };
   edit initial{};
-  initial.stack = { { target, exposure{}, true, mask_id{ 1 } } };
+  initial.stack = { { target, exposure_settings{}, true, mask_id{ 1 } } };
   initial.masks = { { mask_id{ 1 }, { target, .5f } } };
   edit_session session (initial);
   const auto a = session.current ();
@@ -27,7 +29,8 @@ main ()
   auto changed = initial;
   for (int i = 1; i <= 100; ++i)
     {
-      std::get<exposure> (changed.stack.front ().params).ev = i / 20.f;
+      cases::set (changed.stack.front ().params, &exposure_settings::ev,
+                  i / 20.f);
       if (session.update (drag, changed) != edit_result::changed
           || session.accepted () != a)
         return 3;

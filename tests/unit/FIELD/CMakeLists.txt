@@ -1,1 +1,1 @@
-dt_test(FIELD correction.cc dt_field)
+dt_test(FIELD correction.cc dt_operation_specs)

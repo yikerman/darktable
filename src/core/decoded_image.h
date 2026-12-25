@@ -73,7 +73,7 @@ struct input_facts
   pixel_rect full, active;
   int exif_orientation = 1;
   std::string make{}, model{};
-  float baseline_exposure = 0, camera_bias = 0;
+  float baseline_exposure = 0, camera_bias = 0, highlight_bias = 0;
 
   // absolute sensor coordinates, including optical black margins
   bayer_pattern cfa{};
@@ -112,6 +112,8 @@ struct input_facts
   {
     return kind () != input_kind::rgb;
   }
+  // the gain maps of two decodings are never equal
+  bool operator== (const input_facts &) const = default;
 };
 
 struct decoded_image

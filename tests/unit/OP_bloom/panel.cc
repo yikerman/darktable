@@ -55,11 +55,7 @@ main ()
           nullptr, nullptr, &status, nullptr)
       || status)
     return 2;
-  const auto read = [&]
-    {
-      return std::get<operation_values> (
-          editor.current ()->stack.front ().params);
-    };
+  const auto read = [&] { return editor.current ()->stack.front ().params; };
   const auto deadline = g_get_monotonic_time () + 3 * G_TIME_SPAN_SECOND;
   while (read ().get ("threshold") != 73.25f
          && g_get_monotonic_time () < deadline)

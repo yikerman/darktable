@@ -7,6 +7,8 @@
 
 #include "codecs/input.h"
 #include "fixture.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
 
 #include <fstream>
 
@@ -61,7 +63,7 @@ edits_and_batches (workspace &w, std::int64_t a, std::int64_t b)
   // the same action through the editor yields the same document
   auto document = document_session::open (w.store, version_id{ b });
   edit_actions actions (document.editor, w.events);
-  exposure lift;
+  exposure_settings lift;
   lift.ev = 1;
   check (actions.send (document.editor.id (),
                        add_instance{ { instance_id{ 1 }, lift } })
@@ -470,9 +472,9 @@ raw (workspace &w)
          && at (at (sensor, "black"), 0) == value (64.));
 
   const auto imported = load_revision (w.store, w.head (id)).root->stack;
-  const auto stage = std::ranges::find_if (
-      imported, [] (const instance &i)
-        { return std::holds_alternative<exposure> (i.params); });
+  const auto stage
+      = std::ranges::find_if (imported, [] (const instance &i)
+                                { return i.params.is<exposure_settings> (); });
   check (stage != imported.end ());
   const record lift{ { "instance", stage->id.value },
                      { "fields",
@@ -482,18 +484,19 @@ raw (workspace &w)
       { { "image", id },
         { "changes", list{ lift, record{ { "operation", "velvia" } } } } }));
   const auto edited = load_revision (w.store, w.head (id)).root->stack;
-  check (edited.size () == imported.size () + 1
-         && std::get<exposure> (edited[stage - imported.begin ()].params).ev
-                == 2);
+  check (
+      edited.size () == imported.size () + 1
+      && edited[stage - imported.begin ()].params.as<exposure_settings> ().ev
+             == 2);
   // only RAW has the histogram that automatic exposure reads
   const auto rgb = record{ { "operation", "exposure" },
                            { "fields", record{ { "deflicker", true } } } };
   check (w.run ("change_edit", { { "image", 1 }, { "changes", list{ rgb } } })
              .status
          == outcome::invalid);
-  const auto reconstruction = std::ranges::find_if (
-      imported, [] (const instance &i)
-        { return std::holds_alternative<demosaic> (i.params); });
+  const auto reconstruction
+      = std::ranges::find_if (imported, [] (const instance &i)
+                                { return i.params.is<demosaic_settings> (); });
   const record misplaced{ { "instance", reconstruction->id.value },
                           { "remove", true } };
   check (w.run ("change_edit",

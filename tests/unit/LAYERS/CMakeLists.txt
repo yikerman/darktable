@@ -5,5 +5,4 @@ foreach(layer IN LISTS dt_layers)
   list(APPEND uses "${layer}:${lower}")
 endforeach()
 add_test(NAME LAYERS COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/layers.py" "${DT_SRC}"
-  --uses ${uses} --panel "${dt_panel_files}" --exceptions ${dt_layer_exceptions}
-  --cmake "${CMAKE_COMMAND}" --table "${PROJECT_SOURCE_DIR}/cmake/layers.cmake")
+  --uses ${uses} --panel "${dt_panel_files}" --cmake "${CMAKE_COMMAND}" --table "${PROJECT_SOURCE_DIR}/cmake/layers.cmake")

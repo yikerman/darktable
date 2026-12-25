@@ -10,8 +10,10 @@
 #include "core/color_types.h"
 #include "core/contract.hpp"
 #include "core/identity.h"
+#include "core/input_kind.h"
 #include "ir/masks/shape.h"
 
+#include <array>
 #include <concepts>
 #include <functional>
 #include <map>
@@ -25,11 +27,24 @@
 
 namespace dt
 {
+struct input_facts;
+
+// another picture as a setting. no revision denotes this edit, whose stage is
+// then required. no stage denotes the final working image. every reference in
+// an edit is a field of this type at the top level
+struct layer_source
+{
+  std::optional<revision_id> revision{};
+  std::optional<instance_id> through{};
+  bool operator== (const layer_source &) const = default;
+};
+
 // an ordered list of entries with their own fields, such as strokes
 struct operation_record;
-using field_value = std::variant<float, std::int32_t, bool, std::string,
-                                 std::vector<float>, std::optional<asset_id>,
-                                 drawn_shape, std::vector<operation_record>>;
+using field_value
+    = std::variant<float, std::int32_t, bool, std::string, std::vector<float>,
+                   std::optional<asset_id>, drawn_shape,
+                   std::vector<operation_record>, layer_source>;
 
 using operation_fields = std::map<std::string, field_value, std::less<>>;
 
@@ -88,8 +103,17 @@ struct operation_values
 
   bool operator== (const operation_values &) const = default;
 
+  template <operation_settings T>
+  bool
+  is () const
+  {
+    return name == T::name;
+  }
+
   // the settings themselves. valid values of this operation are a contract
   template <operation_settings T> T as () const;
+  // empty for another operation
+  template <operation_settings T> std::optional<T> find () const;
 
   template <typename T = float>
   const T &
@@ -110,7 +134,7 @@ struct field_spec
   const char *tooltip = nullptr;
   double soft_min = min, soft_max = max;
   // the fields of each entry in a list of records. entries hold no lists of
-  // records and no assets, so every asset is found at the top level
+  // records, assets or layers, so all of these are found at the top level
   std::vector<field_spec> record{};
 };
 
@@ -119,7 +143,27 @@ struct operation_frame
 {
   rect_in<space::input> bounds;
   double scale = 1; // samples of this frame for one of the original
+  // of the original. a transform outlives them and must not keep the pointer
+  const input_facts *facts = nullptr;
 };
+
+// what the samples between two operations are. a stack starts with what the
+// original holds and ends with rgb
+enum class picture
+{
+  codes,  // of the sensor, over its whole area
+  mosaic, // the active area. 0 is black and 1 the end of the sensor's range
+  rgb
+};
+
+constexpr picture
+picture_of (input_kind input)
+{
+  return input == input_kind::rgb ? picture::rgb : picture::codes;
+}
+
+// where each color of the sensor clips in the samples of an operation
+using sensor_levels = std::array<float, 4>;
 
 // memory for the kernels of an operation besides its input and output
 struct operation_memory
@@ -198,6 +242,23 @@ struct operation_spec : parameter_spec
 {
   const char *name = nullptr, *label = nullptr;
   color_model model = color_model::none;
+  // an operation that gives another picture than it reads is never disabled
+  // or blended. neither is one before rgb
+  picture reads = picture::rgb, gives = picture::rgb;
+  // the place in a new edit, from low to high. the numbers are those of
+  // v50_order in origin/master:src/common/iop_order.c
+  double order = 0;
+  // the settings of a new edit of this original, if it has the operation
+  std::function<std::optional<typed_settings> (const input_facts &)> initial{};
+  // whether the settings suit an original of this kind. a style can carry
+  // some that do not suit each of its targets, so only operations before rgb
+  // make an edit invalid with them
+  std::function<bool (const typed_settings &, input_kind)> accepts{};
+  // how the operation changes where the sensor clips
+  std::function<sensor_levels (const typed_settings &, const sensor_levels &)>
+      saturation{};
+  // whether it reads operation_context::histogram
+  std::function<bool (const typed_settings &)> histogram{};
   // the input samples that decide a window of the output, both in their
   // complete frames. too many are correct, too few are not. without it, each
   // sample needs only itself. an operation that depends on everything returns
@@ -228,6 +289,13 @@ struct operation_spec : parameter_spec
   {
     return 1 + upgrades.size ();
   }
+
+  // a change of the frame that a view can leave out
+  bool
+  reframes () const
+  {
+    return geometry && reads == gives;
+  }
 };
 
 // an operation with its settings, parsed once
@@ -241,6 +309,9 @@ struct bound_operation
   // all memory of a call that reads the given number of samples
   std::size_t scratch (std::size_t pixels, const operation_frame &frame) const;
   frame_change geometry (const operation_frame &frame) const;
+  bool accepts (input_kind input) const;
+  sensor_levels saturation (const sensor_levels &input) const;
+  bool histogram () const;
 };
 
 // the generated list of src/ops, linked by the program. a test can define its
@@ -275,4 +346,15 @@ operation_values::as () const
   pre (parsed.has_value ());
   return parsed->as<T> ();
 }
+
+template <operation_settings T>
+std::optional<T>
+operation_values::find () const
+{
+  return is<T> () ? std::optional{ as<T> () } : std::nullopt;
+}
+
+// the picture that the settings refer to, or null. it points into them
+const layer_source *layer_of (const operation_values &values);
+layer_source *layer_of (operation_values &values);
 }

@@ -9,9 +9,9 @@
 #include "kernels/blurs_convolve.h"
 #include "kernels/histogram_rgb.h"
 #include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/operations.h"
+#include "tests/unit/support/render.h"
 
 #include <cmath>
 #include <set>
@@ -104,17 +104,12 @@ main (int argc, char **argv)
   available.originals.emplace (source.id (), source);
   const auto request = capture_request (
       std::make_shared<const edit> (authored), available, { bounds });
-  auto plan = prepare_render (request);
-  plan.device = target;
-  const auto result = evaluate_cpu (plan, { source.id (), image });
+  const auto original = cases::rgb_original (source.id (), image, working);
+  auto photo = prepare_photo (request, original);
+  photo.plan.device = target;
+  const auto result = evaluate_photo (photo, SIZE_MAX);
   if (!(std::abs (result.pixels (8, 13, 0) - .28828115f) < .000002f))
     return 7;
-  input_facts facts{};
-  facts.decoder = image_decoder::tiff;
-  facts.working = working;
-  facts.full = facts.active = bounds;
-  facts.exif_orientation = 1;
-  const decoded_image original{ source.id (), facts, image };
   {
     const auto tiled = evaluate_tiled (request, original, pool, { 5, 3 });
     for (int y = 13; y < 22; ++y)
@@ -125,7 +120,7 @@ main (int argc, char **argv)
             return 8;
   }
   auto invalid = authored;
-  std::get<operation_values> (invalid.stack[0].params).fields["bias"] = 3.f;
+  invalid.stack[0].params.fields["bias"] = 3.f;
   try
     {
       encode_edit (invalid);

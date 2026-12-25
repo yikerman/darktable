@@ -7,6 +7,7 @@
 
 #include "runtime/frame_output.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/render.h"
 
 #include <stdexcept>
 
@@ -50,7 +51,8 @@ main ()
   render_options options{ area, grid, render_purpose::export_file };
   const auto output = capture_request (root, resources, options);
   const auto scene
-      = evaluate_cpu (prepare_render (output), { original.id (), pixels });
+      = evaluate_photo (output, rgb_original (original.id (), pixels,
+                                              DT_COLORSPACE_LIN_REC2020));
   const auto file = make_frame (*output, scene);
   if (file.display || file.target () != wide
       || file.encoding != DT_COLORSPACE_LIN_REC2020

@@ -1,0 +1,63 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include <array>
+#include <lcms2_plugin.h>
+#include <stdexcept>
+
+// products of color matrices, in double precision
+namespace dt
+{
+// from three contributions of each input, adjacent as in kernels/color.h
+template <std::size_t N>
+inline cmsMAT3
+matrix_of (const std::array<float, N> &columns)
+{
+  cmsMAT3 out;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      out.v[i].n[j] = columns[3 * j + i];
+  return out;
+}
+
+inline cmsMAT3
+product (const cmsMAT3 &a, const cmsMAT3 &b)
+{
+  cmsMAT3 result;
+  _cmsMAT3per (&result, &a, &b);
+  return result;
+}
+
+inline cmsMAT3
+inverse (const cmsMAT3 &m)
+{
+  cmsMAT3 result;
+  if (!_cmsMAT3inverse (&m, &result))
+    throw std::invalid_argument ("singular color matrix");
+  return result;
+}
+
+inline cmsVEC3
+applied (const cmsMAT3 &m, const cmsVEC3 &v)
+{
+  cmsVEC3 result;
+  _cmsMAT3eval (&result, &m, &v);
+  return result;
+}
+
+inline std::array<float, 9>
+columns (const cmsMAT3 &m)
+{
+  std::array<float, 9> out;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      out[3 * j + i] = m.v[i].n[j];
+  return out;
+}
+}

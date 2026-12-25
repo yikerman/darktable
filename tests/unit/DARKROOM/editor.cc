@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
@@ -86,10 +87,9 @@ main ()
   auto doc = document_session::open (store, a);
   edit initial = *doc.editor.current ();
   initial.output.type = DT_COLORSPACE_LIN_REC709;
-  initial.stack
-      = { { first, exposure{ 1 }, true, shared },
-          { second, exposure{ -1 }, true, shared },
-          { instance_id{ 9 }, color_contrast{ .5f, 2, 1.25f, -3 } } };
+  initial.stack = { { first, exposure_settings{ 1 }, true, shared },
+                    { second, exposure_settings{ -1 }, true, shared },
+                    { instance_id{ 9 }, exposure_settings{ 0, .02f } } };
   initial.masks = {
     { shared,
       { first, threshold{ guide::candidate, channel::red, .5f }, .5f } }
@@ -131,7 +131,8 @@ main ()
         || screen->frame->display->proof)
       return 5;
     const auto &pixels = screen->frame->pixels;
-    if (std::abs (pixels (0, 1, 0) - .712248385f) > .000005f
+    // the red patch at 1.125 of its light, then a black level of .02
+    if (std::abs (pixels (0, 1, 0) - (1.125f - .02f) / .98f) > .000005f
         || pixels (0, 1, 3) != .25f || pixels (0, 1, 2) >= 0
         || paper->frame->pixels (0, 1, 2) != 0)
       return 6;
@@ -252,7 +253,7 @@ main ()
     settle ();
     const auto saved = document_session::open (store, imported);
     if (*saved.editor.current () != *editor.current ()
-        || std::get<exposure> (saved.editor.current ()->stack[0].params).ev
+        || saved.editor.current ()->stack[0].params.as<exposure_settings> ().ev
                != .75f)
       return 24;
   }

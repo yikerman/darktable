@@ -9,9 +9,12 @@
 #include "codecs/input.h"
 #include "fixtures.h"
 #include "ir/edit_codec.h"
-#include "ops/demosaic/process.h"
+#include "ops/demosaic/settings.h"
+#include "ops/temperature/settings.h"
+#include "runtime/operation.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <cmath>
 #include <cstdio>
@@ -64,14 +67,23 @@ main (int argc, char **argv)
                       : std::string_view (argv[1]) == "vulkan"
                           ? backend::vulkan
                           : backend::opencl;
-  const memory_budget budget (256u << 20);
-  const sample_format rgba{ color_model::rgb, channel_role::alpha };
-  auto run = [&] (const image_buffer &raw, const input_facts &facts,
-                  demosaic params, backend kind)
+  const memory_budget budget (512u << 20);
+  // the complete sensor, upright in camera RGB
+  auto run = [&] (const image_buffer &raw, input_facts facts,
+                  demosaic_settings params, backend kind)
     {
-      auto result = run_device (
-          kind, budget, {}, [&] (device_chain &chain)
-            { return reconstruct (chain, raw, facts, params, {}, rgba); });
+      facts.exif_orientation = 1;
+      auto op = present (bind_operation (params));
+      const operation_frame frame{ tag<space::input> (facts.active), 1,
+                                   &facts };
+      const auto to = op.geometry (frame).bounds;
+      const operation_context context{ .frame = frame,
+                                       .window = to,
+                                       .working = DT_COLORSPACE_LIN_REC709 };
+      if (op.needs (frame, { 0, 0, 1, 1 }) == frame.bounds)
+        op.settings = (*resolver_for ("demosaic")) (raw, op.settings, context);
+      _check (!op.settings.as<demosaic_settings> ().measures ());
+      auto result = run_operation (raw, op, context, kind, budget);
       _check (result.stats.target == kind && result.stats.retry_code == 0);
       return result.pixels;
     };
@@ -94,9 +106,9 @@ main (int argc, char **argv)
               for (int x = 3; x < 36; ++x)
                 raw (x, y) = float (x == sx && y == sy);
             const auto ppg = run (raw, f, {}, device);
-            _close (ppg (sx, sy, cfa.at (sx, sy)), 1);
-            _close (ppg (sx, sy, 3), 1);
-            _close (ppg (3, 1, 0), 0);
+            _close (ppg (sx - 3, sy - 1, cfa.at (sx, sy)), 1);
+            _close (ppg (sx - 3, sy - 1, 3), 1);
+            _close (ppg (0, 0, 0), 0);
           }
     }
 
@@ -109,14 +121,13 @@ main (int argc, char **argv)
       decoded.facts.iso = 800;
       auto image = initial_edit (decoded);
       _check (xtrans == (image.input == input_kind::xtrans));
-      auto &settings = std::get<demosaic> (image.stack[2].params);
-      _check (settings.method
+      auto &settings = image.stack[2].params;
+      _check (settings.as<demosaic_settings> ().method
               == (xtrans ? reconstruction::markesteijn : reconstruction::rcd));
-      const auto raw = normalize_mosaic (decoded);
+      const auto raw = cases::normalized (decoded);
       const auto &facts = decoded.facts;
-      const auto pattern = mosaic_pattern (facts);
-      const auto balanced
-          = apply_white_balance (raw, { { 2, 1, 3, 1 } }, pattern);
+      const auto balanced = cases::on_sensor (temperature_settings{ 2, 1, 3 },
+                                              raw, decoded, device);
       for (int y = 0; y < 6; ++y)
         for (int x = 0; x < 6; ++x)
           {
@@ -134,28 +145,31 @@ main (int argc, char **argv)
           return capture_request (std::make_shared<const edit> (image),
                                   resources, { frame });
         };
-      const auto verify = [&] (const demosaic &p)
+      const auto verify = [&] (const demosaic_settings &p)
         {
           std::fprintf (stderr, "method %u, green %u, sharpen %d\n",
                         unsigned (p.method), unsigned (p.greens), p.sharpen);
           settings = p;
           _check (decode_edit (encode_edit (image)) == image);
-          const auto expected = run (raw, facts, settings, backend::cpu);
-          _same (run (raw, facts, settings, device), expected, .0004f);
+          const auto expected = run (raw, facts, p, backend::cpu);
+          _same (run (raw, facts, p, device), expected, .0004f);
           const auto request = render ();
           auto reference = evaluate_photo (request, decoded);
           tile_stats stats;
           const auto tiled = evaluate_tiled (
               request, decoded, budget, { 29, 27, false, &stats, device });
           _same (tiled.pixels, reference.pixels, .001f);
-          _check (!stats.whole_frame && stats.tiles == 9);
+          // AMaZE looks further than this frame
+          const bool far = p.method == reconstruction::amaze
+                           || p.method == reconstruction::amaze_dual;
+          _check (stats.whole_frame == far && stats.tiles == (far ? 1 : 9));
           if (!stats.whole_frame && device != backend::cpu)
             _check (stats.device_tiles == stats.tiles
                     && stats.retry_code == 0);
         };
       for (int index = 0; index <= int (reconstruction::photosites); ++index)
         {
-          demosaic p{ reconstruction (index) };
+          demosaic_settings p{ reconstruction (index) };
           if (!p.valid (image.input))
             {
               settings = p;
@@ -199,15 +213,15 @@ main (int argc, char **argv)
   const auto decoded = decode_source (pinned_source::read (path).value ());
   _check (decoded.facts.post_gain
           && decoded.facts.post_gain->values.size () == 4);
-  const auto raw = normalize_mosaic (decoded);
+  const auto raw = cases::normalized (decoded);
   const auto gained = run (raw, decoded.facts, {}, device);
   const auto unchanged
       = run (raw, decoded.facts, { .gain_map = false }, device);
-  for (const auto &[x, y] : { std::pair{ 3, 1 }, { 45, 41 }, { 89, 81 } })
+  for (const auto &[x, y] : { std::pair{ 0, 0 }, { 42, 40 }, { 86, 80 } })
     for (int c = 0; c < 3; ++c)
       _close (gained (x, y, c),
-              unchanged (x, y, c) * (1 + (x + .5) / 91 + 2 * (y + .5) / 83));
-  _close (gained (45, 41, 3), 1);
+              unchanged (x, y, c) * (1 + (x + 3.5) / 91 + 2 * (y + 1.5) / 83));
+  _close (gained (42, 40, 3), 1);
   f.active = f.full = { 3, 1, 1001, 1003 };
   auto large = image_buffer::allocate (
       f.active, { color_model::none, channel_role::sensor });
@@ -231,11 +245,12 @@ main (int argc, char **argv)
       codes (x, y) = 1024;
   large_input.pixels = codes;
   auto edit = initial_edit (large_input);
-  auto &d = std::get<demosaic> (edit.stack[2].params);
+  auto d = edit.stack[2].params.as<demosaic_settings> ();
   d.sharpen = true;
   d.radius = 0;
   d.greens = green_match::both;
   d.iterations = 2;
+  edit.stack[2].params = d;
   revision_resources available;
   available.originals.emplace (edit.source, pinned_source::read (path));
   const auto request

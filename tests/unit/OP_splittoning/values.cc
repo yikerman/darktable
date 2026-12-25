@@ -31,7 +31,7 @@ main (int argc, char **argv)
     }
   edit image{};
   image.stack = { { instance_id{ 8 }, defaults ("splittoning") } };
-  auto &p = std::get<operation_values> (image.stack.front ().params);
+  auto &p = image.stack.front ().params;
   const auto apply = [&]
     {
       auto result = cases::apply (p, input, target, memory_budget{ 4096 });

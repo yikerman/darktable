@@ -6,6 +6,7 @@
 */
 
 #include "fixtures.h"
+#include "ops/demosaic/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
@@ -47,8 +48,10 @@ main ()
       };
     const auto settings = [&]
       {
-        return std::get<demosaic> (
-            room.current ()->document.editor.current ()->stack[2].params);
+        return room.current ()
+            ->document.editor.current ()
+            ->stack[2]
+            .params.as<demosaic_settings> ();
       };
     auto *bayer = open (0);
     if (!bayer || settings ().method != reconstruction::rcd

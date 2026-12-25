@@ -8,8 +8,8 @@ makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<cons
 
 - Things are named by identity. `source_id` and `asset_id` are the SHA-256 of the bytes. `instance_id` and `mask_id`
   stay the same while the stack is reordered or undone.
-- An instance has `settings`: a built-in type such as `exposure` or `demosaic`, or `operation_values` with the name
-  and the fields of a registered operation.
+- An instance has `operation_values`: the name and the fields of a registered operation. Nothing in `src/ir`,
+  `src/runtime` or `src/catalog` knows an operation by its name.
 - `find_instance()` returns null once an instance has left the edit. An edit changes before its event arrives, so
   every callback has to check.
 - A mask belongs to the instance that produces it. Groups refer to other masks.
@@ -34,6 +34,27 @@ the controls follow from that list. The range of a choice is that of its names. 
   they follow the photograph. A mask is 0 beside it.
 - `view` declares the settings of a diagnostic picture. They never belong to an edit.
 - `uses_target` is set if the result depends on the output.
+- `order` is the place in a new edit, and `initial` gives the settings there from the facts of the original, or nothing
+  if a new edit goes without the operation.
+
+A stack leads from what the original holds to a picture. `reads` and `gives` say which `picture` an operation takes and
+makes: the `codes` of a sensor, a `mosaic` between black and white, or `rgb`. Without them it is a mosaic for
+`color_model::none` and rgb otherwise. A stack is valid if each instance reads what the one before gives and the last
+gives rgb. That alone puts raw black and white point before demosaic, and a new operation on the mosaic between them.
+An operation that gives something else than it reads cannot be disabled, and only rgb is blended. These concern
+operations on a sensor:
+
+- `accepts` says which kinds of sensor the settings suit.
+- `saturation` says how the operation moves the levels where the colors of the sensor clip. A later operation reads the
+  sum of it in `operation_context::saturation`.
+- `histogram` asks for the histogram of the codes in `operation_context::histogram`.
+- An operation that measures the complete sensor is declared with `RESOLVE` in its `CMakeLists.txt` and defines
+  `NAME_resolve()`. It returns settings that hold the measured values, in members without a field, and the kernel of
+  these on a window equals this window of the whole.
+
+A field of the type `layer_source` refers to another picture, in this edit or in a revision. The closure, the copies of
+an instance and a portable document find it by this type. The kernel reads the picture from
+`operation_context::layer`.
 
 A tool on the photograph whose view a later change of frame could hide calls `unframe()` for its request.
 
@@ -57,11 +78,12 @@ from the input of an instance to the screen. Tools and mask editors use it in bo
 
 ## Saved edits stay readable
 
-`encode_edit()` writes the current form and `decode_edit()` reads every earlier one.
+`encode_edit()` writes the current form and `decode_edit()` reads every one since `oldest_encoding`. It refuses older
+ones and says so.
 
 - A change of the fields of an operation needs one function at the end of `operation_spec::upgrades`. It takes the
   fields of the last version to the new one and gives the same result. Never change an earlier step.
-- A change of the built-in settings, blending or masks needs a higher `edit_encoding` and new fixtures in
+- A change of blending, masks or the form of a field needs a higher `edit_encoding` and new fixtures in
   `tests/unit/UPGRADE`.
 - A change of the catalog's tables is one more step in `src/catalog/catalog_schema/steps.cc`. Never edit an earlier
   one, and never rewrite stored edits.

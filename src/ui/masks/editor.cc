@@ -376,26 +376,13 @@ mask_editor::refresh (std::optional<mask_id> focus)
   updating = true;
   std::vector<std::string> names;
   targets.clear ();
-  bool sensor = doc.input != input_kind::rgb;
-  for (const auto &entry : doc.stack)
+  for (const auto &entry : std::span (doc.stack).subspan (sensor_steps (doc)))
     {
-      if (std::holds_alternative<demosaic> (entry.params))
-        {
-          sensor = false;
-          continue;
-        }
-      if (sensor || std::holds_alternative<white_balance> (entry.params))
-        continue;
-      const auto *op = std::get_if<operation_values> (&entry.params);
-      if (op && dt::operation (op->name).geometry)
+      const auto &spec = dt::operation (entry.params.name);
+      if (spec.geometry)
         continue;
       targets.push_back (entry.id);
-      const auto *title
-          = op ? _ (dt::operation (op->name).label)
-            : std::holds_alternative<exposure> (entry.params) ? _ ("exposure")
-            : std::holds_alternative<color_contrast> (entry.params)
-                ? _ ("color contrast")
-                : _ ("operation");
+      const auto *title = _ (spec.label);
       names.push_back ((entry.name.empty () ? std::string (title) : entry.name)
                        + " " + std::to_string (entry.id.value));
     }

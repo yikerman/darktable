@@ -9,7 +9,6 @@
 #include "codecs/output_tags.h"
 #include "dt_hl_pack_u16_cpu.h"
 #include "dt_hl_pack_u8_cpu.h"
-#include "dt_hl_sigmoid_ratio_cpu.h"
 
 #include <algorithm>
 #include <cmath>
@@ -17,50 +16,6 @@
 
 namespace dt
 {
-sigmoid_curve
-prepare_sigmoid (const bound_target &target, sigmoid_settings s)
-{
-  constexpr double grey = .1845;
-  if (!(s.contrast >= .1f && s.contrast <= 10 && s.skew >= -1 && s.skew <= 1
-        && s.white >= .2f && s.white <= 16 && s.black >= 0 && s.black <= .15f))
-    throw std::invalid_argument ("invalid sigmoid settings");
-
-  // for a zero-fog sigmoid the derivative at grey is
-  // film * paper * (1 - (grey / white)^(1 / paper)). hold that slope fixed.
-  const double white = std::min (
-      16.f, s.white * (target.settings.peak / DT_HDR_REFERENCE_WHITE_NITS));
-  const double paper = std::pow (5., -s.skew);
-  const double relation = std::expm1 (std::log (white / grey) / paper);
-  const double film
-      = s.contrast * (1 - grey) * (1 + relation) / (paper * relation);
-  const double fog
-      = s.black == 0
-            ? 0
-            : grey
-                  / std::expm1 (
-                      std::log (std::expm1 (std::log (white / s.black) / paper)
-                                / relation)
-                      / film);
-  return { float (white), float (relation), float (fog),
-           float (film),  float (paper),    s.black };
-}
-
-image_buffer
-apply_sigmoid_ratio (const image_buffer &input, const bound_target &target,
-                     sigmoid_settings s)
-{
-  if (input.format ().model != color_model::rgb)
-    throw std::invalid_argument ("sigmoid requires linear RGB");
-  const auto curve = prepare_sigmoid (target, s);
-  auto result = image_buffer::allocate (input.bounds (), input.format (),
-                                        input.grid ());
-  if (dt_hl_sigmoid_ratio_cpu (input.raw (), curve.white, curve.relation,
-                               curve.fog, curve.film_power, curve.paper_power,
-                               curve.black, result.raw ()))
-    throw std::runtime_error ("sigmoid failed");
-  return result;
-}
-
 template <typename T>
 static sample_buffer<T>
 _pack (const image_buffer &image, const render_options &options, auto kernel)

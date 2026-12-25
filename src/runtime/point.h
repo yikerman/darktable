@@ -8,7 +8,7 @@
 #pragma once
 
 #include "core/buffer.h"
-#include "ir/exposure_edit.h"
+#include "core/color_types.h"
 
 #include <array>
 
@@ -26,12 +26,9 @@ const working_matrices &
 working_profile (dt_colorspaces_color_profile_type_t working);
 
 // preserve the grid and fourth lane, whether alpha or padding
-image_buffer apply_exposure (const image_buffer &input,
-                             exposure_transform params,
-                             device_chain *chain = nullptr);
-image_buffer apply_color_contrast (const image_buffer &lab,
-                                   color_contrast params,
-                                   device_chain *chain = nullptr);
+image_buffer apply_matrix (const image_buffer &rgb,
+                           const std::array<float, 9> &columns,
+                           device_chain *chain = nullptr);
 image_buffer rgb_to_lab (const image_buffer &rgb,
                          dt_colorspaces_color_profile_type_t working,
                          device_chain *chain = nullptr);
