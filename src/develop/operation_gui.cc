@@ -216,6 +216,10 @@ panel_content field_panel(const panel_context &context, instance_id id, bool qui
 {
   const auto &params = _values(context, id);
   const auto &spec = operation(params.name);
+  if(quick && std::ranges::none_of(spec.fields, [](const field_spec &field) {
+       return std::holds_alternative<float>(field.initial) || std::holds_alternative<std::int32_t>(field.initial)
+              || std::holds_alternative<bool>(field.initial);
+     })) return {};
   auto owner = std::make_shared<fields>(fields{context, id, {}, true, {}});
   auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   g_object_set_data(G_OBJECT(box), "dt-operation-fields", owner.get());

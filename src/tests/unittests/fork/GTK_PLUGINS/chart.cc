@@ -104,4 +104,20 @@ int main()
   if(one.size() != 18 || std::ranges::any_of(one, [](float v) { return !std::isfinite(v); })) return 14;
   raw.patches.push_back({"another", {25,0,0}, {22,0,0}});
   if(!_rejects([&] { fit(raw, 10); }) || !_rejects([&] { checker_table(raw.patches); })) return 15;
+
+  const auto maps = [](std::vector<patch> anchors, lab sample, lab expected) {
+    calibration checker{"test", {}, std::move(anchors)};
+    auto probes = checker;
+    probes.patches.push_back({"probe", sample, expected});
+    return std::ranges::all_of(differences(probes, &checker), [](const difference &d) { return _near(d.cie76, 0); });
+  };
+  // with fewer than four anchors, the basis determines the result away from them
+  if(!maps({{"a", {20,10,-6}, {30,-10,3}}}, {40,-2,12}, {60,2,-6})) return 16;
+  if(!maps({{"a", {20,10,-6}, {30,-10,3}}, {"b", {60,-10,14}, {50,0,13}}},
+           {40,-2,12}, {40,-4,12})) return 17;
+  if(!maps({{"a", {20,10,-6}, {16,20.75f,.5f}}, {"b", {60,-10,14}, {36,-1.75f,15.5f}},
+            {"c", {50,6,2}, {32,19.5f,11}}}, {40,-2,12}, {27.5f,7.5f,11.5f})) return 18;
+  if(!maps({{"a", {0,0,0}, {5,-3,1}}}, {10,2,3}, {15,-1,4})) return 19;
+  if(!maps({{"a", {20,0,0}, {22,-10,0}}, {"b", {40,0,0}, {42,0,0}}},
+           {30,2,-2}, {32,-3,-2})) return 20;
 }

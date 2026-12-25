@@ -461,11 +461,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
 panel_stack::panel_stack(GtkBox *parent, catalog_store &store, std::shared_ptr<bound_image> image,
                          edit_events &events, exposure_facts facts, float baseline,
                          std::span<const panel_definition> definitions, std::function<void(edit_session::snapshot)> compare,
-                         decltype(panel_context::pick) pick)
+                         decltype(panel_context::pick) pick, decltype(panel_context::pick_area) pick_area)
   : binding(std::make_shared<state>(store, std::move(image), events, facts, baseline, definitions,
                                     std::move(compare)))
 {
   binding->context.pick = std::move(pick);
+  binding->context.pick_area = std::move(pick_area);
   binding->attach(parent);
 }
 

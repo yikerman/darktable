@@ -84,10 +84,14 @@ private:
   struct sample_target
   {
     instance_id instance;
-    std::function<void(std::array<float, 3>)> receive;
+    measurement_space space;
+    sample_receiver receive;
     std::optional<request_id> pending{};
   };
   std::optional<sample_target> picker;
+  GtkWidget *sampling = nullptr;
+  struct sample_box { pixel_point start, end; };
+  std::optional<sample_box> selection;
   GtkWidget *layout;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
@@ -102,7 +106,9 @@ private:
   void report(std::string text);
   void refresh_readings();
   void select_scope();
-  void pick(double x, double y);
+  void start_sample(instance_id id, measurement_space space, sample_receiver receive, bool area);
+  void clear_sample();
+  void pick(drag_phase phase, pointer_sample p);
   void schedule();
   void poll();
   void bind(screen &s);

@@ -66,7 +66,7 @@ int main()
   auto *entry = gtk_entry_new();
   gtk_box_append(GTK_BOX(box), entry);
 
-  int keys = 0, secondary = 0, scroll = 0, motion = 0;
+  int keys = 0, secondary = 0, scroll = 0, motion = 0, doubles = 0;
   std::vector<drag_phase> phases;
   std::vector<pointer_sample> samples;
   bind_input(label, {
@@ -85,6 +85,10 @@ int main()
         g_error("unexpected scroll at %.1f %.1f by %.1f %.1f", point.x, point.y, dx, dy);
       ++scroll;
       return true;
+    },
+    .double_click = [&](pointer_sample point) {
+      if(point.x != 50 || point.y != 16) g_error("double click in wrong space");
+      ++doubles;
     }
   });
   bind_input(GTK_WIDGET(window), {.key = [&](guint key, GdkModifierType mods) {
@@ -112,6 +116,12 @@ int main()
      || phases != std::vector{drag_phase::begin, drag_phase::update, drag_phase::end}
      || samples.front().x != 20 || samples.front().y != 10
      || samples.back().x != 80 || samples.back().y != 50) return 1;
+
+  phases.clear();
+  _send(move(80, 36) + " click --repeat 2 --delay 50 1 " + move(125, 95) + " click 1");
+  _wait([&] { return phases.size() >= 4; });
+  if(doubles != 1 || phases != std::vector{drag_phase::begin, drag_phase::end,
+                                          drag_phase::begin, drag_phase::end}) return 9;
 
   phases.clear();
   bind_input(control, {.drag = [&](drag_phase phase, pointer_sample) { phases.push_back(phase); }});

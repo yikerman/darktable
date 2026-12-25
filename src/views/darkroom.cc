@@ -133,8 +133,7 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
     if(!change || !primary.window || !current() || change->session != current()->document.editor.id())
       return;
     for(const auto &item : change->root->stack) last_id = std::max(last_id, item.id.value);
-    if(picker && picker->pending) primary.readings.clear();
-    picker.reset();
+    clear_sample();
     request(primary);
     if(!proof.reference) request(proof);
   });
@@ -149,6 +148,12 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
 void darkroom::disconnect()
 {
   listener.reset();
+  if(sampling && primary.window)
+  {
+    clear_sample();
+    unbind_input(sampling);
+    sampling = nullptr;
+  }
   if(timer) g_source_remove(std::exchange(timer, 0));
   if(pending) pending->result.cancel();
   pending.reset();
@@ -260,7 +265,27 @@ void darkroom::bind(screen &s)
     if(&s == &proof) gtk_window_set_child(s.window, s.canvas);
     else
     {
-      gtk_box_append(center, s.canvas);
+      auto *overlay = gtk_overlay_new();
+      gtk_overlay_set_child(GTK_OVERLAY(overlay), s.canvas);
+      gtk_box_append(center, overlay);
+      sampling = drawing_area(_("sample an area"), 0, 0, [this](const paint_context &ctx) {
+        if(!selection) return;
+        const auto map = canvas_mapping(primary.canvas);
+        if(!map) return;
+        const auto start = map->forward(selection->start), end = map->forward(selection->end);
+        cairo_rectangle(ctx.cr, start.x, start.y, end.x - start.x, end.y - start.y);
+        cairo_set_source_rgba(ctx.cr, 0, 0, 0, .8);
+        cairo_set_line_width(ctx.cr, 3);
+        cairo_stroke_preserve(ctx.cr);
+        cairo_set_source_rgb(ctx.cr, 1, 1, 1);
+        cairo_set_line_width(ctx.cr, 1);
+        cairo_stroke(ctx.cr);
+      });
+      gtk_widget_set_visible(sampling, false);
+      gtk_widget_set_focusable(sampling, true);
+      gtk_widget_set_cursor_from_name(sampling, "crosshair");
+      gtk_overlay_add_overlay(GTK_OVERLAY(overlay), sampling);
+      bind_input(sampling, {.drag = [this](drag_phase phase, pointer_sample p) { pick(phase, p); }});
       auto *click = gtk_gesture_click_new();
       gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
       gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
@@ -268,7 +293,7 @@ void darkroom::bind(screen &s)
                                                         darkroom *room) {
         if(gtk_drop_down_get_selected(room->mode) != 1) return;
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-        room->pick(x, y);
+        room->pick(drag_phase::end, {x, y});
       }), this);
       gtk_widget_add_controller(s.canvas, GTK_EVENT_CONTROLLER(click));
     }
@@ -315,6 +340,7 @@ void darkroom::set_panels(std::span<const panel_definition> next)
 
 void darkroom::bind_panels()
 {
+  clear_sample();
   masks.reset();
   modules.reset();
   for(const auto &item : current()->document.editor.current()->stack)
@@ -323,9 +349,16 @@ void darkroom::bind_panels()
                                           source->facts.baseline_exposure, definitions,
                                           [this](auto reference) { show_reference(std::move(reference)); },
       [this](instance_id id, auto receive) {
-        gtk_drop_down_set_selected(mode, 1);
-        picker = sample_target{id, std::move(receive)};
-        gtk_label_set_text(sample, _("click the image to pick a color"));
+        const auto &stack = current()->document.editor.current()->stack;
+        const auto item = std::ranges::find(stack, id, &instance::id);
+        if(item == stack.end()) return;
+        const auto *op = std::get_if<operation_values>(&item->params);
+        const auto space = op && operation(op->name).model == color_model::lab
+          ? measurement_space::linear_rec709 : measurement_space::working;
+        start_sample(id, space, [receive = std::move(receive)](const picker_values &v) { receive(v.mean); }, false);
+      },
+      [this](instance_id id, measurement_space space, sample_receiver receive) {
+        start_sample(id, space, std::move(receive), true);
       });
   const auto frame = current()->document.editor.current()->input == input_kind::bayer
     ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
@@ -373,9 +406,30 @@ void darkroom::observe(std::vector<measurement_request> measurements, bool secon
   if(s.view) request(s);
 }
 
+void darkroom::clear_sample()
+{
+  if(picker && picker->pending) primary.readings.clear();
+  picker.reset();
+  selection.reset();
+  if(sampling) gtk_widget_set_visible(sampling, false);
+}
+
+void darkroom::start_sample(instance_id id, measurement_space space, sample_receiver receive, bool area)
+{
+  clear_sample();
+  gtk_drop_down_set_selected(mode, 1);
+  picker = sample_target{id, space, std::move(receive)};
+  gtk_label_set_text(sample, area ? _("drag on the image to sample an area") : _("click the image to pick a color"));
+  if(area)
+  {
+    gtk_widget_set_visible(sampling, true);
+    gtk_widget_grab_focus(sampling);
+  }
+}
+
 void darkroom::select_scope()
 {
-  picker.reset();
+  clear_sample();
   const auto selected = gtk_drop_down_get_selected(mode);
   gtk_widget_set_visible(scope, selected >= 2);
   gtk_label_set_text(sample, selected == 1 ? _("click the image to sample") : "");
@@ -390,34 +444,58 @@ void darkroom::select_scope()
   }
 }
 
-void darkroom::pick(double x, double y)
+void darkroom::pick(drag_phase phase, pointer_sample p)
 {
-  const auto mapping = canvas_mapping(primary.canvas);
-  if(!mapping || !primary.view->accepted() || !primary.view->current(primary.view->accepted()->id)) return;
-  auto point = mapping->reverse({x, y});
-  const auto &r = mapping->bounds;
-  if(point.x < r.x - .5 || point.y < r.y - .5 || point.x >= r.x + r.width - .5
-     || point.y >= r.y + r.height - .5) return;
-  const auto &stack = current()->document.editor.current()->stack;
-  if(picker)
+  if(phase == drag_phase::cancel)
   {
-    const auto &root = *current()->document.editor.current();
-    auto frame = root.input == input_kind::bayer
-      ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
-    point = edit_projection(root, picker->instance, frame).reverse(point);
-    const auto item = std::ranges::find(stack, picker->instance, &instance::id);
-    if(item == stack.end()) return;
-    const auto *op = std::get_if<operation_values>(&item->params);
-    const auto space = op && operation(op->name).model == color_model::lab
-      ? measurement_space::linear_rec709 : measurement_space::working;
-    observe({{measurement_kind::picker, space,
-              {int(std::floor(point.x + .5)), int(std::floor(point.y + .5)), 1, 1}, picker->instance, true}});
+    if(selection) select_scope();
     return;
   }
-  std::optional<instance_id> through;
-  if(!stack.empty() && std::holds_alternative<exposure>(stack.back().params)) through = stack.back().id;
-  observe({{measurement_kind::picker, measurement_space::working,
-            {int(std::floor(point.x + .5)), int(std::floor(point.y + .5)), 1, 1}, through}});
+  const auto map = canvas_mapping(primary.canvas);
+  if(!map || !primary.view->accepted() || !primary.view->current(primary.view->accepted()->id))
+  {
+    if(selection) select_scope();
+    return;
+  }
+  const auto &r = map->bounds;
+  auto end = map->reverse({p.x, p.y});
+  if(!selection && (end.x < r.x - .5 || end.y < r.y - .5 || end.x >= r.x + r.width - .5
+                    || end.y >= r.y + r.height - .5)) return;
+  if(phase == drag_phase::begin) selection = sample_box{end, end};
+  end.x = std::clamp(end.x, double(r.x), double(r.x + r.width - 1));
+  end.y = std::clamp(end.y, double(r.y), double(r.y + r.height - 1));
+  if(phase != drag_phase::end)
+  {
+    if(selection) selection->end = end;
+    gtk_widget_queue_draw(sampling);
+    return;
+  }
+  if(gtk_widget_get_visible(sampling) && !selection) return;
+  auto start = selection ? selection->start : end;
+  selection.reset();
+  gtk_widget_set_visible(sampling, false);
+
+  const auto &root = *current()->document.editor.current();
+  const auto &stack = root.stack;
+  if(picker)
+  {
+    const auto frame = root.input == input_kind::bayer
+      ? grid_map(source->facts.active, source->facts.exif_orientation).bounds() : source->rgb().bounds();
+    const edit_projection projection(root, picker->instance, frame);
+    start = projection.reverse(start);
+    end = projection.reverse(end);
+  }
+  const auto at = [](double x) { return int(std::floor(x + .5)); };
+  const pixel_rect region{at(std::min(start.x, end.x)), at(std::min(start.y, end.y)),
+                          std::abs(at(end.x) - at(start.x)) + 1, std::abs(at(end.y) - at(start.y)) + 1};
+  if(picker)
+    observe({{measurement_kind::picker, picker->space, region, picker->instance, true}});
+  else
+  {
+    std::optional<instance_id> through;
+    if(!stack.empty() && std::holds_alternative<exposure>(stack.back().params)) through = stack.back().id;
+    observe({{measurement_kind::picker, measurement_space::working, region, through}});
+  }
 }
 
 void darkroom::refresh_readings()
@@ -427,7 +505,9 @@ void darkroom::refresh_readings()
   if(result->frame->observations.empty()) return;
   const auto *pick = std::get_if<picker_values>(&result->frame->observations.front().values);
   if(!pick) return;
-  auto *label = g_strdup_printf("R %.4f   G %.4f   B %.4f", pick->mean[0], pick->mean[1], pick->mean[2]);
+  const bool lab = result->frame->observations.front().format.model == color_model::lab;
+  auto *label = g_strdup_printf(lab ? "L* %.4f   a* %.4f   b* %.4f" : "R %.4f   G %.4f   B %.4f",
+                                pick->mean[0], pick->mean[1], pick->mean[2]);
   gtk_label_set_text(sample, label);
   g_free(label);
   if(picker && picker->pending == result->id && primary.view->current(result->id)
@@ -435,7 +515,7 @@ void darkroom::refresh_readings()
   {
     auto target = std::exchange(picker, {});
     primary.readings.clear();
-    target->receive(pick->mean);
+    target->receive(*pick);
     return;
   }
   suggestion = exposure_suggestion::from(*primary.view, 0);

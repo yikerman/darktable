@@ -55,6 +55,8 @@ static observation _observe(const render_request &request, const image_buffer &i
                              const measurement_request &measurement)
 {
   if(measurement.space == measurement_space::working) return measure(image, measurement);
+  if(measurement.space == measurement_space::lab)
+    return measure(rgb_to_lab(image.crop(measurement.region), request.closure.root->working), measurement);
   if(measurement.space == measurement_space::linear_rec709)
   {
     const auto working = request.closure.root->working;

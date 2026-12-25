@@ -192,8 +192,8 @@ std::vector<float> checker_table(std::span<const patch> patches)
     std::ranges::copy(patches[i].source, table.begin() + 3*i);
   }
 
-  // use the independent columns of [1 L a b]. fitting displacements keeps
-  // a one-color or all-gray calibration defined without dividing by chroma
+  // independent columns of [1 L a b] keep the displacement defined for
+  // collinear anchors and channels with no variation
   const auto feature = [&](int i, int j) { return j == 0 ? 1. : double(patches[i].source[j-1]); };
   std::vector<int> basis;
   std::vector<std::vector<double>> orthogonal;
@@ -255,6 +255,34 @@ std::vector<float> checker_table(std::span<const patch> patches)
       const float coefficient = float(rows[i][size+c]);
       _require(std::isfinite(coefficient));
       table[3*n + c*width + column] += coefficient;
+    }
+  // one patch scales each channel through zero. two add an intercept.
+  // three also couple both other channels with the same coefficient.
+  // keep the displacement fit for any axis that cannot span its targets
+  if(n < 4)
+    for(int c = 0; c < 3; ++c)
+    {
+      const auto x = [&](int i) { return double(patches[i].source[c]); };
+      const auto y = [&](int i) { return double(patches[i].reference[c]); };
+      const auto z = [&](int i) {
+        return double(patches[i].source[(c + 1) % 3]) + patches[i].source[(c + 2) % 3];
+      };
+      const double dx = n == 1 ? x(0) : x(1) - x(0);
+      const double dy = n == 1 ? y(0) : y(1) - y(0);
+      const double dz = n < 3 ? 0 : z(1) - z(0);
+      const double u = n < 3 ? 0 : x(2) - x(0);
+      const double v = n < 3 ? 0 : y(2) - y(0);
+      const double w = n < 3 ? 1 : z(2) - z(0);
+      const double determinant = dx * w - dz * u;
+      if(!determinant) continue;
+      const double slope = (dy * w - dz * v) / determinant;
+      const double other = (dx * v - dy * u) / determinant;
+      const double intercept = n == 1 ? 0 : y(0) - slope * x(0) - other * z(0);
+      if(!std::isfinite(float(slope)) || !std::isfinite(float(other)) || !std::isfinite(float(intercept))) continue;
+      auto *row = table.data() + 3*n + c*width;
+      std::fill_n(row, n, 0.f);
+      row[n] = intercept;
+      for(int j = 0; j < 3; ++j) row[n + j + 1] = j == c ? slope : other;
     }
   return table;
 }

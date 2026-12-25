@@ -22,6 +22,7 @@ struct binding
   input_handlers handlers;
   std::vector<GtkEventController *> controllers;
   GtkGesture *active = nullptr;
+  bool second_press = false;
   pointer_sample start{}, last{}, cursor{};
   gulong unmap = 0;
 
@@ -67,7 +68,7 @@ static void _drag(GtkGesture *gesture, double x, double y, GtkWidget *widget)
   {
     // the stylus and primary button gestures can both see a pen press
     auto *event = gtk_event_controller_get_current_event(controller);
-    if(state->active || (!pen && event && gdk_event_get_device_tool(event))) return;
+    if(state->active || (!pen && (state->second_press || (event && gdk_event_get_device_tool(event))))) return;
     state->active = gesture;
     state->start = _sample(controller, x, y);
     state->last = state->start;
@@ -109,6 +110,15 @@ static void _secondary(GtkGestureClick *gesture, int, double x, double y, GtkWid
 {
   gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   _binding(widget)->handlers.secondary(_sample(GTK_EVENT_CONTROLLER(gesture), x, y));
+}
+
+static void _primary(GtkGestureClick *gesture, int count, double x, double y, GtkWidget *widget)
+{
+  const auto state = _binding(widget);
+  state->second_press = count == 2;
+  if(!state->second_press || state->active) return;
+  gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  state->handlers.double_click(_sample(GTK_EVENT_CONTROLLER(gesture), x, y));
 }
 
 static gboolean _scroll(GtkEventControllerScroll *scroll, double dx, double dy, GtkWidget *widget)
@@ -175,9 +185,11 @@ void bind_input(GtkWidget *widget, input_handlers handlers)
     g_signal_connect_object(controller, signal, callback, widget, G_CONNECT_DEFAULT);
     gtk_widget_add_controller(widget, controller);
   };
+  GtkGesture *primary = nullptr;
   if(state->handlers.drag)
   {
-    for(auto *gesture : {gtk_gesture_drag_new(), gtk_gesture_stylus_new()})
+    primary = gtk_gesture_drag_new();
+    for(auto *gesture : {primary, gtk_gesture_stylus_new()})
     {
       const bool pen = GTK_IS_GESTURE_STYLUS(gesture);
       attach(gesture, pen ? "down" : "drag-begin", G_CALLBACK(_drag<drag_phase::begin>));
@@ -188,6 +200,14 @@ void bind_input(GtkWidget *widget, input_handlers handlers)
       g_signal_connect_object(gesture, "cancel", G_CALLBACK(_cancel), widget, G_CONNECT_DEFAULT);
     }
     state->unmap = g_signal_connect(widget, "unmap", G_CALLBACK(_unmap), nullptr);
+  }
+  if(state->handlers.double_click)
+  {
+    // group at the same propagation phase so claiming a drag cannot reset
+    // the click count. GTK delivers to the last controller first
+    auto *click = gtk_gesture_click_new();
+    attach(click, "pressed", G_CALLBACK(_primary));
+    if(primary) gtk_gesture_group(primary, click);
   }
   if(state->handlers.motion || state->handlers.scroll)
   {

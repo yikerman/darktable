@@ -34,14 +34,33 @@ public:
       r2 += d * d;
     }
     const Expr phi = r2 * log(max(r2, 1e-8f));
-    const Expr start = 3 * patches + min(c, 2) * width;
-    const Expr base = start + patches;
+    const auto start = [&](int k) { return 3 * patches + k * width; };
+    const auto polynomial = [&](int k) {
+      const Expr base = start(k) + patches;
+      return table(base) + table(base + 1) * lab[0] + table(base + 2) * lab[1] + table(base + 3) * lab[2];
+    };
     Func value;
-    value(x, y, c) = table(base) + table(base + 1) * lab[0] + table(base + 2) * lab[1]
-                   + table(base + 3) * lab[2];
-    value(x, y, c) += table(start + p) * phi;
-    output(x, y, c) = select(c == 3, 0.f, value(x, y, c));
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
+    value(x, y) = Tuple(polynomial(0), polynomial(1), polynomial(2));
+    const auto accumulate = [&](int k) { return value(x, y)[k] + table(start(k) + p) * phi; };
+    value(x, y) = Tuple(accumulate(0), accumulate(1), accumulate(2));
+    output(x, y, c) = mux(c, {value(x, y)[0], value(x, y)[1], value(x, y)[2], input(x, y, 3)});
+
+    dt::interleaved_rgba(input);
+    dt::interleaved_rgba(output);
+    output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
+    Var xi, yi;
+    if(get_target().has_gpu_feature())
+    {
+      output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      value.compute_at(output, xi);
+    }
+    else
+    {
+      const int lanes = get_target().natural_vector_size<float>();
+      output.split(x, x, xi, lanes, TailStrategy::GuardWithIf).vectorize(xi).parallel(y);
+      value.compute_at(output, x).vectorize(x, lanes, TailStrategy::GuardWithIf);
+      value.update().vectorize(x, lanes, TailStrategy::GuardWithIf);
+    }
   }
 };
 }
