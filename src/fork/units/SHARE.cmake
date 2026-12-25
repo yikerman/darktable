@@ -1,0 +1,35 @@
+find_package(CURL 7.56 REQUIRED)
+pkg_check_modules(DT_SHARE_JSON REQUIRED IMPORTED_TARGET json-glib-1.0)
+pkg_check_modules(DT_SECRET QUIET IMPORTED_TARGET libsecret-1>=0.19)
+option(USE_LIBSECRET "Use the desktop secret service for saved Piwigo accounts" ${DT_SECRET_FOUND})
+
+set(share_dir "${DT_SRC}/imageio/storage")
+set(class_path "${DT_SRC}/../data/latex/photobook.cls")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${class_path}")
+file(READ "${class_path}" class_text)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/photobook.h" CONTENT
+  "inline constexpr char photobook[] = R\"photobook(@class_text@)photobook\";\n" @ONLY)
+
+add_library(dt_share STATIC ${share_dir}/share.cc ${share_dir}/email.cc ${share_dir}/gallery.cc
+  ${share_dir}/latex.cc ${share_dir}/piwigo.cc)
+target_include_directories(dt_share PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(dt_share PUBLIC dt_batch PRIVATE dt_file_ops CURL::libcurl PkgConfig::DT_SHARE_JSON
+  PkgConfig::EXIV2)
+if(USE_LIBSECRET)
+  if(NOT DT_SECRET_FOUND)
+    message(FATAL_ERROR "USE_LIBSECRET requires libsecret-1 >= 0.19")
+  endif()
+  target_link_libraries(dt_share PRIVATE PkgConfig::DT_SECRET)
+  target_compile_definitions(dt_share PRIVATE DT_SHARE_KEYRING)
+endif()
+
+dt_test(SHARE ${DT_TESTS}/SHARE/destinations.cc dt_share TIFF::TIFF PkgConfig::GLIB)
+dt_test(SHARE_TRANSPORT ${DT_TESTS}/SHARE/transport.cc dt_share TIFF::TIFF PkgConfig::EXIV2)
+if(BUILD_DESKTOP)
+  add_library(dt_share_panel STATIC ${share_dir}/panel.cc)
+  target_link_libraries(dt_share_panel PUBLIC dt_share dt_files)
+  dt_gtk_test(SHARE_PANEL ${DT_TESTS}/SHARE/panel.cc dt_share_panel TIFF::TIFF)
+  if(BUILD_TESTING)
+    dt_gtk_run(SHARE_PANEL_2X env GDK_SCALE=2 $<TARGET_FILE:test_SHARE_PANEL>)
+  endif()
+endif()

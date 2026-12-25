@@ -1,0 +1,66 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "imageio/storage/share.hpp"
+#include "imageio/input.h"
+#include "tests/unittests/fork/INPUT/fixtures.h"
+#include "tests/unittests/fork/support/profile.h"
+#include <source_location>
+#include <cstdio>
+#include <fstream>
+
+namespace dt::cases
+{
+inline void check(bool ok, std::source_location at = std::source_location::current())
+{
+  if(!ok)
+  {
+    std::fprintf(stderr, "failed %s:%u\n", at.file_name(), at.line());
+    std::abort();
+  }
+}
+
+inline std::string read_file(const std::filesystem::path &path)
+{
+  std::ifstream input(path);
+  check(bool(input));
+  return {std::istreambuf_iterator<char>(input), {}};
+}
+
+// also covers the journal next to the catalog
+inline bool leaked(const std::filesystem::path &folder, const std::string &secret)
+{
+  for(const auto &file : std::filesystem::recursive_directory_iterator(folder))
+    if(file.is_regular_file() && read_file(file.path()).find(secret) != std::string::npos) return true;
+  return false;
+}
+
+inline photo_batch pictures(const profile &paths, const char *folder)
+{
+  const auto dir = paths.output / folder;
+  std::filesystem::create_directory(dir);
+  const auto original = dir / "original.tif";
+  write_chart(original);
+  const auto source = pinned_source::read(original).value();
+  auto root = std::make_shared<edit>();
+  root->source = source.id();
+  root->stack = {{instance_id{1}, exposure{1}}};
+  revision_resources resources;
+  resources.originals.emplace(source.id(), source);
+  photo_batch batch{};
+  batch.delivery.depth = precision::u8;
+  export_output first{dir / "a #'&%{1}.png", export_format::png};
+  first.metadata = {{"title", "first </script> & \"test\""}, {"artist", "Ada"}, {"description", "bright <scene>"}};
+  export_output second{dir / "test_two.png", export_format::png};
+  second.metadata = {{"title", "second"}};
+  batch.items.emplace_back(version_id{21}, root, resources, first);
+  batch.items.emplace_back(version_id{17}, root, resources, second);
+  return batch;
+}
+}
