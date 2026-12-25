@@ -7,7 +7,6 @@
 
 #include "develop/render/tiles.h"
 #include "develop/render/support.h"
-#include "develop/masks/draw.h"
 #include "develop/operations/demosaic/process.h"
 #include "dt_hl_copy_window_cpu.h"
 
@@ -237,7 +236,8 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     stats.max_input_pixels = std::max(stats.max_input_pixels, _pixels(source));
   };
 
-  if(options.serial || support.whole || photo.plan.stages.size() != 1 || !settings.measurements.empty())
+  if(options.serial || support.whole || photo.plan.stages.size() != 1 || !settings.measurements.empty()
+     || settings.view)
   {
     // scan-ordered operators, secondary renders and offscreen sampling must
     // complete in their original order. never restart a scan at a tile boundary.

@@ -18,26 +18,14 @@ static bool _valid(const mask &m)
 {
   const auto unit = [](float x) { return x >= 0 && x <= 1; };
   const auto finite = [](float x) { return std::isfinite(x); };
-  const auto point = [&](mask_point p) { return finite(p.x) && finite(p.y); };
   const auto &r = m.refine;
   if(!unit(m.opacity) || !(r.feather >= 0 && r.feather <= 1000 && r.blur >= 0 && r.blur <= 1000)
      || !unit(std::abs(r.contrast)) || !unit(std::abs(r.brightness)) || !unit(std::abs(r.details))
      || m.name.size() > 1024 || m.name.find('\0') != std::string::npos) return false;
-  if(auto *e = std::get_if<ellipse>(&m.value))
-    return point(e->center) && e->rx > 0 && e->ry > 0 && e->border >= 0
-           && finite(e->rx) && finite(e->ry) && finite(e->angle) && finite(e->border);
-  if(auto *g = std::get_if<gradient>(&m.value))
-    return point(g->center) && finite(g->angle) && g->width > 0 && finite(g->width)
-           && std::abs(g->curvature) <= 2;
+  if(const auto shape = drawing(m)) return valid_shape(*shape);
   if(auto *p = std::get_if<parametric>(&m.value))
     return p->component >= mask_channel::gray && p->component <= mask_channel::lab_hue
            && std::ranges::is_sorted(p->limits) && std::ranges::all_of(p->limits, finite);
-  if(auto *s = std::get_if<stroke>(&m.value))
-    return s->knots.size() >= (s->closed ? 3u : 1u) && s->knots.size() <= 65536
-           && std::ranges::all_of(s->knots, [&](const mask_knot &k) {
-             return point(k.point) && (s->closed ? k.radius >= 0 : k.radius > 0) && finite(k.radius)
-                    && unit(k.hardness) && unit(k.density) && (!k.in || point(*k.in)) && (!k.out || point(*k.out));
-           });
   if(auto *group = std::get_if<mask_group>(&m.value))
     return std::ranges::all_of(*group, [&](const mask_member &child) {
       return unit(child.opacity) && child.combine >= DT_MASKS_COMBINE_REPLACE && child.combine <= DT_MASKS_COMBINE_SCREEN;

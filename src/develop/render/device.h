@@ -73,8 +73,8 @@ public:
     return table;
   }
 
-  // generated signatures end with the outputs. each must be a fresh
-  // allocation of this attempt, including during a CPU replay.
+  // generated signatures end with the outputs. each must be a fresh or
+  // reused allocation of this attempt, including during a CPU replay.
   template<std::size_t Outputs = 1, typename Function, typename... Args>
   void submit(const kernel_set<Function> &kernels, const Args &...args)
   {
@@ -89,6 +89,17 @@ public:
     ++stats.submitted;
     check(std::apply(kernel, values));
   }
+
+  // iterations and in-place updates write a buffer again. its samples stay
+  // until the next kernel replaces some or all of them
+  template<typename T> void reuse(const sample_buffer<T> &image) { reuse(image.raw()); }
+  template<typename T> void reuse(const std::shared_ptr<Halide::Runtime::Buffer<T>> &table)
+  {
+    reuse(table->raw_buffer());
+  }
+
+  // give back an intermediate that no later kernel reads
+  template<typename T> void release(const sample_buffer<T> &image) { release(image.raw()); }
 
   template<typename T> void complete(const sample_buffer<T> &result) { finish(result.raw()); }
   template<typename T> void complete(const std::shared_ptr<Halide::Runtime::Buffer<T>> &result)
@@ -133,6 +144,8 @@ private:
   halide_buffer_t *lookup(halide_buffer_t *image, bool output);
   halide_buffer_t *bind(halide_buffer_t *image, std::shared_ptr<void> owner, bool output);
   void upload(halide_buffer_t &view);
+  void reuse(halide_buffer_t *image);
+  void release(halide_buffer_t *image);
   void read_host(halide_buffer_t *input);
   void check(int status) const;
   int synchronize();

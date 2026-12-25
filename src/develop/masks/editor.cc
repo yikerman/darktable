@@ -6,6 +6,7 @@
 */
 
 #include "develop/masks/editor.hpp"
+#include "develop/masks/outline.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -524,55 +525,12 @@ void mask_editor::overlay(GtkSnapshot *snapshot, const canvas_frame &frame)
   if(!id || !doc->masks.contains(*id)) return;
   const auto &part = doc->masks.at(*id);
   const auto coordinates = frame.project(part.producer);
-  if(!coordinates) return;
-  const auto position = [&](mask_point p) { return map.forward(coordinates->forward(p)); };
-  const double side = std::min(coordinates->bounds.width, coordinates->bounds.height) * map.scale;
+  const auto shape = dt::drawing(part);
+  if(!coordinates || !shape) return;
   const auto rect = GRAPHENE_RECT_INIT(0, 0, float(gtk_widget_get_width(canvas)), float(gtk_widget_get_height(canvas)));
   auto *cr = gtk_snapshot_append_cairo(snapshot, &rect);
-  if(auto *e = std::get_if<ellipse>(&part.value))
-  {
-    const auto p = position(e->center);
-    cairo_save(cr);
-    cairo_translate(cr, p.x, p.y);
-    cairo_rotate(cr, e->angle);
-    cairo_scale(cr, side * e->rx, side * e->ry);
-    cairo_arc(cr, 0, 0, 1, 0, 2 * G_PI);
-    cairo_restore(cr);
-  }
-  else if(auto *s = std::get_if<stroke>(&part.value))
-  {
-    for(const auto &k : s->knots)
-    {
-      const auto p = position(k.point);
-      cairo_line_to(cr, p.x, p.y);
-    }
-    if(s->closed) cairo_close_path(cr);
-    else
-    {
-      const auto &end = s->knots.back();
-      const auto p = position(end.point);
-      cairo_new_sub_path(cr);
-      cairo_arc(cr, p.x, p.y, end.radius * side, 0, 2 * G_PI);
-    }
-  }
-  else if(auto *g = std::get_if<gradient>(&part.value))
-  {
-    const auto p = position(g->center);
-    cairo_save(cr);
-    cairo_translate(cr, p.x, p.y);
-    cairo_rotate(cr, g->angle);
-    cairo_move_to(cr, -side, 0);
-    cairo_line_to(cr, side, 0);
-    cairo_move_to(cr, 0, 0);
-    cairo_line_to(cr, 0, -g->width * side);
-    cairo_restore(cr);
-  }
-  cairo_set_source_rgba(cr, 0, 0, 0, .65);
-  cairo_set_line_width(cr, 3);
-  cairo_stroke_preserve(cr);
-  cairo_set_source_rgba(cr, 1, 1, 1, .9);
-  cairo_set_line_width(cr, 1);
-  cairo_stroke(cr);
+  trace_shape(cr, *shape, *coordinates, map);
+  paint_trace(cr);
   cairo_destroy(cr);
 }
 }

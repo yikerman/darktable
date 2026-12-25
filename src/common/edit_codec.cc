@@ -149,8 +149,58 @@ auto _choice(IO &io, V &value, const char (&name)[N])
   }
 }
 
+void _opacity(auto &io, auto &value)
+{
+  _number(io, value);
+  _require(value >= 0 && value <= 1);
+}
+
+void _fields(writer &io, const operation_fields &fields, bool entry);
+void _fields(reader &io, operation_fields &fields, bool entry);
+
+// one layout for the shape of a mask and of an operation field
 template<typename IO>
-void _value(IO &io, auto &value)
+bool _drawing(IO &io, auto &shape)
+{
+  const auto point = [&](auto &p) { _number(io, p.x); _number(io, p.y); };
+  if(auto e = _choice<ellipse>(io, shape, "ellipse"))
+  {
+    point(e->center);
+    _number(io, e->rx);
+    _number(io, e->ry);
+    _number(io, e->angle);
+    _number(io, e->border);
+    _flag(io, e->proportional);
+  }
+  else if(auto g = _choice<gradient>(io, shape, "gradient"))
+  {
+    point(g->center);
+    _number(io, g->angle);
+    _number(io, g->width);
+    _number(io, g->curvature);
+    _flag(io, g->sigmoid);
+  }
+  else if(auto s = _choice<stroke>(io, shape, "stroke"))
+  {
+    _flag(io, s->closed);
+    const auto n = _count(io, s->knots.size());
+    if constexpr(std::is_same_v<IO, reader>) s->knots.resize(n);
+    for(auto &k : s->knots)
+    {
+      point(k.point);
+      _number(io, k.radius);
+      _opacity(io, k.hardness);
+      _opacity(io, k.density);
+      if(_present(io, k.in)) point(*k.in);
+      if(_present(io, k.out)) point(*k.out);
+    }
+  }
+  else return false;
+  return true;
+}
+
+template<typename IO>
+void _value(IO &io, auto &value, bool entry = false)
 {
   if(auto real = _choice<float>(io, value, "real")) _number(io, *real);
   else if(auto integer = _choice<std::int32_t>(io, value, "int")) _number(io, *integer);
@@ -162,40 +212,58 @@ void _value(IO &io, auto &value)
     if constexpr(std::is_same_v<IO, reader>) array->resize(n);
     for(auto &sample : *array) _number(io, sample);
   }
+  else if(auto shape = _choice<drawn_shape>(io, value, "shape")) _require(_drawing(io, *shape));
+  else if(entry) _require(false);
   else if(auto asset = _choice<std::optional<asset_id>>(io, value, "asset"))
   {
     if(_present(io, *asset)) io.bytes((*asset)->bytes.data(), (*asset)->bytes.size());
   }
+  else if(auto entries = _choice<std::vector<operation_record>>(io, value, "records"))
+  {
+    const auto n = _count(io, entries->size());
+    if constexpr(std::is_same_v<IO, reader>) entries->resize(n);
+    for(auto &record : *entries) _fields(io, record.fields, true);
+  }
   else _require(false);
 }
 
-void _fields(writer &io, const operation_values &values)
+void _fields(writer &io, const operation_fields &fields, bool entry)
 {
-  _text(io, values.name, 128);
-  const auto version = operation(values.name).version();
-  _number(io, version);
-  _count(io, values.fields.size());
-  for(const auto &[key, value] : values.fields)
+  _count(io, fields.size());
+  for(const auto &[key, value] : fields)
   {
     _text(io, key, 128);
-    _value(io, value);
+    _value(io, value, entry);
   }
 }
 
-// the saved fields describe themselves, because an older version may have
-// had other names and types than the current operation
-void _fields(reader &io, operation_values &values)
+void _fields(reader &io, operation_fields &fields, bool entry)
 {
-  _text(io, values.name, 128);
-  std::uint32_t version = 1;
-  if(io.encoding >= 2) _number(io, version);
   for(auto n = _count(io, 0); n; --n)
   {
     std::string key;
     _text(io, key, 128);
-    _require(values.fields.empty() || values.fields.rbegin()->first < key);
-    _value(io, values.fields[key]);
+    _require(fields.empty() || fields.rbegin()->first < key);
+    _value(io, fields[key], entry);
   }
+}
+
+void _operation(writer &io, const operation_values &values)
+{
+  _text(io, values.name, 128);
+  const auto version = operation(values.name).version();
+  _number(io, version);
+  _fields(io, values.fields, false);
+}
+
+// the saved fields describe themselves, because an older version may have
+// had other names and types than the current operation
+void _operation(reader &io, operation_values &values)
+{
+  _text(io, values.name, 128);
+  std::uint32_t version = 1;
+  if(io.encoding >= 2) _number(io, version);
+  _fields(io, values.fields, false);
   upgrade_operation(values, version);
 }
 
@@ -282,7 +350,7 @@ void _settings(auto &io, auto &params)
     _require(p->width > 0 && p->height > 0);
   }
   else if(auto local = _choice<operation_values>(io, params, "operation"))
-    _fields(io, *local);
+    _operation(io, *local);
   else if(auto d = _choice<demosaic>(io, params, "demosaic"))
   {
     _enum(io, d->method, std::uint32_t(reconstruction::photosites));
@@ -303,16 +371,9 @@ void _settings(auto &io, auto &params)
   else if(!_former_crop(io, params)) _require(_choice<raw_prepare>(io, params, "rawprepare"));
 }
 
-void _opacity(auto &io, auto &value)
-{
-  _number(io, value);
-  _require(value >= 0 && value <= 1);
-}
-
 template<typename IO>
 void _mask(IO &io, auto &part)
 {
-  const auto point = [&](auto &p) { _number(io, p.x); _number(io, p.y); };
   _number(io, part.producer.value);
   _opacity(io, part.opacity);
   _flag(io, part.invert);
@@ -341,38 +402,6 @@ void _mask(IO &io, auto &part)
     _enum(io, band->component, std::uint32_t(mask_channel::lab_hue));
     for(auto &v : band->limits) _number(io, v);
   }
-  else if(auto e = _choice<ellipse>(io, part.value, "ellipse"))
-  {
-    point(e->center);
-    _number(io, e->rx);
-    _number(io, e->ry);
-    _number(io, e->angle);
-    _number(io, e->border);
-    _flag(io, e->proportional);
-  }
-  else if(auto g = _choice<gradient>(io, part.value, "gradient"))
-  {
-    point(g->center);
-    _number(io, g->angle);
-    _number(io, g->width);
-    _number(io, g->curvature);
-    _flag(io, g->sigmoid);
-  }
-  else if(auto s = _choice<stroke>(io, part.value, "stroke"))
-  {
-    _flag(io, s->closed);
-    const auto n = _count(io, s->knots.size());
-    if constexpr(std::is_same_v<IO, reader>) s->knots.resize(n);
-    for(auto &k : s->knots)
-    {
-      point(k.point);
-      _number(io, k.radius);
-      _opacity(io, k.hardness);
-      _opacity(io, k.density);
-      if(_present(io, k.in)) point(*k.in);
-      if(_present(io, k.out)) point(*k.out);
-    }
-  }
   else if(auto group = _choice<mask_group>(io, part.value, "group"))
   {
     const auto n = _count(io, group->size());
@@ -386,7 +415,7 @@ void _mask(IO &io, auto &part)
       _flag(io, member.invert);
     }
   }
-  else _require(false);
+  else _require(_drawing(io, part.value));
 }
 
 template<typename IO>

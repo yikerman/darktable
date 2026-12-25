@@ -103,6 +103,25 @@ halide_buffer_t *device_chain::bind(halide_buffer_t *image, std::shared_ptr<void
   return &view;
 }
 
+void device_chain::reuse(halide_buffer_t *image)
+{
+  const auto it = buffers.find(image);
+  if(it == buffers.end() || it->second.use == binding::state::external)
+    throw std::invalid_argument("cannot overwrite an external input");
+  it->second.use = binding::state::empty;
+}
+
+void device_chain::release(halide_buffer_t *image)
+{
+  const auto it = buffers.find(image);
+  if(it == buffers.end() || it->second.use == binding::state::external)
+    throw std::invalid_argument("buffer must be owned by this attempt");
+  // submitted kernels can still use it
+  check(synchronize());
+  if(it->second.view.device) halide_device_free(nullptr, &it->second.view);
+  buffers.erase(it);
+}
+
 void device_chain::read_host(halide_buffer_t *input)
 {
   check_canceled(stop);

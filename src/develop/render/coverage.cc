@@ -139,7 +139,7 @@ std::optional<image_buffer> make_coverage(const mask &part, const image_buffer &
     _check_plane(input, *raster);
     plane = *raster;
   }
-  else plane = draw_shape(part, frame.bounds, input, chain);
+  else plane = draw_shape(*drawing(part), frame.bounds, input.bounds(), input.grid(), chain);
   if(!plane) return {};
   const auto &r = part.refine;
   if(r.details != 0)

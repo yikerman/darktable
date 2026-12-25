@@ -21,13 +21,17 @@ const operation_spec &operation(std::string_view name)
   throw std::invalid_argument("unknown image operation: " + std::string(name));
 }
 
+operation_fields defaults(std::span<const field_spec> fields)
+{
+  operation_fields out;
+  for(const auto &field : fields)
+    if(!out.emplace(field.key, field.initial).second) throw std::logic_error("duplicate operation field");
+  return out;
+}
+
 operation_values defaults(std::string_view name)
 {
-  operation_values out{std::string(name)};
-  for(const auto &field : operation(name).fields)
-    if(!out.fields.emplace(field.key, field.initial).second)
-      throw std::logic_error("duplicate operation field");
-  return out;
+  return {std::string(name), defaults(operation(name).fields)};
 }
 
 operation_values preset(std::string_view name, const operation_preset &choice)
@@ -38,14 +42,13 @@ operation_values preset(std::string_view name, const operation_preset &choice)
   return out;
 }
 
-bool valid_operation(const operation_values &values)
+bool valid_fields(const operation_fields &values, std::span<const field_spec> fields)
 {
-  const auto &spec = operation(values.name);
-  if(values.fields.size() != spec.fields.size()) return false;
-  for(const auto &field : spec.fields)
+  if(values.size() != fields.size()) return false;
+  for(const auto &field : fields)
   {
-    const auto found = values.fields.find(field.key);
-    if(found == values.fields.end() || found->second.index() != field.initial.index()) return false;
+    const auto found = values.find(field.key);
+    if(found == values.end() || found->second.index() != field.initial.index()) return false;
     const auto &v = found->second;
     if(const auto *x = std::get_if<float>(&v); x && !(*x >= field.min && *x <= field.max)) return false;
     if(const auto *i = std::get_if<std::int32_t>(&v))
@@ -56,8 +59,19 @@ bool valid_operation(const operation_values &values)
     if(const auto *a = std::get_if<std::vector<float>>(&v))
       if(!std::ranges::all_of(*a, [](float x) { return std::isfinite(x); })) return false;
     if(const auto *s = std::get_if<std::string>(&v); s && s->find('\0') != s->npos) return false;
+    if(const auto *shape = std::get_if<drawn_shape>(&v); shape && !valid_shape(*shape)) return false;
+    if(const auto *entries = std::get_if<std::vector<operation_record>>(&v))
+      if(entries->size() > 65536
+         || !std::ranges::all_of(*entries, [&](const auto &e) { return valid_fields(e.fields, field.record); }))
+        return false;
   }
-  return !spec.valid || spec.valid(values);
+  return true;
+}
+
+bool valid_operation(const operation_values &values)
+{
+  const auto &spec = operation(values.name);
+  return valid_fields(values.fields, spec.fields) && (!spec.valid || spec.valid(values));
 }
 
 void rename_field(operation_fields &fields, const std::string &from, std::string to)

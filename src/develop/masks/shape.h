@@ -7,8 +7,11 @@
 
 #pragma once
 
+#include "develop/render/region.h"
+
 #include <array>
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace dt
@@ -66,6 +69,23 @@ struct stroke
   bool closed = false;
   bool operator==(const stroke &) const = default;
 };
+
+// geometry alone. a mask binds it to a producer, an operation can own it in a field
+using drawn_shape = std::variant<ellipse, gradient, stroke>;
+
+bool valid_shape(const drawn_shape &shape);
+
+// the domain is the full image that the shape's fractions refer to
+struct stroke_vertex { float x, y, radius, hardness, density; }; // in samples
+std::vector<stroke_vertex> stroke_outline(const stroke &s, pixel_rect domain);
+std::size_t stroke_vertices(const stroke &s, pixel_rect domain);
+// every sample with coverage, if any lies inside the domain
+std::optional<pixel_rect> shape_area(const drawn_shape &shape, pixel_rect domain);
+// independent of resolution and of the part of the shape inside the domain
+mask_point shape_center(const drawn_shape &shape, pixel_rect domain);
+bool shape_covers(const drawn_shape &shape, pixel_rect domain, mask_point p);
+void move_shape(drawn_shape &shape, float dx, float dy);
+void scale_shape(drawn_shape &shape, pixel_rect domain, float factor);
 
 struct refinement
 {

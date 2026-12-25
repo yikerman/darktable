@@ -46,6 +46,8 @@ static pixel_rect _source(const operation_geometry &geometry, const operation_va
 pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect output, double scale)
 {
   if(intersection(output_frame(params, frame), output) != output) throw std::invalid_argument("request outside frame");
+  if(const auto *op = std::get_if<operation_values>(&params))
+    if(const auto region = operation(op->name).region) return region(*op, frame, output, scale);
   if(std::holds_alternative<blur>(params) || std::holds_alternative<operation_values>(params))
   {
     const auto *filter = std::get_if<blur>(&params);
@@ -55,11 +57,7 @@ pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect o
     if(const auto *geometry = geometry_of(params))
       return _source(*geometry, std::get<operation_values>(params), frame, output, int(r));
     if(!r) return output;
-    const auto x = std::max<std::int64_t>(frame.x, output.x - r);
-    const auto y = std::max<std::int64_t>(frame.y, output.y - r);
-    const auto end = std::min<std::int64_t>(frame.x + frame.width, output.x + output.width + r);
-    const auto bottom = std::min<std::int64_t>(frame.y + frame.height, output.y + output.height + r);
-    return {int(x), int(y), int(end - x), int(bottom - y)};
+    return grown(output, r, frame);
   }
   if(const auto *patch = std::get_if<clone_patch>(&params))
   {
@@ -67,10 +65,7 @@ pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect o
     if(intersection(frame, source) != source) throw std::invalid_argument("clone source outside frame");
     auto hit = intersection(output, {patch->x, patch->y, patch->width, patch->height});
     if(!hit) return output;
-    const int sx = source.x + (hit->x - patch->x), sy = source.y + (hit->y - patch->y);
-    const int x = std::min(output.x, sx), y = std::min(output.y, sy);
-    return {x, y, std::max(output.x + output.width, sx + hit->width) - x,
-                  std::max(output.y + output.height, sy + hit->height) - y};
+    return hull(output, {source.x + (hit->x - patch->x), source.y + (hit->y - patch->y), hit->width, hit->height});
   }
   if(std::holds_alternative<exposure>(params) || std::holds_alternative<color_contrast>(params)
      || std::holds_alternative<seeded_noise>(params) || std::holds_alternative<calibration>(params)

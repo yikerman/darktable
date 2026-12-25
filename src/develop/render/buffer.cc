@@ -27,12 +27,6 @@ int sample_format::channels() const
   throw std::invalid_argument("channel role does not match color model");
 }
 
-void pixel_rect::validate() const
-{
-  if(width <= 0 || height <= 0 || x > INT_MAX - width || y > INT_MAX - height)
-    throw std::invalid_argument("invalid image bounds");
-}
-
 void sample_grid::validate() const
 {
   if(!std::isfinite(scale) || scale <= 0 || !std::isfinite(offset_x) || !std::isfinite(offset_y))

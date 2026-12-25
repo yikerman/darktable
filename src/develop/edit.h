@@ -148,6 +148,14 @@ struct mask
   bool operator==(const mask &) const = default;
 };
 
+inline std::optional<drawn_shape> drawing(const mask &m)
+{
+  if(auto *e = std::get_if<ellipse>(&m.value)) return *e;
+  if(auto *g = std::get_if<gradient>(&m.value)) return *g;
+  if(auto *s = std::get_if<stroke>(&m.value)) return *s;
+  return {};
+}
+
 enum class blend_space { scene, display, lab };
 
 inline bool supports_blend(blend_space space, dt_develop_blend_mode_t flags)

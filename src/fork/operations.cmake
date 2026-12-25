@@ -1,4 +1,5 @@
 add_library(dt_fields STATIC ${DT_SRC}/develop/edit_binding.cc)
+target_link_libraries(dt_fields PUBLIC dt_shape)
 target_include_directories(dt_fields PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 add_library(dt_operations STATIC ${DT_SRC}/develop/render/operation.cc)
 target_link_libraries(dt_operations PUBLIC dt_fields dt_device dt_target dt_input_image)

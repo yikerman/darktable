@@ -1,0 +1,20 @@
+dt_operation(retouch PANEL KERNELS bilateral_grid copy_window retouch_combine retouch_count retouch_gaussian retouch_heal
+             retouch_heal_next retouch_layer retouch_levels retouch_measure retouch_mix retouch_rotate retouch_stamp retouch_tint
+             retouch_wavelet LIBRARIES dt_cover)
+# edits strokes from pointer positions, without a display
+add_library(dt_retouch_tool STATIC ${DT_SRC}/develop/operations/retouch/tool.cc)
+target_link_libraries(dt_retouch_tool PUBLIC dt_fields)
+if(BUILD_DESKTOP)
+  target_link_libraries(dt_panels PRIVATE dt_retouch_tool dt_point)
+endif()
+if(BUILD_TESTING)
+  dt_test(OP_retouch_TOOL ${DT_TESTS}/OP_retouch/tool.cc dt_retouch_tool dt_session)
+  dt_test(OP_retouch ${DT_TESTS}/OP_retouch/values.cc dt_tiles dt_operations dt_codec dt_commands)
+  foreach(backend IN LISTS DT_GPUS)
+    add_test(NAME OP_retouch_${backend} COMMAND test_OP_retouch ${backend})
+    set_tests_properties(OP_retouch_${backend} PROPERTIES RESOURCE_LOCK gpu)
+  endforeach()
+  if(BUILD_DESKTOP)
+    dt_gtk_test(OP_retouch_PANEL ${DT_TESTS}/OP_retouch/panel.cc dt_darkroom TIFF::TIFF)
+  endif()
+endif()

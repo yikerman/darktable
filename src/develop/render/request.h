@@ -39,6 +39,14 @@ constexpr int sample_bits(precision depth)
   throw std::invalid_argument("unknown sample precision");
 }
 
+// a diagnostic picture replaces the blended result of one operation
+struct operation_view
+{
+  instance_id id;
+  operation_fields fields;
+  bool operator==(const operation_view &) const = default;
+};
+
 enum class dither { none, automatic };
 enum class measurement_kind { picker, histogram, waveform };
 enum class measurement_space { working, delivery, proof, linear_rec709, lab };
@@ -68,6 +76,7 @@ struct render_options
   // a crop while its edges are adjusted
   std::set<instance_id> unframed{};
   std::optional<mask_id> plane{};
+  std::optional<operation_view> view{};
   std::optional<display_targets> display{};
   std::vector<measurement_request> measurements{};
   bool detail = false;

@@ -134,6 +134,33 @@ int main(int argc, char **argv)
   }
   if(pool.used()) return 21;
 
+  // two buffers carry any number of iterations. giving them back leaves the result
+  fences = 0;
+  {
+    const memory_budget tight(gpu ? 6 * bytes : 3 * bytes);
+    auto result = run_device(target, tight, {}, [&](device_chain &chain) {
+      try { chain.reuse(input); throw std::logic_error("external input overwritten"); }
+      catch(const std::invalid_argument &) {}
+      auto a = chain.allocate(bounds, rgba, grid), b = chain.allocate(bounds, rgba, grid);
+      chain.submit(kernels::exposure, input, 0.f, 2.f, a);
+      for(int i = 0; i < 4; ++i)
+      {
+        chain.reuse(b);
+        chain.submit(kernels::exposure, a, 0.f, i % 2 ? 2.f : .5f, b);
+        std::swap(a, b);
+      }
+      chain.release(b);
+      try { chain.release(input); throw std::logic_error("external input released"); }
+      catch(const std::invalid_argument &) {}
+      b = chain.allocate(bounds, rgba, grid);
+      chain.submit(kernels::exposure, a, 0.f, 1.f, b);
+      return b;
+    });
+    // one fence for the release and one for the result
+    if(result.stats.target != target || result.stats.submitted != 6 || fences != 2 * int(gpu)
+       || result.pixels(20, 13, 0) != 1.75f || result.pixels(20, 13, 3) != .75f) return 22;
+  }
+
   // rejection and cancellation must never become retries
   std::stop_source cancel;
   attempts = fences = 0;

@@ -11,6 +11,7 @@
 
 namespace dt
 {
-image_buffer draw_shape(const mask &shape, pixel_rect domain, const image_buffer &input, device_chain *chain);
-std::size_t stroke_vertices(const stroke &s, pixel_rect domain);
+// coverage of one window, drawn for the full domain
+image_buffer draw_shape(const drawn_shape &shape, pixel_rect domain, pixel_rect window, sample_grid grid,
+                        device_chain *chain);
 }

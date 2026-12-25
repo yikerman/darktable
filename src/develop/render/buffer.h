@@ -8,6 +8,7 @@
 #pragma once
 
 #include "common/color_types.h"
+#include "develop/render/region.h"
 
 #include <HalideRuntime.h>
 #include <cstddef>
@@ -17,13 +18,6 @@
 
 namespace dt
 {
-struct pixel_rect
-{
-  int x, y, width, height;
-  void validate() const;
-  bool operator==(const pixel_rect &) const = default;
-};
-
 // the center of sample x is (x + 0.5) / scale + offset_x in the full image
 struct sample_grid
 {

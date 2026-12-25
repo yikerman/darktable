@@ -120,6 +120,7 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     const auto &step = stage.steps[i];
     if(current.format() != step.input) throw std::invalid_argument("wrong input sample format");
     const instance &item = image.stack[step.index];
+    const bool viewed = root && options.view && options.view->id == item.id;
     for(auto index : step.measurements)
       if(options.measurements[index].before)
         readings[index] = _observe(request, current, options.measurements[index]);
@@ -147,7 +148,8 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
       if(op)
       {
         const operation_context context{*op, domain, image.working, &request.delivery,
-                                        &request.closure.resources.assets};
+                                        &request.closure.resources.assets, nullptr, {},
+                                        viewed ? &options.view->fields : nullptr};
         candidate = _convert(run(in, context), step.leave, image.working, chain);
       }
       else if(step.secondary)
@@ -159,7 +161,7 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     }
     produce(step, candidate ? &*candidate : nullptr);
     if(step.apply)
-      current = !item.coverage && item.opacity == 1 && item.mode == DEVELOP_BLEND_NORMAL2
+      current = viewed || (!item.coverage && item.opacity == 1 && item.mode == DEVELOP_BLEND_NORMAL2)
                   ? *candidate : blend_scene(current, *candidate, item, planes, chain, image.working);
     for(const auto id : step.release) planes.erase(id);
     for(auto index : step.measurements)

@@ -79,6 +79,7 @@ struct cache_key::inputs
   sample_format format;
   sample_grid grid;
   std::optional<mask_id> plane;
+  std::optional<operation_view> view;
   bool detail;
   std::vector<branch> upstream;
   std::optional<float> peak;
@@ -126,6 +127,7 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
   if(stage == cache_stage::working && o.format.role == channel_role::ink)
     key->format = {color_model::rgb, channel_role::alpha};
   key->plane = o.plane;
+  key->view = o.view;
   key->detail = o.detail;
   if(f.embedded_profile) key->embedded = f.embedded_profile->id();
   key->cicp = f.cicp;

@@ -30,7 +30,8 @@ request_ptr capture_request(std::shared_ptr<const edit> root, const revision_res
   options.region.validate();
   options.grid.validate();
   options.format.channels();
-  if(options.purpose == render_purpose::export_file && (options.display || !options.unframed.empty()))
+  if(options.purpose == render_purpose::export_file
+     && (options.display || !options.unframed.empty() || options.view))
     throw std::invalid_argument("view-only options on an export");
   if(options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument("display requires RGB");
@@ -46,6 +47,13 @@ request_ptr capture_request(std::shared_ptr<const edit> root, const revision_res
     const auto item = std::ranges::find(stack, id, &instance::id);
     if(item == stack.end() || !geometry_of(item->params))
       throw std::invalid_argument("missing geometry stage");
+  }
+  if(options.view)
+  {
+    const auto item = std::ranges::find(stack.begin(), end, options.view->id, &instance::id);
+    const auto *op = item == end || !item->enabled ? nullptr : std::get_if<operation_values>(&item->params);
+    if(!op || operation(op->name).view.empty() || !valid_fields(options.view->fields, operation(op->name).view))
+      throw std::invalid_argument("missing or invalid operation view");
   }
   for(const auto &m : options.measurements)
   {

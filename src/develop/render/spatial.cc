@@ -22,16 +22,6 @@ pixel_rect output_frame(const settings &params, pixel_rect input)
   return geometry ? geometry->bounds(std::get<operation_values>(params), input) : input;
 }
 
-std::optional<pixel_rect> intersection(pixel_rect a, pixel_rect b)
-{
-  a.validate();
-  b.validate();
-  const auto x = std::max(a.x, b.x), y = std::max(a.y, b.y);
-  const auto r = std::min(a.x + a.width, b.x + b.width), d = std::min(a.y + a.height, b.y + b.height);
-  if(r <= x || d <= y) return {};
-  return pixel_rect{x, y, r - x, d - y};
-}
-
 static image_buffer _map(const image_buffer &input, const grid_map &map, pixel_rect window)
 {
   // an available input can be a halo around a small output tile. keep its
