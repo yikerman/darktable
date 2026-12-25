@@ -14,38 +14,59 @@ namespace dt::printing
 {
 enum class action
 {
-  preview, grid, select, add, area, remove, clear, full, position, discover, print, cancel,
-  apply, store, forget, reset
+  preview,
+  grid,
+  select,
+  add,
+  area,
+  remove,
+  clear,
+  full,
+  position,
+  discover,
+  print,
+  cancel,
+  apply,
+  store,
+  forget,
+  reset
 };
 
 class controls
 {
 public:
-  controls(GtkBox *root, std::vector<std::string> styles, std::function<void(action)> respond);
-  ~controls();
-  controls(const controls &) = delete;
+  controls (GtkBox *root, std::vector<std::string> styles,
+            std::function<void (action)> respond);
+  ~controls ();
+  controls (const controls &) = delete;
 
-  void destinations(std::vector<printer> found);
-  layout read_layout(const std::vector<box> &photos) const;
-  page read_page() const;
-  ticket destination(const sheet &images) const;
-  void selection(const box *photo, const geometry &paper);
-  void position(box &photo, const geometry &paper) const;
-  double spacing(bool snap) const;
-  bool remembers_printer() const { return !wanted.printer.empty(); }
-  bool orient(bool landscape);
+  void destinations (std::vector<printer> found);
+  layout read_layout (const std::vector<box> &photos) const;
+  page read_page () const;
+  ticket destination (const sheet &images) const;
+  void selection (const box *photo, const geometry &paper);
+  void position (box &photo, const geometry &paper) const;
+  double spacing (bool snap) const;
+  bool
+  remembers_printer () const
+  {
+    return !wanted.printer.empty ();
+  }
+  bool orient (bool landscape);
 
   // a preset also keeps the areas of the page, but no photos
-  void save();
-  void store_preset(const std::vector<box> &areas);
-  void apply_preset(std::vector<box> &areas);
-  void forget_preset();
-  void reset();
-  void availability(bool ready, bool service, bool searching, bool active, bool busy);
+  void save ();
+  void store_preset (const std::vector<box> &areas);
+  void apply_preset (std::vector<box> &areas);
+  void forget_preset ();
+  void reset ();
+  void availability (bool ready, bool service, bool searching, bool active,
+                     bool busy);
 
 private:
   GtkWidget *discover, *submit, *cancel, *settings, *editing, *recall, *forget;
-  GtkDropDown *queue, *paper, *medium, *orientation, *unit, *style, *align, *intent, *bits, *preset;
+  GtkDropDown *queue, *paper, *medium, *orientation, *unit, *style, *align,
+      *intent, *bits, *preset;
   GtkCheckButton *lock, *grid, *snap, *append, *fill, *bpc, *simulate, *force;
   GtkSpinButton *dpi, *pitch;
   std::array<GtkSpinButton *, 4> margin, bounds;
@@ -55,20 +76,25 @@ private:
   unsigned current_unit = 0;
   std::vector<std::string> styles;
   std::vector<printer> devices;
-  std::function<void(action)> respond;
+  std::function<void (action)> respond;
   std::vector<GtkWidget *> connected;
-  struct { std::string printer, paper, medium; } wanted;
-  std::unique_ptr<GKeyFile, decltype(&g_key_file_unref)> file{g_key_file_new(), g_key_file_unref};
+  struct
+  {
+    std::string printer, paper, medium;
+  } wanted;
+  std::unique_ptr<GKeyFile, decltype (&g_key_file_unref)> file{
+    g_key_file_new (), g_key_file_unref
+  };
   std::vector<std::string> presets;
 
-  void change(GtkWidget *field);
-  void changed(GtkWidget *field, const char *signal);
-  void sensitivity();
-  void choose_printer();
-  void remember_printer();
-  void select_printer();
-  void exchange(const std::string &group, bool write);
-  void list_presets(const std::string &selected = {});
-  void units(unsigned index);
+  void change (GtkWidget *field);
+  void changed (GtkWidget *field, const char *signal);
+  void sensitivity ();
+  void choose_printer ();
+  void remember_printer ();
+  void select_printer ();
+  void exchange (const std::string &group, bool write);
+  void list_presets (const std::string &selected = {});
+  void units (unsigned index);
 };
 }

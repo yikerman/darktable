@@ -11,19 +11,23 @@
 
 namespace dt
 {
-template<typename Image>
-Halide::Expr scharr_gradient(const Image &input, Halide::Func gray, Halide::Expr x, Halide::Expr y)
+template <typename Image>
+Halide::Expr
+scharr_gradient (const Image &input, Halide::Func gray, Halide::Expr x,
+                 Halide::Expr y)
 {
   using namespace Halide;
   // the outer row and column use the closest interior gradient
-  const Expr u = clamp(x, input.dim(0).min() + 1, input.dim(0).max() - 1);
-  const Expr v = clamp(y, input.dim(1).min() + 1, input.dim(1).max() - 1);
-  const Expr tl = gray(u - 1, v - 1), tr = gray(u + 1, v - 1);
-  const Expr bl = gray(u - 1, v + 1), br = gray(u + 1, v + 1);
+  const Expr u = clamp (x, input.dim (0).min () + 1, input.dim (0).max () - 1);
+  const Expr v = clamp (y, input.dim (1).min () + 1, input.dim (1).max () - 1);
+  const Expr tl = gray (u - 1, v - 1), tr = gray (u + 1, v - 1);
+  const Expr bl = gray (u - 1, v + 1), br = gray (u + 1, v + 1);
   constexpr float a = 47.f / 255.f, b = 162.f / 255.f;
-  const Expr gx = a * (tl - tr + bl - br) + b * (gray(u - 1, v) - gray(u + 1, v));
-  const Expr gy = a * (tl - bl + tr - br) + b * (gray(u, v - 1) - gray(u, v + 1));
-  return sqrt(gx * gx + gy * gy);
+  const Expr gx
+      = a * (tl - tr + bl - br) + b * (gray (u - 1, v) - gray (u + 1, v));
+  const Expr gy
+      = a * (tl - bl + tr - br) + b * (gray (u, v - 1) - gray (u, v + 1));
+  return sqrt (gx * gx + gy * gy);
 }
 }
 // clang-format off

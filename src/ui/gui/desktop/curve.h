@@ -15,14 +15,16 @@ namespace dt
 struct knot
 {
   double x, y;
-  bool operator==(const knot &) const = default;
+  bool operator== (const knot &) const = default;
 };
 
 using curve_points = std::vector<knot>;
-using curve_change = std::function<void(drag_phase, std::size_t selected, const curve_points &)>;
+using curve_change = std::function<void (drag_phase, std::size_t selected,
+                                         const curve_points &)>;
 
 // coordinates are normalized to the graph. only the selected point moves.
-GtkWidget *curve_editor(const char *label, curve_points points, curve_change changed);
-void set_curve(GtkWidget *curve, curve_points points);
-void unbind_curve(GtkWidget *curve);
+GtkWidget *curve_editor (const char *label, curve_points points,
+                         curve_change changed);
+void set_curve (GtkWidget *curve, curve_points points);
+void unbind_curve (GtkWidget *curve);
 }

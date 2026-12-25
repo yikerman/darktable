@@ -7,18 +7,28 @@
 
 #pragma once
 
+#include "session/automation/value.h"
 #include "session/edit_action.h"
 #include "session/jobs/export_batch.h"
 #include "session/session_store.h"
-#include "session/automation/value.h"
 
 namespace dt::automation
 {
 // every transport reports the same outcome for the same request. unknown means
-// an external effect may have happened. repeating the request never resubmits it.
-enum class outcome { completed, invalid, unavailable, conflict, canceled, failed, unknown };
-const char *outcome_name(outcome status);
-const char *format_name(export_format format);
+// an external effect may have happened. repeating the request never resubmits
+// it.
+enum class outcome
+{
+  completed,
+  invalid,
+  unavailable,
+  conflict,
+  canceled,
+  failed,
+  unknown
+};
+const char *outcome_name (outcome status);
+const char *format_name (export_format format);
 
 struct reply
 {
@@ -30,7 +40,19 @@ struct reply
 
 // image and images accept a version ID, or {id, revision} to require that the
 // version still has this head. photo also accepts the path of an original.
-enum class argument { boolean, integer, number, text, texts, object, objects, image, images, photo };
+enum class argument
+{
+  boolean,
+  integer,
+  number,
+  text,
+  texts,
+  object,
+  objects,
+  image,
+  images,
+  photo
+};
 
 struct parameter
 {
@@ -48,7 +70,7 @@ struct command
   const char *unavailable = nullptr; // why the capability has no service yet
 };
 
-std::vector<command> commands();
+std::vector<command> commands ();
 
 // a version open in an editor changes through its own session
 struct live_document
@@ -72,21 +94,26 @@ struct destination
 {
   std::string id;
   bool deduplicates = false;
-  std::function<handoff_status(const delivered_file &)> store{};
-  std::function<bool(export_format)> supports{};
+  std::function<handoff_status (const delivered_file &)> store{};
+  std::function<bool (export_format)> supports{};
   // may drop or reorder the photographs before anything is rendered
-  std::function<std::vector<version_id>(const std::string &batch, export_format,
-                                        const std::vector<version_id> &)> begin{};
-  std::function<void(const std::string &batch, const std::vector<batch_outcome> &)> end{};
+  std::function<std::vector<version_id> (const std::string &batch,
+                                         export_format,
+                                         const std::vector<version_id> &)>
+      begin{};
+  std::function<void (const std::string &batch,
+                      const std::vector<batch_outcome> &)>
+      end{};
 };
 
 struct service_options
 {
   bool read_only = false;
-  std::shared_ptr<render_dispatch> execution{}; // shares a desktop's caches and memory limits
+  std::shared_ptr<render_dispatch>
+      execution{}; // shares a desktop's caches and memory limits
   const browse_session *collection = nullptr; // the filter shown by a desktop
-  std::function<std::optional<live_document>(version_id)> live{};
-  std::function<void()> wake{}; // accepted work now needs poll
+  std::function<std::optional<live_document> (version_id)> live{};
+  std::function<void ()> wake{}; // accepted work now needs poll
 };
 
 struct context
@@ -101,37 +128,54 @@ struct context
 class command_service
 {
 public:
-  using receiver = std::function<void(const reply &)>;
+  using receiver = std::function<void (const reply &)>;
 
-  command_service(catalog_store &store, edit_events &events, work_queue &workers, service_options options = {});
-  ~command_service();
-  command_service(const command_service &) = delete;
+  command_service (catalog_store &store, edit_events &events,
+                   work_queue &workers, service_options options = {});
+  ~command_service ();
+  command_service (const command_service &) = delete;
 
   // exactly one reply per request. a request made while an event is being
   // published waits for poll, and its targets are checked when it runs.
-  void submit(std::string name, record arguments, receiver receive);
+  void submit (std::string name, record arguments, receiver receive);
   // for callers that can block. not available to event receivers.
-  reply run(std::string name, record arguments);
-  // deliver finished work. returns whether any accepted request is outstanding.
-  bool poll();
-  void cancel();
+  reply run (std::string name, record arguments);
+  // deliver finished work. returns whether any accepted request is
+  // outstanding.
+  bool poll ();
+  void cancel ();
 
-  // one observer hears every reply after its requester, for requests from any client
-  void observe(std::function<void(const std::string &name, const reply &)> receiver) { observer = std::move(receiver); }
+  // one observer hears every reply after its requester, for requests from any
+  // client
+  void
+  observe (
+      std::function<void (const std::string &name, const reply &)> receiver)
+  {
+    observer = std::move (receiver);
+  }
 
-  bool read_only() const { return options.read_only; }
-  void add_destination(destination receiver);
-  void remove_destination(std::string_view id);
+  bool
+  read_only () const
+  {
+    return options.read_only;
+  }
+  void add_destination (destination receiver);
+  void remove_destination (std::string_view id);
 
 private:
-  struct request { std::string name; record arguments; receiver receive; };
+  struct request
+  {
+    std::string name;
+    record arguments;
+    receiver receive;
+  };
   struct running;
-  void start(request call);
-  void settle(running item);
-  void drain();
+  void start (request call);
+  void settle (running item);
+  void drain ();
 
   service_options options;
-  std::function<void(const std::string &, const reply &)> observer;
+  std::function<void (const std::string &, const reply &)> observer;
   std::map<std::string, destination, std::less<>> destinations;
   context state;
   work_queue &workers;

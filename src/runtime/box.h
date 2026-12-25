@@ -15,28 +15,31 @@
 
 namespace dt::ops
 {
-inline double box_fraction(float value)
+inline double
+box_fraction (float value)
 {
-  return std::min(100.f, value + 1.f) / 100.;
+  return std::min (100.f, value + 1.f) / 100.;
 }
 
 struct box_filter
 {
   int limit;
 
-  int radius(float size, double scale) const
+  int
+  radius (float size, double scale) const
   {
     // size selects an integer radius in the original before resampling
-    const int original = int(limit * box_fraction(size));
-    return int(std::ceil(std::min(double(limit), original * scale)));
+    const int original = int (limit * box_fraction (size));
+    return int (std::ceil (std::min (double (limit), original * scale)));
   }
 
-  operation_support support(float size, double scale) const
+  operation_support
+  support (float size, double scale) const
   {
     // two transposed planes plus the rolling sums and their initial values
-    return {BOX_ITERATIONS * radius(size, scale), 4 * sizeof(float)};
+    return { BOX_ITERATIONS * radius (size, scale), 4 * sizeof (float) };
   }
 };
 
-inline constexpr box_filter highpass_blur{16}, bloom_blur{256};
+inline constexpr box_filter highpass_blur{ 16 }, bloom_blur{ 256 };
 }

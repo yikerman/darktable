@@ -12,11 +12,14 @@
 
 namespace dt::geo
 {
-struct screen_point { double x, y; };
+struct screen_point
+{
+  double x, y;
+};
 struct tile_id
 {
   int zoom, x, y;
-  auto operator<=>(const tile_id &) const = default;
+  auto operator<=> (const tile_id &) const = default;
 };
 
 struct tile
@@ -35,17 +38,17 @@ struct marker
 struct viewport
 {
   int width = 1, height = 1;
-  point center{0, 0};
+  point center{ 0, 0 };
   double zoom = 2;
 
-  screen_point project(point p) const;
-  point unproject(screen_point p) const;
-  void pan(double dx, double dy);
-  void zoom_at(screen_point anchor, double steps);
-  void fit(std::span<const point> positions);
-  std::vector<tile> tiles() const;
-  std::vector<marker> markers(const photographs &photos, const edits &preview,
-                              const browse_session *filter, int spacing, std::size_t minimum,
-                              std::size_t limit) const;
+  screen_point project (point p) const;
+  point unproject (screen_point p) const;
+  void pan (double dx, double dy);
+  void zoom_at (screen_point anchor, double steps);
+  void fit (std::span<const point> positions);
+  std::vector<tile> tiles () const;
+  std::vector<marker> markers (const photographs &photos, const edits &preview,
+                               const browse_session *filter, int spacing,
+                               std::size_t minimum, std::size_t limit) const;
 };
 }

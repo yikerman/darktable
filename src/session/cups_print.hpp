@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "session/printing.hpp"
 #include "session/jobs/export_batch.h"
+#include "session/printing.hpp"
 
 namespace dt::printing
 {
@@ -38,20 +38,24 @@ struct ticket
 
 struct service
 {
-  std::function<std::vector<printer>(std::stop_token)> discover;
-  std::function<handoff_status(const ticket &, const pinned_asset &, std::stop_token)> submit;
+  std::function<std::vector<printer> (std::stop_token)> discover;
+  std::function<handoff_status (const ticket &, const pinned_asset &,
+                                std::stop_token)>
+      submit;
 };
 
-service cups_service();
+service cups_service ();
 
 struct job_settings
 {
   std::string medium{}, title{};
   bool force_orientation = false;
-  dt_iop_color_intent_t intent = DT_INTENT_PERCEPTUAL; // for a driver that manages color
+  dt_iop_color_intent_t intent
+      = DT_INTENT_PERCEPTUAL; // for a driver that manages color
 };
 
-ticket make_ticket(const printer &destination, const layout &plan, const job_settings &settings);
+ticket make_ticket (const printer &destination, const layout &plan,
+                    const job_settings &settings);
 
 struct receipt
 {
@@ -61,7 +65,7 @@ struct receipt
 
 // a fresh key represents a deliberate new print action. CUPS does not
 // deduplicate jobs and a missing acknowledgment never authorizes a resend
-receipt submit(catalog_store &store, const service &device, const std::string &key,
-               ticket settings, const sheet &photos, render_dispatch &engine,
-               std::stop_token stop = {});
+receipt submit (catalog_store &store, const service &device,
+                const std::string &key, ticket settings, const sheet &photos,
+                render_dispatch &engine, std::stop_token stop = {});
 }

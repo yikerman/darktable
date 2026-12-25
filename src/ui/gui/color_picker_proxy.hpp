@@ -15,13 +15,21 @@ namespace dt
 class exposure_suggestion
 {
 public:
-  static std::optional<exposure_suggestion> from(const render_view &view, std::size_t reading);
-  bool accept(const render_view &view, bound_image &image);
-  float ev() const { return value; }
+  static std::optional<exposure_suggestion> from (const render_view &view,
+                                                  std::size_t reading);
+  bool accept (const render_view &view, bound_image &image);
+  float
+  ev () const
+  {
+    return value;
+  }
 
 private:
-  exposure_suggestion(const std::shared_ptr<const view_frame> &frame, instance_id instance, float value)
-    : frame(frame), instance(instance), value(value) {}
+  exposure_suggestion (const std::shared_ptr<const view_frame> &frame,
+                       instance_id instance, float value)
+      : frame (frame), instance (instance), value (value)
+  {
+  }
   std::weak_ptr<const view_frame> frame;
   instance_id instance;
   float value;

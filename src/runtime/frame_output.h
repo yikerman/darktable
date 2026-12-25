@@ -18,13 +18,19 @@ struct render_frame
   bound_target delivery;
   std::optional<display_targets> display;
   dt_colorspaces_color_profile_type_t encoding; // linear primaries of pixels
-  // the monitor codes cannot be recovered exactly from a round trip through its LUT
+  // the monitor codes cannot be recovered exactly from a round trip through
+  // its LUT
   std::optional<image_buffer> monitor_codes{};
   std::vector<observation> observations{};
 
-  const bound_target &target() const { return display ? display->monitor : delivery; }
+  const bound_target &
+  target () const
+  {
+    return display ? display->monitor : delivery;
+  }
 };
 
-render_frame make_frame(const render_request &request, const evaluated_image &image);
-image_buffer encode_frame(const render_frame &frame);
+render_frame make_frame (const render_request &request,
+                         const evaluated_image &image);
+image_buffer encode_frame (const render_frame &frame);
 }

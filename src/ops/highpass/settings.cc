@@ -9,17 +9,28 @@
 
 namespace dt::ops
 {
-static operation_support _support(const operation_values &params, operation_grid grid)
+static operation_support
+_support (const operation_values &params, operation_grid grid)
 {
-  return highpass_blur.support(params.get("sharpness"), grid.scale);
+  return highpass_blur.support (params.get ("sharpness"), grid.scale);
 }
 
 extern const operation_spec highpass_spec{
-  "highpass", "highpass", color_model::lab,
-  {{.key = "sharpness", .label = "sharpness (%)", .initial = 50.f, .max = 100, .step = 1,
-    .tooltip = "the sharpness of the highpass filter"},
-   {.key = "contrast", .label = "contrast boost (%)", .initial = 50.f, .max = 100, .step = 1,
-    .tooltip = "the contrast of the highpass filter"}},
+  "highpass",
+  "highpass",
+  color_model::lab,
+  { { .key = "sharpness",
+      .label = "sharpness (%)",
+      .initial = 50.f,
+      .max = 100,
+      .step = 1,
+      .tooltip = "the sharpness of the highpass filter" },
+    { .key = "contrast",
+      .label = "contrast boost (%)",
+      .initial = 50.f,
+      .max = 100,
+      .step = 1,
+      .tooltip = "the contrast of the highpass filter" } },
   _support
 };
 }

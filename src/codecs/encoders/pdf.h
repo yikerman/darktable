@@ -27,6 +27,7 @@ struct pdf_photo
 };
 
 // consume one opaque photo at a time, including the last page resource
-void write_pdf_sheet(int fd, double width, double height, std::size_t count,
-                     const std::function<pdf_photo(std::size_t)> &load, std::stop_token stop = {});
+void write_pdf_sheet (int fd, double width, double height, std::size_t count,
+                      const std::function<pdf_photo (std::size_t)> &load,
+                      std::stop_token stop = {});
 }

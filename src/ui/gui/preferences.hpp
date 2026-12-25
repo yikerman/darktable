@@ -12,11 +12,12 @@
 
 namespace dt
 {
-import_options import_defaults(const settings_store &settings);
+import_options import_defaults (const settings_store &settings);
 
 // one page with a section for each group
-void show_preferences(desk &owner);
+void show_preferences (desk &owner);
 // controls for the values, without a dialog. the result stores them
-std::function<void(settings_store &)> edit_settings(GtkBox *body, const std::vector<any_setting> &values,
-                                                    const settings_store &current);
+std::function<void (settings_store &)>
+edit_settings (GtkBox *body, const std::vector<any_setting> &values,
+               const settings_store &current);
 }

@@ -7,12 +7,18 @@
 
 #pragma once
 
-#include <gtk/gtk.h>
 #include <functional>
+#include <gtk/gtk.h>
 
 namespace dt
 {
-enum class drag_phase { begin, update, end, cancel };
+enum class drag_phase
+{
+  begin,
+  update,
+  end,
+  cancel
+};
 
 struct pointer_sample
 {
@@ -25,17 +31,17 @@ struct pointer_sample
 
 struct input_handlers
 {
-  std::function<void(drag_phase, pointer_sample)> drag{};
-  std::function<void(pointer_sample)> motion{};
-  std::function<void()> leave{};
-  std::function<void(pointer_sample)> secondary{};
-  std::function<bool(pointer_sample, double, double)> scroll{};
-  std::function<bool(guint, GdkModifierType)> key{};
-  std::function<void(pointer_sample)> double_click{};
+  std::function<void (drag_phase, pointer_sample)> drag{};
+  std::function<void (pointer_sample)> motion{};
+  std::function<void ()> leave{};
+  std::function<void (pointer_sample)> secondary{};
+  std::function<bool (pointer_sample, double, double)> scroll{};
+  std::function<bool (guint, GdkModifierType)> key{};
+  std::function<void (pointer_sample)> double_click{};
 };
 
 // one binding per widget. callbacks capture their action target by value.
 // unbinding or hiding ends an active gesture with cancel.
-void bind_input(GtkWidget *widget, input_handlers handlers);
-void unbind_input(GtkWidget *widget);
+void bind_input (GtkWidget *widget, input_handlers handlers);
+void unbind_input (GtkWidget *widget);
 }

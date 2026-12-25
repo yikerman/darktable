@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "session/chart/calibration.h"
 #include "core/grid.h"
+#include "session/chart/calibration.h"
 
 #include <filesystem>
 #include <optional>
@@ -16,7 +16,7 @@
 namespace dt::chart
 {
 using quad = std::array<pixel_point, 4>;
-constexpr quad unit{{{0,0}, {1,0}, {1,1}, {0,1}}};
+constexpr quad unit{ { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } } };
 
 struct cell
 {
@@ -32,10 +32,13 @@ struct layout
   pixel_point margin{};
 };
 
-layout read_cht(std::istream &source);
-std::vector<lab> read_it8(const std::filesystem::path &path, const layout &chart);
-quad project(const quad &corners, const quad &points);
-quad sample_box(const cell &patch, pixel_point margin, double shrink);
-image_buffer open_image(const std::filesystem::path &path, bool lab_pfm = false);
-std::vector<lab> sample(const layout &chart, const image_buffer &rgb, const quad &corners, double shrink);
+layout read_cht (std::istream &source);
+std::vector<lab> read_it8 (const std::filesystem::path &path,
+                           const layout &chart);
+quad project (const quad &corners, const quad &points);
+quad sample_box (const cell &patch, pixel_point margin, double shrink);
+image_buffer open_image (const std::filesystem::path &path,
+                         bool lab_pfm = false);
+std::vector<lab> sample (const layout &chart, const image_buffer &rgb,
+                         const quad &corners, double shrink);
 }

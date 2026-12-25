@@ -26,57 +26,72 @@ using namespace printing;
 struct DtSheet
 {
   GtkWidget parent;
-  void (*draw)(GtkSnapshot *, void *);
+  void (*draw) (GtkSnapshot *, void *);
   void *owner;
 };
 
 using DtSheetClass = GtkWidgetClass;
-G_DEFINE_FINAL_TYPE(DtSheet, dt_sheet, GTK_TYPE_WIDGET)
+G_DEFINE_FINAL_TYPE (DtSheet, dt_sheet, GTK_TYPE_WIDGET)
 
-void dt_sheet_class_init(DtSheetClass *type)
+void
+dt_sheet_class_init (DtSheetClass *type)
 {
-  type->snapshot = [](GtkWidget *widget, GtkSnapshot *snapshot) {
-    auto *page = reinterpret_cast<DtSheet *>(widget);
-    if(page->owner) page->draw(snapshot, page->owner);
-  };
+  type->snapshot = [] (GtkWidget *widget, GtkSnapshot *snapshot)
+    {
+      auto *page = reinterpret_cast<DtSheet *> (widget);
+      if (page->owner)
+        page->draw (snapshot, page->owner);
+    };
 }
 
-void dt_sheet_init(DtSheet *) {}
+void
+dt_sheet_init (DtSheet *)
+{
+}
 
 struct canvas_map
 {
   double left, top, scale;
 
-  canvas_map(GtkWidget *canvas, const geometry &page)
+  canvas_map (GtkWidget *canvas, const geometry &page)
   {
-    const auto w = gtk_widget_get_width(canvas), h = gtk_widget_get_height(canvas);
-    scale = std::min(std::max(1, w - 36) / page.width, std::max(1, h - 36) / page.height);
+    const auto w = gtk_widget_get_width (canvas),
+               h = gtk_widget_get_height (canvas);
+    scale = std::min (std::max (1, w - 36) / page.width,
+                      std::max (1, h - 36) / page.height);
     left = (w - page.width * scale) / 2;
     top = (h - page.height * scale) / 2;
   }
 
-  graphene_rect_t screen(rect r) const
+  graphene_rect_t
+  screen (rect r) const
   {
     graphene_rect_t p;
-    graphene_rect_init(&p, left + r.x * scale, top + r.y * scale, r.width * scale, r.height * scale);
+    graphene_rect_init (&p, left + r.x * scale, top + r.y * scale,
+                        r.width * scale, r.height * scale);
     return p;
   }
 
-  pixel_point paper(double x, double y) const
+  pixel_point
+  paper (double x, double y) const
   {
-    return {(x - left) / scale, (y - top) / scale};
+    return { (x - left) / scale, (y - top) / scale };
   }
 };
 
-bool _complete(const auto &work)
+bool
+_complete (const auto &work)
 {
-  return work && work->status() != job_status::accepted && work->status() != job_status::running;
+  return work && work->status () != job_status::accepted
+         && work->status () != job_status::running;
 }
 
-void _retire(auto &work)
+void
+_retire (auto &work)
 {
-  if(work) work->cancel();
-  work.reset();
+  if (work)
+    work->cancel ();
+  work.reset ();
 }
 
 struct proof_result
@@ -104,16 +119,17 @@ struct print_view::state : std::enable_shared_from_this<state>
   bound_target monitor;
   printing::service device;
 
-  GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  GtkWidget *canvas = GTK_WIDGET(g_object_new(dt_sheet_get_type(), nullptr));
-  GtkLabel *status = GTK_LABEL(gtk_label_new(nullptr));
-  GtkBox *notice = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8));
-  GtkLabel *info = GTK_LABEL(gtk_label_new(nullptr));
+  GtkWidget *root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  GtkWidget *canvas
+      = GTK_WIDGET (g_object_new (dt_sheet_get_type (), nullptr));
+  GtkLabel *status = GTK_LABEL (gtk_label_new (nullptr));
+  GtkBox *notice = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8));
+  GtkLabel *info = GTK_LABEL (gtk_label_new (nullptr));
   std::unique_ptr<thumb_table> strip;
   std::unique_ptr<printing::controls> controls;
   std::vector<box> boxes;
   std::size_t selected = 0;
-  geometry page = measure({});
+  geometry page = measure ({});
   std::shared_ptr<const sheet> accepted;
   std::vector<tile> frames;
   std::optional<job<proof_result>> loading;
@@ -132,685 +148,942 @@ struct print_view::state : std::enable_shared_from_this<state>
   };
   std::optional<gesture> drag;
 
-  state(std::filesystem::path database, browse_session &collection, edit_events &events,
-        work_queue &queue, std::shared_ptr<render_dispatch> engine, bound_target monitor,
-        printing::service device)
-    : path(std::move(database)), browse(collection), events(events), workers(queue),
-      engine(std::move(engine)), monitor(std::move(monitor)), device(std::move(device))
+  state (std::filesystem::path database, browse_session &collection,
+         edit_events &events, work_queue &queue,
+         std::shared_ptr<render_dispatch> engine, bound_target monitor,
+         printing::service device)
+      : path (std::move (database)), browse (collection), events (events),
+        workers (queue), engine (std::move (engine)),
+        monitor (std::move (monitor)), device (std::move (device))
   {
-    g_object_ref_sink(root);
-    auto *content = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10));
-    gtk_widget_set_vexpand(GTK_WIDGET(content), true);
-    gtk_box_append(GTK_BOX(root), GTK_WIDGET(content));
-    auto *left = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 4));
-    gtk_box_append(content, GTK_WIDGET(left));
-    gtk_box_append(left, canvas);
-    gtk_box_append(left, GTK_WIDGET(info));
-    gtk_label_set_ellipsize(info, PANGO_ELLIPSIZE_END);
-    gtk_widget_set_focusable(canvas, true);
-    gtk_widget_set_hexpand(canvas, true);
-    gtk_widget_set_vexpand(canvas, true);
-    gtk_widget_set_size_request(canvas, 240, 240);
-    gtk_widget_set_name(canvas, "print-page");
-    gtk_accessible_update_property(GTK_ACCESSIBLE(canvas), GTK_ACCESSIBLE_PROPERTY_LABEL, _("print preview"), -1);
-    auto *surface = reinterpret_cast<DtSheet *>(canvas);
+    g_object_ref_sink (root);
+    auto *content = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10));
+    gtk_widget_set_vexpand (GTK_WIDGET (content), true);
+    gtk_box_append (GTK_BOX (root), GTK_WIDGET (content));
+    auto *left = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 4));
+    gtk_box_append (content, GTK_WIDGET (left));
+    gtk_box_append (left, canvas);
+    gtk_box_append (left, GTK_WIDGET (info));
+    gtk_label_set_ellipsize (info, PANGO_ELLIPSIZE_END);
+    gtk_widget_set_focusable (canvas, true);
+    gtk_widget_set_hexpand (canvas, true);
+    gtk_widget_set_vexpand (canvas, true);
+    gtk_widget_set_size_request (canvas, 240, 240);
+    gtk_widget_set_name (canvas, "print-page");
+    gtk_accessible_update_property (GTK_ACCESSIBLE (canvas),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                    _ ("print preview"), -1);
+    auto *surface = reinterpret_cast<DtSheet *> (canvas);
     surface->owner = this;
-    surface->draw = [](GtkSnapshot *s, void *owner) { static_cast<state *>(owner)->snapshot(s); };
-    auto *warning = GTK_LABEL(gtk_label_new(_("a print job may have been accepted - check the print queue before printing again")));
-    gtk_widget_set_hexpand(GTK_WIDGET(warning), true);
-    gtk_box_append(notice, GTK_WIDGET(warning));
-    for(auto *label : {warning, status})
-    {
-      gtk_label_set_xalign(label, 0);
-      gtk_label_set_wrap(label, true);
-    }
-    gtk_box_append(GTK_BOX(root), GTK_WIDGET(notice));
-    gtk_box_append(GTK_BOX(root), GTK_WIDGET(status));
-    gtk_widget_set_name(GTK_WIDGET(notice), "print-uncertain");
-    gtk_widget_set_name(GTK_WIDGET(status), "print-status");
-    gtk_widget_add_css_class(GTK_WIDGET(notice), "error");
-    gtk_widget_set_visible(GTK_WIDGET(notice), false);
-  }
-
-  void mount()
-  {
-    auto *side = GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 8));
-    gtk_widget_set_size_request(GTK_WIDGET(side), 360, -1);
-    gtk_box_append(GTK_BOX(gtk_widget_get_first_child(root)), GTK_WIDGET(side));
-    auto store = catalog_store::read_only(path);
-    controls = std::make_unique<printing::controls>(side, style_names(store),
-      [weak = weak_from_this()](action a) {
-        if(auto s = weak.lock(); s && s->mapped) s->command(a);
-      });
-    const auto answer = [&](const char *label, handoff_status outcome) {
-      files::button(notice, label, [weak = weak_from_this(), outcome] {
-        if(auto s = weak.lock(); s && s->mapped) s->settle(outcome);
-      });
-    };
-    answer(_("it was printed"), handoff_status::delivered);
-    answer(_("it was not printed"), handoff_status::undelivered);
-    filmstrip();
-    bind_input(root, {.key = [this](guint key, GdkModifierType mods) {
-      if(key != GDK_KEY_p || mods != GDK_CONTROL_MASK) return false;
-      command(action::print);
-      return true;
-    }});
-    bind_input(canvas, {
-      .drag = [this](drag_phase phase, pointer_sample p) { move(phase, p); },
-      .secondary = [this](pointer_sample p) { discard(p); },
-      .key = [this](guint key, GdkModifierType mods) {
-        if(mods || drag || printing || boxes.empty()) return false;
-        if(key == GDK_KEY_Delete) command(action::remove);
-        else if(key == GDK_KEY_Left || key == GDK_KEY_Right)
-        {
-          selected = (selected + (key == GDK_KEY_Right ? 1 : boxes.size() - 1)) % boxes.size();
-          sync();
-        }
-        else return false;
-        return true;
+    surface->draw = [] (GtkSnapshot *s, void *owner)
+      { static_cast<state *> (owner)->snapshot (s); };
+    auto *warning = GTK_LABEL (
+        gtk_label_new (_ ("a print job may have been accepted - check the "
+                          "print queue before printing again")));
+    gtk_widget_set_hexpand (GTK_WIDGET (warning), true);
+    gtk_box_append (notice, GTK_WIDGET (warning));
+    for (auto *label : { warning, status })
+      {
+        gtk_label_set_xalign (label, 0);
+        gtk_label_set_wrap (label, true);
       }
-    });
-    bind_transfer(canvas, [this](transfer_payload payload, std::optional<drop_point> p) {
-      if(!mapped || printing || !p) return false;
-      const auto *drop = std::get_if<version_transfer>(&payload);
-      if(!drop || drop->session.value != browse.generation() || drop->versions.empty()) return false;
-      const auto point = canvas_map(canvas, page).paper(p->x, p->y);
-      selected = hit(point);
-      return insert(drop->versions.front(), point);
-    });
-    g_signal_connect(root, "map", G_CALLBACK(+[](GtkWidget *, state *s) {
-      s->mapped = true;
-      s->command(s->boxes.empty() ? action::select : action::preview);
-      if(s->controls->remembers_printer()) s->command(action::discover);
-      s->review();
-    }), this);
-    g_signal_connect(root, "unmap", G_CALLBACK(+[](GtkWidget *, state *s) { s->stop(); }), this);
-    availability();
+    gtk_box_append (GTK_BOX (root), GTK_WIDGET (notice));
+    gtk_box_append (GTK_BOX (root), GTK_WIDGET (status));
+    gtk_widget_set_name (GTK_WIDGET (notice), "print-uncertain");
+    gtk_widget_set_name (GTK_WIDGET (status), "print-status");
+    gtk_widget_add_css_class (GTK_WIDGET (notice), "error");
+    gtk_widget_set_visible (GTK_WIDGET (notice), false);
   }
 
-  ~state()
+  void
+  mount ()
   {
-    stop();
-    g_signal_handlers_disconnect_by_data(root, this);
-    unbind_input(canvas);
-    unbind_input(root);
-    unbind_transfer(canvas);
-    if(strip) unbind_transfer(strip->widget());
-    strip.reset();
-    controls.reset();
-    reinterpret_cast<DtSheet *>(canvas)->owner = nullptr;
-    g_object_unref(root);
+    auto *side = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 8));
+    gtk_widget_set_size_request (GTK_WIDGET (side), 360, -1);
+    gtk_box_append (GTK_BOX (gtk_widget_get_first_child (root)),
+                    GTK_WIDGET (side));
+    auto store = catalog_store::read_only (path);
+    controls = std::make_unique<printing::controls> (
+        side, style_names (store),
+        [weak = weak_from_this ()] (action a)
+          {
+            if (auto s = weak.lock (); s && s->mapped)
+              s->command (a);
+          });
+    const auto answer = [&] (const char *label, handoff_status outcome)
+      {
+        files::button (notice, label,
+                       [weak = weak_from_this (), outcome]
+                         {
+                           if (auto s = weak.lock (); s && s->mapped)
+                             s->settle (outcome);
+                         });
+      };
+    answer (_ ("it was printed"), handoff_status::delivered);
+    answer (_ ("it was not printed"), handoff_status::undelivered);
+    filmstrip ();
+    bind_input (root, { .key = [this] (guint key, GdkModifierType mods)
+                          {
+                            if (key != GDK_KEY_p || mods != GDK_CONTROL_MASK)
+                              return false;
+                            command (action::print);
+                            return true;
+                          } });
+    bind_input (
+        canvas,
+        { .drag
+          = [this] (drag_phase phase, pointer_sample p) { move (phase, p); },
+          .secondary = [this] (pointer_sample p) { discard (p); },
+          .key =
+              [this] (guint key, GdkModifierType mods)
+            {
+              if (mods || drag || printing || boxes.empty ())
+                return false;
+              if (key == GDK_KEY_Delete)
+                command (action::remove);
+              else if (key == GDK_KEY_Left || key == GDK_KEY_Right)
+                {
+                  selected = (selected
+                              + (key == GDK_KEY_Right ? 1 : boxes.size () - 1))
+                             % boxes.size ();
+                  sync ();
+                }
+              else
+                return false;
+              return true;
+            } });
+    bind_transfer (
+        canvas,
+        [this] (transfer_payload payload, std::optional<drop_point> p)
+          {
+            if (!mapped || printing || !p)
+              return false;
+            const auto *drop = std::get_if<version_transfer> (&payload);
+            if (!drop || drop->session.value != browse.generation ()
+                || drop->versions.empty ())
+              return false;
+            const auto point = canvas_map (canvas, page).paper (p->x, p->y);
+            selected = hit (point);
+            return insert (drop->versions.front (), point);
+          });
+    g_signal_connect (root, "map",
+                      G_CALLBACK (+[] (GtkWidget *, state *s)
+                                    {
+                                      s->mapped = true;
+                                      s->command (s->boxes.empty ()
+                                                      ? action::select
+                                                      : action::preview);
+                                      if (s->controls->remembers_printer ())
+                                        s->command (action::discover);
+                                      s->review ();
+                                    }),
+                      this);
+    g_signal_connect (root, "unmap",
+                      G_CALLBACK (+[] (GtkWidget *, state *s) { s->stop (); }),
+                      this);
+    availability ();
   }
 
-  void filmstrip()
+  ~state ()
   {
-    if(strip)
-    {
-      unbind_transfer(strip->widget());
-      gtk_box_remove(GTK_BOX(root), strip->widget());
-      strip.reset();
-    }
-    strip = std::make_unique<thumb_table>(browse, workers,
-      [path = path, engine = engine, monitor = monitor](const browse_page &rows, int size, std::stop_token stop) {
-        auto db = catalog_store::read_only(path);
-        return render_thumbnail(capture_thumbnail(db, rows, 0, thumbnail_kind::edited, size, monitor),
-                                stop, engine);
-      }, [weak = weak_from_this()](version_id id) {
-        auto s = weak.lock();
-        if(!s || !s->mapped || s->printing) return;
-        // a single photo needs no selection to be replaced
-        if(s->boxes.size() == 1) s->selected = 0;
-        s->insert(id);
-      });
-    strip->filmstrip(7);
-    gtk_box_append(GTK_BOX(root), strip->widget());
-    bind_transfer(strip->widget(), {}, [this]() -> std::optional<transfer_payload> {
-      auto targets = browse.freeze(false);
-      if(targets.versions.empty()) return {};
-      return version_transfer{session_id{targets.generation}, std::move(targets.versions)};
-    });
+    stop ();
+    g_signal_handlers_disconnect_by_data (root, this);
+    unbind_input (canvas);
+    unbind_input (root);
+    unbind_transfer (canvas);
+    if (strip)
+      unbind_transfer (strip->widget ());
+    strip.reset ();
+    controls.reset ();
+    reinterpret_cast<DtSheet *> (canvas)->owner = nullptr;
+    g_object_unref (root);
   }
 
-  std::vector<handoff_record> uncertain() const
+  void
+  filmstrip ()
   {
-    auto db = catalog_store::read_only(path);
-    auto records = unresolved_handoffs(db);
-    std::erase_if(records, [](const auto &r) {
-      return r.status != handoff_status::unknown || !r.request.destination.starts_with("cups:");
-    });
+    if (strip)
+      {
+        unbind_transfer (strip->widget ());
+        gtk_box_remove (GTK_BOX (root), strip->widget ());
+        strip.reset ();
+      }
+    strip = std::make_unique<thumb_table> (
+        browse, workers,
+        [path = path, engine = engine, monitor = monitor] (
+            const browse_page &rows, int size, std::stop_token stop)
+          {
+            auto db = catalog_store::read_only (path);
+            return render_thumbnail (capture_thumbnail (db, rows, 0,
+                                                        thumbnail_kind::edited,
+                                                        size, monitor),
+                                     stop, engine);
+          },
+        [weak = weak_from_this ()] (version_id id)
+          {
+            auto s = weak.lock ();
+            if (!s || !s->mapped || s->printing)
+              return;
+            // a single photo needs no selection to be replaced
+            if (s->boxes.size () == 1)
+              s->selected = 0;
+            s->insert (id);
+          });
+    strip->filmstrip (7);
+    gtk_box_append (GTK_BOX (root), strip->widget ());
+    bind_transfer (
+        strip->widget (), {},
+        [this] () -> std::optional<transfer_payload>
+          {
+            auto targets = browse.freeze (false);
+            if (targets.versions.empty ())
+              return {};
+            return version_transfer{ session_id{ targets.generation },
+                                     std::move (targets.versions) };
+          });
+  }
+
+  std::vector<handoff_record>
+  uncertain () const
+  {
+    auto db = catalog_store::read_only (path);
+    auto records = unresolved_handoffs (db);
+    std::erase_if (records,
+                   [] (const auto &r)
+                     {
+                       return r.status != handoff_status::unknown
+                              || !r.request.destination.starts_with ("cups:");
+                     });
     return records;
   }
 
-  void review()
+  void
+  review ()
   {
-    try { gtk_widget_set_visible(GTK_WIDGET(notice), !uncertain().empty()); }
-    catch(const std::exception &e) { message(e.what()); }
-  }
-
-  // CUPS cannot look up a job without its receipt. only the user can inspect the paper.
-  void settle(handoff_status outcome)
-  {
-    if(printing) return;
     try
-    {
-      auto db = catalog_store::existing(path);
-      for(const auto &record : uncertain()) confirm_handoff(db, record, outcome);
-    }
-    catch(const std::exception &e) { message(e.what()); }
-    review();
-  }
-
-  void message(const char *text)
-  {
-    g_autofree char *valid = g_utf8_make_valid(text, -1);
-    gtk_label_set_text(status, valid);
-  }
-
-  void revert()
-  {
-    if(!drag) return;
-    if(drag->before) boxes[selected].area = *drag->before;
-    else if(selected < boxes.size()) boxes.erase(boxes.begin() + selected);
-    drag.reset();
-  }
-
-  void stop()
-  {
-    if(std::exchange(mapped, false))
-      try { controls->save(); }
-      catch(const std::exception &e) { g_warning("cannot save print settings - %s", e.what()); }
-    if(timer) g_source_remove(std::exchange(timer, 0));
-    if(pending) g_source_remove(std::exchange(pending, 0));
-    revert();
-    cancel_transfer(canvas);
-    _retire(loading);
-    _retire(searching);
-    _retire(printing);
-    frames.clear();
-    accepted.reset();
-  }
-
-  bool busy() const { return pending || loading || searching || printing; }
-
-  void availability()
-  {
-    controls->availability(accepted && pdf_available(), device.discover && device.submit, bool(searching),
-                           bool(printing), busy());
-    gtk_widget_set_sensitive(strip->widget(), !printing);
-    gtk_widget_queue_draw(canvas);
-  }
-
-  void schedule()
-  {
-    availability();
-    if(timer || !busy()) return;
-    timer = g_timeout_add(24, [](gpointer data) -> gboolean {
-      auto s = static_cast<state *>(data)->shared_from_this();
-      try { s->poll(); }
-      catch(const job_canceled &) { s->message(_("canceled")); }
-      catch(const std::exception &e) { s->message(e.what()); }
-      if(!s->mapped) return G_SOURCE_REMOVE;
-      s->availability();
-      if(s->busy()) return G_SOURCE_CONTINUE;
-      s->timer = 0;
-      return G_SOURCE_REMOVE;
-    }, this);
-  }
-
-  void poll()
-  {
-    if(_complete(searching))
-    {
-      auto devices = std::exchange(searching, {})->get();
-      if(devices.empty()) message(_("no printers found"));
-      controls->destinations(std::move(devices));
-      invalidate();
-    }
-    if(_complete(loading))
-    {
-      auto proof = std::exchange(loading, {})->get();
-      if(std::exchange(follow, false) && proof.images.size() == 1)
-        if(const auto &photo = proof.images.front().original; controls->orient(photo.width > photo.height))
-        {
-          invalidate();
-          return;
-        }
-      std::vector<tile> textures;
-      for(const auto &item : proof.images)
-        textures.push_back({item.box, item.position, {frame_texture(item.frame), g_object_unref}, item.original});
-      accepted = std::move(proof.captured);
-      frames = std::move(textures);
-      sync();
-      message(!pdf_available() ? _("PDF printing is unavailable")
-              : !device.submit ? _("CUPS is unavailable - preview only")
-              : std::ranges::any_of(proof.images, &preview::narrow)
-                ? _("profile gamut is smaller than the printer gamut")
-              : page.limited ? _("printer limits increased the page margins")
-              : _("proof ready"));
-    }
-    if(_complete(printing))
-    {
-      const auto receipt = std::exchange(printing, {})->get();
-      switch(receipt.status)
       {
-        case handoff_status::unknown:
-          review();
-          message(_("printer acknowledgment unavailable"));
-          break;
-        case handoff_status::undelivered:
-          message(_("print job was not submitted"));
-          break;
-        case handoff_status::delivered:
-          message(receipt.recorded.empty() ? _("job accepted - could not update the catalog")
-                                           : _("job accepted by print queue"));
-          if(!receipt.recorded.empty()) events.publish(catalog_change{receipt.recorded});
-          break;
+        gtk_widget_set_visible (GTK_WIDGET (notice), !uncertain ().empty ());
       }
-    }
-  }
-
-  void sync()
-  {
-    const bool active = selected < boxes.size();
-    controls->selection(active ? &boxes[selected] : nullptr, page);
-    if(active)
-    {
-      const auto p = physical(page, boxes[selected].area);
-      auto text = std::format("{} / {}    {:.1f} × {:.1f} mm", selected + 1, boxes.size(), p.width, p.height);
-      if(const auto tile = std::ranges::find(frames, selected, &tile::box); tile != frames.end())
+    catch (const std::exception &e)
       {
-        const auto full = tile->original;
-        const auto size = place(page, boxes[selected], full).image;
-        text += std::format("    {} × {} px    {:.1f}%", full.width, full.height,
-                            size.width * 100. * controls->read_page().dpi / (25.4 * full.width));
+        message (e.what ());
       }
-      gtk_label_set_text(info, text.c_str());
-    }
-    else gtk_label_set_text(info, "");
-    gtk_widget_queue_draw(canvas);
   }
 
-  void invalidate()
+  // CUPS cannot look up a job without its receipt. only the user can inspect
+  // the paper.
+  void
+  settle (handoff_status outcome)
   {
-    _retire(loading);
-    if(pending) g_source_remove(std::exchange(pending, 0));
-    accepted.reset();
-    frames.clear();
-    availability();
-    page = measure(controls->read_page());
-    sync();
-    if(std::ranges::none_of(boxes, [](const box &b) { return b.version.has_value(); }))
-    {
-      message(_("select a photograph in the filmstrip"));
+    if (printing)
       return;
-    }
-    pending = g_timeout_add(80, [](gpointer data) -> gboolean {
-      auto *s = static_cast<state *>(data);
-      s->pending = 0;
-      try { s->prepare(); }
-      catch(const std::exception &e) { s->message(e.what()); }
-      s->availability();
-      return G_SOURCE_REMOVE;
-    }, this);
-    schedule();
-  }
-
-  void prepare()
-  {
-    auto plan = controls->read_layout(boxes);
-    const auto edge = std::clamp(std::max(gtk_widget_get_width(canvas), gtk_widget_get_height(canvas))
-                                  * gtk_widget_get_scale_factor(canvas), 512, 2048);
-    message(_("preparing print proof"));
-    loading = workers.submit([plan = std::move(plan), path = path, engine = engine, monitor = monitor, edge]
-                             (std::stop_token stop) mutable {
-      auto db = catalog_store::read_only(path);
-      auto images = std::make_shared<const sheet>(capture(db, std::move(plan), stop));
-      return proof_result{images, proof(*images, monitor, edge, *engine, stop)};
-    });
-    if(!loading) throw std::runtime_error(_("image queue closed"));
-  }
-
-  void print()
-  {
-    if(!accepted || printing || searching) return;
-    const auto ticket = controls->destination(*accepted);
-    g_autofree char *uuid = g_uuid_string_random();
-    printing = workers.submit([path = path, device = device, ticket, key = std::string(uuid),
-                               sheet = accepted, engine = engine](std::stop_token stop) {
-      auto db = catalog_store::existing(path);
-      return submit(db, device, key, ticket, *sheet, *engine, stop);
-    });
-    if(!printing) throw std::runtime_error(_("print queue closed"));
-    message(_("preparing print document"));
-    schedule();
-  }
-
-  version_info version(version_id id) const
-  {
-    const auto i = browse.position(id);
-    if(!i) throw std::invalid_argument(_("photo left the current collection"));
-    const auto row = browse.page(*i, 1).rows.front();
-    return {row.id, row.source, row.head};
-  }
-
-  bool insert(version_id id, std::optional<pixel_point> at = {})
-  {
     try
-    {
-      auto v = version(id);
-      if(selected < boxes.size()) boxes[selected].version = v;
-      else
       {
-        rect bounds{.25, .25, .5, .5};
-        if(at)
-        {
-          const auto &r = page.printable;
-          bounds.x = std::clamp((at->x - r.x) / r.width - .25, 0., .5);
-          bounds.y = std::clamp((at->y - r.y) / r.height - .25, 0., .5);
-        }
-        else if(boxes.empty()) bounds = {0, 0, 1, 1};
-        selected = boxes.size();
-        boxes.push_back({v, bounds});
+        auto db = catalog_store::existing (path);
+        for (const auto &record : uncertain ())
+          confirm_handoff (db, record, outcome);
       }
-      follow = boxes.size() == 1 && boxes.front().area == rect{0, 0, 1, 1};
-      invalidate();
-      return true;
-    }
-    catch(const std::exception &e) { message(e.what()); return false; }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+      }
+    review ();
   }
 
-  void command(action what)
+  void
+  message (const char *text)
   {
-    try
-    {
-      if(what == action::cancel)
+    g_autofree char *valid = g_utf8_make_valid (text, -1);
+    gtk_label_set_text (status, valid);
+  }
+
+  void
+  revert ()
+  {
+    if (!drag)
+      return;
+    if (drag->before)
+      boxes[selected].area = *drag->before;
+    else if (selected < boxes.size ())
+      boxes.erase (boxes.begin () + selected);
+    drag.reset ();
+  }
+
+  void
+  stop ()
+  {
+    if (std::exchange (mapped, false))
+      try
+        {
+          controls->save ();
+        }
+      catch (const std::exception &e)
+        {
+          g_warning ("cannot save print settings - %s", e.what ());
+        }
+    if (timer)
+      g_source_remove (std::exchange (timer, 0));
+    if (pending)
+      g_source_remove (std::exchange (pending, 0));
+    revert ();
+    cancel_transfer (canvas);
+    _retire (loading);
+    _retire (searching);
+    _retire (printing);
+    frames.clear ();
+    accepted.reset ();
+  }
+
+  bool
+  busy () const
+  {
+    return pending || loading || searching || printing;
+  }
+
+  void
+  availability ()
+  {
+    controls->availability (accepted && pdf_available (),
+                            device.discover && device.submit, bool (searching),
+                            bool (printing), busy ());
+    gtk_widget_set_sensitive (strip->widget (), !printing);
+    gtk_widget_queue_draw (canvas);
+  }
+
+  void
+  schedule ()
+  {
+    availability ();
+    if (timer || !busy ())
+      return;
+    timer = g_timeout_add (
+        24,
+        [] (gpointer data) -> gboolean
+          {
+            auto s = static_cast<state *> (data)->shared_from_this ();
+            try
+              {
+                s->poll ();
+              }
+            catch (const job_canceled &)
+              {
+                s->message (_ ("canceled"));
+              }
+            catch (const std::exception &e)
+              {
+                s->message (e.what ());
+              }
+            if (!s->mapped)
+              return G_SOURCE_REMOVE;
+            s->availability ();
+            if (s->busy ())
+              return G_SOURCE_CONTINUE;
+            s->timer = 0;
+            return G_SOURCE_REMOVE;
+          },
+        this);
+  }
+
+  void
+  poll ()
+  {
+    if (_complete (searching))
       {
-        if(printing) printing->cancel();
-        if(pending) g_source_remove(std::exchange(pending, 0));
-        _retire(loading);
-        _retire(searching);
-        message(printing ? _("canceling print") : _("canceled"));
-        availability();
+        auto devices = std::exchange (searching, {})->get ();
+        if (devices.empty ())
+          message (_ ("no printers found"));
+        controls->destinations (std::move (devices));
+        invalidate ();
+      }
+    if (_complete (loading))
+      {
+        auto proof = std::exchange (loading, {})->get ();
+        if (std::exchange (follow, false) && proof.images.size () == 1)
+          if (const auto &photo = proof.images.front ().original;
+              controls->orient (photo.width > photo.height))
+            {
+              invalidate ();
+              return;
+            }
+        std::vector<tile> textures;
+        for (const auto &item : proof.images)
+          textures.push_back ({ item.box,
+                                item.position,
+                                { frame_texture (item.frame), g_object_unref },
+                                item.original });
+        accepted = std::move (proof.captured);
+        frames = std::move (textures);
+        sync ();
+        message (!pdf_available () ? _ ("PDF printing is unavailable")
+                 : !device.submit  ? _ ("CUPS is unavailable - preview only")
+                 : std::ranges::any_of (proof.images, &preview::narrow)
+                     ? _ ("profile gamut is smaller than the printer gamut")
+                 : page.limited
+                     ? _ ("printer limits increased the page margins")
+                     : _ ("proof ready"));
+      }
+    if (_complete (printing))
+      {
+        const auto receipt = std::exchange (printing, {})->get ();
+        switch (receipt.status)
+          {
+          case handoff_status::unknown:
+            review ();
+            message (_ ("printer acknowledgment unavailable"));
+            break;
+          case handoff_status::undelivered:
+            message (_ ("print job was not submitted"));
+            break;
+          case handoff_status::delivered:
+            message (receipt.recorded.empty ()
+                         ? _ ("job accepted - could not update the catalog")
+                         : _ ("job accepted by print queue"));
+            if (!receipt.recorded.empty ())
+              events.publish (catalog_change{ receipt.recorded });
+            break;
+          }
+      }
+  }
+
+  void
+  sync ()
+  {
+    const bool active = selected < boxes.size ();
+    controls->selection (active ? &boxes[selected] : nullptr, page);
+    if (active)
+      {
+        const auto p = physical (page, boxes[selected].area);
+        auto text = std::format ("{} / {}    {:.1f} × {:.1f} mm", selected + 1,
+                                 boxes.size (), p.width, p.height);
+        if (const auto tile = std::ranges::find (frames, selected, &tile::box);
+            tile != frames.end ())
+          {
+            const auto full = tile->original;
+            const auto size = place (page, boxes[selected], full).image;
+            text += std::format ("    {} × {} px    {:.1f}%", full.width,
+                                 full.height,
+                                 size.width * 100. * controls->read_page ().dpi
+                                     / (25.4 * full.width));
+          }
+        gtk_label_set_text (info, text.c_str ());
+      }
+    else
+      gtk_label_set_text (info, "");
+    gtk_widget_queue_draw (canvas);
+  }
+
+  void
+  invalidate ()
+  {
+    _retire (loading);
+    if (pending)
+      g_source_remove (std::exchange (pending, 0));
+    accepted.reset ();
+    frames.clear ();
+    availability ();
+    page = measure (controls->read_page ());
+    sync ();
+    if (std::ranges::none_of (boxes, [] (const box &b)
+                                { return b.version.has_value (); }))
+      {
+        message (_ ("select a photograph in the filmstrip"));
         return;
       }
-      if(printing) return;
-      revert();
-      switch(what)
-      {
-        case action::discover:
-          if(!searching && device.discover)
+    pending = g_timeout_add (
+        80,
+        [] (gpointer data) -> gboolean
           {
-            searching = workers.submit(device.discover);
-            if(!searching) throw std::runtime_error(_("printer queue closed"));
-            message(_("finding printers"));
-            schedule();
-          }
-          return;
-        case action::print: print(); return;
-        case action::grid: gtk_widget_queue_draw(canvas); return;
-        case action::select:
-        {
-          std::vector<version_info> photos;
-          for(auto id : browse.freeze(false).versions) photos.push_back(version(id));
-          boxes = arrange(photos, page);
-          selected = 0;
-          follow = boxes.size() == 1;
-          break;
-        }
-        case action::area:
-          selected = boxes.size();
-          boxes.push_back({{}, {.25, .25, .5, .5}});
-          break;
-        case action::apply: controls->apply_preset(boxes); selected = 0; follow = false; break;
-        case action::store: controls->store_preset(boxes); return;
-        case action::forget: controls->forget_preset(); return;
-        case action::reset:
-          controls->reset();
-          boxes.resize(std::min<std::size_t>(boxes.size(), 1));
-          for(auto &b : boxes) b = {b.version, {0, 0, 1, 1}};
-          selected = 0;
-          follow = true;
-          break;
-        case action::add:
-          if(browse.anchor())
-          {
-            selected = boxes.size();
-            insert(*browse.anchor());
-          }
-          return;
-        case action::remove:
-          if(selected < boxes.size()) boxes.erase(boxes.begin() + selected);
-          if(selected && selected >= boxes.size()) --selected;
-          break;
-        case action::clear: boxes.clear(); selected = 0; break;
-        case action::full:
-          if(selected < boxes.size()) boxes[selected].area = {0,0,1,1};
-          break;
-        case action::position:
-          if(selected < boxes.size()) controls->position(boxes[selected], page);
-          break;
-        default: follow = false;
-      }
-      invalidate();
-    }
-    catch(const std::exception &e) { message(e.what()); }
+            auto *s = static_cast<state *> (data);
+            s->pending = 0;
+            try
+              {
+                s->prepare ();
+              }
+            catch (const std::exception &e)
+              {
+                s->message (e.what ());
+              }
+            s->availability ();
+            return G_SOURCE_REMOVE;
+          },
+        this);
+    schedule ();
   }
 
-  void discard(pointer_sample p)
+  void
+  prepare ()
   {
-    if(printing || !mapped || drag) return;
-    const auto at = hit(canvas_map(canvas, page).paper(p.x, p.y));
-    if(at == boxes.size()) return;
+    auto plan = controls->read_layout (boxes);
+    const auto edge = std::clamp (std::max (gtk_widget_get_width (canvas),
+                                            gtk_widget_get_height (canvas))
+                                      * gtk_widget_get_scale_factor (canvas),
+                                  512, 2048);
+    message (_ ("preparing print proof"));
+    loading = workers.submit (
+        [plan = std::move (plan), path = path, engine = engine,
+         monitor = monitor, edge] (std::stop_token stop) mutable
+          {
+            auto db = catalog_store::read_only (path);
+            auto images = std::make_shared<const sheet> (
+                capture (db, std::move (plan), stop));
+            return proof_result{ images, proof (*images, monitor, edge,
+                                                *engine, stop) };
+          });
+    if (!loading)
+      throw std::runtime_error (_ ("image queue closed"));
+  }
+
+  void
+  print ()
+  {
+    if (!accepted || printing || searching)
+      return;
+    const auto ticket = controls->destination (*accepted);
+    g_autofree char *uuid = g_uuid_string_random ();
+    printing = workers.submit (
+        [path = path, device = device, ticket, key = std::string (uuid),
+         sheet = accepted, engine = engine] (std::stop_token stop)
+          {
+            auto db = catalog_store::existing (path);
+            return submit (db, device, key, ticket, *sheet, *engine, stop);
+          });
+    if (!printing)
+      throw std::runtime_error (_ ("print queue closed"));
+    message (_ ("preparing print document"));
+    schedule ();
+  }
+
+  version_info
+  version (version_id id) const
+  {
+    const auto i = browse.position (id);
+    if (!i)
+      throw std::invalid_argument (_ ("photo left the current collection"));
+    const auto row = browse.page (*i, 1).rows.front ();
+    return { row.id, row.source, row.head };
+  }
+
+  bool
+  insert (version_id id, std::optional<pixel_point> at = {})
+  {
+    try
+      {
+        auto v = version (id);
+        if (selected < boxes.size ())
+          boxes[selected].version = v;
+        else
+          {
+            rect bounds{ .25, .25, .5, .5 };
+            if (at)
+              {
+                const auto &r = page.printable;
+                bounds.x = std::clamp ((at->x - r.x) / r.width - .25, 0., .5);
+                bounds.y = std::clamp ((at->y - r.y) / r.height - .25, 0., .5);
+              }
+            else if (boxes.empty ())
+              bounds = { 0, 0, 1, 1 };
+            selected = boxes.size ();
+            boxes.push_back ({ v, bounds });
+          }
+        follow
+            = boxes.size () == 1 && boxes.front ().area == rect{ 0, 0, 1, 1 };
+        invalidate ();
+        return true;
+      }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+        return false;
+      }
+  }
+
+  void
+  command (action what)
+  {
+    try
+      {
+        if (what == action::cancel)
+          {
+            if (printing)
+              printing->cancel ();
+            if (pending)
+              g_source_remove (std::exchange (pending, 0));
+            _retire (loading);
+            _retire (searching);
+            message (printing ? _ ("canceling print") : _ ("canceled"));
+            availability ();
+            return;
+          }
+        if (printing)
+          return;
+        revert ();
+        switch (what)
+          {
+          case action::discover:
+            if (!searching && device.discover)
+              {
+                searching = workers.submit (device.discover);
+                if (!searching)
+                  throw std::runtime_error (_ ("printer queue closed"));
+                message (_ ("finding printers"));
+                schedule ();
+              }
+            return;
+          case action::print:
+            print ();
+            return;
+          case action::grid:
+            gtk_widget_queue_draw (canvas);
+            return;
+          case action::select:
+            {
+              std::vector<version_info> photos;
+              for (auto id : browse.freeze (false).versions)
+                photos.push_back (version (id));
+              boxes = arrange (photos, page);
+              selected = 0;
+              follow = boxes.size () == 1;
+              break;
+            }
+          case action::area:
+            selected = boxes.size ();
+            boxes.push_back ({ {}, { .25, .25, .5, .5 } });
+            break;
+          case action::apply:
+            controls->apply_preset (boxes);
+            selected = 0;
+            follow = false;
+            break;
+          case action::store:
+            controls->store_preset (boxes);
+            return;
+          case action::forget:
+            controls->forget_preset ();
+            return;
+          case action::reset:
+            controls->reset ();
+            boxes.resize (std::min<std::size_t> (boxes.size (), 1));
+            for (auto &b : boxes)
+              b = { b.version, { 0, 0, 1, 1 } };
+            selected = 0;
+            follow = true;
+            break;
+          case action::add:
+            if (browse.anchor ())
+              {
+                selected = boxes.size ();
+                insert (*browse.anchor ());
+              }
+            return;
+          case action::remove:
+            if (selected < boxes.size ())
+              boxes.erase (boxes.begin () + selected);
+            if (selected && selected >= boxes.size ())
+              --selected;
+            break;
+          case action::clear:
+            boxes.clear ();
+            selected = 0;
+            break;
+          case action::full:
+            if (selected < boxes.size ())
+              boxes[selected].area = { 0, 0, 1, 1 };
+            break;
+          case action::position:
+            if (selected < boxes.size ())
+              controls->position (boxes[selected], page);
+            break;
+          default:
+            follow = false;
+          }
+        invalidate ();
+      }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+      }
+  }
+
+  void
+  discard (pointer_sample p)
+  {
+    if (printing || !mapped || drag)
+      return;
+    const auto at = hit (canvas_map (canvas, page).paper (p.x, p.y));
+    if (at == boxes.size ())
+      return;
     selected = at;
-    if(!boxes[at].version) { command(action::remove); return; }
-    boxes[at].version.reset();
-    invalidate();
-  }
-
-  std::size_t hit(pixel_point p) const
-  {
-    for(auto n = boxes.size(); n > 0; --n)
-    {
-      const auto r = physical(page, boxes[n-1].area);
-      if(p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height) return n-1;
-    }
-    return boxes.size();
-  }
-
-  void move(drag_phase phase, pointer_sample sample)
-  {
-    if(printing || !mapped) return;
-    const canvas_map map(canvas, page);
-    const auto point = map.paper(sample.x, sample.y);
-    if(phase == drag_phase::begin)
-    {
-      gtk_widget_grab_focus(canvas);
-      selected = hit(point);
-      sync();
-      if(selected == boxes.size())
+    if (!boxes[at].version)
       {
-        drag.emplace(point);
+        command (action::remove);
         return;
       }
-      if(sample.modifiers == GDK_CONTROL_MASK)
+    boxes[at].version.reset ();
+    invalidate ();
+  }
+
+  std::size_t
+  hit (pixel_point p) const
+  {
+    for (auto n = boxes.size (); n > 0; --n)
       {
-        if(!selected) return;
-        std::swap(boxes[selected], boxes[selected - 1]);
-        --selected;
-        command(action::preview);
+        const auto r = physical (page, boxes[n - 1].area);
+        if (p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y
+            && p.y <= r.y + r.height)
+          return n - 1;
+      }
+    return boxes.size ();
+  }
+
+  void
+  move (drag_phase phase, pointer_sample sample)
+  {
+    if (printing || !mapped)
+      return;
+    const canvas_map map (canvas, page);
+    const auto point = map.paper (sample.x, sample.y);
+    if (phase == drag_phase::begin)
+      {
+        gtk_widget_grab_focus (canvas);
+        selected = hit (point);
+        sync ();
+        if (selected == boxes.size ())
+          {
+            drag.emplace (point);
+            return;
+          }
+        if (sample.modifiers == GDK_CONTROL_MASK)
+          {
+            if (!selected)
+              return;
+            std::swap (boxes[selected], boxes[selected - 1]);
+            --selected;
+            command (action::preview);
+            return;
+          }
+        const auto &box = boxes[selected];
+        const auto r = physical (page, box.area);
+        const double tx = std::min (10 / map.scale, r.width / 3);
+        const double ty = std::min (10 / map.scale, r.height / 3);
+        drag.emplace (point, box.area, point.x <= r.x + tx,
+                      point.x >= r.x + r.width - tx, point.y <= r.y + ty,
+                      point.y >= r.y + r.height - ty);
         return;
       }
-      const auto &box = boxes[selected];
-      const auto r = physical(page, box.area);
-      const double tx = std::min(10 / map.scale, r.width / 3);
-      const double ty = std::min(10 / map.scale, r.height / 3);
-      drag.emplace(point, box.area, point.x <= r.x + tx, point.x >= r.x + r.width - tx,
-                   point.y <= r.y + ty, point.y >= r.y + r.height - ty);
+    if (!drag)
       return;
-    }
-    if(!drag) return;
-    if(phase == drag_phase::cancel)
-    {
-      revert();
-      sync();
-      return;
-    }
+    if (phase == drag_phase::cancel)
+      {
+        revert ();
+        sync ();
+        return;
+      }
 
     const auto &r = page.printable;
-    const double pitch = controls->spacing(true);
-    if(!drag->before)
-    {
-      draw(point, pitch);
-      sync();
-      if(phase == drag_phase::end)
+    const double pitch = controls->spacing (true);
+    if (!drag->before)
       {
-        const bool created = selected < boxes.size();
-        drag.reset();
-        if(created) command(action::preview);
+        draw (point, pitch);
+        sync ();
+        if (phase == drag_phase::end)
+          {
+            const bool created = selected < boxes.size ();
+            drag.reset ();
+            if (created)
+              command (action::preview);
+          }
+        return;
       }
-      return;
-    }
     auto &current = boxes[selected].area;
     const auto before = *drag->before;
-    const auto axis = [pitch](double at, double span, double delta, double length, bool low, bool high) {
-      const auto snap = [&](double value) {
-        return pitch ? std::round(value * length / pitch) * pitch / length : value;
+    const auto axis = [pitch] (double at, double span, double delta,
+                               double length, bool low, bool high)
+      {
+        const auto snap = [&] (double value)
+          {
+            return pitch ? std::round (value * length / pitch) * pitch / length
+                         : value;
+          };
+        double first = at, end = at + span;
+        if (low)
+          first = std::clamp (snap (at + delta), 0.,
+                              end - std::min (span, .005));
+        else if (high)
+          end = std::clamp (snap (end + delta), first + std::min (span, .005),
+                            1.);
+        else
+          first = std::clamp (snap (at + delta), 0., 1. - span);
+        return std::pair{ first, low || high ? end - first : span };
       };
-      double first = at, end = at + span;
-      if(low) first = std::clamp(snap(at + delta), 0., end - std::min(span, .005));
-      else if(high) end = std::clamp(snap(end + delta), first + std::min(span, .005), 1.);
-      else first = std::clamp(snap(at + delta), 0., 1. - span);
-      return std::pair{first, low || high ? end - first : span};
-    };
-    auto dx = (point.x - drag->start.x) / r.width, dy = (point.y - drag->start.y) / r.height;
-    const bool horizontal = drag->left || drag->right, vertical = drag->top || drag->bottom;
+    auto dx = (point.x - drag->start.x) / r.width,
+         dy = (point.y - drag->start.y) / r.height;
+    const bool horizontal = drag->left || drag->right,
+               vertical = drag->top || drag->bottom;
     // a corner keeps the proportions of its area
-    if(horizontal && vertical) dy = (drag->left == drag->top ? 1 : -1) * dx * before.height / before.width;
-    const auto [x,w] = axis(before.x, before.width, dx, r.width, drag->left, drag->right);
-    const auto [y,h] = axis(before.y, before.height, dy, r.height, drag->top, drag->bottom);
-    if(horizontal || !vertical) { current.x = x; current.width = w; }
-    if(vertical || !horizontal) { current.y = y; current.height = h; }
-    sync();
-    if(phase == drag_phase::end)
-    {
-      const bool changed = current != before;
-      drag.reset();
-      if(changed) command(action::preview);
-    }
+    if (horizontal && vertical)
+      dy = (drag->left == drag->top ? 1 : -1) * dx * before.height
+           / before.width;
+    const auto [x, w]
+        = axis (before.x, before.width, dx, r.width, drag->left, drag->right);
+    const auto [y, h] = axis (before.y, before.height, dy, r.height, drag->top,
+                              drag->bottom);
+    if (horizontal || !vertical)
+      {
+        current.x = x;
+        current.width = w;
+      }
+    if (vertical || !horizontal)
+      {
+        current.y = y;
+        current.height = h;
+      }
+    sync ();
+    if (phase == drag_phase::end)
+      {
+        const bool changed = current != before;
+        drag.reset ();
+        if (changed)
+          command (action::preview);
+      }
   }
 
-  void draw(pixel_point point, double pitch)
+  void
+  draw (pixel_point point, double pitch)
   {
     constexpr double smallest = 5; // mm. a click on the paper is not an area
     const auto &r = page.printable;
-    const auto axis = [&](double a, double b, double start, double length) {
-      const auto place = [&](double p) {
-        p -= start;
-        return std::clamp(pitch ? std::round(p / pitch) * pitch : p, 0., length);
+    const auto axis = [&] (double a, double b, double start, double length)
+      {
+        const auto place = [&] (double p)
+          {
+            p -= start;
+            return std::clamp (pitch ? std::round (p / pitch) * pitch : p, 0.,
+                               length);
+          };
+        const auto [low, high] = std::minmax ({ place (a), place (b) });
+        return std::pair{ low / length, (high - low) / length };
       };
-      const auto [low, high] = std::minmax({place(a), place(b)});
-      return std::pair{low / length, (high - low) / length};
-    };
-    const auto [x,w] = axis(drag->start.x, point.x, r.x, r.width);
-    const auto [y,h] = axis(drag->start.y, point.y, r.y, r.height);
+    const auto [x, w] = axis (drag->start.x, point.x, r.x, r.width);
+    const auto [y, h] = axis (drag->start.y, point.y, r.y, r.height);
     const bool visible = w * r.width >= smallest && h * r.height >= smallest;
-    if(selected < boxes.size())
-    {
-      if(visible) boxes[selected].area = {x, y, w, h};
-    }
-    else if(visible) boxes.push_back({{}, {x, y, w, h}});
+    if (selected < boxes.size ())
+      {
+        if (visible)
+          boxes[selected].area = { x, y, w, h };
+      }
+    else if (visible)
+      boxes.push_back ({ {}, { x, y, w, h } });
   }
 
-  void snapshot(GtkSnapshot *snapshot)
+  void
+  snapshot (GtkSnapshot *snapshot)
   {
-    const canvas_map map(canvas, page);
-    const auto paper = map.screen({0, 0, page.width, page.height});
-    const GdkRGBA white{1, 1, 1, 1};
-    gtk_snapshot_append_color(snapshot, &white, &paper);
-    for(const auto &tile : frames)
-    {
-      const auto clip = map.screen(tile.position.clip);
-      const auto image = map.screen(tile.position.image);
-      gtk_snapshot_push_clip(snapshot, &clip);
-      gtk_snapshot_append_texture(snapshot, tile.texture.get(), &image);
-      gtk_snapshot_pop(snapshot);
-    }
-    cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &paper);
-    cairo_translate(cr, map.left, map.top);
-    cairo_scale(cr, map.scale, map.scale);
-    cairo_set_line_width(cr, 1. / map.scale);
+    const canvas_map map (canvas, page);
+    const auto paper = map.screen ({ 0, 0, page.width, page.height });
+    const GdkRGBA white{ 1, 1, 1, 1 };
+    gtk_snapshot_append_color (snapshot, &white, &paper);
+    for (const auto &tile : frames)
+      {
+        const auto clip = map.screen (tile.position.clip);
+        const auto image = map.screen (tile.position.image);
+        gtk_snapshot_push_clip (snapshot, &clip);
+        gtk_snapshot_append_texture (snapshot, tile.texture.get (), &image);
+        gtk_snapshot_pop (snapshot);
+      }
+    cairo_t *cr = gtk_snapshot_append_cairo (snapshot, &paper);
+    cairo_translate (cr, map.left, map.top);
+    cairo_scale (cr, map.scale, map.scale);
+    cairo_set_line_width (cr, 1. / map.scale);
     const auto &r = page.printable;
-    cairo_set_source_rgba(cr, .12, .12, .12, .45);
-    cairo_rectangle(cr, r.x, r.y, r.width, r.height);
-    cairo_stroke(cr);
-    const double step = controls->spacing(false);
-    if(step * map.scale >= 2)
-    {
-      for(double x = r.x + step; x < r.x + r.width; x += step)
+    cairo_set_source_rgba (cr, .12, .12, .12, .45);
+    cairo_rectangle (cr, r.x, r.y, r.width, r.height);
+    cairo_stroke (cr);
+    const double step = controls->spacing (false);
+    if (step * map.scale >= 2)
       {
-        cairo_move_to(cr, x, r.y);
-        cairo_line_to(cr, x, r.y + r.height);
+        for (double x = r.x + step; x < r.x + r.width; x += step)
+          {
+            cairo_move_to (cr, x, r.y);
+            cairo_line_to (cr, x, r.y + r.height);
+          }
+        for (double y = r.y + step; y < r.y + r.height; y += step)
+          {
+            cairo_move_to (cr, r.x, y);
+            cairo_line_to (cr, r.x + r.width, y);
+          }
+        cairo_stroke (cr);
       }
-      for(double y = r.y + step; y < r.y + r.height; y += step)
+    for (std::size_t i = 0; i < boxes.size (); ++i)
       {
-        cairo_move_to(cr, r.x, y);
-        cairo_line_to(cr, r.x + r.width, y);
+        const auto b = physical (page, boxes[i].area);
+        if (i == selected)
+          cairo_set_source_rgba (cr, .18, .5, .9, 1);
+        else
+          cairo_set_source_rgba (cr, .4, .4, .4, .8);
+        cairo_rectangle (cr, b.x, b.y, b.width, b.height);
+        if (!boxes[i].version)
+          {
+            cairo_move_to (cr, b.x, b.y);
+            cairo_line_to (cr, b.x + b.width, b.y + b.height);
+            cairo_move_to (cr, b.x + b.width, b.y);
+            cairo_line_to (cr, b.x, b.y + b.height);
+          }
+        cairo_stroke (cr);
+        if (i == selected)
+          {
+            const double d = 4. / map.scale;
+            for (double x : { b.x, b.x + b.width })
+              for (double y : { b.y, b.y + b.height })
+                cairo_rectangle (cr, x - d, y - d, 2 * d, 2 * d);
+            cairo_fill (cr);
+          }
       }
-      cairo_stroke(cr);
-    }
-    for(std::size_t i = 0; i < boxes.size(); ++i)
-    {
-      const auto b = physical(page, boxes[i].area);
-      if(i == selected) cairo_set_source_rgba(cr, .18, .5, .9, 1);
-      else cairo_set_source_rgba(cr, .4, .4, .4, .8);
-      cairo_rectangle(cr, b.x, b.y, b.width, b.height);
-      if(!boxes[i].version)
-      {
-        cairo_move_to(cr, b.x, b.y);
-        cairo_line_to(cr, b.x + b.width, b.y + b.height);
-        cairo_move_to(cr, b.x + b.width, b.y);
-        cairo_line_to(cr, b.x, b.y + b.height);
-      }
-      cairo_stroke(cr);
-      if(i == selected)
-      {
-        const double d = 4. / map.scale;
-        for(double x : {b.x, b.x + b.width})
-          for(double y : {b.y, b.y + b.height}) cairo_rectangle(cr, x-d, y-d, 2*d, 2*d);
-        cairo_fill(cr);
-      }
-    }
-    cairo_destroy(cr);
+    cairo_destroy (cr);
   }
 };
 
-print_view::print_view(std::filesystem::path database, browse_session &browse, edit_events &events,
-                       work_queue &queue, std::shared_ptr<render_dispatch> engine, bound_target monitor,
-                       printing::service device)
-  : data(std::make_shared<state>(std::move(database), browse, events, queue, std::move(engine),
-                                 std::move(monitor), std::move(device)))
+print_view::print_view (std::filesystem::path database, browse_session &browse,
+                        edit_events &events, work_queue &queue,
+                        std::shared_ptr<render_dispatch> engine,
+                        bound_target monitor, printing::service device)
+    : data (std::make_shared<state> (std::move (database), browse, events,
+                                     queue, std::move (engine),
+                                     std::move (monitor), std::move (device)))
 {
-  data->mount();
+  data->mount ();
 }
 
-print_view::~print_view() = default;
+print_view::~print_view () = default;
 
-GtkWidget *print_view::widget() const { return data->root; }
-bool print_view::busy() const { return data->busy() || data->strip->busy(); }
-
-void print_view::refresh()
+GtkWidget *
+print_view::widget () const
 {
-  data->strip->refresh();
-  if(!data->mapped || data->printing) return;
-  for(auto &photo : data->boxes)
-    if(photo.version && data->browse.position(photo.version->id)) photo.version = data->version(photo.version->id);
-  data->command(action::preview);
+  return data->root;
+}
+bool
+print_view::busy () const
+{
+  return data->busy () || data->strip->busy ();
 }
 
-void print_view::set_monitor(bound_target monitor)
+void
+print_view::refresh ()
 {
-  data->monitor = std::move(monitor);
-  data->filmstrip();
-  if(data->mapped) data->command(action::preview);
+  data->strip->refresh ();
+  if (!data->mapped || data->printing)
+    return;
+  for (auto &photo : data->boxes)
+    if (photo.version && data->browse.position (photo.version->id))
+      photo.version = data->version (photo.version->id);
+  data->command (action::preview);
+}
+
+void
+print_view::set_monitor (bound_target monitor)
+{
+  data->monitor = std::move (monitor);
+  data->filmstrip ();
+  if (data->mapped)
+    data->command (action::preview);
 }
 }

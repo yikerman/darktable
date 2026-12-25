@@ -7,9 +7,9 @@
 
 #pragma once
 
-#include "core/source.h"
-#include "core/input_kind.h"
 #include "core/grid.h"
+#include "core/input_kind.h"
+#include "core/source.h"
 
 #include <functional>
 #include <string>
@@ -17,12 +17,38 @@
 
 namespace dt
 {
-enum class decode_quality { full, camera_preview };
+enum class decode_quality
+{
+  full,
+  camera_preview
+};
 enum class image_decoder
 {
-  tiff, bayer, xtrans, monochrome, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
+  tiff,
+  bayer,
+  xtrans,
+  monochrome,
+  camera_jpeg,
+  jpeg,
+  png,
+  pnm,
+  pfm,
+  qoi,
+  rgbe,
+  avif,
+  heif,
+  jxl,
+  exr,
+  webp,
+  j2k,
+  magick
 };
-enum class raw_backend { tiff, rawspeed, libraw };
+enum class raw_backend
+{
+  tiff,
+  rawspeed,
+  libraw
+};
 
 struct gain_map
 {
@@ -31,12 +57,13 @@ struct gain_map
   std::vector<float> values;
 };
 
-// completes xyz_to_camera and as_shot_neutral for sensors with four distinct filters
+// completes xyz_to_camera and as_shot_neutral for sensors with four distinct
+// filters
 struct fourth_channel
 {
   std::array<float, 3> xyz{};
   float neutral = 0;
-  bool operator==(const fourth_channel &) const = default;
+  bool operator== (const fourth_channel &) const = default;
 };
 
 struct input_facts
@@ -65,17 +92,26 @@ struct input_facts
   std::shared_ptr<const gain_map> post_gain{};
   std::optional<fourth_channel> fourth{};
 
-  input_kind kind() const
+  input_kind
+  kind () const
   {
-    switch(decoder)
-    {
-      case image_decoder::bayer: return fourth ? input_kind::four_color : input_kind::bayer;
-      case image_decoder::xtrans: return input_kind::xtrans;
-      case image_decoder::monochrome: return input_kind::monochrome;
-      default: return input_kind::rgb;
-    }
+    switch (decoder)
+      {
+      case image_decoder::bayer:
+        return fourth ? input_kind::four_color : input_kind::bayer;
+      case image_decoder::xtrans:
+        return input_kind::xtrans;
+      case image_decoder::monochrome:
+        return input_kind::monochrome;
+      default:
+        return input_kind::rgb;
+      }
   }
-  bool mosaic() const { return kind() != input_kind::rgb; }
+  bool
+  mosaic () const
+  {
+    return kind () != input_kind::rgb;
+  }
 };
 
 struct decoded_image
@@ -86,11 +122,23 @@ struct decoded_image
 
   // RGB is oriented. RAW retains the original sensor lattice until demosaic,
   // as integer codes or, for floating DNGs, in the first alternative.
-  const image_buffer &rgb() const { return std::get<image_buffer>(pixels); }
-  const sample_buffer<std::uint16_t> &raw() const { return std::get<sample_buffer<std::uint16_t>>(pixels); }
-  bool integer_mosaic() const { return std::holds_alternative<sample_buffer<std::uint16_t>>(pixels); }
+  const image_buffer &
+  rgb () const
+  {
+    return std::get<image_buffer> (pixels);
+  }
+  const sample_buffer<std::uint16_t> &
+  raw () const
+  {
+    return std::get<sample_buffer<std::uint16_t>> (pixels);
+  }
+  bool
+  integer_mosaic () const
+  {
+    return std::holds_alternative<sample_buffer<std::uint16_t>> (pixels);
+  }
 };
 
 // invoked before allocating decoded samples, including peak unpacking space
-using decode_admission = std::function<void(std::size_t)>;
+using decode_admission = std::function<void (std::size_t)>;
 }

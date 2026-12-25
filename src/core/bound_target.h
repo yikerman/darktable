@@ -19,7 +19,7 @@ struct bound_target
   color_model model;
   bool linear_rgb = false;
 
-  bool operator==(const bound_target &other) const;
+  bool operator== (const bound_target &other) const;
 };
 
 struct display_targets
@@ -29,8 +29,11 @@ struct display_targets
   bool paper = false;
 };
 
-// the caller chooses profile bytes by content. a worker never opens a filename.
-bound_target bind_target(dt_color_target_t settings, std::optional<pinned_asset> profile = {});
-bound_target bind_delivery(dt_color_target_t image, std::optional<pinned_asset> profile,
-                           const std::optional<bound_target> &replacement);
+// the caller chooses profile bytes by content. a worker never opens a
+// filename.
+bound_target bind_target (dt_color_target_t settings,
+                          std::optional<pinned_asset> profile = {});
+bound_target bind_delivery (dt_color_target_t image,
+                            std::optional<pinned_asset> profile,
+                            const std::optional<bound_target> &replacement);
 }

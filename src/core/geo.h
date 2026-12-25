@@ -19,13 +19,15 @@ struct point
 {
   double latitude, longitude;
   std::optional<double> elevation{};
-  bool operator==(const point &) const = default;
+  bool operator== (const point &) const = default;
 };
 
-std::string encode(point p);
-point parse_point(std::string_view value);
+std::string encode (point p);
+point parse_point (std::string_view value);
 
 using timestamp = std::chrono::sys_time<std::chrono::microseconds>;
-timestamp parse_time(std::string_view value, std::string_view camera_zone = {});
-std::string shift_time(std::string_view value, std::string_view camera_zone, std::chrono::microseconds offset);
+timestamp parse_time (std::string_view value,
+                      std::string_view camera_zone = {});
+std::string shift_time (std::string_view value, std::string_view camera_zone,
+                        std::chrono::microseconds offset);
 }

@@ -20,14 +20,19 @@ struct handoff_destination
   bool deduplicates;
   // undelivered means the receiver confirms no effect for the entire key.
   // errors after acceptance and absent receipts are unknown.
-  std::function<handoff_status(const handoff_request &, std::stop_token)> submit;
+  std::function<handoff_status (const handoff_request &, std::stop_token)>
+      submit;
 };
 
-// perform on a thread owning this catalog connection. no transaction crosses the submission.
-handoff_status deliver_handoff(catalog_store &store, const handoff_request &request,
-                               const handoff_destination &destination, std::stop_token stop = {});
-handoff_status retry_handoff(catalog_store &store, std::string_view key,
-                             const handoff_destination &destination, std::stop_token stop = {});
+// perform on a thread owning this catalog connection. no transaction crosses
+// the submission.
+handoff_status deliver_handoff (catalog_store &store,
+                                const handoff_request &request,
+                                const handoff_destination &destination,
+                                std::stop_token stop = {});
+handoff_status retry_handoff (catalog_store &store, std::string_view key,
+                              const handoff_destination &destination,
+                              std::stop_token stop = {});
 
 struct batch_item
 {
@@ -42,7 +47,8 @@ struct export_batch
 };
 
 // full-photo delivery freezes the edit and originals before queuing. the
-// worker resolves crop, orientation and size against one decoded input at a time.
+// worker resolves crop, orientation and size against one decoded input at a
+// time.
 struct photo_delivery
 {
   std::optional<bound_target> profile{};
@@ -54,8 +60,10 @@ struct photo_delivery
 };
 
 // size, purpose and camera facts for one decoded original
-render_options delivery_options(const photo_delivery &delivery, const edit &image,
-                                const decoded_image &original, color_model model);
+render_options delivery_options (const photo_delivery &delivery,
+                                 const edit &image,
+                                 const decoded_image &original,
+                                 color_model model);
 
 struct export_format_info
 {
@@ -67,7 +75,7 @@ struct export_format_info
   std::optional<dt_color_target_t> profile{};
 };
 
-std::span<const export_format_info> export_formats();
+std::span<const export_format_info> export_formats ();
 
 struct export_settings
 {
@@ -78,8 +86,9 @@ struct export_settings
   bool clipboard = false;
 };
 
-export_output file_destination(const export_settings &settings, const library_item &item,
-                               const std::filesystem::path &original);
+export_output file_destination (const export_settings &settings,
+                                const library_item &item,
+                                const std::filesystem::path &original);
 
 struct photo_export
 {
@@ -104,13 +113,16 @@ struct batch_outcome
   std::optional<handoff_status> handoff{};
 };
 
-export_batch capture_batch(const browse_targets &targets,
-                           const std::function<pinned_export(version_id)> &pin);
+export_batch
+capture_batch (const browse_targets &targets,
+               const std::function<pinned_export (version_id)> &pin);
 
-using file_handoff = std::function<handoff_status(const batch_item &, const file_result &,
-                                                  std::stop_token)>;
-std::vector<batch_outcome> run_batch(const export_batch &batch, std::stop_token stop = {},
-                                    const file_handoff &after_file = {});
-std::vector<batch_outcome> run_batch(const photo_batch &batch, std::stop_token stop = {},
-                                    const file_handoff &after_file = {});
+using file_handoff = std::function<handoff_status (
+    const batch_item &, const file_result &, std::stop_token)>;
+std::vector<batch_outcome> run_batch (const export_batch &batch,
+                                      std::stop_token stop = {},
+                                      const file_handoff &after_file = {});
+std::vector<batch_outcome> run_batch (const photo_batch &batch,
+                                      std::stop_token stop = {},
+                                      const file_handoff &after_file = {});
 }

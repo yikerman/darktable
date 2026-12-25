@@ -36,12 +36,16 @@ struct operation_shortcut
   int steps;
 };
 
-GtkWidget *exposure_control(exposure_target target, edit_session &editor, edit_actions &actions,
-                            edit_events &events, std::optional<exposure> defaults = {});
-GtkWidget *quick_access(std::span<const exposure_target> targets, edit_session &editor,
-                        edit_actions &actions, edit_events &events);
-bool activate_shortcut(std::span<const exposure_shortcut> shortcuts, guint key, GdkModifierType modifiers,
-                       edit_session &editor, edit_actions &actions);
-bool activate_shortcut(std::span<const operation_shortcut> shortcuts, guint key, GdkModifierType modifiers,
-                       edit_session &editor, edit_actions &actions);
+GtkWidget *exposure_control (exposure_target target, edit_session &editor,
+                             edit_actions &actions, edit_events &events,
+                             std::optional<exposure> defaults = {});
+GtkWidget *quick_access (std::span<const exposure_target> targets,
+                         edit_session &editor, edit_actions &actions,
+                         edit_events &events);
+bool activate_shortcut (std::span<const exposure_shortcut> shortcuts,
+                        guint key, GdkModifierType modifiers,
+                        edit_session &editor, edit_actions &actions);
+bool activate_shortcut (std::span<const operation_shortcut> shortcuts,
+                        guint key, GdkModifierType modifiers,
+                        edit_session &editor, edit_actions &actions);
 }

@@ -7,10 +7,10 @@
 
 #pragma once
 
+#include "core/decoded_image.h"
 #include "ir/prepare.h"
 #include "runtime/device.h"
 #include "runtime/mosaic.h"
-#include "core/decoded_image.h"
 
 namespace dt
 {
@@ -27,7 +27,8 @@ struct sensor_image
   image_buffer pixels;
   std::optional<image_buffer> detail;
   camera_profile camera;
-  std::size_t next_step; // index in prepared_stage::steps, immediately after demosaic
+  std::size_t
+      next_step; // index in prepared_stage::steps, immediately after demosaic
 };
 
 struct sensor_execution
@@ -38,15 +39,24 @@ struct sensor_execution
   device_stats *stats = nullptr;
 };
 
-image_buffer normalize_mosaic(const decoded_image &input);
-image_buffer apply_white_balance(const image_buffer &input, white_balance wb, mosaic_pattern cfa);
-void prepare_sensor(prepared_stage &stage, const decoded_image &input, const decode_admission &admit,
-                    const decode_admission &scratch, std::stop_token stop);
-sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail = false,
-                           std::optional<pixel_rect> window = {}, sensor_execution execution = {});
+image_buffer normalize_mosaic (const decoded_image &input);
+image_buffer apply_white_balance (const image_buffer &input, white_balance wb,
+                                  mosaic_pattern cfa);
+void prepare_sensor (prepared_stage &stage, const decoded_image &input,
+                     const decode_admission &admit,
+                     const decode_admission &scratch, std::stop_token stop);
+sensor_image render_sensor (const prepared_stage &stage,
+                            const decoded_image &input,
+                            bool want_detail = false,
+                            std::optional<pixel_rect> window = {},
+                            sensor_execution execution = {});
 
-std::array<float, 3> camera_illuminant(const camera_profile &camera, white_balance effective);
-image_buffer apply_calibration(const image_buffer &input, dt_colorspaces_color_profile_type_t working,
-                               const calibration &params, const std::optional<white_balance> &followed_balance,
-                               const camera_profile &camera);
+std::array<float, 3> camera_illuminant (const camera_profile &camera,
+                                        white_balance effective);
+image_buffer
+apply_calibration (const image_buffer &input,
+                   dt_colorspaces_color_profile_type_t working,
+                   const calibration &params,
+                   const std::optional<white_balance> &followed_balance,
+                   const camera_profile &camera);
 }

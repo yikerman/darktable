@@ -26,9 +26,16 @@ struct document
   std::vector<lab> it8;
 };
 
-enum class file { image, pattern, colors, reference };
-void load(document &doc, file slot, const std::filesystem::path &path, bool lab_pfm);
-document open(std::span<const std::filesystem::path> paths, bool lab_pfm);
-calibration measure(const document &doc);
-void save(const calibration &data, const std::filesystem::path &path);
+enum class file
+{
+  image,
+  pattern,
+  colors,
+  reference
+};
+void load (document &doc, file slot, const std::filesystem::path &path,
+           bool lab_pfm);
+document open (std::span<const std::filesystem::path> paths, bool lab_pfm);
+calibration measure (const document &doc);
+void save (const calibration &data, const std::filesystem::path &path);
 }

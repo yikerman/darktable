@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "ir/request.h"
 #include "core/decoded_image.h"
+#include "ir/request.h"
 
 #include <span>
 
@@ -22,8 +22,9 @@ struct raw_histogram
   std::vector<std::uint32_t> counts;
 };
 
-raw_histogram analyze_raw(const decoded_image &input);
-float deflicker_ev(const raw_histogram &histogram, source_id expected, const exposure &settings);
+raw_histogram analyze_raw (const decoded_image &input);
+float deflicker_ev (const raw_histogram &histogram, source_id expected,
+                    const exposure &settings);
 
 struct picker_values
 {
@@ -35,13 +36,15 @@ struct scope_counts
   static constexpr int bins = 256;
   int columns;
   std::shared_ptr<const std::uint32_t[]> counts;
-  std::span<const std::uint32_t> values() const
+  std::span<const std::uint32_t>
+  values () const
   {
-    return {counts.get(), std::size_t(columns) * bins * 4};
+    return { counts.get (), std::size_t (columns) * bins * 4 };
   }
 
-  // histogram uses one column. waveform columns are relative to the requested region.
-  std::uint32_t at(int channel, int bin, int column = 0) const;
+  // histogram uses one column. waveform columns are relative to the requested
+  // region.
+  std::uint32_t at (int channel, int bin, int column = 0) const;
 };
 
 struct observation
@@ -53,5 +56,6 @@ struct observation
 };
 
 // supply the exact stage in the requested space, before any viewport clipping
-observation measure(const image_buffer &pixels, const measurement_request &request);
+observation measure (const image_buffer &pixels,
+                     const measurement_request &request);
 }

@@ -25,38 +25,57 @@ struct pixel_point;
 
 // an ordered list of entries with their own fields, such as strokes
 struct operation_record;
-using field_value = std::variant<float, std::int32_t, bool, std::string, std::vector<float>,
-                                 std::optional<asset_id>, drawn_shape, std::vector<operation_record>>;
+using field_value = std::variant<float, std::int32_t, bool, std::string,
+                                 std::vector<float>, std::optional<asset_id>,
+                                 drawn_shape, std::vector<operation_record>>;
 
 using operation_fields = std::map<std::string, field_value, std::less<>>;
 
 // a valid edit has every declared field with the declared type
-template<typename T> const T &field_of(const operation_fields &fields, std::string_view key)
+template <typename T>
+const T &
+field_of (const operation_fields &fields, std::string_view key)
 {
-  const auto found = fields.find(key);
-  const T *value = found == fields.end() ? nullptr : std::get_if<T>(&found->second);
-  if(!value) broken_contract("no such operation field: " + std::string(key));
+  const auto found = fields.find (key);
+  const T *value
+      = found == fields.end () ? nullptr : std::get_if<T> (&found->second);
+  if (!value)
+    broken_contract ("no such operation field: " + std::string (key));
   return *value;
 }
 
 struct operation_record
 {
   operation_fields fields{};
-  bool operator==(const operation_record &other) const;
+  bool operator== (const operation_record &other) const;
 
-  template<typename T = float> const T &get(std::string_view key) const { return field_of<T>(fields, key); }
+  template <typename T = float>
+  const T &
+  get (std::string_view key) const
+  {
+    return field_of<T> (fields, key);
+  }
 };
 
-inline bool operation_record::operator==(const operation_record &other) const { return fields == other.fields; }
+inline bool
+operation_record::operator== (const operation_record &other) const
+{
+  return fields == other.fields;
+}
 
 // only the operation name and its authored values are part of a revision
 struct operation_values
 {
   std::string name;
   operation_fields fields{};
-  bool operator==(const operation_values &) const = default;
+  bool operator== (const operation_values &) const = default;
 
-  template<typename T = float> const T &get(std::string_view key) const { return field_of<T>(fields, key); }
+  template <typename T = float>
+  const T &
+  get (std::string_view key) const
+  {
+    return field_of<T> (fields, key);
+  }
 };
 
 struct field_spec
@@ -86,7 +105,8 @@ struct operation_support
   // negative radius means the whole domain, including scan-ordered work
   int radius = 0;
   std::size_t bytes_per_pixel = 0, fixed_bytes = 0;
-  std::size_t managed_bytes_per_pixel = 0; // reserved by device_chain on allocation
+  std::size_t managed_bytes_per_pixel
+      = 0; // reserved by device_chain on allocation
 };
 
 // for an operation whose output has another frame than its input. it never
@@ -97,9 +117,11 @@ struct operation_support
 // exactly if the output shows it. straight lines remain straight
 struct operation_geometry
 {
-  pixel_rect (*bounds)(const operation_values &, pixel_rect input);
-  pixel_point (*forward)(const operation_values &, pixel_rect input, pixel_point);
-  pixel_point (*reverse)(const operation_values &, pixel_rect input, pixel_point);
+  pixel_rect (*bounds) (const operation_values &, pixel_rect input);
+  pixel_point (*forward) (const operation_values &, pixel_rect input,
+                          pixel_point);
+  pixel_point (*reverse) (const operation_values &, pixel_rect input,
+                          pixel_point);
 };
 
 struct operation_preset
@@ -111,42 +133,55 @@ struct operation_preset
 // takes the fields of one saved version to the next, preserving the result.
 // a missing or differently typed field may throw from at() or std::get, which
 // rejects the edit. a step never changes once an edit was saved with it
-using operation_upgrade = void (*)(operation_fields &);
-void rename_field(operation_fields &fields, const std::string &from, std::string to);
+using operation_upgrade = void (*) (operation_fields &);
+void rename_field (operation_fields &fields, const std::string &from,
+                   std::string to);
 
 struct operation_spec
 {
   const char *name, *label;
   color_model model;
   std::vector<field_spec> fields{};
-  operation_support (*support)(const operation_values &, operation_grid grid) = nullptr;
-  bool (*valid)(const operation_values &) = nullptr;
+  operation_support (*support) (const operation_values &, operation_grid grid)
+      = nullptr;
+  bool (*valid) (const operation_values &) = nullptr;
   bool uses_target = false;
   bool blend = true;
   std::vector<operation_preset> presets{};
-  std::vector<operation_upgrade> upgrades{}; // from version 1 to 2, 2 to 3 and so on
+  std::vector<operation_upgrade>
+      upgrades{}; // from version 1 to 2, 2 to 3 and so on
   std::optional<operation_geometry> geometry{};
   // input samples that decide the output window, both in the frame. it covers
   // the window. without it, the support radius applies to each sample
-  pixel_rect (*region)(const operation_values &, pixel_rect frame, pixel_rect output, double scale) = nullptr;
+  pixel_rect (*region) (const operation_values &, pixel_rect frame,
+                        pixel_rect output, double scale) = nullptr;
   // settings of a diagnostic picture that a view can request in place of the
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
   std::vector<field_spec> view{};
 
-  std::uint32_t version() const { return 1 + upgrades.size(); }
+  std::uint32_t
+  version () const
+  {
+    return 1 + upgrades.size ();
+  }
 };
 
-// the generated list of src/ops, linked by the program. a test can define its own
-std::span<const operation_spec *const> operations();
-const operation_spec &operation(std::string_view name);
-operation_fields defaults(std::span<const field_spec> fields);
-operation_values defaults(std::string_view name);
-operation_values preset(std::string_view name, const operation_preset &choice);
-bool valid_fields(const operation_fields &values, std::span<const field_spec> fields);
-bool valid_operation(const operation_values &values);
+// the generated list of src/ops, linked by the program. a test can define its
+// own
+std::span<const operation_spec *const> operations ();
+const operation_spec &operation (std::string_view name);
+operation_fields defaults (std::span<const field_spec> fields);
+operation_values defaults (std::string_view name);
+operation_values preset (std::string_view name,
+                         const operation_preset &choice);
+bool valid_fields (const operation_fields &values,
+                   std::span<const field_spec> fields);
+bool valid_operation (const operation_values &values);
 // bring saved values to the current version. they still need validation
-void upgrade_operation(operation_values &values, std::uint32_t version);
-operation_support support_for(const operation_values &values, operation_grid grid);
-std::size_t operation_scratch(const operation_values &values, std::size_t pixels, operation_grid grid);
+void upgrade_operation (operation_values &values, std::uint32_t version);
+operation_support support_for (const operation_values &values,
+                               operation_grid grid);
+std::size_t operation_scratch (const operation_values &values,
+                               std::size_t pixels, operation_grid grid);
 }

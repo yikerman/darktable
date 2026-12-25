@@ -11,34 +11,39 @@
 
 namespace dt
 {
-edit_events::subscription edit_events::subscribe(listener receive)
+edit_events::subscription
+edit_events::subscribe (listener receive)
 {
-  std::erase_if(listeners, [](const auto &slot) { return slot.expired(); });
-  auto slot = std::make_shared<const listener>(std::move(receive));
-  listeners.push_back(slot);
+  std::erase_if (listeners, [] (const auto &slot) { return slot.expired (); });
+  auto slot = std::make_shared<const listener> (std::move (receive));
+  listeners.push_back (slot);
   return slot;
 }
 
-void edit_events::publish(edit_event event)
+void
+edit_events::publish (edit_event event)
 {
-  pending.push_back(std::move(event));
-  if(pending.size() > 1) return;
+  pending.push_back (std::move (event));
+  if (pending.size () > 1)
+    return;
 
   try
-  {
-    while(!pending.empty())
     {
-      // callbacks may detach another receiver, subscribe or enqueue a later change
-      const auto receivers = listeners;
-      for(const auto &slot : receivers)
-        if(auto receive = slot.lock()) (*receive)(pending.front());
-      pending.pop_front();
+      while (!pending.empty ())
+        {
+          // callbacks may detach another receiver, subscribe or enqueue a
+          // later change
+          const auto receivers = listeners;
+          for (const auto &slot : receivers)
+            if (auto receive = slot.lock ())
+              (*receive) (pending.front ());
+          pending.pop_front ();
+        }
     }
-  }
-  catch(...)
-  {
-    pending.clear();
-    throw;
-  }
+  catch (...)
+    {
+      pending.clear ();
+      throw;
+    }
 }
 }

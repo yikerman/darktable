@@ -7,14 +7,14 @@
 
 #pragma once
 
-#include "runtime/frame_output.h"
+#include "core/decoded_image.h"
 #include "runtime/dispatch.h"
+#include "runtime/frame_output.h"
+#include "session/edit_switch.h"
+#include "ui/gui/color_picker_proxy.hpp"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
-#include "ui/gui/color_picker_proxy.hpp"
-#include "core/decoded_image.h"
 #include "ui/libs/modulegroups.hpp"
-#include "session/edit_switch.h"
 
 namespace dt
 {
@@ -23,11 +23,12 @@ class mask_editor;
 struct editor_host
 {
   GtkWindow *window;
-  std::function<void(const std::string &)> report{};
+  std::function<void (const std::string &)> report{};
   // why the last save failed, empty once it is resolved
-  std::function<void(const std::string &)> unsaved{};
-  std::function<void()> changed{}; // another photograph is bound, or another version of it
-  std::function<void(panel_page)> reveal{};
+  std::function<void (const std::string &)> unsaved{};
+  std::function<void ()>
+      changed{}; // another photograph is bound, or another version of it
+  std::function<void (panel_page)> reveal{};
   module_hooks modules{};
 };
 
@@ -36,45 +37,81 @@ struct editor_host
 class darkroom
 {
 public:
-  static constexpr int save_bound = 1000; // ms from a completed edit to its commit
+  static constexpr int save_bound
+      = 1000; // ms from a completed edit to its commit
 
   // with a workspace of its own, in a borrowed window or a new one
-  darkroom(GtkApplication *app, catalog_store &store, edit_events &events, work_queue &workers,
-           GtkWindow *host = nullptr, std::shared_ptr<render_dispatch> engine = {});
-  // the host places widget(), the pages and the scopes, and routes keys to key()
-  darkroom(editor_host host, catalog_store &store, edit_events &events, work_queue &workers,
-           std::shared_ptr<render_dispatch> engine);
-  ~darkroom();
-  darkroom(const darkroom &) = delete;
+  darkroom (GtkApplication *app, catalog_store &store, edit_events &events,
+            work_queue &workers, GtkWindow *host = nullptr,
+            std::shared_ptr<render_dispatch> engine = {});
+  // the host places widget(), the pages and the scopes, and routes keys to
+  // key()
+  darkroom (editor_host host, catalog_store &store, edit_events &events,
+            work_queue &workers, std::shared_ptr<render_dispatch> engine);
+  ~darkroom ();
+  darkroom (const darkroom &) = delete;
 
   // keep the old session bound until decoding succeeds on a worker
-  [[nodiscard]] bool open(version_id version);
+  [[nodiscard]] bool open (version_id version);
   // now, and wait for it. false leaves the reason in save_error()
-  [[nodiscard]] bool save();
-  const std::string &save_error() const { return failure; }
-  void show_proof(display_targets targets);
+  [[nodiscard]] bool save ();
+  const std::string &
+  save_error () const
+  {
+    return failure;
+  }
+  void show_proof (display_targets targets);
   // the preference of both windows, see window_display
-  void set_monitor(bound_target monitor);
+  void set_monitor (bound_target monitor);
   // scopes measure the whole picture shown
-  void observe(std::vector<measurement_request> measurements, bool proof = false);
-  bool busy() const;
-  const std::string &error() const { return message; }
+  void observe (std::vector<measurement_request> measurements,
+                bool proof = false);
+  bool busy () const;
+  const std::string &
+  error () const
+  {
+    return message;
+  }
 
-  std::shared_ptr<bound_image> current() const { return images.current(); }
-  GtkWindow *window(bool proof = false) const;
-  GtkWidget *canvas(bool proof = false) const;
-  std::shared_ptr<render_view> view(bool proof = false) const;
-  GtkWidget *exposure_slider(instance_id target) const;
-  GtkWidget *widget() const { return GTK_WIDGET(center); }
-  GtkWidget *scopes() const { return GTK_WIDGET(controls); }
-  GtkWidget *page(panel_page page) const { return GTK_WIDGET(pages.at(unsigned(page))); }
-  bool key(guint key, GdkModifierType modifiers);
-  void history(bool redo);
-  void soft_proof() { show_reference({}); }
-  void add_exposure();
-  bool add_operation(std::string_view name);
-  void set_panels(std::span<const panel_definition> definitions);
-  panel_stack *panels() const { return modules.get(); }
+  std::shared_ptr<bound_image>
+  current () const
+  {
+    return images.current ();
+  }
+  GtkWindow *window (bool proof = false) const;
+  GtkWidget *canvas (bool proof = false) const;
+  std::shared_ptr<render_view> view (bool proof = false) const;
+  GtkWidget *exposure_slider (instance_id target) const;
+  GtkWidget *
+  widget () const
+  {
+    return GTK_WIDGET (center);
+  }
+  GtkWidget *
+  scopes () const
+  {
+    return GTK_WIDGET (controls);
+  }
+  GtkWidget *
+  page (panel_page page) const
+  {
+    return GTK_WIDGET (pages.at (unsigned (page)));
+  }
+  bool key (guint key, GdkModifierType modifiers);
+  void history (bool redo);
+  void
+  soft_proof ()
+  {
+    show_reference ({});
+  }
+  void add_exposure ();
+  bool add_operation (std::string_view name);
+  void set_panels (std::span<const panel_definition> definitions);
+  panel_stack *
+  panels () const
+  {
+    return modules.get ();
+  }
 
 private:
   struct screen
@@ -82,7 +119,7 @@ private:
     GtkWindow *window;
     GtkWidget *canvas;
     std::shared_ptr<render_view> view;
-    bound_target monitor; // preference
+    bound_target monitor;                     // preference
     std::optional<bound_target> simulation{}; // soft proof
     bool paper = false;
     std::unique_ptr<window_display> display{};
@@ -107,7 +144,7 @@ private:
   edit_events &events;
   work_queue &workers;
   // rendering and exports can occupy every other worker
-  work_queue saver{1};
+  work_queue saver{ 1 };
   editor_host host;
   std::shared_ptr<render_dispatch> execution;
   edit_switch images;
@@ -115,7 +152,7 @@ private:
   screen primary, proof;
   GtkBox *center, *controls;
   std::array<GtkBox *, 4> pages; // by panel_page
-  GtkWidget *layout = nullptr; // the workspace of its own
+  GtkWidget *layout = nullptr;   // the workspace of its own
   GtkLabel *status = nullptr;
   GtkLabel *sample;
   GtkWidget *apply_sample;
@@ -132,7 +169,10 @@ private:
   };
   std::optional<sample_target> picker;
   std::shared_ptr<canvas_claim> sampling;
-  struct sample_box { pixel_point start, end; }; // samples of the shown picture
+  struct sample_box
+  {
+    pixel_point start, end;
+  }; // samples of the shown picture
   std::optional<sample_box> selection;
   std::vector<panel_definition> definitions;
   std::unique_ptr<panel_stack> modules;
@@ -145,27 +185,29 @@ private:
   guint timer = 0, save_timer = 0;
   std::int64_t last_id = 0;
 
-  void report(std::string text);
-  void arrange();
-  void plan_save();
-  void begin_save();
-  void finish_save();
-  void saved(const save_snapshot &snapshot, const std::optional<version_info> &stored);
-  void save_failed(std::string reason);
-  void refresh_readings();
-  void select_scope();
-  void start_sample(instance_id id, measurement_space space, sample_receiver receive, bool area);
-  void clear_sample();
-  void take_canvas();
-  void pick(drag_phase phase, pointer_sample p, const canvas_frame &frame);
-  void draw_selection(GtkSnapshot *snapshot, const canvas_frame &frame);
-  void schedule();
-  void poll();
-  void bind(screen &s);
-  void bind_panels();
-  void show_reference(edit_session::snapshot reference);
-  void request(screen &s);
-  void follow_display(screen &s);
-  void disconnect();
+  void report (std::string text);
+  void arrange ();
+  void plan_save ();
+  void begin_save ();
+  void finish_save ();
+  void saved (const save_snapshot &snapshot,
+              const std::optional<version_info> &stored);
+  void save_failed (std::string reason);
+  void refresh_readings ();
+  void select_scope ();
+  void start_sample (instance_id id, measurement_space space,
+                     sample_receiver receive, bool area);
+  void clear_sample ();
+  void take_canvas ();
+  void pick (drag_phase phase, pointer_sample p, const canvas_frame &frame);
+  void draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame);
+  void schedule ();
+  void poll ();
+  void bind (screen &s);
+  void bind_panels ();
+  void show_reference (edit_session::snapshot reference);
+  void request (screen &s);
+  void follow_display (screen &s);
+  void disconnect ();
 };
 }

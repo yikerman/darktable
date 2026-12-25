@@ -28,8 +28,10 @@ struct import_result
   std::vector<std::string> failures;
 };
 
-import_result prepare_imports(const std::vector<std::filesystem::path> &files,
-                              const import_options &settings, std::stop_token stop,
-                              const std::function<void(std::size_t done, std::size_t total)> &progress = {});
+import_result prepare_imports (
+    const std::vector<std::filesystem::path> &files,
+    const import_options &settings, std::stop_token stop,
+    const std::function<void (std::size_t done, std::size_t total)> &progress
+    = {});
 
 }

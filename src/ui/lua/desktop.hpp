@@ -26,29 +26,31 @@ struct lua_panel
   bool expandable;
   std::vector<lua_place> places;
   GtkWidget *widget;
-  std::function<void()> reset{}; // absent if the script does not offer one
+  std::function<void ()> reset{}; // absent if the script does not offer one
 };
 
 struct lua_desktop_host
 {
   browse_session *browse = nullptr;
   std::string view = "lighttable";
-  std::function<void()> selection_changed{};       // after a script selected images
-  std::function<void(const lua_panel &)> mount{};  // absent while there is nowhere to show a panel
+  std::function<void ()> selection_changed{}; // after a script selected images
+  std::function<void (const lua_panel &)>
+      mount{}; // absent while there is nowhere to show a panel
 };
 
 // GTK4 widgets and view state for scripts. destroying it closes the view: its
-// pending callbacks are dropped and widgets still held by a script become inert.
+// pending callbacks are dropped and widgets still held by a script become
+// inert.
 class lua_desktop
 {
 public:
-  lua_desktop(lua_runtime &runtime, lua_desktop_host host);
-  ~lua_desktop();
-  lua_desktop(const lua_desktop &) = delete;
+  lua_desktop (lua_runtime &runtime, lua_desktop_host host);
+  ~lua_desktop ();
+  lua_desktop (const lua_desktop &) = delete;
 
-  void show_view(const std::string &name);
-  void selection_changed();
-  void hovered();
+  void show_view (const std::string &name);
+  void selection_changed ();
+  void hovered ();
 
   struct session;
 

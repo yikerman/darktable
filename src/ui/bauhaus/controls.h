@@ -27,23 +27,27 @@ struct stop
   GdkRGBA color;
 };
 
-using change = std::function<void(drag_phase, double)>;
-using range_change = std::function<void(drag_phase, const std::vector<double> &)>;
+using change = std::function<void (drag_phase, double)>;
+using range_change
+    = std::function<void (drag_phase, const std::vector<double> &)>;
 
-// begin reports the starting value. each edit ends once, or cancels with the original value.
-GtkWidget *slider(const char *label, limits bounds, double value, change changed,
+// begin reports the starting value. each edit ends once, or cancels with the
+// original value.
+GtkWidget *slider (const char *label, limits bounds, double value,
+                   change changed, std::vector<stop> gradient = {});
+GtkWidget *range (const char *label, limits bounds, std::vector<double> reset,
+                  std::vector<double> values, range_change changed,
                   std::vector<stop> gradient = {});
-GtkWidget *range(const char *label, limits bounds, std::vector<double> reset,
-                 std::vector<double> values, range_change changed, std::vector<stop> gradient = {});
 
-// display refreshes are silent. replacing the callback cancels a drag on the old binding.
-void set_value(GtkWidget *slider, double value);
-void set_range(GtkWidget *range, std::vector<double> values);
-void set_change(GtkWidget *slider, change changed);
-void set_range_change(GtkWidget *range, range_change changed);
-void set_gradient(GtkWidget *control, std::vector<stop> gradient);
-GtkWidget *track(GtkWidget *control);
-GtkSpinButton *entry(GtkWidget *control);
+// display refreshes are silent. replacing the callback cancels a drag on the
+// old binding.
+void set_value (GtkWidget *slider, double value);
+void set_range (GtkWidget *range, std::vector<double> values);
+void set_change (GtkWidget *slider, change changed);
+void set_range_change (GtkWidget *range, range_change changed);
+void set_gradient (GtkWidget *control, std::vector<stop> gradient);
+GtkWidget *track (GtkWidget *control);
+GtkSpinButton *entry (GtkWidget *control);
 
 struct option
 {
@@ -51,7 +55,7 @@ struct option
   std::string label;
 };
 
-GtkWidget *chooser(const char *label, const std::vector<option> &options, int selected,
-                   std::function<void(int)> changed);
-void set_choice(GtkWidget *chooser, int selected);
+GtkWidget *chooser (const char *label, const std::vector<option> &options,
+                    int selected, std::function<void (int)> changed);
+void set_choice (GtkWidget *chooser, int selected);
 }

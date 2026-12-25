@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "core/work_queue.h"
 #include "core/buffer.h"
+#include "core/work_queue.h"
 
 namespace dt
 {
@@ -25,23 +25,25 @@ public:
     friend class memory_budget;
     std::shared_ptr<pool> state;
     std::size_t bytes;
-    reservation(std::shared_ptr<pool> owner, std::size_t count);
+    reservation (std::shared_ptr<pool> owner, std::size_t count);
 
   public:
-    reservation(const reservation &) = delete;
-    ~reservation();
+    reservation (const reservation &) = delete;
+    ~reservation ();
   };
   using claim = std::shared_ptr<const reservation>;
 
-  explicit memory_budget(std::size_t capacity);
-  std::size_t capacity() const;
-  std::size_t used() const;
-  std::size_t peak() const;
-  [[nodiscard]] claim reserve(std::size_t bytes, std::stop_token stop = {}) const;
+  explicit memory_budget (std::size_t capacity);
+  std::size_t capacity () const;
+  std::size_t used () const;
+  std::size_t peak () const;
+  [[nodiscard]] claim reserve (std::size_t bytes,
+                               std::stop_token stop = {}) const;
 
   // the last crop or asynchronous reader releases the underlying allocation
-  template<typename T = float>
-  sample_buffer<T> allocate(pixel_rect bounds, sample_format format, sample_grid grid = {},
-                            std::stop_token stop = {}) const;
+  template <typename T = float>
+  sample_buffer<T> allocate (pixel_rect bounds, sample_format format,
+                             sample_grid grid = {},
+                             std::stop_token stop = {}) const;
 };
 }

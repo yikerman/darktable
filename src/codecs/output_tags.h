@@ -12,6 +12,6 @@
 
 namespace dt
 {
-std::optional<cicp_tags> output_cicp(const bound_target &target);
-std::optional<pinned_asset> output_icc(const bound_target &target);
+std::optional<cicp_tags> output_cicp (const bound_target &target);
+std::optional<pinned_asset> output_icc (const bound_target &target);
 }

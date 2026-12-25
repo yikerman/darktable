@@ -18,5 +18,5 @@ struct place
   std::vector<point> outline;
 };
 
-std::vector<place> parse_places(std::string_view xml);
+std::vector<place> parse_places (std::string_view xml);
 }

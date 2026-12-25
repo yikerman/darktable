@@ -11,5 +11,5 @@
 
 namespace dt::geo
 {
-metadata_fields read_fields(std::span<const std::uint8_t> bytes);
+metadata_fields read_fields (std::span<const std::uint8_t> bytes);
 }

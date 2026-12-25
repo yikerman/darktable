@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "ir/edit_events.h"
 #include "core/work_queue.h"
+#include "ir/edit_events.h"
 #include "ir/request.h"
 
 namespace dt
@@ -27,24 +27,37 @@ class render_view
 {
 public:
   using frame_ptr = std::shared_ptr<const render_frame>;
-  using renderer = std::function<frame_ptr(request_ptr, std::stop_token)>;
+  using renderer = std::function<frame_ptr (request_ptr, std::stop_token)>;
 
-  render_view(session_id session, view_id view);
-  render_view(const render_view &) = delete;
-  ~render_view();
+  render_view (session_id session, view_id view);
+  render_view (const render_view &) = delete;
+  ~render_view ();
 
-  void observe(edit_events &events, std::function<void(const live_edit &)> changed);
-  void hide();
-  void show() { visible = true; }
-  request_id request(request_ptr input);
-  bool current(request_id id) const;
+  void observe (edit_events &events,
+                std::function<void (const live_edit &)> changed);
+  void hide ();
+  void
+  show ()
+  {
+    visible = true;
+  }
+  request_id request (request_ptr input);
+  bool current (request_id id) const;
 
   // poll outside paint. a current failure is rethrown once, leaving the last
   // accepted frame available to draw. a cache hit may complete directly.
-  bool poll(work_queue &queue, const renderer &render);
-  bool accept(request_id id, frame_ptr frame);
-  bool busy() const { return bool(wanted); }
-  std::shared_ptr<const view_frame> accepted() const { return displayed; }
+  bool poll (work_queue &queue, const renderer &render);
+  bool accept (request_id id, frame_ptr frame);
+  bool
+  busy () const
+  {
+    return bool (wanted);
+  }
+  std::shared_ptr<const view_frame>
+  accepted () const
+  {
+    return displayed;
+  }
 
 private:
   struct submission
@@ -59,7 +72,7 @@ private:
     job<frame_ptr> task;
   };
 
-  void invalidate();
+  void invalidate ();
 
   request_id latest;
   bool visible = true;

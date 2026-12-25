@@ -9,13 +9,15 @@
 
 #include "catalog/browse.h"
 
-#include <gtk/gtk.h>
 #include <functional>
+#include <gtk/gtk.h>
 
 namespace dt
 {
-// the panel owns pending edits and forgets them on unmap. refresh after changing the selection.
-GtkWidget *metadata_panel(catalog_store &store, edit_events &events, browse_session &browse,
-                          std::function<void(std::string)> report = {});
-void refresh_metadata(GtkWidget *panel);
+// the panel owns pending edits and forgets them on unmap. refresh after
+// changing the selection.
+GtkWidget *metadata_panel (catalog_store &store, edit_events &events,
+                           browse_session &browse,
+                           std::function<void (std::string)> report = {});
+void refresh_metadata (GtkWidget *panel);
 }

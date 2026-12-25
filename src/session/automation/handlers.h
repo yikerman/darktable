@@ -13,50 +13,61 @@ namespace dt::automation
 {
 // handlers validate and capture on the owner thread. work only touches what it
 // captured, and hands the owner a step to commit or report its result.
-using finish = std::function<reply(context &)>;
+using finish = std::function<reply (context &)>;
 struct work
 {
-  std::function<finish(std::stop_token)> run;
+  std::function<finish (std::stop_token)> run;
   finish canceled{}; // undoes what the handler prepared if run never starts
 };
 using step = std::variant<reply, work>;
-using handler = step (*)(context &, const record &);
+using handler = step (*) (context &, const record &);
 
 struct rejection : std::runtime_error
 {
-  rejection(outcome status, const std::string &message) : std::runtime_error(message), status(status) {}
+  rejection (outcome status, const std::string &message)
+      : std::runtime_error (message), status (status)
+  {
+  }
   outcome status;
 };
 
-[[noreturn]] void reject(const std::string &message);
+[[noreturn]] void reject (const std::string &message);
 
 // absent and null are the same. any other type is an error, never a default.
-template<typename T> const T *find(const record &arguments, std::string_view name)
+template <typename T>
+const T *
+find (const record &arguments, std::string_view name)
 {
-  const auto it = arguments.find(name);
-  if(it == arguments.end() || it->second.as<std::nullptr_t>()) return nullptr;
-  const auto *found = it->second.as<T>();
-  if constexpr(std::is_same_v<T, record>)
-  {
-    // an empty Lua table can be either
-    static const record none;
-    if(const auto *items = it->second.as<list>(); items && items->empty()) return &none;
-  }
-  if(!found) reject("wrong type for " + std::string(name));
+  const auto it = arguments.find (name);
+  if (it == arguments.end () || it->second.as<std::nullptr_t> ())
+    return nullptr;
+  const auto *found = it->second.as<T> ();
+  if constexpr (std::is_same_v<T, record>)
+    {
+      // an empty Lua table can be either
+      static const record none;
+      if (const auto *items = it->second.as<list> (); items && items->empty ())
+        return &none;
+    }
+  if (!found)
+    reject ("wrong type for " + std::string (name));
   return found;
 }
 
-template<typename T> T get(const record &arguments, std::string_view name, T fallback = {})
+template <typename T>
+T
+get (const record &arguments, std::string_view name, T fallback = {})
 {
-  const auto *found = find<T>(arguments, name);
+  const auto *found = find<T> (arguments, name);
   return found ? *found : fallback;
 }
 
-int get_int(const record &arguments, std::string_view name, int fallback, int minimum, int maximum);
-std::optional<double> number(const value &v);
+int get_int (const record &arguments, std::string_view name, int fallback,
+             int minimum, int maximum);
+std::optional<double> number (const value &v);
 
-version_info target(context &c, const value &v);
-version_info image(context &c, const record &arguments);
+version_info target (context &c, const value &v);
+version_info image (context &c, const record &arguments);
 struct photo
 {
   version_info version;
@@ -64,29 +75,34 @@ struct photo
   revision_resources resources;
 };
 // the accepted edit, or the current one of a live session
-photo capture(context &c, const version_info &version, original_bindings &originals);
-// one transaction for all heads. any version changed since it was named rejects the whole group.
-reply save_all(context &c, const std::vector<photo> &photos);
-std::vector<version_info> targets(context &c, const record &arguments);
-// writes to a version that is open elsewhere in this process would strand its session
-void require_closed(context &c, std::span<const version_info> versions);
+photo capture (context &c, const version_info &version,
+               original_bindings &originals);
+// one transaction for all heads. any version changed since it was named
+// rejects the whole group.
+reply save_all (context &c, const std::vector<photo> &photos);
+std::vector<version_info> targets (context &c, const record &arguments);
+// writes to a version that is open elsewhere in this process would strand its
+// session
+void require_closed (context &c, std::span<const version_info> versions);
 
-value describe(const settings &params);
-record describe(const instance &item);
-const char *operation_name(const settings &params);
-value operation_schema(std::string_view name);
-std::vector<std::string> operation_names();
-settings default_settings(std::string_view name);
-settings patch(settings params, const record &fields, exposure_facts facts = {});
-void change(edit_session &session, edit_actions &actions, const list &changes, exposure_facts facts = {});
+value describe (const settings &params);
+record describe (const instance &item);
+const char *operation_name (const settings &params);
+value operation_schema (std::string_view name);
+std::vector<std::string> operation_names ();
+settings default_settings (std::string_view name);
+settings patch (settings params, const record &fields,
+                exposure_facts facts = {});
+void change (edit_session &session, edit_actions &actions, const list &changes,
+             exposure_facts facts = {});
 
-exposure_facts camera_facts(const pinned_source &source);
+exposure_facts camera_facts (const pinned_source &source);
 
-step import_images(context &, const record &);
-step render(context &, const record &);
-step image_stats(context &, const record &);
-step get_metadata(context &, const record &);
-step reset_history(context &, const record &);
-step apply_style(context &, const record &);
-step export_images(context &, const record &);
+step import_images (context &, const record &);
+step render (context &, const record &);
+step image_stats (context &, const record &);
+step get_metadata (context &, const record &);
+step reset_history (context &, const record &);
+step apply_style (context &, const record &);
+step export_images (context &, const record &);
 }

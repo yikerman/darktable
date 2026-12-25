@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "session/camera_session.hpp"
 #include "runtime/frame_output.h"
+#include "session/camera_session.hpp"
 
 namespace dt::camera
 {
@@ -30,29 +30,29 @@ struct report
 class controller
 {
 public:
-  controller(std::filesystem::path database, work_queue &workers, bound_target monitor,
-             provider driver = gphoto());
-  ~controller();
-  controller(const controller &) = delete;
+  controller (std::filesystem::path database, work_queue &workers,
+              bound_target monitor, provider driver = gphoto ());
+  ~controller ();
+  controller (const controller &) = delete;
 
-  bool available() const;
-  bool connected() const;
-  bool busy() const;
-  void detect();
-  void connect(address id, destination settings);
-  void disconnect();
-  void cancel();
-  void start(destination settings);
-  void change(std::string key, value setting);
-  void read_settings();
-  void capture(sequence settings);
-  void list();
-  void download(std::vector<object> files);
-  void thumbnail(object file);
-  void live(bool on);
-  void frame_rate(int fps);
-  void set_monitor(bound_target monitor);
-  report poll();
+  bool available () const;
+  bool connected () const;
+  bool busy () const;
+  void detect ();
+  void connect (address id, destination settings);
+  void disconnect ();
+  void cancel ();
+  void start (destination settings);
+  void change (std::string key, value setting);
+  void read_settings ();
+  void capture (sequence settings);
+  void list ();
+  void download (std::vector<object> files);
+  void thumbnail (object file);
+  void live (bool on);
+  void frame_rate (int fps);
+  void set_monitor (bound_target monitor);
+  report poll ();
 
 private:
   struct state;

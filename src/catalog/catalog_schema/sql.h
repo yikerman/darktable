@@ -24,30 +24,49 @@ namespace dt
 class statement
 {
   using bytes = std::span<const std::uint8_t>;
-  using value = std::variant<std::nullptr_t, std::int64_t, double, std::string_view, bytes>;
+  using value = std::variant<std::nullptr_t, std::int64_t, double,
+                             std::string_view, bytes>;
 
 public:
-  template<class... Args>
-  statement(catalog_store &store, const char *sql, const Args &...args)
-    : statement(store, nullptr, sql, { args... }) {}
+  template <class... Args>
+  statement (catalog_store &store, const char *sql, const Args &...args)
+      : statement (store, nullptr, sql, { args... })
+  {
+  }
 
-  template<class... Args>
-  statement(catalog_write &tx, const char *sql, const Args &...args)
-    : statement(tx.store, &tx, sql, { args... }) {}
+  template <class... Args>
+  statement (catalog_write &tx, const char *sql, const Args &...args)
+      : statement (tx.store, &tx, sql, { args... })
+  {
+  }
 
-  statement(const statement &) = delete;
-  bool step();
-  std::int64_t run();
-  bool is_null(int i) const { return sqlite3_column_type(stmt.get(), i) == SQLITE_NULL; }
-  std::int64_t integer(int i) const { return sqlite3_column_int64(stmt.get(), i); }
-  double real(int i) const { return sqlite3_column_double(stmt.get(), i); }
-  std::string text(int i) const;
-  bytes blob(int i) const;
+  statement (const statement &) = delete;
+  bool step ();
+  std::int64_t run ();
+  bool
+  is_null (int i) const
+  {
+    return sqlite3_column_type (stmt.get (), i) == SQLITE_NULL;
+  }
+  std::int64_t
+  integer (int i) const
+  {
+    return sqlite3_column_int64 (stmt.get (), i);
+  }
+  double
+  real (int i) const
+  {
+    return sqlite3_column_double (stmt.get (), i);
+  }
+  std::string text (int i) const;
+  bytes blob (int i) const;
 
 private:
-  statement(catalog_store &store, catalog_write *writer, const char *sql,
-            std::initializer_list<value> args);
-  std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt{ nullptr, sqlite3_finalize };
+  statement (catalog_store &store, catalog_write *writer, const char *sql,
+             std::initializer_list<value> args);
+  std::unique_ptr<sqlite3_stmt, decltype (&sqlite3_finalize)> stmt{
+    nullptr, sqlite3_finalize
+  };
   catalog_write *writer;
   bool done = false;
 };

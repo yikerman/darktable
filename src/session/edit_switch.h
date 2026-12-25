@@ -16,12 +16,13 @@ struct image_request
 {
   version_id version;
   std::uint64_t sequence;
-  bool operator==(const image_request &) const = default;
+  bool operator== (const image_request &) const = default;
 };
 
 struct bound_image
 {
-  bound_image(catalog_store &store, version_id version, edit_events &events, exposure_facts facts = {});
+  bound_image (catalog_store &store, version_id version, edit_events &events,
+               exposure_facts facts = {});
   document_session document;
   edit_actions actions;
 };
@@ -29,13 +30,22 @@ struct bound_image
 class edit_switch
 {
 public:
-  explicit edit_switch(edit_events &events) : events(events) {}
+  explicit edit_switch (edit_events &events) : events (events) {}
 
-  std::shared_ptr<bound_image> current() const { return bound; }
-  std::optional<image_request> requested() const { return pending; }
-  std::optional<image_request> request(catalog_store &store, version_id version);
-  bool complete(image_request token, std::shared_ptr<bound_image> ready);
-  bool open(catalog_store &store, version_id version);
+  std::shared_ptr<bound_image>
+  current () const
+  {
+    return bound;
+  }
+  std::optional<image_request>
+  requested () const
+  {
+    return pending;
+  }
+  std::optional<image_request> request (catalog_store &store,
+                                        version_id version);
+  bool complete (image_request token, std::shared_ptr<bound_image> ready);
+  bool open (catalog_store &store, version_id version);
 
 private:
   edit_events &events;

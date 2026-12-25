@@ -12,21 +12,28 @@
 namespace dt
 {
 // three-tap hat transform from Marco Rossini's GIMP wavelet decomposition
-template<typename Image>
-Halide::Func wavelet_low(const Image &input, Halide::Expr step)
+template <typename Image>
+Halide::Func
+wavelet_low (const Image &input, Halide::Expr step)
 {
   using namespace Halide;
   Var x, y, c;
-  const auto neighbor = [&](Expr pos, int axis, int sign) {
-    const Expr lo = input.dim(axis).min(), hi = input.dim(axis).max();
-    const Expr sample = pos + sign * min(step, hi - lo);
-    return clamp(select(sample < lo, 2 * lo - sample, sample > hi, 2 * hi - sample, sample), lo, hi);
-  };
+  const auto neighbor = [&] (Expr pos, int axis, int sign)
+    {
+      const Expr lo = input.dim (axis).min (), hi = input.dim (axis).max ();
+      const Expr sample = pos + sign * min (step, hi - lo);
+      return clamp (select (sample<lo, 2 * lo - sample, sample> hi,
+                            2 * hi - sample, sample),
+                    lo, hi);
+    };
   Func vertical, low;
-  vertical(x, y, c) = 2.f * input(x, y, c) + input(x, neighbor(y, 1, -1), c)
-                                             + input(x, neighbor(y, 1, 1), c);
-  low(x, y, c) = (2.f * vertical(x, y, c) + vertical(neighbor(x, 0, -1), y, c)
-                                            + vertical(neighbor(x, 0, 1), y, c)) / 16.f;
+  vertical (x, y, c) = 2.f * input (x, y, c)
+                       + input (x, neighbor (y, 1, -1), c)
+                       + input (x, neighbor (y, 1, 1), c);
+  low (x, y, c)
+      = (2.f * vertical (x, y, c) + vertical (neighbor (x, 0, -1), y, c)
+         + vertical (neighbor (x, 0, 1), y, c))
+        / 16.f;
   return low;
 }
 }

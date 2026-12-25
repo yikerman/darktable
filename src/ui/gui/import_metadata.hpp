@@ -7,14 +7,14 @@
 
 #pragma once
 
-#include "session/jobs/film_jobs.hpp"
 #include "session/jobs/export_batch.h"
+#include "session/jobs/film_jobs.hpp"
 #include "ui/gui/desktop/transfer.h"
 
 namespace dt
 {
-void show_import(GtkWindow *parent, const import_options &defaults,
-                 std::function<void(local_files, import_options)> submit);
-void show_export(GtkWindow *parent, const export_settings &defaults,
-                 std::function<void(export_settings)> submit);
+void show_import (GtkWindow *parent, const import_options &defaults,
+                  std::function<void (local_files, import_options)> submit);
+void show_export (GtkWindow *parent, const export_settings &defaults,
+                  std::function<void (export_settings)> submit);
 }

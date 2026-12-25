@@ -9,5 +9,10 @@
 
 namespace dt
 {
-enum class backend { cpu, opencl, vulkan };
+enum class backend
+{
+  cpu,
+  opencl,
+  vulkan
+};
 }

@@ -11,10 +11,11 @@
 
 namespace dt::ops
 {
-panel_content colorize_panel(const panel_context &context, instance_id id)
+panel_content
+colorize_panel (const panel_context &context, instance_id id)
 {
-  auto panel = field_panel(context, id);
-  add_tint_picker(panel, "hue", "saturation", _("pick color from image"));
+  auto panel = field_panel (context, id);
+  add_tint_picker (panel, "hue", "saturation", _ ("pick color from image"));
   return panel;
 }
 }

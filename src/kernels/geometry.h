@@ -11,25 +11,26 @@
 
 namespace dt
 {
-template<typename Input, typename Output>
-void schedule_geometry(const Halide::Target &target, Input &input, Output &output,
-                       Halide::Var x, Halide::Var y, Halide::Var c)
+template <typename Input, typename Output>
+void
+schedule_geometry (const Halide::Target &target, Input &input, Output &output,
+                   Halide::Var x, Halide::Var y, Halide::Var c)
 {
   using namespace Halide;
   // raster masks and images share the same mapping
-  const Expr channels = output.dim(2).extent();
-  input.dim(0).set_stride(channels);
-  input.dim(2).set_bounds(0, channels).set_stride(1);
-  output.dim(0).set_stride(channels);
-  output.dim(2).set_min(0).set_stride(1);
-  output.reorder(c, x, y);
-  if(target.has_gpu_feature())
-  {
-    Var xi, yi;
-    output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-  }
+  const Expr channels = output.dim (2).extent ();
+  input.dim (0).set_stride (channels);
+  input.dim (2).set_bounds (0, channels).set_stride (1);
+  output.dim (0).set_stride (channels);
+  output.dim (2).set_min (0).set_stride (1);
+  output.reorder (c, x, y);
+  if (target.has_gpu_feature ())
+    {
+      Var xi, yi;
+      output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
   else
-    output.parallel(y);
+    output.parallel (y);
 }
 }
 // clang-format off

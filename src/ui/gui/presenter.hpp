@@ -8,8 +8,8 @@
 #pragma once
 
 #include "runtime/photo.h"
-#include "ui/gui/desktop/input.h"
 #include "session/render_view.h"
+#include "ui/gui/desktop/input.h"
 
 #include <gtk/gtk.h>
 
@@ -23,8 +23,8 @@ struct canvas_transform
   double scale;
 
   // global frame sample centers <-> logical widget coordinates
-  pixel_point forward(pixel_point sample) const;
-  pixel_point reverse(pixel_point widget) const;
+  pixel_point forward (pixel_point sample) const;
+  pixel_point reverse (pixel_point widget) const;
 };
 
 // the geometry of the photograph on screen, which can be older than the edit
@@ -35,73 +35,103 @@ struct canvas_frame
   pixel_rect original; // see photo_frame
 
   // empty while the shown photograph lacks the instance
-  std::optional<edit_projection> project(instance_id id) const;
+  std::optional<edit_projection> project (instance_id id) const;
 };
 
-enum class tool_key { accept, cancel };
+enum class tool_key
+{
+  accept,
+  cancel
+};
 
 struct canvas_tool
 {
   // begin returns whether the tool takes the drag, otherwise the canvas pans.
   // every begin it takes is followed by exactly one end or cancel
-  std::function<bool(drag_phase, pointer_sample, const canvas_frame &)> drag{};
+  std::function<bool (drag_phase, pointer_sample, const canvas_frame &)>
+      drag{};
   // empty when the pointer leaves. silent during a drag
-  std::function<void(std::optional<pointer_sample>, const canvas_frame &)> hover{};
+  std::function<void (std::optional<pointer_sample>, const canvas_frame &)>
+      hover{};
   // false leaves the scroll to the zoom
-  std::function<bool(pointer_sample, double dx, double dy, const canvas_frame &)> scroll{};
-  std::function<void(GtkSnapshot *, const canvas_frame &)> overlay{};
+  std::function<bool (pointer_sample, double dx, double dy,
+                      const canvas_frame &)>
+      scroll{};
+  std::function<void (GtkSnapshot *, const canvas_frame &)> overlay{};
   // return or escape outside a drag. an unhandled cancel ends the tool
-  std::function<bool(tool_key)> key{};
-  // adjust what the canvas renders for the tool. region and display are the canvas's own
-  std::function<void(render_options &)> view{};
+  std::function<bool (tool_key)> key{};
+  // adjust what the canvas renders for the tool. region and display are the
+  // canvas's own
+  std::function<void (render_options &)> view{};
   // the canvas ended the tool: drop anything unfinished
-  std::function<void()> ended{};
+  std::function<void ()> ended{};
 };
 
 // the one owner of a canvas. another claim, escape, a new photograph or the
-// destruction of the canvas ends it. destroying the claim gives the canvas back
+// destruction of the canvas ends it. destroying the claim gives the canvas
+// back
 class canvas_claim
 {
 public:
-  ~canvas_claim() { release(); }
-  canvas_claim(const canvas_claim &) = delete;
+  ~canvas_claim () { release (); }
+  canvas_claim (const canvas_claim &) = delete;
 
-  bool active() const { return canvas; }
-  void redraw() const;  // the overlay changed
-  void render() const;  // the view changed
-  void set_cursor(const char *name) const;
-  void release() { detach(false); }
-  void end() { detach(true); }
+  bool
+  active () const
+  {
+    return canvas;
+  }
+  void redraw () const; // the overlay changed
+  void render () const; // the view changed
+  void set_cursor (const char *name) const;
+  void
+  release ()
+  {
+    detach (false);
+  }
+  void
+  end ()
+  {
+    detach (true);
+  }
 
 private:
-  canvas_claim(GtkWidget *canvas, canvas_tool tool)
-    : canvas(canvas), tool(std::make_shared<const canvas_tool>(std::move(tool))) {}
-  void detach(bool notify);
+  canvas_claim (GtkWidget *canvas, canvas_tool tool)
+      : canvas (canvas),
+        tool (std::make_shared<const canvas_tool> (std::move (tool)))
+  {
+  }
+  void detach (bool notify);
 
   GtkWidget *canvas;
   // a callback can destroy the claim
   std::shared_ptr<const canvas_tool> tool;
   friend struct canvas_state;
-  friend std::shared_ptr<canvas_claim> claim_canvas(GtkWidget *canvas, canvas_tool tool);
+  friend std::shared_ptr<canvas_claim> claim_canvas (GtkWidget *canvas,
+                                                     canvas_tool tool);
 };
 
-[[nodiscard]] std::shared_ptr<canvas_claim> claim_canvas(GtkWidget *canvas, canvas_tool tool);
+[[nodiscard]] std::shared_ptr<canvas_claim> claim_canvas (GtkWidget *canvas,
+                                                          canvas_tool tool);
 // apply the view of the tool to the next request. see refresh in bind_canvas
-void adjust_view(GtkWidget *canvas, render_options &options);
-// the host routes the keys of its whole window, so the focus can stay on a panel
-bool canvas_key(GtkWidget *canvas, guint key, GdkModifierType modifiers);
+void adjust_view (GtkWidget *canvas, render_options &options);
+// the host routes the keys of its whole window, so the focus can stay on a
+// panel
+bool canvas_key (GtkWidget *canvas, guint key, GdkModifierType modifiers);
 
-GdkTexture *frame_texture(const render_frame &frame);
+GdkTexture *frame_texture (const render_frame &frame);
 // premultiplied sRGB for Cairo display composition
-std::shared_ptr<cairo_surface_t> texture_surface(GdkTexture *texture);
-GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view, pixel_rect original = {},
-                        std::function<void()> refresh = {});
+std::shared_ptr<cairo_surface_t> texture_surface (GdkTexture *texture);
+GtkWidget *image_canvas (const char *label, std::shared_ptr<render_view> view,
+                         pixel_rect original = {},
+                         std::function<void ()> refresh = {});
 // a tool needs the original frame for its projections
-void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view, pixel_rect original = {},
-                 std::function<void()> refresh = {});
-bool present_canvas(GtkWidget *canvas);
-std::optional<canvas_transform> canvas_mapping(GtkWidget *canvas);
-void pan_canvas(GtkWidget *canvas, double dx, double dy);
-void zoom_canvas(GtkWidget *canvas, pixel_point anchor, double factor);
-void fit_canvas(GtkWidget *canvas);
+void bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
+                  pixel_rect original = {},
+                  std::function<void ()> refresh = {});
+bool present_canvas (GtkWidget *canvas);
+std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
+void pan_canvas (GtkWidget *canvas, double dx, double dy);
+void zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor);
+void fit_canvas (GtkWidget *canvas);
 }

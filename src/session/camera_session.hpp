@@ -22,7 +22,7 @@ struct destination
   std::string jobcode = "session";
   std::string pattern = "{jobcode}_{sequence}";
   import_options defaults{};
-  void validate() const;
+  void validate () const;
 };
 
 struct sequence
@@ -32,39 +32,62 @@ struct sequence
   std::chrono::milliseconds delay{};
   int brackets = 0, step = 1;
 
-  int total() const { return count * (2 * brackets + 1); }
+  int
+  total () const
+  {
+    return count * (2 * brackets + 1);
+  }
 };
 
 struct arrival
 {
   object remote;
   std::filesystem::path path;
-  std::optional<version_id> version; // absent for an already imported file or a skipped JPEG
+  std::optional<version_id>
+      version; // absent for an already imported file or a skipped JPEG
 };
 
-using notification = std::function<void(arrival)>;
+using notification = std::function<void (arrival)>;
 
 class session
 {
 public:
-  session(address id, std::unique_ptr<device> camera, destination settings);
-  ~session();
-  session(const session &) = delete;
-  capabilities supports() const { return camera->supports(); }
-  std::vector<property> settings(std::stop_token stop);
-  void set(const std::string &key, const value &next, std::stop_token stop);
-  void start(destination settings);
+  session (address id, std::unique_ptr<device> camera, destination settings);
+  ~session ();
+  session (const session &) = delete;
+  capabilities
+  supports () const
+  {
+    return camera->supports ();
+  }
+  std::vector<property> settings (std::stop_token stop);
+  void set (const std::string &key, const value &next, std::stop_token stop);
+  void start (destination settings);
 
-  std::vector<object> files(std::stop_token stop) { return camera->files(stop); }
-  pinned_source thumbnail(const object &file, std::stop_token stop) { return camera->download(file, true, stop); }
-  void live(bool enabled, std::stop_token stop);
-  pinned_source preview(std::stop_token stop);
-  event listen(std::stop_token stop) { return camera->listen(stop); }
+  std::vector<object>
+  files (std::stop_token stop)
+  {
+    return camera->files (stop);
+  }
+  pinned_source
+  thumbnail (const object &file, std::stop_token stop)
+  {
+    return camera->download (file, true, stop);
+  }
+  void live (bool enabled, std::stop_token stop);
+  pinned_source preview (std::stop_token stop);
+  event
+  listen (std::stop_token stop)
+  {
+    return camera->listen (stop);
+  }
 
   // imported originals are committed by this worker. forward notices to the
   // desktop event bus only on its owning thread
-  arrival receive(catalog_store &store, const object &file, std::stop_token stop);
-  void capture(catalog_store &store, const sequence &shots, const notification &report, std::stop_token stop);
+  arrival receive (catalog_store &store, const object &file,
+                   std::stop_token stop);
+  void capture (catalog_store &store, const sequence &shots,
+                const notification &report, std::stop_token stop);
 
 private:
   address id;

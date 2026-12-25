@@ -14,27 +14,38 @@ namespace dt
 {
 struct LinearRGB
 {
-  RGB operator()(const RGB &rgb) const { return rgb; }
-};
-
-template<bool Decode>
-struct HDRTransfer
-{
-  Halide::GeneratorInput<int> transfer{ Decode ? "input_transfer" : "work_transfer" };
-
-  RGB operator()(const RGB &rgb) const
+  RGB
+  operator() (const RGB &rgb) const
   {
-    return Decode ? decode_hdr(rgb, transfer) : encode_hdr(rgb, transfer);
+    return rgb;
   }
 };
 
-template<bool Source>
-struct ProfileCurves
+template <bool Decode> struct HDRTransfer
 {
-  Halide::GeneratorInput<Halide::Buffer<float, 1>[3]> luts{ Source ? "input_luts" : "work_luts" };
-  Halide::GeneratorInput<float[9]> coeff{ Source ? "input_coeff" : "work_coeff" };
+  Halide::GeneratorInput<int> transfer{ Decode ? "input_transfer"
+                                               : "work_transfer" };
 
-  RGB operator()(const RGB &v) const { return apply_trc(v, luts, coeff); }
+  RGB
+  operator() (const RGB &rgb) const
+  {
+    return Decode ? decode_hdr (rgb, transfer) : encode_hdr (rgb, transfer);
+  }
+};
+
+template <bool Source> struct ProfileCurves
+{
+  Halide::GeneratorInput<Halide::Buffer<float, 1>[3]> luts{
+    Source ? "input_luts" : "work_luts"
+  };
+  Halide::GeneratorInput<float[9]> coeff{ Source ? "input_coeff"
+                                                 : "work_coeff" };
+
+  RGB
+  operator() (const RGB &v) const
+  {
+    return apply_trc (v, luts, coeff);
+  }
 };
 }
 // clang-format off

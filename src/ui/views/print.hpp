@@ -15,16 +15,17 @@ namespace dt
 class print_view
 {
 public:
-  print_view(std::filesystem::path database, browse_session &browse, edit_events &events,
-             work_queue &queue, std::shared_ptr<render_dispatch> engine, bound_target monitor,
-             printing::service device = printing::cups_service());
-  ~print_view();
-  print_view(const print_view &) = delete;
+  print_view (std::filesystem::path database, browse_session &browse,
+              edit_events &events, work_queue &queue,
+              std::shared_ptr<render_dispatch> engine, bound_target monitor,
+              printing::service device = printing::cups_service ());
+  ~print_view ();
+  print_view (const print_view &) = delete;
 
-  GtkWidget *widget() const;
-  bool busy() const;
-  void refresh();
-  void set_monitor(bound_target target);
+  GtkWidget *widget () const;
+  bool busy () const;
+  void refresh ();
+  void set_monitor (bound_target target);
 
 private:
   struct state;

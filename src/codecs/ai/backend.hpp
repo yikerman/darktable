@@ -14,8 +14,21 @@
 
 namespace dt::ai
 {
-enum class type { f32, f16, u8, i8, i32, i64 };
-enum class optimization { none, basic, full };
+enum class type
+{
+  f32,
+  f16,
+  u8,
+  i8,
+  i32,
+  i64
+};
+enum class optimization
+{
+  none,
+  basic,
+  full
+};
 
 struct port
 {
@@ -29,8 +42,10 @@ struct port
 struct tensor
 {
   std::vector<std::int64_t> shape;
-  std::variant<std::vector<float>, std::vector<std::uint8_t>, std::vector<std::int8_t>,
-               std::vector<std::int32_t>, std::vector<std::int64_t>> values;
+  std::variant<std::vector<float>, std::vector<std::uint8_t>,
+               std::vector<std::int8_t>, std::vector<std::int32_t>,
+               std::vector<std::int64_t>>
+      values;
 };
 
 struct session_options
@@ -45,9 +60,9 @@ class session;
 class runtime
 {
 public:
-  runtime();
-  std::span<const inference_provider> providers() const;
-  session load(bound_model model, const session_options &options = {}) const;
+  runtime ();
+  std::span<const inference_provider> providers () const;
+  session load (bound_model model, const session_options &options = {}) const;
 
 private:
   struct environment;
@@ -58,14 +73,15 @@ private:
 class session
 {
 public:
-  std::span<const port> inputs() const;
-  std::span<const port> outputs() const;
-  std::vector<tensor> run(std::span<const tensor> inputs, std::stop_token stop = {}) const;
+  std::span<const port> inputs () const;
+  std::span<const port> outputs () const;
+  std::vector<tensor> run (std::span<const tensor> inputs,
+                           std::stop_token stop = {}) const;
 
 private:
   struct model;
   std::shared_ptr<model> data;
-  explicit session(std::shared_ptr<model> value) : data(std::move(value)) {}
+  explicit session (std::shared_ptr<model> value) : data (std::move (value)) {}
   friend class runtime;
 };
 }

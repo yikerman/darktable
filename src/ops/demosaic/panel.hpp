@@ -11,5 +11,5 @@
 
 namespace dt
 {
-panel_definition demosaic_panel();
+panel_definition demosaic_panel ();
 }

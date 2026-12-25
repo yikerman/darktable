@@ -14,15 +14,19 @@
 
 namespace dt
 {
-void write_bytes(int fd, std::span<const std::uint8_t> bytes, std::stop_token stop)
+void
+write_bytes (int fd, std::span<const std::uint8_t> bytes, std::stop_token stop)
 {
-  while(!bytes.empty())
-  {
-    check_canceled(stop);
-    const auto n = write(fd, bytes.data(), std::min<std::size_t>(bytes.size(), 1 << 20));
-    if(n < 0 && errno == EINTR) continue;
-    if(n <= 0) throw std::system_error(n ? errno : EIO, std::generic_category());
-    bytes = bytes.subspan(n);
-  }
+  while (!bytes.empty ())
+    {
+      check_canceled (stop);
+      const auto n = write (fd, bytes.data (),
+                            std::min<std::size_t> (bytes.size (), 1 << 20));
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        throw std::system_error (n ? errno : EIO, std::generic_category ());
+      bytes = bytes.subspan (n);
+    }
 }
 }

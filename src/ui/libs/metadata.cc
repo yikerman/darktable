@@ -12,18 +12,26 @@
 
 namespace dt
 {
-static panel_instance _metadata(desk &d)
+static panel_instance
+_metadata (desk &d)
 {
-  auto *panel = metadata_panel(d.store(), d.events(), d.browse(), [&d](std::string text) { d.report(text); });
-  return {.widget = panel, .update = [panel] { refresh_metadata(panel); }};
+  auto *panel = metadata_panel (d.store (), d.events (), d.browse (),
+                                [&d] (std::string text) { d.report (text); });
+  return { .widget = panel, .update = [panel] { refresh_metadata (panel); } };
 }
 
 namespace parts
 {
 extern const part metadata{
-  .panels = {{.name = "metadata", .label = N_("metadata and tags"), .views = {"lighttable", "map"},
-              .side = panel_side::right, .position = 30, .build = _metadata,
-              .help = "module-reference/utility-modules/shared/metadata-editor/"}}
+  .panels
+  = { { .name = "metadata",
+        .label = N_ ("metadata and tags"),
+        .views = { "lighttable", "map" },
+        .side = panel_side::right,
+        .position = 30,
+        .build = _metadata,
+        .help
+        = "module-reference/utility-modules/shared/metadata-editor/" } }
 };
 }
 }

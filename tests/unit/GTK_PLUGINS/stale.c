@@ -8,12 +8,14 @@
 #include <stdlib.h>
 
 // a loader that checks the ABI after dlopen has already run this
-__attribute__((constructor)) static void _loaded(void)
+__attribute__ ((constructor)) static void
+_loaded (void)
 {
-  _Exit(42);
+  _Exit (42);
 }
 
-int dt_module_dt_version(void)
+int
+dt_module_dt_version (void)
 {
   return -1;
 }

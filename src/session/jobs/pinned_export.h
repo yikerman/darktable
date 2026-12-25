@@ -25,16 +25,22 @@ struct pinned_export
   std::shared_ptr<render_dispatch> execution{};
 };
 
-pinned_export pin_export(edit_session::snapshot root, const revision_resources &available,
-                         render_options options, export_output output,
-                         std::optional<bound_target> replacement = {});
+pinned_export pin_export (edit_session::snapshot root,
+                          const revision_resources &available,
+                          render_options options, export_output output,
+                          std::optional<bound_target> replacement = {});
 
-[[nodiscard]] auto submit_export(work_queue &queue, pinned_export input, auto deliver)
+[[nodiscard]] auto
+submit_export (work_queue &queue, pinned_export input, auto deliver)
 {
-  return queue.submit([input = std::move(input), deliver = std::move(deliver)](std::stop_token stop) {
-    check_canceled(stop);
-    // only the destination knows when cancellation gives way to publication
-    return deliver(input, stop);
-  });
+  return queue.submit (
+      [input = std::move (input),
+       deliver = std::move (deliver)] (std::stop_token stop)
+        {
+          check_canceled (stop);
+          // only the destination knows when cancellation gives way to
+          // publication
+          return deliver (input, stop);
+        });
 }
 }

@@ -14,5 +14,7 @@
 
 namespace dt::chart
 {
-GtkWindow *open_editor(GtkApplication *app, std::vector<std::filesystem::path> files = {}, bool lab_pfm = false);
+GtkWindow *open_editor (GtkApplication *app,
+                        std::vector<std::filesystem::path> files = {},
+                        bool lab_pfm = false);
 }

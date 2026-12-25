@@ -19,17 +19,25 @@ namespace dt
 {
 // only the frozen bytes are authoritative. neither an open descriptor nor
 // a private file mapping protects a queued render against in-place writes
-template<typename Id> class pinned_bytes
+template <typename Id> class pinned_bytes
 {
 public:
-  explicit pinned_bytes(std::span<const std::uint8_t> bytes);
-  static std::optional<pinned_bytes> read(const std::filesystem::path &path);
+  explicit pinned_bytes (std::span<const std::uint8_t> bytes);
+  static std::optional<pinned_bytes> read (const std::filesystem::path &path);
 
-  Id id() const { return identity; }
-  std::span<const std::uint8_t> bytes() const { return { data.get(), size }; }
+  Id
+  id () const
+  {
+    return identity;
+  }
+  std::span<const std::uint8_t>
+  bytes () const
+  {
+    return { data.get (), size };
+  }
 
 private:
-  pinned_bytes(std::shared_ptr<const std::uint8_t[]> data, std::size_t size);
+  pinned_bytes (std::shared_ptr<const std::uint8_t[]> data, std::size_t size);
 
   std::shared_ptr<const std::uint8_t[]> data;
   std::size_t size;
@@ -45,9 +53,13 @@ struct resolved_source
   bool offline;
 };
 
-enum class source_error { unavailable, changed };
+enum class source_error
+{
+  unavailable,
+  changed
+};
 
 std::variant<resolved_source, source_error>
-resolve_source(source_id expected, const std::filesystem::path &original,
-               const std::filesystem::path &offline_copy = {});
+resolve_source (source_id expected, const std::filesystem::path &original,
+                const std::filesystem::path &offline_copy = {});
 }

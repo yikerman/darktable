@@ -14,12 +14,20 @@ using namespace Halide;
 
 struct FromLab
 {
-  dt::RGB operator()(const dt::RGB &lab) const { return dt::lab_to_xyz(lab); }
+  dt::RGB
+  operator() (const dt::RGB &lab) const
+  {
+    return dt::lab_to_xyz (lab);
+  }
 };
 
 struct ToLab
 {
-  dt::RGB operator()(const dt::RGB &xyz) const { return dt::xyz_to_lab(xyz); }
+  dt::RGB
+  operator() (const dt::RGB &xyz) const
+  {
+    return dt::xyz_to_lab (xyz);
+  }
 };
 
 struct FrameTransfer
@@ -27,18 +35,19 @@ struct FrameTransfer
   GeneratorInput<float> headroom{ "headroom" };
   GeneratorInput<int> srgb{ "srgb" };
 
-  dt::RGB operator()(dt::RGB rgb) const
+  dt::RGB
+  operator() (dt::RGB rgb) const
   {
-    for(auto &v : rgb)
-    {
-      v = select(headroom > 0.f, clamp(v, 0.f, headroom), v);
-      v = select(srgb != 0, dt::encode_srgb(v), v);
-    }
+    for (auto &v : rgb)
+      {
+        v = select (headroom > 0.f, clamp (v, 0.f, headroom), v);
+        v = select (srgb != 0, dt::encode_srgb (v), v);
+      }
     return rgb;
   }
 };
 
-template<typename Decode, typename Encode>
+template <typename Decode, typename Encode>
 class Convert : public Generator<Convert<Decode, Encode>>
 {
 public:
@@ -48,27 +57,32 @@ public:
   Encode encode;
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const dt::RGB v = { input(x, y, 0), input(x, y, 1), input(x, y, 2) };
-    const auto decoded = decode(v);
-    auto result = encode(dt::transform(matrix, decoded));
+    const dt::RGB v = { input (x, y, 0), input (x, y, 1), input (x, y, 2) };
+    const auto decoded = decode (v);
+    auto result = encode (dt::transform (matrix, decoded));
     // the working matrices preserve the neutral axis. a rounding residual
     // in a* or b* would assign an arbitrary hue to a neutral sample
-    if constexpr(std::is_same_v<Decode, dt::LinearRGB> && std::is_same_v<Encode, ToLab>)
-    {
-      const Expr neutral = v[0] == v[1] && v[1] == v[2];
-      result[1] = select(neutral, 0.f, result[1]);
-      result[2] = select(neutral, 0.f, result[2]);
-    }
-    if constexpr(std::is_same_v<Decode, FromLab> && std::is_same_v<Encode, dt::LinearRGB>)
-    {
-      const Expr neutral = v[1] == 0.f && v[2] == 0.f;
-      for(auto &lane : result) lane = select(neutral, decoded[1], lane);
-    }
-    output(x, y, c) = mux(c, { result[0], result[1], result[2], input(x, y, 3) });
-    dt::schedule_rgba(this->get_target(), input, output, x, y, c);
+    if constexpr (std::is_same_v<Decode, dt::LinearRGB>
+                  && std::is_same_v<Encode, ToLab>)
+      {
+        const Expr neutral = v[0] == v[1] && v[1] == v[2];
+        result[1] = select (neutral, 0.f, result[1]);
+        result[2] = select (neutral, 0.f, result[2]);
+      }
+    if constexpr (std::is_same_v<Decode, FromLab>
+                  && std::is_same_v<Encode, dt::LinearRGB>)
+      {
+        const Expr neutral = v[1] == 0.f && v[2] == 0.f;
+        for (auto &lane : result)
+          lane = select (neutral, decoded[1], lane);
+      }
+    output (x, y, c)
+        = mux (c, { result[0], result[1], result[2], input (x, y, 3) });
+    dt::schedule_rgba (this->get_target (), input, output, x, y, c);
   }
 };
 
@@ -85,17 +99,17 @@ using HDRToTRC = Convert<dt::HDRTransfer<true>, dt::ProfileCurves<false>>;
 using TRCToTRC = Convert<dt::ProfileCurves<true>, dt::ProfileCurves<false>>;
 }
 
-HALIDE_REGISTER_GENERATOR(FrameRGB, dt_frame_rgb)
-HALIDE_REGISTER_GENERATOR(RGBToLab, dt_rgb_to_lab)
-HALIDE_REGISTER_GENERATOR(LabToRGB, dt_lab_to_rgb)
-HALIDE_REGISTER_GENERATOR(HDRToLab, dt_hdr_to_lab)
-HALIDE_REGISTER_GENERATOR(LabToHDR, dt_lab_to_hdr)
-HALIDE_REGISTER_GENERATOR(TRCToLab, dt_trc_to_lab)
-HALIDE_REGISTER_GENERATOR(LabToTRC, dt_lab_to_trc)
-HALIDE_REGISTER_GENERATOR(HDRToHDR, dt_hdr_to_hdr)
-HALIDE_REGISTER_GENERATOR(TRCToHDR, dt_trc_to_hdr)
-HALIDE_REGISTER_GENERATOR(HDRToTRC, dt_hdr_to_trc)
-HALIDE_REGISTER_GENERATOR(TRCToTRC, dt_trc_to_trc)
+HALIDE_REGISTER_GENERATOR (FrameRGB, dt_frame_rgb)
+HALIDE_REGISTER_GENERATOR (RGBToLab, dt_rgb_to_lab)
+HALIDE_REGISTER_GENERATOR (LabToRGB, dt_lab_to_rgb)
+HALIDE_REGISTER_GENERATOR (HDRToLab, dt_hdr_to_lab)
+HALIDE_REGISTER_GENERATOR (LabToHDR, dt_lab_to_hdr)
+HALIDE_REGISTER_GENERATOR (TRCToLab, dt_trc_to_lab)
+HALIDE_REGISTER_GENERATOR (LabToTRC, dt_lab_to_trc)
+HALIDE_REGISTER_GENERATOR (HDRToHDR, dt_hdr_to_hdr)
+HALIDE_REGISTER_GENERATOR (TRCToHDR, dt_trc_to_hdr)
+HALIDE_REGISTER_GENERATOR (HDRToTRC, dt_hdr_to_trc)
+HALIDE_REGISTER_GENERATOR (TRCToTRC, dt_trc_to_trc)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

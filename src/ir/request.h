@@ -8,27 +8,52 @@
 #pragma once
 
 #include "core/bound_target.h"
-#include "ir/revision_refs.h"
-#include "ir/exposure_edit.h"
 #include "core/encoded_image.h"
+#include "ir/exposure_edit.h"
+#include "ir/revision_refs.h"
 #include <set>
 
 namespace dt
 {
-enum class render_purpose { preview, thumbnail, export_file };
-enum class render_quality { full, proxy };
+enum class render_purpose
+{
+  preview,
+  thumbnail,
+  export_file
+};
+enum class render_quality
+{
+  full,
+  proxy
+};
 
 // a diagnostic picture replaces the blended result of one operation
 struct operation_view
 {
   instance_id id;
   operation_fields fields;
-  bool operator==(const operation_view &) const = default;
+  bool operator== (const operation_view &) const = default;
 };
 
-enum class dither { none, automatic };
-enum class measurement_kind { picker, histogram, waveform };
-enum class measurement_space { working, delivery, proof, linear_rec709, lab };
+enum class dither
+{
+  none,
+  automatic
+};
+enum class measurement_kind
+{
+  picker,
+  histogram,
+  waveform
+};
+enum class measurement_space
+{
+  working,
+  delivery,
+  proof,
+  linear_rec709,
+  lab
+};
 
 struct measurement_request
 {
@@ -37,7 +62,7 @@ struct measurement_request
   pixel_rect region;
   std::optional<instance_id> through{};
   bool before = false;
-  bool operator==(const measurement_request &) const = default;
+  bool operator== (const measurement_request &) const = default;
 };
 
 struct render_options
@@ -46,7 +71,7 @@ struct render_options
   sample_grid grid{};
   render_purpose purpose = render_purpose::preview;
   render_quality quality = render_quality::full;
-  sample_format format{color_model::rgb, channel_role::alpha};
+  sample_format format{ color_model::rgb, channel_role::alpha };
   precision depth = precision::f32;
   dither dithering = dither::none;
   std::map<source_id, exposure_facts> exposure{};
@@ -61,9 +86,9 @@ struct render_options
   bool detail = false;
 };
 
-// show the frame at the input of an instance: leave out every change of frame from
-// there on. no effect if the edit lacks the instance
-void unframe(render_options &options, const edit &image, instance_id from);
+// show the frame at the input of an instance: leave out every change of frame
+// from there on. no effect if the edit lacks the instance
+void unframe (render_options &options, const edit &image, instance_id from);
 
 struct render_request
 {
@@ -71,11 +96,14 @@ struct render_request
   bound_target delivery;
   render_options options;
 
-  const pinned_source &original() const;
+  const pinned_source &original () const;
 };
 
-// a view owns its request_id separately. reusing a render never authorizes a callback.
+// a view owns its request_id separately. reusing a render never authorizes a
+// callback.
 using request_ptr = std::shared_ptr<const render_request>;
-request_ptr capture_request(std::shared_ptr<const edit> root, const revision_resources &available,
-                            render_options options, std::optional<bound_target> replacement = {});
+request_ptr capture_request (std::shared_ptr<const edit> root,
+                             const revision_resources &available,
+                             render_options options,
+                             std::optional<bound_target> replacement = {});
 }

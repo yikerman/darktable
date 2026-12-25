@@ -7,13 +7,16 @@
 
 #pragma once
 
-#include "ui/bauhaus/controls.h"
 #include "session/edit_action.h"
+#include "ui/bauhaus/controls.h"
 
 namespace dt
 {
-// the slider owns its binding. unbind or destroy it before releasing the editor and actions.
-void bind_exposure(GtkWidget *slider, edit_session &editor, edit_actions &actions, edit_events &events,
-                   instance_id target, exposure_field field = exposure_field::ev);
-void unbind_exposure(GtkWidget *slider);
+// the slider owns its binding. unbind or destroy it before releasing the
+// editor and actions.
+void bind_exposure (GtkWidget *slider, edit_session &editor,
+                    edit_actions &actions, edit_events &events,
+                    instance_id target,
+                    exposure_field field = exposure_field::ev);
+void unbind_exposure (GtkWidget *slider);
 }

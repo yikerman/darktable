@@ -26,7 +26,13 @@
 namespace dt
 {
 // a separate plane or raw mosaic has no color model yet
-enum class color_model { none, rgb, lab, cmyk };
+enum class color_model
+{
+  none,
+  rgb,
+  lab,
+  cmyk
+};
 }
 #endif
 
@@ -77,10 +83,11 @@ typedef enum dt_colorspaces_color_profile_type_t
 } dt_colorspaces_color_profile_type_t;
 
 /* Built-in CICP HDR profiles use RGB transfer functions, not ICC shapers. */
-static inline int dt_colorspaces_hdr_transfer(const dt_colorspaces_color_profile_type_t type)
+static inline int
+dt_colorspaces_hdr_transfer (const dt_colorspaces_color_profile_type_t type)
 {
-  switch(type)
-  {
+  switch (type)
+    {
     case DT_COLORSPACE_PQ_REC2020:
     case DT_COLORSPACE_PQ_P3:
       return DT_HDR_PQ;
@@ -90,7 +97,7 @@ static inline int dt_colorspaces_hdr_transfer(const dt_colorspaces_color_profile
       return DT_HDR_HLG_P3;
     default:
       return DT_HDR_NONE;
-  }
+    }
 }
 
 // a profile and all that is chosen with it: the image output of an edit, the
@@ -99,25 +106,29 @@ static inline int dt_colorspaces_hdr_transfer(const dt_colorspaces_color_profile
 typedef struct dt_color_target_t
 {
   dt_colorspaces_color_profile_type_t type; // DT_COLORSPACE_NONE: no target
-  char filename[DT_IOP_COLOR_ICC_LEN]; // locator only, bind ICC bytes separately
+  char filename[DT_IOP_COLOR_ICC_LEN];      // locator only, bind ICC bytes
+                                            // separately
   dt_iop_color_intent_t intent;
   int bpc;
   float peak; // nits
 } dt_color_target_t;
 
 static const dt_color_target_t DT_COLOR_TARGET_NONE
-  = { DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 0, 0.f };
+    = { DT_COLORSPACE_NONE, "", DT_INTENT_PERCEPTUAL, 0, 0.f };
 
-static inline int dt_color_target_uses_profile(dt_colorspaces_color_profile_type_t type)
+static inline int
+dt_color_target_uses_profile (dt_colorspaces_color_profile_type_t type)
 {
   return type == DT_COLORSPACE_FILE || type == DT_COLORSPACE_DISPLAY
-         || type == DT_COLORSPACE_DISPLAY2 || type == DT_COLORSPACE_EMBEDDED_ICC;
+         || type == DT_COLORSPACE_DISPLAY2
+         || type == DT_COLORSPACE_EMBEDDED_ICC;
 }
 
-static inline int dt_color_output_supported(dt_colorspaces_color_profile_type_t type)
+static inline int
+dt_color_output_supported (dt_colorspaces_color_profile_type_t type)
 {
-  switch(type)
-  {
+  switch (type)
+    {
     case DT_COLORSPACE_LIN_REC709:
     case DT_COLORSPACE_LIN_REC2020:
     case DT_COLORSPACE_SRGB:
@@ -125,13 +136,17 @@ static inline int dt_color_output_supported(dt_colorspaces_color_profile_type_t 
     case DT_COLORSPACE_REC709:
     case DT_COLORSPACE_PROPHOTO_RGB:
     case DT_COLORSPACE_DISPLAY_P3:
-    case DT_COLORSPACE_SRGB_TRC_REC2020: return 1;
-    default: return dt_color_target_uses_profile(type) || dt_colorspaces_hdr_transfer(type);
-  }
+    case DT_COLORSPACE_SRGB_TRC_REC2020:
+      return 1;
+    default:
+      return dt_color_target_uses_profile (type)
+             || dt_colorspaces_hdr_transfer (type);
+    }
 }
 
-static inline dt_color_target_t dt_color_target_select(const dt_color_target_t *image,
-                                                       const dt_color_target_t *replacement)
+static inline dt_color_target_t
+dt_color_target_select (const dt_color_target_t *image,
+                        const dt_color_target_t *replacement)
 {
   return replacement->type == DT_COLORSPACE_NONE ? *image : *replacement;
 }
@@ -146,13 +161,15 @@ typedef struct dt_proof_settings_t
 static const dt_proof_settings_t DT_PROOF_NONE = { DT_COLOR_TARGET_NONE, 0 };
 
 #ifdef __cplusplus
-inline bool operator==(const dt_color_target_t &a, const dt_color_target_t &b)
+inline bool
+operator== (const dt_color_target_t &a, const dt_color_target_t &b)
 {
-  return a.type == b.type && !strcmp(a.filename, b.filename)
+  return a.type == b.type && !strcmp (a.filename, b.filename)
          && a.intent == b.intent && a.bpc == b.bpc && a.peak == b.peak;
 }
 
-inline bool operator==(const dt_proof_settings_t &a, const dt_proof_settings_t &b)
+inline bool
+operator== (const dt_proof_settings_t &a, const dt_proof_settings_t &b)
 {
   return a.device == b.device && a.paper == b.paper;
 }

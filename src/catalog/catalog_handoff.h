@@ -17,7 +17,12 @@
 
 namespace dt
 {
-enum class handoff_status { unknown, delivered, undelivered };
+enum class handoff_status
+{
+  unknown,
+  delivered,
+  undelivered
+};
 
 // key identifies a single intended effect. item holds the immutable submission
 // bytes, or a content reference the destination can verify before use.
@@ -26,7 +31,7 @@ struct handoff_request
   std::string key, destination;
   std::vector<std::uint8_t> item;
   std::optional<revision_id> revision{};
-  bool operator==(const handoff_request &) const = default;
+  bool operator== (const handoff_request &) const = default;
 };
 
 struct handoff_record
@@ -37,12 +42,15 @@ struct handoff_record
   std::uint64_t attempt;
 };
 
-std::optional<handoff_record> find_handoff(catalog_store &store, std::string_view key);
-std::vector<handoff_record> unresolved_handoffs(catalog_store &store);
+std::optional<handoff_record> find_handoff (catalog_store &store,
+                                            std::string_view key);
+std::vector<handoff_record> unresolved_handoffs (catalog_store &store);
 
-// only authoritative evidence for this exact request can permit another submission
-handoff_status confirm_handoff(catalog_store &store, const handoff_record &observed,
-                               handoff_status status);
+// only authoritative evidence for this exact request can permit another
+// submission
+handoff_status confirm_handoff (catalog_store &store,
+                                const handoff_record &observed,
+                                handoff_status status);
 
 namespace catalog_detail
 {
@@ -53,7 +61,8 @@ struct handoff_claim
   bool submit;
 };
 
-handoff_claim claim_handoff(catalog_store &store, const handoff_request &request,
-                            bool deduplicates, bool retry);
+handoff_claim claim_handoff (catalog_store &store,
+                             const handoff_request &request, bool deduplicates,
+                             bool retry);
 }
 }

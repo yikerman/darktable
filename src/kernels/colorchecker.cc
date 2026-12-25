@@ -19,53 +19,61 @@ public:
   Input<int> patches{ "patches" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
     const Expr width = patches + 4;
-    table.dim(0).set_bounds(0, 3 * (patches + width));
-    const Expr lab[] = { input(x, y, 0), input(x, y, 1), input(x, y, 2) };
+    table.dim (0).set_bounds (0, 3 * (patches + width));
+    const Expr lab[] = { input (x, y, 0), input (x, y, 1), input (x, y, 2) };
 
-    RDom p(0, patches);
+    RDom p (0, patches);
     Expr r2 = 0.f;
-    for(int k = 0; k < 3; k++)
-    {
-      const Expr d = lab[k] - table(3 * p + k);
-      r2 += d * d;
-    }
-    const Expr phi = r2 * log(max(r2, 1e-8f));
-    const auto start = [&](int k) { return 3 * patches + k * width; };
-    const auto polynomial = [&](int k) {
-      const Expr base = start(k) + patches;
-      return table(base) + table(base + 1) * lab[0] + table(base + 2) * lab[1] + table(base + 3) * lab[2];
-    };
+    for (int k = 0; k < 3; k++)
+      {
+        const Expr d = lab[k] - table (3 * p + k);
+        r2 += d * d;
+      }
+    const Expr phi = r2 * log (max (r2, 1e-8f));
+    const auto start = [&] (int k) { return 3 * patches + k * width; };
+    const auto polynomial = [&] (int k)
+      {
+        const Expr base = start (k) + patches;
+        return table (base) + table (base + 1) * lab[0]
+               + table (base + 2) * lab[1] + table (base + 3) * lab[2];
+      };
     Func value;
-    value(x, y) = Tuple(polynomial(0), polynomial(1), polynomial(2));
-    const auto accumulate = [&](int k) { return value(x, y)[k] + table(start(k) + p) * phi; };
-    value(x, y) = Tuple(accumulate(0), accumulate(1), accumulate(2));
-    output(x, y, c) = mux(c, {value(x, y)[0], value(x, y)[1], value(x, y)[2], input(x, y, 3)});
+    value (x, y) = Tuple (polynomial (0), polynomial (1), polynomial (2));
+    const auto accumulate = [&] (int k)
+      { return value (x, y)[k] + table (start (k) + p) * phi; };
+    value (x, y) = Tuple (accumulate (0), accumulate (1), accumulate (2));
+    output (x, y, c) = mux (c, { value (x, y)[0], value (x, y)[1],
+                                 value (x, y)[2], input (x, y, 3) });
 
-    dt::interleaved_rgba(input);
-    dt::interleaved_rgba(output);
-    output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
+    dt::interleaved_rgba (input);
+    dt::interleaved_rgba (output);
+    output.bound (c, 0, 4).reorder (c, x, y).unroll (c);
     Var xi, yi;
-    if(get_target().has_gpu_feature())
-    {
-      output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-      value.compute_at(output, xi);
-    }
+    if (get_target ().has_gpu_feature ())
+      {
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+        value.compute_at (output, xi);
+      }
     else
-    {
-      const int lanes = get_target().natural_vector_size<float>();
-      output.split(x, x, xi, lanes, TailStrategy::GuardWithIf).vectorize(xi).parallel(y);
-      value.compute_at(output, x).vectorize(x, lanes, TailStrategy::GuardWithIf);
-      value.update().vectorize(x, lanes, TailStrategy::GuardWithIf);
-    }
+      {
+        const int lanes = get_target ().natural_vector_size<float> ();
+        output.split (x, x, xi, lanes, TailStrategy::GuardWithIf)
+            .vectorize (xi)
+            .parallel (y);
+        value.compute_at (output, x).vectorize (x, lanes,
+                                                TailStrategy::GuardWithIf);
+        value.update ().vectorize (x, lanes, TailStrategy::GuardWithIf);
+      }
   }
 };
 }
 
-HALIDE_REGISTER_GENERATOR(ColorChecker, dt_colorchecker)
+HALIDE_REGISTER_GENERATOR (ColorChecker, dt_colorchecker)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

@@ -24,9 +24,11 @@ struct segment
   bool enabled = true;
 };
 
-std::vector<segment> parse_gpx(std::string_view xml);
-std::optional<point> interpolate(std::span<const segment> track, timestamp time);
+std::vector<segment> parse_gpx (std::string_view xml);
+std::optional<point> interpolate (std::span<const segment> track,
+                                  timestamp time);
 
-edits match(std::span<const segment> track, const photographs &photos, std::span<const version_id> targets,
-            std::string_view camera_zone, std::chrono::microseconds offset = {});
+edits match (std::span<const segment> track, const photographs &photos,
+             std::span<const version_id> targets, std::string_view camera_zone,
+             std::chrono::microseconds offset = {});
 }

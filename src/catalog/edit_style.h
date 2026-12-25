@@ -21,9 +21,11 @@ struct exposure_preset
   std::vector<exposure_field> fields;
 };
 
-void save_preset(catalog_store &store, std::string_view name, const exposure_preset &preset);
-exposure_preset load_preset(catalog_store &store, std::string_view name);
-bool apply_preset(edit &image, instance_id target, const exposure_preset &preset, exposure_facts facts);
+void save_preset (catalog_store &store, std::string_view name,
+                  const exposure_preset &preset);
+exposure_preset load_preset (catalog_store &store, std::string_view name);
+bool apply_preset (edit &image, instance_id target,
+                   const exposure_preset &preset, exposure_facts facts);
 
 struct edit_style
 {
@@ -33,13 +35,16 @@ struct edit_style
 
 // the fragment contributes operations and masks. the target keeps its own
 // original, working space and output profile
-void append_style(edit &image, const edit &fragment);
-void save_style(catalog_store &store, std::string_view name, const edit &fragment,
-                const revision_resources &resources = {});
-edit_style load_style(catalog_store &store, std::string_view name);
-bool remove_style(catalog_store &store, std::string_view name);
-std::vector<std::string> style_names(catalog_store &store, bool presets = false);
-std::vector<version_info> freeze_style_targets(catalog_store &store, const browse_targets &targets);
+void append_style (edit &image, const edit &fragment);
+void save_style (catalog_store &store, std::string_view name,
+                 const edit &fragment,
+                 const revision_resources &resources = {});
+edit_style load_style (catalog_store &store, std::string_view name);
+bool remove_style (catalog_store &store, std::string_view name);
+std::vector<std::string> style_names (catalog_store &store,
+                                      bool presets = false);
+std::vector<version_info> freeze_style_targets (catalog_store &store,
+                                                const browse_targets &targets);
 
 struct style_change
 {
@@ -52,8 +57,9 @@ struct style_change
 };
 
 // a conflict leaves all heads unchanged and publishes nothing
-[[nodiscard]] std::optional<style_change> apply_style(catalog_store &store, edit_events &events,
-                                                       std::span<const version_info> targets,
-                                                       const edit_style &style);
-[[nodiscard]] bool undo_style(catalog_store &store, edit_events &events, const style_change &change);
+[[nodiscard]] std::optional<style_change>
+apply_style (catalog_store &store, edit_events &events,
+             std::span<const version_info> targets, const edit_style &style);
+[[nodiscard]] bool undo_style (catalog_store &store, edit_events &events,
+                               const style_change &change);
 }

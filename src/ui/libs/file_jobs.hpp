@@ -13,7 +13,8 @@
 namespace dt
 {
 // a single original can be opened in the darkroom once it is imported
-void import_files(desk &owner, std::vector<std::filesystem::path> files, const import_options &settings,
-                  bool edit_single = false);
-void import_files(desk &owner, std::vector<std::filesystem::path> files, bool edit_single = false);
+void import_files (desk &owner, std::vector<std::filesystem::path> files,
+                   const import_options &settings, bool edit_single = false);
+void import_files (desk &owner, std::vector<std::filesystem::path> files,
+                   bool edit_single = false);
 }

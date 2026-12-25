@@ -25,11 +25,13 @@ struct view_instance
   GtkWidget *widget;
   std::shared_ptr<void> owner{};
   // store what is pending. the text says why it could not be stored
-  std::function<std::string()> leave{};
-  std::function<void()> update{};  // the collection, selection or current photograph changed
-  std::function<void()> display{}; // the window has another monitor, profile or engine
-  std::function<bool(guint, GdkModifierType)> key{}; // before the actions
-  std::function<bool()> busy{};
+  std::function<std::string ()> leave{};
+  std::function<void ()>
+      update{}; // the collection, selection or current photograph changed
+  std::function<void ()>
+      display{}; // the window has another monitor, profile or engine
+  std::function<bool (guint, GdkModifierType)> key{}; // before the actions
+  std::function<bool ()> busy{};
   darkroom *editor = nullptr;
   thumb_table *table = nullptr;
 };
@@ -38,13 +40,15 @@ struct view_spec
 {
   const char *name, *label;
   int position; // in the switcher
-  std::function<view_instance(desk &)> build; // throw to refuse, with the reason
+  std::function<view_instance (desk &)>
+      build; // throw to refuse, with the reason
   std::vector<accelerator> keys{};
-  bool bare = false; // without panels and bars
+  bool bare = false;          // without panels and bars
   const char *help = nullptr; // below the root of the user manual
 };
 
-// what one CMake fragment adds to the desktop. see dt_part in cmake/desktop.cmake
+// what one CMake fragment adds to the desktop. see dt_part in
+// cmake/desktop.cmake
 struct part
 {
   std::vector<panel_spec> panels{};
@@ -52,13 +56,14 @@ struct part
   std::vector<action_spec> actions{};
   std::vector<settings_spec> settings{};
   // a service of the open catalog. dropped before the catalog closes
-  std::function<std::shared_ptr<void>(desk &)> start{};
-  // once per header of a module, which is built again after a structural change
-  std::function<void(desk &, GtkBox *header, instance_id)> header{};
+  std::function<std::shared_ptr<void> (desk &)> start{};
+  // once per header of a module, which is built again after a structural
+  // change
+  std::function<void (desk &, GtkBox *header, instance_id)> header{};
 };
 
 // generated for each executable that names dt_desktop()
-std::span<const part *const> desktop_parts();
+std::span<const part *const> desktop_parts ();
 
 // one open catalog with its window. it owns the collection with the current
 // photograph, browse().anchor(). every panel and view follows that one
@@ -68,85 +73,169 @@ public:
   struct options
   {
     std::filesystem::path catalog;
-    settings_store &settings; // outlives the desk and is shared by all catalogs
+    settings_store
+        &settings; // outlives the desk and is shared by all catalogs
     std::span<const part *const> parts;
-    std::function<void(std::filesystem::path)> reopen{}; // close this catalog and open that one
+    std::function<void (std::filesystem::path)>
+        reopen{};         // close this catalog and open that one
     std::string notice{}; // from prepare_catalog
   };
 
-  desk(GtkApplication *app, options setup);
-  ~desk();
-  desk(const desk &) = delete;
+  desk (GtkApplication *app, options setup);
+  ~desk ();
+  desk (const desk &) = delete;
 
-  GtkWindow *window() const { return host; }
-  settings_store &settings() const { return setup.settings; }
-  catalog_store &store() { return database; }
-  edit_events &events() { return notices; }
-  work_queue &workers() { return queue; }
-  browse_session &browse() { return collection; }
-  job_board &jobs() { return board; }
-  message_log &messages() { return log; }
-  action_list &actions() { return commands; }
-  panel_host &panels() { return *utilities; }
-  const options &opened() const { return setup; }
+  GtkWindow *
+  window () const
+  {
+    return host;
+  }
+  settings_store &
+  settings () const
+  {
+    return setup.settings;
+  }
+  catalog_store &
+  store ()
+  {
+    return database;
+  }
+  edit_events &
+  events ()
+  {
+    return notices;
+  }
+  work_queue &
+  workers ()
+  {
+    return queue;
+  }
+  browse_session &
+  browse ()
+  {
+    return collection;
+  }
+  job_board &
+  jobs ()
+  {
+    return board;
+  }
+  message_log &
+  messages ()
+  {
+    return log;
+  }
+  action_list &
+  actions ()
+  {
+    return commands;
+  }
+  panel_host &
+  panels ()
+  {
+    return *utilities;
+  }
+  const options &
+  opened () const
+  {
+    return setup;
+  }
 
-  const std::string &view() const { return current; }
+  const std::string &
+  view () const
+  {
+    return current;
+  }
   // false if the present view has to stay for now. it then asks the user
-  bool show(std::string_view name);
-  bool open(version_id photo); // in the darkroom
-  darkroom *editor() const { return shown.editor; }
-  thumb_table *table() const { return shown.table ? shown.table : strip; }
-  void set_filmstrip(thumb_table *table) { strip = table; }
+  bool show (std::string_view name);
+  bool open (version_id photo); // in the darkroom
+  darkroom *
+  editor () const
+  {
+    return shown.editor;
+  }
+  thumb_table *
+  table () const
+  {
+    return shown.table ? shown.table : strip;
+  }
+  void
+  set_filmstrip (thumb_table *table)
+  {
+    strip = table;
+  }
 
   // the photographs an action would get
-  browse_targets targets() const;
-  bool run(std::string_view action); // false if it is unknown or not available now
-  void run(const action_spec &action, std::optional<instance_id> module = {});
-  void filter(browse_query next);
-  void changed(); // refresh panels and view once, soon
-  void report(const std::string &text, severity level = severity::note) { log.post(text, level); }
+  browse_targets targets () const;
+  bool
+  run (std::string_view action); // false if it is unknown or not available now
+  void run (const action_spec &action, std::optional<instance_id> module = {});
+  void filter (browse_query next);
+  void changed (); // refresh panels and view once, soon
+  void
+  report (const std::string &text, severity level = severity::note)
+  {
+    log.post (text, level);
+  }
 
-  std::shared_ptr<render_dispatch> engine() const { return execution; }
-  void set_engine(std::shared_ptr<render_dispatch> next);
-  const bound_target &monitor() const { return preference; }
-  void set_monitor(bound_target next);
-  const display_output &output() const { return screen->output(); }
-  thumb_table::loader thumbnails() const;
-  module_hooks modules();
+  std::shared_ptr<render_dispatch>
+  engine () const
+  {
+    return execution;
+  }
+  void set_engine (std::shared_ptr<render_dispatch> next);
+  const bound_target &
+  monitor () const
+  {
+    return preference;
+  }
+  void set_monitor (bound_target next);
+  const display_output &
+  output () const
+  {
+    return screen->output ();
+  }
+  thumb_table::loader thumbnails () const;
+  module_hooks modules ();
 
   // set and store values, or restore all of them and throw
-  void change_settings(const std::function<void(settings_store &)> &edit);
+  void change_settings (const std::function<void (settings_store &)> &edit);
   // whether the user wants it. a side without panels stays hidden
-  void show_side(panel_side side, bool visible);
-  bool side_visible(panel_side side) const;
-  void arrange_sides(); // after a change of the panels
-  void hide_all(bool hidden); // panels and bars, until asked again or the view is left
-  bool alone_shown() const { return alone; }
-  void help(const char *page = nullptr) const;
+  void show_side (panel_side side, bool visible);
+  bool side_visible (panel_side side) const;
+  void arrange_sides (); // after a change of the panels
+  void hide_all (
+      bool hidden); // panels and bars, until asked again or the view is left
+  bool
+  alone_shown () const
+  {
+    return alone;
+  }
+  void help (const char *page = nullptr) const;
   // store what is pending, ask if that fails, then go on. can answer later
-  void leave(std::function<void()> then);
-  void close(); // as the window's button does
-  bool busy() const;
+  void leave (std::function<void ()> then);
+  void close (); // as the window's button does
+  bool busy () const;
 
 private:
-  void mount(view_instance next, const view_spec &spec);
-  void unmount();
-  void finish();
-  void toolbar();
-  void toolbar_state();
-  void refresh_collection();
-  void refresh_display();
-  void remember_sizes();
-  void apply_settings();
-  bool key(guint key, GdkModifierType modifiers);
+  void mount (view_instance next, const view_spec &spec);
+  void unmount ();
+  void finish ();
+  void toolbar ();
+  void toolbar_state ();
+  void refresh_collection ();
+  void refresh_display ();
+  void remember_sizes ();
+  void apply_settings ();
+  bool key (guint key, GdkModifierType modifiers);
 
   options setup;
   catalog_store database;
   edit_events notices;
   message_log log;
-  work_queue queue{3};
+  work_queue queue{ 3 };
   browse_session collection;
-  job_board board{queue, log};
+  job_board board{ queue, log };
   action_list commands;
   std::shared_ptr<render_dispatch> execution;
   bound_target preference;

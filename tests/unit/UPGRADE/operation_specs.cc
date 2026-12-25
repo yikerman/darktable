@@ -5,7 +5,8 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
-// stands in for the generated list of operations, at a version chosen by the test
+// stands in for the generated list of operations, at a version chosen by the
+// test
 #include "tests/unit/UPGRADE/sample.h"
 
 namespace dt
@@ -13,45 +14,68 @@ namespace dt
 std::uint32_t cases::sample_version = last_sample;
 
 // new edits start balanced, but saved ones never were
-static void _add_balance(operation_fields &fields)
+static void
+_add_balance (operation_fields &fields)
 {
-  fields.emplace("balance", 0.f);
+  fields.emplace ("balance", 0.f);
 }
 
-static void _rename_amount(operation_fields &fields)
+static void
+_rename_amount (operation_fields &fields)
 {
-  rename_field(fields, "amount", "strength");
-  std::get<float>(fields.at("strength")) /= 100;
+  rename_field (fields, "amount", "strength");
+  std::get<float> (fields.at ("strength")) /= 100;
 }
 
 // the hard mode was a full balance
-static void _remove_mode(operation_fields &fields)
+static void
+_remove_mode (operation_fields &fields)
 {
-  if(std::get<std::int32_t>(fields.at("mode")) == 1) fields.at("balance") = 1.f;
-  fields.erase("mode");
+  if (std::get<std::int32_t> (fields.at ("mode")) == 1)
+    fields.at ("balance") = 1.f;
+  fields.erase ("mode");
 }
 
-static operation_spec _sample(std::uint32_t version)
+static operation_spec
+_sample (std::uint32_t version)
 {
-  operation_spec spec{"sample", "sample", color_model::rgb,
-                      {{.key = "clip", .label = "clip", .initial = false},
-                       {.key = "curve", .label = "curve", .initial = std::vector<float>{0, 1}},
-                       {.key = "lut", .label = "lut", .initial = std::optional<asset_id>{}},
-                       {.key = "note", .label = "note", .initial = std::string("plain")}}};
-  if(version < 3) spec.fields.push_back({.key = "amount", .label = "amount", .initial = 10.f, .max = 100});
-  else spec.fields.push_back({.key = "strength", .label = "strength", .initial = .1f});
-  if(version >= 2) spec.fields.push_back({.key = "balance", .label = "balance", .initial = .5f});
-  if(version < 4) spec.fields.push_back({.key = "mode", .label = "mode", .initial = 0,
-                                         .choices = {"soft", "hard"}});
-  spec.upgrades = {_add_balance, _rename_amount, _remove_mode};
-  spec.upgrades.resize(version - 1);
+  operation_spec spec{
+    "sample",
+    "sample",
+    color_model::rgb,
+    { { .key = "clip", .label = "clip", .initial = false },
+      { .key = "curve",
+        .label = "curve",
+        .initial = std::vector<float>{ 0, 1 } },
+      { .key = "lut", .label = "lut", .initial = std::optional<asset_id>{} },
+      { .key = "note", .label = "note", .initial = std::string ("plain") } }
+  };
+  if (version < 3)
+    spec.fields.push_back (
+        { .key = "amount", .label = "amount", .initial = 10.f, .max = 100 });
+  else
+    spec.fields.push_back (
+        { .key = "strength", .label = "strength", .initial = .1f });
+  if (version >= 2)
+    spec.fields.push_back (
+        { .key = "balance", .label = "balance", .initial = .5f });
+  if (version < 4)
+    spec.fields.push_back ({ .key = "mode",
+                             .label = "mode",
+                             .initial = 0,
+                             .choices = { "soft", "hard" } });
+  spec.upgrades = { _add_balance, _rename_amount, _remove_mode };
+  spec.upgrades.resize (version - 1);
   return spec;
 }
 
-std::span<const operation_spec *const> operations()
+std::span<const operation_spec *const>
+operations ()
 {
-  static const operation_spec versions[]{_sample(1), _sample(2), _sample(3), _sample(4)};
-  static const operation_spec *const entries[]{&versions[0], &versions[1], &versions[2], &versions[3]};
-  return std::span(entries).subspan(cases::sample_version - 1, 1);
+  static const operation_spec versions[]{ _sample (1), _sample (2),
+                                          _sample (3), _sample (4) };
+  static const operation_spec *const entries[]{ &versions[0], &versions[1],
+                                                &versions[2], &versions[3] };
+  return std::span (entries).subspan (cases::sample_version - 1, 1);
 }
 }

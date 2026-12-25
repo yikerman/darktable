@@ -19,23 +19,28 @@ struct mosaic_pattern
   int green_x = 0, green_y = 0;
   int colors = 3;
 
-  mosaic_pattern() = default;
-  explicit mosaic_pattern(const input_facts &facts)
-    : filters(facts.cfa.filters()), colors(facts.kind() == input_kind::four_color ? 4 : 3)
+  mosaic_pattern () = default;
+  explicit mosaic_pattern (const input_facts &facts)
+      : filters (facts.cfa.filters ()),
+        colors (facts.kind () == input_kind::four_color ? 4 : 3)
   {
-    if(!facts.xtrans) return;
+    if (!facts.xtrans)
+      return;
     filters = 9;
     const auto &sites = *facts.xtrans;
     // two rows per word, indexed by absolute coordinates in kernels/cfa.h
-    for(unsigned i = 0; i < 36; ++i) words[i / 12] |= std::uint32_t(sites[i]) << (2 * (i % 12));
-    for(int i = 0; i < 18; ++i)
-    {
-      if(i % 6 >= 3 || sites[i] != 1 || sites[i+1] == 1 || sites[i+2] == 1) continue;
-      green_x = i % 6;
-      green_y = i / 6;
-      return;
-    }
-    throw std::invalid_argument("X-Trans pattern has no solitary green site");
+    for (unsigned i = 0; i < 36; ++i)
+      words[i / 12] |= std::uint32_t (sites[i]) << (2 * (i % 12));
+    for (int i = 0; i < 18; ++i)
+      {
+        if (i % 6 >= 3 || sites[i] != 1 || sites[i + 1] == 1
+            || sites[i + 2] == 1)
+          continue;
+        green_x = i % 6;
+        green_y = i / 6;
+        return;
+      }
+    throw std::invalid_argument ("X-Trans pattern has no solitary green site");
   }
 };
 }

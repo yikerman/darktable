@@ -11,9 +11,10 @@
 namespace dt
 {
 extern const encoder ppm_encoder{
-  [](const encoding_job &job) { validate_netpbm(job, precision::u16, DT_COLORSPACE_REC709); },
-  [](int fd, const encoded_image &image, const image_buffer *, const export_output &, std::stop_token stop) {
-    write_netpbm<std::uint16_t>(fd, image, dt_hl_ppm_rgb_cpu, stop);
-  }
+  [] (const encoding_job &job)
+    { validate_netpbm (job, precision::u16, DT_COLORSPACE_REC709); },
+  [] (int fd, const encoded_image &image, const image_buffer *,
+      const export_output &, std::stop_token stop)
+    { write_netpbm<std::uint16_t> (fd, image, dt_hl_ppm_rgb_cpu, stop); }
 };
 }

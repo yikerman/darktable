@@ -18,11 +18,15 @@ struct color_settings
   bool paper = false;
 };
 
-void validate_color(const bound_target &image, const color_settings &settings);
+void validate_color (const bound_target &image,
+                     const color_settings &settings);
 // both RGB. the corners of a gamut alone do not matter to a picture
-bool printer_exceeds(const bound_target &image, const bound_target &printer);
-encoded_image print_pixels(const render_request &request, const evaluated_image &image,
-                           const color_settings &settings);
-render_frame print_proof(const render_request &request, const encoded_image &codes,
-                         const color_settings &settings, const bound_target &monitor);
+bool printer_exceeds (const bound_target &image, const bound_target &printer);
+encoded_image print_pixels (const render_request &request,
+                            const evaluated_image &image,
+                            const color_settings &settings);
+render_frame print_proof (const render_request &request,
+                          const encoded_image &codes,
+                          const color_settings &settings,
+                          const bound_target &monitor);
 }

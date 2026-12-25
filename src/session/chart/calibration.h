@@ -20,12 +20,12 @@ struct calibration
   // normalized x,y pairs for a piecewise linear L* curve after the checker.
   // empty for raw measurements. fitted patch targets exclude this curve
   std::vector<float> tone{};
-  bool operator==(const calibration &) const = default;
+  bool operator== (const calibration &) const = default;
 };
 
-calibration read_csv(std::istream &stream);
-void write_csv(std::ostream &stream, const calibration &value);
-calibration fit(const calibration &raw, std::size_t max_patches);
+calibration read_csv (std::istream &stream);
+void write_csv (std::ostream &stream, const calibration &value);
+calibration fit (const calibration &raw, std::size_t max_patches);
 
 struct difference
 {
@@ -33,5 +33,6 @@ struct difference
   std::array<float, 3> rgb;
 };
 
-std::vector<difference> differences(const calibration &raw, const calibration *correction = nullptr);
+std::vector<difference> differences (const calibration &raw,
+                                     const calibration *correction = nullptr);
 }

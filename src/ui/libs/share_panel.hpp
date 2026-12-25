@@ -12,6 +12,7 @@
 
 namespace dt::share
 {
-void show(GtkWindow *parent, work_queue &workers, std::filesystem::path database, photo_batch batch,
-          services external = {}, keyring vault = desktop_keyring());
+void show (GtkWindow *parent, work_queue &workers,
+           std::filesystem::path database, photo_batch batch,
+           services external = {}, keyring vault = desktop_keyring ());
 }

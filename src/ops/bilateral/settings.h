@@ -18,17 +18,22 @@ struct bilateral_filter
 
   // the path must be chosen once for the full frame. a narrow edge tile
   // can otherwise switch from lattice to direct filtering or even bypass
-  bilateral_filter(float spatial, operation_grid grid) : sigma(spatial * grid.scale)
+  bilateral_filter (float spatial, operation_grid grid)
+      : sigma (spatial * grid.scale)
   {
-    const int side = std::min(grid.width, grid.height);
-    const float stamp = std::floor(3.f * sigma + 1.f);
-    if(sigma >= .1f && 2. * stamp < side)
-    {
-      const int reach = int(stamp);
-      radius = std::min(side - 2 * reach, reach);
-    }
+    const int side = std::min (grid.width, grid.height);
+    const float stamp = std::floor (3.f * sigma + 1.f);
+    if (sigma >= .1f && 2. * stamp < side)
+      {
+        const int reach = int (stamp);
+        radius = std::min (side - 2 * reach, reach);
+      }
   }
 
-  bool direct() const { return radius <= 6; }
+  bool
+  direct () const
+  {
+    return radius <= 6;
+  }
 };
 }

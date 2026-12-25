@@ -11,42 +11,54 @@
 
 namespace dt::share::detail
 {
-static std::string _html(const std::string &text)
+static std::string
+_html (const std::string &text)
 {
-  g_autofree auto *escaped = g_markup_escape_text(text.c_str(), text.size());
+  g_autofree auto *escaped
+      = g_markup_escape_text (text.c_str (), text.size ());
   return escaped;
 }
 
-static std::string _url(const std::filesystem::path &file)
+static std::string
+_url (const std::filesystem::path &file)
 {
-  g_autofree auto *name = g_uri_escape_string(file.filename().c_str(), nullptr, false);
-  return "./" + std::string(name);
+  g_autofree auto *name
+      = g_uri_escape_string (file.filename ().c_str (), nullptr, false);
+  return "./" + std::string (name);
 }
 
-void web(report &result, const photo_batch &batch, const gallery &settings, std::stop_token stop)
+void
+web (report &result, const photo_batch &batch, const gallery &settings,
+     std::stop_token stop)
 {
   auto thumbs = batch;
   thumbs.delivery = {};
-  thumbs.delivery.profile = bind_target({DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC,
-                                         0, DT_HDR_REFERENCE_WHITE_NITS});
+  thumbs.delivery.profile
+      = bind_target ({ DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC,
+                       0, DT_HDR_REFERENCE_WHITE_NITS });
   thumbs.delivery.depth = precision::u8;
   thumbs.delivery.max_width = thumbs.delivery.max_height = 200;
-  for(auto &photo : thumbs.items)
-  {
-    const auto &path = photo.output.path;
-    photo.output = {path.parent_path() / (path.stem().string() + "-thumb.png"), export_format::png};
-  }
-  auto previews = run_batch(thumbs, stop);
+  for (auto &photo : thumbs.items)
+    {
+      const auto &path = photo.output.path;
+      photo.output
+          = { path.parent_path () / (path.stem ().string () + "-thumb.png"),
+              export_format::png };
+    }
+  auto previews = run_batch (thumbs, stop);
   bool complete = true;
-  for(const auto &p : previews)
-  {
-    if(p.file) result.companions.push_back({p.path, *p.file});
-    complete &= p.file && p.file->status == file_status::delivered;
-  }
-  check_canceled(stop);
-  if(!complete) throw std::runtime_error(_("a thumbnail failed - no gallery index was published"));
+  for (const auto &p : previews)
+    {
+      if (p.file)
+        result.companions.push_back ({ p.path, *p.file });
+      complete &= p.file && p.file->status == file_status::delivered;
+    }
+  check_canceled (stop);
+  if (!complete)
+    throw std::runtime_error (
+        _ ("a thumbnail failed - no gallery index was published"));
 
-  const auto title = _html(settings.title);
+  const auto title = _html (settings.title);
   std::string page = R"html(<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -64,29 +76,34 @@ section{flex:1;overflow:auto;text-align:center}section img{max-height:100%;max-w
 section img.zoom{max-height:none;max-width:none;cursor:zoom-out}
 </style>
 <h1>)html" + title + "</h1>\n<main>\n";
-  for(std::size_t i = 0; i < batch.items.size(); ++i)
-  {
-    check_canceled(stop);
-    const auto &full = result.photos[i], &thumb = previews[i];
-    verified(full);
-    verified(thumb);
-    const auto &photo = batch.items[i].output;
-    const auto name = text(photo, "title");
-    const auto caption = _html(name.empty() ? full.path.filename().string() : name);
-    page += "<figure><a href=\"" + _url(full.path) + "\"><img loading=\"lazy\" alt=\"" + caption
-          + "\" src=\"" + _url(thumb.path) + "\"></a><figcaption>" + caption + "<small>"
-          + _html(text(photo, "description")) + "</small></figcaption></figure>\n";
-  }
-  const auto button = [&](const char *key, const char *label) {
-    page += "<button id=\"" + std::string(key) + "\">" + _html(label) + "</button>";
-  };
+  for (std::size_t i = 0; i < batch.items.size (); ++i)
+    {
+      check_canceled (stop);
+      const auto &full = result.photos[i], &thumb = previews[i];
+      verified (full);
+      verified (thumb);
+      const auto &photo = batch.items[i].output;
+      const auto name = text (photo, "title");
+      const auto caption
+          = _html (name.empty () ? full.path.filename ().string () : name);
+      page += "<figure><a href=\"" + _url (full.path)
+              + "\"><img loading=\"lazy\" alt=\"" + caption + "\" src=\""
+              + _url (thumb.path) + "\"></a><figcaption>" + caption + "<small>"
+              + _html (text (photo, "description"))
+              + "</small></figcaption></figure>\n";
+    }
+  const auto button = [&] (const char *key, const char *label)
+    {
+      page += "<button id=\"" + std::string (key) + "\">" + _html (label)
+              + "</button>";
+    };
   page += "</main>\n<dialog><nav><span aria-live=\"polite\"></span>";
-  button("previous", _("previous"));
-  button("next", _("next"));
-  button("full", _("full screen"));
-  button("share", _("share"));
-  page += "<a download>" + _html(_("download")) + "</a>";
-  button("close", _("close"));
+  button ("previous", _ ("previous"));
+  button ("next", _ ("next"));
+  button ("full", _ ("full screen"));
+  button ("share", _ ("share"));
+  page += "<a download>" + _html (_ ("download")) + "</a>";
+  button ("close", _ ("close"));
   // all user strings stay in text and URL contexts above
   page += R"html(</nav><section><img alt=""></section></dialog>
 <script>
@@ -128,6 +145,7 @@ viewer.onkeydown = event => {
 };
 </script>
 )html";
-  document(result, result.photos.front().path.parent_path() / "index.html", page, stop);
+  document (result, result.photos.front ().path.parent_path () / "index.html",
+            page, stop);
 }
 }

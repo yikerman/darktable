@@ -10,5 +10,12 @@
 namespace dt
 {
 // edits constrain the sampling pattern independently of file and decoder
-enum class input_kind { rgb, bayer, xtrans, four_color, monochrome };
+enum class input_kind
+{
+  rgb,
+  bayer,
+  xtrans,
+  four_color,
+  monochrome
+};
 }

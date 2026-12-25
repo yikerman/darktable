@@ -20,9 +20,10 @@ struct version_info
   std::optional<revision_id> head;
 };
 
-std::optional<version_info> find_version(catalog_store &store, version_id id);
+std::optional<version_info> find_version (catalog_store &store, version_id id);
 // empty for unknown content, oldest first
-std::vector<version_id> source_versions(catalog_store &store, source_id source);
+std::vector<version_id> source_versions (catalog_store &store,
+                                         source_id source);
 struct source_location
 {
   std::filesystem::path path;
@@ -30,8 +31,10 @@ struct source_location
 };
 
 // primary locations first
-std::vector<source_location> source_locations(catalog_store &store, source_id source);
-std::variant<resolved_source, source_error> resolve_source(catalog_store &store, source_id source);
+std::vector<source_location> source_locations (catalog_store &store,
+                                               source_id source);
+std::variant<resolved_source, source_error>
+resolve_source (catalog_store &store, source_id source);
 
 struct missing_original
 {
@@ -41,17 +44,20 @@ struct missing_original
 };
 
 // photographs of the library without any file. contents are not verified
-std::vector<missing_original> missing_originals(catalog_store &store);
+std::vector<missing_original> missing_originals (catalog_store &store);
 
-// import adds a verified location and returns the oldest active version of the content
-version_id import_source(catalog_store &store, edit_events &events, const std::filesystem::path &path);
+// import adds a verified location and returns the oldest active version of the
+// content
+version_id import_source (catalog_store &store, edit_events &events,
+                          const std::filesystem::path &path);
 // joins the group of the original, directly after it in the custom order.
 // without its edit the copy starts from the one made at import
-version_id duplicate_version(catalog_store &store, edit_events &events, version_id id,
-                             bool copy_edit = true);
-bool remove_version(catalog_store &store, edit_events &events, version_id id);
+version_id duplicate_version (catalog_store &store, edit_events &events,
+                              version_id id, bool copy_edit = true);
+bool remove_version (catalog_store &store, edit_events &events, version_id id);
 
 // an empty old_path binds an original that has no primary location yet
-bool relink_source(catalog_store &store, edit_events &events, source_id source,
-                   const std::filesystem::path &old_path, const std::filesystem::path &new_path);
+bool relink_source (catalog_store &store, edit_events &events,
+                    source_id source, const std::filesystem::path &old_path,
+                    const std::filesystem::path &new_path);
 }

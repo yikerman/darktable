@@ -188,9 +188,10 @@ CREATE TABLE derivations(
 ) STRICT;
 )SQL";
 
-std::span<const char *const> catalog_steps()
+std::span<const char *const>
+catalog_steps ()
 {
-  static constexpr const char *steps[]{_library_facts};
+  static constexpr const char *steps[]{ _library_facts };
   return steps;
 }
 }

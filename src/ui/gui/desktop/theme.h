@@ -14,18 +14,35 @@
 
 namespace dt
 {
-enum class palette { grey, dark, darker, high_contrast };
-enum class accent { none, light, dark, green, blue, yellow, orange };
+enum class palette
+{
+  grey,
+  dark,
+  darker,
+  high_contrast
+};
+enum class accent
+{
+  none,
+  light,
+  dark,
+  green,
+  blue,
+  yellow,
+  orange
+};
 
 struct theme_settings
 {
   palette colors = palette::grey;
   bool icons = false, compact = false, rounded_headers = false;
-  accent highlight = accent::none, focused = accent::none, expanded = accent::none;
+  accent highlight = accent::none, focused = accent::none,
+         expanded = accent::none;
   std::filesystem::path stylesheet{};
 };
 
 // on a CSS diagnostic, keep the previous theme and return the diagnostic
-[[nodiscard]] std::string apply_theme(GdkDisplay *display, const theme_settings &settings = {});
-GtkWidget *module_icon(const char *operation);
+[[nodiscard]] std::string apply_theme (GdkDisplay *display,
+                                       const theme_settings &settings = {});
+GtkWidget *module_icon (const char *operation);
 }

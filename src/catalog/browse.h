@@ -13,8 +13,17 @@
 
 namespace dt
 {
-enum class browse_sort { imported, rating };
-enum class selection_mode { replace, toggle, extend };
+enum class browse_sort
+{
+  imported,
+  rating
+};
+enum class selection_mode
+{
+  replace,
+  toggle,
+  extend
+};
 
 struct browse_query
 {
@@ -44,7 +53,7 @@ struct browse_cell
 {
   std::uint64_t generation;
   version_id id;
-  bool operator==(const browse_cell &) const = default;
+  bool operator== (const browse_cell &) const = default;
 };
 
 struct browse_page
@@ -52,7 +61,11 @@ struct browse_page
   std::uint64_t generation;
   std::size_t offset;
   std::vector<browse_row> rows;
-  browse_cell cell(std::size_t index) const { return {generation, rows.at(index).id}; }
+  browse_cell
+  cell (std::size_t index) const
+  {
+    return { generation, rows.at (index).id };
+  }
 };
 
 struct browse_targets
@@ -66,36 +79,69 @@ struct browse_targets
 class browse_session
 {
 public:
-  void refresh(catalog_store &store, browse_query query);
-  void refresh(catalog_store &store) { refresh(store, query); }
-  const browse_query &filter() const { return query; }
-  std::size_t size() const { return visible.size(); }
-  std::uint64_t generation() const { return serial; }
-  browse_page page(std::size_t offset, std::size_t count) const;
-  bool current(browse_cell cell) const;
+  void refresh (catalog_store &store, browse_query query);
+  void
+  refresh (catalog_store &store)
+  {
+    refresh (store, query);
+  }
+  const browse_query &
+  filter () const
+  {
+    return query;
+  }
+  std::size_t
+  size () const
+  {
+    return visible.size ();
+  }
+  std::uint64_t
+  generation () const
+  {
+    return serial;
+  }
+  browse_page page (std::size_t offset, std::size_t count) const;
+  bool current (browse_cell cell) const;
 
-  std::optional<version_id> anchor() const { return active; }
-  std::optional<std::size_t> position(version_id id) const;
-  std::string filename(version_id id) const;
-  bool focus(browse_cell cell);
-  bool step(int delta);
-  bool hover(std::optional<browse_cell> cell);
-  std::optional<version_id> hovering() const { return hovered; }
-  bool expand(browse_cell cell, bool expanded);
-  bool select(browse_cell cell, selection_mode mode = selection_mode::replace);
-  const std::set<version_id> &selection() const { return selected; }
-  void clear_selection();
+  std::optional<version_id>
+  anchor () const
+  {
+    return active;
+  }
+  std::optional<std::size_t> position (version_id id) const;
+  std::string filename (version_id id) const;
+  bool focus (browse_cell cell);
+  bool step (int delta);
+  bool hover (std::optional<browse_cell> cell);
+  std::optional<version_id>
+  hovering () const
+  {
+    return hovered;
+  }
+  bool expand (browse_cell cell, bool expanded);
+  bool select (browse_cell cell,
+               selection_mode mode = selection_mode::replace);
+  const std::set<version_id> &
+  selection () const
+  {
+    return selected;
+  }
+  void clear_selection ();
   // a saved edit changes neither membership nor order
-  void revise(version_id id, revision_id head);
+  void revise (version_id id, revision_id head);
   // one observer of the collection, selection and anchor, but not of hovering
-  void observe(std::function<void()> changed) { notify = std::move(changed); }
+  void
+  observe (std::function<void ()> changed)
+  {
+    notify = std::move (changed);
+  }
 
   // hovering an unselected image targets only that row. without a selection
   // or hover the keyboard anchor supplies the current version.
-  browse_targets freeze(bool include_group = true) const;
+  browse_targets freeze (bool include_group = true) const;
 
 private:
-  void project(std::vector<browse_row> rows, bool grouped);
+  void project (std::vector<browse_row> rows, bool grouped);
 
   browse_query query;
   std::uint64_t serial = 0;
@@ -105,6 +151,6 @@ private:
   std::set<source_id> expanded;
   std::set<version_id> selected;
   std::optional<version_id> active, pivot, hovered;
-  std::function<void()> notify;
+  std::function<void ()> notify;
 };
 }

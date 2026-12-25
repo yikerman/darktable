@@ -11,29 +11,33 @@
 
 namespace dt
 {
-template<typename Image>
-void interleaved_rgba(Image &image)
+template <typename Image>
+void
+interleaved_rgba (Image &image)
 {
-  image.dim(0).set_stride(4);
-  image.dim(2).set_bounds(0, 4).set_stride(1);
+  image.dim (0).set_stride (4);
+  image.dim (2).set_bounds (0, 4).set_stride (1);
 }
 
-template<typename Input, typename Output>
-void schedule_rgba(const Halide::Target &target, Input &input, Output &output,
-                   Halide::Var x, Halide::Var y, Halide::Var c)
+template <typename Input, typename Output>
+void
+schedule_rgba (const Halide::Target &target, Input &input, Output &output,
+               Halide::Var x, Halide::Var y, Halide::Var c)
 {
   using namespace Halide;
-  interleaved_rgba(input);
-  interleaved_rgba(output);
-  output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
-  if(target.has_gpu_feature())
-  {
-    Var xi, yi;
-    output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-  }
+  interleaved_rgba (input);
+  interleaved_rgba (output);
+  output.bound (c, 0, 4).reorder (c, x, y).unroll (c);
+  if (target.has_gpu_feature ())
+    {
+      Var xi, yi;
+      output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
   else
-    output.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf)
-          .parallel(y);
+    output
+        .vectorize (x, target.natural_vector_size<float> (),
+                    TailStrategy::GuardWithIf)
+        .parallel (y);
 }
 }
 // clang-format off

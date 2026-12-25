@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "ir/edit.h"
 #include "core/buffer.h"
+#include "ir/edit.h"
 
 namespace dt
 {
@@ -24,12 +24,15 @@ struct mask_domain
   const image_buffer *detail = nullptr;
 };
 
-int feather_radius(float radius, double scale, pixel_rect frame);
-std::optional<image_buffer> make_coverage(const mask &part, const image_buffer &input,
-                                          const image_buffer *candidate, const coverage_planes &planes,
-                                          const image_buffer *raster = nullptr, device_chain *chain = nullptr,
-                                          std::optional<mask_domain> domain = {});
-image_buffer blend_scene(const image_buffer &input, const image_buffer &candidate, const instance &item,
-                         const coverage_planes &planes, device_chain *chain = nullptr,
-                         dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709);
+int feather_radius (float radius, double scale, pixel_rect frame);
+std::optional<image_buffer> make_coverage (
+    const mask &part, const image_buffer &input, const image_buffer *candidate,
+    const coverage_planes &planes, const image_buffer *raster = nullptr,
+    device_chain *chain = nullptr, std::optional<mask_domain> domain = {});
+image_buffer blend_scene (const image_buffer &input,
+                          const image_buffer &candidate, const instance &item,
+                          const coverage_planes &planes,
+                          device_chain *chain = nullptr,
+                          dt_colorspaces_color_profile_type_t working
+                          = DT_COLORSPACE_LIN_REC709);
 }

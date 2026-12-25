@@ -12,7 +12,11 @@
 
 namespace dt
 {
-enum class portable_originals { reference, embed };
+enum class portable_originals
+{
+  reference,
+  embed
+};
 
 struct portable_import
 {
@@ -21,15 +25,17 @@ struct portable_import
   std::vector<source_id> missing;
 };
 
-// source references identify content only. a document never directs the importer
-// to open a file on the receiving machine.
-void export_portable(const std::filesystem::path &path, const revision_closure &document,
-                     portable_originals originals);
+// source references identify content only. a document never directs the
+// importer to open a file on the receiving machine.
+void export_portable (const std::filesystem::path &path,
+                      const revision_closure &document,
+                      portable_originals originals);
 // a photograph with its description and the facts of its original
-void export_portable(const std::filesystem::path &path, catalog_store &store, version_id version,
-                     portable_originals originals);
+void export_portable (const std::filesystem::path &path, catalog_store &store,
+                      version_id version, portable_originals originals);
 
 // always adds a version. definitions and camera facts that the catalog already
 // has are kept
-portable_import import_portable(catalog_store &store, edit_events &events, const std::filesystem::path &path);
+portable_import import_portable (catalog_store &store, edit_events &events,
+                                 const std::filesystem::path &path);
 }

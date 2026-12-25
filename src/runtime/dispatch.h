@@ -31,12 +31,25 @@ struct render_stats
 class render_dispatch
 {
 public:
-  explicit render_dispatch(execution_options options = {});
-  evaluated_image render(request_ptr request, const decoded_image &original,
-                         std::stop_token stop = {}, render_stats *stats = nullptr);
-  void clear() { cache.clear(); }
-  std::size_t peak() const { return work.peak() + storage.peak(); }
-  std::size_t used() const { return work.used() + storage.used(); }
+  explicit render_dispatch (execution_options options = {});
+  evaluated_image render (request_ptr request, const decoded_image &original,
+                          std::stop_token stop = {},
+                          render_stats *stats = nullptr);
+  void
+  clear ()
+  {
+    cache.clear ();
+  }
+  std::size_t
+  peak () const
+  {
+    return work.peak () + storage.peak ();
+  }
+  std::size_t
+  used () const
+  {
+    return work.used () + storage.used ();
+  }
 
 private:
   const execution_options options;

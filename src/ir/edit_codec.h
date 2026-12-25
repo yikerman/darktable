@@ -19,7 +19,7 @@ inline constexpr std::uint32_t edit_encoding = 2;
 
 // always writes current versions. invalid or unsupported edits throw
 // std::invalid_argument before publication
-std::vector<std::uint8_t> encode_edit(const edit &image);
+std::vector<std::uint8_t> encode_edit (const edit &image);
 // any earlier version becomes a current edit. stored bytes stay as they are
-edit decode_edit(std::span<const std::uint8_t> bytes);
+edit decode_edit (std::span<const std::uint8_t> bytes);
 }

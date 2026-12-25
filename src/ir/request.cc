@@ -12,62 +12,80 @@
 
 namespace dt
 {
-const pinned_source &render_request::original() const
+const pinned_source &
+render_request::original () const
 {
-  return *closure.resources.originals.at(closure.root->source);
+  return *closure.resources.originals.at (closure.root->source);
 }
 
-void unframe(render_options &options, const edit &image, instance_id from)
+void
+unframe (render_options &options, const edit &image, instance_id from)
 {
-  const auto first = std::ranges::find(image.stack, from, &instance::id);
-  for(const auto &item : std::ranges::subrange(first, image.stack.end()))
-    if(geometry_of(item.params)) options.unframed.insert(item.id);
+  const auto first = std::ranges::find (image.stack, from, &instance::id);
+  for (const auto &item : std::ranges::subrange (first, image.stack.end ()))
+    if (geometry_of (item.params))
+      options.unframed.insert (item.id);
 }
 
-request_ptr capture_request(std::shared_ptr<const edit> root, const revision_resources &available,
-                            render_options options, std::optional<bound_target> replacement)
+request_ptr
+capture_request (std::shared_ptr<const edit> root,
+                 const revision_resources &available, render_options options,
+                 std::optional<bound_target> replacement)
 {
-  options.region.validate();
-  options.grid.validate();
-  options.format.channels();
-  if(options.purpose == render_purpose::export_file
-     && (options.display || !options.unframed.empty() || options.view))
-    throw std::invalid_argument("view-only options on an export");
-  if(options.display && options.display->monitor.model != color_model::rgb)
-    throw std::invalid_argument("display requires RGB");
+  options.region.validate ();
+  options.grid.validate ();
+  options.format.channels ();
+  if (options.purpose == render_purpose::export_file
+      && (options.display || !options.unframed.empty () || options.view))
+    throw std::invalid_argument ("view-only options on an export");
+  if (options.display && options.display->monitor.model != color_model::rgb)
+    throw std::invalid_argument ("display requires RGB");
 
-  auto closure = resolve_render(std::move(root), available,
-                                {options.through, options.plane, !replacement});
+  auto closure
+      = resolve_render (std::move (root), available,
+                        { options.through, options.plane, !replacement });
   const edit &image = *closure.root;
   const auto &stack = image.stack;
-  auto end = stack.end();
-  if(options.through) end = std::ranges::find(stack, *options.through, &instance::id) + 1;
-  for(const auto id : options.unframed)
-  {
-    const auto item = std::ranges::find(stack, id, &instance::id);
-    if(item == stack.end() || !geometry_of(item->params))
-      throw std::invalid_argument("missing geometry stage");
-  }
-  if(options.view)
-  {
-    const auto item = std::ranges::find(stack.begin(), end, options.view->id, &instance::id);
-    const auto *op = item == end || !item->enabled ? nullptr : std::get_if<operation_values>(&item->params);
-    if(!op || operation(op->name).view.empty() || !valid_fields(options.view->fields, operation(op->name).view))
-      throw std::invalid_argument("missing or invalid operation view");
-  }
-  for(const auto &m : options.measurements)
-  {
-    m.region.validate();
-    if(m.before && !m.through) throw std::invalid_argument("missing measurement stage");
-    if(m.through && std::ranges::find(stack.begin(), end, *m.through, &instance::id) == end)
-      throw std::invalid_argument("measurement outside requested stages");
-    if(m.space == measurement_space::proof && !(options.display && options.display->proof))
-      throw std::invalid_argument("proof measurement without a proof target");
-  }
+  auto end = stack.end ();
+  if (options.through)
+    end = std::ranges::find (stack, *options.through, &instance::id) + 1;
+  for (const auto id : options.unframed)
+    {
+      const auto item = std::ranges::find (stack, id, &instance::id);
+      if (item == stack.end () || !geometry_of (item->params))
+        throw std::invalid_argument ("missing geometry stage");
+    }
+  if (options.view)
+    {
+      const auto item = std::ranges::find (stack.begin (), end,
+                                           options.view->id, &instance::id);
+      const auto *op = item == end || !item->enabled
+                           ? nullptr
+                           : std::get_if<operation_values> (&item->params);
+      if (!op || operation (op->name).view.empty ()
+          || !valid_fields (options.view->fields, operation (op->name).view))
+        throw std::invalid_argument ("missing or invalid operation view");
+    }
+  for (const auto &m : options.measurements)
+    {
+      m.region.validate ();
+      if (m.before && !m.through)
+        throw std::invalid_argument ("missing measurement stage");
+      if (m.through
+          && std::ranges::find (stack.begin (), end, *m.through, &instance::id)
+                 == end)
+        throw std::invalid_argument ("measurement outside requested stages");
+      if (m.space == measurement_space::proof
+          && !(options.display && options.display->proof))
+        throw std::invalid_argument (
+            "proof measurement without a proof target");
+    }
 
   std::optional<pinned_asset> profile;
-  if(!replacement && image.output_profile) profile = closure.resources.assets.at(*image.output_profile);
-  auto target = bind_delivery(image.output, std::move(profile), replacement);
-  return std::make_shared<const render_request>(std::move(closure), std::move(target), std::move(options));
+  if (!replacement && image.output_profile)
+    profile = closure.resources.assets.at (*image.output_profile);
+  auto target = bind_delivery (image.output, std::move (profile), replacement);
+  return std::make_shared<const render_request> (
+      std::move (closure), std::move (target), std::move (options));
 }
 }

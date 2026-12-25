@@ -12,11 +12,12 @@
 namespace dt
 {
 // the piecewise linear 2^-x approximation in common/math.h defines the weights
-inline Halide::Expr denoise_weight(Halide::Expr distance)
+inline Halide::Expr
+denoise_weight (Halide::Expr distance)
 {
   using namespace Halide;
-  const Expr bits = 0x3f800000 - cast<int>(min(distance, 127.f) * 0x800000);
-  return reinterpret<float>(select(bits >= 0x800000, bits, 0));
+  const Expr bits = 0x3f800000 - cast<int> (min (distance, 127.f) * 0x800000);
+  return reinterpret<float> (select (bits >= 0x800000, bits, 0));
 }
 }
 // clang-format off

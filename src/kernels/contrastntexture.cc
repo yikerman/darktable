@@ -17,16 +17,18 @@ using namespace Halide;
 constexpr float norm_min = 0x1p-16f;
 
 // each level carries the lowpass and accumulated correction, both in EV
-template<typename Image>
-void _layout(Image &image)
+template <typename Image>
+void
+_layout (Image &image)
 {
-  image.dim(0).set_stride(2);
-  image.dim(2).set_bounds(0, 2).set_stride(1);
+  image.dim (0).set_stride (2);
+  image.dim (2).set_bounds (0, 2).set_stride (1);
 }
 
-Expr _ev(Expr linear)
+Expr
+_ev (Expr linear)
 {
-  return log(max(linear, norm_min)) / std::log(2.f);
+  return log (max (linear, norm_min)) / std::log (2.f);
 }
 
 class Luminance : public Generator<Luminance>
@@ -36,15 +38,16 @@ public:
   Input<float> noise{ "noise" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const dt::RGB rgb = { input(x, y, 0), input(x, y, 1), input(x, y, 2) };
-    const Expr rms = dt::rgb_norm(rgb, 5, 0.f) / std::sqrt(3.f);
-    output(x, y, c) = select(c == 0, _ev(rms + noise), 0.f);
-    dt::interleaved_rgba(input);
-    _layout(output);
-    dt::schedule_channels(get_target(), output, x, y, c, 2);
+    const dt::RGB rgb = { input (x, y, 0), input (x, y, 1), input (x, y, 2) };
+    const Expr rms = dt::rgb_norm (rgb, 5, 0.f) / std::sqrt (3.f);
+    output (x, y, c) = select (c == 0, _ev (rms + noise), 0.f);
+    dt::interleaved_rgba (input);
+    _layout (output);
+    dt::schedule_channels (get_target (), output, x, y, c, 2);
   }
 };
 
@@ -57,53 +60,56 @@ public:
   Input<float> noise_power{ "noise_power" }, bias_diff{ "bias_diff" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const Target device_target = get_target();
-    _layout(input);
-    _layout(output);
+    const Target device_target = get_target ();
+    _layout (input);
+    _layout (output);
 
     // centering limits cancellation when the variance is small
-    const Expr value = input(x, y, 0), centered = value - pivot;
+    const Expr value = input (x, y, 0), centered = value - pivot;
     Func moments;
-    moments(x, y, c) = select(c == 0, centered, centered * centered);
+    moments (x, y, c) = select (c == 0, centered, centered * centered);
 
     // clamp the recursive filter to each moment's input range between axes
-    RDom rx(input.dim(0).min(), input.dim(0).extent());
-    RDom ry(input.dim(1).min(), input.dim(1).extent());
+    RDom rx (input.dim (0).min (), input.dim (0).extent ());
+    RDom ry (input.dim (1).min (), input.dim (1).extent ());
     Func column, range;
-    const Expr v = moments(x, ry, 0);
-    column(x) = Tuple(minimum(v), maximum(v));
-    range() = Tuple(minimum(column(rx)[0]), maximum(column(rx)[1]));
-    column.compute_root();
-    range.compute_root();
-    if(device_target.has_gpu_feature())
-    {
-      Var xi;
-      column.gpu_tile(x, xi, 128, TailStrategy::GuardWithIf);
-      range.gpu_single_thread();
-    }
+    const Expr v = moments (x, ry, 0);
+    column (x) = Tuple (minimum (v), maximum (v));
+    range () = Tuple (minimum (column (rx)[0]), maximum (column (rx)[1]));
+    column.compute_root ();
+    range.compute_root ();
+    if (device_target.has_gpu_feature ())
+      {
+        Var xi;
+        column.gpu_tile (x, xi, 128, TailStrategy::GuardWithIf);
+        range.gpu_single_thread ();
+      }
     else
-      column.parallel(x);
+      column.parallel (x);
 
-    const Expr low = range()[0], high = range()[1];
-    const auto limit = [&](Expr sample, Expr channel) {
-      return select(channel == 0, clamp(sample, low, high),
-                    clamp(sample, 0.f, max(low * low, high * high)));
-    };
-    const Func mean = gaussian.blur(device_target, input, moments, 2, limit);
-    const Expr average = mean(x, y, 0);
-    const Expr variance = max(mean(x, y, 1) - average * average, 0.f);
+    const Expr low = range ()[0], high = range ()[1];
+    const auto limit = [&] (Expr sample, Expr channel)
+      {
+        return select (channel == 0, clamp (sample, low, high),
+                       clamp (sample, 0.f, max (low * low, high * high)));
+      };
+    const Func mean = gaussian.blur (device_target, input, moments, 2, limit);
+    const Expr average = mean (x, y, 0);
+    const Expr variance = max (mean (x, y, 1) - average * average, 0.f);
     const Expr a = variance / (variance + feathering);
     const Expr smooth = a * value + (1.f - a) * (average + pivot);
-    const Expr linear = exp(smooth * std::log(2.f));
+    const Expr linear = exp (smooth * std::log (2.f));
     const Expr power = linear * linear;
-    const Expr wiener = max(power - noise_power, 0.f) / max(power, norm_min);
-    const Expr detail = wiener * clamp(value - smooth, -5.f, 5.f);
-    const Expr next = select(bias_diff == 0.f, smooth, _ev(linear - bias_diff));
-    output(x, y, c) = select(c == 0, next, input(x, y, 1) + gain * detail);
-    dt::schedule_channels(device_target, output, x, y, c, 2);
+    const Expr wiener = max (power - noise_power, 0.f) / max (power, norm_min);
+    const Expr detail = wiener * clamp (value - smooth, -5.f, 5.f);
+    const Expr next
+        = select (bias_diff == 0.f, smooth, _ev (linear - bias_diff));
+    output (x, y, c) = select (c == 0, next, input (x, y, 1) + gain * detail);
+    dt::schedule_channels (device_target, output, x, y, c, 2);
   }
 };
 
@@ -116,31 +122,37 @@ public:
   Input<int> display{ "display" }, lowpass{ "lowpass" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    _layout(base);
-    const Expr ev = base(x, y, 0) - pivot, detail = base(x, y, 1);
+    _layout (base);
+    const Expr ev = base (x, y, 0) - pivot, detail = base (x, y, 1);
     const Expr shifted = ev + width;
-    const Expr tone = select(ev <= -width, shadows * ev, ev >= width, highlights * ev,
-                             shadows * ev + curvature * shifted * shifted);
-    const Expr pixel = input(x, y, c);
-    const Expr adjusted = pixel * exp((detail + (tone - ev)) * std::log(2.f));
+    const Expr tone
+        = select (ev <= -width, shadows * ev, ev >= width, highlights * ev,
+                  shadows * ev + curvature * shifted * shifted);
+    const Expr pixel = input (x, y, c);
+    const Expr adjusted
+        = pixel * exp ((detail + (tone - ev)) * std::log (2.f));
 
-    const Expr gray = .5f + .5f * detail / sqrt(detail * detail + 1.f);
-    const Expr intensity = 1.f / (1.f + exp(-ev * std::log(2.f)));
+    const Expr gray = .5f + .5f * detail / sqrt (detail * detail + 1.f);
+    const Expr intensity = 1.f / (1.f + exp (-ev * std::log (2.f)));
     const Expr tint = 2.f * intensity - 1.f;
-    const Expr colored = intensity * select((intensity < .5f) == (c == 2), 1.f, 1.f - tint * tint);
-    const Expr mask = select(lowpass != 0, colored, gray);
-    output(x, y, c) = select(display != 0, select(c == 3, 1.f, mask), select(c == 3, pixel, adjusted));
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
+    const Expr colored
+        = intensity
+          * select ((intensity < .5f) == (c == 2), 1.f, 1.f - tint * tint);
+    const Expr mask = select (lowpass != 0, colored, gray);
+    output (x, y, c) = select (display != 0, select (c == 3, 1.f, mask),
+                               select (c == 3, pixel, adjusted));
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
 }
 
-HALIDE_REGISTER_GENERATOR(Luminance, dt_contrastntexture_luminance)
-HALIDE_REGISTER_GENERATOR(Level, dt_contrastntexture_level)
-HALIDE_REGISTER_GENERATOR(ContrastTexture, dt_contrastntexture)
+HALIDE_REGISTER_GENERATOR (Luminance, dt_contrastntexture_luminance)
+HALIDE_REGISTER_GENERATOR (Level, dt_contrastntexture_level)
+HALIDE_REGISTER_GENERATOR (ContrastTexture, dt_contrastntexture)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

@@ -11,48 +11,62 @@ namespace
 {
 using namespace Halide;
 
-template<typename T, bool Half = false>
+template <typename T, bool Half = false>
 class Unpack : public Generator<Unpack<T, Half>>
 {
 public:
   GeneratorInput<Buffer<T, 3>> input{ "input" };
   GeneratorInput<float> scale{ "scale" };
-  GeneratorInput<int> associated{ "associated" }, invert{ "invert" }, lab{ "lab" };
+  GeneratorInput<int> associated{ "associated" }, invert{ "invert" },
+      lab{ "lab" };
   GeneratorOutput<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const Expr channels = input.dim(2).extent();
-    auto read = [&](Expr index) {
-      Expr v = input(x, y, min(channels - 1, index));
-      if constexpr(Half) v = reinterpret(Float(16), v);
-      return cast<float>(v) * scale;
-    };
-    const Expr alpha = select((channels & 1) == 0, read(channels - 1), 1.f);
-    const Expr v = read(select(channels <= 2, 0, min(c, 2)));
-    Expr color = select(associated != 0, select(alpha > 0.f, v / alpha, 0.f), v);
-    color = select(invert != 0, 1.f - color, color);
-    if constexpr(std::is_integral_v<T> && !Half)
-    {
-      // CIELAB chroma is signed. ICCLAB uses offset binary and a different 16-bit L* scale.
-      const Expr chroma = color * (sizeof(T) == 2 ? 65535.f / 256.f : 255.f);
-      const Expr ab = chroma - select(lab == 2, 128.f, chroma >= 128.f, 256.f, 0.f);
-      const Expr L = color * select(lab == 2 && sizeof(T) == 2, 100.f * 65535 / 65280, 100.f);
-      color = select(lab != 0, select(c == 0, L, ab), color);
-    }
-    output(x, y, c) = select(c == 3, alpha, color);
-    input.dim(0).set_stride(Expr());
-    input.dim(2).set_min(0);
-    dt::interleaved_rgba(output);
-    output.bound(c, 0, 4).reorder(c, x, y).unroll(c);
-    const Target target = this->get_target();
-    if(target.has_gpu_feature())
-    {
-      Var xi, yi;
-      output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-    }
-    else output.vectorize(x, target.natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+    const Expr channels = input.dim (2).extent ();
+    auto read = [&] (Expr index)
+      {
+        Expr v = input (x, y, min (channels - 1, index));
+        if constexpr (Half)
+          v = reinterpret (Float (16), v);
+        return cast<float> (v) * scale;
+      };
+    const Expr alpha = select ((channels & 1) == 0, read (channels - 1), 1.f);
+    const Expr v = read (select (channels <= 2, 0, min (c, 2)));
+    Expr color
+        = select (associated != 0, select (alpha > 0.f, v / alpha, 0.f), v);
+    color = select (invert != 0, 1.f - color, color);
+    if constexpr (std::is_integral_v<T> && !Half)
+      {
+        // CIELAB chroma is signed. ICCLAB uses offset binary and a different
+        // 16-bit L* scale.
+        const Expr chroma
+            = color * (sizeof (T) == 2 ? 65535.f / 256.f : 255.f);
+        const Expr ab
+            = chroma - select (lab == 2, 128.f, chroma >= 128.f, 256.f, 0.f);
+        const Expr L = color
+                       * select (lab == 2 && sizeof (T) == 2,
+                                 100.f * 65535 / 65280, 100.f);
+        color = select (lab != 0, select (c == 0, L, ab), color);
+      }
+    output (x, y, c) = select (c == 3, alpha, color);
+    input.dim (0).set_stride (Expr ());
+    input.dim (2).set_min (0);
+    dt::interleaved_rgba (output);
+    output.bound (c, 0, 4).reorder (c, x, y).unroll (c);
+    const Target target = this->get_target ();
+    if (target.has_gpu_feature ())
+      {
+        Var xi, yi;
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      }
+    else
+      output
+          .vectorize (x, target.natural_vector_size<float> (),
+                      TailStrategy::GuardWithIf)
+          .parallel (y);
   }
 };
 
@@ -64,19 +78,23 @@ public:
   Input<Buffer<uint16_t, 3>> input{ "input" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    output(x, y, c) = cast<float>(reinterpret(Float(16), input(x, y, c)));
-    input.dim(2).set_bounds(0, 1).set_stride(1);
-    output.dim(2).set_bounds(0, 1).set_stride(1);
-    if(get_target().has_gpu_feature())
-    {
-      Var xi, yi;
-      output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
-    }
+    output (x, y, c) = cast<float> (reinterpret (Float (16), input (x, y, c)));
+    input.dim (2).set_bounds (0, 1).set_stride (1);
+    output.dim (2).set_bounds (0, 1).set_stride (1);
+    if (get_target ().has_gpu_feature ())
+      {
+        Var xi, yi;
+        output.gpu_tile (x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      }
     else
-      output.vectorize(x, get_target().natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+      output
+          .vectorize (x, get_target ().natural_vector_size<float> (),
+                      TailStrategy::GuardWithIf)
+          .parallel (y);
   }
 };
 
@@ -86,20 +104,22 @@ public:
   Input<Buffer<uint8_t, 3>> input{ "input" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const Expr e = cast<int>(input(x, y, 3));
-    const Expr value = cast<float>(input(x, y, c)) * pow(2.f, cast<float>(e - 136));
-    output(x, y, c) = select(c == 3, 1.f, e == 0, 0.f, value);
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
+    const Expr e = cast<int> (input (x, y, 3));
+    const Expr value
+        = cast<float> (input (x, y, c)) * pow (2.f, cast<float> (e - 136));
+    output (x, y, c) = select (c == 3, 1.f, e == 0, 0.f, value);
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
 }
 
-HALIDE_REGISTER_GENERATOR(UnpackHalf, dt_unpack_f16)
-HALIDE_REGISTER_GENERATOR(HalfPlane, dt_unpack_f16_plane)
-HALIDE_REGISTER_GENERATOR(Unpack<float>, dt_unpack_f32)
-HALIDE_REGISTER_GENERATOR(Unpack<uint8_t>, dt_unpack_u8)
-HALIDE_REGISTER_GENERATOR(Unpack<uint16_t>, dt_unpack_u16)
-HALIDE_REGISTER_GENERATOR(RGBE, dt_unpack_rgbe)
+HALIDE_REGISTER_GENERATOR (UnpackHalf, dt_unpack_f16)
+HALIDE_REGISTER_GENERATOR (HalfPlane, dt_unpack_f16_plane)
+HALIDE_REGISTER_GENERATOR (Unpack<float>, dt_unpack_f32)
+HALIDE_REGISTER_GENERATOR (Unpack<uint8_t>, dt_unpack_u8)
+HALIDE_REGISTER_GENERATOR (Unpack<uint16_t>, dt_unpack_u16)
+HALIDE_REGISTER_GENERATOR (RGBE, dt_unpack_rgbe)

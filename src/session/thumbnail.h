@@ -10,12 +10,17 @@
 #include "catalog/browse.h"
 #include "catalog/revision.h"
 #include "core/work_queue.h"
-#include "runtime/frame_output.h"
 #include "runtime/dispatch.h"
+#include "runtime/frame_output.h"
 
 namespace dt
 {
-enum class thumbnail_kind { camera, proxy, edited };
+enum class thumbnail_kind
+{
+  camera,
+  proxy,
+  edited
+};
 
 struct thumbnail_request
 {
@@ -35,10 +40,14 @@ struct thumbnail_result
   render_frame frame;
 };
 
-thumbnail_ticket capture_thumbnail(catalog_store &store, const browse_page &page, std::size_t index,
-                                   thumbnail_kind kind, int extent, bound_target monitor);
-thumbnail_result render_thumbnail(thumbnail_ticket ticket, std::stop_token stop = {},
-                                  std::shared_ptr<render_dispatch> execution = {});
-bool current_thumbnail(const browse_session &session, const thumbnail_ticket &binding,
-                       const thumbnail_result &reply);
+thumbnail_ticket capture_thumbnail (catalog_store &store,
+                                    const browse_page &page, std::size_t index,
+                                    thumbnail_kind kind, int extent,
+                                    bound_target monitor);
+thumbnail_result
+render_thumbnail (thumbnail_ticket ticket, std::stop_token stop = {},
+                  std::shared_ptr<render_dispatch> execution = {});
+bool current_thumbnail (const browse_session &session,
+                        const thumbnail_ticket &binding,
+                        const thumbnail_result &reply);
 }

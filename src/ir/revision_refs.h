@@ -25,8 +25,9 @@ struct revision_resources
 struct revision_stage
 {
   std::optional<revision_id> revision; // absent for the live root
-  std::optional<instance_id> through;  // inclusive, absent for the complete stack
-  auto operator<=>(const revision_stage &) const = default;
+  std::optional<instance_id>
+      through; // inclusive, absent for the complete stack
+  auto operator<=> (const revision_stage &) const = default;
 };
 
 struct stage_inputs
@@ -50,7 +51,9 @@ struct render_selection
   bool use_output_profile = true;
 };
 
-revision_closure resolve_authored(std::shared_ptr<const edit> root, const revision_resources &available);
-revision_closure resolve_render(std::shared_ptr<const edit> root, const revision_resources &available,
-                                render_selection selection = {});
+revision_closure resolve_authored (std::shared_ptr<const edit> root,
+                                   const revision_resources &available);
+revision_closure resolve_render (std::shared_ptr<const edit> root,
+                                 const revision_resources &available,
+                                 render_selection selection = {});
 }

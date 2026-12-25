@@ -12,11 +12,12 @@
 namespace dt
 {
 // dt_fast_expf defines a response curve used by several filters
-inline Halide::Expr approx_exp(Halide::Expr x)
+inline Halide::Expr
+approx_exp (Halide::Expr x)
 {
   using namespace Halide;
   constexpr int one = 0x3f800000, e = 0x402df854;
-  return reinterpret<float>(cast<int>(max(0.f, one + x * (e - one))));
+  return reinterpret<float> (cast<int> (max (0.f, one + x * (e - one))));
 }
 }
 // clang-format off

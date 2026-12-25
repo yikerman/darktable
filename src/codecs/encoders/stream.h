@@ -14,13 +14,16 @@
 
 namespace dt
 {
-inline std::unique_ptr<FILE, int (*)(FILE *)> encoder_stream(int fd)
+inline std::unique_ptr<FILE, int (*) (FILE *)>
+encoder_stream (int fd)
 {
-  const int copy = dup(fd);
-  if(copy < 0) throw std::system_error(errno, std::generic_category());
-  if(FILE *stream = fdopen(copy, "wb")) return {stream, fclose};
+  const int copy = dup (fd);
+  if (copy < 0)
+    throw std::system_error (errno, std::generic_category ());
+  if (FILE *stream = fdopen (copy, "wb"))
+    return { stream, fclose };
   const int error = errno;
-  close(copy);
-  throw std::system_error(error, std::generic_category());
+  close (copy);
+  throw std::system_error (error, std::generic_category ());
 }
 }

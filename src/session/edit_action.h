@@ -21,7 +21,11 @@ struct set_exposure
   float value;
   std::optional<gesture> drag{};
 };
-struct end_drag { gesture token; bool cancel = false; };
+struct end_drag
+{
+  gesture token;
+  bool cancel = false;
+};
 // operation-local correction produces one complete replacement, including
 // any coupled fields. preserve the target instance and its mask bindings.
 struct replace_settings
@@ -30,7 +34,10 @@ struct replace_settings
   settings params;
   std::optional<gesture> drag{};
 };
-struct select_revision { edit_session::snapshot root; };
+struct select_revision
+{
+  edit_session::snapshot root;
+};
 struct set_masks
 {
   instance_id target;
@@ -47,36 +54,67 @@ struct set_blend
   blend_space space = blend_space::scene;
   float gain_ev = 0;
 };
-struct set_enabled { instance_id target; bool enabled; };
+struct set_enabled
+{
+  instance_id target;
+  bool enabled;
+};
 struct add_instance
 {
   instance item;
   std::optional<instance_id> before{};
   std::map<mask_id, mask> masks{};
 };
-struct delete_instance { instance_id target; };
-struct reorder { instance_id target; std::optional<instance_id> before{}; };
-struct duplicate_group { instance_id first, last, new_first; mask_id new_mask; };
-struct undo {};
-struct redo {};
+struct delete_instance
+{
+  instance_id target;
+};
+struct reorder
+{
+  instance_id target;
+  std::optional<instance_id> before{};
+};
+struct duplicate_group
+{
+  instance_id first, last, new_first;
+  mask_id new_mask;
+};
+struct undo
+{
+};
+struct redo
+{
+};
 
-using edit_command = std::variant<set_exposure, end_drag, set_enabled, add_instance, delete_instance,
-                                  reorder, duplicate_group, undo, redo, replace_settings, select_revision,
-                                  set_masks, set_blend>;
+using edit_command
+    = std::variant<set_exposure, end_drag, set_enabled, add_instance,
+                   delete_instance, reorder, duplicate_group, undo, redo,
+                   replace_settings, select_revision, set_masks, set_blend>;
 
-enum class action_result { rejected, unchanged, changed, queued };
+enum class action_result
+{
+  rejected,
+  unchanged,
+  changed,
+  queued
+};
 
 class edit_actions
 {
 public:
-  edit_actions(edit_session &session, edit_events &events, exposure_facts facts = {});
-  void set_exposure_facts(exposure_facts input) { facts = input; }
-  std::optional<gesture> begin(session_id id, instance_id target,
-                               std::optional<exposure_field> field = {});
-  action_result send(session_id id, edit_command command);
+  edit_actions (edit_session &session, edit_events &events,
+                exposure_facts facts = {});
+  void
+  set_exposure_facts (exposure_facts input)
+  {
+    facts = input;
+  }
+  std::optional<gesture> begin (session_id id, instance_id target,
+                                std::optional<exposure_field> field = {});
+  action_result send (session_id id, edit_command command);
 
 private:
-  edit_result apply(const edit_command &command);
+  edit_result apply (const edit_command &command);
   edit_session &session;
   edit_events &events;
   exposure_facts facts;

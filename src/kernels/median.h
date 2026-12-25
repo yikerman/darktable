@@ -12,28 +12,31 @@
 
 namespace dt
 {
-inline Halide::Expr median3(Halide::Expr a, Halide::Expr b, Halide::Expr c)
+inline Halide::Expr
+median3 (Halide::Expr a, Halide::Expr b, Halide::Expr c)
 {
   using namespace Halide;
-  return max(min(a, b), min(c, max(a, b)));
+  return max (min (a, b), min (c, max (a, b)));
 }
 
-template<typename Sample>
-Halide::Expr median9(Sample sample)
+template <typename Sample>
+Halide::Expr
+median9 (Sample sample)
 {
   using namespace Halide;
   std::array<Expr, 3> low, mid, high;
-  for(int i = 0; i < 3; i++)
-  {
-    const Expr a = sample(-1, i - 1);
-    const Expr b = sample(0, i - 1);
-    const Expr c = sample(1, i - 1);
-    low[i] = min(a, min(b, c));
-    mid[i] = median3(a, b, c);
-    high[i] = max(a, max(b, c));
-  }
-  return median3(max(low[0], max(low[1], low[2])), median3(mid[0], mid[1], mid[2]),
-                  min(high[0], min(high[1], high[2])));
+  for (int i = 0; i < 3; i++)
+    {
+      const Expr a = sample (-1, i - 1);
+      const Expr b = sample (0, i - 1);
+      const Expr c = sample (1, i - 1);
+      low[i] = min (a, min (b, c));
+      mid[i] = median3 (a, b, c);
+      high[i] = max (a, max (b, c));
+    }
+  return median3 (max (low[0], max (low[1], low[2])),
+                  median3 (mid[0], mid[1], mid[2]),
+                  min (high[0], min (high[1], high[2])));
 }
 }
 // clang-format off

@@ -7,8 +7,8 @@
 
 #pragma once
 
-#include "runtime/coverage.h"
 #include "core/grid.h"
+#include "runtime/coverage.h"
 
 namespace dt
 {
@@ -19,7 +19,8 @@ struct spatial_image
 };
 
 // the complete frame after an enabled operation
-pixel_rect output_frame(const settings &params, pixel_rect input);
-std::optional<spatial_image> transport(const spatial_image &image, const grid_map &map,
-                                       std::optional<pixel_rect> window = {});
+pixel_rect output_frame (const settings &params, pixel_rect input);
+std::optional<spatial_image> transport (const spatial_image &image,
+                                        const grid_map &map,
+                                        std::optional<pixel_rect> window = {});
 }

@@ -16,19 +16,21 @@ class Colorize : public Generator<Colorize>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
-  Input<float> hue{ "hue" }, saturation{ "saturation" }, lightness{ "lightness" };
+  Input<float> hue{ "hue" }, saturation{ "saturation" },
+      lightness{ "lightness" };
   Input<float> source_mix{ "source_mix" };
   Input<float[9]> to_xyz{ "to_xyz" };
   Output<Buffer<float, 3>> output{ "output" };
 
-  void generate()
+  void
+  generate ()
   {
     Var x, y, c;
-    const auto rgb = dt::hsl_to_rgb(hue, saturation, lightness);
-    const auto tint = dt::xyz_to_lab(dt::transform(to_xyz, rgb));
-    const Expr mixed = tint[0] + source_mix * (input(x, y, 0) - 50.f);
-    output(x, y, c) = mux(c, { mixed, tint[1], tint[2], input(x, y, 3) });
-    dt::schedule_rgba(get_target(), input, output, x, y, c);
+    const auto rgb = dt::hsl_to_rgb (hue, saturation, lightness);
+    const auto tint = dt::xyz_to_lab (dt::transform (to_xyz, rgb));
+    const Expr mixed = tint[0] + source_mix * (input (x, y, 0) - 50.f);
+    output (x, y, c) = mux (c, { mixed, tint[1], tint[2], input (x, y, 3) });
+    dt::schedule_rgba (get_target (), input, output, x, y, c);
   }
 };
 
@@ -38,19 +40,21 @@ public:
   Input<float[3]> rgb{ "rgb" };
   Output<Buffer<float, 1>> tint{ "tint" };
 
-  void generate()
+  void
+  generate ()
   {
     Var c;
-    const auto hsl = dt::rgb_to_hsl({ clamp(rgb[0], 0.f, 1.f), clamp(rgb[1], 0.f, 1.f),
-                                      clamp(rgb[2], 0.f, 1.f) });
-    tint(c) = select(c == 0, hsl[0], clamp(hsl[1], 0.f, 1.f));
-    tint.dim(0).set_bounds(0, 2);
+    const auto hsl
+        = dt::rgb_to_hsl ({ clamp (rgb[0], 0.f, 1.f), clamp (rgb[1], 0.f, 1.f),
+                            clamp (rgb[2], 0.f, 1.f) });
+    tint (c) = select (c == 0, hsl[0], clamp (hsl[1], 0.f, 1.f));
+    tint.dim (0).set_bounds (0, 2);
   }
 };
 }
 
-HALIDE_REGISTER_GENERATOR(Colorize, dt_colorize)
-HALIDE_REGISTER_GENERATOR(PickTint, dt_colorize_pick)
+HALIDE_REGISTER_GENERATOR (Colorize, dt_colorize)
+HALIDE_REGISTER_GENERATOR (PickTint, dt_colorize_pick)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

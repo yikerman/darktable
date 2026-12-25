@@ -14,8 +14,11 @@ extern operation_kernel crop, margins, quarter_turn;
 
 namespace dt
 {
-operation_kernel &kernel_for(std::string_view name)
+operation_kernel &
+kernel_for (std::string_view name)
 {
-  return name == "crop" ? ops::crop : name == "margins" ? ops::margins : ops::quarter_turn;
+  return name == "crop"      ? ops::crop
+         : name == "margins" ? ops::margins
+                             : ops::quarter_turn;
 }
 }

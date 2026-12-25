@@ -12,5 +12,6 @@
 namespace dt
 {
 // perform file I/O and resolve creation defaults before taking the writer slot
-photo_import prepare_import(const std::filesystem::path &file, std::stop_token stop = {});
+photo_import prepare_import (const std::filesystem::path &file,
+                             std::stop_token stop = {});
 }

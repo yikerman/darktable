@@ -30,7 +30,9 @@ struct tile_options
 
 // the caller owns the decoded original. all jobs sharing the pool compete
 // for its capacity, including pending scratch and retained result buffers.
-evaluated_image evaluate_tiled(request_ptr request, const decoded_image &original,
-                              const memory_budget &budget, tile_options options = {},
-                              std::stop_token stop = {});
+evaluated_image evaluate_tiled (request_ptr request,
+                                const decoded_image &original,
+                                const memory_budget &budget,
+                                tile_options options = {},
+                                std::stop_token stop = {});
 }

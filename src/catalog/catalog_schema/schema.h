@@ -18,7 +18,7 @@ constexpr int first_catalog = 5;
 
 // SQL taking first_catalog to the next version, and so on. foreign keys are
 // not enforced during a step, but checked before the upgrade is committed
-std::span<const char *const> catalog_steps();
+std::span<const char *const> catalog_steps ();
 
 // a retained revision keeps its original identity even after its version
 // disappears. head and source must always refer to the same photograph
