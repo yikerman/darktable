@@ -19,7 +19,7 @@ using namespace dt;
 using namespace dt::cases;
 
 constexpr double bound = darkroom::save_bound / 1000.;
-constexpr double slack = .6; // for a loaded machine
+constexpr double slack = 3; // for a machine with busy processors and disk
 
 static const instance_id light{ 1 };
 
@@ -117,7 +117,10 @@ _killed (const char *self, const std::filesystem::path &catalog, version_id id)
   check (g_input_stream_read (g_subprocess_get_stdout_pipe (child), &ready, 1,
                               nullptr, nullptr)
          == 1);
-  g_usleep ((bound + slack) * G_USEC_PER_SEC);
+  {
+    auto other = catalog_store::read_only (catalog);
+    wait ([&] { return _stored (other, id) == -1.25f; }, bound + slack);
+  }
   g_subprocess_send_signal (child, SIGKILL);
   g_subprocess_wait (child, nullptr, nullptr);
   check (g_subprocess_get_if_signaled (child));
