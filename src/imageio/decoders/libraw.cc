@@ -50,8 +50,11 @@ void _mosaic(const libraw_rawdata_t &raw, input_facts &f)
     f.black.fill(float(color.black) + black[0] + (rows ? black[6] : 0));
     return;
   }
-  if(info.filters < 1000 || info.colors != 3 || rows > 2 || cols > 2)
+  const bool mono = !info.filters && info.colors == 1;
+  if((!mono && (info.filters < 1000 || (info.colors != 3 && info.colors != 4))) || rows > 2 || cols > 2)
     throw std::invalid_argument("unsupported sensor pattern");
+  if(mono) f.decoder = image_decoder::monochrome;
+  if(info.colors == 4) f.fourth.emplace();
   // LibRaw indexes the CFA and repeating black levels from the visible
   // origin. retain the distinct second-green black level before merging sites.
   for(int i = 0; i < 4; ++i)
@@ -59,7 +62,7 @@ void _mosaic(const libraw_rawdata_t &raw, input_facts &f)
     const auto x = (i ^ raw.sizes.left_margin) & 1;
     const auto y = ((i >> 1) ^ raw.sizes.top_margin) & 1;
     const auto c = (info.filters >> (2 * (y * 2 + x))) & 3;
-    f.cfa.sites[i] = c == 3 ? 1 : c;
+    f.cfa.sites[i] = c == 3 && !f.fourth ? 1 : c;
     f.black[i] = float(color.black) + black[c] + (rows ? black[6 + (y % rows) * cols + x % cols] : 0);
   }
 }
@@ -69,6 +72,7 @@ decoded_image decode_libraw(const decode_context &ctx, input_facts f)
 {
   auto owner = std::make_shared<unpacker>(ctx.source);
   auto &camera = owner->camera;
+  camera.imgdata.rawparams.options &= ~LIBRAW_RAWOPTIONS_CONVERTFLOAT_TO_INT;
   _check(camera.open_buffer(ctx.bytes().data(), ctx.bytes().size()));
   const auto &size = camera.imgdata.sizes;
   const auto pitch = std::max<std::size_t>(size.raw_pitch, size.raw_width * sizeof(std::uint16_t));
@@ -78,8 +82,9 @@ decoded_image decode_libraw(const decode_context &ctx, input_facts f)
 
   const auto &raw = camera.imgdata.rawdata;
   const auto &s = raw.sizes;
-  if(!raw.raw_image || !raw.iparams.filters || (s.raw_pitch & 1))
-    throw std::invalid_argument("expected an integer sensor mosaic");
+  const auto width = raw.float_image ? sizeof(float) : sizeof(std::uint16_t);
+  if((!raw.raw_image && !raw.float_image) || s.raw_pitch % width)
+    throw std::invalid_argument("expected a single sensor plane");
   const auto bytes = std::size_t(s.raw_pitch) * s.raw_height;
   if(ctx.admit && bytes > reserved) ctx.admit(bytes - reserved);
   f.backend = raw_backend::libraw;
@@ -95,25 +100,33 @@ decoded_image decode_libraw(const decode_context &ctx, input_facts f)
   f.white = color.linear_max[0] > 0 ? color.linear_max[0] : color.maximum;
   _mosaic(raw, f);
 
-  auto &neutral = f.as_shot_neutral.emplace();
-  for(int i = 0; i < 3; ++i) neutral[i] = color.cam_mul[1] / color.cam_mul[i];
-  auto &matrix = f.xyz_to_camera.emplace();
-  const auto copy = [&](const auto &m) {
-    for(int i = 0; i < 9; ++i) matrix[i] = m[i / 3][i % 3];
-  };
-  f.calibration_illuminant = 21;
-  copy(color.cam_xyz);
-  if(std::ranges::all_of(matrix, [](auto v) { return v == 0; }))
-    for(const auto &slot : color.dng_color)
-      if(slot.illuminant == 21)
-      {
-        copy(slot.colormatrix);
-        break;
-      }
+  if(f.decoder != image_decoder::monochrome)
+  {
+    auto &neutral = f.as_shot_neutral.emplace();
+    for(int i = 0; i < 3; ++i) neutral[i] = color.cam_mul[1] / color.cam_mul[i];
+    if(f.fourth) f.fourth->neutral = color.cam_mul[1] / color.cam_mul[3];
+    auto &matrix = f.xyz_to_camera.emplace();
+    const auto copy = [&](const auto &m) {
+      for(int i = 0; i < 9; ++i) matrix[i] = m[i / 3][i % 3];
+      if(f.fourth) std::ranges::copy(m[3], f.fourth->xyz.begin());
+    };
+    f.calibration_illuminant = 21;
+    copy(color.cam_xyz);
+    if(std::ranges::all_of(matrix, [](auto v) { return v == 0; }))
+      for(const auto &slot : color.dng_color)
+        if(slot.illuminant == 21)
+        {
+          copy(slot.colormatrix);
+          break;
+        }
+  }
 
-  std::shared_ptr<std::uint16_t[]> samples(owner, raw.raw_image);
-  auto plane = sample_buffer<std::uint16_t>::borrow(samples, bytes / 2, int(s.raw_pitch / 2), f.full,
-                                                    {color_model::none, channel_role::sensor});
-  return {ctx.source.id(), std::move(f), std::move(plane)};
+  const auto bind = [&]<typename T>(T *start) -> decoded_image {
+    auto plane = sample_buffer<T>::borrow(std::shared_ptr<T[]>(owner, start), bytes / sizeof(T),
+                                          int(s.raw_pitch / sizeof(T)), f.full,
+                                          {color_model::none, channel_role::sensor});
+    return {ctx.source.id(), std::move(f), std::move(plane)};
+  };
+  return raw.float_image ? bind(raw.float_image) : bind(raw.raw_image);
 }
 }

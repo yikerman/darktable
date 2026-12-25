@@ -76,11 +76,12 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
     else if(std::holds_alternative<white_balance>(item.params))
     {
       // white balance can also work on RGB originals, see src/iop/temperature.c:299-304
-      if(!mosaic && image.input != input_kind::rgb) return order_error::wrong_stage;
+      if(image.input == input_kind::monochrome || (!mosaic && image.input != input_kind::rgb))
+        return order_error::wrong_stage;
     }
     else if(const auto *d = std::get_if<demosaic>(&item.params))
     {
-      if(!mosaic || !item.enabled || !d->valid(image.input == input_kind::xtrans))
+      if(!mosaic || !item.enabled || !d->valid(image.input))
         return order_error::wrong_stage;
       mosaic = false;
       rgb_start = i;

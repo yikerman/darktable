@@ -92,13 +92,18 @@ public:
   Input<Buffer<float, 3>> input{ "input" };
   dt::Sensor sensor;
   Input<int> color{ "color" };
+  Input<float[12]> camera{ "camera" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void generate()
   {
     Var x, y, c;
-    const Expr active = select(color != 0, c == sensor.color(x, y), c < 3);
-    output(x, y, c) = select(c == 3, 1.f, active, input(x, y, 0), 0.f);
+    const Expr site = sensor.color(x, y), sample = input(x, y, 0);
+    // each sensor color contributes one column, as in dt_demosaic_vng
+    std::array<Expr, 3> rgb;
+    for(int k = 0; k < 3; k++)
+      rgb[k] = select(color != 0, mux(site, { camera[k], camera[3+k], camera[6+k], camera[9+k] }) * sample, sample);
+    output(x, y, c) = mux(c, { rgb[0], rgb[1], rgb[2], 1.f });
 
     input.dim(2).set_bounds(0, 1).set_stride(1);
     dt::interleaved_rgba(output);

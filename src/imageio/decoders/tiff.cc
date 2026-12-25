@@ -7,6 +7,7 @@
 
 #include "imageio/decoders/raw.h"
 #include "imageio/decoders/dng.h"
+#include "dt_hl_unpack_f16_plane_cpu.h"
 
 #include <tiffio.h>
 #include <algorithm>
@@ -18,6 +19,9 @@
 
 namespace dt
 {
+// DNG 1.7.1, PhotometricInterpretation
+constexpr std::uint16_t linear_raw = 34892;
+
 struct tiff_input
 {
   std::span<const std::uint8_t> bytes;
@@ -100,32 +104,34 @@ static void _camera(TIFF *file, input_facts &facts)
   if(!std::isfinite(facts.baseline_exposure)) throw std::invalid_argument("invalid camera exposure");
   std::uint16_t n;
   float *coeff;
-  if(TIFFGetField(file, TIFFTAG_ASSHOTNEUTRAL, &n, &coeff))
+  // one color plane has no meaningful calibration
+  if(TIFFGetField(file, TIFFTAG_ASSHOTNEUTRAL, &n, &coeff) && n != 1)
   {
-    if(n != 3 || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v) && v > 0; }))
+    if((n != 3 && n != 4) || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v) && v > 0; }))
       throw std::invalid_argument("invalid camera white balance");
-    std::copy_n(coeff, n, facts.as_shot_neutral.emplace().begin());
+    std::copy_n(coeff, 3, facts.as_shot_neutral.emplace().begin());
+    if(n == 4)
+    {
+      if(!facts.fourth) facts.fourth.emplace();
+      facts.fourth->neutral = coeff[3];
+    }
   }
   TIFFGetField(file, TIFFTAG_CALIBRATIONILLUMINANT1, &facts.calibration_illuminant);
-  if(TIFFGetField(file, TIFFTAG_COLORMATRIX1, &n, &coeff))
+  if(TIFFGetField(file, TIFFTAG_COLORMATRIX1, &n, &coeff) && n != 3)
   {
-    if(n != 9 || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v); }))
+    if((n != 9 && n != 12) || !std::all_of(coeff, coeff + n, [](float v) { return std::isfinite(v); }))
       throw std::invalid_argument("invalid camera matrix");
-    std::copy_n(coeff, n, facts.xyz_to_camera.emplace().begin());
+    std::copy_n(coeff, 9, facts.xyz_to_camera.emplace().begin());
+    if(n == 12)
+    {
+      if(!facts.fourth) facts.fourth.emplace();
+      std::copy_n(coeff + 9, 3, facts.fourth->xyz.begin());
+    }
   }
 }
 
-static sample_buffer<std::uint16_t> _mosaic(TIFF *file, input_facts &facts)
+static void _pattern(TIFF *file, input_facts &facts, int phase)
 {
-  facts.decoder = image_decoder::bayer;
-  std::uint32_t *edges;
-  if(TIFFGetField(file, TIFFTAG_ACTIVEAREA, &edges))
-  {
-    if(edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > std::uint32_t(facts.full.height)
-       || edges[3] > std::uint32_t(facts.full.width)) throw std::invalid_argument("invalid active area");
-    facts.active = {int(edges[1]), int(edges[0]), int(edges[3] - edges[1]), int(edges[2] - edges[0])};
-  }
-
   std::uint16_t *repeat, count, layout = 1;
   std::uint8_t *pattern, *planes;
   TIFFGetField(file, TIFFTAG_CFALAYOUT, &layout);
@@ -133,15 +139,48 @@ static sample_buffer<std::uint16_t> _mosaic(TIFF *file, input_facts &facts)
      || repeat[0] != repeat[1] || (repeat[0] != 2 && repeat[0] != 6)
      || !TIFFGetField(file, TIFFTAG_CFAPATTERN, &count, &pattern)
      || count != repeat[0] * repeat[1]) throw std::invalid_argument("unsupported rectangular sensor pattern");
-  const bool xtrans = repeat[0] == 6;
-  if(TIFFGetField(file, TIFFTAG_CFAPLANECOLOR, &count, &planes)
-     && (count != 3 || planes[0] != 0 || planes[1] != 1 || planes[2] != 2))
-    throw std::invalid_argument("unsupported CFA planes");
+  if(repeat[0] == 6)
+  {
+    facts.decoder = image_decoder::xtrans;
+    auto &sites = facts.xtrans.emplace();
+    for(int i = 0; i < 36; ++i)
+      sites[(facts.active.y + i / 6) % 6 * 6 + (facts.active.x + i % 6) % 6] = pattern[i];
+  }
+  else
+    for(int i = 0; i < 4; ++i) facts.cfa.sites[i] = pattern[i ^ phase];
 
+  const bool listed = TIFFGetField(file, TIFFTAG_CFAPLANECOLOR, &count, &planes);
+  if(facts.fourth)
+  {
+    // matrix rows and neutrals follow the plane order, the pattern names filter colors
+    if(!listed || count != 4) throw std::invalid_argument("unsupported CFA planes");
+    for(auto &site : facts.cfa.sites) site = std::uint8_t(std::find(planes, planes + 4, site) - planes);
+  }
+  else if(listed && (count != 3 || planes[0] != 0 || planes[1] != 1 || planes[2] != 2))
+    throw std::invalid_argument("unsupported CFA planes");
+}
+
+static decltype(decoded_image::pixels) _mosaic(TIFF *file, input_facts &facts, bool color, bool floating, int bits,
+                                               const decode_admission &admit)
+{
+  facts.decoder = color ? image_decoder::bayer : image_decoder::monochrome;
+  std::uint32_t *edges;
+  if(TIFFGetField(file, TIFFTAG_ACTIVEAREA, &edges))
+  {
+    if(edges[0] >= edges[2] || edges[1] >= edges[3] || edges[2] > std::uint32_t(facts.full.height)
+       || edges[3] > std::uint32_t(facts.full.width)) throw std::invalid_argument("invalid active area");
+    facts.active = {int(edges[1]), int(edges[0]), int(edges[3] - edges[1]), int(edges[2] - edges[0])};
+  }
+  // DNG specifies the CFA and black arrays relative to ActiveArea (imageio_dng.c:414-456)
+  const int phase = (facts.active.x & 1) + 2 * (facts.active.y & 1);
+  if(color) _pattern(file, facts, phase);
+
+  std::uint16_t *repeat, count;
   std::uint32_t *white;
+  if(floating) facts.white = 1;
   if(TIFFGetField(file, TIFFTAG_WHITELEVEL, &count, &white))
   {
-    if(count != 1 || *white > 65535) throw std::invalid_argument("invalid white level");
+    if(count != 1 || (!floating && *white > 65535)) throw std::invalid_argument("invalid white level");
     facts.white = *white;
   }
   float zero = 0, *levels = &zero;
@@ -150,27 +189,24 @@ static sample_buffer<std::uint16_t> _mosaic(TIFF *file, input_facts &facts)
      && (count != 4 || !TIFFGetField(file, TIFFTAG_BLACKLEVELREPEATDIM, &repeat)
          || repeat[0] != 2 || repeat[1] != 2))
     throw std::invalid_argument("unsupported black level pattern");
-
-  // DNG specifies both arrays relative to ActiveArea (imageio_dng.c:414-456)
-  const int phase = (facts.active.x & 1) + 2 * (facts.active.y & 1);
-  for(int i = 0; i < 4; ++i)
-  {
-    if(!xtrans) facts.cfa.sites[i] = pattern[i ^ phase];
-    facts.black[i] = levels[count == 1 ? 0 : i ^ phase];
-  }
-  if(xtrans)
-  {
-    facts.decoder = image_decoder::xtrans;
-    auto &sites = facts.xtrans.emplace();
-    for(int i = 0; i < 36; ++i)
-      sites[(facts.active.y + i / 6) % 6 * 6 + (facts.active.x + i % 6) % 6] = pattern[i];
-  }
+  for(int i = 0; i < 4; ++i) facts.black[i] = levels[count == 1 ? 0 : i ^ phase];
   validate_mosaic(facts);
 
-  auto raw = sample_buffer<std::uint16_t>::allocate(facts.full, {color_model::none, channel_role::sensor});
-  _rows(file, facts.full, raw.raw()->host, sizeof(std::uint16_t));
-  raw.raw()->set_host_dirty();
-  return raw;
+  constexpr sample_format sensor{color_model::none, channel_role::sensor};
+  const auto samples = std::size_t(facts.full.width) * facts.full.height;
+  if(admit) admit(samples * (floating ? sizeof(float) : 0) + samples * (bits == 16 ? 2 : 0) + _tile_bytes(file));
+  const auto read = [&]<typename T>(T) {
+    auto plane = sample_buffer<T>::allocate(facts.full, sensor);
+    _rows(file, facts.full, plane.raw()->host, sizeof(T));
+    plane.raw()->set_host_dirty();
+    return plane;
+  };
+  if(bits == 32) return read(0.f);
+  auto codes = read(std::uint16_t{});
+  if(!floating) return codes;
+  auto plane = image_buffer::allocate(facts.full, sensor);
+  if(dt_hl_unpack_f16_plane_cpu(codes.raw(), plane.raw())) throw std::runtime_error("sample unpack failed");
+  return plane;
 }
 
 template<typename T>
@@ -294,10 +330,10 @@ static decoded_image _read(const decode_context &ctx)
     facts.decoder = image_decoder::camera_jpeg;
   }
   else if(reduced) throw std::invalid_argument("missing full image");
-  else if(photo == PHOTOMETRIC_CFA && bits == 16 && channels == 1 && format == SAMPLEFORMAT_UINT)
+  else if((photo == PHOTOMETRIC_CFA || photo == linear_raw) && channels == 1
+          && (format == SAMPLEFORMAT_IEEEFP ? bits == 16 || bits == 32 : format == SAMPLEFORMAT_UINT && bits == 16))
   {
-    if(ctx.admit) ctx.admit(std::size_t(width) * height * sizeof(std::uint16_t) + _tile_bytes(file));
-    auto raw = _mosaic(file, facts);
+    auto raw = _mosaic(file, facts, photo == PHOTOMETRIC_CFA, format == SAMPLEFORMAT_IEEEFP, bits, ctx.admit);
     std::uint32_t size = 0;
     std::uint8_t *data = nullptr;
     if(TIFFGetField(file, TIFFTAG_OPCODELIST3, &size, &data))

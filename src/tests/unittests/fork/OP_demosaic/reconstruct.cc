@@ -129,7 +129,7 @@ int main(int argc, char **argv)
     for(int index = 0; index <= int(reconstruction::photosites); ++index)
     {
       demosaic p{reconstruction(index)};
-      if(!p.valid(xtrans))
+      if(!p.valid(image.input))
       {
         settings = p;
         try { render(); return 2; }

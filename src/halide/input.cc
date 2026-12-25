@@ -58,6 +58,28 @@ public:
 
 using UnpackHalf = Unpack<uint16_t, true>;
 
+class HalfPlane : public Generator<HalfPlane>
+{
+public:
+  Input<Buffer<uint16_t, 3>> input{ "input" };
+  Output<Buffer<float, 3>> output{ "output" };
+
+  void generate()
+  {
+    Var x, y, c;
+    output(x, y, c) = cast<float>(reinterpret(Float(16), input(x, y, c)));
+    input.dim(2).set_bounds(0, 1).set_stride(1);
+    output.dim(2).set_bounds(0, 1).set_stride(1);
+    if(get_target().has_gpu_feature())
+    {
+      Var xi, yi;
+      output.gpu_tile(x, y, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+    }
+    else
+      output.vectorize(x, get_target().natural_vector_size<float>(), TailStrategy::GuardWithIf).parallel(y);
+  }
+};
+
 class RGBE : public Generator<RGBE>
 {
 public:
@@ -76,6 +98,7 @@ public:
 }
 
 HALIDE_REGISTER_GENERATOR(UnpackHalf, dt_unpack_f16)
+HALIDE_REGISTER_GENERATOR(HalfPlane, dt_unpack_f16_plane)
 HALIDE_REGISTER_GENERATOR(Unpack<float>, dt_unpack_f32)
 HALIDE_REGISTER_GENERATOR(Unpack<uint8_t>, dt_unpack_u8)
 HALIDE_REGISTER_GENERATOR(Unpack<uint16_t>, dt_unpack_u16)

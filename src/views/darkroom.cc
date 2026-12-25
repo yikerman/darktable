@@ -311,7 +311,8 @@ void darkroom::add_exposure()
   const bool first = std::ranges::none_of(root->stack, [](const instance &i) {
     return std::holds_alternative<exposure>(i.params);
   });
-  const auto e = default_exposure(first, root->input != input_kind::rgb, false, source->facts.baseline_exposure);
+  const auto e = default_exposure(first, root->input != input_kind::rgb, root->input == input_kind::monochrome,
+                                  source->facts.baseline_exposure);
   image->actions.send(image->document.editor.id(), add_instance{{instance_id{++last_id}, e}});
 }
 

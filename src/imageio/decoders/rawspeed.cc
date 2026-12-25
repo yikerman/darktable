@@ -34,6 +34,38 @@ bool _cr3(encoded_bytes b)
   return b.size() >= 12 && !std::memcmp(b.data() + 4, "ftypcrx ", 8);
 }
 
+// the sensor samples of a DNG, next to any previews and masks
+struct sensor_directory
+{
+  const Exiv2::ExifData &tags;
+  std::string group;
+
+  const Exiv2::Exifdatum *find(const char *name) const
+  {
+    const auto it = tags.findKey(Exiv2::ExifKey("Exif." + group + "." + name));
+    return it == tags.end() || !it->count() ? nullptr : &*it;
+  }
+
+  std::int64_t integer(const char *name) const
+  {
+    const auto *tag = find(name);
+    return tag ? tag->toInt64() : 0;
+  }
+};
+
+std::optional<sensor_directory> _directory(const Exiv2::ExifData &tags)
+{
+  constexpr int cfa = 32803, linear_raw = 34892;
+  for(const auto &tag : tags)
+  {
+    if(tag.tag() != 0x0106 || !tag.count()) continue;
+    const sensor_directory result{tags, tag.groupName()};
+    if(tag.toInt64() == cfa || (tag.toInt64() == linear_raw && result.integer("SamplesPerPixel") == 1
+                                && !(result.integer("NewSubfileType") & 1))) return result;
+  }
+  return {};
+}
+
 bool _matches(encoded_bytes b)
 {
   using enum Exiv2::ImageType;
@@ -52,20 +84,14 @@ bool _matches(encoded_bytes b)
   auto image = Exiv2::ImageFactory::open(b.data(), b.size());
   image->readMetadata();
   const auto &tags = image->exifData();
-  const bool digital_negative = tags.findKey(Exiv2::ExifKey("Exif.Image.DNGVersion")) != tags.end();
-  for(const auto &tag : tags)
-  {
-    if(tag.tag() != 0x0106 || !tag.count() || tag.toInt64() != 32803) continue;
-    if(!digital_negative) return true;
-    const auto field = [&](const char *name) {
-      const auto it = tags.findKey(Exiv2::ExifKey("Exif." + tag.groupName() + "." + name));
-      return it == tags.end() ? 0 : it->toInt64();
-    };
-    // the TIFF reader handles uncompressed 16-bit Bayer DNGs, including
-    // their embedded JPEG, per-site black levels and nonzero active origins
-    return field("BitsPerSample") != 16 || field("Compression") == 7;
-  }
-  return false;
+  const auto sensor = _directory(tags);
+  if(!sensor) return false;
+  if(tags.findKey(Exiv2::ExifKey("Exif.Image.DNGVersion")) == tags.end()) return true;
+  // the TIFF reader handles uncompressed 16-bit codes and 16 or 32-bit floats, including
+  // their embedded JPEG, per-site black levels and nonzero active origins. libtiff
+  // lacks the DNG 1.4 predictors that interleave float samples of one filter color.
+  const auto bits = sensor->integer("BitsPerSample");
+  return (bits != 16 && bits != 32) || sensor->integer("Compression") == 7 || sensor->integer("Predictor") > 3;
 }
 
 #if defined(DT_RAWSPEED) || defined(DT_LIBRAW)
@@ -125,6 +151,26 @@ decoded_image _preview(const decode_context &ctx, const Exiv2::Image &file, cons
 }
 #endif
 
+#if defined(DT_RAWSPEED) || defined(DT_LIBRAW)
+// both libraries round fractional black levels, which can span the whole range
+// of a floating DNG, and LibRaw assumes an integer default for the white level
+void _float_levels(const Exiv2::ExifData &tags, input_facts &f)
+{
+  const auto sensor = _directory(tags);
+  if(!sensor) throw std::invalid_argument("missing floating sensor directory");
+  const auto *white = sensor->find("WhiteLevel"), *black = sensor->find("BlackLevel");
+  const auto *repeat = sensor->find("BlackLevelRepeatDim"), *area = sensor->find("ActiveArea");
+  f.white = white ? white->toFloat() : 1;
+  f.black.fill(black ? black->toFloat() : 0);
+  if(!black || black->count() == 1) return;
+  if(black->count() != 4 || !repeat || repeat->count() != 2 || repeat->toInt64(0) != 2 || repeat->toInt64(1) != 2)
+    throw std::invalid_argument("unsupported black level pattern");
+  // relative to ActiveArea, whose origin is stored as top and left
+  const auto phase = area ? (area->toInt64(1) & 1) + 2 * (area->toInt64(0) & 1) : 0;
+  for(int i = 0; i < 4; ++i) f.black[i] = black->toFloat(i ^ phase);
+}
+#endif
+
 #ifdef DT_RAWSPEED
 const rawspeed::CameraMetaData &_cameras()
 {
@@ -171,8 +217,9 @@ decoded_image _sensor(const decode_context &ctx, rawspeed::RawDecoder &decoder, 
   auto raw = decoder.mRaw;
   if(const auto errors = raw->getErrors(); !errors.empty())
     throw std::invalid_argument(errors.front());
-  if(!raw->isCFA || raw->getCpp() != 1 || raw->getDataType() != rawspeed::RawImageType::UINT16)
-    throw std::invalid_argument("expected an integer sensor mosaic");
+  const bool floating = raw->getDataType() == rawspeed::RawImageType::F32;
+  if(raw->getCpp() != 1 || (!floating && raw->getDataType() != rawspeed::RawImageType::UINT16))
+    throw std::invalid_argument("expected a single sensor plane");
 
   const auto full = raw->getUncroppedDim(), crop = raw->getCropOffset();
   f.backend = raw_backend::rawspeed;
@@ -184,20 +231,30 @@ decoded_image _sensor(const decode_context &ctx, rawspeed::RawDecoder &decoder, 
   const auto &m = raw->metadata;
   if(!m.canonical_make.empty()) f.make = m.canonical_make;
   if(!m.canonical_model.empty()) f.model = m.canonical_model;
-  if(!raw->whitePoint || !m.wbCoeffs || m.colorMatrix.size() != 9)
-    throw std::invalid_argument("missing three-color camera calibration");
+  if(!raw->whitePoint) throw std::invalid_argument("missing sensor white point");
   f.white = *raw->whitePoint;
   if(raw->blackLevelSeparate)
     std::ranges::copy(raw->blackLevelSeparateStorage, f.black.begin());
   else f.black.fill(raw->blackLevel);
 
   const auto cell = raw->cfa.getSize();
-  if(cell.x == 2 && cell.y == 2)
+  const bool mono = !raw->isCFA || (cell.x == 1 && cell.y == 1);
+  const bool four = m.colorMatrix.size() == 12;
+  if(!mono && (!m.wbCoeffs || (!four && m.colorMatrix.size() != 9)))
+    throw std::invalid_argument("missing camera calibration");
+  if(mono) f.decoder = image_decoder::monochrome;
+  else if(cell.x == 2 && cell.y == 2)
   {
     // RawImageData::subFrame shifts Bayer sites to the cropped origin,
     // but leaves X-Trans absolute (rawspeed/common/RawImage.cpp:191-196)
+    const auto filters = raw->cfa.getDcrawFilter();
     for(int i = 0; i < 4; ++i)
-      f.cfa.sites[i] = std::uint8_t(raw->cfa.getColorAt((i ^ crop.x) & 1, ((i >> 1) ^ crop.y) & 1));
+    {
+      const auto x = (i ^ crop.x) & 1, y = ((i >> 1) ^ crop.y) & 1;
+      // calibration planes of four-color cameras follow the dcraw numbering
+      f.cfa.sites[i] = four ? (filters >> (2 * (x + 2*y))) & 3
+                             : std::uint8_t(raw->cfa.getColorAt(x, y));
+    }
   }
   else if(cell.x == 6 && cell.y == 6)
   {
@@ -207,18 +264,29 @@ decoded_image _sensor(const decode_context &ctx, rawspeed::RawDecoder &decoder, 
   }
   else throw std::invalid_argument("unsupported sensor pattern");
 
-  f.calibration_illuminant = 21;
-  auto &matrix = f.xyz_to_camera.emplace();
-  for(int i = 0; i < 9; ++i) matrix[i] = float(m.colorMatrix[i]);
-  auto &neutral = f.as_shot_neutral.emplace();
-  for(int i = 0; i < 3; ++i) neutral[i] = (*m.wbCoeffs)[1] / (*m.wbCoeffs)[i];
-
-  auto data = raw->getU16DataAsUncroppedArray2DRef();
-  const auto stride = raw->pitch / int(sizeof(std::uint16_t));
-  std::shared_ptr<std::uint16_t[]> samples(std::make_shared<rawspeed::RawImage>(raw), &data(0, 0));
-  auto buffer = sample_buffer<std::uint16_t>::borrow(samples, std::size_t(stride) * full.y, stride, f.full,
-                                                     {color_model::none, channel_role::sensor});
-  return {ctx.source.id(), std::move(f), std::move(buffer)};
+  if(!mono)
+  {
+    f.calibration_illuminant = 21;
+    auto &matrix = f.xyz_to_camera.emplace();
+    for(int i = 0; i < 9; ++i) matrix[i] = float(m.colorMatrix[i]);
+    auto &neutral = f.as_shot_neutral.emplace();
+    for(int i = 0; i < 3; ++i) neutral[i] = (*m.wbCoeffs)[1] / (*m.wbCoeffs)[i];
+    if(four)
+    {
+      auto &fourth = f.fourth.emplace();
+      for(int i = 0; i < 3; ++i) fourth.xyz[i] = float(m.colorMatrix[9 + i]);
+      fourth.neutral = (*m.wbCoeffs)[1] / (*m.wbCoeffs)[3];
+    }
+  }
+  const auto bind = [&]<typename T>(T *start) -> decoded_image {
+    const auto stride = raw->pitch / int(sizeof(T));
+    std::shared_ptr<T[]> samples(std::make_shared<rawspeed::RawImage>(raw), start);
+    auto buffer = sample_buffer<T>::borrow(samples, std::size_t(stride) * full.y, stride, f.full,
+                                           {color_model::none, channel_role::sensor});
+    return {ctx.source.id(), std::move(f), std::move(buffer)};
+  };
+  if(floating) return bind(&raw->getF32DataAsUncroppedArray2DRef()(0, 0));
+  return bind(&raw->getU16DataAsUncroppedArray2DRef()(0, 0));
 }
 #endif
 
@@ -265,6 +333,7 @@ decoded_image _read([[maybe_unused]] const decode_context &ctx)
   }();
 
   auto &facts = decoded.facts;
+  if(!decoded.integer_mosaic()) _float_levels(file->exifData(), facts);
   validate_mosaic(facts);
   for(const auto &tag : file->exifData())
     if(tag.tag() == 51022 && tag.typeId() == Exiv2::undefined)
@@ -274,6 +343,7 @@ decoded_image _read([[maybe_unused]] const decode_context &ctx)
       tag.copy(bytes.data(), Exiv2::bigEndian);
       read_post_gain(facts, bytes, ctx.admit);
     }
+  if(facts.decoder == image_decoder::monochrome) return decoded;
   if(!std::ranges::all_of(*facts.as_shot_neutral, [](float n) { return n > 0 && std::isfinite(n); })
      || !std::ranges::all_of(*facts.xyz_to_camera, [](float n) { return std::isfinite(n); })
      || std::ranges::all_of(*facts.xyz_to_camera, [](float n) { return n == 0; }))

@@ -380,7 +380,7 @@ void _edit(IO &io, auto &image)
 {
   _require(io.tag("darktable-edit") && io.tag("source"));
   io.bytes(image.source.bytes.data(), image.source.bytes.size());
-  _enum(io, image.input, std::uint32_t(input_kind::xtrans));
+  _enum(io, image.input, std::uint32_t(input_kind::monochrome));
   _enum(io, image.working, DT_COLORSPACE_LAST - 1);
   _require(image.working == DT_COLORSPACE_LIN_REC709 || image.working == DT_COLORSPACE_LIN_REC2020);
   auto &t = image.output;

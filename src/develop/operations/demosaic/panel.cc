@@ -16,7 +16,7 @@ namespace
 {
 demosaic _defaults(const panel_context &context)
 {
-  auto p = default_demosaic(context.editor.current()->input == input_kind::xtrans);
+  auto p = default_demosaic(context.editor.current()->input);
   if(context.source) p.sensitivity = capture_sensitivity(*context.source);
   return p;
 }
@@ -25,20 +25,32 @@ panel_content _build(const panel_context &context, instance_id id, bool quick)
 {
   using enum reconstruction;
   auto defaults = _defaults(context);
-  const bool xtrans = context.editor.current()->input == input_kind::xtrans;
+  const auto kind = context.editor.current()->input;
+  const bool xtrans = kind == input_kind::xtrans;
   typed_panel<demosaic> panel(context, id);
   std::vector<bauhaus::option> options;
   if(xtrans)
     options = {{int(vng), "VNG"}, {int(markesteijn), _("Markesteijn 1-pass")},
                {int(markesteijn3), _("Markesteijn 3-pass")}, {int(fdc), _("frequency domain chroma")},
                {int(markesteijn_dual), _("Markesteijn 3-pass (dual)")}};
-  else
+  else if(kind == input_kind::four_color) options = {{int(vng4), "VNG4"}};
+  else if(kind == input_kind::bayer)
     options = {{int(ppg), "PPG"}, {int(amaze), "AMaZE"}, {int(vng4), "VNG4"}, {int(rcd), "RCD"},
                {int(lmmse), "LMMSE"}, {int(rcd_dual), _("RCD (dual)")}, {int(amaze_dual), _("AMaZE (dual)")}};
   options.push_back({int(monochrome), _("passthrough (monochrome)")});
-  options.push_back({int(photosites), _("photosite color")});
+  if(kind != input_kind::monochrome) options.push_back({int(photosites), _("photosite color")});
   panel.choose(_("method"), &demosaic::method, options);
   if(quick) return panel.content();
+
+  const std::vector<bauhaus::option> toggle{{0, _("off")}, {1, _("on")}};
+  const auto correct = [&] {
+    if(context.source && context.source->post_gain) panel.choose(_("DNG gain map"), &demosaic::gain_map, toggle);
+  };
+  if(kind == input_kind::four_color || kind == input_kind::monochrome)
+  {
+    correct();
+    return panel.content();
+  }
 
   GtkWidget *greens = nullptr, *threshold = nullptr, *refine = nullptr, *iso = nullptr;
   if(xtrans)
@@ -55,7 +67,6 @@ panel_content _build(const panel_context &context, instance_id id, bool quick)
   }
   auto *dual = panel.slider(_("dual threshold"), &demosaic::dual_threshold, {0, 1, .01, .2, 2});
   auto *smooth = panel.slider(_("color smoothing"), &demosaic::smooth, {0, 5, 1, 0, 0});
-  const std::vector<bauhaus::option> toggle{{0, _("off")}, {1, _("on")}};
   auto *sharpen = panel.choose(_("capture sharpening"), &demosaic::sharpen, toggle);
   auto *radius = panel.slider(_("radius (0 for automatic)"), &demosaic::radius, {0, 1.5, .01, .5, 2});
   auto *sensitivity = panel.slider(_("contrast sensitivity"), &demosaic::sensitivity,
@@ -63,8 +74,7 @@ panel_content _build(const panel_context &context, instance_id id, bool quick)
   auto *boost = panel.slider(_("corner boost"), &demosaic::boost, {0, 1.5, .01, 0, 2});
   auto *center = panel.slider(_("sharp center"), &demosaic::center, {0, 1, .01, 0, 2});
   auto *iterations = panel.slider(_("iterations"), &demosaic::iterations, {1, 25, 1, 8, 0});
-  if(context.source && context.source->post_gain)
-    panel.choose(_("DNG gain map"), &demosaic::gain_map, toggle);
+  correct();
   return panel.content([=](const demosaic &p) {
     const bool color = !p.passthrough();
     const bool active = color && p.sharpen;

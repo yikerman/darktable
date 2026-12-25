@@ -20,16 +20,19 @@ edit initial_edit(const decoded_image &image)
   value.source = image.source;
   if(image.facts.mosaic())
   {
-    const bool xtrans = image.facts.decoder == image_decoder::xtrans;
-    value.input = xtrans ? input_kind::xtrans : input_kind::bayer;
-    auto method = default_demosaic(xtrans);
+    value.input = image.facts.kind();
+    auto method = default_demosaic(value.input);
     method.sensitivity = capture_sensitivity(image.facts);
     white_balance wb;
     if(auto neutral = image.facts.as_shot_neutral)
       for(int c = 0; c < 3; ++c) wb.gains[c] = (*neutral)[1] / (*neutral)[c];
+    if(value.input == input_kind::four_color)
+      wb.gains[3] = (*image.facts.as_shot_neutral)[1] / image.facts.fourth->neutral;
+    const bool mono = value.input == input_kind::monochrome;
     value.stack = {{instance_id{1}, raw_prepare{}}, {instance_id{2}, wb},
                    {instance_id{3}, method},
-                   {instance_id{4}, default_exposure(true, true, false, image.facts.baseline_exposure)}};
+                   {instance_id{4}, default_exposure(true, true, mono, image.facts.baseline_exposure)}};
+    if(mono) value.stack.erase(value.stack.begin() + 1);
   }
   else value.working = image.facts.working;
   return value;
@@ -37,7 +40,7 @@ edit initial_edit(const decoded_image &image)
 
 exposure_facts camera_exposure(const decoded_image &image)
 {
-  return {image.facts.camera_bias, 0, image.facts.mosaic()};
+  return {image.facts.camera_bias, 0, image.integer_mosaic()};
 }
 
 pixel_rect photo_bounds(const edit &image, const decoded_image &original, const render_options &options)
@@ -59,7 +62,7 @@ render_input prepare_input(const prepared_stage &stage, const decoded_image &inp
 {
   const auto &image = *stage.image;
   if(input.source != image.source || input.facts.quality != decode_quality::full
-     || input.facts.mosaic() != (image.input != input_kind::rgb))
+     || input.facts.kind() != image.input)
     throw std::invalid_argument("wrong source or quality for edit");
   if(image.input == input_kind::rgb)
   {

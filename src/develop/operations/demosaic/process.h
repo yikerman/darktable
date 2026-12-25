@@ -14,10 +14,16 @@
 
 namespace dt
 {
+// contribution of each sensor color to the output, one column per color
+using sensor_columns = std::array<float, 12>;
+inline constexpr sensor_columns camera_rgb{1, 0, 0, 0, 1, 0, 0, 0, 1};
+
 operation_support demosaic_support(const demosaic &params, bool detail);
 float capture_sensitivity(const input_facts &facts);
 void resolve_sensor(prepared_mosaic &sensor, const input_facts &facts, std::stop_token stop);
 
+// three-color sensors stay in camera RGB. four colors are combined by the given columns.
 image_buffer reconstruct(device_chain &chain, const image_buffer &mosaic, const input_facts &facts,
-                         const demosaic &params, const white_balance &balance, sample_format output);
+                         const demosaic &params, const white_balance &balance, sample_format output,
+                         const sensor_columns &columns = camera_rgb);
 }

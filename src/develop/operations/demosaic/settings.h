@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "common/input_kind.h"
 #include <cstdint>
 
 namespace dt
@@ -42,13 +43,17 @@ struct demosaic
     return method == reconstruction::monochrome || method == reconstruction::photosites;
   }
 
-  bool valid(bool xtrans) const
+  bool valid(input_kind input) const
   {
+    if(input == input_kind::rgb) return false;
+    if(input == input_kind::monochrome && method != reconstruction::monochrome) return false;
+    if(input == input_kind::four_color && ((!passthrough() && method != reconstruction::vng4)
+                                          || sharpen || smooth)) return false;
     const auto unit = [](float v) { return v >= 0 && v <= 1; };
     return method >= reconstruction::ppg && method <= reconstruction::photosites
-           && (passthrough() || xtrans == (method >= reconstruction::vng))
+           && (passthrough() || (input == input_kind::xtrans) == (method >= reconstruction::vng))
            && greens >= green_match::none && greens <= green_match::both
-           && (!xtrans || greens == green_match::none)
+           && (input == input_kind::bayer || greens == green_match::none)
            && unit(median) && unit(dual_threshold) && smooth >= 0 && smooth <= 5
            && refine >= 0 && refine <= 4 && fdc_iso >= 0 && fdc_iso <= 10000000
            && radius >= 0 && radius <= 1.5f && unit(sensitivity) && boost >= 0 && boost <= 1.5f
@@ -56,8 +61,11 @@ struct demosaic
   }
 };
 
-inline demosaic default_demosaic(bool xtrans)
+inline demosaic default_demosaic(input_kind input)
 {
-  return {xtrans ? reconstruction::markesteijn : reconstruction::rcd};
+  if(input == input_kind::xtrans) return {reconstruction::markesteijn};
+  if(input == input_kind::four_color) return {reconstruction::vng4};
+  if(input == input_kind::monochrome) return {reconstruction::monochrome};
+  return {reconstruction::rcd};
 }
 }

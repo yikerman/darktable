@@ -33,6 +33,7 @@ inline void read_post_gain(input_facts &facts, encoded_bytes bytes, const decode
     return std::bit_cast<double>((high << 32) | integer(src));
   };
   const auto n = integer(bytes);
+  const unsigned colors = facts.kind() == input_kind::monochrome ? 1 : facts.fourth ? 4 : 3;
   for(unsigned i = 0; i < n; ++i)
   {
     const auto code = integer(bytes);
@@ -51,8 +52,8 @@ inline void read_post_gain(input_facts &facts, encoded_bytes bytes, const decode
     const auto dy = number(op), dx = number(op), y = number(op), x = number(op);
     const auto channels = integer(op);
     if(facts.post_gain || top || left || bottom != unsigned(facts.active.height)
-       || right != unsigned(facts.active.width) || plane != 0 || planes != 3 || rows != 1 || columns != 1
-       || width < 2 || height < 2 || (channels != 1 && channels != 3)
+       || right != unsigned(facts.active.width) || plane != 0 || planes != colors || rows != 1 || columns != 1
+       || width < 2 || height < 2 || (channels != 1 && (channels != 3 || colors != 3))
        || width > op.size() / 4 / channels / height || op.size() != std::size_t(width) * height * channels * 4
        || !(std::isfinite(float(x)) && std::isfinite(float(y)) && dx > 0 && dy > 0
             && std::isfinite(float(dx)) && std::isfinite(float(dy))

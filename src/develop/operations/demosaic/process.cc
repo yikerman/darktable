@@ -67,13 +67,17 @@ image_buffer _green(device_chain &chain, const image_buffer &raw, const input_fa
 }
 
 image_buffer _interpolate(device_chain &chain, const image_buffer &raw, const mosaic_pattern &sites,
-                           const demosaic &d, const white_balance &balance, bool pure, sample_format output)
+                           const demosaic &d, const white_balance &balance, bool pure, sample_format output,
+                           const sensor_columns &columns)
 {
   const auto [a, b, c] = sites.words;
   const auto &g = balance.gains;
   const float scale = std::max({g[0], g[1], g[2]});
   const auto run = [&](const auto &kernel, auto... args) {
     return invoke_image(&chain, raw.bounds(), output, raw.grid(), kernel, raw, sites.filters, args...);
+  };
+  const auto combine = [&](const auto &kernel, int mode) {
+    return std::apply([&](auto... column) { return run(kernel, a, b, c, mode, column...); }, columns);
   };
   using enum reconstruction;
   switch(d.method)
@@ -82,9 +86,8 @@ image_buffer _interpolate(device_chain &chain, const image_buffer &raw, const mo
     case rcd: case rcd_dual: return run(kernels::demosaic_rcd, scale);
     case amaze: case amaze_dual: return run(kernels::demosaic_amaze, std::min({g[0],g[1],g[2]}));
     case lmmse: return run(kernels::demosaic_lmmse, scale, d.refine);
-    case monochrome: case photosites: return run(kernels::demosaic_passthrough, a, b, c, int(d.method == photosites));
-    case vng: case vng4:
-      return run(kernels::demosaic_vng, a, b, c, 0, 1.f,0.f,0.f, 0.f,1.f,0.f, 0.f,0.f,1.f, 0.f,0.f,0.f);
+    case monochrome: case photosites: return combine(kernels::demosaic_passthrough, d.method == photosites);
+    case vng: case vng4: return combine(kernels::demosaic_vng, sites.colors == 4);
     case markesteijn: return run(kernels::demosaic_markesteijn, a, b, c, sites.green_x, sites.green_y);
     case markesteijn3: case markesteijn_dual:
       return run(kernels::demosaic_markesteijn3, a, b, c, sites.green_x, sites.green_y);
@@ -231,15 +234,16 @@ operation_support demosaic_support(const demosaic &p, bool detail)
 }
 
 image_buffer reconstruct(device_chain &chain, const image_buffer &mosaic, const input_facts &facts,
-                         const demosaic &params, const white_balance &balance, sample_format output)
+                         const demosaic &params, const white_balance &balance, sample_format output,
+                         const sensor_columns &columns)
 {
-  const bool xtrans = facts.decoder == image_decoder::xtrans;
-  if(!facts.mosaic() || !params.valid(xtrans) || mosaic.format().role != channel_role::sensor
-     || output.model != color_model::rgb || xtrans != facts.xtrans.has_value())
+  const auto kind = facts.kind();
+  if(!params.valid(kind) || mosaic.format().role != channel_role::sensor
+     || output.model != color_model::rgb || (kind == input_kind::xtrans) != facts.xtrans.has_value())
     throw std::invalid_argument("incompatible sensor reconstruction");
   const mosaic_pattern sites(facts);
   const auto raw = params.passthrough() ? mosaic : _green(chain, mosaic, facts, params.greens);
-  auto rgb = _interpolate(chain, raw, sites, params, balance, facts.iso > params.fdc_iso, output);
+  auto rgb = _interpolate(chain, raw, sites, params, balance, facts.iso > params.fdc_iso, output, columns);
   if(!params.passthrough() && params.sharpen)
     rgb = _sharpen(chain, rgb, raw, mosaic, facts, sites, balance, params);
   if(params.dual() && params.dual_threshold > 0)

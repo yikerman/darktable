@@ -11,6 +11,7 @@
 
 #include "develop/operations/demosaic/process.h"
 #include "dt_hl_primaries_cpu.h"
+#include "dt_hl_rawprepare_float_cpu.h"
 #include "dt_hl_rawprepare_u16_cpu.h"
 #include "dt_hl_reorient_cpu.h"
 #include "dt_hl_scharr_cpu.h"
@@ -22,9 +23,8 @@
 
 namespace dt
 {
-using matrix = std::array<float, 9>;
-
-static cmsMAT3 _rows(const matrix &columns)
+template<std::size_t N>
+static cmsMAT3 _rows(const std::array<float, N> &columns)
 {
   cmsMAT3 out;
   for(int i = 0; i < 3; ++i)
@@ -75,27 +75,56 @@ static camera_profile _profile(const input_facts &facts)
   else if(facts.calibration_illuminant == 23) white = *cmsD50_XYZ();
   else throw std::invalid_argument("unsupported camera reference illuminant");
 
-  // normalize the DNG rows so an equal camera triple maps to reference white
+  // normalize the DNG rows so an equal camera response maps to reference white
   // (common/colorspaces.c:2609-2626), then adapt the primaries to the ICC PCS
-  cmsMAT3 to_camera;
-  for(int i = 0; i < 3; ++i)
+  const int colors = facts.fourth ? 4 : 3;
+  std::array<cmsVEC3, 4> camera{};
+  for(int i = 0; i < colors; ++i)
   {
-    const auto *row = facts.xyz_to_camera->data() + 3*i;
+    const auto *row = i < 3 ? facts.xyz_to_camera->data() + 3*i : facts.fourth->xyz.data();
     const double response = row[0]*white.X + row[1]*white.Y + row[2]*white.Z;
     if(!(response > 0)) throw std::invalid_argument("invalid camera white response");
-    for(int j = 0; j < 3; ++j) to_camera.v[i].n[j] = row[j] / response;
+    for(int j = 0; j < 3; ++j) camera[i].n[j] = row[j] / response;
   }
-  const auto inverse = _inverse(to_camera);
-  camera_profile result{{}, facts.as_shot_neutral};
-  for(int i = 0; i < 3; ++i)
+  // four colors overdetermine XYZ. solve the normal equations as in
+  // dt_colorspaces_pseudoinverse (common/colorspaces.c:2495-2530)
+  cmsMAT3 system{{camera[0], camera[1], camera[2]}};
+  std::array<cmsVEC3, 4> sites{{{{1, 0, 0}}, {{0, 1, 0}}, {{0, 0, 1}}}};
+  if(facts.fourth)
   {
-    const cmsCIEXYZ primary{inverse.v[0].n[i], inverse.v[1].n[i], inverse.v[2].n[i]};
+    sites = camera;
+    system = {};
+    for(const auto &row : camera)
+      for(int i = 0; i < 3; ++i)
+        for(int j = 0; j < 3; ++j) system.v[i].n[j] += row.n[i] * row.n[j];
+  }
+  const auto inverse = _inverse(system);
+  camera_profile result;
+  if(const auto &n = facts.as_shot_neutral)
+    result.as_shot_neutral = {(*n)[0], (*n)[1], (*n)[2], facts.fourth ? facts.fourth->neutral : 0};
+  for(int i = 0; i < colors; ++i)
+  {
+    const auto column = _transform(inverse, sites[i]);
+    const cmsCIEXYZ primary{column.n[0], column.n[1], column.n[2]};
     cmsCIEXYZ adapted;
     if(!cmsAdaptToIlluminant(&adapted, &white, cmsD50_XYZ(), &primary))
       throw std::invalid_argument("invalid camera primaries");
     result.to_xyz[3*i] = adapted.X;
     result.to_xyz[3*i+1] = adapted.Y;
     result.to_xyz[3*i+2] = adapted.Z;
+  }
+  return result;
+}
+
+static sensor_columns _to_working(const camera_profile &camera, const working_matrices &working)
+{
+  sensor_columns result;
+  const auto from_xyz = _rows(working.from_xyz);
+  for(int i = 0; i < 4; ++i)
+  {
+    const auto *xyz = camera.to_xyz.data() + 3*i;
+    const auto rgb = _transform(from_xyz, {{xyz[0], xyz[1], xyz[2]}});
+    for(int j = 0; j < 3; ++j) result[3*i+j] = rgb.n[j];
   }
   return result;
 }
@@ -108,8 +137,12 @@ image_buffer normalize_mosaic(const decoded_image &input)
   const float w = facts.white;
   // keep absolute coordinates for both black-level parity and every later CFA lookup
   auto output = image_buffer::allocate(facts.active, {color_model::none, channel_role::sensor});
-  if(dt_hl_rawprepare_u16_cpu(input.raw().raw(), 0, 0, 0, 0, b[0], b[1], b[2], b[3],
-                               w - b[0], w - b[1], w - b[2], w - b[3], output.raw()))
+  const auto run = [&](auto kernel, const auto &samples) {
+    return kernel(samples.raw(), 0, 0, 0, 0, b[0], b[1], b[2], b[3],
+                  w - b[0], w - b[1], w - b[2], w - b[3], output.raw());
+  };
+  if(input.integer_mosaic() ? run(dt_hl_rawprepare_u16_cpu, input.raw())
+                            : run(dt_hl_rawprepare_float_cpu, std::get<image_buffer>(input.pixels)))
     throw std::runtime_error("sensor normalization failed");
   return output;
 }
@@ -120,11 +153,12 @@ image_buffer apply_white_balance(const image_buffer &input, white_balance wb, mo
   if(!rgb && input.format().role != channel_role::sensor)
     throw std::invalid_argument("white balance requires RGB or a mosaic");
   const auto &g = wb.gains;
-  for(int c = 0; c < 3; ++c)
+  for(int c = 0; c < cfa.colors; ++c)
     if(!(g[c] > 0 && std::isfinite(g[c]))) throw std::invalid_argument("invalid white balance");
   auto output = image_buffer::allocate(input.bounds(), input.format(), input.grid());
   const auto [a, b, c] = cfa.words;
-  if(dt_hl_temperature_cpu(input.raw(), rgb ? 0 : cfa.filters, a, b, c, g[0], g[1], g[2], 1.f, output.raw()))
+  if(dt_hl_temperature_cpu(input.raw(), rgb ? 0 : cfa.filters, a, b, c, g[0], g[1], g[2],
+                           rgb ? 1.f : g[3], output.raw()))
     throw std::runtime_error("white balance failed");
   return output;
 }
@@ -156,7 +190,7 @@ static prepared_mosaic _mosaic(const prepared_stage &stage, const decoded_image 
     else if(const auto *wb = std::get_if<white_balance>(&op.params))
     {
       mosaic = apply_white_balance(mosaic, *wb, cfa);
-      for(int c = 0; c < 3; ++c) applied.gains[c] *= wb->gains[c];
+      for(int c = 0; c < cfa.colors; ++c) applied.gains[c] *= wb->gains[c];
     }
     else if(const auto *d = std::get_if<demosaic>(&op.params))
       return {std::move(mosaic), applied, *d, i};
@@ -197,8 +231,8 @@ void prepare_sensor(prepared_stage &stage, const decoded_image &input, const dec
 sensor_image render_sensor(const prepared_stage &stage, const decoded_image &input, bool want_detail,
                            std::optional<pixel_rect> window, sensor_execution execution)
 {
-  if(input.source != stage.image->source || !input.facts.mosaic()
-     || stage.image->input != (input.facts.xtrans ? input_kind::xtrans : input_kind::bayer))
+  const auto kind = input.facts.kind();
+  if(input.source != stage.image->source || !input.facts.mosaic() || stage.image->input != kind)
     throw std::invalid_argument("sensor input does not match edit");
   // retain the sensor origin for black levels and CFA parity. the complete
   // orientation determines which raw sites back this output window.
@@ -209,10 +243,15 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
   auto sensor = stage.sensor ? *stage.sensor : _mosaic(stage, input, area, execution);
   if(stage.sensor && area != facts.active) sensor.pixels = sensor.pixels.crop(area);
   const auto &step = stage.steps[sensor.step];
-  const auto camera = _profile(facts);
+  // a monochrome sensor has no color calibration. its samples are neutral in
+  // any working space, while four colors must leave the camera space at once.
+  const bool combined = kind == input_kind::four_color || kind == input_kind::monochrome;
+  const auto camera = kind == input_kind::monochrome ? camera_profile{} : _profile(facts);
+  const auto columns = _to_working(camera, working_profile(stage.image->working));
   const auto result = run_device(execution.device, memory_budget(execution.limit), execution.stop,
     [&](device_chain &chain) {
-      return reconstruct(chain, sensor.pixels, input.facts, sensor.method, sensor.balance, step.output);
+      return reconstruct(chain, sensor.pixels, facts, sensor.method, sensor.balance, step.output,
+                         combined ? columns : camera_rgb);
     });
   if(execution.stats) *execution.stats = result.stats;
 
@@ -224,14 +263,14 @@ sensor_image render_sensor(const prepared_stage &stage, const decoded_image &inp
   std::optional<image_buffer> detail;
   if(want_detail)
   {
-    // detail measures the camera signal before white balance (develop/masks/detail.c:128)
-    const auto &g = sensor.balance.gains;
+    // detail measures the camera signal before white balance (develop/masks/detail.c:128).
+    // those gains no longer correspond to the channels of combined sensor colors
+    const auto g = combined ? white_balance{}.gains : sensor.balance.gains;
     detail = image_buffer::allocate(output, {color_model::none, channel_role::coverage});
     if(dt_hl_scharr_cpu(oriented.raw(), 1/g[0], 1/g[1], 1/g[2], detail->raw()))
       throw std::runtime_error("sensor detail extraction failed");
   }
-  const auto &working = working_profile(stage.image->working);
-  auto pixels = _convert(oriented, _product(_rows(working.from_xyz), _rows(camera.to_xyz)));
+  auto pixels = combined ? std::move(oriented) : _convert(oriented, _rows(columns));
   return {std::move(pixels), std::move(detail), camera, sensor.step + 1};
 }
 
@@ -240,7 +279,9 @@ std::array<float, 3> camera_illuminant(const camera_profile &camera, white_balan
   if(!camera.as_shot_neutral) throw std::invalid_argument("missing as-shot neutral");
   const auto &neutral = *camera.as_shot_neutral;
   const auto &g = effective.gains;
-  const auto xyz = _transform(_rows(camera.to_xyz), {{neutral[0]*g[0], neutral[1]*g[1], neutral[2]*g[2]}});
+  cmsVEC3 xyz{};
+  for(int i = 0; i < 4; ++i)
+    for(int j = 0; j < 3; ++j) xyz.n[j] += camera.to_xyz[3*i+j] * neutral[i] * g[i];
   if(!(xyz.n[1] > 0)) throw std::invalid_argument("invalid scene white");
   return {float(xyz.n[0] / xyz.n[1]), 1.f, float(xyz.n[2] / xyz.n[1])};
 }

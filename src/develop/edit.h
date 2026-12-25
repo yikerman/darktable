@@ -9,6 +9,7 @@
 
 #include "common/color_types.h"
 #include "common/identity.h"
+#include "common/input_kind.h"
 #include "develop/edit_binding.h"
 #include "develop/blend_mode.h"
 #include "develop/masks/combine.h"
@@ -176,8 +177,6 @@ struct instance
   float blend_ev = 0;
   bool operator==(const instance &) const = default;
 };
-
-enum class input_kind { rgb, bayer, xtrans };
 
 struct edit
 {

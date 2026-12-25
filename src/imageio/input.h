@@ -8,6 +8,7 @@
 #pragma once
 
 #include "common/source.h"
+#include "common/input_kind.h"
 #include "develop/render/grid.h"
 
 #include <functional>
@@ -19,7 +20,7 @@ namespace dt
 enum class decode_quality { full, camera_preview };
 enum class image_decoder
 {
-  tiff, bayer, xtrans, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
+  tiff, bayer, xtrans, monochrome, camera_jpeg, jpeg, png, pnm, pfm, qoi, rgbe, avif, heif, jxl, exr, webp, j2k, magick
 };
 enum class raw_backend { tiff, rawspeed, libraw };
 
@@ -28,6 +29,14 @@ struct gain_map
   int width, height, channels;
   float origin_x, origin_y, scale_x, scale_y;
   std::vector<float> values;
+};
+
+// completes xyz_to_camera and as_shot_neutral for sensors with four distinct filters
+struct fourth_channel
+{
+  std::array<float, 3> xyz{};
+  float neutral = 0;
+  bool operator==(const fourth_channel &) const = default;
 };
 
 struct input_facts
@@ -54,8 +63,19 @@ struct input_facts
   raw_backend backend = raw_backend::tiff;
   float iso = 0;
   std::shared_ptr<const gain_map> post_gain{};
+  std::optional<fourth_channel> fourth{};
 
-  bool mosaic() const { return decoder == image_decoder::bayer || decoder == image_decoder::xtrans; }
+  input_kind kind() const
+  {
+    switch(decoder)
+    {
+      case image_decoder::bayer: return fourth ? input_kind::four_color : input_kind::bayer;
+      case image_decoder::xtrans: return input_kind::xtrans;
+      case image_decoder::monochrome: return input_kind::monochrome;
+      default: return input_kind::rgb;
+    }
+  }
+  bool mosaic() const { return kind() != input_kind::rgb; }
 };
 
 struct decoded_image
@@ -64,9 +84,11 @@ struct decoded_image
   input_facts facts;
   std::variant<image_buffer, sample_buffer<std::uint16_t>> pixels;
 
-  // RGB is oriented. RAW retains the original sensor lattice until demosaic.
+  // RGB is oriented. RAW retains the original sensor lattice until demosaic,
+  // as integer codes or, for floating DNGs, in the first alternative.
   const image_buffer &rgb() const { return std::get<image_buffer>(pixels); }
   const sample_buffer<std::uint16_t> &raw() const { return std::get<sample_buffer<std::uint16_t>>(pixels); }
+  bool integer_mosaic() const { return std::holds_alternative<sample_buffer<std::uint16_t>>(pixels); }
 };
 
 pinned_asset builtin_icc(dt_colorspaces_color_profile_type_t type);

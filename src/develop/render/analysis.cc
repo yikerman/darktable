@@ -28,8 +28,8 @@ using Halide::Runtime::Buffer;
 raw_histogram analyze_raw(const decoded_image &input)
 {
   const auto &facts = input.facts;
-  if(!facts.mosaic() || facts.quality != decode_quality::full)
-    throw std::invalid_argument("deflicker requires the full sensor source");
+  if(!input.integer_mosaic() || facts.quality != decode_quality::full)
+    throw std::invalid_argument("deflicker requires the full integer sensor source");
 
   const auto active = input.raw().crop(facts.active);
   constexpr int bins = 65536;

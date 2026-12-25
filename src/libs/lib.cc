@@ -52,7 +52,8 @@ settings _exposure_defaults(const panel_context &c, instance_id id)
   const auto first = std::ranges::find_if(image->stack, [](const instance &i) {
     return std::holds_alternative<exposure>(i.params);
   });
-  return default_exposure(first->id == id, image->input != input_kind::rgb, false, c.baseline);
+  return default_exposure(first->id == id, image->input != input_kind::rgb,
+                          image->input == input_kind::monochrome, c.baseline);
 }
 
 panel_content _quick_exposure(const panel_context &c, instance_id id)

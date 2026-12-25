@@ -14,11 +14,12 @@
 
 namespace dt
 {
-// XYZ D50 relative to Y=1. matrix columns are contiguous as in working_profile.
+// XYZ D50 relative to Y=1, one contiguous column per sensor color as in
+// working_profile. the fourth is zero for three-color sensors.
 struct camera_profile
 {
-  std::array<float, 9> to_xyz;
-  std::optional<std::array<float, 3>> as_shot_neutral;
+  std::array<float, 12> to_xyz{};
+  std::optional<std::array<float, 4>> as_shot_neutral;
 };
 
 struct sensor_image

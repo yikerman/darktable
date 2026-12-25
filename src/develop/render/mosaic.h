@@ -17,9 +17,11 @@ struct mosaic_pattern
   std::uint32_t filters = 0;
   std::array<std::uint32_t, 3> words{};
   int green_x = 0, green_y = 0;
+  int colors = 3;
 
   mosaic_pattern() = default;
-  explicit mosaic_pattern(const input_facts &facts) : filters(facts.cfa.filters())
+  explicit mosaic_pattern(const input_facts &facts)
+    : filters(facts.cfa.filters()), colors(facts.kind() == input_kind::four_color ? 4 : 3)
   {
     if(!facts.xtrans) return;
     filters = 9;

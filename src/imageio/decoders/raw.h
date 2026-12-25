@@ -10,6 +10,7 @@
 #include "imageio/decoders/decoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace dt
@@ -24,6 +25,19 @@ inline void validate_mosaic(const input_facts &facts)
   for(float black : facts.black)
     if(!(black >= 0 && black < facts.white)) throw std::invalid_argument("invalid sensor levels");
 
+  if(facts.decoder == image_decoder::monochrome) return;
+  if(facts.fourth)
+  {
+    const auto &[xyz, neutral] = *facts.fourth;
+    auto cell = facts.cfa.sites;
+    std::ranges::sort(cell);
+    if(cell != std::array<std::uint8_t, 4>{0, 1, 2, 3} || !facts.xyz_to_camera || !facts.as_shot_neutral
+       || !(neutral > 0 && std::isfinite(neutral))
+       || !std::ranges::all_of(xyz, [](float v) { return std::isfinite(v); })
+       || std::ranges::all_of(xyz, [](float v) { return v == 0; }))
+      throw std::invalid_argument("invalid four-color sensor calibration");
+    return;
+  }
   if(facts.xtrans)
   {
     const auto &sites = *facts.xtrans;
