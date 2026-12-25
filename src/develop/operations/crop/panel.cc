@@ -80,11 +80,9 @@ struct controls : std::enable_shared_from_this<controls>
 
   controls(const panel_context &c, instance_id id) : context(c), id(id), original(photo_frame(*c.source)) {}
 
-  const instance &item() const
-  {
-    return *std::ranges::find(context.editor.current()->stack, id, &instance::id);
-  }
-  crop_settings current() const { return crop_settings::from(std::get<operation_values>(item().params)); }
+  // for a control to take input. what follows relies on the instance
+  bool usable() const { return attached && context.find(id); }
+  crop_settings current() const { return crop_settings::from(present(context.find<operation_values>(id))); }
   pixel_rect input() const { return edit_projection(*context.editor.current(), id, original).bounds; }
 
   void send(const crop_settings &crop, std::optional<gesture> token = {})
@@ -114,7 +112,7 @@ struct controls : std::enable_shared_from_this<controls>
 
   void slide(const edge_slider &edge, drag_phase phase, double percent)
   {
-    if(!attached) return;
+    if(!usable()) return;
     if(phase == drag_phase::begin) begin(edge.handle, input());
     else if(!active) return;
     else if(phase != drag_phase::update) finish(phase == drag_phase::cancel);
@@ -148,7 +146,7 @@ struct controls : std::enable_shared_from_this<controls>
 
   void choose(int entry)
   {
-    if(!attached) return;
+    if(!usable()) return;
     if(entry == custom) return refresh(); // only typing a ratio gets there
     const auto kind = entry == freehand ? crop_aspect::free
                     : entry == original_image ? crop_aspect::original : crop_aspect::fixed;
@@ -162,7 +160,7 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<placement> placed(const canvas_frame &frame) const
   {
     const auto view = frame.project(id);
-    if(!view) return {};
+    if(!view || !context.find(id)) return {};
     const auto area = current().area(view->bounds);
     const auto corner = frame.map.forward(view->forward(pixel_point{area.x - .5, area.y - .5}));
     return placement{view->bounds, area, corner, area.width * frame.map.scale, area.height * frame.map.scale};
@@ -276,7 +274,8 @@ struct controls : std::enable_shared_from_this<controls>
       claim.reset();
       return;
     }
-    if(!item().enabled) context.actions.send(context.editor.id(), set_enabled{id, true});
+    if(const auto *item = context.find(id); item && !item->enabled)
+      context.actions.send(context.editor.id(), set_enabled{id, true});
     const auto weak = weak_from_this();
     const auto call = [weak](auto run) {
       return [weak, run](auto &&...args) {
@@ -318,7 +317,7 @@ void _connect(const std::shared_ptr<controls> &owner, GtkWidget *widget, const c
   using action = std::function<void()>;
   g_signal_connect_data(widget, signal, G_CALLBACK(+[](GtkWidget *, action *run) { (*run)(); }),
     new action([weak = std::weak_ptr(owner), run] {
-      if(const auto s = weak.lock(); s && s->attached) run(*s);
+      if(const auto s = weak.lock(); s && s->usable()) run(*s);
     }), [](gpointer data, GClosure *) { delete static_cast<action *>(data); }, G_CONNECT_DEFAULT);
 }
 

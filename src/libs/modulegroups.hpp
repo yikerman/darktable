@@ -33,6 +33,16 @@ struct panel_context
   std::shared_ptr<const input_facts> source{};
   // work on the photograph. unbinding the panel ends the tool
   std::function<std::shared_ptr<canvas_claim>(canvas_tool)> take_canvas{};
+
+  // null once the instance has left the edit. a change applies before its
+  // event reaches the panel, so a callback of a bound panel can find it gone.
+  // only build and defaults may rely on the instance. valid until the next change
+  const instance *find(instance_id id) const { return find_instance(*editor.current(), id); }
+  template<class T> const T *find(instance_id id) const
+  {
+    const auto *item = find(id);
+    return item ? std::get_if<T>(&item->params) : nullptr;
+  }
 };
 
 // a panel is bound to one instance. release subscriptions and cancel active

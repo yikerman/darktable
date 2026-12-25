@@ -66,10 +66,10 @@ static void _image(GObject *clipboard, GAsyncResult *result, gpointer data)
   if(!stream || std::strcmp(mime, "image/tiff")) g_error("no encoded TIFF data");
   auto *image = static_cast<image_read *>(data);
   g_input_stream_read_all_async(stream, image->bytes.data(), image->bytes.size(), G_PRIORITY_DEFAULT,
-    nullptr, [](GObject *input, GAsyncResult *result, gpointer data) {
-      auto *image = static_cast<image_read *>(data);
+    nullptr, [](GObject *input, GAsyncResult *read, gpointer owner) {
+      auto *image = static_cast<image_read *>(owner);
       gsize length;
-      if(!g_input_stream_read_all_finish(G_INPUT_STREAM(input), result, &length, nullptr)
+      if(!g_input_stream_read_all_finish(G_INPUT_STREAM(input), read, &length, nullptr)
          || length != image->bytes.size()) g_error("could not read clipboard image");
       image->done = true;
     }, image);
@@ -124,8 +124,8 @@ int main()
   struct cancel_probe { GtkWidget *widget; bool &canceled; } probe{target, canceled};
   g_signal_add_emission_hook(g_signal_lookup("drop", GTK_TYPE_DROP_TARGET_ASYNC), 0,
     [](GSignalInvocationHint *, guint, const GValue *, gpointer data) -> gboolean {
-      g_idle_add_full(G_PRIORITY_HIGH, [](gpointer data) -> gboolean {
-        auto *probe = static_cast<cancel_probe *>(data);
+      g_idle_add_full(G_PRIORITY_HIGH, [](gpointer owner) -> gboolean {
+        auto *probe = static_cast<cancel_probe *>(owner);
         cancel_transfer(probe->widget);
         probe->canceled = true;
         return G_SOURCE_REMOVE;

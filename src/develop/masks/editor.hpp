@@ -51,7 +51,7 @@ private:
 
   std::optional<instance_id> selected() const;
   std::optional<mask_id> form() const;
-  const instance &item(instance_id id) const;
+  const instance *item(instance_id id) const; // null once it has left the edit
   void refresh(std::optional<mask_id> focus = {});
   void refresh_modes(dt_develop_blend_mode_t flags);
   bool send(edit_command change);

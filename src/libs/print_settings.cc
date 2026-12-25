@@ -73,7 +73,7 @@ GtkBox *_group(GtkBox *parent, const char *label, bool expanded = false)
 }
 
 controls::controls(GtkBox *root, std::vector<std::string> names, std::function<void(action)> callback)
-  : root(root), styles(std::move(names)), respond(std::move(callback))
+  : styles(std::move(names)), respond(std::move(callback))
 {
   const auto button = [&](GtkBox *row, const char *text, action a) {
     return files::button(row, text, [a, call = respond] { call(a); });

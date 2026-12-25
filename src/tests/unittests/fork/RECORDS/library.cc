@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 static void _jpeg(const fs::path &path, int shade)
 {
   auto *file = fopen(path.c_str(), "wb");
+  check(file);
   jpeg_compress_struct image{};
   jpeg_error_mgr errors;
   image.err = jpeg_std_error(&errors);
@@ -95,16 +96,25 @@ static void _camera_facts(const fs::path &path)
 static void _rules()
 {
   const metadata_fields facts{{"model", "X-T3"}, {"iso", "400"}, {"exposure", "0.008"}, {"kind", "raw"}, {"lens", "a_b"}};
-  using rule = std::vector<fact_condition>;
-  check(matches({}, facts));
-  check(matches(rule{{"model", "x-t*"}, {"iso", {}, 400, 400}, {"exposure", {}, {}, .008}}, facts));
-  check(!matches(rule{{"model", "x-t*"}, {"iso", {}, 401}}, facts) && !matches(rule{{"iso", {}, {}, 399}}, facts));
-  check(matches(rule{{"kind", "standard"}, {"kind", "raw"}, {"iso", {}, 100}}, facts));
-  check(!matches(rule{{"kind", "standard"}, {"kind", "hdr"}, {"iso", {}, 100}}, facts));
-  check(!matches(rule{{"aperture", {}, 0}}, facts) && !matches(rule{{"flash", "*"}}, facts));
-  check(matches(rule{{"lens", "*_*"}}, facts) && !matches(rule{{"model", "*_*"}}, facts));
-  check(matches(rule{{"model", "*-*3"}}, facts) && !matches(rule{{"model", "X-T"}}, facts));
-  check(!matches(rule{{"model", {}, 0, 9}}, facts));
+  const std::vector<std::vector<fact_condition>> hold{
+    {},
+    {{"model", "x-t*"}, {"iso", {}, 400, 400}, {"exposure", {}, {}, .008}},
+    {{"kind", "standard"}, {"kind", "raw"}, {"iso", {}, 100}},
+    {{"lens", "*_*"}},
+    {{"model", "*-*3"}}
+  };
+  const std::vector<std::vector<fact_condition>> fail{
+    {{"model", "x-t*"}, {"iso", {}, 401}},
+    {{"iso", {}, {}, 399}},
+    {{"kind", "standard"}, {"kind", "hdr"}, {"iso", {}, 100}},
+    {{"aperture", {}, 0}},
+    {{"flash", "*"}},
+    {{"model", "*_*"}},
+    {{"model", "X-T"}},
+    {{"model", {}, 0, 9}}
+  };
+  for(const auto &rule : hold) check(matches(rule, facts));
+  for(const auto &rule : fail) check(!matches(rule, facts));
 }
 
 struct leftovers
@@ -192,7 +202,7 @@ static leftovers _library(const cases::profile &paths, edit_events &events)
     check(document.save(store, events));
     return *document.version().head;
   };
-  const auto edited = save(raw);
+  save(raw);
   activity = read_activity(reader, raw);
   check(activity.edited && activity.changed >= activity.imported);
   const auto plain = duplicate_versions(store, events, std::array{raw}, false).places.begin()->first;

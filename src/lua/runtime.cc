@@ -193,7 +193,7 @@ struct lua_runtime::core
   // the top value as text. a failed __tostring must not escape into the host.
   static std::string printed(lua_State *T)
   {
-    lua_pushcfunction(T, [](lua_State *T) { luaL_tolstring(T, 1, nullptr); return 1; });
+    lua_pushcfunction(T, [](lua_State *L) { luaL_tolstring(L, 1, nullptr); return 1; });
     lua_insert(T, -2);
     if(lua_pcall(T, 1, 1, 0) != LUA_OK) return "unprintable value";
     std::size_t n;

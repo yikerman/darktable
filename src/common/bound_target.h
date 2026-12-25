@@ -25,7 +25,7 @@ struct bound_target
 struct display_targets
 {
   bound_target monitor;
-  std::optional<bound_target> proof;
+  std::optional<bound_target> proof{};
   bool paper = false;
 };
 

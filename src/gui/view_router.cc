@@ -280,7 +280,7 @@ bool desk::open(version_id photo)
 {
   if(!collection.focus({collection.generation(), photo}) || !show("darkroom")) return false;
   if(shown.update) shown.update();
-  return *collection.anchor() == photo;
+  return collection.anchor() == photo;
 }
 
 browse_targets desk::targets() const

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "common/color_types.h"
+#include "common/contract.h"
 #include "common/identity.h"
 #include "develop/masks/shape.h"
 #include <map>
@@ -29,15 +30,21 @@ using field_value = std::variant<float, std::int32_t, bool, std::string, std::ve
 
 using operation_fields = std::map<std::string, field_value, std::less<>>;
 
+// a valid edit has every declared field with the declared type
+template<typename T> const T &field_of(const operation_fields &fields, std::string_view key)
+{
+  const auto found = fields.find(key);
+  const T *value = found == fields.end() ? nullptr : std::get_if<T>(&found->second);
+  if(!value) broken_contract("no such operation field: " + std::string(key));
+  return *value;
+}
+
 struct operation_record
 {
   operation_fields fields{};
   bool operator==(const operation_record &other) const;
 
-  template<typename T = float> const T &get(std::string_view key) const
-  {
-    return std::get<T>(fields.find(key)->second);
-  }
+  template<typename T = float> const T &get(std::string_view key) const { return field_of<T>(fields, key); }
 };
 
 inline bool operation_record::operator==(const operation_record &other) const { return fields == other.fields; }
@@ -49,10 +56,7 @@ struct operation_values
   operation_fields fields{};
   bool operator==(const operation_values &) const = default;
 
-  template<typename T = float> const T &get(std::string_view key) const
-  {
-    return std::get<T>(fields.find(key)->second);
-  }
+  template<typename T = float> const T &get(std::string_view key) const { return field_of<T>(fields, key); }
 };
 
 struct field_spec
@@ -114,7 +118,7 @@ struct operation_spec
 {
   const char *name, *label;
   color_model model;
-  std::vector<field_spec> fields;
+  std::vector<field_spec> fields{};
   operation_support (*support)(const operation_values &, operation_grid grid) = nullptr;
   bool (*valid)(const operation_values &) = nullptr;
   bool uses_target = false;

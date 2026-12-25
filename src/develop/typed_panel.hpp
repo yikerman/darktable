@@ -26,11 +26,7 @@ template<class T> class typed_panel
     std::vector<std::function<void(const T &)>> refresh{};
     bool attached = true;
 
-    const T &current() const
-    {
-      const auto &stack = context.editor.current()->stack;
-      return std::get<T>(std::ranges::find(stack, id, &instance::id)->params);
-    }
+    const T *current() const { return context.find<T>(id); }
 
     void finish(bool cancel)
     {
@@ -45,8 +41,9 @@ template<class T> class typed_panel
       if(phase == drag_phase::begin) drag = context.actions.begin(session, id);
       else if(phase == drag_phase::update)
       {
-        if(!drag) return;
-        auto p = current();
+        const auto *now = current();
+        if(!drag || !now) return;
+        auto p = *now;
         update(p);
         context.actions.send(session, replace_settings{id, std::move(p), drag});
       }
@@ -75,11 +72,12 @@ public:
     auto *title = gtk_label_new(label);
     gtk_label_set_xalign(GTK_LABEL(title), 0);
     gtk_box_append(box, title);
-    auto *w = bauhaus::chooser(label, options, int(owner->current().*field),
+    auto *w = bauhaus::chooser(label, options, int(present(owner->current()).*field),
       [weak = std::weak_ptr(owner), field](int value) {
         auto s = weak.lock();
-        if(!s || !s->attached) return;
-        auto params = s->current();
+        const auto *now = s && s->attached ? s->current() : nullptr;
+        if(!now) return;
+        auto params = *now;
         params.*field = V(value);
         s->context.actions.send(s->context.editor.id(), replace_settings{s->id, std::move(params)});
       });
@@ -90,7 +88,7 @@ public:
   template<typename V>
   GtkWidget *slider(const char *label, V T::*field, bauhaus::limits limits)
   {
-    auto *w = bauhaus::slider(label, limits, owner->current().*field,
+    auto *w = bauhaus::slider(label, limits, present(owner->current()).*field,
       [weak = std::weak_ptr(owner), field](drag_phase phase, double value) {
         if(auto s = weak.lock()) s->change(phase, [=](T &p) {
           if constexpr(std::is_integral_v<V>) p.*field = V(std::lround(value));
@@ -105,7 +103,7 @@ public:
   {
     if(update)
     {
-      update(owner->current());
+      update(present(owner->current()));
       owner->refresh.push_back(std::move(update));
     }
     return {GTK_WIDGET(box), [s = owner] { s->attached = false; s->finish(true); },

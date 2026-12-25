@@ -91,12 +91,12 @@ void workspace::set_sidebar_width(GtkBox *side, int width) const
   gtk_widget_add_tick_callback(GTK_WIDGET(paned), [](GtkWidget *paned, GdkFrameClock *, gpointer data) -> gboolean {
     auto *split = GTK_PANED(paned);
     auto *scroll = gtk_paned_get_end_child(split);
-    const int width = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(paned), "dt-width"));
+    const int wanted = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(paned), "dt-width"));
     const int now = gtk_widget_get_width(scroll);
     if(!now && gtk_widget_get_visible(scroll)) return G_SOURCE_CONTINUE;
-    const int position = std::max(0, gtk_paned_get_position(split) + now - width);
+    const int position = std::max(0, gtk_paned_get_position(split) + now - wanted);
     // the panels can need more than the width
-    if(gtk_widget_get_visible(scroll) && now != width && ++*static_cast<int *>(data) < 10)
+    if(gtk_widget_get_visible(scroll) && now != wanted && ++*static_cast<int *>(data) < 10)
     {
       gtk_paned_set_position(split, position);
       return G_SOURCE_CONTINUE;

@@ -218,8 +218,8 @@ struct sheet : std::enable_shared_from_this<sheet>
       for(const auto status : {handoff_status::delivered, handoff_status::undelivered})
         button(row, status == handoff_status::delivered ? _("it completed") : _("it did not complete"),
                bind([entry, status, group](sheet &s) {
-          catalog_store store(s.database);
-          confirm_handoff(store, entry, status);
+          auto writer = catalog_store::existing(s.database);
+          confirm_handoff(writer, entry, status);
           gtk_widget_set_visible(GTK_WIDGET(group), false);
         }));
     }
@@ -393,7 +393,7 @@ struct sheet : std::enable_shared_from_this<sheet>
       }
       s.run(_("exporting photographs"), [database = s.database, batch = std::move(batch),
              request = std::move(request), external = s.external](std::stop_token stop) mutable {
-        catalog_store store(database);
+        auto store = catalog_store::existing(database);
         return publish(store, std::move(batch), request, stop, external);
       });
     }));

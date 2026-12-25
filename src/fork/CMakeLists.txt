@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.28)
 project(darktable LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 include(CTest)
+include(../../cmake/strict.cmake)
+include(../../cmake/sanitizers.cmake)
 
 get_filename_component(DT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(DT_TESTS "${DT_SRC}/tests/unittests/fork")
@@ -56,3 +58,7 @@ dt_bind_operations()
 if(BUILD_DESKTOP)
   dt_bind_parts()
 endif()
+
+dt_strict(.)
+dt_strict(../halide)
+dt_sanitize()

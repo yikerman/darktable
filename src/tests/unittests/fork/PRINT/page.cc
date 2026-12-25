@@ -297,7 +297,8 @@ static void _dialog(const cases::profile &paths)
     std::ofstream(program) << "#!/bin/sh\n" << body;
     std::filesystem::permissions(program, std::filesystem::perms::owner_all);
   };
-  const std::string search = std::getenv("PATH");
+  const char *inherited = std::getenv("PATH");
+  const std::string search = inherited ? inherited : "/usr/bin";
   setenv("PATH", (bin.string() + ":" + search).c_str(), 1);
 
   const auto source = paths.home / "dialog.tif";

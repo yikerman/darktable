@@ -42,7 +42,8 @@ int main()
     auto *track = bauhaus::track(extent);
     gtk_test_widget_wait_for_draw(track);
     if(!gtk_widget_grab_focus(track)) return 3;
-    gtk_test_accessible_assert_property(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_PROPERTY_LABEL, "spatial extent (%)");
+    const char *label = "spatial extent (%)"; // GTK makes a format of a literal
+    gtk_test_accessible_assert_property(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     const operation_preset custom{"soft", {{"contrast", 1.75f}, {"extent", 50.f}}};
     if(actions.send(session, replace_settings{id, preset("tonemap", custom)}) != action_result::changed
        || gtk_spin_button_get_value(bauhaus::entry(contrast)) != 1.75

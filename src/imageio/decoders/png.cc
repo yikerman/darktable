@@ -55,6 +55,14 @@ struct png_reader
     png_read_update_info(png, info);
   }
 
+  // no other locals beside setjmp()
+  void decode()
+  {
+    if(setjmp(png_jmpbuf(png))) throw std::invalid_argument("invalid PNG data");
+    png_read_image(png, rows.data());
+    png_read_end(png, info);
+  }
+
   template<typename T>
   image_buffer read(pixel_rect r)
   {
@@ -64,9 +72,7 @@ struct png_reader
     std::vector<T> samples(stride * r.height);
     rows.resize(r.height);
     for(int i = 0; i < r.height; ++i) rows[i] = reinterpret_cast<png_bytep>(&samples[i * stride]);
-    if(setjmp(png_jmpbuf(png))) throw std::invalid_argument("invalid PNG data");
-    png_read_image(png, rows.data());
-    png_read_end(png, info);
+    decode();
     return unpack_samples<T>(r, samples, channels, 1.f / std::numeric_limits<T>::max());
   }
 };

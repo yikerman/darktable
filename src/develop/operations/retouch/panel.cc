@@ -106,13 +106,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
 
   retoucher(const panel_context &context, instance_id id) : context(context), id(id) {}
 
-  const instance *item() const
-  {
-    const auto &stack = context.editor.current()->stack;
-    const auto found = std::ranges::find(stack, id, &instance::id);
-    return found == stack.end() ? nullptr : &*found;
-  }
-  const operation_values &values() const { return std::get<operation_values>(item()->params); }
+  const instance *item() const { return context.find(id); }
+  const operation_values &values() const { return present(context.find<operation_values>(id)); }
 
   void send(operation_values v)
   {
@@ -247,10 +242,11 @@ struct retoucher : std::enable_shared_from_this<retoucher>
     const auto shown = f.project(id);
     if(phase == drag_phase::begin)
     {
-      if(!shown || !item()) return false;
+      const auto accepted = context.editor.accepted();
+      const auto *entry = find_instance(*accepted, id);
+      if(!shown || !item() || !entry) return false;
       const auto at = shown->normalize(f.map.reverse({p.x, p.y}));
-      const auto &base = std::get<operation_values>(
-        std::ranges::find(context.editor.accepted()->stack, id, &instance::id)->params);
+      const auto &base = std::get<operation_values>(entry->params);
       if(tool == mode::draw)
       {
         if(at.x < 0 || at.y < 0 || at.x >= 1 || at.y >= 1) return false;

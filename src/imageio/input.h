@@ -42,10 +42,10 @@ struct fourth_channel
 struct input_facts
 {
   image_decoder decoder;
-  decode_quality quality;
+  decode_quality quality{};
   pixel_rect full, active;
   int exif_orientation = 1;
-  std::string make, model;
+  std::string make{}, model{};
   float baseline_exposure = 0, camera_bias = 0;
 
   // absolute sensor coordinates, including optical black margins
@@ -53,12 +53,12 @@ struct input_facts
   std::optional<std::array<std::uint8_t, 36>> xtrans{};
   std::array<float, 4> black{};
   float white = 65535;
-  std::optional<std::array<float, 3>> as_shot_neutral;
-  std::optional<std::array<float, 9>> xyz_to_camera;
+  std::optional<std::array<float, 3>> as_shot_neutral{};
+  std::optional<std::array<float, 9>> xyz_to_camera{};
   std::uint16_t calibration_illuminant = 0;
 
   std::optional<dt_colorspaces_color_profile_type_t> cicp{};
-  std::optional<pinned_asset> embedded_profile;
+  std::optional<pinned_asset> embedded_profile{};
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
   raw_backend backend = raw_backend::tiff;
   float iso = 0;

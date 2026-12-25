@@ -158,7 +158,7 @@ struct portable_package
 
 static portable_package _read(const std::filesystem::path &path)
 {
-  auto package = catalog_store::read_only(path);
+  auto package = catalog_store::snapshot(path);
   statement manifest(package, "SELECT root,embedded FROM portable_document"
                               " WHERE (SELECT COUNT(*) FROM portable_document)=1"
                               " AND NOT EXISTS (SELECT 1 FROM locations)");

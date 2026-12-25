@@ -160,8 +160,9 @@ mask_editor::mask_editor(GtkBox *page, GtkWidget *canvas, std::shared_ptr<bound_
   button(link, _("delete"), G_CALLBACK(+[](GtkButton *, mask_editor *s) {
     const auto target = s->selected();
     const auto id = s->form();
-    if(!target || !id) return;
-    auto coverage = s->item(*target).coverage;
+    const auto *entry = target ? s->item(*target) : nullptr;
+    if(!entry || !id) return;
+    auto coverage = entry->coverage;
     if(coverage == id) coverage.reset();
     s->send(set_masks{*target, coverage, {}, id});
   }));
@@ -240,9 +241,9 @@ std::optional<mask_id> mask_editor::form() const
   return {};
 }
 
-const instance &mask_editor::item(instance_id id) const
+const instance *mask_editor::item(instance_id id) const
 {
-  return *std::ranges::find(image->document.editor.current()->stack, id, &instance::id);
+  return find_instance(*image->document.editor.current(), id);
 }
 
 void mask_editor::refresh_modes(dt_develop_blend_mode_t flags)
@@ -295,7 +296,7 @@ void mask_editor::refresh(std::optional<mask_id> focus)
   gtk_widget_set_sensitive(GTK_WIDGET(root), !targets.empty());
   if(auto id = selected())
   {
-    const auto &entry = item(*id);
+    const auto &entry = present(find_instance(doc, *id));
     if(!focus) focus = entry.coverage;
     gtk_drop_down_set_selected(space, unsigned(entry.space));
     refresh_modes(entry.mode);
@@ -352,7 +353,9 @@ set_masks mask_editor::compose(instance_id target, mask_id id, mask_id group, st
   set_masks out{target, id};
   if(addition) out.changes.emplace(id, std::move(*addition));
   const auto current = image->document.editor.accepted();
-  const auto base = std::ranges::find(current->stack, target, &instance::id)->coverage;
+  const auto *entry = find_instance(*current, target);
+  if(!entry) return out; // rejected when sent
+  const auto base = entry->coverage;
   const auto op = dt_masks_combine_t(gtk_drop_down_get_selected(operation));
   if(base && op != DT_MASKS_COMBINE_REPLACE)
   {
@@ -364,9 +367,10 @@ set_masks mask_editor::compose(instance_id target, mask_id id, mask_id group, st
 
 void mask_editor::apply()
 {
-  auto target = selected();
+  const auto target = selected();
   const auto id = form();
-  if(!target || !id) return;
+  const auto *entry = target ? item(*target) : nullptr;
+  if(!entry || !id) return;
   auto part = image->document.editor.current()->masks.at(*id);
   part.enabled = gtk_check_button_get_active(enabled);
   part.invert = gtk_check_button_get_active(invert);
@@ -380,7 +384,7 @@ void mask_editor::apply()
     p->component = mask_channel(gtk_drop_down_get_selected(channel));
     for(int i = 0; i < 4; ++i) p->limits[i] = _value(limits[i]);
   }
-  if(send(set_masks{*target, item(*target).coverage, {{*id, std::move(part)}}})) refresh(*id);
+  if(send(set_masks{*target, entry->coverage, {{*id, std::move(part)}}})) refresh(*id);
 }
 
 void mask_editor::add_band()
@@ -473,7 +477,8 @@ void mask_editor::preview(pointer_sample event, const canvas_frame &shown)
           if(k.out) shift(*k.out);
         }
       else return;
-      send(set_masks{target, item(target).coverage, {{d.id, std::move(shape)}}, {}, d.token});
+      if(const auto *entry = item(target))
+        send(set_masks{target, entry->coverage, {{d.id, std::move(shape)}}, {}, d.token});
       return;
     }
     case tool::pan: return;

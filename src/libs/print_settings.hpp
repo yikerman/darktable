@@ -44,7 +44,6 @@ public:
   void availability(bool ready, bool service, bool searching, bool active, bool busy);
 
 private:
-  GtkBox *root;
   GtkWidget *discover, *submit, *cancel, *settings, *editing, *recall, *forget;
   GtkDropDown *queue, *paper, *medium, *orientation, *unit, *style, *align, *intent, *bits, *preset;
   GtkCheckButton *lock, *grid, *snap, *append, *fill, *bpc, *simulate, *force;

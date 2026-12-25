@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 static bool _kill(auto action, std::chrono::microseconds delay)
 {
   const auto child = fork();
+  check(child >= 0); // kill(-1) would reach every process of the user
   if(child == 0)
   {
     try { action(); }
@@ -35,7 +36,7 @@ static bool _kill(auto action, std::chrono::microseconds delay)
   std::this_thread::sleep_for(delay);
   kill(child, SIGKILL);
   int status;
-  check(child > 0 && waitpid(child, &status, 0) == child && (WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
+  check(waitpid(child, &status, 0) == child && (WIFSIGNALED(status) || WEXITSTATUS(status) == 0));
   return WIFSIGNALED(status);
 }
 

@@ -293,7 +293,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     if(printing) return;
     try
     {
-      catalog_store db(path);
+      auto db = catalog_store::existing(path);
       for(const auto &record : uncertain()) confirm_handoff(db, record, outcome);
     }
     catch(const std::exception &e) { message(e.what()); }
@@ -477,7 +477,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     g_autofree char *uuid = g_uuid_string_random();
     printing = workers.submit([path = path, device = device, ticket, key = std::string(uuid),
                                sheet = accepted, engine = engine](std::stop_token stop) {
-      catalog_store db(path);
+      auto db = catalog_store::existing(path);
       return submit(db, device, key, ticket, *sheet, *engine, stop);
     });
     if(!printing) throw std::runtime_error(_("print queue closed"));

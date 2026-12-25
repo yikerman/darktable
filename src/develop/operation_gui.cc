@@ -20,12 +20,6 @@ namespace dt
 {
 namespace
 {
-const operation_values &_values(const panel_context &context, instance_id id)
-{
-  const auto &stack = context.editor.current()->stack;
-  return std::get<operation_values>(std::ranges::find(stack, id, &instance::id)->params);
-}
-
 struct fields;
 struct tint_picker
 {
@@ -63,12 +57,13 @@ struct fields
 
   void replace(const char *key, field_value value)
   {
-    if(!attached) return;
-    auto params = _values(context, id);
+    const auto *now = attached ? context.find<operation_values>(id) : nullptr;
+    if(!now) return;
+    auto params = *now;
     params.fields.at(key) = std::move(value);
     if(!valid_operation(params) || context.actions.send(context.editor.id(),
          replace_settings{id, std::move(params), active}) == action_result::rejected)
-      refresh(_values(context, id));
+      if(const auto *kept = context.find<operation_values>(id)) refresh(*kept);
   }
 
   void drag(const field_spec &field, drag_phase phase, double value)
@@ -133,7 +128,9 @@ void tint_picker::apply(std::array<float, 3> rgb)
   float hs[2];
   Halide::Runtime::Buffer<float, 1> output(hs, 2);
   if(dt_hl_colorize_pick_cpu(rgb[0], rgb[1], rgb[2], output)) return;
-  auto params = _values(owner.context, owner.id);
+  const auto *now = owner.context.find<operation_values>(owner.id);
+  if(!now) return;
+  auto params = *now;
   if(params.get(hue) == hs[0] && params.get(saturation) == hs[1])
   {
     if(swatch) gtk_color_dialog_button_set_rgba(swatch, &shown);
@@ -207,14 +204,14 @@ void add_tint_picker(const panel_content &panel, const char *hue, const char *sa
   }
   else gtk_box_append(GTK_BOX(panel.widget), button);
   auto &picker = owner.tints.emplace_back(owner, hue, saturation, s, button, swatch);
-  picker.refresh(_values(owner.context, owner.id));
+  picker.refresh(present(owner.context.find<operation_values>(owner.id)));
   if(owner.context.pick) g_signal_connect(button, "clicked", G_CALLBACK(_pick), &picker);
   if(swatch) g_signal_connect(swatch, "notify::rgba", G_CALLBACK(_choose), &picker);
 }
 
 panel_content field_panel(const panel_context &context, instance_id id, bool quick)
 {
-  const auto &params = _values(context, id);
+  const auto &params = present(context.find<operation_values>(id));
   const auto &spec = operation(params.name);
   if(quick && std::ranges::none_of(spec.fields, [](const field_spec &field) {
        return std::holds_alternative<float>(field.initial) || std::holds_alternative<std::int32_t>(field.initial)
@@ -289,7 +286,9 @@ void append_operation_panels(std::vector<panel_definition> &panels)
     auto quick = _quick_builder(spec->name);
     if(!quick) quick = [](const panel_context &c, instance_id id) { return field_panel(c, id, true); };
     panels.push_back({spec->name, spec->label, nullptr, build,
-        [](const panel_context &c, instance_id id) -> settings { return defaults(_values(c, id).name); },
+        [](const panel_context &c, instance_id id) -> settings {
+          return defaults(present(c.find<operation_values>(id)).name);
+        },
         quick});
   }
 }

@@ -91,7 +91,7 @@ static image_buffer _consistent(const photograph &photo, backend device, float e
   reopened.image = decode_edit(encode_edit(photo.image));
   const memory_budget budget(std::size_t(1) << 30);
   const auto request = photo.request(region);
-  tile_stats whole, tiled;
+  tile_stats tiled;
   const auto r = request->options.region;
   const auto reference = region ? evaluate_tiled(request, photo.decoded, budget, {r.width, r.height}).pixels
                                 : evaluate_photo(request, photo.decoded).pixels;

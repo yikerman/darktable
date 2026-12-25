@@ -98,6 +98,7 @@ int main()
     const auto photo = paths.home / "one.tif";
     write_chart(photo, 1, false);
 
+    { catalog_store create(paths.database); }
     peer server({DT_MCP_PATH, "--catalog", paths.database.string()});
     check(text(at(at(server.ask("initialize"), "result"), "protocolVersion")) == "2025-06-18");
     server.send(R"({"jsonrpc":"2.0","method":"notifications/initialized"})");

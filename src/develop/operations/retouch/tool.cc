@@ -114,7 +114,7 @@ std::optional<operation_values> retouch_gesture::update(mask_point p, float pres
     const float dx = p.x - origin.x, dy = p.y - origin.y;
     if(grabbed.part == retouch_part::shape) move_shape(_shape(s), dx, dy);
     else
-      for(const auto [key, d] : {std::pair("source_x", dx), std::pair("source_y", dy)})
+      for(const auto &[key, d] : {std::pair("source_x", dx), std::pair("source_y", dy)})
         s.fields.at(key) = std::clamp(s.get(key) + d, -1.f, 1.f);
     return result;
   }
@@ -172,9 +172,11 @@ void soften_stroke(operation_record &stroke, float factor)
   auto &shape = _shape(stroke);
   if(auto *e = std::get_if<ellipse>(&shape)) e->border = std::clamp(std::max(e->border, least) * factor, least, most);
   else if(auto *line = std::get_if<dt::stroke>(&shape))
+  {
     for(auto &k : line->knots)
       if(line->closed) k.radius = std::clamp(std::max(k.radius, least) * factor, least, most);
       else k.hardness = std::clamp(1 - std::max(1 - k.hardness, least) * factor, 0.f, 1.f);
+  }
 }
 
 void turn_stroke(operation_record &stroke, pixel_rect domain, float angle) { _turn(_shape(stroke), domain, angle); }

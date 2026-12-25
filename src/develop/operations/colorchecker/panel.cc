@@ -95,15 +95,13 @@ struct checker : std::enable_shared_from_this<checker>
     }
   }
 
-  const operation_values &current() const
-  {
-    const auto &stack = context.editor.current()->stack;
-    return std::get<operation_values>(std::ranges::find(stack, id, &instance::id)->params);
-  }
+  const operation_values *current() const { return context.find<operation_values>(id); }
 
   bool commit(const std::vector<patch> &next)
   {
-    auto p = current();
+    const auto *now = current();
+    if(!now) return false;
+    auto p = *now;
     p.fields.at("patches") = checker_values(next);
     if(!valid_operation(p)) return false;
     return context.actions.send(context.editor.id(), replace_settings{id, std::move(p), active})
@@ -137,7 +135,7 @@ struct checker : std::enable_shared_from_this<checker>
         const double scale = c / std::max(1e-4, _chroma(initial.reference));
         for(int j : {1, 2}) target[j] = std::clamp(initial.reference[j] * scale, -128., 128.);
       }
-      if(!commit(next)) refresh(current());
+      if(const auto *kept = commit(next) ? nullptr : current()) refresh(*kept);
     }
     else finish(phase == drag_phase::cancel);
   }
@@ -389,7 +387,7 @@ panel_content colorchecker_panel(const panel_context &context, instance_id id)
   s->status = GTK_LABEL(gtk_label_new(nullptr));
   gtk_label_set_wrap(s->status, true);
   gtk_box_append(box, GTK_WIDGET(s->status));
-  s->refresh(s->current());
+  s->refresh(present(s->current()));
   panel.primary = GTK_WIDGET(s->choice);
   panel.unbind = [s, release = std::move(panel.unbind)] { s->unbind(); release(); };
   panel.refresh = [s, refresh = std::move(panel.refresh)](const instance &item) {

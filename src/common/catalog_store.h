@@ -25,16 +25,20 @@ struct catalog_error : std::runtime_error
 class catalog_store
 {
 public:
-  // a catalog of an earlier version is upgraded in place, next to a backup named
-  // after its version. this needs the workspace to itself
+  // creates the catalog if there is none. a catalog of an earlier version is
+  // upgraded in place, next to a backup named after its version. this needs
+  // the catalog to itself. a user who did not ask for a new catalog gets existing()
   explicit catalog_store(const std::filesystem::path &file);
+  static catalog_store existing(const std::filesystem::path &file) { return catalog_store(file, access::existing); }
   catalog_store(const catalog_store &) = delete;
   // the file is never changed. an earlier version is read from an upgraded private copy
-  static catalog_store read_only(const std::filesystem::path &file) { return catalog_store(file, true); }
+  static catalog_store read_only(const std::filesystem::path &file) { return catalog_store(file, access::read_only); }
   static catalog_store maintenance(const std::filesystem::path &file)
   {
-    return catalog_store(file, false, true);
+    return catalog_store(file, access::exclusive);
   }
+  // reads a finished file that nothing writes, such as a backup or a portable document
+  static catalog_store snapshot(const std::filesystem::path &file) { return catalog_store(file, access::snapshot); }
   // to open another connection on another thread
   std::filesystem::path file() const;
   void backup(const std::filesystem::path &destination) const;
@@ -45,7 +49,9 @@ private:
   friend class catalog_write;
   friend class statement;
   struct workspace_lock;
-  catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive = false);
+  struct unchecked_references;
+  enum class access { create, existing, exclusive, read_only, snapshot };
+  catalog_store(const std::filesystem::path &file, access mode);
   catalog_store(std::shared_ptr<workspace_lock> workspace, const std::filesystem::path &file, int flags);
   void upgrade();
   std::shared_ptr<workspace_lock> workspace;

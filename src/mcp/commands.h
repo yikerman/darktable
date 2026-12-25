@@ -72,7 +72,7 @@ struct destination
 {
   std::string id;
   bool deduplicates = false;
-  std::function<handoff_status(const delivered_file &)> store;
+  std::function<handoff_status(const delivered_file &)> store{};
   std::function<bool(export_format)> supports{};
   // may drop or reorder the photographs before anything is rendered
   std::function<std::vector<version_id>(const std::string &batch, export_format,

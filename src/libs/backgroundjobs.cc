@@ -118,9 +118,9 @@ GtkWidget *job_list(job_board &board)
 {
   auto *l = new list{board, GTK_BOX(gtk_box_new(GTK_ORIENTATION_VERTICAL, 3))};
   board.changed = [l] { l->refresh(); };
-  g_signal_connect(l->rows, "destroy", G_CALLBACK(+[](GtkWidget *, list *l) {
-    l->board.changed = {};
-    delete l;
+  g_signal_connect(l->rows, "destroy", G_CALLBACK(+[](GtkWidget *, list *shown) {
+    shown->board.changed = {};
+    delete shown;
   }), l);
   gtk_widget_set_visible(GTK_WIDGET(l->rows), false);
   l->refresh();

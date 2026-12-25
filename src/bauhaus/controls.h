@@ -16,8 +16,8 @@ namespace dt::bauhaus
 {
 struct limits
 {
-  double min, max, step, reset;
-  unsigned digits;
+  double min = 0, max = 0, step = 0, reset = 0;
+  unsigned digits = 0;
   double soft_min = min, soft_max = max;
 };
 

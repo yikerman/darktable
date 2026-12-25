@@ -36,12 +36,6 @@ struct filter
   std::shared_ptr<edit_session::snapshot> pending{};
   float a = 0, b = 0, size = 2;
 
-  const operation_values &params() const
-  {
-    const auto &stack = context.editor.current()->stack;
-    return std::get<operation_values>(std::ranges::find(stack, id, &instance::id)->params);
-  }
-
   void refresh(const operation_values &p)
   {
     pending.reset();
@@ -92,7 +86,9 @@ struct filter
 
   void change(float x, float y, float width)
   {
-    auto next = params();
+    const auto *now = context.find<operation_values>(id);
+    if(!now) return;
+    auto next = *now;
     next.fields.at("a") = x;
     next.fields.at("b") = y;
     next.fields.at("size") = std::clamp(width, .5f, 3.f);
@@ -159,7 +155,7 @@ panel_content monochrome_panel(const panel_context &context, instance_id id)
   auto *area = drawing_area(_("virtual color filter"), 140, 180,
                             [state](const paint_context &ctx) { state->draw(ctx); });
   state->area = area;
-  state->refresh(state->params());
+  state->refresh(present(context.find<operation_values>(id)));
   gtk_widget_set_focusable(area, true);
   gtk_widget_set_vexpand(area, true);
   gtk_widget_set_tooltip_text(area, _("drag to choose a color, scroll to change the filter size, double-click to reset"));

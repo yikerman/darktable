@@ -215,8 +215,8 @@ step get_metadata(context &c, const record &a)
       camera.emplace("sensor", record{{"black", std::move(black)}, {"white", double(facts.white)},
                                       {"baseline_exposure", double(facts.baseline_exposure)}});
     }
-    return [=](context &c) {
-      const auto item = read_item(c.store, version.id);
+    return [=](context &now) {
+      const auto item = read_item(now.store, version.id);
       record metadata;
       for(const auto &[key, text] : item.source_metadata) metadata.insert_or_assign(key, text);
       for(const auto &[key, text] : item.facts.metadata) metadata.insert_or_assign(key, text);
@@ -258,7 +258,7 @@ static step _replace(context &c, const std::vector<version_info> &versions, std:
       }
       p.root = std::make_shared<const edit>(std::move(fresh));
     }
-    return [next = std::move(next)](context &c) { return save_all(c, next); };
+    return [next = std::move(next)](context &now) { return save_all(now, next); };
   }};
 }
 
@@ -561,10 +561,10 @@ step export_images(context &c, const record &a)
       catch(const job_canceled &) { break; }
       catch(const std::exception &error) { item.outcome.file = file_result{file_status::failed, {}, error.what()}; }
     }
-    return [=](context &c) { return report(c, *next, stop, true); };
-  }, [=](context &c) {
+    return [=](context &now) { return report(now, *next, stop, true); };
+  }, [=](context &now) {
     auto next = job;
-    return report(c, next, {}, false);
+    return report(now, next, {}, false);
   }};
 }
 }

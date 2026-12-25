@@ -1,0 +1,32 @@
+---
+# checks that find defects here. bugprone-unchecked-optional-access and
+# bugprone-narrowing-conversions are left out, because nearly all of their
+# findings are false here. the sanitizer builds trap on an empty optional and
+# on a floating point value that does not fit an integer
+Checks: >
+  -*,
+  bugprone-assert-side-effect,
+  bugprone-dangling-handle,
+  bugprone-exception-escape,
+  bugprone-infinite-loop,
+  bugprone-misplaced-widening-cast,
+  bugprone-redundant-branch-condition,
+  bugprone-suspicious-stringview-data-usage,
+  bugprone-unused-return-value,
+  bugprone-use-after-move,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  -clang-analyzer-cplusplus.NewDeleteLeaks,
+  clang-analyzer-unix.*,
+  modernize-use-override
+WarningsAsErrors: ''
+HeaderFilterRegex: '/src/'
+ExcludeHeaderFilterRegex: '/src/(external|iop)/'
+CheckOptions:
+  # an exception that leaves main() ends a test or tool with its message
+  - key: bugprone-exception-escape.CheckMain
+    value: false
+  # takes both ends of the range
+  - key: bugprone-suspicious-stringview-data-usage.AllowedCallees
+    value: '::std::from_chars'
+...

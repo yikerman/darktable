@@ -38,7 +38,8 @@ int main()
   gtk_widget_grab_focus(track);
   gtk_test_widget_wait_for_draw(track);
   gtk_test_accessible_assert_role(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_ROLE_SLIDER);
-  gtk_test_accessible_assert_property(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_PROPERTY_LABEL, "threshold (%)");
+  const char *label = "threshold (%)"; // GTK makes a format of a literal
+  gtk_test_accessible_assert_property(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_PROPERTY_LABEL, label);
   if(gtk_spin_button_get_value(bauhaus::entry(size)) != 20
      || gtk_spin_button_get_value(bauhaus::entry(threshold)) != 90
      || gtk_spin_button_get_value(bauhaus::entry(strength)) != 25) return 1;

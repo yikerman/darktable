@@ -95,10 +95,10 @@ GtkWidget *message_bar(message_log &log)
     show_messages(GTK_WINDOW(gtk_widget_get_root(GTK_WIDGET(button))), *log);
   }), &log);
   log.changed = [b] { b->refresh(); };
-  g_signal_connect(row, "destroy", G_CALLBACK(+[](GtkWidget *, bar *b) {
-    b->log.changed = {};
-    if(b->timer) g_source_remove(b->timer);
-    delete b;
+  g_signal_connect(row, "destroy", G_CALLBACK(+[](GtkWidget *, bar *shown) {
+    shown->log.changed = {};
+    if(shown->timer) g_source_remove(shown->timer);
+    delete shown;
   }), b);
   b->refresh();
   return GTK_WIDGET(row);

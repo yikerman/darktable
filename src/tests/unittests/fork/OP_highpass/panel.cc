@@ -38,8 +38,9 @@ int main()
     if(!panels.focus(id)) return 2;
     sharpness = panels.control(id);
     auto *contrast = gtk_widget_get_next_sibling(sharpness);
+    const char *label = "contrast boost (%)"; // GTK makes a format of a literal
     gtk_test_accessible_assert_property(GTK_ACCESSIBLE(bauhaus::track(contrast)),
-                                        GTK_ACCESSIBLE_PROPERTY_LABEL, "contrast boost (%)");
+                                        GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     gtk_spin_button_set_value(bauhaus::entry(sharpness), 17.25);
     gtk_spin_button_set_value(bauhaus::entry(contrast), 82.75);
     auto *reset = gtk_widget_get_last_child(gtk_widget_get_first_child(sharpness));

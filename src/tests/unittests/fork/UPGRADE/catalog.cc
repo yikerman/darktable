@@ -142,6 +142,14 @@ struct workspace
   }
 };
 
+// a lock stays beside each file that was opened
+static int _databases(const fs::path &folder)
+{
+  return std::ranges::count_if(fs::directory_iterator(folder), [](const auto &entry) {
+    return !entry.path().string().ends_with("-lock");
+  });
+}
+
 static int _upgrade(const cases::profile &paths)
 {
   const workspace w(paths.home / "a");
@@ -199,7 +207,7 @@ static int _upgrade(const cases::profile &paths)
     catalog_store store(w.file);
     if(!_new(store)) return 11;
   }
-  if(cases::read_bytes(w.file) != upgraded || std::distance(fs::directory_iterator(w.directory), {}) != 2) return 12;
+  if(cases::read_bytes(w.file) != upgraded || _databases(w.directory) != 2) return 12;
   {
     catalog_store fresh(paths.output / "fresh");
     if(!_version_is(fresh, _last) || _schema(fresh) != schema) return 13;
@@ -253,7 +261,7 @@ static int _upgrade(const cases::profile &paths)
      || !newer([&] { catalog_store::restore(w.file, copy); }) || fs::exists(copy)
      || !newer([&] { catalog_store::read_only(document); })) return 21;
   if(cases::read_bytes(w.file) != later || cases::read_bytes(document) != sealed
-     || std::distance(fs::directory_iterator(w.directory), {}) != 2) return 22;
+     || _databases(w.directory) != 2) return 22;
 
   // formats before version 5 were prototypes
   const workspace prototype(paths.home / "prototype");
@@ -267,6 +275,7 @@ static int _upgrade(const cases::profile &paths)
 static int _kill(const fs::path &file, int point, std::chrono::microseconds delay = {})
 {
   const auto child = fork();
+  if(child < 0) throw std::runtime_error("cannot run child"); // kill(-1) would reach every process of the user
   if(child == 0)
   {
     _interrupted = point;
@@ -280,7 +289,7 @@ static int _kill(const fs::path &file, int point, std::chrono::microseconds dela
     kill(child, SIGKILL);
   }
   int status;
-  if(child < 0 || waitpid(child, &status, 0) != child) throw std::runtime_error("cannot run child");
+  if(waitpid(child, &status, 0) != child) throw std::runtime_error("cannot run child");
   return WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status);
 }
 

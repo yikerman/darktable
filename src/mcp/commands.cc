@@ -377,8 +377,8 @@ step file_command(context &c, const record &a, file_operation operation)
   if(fs::is_directory(to)) to /= source.filename();
   const auto intent = plan_file_op(c.store, version.source, operation, source, to);
   // files may have changed even if the operation failed. only the check decides.
-  const auto settle = [=](context &c, bool canceled, const std::string &error) {
-    const auto state = reconcile_file_op(c.store, c.events, intent.id);
+  const auto settle = [=](context &now, bool canceled, const std::string &error) {
+    const auto state = reconcile_file_op(now.store, now.events, intent.id);
     reply r{.body = record{{"id", version.id.value}, {"path", intent.to.string()}}, .message = error};
     switch(state)
     {
@@ -394,8 +394,8 @@ step file_command(context &c, const record &a, file_operation operation)
     std::string error;
     try { apply_file_op(intent, stop); }
     catch(const std::exception &e) { error = e.what(); }
-    return [=](context &c) { return settle(c, stop.stop_requested(), error); };
-  }, [=](context &c) { return settle(c, true, "canceled"); }};
+    return [=](context &now) { return settle(now, stop.stop_requested(), error); };
+  }, [=](context &now) { return settle(now, true, "canceled"); }};
 }
 
 step move_file(context &c, const record &a) { return file_command(c, a, file_operation::move); }
@@ -482,16 +482,16 @@ step change_edit(context &c, const record &a)
   auto document = std::shared_ptr<document_session>(new document_session(document_session::open(c.store, version.id)));
   const auto root = document->editor.current();
   const auto &original = document->resources.originals.at(root->source);
-  const auto commit = [=](context &c, exposure_facts facts) {
+  const auto commit = [=](context &now, exposure_facts facts) {
     edit_events unheard;
     edit_actions actions(document->editor, unheard, facts);
-    return commit_edit(c, {*document, actions, facts}, changes);
+    return commit_edit(now, {*document, actions, facts}, changes);
   };
   if(root->input == input_kind::rgb || !original) return commit(c, {});
   // exposure limits on RAW depend on what the camera recorded
   return work{[=, source = *original](std::stop_token) -> finish {
     const auto facts = camera_facts(source);
-    return [=](context &c) { return commit(c, facts); };
+    return [=](context &now) { return commit(now, facts); };
   }};
 }
 

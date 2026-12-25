@@ -309,10 +309,10 @@ void _settings(auto &io, auto &params)
   }
   else if(auto w = _choice<white_balance>(io, params, "temperature"))
     for(auto &gain : w->gains) _number(io, gain);
-  else if(auto c = _choice<calibration>(io, params, "calibration"))
+  else if(auto adapted = _choice<calibration>(io, params, "calibration"))
   {
-    if(_present(io, c->illuminant))
-      for(auto &component : *c->illuminant) _number(io, component);
+    if(_present(io, adapted->illuminant))
+      for(auto &component : *adapted->illuminant) _number(io, component);
   }
   else if(auto layer = _choice<overlay>(io, params, "overlay"))
   {

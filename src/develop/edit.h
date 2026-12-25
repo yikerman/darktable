@@ -16,6 +16,7 @@
 #include "develop/masks/shape.h"
 #include "develop/operations/demosaic/settings.h"
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <optional>
@@ -200,4 +201,11 @@ struct edit
   std::optional<asset_id> output_profile;
   bool operator==(const edit &) const = default;
 };
+
+// null if the edit has no such instance. it points into the edit
+inline const instance *find_instance(const edit &image, instance_id id)
+{
+  const auto found = std::ranges::find(image.stack, id, &instance::id);
+  return found == image.stack.end() ? nullptr : &*found;
+}
 }

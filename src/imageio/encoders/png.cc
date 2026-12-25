@@ -33,10 +33,8 @@ struct png_writer
 
 template<typename T>
 static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &image,
-                  const export_output &output, std::stop_token stop)
+                  const std::optional<light_levels> &levels, const export_output &output, std::stop_token stop)
 {
-  const bool pq = image.cicp && image.cicp->transfer == 16;
-  const auto levels = pq ? pq_light(image) : light_levels{};
   const auto r = pixels.bounds();
   const auto stream = encoder_stream(fd);
   static const std::map<std::string, const char *> keys{
@@ -54,7 +52,7 @@ static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &i
   png_set_compression_level(p, output.compression.value_or(6));
   if(const auto &t = image.cicp)
     png_set_cICP(p, info, t->primaries, t->transfer, t->matrix, t->full_range);
-  if(pq) png_set_cLLI(p, info, levels.peak, levels.average);
+  if(levels) png_set_cLLI(p, info, levels->peak, levels->average);
   if(image.icc)
   {
     const auto bytes = image.icc->bytes();
@@ -82,8 +80,10 @@ static void _rows(int fd, const sample_buffer<T> &pixels, const encoded_image &i
 static void _write(int fd, const encoded_image &image, const image_buffer *,
                    const export_output &output, std::stop_token stop)
 {
-  if(auto *p = std::get_if<sample_buffer<std::uint8_t>>(&image.pixels)) _rows(fd, *p, image, output, stop);
-  else _rows(fd, std::get<sample_buffer<std::uint16_t>>(image.pixels), image, output, stop);
+  std::optional<light_levels> levels;
+  if(image.cicp && image.cicp->transfer == 16) levels = pq_light(image);
+  if(auto *p = std::get_if<sample_buffer<std::uint8_t>>(&image.pixels)) _rows(fd, *p, image, levels, output, stop);
+  else _rows(fd, std::get<sample_buffer<std::uint16_t>>(image.pixels), image, levels, output, stop);
 }
 
 extern const encoder png_encoder{_validate, _write};

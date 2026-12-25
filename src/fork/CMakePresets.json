@@ -1,0 +1,54 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../../build/${presetName}",
+      "cacheVariables": { "BUILD_TESTING": "ON", "CMAKE_EXPORT_COMPILE_COMMANDS": "ON" }
+    },
+    { "name": "gcc", "inherits": "base", "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+    {
+      "name": "clang",
+      "inherits": "gcc",
+      "cacheVariables": { "CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++" }
+    },
+    {
+      "name": "asan",
+      "displayName": "ASan and UBSan",
+      "inherits": "clang",
+      "cacheVariables": {
+        "DT_SANITIZE": "address",
+        "CMAKE_BUILD_TYPE": "",
+        "CMAKE_C_FLAGS": "-O1 -g1",
+        "CMAKE_CXX_FLAGS": "-O1 -g1"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan",
+      "inherits": "asan",
+      "cacheVariables": { "DT_SANITIZE": "thread" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "gcc", "configurePreset": "gcc" },
+    { "name": "clang", "configurePreset": "clang" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "tsan", "configurePreset": "tsan" }
+  ],
+  "testPresets": [
+    { "name": "gcc", "configurePreset": "gcc", "output": { "outputOnFailure": true } },
+    { "name": "clang", "inherits": "gcc", "configurePreset": "clang" },
+    { "name": "asan", "inherits": "gcc", "configurePreset": "asan" },
+    {
+      "name": "tsan",
+      "displayName": "what runs on more than one thread",
+      "inherits": "gcc",
+      "configurePreset": "tsan",
+      "filter": { "include": { "name": "^(LOAD|SWITCH|LIFECYCLE|QUEUE|CRASH|DESK|DESK_SAVE)$" } }
+    }
+  ]
+}

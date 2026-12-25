@@ -258,7 +258,7 @@ void darkroom::begin_save()
   }
   const auto snapshot = document.capture_save();
   auto result = saver.submit([file = store.file(), snapshot](std::stop_token) {
-    catalog_store store(file);
+    auto store = catalog_store::existing(file);
     return _commit(store, snapshot);
   });
   committing.emplace(image, snapshot, std::move(*result));

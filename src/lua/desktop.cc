@@ -186,8 +186,8 @@ lua_desktop::lua_desktop(lua_runtime &runtime, lua_desktop_host host)
   auto *L = runtime.state();
   if(luaL_newmetatable(L, metatable))
   {
-    lua_pushcfunction(L, [](lua_State *L) {
-      static_cast<held *>(lua_touserdata(L, 1))->~held();
+    lua_pushcfunction(L, [](lua_State *T) {
+      static_cast<held *>(lua_touserdata(T, 1))->~held();
       return 0;
     });
     lua_setfield(L, -2, "__gc");

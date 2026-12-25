@@ -110,7 +110,7 @@ void panel_host::open(const std::string &next)
     gtk_widget_add_css_class(GTK_WIDGET(header), "module-header");
     const std::string name = p->spec->name;
     auto *title = files::button(header, _(p->spec->label), [this, name] {
-      expand(name, !find(name)->expanded);
+      if(const auto *entry = find(name)) expand(name, !entry->expanded);
     });
     gtk_widget_set_halign(gtk_button_get_child(GTK_BUTTON(title)), GTK_ALIGN_START);
     gtk_widget_add_css_class(title, "flat");
@@ -252,6 +252,7 @@ std::vector<panel_host::entry> panel_host::entries() const
 void panel_host::menu(const std::string &name, GtkWidget *button)
 {
   const auto *p = find(name);
+  if(!p) return;
   std::vector<menu_action> entries;
   if(p->content && p->content->reset) entries.push_back({_("reset"), [this, name] {
     if(const auto *p = find(name)) p->content->reset();

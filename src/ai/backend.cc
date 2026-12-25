@@ -165,8 +165,10 @@ tensor _output(const OrtApi &api, OrtValue *value)
 
 struct runtime::environment
 {
-  // do not load vendor drivers during startup or search arbitrary module directories
-  std::unique_ptr<void, int (*)(void *)> library{dlopen(DT_ORT_LIBRARY, RTLD_NOW | RTLD_LOCAL), dlclose};
+  // do not load vendor drivers during startup or search arbitrary module directories.
+  // unloading the library would lose what it allocates once for the process
+  std::unique_ptr<void, int (*)(void *)> library{dlopen(DT_ORT_LIBRARY, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE),
+                                                 dlclose};
   const OrtApi *api;
   handle<OrtEnv> owner{nullptr, nullptr};
   std::vector<inference_provider> providers;

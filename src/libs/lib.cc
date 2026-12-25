@@ -52,7 +52,7 @@ settings _exposure_defaults(const panel_context &c, instance_id id)
   const auto first = std::ranges::find_if(image->stack, [](const instance &i) {
     return std::holds_alternative<exposure>(i.params);
   });
-  return default_exposure(first->id == id, image->input != input_kind::rgb,
+  return default_exposure(first != image->stack.end() && first->id == id, image->input != input_kind::rgb,
                           image->input == input_kind::monochrome, c.baseline);
 }
 
@@ -83,18 +83,16 @@ curve_points _response(const color_contrast &p)
 
 panel_content _contrast(const panel_context &context, instance_id id)
 {
-  auto current = [context, id]() {
-    const auto &stack = context.editor.current()->stack;
-    return std::get<color_contrast>(std::ranges::find(stack, id, &instance::id)->params);
-  };
-  auto *curve = curve_editor(_("green-magenta contrast"), _response(current()),
-    [context, id, current, token = std::optional<gesture>{}]
+  auto *curve = curve_editor(_("green-magenta contrast"), _response(present(context.find<color_contrast>(id))),
+    [context, id, token = std::optional<gesture>{}]
     (drag_phase phase, std::size_t selected, const curve_points &points) mutable {
       const auto session = context.editor.id();
       if(phase == drag_phase::begin) token = context.actions.begin(session, id);
       else if(token && phase == drag_phase::update)
       {
-        auto params = current();
+        const auto *now = context.find<color_contrast>(id);
+        if(!now) return;
+        auto params = *now;
         params.a_scale = std::clamp((points[selected].y - .5) * (selected ? 10 : -10), 0., 5.);
         context.actions.send(session, replace_settings{id, params, token});
       }
@@ -298,7 +296,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   bool reset(instance_id id)
   {
     const auto *r = find(id);
-    if(!r || !r->definition || !r->definition->defaults) return false;
+    if(!r || !r->definition || !r->definition->defaults || !context.find(id)) return false;
     return send(replace_settings{id, r->definition->defaults(context, id)});
   }
 
@@ -306,7 +304,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     auto next = *context.editor.current();
     if(!apply_preset(next, id, load_preset(store, name), context.facts)) return false;
-    return send(replace_settings{id, std::ranges::find(next.stack, id, &instance::id)->params});
+    return send(replace_settings{id, present(find_instance(next, id)).params});
   }
 
   GtkPopover *menu(instance_id id)
@@ -314,21 +312,22 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto *r = find(id);
     if(!r || !gtk_widget_get_mapped(r->menu)) return nullptr;
     const auto root = context.editor.current();
-    const auto item = std::ranges::find(root->stack, id, &instance::id);
+    const auto *item = find_instance(*root, id);
+    if(!item) return nullptr;
     std::vector<menu_action> choices;
     if(r->definition && r->definition->defaults)
       choices.push_back({_("reset"), run([id](state &s) { s.reset(id); })});
     if(std::holds_alternative<exposure>(item->params))
       for(const auto &name : style_names(store, true))
         choices.push_back({name, run([id, name](state &s) { s.preset(id, name); })});
-    if(item != root->stack.begin())
+    if(item != &root->stack.front())
       choices.push_back({_("move up"), run([id, before = (item - 1)->id](state &s) {
         s.send(reorder{id, before});
       })});
-    if(item + 1 != root->stack.end())
+    if(item != &root->stack.back())
     {
       std::optional<instance_id> before;
-      if(item + 2 != root->stack.end()) before = (item + 2)->id;
+      if(item + 1 != &root->stack.back()) before = (item + 2)->id;
       choices.push_back({_("move down"), run([id, before](state &s) { s.send(reorder{id, before}); })});
     }
     if(hooks.menu)
@@ -416,8 +415,10 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_check_button_set_active(GTK_CHECK_BUTTON(enabled), item.enabled);
     auto toggle = run([id](state &s) {
       const auto root = s.context.editor.current();
-      const auto it = std::ranges::find(root->stack, id, &instance::id);
-      auto *button = GTK_CHECK_BUTTON(s.find(id)->enabled);
+      const auto *it = find_instance(*root, id);
+      const auto *r = s.find(id);
+      if(!it || !r) return;
+      auto *button = GTK_CHECK_BUTTON(r->enabled);
       if(gtk_check_button_get_active(button) == it->enabled) return;
       if(!s.send(set_enabled{id, !it->enabled})) gtk_check_button_set_active(button, it->enabled);
     });
@@ -492,9 +493,10 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     const auto image = context.editor.current();
     for(const auto &[id, part] : image->masks)
     {
-      const auto producer = std::ranges::find(image->stack, part.producer, &instance::id);
+      // a valid mask has a producer
+      const auto &producer = present(find_instance(*image, part.producer));
       const auto title = (part.name.empty() ? std::string(_("mask")) + " " + std::to_string(id.value)
-                                            : part.name) + "   " + label(*producer);
+                                            : part.name) + "   " + label(producer);
       gtk_box_append(forms, _button(title, run([producer = part.producer](state &s) { s.focus(producer); })));
     }
   }

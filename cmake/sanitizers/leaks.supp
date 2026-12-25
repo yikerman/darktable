@@ -1,0 +1,10 @@
+# one reason for each entry. a frame of darktable is never named here. a
+# library is named only if darktable cannot hold what it allocates
+
+# fontconfig keeps patterns that Pango and Cairo refer to for the whole process
+leak:libfontconfig.so
+
+# GtkFileSystemModel drops the error of a folder listing that ends with its dialog.
+# the frame is GLib's, because GTK's own is not exported. where darktable receives
+# the error of a canceled call, it is a g_autoptr or freed next to the call
+leak:g_cancellable_set_error_if_cancelled

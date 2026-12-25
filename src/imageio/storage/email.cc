@@ -16,8 +16,8 @@ namespace dt::share::detail
 static std::string _exposure(const pinned_source &original)
 {
   std::string line;
-  const auto add = [&](const char *format, auto value) {
-    g_autofree auto *text = g_strdup_printf(format, value);
+  const auto add = [&](char *formatted) {
+    g_autofree auto *text = formatted;
     if(!line.empty()) line += ' ';
     line += text;
   };
@@ -31,10 +31,10 @@ static std::string _exposure(const pinned_source &original)
       const auto tag = accessor(exif);
       return tag != exif.end() && tag->count() && tag->toFloat() > 0 ? &*tag : nullptr;
     };
-    if(auto *tag = find(Exiv2::exposureTime)) add("%s", tag->print(&exif).c_str());
-    if(auto *tag = find(Exiv2::fNumber)) add("f/%.1f", double(tag->toFloat()));
-    if(auto *tag = find(Exiv2::focalLength)) add("%.0fmm", double(tag->toFloat()));
-    if(auto *tag = find(Exiv2::isoSpeed)) add("ISO %.0f", double(tag->toFloat()));
+    if(auto *tag = find(Exiv2::exposureTime)) add(g_strdup(tag->print(&exif).c_str()));
+    if(auto *tag = find(Exiv2::fNumber)) add(g_strdup_printf("f/%.1f", double(tag->toFloat())));
+    if(auto *tag = find(Exiv2::focalLength)) add(g_strdup_printf("%.0fmm", double(tag->toFloat())));
+    if(auto *tag = find(Exiv2::isoSpeed)) add(g_strdup_printf("ISO %.0f", double(tag->toFloat())));
   }
   catch(const Exiv2::Error &) {} // decoded formats such as PFM need not have an Exiv2 reader
   return line;

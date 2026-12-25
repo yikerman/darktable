@@ -241,7 +241,7 @@ static std::vector<double> _solve(const image_buffer &in, int dx, int dy, int c,
   std::vector<double> v(f.width * f.height);
   const auto at = [&](int x, int y) -> double & { return v[(y - f.y) * f.width + x - f.x]; };
   const auto has = [&](int x, int y) {
-    const auto in_frame = [&](int x, int y) { return x >= f.x && y >= f.y && x < f.x + f.width && y < f.y + f.height; };
+    const auto in_frame = [&](int a, int b) { return a >= f.x && b >= f.y && a < f.x + f.width && b < f.y + f.height; };
     return in_frame(x, y) && in_frame(x + dx, y + dy);
   };
   for(int y = f.y; y < f.y + f.height; ++y)
@@ -254,7 +254,7 @@ static std::vector<double> _solve(const image_buffer &in, int dx, int dy, int c,
         if(!has(x, y) || !inside(x, y)) continue;
         double sum = 0;
         int n = 0;
-        for(const auto [a, b] : {std::pair(x - 1, y), std::pair(x + 1, y), std::pair(x, y - 1), std::pair(x, y + 1)})
+        for(const auto &[a, b] : {std::pair(x - 1, y), std::pair(x + 1, y), std::pair(x, y - 1), std::pair(x, y + 1)})
           if(has(a, b))
           {
             sum += at(a, b);
@@ -286,7 +286,7 @@ static void _healing()
     for(const int width : {47, 48})
     {
       const pixel_rect f{0, 0, width, 24};
-      const auto input = _image(f, [](int x, int y, int c) { return .3f + .2f * _texture(x, y, c); });
+      const auto input = _image(f, [](int px, int py, int c) { return .3f + .2f * _texture(px, py, c); });
       const auto out = _apply(input, _retouch({_repair(healed, f, x, 9, 4.3, -13, 6)}));
       for(int c = 0; c < 3; ++c)
       {
@@ -300,7 +300,7 @@ static void _healing()
 static void _blurring()
 {
   const pixel_rect frame{0, 0, 96, 64};
-  const auto input = _image(frame, [](int x, int y, int c) { return c == 3 ? .25f : (x < 44 ? .2f : .8f) + .1f * c; });
+  const auto input = _image(frame, [](int x, int, int c) { return c == 3 ? .25f : (x < 44 ? .2f : .8f) + .1f * c; });
   for(const int kind : {0, 1})
   {
     const auto blur = [&](double radius) {

@@ -8,6 +8,7 @@
 #include "mcp/server.h"
 
 #include <clocale>
+#include <memory>
 #include <unistd.h>
 
 using namespace dt;
@@ -45,7 +46,8 @@ int main(int argc, char **argv)
   }
 
   // a library that prints must not corrupt the protocol
-  std::FILE *out = fdopen(dup(STDOUT_FILENO), "w");
+  const int copy = dup(STDOUT_FILENO);
+  std::unique_ptr<std::FILE, int (*)(std::FILE *)> out(copy < 0 ? nullptr : fdopen(copy, "w"), std::fclose);
   if(!out || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) { std::perror("darktable-mcp"); return 1; }
   try
   {
@@ -56,14 +58,14 @@ int main(int argc, char **argv)
       if(!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category());
       temporary.folder = pattern;
       catalog = temporary.folder / "catalog.db";
-      if(read_only) catalog_store{catalog};
+      catalog_store{catalog};
     }
-    auto store = read_only ? catalog_store::read_only(catalog) : catalog_store(catalog);
+    auto store = read_only ? catalog_store::read_only(catalog) : catalog_store::existing(catalog);
     edit_events events;
     work_queue workers;
     automation::command_service service(store, events, workers, {.read_only = read_only});
-    automation::serve_mcp(service, stdin, out);
-    return std::fclose(out) ? 1 : 0;
+    automation::serve_mcp(service, stdin, out.get());
+    return std::fclose(out.release()) ? 1 : 0;
   }
   catch(const std::exception &error)
   {

@@ -184,7 +184,8 @@ void wayland_headroom::state::query()
       s.info.reset(wp_image_description_v1_get_information(s.preferred.get()));
       wp_image_description_info_v1_add_listener(s.info.get(), &facts, data);
       s.preferred.reset();
-    }
+    },
+    .ready2 = nullptr // since version 2, and version 1 is bound
   };
   info.reset();
   preferred.reset(wp_color_management_surface_feedback_v1_get_preferred_parametric(feedback.get()));
@@ -197,7 +198,8 @@ wayland_headroom::wayland_headroom(GdkSurface *surface, std::function<void(doubl
   static constexpr wp_color_management_surface_feedback_v1_listener listener{
     .preferred_changed = [](void *data, wp_color_management_surface_feedback_v1 *, std::uint32_t) {
       static_cast<state *>(data)->query();
-    }
+    },
+    .preferred_changed2 = nullptr
   };
   data->report = std::move(report);
   data->feedback.reset(wp_color_manager_v1_get_surface_feedback(
@@ -234,8 +236,8 @@ struct buffer
     handle.reset(wl_shm_pool_create_buffer(pool, 0, width, height, stride, WL_SHM_FORMAT_ABGR16161616F));
     wl_shm_pool_destroy(pool);
     close(file);
-    static constexpr wl_buffer_listener listener{.release = [](void *data, wl_buffer *) {
-      static_cast<buffer *>(data)->busy = false;
+    static constexpr wl_buffer_listener listener{.release = [](void *owner, wl_buffer *) {
+      static_cast<buffer *>(owner)->busy = false;
     }};
     wl_buffer_add_listener(handle.get(), &listener, this);
   }
@@ -343,7 +345,8 @@ struct wayland_layer::state
         // applies with the next buffer, which is encoded for it
         wp_color_management_surface_v1_set_image_description(s.color.get(), s.active->handle.get(), s.server.intent());
         gtk_widget_queue_draw(s.canvas);
-      }
+      },
+      .ready2 = nullptr
     };
     auto *creator = wp_color_manager_v1_create_parametric_creator(server.colors);
     wp_image_description_creator_params_v1_set_tf_named(creator, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR);

@@ -647,7 +647,10 @@ struct map_view::state : std::enable_shared_from_this<state>
     button(bar, _("delete"), [](state &s) {
       const auto area = s.selected_area();
       ask(s.root, _("delete this location?"),
-          {{_("delete"), s.action([area](state &s) { geo::delete_region(s.store, s.events, area); s.history.clear(); })}});
+          {{_("delete"), s.action([area](state &now) {
+            geo::delete_region(now.store, now.events, area);
+            now.history.clear();
+          })}});
     });
     button(bar, _("clear drawing"), [](state &s) {
       s.draft.reset();
@@ -678,9 +681,9 @@ struct map_view::state : std::enable_shared_from_this<state>
     button(bar, _("open GPX"), [](state &s) {
       choose_files(s.root, file_choice::open, _("open GPX track"), [weak = s.weak_from_this()](file_reply reply) {
         if(auto owner = weak.lock())
-          owner->action([&](state &s) {
-            if(!reply.error.empty()) s.message(reply.error);
-            else if(!reply.paths.empty()) s.read_track(reply.paths.front());
+          owner->action([&](state &now) {
+            if(!reply.error.empty()) now.message(reply.error);
+            else if(!reply.paths.empty()) now.read_track(reply.paths.front());
           })();
       });
     });
@@ -708,9 +711,9 @@ struct map_view::state : std::enable_shared_from_this<state>
       choose_files(s.root, file_choice::folder, _("choose a folder with z/x/y.png tiles"),
           [weak = s.weak_from_this()](file_reply reply) {
             if(auto owner = weak.lock())
-              owner->action([&](state &s) {
-                if(!reply.error.empty()) s.message(reply.error);
-                else if(!reply.paths.empty()) s.layer(reply.paths.front());
+              owner->action([&](state &now) {
+                if(!reply.error.empty()) now.message(reply.error);
+                else if(!reply.paths.empty()) now.layer(reply.paths.front());
               })();
           });
     });

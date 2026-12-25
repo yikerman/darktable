@@ -79,10 +79,10 @@ struct slideshow::state
 
     g_signal_connect(root, "map", G_CALLBACK(+[](GtkWidget *w, state *s) {
       s->surface = gtk_native_get_surface(gtk_widget_get_native(w));
-      g_signal_connect(s->surface, "layout", G_CALLBACK(+[](GdkSurface *, int, int, state *s) {
-        s->resize();
+      g_signal_connect(s->surface, "layout", G_CALLBACK(+[](GdkSurface *, int, int, state *now) {
+        now->resize();
       }), s);
-      g_signal_connect_swapped(s->surface, "notify::scale", G_CALLBACK(+[](state *s) { s->resize(); }), s);
+      g_signal_connect_swapped(s->surface, "notify::scale", G_CALLBACK(+[](state *now) { now->resize(); }), s);
       gtk_widget_grab_focus(w);
       gtk_widget_set_cursor_from_name(w, "none");
       s->resize();

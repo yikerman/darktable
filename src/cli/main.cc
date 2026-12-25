@@ -39,7 +39,7 @@ static revision_closure _load(const char *catalog, std::string_view version)
 // the same commands, checks and outcomes as every other automation client
 static int _automate(std::string_view mode, const char *catalog, std::span<char *const> arguments)
 {
-  catalog_store store(catalog);
+  auto store = catalog_store::existing(catalog);
   edit_events events;
   work_queue workers;
   automation::command_service service(store, events, workers);

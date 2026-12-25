@@ -71,28 +71,47 @@ static void _copy(sqlite3 *from, sqlite3 *to)
   if(result != SQLITE_DONE) throw catalog_error(result, sqlite3_errstr(result));
 }
 
-catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, false) {}
+catalog_store::catalog_store(const std::filesystem::path &file) : catalog_store(file, access::create) {}
 
 // an idle editor can retain undo roots between SQLite transactions. serialize
 // offline collection against the workspace without opening extra descriptors
 // on the database itself (which would interfere with SQLite's record locks).
+// the lock is a file NAME-lock beside the catalog. it stays there, because
+// removing it would let two processes lock different files.
 struct catalog_store::workspace_lock
 {
   int fd;
-  workspace_lock(const std::filesystem::path &file, bool exclusive)
+  workspace_lock(const std::filesystem::path &file, access mode)
   {
-    const auto dir = std::filesystem::weakly_canonical(std::filesystem::absolute(file)).parent_path();
-    fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if(fd < 0) throw std::system_error(errno, std::generic_category());
-    try { hold(exclusive); }
+    if(mode != access::create && !std::filesystem::is_regular_file(file))
+      throw catalog_error(SQLITE_CANTOPEN, "there is no catalog with this name");
+    const auto name = _resolved(file).string() + "-lock";
+    fd = open(name.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0666);
+    if(fd < 0) fd = open(name.c_str(), O_RDONLY | O_CLOEXEC); // of another user, or on a read-only file system
+    if(fd < 0)
+    {
+      // where nothing can be written, nothing changes under a reader
+      if(mode == access::read_only) return;
+      throw std::system_error(errno, std::generic_category(), name);
+    }
+    try { hold(mode == access::exclusive); }
     catch(...) { close(fd); throw; }
   }
-  ~workspace_lock() { close(fd); }
+  ~workspace_lock() { if(fd >= 0) close(fd); }
+
+  // one name for every path to the file. SQLite creates the target of a link
+  static std::filesystem::path _resolved(const std::filesystem::path &file)
+  {
+    auto path = std::filesystem::absolute(file);
+    for(int links = 0; links < 40 && std::filesystem::is_symlink(path); ++links)
+      path = path.parent_path() / std::filesystem::read_symlink(path);
+    return std::filesystem::weakly_canonical(path);
+  }
 
   void hold(bool exclusive)
   {
     if(!flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB)) return;
-    if(errno == EWOULDBLOCK) throw catalog_error(SQLITE_BUSY, "catalog workspace in use");
+    if(errno == EWOULDBLOCK) throw catalog_error(SQLITE_BUSY, "catalog in use");
     throw std::system_error(errno, std::generic_category());
   }
 };
@@ -114,13 +133,15 @@ catalog_store::catalog_store(std::shared_ptr<workspace_lock> lock, const std::fi
     throw catalog_error(SQLITE_ERROR, "catalog durability settings unavailable");
 }
 
-catalog_store::catalog_store(const std::filesystem::path &file, bool read_only, bool exclusive)
-  : catalog_store(file.empty() ? nullptr : std::make_shared<workspace_lock>(file, exclusive), file,
-                  read_only ? SQLITE_OPEN_READONLY
-                            : SQLITE_OPEN_READWRITE | (exclusive ? 0 : SQLITE_OPEN_CREATE))
+catalog_store::catalog_store(const std::filesystem::path &file, access mode)
+  : catalog_store(file.empty() || mode == access::snapshot ? nullptr
+                  : std::make_shared<workspace_lock>(file, mode), file,
+                  mode == access::read_only || mode == access::snapshot ? SQLITE_OPEN_READONLY
+                  : mode == access::create ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READWRITE)
 {
+  const bool read_only = mode == access::read_only || mode == access::snapshot;
   const int version = _version(*this);
-  if(!version && (read_only || exclusive)) throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
+  if(!version && mode != access::create) throw catalog_error(SQLITE_NOTADB, "unrecognized catalog");
   if(!read_only) _require_catalog(*this);
   if(version == _current_version()) return;
 
@@ -147,34 +168,48 @@ catalog_store::catalog_store(const std::filesystem::path &file, bool read_only, 
     }
   }
   upgrade();
-  if(version && !exclusive) workspace->hold(false);
+  if(version && mode != access::exclusive) workspace->hold(false);
 }
+
+// a step can replace a table that others refer to. the setting does nothing
+// inside a transaction, so this encloses the write
+struct catalog_store::unchecked_references
+{
+  catalog_store &store;
+
+  explicit unchecked_references(catalog_store &store) : store(store)
+  {
+    _exec(store.connection(), "PRAGMA foreign_keys=OFF");
+  }
+  ~unchecked_references()
+  {
+    // a connection that no longer checks references is unusable
+    if(store.db && sqlite3_exec(store.db.get(), "PRAGMA foreign_keys=ON", nullptr, nullptr, nullptr) != SQLITE_OK)
+      store.db.reset();
+  }
+};
 
 // the caller owns the whole database, except when it is still empty and
 // another opener can win the race for the first write
 void catalog_store::upgrade()
 {
   auto *handle = connection();
-  // a step can replace a table that others refer to. this has no effect inside a transaction
-  _exec(handle, "PRAGMA foreign_keys=OFF");
+  const unchecked_references guard(*this);
+  catalog_write tx(*this);
+  int version = _version(tx);
+  if(!version)
   {
-    catalog_write tx(*this);
-    int version = _version(tx);
-    if(!version)
-    {
-      _exec(handle, catalog_schema);
-      version = first_catalog;
-    }
-    for(const auto *step : catalog_steps().subspan(version - first_catalog))
-    {
-      _exec(handle, step);
-      _exec(handle, ("PRAGMA user_version=" + std::to_string(++version)).c_str());
-    }
-    if(statement(tx, "PRAGMA foreign_key_check").step())
-      throw catalog_error(SQLITE_CORRUPT, "inconsistent catalog references after upgrade");
-    tx.commit();
+    _exec(handle, catalog_schema);
+    version = first_catalog;
   }
-  _exec(handle, "PRAGMA foreign_keys=ON");
+  for(const auto *step : catalog_steps().subspan(version - first_catalog))
+  {
+    _exec(handle, step);
+    _exec(handle, ("PRAGMA user_version=" + std::to_string(++version)).c_str());
+  }
+  if(statement(tx, "PRAGMA foreign_key_check").step())
+    throw catalog_error(SQLITE_CORRUPT, "inconsistent catalog references after upgrade");
+  tx.commit();
 }
 
 sqlite3 *catalog_store::connection() const
@@ -347,7 +382,7 @@ void catalog_store::backup(const std::filesystem::path &destination) const
 void catalog_store::restore(const std::filesystem::path &snapshot,
                             const std::filesystem::path &destination)
 {
-  auto source = read_only(snapshot);
+  auto source = catalog_store::snapshot(snapshot);
   _require_catalog(source);
   source.backup(destination);
 }

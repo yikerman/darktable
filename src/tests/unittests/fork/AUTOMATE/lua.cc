@@ -35,9 +35,9 @@ static void _script(const profile &paths)
 {
   const auto photo = paths.home / "one.tif";
   write_chart(photo, 1, false);
+  catalog_store store(paths.database);
   check(_run({DT_CLI_PATH, "--lua", paths.database.string(), DT_SCRIPT, photo.string(), paths.output.string()}) == 0);
 
-  catalog_store store(paths.database);
   edit_events events;
   work_queue workers;
   command_service service(store, events, workers);

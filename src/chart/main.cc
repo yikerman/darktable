@@ -80,8 +80,8 @@ int main(int argc, char **argv)
       const auto error = dt::apply_theme(gdk_display_get_default());
       if(!error.empty()) std::cerr << error << '\n';
     }), nullptr);
-    g_signal_connect(app, "activate", G_CALLBACK(+[](GtkApplication *app, arguments *args) {
-      open_editor(app, args->files, args->lab_pfm);
+    g_signal_connect(app, "activate", G_CALLBACK(+[](GtkApplication *shown, arguments *args) {
+      open_editor(shown, args->files, args->lab_pfm);
     }), &args);
     const int result = g_application_run(G_APPLICATION(app), 1, argv);
     g_object_unref(app);

@@ -269,8 +269,8 @@ int main()
     _check(room.open(photo));
     _wait([&] { return ready() && room.current() != image; });
     _check(c.canceled == 1 && c.ended == 1 && !c.claim->active());
-    const auto plain = [](const darkroom &room) {
-      const auto image = room.view()->accepted();
+    const auto plain = [](const darkroom &shown) {
+      const auto image = shown.view()->accepted();
       return image->request->options.unframed.empty() && image->frame->pixels.bounds() == pixel_rect{0, 0, 2, 3};
     };
     _check(plain(room));

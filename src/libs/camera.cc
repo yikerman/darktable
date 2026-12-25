@@ -173,7 +173,7 @@ void controller::read_settings()
 void controller::capture(sequence settings)
 {
   impl->enqueue([shots = std::move(settings)](link &w, report &, std::stop_token stop) {
-    catalog_store store(w.database);
+    auto store = catalog_store::existing(w.database);
     w.active->capture(store, shots, [&](arrival file) { w.post(std::move(file)); }, stop);
   });
 }
@@ -186,7 +186,7 @@ void controller::list()
 void controller::download(std::vector<object> files)
 {
   impl->enqueue([files = std::move(files)](link &w, report &r, std::stop_token stop) {
-    catalog_store store(w.database);
+    auto store = catalog_store::existing(w.database);
     for(const auto &file : files)
     {
       try { w.post(w.active->receive(store, file, stop)); }
@@ -264,22 +264,22 @@ report controller::poll()
     const bool preview = s.live && now >= s.next_frame;
     if(preview) s.next_frame = now + s.period;
     s.due = std::min(now + std::chrono::milliseconds(75), s.live ? s.next_frame : clock::time_point::max());
-    s.submit([monitor = s.monitor, live = preview](link &w, report &r, std::stop_token stop) {
+    s.submit([monitor = s.monitor, live = preview](link &w, report &found, std::stop_token stop) {
       auto event = w.active->listen(stop);
       if(auto *file = std::get_if<object>(&event))
       {
-        catalog_store store(w.database);
+        auto store = catalog_store::existing(w.database);
         w.post(w.active->receive(store, *file, stop));
       }
-      else if(std::holds_alternative<settings_changed>(event)) r.properties = w.active->settings(stop);
+      else if(std::holds_alternative<settings_changed>(event)) found.properties = w.active->settings(stop);
       if(live)
       {
-        try { r.image = _preview(w.active->preview(stop), monitor, stop); }
+        try { found.image = _preview(w.active->preview(stop), monitor, stop); }
         catch(const job_canceled &) { throw; }
         catch(const disconnected &) { throw; }
         catch(...)
         {
-          r.streaming = false;
+          found.streaming = false;
           w.active->live(false, {});
           throw;
         }

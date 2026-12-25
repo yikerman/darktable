@@ -99,7 +99,7 @@ int main(int argc, char **argv)
     }
 
   // the smallest tiles include some that see nothing but the margin
-  for(const auto [width, height] : {std::pair{1, 1}, {4, 3}})
+  for(const auto &[width, height] : {std::pair{1, 1}, {4, 3}})
   {
     const auto tiled = evaluate_tiled(photo.request(image, options), photo.image, memory_budget(8 << 20),
                                       {width, height});
@@ -119,7 +119,7 @@ int main(int argc, char **argv)
 
   // points follow the photograph from the input of the first change to the screen
   const edit_projection points(image, turn, photo_frame(photo.image));
-  for(const auto [x, y] : {std::pair{0, 0}, {12, 0}, {5, 7}})
+  for(const auto &[x, y] : {std::pair{0, 0}, {12, 0}, {5, 7}})
   {
     const auto p = points.forward(pixel_point{double(x), double(y)}), q = points.reverse(p);
     check(expected(int(p.x), int(p.y)) == label(x, y) && q.x == x && q.y == y);

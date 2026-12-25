@@ -23,7 +23,7 @@ panel_content splittoning_panel(const panel_context &context, instance_id id)
     bauhaus::set_gradient(balance, {{0, tint_color(p.get("shadow_hue"))},
                                     {1, tint_color(p.get("highlight_hue"))}});
   };
-  update(*std::ranges::find(context.editor.current()->stack, id, &instance::id));
+  update(present(context.find(id)));
   panel.refresh = [refresh = std::move(panel.refresh), update](const instance &item) {
     refresh(item);
     update(item);
