@@ -9,6 +9,7 @@
 
 #ifdef DT_CHART_DESKTOP
 #include "ui/chart/editor.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/theme.h"
 #endif
 
@@ -89,23 +90,25 @@ main (int argc, char **argv)
                                        G_APPLICATION_NON_UNIQUE);
       const char *close_keys[] = { "<Control>w", nullptr };
       gtk_application_set_accels_for_action (app, "window.close", close_keys);
-      g_signal_connect (app, "startup",
-                        G_CALLBACK (+[] (GtkApplication *, gpointer)
-                                      {
-                                        const auto error = dt::apply_theme (
-                                            gdk_display_get_default ());
-                                        if (!error.empty ())
-                                          std::cerr << error << '\n';
-                                      }),
-                        nullptr);
-      g_signal_connect (
-          app, "activate",
-          G_CALLBACK (+[] (GtkApplication *shown, arguments *args)
-                        { open_editor (shown, args->files, args->lab_pfm); }),
-          &args);
+      dt::gtk::on (app, "startup",
+                   []
+                     {
+                       const auto problem
+                           = dt::apply_theme (gdk_display_get_default ());
+                       if (!problem.empty ())
+                         std::cerr << problem << '\n';
+                     });
+      bool failed = false;
+      dt::gtk::on (app, "activate",
+                   [&] (GtkApplication *shown)
+                     {
+                       failed = true;
+                       open_editor (shown, args.files, args.lab_pfm);
+                       failed = false;
+                     });
       const int result = g_application_run (G_APPLICATION (app), 1, argv);
       g_object_unref (app);
-      return result;
+      return failed ? 1 : result;
 #else
       return _usage (false);
 #endif

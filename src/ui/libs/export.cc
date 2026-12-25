@@ -180,7 +180,7 @@ _format (GtkBox *body, const export_format_info &selected,
   if (f == tiff || f == exr || f == xcf)
     {
       auto *id = text (group, _ ("optional mask ID"),
-                       defaults.mask_name
+                       defaults.mask_name && initial.delivery.plane
                            ? std::to_string (initial.delivery.plane->value)
                            : "");
       auto *name = text (group, _ ("mask layer name"),

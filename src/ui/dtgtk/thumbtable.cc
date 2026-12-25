@@ -6,6 +6,7 @@
 */
 
 #include "ui/dtgtk/thumbtable.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/presenter.hpp"
 
 #include <algorithm>
@@ -41,7 +42,8 @@ struct thumb_table::state
   work_queue &queue;
   loader load;
   activate open;
-  GtkWidget *scroller;
+  std::function<void ()> selected{};
+  gtk::owned<GtkWidget> scroller;
   GtkGridView *grid;
   GtkStringList *model;
   GtkEventController *keys;
@@ -49,7 +51,10 @@ struct thumb_table::state
   std::map<GtkListItem *, tile> bound;
   std::size_t culling = 0;
   bool strip = false;
-  guint timer = 0;
+  gtk::wakeup done{ [this] { poll (); } };
+  gtk::connections links;
+  // GTK can keep a list item, or a widget in it, beyond the table
+  std::map<GtkListItem *, gtk::connections> item_links;
 
   state (browse_session &session, work_queue &queue, loader load,
          activate open)
@@ -58,80 +63,83 @@ struct thumb_table::state
   {
     model = gtk_string_list_new (nullptr);
     auto *factory = gtk_signal_list_item_factory_new ();
-    g_signal_connect (factory, "setup",
-                      G_CALLBACK (+[] (GtkListItemFactory *, GtkListItem *item,
-                                       state *s) { s->setup (item); }),
-                      this);
-    g_signal_connect (factory, "bind",
-                      G_CALLBACK (+[] (GtkListItemFactory *, GtkListItem *item,
-                                       state *s) { s->bind (item); }),
-                      this);
-    g_signal_connect (
-        factory, "unbind",
-        G_CALLBACK (+[] (GtkListItemFactory *, GtkListItem *item, state *s)
-                      {
-                        auto previous = s->bound.extract (item);
-                        if (previous.empty ())
-                          return;
-                        auto &t = previous.mapped ();
-                        if (t.result)
-                          t.result->cancel ();
-                        gtk_picture_set_paintable (t.picture, nullptr);
-                      }),
-        this);
+    links.push_back (gtk::connect (
+        factory, "setup",
+        [this] (GtkListItemFactory *, GtkListItem *item) { setup (item); }));
+    links.push_back (gtk::connect (
+        factory, "teardown", [this] (GtkListItemFactory *, GtkListItem *item)
+          { item_links.erase (item); }));
+    links.push_back (gtk::connect (
+        factory, "bind",
+        [this] (GtkListItemFactory *, GtkListItem *item) { bind (item); }));
+    links.push_back (
+        gtk::connect (factory, "unbind",
+                      [this] (GtkListItemFactory *, GtkListItem *item)
+                        {
+                          auto previous = bound.extract (item);
+                          if (previous.empty ())
+                            return;
+                          auto &t = previous.mapped ();
+                          if (t.result)
+                            t.result->cancel ();
+                          gtk_picture_set_paintable (t.picture, nullptr);
+                        }));
     grid = GTK_GRID_VIEW (gtk_grid_view_new (
         GTK_SELECTION_MODEL (gtk_no_selection_new (G_LIST_MODEL (model))),
         factory));
     gtk_widget_add_css_class (GTK_WIDGET (grid), "thumbnails");
     gtk_grid_view_set_max_columns (grid, 12);
-    scroller = gtk_scrolled_window_new ();
-    g_object_ref_sink (scroller);
-    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller),
+    scroller = gtk::hold (gtk_scrolled_window_new ());
+    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller.get ()),
                                    GTK_WIDGET (grid));
-    gtk_widget_set_hexpand (scroller, true);
-    gtk_widget_set_vexpand (scroller, true);
+    gtk_widget_set_hexpand (scroller.get (), true);
+    gtk_widget_set_vexpand (scroller.get (), true);
 
     keys = gtk_event_controller_key_new ();
     gtk_event_controller_set_propagation_phase (keys, GTK_PHASE_CAPTURE);
-    g_signal_connect (
+    links.push_back (gtk::connect (
         keys, "key-pressed",
-        G_CALLBACK (+[] (GtkEventControllerKey *, guint key, guint,
-                         GdkModifierType mods, state *s) -> gboolean
-                      {
-                        if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK))
-                          return false;
-                        if (key == GDK_KEY_Left || key == GDK_KEY_Right)
-                          return s->step (key == GDK_KEY_Left ? -1 : 1);
-                        if (key == GDK_KEY_Return && s->session.anchor ())
-                          {
-                            auto show = s->open;
-                            show (*s->session.anchor ());
-                            return true;
-                          }
-                        if (key == GDK_KEY_space && s->session.anchor ())
-                          {
-                            s->session.select ({ s->session.generation (),
-                                                 *s->session.anchor () },
-                                               selection_mode::toggle);
-                            s->mark ();
-                            return true;
-                          }
-                        return false;
-                      }),
-        this);
-    gtk_widget_add_controller (scroller, keys);
+        [this] (GtkEventControllerKey *, guint key, guint,
+                GdkModifierType mods)
+          {
+            if (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK))
+              return false;
+            if (key == GDK_KEY_Left || key == GDK_KEY_Right)
+              return step (key == GDK_KEY_Left ? -1 : 1);
+            const auto anchor = this->session.anchor ();
+            if (key == GDK_KEY_Return && anchor)
+              {
+                // it can drop this table
+                const auto show = this->open;
+                show (*anchor);
+                return true;
+              }
+            if (key == GDK_KEY_space && anchor)
+              {
+                this->session.select ({ this->session.generation (), *anchor },
+                                      selection_mode::toggle);
+                mark ();
+                notify ();
+                return true;
+              }
+            return false;
+          }));
+    gtk_widget_add_controller (scroller.get (), keys);
     refresh ();
   }
 
   ~state ()
   {
-    if (timer)
-      g_source_remove (timer);
-    gtk_widget_remove_controller (scroller, keys);
+    links.clear ();
+    item_links.clear ();
+    for (auto &[item, t] : bound)
+      if (t.result)
+        t.result->cancel ();
+    gtk_widget_remove_controller (scroller.get (), keys);
     gtk_grid_view_set_model (grid, nullptr);
     gtk_grid_view_set_factory (grid, nullptr);
-    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller), nullptr);
-    g_object_unref (scroller);
+    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroller.get ()),
+                                   nullptr);
   }
 
   void
@@ -148,64 +156,63 @@ struct thumb_table::state
     gtk_list_item_set_child (item, box);
     gtk_list_item_set_activatable (item, false);
     gtk_list_item_set_selectable (item, false);
-    g_object_set_data (G_OBJECT (item), "dt-table", this);
 
+    auto &events = item_links[item];
     auto *click = gtk_gesture_click_new ();
     gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
                                    GDK_BUTTON_PRIMARY);
-    g_signal_connect_object (
+    events.push_back (gtk::connect (
         click, "pressed",
-        G_CALLBACK (+[] (GtkGestureClick *gesture, int presses, double, double,
-                         GtkListItem *row)
-                      {
-                        auto *s = static_cast<state *> (
-                            g_object_get_data (G_OBJECT (row), "dt-table"));
-                        const auto it = s->bound.find (row);
-                        if (it == s->bound.end ())
-                          return;
-                        const auto cell = it->second.cell;
-                        const auto mods
-                            = gtk_event_controller_get_current_event_state (
-                                GTK_EVENT_CONTROLLER (gesture));
-                        auto mode = mods & GDK_SHIFT_MASK
-                                        ? selection_mode::extend
-                                    : mods & GDK_CONTROL_MASK
-                                        ? selection_mode::toggle
-                                        : selection_mode::replace;
-                        if (!s->session.select (cell, mode))
-                          return;
-                        s->mark ();
-                        if (presses == (s->strip ? 1 : 2))
-                          {
-                            auto show = s->open;
-                            show (cell.id);
-                          }
-                      }),
-        item, G_CONNECT_DEFAULT);
+        [this, item] (GtkGestureClick *gesture, int presses)
+          {
+            const auto it = bound.find (item);
+            if (it == bound.end ())
+              return;
+            const auto cell = it->second.cell;
+            const auto mods = gtk_event_controller_get_current_event_state (
+                GTK_EVENT_CONTROLLER (gesture));
+            const auto mode = mods & GDK_SHIFT_MASK ? selection_mode::extend
+                              : mods & GDK_CONTROL_MASK
+                                  ? selection_mode::toggle
+                                  : selection_mode::replace;
+            if (!this->session.select (cell, mode))
+              return;
+            mark ();
+            notify ();
+            if (presses == (strip ? 1 : 2))
+              {
+                // it can drop this table
+                const auto show = this->open;
+                show (cell.id);
+              }
+          }));
     gtk_widget_add_controller (box, GTK_EVENT_CONTROLLER (click));
 
     auto *motion = gtk_event_controller_motion_new ();
-    g_signal_connect_object (
-        motion, "enter",
-        G_CALLBACK (
-            +[] (GtkEventControllerMotion *, double, double, GtkListItem *row)
-              {
-                auto *s = static_cast<state *> (
-                    g_object_get_data (G_OBJECT (row), "dt-table"));
-                if (auto it = s->bound.find (row); it != s->bound.end ())
-                  s->session.hover (it->second.cell);
-              }),
-        item, G_CONNECT_DEFAULT);
-    g_signal_connect_object (
-        motion, "leave",
-        G_CALLBACK (+[] (GtkEventControllerMotion *, GtkListItem *row)
-                      {
-                        auto *s = static_cast<state *> (
-                            g_object_get_data (G_OBJECT (row), "dt-table"));
-                        s->session.hover ({});
-                      }),
-        item, G_CONNECT_DEFAULT);
+    events.push_back (
+        gtk::connect (motion, "enter",
+                      [this, item]
+                        {
+                          if (auto it = bound.find (item); it != bound.end ())
+                            this->session.hover (it->second.cell);
+                        }));
+    events.push_back (
+        gtk::connect (motion, "leave", [this] { this->session.hover ({}); }));
     gtk_widget_add_controller (box, motion);
+  }
+
+  std::optional<std::size_t>
+  anchor () const
+  {
+    const auto id = session.anchor ();
+    return id ? session.position (*id) : std::nullopt;
+  }
+
+  void
+  notify () const
+  {
+    if (selected)
+      selected ();
   }
 
   void
@@ -273,19 +280,8 @@ struct thumb_table::state
           {
             check_canceled (stop);
             return load (source, edge, stop);
-          });
-    if (!timer)
-      timer = g_timeout_add (
-          12,
-          [] (gpointer data) -> gboolean
-            {
-              auto *s = static_cast<state *> (data);
-              if (s->poll ())
-                return G_SOURCE_CONTINUE;
-              s->timer = 0;
-              return G_SOURCE_REMOVE;
-            },
-          this);
+          },
+        done.remote ());
   }
 
   void
@@ -302,26 +298,24 @@ struct thumb_table::state
   }
 
   bool
+  busy () const
+  {
+    return std::ranges::any_of (
+        bound,
+        [] (const auto &entry) { return entry.second.result.has_value (); });
+  }
+
+  void
   poll ()
   {
-    bool busy = false;
     for (auto &[item, t] : bound)
       {
-        if (!t.result)
-          continue;
-        const auto status = t.result->status ();
-        if (status == job_status::accepted || status == job_status::running)
-          {
-            busy = true;
-            continue;
-          }
-        auto result = std::move (*t.result);
-        t.result.reset ();
-        if (!session.current (t.cell))
+        auto result = take_finished (t.result);
+        if (!result || !session.current (t.cell))
           continue;
         try
           {
-            auto reply = result.get ();
+            auto reply = result->get ();
             if (reply.ticket->cell != t.cell)
               continue;
             g_autoptr (GdkTexture) texture = frame_texture (reply.frame);
@@ -338,7 +332,6 @@ struct thumb_table::state
                                          error.what ());
           }
       }
-    return busy;
   }
 
   void
@@ -354,8 +347,9 @@ struct thumb_table::state
       }
     bound.clear ();
     std::size_t start = 0;
-    if (culling && session.anchor ())
-      start = std::min (*session.position (*session.anchor ()),
+    const auto at = anchor ();
+    if (culling && at)
+      start = std::min (*at,
                         session.size () - std::min (session.size (), culling));
     page = session.page (start, culling ? culling : session.size ());
     gtk_grid_view_set_max_columns (grid, culling ? culling : 12);
@@ -368,9 +362,9 @@ struct thumb_table::state
     gtk_string_list_splice (model, 0,
                             g_list_model_get_n_items (G_LIST_MODEL (model)),
                             names.data ());
-    if (auto anchor = session.anchor ())
-      gtk_grid_view_scroll_to (grid, *session.position (*anchor) - start,
-                               GTK_LIST_SCROLL_NONE, nullptr);
+    if (at)
+      gtk_grid_view_scroll_to (grid, *at - start, GTK_LIST_SCROLL_NONE,
+                               nullptr);
   }
 
   bool
@@ -383,9 +377,10 @@ struct thumb_table::state
     else
       {
         mark ();
-        gtk_grid_view_scroll_to (grid, *session.position (*session.anchor ()),
-                                 GTK_LIST_SCROLL_FOCUS, nullptr);
+        if (const auto at = anchor ())
+          gtk_grid_view_scroll_to (grid, *at, GTK_LIST_SCROLL_FOCUS, nullptr);
       }
+    notify ();
     return true;
   }
 };
@@ -402,7 +397,7 @@ thumb_table::~thumb_table () = default;
 GtkWidget *
 thumb_table::widget () const
 {
-  return data->scroller;
+  return data->scroller.get ();
 }
 
 GtkPicture *
@@ -417,7 +412,7 @@ thumb_table::picture (version_id id) const
 bool
 thumb_table::busy () const
 {
-  return data->timer != 0;
+  return data->busy ();
 }
 void
 thumb_table::refresh ()
@@ -451,8 +446,8 @@ thumb_table::filmstrip (std::size_t count)
 {
   data->strip = true;
   data->culling = count;
-  gtk_widget_set_vexpand (data->scroller, false);
-  gtk_widget_set_size_request (data->scroller, 200, 126);
+  gtk_widget_set_vexpand (data->scroller.get (), false);
+  gtk_widget_set_size_request (data->scroller.get (), 200, 126);
   data->refresh ();
 }
 
@@ -471,5 +466,11 @@ std::span<const browse_row>
 thumb_table::rows () const
 {
   return data->page.rows;
+}
+
+void
+thumb_table::observe (std::function<void ()> selected)
+{
+  data->selected = std::move (selected);
 }
 }

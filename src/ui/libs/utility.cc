@@ -6,6 +6,7 @@
 */
 
 #include "ui/libs/utility.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
 
@@ -19,17 +20,16 @@ struct panel_host::mounted
 {
   handle spec;
   bool shown, expanded;
-  GtkWidget *frame;
+  gtk::owned<GtkWidget> frame;
   GtkWidget *arrow = nullptr;
   std::optional<panel_instance> content{};
 
   ~mounted ()
   {
-    if (auto *parent = gtk_widget_get_parent (frame))
-      gtk_box_remove (GTK_BOX (parent), frame);
+    if (auto *parent = gtk_widget_get_parent (frame.get ()))
+      gtk_box_remove (GTK_BOX (parent), frame.get ());
     if (content)
-      gtk_box_remove (GTK_BOX (frame), content->widget);
-    g_object_unref (frame);
+      gtk_box_remove (GTK_BOX (frame.get ()), content->widget);
   }
 };
 
@@ -132,14 +132,13 @@ panel_host::open (const std::string &next)
 
   for (auto &p : panels)
     {
-      p->frame = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-      g_object_ref_sink (p->frame);
+      p->frame = gtk::hold (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
       if (!p->spec->heading)
         {
           p->expanded = true;
           continue;
         }
-      gtk_widget_add_css_class (p->frame, "module");
+      gtk_widget_add_css_class (p->frame.get (), "module");
       auto *header = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 3));
       gtk_widget_add_css_class (GTK_WIDGET (header), "module-header");
       const std::string name = p->spec->name;
@@ -158,7 +157,7 @@ panel_host::open (const std::string &next)
       gtk_box_append (header, more);
       gtk_widget_set_tooltip_text (more, _ ("panel actions"));
       files::clicked (more, [this, name, more] { menu (name, more); });
-      gtk_box_append (GTK_BOX (p->frame), GTK_WIDGET (header));
+      gtk_box_append (GTK_BOX (p->frame.get ()), GTK_WIDGET (header));
     }
   arrange ();
 }
@@ -182,7 +181,7 @@ panel_host::build (mounted &panel)
       gtk_label_set_wrap (GTK_LABEL (label), true);
       panel.content = panel_instance{ label };
     }
-  gtk_box_append (GTK_BOX (panel.frame), panel.content->widget);
+  gtk_box_append (GTK_BOX (panel.frame.get ()), panel.content->widget);
   if (panel.content->update)
     panel.content->update ();
 }
@@ -193,12 +192,13 @@ panel_host::arrange ()
   for (auto &p : panels)
     {
       auto *side = sides[unsigned (p->spec->side)];
-      auto *parent = gtk_widget_get_parent (p->frame);
+      auto *parent = gtk_widget_get_parent (p->frame.get ());
       if (!parent)
-        gtk_box_append (side, p->frame);
+        gtk_box_append (side, p->frame.get ());
       gtk_box_reorder_child_after (
-          side, p->frame, gtk_widget_get_last_child (GTK_WIDGET (side)));
-      gtk_widget_set_visible (p->frame, p->shown);
+          side, p->frame.get (),
+          gtk_widget_get_last_child (GTK_WIDGET (side)));
+      gtk_widget_set_visible (p->frame.get (), p->shown);
       const bool open = p->shown && p->expanded;
       if (open && !p->content)
         build (*p);
@@ -208,8 +208,8 @@ panel_host::arrange ()
         gtk_accessible_update_state (GTK_ACCESSIBLE (p->arrow),
                                      GTK_ACCESSIBLE_STATE_EXPANDED,
                                      p->expanded, -1);
-      (p->expanded ? gtk_widget_add_css_class
-                   : gtk_widget_remove_css_class) (p->frame, "expanded");
+      (p->expanded ? gtk_widget_add_css_class : gtk_widget_remove_css_class) (
+          p->frame.get (), "expanded");
     }
   owner.arrange_sides ();
 }

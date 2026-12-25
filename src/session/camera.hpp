@@ -22,16 +22,20 @@ struct report
   std::optional<bool> streaming{};
   std::vector<arrival> arrivals{};
   std::string error{};
+  // poll again after this, unless told to earlier
+  std::optional<std::chrono::milliseconds> wait{};
   bool lost = false, canceled = false, completed = false;
 };
 
 // poll on the owner thread. at most one operation holds the camera and
-// each new connection replaces the entire previous set of pending replies
+// each new connection replaces the entire previous set of pending replies.
+// news calls on any thread when a poll has something to return
 class controller
 {
 public:
   controller (std::filesystem::path database, work_queue &workers,
-              bound_target monitor, provider driver = gphoto ());
+              bound_target monitor, provider driver = gphoto (),
+              std::function<void ()> news = {});
   ~controller ();
   controller (const controller &) = delete;
 

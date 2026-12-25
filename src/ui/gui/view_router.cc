@@ -47,8 +47,6 @@ desk::desk (GtkApplication *app, options options)
                                  DT_HDR_REFERENCE_WHITE_NITS })),
       host (open_window (app, "darktable"))
 {
-  g_object_add_weak_pointer (G_OBJECT (host),
-                             reinterpret_cast<gpointer *> (&host));
   report (setup.notice, severity::warning);
   auto &stored = settings ();
   if (!stored.problem ().empty ())
@@ -56,25 +54,24 @@ desk::desk (GtkApplication *app, options options)
                 + stored.problem (),
             severity::error);
   gtk_window_set_default_size (
-      host,
+      host.get (),
       std::max (640,
                 std::atoi (stored.text ("layout", "width", "1160").c_str ())),
       std::max (400,
                 std::atoi (stored.text ("layout", "height", "760").c_str ())));
   if (stored.text ("layout", "maximized") == "1")
-    gtk_window_maximize (host);
+    gtk_window_maximize (host.get ());
 
   middle = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
-  shell = show_workspace (host, GTK_WIDGET (middle));
-  strips = GTK_BOX (
-      g_object_ref_sink (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0)));
+  shell = show_workspace (host.get (), GTK_WIDGET (middle));
+  strips = gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0)));
   auto *status = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
   gtk_widget_set_hexpand (GTK_WIDGET (status), true);
   gtk_box_append (status, job_list (board));
   gtk_box_append (status, message_bar (log));
   gtk_box_append (shell.bottom, GTK_WIDGET (status));
   utilities = std::make_unique<panel_host> (
-      *this, stored, std::array{ shell.left, shell.right, strips });
+      *this, stored, std::array{ shell.left, shell.right, strips.get () });
 
   for (const auto *p : setup.parts)
     {
@@ -114,7 +111,7 @@ desk::desk (GtkApplication *app, options options)
   if (!execution)
     execution = std::make_shared<render_dispatch> ();
   screen = std::make_unique<window_display> (
-      host, preference,
+      host.get (), preference,
       [this] (const display_output &previous)
         {
           const auto &next = screen->output ();
@@ -147,37 +144,36 @@ desk::desk (GtkApplication *app, options options)
                 tiles->reload (saved->version);
             }
         });
-  bind_input (GTK_WIDGET (host),
+  bind_input (GTK_WIDGET (host.get ()),
               { .key = [this] (guint key, GdkModifierType modifiers)
                   { return this->key (key, modifiers); } });
-  g_signal_connect (host, "close-request",
-                    G_CALLBACK (+[] (GtkWindow *window, desk *d) -> gboolean
-                                  {
-                                    if (!d->closing)
-                                      {
-                                        // GTK ignores a close within this
-                                        // signal, so only a late answer closes
-                                        // again
-                                        const auto late
-                                            = std::make_shared<bool> (false);
-                                        d->leave (
-                                            [d, window, late]
-                                              {
-                                                d->closing = true;
-                                                if (*late)
-                                                  gtk_window_close (window);
-                                              });
-                                        *late = true;
-                                        if (!d->closing)
-                                          return true;
-                                      }
-                                    d->finish ();
-                                    return false;
-                                  }),
-                    this);
+  closer = gtk::connect (host.get (), "close-request",
+                         [this] (GtkWindow *window)
+                           {
+                             if (!closing)
+                               {
+                                 // GTK ignores a close within this signal, so
+                                 // only a late answer closes again
+                                 const auto late
+                                     = std::make_shared<bool> (false);
+                                 leave (
+                                     [this, window, late]
+                                       {
+                                         closing = true;
+                                         if (*late)
+                                           gtk_window_close (window);
+                                       });
+                                 *late = true;
+                                 if (!closing)
+                                   return true;
+                               }
+                             finish ();
+                             let_go ();
+                             return false;
+                           });
   if (!views.empty ())
     show (views.front ()->name);
-  gtk_window_present (host);
+  gtk_window_present (host.get ());
   for (const auto *p : setup.parts)
     if (p->start)
       try
@@ -197,19 +193,25 @@ desk::~desk ()
   commands.changed = {};
   if (host)
     finish ();
-  if (pending)
-    g_source_remove (pending);
+  pending = {};
   screen.reset ();
   utilities.reset ();
-  if (host)
+  if (auto *window = host.get ())
     {
-      unbind_input (GTK_WIDGET (host));
-      g_signal_handlers_disconnect_by_data (host, this);
-      g_object_remove_weak_pointer (G_OBJECT (host),
-                                    reinterpret_cast<gpointer *> (&host));
-      gtk_window_destroy (host);
+      let_go ();
+      gtk_window_destroy (window);
     }
-  g_object_unref (strips);
+}
+
+// GTK can keep the window longer, for an open file dialog or a launcher
+void
+desk::let_go ()
+{
+  auto *window = host.get ();
+  host = {};
+  closer = {};
+  unbind_input (GTK_WIDGET (window));
+  gtk_window_set_child (window, nullptr);
 }
 
 // with the window still there
@@ -252,12 +254,12 @@ desk::remember_sizes ()
         s.set_text ("layout/" + current, std::string (_name (side)) + "_width",
                     std::to_string (n));
     }
-  const bool maximized = gtk_window_is_maximized (host);
+  const bool maximized = gtk_window_is_maximized (host.get ());
   s.set_text ("layout", "maximized", maximized ? "1" : "0");
-  if (maximized || gtk_window_is_fullscreen (host))
+  if (maximized || gtk_window_is_fullscreen (host.get ()))
     return;
   int width, height;
-  gtk_window_get_default_size (host, &width, &height);
+  gtk_window_get_default_size (host.get (), &width, &height);
   if (width > 0)
     s.set_text ("layout", "width", std::to_string (width));
   if (height > 0)
@@ -285,7 +287,7 @@ desk::arrange_sides ()
         }
       shell.show_sidebar (box, visible);
     }
-  gtk_widget_set_visible (GTK_WIDGET (strips),
+  gtk_widget_set_visible (GTK_WIDGET (strips.get ()),
                           !hidden && side_visible (panel_side::bottom));
   gtk_widget_set_visible (GTK_WIDGET (shell.toolbar), !hidden);
   gtk_widget_set_visible (GTK_WIDGET (shell.bottom), !hidden);
@@ -330,7 +332,7 @@ desk::leave (std::function<void ()> then)
       then ();
       return;
     }
-  ask (GTK_WIDGET (host),
+  ask (GTK_WIDGET (host.get ()),
        (reason + "\n\n" + _ ("the last changes are not in the catalog"))
            .c_str (),
        { { _ ("leave without saving"), then },
@@ -341,7 +343,7 @@ bool
 desk::show (std::string_view name)
 {
   if (!host || name == current)
-    return host;
+    return bool (host);
   const auto next = std::ranges::find_if (views, [&] (const auto *v)
                                             { return name == v->name; });
   if (next == views.end ())
@@ -365,7 +367,7 @@ desk::show (std::string_view name)
 void
 desk::mount (view_instance next, const view_spec &view)
 {
-  cancel_dialog (GTK_WIDGET (host));
+  cancel_dialog (GTK_WIDGET (host.get ()));
   remember_sizes ();
   unmount ();
   alone = false;
@@ -374,7 +376,7 @@ desk::mount (view_instance next, const view_spec &view)
   shown = std::move (next);
   gtk_widget_set_vexpand (shown.widget, true);
   gtk_box_append (middle, shown.widget);
-  gtk_box_append (middle, GTK_WIDGET (strips));
+  gtk_box_append (middle, GTK_WIDGET (strips.get ()));
   // hidden first, so that each view gets its own widths
   shell.show_sidebar (shell.left, false);
   shell.show_sidebar (shell.right, false);
@@ -393,8 +395,8 @@ desk::unmount ()
 {
   utilities->close ();
   strip = nullptr;
-  if (gtk_widget_get_parent (GTK_WIDGET (strips)))
-    gtk_box_remove (middle, GTK_WIDGET (strips));
+  if (gtk_widget_get_parent (GTK_WIDGET (strips.get ())))
+    gtk_box_remove (middle, GTK_WIDGET (strips.get ()));
   auto last = std::exchange (shown, {});
   if (last.widget)
     gtk_box_remove (middle, last.widget);
@@ -457,7 +459,7 @@ desk::key (guint key, GdkModifierType modifiers)
   if (shown.key && shown.key (key, modifiers))
     return true;
   // outside the view it moves the focus
-  if (auto *focus = gtk_window_get_focus (host);
+  if (auto *focus = gtk_window_get_focus (host.get ());
       key == GDK_KEY_Tab && focus && focus != shown.widget
       && !gtk_widget_is_ancestor (focus, shown.widget))
     return false;
@@ -553,24 +555,20 @@ desk::changed ()
 {
   if (pending || !host)
     return;
-  pending = g_idle_add_full (
-      G_PRIORITY_DEFAULT,
-      [] (gpointer data) -> gboolean
+  pending = gtk::idle (
+      [this]
         {
-          auto *d = static_cast<desk *> (data);
-          d->pending = 0;
-          if (!d->host)
-            return G_SOURCE_REMOVE;
-          if (auto *tiles = d->table ())
+          if (!host)
+            return;
+          if (auto *tiles = table ())
             tiles->mark ();
           // the update can move to another view
-          if (const auto update = d->shown.update)
+          if (const auto update = shown.update)
             update ();
-          d->utilities->update ();
-          d->toolbar_state ();
-          return G_SOURCE_REMOVE;
+          utilities->update ();
+          toolbar_state ();
         },
-      this, nullptr);
+      G_PRIORITY_DEFAULT);
 }
 
 void
@@ -708,7 +706,7 @@ desk::help (const char *page) const
 {
   auto *launcher = gtk_uri_launcher_new (
       (std::string (manual) + (page ? page : "")).c_str ());
-  gtk_uri_launcher_launch (launcher, host, nullptr, nullptr, nullptr);
+  gtk_uri_launcher_launch (launcher, host.get (), nullptr, nullptr, nullptr);
   g_object_unref (launcher);
 }
 
@@ -716,7 +714,7 @@ void
 desk::close ()
 {
   if (host)
-    gtk_window_close (host);
+    gtk_window_close (host.get ());
 }
 
 bool

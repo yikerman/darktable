@@ -11,6 +11,7 @@
 #include "runtime/dispatch.h"
 #include "runtime/frame_output.h"
 #include "session/edit_switch.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/color_picker_proxy.hpp"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
@@ -76,7 +77,7 @@ public:
   std::shared_ptr<bound_image>
   current () const
   {
-    return images.current ();
+    return shown ? shown->edit : nullptr;
   }
   GtkWindow *window (bool proof = false) const;
   GtkWidget *canvas (bool proof = false) const;
@@ -85,17 +86,17 @@ public:
   GtkWidget *
   widget () const
   {
-    return GTK_WIDGET (center);
+    return GTK_WIDGET (center.get ());
   }
   GtkWidget *
   scopes () const
   {
-    return GTK_WIDGET (controls);
+    return GTK_WIDGET (controls.get ());
   }
   GtkWidget *
   page (panel_page page) const
   {
-    return GTK_WIDGET (pages.at (unsigned (page)));
+    return GTK_WIDGET (pages.at (unsigned (page)).get ());
   }
   bool key (guint key, GdkModifierType modifiers);
   void history (bool redo);
@@ -114,10 +115,16 @@ public:
   }
 
 private:
+  // the edit on screen and the pixels it applies to
+  struct photograph
+  {
+    std::shared_ptr<bound_image> edit;
+    decoded_image source;
+  };
   struct screen
   {
-    GtkWindow *window;
-    GtkWidget *canvas;
+    gtk::weak<GtkWindow> window;
+    gtk::weak<GtkWidget> canvas;
     std::shared_ptr<render_view> view;
     bound_target monitor;                     // preference
     std::optional<bound_target> simulation{}; // soft proof
@@ -150,8 +157,8 @@ private:
   edit_switch images;
   bool owned;
   screen primary, proof;
-  GtkBox *center, *controls;
-  std::array<GtkBox *, 4> pages; // by panel_page
+  gtk::owned<GtkBox> center, controls;
+  std::array<gtk::owned<GtkBox>, 4> pages; // by panel_page
   GtkWidget *layout = nullptr;   // the workspace of its own
   GtkLabel *status = nullptr;
   GtkLabel *sample;
@@ -178,18 +185,21 @@ private:
   std::unique_ptr<panel_stack> modules;
   std::unique_ptr<mask_editor> masks;
   std::optional<loading> pending;
-  std::optional<decoded_image> source;
+  std::shared_ptr<const photograph> shown; // null before the first one
   edit_events::subscription listener;
   std::string message, failure;
   std::optional<saving> committing;
-  guint timer = 0, save_timer = 0;
+  // a decoded, rendered or saved result is there
+  gtk::wakeup progress{ [this] { poll (); } };
+  gtk::source save_timer;
+  gtk::connections links;
   std::int64_t last_id = 0;
 
   void report (std::string text);
   void arrange ();
   void plan_save ();
   void begin_save ();
-  void finish_save ();
+  void finish_save (saving done);
   void saved (const save_snapshot &snapshot,
               const std::optional<version_info> &stored);
   void save_failed (std::string reason);
@@ -201,7 +211,6 @@ private:
   void take_canvas ();
   void pick (drag_phase phase, pointer_sample p, const canvas_frame &frame);
   void draw_selection (GtkSnapshot *snapshot, const canvas_frame &frame);
-  void schedule ();
   void poll ();
   void bind (screen &s);
   void bind_panels ();

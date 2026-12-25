@@ -374,6 +374,33 @@ main ()
     _check (!pressed ("edit") && !pressed ("masks") && !pressed ("scale")
             && !pressed ("off"));
 
+    // an undo applies before its event reaches the panel, and takes the
+    // selected shape with it
+    for (const char *action : { "", "delete", "duplicate", "up", "down" })
+      {
+        press ("edit");
+        _wait ([&] { return !room.busy (); });
+        const auto chosen = [&]
+          {
+            return !g_str_has_suffix (gtk_label_get_text (GTK_LABEL (
+                                          _titled (panel, "shape selected:"))),
+                                      "none");
+          };
+        _send (at (70, 40) + "click 1");
+        _wait ([&] { return chosen () && settled (); });
+        while (!strokes ().empty ())
+          _check (editor.undo ());
+        if (*action)
+          press (action);
+        else
+          gtk_spin_button_set_value (bauhaus::entry (opacity), 20);
+        _check (strokes ().empty () && settled ());
+        while (editor.current () != edited)
+          _check (editor.redo ());
+        press ("edit", false);
+        _wait ([&] { return !room.busy (); });
+      }
+
     // undo below the selection, reset and removal while the tool is active
     press ("edit");
     while (!strokes ().empty ())

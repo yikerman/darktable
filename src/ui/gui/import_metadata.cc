@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/preferences_dialogs.hpp"
 
@@ -17,15 +18,7 @@ using action = std::function<void ()>;
 void
 clicked (GtkWidget *control, action run)
 {
-  g_signal_connect_data (
-      control, "clicked",
-      G_CALLBACK (+[] (GtkButton *, action *callback)
-                    {
-                      auto invoke = *callback;
-                      invoke ();
-                    }),
-      new action (std::move (run)), [] (gpointer p, GClosure *)
-        { delete static_cast<action *> (p); }, G_CONNECT_DEFAULT);
+  gtk::on (control, "clicked", std::move (run));
 }
 
 GtkWidget *
@@ -154,13 +147,8 @@ choice (GtkBox *body, const char *label,
 void
 changed (GtkDropDown *widget, std::function<void (unsigned)> run)
 {
-  using callback = std::function<void (unsigned)>;
-  g_signal_connect_data (
-      widget, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *source, GParamSpec *, callback *task)
-                    { (*task) (read (source)); }),
-      new callback (run), [] (gpointer data, GClosure *)
-        { delete static_cast<callback *> (data); }, G_CONNECT_DEFAULT);
+  gtk::on (widget, "notify::selected",
+           [run] (GtkDropDown *source) { run (read (source)); });
   run (read (widget));
 }
 

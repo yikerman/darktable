@@ -279,14 +279,23 @@ main ()
     auto started = std::make_shared<std::binary_semaphore> (0),
          release = std::make_shared<std::binary_semaphore> (0);
     const auto ticket = slow->request (old->request);
-    slow->poll (queue,
-                [started, release, old] (request_ptr, std::stop_token)
-                  {
-                    started->release ();
-                    if (!release->try_acquire_for (std::chrono::seconds (8)))
-                      throw std::runtime_error ("timed out");
-                    return old->frame;
-                  });
+    // the darkroom knows nothing of the end of a render that it did not start
+    gtk::wakeup stale (
+        [&]
+          {
+            if (x11)
+              room.observe ({}, true);
+          });
+    slow->poll (
+        queue,
+        [started, release, old] (request_ptr, std::stop_token)
+          {
+            started->release ();
+            if (!release->try_acquire_for (std::chrono::seconds (8)))
+              throw std::runtime_error ("timed out");
+            return old->frame;
+          },
+        stale.remote ());
     check (started->try_acquire_for (std::chrono::seconds (2)));
     cases::run ("kscreen-doctor output.Virtual-1.disable");
     wait ([&] { return !cases::monitor ("Virtual-1"); });

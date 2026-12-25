@@ -6,6 +6,7 @@
 */
 
 #include "ops/crop/tool.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/guides.hpp"
 #include "ui/panels/operation_gui.hpp"
 
@@ -153,11 +154,11 @@ struct controls : std::enable_shared_from_this<controls>
   }
 
   void
-  update (pixel_rect area)
+  update (gesture token, pixel_rect input, pixel_rect area)
   {
     auto crop = current ();
-    crop.set_area (active->input, area);
-    send (crop, active->token);
+    crop.set_area (input, area);
+    send (crop, token);
   }
 
   void
@@ -190,7 +191,8 @@ struct controls : std::enable_shared_from_this<controls>
                               ? frame.y + part * frame.height - start.y
                               : frame.y + (1 - part) * frame.height
                                     - (start.y + start.height);
-        update (resize_crop (frame, start, handle, dx, dy,
+        update (token, frame,
+                resize_crop (frame, start, handle, dx, dy,
                              crop_ratio (current (), original)));
       }
   }
@@ -238,6 +240,7 @@ struct controls : std::enable_shared_from_this<controls>
 
   struct placement
   {
+    edit_projection view;
     pixel_rect input, area;
     pixel_point corner;
     double width, height;
@@ -251,7 +254,11 @@ struct controls : std::enable_shared_from_this<controls>
     const auto area = current ().area (view->bounds);
     const auto corner = frame.map.forward (
         view->forward (pixel_point{ area.x - .5, area.y - .5 }));
-    return placement{ view->bounds, area, corner, area.width * frame.map.scale,
+    return placement{ *view,
+                      view->bounds,
+                      area,
+                      corner,
+                      area.width * frame.map.scale,
                       area.height * frame.map.scale };
   }
 
@@ -268,12 +275,14 @@ struct controls : std::enable_shared_from_this<controls>
     const auto place = placed (frame);
     if (phase == drag_phase::begin)
       {
-        const auto handle = place ? hit (*place, at) : std::nullopt;
+        if (!place)
+          return false;
+        const auto handle = hit (*place, at);
         if (!handle)
           return false;
         return begin (
             *handle, place->input,
-            frame.project (id)->reverse (frame.map.reverse ({ at.x, at.y })));
+            place->view.reverse (frame.map.reverse ({ at.x, at.y })));
       }
     if (!active)
       return true;
@@ -281,12 +290,13 @@ struct controls : std::enable_shared_from_this<controls>
       {
         const auto &[token, input, start, handle, from] = *active;
         const auto to
-            = frame.project (id)->reverse (frame.map.reverse ({ at.x, at.y }));
+            = place->view.reverse (frame.map.reverse ({ at.x, at.y }));
         const double dx = to.x - from.x, dy = to.y - from.y;
         const bool shift = at.modifiers & GDK_SHIFT_MASK,
                    ctrl = at.modifiers & GDK_CONTROL_MASK;
         const auto r = crop_ratio (current (), original);
-        update (handle == crop_handle{}
+        update (token, input,
+                handle == crop_handle{}
                     ? move_crop (input, start, shift ? 0 : dx, ctrl ? 0 : dy)
                 : shift ? scale_crop (input, start, handle, dx, dy, r)
                         : resize_crop (input, start, handle, dx, dy, r));
@@ -460,18 +470,12 @@ void
 _connect (const std::shared_ptr<controls> &owner, GtkWidget *widget,
           const char *signal, auto run)
 {
-  using action = std::function<void ()>;
-  g_signal_connect_data (
-      widget, signal,
-      G_CALLBACK (+[] (GtkWidget *, action *run) { (*run) (); }),
-      new action (
-          [weak = std::weak_ptr (owner), run]
-            {
-              if (const auto s = weak.lock (); s && s->usable ())
-                run (*s);
-            }),
-      [] (gpointer data, GClosure *) { delete static_cast<action *> (data); },
-      G_CONNECT_DEFAULT);
+  gtk::on (widget, signal,
+           [weak = std::weak_ptr (owner), run]
+             {
+               if (const auto s = weak.lock (); s && s->usable ())
+                 run (*s);
+             });
 }
 
 void

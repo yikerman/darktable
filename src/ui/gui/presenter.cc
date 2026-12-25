@@ -7,6 +7,7 @@
 
 #include "ui/gui/presenter.hpp"
 #include "runtime/frame_output.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/presenter_wayland.hpp"
 
@@ -44,7 +45,7 @@ struct canvas_state
 {
   std::shared_ptr<render_view> view;
   std::shared_ptr<const view_frame> displayed;
-  GdkTexture *texture = nullptr;
+  gtk::owned<GdkTexture> texture{};
   pixel_rect original{};
   std::function<void ()> refresh;
   canvas_claim *owner = nullptr;
@@ -77,7 +78,7 @@ struct canvas_state
     if (layer)
       layer->hide ();
     displayed.reset ();
-    g_clear_object (&texture);
+    texture.reset ();
   }
 };
 
@@ -86,7 +87,6 @@ namespace
 struct DtCanvas
 {
   GtkWidget parent;
-  canvas_state *state;
 };
 
 using DtCanvasClass = GtkWidgetClass;
@@ -95,7 +95,7 @@ G_DEFINE_FINAL_TYPE (DtCanvas, dt_canvas, GTK_TYPE_WIDGET)
 static canvas_state &
 _state (GtkWidget *widget)
 {
-  return *reinterpret_cast<DtCanvas *> (widget)->state;
+  return *gtk::attached<canvas_state> (widget);
 }
 
 static std::optional<canvas_frame>
@@ -173,10 +173,7 @@ frame_texture (const render_frame &frame)
   const auto stride = pixels.row_stride () * sizeof (float);
   const auto length
       = (bounds.height - 1) * stride + bounds.width * 4 * sizeof (float);
-  auto *bytes = g_bytes_new_with_free_func (
-      host, length,
-      [] (gpointer data) { delete static_cast<image_buffer *> (data); },
-      new image_buffer (pixels));
+  auto *bytes = gtk::bytes (host, length, pixels);
   auto *builder = gdk_memory_texture_builder_new ();
   gdk_memory_texture_builder_set_width (builder, bounds.width);
   gdk_memory_texture_builder_set_height (builder, bounds.height);
@@ -206,59 +203,59 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                       map->bounds.width * map->scale,
                       map->bounds.height * map->scale);
   if (!state.layer
-      || !state.layer->draw (snapshot, state.texture, *state.displayed->frame,
-                             rect))
-    gtk_snapshot_append_texture (snapshot, state.texture, &rect);
+      || !state.layer->draw (snapshot, state.texture.get (),
+                             *state.displayed->frame, rect))
+    gtk_snapshot_append_texture (snapshot, state.texture.get (), &rect);
   if (const auto tool = state.tool (); tool->overlay)
-    tool->overlay (snapshot, *_frame (widget));
+    tool->overlay (snapshot, { *map, state.displayed, state.original });
+}
+
+static void
+_dispose (GObject *object)
+{
+  auto &state = _state (GTK_WIDGET (object));
+  state.refresh = {};
+  if (state.owner)
+    state.owner->end ();
 }
 
 static void
 dt_canvas_class_init (DtCanvasClass *type)
 {
-  type->snapshot = _snapshot;
+  type->snapshot = gtk::entry<_snapshot>;
   gtk_widget_class_set_css_name (type, "image-canvas");
   gtk_widget_class_set_accessible_role (type, GTK_ACCESSIBLE_ROLE_IMG);
-  G_OBJECT_CLASS (type)->dispose = [] (GObject *obj)
+  G_OBJECT_CLASS (type)->dispose = [] (GObject *object) noexcept
     {
-      auto &state = _state (GTK_WIDGET (obj));
-      state.refresh = {};
-      if (state.owner)
-        state.owner->end ();
-      G_OBJECT_CLASS (dt_canvas_parent_class)->dispose (obj);
-    };
-  G_OBJECT_CLASS (type)->finalize = [] (GObject *obj)
-    {
-      delete reinterpret_cast<DtCanvas *> (obj)->state;
-      G_OBJECT_CLASS (dt_canvas_parent_class)->finalize (obj);
+      gtk::entry<_dispose> (object);
+      G_OBJECT_CLASS (dt_canvas_parent_class)->dispose (object);
     };
 }
 
 static void
 dt_canvas_init (DtCanvas *canvas)
 {
-  canvas->state = new canvas_state;
   auto *widget = GTK_WIDGET (canvas);
+  gtk::attach<canvas_state> (widget);
   gtk_widget_set_overflow (widget, GTK_OVERFLOW_HIDDEN);
   gtk_widget_set_focusable (widget, true);
   gtk_widget_set_hexpand (widget, true);
   gtk_widget_set_vexpand (widget, true);
-  g_signal_connect (
-      widget, "map",
-      G_CALLBACK (+[] (GtkWidget *w, gpointer)
-                    {
-                      _state (w).view->show ();
-                      if (color_managed (gtk_widget_get_display (w)))
-                        _state (w).layer = std::make_unique<wayland_layer> (w);
-                    }),
-      nullptr);
-  g_signal_connect (widget, "unmap",
-                    G_CALLBACK (+[] (GtkWidget *w, gpointer)
-                                  {
-                                    _state (w).hide ();
-                                    _state (w).layer.reset ();
-                                  }),
-                    nullptr);
+  gtk::on (widget, "map",
+           [] (GtkWidget *self)
+             {
+               auto &state = _state (self);
+               state.view->show ();
+               if (color_managed (gtk_widget_get_display (self)))
+                 state.layer = std::make_unique<wayland_layer> (self);
+             });
+  gtk::on (widget, "unmap",
+           [] (GtkWidget *self)
+             {
+               auto &state = _state (self);
+               state.hide ();
+               state.layer.reset ();
+             });
 }
 }
 
@@ -296,8 +293,10 @@ zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor)
     return;
   auto &state = _state (canvas);
   state.zoom = std::clamp (state.zoom * factor, .125, 256.);
-  const auto moved
-      = canvas_mapping (canvas)->forward (before->reverse (anchor));
+  const auto after = canvas_mapping (canvas);
+  if (!after)
+    return;
+  const auto moved = after->forward (before->reverse (anchor));
   pan_canvas (canvas, anchor.x - moved.x, anchor.y - moved.y);
 }
 
@@ -311,7 +310,7 @@ fit_canvas (GtkWidget *canvas)
 }
 
 void
-canvas_claim::detach (bool notify)
+canvas_claim::detach (bool notify) noexcept
 {
   auto *widget = std::exchange (canvas, nullptr);
   if (!widget)
@@ -326,14 +325,16 @@ canvas_claim::detach (bool notify)
       gtk_widget_queue_draw (widget);
     }
   const bool viewed = bool (last->view);
-  g_object_ref (widget);
+  const auto alive = gtk::hold (widget);
+  // a destructor can get here, and one failure must not skip the others
   if (held)
-    last->drag (drag_phase::cancel, held->point, held->frame);
+    gtk::guard (
+        "cancel",
+        [&] { last->drag (drag_phase::cancel, held->point, held->frame); });
   if (notify && last->ended)
-    last->ended ();
+    gtk::guard ("ended", last->ended);
   if (viewed)
-    _refresh (widget);
-  g_object_unref (widget);
+    gtk::guard ("refresh", [&] { _refresh (widget); });
 }
 
 void
@@ -408,9 +409,7 @@ present_canvas (GtkWidget *canvas)
   if (!current || current == state.displayed
       || !state.view->current (current->id))
     return false;
-  auto *texture = frame_texture (*current->frame);
-  g_clear_object (&state.texture);
-  state.texture = texture;
+  state.texture.reset (frame_texture (*current->frame));
   state.displayed = std::move (current);
   gtk_widget_queue_draw (canvas);
   return true;

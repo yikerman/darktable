@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/workspace.hpp"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -63,6 +64,15 @@ show_workspace (GtkWindow *window, GtkWidget *center)
   return { top, left, right, bottom, center };
 }
 
+namespace
+{
+// of the right side, until the layout has it
+struct wanted_width
+{
+  int pixels, attempts = 0;
+};
+}
+
 static GtkWidget *
 _scroller (GtkBox *side)
 {
@@ -81,9 +91,8 @@ workspace::sidebar_width (GtkBox *side) const
   auto *paned = gtk_widget_get_parent (_scroller (side));
   if (side == left)
     return gtk_paned_get_position (GTK_PANED (paned));
-  const int width
-      = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (paned), "dt-width"));
-  return width ? width : gtk_widget_get_width (_scroller (side));
+  const auto *wanted = gtk::attached<wanted_width> (paned);
+  return wanted ? wanted->pixels : gtk_widget_get_width (_scroller (side));
 }
 
 void
@@ -98,34 +107,31 @@ workspace::set_sidebar_width (GtkBox *side, int width) const
     }
   // the divider counts from the left. the room can still change with the other
   // side in the same layout, so follow it until the width is there
-  const bool waiting = g_object_get_data (G_OBJECT (paned), "dt-width");
-  g_object_set_data (G_OBJECT (paned), "dt-width", GINT_TO_POINTER (width));
+  const bool waiting = gtk::attached<wanted_width> (paned);
+  gtk::attach<wanted_width> (paned, width);
   if (waiting)
     return;
-  gtk_widget_add_tick_callback (
-      GTK_WIDGET (paned),
-      [] (GtkWidget *paned, GdkFrameClock *, gpointer data) -> gboolean
-        {
-          auto *split = GTK_PANED (paned);
-          auto *scroll = gtk_paned_get_end_child (split);
-          const int wanted = GPOINTER_TO_INT (
-              g_object_get_data (G_OBJECT (paned), "dt-width"));
-          const int now = gtk_widget_get_width (scroll);
-          if (!now && gtk_widget_get_visible (scroll))
-            return G_SOURCE_CONTINUE;
-          const int position
-              = std::max (0, gtk_paned_get_position (split) + now - wanted);
-          // the panels can need more than the width
-          if (gtk_widget_get_visible (scroll) && now != wanted
-              && ++*static_cast<int *> (data) < 10)
-            {
-              gtk_paned_set_position (split, position);
-              return G_SOURCE_CONTINUE;
-            }
-          g_object_set_data (G_OBJECT (paned), "dt-width", nullptr);
-          return G_SOURCE_REMOVE;
-        },
-      new int (0), [] (gpointer data) { delete static_cast<int *> (data); });
+  gtk::each_frame (GTK_WIDGET (paned),
+                   [paned]
+                     {
+                       auto *scroll = gtk_paned_get_end_child (paned);
+                       auto &wanted = *gtk::attached<wanted_width> (paned);
+                       const int now = gtk_widget_get_width (scroll);
+                       if (!now && gtk_widget_get_visible (scroll))
+                         return true;
+                       const int position
+                           = std::max (0, gtk_paned_get_position (paned) + now
+                                              - wanted.pixels);
+                       // the panels can need more than the width
+                       if (gtk_widget_get_visible (scroll)
+                           && now != wanted.pixels && ++wanted.attempts < 10)
+                         {
+                           gtk_paned_set_position (paned, position);
+                           return true;
+                         }
+                       gtk::detach<wanted_width> (paned);
+                       return false;
+                     });
 }
 
 void
@@ -161,15 +167,11 @@ move_panel (GtkWidget *panel, GtkBox *destination)
 void
 next_frame (GtkWidget *receiver, std::function<void ()> run)
 {
-  using callback = std::function<void ()>;
-  gtk_widget_add_tick_callback (
-      receiver,
-      [] (GtkWidget *, GdkFrameClock *, gpointer data) -> gboolean
-        {
-          (*static_cast<callback *> (data)) ();
-          return G_SOURCE_REMOVE;
-        },
-      new callback (std::move (run)),
-      [] (gpointer data) { delete static_cast<callback *> (data); });
+  gtk::each_frame (receiver,
+                   [run = std::move (run)]
+                     {
+                       run ();
+                       return false;
+                     });
 }
 }

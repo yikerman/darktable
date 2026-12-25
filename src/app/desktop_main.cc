@@ -5,6 +5,7 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/view_router.hpp"
 #include "ui/gui/welcome.hpp"
@@ -24,6 +25,7 @@ struct desktop
   std::vector<fs::path> photos{};
   std::unique_ptr<dt::desk> desk{};
   bool failed = false;
+  dt::gtk::source switching{};
 
   void open (const fs::path &path);
   void
@@ -41,19 +43,12 @@ struct desktop
   void
   reopen (fs::path path)
   {
-    struct request
-    {
-      desktop *state;
-      fs::path path;
-    };
-    g_idle_add_once (
-        [] (gpointer data)
+    switching = dt::gtk::idle (
+        [this, path = std::move (path)]
           {
-            std::unique_ptr<request> r (static_cast<request *> (data));
-            r->state->desk->leave ([state = r->state, path = r->path]
-                                     { state->open (path); });
-          },
-        new request{ this, std::move (path) });
+            if (desk)
+              desk->leave ([this, path] { open (path); });
+          });
   }
 };
 
@@ -195,7 +190,8 @@ main (int argc, char **argv)
   const char *close_keys[] = { "<Control>w", nullptr };
   gtk_application_set_accels_for_action (application, "window.close",
                                          close_keys);
-  g_signal_connect (application, "activate", G_CALLBACK (_activate), &state);
+  dt::gtk::on (application, "activate",
+               [&state] (GtkApplication *app) { _activate (app, &state); });
   const int status = g_application_run (G_APPLICATION (application), 1, argv);
   state.desk.reset ();
   g_object_unref (application);

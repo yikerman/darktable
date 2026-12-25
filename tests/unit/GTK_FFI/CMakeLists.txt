@@ -1,0 +1,5 @@
+dt_gtk_test(GTK_FFI guarantees.cc PkgConfig::GTK4)
+if(BUILD_DESKTOP)
+  dt_gtk_test(GTK_LIFETIMES lifetimes.cc TIFF::TIFF)
+  dt_desktop(test_GTK_LIFETIMES)
+endif()

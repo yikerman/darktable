@@ -57,6 +57,7 @@ struct work_item
   std::atomic<job_status> status{ job_status::accepted };
   std::stop_source stop;
   std::function<job_status (std::stop_token)> run;
+  std::function<void ()> finished;
 
   void execute ();
   void cancel ();
@@ -96,15 +97,31 @@ public:
   }
 };
 
+// take a job once its status is final. an owner that keeps the job beside its
+// input names it with part
+template <typename W, typename P = std::identity>
+[[nodiscard]] std::optional<W>
+take_finished (std::optional<W> &work, P part = {})
+{
+  if (!work)
+    return {};
+  const auto status = std::invoke (part, *work).status ();
+  if (status == job_status::accepted || status == job_status::running)
+    return {};
+  return std::exchange (work, {});
+}
+
 class work_queue
 {
 public:
   explicit work_queue (std::size_t workers = 1);
   ~work_queue ();
 
+  // finished follows the final status, also after a cancellation. it can run
+  // on any thread and must not throw, so let it only wake the owner of the job
   template <typename F>
   [[nodiscard]] auto
-  submit (F task)
+  submit (F task, std::function<void ()> finished = {})
       -> std::optional<job<std::invoke_result_t<F &, std::stop_token>>>
   {
     using T = std::invoke_result_t<F &, std::stop_token>;
@@ -117,6 +134,7 @@ public:
     auto input = std::make_shared<payload> (std::move (task));
     auto item = std::make_shared<detail::work_item> ();
     auto result = input->result.get_future ();
+    item->finished = std::move (finished);
     item->run = [input = std::move (input)] (std::stop_token stop)
       {
         try

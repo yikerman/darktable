@@ -9,6 +9,7 @@
 #include "session/chart/calibration.h"
 #include "settings.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/panels/operation_gui.hpp"
 
@@ -44,7 +45,6 @@ struct checker : std::enable_shared_from_this<checker>
   instance_id id;
   GtkWidget *grid, *pick, *add, *load;
   GtkDropDown *choice;
-  GtkGesture *click;
   GtkLabel *status;
   GtkBox *controls;
   GtkWidget *sliders[4]{};
@@ -55,6 +55,7 @@ struct checker : std::enable_shared_from_this<checker>
   std::size_t selected = 0, epoch = 0;
   bool absolute = false, updating = false, attached = true;
   patch initial;
+  gtk::connections links;
 
   checker (const panel_context &context, instance_id id)
       : context (context), id (id)
@@ -421,9 +422,7 @@ struct checker : std::enable_shared_from_this<checker>
     cancel_dialog (load);
     finish (true);
     unbind_input (grid);
-    for (auto *w : { pick, add, load, GTK_WIDGET (choice) })
-      g_signal_handlers_disconnect_by_data (w, this);
-    g_signal_handlers_disconnect_by_data (click, this);
+    links.clear ();
     for (auto *slider : sliders)
       bauhaus::set_change (slider, {});
   }
@@ -438,21 +437,19 @@ colorchecker_panel (const panel_context &context, instance_id id)
   auto *box = GTK_BOX (panel.widget);
   s->load = gtk_button_new_with_label (_ ("load chart calibration"));
   gtk_box_append (box, s->load);
-  g_signal_connect (s->load, "clicked",
-                    G_CALLBACK (+[] (GtkButton *, checker *s) { s->open (); }),
-                    s.get ());
+  const auto connect = [&] (auto *emitter, const char *signal, auto run)
+    { s->links.push_back (gtk::connect (emitter, signal, std::move (run))); };
+  connect (s->load, "clicked", [s = s.get ()] { s->open (); });
 
   s->grid = drawing_area (_ ("color patches"), 128, 128,
                           [s] (const paint_context &ctx) { s->paint (ctx); });
   gtk_box_append (box, s->grid);
-  s->click = gtk_gesture_click_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (s->click), 0);
-  g_signal_connect (
-      s->click, "pressed",
-      G_CALLBACK (+[] (GtkGestureSingle *g, int n, double x, double y,
-                       checker *s) { s->press (g, n, x, y); }),
-      s.get ());
-  gtk_widget_add_controller (s->grid, GTK_EVENT_CONTROLLER (s->click));
+  auto *click = gtk_gesture_click_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
+  connect (click, "pressed",
+           [s = s.get ()] (GtkGestureSingle *g, int n, double x, double y)
+             { s->press (g, n, x, y); });
+  gtk_widget_add_controller (s->grid, GTK_EVENT_CONTROLLER (click));
   bind_input (s->grid,
               { .motion = [s] (pointer_sample p)
                   {
@@ -479,27 +476,20 @@ colorchecker_panel (const panel_context &context, instance_id id)
   gtk_widget_set_hexpand (GTK_WIDGET (s->choice), true);
   gtk_box_append (GTK_BOX (row), GTK_WIDGET (s->choice));
   gtk_box_append (box, row);
-  g_signal_connect (s->choice, "notify::selected",
-                    G_CALLBACK (+[] (GtkDropDown *d, GParamSpec *, checker *s)
-                                  {
-                                    if (!s->updating)
-                                      s->select (
-                                          gtk_drop_down_get_selected (d));
-                                  }),
-                    s.get ());
+  connect (s->choice, "notify::selected",
+           [s = s.get ()] (GtkDropDown *d)
+             {
+               if (!s->updating)
+                 s->select (gtk_drop_down_get_selected (d));
+             });
   s->pick = gtk_button_new_with_label (_ ("pick"));
   gtk_widget_set_sensitive (s->pick, bool (context.pick_area));
   if (context.pick_area)
-    g_signal_connect (
-        s->pick, "clicked",
-        G_CALLBACK (+[] (GtkButton *, checker *s) { s->request (); }),
-        s.get ());
+    connect (s->pick, "clicked", [s = s.get ()] { s->request (); });
   gtk_box_append (GTK_BOX (row), s->pick);
   s->add = gtk_button_new_with_label (_ ("add"));
-  g_signal_connect (s->add, "clicked",
-                    G_CALLBACK (+[] (GtkButton *, checker *s)
-                                  { s->use_sample (checker_limit); }),
-                    s.get ());
+  connect (s->add, "clicked",
+           [s = s.get ()] { s->use_sample (checker_limit); });
   gtk_box_append (GTK_BOX (row), s->add);
 
   auto *mode = bauhaus::chooser (

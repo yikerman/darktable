@@ -8,6 +8,7 @@
 #pragma once
 
 #include "session/cups_print.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 namespace dt::printing
@@ -77,7 +78,7 @@ private:
   std::vector<std::string> styles;
   std::vector<printer> devices;
   std::function<void (action)> respond;
-  std::vector<GtkWidget *> connected;
+  gtk::connections links;
   struct
   {
     std::string printer, paper, medium;

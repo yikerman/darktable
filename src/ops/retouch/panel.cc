@@ -9,6 +9,7 @@
 #include "ops/retouch/tool.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/masks/outline.hpp"
 #include "ui/panels/operation_gui.hpp"
 
@@ -34,16 +35,6 @@ _row (GtkWidget *box)
   gtk_box_set_homogeneous (GTK_BOX (row), true);
   gtk_box_append (GTK_BOX (box), row);
   return row;
-}
-
-void
-_connect (GtkWidget *widget, const char *signal, std::function<void ()> action)
-{
-  using function = std::function<void ()>;
-  g_signal_connect_data (
-      widget, signal, G_CALLBACK (+[] (function *f) { (*f) (); }),
-      new function (std::move (action)), [] (gpointer f, GClosure *)
-        { delete static_cast<function *> (f); }, G_CONNECT_SWAPPED);
 }
 
 bool
@@ -141,6 +132,21 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   values () const
   {
     return present (context.find<operation_values> (id));
+  }
+
+  // the selection, unless its shape or the instance has gone. an undo applies
+  // before its event reaches the panel
+  std::optional<std::size_t>
+  chosen () const
+  {
+    const auto *now = context.find<operation_values> (id);
+    if (!now)
+      return {};
+    const auto &strokes = retouch_strokes (*now);
+    return selected && *selected < strokes.size ()
+                   && strokes[*selected].get<std::int32_t> ("layer") == layer
+               ? selected
+               : std::nullopt;
   }
 
   void
@@ -363,7 +369,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       if (auto v = motion->update (
               shown->normalize (f.map.reverse ({ p.x, p.y })), p.pressure))
         send (std::move (*v));
-    if (phase == drag_phase::end)
+    // a listener of the last change can have ended it
+    if (phase == drag_phase::end && motion)
       {
         const auto index = motion->index ();
         finish (false);
@@ -420,11 +427,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
         return true;
       }
     const auto found = hit (p, f);
-    if (!found)
+    const auto shown = f.project (id);
+    if (!found || !shown)
       return false;
     auto v = values ();
     auto &s = retouch_strokes (v)[found->index];
-    const auto domain = f.project (id)->bounds;
+    const auto domain = shown->bounds;
     if (control && shift)
       turn_stroke (s, domain, float (-dy * std::numbers::pi / 36));
     else if (control)
@@ -500,7 +508,8 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   const operation_record &
   subject () const
   {
-    return selected ? retouch_strokes (values ())[*selected] : next.values;
+    const auto index = chosen ();
+    return index ? retouch_strokes (values ())[*index] : next.values;
   }
 
   // a control changes the selected shape and those drawn later
@@ -511,11 +520,12 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       return;
     for (const auto &[key, v] : fields)
       next.values.fields.at (key) = v;
-    if (!selected)
+    const auto index = chosen ();
+    if (!index)
       return sync ();
     auto v = values ();
     for (const auto &[key, value] : fields)
-      retouch_strokes (v)[*selected].fields.at (key) = value;
+      retouch_strokes (v)[*index].fields.at (key) = value;
     send (std::move (v));
   }
 
@@ -530,7 +540,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
           return;
         if (phase == drag_phase::begin)
           {
-            if (s->selected)
+            if (s->chosen ())
               s->token
                   = s->context.actions.begin (s->context.editor.id (), s->id);
           }
@@ -589,25 +599,37 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       claim->redraw ();
   }
 
+  // action (list, index of the selected shape)
+  void
+  edit_selected (auto action)
+  {
+    edit_list (
+        [&] (auto &list)
+          {
+            if (const auto index = chosen ())
+              action (list, *index);
+          });
+  }
+
   void
   remove ()
   {
-    if (!selected)
-      return;
-    const auto index = *std::exchange (selected, {});
-    hovered.reset ();
-    edit_list ([&] (auto &list) { list.erase (list.begin () + index); });
+    edit_selected (
+        [&] (auto &list, std::size_t index)
+          {
+            selected.reset ();
+            hovered.reset ();
+            list.erase (list.begin () + index);
+          });
   }
 
   void
   duplicate ()
   {
-    if (!selected)
-      return;
-    edit_list (
-        [&] (auto &list)
+    edit_selected (
+        [&] (auto &list, std::size_t index)
           {
-            auto copy = list[*selected];
+            auto copy = list[index];
             move_shape (std::get<drawn_shape> (copy.fields.at ("shape")), .02f,
                         .02f);
             selected = list.size ();
@@ -619,16 +641,14 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   shift (int step)
   {
-    if (!selected)
-      return;
-    edit_list (
-        [&] (auto &list)
+    edit_selected (
+        [&] (auto &list, std::size_t index)
           {
-            for (auto i = std::ptrdiff_t (*selected) + step;
+            for (auto i = std::ptrdiff_t (index) + step;
                  i >= 0 && i < std::ptrdiff_t (list.size ()); i += step)
               if (list[i].template get<std::int32_t> ("layer") == layer)
                 {
-                  std::swap (list[i], list[*selected]);
+                  std::swap (list[i], list[index]);
                   selected = i;
                   return;
                 }
@@ -638,16 +658,14 @@ struct retoucher : std::enable_shared_from_this<retoucher>
   void
   paste ()
   {
-    if (!cut)
-      return;
-    const int from = *std::exchange (cut, {});
-    edit_list (
-        [&] (auto &list)
-          {
-            for (auto &s : list)
-              if (s.template get<std::int32_t> ("layer") == from)
-                s.fields.at ("layer") = std::int32_t (layer);
-          });
+    if (const auto from = std::exchange (cut, {}))
+      edit_list (
+          [&] (auto &list)
+            {
+              for (auto &s : list)
+                if (s.template get<std::int32_t> ("layer") == *from)
+                  s.fields.at ("layer") = std::int32_t (layer);
+            });
   }
 
   void
@@ -697,10 +715,7 @@ struct retoucher : std::enable_shared_from_this<retoucher>
       return;
     updating = true;
     const auto &strokes = retouch_strokes (values ());
-    if (selected
-        && (*selected >= strokes.size ()
-            || strokes[*selected].get<std::int32_t> ("layer") != layer))
-      selected.reset ();
+    selected = chosen ();
     if (hovered && *hovered >= strokes.size ())
       hovered.reset ();
     const auto press = [] (GtkWidget *button, bool on)
@@ -785,12 +800,12 @@ retoucher::build (GtkWidget *root)
       if (tooltip)
         gtk_widget_set_tooltip_text (w, tooltip);
       gtk_box_append (GTK_BOX (parent), w);
-      _connect (w, "clicked",
-                [weak, action]
-                  {
-                    if (const auto s = weak.lock (); s && s->attached)
-                      action (*s);
-                  });
+      gtk::on (w, "clicked",
+               [weak, action]
+                 {
+                   if (const auto s = weak.lock (); s && s->attached)
+                     action (*s);
+                 });
       return w;
     };
   const auto toggle = [weak] (GtkWidget *parent, const char *name,
@@ -799,14 +814,14 @@ retoucher::build (GtkWidget *root)
       auto *w = gtk_toggle_button_new_with_label (name);
       gtk_widget_set_tooltip_text (w, tooltip);
       gtk_box_append (GTK_BOX (parent), w);
-      _connect (w, "toggled",
-                [weak, action, w]
-                  {
-                    if (const auto s = weak.lock ();
-                        s && s->attached && !s->updating)
-                      action (*s, bool (gtk_toggle_button_get_active (
-                                      GTK_TOGGLE_BUTTON (w))));
-                  });
+      gtk::on (w, "toggled",
+               [weak, action, w]
+                 {
+                   if (const auto s = weak.lock ();
+                       s && s->attached && !s->updating)
+                     action (*s, bool (gtk_toggle_button_get_active (
+                                     GTK_TOGGLE_BUTTON (w))));
+                 });
       return w;
     };
 
@@ -993,18 +1008,18 @@ retoucher::build (GtkWidget *root)
                                   GTK_ACCESSIBLE_PROPERTY_LABEL,
                                   _ ("select fill color"), -1);
   gtk_box_append (GTK_BOX (color), swatch);
-  _connect (swatch, "notify::rgba",
-            [weak]
-              {
-                const auto s = weak.lock ();
-                if (!s || !s->attached || s->updating)
-                  return;
-                const auto &rgba = *gtk_color_dialog_button_get_rgba (
-                    GTK_COLOR_DIALOG_BUTTON (s->swatch));
-                if (!gdk_rgba_equal (&rgba, &s->shown))
-                  s->apply_color (
-                      _chosen (rgba, s->context.editor.current ()->working));
-              });
+  gtk::on (swatch, "notify::rgba",
+           [weak]
+             {
+               const auto s = weak.lock ();
+               if (!s || !s->attached || s->updating)
+                 return;
+               const auto &rgba = *gtk_color_dialog_button_get_rgba (
+                   GTK_COLOR_DIALOG_BUTTON (s->swatch));
+               if (!gdk_rgba_equal (&rgba, &s->shown))
+                 s->apply_color (
+                     _chosen (rgba, s->context.editor.current ()->working));
+             });
   auto *picker = button (color, _ ("pick"), _ ("pick fill color from image"),
                          [] (retoucher &s) { s.pick (); });
   gtk_widget_set_sensitive (picker, bool (context.pick));

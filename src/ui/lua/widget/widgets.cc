@@ -225,16 +225,15 @@ build_combobox (widget_cell &c)
          std::pair{ "drop", drop } })
     gtk_box_append (GTK_BOX (c.widget), c.add_part (name, part));
   // a chosen item becomes the text that the user can continue to edit
-  g_signal_connect (
-      drop, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *drop, GParamSpec *, GtkEditable *entry)
-                    {
-                      if (auto *item = GTK_STRING_OBJECT (
-                              gtk_drop_down_get_selected_item (drop)))
-                        gtk_editable_set_text (
-                            entry, gtk_string_object_get_string (item));
-                    }),
-      entry);
+  gtk::on (drop, "notify::selected",
+           [entry = gtk::weak (entry)] (GtkDropDown *from)
+             {
+               auto *item = GTK_STRING_OBJECT (
+                   gtk_drop_down_get_selected_item (from));
+               if (item && entry)
+                 gtk_editable_set_text (GTK_EDITABLE (entry.get ()),
+                                        gtk_string_object_get_string (item));
+             });
   c.connect (drop, "notify::selected", "changed");
   c.connect (entry, "activate", "changed");
 }
@@ -268,7 +267,7 @@ set_combobox_value (widget_cell &c, const value &v)
 
 // matches appear below the text, the first eight that contain it
 void
-complete (GtkEditable *entry, widget_cell *c)
+complete (GtkEditable *entry, const widget_cell *c)
 {
   auto *popover = GTK_POPOVER (c->part ("popover"));
   auto *rows = GTK_LIST_BOX (c->part ("rows"));
@@ -307,28 +306,23 @@ build_entry (widget_cell &c)
   c.add_part ("rows", rows);
   // a popover is not a regular child and outlives the entry unless it is
   // unparented
-  g_signal_connect (c.widget, "destroy",
-                    G_CALLBACK (+[] (GtkWidget *entry)
-                                  {
-                                    if (auto *p = static_cast<GtkWidget *> (
-                                            g_object_steal_data (
-                                                G_OBJECT (entry), "popover")))
-                                      gtk_widget_unparent (p);
-                                  }),
-                    nullptr);
-  g_signal_connect (
-      rows, "row-activated",
-      G_CALLBACK (+[] (GtkListBox *, GtkListBoxRow *row, GtkEditable *entry)
-                    {
-                      gtk_editable_set_text (
-                          entry, gtk_label_get_text (GTK_LABEL (
-                                     gtk_list_box_row_get_child (row))));
-                      gtk_editable_set_position (entry, -1);
-                    }),
-      c.widget);
-  c.signals.emplace_back (
-      G_OBJECT (c.widget),
-      g_signal_connect (c.widget, "changed", G_CALLBACK (complete), &c));
+  gtk::on (c.widget, "destroy",
+           [popover = gtk::weak (popover)]
+             {
+               if (popover)
+                 gtk_widget_unparent (popover.get ());
+             });
+  gtk::on (rows, "row-activated",
+           [entry = c.widget] (GtkListBox *, GtkListBoxRow *row)
+             {
+               gtk_editable_set_text (GTK_EDITABLE (entry),
+                                      gtk_label_get_text (GTK_LABEL (
+                                          gtk_list_box_row_get_child (row))));
+               gtk_editable_set_position (GTK_EDITABLE (entry), -1);
+             });
+  c.links.push_back (gtk::connect (c.widget, "changed",
+                                   [&c] (GtkEditable *entry)
+                                     { complete (entry, &c); }));
   c.connect (c.widget, "changed", "changed");
   c.connect (c.widget, "activate", "activate");
 }
@@ -350,31 +344,26 @@ void
 build_file_chooser (widget_cell &c)
 {
   c.widget = gtk_button_new_with_label (_ ("choose…"));
-  c.signals.emplace_back (
-      G_OBJECT (c.widget),
-      g_signal_connect (
-          c.widget, "clicked",
-          G_CALLBACK (
-              +[] (GtkButton *button, widget_cell *c)
+  c.links.push_back (gtk::connect (
+      c.widget, "clicked",
+      [&c]
+        {
+          const auto *current = c.state.at ("value").as<std::string> ();
+          choose_files (
+              c.widget,
+              flag (c.state.at ("is_directory")) ? file_choice::folder
+                                                 : file_choice::open,
+              text (c.state.at ("title")).c_str (),
+              [weak = c.weak_from_this ()] (file_reply answer)
                 {
-                  const auto *current
-                      = c->state.at ("value").as<std::string> ();
-                  choose_files (
-                      GTK_WIDGET (button),
-                      flag (c->state.at ("is_directory")) ? file_choice::folder
-                                                          : file_choice::open,
-                      text (c->state.at ("title")).c_str (),
-                      [weak = c->weak_from_this ()] (file_reply answer)
-                        {
-                          const auto c = weak.lock ();
-                          if (!c || !c->widget || answer.paths.empty ())
-                            return;
-                          c->set ("value", answer.paths.front ().string ());
-                          c->fire ("changed");
-                        },
-                      current ? *current : "");
-                }),
-          &c));
+                  const auto cell = weak.lock ();
+                  if (!cell || !cell->widget || answer.paths.empty ())
+                    return;
+                  cell->set ("value", answer.paths.front ().string ());
+                  cell->fire ("changed");
+                },
+              current ? *current : "");
+        }));
 }
 
 value
@@ -670,8 +659,7 @@ widget_cell::release ()
 {
   if (!widget)
     return;
-  for (const auto &[instance, id] : std::exchange (signals, {}))
-    g_signal_handler_disconnect (instance, id);
+  links.clear ();
   // the shared slider reports to this cell through its own callback
   if (auto *slider = part ("slider"))
     bauhaus::set_change (slider, {});
@@ -679,26 +667,17 @@ widget_cell::release ()
 }
 
 void
-widget_cell::connect (gpointer instance, const char *gtk_signal,
+widget_cell::connect (GtkWidget *part, const char *gtk_signal,
                       const char *name)
 {
-  struct slot
-  {
-    widget_cell *cell;
-    const char *name;
-  };
-  const auto id = g_signal_connect_data (
-      instance, gtk_signal,
-      G_CALLBACK (+[] (slot *s) { s->cell->fire (s->name); }),
-      new slot{ this, name }, [] (gpointer p, GClosure *)
-        { delete static_cast<slot *> (p); }, G_CONNECT_SWAPPED);
-  signals.emplace_back (G_OBJECT (instance), id);
+  links.push_back (
+      gtk::connect (part, gtk_signal, [this, name] { fire (name); }));
 }
 
 GtkWidget *
 widget_cell::add_part (const char *name, GtkWidget *child)
 {
-  g_object_set_data (G_OBJECT (widget), name, child);
+  parts.insert_or_assign (name, child);
   return child;
 }
 

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/work_queue.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/messages.hpp"
 
 namespace dt
@@ -64,7 +65,7 @@ public:
     auto progress = std::make_shared<job_progress> ();
     auto task = workers.submit (
         [work = std::move (work), progress] (std::stop_token stop) mutable
-          { return work (stop, *progress); });
+          { return work (stop, *progress); }, done.remote ());
     if (!task)
       throw std::runtime_error ("job queue closed");
     auto shared = std::make_shared<job<T>> (std::move (*task));
@@ -93,7 +94,9 @@ public:
     return !running.empty ();
   }
   std::vector<job_entry> entries () const;
-  std::function<void ()> changed{}; // for the one display, also on progress
+  // for the one display, when a job starts, ends or is being canceled. the
+  // progress is in entries()
+  std::function<void ()> changed{};
 
 private:
   struct item
@@ -113,7 +116,7 @@ private:
   message_log &log;
   std::vector<item> running;
   std::uint64_t serial = 0;
-  guint timer = 0;
+  gtk::wakeup done{ [this] { poll (); } };
 };
 
 // one row per job with its progress and a cancel button

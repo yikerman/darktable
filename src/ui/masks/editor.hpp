@@ -8,6 +8,7 @@
 #pragma once
 
 #include "session/edit_switch.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/presenter.hpp"
 
 namespace dt
@@ -41,8 +42,8 @@ private:
     stroke paint{};
   };
   std::shared_ptr<bound_image> image;
-  GtkWidget *canvas;
-  GtkBox *root;
+  gtk::owned<GtkWidget> canvas;
+  gtk::owned<GtkBox> root;
   GtkDropDown *target, *tools, *operation, *forms, *space, *mode, *channel,
       *source, *guide, *pressure;
   GtkSpinButton *radius, *hardness, *density, *opacity, *feather, *blur,
@@ -53,6 +54,7 @@ private:
   GtkEntry *name;
   GtkLabel *error;
   edit_events::subscription subscription;
+  gtk::connections links;
   std::vector<instance_id> targets;
   std::vector<mask_id> ids;
   std::vector<dt_develop_blend_mode_t> modes;
@@ -74,7 +76,7 @@ private:
   void add_band ();
   void cancel ();
   void take_canvas ();
-  void preview (pointer_sample point, const canvas_frame &frame);
+  void preview (drawing &d, pointer_sample point, const canvas_frame &frame);
   bool drag (drag_phase phase, pointer_sample point,
              const canvas_frame &frame);
   void overlay (GtkSnapshot *snapshot, const canvas_frame &frame);

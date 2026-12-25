@@ -43,7 +43,11 @@ edit_actions::apply (const edit_command &command)
       const auto result = end->cancel ? session.cancel (end->token)
                                       : session.finish (end->token);
       if (result != edit_result::rejected)
-        active_field.reset ();
+        {
+          active_field.reset ();
+          if (gesture_ended)
+            gesture_ended ();
+        }
       return result;
     }
   if (std::holds_alternative<undo> (command))

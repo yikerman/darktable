@@ -88,7 +88,7 @@ public:
   GtkWindow *
   window () const
   {
-    return host;
+    return host.get ();
   }
   settings_store &
   settings () const
@@ -221,6 +221,7 @@ private:
   void mount (view_instance next, const view_spec &spec);
   void unmount ();
   void finish ();
+  void let_go (); // of the window
   void toolbar ();
   void toolbar_state ();
   void refresh_collection ();
@@ -233,6 +234,9 @@ private:
   catalog_store database;
   edit_events notices;
   message_log log;
+  // of the callbacks of GTK
+  gtk::fault_sink faults{ [this] (const std::string &text)
+                            { report (text, severity::error); } };
   work_queue queue{ 3 };
   browse_session collection;
   job_board board{ queue, log };
@@ -240,9 +244,10 @@ private:
   std::shared_ptr<render_dispatch> execution;
   bound_target preference;
 
-  GtkWindow *host;
+  gtk::weak<GtkWindow> host;
   workspace shell{};
-  GtkBox *middle = nullptr, *strips = nullptr;
+  GtkBox *middle = nullptr;
+  gtk::owned<GtkBox> strips;
   std::unique_ptr<window_display> screen;
   std::unique_ptr<panel_host> utilities;
   std::vector<const view_spec *> views;
@@ -254,7 +259,8 @@ private:
   std::string current;
   std::vector<std::shared_ptr<void>> services;
   edit_events::subscription listener;
-  guint pending = 0;
+  gtk::source pending;
+  gtk::connection closer;
   bool alone = false, closing = false;
 };
 }

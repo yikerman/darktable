@@ -101,7 +101,7 @@ private:
         tool (std::make_shared<const canvas_tool> (std::move (tool)))
   {
   }
-  void detach (bool notify);
+  void detach (bool notify) noexcept;
 
   GtkWidget *canvas;
   // a callback can destroy the claim

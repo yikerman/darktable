@@ -7,6 +7,7 @@
 
 #include "ui/gui/desktop/curve.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +19,6 @@ namespace dt
 {
 namespace
 {
-constexpr char key[] = "dt-curve-editor";
 constexpr double inset = 8;
 
 void
@@ -199,7 +199,7 @@ curve_editor (const char *label, curve_points points, curve_change changed)
   gtk_accessible_update_property (GTK_ACCESSIBLE (state->widget),
                                   GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, 0.,
                                   GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, 1., -1);
-  g_object_set_data (G_OBJECT (state->widget), key, state.get ());
+  gtk::attach<std::shared_ptr<graph>> (state->widget, state);
   if (changed)
     state->changed
         = std::make_shared<const curve_change> (std::move (changed));
@@ -217,8 +217,7 @@ void
 set_curve (GtkWidget *curve, curve_points points)
 {
   _validate (points);
-  auto &state
-      = *static_cast<graph *> (g_object_get_data (G_OBJECT (curve), key));
+  auto &state = **gtk::attached<std::shared_ptr<graph>> (curve);
   state.points = std::move (points);
   state.selected = std::min (state.selected, state.points.size () - 1);
   state.refresh ();
@@ -227,8 +226,7 @@ set_curve (GtkWidget *curve, curve_points points)
 void
 unbind_curve (GtkWidget *curve)
 {
-  auto &state
-      = *static_cast<graph *> (g_object_get_data (G_OBJECT (curve), key));
+  auto &state = **gtk::attached<std::shared_ptr<graph>> (curve);
   if (!state.initial.empty ())
     state.drag (drag_phase::cancel, {});
   state.changed.reset ();

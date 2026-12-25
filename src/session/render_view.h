@@ -46,7 +46,9 @@ public:
 
   // poll outside paint. a current failure is rethrown once, leaving the last
   // accepted frame available to draw. a cache hit may complete directly.
-  bool poll (work_queue &queue, const renderer &render);
+  // finished tells that another call is due, see work_queue::submit()
+  bool poll (work_queue &queue, const renderer &render,
+             std::function<void ()> finished = {});
   bool accept (request_id id, frame_ptr frame);
   bool
   busy () const

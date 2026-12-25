@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/messages.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <glib/gi18n.h>
@@ -51,22 +52,12 @@ struct bar
   message_log &log;
   GtkLabel *latest;
   GtkBox *conditions;
-  guint timer = 0;
+  gtk::source timer{};
 
   void
   fade ()
   {
-    if (timer)
-      g_source_remove (timer);
-    timer = g_timeout_add_seconds_once (
-        8,
-        [] (gpointer data)
-          {
-            auto *b = static_cast<bar *> (data);
-            b->timer = 0;
-            gtk_label_set_text (b->latest, "");
-          },
-        this);
+    timer = gtk::after (8000, [this] { gtk_label_set_text (latest, ""); });
   }
 
   void
@@ -99,8 +90,10 @@ message_bar (message_log &log)
 {
   auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
   auto *button = gtk_button_new ();
-  auto *b = new bar{ log, GTK_LABEL (gtk_label_new (nullptr)),
-                     GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6)) };
+  // the row can outlive the log, and the log the row
+  auto b = std::make_shared<bar> (
+      log, GTK_LABEL (gtk_label_new (nullptr)),
+      GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6)));
   gtk_label_set_ellipsize (b->latest, PANGO_ELLIPSIZE_MIDDLE);
   gtk_label_set_xalign (b->latest, 0);
   gtk_button_set_child (GTK_BUTTON (button), GTK_WIDGET (b->latest));
@@ -109,26 +102,16 @@ message_bar (message_log &log)
   gtk_widget_set_hexpand (button, true);
   gtk_box_append (row, button);
   gtk_box_append (row, GTK_WIDGET (b->conditions));
-  g_signal_connect (button, "clicked",
-                    G_CALLBACK (+[] (GtkButton *button, message_log *log)
-                                  {
-                                    show_messages (
-                                        GTK_WINDOW (gtk_widget_get_root (
-                                            GTK_WIDGET (button))),
-                                        *log);
-                                  }),
-                    &log);
-  log.changed = [b] { b->refresh (); };
-  g_signal_connect (row, "destroy",
-                    G_CALLBACK (+[] (GtkWidget *, bar *shown)
-                                  {
-                                    shown->log.changed = {};
-                                    if (shown->timer)
-                                      g_source_remove (shown->timer);
-                                    delete shown;
-                                  }),
-                    b);
+  gtk::on (
+      button, "clicked", [&log] (GtkWidget *self)
+        { show_messages (GTK_WINDOW (gtk_widget_get_root (self)), log); });
+  log.changed = [weak = std::weak_ptr (b)]
+    {
+      if (const auto shown = weak.lock ())
+        shown->refresh ();
+    };
   b->refresh ();
+  gtk::attach<std::shared_ptr<bar>> (row, std::move (b));
   return GTK_WIDGET (row);
 }
 

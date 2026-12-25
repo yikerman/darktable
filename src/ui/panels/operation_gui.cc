@@ -8,6 +8,7 @@
 #include "ui/panels/operation_gui.hpp"
 #include "dt_hl_colorize_pick_cpu.h"
 #include "operation_panels.inc"
+#include "ui/gtk_ffi.hpp"
 
 #include <HalideBuffer.h>
 #include <algorithm>
@@ -28,6 +29,7 @@ struct tint_picker
   GtkWidget *slider, *button;
   GtkColorDialogButton *swatch;
   GdkRGBA shown{};
+  gtk::connections links{};
 
   void apply (std::array<float, 3> rgb);
 
@@ -90,9 +92,8 @@ struct fields
         else
           replace (field.key, std::int32_t (std::lround (value)));
       }
-    else if (active)
+    else if (const auto ending = std::exchange (active, {}))
       {
-        const auto ending = std::exchange (active, {});
         context.actions.send (
             session, end_drag{ *ending, phase == drag_phase::cancel });
       }
@@ -125,16 +126,9 @@ struct fields
     attached = false;
     pending.reset ();
     for (auto &tint : tints)
-      {
-        g_signal_handlers_disconnect_by_data (tint.button, &tint);
-        if (tint.swatch)
-          g_signal_handlers_disconnect_by_data (tint.swatch, &tint);
-      }
-    if (active)
-      {
-        const auto ending = std::exchange (active, {});
-        context.actions.send (context.editor.id (), end_drag{ *ending, true });
-      }
+      tint.links.clear ();
+    if (const auto ending = std::exchange (active, {}))
+      context.actions.send (context.editor.id (), end_drag{ *ending, true });
     for (const auto &[spec, widget] : widgets)
       if (spec->choices.empty ()
           && !std::holds_alternative<bool> (spec->initial))
@@ -145,8 +139,7 @@ struct fields
 fields &
 _fields (const panel_content &panel)
 {
-  return *static_cast<fields *> (
-      g_object_get_data (G_OBJECT (panel.widget), "dt-operation-fields"));
+  return **gtk::attached<std::shared_ptr<fields>> (panel.widget);
 }
 
 void
@@ -174,7 +167,7 @@ tint_picker::apply (std::array<float, 3> rgb)
 }
 
 void
-_pick (GtkButton *, tint_picker *p)
+_pick (tint_picker *p)
 {
   auto &owner = p->owner;
   const auto request = owner.context.pick;
@@ -193,7 +186,7 @@ _pick (GtkButton *, tint_picker *p)
 }
 
 void
-_choose (GtkColorDialogButton *button, GParamSpec *, tint_picker *p)
+_choose (GtkColorDialogButton *button, tint_picker *p)
 {
   const auto *rgba = gtk_color_dialog_button_get_rgba (button);
   if (!gdk_rgba_equal (rgba, &p->shown))
@@ -258,9 +251,12 @@ add_tint_picker (const panel_content &panel, const char *hue,
       = owner.tints.emplace_back (owner, hue, saturation, s, button, swatch);
   picker.refresh (present (owner.context.find<operation_values> (owner.id)));
   if (owner.context.pick)
-    g_signal_connect (button, "clicked", G_CALLBACK (_pick), &picker);
+    picker.links.push_back (
+        gtk::connect (button, "clicked", [p = &picker] { _pick (p); }));
   if (swatch)
-    g_signal_connect (swatch, "notify::rgba", G_CALLBACK (_choose), &picker);
+    picker.links.push_back (gtk::connect (
+        swatch, "notify::rgba", [p = &picker] (GtkColorDialogButton *chosen)
+          { _choose (chosen, p); }));
 }
 
 panel_content
@@ -280,7 +276,7 @@ field_panel (const panel_context &context, instance_id id, bool quick)
     return {};
   auto owner = std::make_shared<fields> (fields{ context, id, {}, true, {} });
   auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
-  g_object_set_data (G_OBJECT (box), "dt-operation-fields", owner.get ());
+  gtk::attach<std::shared_ptr<fields>> (box, owner);
   for (const auto &field : spec.fields)
     {
       GtkWidget *widget;
@@ -356,8 +352,7 @@ field_panel (const panel_context &context, instance_id id, bool quick)
   return { box,
            [owner, box]
              {
-               g_object_set_data (G_OBJECT (box), "dt-operation-fields",
-                                  nullptr);
+               gtk::detach<std::shared_ptr<fields>> (box);
                owner->unbind ();
              },
            [owner] (const instance &item)

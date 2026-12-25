@@ -9,6 +9,7 @@
 #include "runtime/analysis.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/panels/operation_gui.hpp"
 
 #include <HalideBuffer.h>
@@ -38,6 +39,7 @@ struct filter
   std::optional<gesture> active{};
   std::shared_ptr<edit_session::snapshot> pending{};
   float a = 0, b = 0, size = 2;
+  gtk::connection picking{};
 
   void
   refresh (const operation_values &p)
@@ -55,7 +57,8 @@ struct filter
     const auto &m = working_profile (DT_COLORSPACE_LIN_REC709).from_xyz;
     auto *surface = cairo_image_surface_create (CAIRO_FORMAT_RGB24, 8, 8);
     Halide::Runtime::Buffer<uint32_t, 2> cells (
-        reinterpret_cast<uint32_t *> (cairo_image_surface_get_data (surface)),
+        static_cast<uint32_t *> (
+            static_cast<void *> (cairo_image_surface_get_data (surface))),
         8, 8);
     const auto status
         = dt_hl_monochrome_swatch_cpu (a, b, size, m[0], m[1], m[2], m[3],
@@ -130,12 +133,10 @@ struct filter
                 256 * (.5 - std::clamp ((sample.y - g.top) / g.side, 0., 1.)),
                 size);
       }
-    if (active && (phase == drag_phase::end || phase == drag_phase::cancel))
-      {
-        const auto token = std::exchange (active, {});
+    if (phase == drag_phase::end || phase == drag_phase::cancel)
+      if (const auto token = std::exchange (active, {}))
         context.actions.send (session,
                               end_drag{ *token, phase == drag_phase::cancel });
-      }
   }
 
   bool
@@ -227,10 +228,8 @@ monochrome_panel (const panel_context &context, instance_id id)
   gtk_widget_set_sensitive (pick, bool (context.pick_area));
   gtk_box_insert_child_after (GTK_BOX (panel.widget), pick, area);
   if (context.pick_area)
-    g_signal_connect (
-        pick, "clicked",
-        G_CALLBACK (+[] (GtkButton *, filter *s) { s->pick (); }),
-        state.get ());
+    state->picking
+        = gtk::connect (pick, "clicked", [s = state.get ()] { s->pick (); });
   panel.primary = area;
   panel.refresh
       = [refresh = std::move (panel.refresh), state] (const instance &item)
@@ -238,10 +237,10 @@ monochrome_panel (const panel_context &context, instance_id id)
       refresh (item);
       state->refresh (std::get<operation_values> (item.params));
     };
-  panel.unbind = [unbind = std::move (panel.unbind), state, pick]
+  panel.unbind = [unbind = std::move (panel.unbind), state]
     {
       state->pending.reset ();
-      g_signal_handlers_disconnect_by_data (pick, state.get ());
+      state->picking = {};
       unbind_input (state->area);
       unbind ();
     };

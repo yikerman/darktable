@@ -7,7 +7,11 @@
 
 #pragma once
 
+#include "ui/gtk_ffi.hpp"
 #include "ui/lua/desktop.hpp"
+
+#include <map>
+#include <string_view>
 
 namespace dt::automation
 {
@@ -21,7 +25,8 @@ struct widget_cell : std::enable_shared_from_this<widget_cell>
   GtkWidget *widget = nullptr;
   record state{};
   std::function<void (const char *signal)> fire;
-  std::vector<std::pair<GObject *, gulong>> signals{};
+  gtk::connections links{};
+  std::map<std::string, GtkWidget *, std::less<>> parts{};
 
   widget_cell (const widget_kind &kind,
                std::function<void (const char *)> fire);
@@ -29,11 +34,13 @@ struct widget_cell : std::enable_shared_from_this<widget_cell>
   widget_cell (const widget_cell &) = delete;
 
   void release ();
-  void connect (gpointer instance, const char *gtk_signal, const char *name);
+  // name reaches the script
+  void connect (GtkWidget *part, const char *gtk_signal, const char *name);
   GtkWidget *
-  part (const char *name) const
+  part (std::string_view name) const
   {
-    return GTK_WIDGET (g_object_get_data (G_OBJECT (widget), name));
+    const auto found = parts.find (name);
+    return found == parts.end () ? nullptr : found->second;
   }
   GtkWidget *add_part (const char *name, GtkWidget *child);
 

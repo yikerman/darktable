@@ -91,7 +91,8 @@ render_view::accept (request_id id, frame_ptr frame)
 }
 
 bool
-render_view::poll (work_queue &queue, const renderer &render)
+render_view::poll (work_queue &queue, const renderer &render,
+                   std::function<void ()> finished)
 {
   if (active)
     {
@@ -125,7 +126,8 @@ render_view::poll (work_queue &queue, const renderer &render)
               auto frame = render (work->input, stop);
               check_canceled (stop);
               return frame;
-            });
+            },
+          std::move (finished));
       if (!task)
         {
           wanted.reset ();

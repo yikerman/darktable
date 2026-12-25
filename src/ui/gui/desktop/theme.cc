@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/desktop/theme.h"
+#include "ui/gtk_ffi.hpp"
 
 #include <mutex>
 
@@ -13,17 +14,6 @@ extern "C" void dt_theme_register_resource ();
 
 namespace dt
 {
-static void
-_diagnostic (GtkCssProvider *, GtkCssSection *section, GError *error,
-             std::string *message)
-{
-  if (!message->empty ())
-    return;
-  char *location = gtk_css_section_to_string (section);
-  *message = std::string (location) + ": " + error->message;
-  g_free (location);
-}
-
 static std::string
 _css (const theme_settings &settings)
 {
@@ -73,11 +63,21 @@ apply_theme (GdkDisplay *display, const theme_settings &settings)
 {
   static std::once_flag resources;
   std::call_once (resources, dt_theme_register_resource);
-  constexpr char key[] = "dt-theme";
-  auto *provider = gtk_css_provider_new ();
+  struct installed
+  {
+    gtk::owned<GtkCssProvider> provider;
+  };
+  gtk::owned<GtkCssProvider> provider (gtk_css_provider_new ());
   std::string message;
-  const auto handler = g_signal_connect (provider, "parsing-error",
-                                         G_CALLBACK (_diagnostic), &message);
+  auto diagnostics = gtk::connect (
+      provider.get (), "parsing-error",
+      [&] (GtkCssProvider *, GtkCssSection *section, GError *error)
+        {
+          if (!message.empty ())
+            return;
+          g_autofree char *location = gtk_css_section_to_string (section);
+          message = std::string (location) + ": " + error->message;
+        });
   auto css = _css (settings);
   if (!settings.stylesheet.empty ())
     {
@@ -87,21 +87,18 @@ apply_theme (GdkDisplay *display, const theme_settings &settings)
       g_free (uri);
       g_object_unref (file);
     }
-  gtk_css_provider_load_from_string (provider, css.c_str ());
-  g_signal_handler_disconnect (provider, handler);
+  gtk_css_provider_load_from_string (provider.get (), css.c_str ());
+  diagnostics = {};
   if (!message.empty ())
-    {
-      g_object_unref (provider);
-      return message;
-    }
+    return message;
 
-  if (auto *previous = g_object_get_data (G_OBJECT (display), key))
+  if (const auto *previous = gtk::attached<installed> (display))
     gtk_style_context_remove_provider_for_display (
-        display, GTK_STYLE_PROVIDER (previous));
+        display, GTK_STYLE_PROVIDER (previous->provider.get ()));
   gtk_style_context_add_provider_for_display (
-      display, GTK_STYLE_PROVIDER (provider),
+      display, GTK_STYLE_PROVIDER (provider.get ()),
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  g_object_set_data_full (G_OBJECT (display), key, provider, g_object_unref);
+  gtk::attach<installed> (display, std::move (provider));
   return {};
 }
 

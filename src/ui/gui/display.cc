@@ -10,6 +10,7 @@
 #define GDK_DISABLE_DEPRECATION_WARNINGS
 
 #include "ui/gui/display.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/presenter_wayland.hpp"
 
 #include <X11/extensions/Xrandr.h>
@@ -96,7 +97,8 @@ struct window_display::state
   std::unique_ptr<wayland_headroom> feedback{};
   std::optional<double> headroom{}; // reported
   double settled = 1;
-  guint timer = 0;
+  gtk::source timer{};
+  gtk::connections links{}, surface_links{};
 
   state (GtkWindow *w, bound_target p, listener l)
       : window (w), display (gtk_widget_get_display (GTK_WIDGET (w))),
@@ -104,15 +106,10 @@ struct window_display::state
         preference (std::move (p)), current{ preference, preference },
         managed (color_managed (display)), x11 (GDK_IS_X11_DISPLAY (display))
   {
-    g_signal_connect (
-        window, "map",
-        G_CALLBACK (+[] (GtkWidget *, state *s) { s->attach (); }), this);
-    g_signal_connect (
-        window, "unmap",
-        G_CALLBACK (+[] (GtkWidget *, state *s) { s->detach (); }), this);
-    g_signal_connect_swapped (monitors, "items-changed",
-                              G_CALLBACK (+[] (state *s) { s->update (); }),
-                              this);
+    links.push_back (gtk::connect (window, "map", [this] { attach (); }));
+    links.push_back (gtk::connect (window, "unmap", [this] { detach (); }));
+    links.push_back (
+        gtk::connect (monitors, "items-changed", [this] { update (); }));
     if (x11)
       {
         auto *x = gdk_x11_display_get_xdisplay (display);
@@ -121,24 +118,20 @@ struct window_display::state
         XGetWindowAttributes (x, root, &attributes);
         XSelectInput (x, root,
                       attributes.your_event_mask | PropertyChangeMask);
-        g_signal_connect (
+        links.push_back (gtk::connect (
             display, "xevent",
-            G_CALLBACK (+[] (GdkDisplay *, XEvent *event, state *s) -> gboolean
-                          {
-                            // any of them, since a new primary monitor changes
-                            // the numbers
-                            if (event->type == PropertyNotify
-                                && event->xproperty.window
-                                       == gdk_x11_display_get_xrootwindow (
-                                           s->display)
-                                && g_str_has_prefix (
-                                    gdk_x11_get_xatom_name_for_display (
-                                        s->display, event->xproperty.atom),
-                                    "_ICC_PROFILE"))
-                              s->update ();
-                            return false;
-                          }),
-            this);
+            [this] (GdkDisplay *, XEvent *event)
+              {
+                // any of them, since a new primary monitor changes the numbers
+                if (event->type == PropertyNotify
+                    && event->xproperty.window
+                           == gdk_x11_display_get_xrootwindow (display)
+                    && g_str_has_prefix (gdk_x11_get_xatom_name_for_display (
+                                             display, event->xproperty.atom),
+                                         "_ICC_PROFILE"))
+                  update ();
+                return false;
+              }));
       }
     if (gtk_widget_get_mapped (GTK_WIDGET (window)))
       attach ();
@@ -147,23 +140,14 @@ struct window_display::state
     changed = std::move (l);
   }
 
-  ~state ()
-  {
-    detach ();
-    g_signal_handlers_disconnect_by_data (display, this);
-    g_signal_handlers_disconnect_by_data (monitors, this);
-    if (window)
-      g_signal_handlers_disconnect_by_data (window, this);
-  }
-
   void
   attach ()
   {
     surface = gtk_native_get_surface (GTK_NATIVE (window));
-    const auto moved = G_CALLBACK (+[] (state *s) { s->update (); });
     for (const char *signal :
          { "enter-monitor", "leave-monitor", "notify::scale" })
-      g_signal_connect_swapped (surface, signal, moved, this);
+      surface_links.push_back (
+          gtk::connect (surface, signal, [this] { update (); }));
     if (managed)
       feedback = std::make_unique<wayland_headroom> (
           surface, [this] (double peak) { report (peak); });
@@ -173,13 +157,11 @@ struct window_display::state
   void
   detach ()
   {
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
+    timer = {};
     feedback.reset ();
     headroom.reset ();
-    if (surface)
-      g_signal_handlers_disconnect_by_data (std::exchange (surface, nullptr),
-                                            this);
+    surface_links.clear ();
+    surface = nullptr;
   }
 
   // compositors describe every step of a brightness animation, and each
@@ -191,22 +173,13 @@ struct window_display::state
     if (first)
       settle ();
     else if (!timer && settled_headroom (peak) != settled)
-      timer = g_timeout_add (
-          1000,
-          [] (gpointer data) -> gboolean
-            {
-              auto &s = *static_cast<state *> (data);
-              s.timer = 0;
-              s.settle ();
-              return G_SOURCE_REMOVE;
-            },
-          this);
+      timer = gtk::after (1000, [this] { settle (); });
   }
 
   void
   settle ()
   {
-    settled = settled_headroom (*headroom);
+    settled = settled_headroom (headroom.value_or (1));
     update ();
   }
 
@@ -249,16 +222,9 @@ window_display::window_display (GtkWindow *window, bound_target preference,
     : data (std::make_unique<state> (window, std::move (preference),
                                      std::move (changed)))
 {
-  g_object_add_weak_pointer (G_OBJECT (window),
-                             reinterpret_cast<gpointer *> (&data->window));
 }
 
-window_display::~window_display ()
-{
-  if (data->window)
-    g_object_remove_weak_pointer (
-        G_OBJECT (data->window), reinterpret_cast<gpointer *> (&data->window));
-}
+window_display::~window_display () = default;
 
 const display_output &
 window_display::output () const

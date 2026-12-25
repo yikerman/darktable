@@ -36,6 +36,7 @@ public:
   std::size_t culling () const;
   bool step (int delta);
   std::span<const browse_row> rows () const;
+  void observe (std::function<void ()> selected); // by the user, in this table
 
 private:
   struct state;

@@ -115,41 +115,33 @@ _check (GtkBox *box, const char *label)
   return GTK_CHECK_BUTTON (widget);
 }
 
-void
-_disconnect (GtkWidget *w, gpointer data)
-{
-  g_signal_handlers_disconnect_by_data (w, data);
-  for (auto *child = gtk_widget_get_first_child (w); child;
-       child = gtk_widget_get_next_sibling (child))
-    _disconnect (child, data);
-}
 }
 
 mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
                           std::shared_ptr<bound_image> image,
                           edit_events &events)
-    : image (std::move (image)), canvas (GTK_WIDGET (g_object_ref (canvas))),
-      root (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5)))
+    : image (std::move (image)), canvas (gtk::hold (canvas)),
+      root (gtk::hold (GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5))))
 {
-  g_object_ref_sink (root);
-  gtk_box_prepend (page, GTK_WIDGET (root));
-  const auto button
-      = [this] (GtkBox *parent, const char *label, GCallback click)
+  gtk_box_prepend (page, GTK_WIDGET (root.get ()));
+  const auto connect = [this] (auto *emitter, const char *signal, auto run)
+    { links.push_back (gtk::connect (emitter, signal, std::move (run))); };
+  const auto button = [&] (GtkBox *parent, const char *label, auto run)
     {
       auto *b = gtk_button_new_with_label (label);
       gtk_box_append (parent, b);
-      g_signal_connect (b, "clicked", click, this);
+      connect (b, "clicked", std::move (run));
     };
-  target = _choice (root, _ ("operation"));
-  tools = _choice (root, _ ("tool"),
+  target = _choice (root.get (), _ ("operation"));
+  tools = _choice (root.get (), _ ("tool"),
                    { _ ("pan"), _ ("brush"), _ ("circle"), _ ("ellipse"),
                      _ ("gradient"), _ ("path"), _ ("move shape") });
   gtk_widget_set_name (GTK_WIDGET (tools), "mask-tool");
-  operation = _choice (root, _ ("combine"),
+  operation = _choice (root.get (), _ ("combine"),
                        { _ ("replace"), _ ("maximum"), _ ("minimum"),
                          _ ("difference"), _ ("sum"), _ ("exclusion"),
                          _ ("product"), _ ("screen") });
-  auto *brush = _section (root, _ ("brush and border"));
+  auto *brush = _section (root.get (), _ ("brush and border"));
   radius = _number (brush, _ ("radius (%)"), .05, 100, .05, 5);
   hardness = _number (brush, _ ("hardness (%)"), 0, 100, 1, 75);
   density = _number (brush, _ ("density (%)"), 0, 100, 1, 100);
@@ -157,7 +149,7 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
       brush, _ ("pen pressure"),
       { _ ("radius"), _ ("density"), _ ("hardness"), _ ("ignore") });
 
-  auto *blend = _section (root, _ ("blending"));
+  auto *blend = _section (root.get (), _ ("blending"));
   space = _choice (blend, _ ("space"),
                    { _ ("scene RGB"), _ ("display RGB"), _ ("Lab") });
   mode = _choice (blend, _ ("blend mode"));
@@ -165,57 +157,52 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
   mix = _number (blend, _ ("opacity (%)"), 0, 100, .1, 100);
   gain = _number (blend, _ ("gain (EV)"), -18, 18, .1, 0);
   button (blend, _ ("apply blending"),
-          G_CALLBACK (
-              +[] (GtkButton *, mask_editor *s)
-                {
-                  auto id = s->selected ();
-                  const auto n = gtk_drop_down_get_selected (s->mode);
-                  if (!id || n >= s->modes.size ())
-                    return;
-                  auto flags = s->modes[n];
-                  if (gtk_check_button_get_active (s->reverse))
-                    flags = dt_develop_blend_mode_t (
-                        unsigned (flags) | unsigned (DEVELOP_BLEND_REVERSE));
-                  s->send (set_blend{
-                      *id, _value (s->mix) / 100, flags,
-                      blend_space (gtk_drop_down_get_selected (s->space)),
-                      _value (s->gain) });
-                }));
-
-  forms = _choice (root, _ ("mask"));
+          [this]
+            {
+              const auto id = selected ();
+              const auto n = gtk_drop_down_get_selected (mode);
+              if (!id || n >= modes.size ())
+                return;
+              auto flags = modes[n];
+              if (gtk_check_button_get_active (reverse))
+                flags = dt_develop_blend_mode_t (
+                    unsigned (flags) | unsigned (DEVELOP_BLEND_REVERSE));
+              send (
+                  set_blend{ *id, _value (mix) / 100, flags,
+                             blend_space (gtk_drop_down_get_selected (space)),
+                             _value (gain) });
+            });
+  forms = _choice (root.get (), _ ("mask"));
   auto *link = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
-  gtk_box_append (root, GTK_WIDGET (link));
+  gtk_box_append (root.get (), GTK_WIDGET (link));
   button (link, _ ("use mask"),
-          G_CALLBACK (+[] (GtkButton *, mask_editor *s)
-                        {
-                          const auto target = s->selected ();
-                          const auto id = s->form ();
-                          if (target && id && s->last_id < INT64_MAX)
-                            s->send (s->compose (*target, *id,
-                                                 mask_id{ ++s->last_id }, {}));
-                        }));
+          [this]
+            {
+              const auto user = selected ();
+              const auto id = form ();
+              if (user && id && last_id < INT64_MAX)
+                send (compose (*user, *id, mask_id{ ++last_id }, {}));
+            });
   button (link, _ ("detach"),
-          G_CALLBACK (+[] (GtkButton *, mask_editor *s)
-                        {
-                          if (auto target = s->selected ())
-                            s->send (set_masks{ *target, {} });
-                        }));
+          [this]
+            {
+              if (const auto user = selected ())
+                send (set_masks{ *user, {} });
+            });
   button (link, _ ("delete"),
-          G_CALLBACK (+[] (GtkButton *, mask_editor *s)
-                        {
-                          const auto target = s->selected ();
-                          const auto id = s->form ();
-                          const auto *entry
-                              = target ? s->item (*target) : nullptr;
-                          if (!entry || !id)
-                            return;
-                          auto coverage = entry->coverage;
-                          if (coverage == id)
-                            coverage.reset ();
-                          s->send (set_masks{ *target, coverage, {}, id });
-                        }));
-
-  auto *params = _section (root, _ ("parametric mask"));
+          [this]
+            {
+              const auto user = selected ();
+              const auto id = form ();
+              const auto *entry = user ? item (*user) : nullptr;
+              if (!entry || !id)
+                return;
+              auto coverage = entry->coverage;
+              if (coverage == id)
+                coverage.reset ();
+              send (set_masks{ *user, coverage, {}, id });
+            });
+  auto *params = _section (root.get (), _ ("parametric mask"));
   source = _choice (params, _ ("sample"), { _ ("input"), _ ("candidate") });
   channel = _choice (params, _ ("channel"),
                      { _ ("gray"), _ ("red"), _ ("green"), _ ("blue"),
@@ -226,9 +213,8 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
   const float values[]{ 0, .25f, .75f, 1 };
   for (int i = 0; i < 4; ++i)
     limits[i] = _number (params, limit_names[i], -64, 64, .001, values[i]);
-  button (params, _ ("add channel"),
-          G_CALLBACK (+[] (GtkButton *, mask_editor *s) { s->add_band (); }));
-  auto *settings = _section (root, _ ("mask settings"));
+  button (params, _ ("add channel"), [this] { add_band (); });
+  auto *settings = _section (root.get (), _ ("mask settings"));
   name = GTK_ENTRY (_row (settings, _ ("name"), gtk_entry_new ()));
   gtk_entry_set_max_length (name, 255);
   enabled = _check (settings, _ ("enabled"));
@@ -242,54 +228,39 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
   first = _check (settings, _ ("feather before blur"));
   contrast = _number (settings, _ ("contrast"), -1, 1, .01, 0);
   brightness = _number (settings, _ ("brightness"), -1, 1, .01, 0);
-  button (settings, _ ("apply mask settings"),
-          G_CALLBACK (+[] (GtkButton *, mask_editor *s) { s->apply (); }));
+  button (settings, _ ("apply mask settings"), [this] { apply (); });
   error = GTK_LABEL (gtk_label_new (nullptr));
   gtk_label_set_wrap (error, true);
-  gtk_box_append (root, GTK_WIDGET (error));
-  g_signal_connect (
-      target, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *, GParamSpec *, mask_editor *s)
-                    {
-                      if (!s->updating)
-                        s->refresh ();
-                    }),
-      this);
-  g_signal_connect (
-      forms, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *, GParamSpec *, mask_editor *s)
-                    {
-                      if (s->updating)
-                        return;
-                      s->take_canvas ();
-                      s->refresh (s->form ());
-                    }),
-      this);
-  g_signal_connect (
-      space, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *, GParamSpec *, mask_editor *s)
-                    {
-                      if (!s->updating)
-                        s->refresh_modes (DEVELOP_BLEND_NORMAL2);
-                    }),
-      this);
-  g_signal_connect (
-      tools, "notify::selected",
-      G_CALLBACK (+[] (GtkDropDown *, GParamSpec *, mask_editor *s)
-                    {
-                      s->cancel ();
-                      if (gtk_drop_down_get_selected (s->tools))
-                        s->take_canvas ();
-                    }),
-      this);
-  g_signal_connect (
-      root, "map",
-      G_CALLBACK (+[] (GtkWidget *, mask_editor *s) { s->take_canvas (); }),
-      this);
-  g_signal_connect (
-      root, "unmap",
-      G_CALLBACK (+[] (GtkWidget *, mask_editor *s) { s->claim.reset (); }),
-      this);
+  gtk_box_append (root.get (), GTK_WIDGET (error));
+  connect (target, "notify::selected",
+           [this]
+             {
+               if (!updating)
+                 refresh ();
+             });
+  connect (forms, "notify::selected",
+           [this]
+             {
+               if (updating)
+                 return;
+               take_canvas ();
+               refresh (form ());
+             });
+  connect (space, "notify::selected",
+           [this]
+             {
+               if (!updating)
+                 refresh_modes (DEVELOP_BLEND_NORMAL2);
+             });
+  connect (tools, "notify::selected",
+           [this]
+             {
+               cancel ();
+               if (gtk_drop_down_get_selected (tools))
+                 take_canvas ();
+             });
+  connect (root.get (), "map", [this] { take_canvas (); });
+  connect (root.get (), "unmap", [this] { claim.reset (); });
   subscription = events.subscribe (
       [this] (const edit_event &event)
         {
@@ -306,11 +277,9 @@ mask_editor::~mask_editor ()
 {
   subscription.reset ();
   claim.reset ();
-  _disconnect (GTK_WIDGET (root), this);
-  if (auto *page = gtk_widget_get_parent (GTK_WIDGET (root)))
-    gtk_box_remove (GTK_BOX (page), GTK_WIDGET (root));
-  g_object_unref (root);
-  g_object_unref (canvas);
+  links.clear ();
+  if (auto *page = gtk_widget_get_parent (GTK_WIDGET (root.get ())))
+    gtk_box_remove (GTK_BOX (page), GTK_WIDGET (root.get ()));
 }
 
 std::optional<instance_id>
@@ -431,7 +400,7 @@ mask_editor::refresh (std::optional<mask_id> focus)
                        + " " + std::to_string (entry.id.value));
     }
   _options (target, names, _index (targets, prior));
-  gtk_widget_set_sensitive (GTK_WIDGET (root), !targets.empty ());
+  gtk_widget_set_sensitive (GTK_WIDGET (root.get ()), !targets.empty ());
   if (auto id = selected ())
     {
       const auto &entry = present (find_instance (doc, *id));
@@ -479,7 +448,7 @@ mask_editor::refresh (std::optional<mask_id> focus)
         }
     }
   updating = false;
-  gtk_widget_queue_draw (canvas);
+  gtk_widget_queue_draw (canvas.get ());
 }
 
 bool
@@ -522,10 +491,16 @@ mask_editor::apply ()
 {
   const auto target = selected ();
   const auto id = form ();
-  const auto *entry = target ? item (*target) : nullptr;
-  if (!entry || !id)
+  if (!target || !id)
     return;
-  auto part = image->document.editor.current ()->masks.at (*id);
+  const auto *entry = item (*target);
+  if (!entry)
+    return;
+  const auto root = image->document.editor.current ();
+  const auto found = root->masks.find (*id);
+  if (found == root->masks.end ())
+    return;
+  auto part = found->second;
   part.enabled = gtk_check_button_get_active (enabled);
   part.invert = gtk_check_button_get_active (invert);
   part.name = gtk_editable_get_text (GTK_EDITABLE (name));
@@ -566,11 +541,11 @@ mask_editor::add_band ()
 void
 mask_editor::take_canvas ()
 {
-  if (!gtk_widget_get_mapped (GTK_WIDGET (root))
+  if (!gtk_widget_get_mapped (GTK_WIDGET (root.get ()))
       || (claim && claim->active ()))
     return;
   claim = claim_canvas (
-      canvas,
+      canvas.get (),
       { .drag = [this] (drag_phase phase, pointer_sample p,
                         const canvas_frame &frame)
           { return drag (phase, p, frame); },
@@ -590,14 +565,16 @@ mask_editor::cancel ()
 }
 
 void
-mask_editor::preview (pointer_sample event, const canvas_frame &shown)
+mask_editor::preview (drawing &d, pointer_sample event,
+                      const canvas_frame &shown)
 {
-  auto &d = *active;
   const auto target = d.token.instance;
-  const auto coordinates = shown.project (d.anchor).value ();
+  const auto coordinates = shown.project (d.anchor);
+  if (!coordinates)
+    return;
   const auto p
-      = coordinates.normalize (shown.map.reverse ({ event.x, event.y }));
-  const auto frame = coordinates.bounds;
+      = coordinates->normalize (shown.map.reverse ({ event.x, event.y }));
+  const auto frame = coordinates->bounds;
   const float side = std::min (frame.width, frame.height);
   const float dx = (p.x - d.origin.x) * frame.width / side;
   const float dy = (p.y - d.origin.y) * frame.height / side;
@@ -647,7 +624,7 @@ mask_editor::preview (pointer_sample event, const canvas_frame &shown)
         d.paint.closed = path && d.paint.knots.size () >= 3;
         if (path && !d.paint.closed)
           {
-            gtk_widget_queue_draw (canvas);
+            gtk_widget_queue_draw (canvas.get ());
             return;
           }
         shape.value = d.paint;
@@ -708,34 +685,39 @@ mask_editor::drag (drag_phase phase, pointer_sample point,
       if (pick.x < b.x - .5 || pick.x >= b.x + b.width - .5
           || pick.y < b.y - .5 || pick.y >= b.y + b.height - .5)
         return false;
-      if (kind == tool::move && !form ())
-        return false;
-      const auto anchor
-          = kind == tool::move
-                ? editor.accepted ()->masks.at (*form ()).producer
-                : *target;
+      auto anchor = *target;
+      const auto moved = kind == tool::move ? form () : std::nullopt;
+      if (kind == tool::move)
+        {
+          const auto root = editor.accepted ();
+          const auto found
+              = moved ? root->masks.find (*moved) : root->masks.end ();
+          if (found == root->masks.end ())
+            return false;
+          anchor = found->second.producer;
+        }
       const auto coordinates = frame.project (anchor);
       if (!coordinates)
         return false;
       const auto token = image->actions.begin (editor.id (), *target);
       if (!token)
         return false;
-      const auto id = kind == tool::move ? *form () : mask_id{ ++last_id };
+      const auto id = moved ? *moved : mask_id{ ++last_id };
       active.emplace (*token, kind, id, mask_id{ ++last_id }, anchor,
                       coordinates->normalize (pick));
     }
   if (!active)
     return false;
-  if (phase == drag_phase::cancel || editor.dragging () != active->token)
+  const auto token = active->token;
+  if (phase == drag_phase::cancel || editor.dragging () != token)
     {
       cancel ();
       return true;
     }
   if (phase != drag_phase::end || point.pressure > 0)
-    preview (point, frame);
+    preview (*active, point, frame);
   if (phase == drag_phase::end)
     {
-      const auto token = active->token;
       active.reset ();
       send (end_drag{ token });
       refresh ();
@@ -757,8 +739,8 @@ mask_editor::overlay (GtkSnapshot *snapshot, const canvas_frame &frame)
   if (!coordinates || !shape)
     return;
   const auto rect
-      = GRAPHENE_RECT_INIT (0, 0, float (gtk_widget_get_width (canvas)),
-                            float (gtk_widget_get_height (canvas)));
+      = GRAPHENE_RECT_INIT (0, 0, float (gtk_widget_get_width (canvas.get ())),
+                            float (gtk_widget_get_height (canvas.get ())));
   auto *cr = gtk_snapshot_append_cairo (snapshot, &rect);
   trace_shape (cr, *shape, *coordinates, map);
   paint_trace (cr);

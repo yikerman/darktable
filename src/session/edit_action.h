@@ -113,6 +113,9 @@ public:
                                 std::optional<exposure_field> field = {});
   action_result send (session_id id, edit_command command);
 
+  // the end of a gesture that changed nothing has no event. must not throw
+  std::function<void ()> gesture_ended{};
+
 private:
   edit_result apply (const edit_command &command);
   edit_session &session;

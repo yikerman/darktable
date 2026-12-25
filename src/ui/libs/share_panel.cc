@@ -7,6 +7,7 @@
 
 #include "ui/libs/share_panel.hpp"
 #include "catalog/catalog_facts.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 
 #include <algorithm>
@@ -112,7 +113,11 @@ struct sheet : std::enable_shared_from_this<sheet>
   std::vector<album> choices;
   std::vector<account> accounts;
   std::optional<job<response>> pending;
-  guint timer = 0;
+  gtk::wakeup answered{ [this]
+                          {
+                            const auto held = shared_from_this ();
+                            finish ();
+                          } };
   std::uint64_t generation = 0, submitted = 0;
   bool closed = false, complete = false;
 
@@ -130,8 +135,6 @@ struct sheet : std::enable_shared_from_this<sheet>
   close ()
   {
     closed = true;
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
     if (pending)
       pending->cancel ();
   }
@@ -314,13 +317,14 @@ struct sheet : std::enable_shared_from_this<sheet>
   void
   finish ()
   {
-    auto work = std::move (*pending);
-    pending.reset ();
+    auto work = take_finished (pending);
+    if (closed || !work)
+      return;
     busy (false);
     gtk_label_set_text (message, "");
     try
       {
-        auto value = work.get ();
+        auto value = work->get ();
         if (submitted != generation && !std::holds_alternative<report> (value))
           return;
         if (auto *list = std::get_if<std::vector<album>> (&value))
@@ -374,29 +378,12 @@ struct sheet : std::enable_shared_from_this<sheet>
     if (pending || complete)
       return;
     submitted = generation;
-    pending = workers.submit (std::move (task));
+    pending = workers.submit (std::move (task), answered.remote ());
     if (!pending)
       throw std::runtime_error (_ ("sharing queue is closed"));
     gtk_widget_set_visible (GTK_WIDGET (dialog.feedback), false);
     gtk_label_set_text (message, progress);
     busy (true);
-    using ticket = std::weak_ptr<sheet>;
-    timer = g_timeout_add_full (
-        G_PRIORITY_DEFAULT, 30,
-        [] (gpointer data) -> gboolean
-          {
-            auto owner = static_cast<ticket *> (data)->lock ();
-            if (!owner || owner->closed)
-              return G_SOURCE_REMOVE;
-            const auto state = owner->pending->status ();
-            if (state == job_status::accepted || state == job_status::running)
-              return G_SOURCE_CONTINUE;
-            owner->timer = 0;
-            owner->finish ();
-            return G_SOURCE_REMOVE;
-          },
-        new ticket (weak_from_this ()),
-        [] (gpointer data) { delete static_cast<ticket *> (data); });
   }
 
   void
@@ -504,23 +491,18 @@ struct sheet : std::enable_shared_from_this<sheet>
         bind ([] (sheet &s, unsigned n)
                 { gtk_widget_set_visible (GTK_WIDGET (s.create), n == 0); }));
     for (auto *entry : { server, user, password })
-      g_signal_connect_object (
-          entry, "changed",
-          G_CALLBACK (+[] (GtkEditable *field, GtkWindow *w)
-                        {
-                          auto owner = static_cast<std::shared_ptr<sheet> *> (
-                              g_object_get_data (G_OBJECT (w), "dt-share"));
-                          if (!owner || (*owner)->closed)
-                            return;
-                          auto &s = **owner;
-                          ++s.generation;
-                          if (field != GTK_EDITABLE (s.password))
-                            gtk_editable_set_text (GTK_EDITABLE (s.password),
-                                                   "");
-                          if (!s.choices.empty ())
-                            s.reset_albums ();
-                        }),
-          dialog.window, G_CONNECT_DEFAULT);
+      gtk::on (entry, "changed",
+               [weak = weak_from_this ()] (GtkEditable *field)
+                 {
+                   const auto s = weak.lock ();
+                   if (!s || s->closed)
+                     return;
+                   ++s->generation;
+                   if (field != GTK_EDITABLE (s->password))
+                     gtk_editable_set_text (GTK_EDITABLE (s->password), "");
+                   if (!s->choices.empty ())
+                     s->reset_albums ();
+                 });
     level = choice (remote, _ ("visible to"),
                     { _ ("only me"), _ ("family"), _ ("friends"),
                       _ ("contacts"), _ ("everyone") },
@@ -571,9 +553,8 @@ struct sheet : std::enable_shared_from_this<sheet>
     changed (kind, bind ([] (sheet &s, unsigned n) { s.select (n); }));
     unresolved ();
 
-    g_signal_connect (
-        dialog.window, "unmap",
-        G_CALLBACK (+[] (GtkWidget *, sheet *s) { s->close (); }), this);
+    // the window owns this sheet
+    gtk::on (dialog.window, "unmap", [this] { close (); });
     gtk_window_present (dialog.window);
   }
 };
@@ -588,10 +569,7 @@ show (GtkWindow *parent, work_queue &workers, std::filesystem::path database,
   auto panel = std::make_shared<sheet> (
       parent, workers, std::move (database), std::move (batch),
       std::move (external), std::move (vault));
-  using owner = std::shared_ptr<sheet>;
-  g_object_set_data_full (G_OBJECT (panel->dialog.window), "dt-share",
-                          new owner (panel), [] (gpointer value)
-                            { delete static_cast<owner *> (value); });
+  gtk::attach<std::shared_ptr<sheet>> (panel->dialog.window, panel);
   try
     {
       panel->build ();

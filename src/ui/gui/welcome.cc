@@ -7,6 +7,7 @@
 
 #include "ui/gui/welcome.hpp"
 #include "catalog/retention.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
@@ -72,50 +73,60 @@ _collect (const fs::path &catalog)
   return {};
 }
 
+namespace
+{
+// keeps the application running, which owns it
+struct preparation
+{
+  gtk::weak<GtkApplication> app;
+  std::function<void (std::string)> ready;
+  work_queue worker{ 1 };
+  std::optional<job<std::string>> result{};
+  gtk::weak<GtkWindow> window{};
+  gtk::wakeup finished{ [this]
+                          {
+                            // the next step can prepare another catalog
+                            const auto self
+                                = gtk::detach<preparation> (app.get ());
+                            ready (result.value ().get ());
+                          } };
+  // nobody needs to see a quick one
+  gtk::source patience{ gtk::after (400, [this] { show (); }) };
+
+  preparation (GtkApplication *app, std::function<void (std::string)> ready)
+      : app (app), ready (std::move (ready))
+  {
+    g_application_hold (G_APPLICATION (app));
+  }
+  ~preparation ()
+  {
+    if (window)
+      gtk_window_destroy (window.get ());
+    if (app)
+      g_application_release (G_APPLICATION (app.get ()));
+  }
+
+  void
+  show ()
+  {
+    window = open_window (app.get (), "darktable");
+    gtk_window_set_default_size (window.get (), 360, 120);
+    gtk_window_set_deletable (window.get (), false);
+    gtk_window_set_child (window.get (),
+                          gtk_label_new (_ ("preparing the catalog")));
+    gtk_window_present (window.get ());
+  }
+};
+}
+
 void
 prepare_catalog (GtkApplication *app, const fs::path &catalog,
                  std::function<void (std::string)> ready)
 {
-  struct work
-  {
-    GtkApplication *app;
-    std::function<void (std::string)> ready;
-    work_queue worker{ 1 };
-    std::optional<job<std::string>> result{};
-    GtkWindow *window = nullptr;
-    int polls = 0;
-  };
-  auto *w = new work{ app, std::move (ready) };
-  w->result = w->worker.submit ([catalog] (std::stop_token)
-                                  { return _collect (catalog); });
-  g_application_hold (G_APPLICATION (app));
-  g_timeout_add (
-      10,
-      [] (gpointer data) -> gboolean
-        {
-          auto *w = static_cast<work *> (data);
-          const auto status = w->result->status ();
-          if (status == job_status::accepted || status == job_status::running)
-            {
-              if (++w->polls == 40)
-                {
-                  w->window = open_window (w->app, "darktable");
-                  gtk_window_set_default_size (w->window, 360, 120);
-                  gtk_window_set_deletable (w->window, false);
-                  gtk_window_set_child (
-                      w->window, gtk_label_new (_ ("preparing the catalog")));
-                  gtk_window_present (w->window);
-                }
-              return G_SOURCE_CONTINUE;
-            }
-          std::unique_ptr<work> done (w);
-          done->ready (done->result->get ());
-          if (done->window)
-            gtk_window_destroy (done->window);
-          g_application_release (G_APPLICATION (done->app));
-          return G_SOURCE_REMOVE;
-        },
-      w);
+  auto &w = gtk::attach<preparation> (app, app, std::move (ready));
+  w.result = w.worker.submit ([catalog] (std::stop_token)
+                                { return _collect (catalog); },
+                              w.finished.remote ());
 }
 
 void
@@ -160,22 +171,12 @@ choose_catalog (GtkApplication *app, GtkWindow *parent,
                  [=] { ask_file (file_choice::open, _ ("open a catalog")); });
   files::button (dialog.buttons, _ ("create"), [=]
                    { ask_file (file_choice::save, _ ("create a catalog")); });
-  g_signal_connect_data (
-      dialog.window, "destroy",
-      G_CALLBACK (+[] (GtkWidget *, std::function<void ()> *closed)
-                    {
-                      if (*closed)
-                        (*closed) ();
-                    }),
-      new std::function<void ()> (
-          [answered, dismissed = std::move (dismissed)]
-            {
-              if (!*answered && dismissed)
-                dismissed ();
-            }),
-      [] (gpointer data, GClosure *)
-        { delete static_cast<std::function<void ()> *> (data); },
-      G_CONNECT_DEFAULT);
+  gtk::on (dialog.window, "destroy",
+           [answered, dismissed = std::move (dismissed)]
+             {
+               if (!*answered && dismissed)
+                 dismissed ();
+             });
   gtk_window_present (dialog.window);
 }
 

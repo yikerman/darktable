@@ -7,6 +7,7 @@
 
 #include "ui/views/print.hpp"
 #include "ui/dtgtk/thumbtable.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/presenter.hpp"
 #include "ui/libs/print_settings.hpp"
@@ -26,22 +27,27 @@ using namespace printing;
 struct DtSheet
 {
   GtkWidget parent;
-  void (*draw) (GtkSnapshot *, void *);
-  void *owner;
 };
 
 using DtSheetClass = GtkWidgetClass;
 G_DEFINE_FINAL_TYPE (DtSheet, dt_sheet, GTK_TYPE_WIDGET)
 
+struct sheet_content
+{
+  std::function<void (GtkSnapshot *)> draw;
+};
+
+void
+_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  if (const auto *content = gtk::attached<sheet_content> (widget))
+    content->draw (snapshot);
+}
+
 void
 dt_sheet_class_init (DtSheetClass *type)
 {
-  type->snapshot = [] (GtkWidget *widget, GtkSnapshot *snapshot)
-    {
-      auto *page = reinterpret_cast<DtSheet *> (widget);
-      if (page->owner)
-        page->draw (snapshot, page->owner);
-    };
+  type->snapshot = gtk::entry<_snapshot>;
 }
 
 void
@@ -78,13 +84,6 @@ struct canvas_map
     return { (x - left) / scale, (y - top) / scale };
   }
 };
-
-bool
-_complete (const auto &work)
-{
-  return work && work->status () != job_status::accepted
-         && work->status () != job_status::running;
-}
 
 void
 _retire (auto &work)
@@ -135,7 +134,9 @@ struct print_view::state : std::enable_shared_from_this<state>
   std::optional<job<proof_result>> loading;
   std::optional<job<std::vector<printer>>> searching;
   std::optional<job<receipt>> printing;
-  guint timer = 0, pending = 0;
+  gtk::wakeup arrived{ [this] { collect (); } };
+  gtk::source pending{}; // the proof waits for a pause in the changes
+  gtk::connections links{};
   bool mapped = false;
   // the page turns with a single photo until the layout is edited
   bool follow = false;
@@ -173,10 +174,8 @@ struct print_view::state : std::enable_shared_from_this<state>
     gtk_accessible_update_property (GTK_ACCESSIBLE (canvas),
                                     GTK_ACCESSIBLE_PROPERTY_LABEL,
                                     _ ("print preview"), -1);
-    auto *surface = reinterpret_cast<DtSheet *> (canvas);
-    surface->owner = this;
-    surface->draw = [] (GtkSnapshot *s, void *owner)
-      { static_cast<state *> (owner)->snapshot (s); };
+    gtk::attach<sheet_content> (canvas,
+                                [this] (GtkSnapshot *s) { snapshot (s); });
     auto *warning = GTK_LABEL (
         gtk_label_new (_ ("a print job may have been accepted - check the "
                           "print queue before printing again")));
@@ -266,28 +265,24 @@ struct print_view::state : std::enable_shared_from_this<state>
             selected = hit (point);
             return insert (drop->versions.front (), point);
           });
-    g_signal_connect (root, "map",
-                      G_CALLBACK (+[] (GtkWidget *, state *s)
-                                    {
-                                      s->mapped = true;
-                                      s->command (s->boxes.empty ()
-                                                      ? action::select
-                                                      : action::preview);
-                                      if (s->controls->remembers_printer ())
-                                        s->command (action::discover);
-                                      s->review ();
-                                    }),
-                      this);
-    g_signal_connect (root, "unmap",
-                      G_CALLBACK (+[] (GtkWidget *, state *s) { s->stop (); }),
-                      this);
+    links.push_back (gtk::connect (
+        root, "map",
+        [this]
+          {
+            mapped = true;
+            command (boxes.empty () ? action::select : action::preview);
+            if (controls->remembers_printer ())
+              command (action::discover);
+            review ();
+          }));
+    links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
     availability ();
   }
 
   ~state ()
   {
     stop ();
-    g_signal_handlers_disconnect_by_data (root, this);
+    links.clear ();
     unbind_input (canvas);
     unbind_input (root);
     unbind_transfer (canvas);
@@ -295,7 +290,7 @@ struct print_view::state : std::enable_shared_from_this<state>
       unbind_transfer (strip->widget ());
     strip.reset ();
     controls.reset ();
-    reinterpret_cast<DtSheet *> (canvas)->owner = nullptr;
+    gtk::detach<sheet_content> (canvas);
     g_object_unref (root);
   }
 
@@ -421,10 +416,7 @@ struct print_view::state : std::enable_shared_from_this<state>
         {
           g_warning ("cannot save print settings - %s", e.what ());
         }
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
-    if (pending)
-      g_source_remove (std::exchange (pending, 0));
+    pending = {};
     revert ();
     cancel_transfer (canvas);
     _retire (loading);
@@ -451,58 +443,50 @@ struct print_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  schedule ()
+  collect ()
   {
-    availability ();
-    if (timer || !busy ())
+    const auto held = shared_from_this ();
+    if (!mapped)
       return;
-    timer = g_timeout_add (
-        24,
-        [] (gpointer data) -> gboolean
-          {
-            auto s = static_cast<state *> (data)->shared_from_this ();
-            try
-              {
-                s->poll ();
-              }
-            catch (const job_canceled &)
-              {
-                s->message (_ ("canceled"));
-              }
-            catch (const std::exception &e)
-              {
-                s->message (e.what ());
-              }
-            if (!s->mapped)
-              return G_SOURCE_REMOVE;
-            s->availability ();
-            if (s->busy ())
-              return G_SOURCE_CONTINUE;
-            s->timer = 0;
-            return G_SOURCE_REMOVE;
-          },
-        this);
+    // each failure is its own, one call can stand for several results
+    try
+      {
+        poll ();
+      }
+    catch (const job_canceled &)
+      {
+        message (_ ("canceled"));
+        arrived ();
+      }
+    catch (const std::exception &e)
+      {
+        message (e.what ());
+        arrived ();
+      }
+    if (mapped)
+      availability ();
   }
 
   void
   poll ()
   {
-    if (_complete (searching))
+    if (auto done = take_finished (searching))
       {
-        auto devices = std::exchange (searching, {})->get ();
+        auto devices = done->get ();
         if (devices.empty ())
           message (_ ("no printers found"));
         controls->destinations (std::move (devices));
         invalidate ();
       }
-    if (_complete (loading))
+    if (auto done = take_finished (loading))
       {
-        auto proof = std::exchange (loading, {})->get ();
+        auto proof = done->get ();
         if (std::exchange (follow, false) && proof.images.size () == 1)
           if (const auto &photo = proof.images.front ().original;
               controls->orient (photo.width > photo.height))
             {
               invalidate ();
+              arrived ();
               return;
             }
         std::vector<tile> textures;
@@ -522,9 +506,9 @@ struct print_view::state : std::enable_shared_from_this<state>
                      ? _ ("printer limits increased the page margins")
                      : _ ("proof ready"));
       }
-    if (_complete (printing))
+    if (auto done = take_finished (printing))
       {
-        const auto receipt = std::exchange (printing, {})->get ();
+        const auto receipt = done->get ();
         switch (receipt.status)
           {
           case handoff_status::unknown:
@@ -576,8 +560,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   invalidate ()
   {
     _retire (loading);
-    if (pending)
-      g_source_remove (std::exchange (pending, 0));
+    pending = {};
     accepted.reset ();
     frames.clear ();
     availability ();
@@ -589,25 +572,20 @@ struct print_view::state : std::enable_shared_from_this<state>
         message (_ ("select a photograph in the filmstrip"));
         return;
       }
-    pending = g_timeout_add (
-        80,
-        [] (gpointer data) -> gboolean
-          {
-            auto *s = static_cast<state *> (data);
-            s->pending = 0;
-            try
-              {
-                s->prepare ();
-              }
-            catch (const std::exception &e)
-              {
-                s->message (e.what ());
-              }
-            s->availability ();
-            return G_SOURCE_REMOVE;
-          },
-        this);
-    schedule ();
+    pending = gtk::after (80,
+                          [this]
+                            {
+                              try
+                                {
+                                  prepare ();
+                                }
+                              catch (const std::exception &e)
+                                {
+                                  message (e.what ());
+                                }
+                              availability ();
+                            });
+    availability ();
   }
 
   void
@@ -628,7 +606,8 @@ struct print_view::state : std::enable_shared_from_this<state>
                 capture (db, std::move (plan), stop));
             return proof_result{ images, proof (*images, monitor, edge,
                                                 *engine, stop) };
-          });
+          },
+        arrived.remote ());
     if (!loading)
       throw std::runtime_error (_ ("image queue closed"));
   }
@@ -646,11 +625,12 @@ struct print_view::state : std::enable_shared_from_this<state>
           {
             auto db = catalog_store::existing (path);
             return submit (db, device, key, ticket, *sheet, *engine, stop);
-          });
+          },
+        arrived.remote ());
     if (!printing)
       throw std::runtime_error (_ ("print queue closed"));
     message (_ ("preparing print document"));
-    schedule ();
+    availability ();
   }
 
   version_info
@@ -706,8 +686,7 @@ struct print_view::state : std::enable_shared_from_this<state>
           {
             if (printing)
               printing->cancel ();
-            if (pending)
-              g_source_remove (std::exchange (pending, 0));
+            pending = {};
             _retire (loading);
             _retire (searching);
             message (printing ? _ ("canceling print") : _ ("canceled"));
@@ -722,11 +701,12 @@ struct print_view::state : std::enable_shared_from_this<state>
           case action::discover:
             if (!searching && device.discover)
               {
-                searching = workers.submit (device.discover);
+                searching
+                    = workers.submit (device.discover, arrived.remote ());
                 if (!searching)
                   throw std::runtime_error (_ ("printer queue closed"));
                 message (_ ("finding printers"));
-                schedule ();
+                availability ();
               }
             return;
           case action::print:
@@ -883,7 +863,7 @@ struct print_view::state : std::enable_shared_from_this<state>
     const double pitch = controls->spacing (true);
     if (!drag->before)
       {
-        draw (point, pitch);
+        draw (drag->start, point, pitch);
         sync ();
         if (phase == drag_phase::end)
           {
@@ -948,7 +928,7 @@ struct print_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  draw (pixel_point point, double pitch)
+  draw (pixel_point from, pixel_point point, double pitch)
   {
     constexpr double smallest = 5; // mm. a click on the paper is not an area
     const auto &r = page.printable;
@@ -963,8 +943,8 @@ struct print_view::state : std::enable_shared_from_this<state>
         const auto [low, high] = std::minmax ({ place (a), place (b) });
         return std::pair{ low / length, (high - low) / length };
       };
-    const auto [x, w] = axis (drag->start.x, point.x, r.x, r.width);
-    const auto [y, h] = axis (drag->start.y, point.y, r.y, r.height);
+    const auto [x, w] = axis (from.x, point.x, r.x, r.width);
+    const auto [y, h] = axis (from.y, point.y, r.y, r.height);
     const bool visible = w * r.width >= smallest && h * r.height >= smallest;
     if (selected < boxes.size ())
       {

@@ -7,6 +7,7 @@
 
 #include "ui/bauhaus/controls.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,8 +21,6 @@ namespace dt::bauhaus
 namespace
 {
 constexpr double margin = 7;
-constexpr char slider_key[] = "dt-bauhaus-slider";
-constexpr char chooser_key[] = "dt-bauhaus-chooser";
 
 struct control
 {
@@ -279,19 +278,11 @@ using owner = std::shared_ptr<control>;
 static owner
 _control (GtkWidget *widget)
 {
-  return *static_cast<owner *> (
-      g_object_get_data (G_OBJECT (widget), slider_key));
-}
-
-// the panel can close inside the final update, after GTK has ended its drag
-static void
-_unmap (GtkWidget *widget, gpointer)
-{
-  _control (widget)->finish (drag_phase::cancel);
+  return *gtk::attached<owner> (widget);
 }
 
 static void
-_state_changed (GtkWidget *track, GtkStateFlags previous, gpointer)
+_state_changed (GtkWidget *track, GtkStateFlags previous)
 {
   // an entire panel can become insensitive while the track's own flag stays
   // set
@@ -301,33 +292,6 @@ _state_changed (GtkWidget *track, GtkStateFlags previous, gpointer)
                                  GTK_ACCESSIBLE_STATE_DISABLED,
                                  !gtk_widget_is_sensitive (track), -1);
   gtk_widget_queue_draw (track);
-}
-
-static void
-_spin (GtkSpinButton *spin, GtkWidget *widget)
-{
-  auto state = _control (widget);
-  if (!state->syncing)
-    state->commit (state->adjusted (gtk_spin_button_get_value (spin)));
-}
-
-static gboolean
-_entry_key (GtkEventControllerKey *, guint key, guint, GdkModifierType,
-            GtkWidget *widget)
-{
-  if (key != GDK_KEY_Escape)
-    return false;
-  auto state = _control (widget);
-  state->refresh ();
-  gtk_widget_grab_focus (state->track);
-  return true;
-}
-
-static void
-_reset (GtkButton *, GtkWidget *widget)
-{
-  auto state = _control (widget);
-  state->commit (state->reset);
 }
 
 static range_change
@@ -356,9 +320,9 @@ struct choices
 };
 
 static void
-_chosen (GtkDropDown *drop, GParamSpec *, gpointer data)
+_chosen (GtkDropDown *drop)
 {
-  auto &state = *static_cast<choices *> (data);
+  auto &state = *gtk::attached<choices> (drop);
   guint pos = gtk_drop_down_get_selected (drop);
   if (pos == state.selected || pos == GTK_INVALID_LIST_POSITION)
     return;
@@ -389,9 +353,7 @@ range (const char *label, limits bounds, std::vector<double> reset,
 
   auto *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class (box, "bauhaus-slider");
-  g_object_set_data_full (G_OBJECT (box), slider_key, new owner (state),
-                          [] (gpointer data)
-                            { delete static_cast<owner *> (data); });
+  gtk::attach<owner> (box, state);
 
   auto *header = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
   auto *title = GTK_LABEL (gtk_label_new (label));
@@ -430,20 +392,39 @@ range (const char *label, limits bounds, std::vector<double> reset,
   gtk_widget_add_css_class (state->track, "bauhaus-track");
   gtk_widget_set_focusable (state->track, true);
   gtk_widget_set_hexpand (state->track, true);
-  g_signal_connect (state->track, "state-flags-changed",
-                    G_CALLBACK (_state_changed), nullptr);
+  gtk::on (state->track, "state-flags-changed", _state_changed);
   gtk_box_append (GTK_BOX (box), state->track);
   state->refresh ();
 
-  g_signal_connect (box, "unmap", G_CALLBACK (_unmap), nullptr);
+  // the panel can close inside the final update, after GTK has ended its drag
+  gtk::on (box, "unmap", [] (GtkWidget *self)
+             { _control (self)->finish (drag_phase::cancel); });
+
+  // a child can outlive the box, which owns the state
   auto *keys = gtk_event_controller_key_new ();
-  g_signal_connect_object (keys, "key-pressed", G_CALLBACK (_entry_key), box,
-                           G_CONNECT_DEFAULT);
+  gtk::on (keys, "key-pressed",
+           [weak = std::weak_ptr (state)] (GtkEventControllerKey *, guint key)
+             {
+               const auto s = weak.lock ();
+               if (!s || key != GDK_KEY_Escape)
+                 return false;
+               s->refresh ();
+               gtk_widget_grab_focus (s->track);
+               return true;
+             });
   gtk_widget_add_controller (GTK_WIDGET (state->spin), keys);
-  g_signal_connect_object (state->spin, "value-changed", G_CALLBACK (_spin),
-                           box, G_CONNECT_DEFAULT);
-  g_signal_connect_object (button, "clicked", G_CALLBACK (_reset), box,
-                           G_CONNECT_DEFAULT);
+  gtk::on (state->spin, "value-changed",
+           [weak = std::weak_ptr (state)] (GtkSpinButton *spin)
+             {
+               if (const auto s = weak.lock (); s && !s->syncing)
+                 s->commit (s->adjusted (gtk_spin_button_get_value (spin)));
+             });
+  gtk::on (button, "clicked",
+           [weak = std::weak_ptr (state)]
+             {
+               if (const auto s = weak.lock ())
+                 s->commit (s->reset);
+             });
   bind_input (state->track,
               { .drag = [state] (drag_phase phase, pointer_sample point)
                   { state->drag (phase, point); },
@@ -525,11 +506,11 @@ GtkWidget *
 chooser (const char *label, const std::vector<option> &options, int selected,
          std::function<void (int)> changed)
 {
-  auto state = std::make_unique<choices> ();
+  choices state;
   for (const auto &item : options)
-    state->ids.push_back (item.id);
-  state->selected = state->index (selected);
-  state->changed = std::move (changed);
+    state.ids.push_back (item.id);
+  state.selected = state.index (selected);
+  state.changed = std::move (changed);
   auto *strings = gtk_string_list_new (nullptr);
   for (const auto &item : options)
     gtk_string_list_append (strings, item.label.c_str ());
@@ -537,20 +518,16 @@ chooser (const char *label, const std::vector<option> &options, int selected,
   gtk_widget_add_css_class (drop, "bauhaus-chooser");
   gtk_accessible_update_property (GTK_ACCESSIBLE (drop),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  gtk_drop_down_set_selected (GTK_DROP_DOWN (drop), state->selected);
-  g_signal_connect (drop, "notify::selected", G_CALLBACK (_chosen),
-                    state.get ());
-  g_object_set_data_full (G_OBJECT (drop), chooser_key, state.release (),
-                          [] (gpointer data)
-                            { delete static_cast<choices *> (data); });
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (drop), state.selected);
+  gtk::on (drop, "notify::selected", _chosen);
+  gtk::attach<choices> (drop, std::move (state));
   return drop;
 }
 
 void
 set_choice (GtkWidget *widget, int selected)
 {
-  auto &state = *static_cast<choices *> (
-      g_object_get_data (G_OBJECT (widget), chooser_key));
+  auto &state = *gtk::attached<choices> (widget);
   state.selected = state.index (selected);
   gtk_drop_down_set_selected (GTK_DROP_DOWN (widget), state.selected);
 }

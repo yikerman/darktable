@@ -6,6 +6,7 @@
 */
 
 #include "ui/views/slideshow.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/presenter.hpp"
 
 #include <algorithm>
@@ -17,16 +18,6 @@
 
 namespace dt
 {
-namespace
-{
-void
-_stop (guint &source)
-{
-  if (source)
-    g_source_remove (std::exchange (source, 0));
-}
-}
-
 struct slideshow::state
 {
   const browse_page sequence;
@@ -39,10 +30,13 @@ struct slideshow::state
   GtkWidget *root;
   GtkPicture *picture;
   GtkLabel *message;
-  GtkGesture *click;
   GdkSurface *surface = nullptr;
   int extent = 0;
-  guint poll = 0, timer = 0, hide = 0;
+  // between frames, so that a burst of events makes one request
+  gtk::source next{};
+  gtk::source timer{}, hide{};
+  gtk::wakeup rendered{ [this] { update (); } };
+  gtk::connections links{}, surface_links{};
   struct pending
   {
     std::size_t index;
@@ -61,9 +55,11 @@ struct slideshow::state
       throw std::invalid_argument (
           _ ("there are no images in this collection"));
     const auto &selection = collection.selection ();
-    const auto start
-        = selection.size () == 1 ? *selection.begin () : *collection.anchor ();
-    index = *collection.position (start);
+    const auto start = selection.size () == 1
+                           ? std::optional (*selection.begin ())
+                           : collection.anchor ();
+    if (const auto at = start ? collection.position (*start) : std::nullopt)
+      index = *at;
 
     root = gtk_overlay_new ();
     g_object_ref_sink (root);
@@ -85,36 +81,23 @@ struct slideshow::state
     gtk_widget_set_can_target (label, false);
     gtk_overlay_add_overlay (GTK_OVERLAY (root), label);
 
-    g_signal_connect (
+    links.push_back (gtk::connect (
         root, "map",
-        G_CALLBACK (
-            +[] (GtkWidget *w, state *s)
-              {
-                s->surface
-                    = gtk_native_get_surface (gtk_widget_get_native (w));
-                g_signal_connect (
-                    s->surface, "layout",
-                    G_CALLBACK (+[] (GdkSurface *, int, int, state *now)
-                                  { now->resize (); }),
-                    s);
-                g_signal_connect_swapped (
-                    s->surface, "notify::scale",
-                    G_CALLBACK (+[] (state *now) { now->resize (); }), s);
-                gtk_widget_grab_focus (w);
-                gtk_widget_set_cursor_from_name (w, "none");
-                s->resize ();
-              }),
-        this);
-    g_signal_connect (root, "unmap",
-                      G_CALLBACK (+[] (GtkWidget *, state *s) { s->stop (); }),
-                      this);
-    click = gtk_gesture_click_new ();
+        [this]
+          {
+            surface = gtk_native_get_surface (gtk_widget_get_native (root));
+            for (const char *signal : { "layout", "notify::scale" })
+              surface_links.push_back (
+                  gtk::connect (surface, signal, [this] { resize (); }));
+            gtk_widget_grab_focus (root);
+            gtk_widget_set_cursor_from_name (root, "none");
+            resize ();
+          }));
+    links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
+    auto *click = gtk_gesture_click_new ();
     gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
                                    GDK_BUTTON_PRIMARY);
-    g_signal_connect (click, "pressed",
-                      G_CALLBACK (+[] (GtkGestureClick *, int, double, double,
-                                       state *s) { s->advance (1); }),
-                      this);
+    links.push_back (gtk::connect (click, "pressed", [this] { advance (1); }));
     gtk_widget_add_controller (root, GTK_EVENT_CONTROLLER (click));
     bind_input (root,
                 { .motion =
@@ -166,9 +149,7 @@ struct slideshow::state
 
   ~state ()
   {
-    g_signal_handlers_disconnect_by_data (root, this);
-    g_signal_handlers_disconnect_by_data (click, this);
-    gtk_widget_remove_controller (root, GTK_EVENT_CONTROLLER (click));
+    links.clear ();
     unbind_input (root);
     stop ();
     g_object_unref (root);
@@ -178,10 +159,9 @@ struct slideshow::state
   stop ()
   {
     playing = false;
-    _stop (hide);
-    if (surface)
-      g_signal_handlers_disconnect_by_data (std::exchange (surface, nullptr),
-                                            this);
+    hide = {};
+    surface_links.clear ();
+    surface = nullptr;
     extent = 0;
     reset ();
   }
@@ -189,7 +169,7 @@ struct slideshow::state
   void
   cancel ()
   {
-    _stop (poll);
+    next = {};
     if (work)
       work->render.cancel ();
     work.reset ();
@@ -218,19 +198,13 @@ struct slideshow::state
   void
   transient ()
   {
-    _stop (hide);
-    hide = g_timeout_add (
-        1000,
-        [] (gpointer data) -> gboolean
-          {
-            auto *s = static_cast<state *> (data);
-            s->hide = 0;
-            gtk_widget_set_cursor_from_name (s->root, "none");
-            if (gtk_picture_get_paintable (s->picture))
-              gtk_label_set_text (s->message, "");
-            return G_SOURCE_REMOVE;
-          },
-        this);
+    hide = gtk::after (1000,
+                       [this]
+                         {
+                           gtk_widget_set_cursor_from_name (root, "none");
+                           if (gtk_picture_get_paintable (picture))
+                             gtk_label_set_text (message, "");
+                         });
   }
 
   void
@@ -249,20 +223,11 @@ struct slideshow::state
   void
   arm ()
   {
-    _stop (timer);
+    timer = {};
     // the visible image gets its entire interval even when decoding is slow
     if (!playing || !gtk_picture_get_paintable (picture))
       return;
-    timer = g_timeout_add (
-        delay * 1000,
-        [] (gpointer data) -> gboolean
-          {
-            auto *s = static_cast<state *> (data);
-            s->timer = 0;
-            s->advance (1);
-            return G_SOURCE_REMOVE;
-          },
-        this);
+    timer = gtk::after (delay * 1000, [this] { advance (1); });
   }
 
   void
@@ -275,7 +240,7 @@ struct slideshow::state
       advance (1);
     else
       {
-        _stop (timer);
+        timer = {};
         gtk_label_set_text (message, _ ("slideshow paused"));
         transient ();
       }
@@ -309,7 +274,7 @@ struct slideshow::state
   void
   present ()
   {
-    _stop (timer);
+    timer = {};
     const auto it = frames.find (index);
     auto *texture = it == frames.end () ? nullptr : it->second.get ();
     gtk_picture_set_paintable (picture,
@@ -330,39 +295,22 @@ struct slideshow::state
         gtk_label_set_text (message, texture ? "" : _ ("loading photograph"));
         arm ();
       }
-    // issue at most one request per tick when navigation events arrive in
-    // bursts
-    if (!poll)
-      poll = g_timeout_add (
-          12,
-          [] (gpointer data) -> gboolean
-            {
-              auto *s = static_cast<state *> (data);
-              if (s->update ())
-                return G_SOURCE_CONTINUE;
-              s->poll = 0;
-              return G_SOURCE_REMOVE;
-            },
-          this);
+    if (!next)
+      next = gtk::idle ([this] { update (); });
   }
 
-  bool
+  void
   update ()
   {
-    if (work)
+    if (auto ready = take_finished (work, &pending::render))
       {
-        const auto status = work->render.status ();
-        if (status == job_status::accepted || status == job_status::running)
-          return true;
-        auto ready = std::move (*work);
-        work.reset ();
-        auto &frame = frames[ready.index];
+        auto &frame = frames[ready->index];
         try
           {
-            const auto result = ready.render.get ();
+            const auto result = ready->render.get ();
             const auto &ticket = *result.ticket;
-            const auto &row = sequence.rows[ready.index];
-            if (ticket.cell == sequence.cell (ready.index)
+            const auto &row = sequence.rows[ready->index];
+            if (ticket.cell == sequence.cell (ready->index)
                 && ticket.version.id == row.id
                 && ticket.version.head == row.head
                 && ticket.version.source == row.source
@@ -373,9 +321,11 @@ struct slideshow::state
         catch (const std::exception &)
           {
           } // a failed neighbor becomes visible only when selected
-        if (ready.index == index)
+        if (ready->index == index)
           present ();
       }
+    if (work)
+      return;
     for (int offset : { 0, 1, 2, -1, -2 })
       {
         const auto slot = std::int64_t (index) + offset;
@@ -389,17 +339,17 @@ struct slideshow::state
               {
                 check_canceled (stop);
                 return load (row, size, stop);
-              });
+              },
+            rendered.remote ());
         if (!task)
           {
             play (false);
             gtk_label_set_text (message, _ ("slideshow queue closed"));
-            return false;
+            return;
           }
         work.emplace (i, std::move (*task));
-        return true;
+        return;
       }
-    return false;
   }
 };
 
@@ -424,7 +374,7 @@ slideshow::current () const
 bool
 slideshow::busy () const
 {
-  return data->poll != 0;
+  return data->next || data->work;
 }
 bool
 slideshow::playing () const

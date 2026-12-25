@@ -6,6 +6,7 @@
 */
 
 #include "catalog/backup.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/view_router.hpp"
 
 #include <algorithm>
@@ -38,25 +39,18 @@ const setting<int> keep{
 struct schedule
 {
   desk &owner;
-  guint timer;
+  gtk::source timer;
 
   explicit schedule (desk &d) : owner (d)
   {
-    timer = g_timeout_add_seconds (
-        3600,
-        [] (gpointer data) -> gboolean
-          {
-            static_cast<schedule *> (data)->check ();
-            return G_SOURCE_CONTINUE;
-          },
-        this);
     check ();
   }
-  ~schedule () { g_source_remove (timer); }
 
+  // every hour. a failure must not end this, so the next one comes first
   void
   check ()
   {
+    timer = gtk::after (3600 * 1000, [this] { check (); });
     const std::chrono::days days (owner.settings ().get (interval));
     if (days.count ()
         && !std::ranges::any_of (

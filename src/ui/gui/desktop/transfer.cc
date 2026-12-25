@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/desktop/transfer.h"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -21,13 +22,7 @@ namespace
 static GType
 _local_type ()
 {
-  static const GType type = g_boxed_type_register_static (
-      "DtTransferPayload",
-      [] (gpointer p) -> gpointer
-        {
-          return new transfer_payload (*static_cast<transfer_payload *> (p));
-        },
-      [] (gpointer p) { delete static_cast<transfer_payload *> (p); });
+  static const GType type = gtk::boxed<transfer_payload> ("DtTransferPayload");
   return type;
 }
 
@@ -102,22 +97,20 @@ _payload (const GValue *value)
   return paths;
 }
 
-constexpr char key[] = "dt-transfer";
-
 struct binding
 {
   transfer_receiver receive;
   drag_provider provide;
   GtkDragSource *source = nullptr;
   GtkDropTargetAsync *target = nullptr;
-  gulong unmap = 0;
-  GCancellable *pending = nullptr;
+  gtk::connections links{};
+  gtk::owned<GCancellable> pending{};
 
   void
   cancel ()
   {
-    if (auto *stop = std::exchange (pending, nullptr))
-      g_cancellable_cancel (stop);
+    if (const auto stop = std::move (pending))
+      g_cancellable_cancel (stop.get ());
   }
 
   ~binding () { cancel (); }
@@ -128,37 +121,32 @@ using owner = std::shared_ptr<binding>;
 static owner
 _binding (GtkWidget *widget)
 {
-  auto *slot
-      = static_cast<owner *> (g_object_get_data (G_OBJECT (widget), key));
+  auto *slot = gtk::attached<owner> (widget);
   return slot ? *slot : nullptr;
 }
 
-struct incoming
+// the source of a drop waits for the answer, also if the receiver fails
+struct answer
 {
-  std::weak_ptr<binding> receiver;
-  std::optional<drop_point> point;
-  GCancellable *token = g_cancellable_new ();
-  ~incoming () { g_object_unref (token); }
+  GdkDrop *drop;
+  bool accepted = false;
+
+  ~answer ()
+  {
+    if (drop)
+      gdk_drop_finish (drop, accepted ? GDK_ACTION_COPY : GdkDragAction{});
+  }
 };
 
 static void
-_read (GObject *source, GAsyncResult *result, gpointer data)
+_receive (binding *state, const GCancellable *token, const GValue *value,
+          std::optional<drop_point> point, answer &reply)
 {
-  std::unique_ptr<incoming> read (static_cast<incoming *> (data));
-  auto *drop = GDK_IS_DROP (source) ? GDK_DROP (source) : nullptr;
-  const auto *value = drop ? gdk_drop_read_value_finish (drop, result, nullptr)
-                           : gdk_clipboard_read_value_finish (
-                                 GDK_CLIPBOARD (source), result, nullptr);
-  bool accepted = false;
-  if (auto state = read->receiver.lock ();
-      state && state->pending == read->token)
-    {
-      state->pending = nullptr;
-      if (auto payload = _payload (value); payload && _valid (*payload))
-        accepted = state->receive (std::move (*payload), read->point);
-    }
-  if (drop)
-    gdk_drop_finish (drop, accepted ? GDK_ACTION_COPY : GdkDragAction{});
+  if (!state || state->pending.get () != token)
+    return;
+  state->pending.reset ();
+  if (auto payload = _payload (value); payload && _valid (*payload))
+    reply.accepted = state->receive (std::move (*payload), point);
 }
 
 static bool
@@ -177,30 +165,32 @@ _request (const owner &state, GdkClipboard *clipboard, GdkDrop *drop,
   else
     return false;
 
-  auto *read = new incoming{ state, point };
-  state->pending = read->token;
+  state->pending.reset (g_cancellable_new ());
+  auto *stop = state->pending.get ();
   if (drop)
-    gdk_drop_read_value_async (drop, type, G_PRIORITY_DEFAULT, read->token,
-                               _read, read);
+    gtk::async (
+        [receiver = std::weak_ptr (state), point,
+         token = gtk::hold (stop)] (GdkDrop *from, GAsyncResult *result)
+          {
+            answer reply{ from };
+            _receive (receiver.lock ().get (), token.get (),
+                      gdk_drop_read_value_finish (from, result, nullptr),
+                      point, reply);
+          },
+        gdk_drop_read_value_async, drop, type, G_PRIORITY_DEFAULT, stop);
   else
-    gdk_clipboard_read_value_async (clipboard, type, G_PRIORITY_DEFAULT,
-                                    read->token, _read, read);
+    gtk::async (
+        [receiver = std::weak_ptr (state),
+         token = gtk::hold (stop)] (GdkClipboard *from, GAsyncResult *result)
+          {
+            answer reply{ nullptr };
+            _receive (receiver.lock ().get (), token.get (),
+                      gdk_clipboard_read_value_finish (from, result, nullptr),
+                      {}, reply);
+          },
+        gdk_clipboard_read_value_async, clipboard, type, G_PRIORITY_DEFAULT,
+        stop);
   return true;
-}
-
-static GdkContentProvider *
-_prepare (GtkDragSource *, double, double, GtkWidget *widget)
-{
-  const auto state = _binding (widget);
-  auto content = state->provide ();
-  return content ? _provider (*content) : nullptr;
-}
-
-static gboolean
-_drop (GtkDropTargetAsync *, GdkDrop *drop, double x, double y,
-       GtkWidget *widget)
-{
-  return _request (_binding (widget), nullptr, drop, drop_point{ x, y });
 }
 
 static bool
@@ -225,20 +215,16 @@ cancel_transfer (GtkWidget *widget)
 void
 unbind_transfer (GtkWidget *widget)
 {
-  std::unique_ptr<owner> slot (
-      static_cast<owner *> (g_object_steal_data (G_OBJECT (widget), key)));
+  const auto slot = gtk::detach<owner> (widget);
   if (!slot)
     return;
   auto &state = **slot;
   state.cancel ();
-  g_signal_handler_disconnect (widget, state.unmap);
+  state.links.clear ();
   for (auto *controller : { GTK_EVENT_CONTROLLER (state.source),
                             GTK_EVENT_CONTROLLER (state.target) })
     if (controller)
-      {
-        g_signal_handlers_disconnect_by_data (controller, widget);
-        gtk_widget_remove_controller (widget, controller);
-      }
+      gtk_widget_remove_controller (widget, controller);
 }
 
 void
@@ -249,13 +235,9 @@ bind_transfer (GtkWidget *widget, transfer_receiver receive,
   auto state = std::make_shared<binding> ();
   state->receive = std::move (receive);
   state->provide = std::move (provide);
-  g_object_set_data_full (G_OBJECT (widget), key, new owner (state),
-                          [] (gpointer data)
-                            { delete static_cast<owner *> (data); });
-  state->unmap = g_signal_connect (
-      widget, "unmap",
-      G_CALLBACK (+[] (GtkWidget *w, gpointer) { cancel_transfer (w); }),
-      nullptr);
+  gtk::attach<owner> (widget, state);
+  state->links.push_back (
+      gtk::connect (widget, "unmap", [widget] { cancel_transfer (widget); }));
   if (state->receive)
     {
       auto *formats = gdk_content_formats_builder_new ();
@@ -265,16 +247,28 @@ bind_transfer (GtkWidget *widget, transfer_receiver receive,
       state->target = gtk_drop_target_async_new (
           gdk_content_formats_builder_free_to_formats (formats),
           GDK_ACTION_COPY);
-      g_signal_connect_object (state->target, "drop", G_CALLBACK (_drop),
-                               widget, G_CONNECT_DEFAULT);
+      state->links.push_back (gtk::connect (
+          state->target, "drop",
+          [widget] (GtkDropTargetAsync *, GdkDrop *drop, double x, double y)
+            {
+              return _request (_binding (widget), nullptr, drop,
+                               drop_point{ x, y });
+            }));
       gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (state->target));
     }
   if (state->provide)
     {
       state->source = gtk_drag_source_new ();
       gtk_drag_source_set_actions (state->source, GDK_ACTION_COPY);
-      g_signal_connect_object (state->source, "prepare", G_CALLBACK (_prepare),
-                               widget, G_CONNECT_DEFAULT);
+      state->links.push_back (
+          gtk::connect (state->source, "prepare",
+                        [widget]
+                          {
+                            const auto held = _binding (widget);
+                            const auto content = held->provide ();
+                            return gtk::owned<GdkContentProvider> (
+                                content ? _provider (*content) : nullptr);
+                          }));
       gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (state->source));
     }
 }

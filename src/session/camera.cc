@@ -42,12 +42,17 @@ struct link
   std::unique_ptr<session> active;
   std::mutex mutex;
   std::vector<arrival> received;
+  std::function<void ()> news{};
 
   void
   post (arrival file)
   {
-    std::lock_guard lock (mutex);
-    received.push_back (std::move (file));
+    {
+      std::lock_guard lock (mutex);
+      received.push_back (std::move (file));
+    }
+    if (news)
+      news ();
   }
 };
 
@@ -61,6 +66,7 @@ struct controller::state
   work_queue &workers;
   bound_target monitor;
   provider driver;
+  std::function<void ()> news;
   std::shared_ptr<link> channel;
   std::optional<job<report>> pending;
   command next{};
@@ -98,7 +104,8 @@ struct controller::state
                 reply.error = error.what ();
               }
             return reply;
-          });
+          },
+        news);
     if (!pending)
       throw std::runtime_error ("camera queue closed");
   }
@@ -118,11 +125,13 @@ struct controller::state
 };
 
 controller::controller (std::filesystem::path path, work_queue &workers,
-                        bound_target monitor, provider driver)
+                        bound_target monitor, provider driver,
+                        std::function<void ()> news)
     : impl (new state{ std::move (path),
                        workers,
                        std::move (monitor),
                        std::move (driver),
+                       std::move (news),
                        {},
                        {} })
 {
@@ -197,6 +206,7 @@ controller::connect (address id, destination settings)
   disconnect ();
   impl->channel = std::make_shared<link> ();
   impl->channel->database = impl->database;
+  impl->channel->news = impl->news;
   impl->submit (
       [id = std::move (id), settings = std::move (settings),
        open = impl->driver.connect] (link &w, report &r, std::stop_token stop)
@@ -420,6 +430,9 @@ controller::poll ()
             },
           false);
     }
+  else
+    r.wait
+        = std::chrono::ceil<std::chrono::milliseconds> (s.due - clock::now ());
   return r;
 }
 }

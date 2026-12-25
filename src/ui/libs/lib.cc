@@ -6,6 +6,7 @@
 */
 
 #include "ops/demosaic/panel.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/desktop/theme.h"
@@ -22,21 +23,6 @@ namespace
 {
 using action = std::function<void ()>;
 
-void
-_connect (GtkWidget *widget, const char *signal, action run)
-{
-  g_signal_connect_data (
-      widget, signal,
-      G_CALLBACK (+[] (GtkWidget *, action *run)
-                    {
-                      // an action can replace its own panel
-                      auto callback = *run;
-                      callback ();
-                    }),
-      new action (std::move (run)), [] (gpointer data, GClosure *)
-        { delete static_cast<action *> (data); }, G_CONNECT_DEFAULT);
-}
-
 GtkWidget *
 _button (const std::string &text, action run)
 {
@@ -45,7 +31,7 @@ _button (const std::string &text, action run)
       GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button))),
       PANGO_ELLIPSIZE_END);
   gtk_widget_set_tooltip_text (button, text.c_str ());
-  _connect (button, "clicked", std::move (run));
+  gtk::on (button, "clicked", std::move (run));
   return button;
 }
 
@@ -206,6 +192,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   std::vector<row> rows;
   std::vector<edit_session::snapshot> snapshots;
   edit_events::subscription subscription;
+  gtk::connections links;
   std::weak_ptr<canvas_claim> tool; // of the panel that asked last
   bool attached = true;
   std::uint64_t generation = 0;
@@ -246,10 +233,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     g_object_ref_sink (root);
     gtk_box_append (parent, root);
-    g_signal_connect (tabs, "notify::visible-child",
-                      G_CALLBACK (+[] (GtkStack *, GParamSpec *, state *s)
-                                    { s->refresh_page (); }),
-                      this);
+    links.push_back (gtk::connect (tabs, "notify::visible-child",
+                                   [this] { refresh_page (); }));
     subscription = context.events.subscribe (
         [weak = weak_from_this ()] (const edit_event &event)
           {
@@ -285,15 +270,12 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   {
     attached = false;
     subscription.reset ();
-    g_signal_handlers_disconnect_by_data (tabs, this);
+    links.clear ();
     unbind ();
     if (reveal)
       for (auto *page : pages ())
-        {
-          g_signal_handlers_disconnect_by_data (page, this);
-          gtk_box_remove (GTK_BOX (gtk_widget_get_parent (GTK_WIDGET (page))),
-                          GTK_WIDGET (page));
-        }
+        gtk_box_remove (GTK_BOX (gtk_widget_get_parent (GTK_WIDGET (page))),
+                        GTK_WIDGET (page));
     if (auto *parent = gtk_widget_get_parent (root))
       gtk_box_remove (GTK_BOX (parent), root);
     g_object_unref (root);
@@ -315,10 +297,8 @@ struct panel_stack::state : std::enable_shared_from_this<state>
         auto *page = GTK_WIDGET (pages ()[i]);
         g_object_ref (page);
         gtk_stack_remove (tabs, page);
-        g_signal_connect (
-            page, "map",
-            G_CALLBACK (+[] (GtkWidget *, state *s) { s->refresh_page (); }),
-            this);
+        links.push_back (
+            gtk::connect (page, "map", [this] { refresh_page (); }));
         gtk_box_append (boxes[i], page);
         g_object_unref (page);
       }
@@ -519,7 +499,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     gtk_box_append (GTK_BOX (header), heading);
     auto *menu = gtk_button_new_from_icon_name ("view-more-symbolic");
     gtk_widget_set_tooltip_text (menu, _ ("module actions"));
-    _connect (menu, "clicked", run ([id] (state &s) { s.menu (id); }));
+    gtk::on (menu, "clicked", run ([id] (state &s) { s.menu (id); }));
     gtk_box_append (GTK_BOX (header), menu);
     if (hooks.header)
       hooks.header (GTK_BOX (header), id);
@@ -529,20 +509,21 @@ struct panel_stack::state : std::enable_shared_from_this<state>
     if (content.widget)
       {
         gtk_box_append (GTK_BOX (module), content.widget);
-        g_signal_connect_object (
-            heading, "toggled",
-            G_CALLBACK (+[] (GtkToggleButton *button, GtkWidget *body)
-                          {
-                            const bool visible
-                                = gtk_toggle_button_get_active (button);
-                            gtk_widget_set_visible (body, visible);
-                            auto *parent = gtk_widget_get_parent (body);
-                            if (visible)
-                              gtk_widget_add_css_class (parent, "expanded");
-                            else
-                              gtk_widget_remove_css_class (parent, "expanded");
-                          }),
-            content.widget, G_CONNECT_DEFAULT);
+        gtk::on (heading, "toggled",
+                 [weak = gtk::weak (content.widget)] (GtkToggleButton *button)
+                   {
+                     auto *body = weak.get ();
+                     if (!body)
+                       return;
+                     const bool visible
+                         = gtk_toggle_button_get_active (button);
+                     gtk_widget_set_visible (body, visible);
+                     auto *parent = gtk_widget_get_parent (body);
+                     if (visible)
+                       gtk_widget_add_css_class (parent, "expanded");
+                     else
+                       gtk_widget_remove_css_class (parent, "expanded");
+                   });
         gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (heading), true);
       }
     else
@@ -567,7 +548,7 @@ struct panel_stack::state : std::enable_shared_from_this<state>
             if (!s.send (set_enabled{ id, !it->enabled }))
               gtk_check_button_set_active (button, it->enabled);
           });
-    _connect (enabled, "toggled", std::move (toggle));
+    gtk::on (enabled, "toggled", std::move (toggle));
     auto projection
         = def && def->quick ? def->quick (context, id) : panel_content{};
     if (projection.widget)

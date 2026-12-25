@@ -7,6 +7,7 @@
 
 #include "ui/gui/metadata_tags.hpp"
 #include "catalog/library.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
 
 #include <algorithm>
@@ -29,15 +30,7 @@ _button (GtkBox *box, const char *label, action run)
       PANGO_ELLIPSIZE_END);
   gtk_widget_set_tooltip_text (button, label);
   gtk_widget_set_hexpand (button, true);
-  g_signal_connect_data (
-      button, "clicked",
-      G_CALLBACK (+[] (GtkButton *, action *run)
-                    {
-                      auto invoke = *run;
-                      invoke ();
-                    }),
-      new action (std::move (run)), [] (gpointer p, GClosure *)
-        { delete static_cast<action *> (p); }, G_CONNECT_DEFAULT);
+  gtk::on (button, "clicked", std::move (run));
   gtk_box_append (box, button);
   return button;
 }
@@ -62,7 +55,6 @@ _label (GtkBox *box)
   return label;
 }
 
-constexpr char key[] = "dt-metadata";
 struct panel : std::enable_shared_from_this<panel>
 {
   catalog_store &store;
@@ -523,58 +515,44 @@ struct panel : std::enable_shared_from_this<panel>
     gtk_box_append (form, GTK_WIDGET (suggestions));
     feedback = _label (box);
 
-    g_signal_connect_object (entry, "activate",
-                             G_CALLBACK (+[] (GtkEntry *, GtkWidget *root)
-                                           {
-                                             auto &s = _get (root);
-                                             s.run ([] (panel &p)
-                                                      { p.commit (); }) ();
-                                           }),
-                             root, G_CONNECT_DEFAULT);
-    g_signal_connect_object (
-        entry, "changed",
-        G_CALLBACK (+[] (GtkEditable *, GtkWidget *root)
-                      {
-                        auto &s = _get (root);
-                        gtk_widget_set_sensitive (s.apply, true);
-                        s.run ([] (panel &p) { p.suggest (); }) ();
-                      }),
-        root, G_CONNECT_DEFAULT);
+    gtk::on (entry, "activate", run ([] (panel &p) { p.commit (); }));
+    gtk::on (entry, "changed",
+             [weak = weak_from_this (),
+              suggest = run ([] (panel &p) { p.suggest (); })]
+               {
+                 if (const auto self = weak.lock ())
+                   gtk_widget_set_sensitive (self->apply, true);
+                 suggest ();
+               });
     auto *keys = gtk_event_controller_key_new ();
-    g_signal_connect_object (
-        keys, "key-pressed",
-        G_CALLBACK (+[] (GtkEventControllerKey *, guint keyval, guint,
-                         GdkModifierType, GtkWidget *root) -> gboolean
-                      {
-                        if (keyval != GDK_KEY_Escape)
-                          return false;
-                        _get (root).run ([] (panel &p)
-                                           { p.close_form (); }) ();
-                        return true;
-                      }),
-        root, G_CONNECT_DEFAULT);
+    gtk::on (keys, "key-pressed",
+             [close = run ([] (panel &p) { p.close_form (); })] (
+                 GtkEventControllerKey *, guint keyval)
+               {
+                 if (keyval != GDK_KEY_Escape)
+                   return false;
+                 close ();
+                 return true;
+               });
     gtk_widget_add_controller (GTK_WIDGET (form), keys);
-    g_signal_connect (root, "map",
-                      G_CALLBACK (+[] (GtkWidget *root, gpointer)
-                                    {
-                                      auto &s = _get (root);
-                                      s.mapped = true;
-                                      s.run (
-                                          [] (panel &p)
-                                            {
-                                              p.load_styles ();
-                                              p.refresh ();
-                                            }) ();
-                                    }),
-                      nullptr);
-    g_signal_connect (root, "unmap",
-                      G_CALLBACK (+[] (GtkWidget *root, gpointer)
-                                    {
-                                      auto &s = _get (root);
-                                      s.mapped = false;
-                                      s.close_form ();
-                                    }),
-                      nullptr);
+    // the root owns this panel
+    gtk::on (root, "map",
+             [this]
+               {
+                 mapped = true;
+                 run (
+                     [] (panel &p)
+                       {
+                         p.load_styles ();
+                         p.refresh ();
+                       }) ();
+               });
+    gtk::on (root, "unmap",
+             [this]
+               {
+                 mapped = false;
+                 close_form ();
+               });
     listener = events.subscribe (
         [weak = weak_from_this ()] (const edit_event &event)
           {
@@ -588,8 +566,7 @@ struct panel : std::enable_shared_from_this<panel>
   static panel &
   _get (GtkWidget *root)
   {
-    return **static_cast<std::shared_ptr<panel> *> (
-        g_object_get_data (G_OBJECT (root), key));
+    return **gtk::attached<std::shared_ptr<panel>> (root);
   }
 };
 }
@@ -600,10 +577,7 @@ metadata_panel (catalog_store &store, edit_events &events,
                 std::function<void (std::string)> report)
 {
   auto s = std::make_shared<panel> (store, events, browse, std::move (report));
-  g_object_set_data_full (
-      G_OBJECT (s->root), key, new std::shared_ptr<panel> (s),
-      [] (gpointer data)
-        { delete static_cast<std::shared_ptr<panel> *> (data); });
+  gtk::attach<std::shared_ptr<panel>> (s->root, s);
   s->mount ();
   return s->root;
 }

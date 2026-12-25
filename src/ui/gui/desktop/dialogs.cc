@@ -6,6 +6,7 @@
 */
 
 #include "ui/gui/desktop/dialogs.h"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 
 #include <glib/gi18n.h>
@@ -16,19 +17,16 @@ namespace dt
 {
 namespace
 {
-constexpr char key[] = "dt-pending-dialog";
-
 struct pending
 {
   GtkWidget *receiver;
-  gulong unmap;
   GtkWidget *popup = nullptr;
-  GCancellable *stop = g_cancellable_new ();
+  gtk::connections links{};
+  gtk::source closing{};
+  gtk::owned<GCancellable> stop{ g_cancellable_new () };
   std::vector<menu_action> actions;
   file_choice choice{};
   std::function<void (file_reply)> respond;
-
-  ~pending () { g_object_unref (stop); }
 };
 
 using owner = std::shared_ptr<pending>;
@@ -40,13 +38,9 @@ _begin (GtkWidget *receiver)
   cancel_dialog (receiver);
   auto p = std::make_shared<pending> ();
   p->receiver = receiver;
-  p->unmap = g_signal_connect (receiver, "unmap",
-                               G_CALLBACK (+[] (GtkWidget *widget, gpointer)
-                                             { cancel_dialog (widget); }),
-                               nullptr);
-  g_object_set_data_full (G_OBJECT (receiver), key, new owner (p),
-                          [] (gpointer data)
-                            { delete static_cast<owner *> (data); });
+  p->links.push_back (gtk::connect (receiver, "unmap",
+                                    [receiver] { cancel_dialog (receiver); }));
+  gtk::attach<owner> (receiver, p);
   return p;
 }
 
@@ -56,15 +50,15 @@ static bool
 _finish (pending &p, bool answered)
 {
   auto *receiver = std::exchange (p.receiver, nullptr);
-  g_object_ref (receiver);
-  g_object_set_data (G_OBJECT (receiver), key, nullptr);
-  g_signal_handler_disconnect (receiver, p.unmap);
+  const auto held = gtk::hold (receiver);
+  gtk::detach<owner> (receiver);
+  p.links.clear ();
+  p.closing = {};
   if (p.popup)
     {
       gtk_widget_insert_action_group (p.popup, "prompt", nullptr);
       if (GTK_IS_POPOVER (p.popup))
         {
-          g_signal_handlers_disconnect_by_data (p.popup, &p);
           gtk_popover_popdown (GTK_POPOVER (p.popup));
           gtk_widget_unparent (p.popup);
         }
@@ -72,13 +66,11 @@ _finish (pending &p, bool answered)
         gtk_window_destroy (GTK_WINDOW (p.popup));
     }
   else if (!answered)
-    g_cancellable_cancel (p.stop);
+    g_cancellable_cancel (p.stop.get ());
   if (answered && gtk_widget_get_mapped (receiver))
     gtk_widget_grab_focus (receiver);
-  const bool current = answered && gtk_widget_get_mapped (receiver)
-                       && !g_object_get_data (G_OBJECT (receiver), key);
-  g_object_unref (receiver);
-  return current;
+  return answered && gtk_widget_get_mapped (receiver)
+         && !gtk::attached<owner> (receiver);
 }
 
 static void
@@ -104,28 +96,17 @@ _literal (const std::string &label)
   return result;
 }
 
-static owner
-_receive (gpointer data)
-{
-  std::unique_ptr<ticket> reply (static_cast<ticket *> (data));
-  auto p = reply->lock ();
-  return p && p->receiver ? p : nullptr;
-}
-
 static void
 _attach (const owner &p)
 {
   auto *group = g_simple_action_group_new ();
   auto *action = g_simple_action_new ("activate", G_VARIANT_TYPE_UINT32);
-  g_signal_connect_data (
-      action, "activate",
-      G_CALLBACK (+[] (GSimpleAction *, GVariant *value, ticket *target)
-                    {
-                      if (auto state = target->lock ())
-                        _answer (*state, g_variant_get_uint32 (value));
-                    }),
-      new ticket (p), [] (gpointer t, GClosure *)
-        { delete static_cast<ticket *> (t); }, G_CONNECT_DEFAULT);
+  gtk::on (action, "activate",
+           [target = ticket (p)] (GSimpleAction *, GVariant *value)
+             {
+               if (auto state = target.lock ())
+                 _answer (*state, g_variant_get_uint32 (value));
+             });
   g_action_map_add_action (G_ACTION_MAP (group), G_ACTION (action));
   gtk_widget_insert_action_group (p->popup, "prompt", G_ACTION_GROUP (group));
   g_object_unref (action);
@@ -147,12 +128,11 @@ _append (file_reply &reply, GFile *file)
 }
 
 static void
-_chosen (GObject *source, GAsyncResult *result, gpointer data)
+_chosen (GtkFileDialog *dialog, GAsyncResult *result, const ticket &reply_to)
 {
-  auto p = _receive (data);
-  if (!p)
+  const auto p = reply_to.lock ();
+  if (!p || !p->receiver)
     return;
-  auto *dialog = GTK_FILE_DIALOG (source);
   GError *error = nullptr;
   file_reply reply;
   switch (p->choice)
@@ -192,8 +172,7 @@ _chosen (GObject *source, GAsyncResult *result, gpointer data)
 void
 cancel_dialog (GtkWidget *receiver)
 {
-  const auto *slot
-      = static_cast<owner *> (g_object_get_data (G_OBJECT (receiver), key));
+  const auto *slot = gtk::attached<owner> (receiver);
   if (!slot)
     return;
   const auto p = *slot;
@@ -220,23 +199,18 @@ popup_menu (GtkWidget *receiver, std::vector<menu_action> actions,
   g_object_unref (model);
   p->popup = menu;
   _attach (p);
-  g_signal_connect (
+  p->links.push_back (gtk::connect (
       menu, "closed",
-      G_CALLBACK (+[] (GtkPopover *, pending *state)
-                    {
-                      // GTK closes the menu before dispatching the selected
-                      // action
-                      auto *active = static_cast<owner *> (
-                          g_object_get_data (G_OBJECT (state->receiver), key));
-                      g_idle_add_once (
-                          [] (gpointer data)
-                            {
-                              if (auto open = _receive (data))
-                                _finish (*open, true);
-                            },
-                          new ticket (*active));
-                    }),
-      p.get ());
+      [state = p.get ()]
+        {
+          // GTK closes the menu before dispatching the selected action
+          state->closing = gtk::idle (
+              [target = ticket (*gtk::attached<owner> (state->receiver))]
+                {
+                  if (const auto open = target.lock ())
+                    _finish (*open, true);
+                });
+        }));
   gtk_widget_set_parent (menu, receiver);
   if (point)
     gtk_popover_set_pointing_to (GTK_POPOVER (menu), point);
@@ -284,14 +258,12 @@ ask (GtkWidget *receiver, const char *message,
       if (!i)
         gtk_window_set_default_widget (dialog, button);
     }
-  g_signal_connect (dialog, "close-request",
-                    G_CALLBACK (+[] (GtkWindow *window, gpointer) -> gboolean
-                                  {
-                                    return gtk_widget_activate_action (
-                                        GTK_WIDGET (window), "prompt.activate",
-                                        "u", 0);
-                                  }),
-                    nullptr);
+  gtk::on (dialog, "close-request",
+           [] (GtkWidget *window)
+             {
+               return bool (gtk_widget_activate_action (
+                   window, "prompt.activate", "u", 0));
+             });
   bind_input (p->popup, { .key = [dialog] (guint k, GdkModifierType)
                             {
                               if (k != GDK_KEY_Escape)
@@ -326,8 +298,9 @@ choose_files (GtkWidget *receiver, file_choice choice, const char *title,
         : choice == file_choice::open_many ? gtk_file_dialog_open_multiple
         : choice == file_choice::folder    ? gtk_file_dialog_select_folder
                                            : gtk_file_dialog_save;
-  show (dialog, GTK_WINDOW (gtk_widget_get_root (receiver)), p->stop, _chosen,
-        new ticket (p));
+  gtk::async ([target = ticket (p)] (GtkFileDialog *from, GAsyncResult *result)
+                { _chosen (from, result, target); }, show, dialog,
+              GTK_WINDOW (gtk_widget_get_root (receiver)), p->stop.get ());
   g_object_unref (dialog);
 }
 }

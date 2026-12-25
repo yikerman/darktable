@@ -8,6 +8,7 @@
 #include "ui/views/map.hpp"
 #include "session/map_tiles.hpp"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/input.h"
 #include "ui/gui/desktop/transfer.h"
 #include "ui/gui/preferences_dialogs.hpp"
@@ -197,7 +198,12 @@ struct map_view::state : std::enable_shared_from_this<state>
   std::optional<job<std::vector<geo::segment>>> loading;
   std::optional<job<std::vector<geo::place>>> search;
   gint64 next_search = 0;
-  guint timer = 0;
+  gtk::wakeup arrived{ [this]
+                         {
+                           const auto held = shared_from_this ();
+                           poll ();
+                         } };
+  gtk::connections links;
   bool mapped = false, initial = true;
   GtkWidget *root, *canvas;
   GtkBox *track_list, *places;
@@ -220,12 +226,7 @@ struct map_view::state : std::enable_shared_from_this<state>
   {
     listener.reset ();
     stop ();
-    g_signal_handlers_disconnect_by_data (root, this);
-    g_signal_handlers_disconnect_by_data (canvas, this);
-    for (auto *toggle : { network, overlays, filtered, all_areas, outlines })
-      g_signal_handlers_disconnect_by_data (toggle, this);
-    for (auto *control : { spacing, minimum, maximum })
-      g_signal_handlers_disconnect_by_data (control, this);
+    links.clear ();
     unbind_input (canvas);
     unbind_transfer (canvas);
     unbind_transfer (strip->widget ());
@@ -272,8 +273,6 @@ struct map_view::state : std::enable_shared_from_this<state>
     cancel_drag ();
     cancel_dialog (root);
     cancel_dialog (canvas);
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
     if (loading)
       loading->cancel ();
     loading.reset ();
@@ -293,45 +292,31 @@ struct map_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  schedule ()
-  {
-    if (timer || !busy ())
-      return;
-    timer = g_timeout_add (
-        24,
-        [] (gpointer data) -> gboolean
-          {
-            auto self = static_cast<state *> (data)->shared_from_this ();
-            try
-              {
-                self->poll ();
-              }
-            catch (const std::exception &error)
-              {
-                self->message (error.what ());
-              }
-            if (self->busy ())
-              return G_SOURCE_CONTINUE;
-            self->timer = 0;
-            return G_SOURCE_REMOVE;
-          },
-        this);
-  }
-
-  void
   poll ()
   {
-    if (loading && _ready (*loading))
+    // each failure is its own, one call can stand for several results
+    const auto finish = [this] (auto &work, auto use)
       {
-        auto work = std::exchange (loading, {});
-        track = work->get ();
-        show_track ();
-      }
-    if (search && _ready (*search))
-      {
-        auto work = std::exchange (search, {});
-        show_results (work->get ());
-      }
+        auto done = take_finished (work);
+        if (!done)
+          return;
+        try
+          {
+            use (done->get ());
+          }
+        catch (const std::exception &error)
+          {
+            message (error.what ());
+          }
+      };
+    finish (loading,
+            [this] (std::vector<geo::segment> found)
+              {
+                track = std::move (found);
+                show_track ();
+              });
+    finish (search, [this] (const std::vector<geo::place> &found)
+              { show_results (found); });
     auto fail = [this] (const char *error) { message (error); };
     tiles.collect (_decode, fail);
     thumbs.collect (
@@ -371,7 +356,8 @@ struct map_view::state : std::enable_shared_from_this<state>
                   {
                     return workers.submit (
                         [provider = source, id] (std::stop_token stop)
-                          { return geo::load_tile (provider, id, stop); });
+                          { return geo::load_tile (provider, id, stop); },
+                        arrived.remote ());
                   });
 
     std::set<version_id> portraits;
@@ -390,9 +376,9 @@ struct map_view::state : std::enable_shared_from_this<state>
                          [row = std::move (row), load = loader,
                           size = 56 * gtk_widget_get_scale_factor (canvas)] (
                              std::stop_token stop)
-                           { return load (row, size, stop); });
+                           { return load (row, size, stop); },
+                         arrived.remote ());
                    });
-    schedule ();
   }
 
   void
@@ -438,8 +424,9 @@ struct map_view::state : std::enable_shared_from_this<state>
           && (selection ? browse.selection ().contains (id)
                         : !files::read (filtered) || browse.position (id)))
         positions.push_back (*photo.gps);
-    if (positions.empty () && selection && browse.anchor ())
-      if (auto p = photos.at (*browse.anchor ()).gps)
+    if (const auto anchor = browse.anchor ();
+        positions.empty () && selection && anchor)
+      if (auto p = photos.at (*anchor).gps)
         positions.push_back (*p);
     view.fit (positions);
     update ();
@@ -583,9 +570,9 @@ struct map_view::state : std::enable_shared_from_this<state>
       }
     else
       drag->marker = p;
-    if (phase == drag_phase::end)
+    if (const auto gesture
+        = phase == drag_phase::end ? std::exchange (drag, {}) : std::nullopt)
       {
-        const auto gesture = std::exchange (drag, {});
         if (gesture->action == tool::navigate && !gesture->hit.empty ()
             && !moved)
           select (gesture->hit, cursor.modifiers);
@@ -610,11 +597,11 @@ struct map_view::state : std::enable_shared_from_this<state>
     if (loading)
       loading->cancel ();
     loading = workers.submit ([path] (std::stop_token stop)
-                                { return geo::read_gpx (path, stop); });
+                                { return geo::read_gpx (path, stop); },
+                              arrived.remote ());
     if (!loading)
       throw std::runtime_error (_ ("cannot start GPX import"));
     message (_ ("reading GPX track"));
-    schedule ();
   }
 
   void
@@ -636,12 +623,7 @@ struct map_view::state : std::enable_shared_from_this<state>
                 s.preview.clear ();
                 s.update ();
               });
-        using callback = decltype (update);
-        g_signal_connect_data (
-            toggle, "toggled",
-            G_CALLBACK (+[] (GtkCheckButton *, callback *fn) { (*fn) (); }),
-            new callback (std::move (update)), [] (gpointer data, GClosure *)
-              { delete static_cast<callback *> (data); }, G_CONNECT_DEFAULT);
+        gtk::on (toggle, "toggled", std::move (update));
         for (const auto &sample : part.samples)
           points.push_back (sample.gps);
       }
@@ -728,12 +710,11 @@ struct map_view::state : std::enable_shared_from_this<state>
           throw std::invalid_argument (
               _ ("wait a second before searching again"));
         next_search = now + G_TIME_SPAN_SECOND;
-        search
-            = workers.submit ([name] (std::stop_token stop)
-                                { return geo::search_places (name, stop); });
+        search = workers.submit ([name] (std::stop_token stop)
+                                   { return geo::search_places (name, stop); },
+                                 arrived.remote ());
         if (!search)
           throw std::runtime_error (_ ("cannot start place search"));
-        schedule ();
         return;
       }
     view.center = *pin;
@@ -985,27 +966,23 @@ struct map_view::state : std::enable_shared_from_this<state>
     nodes
         = files::number (box, _ ("maximum outline points"), 3, 100000, 10000);
     for (auto *toggle : { network, overlays, filtered, all_areas, outlines })
-      g_signal_connect (
+      links.push_back (gtk::connect (
           toggle, "toggled",
-          G_CALLBACK (+[] (GtkCheckButton *, state *s)
-                        {
-                          if (!files::read (s->network))
-                            {
-                              if (s->search)
-                                s->search->cancel ();
-                              s->search.reset ();
-                              if (std::holds_alternative<geo::openstreetmap> (
-                                      s->source))
-                                s->layer ({});
-                            }
-                          s->update ();
-                        }),
-          this);
+          [this]
+            {
+              if (!files::read (network))
+                {
+                  if (search)
+                    search->cancel ();
+                  search.reset ();
+                  if (std::holds_alternative<geo::openstreetmap> (source))
+                    layer ({});
+                }
+              update ();
+            }));
     for (auto *control : { spacing, minimum, maximum })
-      g_signal_connect (
-          control, "value-changed",
-          G_CALLBACK (+[] (GtkSpinButton *, state *s) { s->update (); }),
-          this);
+      links.push_back (
+          gtk::connect (control, "value-changed", [this] { update (); }));
     for (auto *control : { style, regions })
       files::changed (control,
                       [weak = weak_from_this ()] (unsigned)
@@ -1202,35 +1179,30 @@ struct map_view::state : std::enable_shared_from_this<state>
     map_controls (panel);
     settings (panel);
     bind ();
-    g_signal_connect (root, "map",
-                      G_CALLBACK (+[] (GtkWidget *, state *s)
-                                    {
-                                      s->mapped = true;
-                                      s->action ([] (state &s)
-                                                   { s.refresh (); }) ();
-                                    }),
-                      this);
-    g_signal_connect (root, "unmap",
-                      G_CALLBACK (+[] (GtkWidget *, state *s) { s->stop (); }),
-                      this);
-    g_signal_connect (
-        canvas, "resize",
-        G_CALLBACK (+[] (GtkDrawingArea *, int w, int h, state *s)
-                      {
-                        s->cancel_drag ();
-                        s->view.width = w;
-                        s->view.height = h;
-                        if (!s->mapped)
-                          return;
-                        if (s->initial)
-                          {
-                            s->initial = false;
-                            s->fit (false);
-                          }
-                        else
-                          s->update ();
-                      }),
-        this);
+    links.push_back (gtk::connect (root, "map",
+                                   [this]
+                                     {
+                                       mapped = true;
+                                       action ([] (state &s)
+                                                 { s.refresh (); }) ();
+                                     }));
+    links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
+    links.push_back (gtk::connect (canvas, "resize",
+                                   [this] (GtkDrawingArea *, int w, int h)
+                                     {
+                                       cancel_drag ();
+                                       view.width = w;
+                                       view.height = h;
+                                       if (!mapped)
+                                         return;
+                                       if (initial)
+                                         {
+                                           initial = false;
+                                           fit (false);
+                                         }
+                                       else
+                                         update ();
+                                     }));
     listener = events.subscribe (
         [weak] (const edit_event &change)
           {

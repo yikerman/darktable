@@ -6,13 +6,20 @@
 */
 
 #include "ui/panels/imageop_gui.hpp"
+#include "ui/gtk_ffi.hpp"
 
 #include <algorithm>
 #include <utility>
 
 namespace dt
 {
-static constexpr char _subscription[] = "dt-exposure-subscription";
+namespace
+{
+struct exposure_binding
+{
+  edit_events::subscription listener;
+};
+}
 
 static void
 _refresh (GtkWidget *slider, const edit &image, instance_id target,
@@ -30,7 +37,7 @@ _refresh (GtkWidget *slider, const edit &image, instance_id target,
 void
 unbind_exposure (GtkWidget *slider)
 {
-  g_object_set_data (G_OBJECT (slider), _subscription, nullptr);
+  gtk::detach<exposure_binding> (slider);
   // replacing the callback cancels the pending gesture through its original
   // handler
   bauhaus::set_change (slider, {});
@@ -51,11 +58,7 @@ bind_exposure (GtkWidget *slider, edit_session &editor, edit_actions &actions,
                      != change->affected.end ())
             _refresh (slider, *change->root, target, field);
         });
-  g_object_set_data_full (
-      G_OBJECT (slider), _subscription,
-      new edit_events::subscription (std::move (listener)), [] (gpointer data)
-        { delete static_cast<edit_events::subscription *> (data); });
-
+  gtk::attach<exposure_binding> (slider, std::move (listener));
   bauhaus::set_change (
       slider,
       [=, &editor, &actions, token = std::optional<gesture>{}] (

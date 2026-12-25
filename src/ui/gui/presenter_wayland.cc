@@ -10,6 +10,7 @@
 #include "dt_hl_frame_rgb_cpu.h"
 #include "dt_hl_layer_f16_cpu.h"
 #include "dt_hl_resample_cpu.h"
+#include "ui/gtk_ffi.hpp"
 #include "viewporter-client-protocol.h"
 
 #include <gdk/wayland/gdkwayland.h>
@@ -82,7 +83,7 @@ struct compositor
 
 constexpr wl_shm_listener _formats{
   .format =
-      [] (void *data, wl_shm *, std::uint32_t format)
+      [] (void *data, wl_shm *, std::uint32_t format) noexcept
     {
       if (format == WL_SHM_FORMAT_ABGR16161616F)
         static_cast<compositor *> (data)->half_float = true;
@@ -91,7 +92,7 @@ constexpr wl_shm_listener _formats{
 
 template <auto member>
 void
-_supported (void *data, wp_color_manager_v1 *, std::uint32_t value)
+_supported (void *data, wp_color_manager_v1 *, std::uint32_t value) noexcept
 {
   if (value < 32)
     static_cast<compositor *> (data)->*member |= 1u << value;
@@ -102,13 +103,13 @@ constexpr wp_color_manager_v1_listener _capabilities{
   .supported_feature = _supported<&compositor::features>,
   .supported_tf_named = _supported<&compositor::transfers>,
   .supported_primaries_named = _supported<&compositor::primaries>,
-  .done = [] (void *, wp_color_manager_v1 *) {}
+  .done = [] (void *, wp_color_manager_v1 *) noexcept {}
 };
 
 constexpr wl_registry_listener _globals{
   .global =
       [] (void *data, wl_registry *registry, std::uint32_t name,
-          const char *type, std::uint32_t version)
+          const char *type, std::uint32_t version) noexcept
     {
       auto &c = *static_cast<compositor *> (data);
       const auto bind
@@ -130,7 +131,7 @@ constexpr wl_registry_listener _globals{
       if (bind (c.colors, wp_color_manager_v1_interface, 1))
         wp_color_manager_v1_add_listener (c.colors, &_capabilities, data);
     },
-  .global_remove = [] (void *, wl_registry *, std::uint32_t) {}
+  .global_remove = [] (void *, wl_registry *, std::uint32_t) noexcept {}
 };
 
 // the bindings live as long as GDK's connection, which has no hook to
@@ -138,32 +139,30 @@ constexpr wl_registry_listener _globals{
 const compositor &
 _compositor (GdkDisplay *display)
 {
-  constexpr char key[] = "dt-compositor";
-  if (const auto *known = g_object_get_data (G_OBJECT (display), key))
-    return *static_cast<const compositor *> (known);
-  auto *c = new compositor;
+  if (const auto *known = gtk::attached<compositor> (display))
+    return *known;
+  auto &c = gtk::attach<compositor> (display);
   if (GDK_IS_WAYLAND_DISPLAY (display))
     {
       // a private queue keeps the round trips from dispatching GDK's events
       auto *connection = gdk_wayland_display_get_wl_display (display);
       auto *queue = wl_display_create_queue (connection);
-      auto *wrapper
-          = static_cast<wl_display *> (wl_proxy_create_wrapper (connection));
-      wl_proxy_set_queue (reinterpret_cast<wl_proxy *> (wrapper), queue);
-      auto *registry = wl_display_get_registry (wrapper);
+      auto *wrapper = wl_proxy_create_wrapper (connection);
+      wl_proxy_set_queue (static_cast<wl_proxy *> (wrapper), queue);
+      auto *registry
+          = wl_display_get_registry (static_cast<wl_display *> (wrapper));
       wl_proxy_wrapper_destroy (wrapper);
-      wl_registry_add_listener (registry, &_globals, c);
+      wl_registry_add_listener (registry, &_globals, &c);
       wl_display_roundtrip_queue (connection, queue); // the globals
       wl_display_roundtrip_queue (connection, queue); // what they support
       wl_registry_destroy (registry);
       for (void *bound : std::initializer_list<void *>{
-               c->surfaces, c->subsurfaces, c->shm, c->viewports, c->colors })
+               c.surfaces, c.subsurfaces, c.shm, c.viewports, c.colors })
         if (bound)
           wl_proxy_set_queue (static_cast<wl_proxy *> (bound), nullptr);
       wl_event_queue_destroy (queue);
     }
-  g_object_set_data (G_OBJECT (display), key, c);
-  return *c;
+  return c;
 }
 }
 
@@ -191,30 +190,31 @@ struct wayland_headroom::state
 void
 wayland_headroom::state::query ()
 {
-  static constexpr auto self
-      = [] (void *data) -> state & { return *static_cast<state *> (data); };
+  static constexpr auto self = [] (void *data) noexcept -> state &
+    { return *static_cast<state *> (data); };
   static constexpr wp_image_description_info_v1_listener facts{
-    .done =
-        [] (void *data, wp_image_description_info_v1 *)
-      {
-        auto &s = self (data);
-        s.info.reset ();
-        const auto peak = s.target ? s.target : s.maximum;
-        if (s.reference)
-          s.report (peak / s.reference);
-      },
+    .done = gtk::entry<+[] (void *data, wp_image_description_info_v1 *)
+                         {
+                           auto &s = self (data);
+                           s.info.reset ();
+                           const auto peak = s.target ? s.target : s.maximum;
+                           if (s.reference)
+                             s.report (peak / s.reference);
+                         }>,
     .icc_file = [] (void *, wp_image_description_info_v1 *, std::int32_t file,
-                    std::uint32_t) { close (file); },
+                    std::uint32_t) noexcept { close (file); },
     .primaries = [] (void *, wp_image_description_info_v1 *, std::int32_t,
                      std::int32_t, std::int32_t, std::int32_t, std::int32_t,
-                     std::int32_t, std::int32_t, std::int32_t) {},
+                     std::int32_t, std::int32_t, std::int32_t) noexcept {},
     .primaries_named
-    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) {},
-    .tf_power = [] (void *, wp_image_description_info_v1 *, std::uint32_t) {},
-    .tf_named = [] (void *, wp_image_description_info_v1 *, std::uint32_t) {},
+    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) noexcept {},
+    .tf_power
+    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) noexcept {},
+    .tf_named
+    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) noexcept {},
     .luminances =
         [] (void *data, wp_image_description_info_v1 *, std::uint32_t,
-            std::uint32_t maximum, std::uint32_t reference)
+            std::uint32_t maximum, std::uint32_t reference) noexcept
       {
         self (data).maximum = maximum;
         self (data).reference = reference;
@@ -222,20 +222,20 @@ wayland_headroom::state::query ()
     .target_primaries
     = [] (void *, wp_image_description_info_v1 *, std::int32_t, std::int32_t,
           std::int32_t, std::int32_t, std::int32_t, std::int32_t, std::int32_t,
-          std::int32_t) {},
+          std::int32_t) noexcept {},
     .target_luminance
     = [] (void *data, wp_image_description_info_v1 *, std::uint32_t,
-          std::uint32_t maximum) { self (data).target = maximum; },
+          std::uint32_t maximum) noexcept { self (data).target = maximum; },
     .target_max_cll
-    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) {},
+    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) noexcept {},
     .target_max_fall
-    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) {}
+    = [] (void *, wp_image_description_info_v1 *, std::uint32_t) noexcept {}
   };
   static constexpr wp_image_description_v1_listener description{
     .failed = [] (void *data, wp_image_description_v1 *, std::uint32_t,
-                  const char *) { self (data).preferred.reset (); },
+                  const char *) noexcept { self (data).preferred.reset (); },
     .ready =
-        [] (void *data, wp_image_description_v1 *, std::uint32_t)
+        [] (void *data, wp_image_description_v1 *, std::uint32_t) noexcept
       {
         auto &s = self (data);
         s.reference = s.maximum = s.target = 0;
@@ -260,8 +260,8 @@ wayland_headroom::wayland_headroom (GdkSurface *surface,
 {
   static constexpr wp_color_management_surface_feedback_v1_listener listener{
     .preferred_changed
-    = [] (void *data, wp_color_management_surface_feedback_v1 *, std::uint32_t)
-      { static_cast<state *> (data)->query (); },
+    = [] (void *data, wp_color_management_surface_feedback_v1 *,
+          std::uint32_t) noexcept { static_cast<state *> (data)->query (); },
     .preferred_changed2 = nullptr
   };
   data->report = std::move (report);
@@ -308,7 +308,7 @@ struct buffer
     wl_shm_pool_destroy (pool);
     close (file);
     static constexpr wl_buffer_listener listener{
-      .release = [] (void *owner, wl_buffer *)
+      .release = [] (void *owner, wl_buffer *) noexcept
         { static_cast<buffer *> (owner)->busy = false; }
     };
     wl_buffer_add_listener (handle.get (), &listener, this);
@@ -344,7 +344,7 @@ struct wayland_layer::state
   GtkWidget *canvas;
   GdkSurface *parent;
   const compositor &server;
-  GdkFrameClock *clock;
+  gtk::connection layout{};
   proxy<wl_surface, wl_surface_destroy> surface;
   proxy<wl_subsurface, wl_subsurface_destroy> subsurface;
   proxy<wp_viewport, wp_viewport_destroy> viewport;
@@ -374,7 +374,6 @@ struct wayland_layer::state
       : canvas (widget),
         parent (gtk_native_get_surface (gtk_widget_get_native (widget))),
         server (_compositor (gdk_surface_get_display (parent))),
-        clock (gdk_surface_get_frame_clock (parent)),
         surface (wl_compositor_create_surface (server.surfaces))
   {
     auto *below = gdk_wayland_surface_get_wl_surface (parent);
@@ -387,18 +386,14 @@ struct wayland_layer::state
         wp_color_manager_v1_get_surface (server.colors, surface.get ()));
     // GTK keeps the render node of a canvas that only moved, or whose
     // surface changed scale. its own layout handler has run before this one
-    g_signal_connect (clock, "layout",
-                      G_CALLBACK (+[] (GdkFrameClock *, state *s)
-                                    {
-                                      if (s->shown
-                                          && s->locate (s->shown->where.target)
-                                                 != s->shown->where)
-                                        gtk_widget_queue_draw (s->canvas);
-                                    }),
-                      this);
+    layout = gtk::connect (
+        gdk_surface_get_frame_clock (parent), "layout",
+        [this]
+          {
+            if (shown && locate (shown->where.target) != shown->where)
+              gtk_widget_queue_draw (canvas);
+          });
   }
-
-  ~state () { g_signal_handlers_disconnect_by_data (clock, this); }
 
   placement
   locate (const graphene_rect_t &target) const
@@ -426,7 +421,7 @@ struct wayland_layer::state
     static constexpr wp_image_description_v1_listener listener{
       .failed =
           [] (void *data, wp_image_description_v1 *, std::uint32_t,
-              const char *message)
+              const char *message) noexcept
         {
           auto &s = *static_cast<state *> (data);
           g_warning ("color managed presentation unavailable: %s", message);
@@ -434,7 +429,7 @@ struct wayland_layer::state
           s.pending.reset ();
         },
       .ready =
-          [] (void *data, wp_image_description_v1 *, std::uint32_t)
+          [] (void *data, wp_image_description_v1 *, std::uint32_t) noexcept
         {
           auto &s = *static_cast<state *> (data);
           s.active = std::exchange (s.pending, {});

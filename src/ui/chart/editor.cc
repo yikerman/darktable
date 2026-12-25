@@ -11,6 +11,7 @@
 #include "session/chart/tool.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/dtgtk/paint.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/desktop/dialogs.h"
 #include "ui/gui/presenter.hpp"
 #include "ui/gui/workspace.hpp"
@@ -48,8 +49,18 @@ struct row
 const row &
 _row (gconstpointer item)
 {
-  return *static_cast<const row *> (
-      g_object_get_data (G_OBJECT (item), "dt-row"));
+  return *gtk::attached<row> (item);
+}
+
+int
+_compare (gconstpointer a, gconstpointer b, gpointer column)
+{
+  const auto i = GPOINTER_TO_UINT (column);
+  const auto &u = _row (a), &v = _row (b);
+  if (i < 4)
+    return u.fields[i].compare (v.fields[i]);
+  const auto d = i == 4 ? u.cie76 - v.cie76 : u.cie2000 - v.cie2000;
+  return int (d > 0) - int (d < 0);
 }
 
 GtkWidget *
@@ -64,40 +75,25 @@ _table (GListStore *rows)
   for (unsigned i = 0; i < std::size (titles); ++i)
     {
       auto *factory = gtk_signal_list_item_factory_new ();
-      g_signal_connect (
-          factory, "setup",
-          G_CALLBACK (+[] (GtkListItemFactory *, GtkListItem *item, gpointer)
-                        {
-                          auto *label = gtk_label_new (nullptr);
-                          gtk_label_set_xalign (GTK_LABEL (label), 0);
-                          gtk_widget_add_css_class (label, "monospace");
-                          gtk_list_item_set_child (item, label);
-                        }),
-          nullptr);
-      g_signal_connect (
-          factory, "bind",
-          G_CALLBACK (
-              +[] (GtkListItemFactory *, GtkListItem *item, gpointer index)
-                {
-                  const auto &data = _row (gtk_list_item_get_item (item));
-                  gtk_label_set_text (
-                      GTK_LABEL (gtk_list_item_get_child (item)),
-                      data.fields[GPOINTER_TO_UINT (index)].c_str ());
-                }),
-          GUINT_TO_POINTER (i));
+      gtk::on (factory, "setup",
+               [] (GtkListItemFactory *, GtkListItem *item)
+                 {
+                   auto *label = gtk_label_new (nullptr);
+                   gtk_label_set_xalign (GTK_LABEL (label), 0);
+                   gtk_widget_add_css_class (label, "monospace");
+                   gtk_list_item_set_child (item, label);
+                 });
+      gtk::on (factory, "bind",
+               [i] (GtkListItemFactory *, GtkListItem *item)
+                 {
+                   const auto &data = _row (gtk_list_item_get_item (item));
+                   gtk_label_set_text (
+                       GTK_LABEL (gtk_list_item_get_child (item)),
+                       data.fields[i].c_str ());
+                 });
       auto *column = gtk_column_view_column_new (titles[i], factory);
-      auto *sort = gtk_custom_sorter_new (
-          [] (gconstpointer a, gconstpointer b, gpointer data)
-            {
-              const auto i = GPOINTER_TO_UINT (data);
-              const auto &u = _row (a), &v = _row (b);
-              if (i < 4)
-                return u.fields[i].compare (v.fields[i]);
-              const auto d
-                  = i == 4 ? u.cie76 - v.cie76 : u.cie2000 - v.cie2000;
-              return int (d > 0) - int (d < 0);
-            },
-          GUINT_TO_POINTER (i), nullptr);
+      auto *sort = gtk_custom_sorter_new (gtk::entry<_compare>,
+                                          GUINT_TO_POINTER (i), nullptr);
       gtk_column_view_column_set_sorter (column, GTK_SORTER (sort));
       g_object_unref (sort);
       gtk_column_view_column_set_expand (column, true);
@@ -114,12 +110,7 @@ void
 _button (GtkBox *box, const char *text, std::function<void ()> action)
 {
   auto *button = gtk_button_new_with_label (text);
-  using handler = std::function<void ()>;
-  g_signal_connect_data (
-      button, "clicked",
-      G_CALLBACK (+[] (GtkButton *, handler *run) { (*run) (); }),
-      new handler (std::move (action)), [] (gpointer p, GClosure *)
-        { delete static_cast<handler *> (p); }, G_CONNECT_DEFAULT);
+  gtk::on (button, "clicked", std::move (action));
   gtk_box_append (box, button);
 }
 
@@ -133,9 +124,9 @@ struct pane
   unsigned selected = 0;
 
   canvas_transform
-  mapping () const
+  mapping (const sheet &image) const
   {
-    const auto r = page->value ().rgb.bounds ();
+    const auto r = image.rgb.bounds ();
     const double w = gtk_widget_get_width (area),
                  h = gtk_widget_get_height (area);
     const auto scale = std::min (w / r.width, h / r.height);
@@ -152,7 +143,7 @@ struct pane
         gtk_picture_set_paintable (picture, nullptr);
         return;
       }
-    const auto &rgb = page->value ().rgb;
+    const auto &rgb = (*page)->rgb;
     const auto target = bind_target (
         { DT_COLORSPACE_LIN_REC709, "", DT_INTENT_PERCEPTUAL, 0, 203 });
     auto *texture
@@ -167,8 +158,8 @@ struct pane
   {
     if (!*page)
       return;
-    const auto &sheet = page->value ();
-    const auto view = mapping ();
+    const auto &sheet = **page;
+    const auto view = mapping (sheet);
     cairo_translate (cr, view.origin.x, view.origin.y);
     const double w = view.bounds.width * view.scale,
                  h = view.bounds.height * view.scale;
@@ -201,10 +192,10 @@ struct pane
   }
 
   void
-  drag (drag_phase phase, pointer_sample p)
+  drag (sheet &image, drag_phase phase, pointer_sample p)
   {
-    auto &corners = page->value ().corners;
-    const auto view = mapping ();
+    auto &corners = image.corners;
+    const auto view = mapping (image);
     const double w = view.bounds.width * view.scale,
                  h = view.bounds.height * view.scale;
     const auto x = p.x - view.origin.x, y = p.y - view.origin.y;
@@ -251,7 +242,7 @@ struct editor
   unsigned limit = 24;
   work_queue workers;
   std::optional<job<result>> task;
-  guint timer = 0;
+  gtk::wakeup measured{ [this] { finish (); } };
 
   void
   report_message (const char *text)
@@ -294,17 +285,15 @@ struct editor
         sum += d.cie2000;
         worst = std::max (worst, double (d.cie2000));
         auto *item = gtk_string_object_new (p.name.c_str ());
-        auto *r
-            = new row{ { p.name,
-                         std::format ("{:.0f} {:.0f} {:.0f}", d.rgb[0] * 255,
-                                      d.rgb[1] * 255, d.rgb[2] * 255),
-                         format (p.source), format (p.reference),
-                         std::format ("{:.3f}", d.cie76),
-                         std::format ("{:.3f}", d.cie2000) },
-                       d.cie76,
-                       d.cie2000 };
-        g_object_set_data_full (G_OBJECT (item), "dt-row", r, [] (gpointer p)
-                                  { delete static_cast<row *> (p); });
+        gtk::attach<row> (
+            item,
+            std::array{ p.name,
+                        std::format ("{:.0f} {:.0f} {:.0f}", d.rgb[0] * 255,
+                                     d.rgb[1] * 255, d.rgb[2] * 255),
+                        format (p.source), format (p.reference),
+                        std::format ("{:.3f}", d.cie76),
+                        std::format ("{:.3f}", d.cie2000) },
+            d.cie76, d.cie2000);
         g_list_store_append (rows, item);
         g_object_unref (item);
       }
@@ -350,33 +339,28 @@ struct editor
                 value.error = e.what ();
               }
             return value;
-          });
+          },
+        measured.remote ());
     gtk_widget_set_sensitive (body, false);
     report_message (_ ("measuring chart"));
-    timer = g_timeout_add (
-        10,
-        +[] (gpointer data) -> gboolean
-          {
-            auto &s = *static_cast<editor *> (data);
-            const auto status = s.task->status ();
-            if (status == job_status::accepted
-                || status == job_status::running)
-              return G_SOURCE_CONTINUE;
-            auto task = std::exchange (s.task, {});
-            s.timer = 0;
-            gtk_widget_set_sensitive (s.body, true);
-            try
-              {
-                s.current = task->get ();
-                s.refresh ();
-              }
-            catch (const std::exception &error)
-              {
-                s.report_message (error.what ());
-              }
-            return G_SOURCE_REMOVE;
-          },
-        this);
+  }
+
+  void
+  finish ()
+  {
+    auto done = take_finished (task);
+    if (!done)
+      return;
+    gtk_widget_set_sensitive (body, true);
+    try
+      {
+        current = done->get ();
+        refresh ();
+      }
+    catch (const std::exception &error)
+      {
+        report_message (error.what ());
+      }
   }
 
   void
@@ -398,15 +382,21 @@ struct editor
   void
   publish (bool fitted)
   {
-    if (!current.measurements || (fitted && !current.measurements->correction))
+    const auto chosen = [&] -> std::optional<calibration>
+      {
+        if (!current.measurements)
+          return {};
+        return fitted ? current.measurements->correction
+                      : current.measurements->raw;
+      };
+    auto data = chosen ();
+    if (!data)
       return report_message (
           _ ("measure the chart and fit a calibration first"));
-    auto data = fitted ? *current.measurements->correction
-                       : current.measurements->raw;
-    data.name = gtk_editable_get_text (GTK_EDITABLE (name));
-    data.description = gtk_editable_get_text (GTK_EDITABLE (description));
+    data->name = gtk_editable_get_text (GTK_EDITABLE (name));
+    data->description = gtk_editable_get_text (GTK_EDITABLE (description));
     choose_files (body, file_choice::save, _ ("save chart data"),
-                  [this, data = std::move (data)] (file_reply reply)
+                  [this, data = std::move (*data)] (file_reply reply)
                     {
                       if (!reply.error.empty ())
                         return report_message (reply.error.c_str ());
@@ -452,7 +442,7 @@ struct editor
                       if (!*p.page || task)
                         return;
                       gtk_widget_grab_focus (p.area);
-                      p.drag (phase, sample);
+                      p.drag (**p.page, phase, sample);
                       if (phase == drag_phase::end)
                         update ();
                     } });
@@ -463,7 +453,7 @@ struct editor
                              {
                                if (!*p.page || task)
                                  return;
-                               p.page->value ().shrink = v;
+                               (*p.page)->shrink = v;
                                gtk_widget_queue_draw (p.area);
                                if (phase == drag_phase::end)
                                  update ();
@@ -474,10 +464,9 @@ struct editor
   void
   close ()
   {
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
     if (task)
       task->cancel ();
+    task.reset ();
     cancel_dialog (body);
   }
 
@@ -552,9 +541,8 @@ struct editor
     _button (side, _ ("save measurements"), [this] { publish (false); });
     _button (side, _ ("save calibration"), [this] { publish (true); });
     refresh ();
-    g_signal_connect (
-        window, "unmap",
-        G_CALLBACK (+[] (GtkWidget *, editor *s) { s->close (); }), this);
+    // the window owns this editor
+    gtk::on (window, "unmap", [this] { close (); });
   }
 };
 }
@@ -563,10 +551,9 @@ GtkWindow *
 open_editor (GtkApplication *app, std::vector<std::filesystem::path> files,
              bool lab_pfm)
 {
-  auto *state = new editor (app, lab_pfm);
-  g_object_set_data_full (G_OBJECT (state->window), "dt-chart", state,
-                          [] (gpointer data)
-                            { delete static_cast<editor *> (data); });
+  auto made = std::make_unique<editor> (app, lab_pfm);
+  auto *state = made.get ();
+  gtk::attach<std::unique_ptr<editor>> (state->window, std::move (made));
   gtk_window_present (state->window);
   if (!files.empty ())
     state->update ([files = std::move (files), lab_pfm] (document &doc)

@@ -22,6 +22,8 @@ detail::work_item::execute ()
   run = {};
   status.store (outcome);
   status.notify_all ();
+  if (finished)
+    finished ();
 }
 
 void
@@ -32,6 +34,8 @@ detail::work_item::cancel ()
     {
       run = {};
       status.notify_all ();
+      if (finished)
+        finished ();
     }
   else if (expected == job_status::running)
     stop.request_stop ();

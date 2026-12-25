@@ -15,10 +15,11 @@ namespace dt
 {
 job_board::~job_board ()
 {
-  if (timer)
-    g_source_remove (timer);
-  for (const auto &job : running)
+  for (const auto &job : std::exchange (running, {}))
     job.stop ();
+  // the display can outlive the board
+  if (changed)
+    changed ();
 }
 
 std::uint64_t
@@ -26,19 +27,6 @@ job_board::add (item job)
 {
   job.id = ++serial;
   running.push_back (std::move (job));
-  if (!timer)
-    timer = g_timeout_add (
-        32,
-        [] (gpointer data) -> gboolean
-          {
-            auto *board = static_cast<job_board *> (data);
-            board->poll ();
-            if (board->busy ())
-              return G_SOURCE_CONTINUE;
-            board->timer = 0;
-            return G_SOURCE_REMOVE;
-          },
-        this);
   if (changed)
     changed ();
   return serial;
@@ -108,6 +96,7 @@ struct list
   job_board &board;
   GtkBox *rows;
   std::map<std::uint64_t, GtkProgressBar *> bars{};
+  gtk::source animation{};
 
   void
   refresh ()
@@ -134,6 +123,21 @@ struct list
           }
         gtk_widget_set_visible (GTK_WIDGET (rows), !entries.empty ());
       }
+    if (entries.empty ())
+      animation = {};
+    else if (!animation)
+      animation = gtk::every (32,
+                              [this]
+                                {
+                                  draw (board.entries ());
+                                  return true;
+                                });
+    draw (entries);
+  }
+
+  void
+  draw (const std::vector<job_entry> &entries)
+  {
     for (const auto &job : entries)
       {
         auto *bar = bars.at (job.id);
@@ -155,18 +159,18 @@ struct list
 GtkWidget *
 job_list (job_board &board)
 {
-  auto *l
-      = new list{ board, GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3)) };
-  board.changed = [l] { l->refresh (); };
-  g_signal_connect (l->rows, "destroy",
-                    G_CALLBACK (+[] (GtkWidget *, list *shown)
-                                  {
-                                    shown->board.changed = {};
-                                    delete shown;
-                                  }),
-                    l);
-  gtk_widget_set_visible (GTK_WIDGET (l->rows), false);
+  // the rows can outlive the board, and the board the rows
+  auto l = std::make_shared<list> (
+      board, GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3)));
+  auto *rows = GTK_WIDGET (l->rows);
+  board.changed = [weak = std::weak_ptr (l)]
+    {
+      if (const auto shown = weak.lock ())
+        shown->refresh ();
+    };
+  gtk_widget_set_visible (rows, false);
   l->refresh ();
-  return GTK_WIDGET (l->rows);
+  gtk::attach<std::shared_ptr<list>> (rows, std::move (l));
+  return rows;
 }
 }

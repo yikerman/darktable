@@ -225,26 +225,14 @@ controls::controls (GtkBox *root, std::vector<std::string> names,
   updating = false;
 }
 
-controls::~controls ()
-{
-  // a collapsed expander detaches its children from the widget tree
-  for (auto *field : connected)
-    g_signal_handlers_disconnect_by_data (field, this);
-}
+controls::~controls () = default;
 
 void
 controls::changed (GtkWidget *field, const char *signal)
 {
-  connected.push_back (field);
-  if (GTK_IS_DROP_DOWN (field))
-    g_signal_connect (field, signal,
-                      G_CALLBACK (+[] (GtkWidget *w, GParamSpec *, controls *s)
-                                    { s->change (w); }),
-                      this);
-  else
-    g_signal_connect (
-        field, signal,
-        G_CALLBACK (+[] (GtkWidget *w, controls *s) { s->change (w); }), this);
+  // a collapsed expander detaches its children from the widget tree
+  links.push_back (
+      gtk::connect (field, signal, [this] (GtkWidget *w) { change (w); }));
 }
 
 void

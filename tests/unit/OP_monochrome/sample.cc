@@ -144,9 +144,10 @@ main ()
     _wait ([&] { return !dragging () && !room.busy (); });
     g_object_unref (controllers);
     // the request is gone with the gesture. another click only shows the color
+    const auto shown = room.view ()->accepted ();
     _send (green + " click 1");
-    _wait ([&] { return room.busy (); });
-    _wait ([&] { return !room.busy (); });
+    _wait ([&]
+             { return !room.busy () && room.view ()->accepted () != shown; });
     if (editor.current () != original || !room.error ().empty ())
       return 7;
     request ();

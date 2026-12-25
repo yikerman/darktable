@@ -6,6 +6,7 @@
 */
 
 #include "ui/views/tethering.hpp"
+#include "ui/gtk_ffi.hpp"
 #include "ui/gui/preferences_dialogs.hpp"
 #include "ui/libs/live_view.hpp"
 
@@ -163,27 +164,22 @@ GtkSelectionModel *
 _card (GtkBox *box)
 {
   auto *factory = gtk_signal_list_item_factory_new ();
-  g_signal_connect (
-      factory, "setup",
-      G_CALLBACK (+[] (GtkListItemFactory *, GtkListItem *entry, gpointer)
-                    {
-                      auto *label = gtk_label_new (nullptr);
-                      gtk_label_set_ellipsize (GTK_LABEL (label),
-                                               PANGO_ELLIPSIZE_MIDDLE);
-                      gtk_label_set_xalign (GTK_LABEL (label), 0);
-                      gtk_list_item_set_child (entry, label);
-                    }),
-      nullptr);
-  g_signal_connect (
-      factory, "bind",
-      G_CALLBACK (
-          +[] (GtkListItemFactory *, GtkListItem *entry, gpointer)
-            {
-              auto *name = GTK_STRING_OBJECT (gtk_list_item_get_item (entry));
-              gtk_label_set_text (GTK_LABEL (gtk_list_item_get_child (entry)),
-                                  gtk_string_object_get_string (name));
-            }),
-      nullptr);
+  gtk::on (factory, "setup",
+           [] (GtkListItemFactory *, GtkListItem *entry)
+             {
+               auto *label = gtk_label_new (nullptr);
+               gtk_label_set_ellipsize (GTK_LABEL (label),
+                                        PANGO_ELLIPSIZE_MIDDLE);
+               gtk_label_set_xalign (GTK_LABEL (label), 0);
+               gtk_list_item_set_child (entry, label);
+             });
+  gtk::on (factory, "bind",
+           [] (GtkListItemFactory *, GtkListItem *entry)
+             {
+               auto *name = GTK_STRING_OBJECT (gtk_list_item_get_item (entry));
+               gtk_label_set_text (GTK_LABEL (gtk_list_item_get_child (entry)),
+                                   gtk_string_object_get_string (name));
+             });
   auto *selected = GTK_SELECTION_MODEL (gtk_multi_selection_new (nullptr));
   auto *view = gtk_list_view_new (selected, factory);
   auto *scroll = gtk_scrolled_window_new ();
@@ -202,6 +198,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
   work_queue &workers;
   thumb_table::loader load;
   import_options defaults;
+  gtk::wakeup news{ [this] { collect (); } };
   camera::controller control;
   camera::live_view display;
   std::unique_ptr<thumb_table> strip;
@@ -223,7 +220,9 @@ struct tether_view::state : std::enable_shared_from_this<state>
   GtkSelectionModel *card;
   std::function<camera::value ()> read;
   bool attached = true, live = false;
-  guint timer = 0;
+  bool mapped = false;
+  gtk::source again{}; // the camera is listened to at intervals
+  gtk::connections links{};
   int progress = 0, expected = 0;
 
   state (std::filesystem::path path, edit_events &events,
@@ -233,7 +232,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
       : database (std::move (path)), events (events), browse (browse),
         workers (workers), load (std::move (load)),
         defaults (std::move (defaults)),
-        control (database, workers, std::move (monitor), std::move (driver))
+        control (database, workers, std::move (monitor), std::move (driver),
+                 news.remote ())
   {
     root = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 5));
     g_object_ref_sink (root);
@@ -263,7 +263,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
           {
             self->message (e.what ());
           }
-        if (self->attached && self->timer)
+        if (self->attached && self->mapped)
           self->sensitivity ();
       };
   }
@@ -313,6 +313,12 @@ struct tether_view::state : std::enable_shared_from_this<state>
         browse, workers, load,
         run ([] (state &s, version_id) { s.reference (); }));
     strip->filmstrip (7);
+    strip->observe (run (
+        [] (state &s)
+          {
+            if (s.anchor != s.browse.anchor ())
+              s.reference ();
+          }));
     gtk_box_append (root, strip->widget ());
   }
 
@@ -380,7 +386,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
                 codes, { measurement_kind::histogram,
                          measurement_space::delivery, codes.bounds () }));
             return frame;
-          });
+          },
+        news.remote ());
     if (!still)
       throw std::runtime_error (_ ("preview queue closed"));
   }
@@ -624,9 +631,43 @@ struct tether_view::state : std::enable_shared_from_this<state>
   }
 
   void
-  tick ()
+  collect ()
+  {
+    const auto held = shared_from_this ();
+    for (const auto part : { &state::from_camera, &state::from_catalog })
+      try
+        {
+          if (mapped)
+            (this->*part) ();
+        }
+      catch (const std::exception &e)
+        {
+          if (attached)
+            message (e.what ());
+        }
+  }
+
+  void
+  from_catalog ()
+  {
+    auto ready = take_finished (still);
+    if (!ready)
+      return;
+    const auto frame = ready->get ();
+    if (live)
+      display.compare (frame);
+    else
+      display.show (frame);
+    draw ();
+  }
+
+  void
+  from_camera ()
   {
     auto r = control.poll ();
+    again = {};
+    if (r.wait)
+      again = gtk::after (r.wait->count (), [this] { collect (); });
     if (r.devices)
       {
         cameras = std::move (*r.devices);
@@ -665,17 +706,6 @@ struct tether_view::state : std::enable_shared_from_this<state>
       }
     if (anchor != browse.anchor ())
       reference ();
-    if (still && still->status () != job_status::running
-        && still->status () != job_status::accepted)
-      {
-        auto ready = std::exchange (still, {});
-        auto frame = ready->get ();
-        if (live)
-          display.compare (frame);
-        else
-          display.show (frame);
-        draw ();
-      }
     catalog_change notice;
     for (auto &file : r.arrivals)
       {
@@ -948,25 +978,22 @@ struct tether_view::state : std::enable_shared_from_this<state>
                                   s.draw ();
                                 }));
     opacity = files::number (shown, _ ("opacity (%)"), 0, 100, 100);
-    g_signal_connect (opacity, "value-changed",
-                      G_CALLBACK (+[] (GtkSpinButton *spin, state *s)
-                                    {
-                                      s->display.opacity
-                                          = gtk_spin_button_get_value (spin)
-                                            / 100.;
-                                      s->draw ();
-                                    }),
-                      this);
+    links.push_back (gtk::connect (opacity, "value-changed",
+                                   [this] (GtkSpinButton *spin)
+                                     {
+                                       display.opacity
+                                           = gtk_spin_button_get_value (spin)
+                                             / 100.;
+                                       draw ();
+                                     }));
     split = files::toggle (shown, _ ("split line"), false);
-    g_signal_connect (split, "toggled",
-                      G_CALLBACK (+[] (GtkCheckButton *button, state *s)
-                                    {
-                                      s->display.split
-                                          = gtk_check_button_get_active (
-                                              button);
-                                      s->draw ();
-                                    }),
-                      this);
+    links.push_back (
+        gtk::connect (split, "toggled",
+                      [this] (GtkCheckButton *button)
+                        {
+                          display.split = gtk_check_button_get_active (button);
+                          draw ();
+                        }));
     files::button (shown, _ ("rotate split"),
                    run (
                        [] (state &s)
@@ -996,43 +1023,21 @@ struct tether_view::state : std::enable_shared_from_this<state>
                 return false;
               return true;
             } });
-    g_signal_connect (
-        root, "map",
-        G_CALLBACK (+[] (GtkWidget *, state *s)
-                      {
-                        s->timer = g_timeout_add (
-                            15,
-                            [] (gpointer context) -> gboolean
-                              {
-                                auto s = static_cast<state *> (context)
-                                             ->shared_from_this ();
-                                try
-                                  {
-                                    s->tick ();
-                                  }
-                                catch (const std::exception &e)
-                                  {
-                                    if (s->attached)
-                                      s->message (e.what ());
-                                  }
-                                return s->timer ? G_SOURCE_CONTINUE
-                                                : G_SOURCE_REMOVE;
-                              },
-                            s);
-                        s->sensitivity ();
-                        try
-                          {
-                            s->refresh ();
-                          }
-                        catch (const std::exception &e)
-                          {
-                            s->message (e.what ());
-                          }
-                      }),
-        this);
-    g_signal_connect (root, "unmap",
-                      G_CALLBACK (+[] (GtkWidget *, state *s) { s->stop (); }),
-                      this);
+    links.push_back (gtk::connect (root, "map",
+                                   [this]
+                                     {
+                                       mapped = true;
+                                       sensitivity ();
+                                       try
+                                         {
+                                           refresh ();
+                                         }
+                                       catch (const std::exception &e)
+                                         {
+                                           message (e.what ());
+                                         }
+                                     }));
+    links.push_back (gtk::connect (root, "unmap", [this] { stop (); }));
     filmstrip ();
     if (!control.available ())
       message (_ ("camera support unavailable in this build"));
@@ -1042,8 +1047,8 @@ struct tether_view::state : std::enable_shared_from_this<state>
   void
   stop ()
   {
-    if (timer)
-      g_source_remove (std::exchange (timer, 0));
+    mapped = false;
+    again = {};
     reset_camera ();
     if (still)
       still->cancel ();
@@ -1055,9 +1060,7 @@ struct tether_view::state : std::enable_shared_from_this<state>
   {
     attached = false;
     stop ();
-    g_signal_handlers_disconnect_by_data (root, this);
-    g_signal_handlers_disconnect_by_data (opacity, this);
-    g_signal_handlers_disconnect_by_data (split, this);
+    links.clear ();
     unbind_input (canvas);
     unbind_input (GTK_WIDGET (root));
     strip.reset ();
