@@ -7,6 +7,7 @@
 
 #include "develop/render/delivery.h"
 #include "develop/render/point.h"
+#include "develop/render/icc.h"
 #include "imageio/input.h"
 
 #include "dt_hl_frame_rgb_cpu.h"
@@ -24,37 +25,6 @@
 namespace dt
 {
 using profile_type = dt_colorspaces_color_profile_type_t;
-using profile_handle = std::unique_ptr<void, decltype(&cmsCloseProfile)>;
-
-static profile_handle _open(const pinned_asset &profile)
-{
-  const auto bytes = profile.bytes();
-  profile_handle result(cmsOpenProfileFromMem(bytes.data(), bytes.size()), cmsCloseProfile);
-  if(!result) throw std::invalid_argument("invalid ICC profile");
-  return result;
-}
-
-template<typename Out, typename In>
-static sample_buffer<Out> _icc(const sample_buffer<In> &input, sample_format format,
-                               cmsHPROFILE from, cmsUInt32Number in, cmsHPROFILE to,
-                               cmsUInt32Number out, int intent, bool bpc)
-{
-  // the abstract Lab endpoint is the PCS itself, with no device intent tables
-  if((in != TYPE_LabA_FLT && !cmsIsIntentSupported(from, intent, LCMS_USED_AS_INPUT))
-     || (out != TYPE_LabA_FLT && !cmsIsIntentSupported(to, intent, LCMS_USED_AS_OUTPUT)))
-    throw std::invalid_argument("unsupported ICC direction or rendering intent");
-  const auto flags = cmsFLAGS_NOCACHE | (bpc ? cmsFLAGS_BLACKPOINTCOMPENSATION : 0)
-                     | (T_EXTRA(in) && T_EXTRA(out) ? cmsFLAGS_COPY_ALPHA : 0);
-  std::unique_ptr<void, decltype(&cmsDeleteTransform)> transform(
-      cmsCreateTransform(from, in, to, out, intent, flags), cmsDeleteTransform);
-  if(!transform) throw std::invalid_argument("unsupported ICC transform");
-  const auto r = input.bounds();
-  auto result = sample_buffer<Out>::allocate(r, format, input.grid());
-  cmsDoTransformLineStride(transform.get(), &input(r.x, r.y), result.raw()->host, r.width, r.height,
-                           input.row_stride() * sizeof(In), result.row_stride() * sizeof(Out), 0, 0);
-  result.raw()->set_host_dirty();
-  return result;
-}
 
 static profile_type _linear(const bound_target &target)
 {
@@ -131,17 +101,17 @@ static image_buffer _encode(const image_buffer &input, profile_type encoding, co
     return _convert(input, encoding, encoding, 1.f, true);
   }
 
-  const auto source = _open(linear_icc(encoding));
-  const auto profile = _open(output_icc(target).value());
+  const auto source = icc::open(linear_icc(encoding));
+  const auto profile = icc::open(output_icc(target).value());
   const auto &t = target.settings;
   if(target.model == color_model::rgb)
   {
-    auto encoded = _icc<float>(input, input.format(), source.get(), TYPE_RGBA_FLT, profile.get(),
+    auto encoded = icc::transform<float>(input, input.format(), source.get(), TYPE_RGBA_FLT, profile.get(),
                                 TYPE_RGBA_FLT, t.intent, t.bpc);
     return target.linear_rgb ? encoded : _convert(encoded, encoding, encoding, 1.f);
   }
 
-  const auto percentages = _icc<float>(input, _inks, source.get(), TYPE_RGBA_FLT, profile.get(),
+  const auto percentages = icc::transform<float>(input, _inks, source.get(), TYPE_RGBA_FLT, profile.get(),
                                         TYPE_CMYK_FLT, t.intent, t.bpc);
   auto ink = image_buffer::allocate(input.bounds(), _inks, input.grid());
   if(dt_hl_ink_fraction_cpu(percentages.raw(), ink.raw()))
@@ -154,26 +124,26 @@ static image_buffer _encode(const image_buffer &input, profile_type encoding, co
 static image_buffer _proof(const image_buffer &input, const bound_target &target, bool paper,
                            bool simulated_display)
 {
-  const auto device = _open(output_icc(target).value());
-  const auto linear = _open(linear_icc(DT_COLORSPACE_LIN_REC2020));
+  const auto device = icc::open(output_icc(target).value());
+  const auto linear = icc::open(linear_icc(DT_COLORSPACE_LIN_REC2020));
   if(paper && cmsGetDeviceClass(device.get()) != cmsSigOutputClass)
     throw std::invalid_argument("paper simulation requires an output profile");
   const auto &t = target.settings;
   if(target.linear_rgb && cmsGetDeviceClass(device.get()) != cmsSigOutputClass)
   {
-    auto light = _icc<float>(input, input.format(), linear.get(), TYPE_RGBA_FLT,
+    auto light = icc::transform<float>(input, input.format(), linear.get(), TYPE_RGBA_FLT,
                              device.get(), TYPE_RGBA_FLT, t.intent, t.bpc);
     if(simulated_display)
       light = _convert(light, DT_COLORSPACE_LIN_REC2020, DT_COLORSPACE_LIN_REC2020,
                        t.peak / DT_HDR_REFERENCE_WHITE_NITS);
-    return _icc<float>(light, input.format(), device.get(), TYPE_RGBA_FLT, linear.get(), TYPE_RGBA_FLT,
+    return icc::transform<float>(light, input.format(), device.get(), TYPE_RGBA_FLT, linear.get(), TYPE_RGBA_FLT,
                        INTENT_RELATIVE_COLORIMETRIC, false);
   }
   const bool inks = target.model == color_model::cmyk;
   const auto format = inks ? TYPE_CMYK_16 : TYPE_RGBA_16;
-  auto sent = _icc<std::uint16_t>(input, inks ? _inks : input.format(), linear.get(), TYPE_RGBA_FLT,
+  auto sent = icc::transform<std::uint16_t>(input, inks ? _inks : input.format(), linear.get(), TYPE_RGBA_FLT,
                                    device.get(), format, t.intent, t.bpc);
-  auto seen = _icc<float>(sent, input.format(), device.get(), format, linear.get(), TYPE_RGBA_FLT,
+  auto seen = icc::transform<float>(sent, input.format(), device.get(), format, linear.get(), TYPE_RGBA_FLT,
                            paper ? INTENT_ABSOLUTE_COLORIMETRIC : INTENT_RELATIVE_COLORIMETRIC, !paper);
   auto result = image_buffer::allocate(input.bounds(), input.format(), input.grid());
   if(dt_hl_restore_alpha_cpu(seen.raw(), input.raw(), result.raw()))
@@ -236,9 +206,9 @@ render_frame make_frame(const render_request &request, const evaluated_image &im
     {
       if(encoding != DT_COLORSPACE_LIN_REC2020) convert(DT_COLORSPACE_LIN_REC2020);
       monitor_codes = _encode(pixels, encoding, display->monitor);
-      const auto profile = _open(output_icc(display->monitor).value());
-      const auto light = _open(linear_icc(encoding));
-      pixels = _icc<float>(*monitor_codes, pixels.format(), profile.get(), TYPE_RGBA_FLT,
+      const auto profile = icc::open(output_icc(display->monitor).value());
+      const auto light = icc::open(linear_icc(encoding));
+      pixels = icc::transform<float>(*monitor_codes, pixels.format(), profile.get(), TYPE_RGBA_FLT,
                            light.get(), TYPE_RGBA_FLT, INTENT_RELATIVE_COLORIMETRIC, false);
     }
     else
@@ -274,14 +244,14 @@ sample_buffer<std::uint8_t> gamut_flags(const image_buffer &input, profile_type 
                * (upper == 1 ? 1.f + tolerance : upper);
   if(space == DT_COLORSPACE_NONE)
   {
-    const auto profile = _open(output_icc(target).value());
-    const profile_handle lab(cmsCreateLab4Profile(nullptr), cmsCloseProfile);
+    const auto profile = icc::open(output_icc(target).value());
+    const icc::profile_handle lab(cmsCreateLab4Profile(nullptr), cmsCloseProfile);
     if(!lab) throw std::runtime_error("cannot create Lab profile");
     const bool ink = target.model == color_model::cmyk;
     const auto format = ink ? TYPE_CMYK_16 : TYPE_RGBA_16;
-    const auto codes = _icc<std::uint16_t>(wanted, ink ? _inks : input.format(), lab.get(), TYPE_LabA_FLT,
+    const auto codes = icc::transform<std::uint16_t>(wanted, ink ? _inks : input.format(), lab.get(), TYPE_LabA_FLT,
                                             profile.get(), format, INTENT_RELATIVE_COLORIMETRIC, false);
-    made = _icc<float>(codes, wanted.format(), profile.get(), format, lab.get(), TYPE_LabA_FLT,
+    made = icc::transform<float>(codes, wanted.format(), profile.get(), format, lab.get(), TYPE_LabA_FLT,
                        INTENT_RELATIVE_COLORIMETRIC, false);
     const auto lightness = [](float y) {
       const cmsCIEXYZ xyz{0, y, 0};

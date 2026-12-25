@@ -47,6 +47,9 @@ struct profile_fields
 
   profile_fields(GtkBox *body, const dt_color_target_t &initial, bool allow_image);
   std::optional<bound_target> target() const;
+  // unbound choices, to save and restore. the file can be missing.
+  dt_color_target_t settings() const;
+  void set(const dt_color_target_t &values) const;
 };
 
 struct metadata_inputs

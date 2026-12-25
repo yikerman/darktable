@@ -138,7 +138,7 @@ std::vector<version_info> freeze_style_targets(catalog_store &store, const brows
   return result;
 }
 
-static void _append(edit &image, const edit &fragment)
+void append_style(edit &image, const edit &fragment)
 {
   std::int64_t last = 0;
   for(const auto &item : image.stack) last = std::max(last, item.id.value);
@@ -169,7 +169,7 @@ std::optional<style_change> apply_style(catalog_store &store, edit_events &event
     }
     image.source = target.source;
     available.originals.try_emplace(target.source);
-    _append(image, style.fragment);
+    append_style(image, style.fragment);
     auto head = save_revision(tx, target, std::make_shared<const edit>(std::move(image)), available);
     if(!head) return {};
     change.updates.push_back({target, *head});

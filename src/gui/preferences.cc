@@ -206,6 +206,23 @@ std::optional<bound_target> files::profile_fields::target() const
   return _bind({profile, "", dt_iop_color_intent_t(read(intent)), read(bpc), float(read(peak))}, read(icc));
 }
 
+dt_color_target_t files::profile_fields::settings() const
+{
+  dt_color_target_t values{profiles[read(type)].type, "", dt_iop_color_intent_t(read(intent)), read(bpc),
+                           float(read(peak))};
+  g_strlcpy(values.filename, read(icc).c_str(), sizeof values.filename);
+  return values;
+}
+
+void files::profile_fields::set(const dt_color_target_t &values) const
+{
+  gtk_drop_down_set_selected(type, _index(values.type));
+  gtk_editable_set_text(GTK_EDITABLE(icc), values.filename);
+  gtk_drop_down_set_selected(intent, values.intent);
+  gtk_check_button_set_active(bpc, values.bpc);
+  gtk_spin_button_set_value(peak, values.peak);
+}
+
 void show_preferences(GtkWindow *parent, const desktop_preferences &p,
                       std::function<void(desktop_preferences)> apply)
 {

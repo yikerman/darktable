@@ -10,6 +10,7 @@
 #include "imageio/input.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
+#include "tests/unittests/fork/support/press.h"
 #include <lcms2.h>
 
 #include <cmath>
@@ -142,49 +143,6 @@ static int _profiles(const image_buffer &ramp)
   return 0;
 }
 
-// tiny bidirectional ICC LUT with a tinted paper white, independent K,
-// and a fixed compressed gamut. missing A2B must make proofing fail.
-static pinned_asset _press(bool reverse)
-{
-  std::unique_ptr<void, decltype(&cmsCloseProfile)> profile(cmsCreateProfilePlaceholder(nullptr), cmsCloseProfile);
-  auto p = profile.get();
-  cmsSetProfileVersion(p, 2.4);
-  cmsSetDeviceClass(p, cmsSigOutputClass);
-  cmsSetColorSpace(p, cmsSigCmykData);
-  cmsSetPCS(p, cmsSigLabData);
-  const cmsCIEXYZ white{.84, .89, .64};
-  if(!cmsWriteTag(p, cmsSigMediaWhitePointTag, &white)) throw std::runtime_error("white point");
-  const cmsUInt16Number b2a[]{
-    42000, 18000, 48000, 62000, 42000, 18000, 15000, 62000,
-    18000, 42000, 48000, 62000, 18000, 42000, 15000, 62000,
-    24000,     0, 27000,  1200, 24000,     0,     0,  1200,
-        0, 24000, 27000,  1200,     0, 24000,     0,  1200
-  };
-  const cmsUInt16Number a2b[]{
-    63000, 32768, 32768, 5500, 32768, 32768, 55000, 32768, 19000, 5100, 32768, 31000,
-    55000, 46000, 32768, 5100, 34000, 32768, 49000, 46000, 19000, 4800, 34000, 31000,
-    55000, 19000, 32768, 5100, 31000, 32768, 49000, 19000, 19000, 4800, 31000, 31000,
-    49000, 32768, 32768, 4800, 32768, 32768, 43000, 32768, 19000, 4500, 32768, 31000
-  };
-  const auto table = [&](int n, int m, const cmsUInt16Number *data, cmsTagSignature tag) {
-    std::unique_ptr<cmsPipeline, decltype(&cmsPipelineFree)> lut(cmsPipelineAlloc(nullptr, n, m), cmsPipelineFree);
-    if(!cmsPipelineInsertStage(lut.get(), cmsAT_END, cmsStageAllocCLut16bit(nullptr, 2, n, m, data))
-       || !cmsWriteTag(p, tag, lut.get())) throw std::runtime_error("ICC fixture");
-  };
-  table(3, 4, b2a, cmsSigBToA0Tag);
-  cmsLinkTag(p, cmsSigBToA1Tag, cmsSigBToA0Tag);
-  if(reverse)
-  {
-    table(4, 3, a2b, cmsSigAToB0Tag);
-    cmsLinkTag(p, cmsSigAToB1Tag, cmsSigAToB0Tag);
-  }
-  cmsUInt32Number n = 0;
-  if(!cmsSaveProfileToMem(p, nullptr, &n)) throw std::runtime_error("ICC fixture size");
-  std::vector<std::uint8_t> bytes(n);
-  if(!cmsSaveProfileToMem(p, bytes.data(), &n)) throw std::runtime_error("ICC fixture data");
-  return pinned_asset(bytes);
-}
-
 template<typename T>
 static int _separation(const image_buffer &ramp, const bound_target &target)
 {
@@ -296,8 +254,8 @@ int main(int argc, char **argv)
   const auto ramp = _ramp();
   if(int e = _transfers(ramp)) return e;
   if(int e = _profiles(ramp)) return e;
-  if(int e = _proof(ramp, argc > 1 ? pinned_asset::read(argv[1]).value() : _press(true))) return e;
-  const auto one_way = bind_target({DT_COLORSPACE_FILE, "lut", DT_INTENT_PERCEPTUAL, 0, 203}, _press(false));
+  if(int e = _proof(ramp, argc > 1 ? pinned_asset::read(argv[1]).value() : cases::press(true))) return e;
+  const auto one_way = bind_target({DT_COLORSPACE_FILE, "lut", DT_INTENT_PERCEPTUAL, 0, 203}, cases::press(false));
   const auto monitor = _target(DT_COLORSPACE_LIN_REC2020);
   auto missing = _request(monitor, ramp.bounds(), precision::f32, display_targets{monitor, one_way});
   try { make_frame(*missing, {ramp, {}}); return 33; }

@@ -6,6 +6,7 @@
 */
 
 #include "imageio/encoders/encoder.h"
+#include "imageio/encoders/pdf.h"
 #include "dt_hl_pdf_u8_cpu.h"
 #include "dt_hl_pdf_u16_cpu.h"
 
@@ -147,47 +148,88 @@ int _image(document &doc, const sample_buffer<T> &pixels, int first, int channel
   return doc.stream(fields, {packed.raw_buffer()->host, packed.size_in_bytes()}, level);
 }
 
-void _write(int fd, const encoded_image &image, const image_buffer *,
-            const export_output &output, std::stop_token stop)
+int _photo(document &doc, const encoded_image &image, bool alpha, bool device_codes, int level)
 {
-  const auto page = output.pdf.value_or(pdf_page{});
-  const int level = output.compression.value_or(6);
-  document doc{fd, stop};
+  const auto write = [&](const auto &pixels) {
+    const bool ink = pixels.format().role == channel_role::ink;
+    const int channels = ink ? 4 : 3;
+    std::string space = ink ? "/DeviceCMYK" : "/DeviceRGB";
+    if(!device_codes)
+    {
+      const int icc = doc.stream(std::format("/N {} /Alternate {}", channels, space),
+                                 image.icc.value().bytes(), level);
+      space = std::format("[/ICCBased {} 0 R]", icc);
+    }
+    const char *intents[]{"Perceptual", "RelativeColorimetric", "Saturation", "AbsoluteColorimetric"};
+    auto fields = std::format("/ColorSpace {} /Intent /{}", space, intents[image.intent]);
+    if(!ink && alpha)
+      fields += std::format(" /SMask {} 0 R", _image(doc, pixels, 3, 1, "/ColorSpace /DeviceGray", level));
+    return _image(doc, pixels, 0, channels, fields, level);
+  };
+  if(image.depth == precision::u8) return write(std::get<sample_buffer<std::uint8_t>>(image.pixels));
+  if(image.depth == precision::u16) return write(std::get<sample_buffer<std::uint16_t>>(image.pixels));
+  throw std::invalid_argument("unsupported PDF precision");
+}
+
+void _page(document &doc, double width, double height, const export_output &output, const auto &compose)
+{
   doc.text("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
   const auto xmp = xmp_packet(output);
   const int metadata = xmp.empty() ? 0 : doc.stream("/Type /Metadata /Subtype /XML", xmp);
   const int info = doc.begin();
   doc.text("<< " + _info(output) + " >>\nendobj\n");
-  const auto data = [&](const auto &pixels) {
-    std::string resources;
+
+  std::string objects, commands;
+  compose(objects, commands);
+  const auto resources = objects.empty() ? std::string{} : "/XObject << " + objects + " >>";
+  const int content = doc.stream("", commands);
+  const int id = doc.begin();
+  doc.text(std::format("<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.6f} {:.6f}] "
+                       "/Resources << {} >> /Contents {} 0 R >>\nendobj\n",
+                       id + 1, width, height, resources, content));
+  const int pages = doc.begin();
+  doc.text(std::format("<< /Type /Pages /Count 1 /Kids [{} 0 R] >>\nendobj\n", id));
+  const int catalog = doc.begin();
+  doc.text(std::format("<< /Type /Catalog /Pages {} 0 R {}>>\nendobj\n", pages,
+                       metadata ? std::format("/Metadata {} 0 R ", metadata) : ""));
+  doc.finish(catalog, info);
+}
+
+void _write(int fd, const encoded_image &image, const image_buffer *,
+            const export_output &output, std::stop_token stop)
+{
+  document doc{fd, stop};
+  const auto page = output.pdf.value_or(pdf_page{});
+  _page(doc, page.width_points, page.height_points, output, [&](auto &objects, auto &commands) {
     if(page.mode == pdf_mode::image)
     {
-      const bool ink = pixels.format().role == channel_role::ink;
-      const int channels = ink ? 4 : 3;
-      const int icc = doc.stream(std::format("/N {} /Alternate /Device{}", channels, ink ? "CMYK" : "RGB"),
-                                 image.icc->bytes(), level);
-      const char *intents[]{"Perceptual", "RelativeColorimetric", "Saturation", "AbsoluteColorimetric"};
-      std::string fields = std::format("/ColorSpace [/ICCBased {} 0 R] /Intent /{}", icc, intents[image.intent]);
-      if(!ink && !output.discard_alpha)
-        fields += std::format(" /SMask {} 0 R", _image(doc, pixels, 3, 1, "/ColorSpace /DeviceGray", level));
-      const int photo = _image(doc, pixels, 0, channels, fields, level);
-      resources = std::format("/XObject << /Photo {} 0 R >>", photo);
+      const int photo = _photo(doc, image, !output.discard_alpha, false, output.compression.value_or(6));
+      objects = std::format("/Photo {} 0 R", photo);
     }
-    const int content = doc.stream("", _placement(page, pixels.bounds()));
-    const int id = doc.begin();
-    doc.text(std::format("<< /Type /Page /Parent {} 0 R /MediaBox [0 0 {:.6f} {:.6f}] "
-                         "/Resources << {} >> /Contents {} 0 R >>\nendobj\n",
-                         id + 1, page.width_points, page.height_points, resources, content));
-    const int pages = doc.begin();
-    doc.text(std::format("<< /Type /Pages /Count 1 /Kids [{} 0 R] >>\nendobj\n", id));
-    const int catalog = doc.begin();
-    doc.text(std::format("<< /Type /Catalog /Pages {} 0 R {}>>\nendobj\n", pages,
-                         metadata ? std::format("/Metadata {} 0 R ", metadata) : ""));
-    doc.finish(catalog, info);
-  };
-  if(image.depth == precision::u8) data(std::get<sample_buffer<std::uint8_t>>(image.pixels));
-  else data(std::get<sample_buffer<std::uint16_t>>(image.pixels));
+    commands = _placement(page, std::visit([](const auto &pixels) { return pixels.bounds(); }, image.pixels));
+  });
 }
+}
+
+void write_pdf_sheet(int fd, double width, double height, std::size_t count,
+                     const std::function<pdf_photo(std::size_t)> &load, std::stop_token stop)
+{
+  if(!count || !(width > 0 && width <= 14400 && height > 0 && height <= 14400))
+    throw std::invalid_argument("invalid PDF sheet");
+  document doc{fd, stop};
+  _page(doc, width, height, {}, [&](auto &objects, auto &commands) {
+    for(std::size_t i = 0; i < count; ++i)
+    {
+      check_canceled(stop);
+      const auto [image, p, clip, device] = load(i);
+      const int photo = _photo(doc, image, false, device, 6);
+      objects += std::format("/Photo{} {} 0 R ", i, photo);
+      commands += std::format("q {:.6f} {:.6f} {:.6f} {:.6f} re W n "
+                              "{:.6f} 0 0 {:.6f} {:.6f} {:.6f} cm /Photo{} Do Q\n",
+                              clip.x, height - clip.y - clip.height, clip.width, clip.height,
+                              p.width, p.height, p.x, height - p.y - p.height, i);
+    }
+  });
 }
 
 extern const encoder pdf_encoder{_validate, _write};

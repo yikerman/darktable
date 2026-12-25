@@ -33,6 +33,7 @@ struct edit_style
 
 // the fragment contributes operations and masks. the target keeps its own
 // original, working space and output profile
+void append_style(edit &image, const edit &fragment);
 void save_style(catalog_store &store, std::string_view name, const edit &fragment,
                 const revision_resources &resources = {});
 edit_style load_style(catalog_store &store, std::string_view name);
