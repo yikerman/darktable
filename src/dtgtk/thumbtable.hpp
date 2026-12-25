@@ -15,6 +15,7 @@ namespace dt
 class thumb_table
 {
 public:
+  // the size is in logical pixels. a reply of a larger extent is denser
   using loader = std::function<thumbnail_result(const browse_page &, int, std::stop_token)>;
   using activate = std::function<void(version_id)>;
   thumb_table(browse_session &session, work_queue &queue, loader load, activate open);
@@ -25,6 +26,7 @@ public:
   GtkPicture *picture(version_id id) const;
   bool busy() const;
   void refresh();
+  void set_loader(loader load);
   void filmstrip(std::size_t count);
   void cull(std::size_t count);
   bool step(int delta);

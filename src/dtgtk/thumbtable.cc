@@ -13,6 +13,17 @@
 
 namespace dt
 {
+// a picture lays out by the size of its paintable
+static GdkPaintable *_logical(GdkTexture *texture, double density)
+{
+  if(density == 1) return GDK_PAINTABLE(g_object_ref(texture));
+  graphene_rect_t area;
+  graphene_rect_init(&area, 0, 0, gdk_texture_get_width(texture) / density, gdk_texture_get_height(texture) / density);
+  auto *snapshot = gtk_snapshot_new();
+  gtk_snapshot_append_texture(snapshot, texture, &area);
+  return gtk_snapshot_free_to_paintable(snapshot, &area.size);
+}
+
 struct thumb_table::state
 {
   struct tile
@@ -20,6 +31,7 @@ struct thumb_table::state
     browse_cell cell;
     GtkPicture *picture;
     std::optional<job<thumbnail_result>> result;
+    int edge;
   };
 
   browse_session &session;
@@ -185,7 +197,7 @@ struct thumb_table::state
       check_canceled(stop);
       return load(source, edge, stop);
     });
-    auto &t = bound.emplace(item, tile{location, picture, std::move(work)}).first->second;
+    auto &t = bound.emplace(item, tile{location, picture, std::move(work), edge}).first->second;
     mark(item, t);
     if(!timer)
       timer = g_timeout_add(12, [](gpointer data) -> gboolean {
@@ -215,9 +227,9 @@ struct thumb_table::state
       {
         auto reply = result.get();
         if(reply.ticket->cell != t.cell) continue;
-        auto *texture = frame_texture(reply.frame);
-        gtk_picture_set_paintable(t.picture, GDK_PAINTABLE(texture));
-        g_object_unref(texture);
+        g_autoptr(GdkTexture) texture = frame_texture(reply.frame);
+        g_autoptr(GdkPaintable) paintable = _logical(texture, double(reply.ticket->extent) / t.edge);
+        gtk_picture_set_paintable(t.picture, paintable);
       }
       catch(const std::exception &error)
       {
@@ -281,6 +293,12 @@ GtkPicture *thumb_table::picture(version_id id) const
 
 bool thumb_table::busy() const { return data->timer != 0; }
 void thumb_table::refresh() { data->refresh(); }
+void thumb_table::set_loader(loader load)
+{
+  data->load = std::move(load);
+  data->refresh();
+}
+
 void thumb_table::filmstrip(std::size_t count)
 {
   data->strip = true;

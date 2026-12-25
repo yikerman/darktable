@@ -12,6 +12,7 @@
 
 #include <glib/gi18n.h>
 #include <algorithm>
+#include <cmath>
 
 namespace dt
 {
@@ -68,6 +69,10 @@ lighttable::lighttable(GtkApplication *app, std::filesystem::path path)
     if(key == GDK_KEY_Return && browse.anchor()) return edit_image(*browse.anchor());
     return false;
   }});
+  screen = std::make_unique<window_display>(host, preferences.monitor, [this](const display_output &previous) {
+    const auto &next = screen->output();
+    if(grid && (next.device != previous.device || next.scale != previous.scale)) grid->set_loader(thumbnails());
+  });
   mount();
   if(!warning.empty()) report(warning);
   if(!unresolved.empty()) report(_("file operations need attention"));
@@ -79,6 +84,7 @@ lighttable::~lighttable()
   listener.reset();
   if(timer) g_source_remove(timer);
   if(importing) importing->cancel();
+  screen.reset();
   grid.reset();
   room.reset();
   if(host)
@@ -96,15 +102,20 @@ void lighttable::report(const std::string &message)
   gtk_label_set_text(status, text);
 }
 
-void lighttable::mount()
+thumb_table::loader lighttable::thumbnails() const
 {
-  auto load = [path = database, engine = execution, monitor = preferences.monitor]
-              (const browse_page &row, int size, std::stop_token stop) {
+  return [path = database, engine = execution, output = screen->output()]
+         (const browse_page &row, int size, std::stop_token stop) {
     auto store = catalog_store::read_only(path);
-    auto ticket = capture_thumbnail(store, row, 0, thumbnail_kind::edited, size, monitor);
+    auto ticket = capture_thumbnail(store, row, 0, thumbnail_kind::edited, std::ceil(size * output.scale),
+                                    output.device);
     return render_thumbnail(std::move(ticket), stop, engine);
   };
-  grid = std::make_unique<thumb_table>(browse, workers, std::move(load),
+}
+
+void lighttable::mount()
+{
+  grid = std::make_unique<thumb_table>(browse, workers, thumbnails(),
                                        [this](version_id id) { edit_image(id); });
   if(room)
   {
@@ -211,6 +222,7 @@ void lighttable::configure()
     preferences = std::move(next);
     execution = std::move(engine);
     grid.reset();
+    screen->prefer(preferences.monitor);
     mount();
   });
 }

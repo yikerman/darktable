@@ -9,6 +9,7 @@
 
 #include "develop/render/frame_output.h"
 #include "develop/render/dispatch.h"
+#include "gui/display.hpp"
 #include "gui/presenter.hpp"
 #include "gui/color_picker_proxy.hpp"
 #include "imageio/input.h"
@@ -32,6 +33,7 @@ public:
   [[nodiscard]] bool open(version_id version);
   [[nodiscard]] bool save();
   void show_proof(display_targets targets);
+  // the preference of both windows, see window_display
   void set_monitor(bound_target monitor);
   void observe(std::vector<measurement_request> measurements, bool proof = false);
   bool busy() const;
@@ -51,10 +53,13 @@ public:
 private:
   struct screen
   {
-    GtkWindow *window = nullptr;
-    GtkWidget *canvas = nullptr;
+    GtkWindow *window;
+    GtkWidget *canvas;
     std::shared_ptr<render_view> view;
-    display_targets targets;
+    bound_target monitor; // preference
+    std::optional<bound_target> simulation{}; // soft proof
+    bool paper = false;
+    std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
     edit_session::snapshot reference{};
   };
@@ -116,6 +121,7 @@ private:
   void show_reference(edit_session::snapshot reference);
   void add_exposure();
   void request(screen &s);
+  void follow_display(screen &s);
   void disconnect();
   void history(bool redo);
 };

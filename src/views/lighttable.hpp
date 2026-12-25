@@ -44,6 +44,7 @@ private:
   GtkWidget *empty = nullptr;
   std::unique_ptr<darkroom> room;
   std::unique_ptr<thumb_table> grid;
+  std::unique_ptr<window_display> screen;
   std::optional<job<import_result>> importing;
   struct pending_export
   {
@@ -61,6 +62,7 @@ private:
   edit_events::subscription listener;
 
   void mount();
+  thumb_table::loader thumbnails() const;
   void select_files();
   void select_export();
   void configure();

@@ -8,6 +8,7 @@
 #include "gui/presenter.hpp"
 #include "develop/render/frame_output.h"
 #include "gui/desktop/input.h"
+#include "gui/presenter_wayland.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@ struct canvas_state
   GdkTexture *texture = nullptr;
   canvas_overlay overlay;
   canvas_drag tool;
+  std::unique_ptr<wayland_layer> layer; // while mapped, where the compositor converts
   bool drawing = false;
   double zoom = 1;
   pixel_point pan{}, initial{}, start{};
@@ -44,6 +46,7 @@ struct canvas_state
   void hide()
   {
     if(view) view->hide();
+    if(layer) layer->hide();
     displayed.reset();
     g_clear_object(&texture);
   }
@@ -84,13 +87,16 @@ std::shared_ptr<cairo_surface_t> texture_surface(GdkTexture *texture)
 
 GdkTexture *frame_texture(const render_frame &frame)
 {
-  const auto &pixels = frame.pixels;
+  // GDK's surfaces are untagged: they pass sRGB codes to the monitor, or
+  // to the compositor, unchanged. codes for a monitor profile go the same way
+  const auto &pixels = frame.monitor_codes ? *frame.monitor_codes : frame.pixels;
   if(pixels.format() != sample_format{color_model::rgb, channel_role::alpha})
     throw std::invalid_argument("display requires straight RGBA");
   const auto bounds = pixels.bounds();
   const auto *host = &pixels(bounds.x, bounds.y);
   GdkColorState *color;
-  switch(frame.encoding)
+  if(frame.monitor_codes) color = gdk_color_state_get_srgb();
+  else switch(frame.encoding)
   {
     case DT_COLORSPACE_LIN_REC709: color = gdk_color_state_get_srgb_linear(); break;
     case DT_COLORSPACE_LIN_REC2020: color = gdk_color_state_get_rec2100_linear(); break;
@@ -127,7 +133,8 @@ static void _snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
   graphene_rect_t rect;
   graphene_rect_init(&rect, map->origin.x, map->origin.y, map->bounds.width * map->scale,
                      map->bounds.height * map->scale);
-  gtk_snapshot_append_texture(snapshot, state.texture, &rect);
+  if(!state.layer || !state.layer->draw(snapshot, state.texture, *state.displayed->frame, rect))
+    gtk_snapshot_append_texture(snapshot, state.texture, &rect);
   if(state.overlay) state.overlay(snapshot, *map);
 }
 
@@ -150,8 +157,14 @@ static void dt_canvas_init(DtCanvas *canvas)
   gtk_widget_set_focusable(widget, true);
   gtk_widget_set_hexpand(widget, true);
   gtk_widget_set_vexpand(widget, true);
-  g_signal_connect(widget, "map", G_CALLBACK(+[](GtkWidget *w, gpointer) { _state(w).view->show(); }), nullptr);
-  g_signal_connect(widget, "unmap", G_CALLBACK(+[](GtkWidget *w, gpointer) { _state(w).hide(); }), nullptr);
+  g_signal_connect(widget, "map", G_CALLBACK(+[](GtkWidget *w, gpointer) {
+    _state(w).view->show();
+    if(color_managed(gtk_widget_get_display(w))) _state(w).layer = std::make_unique<wayland_layer>(w);
+  }), nullptr);
+  g_signal_connect(widget, "unmap", G_CALLBACK(+[](GtkWidget *w, gpointer) {
+    _state(w).hide();
+    _state(w).layer.reset();
+  }), nullptr);
 }
 }
 

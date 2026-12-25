@@ -63,7 +63,18 @@ int main(int argc, char **argv)
       std::fputs(_("usage: darktable [--catalog FILE] [ORIGINAL ...]\n"), help ? stdout : stderr);
       return help ? 0 : 2;
     }
-    else state.photos.emplace_back(argv[i]);
+    else
+    {
+      // the desktop entry passes URIs (Exec=darktable %U)
+      g_autoptr(GFile) file = g_file_new_for_commandline_arg(argv[i]);
+      g_autofree char *path = g_file_get_path(file);
+      if(!path)
+      {
+        std::fprintf(stderr, "darktable: %s: %s\n", argv[i], _("a local file is required"));
+        return 2;
+      }
+      state.photos.emplace_back(path);
+    }
   }
   if(state.catalog.empty())
   {

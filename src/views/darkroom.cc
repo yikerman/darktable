@@ -29,11 +29,11 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
                    GtkWindow *host, std::shared_ptr<render_dispatch> engine)
   : store(store), events(events), workers(workers),
     execution(engine ? std::move(engine) : std::make_shared<render_dispatch>()), images(events), owned(!host),
-    primary{host ? host : open_window(app, "darktable"), nullptr, {},
-            {_profile(DT_COLORSPACE_LIN_REC709), {}}},
-    proof{nullptr, nullptr, {}, {primary.targets.monitor, _profile(DT_COLORSPACE_SRGB)}}
+    primary{host ? host : open_window(app, "darktable"), nullptr, {}, _profile(DT_COLORSPACE_LIN_REC709)},
+    proof{nullptr, nullptr, {}, primary.monitor, _profile(DT_COLORSPACE_SRGB)}
 {
   g_object_add_weak_pointer(G_OBJECT(primary.window), reinterpret_cast<gpointer *>(&primary.window));
+  follow_display(primary);
   auto shell = show_workspace(primary.window, gtk_box_new(GTK_ORIENTATION_VERTICAL, 0));
   shell.show_sidebar(shell.left, false);
   layout = gtk_window_get_child(primary.window);
@@ -118,7 +118,7 @@ darkroom::darkroom(GtkApplication *app, catalog_store &store, edit_events &event
     if(auto *canvas = room->canvas()) fit_canvas(canvas);
   }));
   button(_("soft proof"), G_CALLBACK(+[](GtkButton *, darkroom *room) {
-    room->show_proof(room->proof.targets);
+    room->show_reference({});
   }));
   bind_input(layout, {.key = [this](guint key, GdkModifierType modifiers) {
     if(key == GDK_KEY_z && (modifiers == GDK_CONTROL_MASK
@@ -161,6 +161,8 @@ void darkroom::disconnect()
   modules.reset();
   if(primary.view) primary.view->hide();
   if(proof.view) proof.view->hide();
+  primary.display.reset();
+  proof.display.reset();
   if(proof.window)
   {
     g_object_remove_weak_pointer(G_OBJECT(proof.window), reinterpret_cast<gpointer *>(&proof.window));
@@ -369,7 +371,10 @@ void darkroom::bind_panels()
 
 void darkroom::show_proof(display_targets targets)
 {
-  proof.targets = std::move(targets);
+  proof.simulation = std::move(targets.proof);
+  proof.paper = targets.paper;
+  proof.monitor = std::move(targets.monitor);
+  if(proof.display) proof.display->prefer(proof.monitor);
   show_reference({});
 }
 
@@ -384,6 +389,7 @@ void darkroom::show_reference(edit_session::snapshot reference)
     gtk_window_set_transient_for(proof.window, primary.window);
     gtk_window_set_destroy_with_parent(proof.window, true);
     gtk_window_set_hide_on_close(proof.window, true);
+    follow_display(proof);
   }
   gtk_window_set_title(proof.window, proof.reference ? _("snapshot") : _("soft proof"));
   gtk_window_present(proof.window);
@@ -394,10 +400,20 @@ void darkroom::show_reference(edit_session::snapshot reference)
   }
 }
 
-void darkroom::set_monitor(bound_target monitor)
+void darkroom::set_monitor(bound_target preference)
 {
-  primary.targets.monitor = std::move(monitor);
-  if(current()) request(primary);
+  for(auto *s : {&primary, &proof})
+  {
+    s->monitor = preference;
+    if(s->display) s->display->prefer(preference);
+  }
+}
+
+void darkroom::follow_display(screen &s)
+{
+  s.display = std::make_unique<window_display>(s.window, s.monitor, [this, &s](const display_output &previous) {
+    if(s.view && s.display->output().image != previous.image) request(s);
+  });
 }
 
 void darkroom::observe(std::vector<measurement_request> measurements, bool secondary)
@@ -531,7 +547,12 @@ void darkroom::request(screen &s)
     const auto &doc = current()->document;
     const auto root = s.reference ? s.reference : doc.editor.current();
     render_options options{photo_bounds(*root, *source)};
-    options.display = s.reference ? display_targets{primary.targets.monitor, {}} : s.targets;
+    options.display = display_targets{s.display->output().image};
+    if(!s.reference)
+    {
+      options.display->proof = s.simulation;
+      options.display->paper = s.paper;
+    }
     options.exposure.emplace(source->source, camera_exposure(*source));
     if(&s == &primary)
     {

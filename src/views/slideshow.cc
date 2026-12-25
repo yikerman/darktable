@@ -10,6 +10,7 @@
 
 #include <glib/gi18n.h>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -81,12 +82,10 @@ struct slideshow::state
       g_signal_connect(s->surface, "layout", G_CALLBACK(+[](GdkSurface *, int, int, state *s) {
         s->resize();
       }), s);
+      g_signal_connect_swapped(s->surface, "notify::scale", G_CALLBACK(+[](state *s) { s->resize(); }), s);
       gtk_widget_grab_focus(w);
       gtk_widget_set_cursor_from_name(w, "none");
       s->resize();
-    }), this);
-    g_signal_connect(root, "notify::scale-factor", G_CALLBACK(+[](GtkWidget *, GParamSpec *, state *s) {
-      if(s->surface) s->resize();
     }), this);
     g_signal_connect(root, "unmap", G_CALLBACK(+[](GtkWidget *, state *s) { s->stop(); }), this);
     click = gtk_gesture_click_new();
@@ -162,7 +161,7 @@ struct slideshow::state
   void resize()
   {
     const auto size = std::max(gdk_surface_get_width(surface), gdk_surface_get_height(surface));
-    const int pixels = size * gdk_surface_get_scale_factor(surface);
+    const int pixels = std::ceil(size * gdk_surface_get_scale(surface));
     if(pixels <= extent) return;
     extent = pixels;
     reset();
