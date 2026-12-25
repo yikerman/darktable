@@ -21,27 +21,45 @@ _margin (const operation_values &v, const char *side)
   return v.get<std::int32_t> (side);
 }
 
+static frame_change
+_shift (const operation_values &v, const operation_frame &input)
+{
+  const auto in = input.bounds;
+  const int left = _margin (v, "left"), bottom = _margin (v, "bottom");
+  return { .bounds = { 0, 0, in.width + left, in.height + bottom },
+           .forward = [=] (point_in<space::input> p) -> point_in<space::output>
+             { return { p.x - in.x + left, p.y - in.y }; },
+           .reverse = [=] (point_in<space::output> p) -> point_in<space::input>
+             { return { p.x + in.x - left, p.y + in.y }; } };
+}
+
+static frame_change
+_turn (const operation_values &, const operation_frame &input)
+{
+  const auto in = input.bounds;
+  return { .bounds = { 0, 0, in.height, in.width },
+           .forward = [=] (point_in<space::input> p) -> point_in<space::output>
+             { return { in.height - 1 - (p.y - in.y), p.x - in.x }; },
+           .reverse = [=] (point_in<space::output> p) -> point_in<space::input>
+             { return { in.x + p.y, in.y + in.height - 1 - p.x }; } };
+}
+
+template <auto Geometry>
+static input_area
+_needs (const operation_values &v, const operation_frame &input,
+        output_area window)
+{
+  return source_area (Geometry (v, input), input.bounds, window);
+}
+
 extern const operation_spec margins_spec{
   .name = "margins",
   .label = "margins",
   .model = color_model::rgb,
   .fields
   = { { "left", "left", 3, 0, 100 }, { "bottom", "bottom", 2, 0, 100 } },
-  .blend = false,
-  .geometry = operation_geometry{
-      [] (const operation_values &v, pixel_rect in)
-        {
-          return pixel_rect{ 0, 0, in.width + _margin (v, "left"),
-                             in.height + _margin (v, "bottom") };
-        },
-      [] (const operation_values &v, pixel_rect in, pixel_point p)
-        {
-          return pixel_point{ p.x - in.x + _margin (v, "left"), p.y - in.y };
-        },
-      [] (const operation_values &v, pixel_rect in, pixel_point p)
-        {
-          return pixel_point{ p.x + in.x - _margin (v, "left"), p.y + in.y };
-        } }
+  .needs = _needs<_shift>,
+  .geometry = _shift
 };
 
 // the margin is transparent black
@@ -49,27 +67,19 @@ image_buffer
 margins (device_chain &chain, const image_buffer &input,
          const operation_context &context)
 {
-  auto out = chain.allocate (*context.output, input.format (),
-                             { input.grid ().scale });
+  auto out = chain.allocate (context.window, input.format (),
+                             { context.frame.scale });
   chain.submit (kernels::copy_window, input,
-                context.domain.x - _margin (context.params, "left"),
-                context.domain.y, out);
+                context.frame.bounds.x - _margin (context.params, "left"),
+                context.frame.bounds.y, out);
   return out;
 }
 
-extern const operation_spec quarter_turn_spec{
-  .name = "quarter_turn",
-  .label = "quarter turn",
-  .model = color_model::rgb,
-  .blend = false,
-  .geometry = operation_geometry{
-      [] (const operation_values &, pixel_rect in)
-        { return pixel_rect{ 0, 0, in.height, in.width }; },
-      [] (const operation_values &, pixel_rect in, pixel_point p)
-        { return pixel_point{ in.height - 1 - (p.y - in.y), p.x - in.x }; },
-      [] (const operation_values &, pixel_rect in, pixel_point p)
-        { return pixel_point{ in.x + p.y, in.y + in.height - 1 - p.x }; } }
-};
+extern const operation_spec quarter_turn_spec{ .name = "quarter_turn",
+                                               .label = "quarter turn",
+                                               .model = color_model::rgb,
+                                               .needs = _needs<_turn>,
+                                               .geometry = _turn };
 
 image_buffer
 quarter_turn (device_chain &chain, const image_buffer &input,
@@ -78,11 +88,11 @@ quarter_turn (device_chain &chain, const image_buffer &input,
   // offsets rather than input.crop(), whose host samples a device chain never
   // sees
   const auto source
-      = required_input (context.params, context.domain, *context.output);
+      = needed_input (context.params, context.frame, context.window);
   const int x = source.x - input.bounds ().x,
             y = source.y + source.height - 1 - input.bounds ().y;
-  auto out = chain.allocate (*context.output, input.format (),
-                             { input.grid ().scale });
+  auto out = chain.allocate (context.window, input.format (),
+                             { context.frame.scale });
   chain.submit (kernels::reorient, input, 1, x, y, 1, -1, out);
   return out;
 }
@@ -162,8 +172,9 @@ main (int argc, char **argv)
   const edit_projection points (image, turn, photo_frame (photo.image));
   for (const auto &[x, y] : { std::pair{ 0, 0 }, { 12, 0 }, { 5, 7 } })
     {
-      const auto p = points.forward (pixel_point{ double (x), double (y) }),
-                 q = points.reverse (p);
+      const auto p
+          = points.forward (point_in<space::input>{ double (x), double (y) });
+      const auto q = points.reverse (p);
       check (expected (int (p.x), int (p.y)) == label (x, y) && q.x == x
              && q.y == y);
     }

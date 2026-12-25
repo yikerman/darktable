@@ -21,10 +21,14 @@ makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<cons
 
 An `operation_spec` declares the fields of an operation with their ranges, and what the runtime needs to know:
 
-- `support` gives the radius around a sample and the scratch memory. A negative radius means the whole image.
-- `region` names the input of an output window, if it is not a uniform radius.
-- `geometry` is for an operation whose output has another frame. Its `forward` and `reverse` are inverse to each
-  other, and straight lines stay straight. Such an operation does not blend.
+- `needs` answers which input samples decide a window of the output. Without it each sample needs only itself.
+  `around()` is the answer of a filter, `source_area()` that of a changed frame, and the whole frame that of an
+  operation that depends on everything. Too much is correct, too little is not.
+- `memory` states the scratch memory.
+- `geometry` is for an operation whose output has another frame. It returns the new bounds with `forward` and
+  `reverse`, which are inverse to each other and continuous, but may bend lines. Such an operation does not blend.
+  Its kernel computes `context.window`, and also runs on each mask and detail plane, so that they follow the
+  photograph. A mask is 0 beside it.
 - `view` declares the settings of a diagnostic picture. They never belong to an edit.
 - `uses_target` is set if the result depends on the output.
 
@@ -33,6 +37,16 @@ A tool on the photograph whose view a later change of frame could hide calls `un
 `operation_values::get()` ends the process on a field that does not exist. `valid_operation()` checks values from
 outside. Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
 the operation says otherwise.
+
+## Coordinates
+
+`src/core/coords.hpp` tags a point or a rectangle with its stage: `space::sensor`, `space::input` and
+`space::output` of one operation, and `space::shown` for the requested picture. Two stages do not mix, and the
+compiler says so. `next()` turns the output of one operation into the input of the next. A tag is only added with
+`tag<Space>()`, at the place that knows it. `pixel_point` and `pixel_rect` have no tag, for buffers and widgets.
+
+`transform<From, To>` is a change of frame, and `a | b` does one after the other. `edit_projection` is such a chain
+from the input of an instance to the screen. Tools and mask editors use it in both directions.
 
 ## Saved edits stay readable
 
@@ -79,6 +93,6 @@ opens its own. Changes go through a `catalog_write`. It takes effect with `commi
   `file_result`.
 - What stops the work is an exception: a file, SQLite, a codec, memory, `job_canceled`. Destructors undo what was
   begun.
-- A broken contract is a defect. `broken_contract()` and `present()` in `src/core/contract.h` end the process with
-  the place, before anything wrong is saved.
+- A broken contract is a defect. `pre()`, `post()`, `invariant()` and `present()` in `src/core/contract.hpp` end the
+  process with the place, before anything wrong is saved. They are never for input from outside.
 - Check input where it enters. Behind that, rely on it.

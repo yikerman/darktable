@@ -23,8 +23,8 @@ struct canvas_transform
   double scale;
 
   // global frame sample centers <-> logical widget coordinates
-  pixel_point forward (pixel_point sample) const;
-  pixel_point reverse (pixel_point widget) const;
+  pixel_point forward (point_in<space::shown> sample) const;
+  point_in<space::shown> reverse (pixel_point widget) const;
 };
 
 // the geometry of the photograph on screen, which can be older than the edit
@@ -32,7 +32,7 @@ struct canvas_frame
 {
   canvas_transform map; // widget <-> samples of the shown picture
   std::shared_ptr<const view_frame> image;
-  pixel_rect original; // see photo_frame
+  std::shared_ptr<const decoded_image> original; // null without a tool
 
   // empty while the shown photograph lacks the instance
   std::optional<edit_projection> project (instance_id id) const;
@@ -123,11 +123,11 @@ GdkTexture *frame_texture (const render_frame &frame);
 // premultiplied sRGB for Cairo display composition
 std::shared_ptr<cairo_surface_t> texture_surface (GdkTexture *texture);
 GtkWidget *image_canvas (const char *label, std::shared_ptr<render_view> view,
-                         pixel_rect original = {},
+                         std::shared_ptr<const decoded_image> original = {},
                          std::function<void ()> refresh = {});
-// a tool needs the original frame for its projections
+// a tool needs the original for its projections
 void bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
-                  pixel_rect original = {},
+                  std::shared_ptr<const decoded_image> original = {},
                   std::function<void ()> refresh = {});
 bool present_canvas (GtkWidget *canvas);
 std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);

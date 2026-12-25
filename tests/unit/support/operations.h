@@ -1,0 +1,49 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#pragma once
+
+#include "runtime/operation.h"
+#include "runtime/support.h"
+
+namespace dt::cases
+{
+inline operation_frame
+frame_of (pixel_rect bounds, double scale = 1)
+{
+  return { tag<space::input> (bounds), scale };
+}
+
+// an operation on an image that covers its frame, or a part of the given one
+inline operation_context
+context_of (const operation_values &op, const image_buffer &input,
+            std::optional<pixel_rect> frame = {},
+            dt_colorspaces_color_profile_type_t working
+            = DT_COLORSPACE_LIN_REC709)
+{
+  return { op,
+           frame_of (frame.value_or (input.bounds ()), input.grid ().scale),
+           working };
+}
+
+inline pixel_rect
+needs (const settings &op, pixel_rect frame, pixel_rect window,
+       double scale = 1)
+{
+  return required_input (op, frame_of (frame, scale),
+                         tag<space::output> (window));
+}
+
+// how far the sample in the middle of a frame looks to the left
+inline int
+reach (const settings &op, int width, int height, double scale = 1)
+{
+  const pixel_rect frame{ 0, 0, width, height },
+      center{ width / 2, height / 2, 1, 1 };
+  return center.x - needs (op, frame, center, scale).x;
+}
+}

@@ -387,7 +387,7 @@ mask_editor::refresh (std::optional<mask_id> focus)
       if (sensor || std::holds_alternative<white_balance> (entry.params))
         continue;
       const auto *op = std::get_if<operation_values> (&entry.params);
-      if (op && !dt::operation (op->name).blend)
+      if (op && dt::operation (op->name).geometry)
         continue;
       targets.push_back (entry.id);
       const auto *title

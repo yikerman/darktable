@@ -14,9 +14,8 @@ namespace dt
 class device_chain;
 // apply in reverse stack order. the remote part of a clone can itself
 // depend on earlier repairs. unknown footprints require the complete image.
-// output lies in the operation's output frame.
-pixel_rect required_input (const settings &params, pixel_rect frame,
-                           pixel_rect output, double scale = 1);
+input_area required_input (const settings &params,
+                           const operation_frame &frame, output_area window);
 
 image_buffer apply_blur (const image_buffer &input, blur params,
                          pixel_rect output, device_chain *chain = nullptr);

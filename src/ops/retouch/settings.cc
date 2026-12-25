@@ -124,22 +124,20 @@ place (const retouch_stroke &s, pixel_rect frame)
 }
 
 pixel_rect
-blur_area (const retouch_stroke &s, pixel_rect area, pixel_rect frame,
-           double scale)
+blur_area (const retouch_stroke &s, pixel_rect area,
+           const operation_frame &frame)
 {
   const int reach = s.bilateral
-                        ? bilateral_grid ({ frame.width, frame.height, scale },
-                                          s.radius, 100)
-                              .support ()
-                              .radius
-                        : int (std::ceil (4 * s.radius * scale));
-  return grown (area, reach, frame);
+                        ? bilateral_grid (frame, s.radius, 100).reach ()
+                        : int (std::ceil (4 * s.radius * frame.scale));
+  return grown (area, reach, frame.bounds);
 }
 
 int
-detail_layers (int requested, pixel_rect frame, double scale)
+detail_layers (int requested, const operation_frame &frame)
 {
-  const double size = std::min (frame.width, frame.height) / scale;
+  const double size
+      = std::min (frame.bounds.width, frame.bounds.height) / frame.scale;
   int n = requested;
   while (n > 0 && (1 << n) >= size)
     --n;
@@ -148,11 +146,13 @@ detail_layers (int requested, pixel_rect frame, double scale)
 
 // walk the repairs backwards from the output. what a repair reads before it
 // writes adds to the samples that earlier repairs must supply
-static pixel_rect
-_region (const operation_values &values, pixel_rect frame, pixel_rect output,
-         double scale)
+static input_area
+_needs (const operation_values &values, const operation_frame &input,
+        output_area window)
 {
   const retouch_settings p (values);
+  const pixel_rect frame = input.bounds;
+  pixel_rect output = window;
   std::vector<pixel_rect> needed{ output };
   const auto trace = [&] (int layer)
     {
@@ -170,7 +170,7 @@ _region (const operation_values &values, pixel_rect frame, pixel_rect output,
           if (!hit)
             continue;
           if (s->algorithm == repair::blur)
-            needed.push_back (blur_area (*s, placed->area, frame, scale));
+            needed.push_back (blur_area (*s, placed->area, input));
           else
             {
               // each healed sample depends on the whole outline
@@ -182,13 +182,13 @@ _region (const operation_values &values, pixel_rect frame, pixel_rect output,
     };
 
   trace (residual);
-  if (const int details = detail_layers (p.scales, frame, scale))
+  if (const int details = detail_layers (p.scales, input))
     {
       int reach = 0;
       for (int layer = details; layer > 0; --layer)
         {
           trace (layer);
-          reach += wavelet_step (layer, scale);
+          reach += wavelet_step (layer, input.scale);
         }
       for (auto &r : needed)
         r = grown (r, reach, frame);
@@ -196,15 +196,15 @@ _region (const operation_values &values, pixel_rect frame, pixel_rect output,
   trace (0);
   for (const auto &r : needed)
     output = hull (output, r);
-  return output;
+  return tag<space::input> (output);
 }
 
-static operation_support
-_support (const operation_values &values, operation_grid grid)
+static operation_memory
+_memory (const operation_values &values, const operation_frame &input)
 {
   const retouch_settings p (values);
-  const pixel_rect frame{ 0, 0, grid.width, grid.height };
-  operation_support s;
+  const auto frame = input.bounds;
+  operation_memory s;
   // working layer and output. details add the low pass, two sums and three
   // color conversions of a view
   int images = p.scales ? 8 : 2;
@@ -214,14 +214,15 @@ _support (const operation_values &values, operation_grid grid)
   s.managed_bytes_per_pixel = 2 * images * 4 * sizeof (float);
   for (const auto &stroke : p.strokes)
     {
-      operation_support own;
+      operation_memory own;
       if (stroke.algorithm == repair::blur && stroke.bilateral)
-        own = bilateral_grid (grid, stroke.radius, 100).support ();
+        own = bilateral_grid (input, stroke.radius, 100).memory ();
       else if (stroke.algorithm == repair::blur)
         {
           own.bytes_per_pixel = 4 * 4 * sizeof (float);
-          own.fixed_bytes = 2 * 2 * 4 * sizeof (float)
-                            * std::size_t (std::max (grid.width, grid.height));
+          own.fixed_bytes
+              = 2 * 2 * 4 * sizeof (float)
+                * std::size_t (std::max (frame.width, frame.height));
         }
       s.bytes_per_pixel = std::max (s.bytes_per_pixel, own.bytes_per_pixel);
       s.fixed_bytes = std::max (s.fixed_bytes, own.fixed_bytes);
@@ -320,8 +321,8 @@ extern const operation_spec retouch_spec{
         .max = residual - 1,
         .step = 1,
         .digits = 0 } },
-  .support = _support,
-  .region = _region,
+  .needs = _needs,
+  .memory = _memory,
   .view
   = { { .key = "layer",
         .label = "scale",

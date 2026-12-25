@@ -134,8 +134,7 @@ _windows (prepared_stage &stage, const render_options &options, bool root)
       const auto &params = stage.image->stack[it->index].params;
       // geometry and sensor support depend on the decoded full frame
       if (it->candidate
-          && (geometry_of (params)
-              || std::holds_alternative<raw_prepare> (params)
+          && (reframes (params) || std::holds_alternative<raw_prepare> (params)
               || std::holds_alternative<demosaic> (params)))
         window.reset ();
       it->input_window = window;

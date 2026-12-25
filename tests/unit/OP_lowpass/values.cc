@@ -9,6 +9,7 @@
 #include "runtime/operation.h"
 #include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -42,8 +43,8 @@ main (int argc, char **argv)
   auto &algorithm = std::get<std::int32_t> (p.fields.at ("algorithm"));
   const auto run = [&] (const image_buffer &in, pixel_rect frame)
     {
-      const auto result = run_operation (
-          in, { p, frame, DT_COLORSPACE_LIN_REC709 }, device, budget);
+      const auto result = run_operation (in, cases::context_of (p, in, frame),
+                                         device, budget);
       if (result.stats.target != device || result.stats.submitted != 2
           || result.pixels.grid () != in.grid ())
         throw std::runtime_error ("unexpected lowpass execution");
@@ -52,7 +53,7 @@ main (int argc, char **argv)
   const auto apply
       = [&] (const image_buffer &in) { return run (in, in.bounds ()); };
   constexpr pixel_rect step{ 7, -13, 31, 13 };
-  constexpr operation_grid grid{ step.width, step.height, .5 };
+  const auto grid = cases::frame_of (step, .5);
   auto input = image_buffer::allocate (step, lab, { .5 });
   const auto fill = [&] (float left, float right)
     {
@@ -67,8 +68,7 @@ main (int argc, char **argv)
     };
   p.fields.at ("radius") = 2.f;
   fill (25, 135);
-  if (support_for (p, grid).radius >= 0
-      || required_input (p, step, { 20, -7, 1, 1 }, .5) != step)
+  if (cases::needs (p, step, { 20, -7, 1, 1 }, .5) != step)
     return 1;
   const auto unbounded = apply (input);
   p.fields.at ("unbound") = false;
@@ -134,8 +134,8 @@ main (int argc, char **argv)
   p.fields.at ("radius") = 2.f;
   p.fields.at ("order") = 0;
   algorithm = 1;
-  if (support_for (p, grid).radius != 4
-      || required_input (p, step, { 20, -7, 1, 1 }, .5)
+  if (cases::reach (p, 31, 13, .5) != 4
+      || cases::needs (p, step, { 20, -7, 1, 1 }, .5)
              != pixel_rect{ 16, -11, 9, 9 })
     return 6;
   fill (25, 50);
@@ -172,7 +172,7 @@ main (int argc, char **argv)
   try
     {
       run_operation (
-          input, { p, step, DT_COLORSPACE_LIN_REC709 }, backend::cpu,
+          input, cases::context_of (p, input), backend::cpu,
           memory_budget (scratch + 31 * 13 * 4 * sizeof (float) - 1));
       return 7;
     }

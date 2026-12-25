@@ -13,6 +13,7 @@
 #include "runtime/tiles.h"
 #include "session/automation/handlers.h"
 #include "session/edit_session.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -147,9 +148,9 @@ _apply (const image_buffer &input, const operation_values &p,
   const auto b = frame.value_or (input.bounds ());
   const auto size = input.raw ()->number_of_elements () / 4;
   const memory_budget pool (
-      operation_scratch (p, size, { b.width, b.height, input.grid ().scale })
+      operation_scratch (p, size, cases::frame_of (b, input.grid ().scale))
       + 4096);
-  operation_context context{ p, b, DT_COLORSPACE_LIN_REC709 };
+  auto context = cases::context_of (p, input, b);
   context.view = view;
   auto result = run_operation (input, context, device, pool);
   _check (result.stats.target == device);
@@ -574,7 +575,7 @@ _tiles ()
       const auto p = _retouch (_many (frame, seed, 7, 2), seed % 3, 0);
       const pixel_rect output{ int (random () % 60), int (random () % 44), 7,
                                5 };
-      const auto region = required_input (p, frame, output);
+      const auto region = cases::needs (p, frame, output);
       _check (contains (frame, region) && contains (region, output));
       smaller += region != frame;
       const auto other = _image (frame,
@@ -593,11 +594,11 @@ _tiles ()
   // the size of a window does not limit the number of scales
   const auto deep = _retouch (
       { _repair (filled, frame, 3, 3, 2, 0, 0, { { "layer", 5 } }) }, 5);
-  const auto corner = required_input (deep, frame, { 2, 2, 1, 1 });
+  const auto corner = cases::needs (deep, frame, { 2, 2, 1, 1 });
   _check (corner == pixel_rect{ 0, 0, 34, 34 });
   _near (_apply (input.crop (corner), deep, frame) (2, 2, 0),
          _apply (input, deep) (2, 2, 0), 1e-5);
-  _check (required_input (_retouch ({}, 5), frame, { 0, 0, 1, 1 })
+  _check (cases::needs (_retouch ({}, 5), frame, { 0, 0, 1, 1 })
           == pixel_rect{ 0, 0, 32, 32 });
   const auto shallow = _retouch (
       { _repair (filled, frame, 0, 0, 1, 0, 0, { { "layer", 5 } }) }, 5);
@@ -605,11 +606,11 @@ _tiles ()
          _apply (input, shallow) (0, 0, 0), 1e-5);
 
   const auto fill = _retouch ({ _repair (filled, frame, 30, 30, 8) });
-  _check (required_input (fill, frame, { 28, 28, 4, 4 })
+  _check (cases::needs (fill, frame, { 28, 28, 4, 4 })
           == pixel_rect{ 28, 28, 4, 4 });
   _check (
-      required_input (_retouch ({ _repair (cloned, frame, 30, 30, 8, 20, 0) }),
-                      frame, { 28, 28, 4, 4 })
+      cases::needs (_retouch ({ _repair (cloned, frame, 30, 30, 8, 20, 0) }),
+                    frame, { 28, 28, 4, 4 })
       == pixel_rect{ 28, 28, 24, 4 });
 }
 

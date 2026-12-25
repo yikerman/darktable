@@ -18,8 +18,8 @@ demosaic
 _defaults (const panel_context &context)
 {
   auto p = default_demosaic (context.editor.current ()->input);
-  if (context.source)
-    p.sensitivity = capture_sensitivity (*context.source);
+  if (context.original)
+    p.sensitivity = capture_sensitivity (context.original->facts);
   return p;
 }
 
@@ -59,7 +59,7 @@ _build (const panel_context &context, instance_id id, bool quick)
                                              { 1, _ ("on") } };
   const auto correct = [&]
     {
-      if (context.source && context.source->post_gain)
+      if (context.original && context.original->facts.post_gain)
         panel.choose (_ ("DNG gain map"), &demosaic::gain_map, toggle);
     };
   if (kind == input_kind::four_color || kind == input_kind::monochrome)

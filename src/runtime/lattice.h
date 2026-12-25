@@ -69,8 +69,8 @@ template <int D> class lattice
   }
 
 public:
-  static operation_support
-  support (operation_grid grid, float sigma, std::size_t limit = SIZE_MAX)
+  static operation_memory
+  memory (input_area frame, float sigma, std::size_t limit = SIZE_MAX)
   {
     const int radius = lattice_radius (sigma);
     // the chain retains one table per pass and both copies on an accelerator
@@ -82,12 +82,12 @@ public:
     constexpr auto projection
         = 2 * (n * (index + sizeof (float)) + (D == 3 ? sizeof (float) : 0))
           + n * index;
-    const auto minimum = std::size_t (std::min (grid.width, radius + 1))
-                         * std::min (grid.height, radius + 1);
+    const auto minimum = std::size_t (std::min (frame.width, radius + 1))
+                         * std::min (frame.height, radius + 1);
     if (limit < n * minimum)
-      return { radius, n * index, limit * host,
+      return { n * index, limit * host,
                projection + (limit * managed + minimum - 1) / minimum };
-    return { radius, n * (index + host), 0, projection + n * managed };
+    return { n * (index + host), 0, projection + n * managed };
   }
 
   // projection supplies integer simplex descriptors. the host only assigns

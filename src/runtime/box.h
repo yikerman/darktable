@@ -33,12 +33,14 @@ struct box_filter
     return int (std::ceil (std::min (double (limit), original * scale)));
   }
 
-  operation_support
-  support (float size, double scale) const
+  input_area
+  needs (float size, const operation_frame &frame, output_area window) const
   {
-    // two transposed planes plus the rolling sums and their initial values
-    return { BOX_ITERATIONS * radius (size, scale), 4 * sizeof (float) };
+    return around (window, BOX_ITERATIONS * radius (size, frame.scale), frame);
   }
+
+  // two transposed planes plus the rolling sums and their initial values
+  static constexpr operation_memory memory{ 4 * sizeof (float) };
 };
 
 inline constexpr box_filter highpass_blur{ 16 }, bloom_blur{ 256 };

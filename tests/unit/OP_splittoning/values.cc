@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
+#include "tests/unit/support/operations.h"
 
 #include <stdexcept>
 
@@ -33,7 +34,7 @@ main (int argc, char **argv)
   auto &p = std::get<operation_values> (image.stack.front ().params);
   const auto apply = [&]
     {
-      auto result = run_operation (input, { p, bounds, image.working }, target,
+      auto result = run_operation (input, cases::context_of (p, input), target,
                                    memory_budget{ 4096 });
       if (result.stats.target != target)
         throw std::runtime_error ("unexpected backend fallback");

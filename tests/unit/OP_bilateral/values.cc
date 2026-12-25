@@ -10,6 +10,7 @@
 #include "runtime/operation.h"
 #include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -101,8 +102,7 @@ main (int argc, char **argv)
     return 1;
   const auto apply = [&] (const image_buffer &input, std::size_t calls)
     {
-      const operation_context context{ p, input.bounds (),
-                                       DT_COLORSPACE_LIN_REC709 };
+      const auto context = cases::context_of (p, input);
       auto result = run_operation (input, context, target, budget);
       if (result.stats.target != target || result.stats.submitted != calls
           || result.pixels.grid () != input.grid ()
@@ -118,18 +118,15 @@ main (int argc, char **argv)
     };
 
   const pixel_rect frame{ 7, -5, 83, 67 };
-  const operation_grid full{ 83, 67 };
   auto rgb = _edge (frame);
-  if (support_for (p, full).radius || apply (rgb, 1) (47, 28) != 1.25f)
+  if (cases::reach (p, 83, 67) || apply (rgb, 1) (47, 28) != 1.25f)
     return 2;
   radius = 2;
-  if (support_for (p, { 83, 67, .04 }).radius
+  if (cases::reach (p, 83, 67, .04)
       || apply (_edge (frame, { .04 }), 1) (47, 28) != 1.25f)
     return 3;
-  if (support_for (p, { 83, 67, .5 }).radius != 4
-      || support_for (p, { 83, 67, 1 }).radius != 8
-      || support_for (p, { 83, 18 }).radius != 4
-      || support_for (p, { 83, 14 }).radius)
+  if (cases::reach (p, 83, 67, .5) != 4 || cases::reach (p, 83, 67) != 8
+      || cases::reach (p, 83, 18) != 4 || cases::reach (p, 83, 14))
     return 4;
 
   // a single impulse beside a green step, with spatial sigma one. summing
@@ -201,7 +198,7 @@ main (int argc, char **argv)
     {
       radius = size;
       const int halo = size == 1 ? 4 : 9;
-      if (required_input (p, frame, { 40, 30, 1, 1 })
+      if (cases::needs (p, frame, { 40, 30, 1, 1 })
           != pixel_rect{ 40 - halo, 30 - halo, 1 + 2 * halo, 1 + 2 * halo })
         return 7;
       image.stack = { { instance_id{ 1 }, exposure{ .25f } },
@@ -232,11 +229,12 @@ main (int argc, char **argv)
               _expect (edited.pixels (x, y, c), whole.pixels (x, y, c));
             }
     }
-  if (budget.used () || !operation_scratch (p, 83 * 67, full))
+  if (budget.used ()
+      || !operation_scratch (p, 83 * 67, cases::frame_of (frame)))
     return 10;
   try
     {
-      run_operation (rgb, { p, frame, image.working }, backend::cpu,
+      run_operation (rgb, cases::context_of (p, rgb), backend::cpu,
                      memory_budget (rgb.raw ()->size_in_bytes ()));
       return 11;
     }

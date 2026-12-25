@@ -57,7 +57,9 @@ _apply (const image_buffer &input, const prepared_step &step,
     return apply_noise (input, *noise, input.bounds (), chain);
   if (auto *patch = std::get_if<clone_patch> (&params))
     {
-      required_input (params, domain, input.bounds ());
+      required_input (params,
+                      { tag<space::input> (domain), input.grid ().scale },
+                      tag<space::output> (input.bounds ()));
       return apply_clone (input, *patch, input.bounds (), chain);
     }
   throw std::invalid_argument ("operation unavailable for this input");
@@ -120,7 +122,7 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
   const auto run
       = [&] (const image_buffer &in, const operation_context &context)
     {
-      return chain ? kernel_for (context.params.name) (*chain, in, context)
+      return chain ? apply_operation (*chain, in, context)
                    : run_operation (in, context, plan.device,
                                     memory_budget (SIZE_MAX), plan.stop)
                          .pixels;
@@ -164,17 +166,21 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
           readings[index]
               = _observe (request, current, options.measurements[index]);
       const auto *op = std::get_if<operation_values> (&item.params);
-      const bool reframes = geometry_of (item.params);
-      if (reframes && step.apply)
+      const bool moves = reframes (item.params);
+      const operation_frame frame{ tag<space::input> (domain),
+                                   current.grid ().scale };
+      if (moves && step.apply)
         {
           // masks and detail follow the photograph into the new frame
-          const auto next = output_frame (item.params, domain);
+          const auto to = change_of_frame (item.params, frame).bounds;
           const operation_context context{
             .params = *op,
-            .domain = domain,
+            .frame = frame,
             .working = image.working,
             .delivery = &request.delivery,
-            .output = input.windows.empty () ? next : input.windows[i + 1]
+            .window = input.windows.empty ()
+                          ? to
+                          : tag<space::output> (input.windows[i + 1])
           };
           current = run (current, context);
           for (auto &[id, plane] : planes)
@@ -182,11 +188,11 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
               plane = run (*plane, context);
           if (detail)
             detail = run (*detail, context);
-          domain = next;
+          domain = to;
         }
 
       std::optional<image_buffer> candidate;
-      if (reframes)
+      if (moves)
         candidate = current;
       else if (step.candidate)
         {
@@ -195,7 +201,7 @@ _stage (const prepared_render &plan, const prepared_stage &stage,
             {
               const operation_context context{
                 *op,
-                domain,
+                frame,
                 image.working,
                 &request.delivery,
                 &request.closure.resources.assets,

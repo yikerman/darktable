@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/contract.h"
+#include "core/contract.hpp"
 
 #include <array>
 #include <cstring>

@@ -71,10 +71,10 @@ struct placed_repair
 std::optional<placed_repair> place (const retouch_stroke &s, pixel_rect frame);
 // the input of a blur for its whole area
 pixel_rect blur_area (const retouch_stroke &s, pixel_rect area,
-                      pixel_rect frame, double scale);
+                      const operation_frame &frame);
 
 // a small image has fewer details than requested
-int detail_layers (int requested, pixel_rect frame, double scale);
+int detail_layers (int requested, const operation_frame &frame);
 // distance of the outer taps in samples. a detail below the sampling step has
 // none
 inline int

@@ -9,6 +9,7 @@
 #include "runtime/operation.h"
 #include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -41,9 +42,8 @@ main (int argc, char **argv)
   const memory_budget budget (4 * 1024 * 1024);
   const auto apply = [&] (const image_buffer &in)
     {
-      auto result = run_operation (
-          in, { params, in.bounds (), DT_COLORSPACE_LIN_REC709 }, device,
-          budget);
+      auto result
+          = run_operation (in, cases::context_of (params, in), device, budget);
       if (result.stats.target != device || result.pixels.grid () != in.grid ()
           || result.pixels.format () != lab)
         throw std::runtime_error ("unexpected highpass backend or grid");
@@ -51,8 +51,7 @@ main (int argc, char **argv)
     };
   auto &sharpness = std::get<float> (params.fields.at ("sharpness"));
   auto &contrast = std::get<float> (params.fields.at ("contrast"));
-  if (sharpness != 50 || contrast != 50
-      || support_for (params, { 9, 7 }).radius != 64)
+  if (sharpness != 50 || contrast != 50 || cases::reach (params, 999, 7) != 64)
     return 1;
 
   auto line = image_buffer::allocate ({ -20, 7, 41, 1 }, lab, { .5 });
@@ -65,9 +64,9 @@ main (int argc, char **argv)
     }
   sharpness = 12;
   contrast = 40;
-  if (required_input (params, line.bounds (), { 0, 7, 1, 1 }, .5)
+  if (cases::needs (params, line.bounds (), { 0, 7, 1, 1 }, .5)
           != pixel_rect{ -8, 7, 17, 1 }
-      || support_for (params, { 9, 7 }).radius != 16)
+      || cases::reach (params, 999, 7) != 16)
     return 2;
   const auto impulse = apply (line);
   // a unit-radius box applied eight times has weights [x^k](1+x+x^2)^8 / 3^8
@@ -85,7 +84,7 @@ main (int argc, char **argv)
 
   // at zero radius only the inverted channel is clipped to the Lab range
   sharpness = 5.24f;
-  if (support_for (params, { 9, 7, 2 }).radius != 0)
+  if (cases::reach (params, 999, 7, 2) != 0)
     return 5;
   line (-20, 7) = -8;
   line (20, 7) = 104;
@@ -94,7 +93,7 @@ main (int argc, char **argv)
   _expect (unblurred (20, 7), 56);
   _expect (unblurred (0, 7), 50);
   sharpness = 100;
-  if (support_for (params, { 9, 7, 2 }).radius != 128)
+  if (cases::reach (params, 999, 7, 2) != 128)
     return 6;
   auto pair = line.crop ({ 0, 7, 2, 1 });
   contrast = 100;
@@ -103,14 +102,14 @@ main (int argc, char **argv)
   _expect (blurred (1, 7), 27.5);
   contrast = 0;
   _expect (apply (pair) (0, 7), 50);
-  const auto scratch = operation_scratch (params, 2, { 2, 1 });
+  const auto scratch
+      = operation_scratch (params, 2, cases::frame_of (pair.bounds (), .5));
   if (!scratch)
     return 7;
   try
     {
-      run_operation (
-          pair, { params, pair.bounds (), DT_COLORSPACE_LIN_REC709 },
-          backend::cpu, memory_budget (scratch + 8 * sizeof (float) - 1));
+      run_operation (pair, cases::context_of (params, pair), backend::cpu,
+                     memory_budget (scratch + 8 * sizeof (float) - 1));
       return 8;
     }
   catch (const std::bad_alloc &)

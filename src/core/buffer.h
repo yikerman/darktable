@@ -8,11 +8,12 @@
 #pragma once
 
 #include "core/color_types.h"
-#include "core/region.h"
+#include "core/coords.hpp"
 
 #include <HalideRuntime.h>
 #include <cstddef>
 #include <cstdint>
+#include <mdspan>
 #include <memory>
 #include <type_traits>
 
@@ -72,6 +73,15 @@ public:
   int channels () const;
   int row_stride () const;
   sample_buffer crop (pixel_rect region) const;
+
+  // rows, columns and channels, each from zero. for host code that walks
+  // over all samples. it lives as long as the buffer
+  template <typename U>
+  using samples_view
+      = std::mdspan<U, std::dextents<int, 3>, std::layout_stride>;
+  samples_view<T> samples () &;
+  samples_view<const T> samples () const &;
+  void samples () const && = delete;
 
   T &operator() (int x, int y, int c = 0);
   const T &operator() (int x, int y, int c = 0) const;

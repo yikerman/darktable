@@ -16,13 +16,15 @@
 
 namespace dt
 {
-pixel_rect
-output_frame (const settings &params, pixel_rect input)
+frame_change
+change_of_frame (const settings &params, const operation_frame &input)
 {
-  const auto *geometry = geometry_of (params);
-  return geometry
-             ? geometry->bounds (std::get<operation_values> (params), input)
-             : input;
+  if (reframes (params))
+    {
+      const auto &op = std::get<operation_values> (params);
+      return operation (op.name).geometry (op, input);
+    }
+  return unchanged (input.bounds);
 }
 
 static image_buffer

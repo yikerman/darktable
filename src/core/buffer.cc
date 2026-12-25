@@ -182,6 +182,34 @@ sample_buffer<T>::operator() (int x, int y, int c)
   return data->pixels (x, y, c);
 }
 
+template <typename U>
+static std::mdspan<U, std::dextents<int, 3>, std::layout_stride>
+_samples (U *first, int height, int width, int channels, int stride)
+{
+  using shape = std::dextents<int, 3>;
+  return { first,
+           std::layout_stride::mapping (shape (height, width, channels),
+                                        std::array{ stride, channels, 1 }) };
+}
+
+template <typename T>
+auto
+sample_buffer<T>::samples () & -> samples_view<T>
+{
+  const auto r = bounds ();
+  return _samples (&(*this) (r.x, r.y), r.height, r.width, channels (),
+                   row_stride ());
+}
+
+template <typename T>
+auto
+sample_buffer<T>::samples () const & -> samples_view<const T>
+{
+  const auto r = bounds ();
+  return _samples (&(*this) (r.x, r.y), r.height, r.width, channels (),
+                   row_stride ());
+}
+
 template <typename T>
 halide_buffer_t *
 sample_buffer<T>::raw () const &

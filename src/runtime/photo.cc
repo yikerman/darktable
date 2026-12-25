@@ -54,100 +54,94 @@ camera_exposure (const decoded_image &image)
   return { image.facts.camera_bias, 0, image.integer_mosaic () };
 }
 
-pixel_rect
-photo_frame (const input_facts &facts)
-{
-  return grid_map (facts.active, facts.exif_orientation).bounds ();
-}
-
-pixel_rect
+operation_frame
 photo_frame (const decoded_image &original)
 {
-  return original.facts.mosaic () ? photo_frame (original.facts)
-                                  : original.rgb ().bounds ();
+  if (original.facts.mosaic ())
+    return { tag<space::input> (
+        grid_map (original.facts.active, original.facts.exif_orientation)
+            .bounds ()) };
+  const auto &rgb = original.rgb ();
+  return { tag<space::input> (rgb.bounds ()), rgb.grid ().scale };
 }
 
-static const operation_geometry *
-_geometry (const instance &item, const render_options &options)
+static bool
+_reframes (const instance &item, const render_options &options)
 {
   return item.enabled && !options.unframed.contains (item.id)
-             ? geometry_of (item.params)
-             : nullptr;
+         && reframes (item.params);
 }
 
 pixel_rect
 photo_bounds (const edit &image, const decoded_image &original,
               const render_options &options)
 {
-  auto r = photo_frame (original);
+  auto frame = photo_frame (original);
   for (const auto &item : image.stack)
     {
-      if (_geometry (item, options))
-        r = output_frame (item.params, r);
+      if (_reframes (item, options))
+        frame.bounds = next (change_of_frame (item.params, frame).bounds);
       if (item.id == options.through)
         break;
     }
-  return options.grid == sample_grid{}
-             ? r
-             : grid_map (r, 1, options.grid).bounds ();
+  if (options.grid == sample_grid{})
+    return frame.bounds;
+  return grid_map (frame.bounds, 1, options.grid).bounds ();
 }
 
 edit_projection::edit_projection (const edit &image, instance_id instance,
-                                  pixel_rect frame,
+                                  operation_frame frame,
                                   const render_options &options)
-    : bounds (frame)
+    : bounds (frame.bounds)
 {
-  bool after = false;
+  std::optional<frame_change> after;
   for (const auto &item : image.stack)
     {
       if (item.id == instance)
         {
-          bounds = frame;
-          after = true;
+          bounds = frame.bounds;
+          after = unchanged (frame.bounds);
         }
-      if (_geometry (item, options))
+      if (_reframes (item, options))
         {
+          const auto change = change_of_frame (item.params, frame);
           if (after)
-            downstream.push_back (
-                { std::get<operation_values> (item.params), frame });
-          frame = output_frame (item.params, frame);
+            after = *after | change;
+          frame.bounds = next (change.bounds);
         }
       if (item.id == options.through)
         break;
     }
-  if (options.grid != sample_grid{})
-    sampling.emplace (frame, 1, options.grid);
+  map = after.value_or (unchanged (frame.bounds))
+        | (options.grid == sample_grid{}
+               ? unchanged<space::shown> (frame.bounds)
+               : grid_map (frame.bounds, 1, options.grid));
 }
 
-pixel_point
-edit_projection::forward (pixel_point p) const
+point_in<space::shown>
+edit_projection::forward (point_in<space::input> p) const
 {
-  for (const auto &[op, frame] : downstream)
-    p = operation (op.name).geometry->forward (op, frame, p);
-  return sampling ? sampling->forward (p) : p;
+  return map.forward (p);
 }
 
-pixel_point
-edit_projection::reverse (pixel_point p) const
+point_in<space::input>
+edit_projection::reverse (point_in<space::shown> p) const
 {
-  if (sampling)
-    p = sampling->reverse (p);
-  for (const auto &[op, frame] : std::views::reverse (downstream))
-    p = operation (op.name).geometry->reverse (op, frame, p);
-  return p;
+  return map.reverse (p);
 }
 
-pixel_point
+point_in<space::shown>
 edit_projection::forward (mask_point p) const
 {
-  return forward (pixel_point{ bounds.x + p.x * bounds.width - .5,
-                               bounds.y + p.y * bounds.height - .5 });
+  return forward (
+      point_in<space::input>{ bounds.x + p.x * bounds.width - .5,
+                              bounds.y + p.y * bounds.height - .5 });
 }
 
 mask_point
-edit_projection::normalize (pixel_point p) const
+edit_projection::normalize (point_in<space::shown> shown) const
 {
-  p = reverse (p);
+  const auto p = reverse (shown);
   return { float ((p.x - bounds.x + .5) / bounds.width),
            float ((p.y - bounds.y + .5) / bounds.height) };
 }

@@ -339,11 +339,13 @@ main ()
             && room.current ()->document.save (store, events));
 
     // an unbound panel is inert, even with a drag in progress
-    const auto facts = std::make_shared<const input_facts> (input_facts{
-        .decoder = image_decoder::tiff, .full = input, .active = input });
-    const panel_context context{
-      editor, actions, events, {}, 0, {}, {}, facts
-    };
+    const auto original = std::make_shared<const decoded_image> (decoded_image{
+        {},
+        { .decoder = image_decoder::tiff, .full = input, .active = input },
+        image_buffer::allocate (input,
+                                { color_model::rgb, channel_role::alpha }) });
+    const panel_context context{ editor, actions, events, {},
+                                 0,      {},      {},     original };
     const auto definition = std::ranges::find (
         editor_panels (), std::string_view ("crop"), &panel_definition::name);
     const auto direct = definition->build (context, frame),

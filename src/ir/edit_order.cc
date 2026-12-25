@@ -75,7 +75,7 @@ validate_order (const edit &image, std::vector<mask_id> *children_first)
           if (!valid_operation (*local)
               || mosaic != (spec.model == color_model::none))
             return order_error::wrong_stage;
-          if ((!spec.blend || mosaic)
+          if ((spec.geometry || mosaic)
               && (item.coverage || item.opacity != 1
                   || item.mode != DEVELOP_BLEND_NORMAL2))
             return order_error::wrong_stage;

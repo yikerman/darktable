@@ -10,10 +10,17 @@
 
 namespace dt::ops
 {
-static operation_support
-_support (const operation_values &, operation_grid grid)
+static input_area
+_needs (const operation_values &, const operation_frame &frame,
+        output_area window)
 {
-  return monochrome_grid (grid).support ();
+  return around (window, monochrome_grid (frame).reach (), frame);
+}
+
+static operation_memory
+_memory (const operation_values &, const operation_frame &frame)
+{
+  return monochrome_grid (frame).memory ();
 }
 
 // a sampled Lab color can fall outside the drawn filter grid
@@ -48,7 +55,8 @@ extern const operation_spec monochrome_spec{
                 .min = .5,
                 .max = 3,
                 .step = .1 } },
-  .support = _support,
+  .needs = _needs,
+  .memory = _memory,
   .presets
   = { { "red filter", { { "a", 32.f }, { "b", 64.f }, { "size", 2.3f } } } }
 };

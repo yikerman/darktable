@@ -78,7 +78,7 @@ struct view
   }
 
   std::array<int, 2>
-  device (pixel_point sample) const
+  device (point_in<space::shown> sample) const
   {
     const auto p = canvas_mapping (canvas)->forward (sample);
     return { int (p.x * scale), int (p.y * scale) };

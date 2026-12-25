@@ -8,6 +8,7 @@
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 
@@ -33,7 +34,7 @@ main ()
   auto &p = std::get<operation_values> (image.stack.front ().params);
   auto apply = [&]
     {
-      return run_operation (lab, { p, bounds, image.working }, backend::cpu,
+      return run_operation (lab, cases::context_of (p, lab), backend::cpu,
                             memory_budget{ 4096 })
           .pixels;
     };

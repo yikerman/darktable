@@ -47,7 +47,7 @@ struct footprint
   std::size_t planes = 0, reframed = 0;
   std::size_t mask_scratch = 0, mask_tables = 0;
   bool detail = false;
-  operation_support reconstruction{};
+  demosaic_reach reconstruction{};
 
   footprint (const prepared_stage &stage, const decoded_image &original)
       : stage (stage)
@@ -65,14 +65,18 @@ struct footprint
           ++first;
         planes += step.produce.size ();
         const auto &p = stage.image->stack[step.index].params;
-        if (const auto *op = std::get_if<operation_values> (&p);
-            op && step.candidate && step.input.role != channel_role::sensor)
-          whole |= support_for (*op, { frame.width, frame.height, grid.scale })
-                       .radius
-                   < 0;
-        if (geometry_of (p) && step.apply)
+        const operation_frame in{ tag<space::input> (frame), grid.scale };
+        // no tile is cheaper than the frame if one sample needs all of it
+        if (step.candidate && step.input.role != channel_role::sensor)
           {
-            frame = output_frame (p, frame);
+            const auto to = change_of_frame (p, in).bounds;
+            whole |= frame.width * std::int64_t (frame.height) > 1
+                     && required_input (p, in, { to.x, to.y, 1, 1 })
+                            == in.bounds;
+          }
+        if (reframes (p) && step.apply)
+          {
+            frame = change_of_frame (p, in).bounds;
             grid = { grid.scale };
             ++reframed;
           }
@@ -168,8 +172,10 @@ struct footprint
           continue;
         const auto &params = stage.image->stack[step.index].params;
         const auto &[frame, grid, radius] = domains[i - 1];
-        if (step.apply || !geometry_of (params))
-          wanted = required_input (params, frame, wanted, grid.scale);
+        if (step.apply || !reframes (params))
+          wanted = required_input (params,
+                                   { tag<space::input> (frame), grid.scale },
+                                   tag<space::output> (wanted));
       }
     if (first)
       {
@@ -212,10 +218,10 @@ struct footprint
             p && step.candidate && step.input.role != channel_role::sensor)
           {
             const auto &d = domains[i];
-            peak = std::max (
-                peak, operation_scratch (
-                          *p, count,
-                          { d.bounds.width, d.bounds.height, d.grid.scale }));
+            peak = std::max (peak,
+                             operation_scratch (*p, count,
+                                                { tag<space::input> (d.bounds),
+                                                  d.grid.scale }));
           }
       }
     if (peak > limit - bytes)

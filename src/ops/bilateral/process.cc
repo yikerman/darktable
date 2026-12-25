@@ -22,10 +22,7 @@ bilateral (device_chain &chain, const image_buffer &input,
            const operation_context &context)
 {
   const auto &params = context.params;
-  const auto domain = context.domain;
-  const bilateral_filter filter (
-      params.get ("radius"),
-      { domain.width, domain.height, input.grid ().scale });
+  const bilateral_filter filter (params.get ("radius"), context.frame);
   const float red = params.get ("red"), green = params.get ("green"),
               blue = params.get ("blue");
   auto output

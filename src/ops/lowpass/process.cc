@@ -19,7 +19,8 @@ lowpass (device_chain &chain, const image_buffer &input,
          const operation_context &context)
 {
   const auto &p = context.params;
-  const auto area = input.bounds (), frame = context.domain;
+  const auto area = input.bounds ();
+  const pixel_rect frame = context.frame.bounds;
   const auto scale = input.grid ().scale;
   const float radius = p.get ("radius");
   const int unbound = p.get<bool> ("unbound");
@@ -35,8 +36,7 @@ lowpass (device_chain &chain, const image_buffer &input,
     }
   else
     {
-      const bilateral_grid g ({ frame.width, frame.height, scale }, radius,
-                              100);
+      const bilateral_grid g (context.frame, radius, 100);
       const auto dx = area.x - frame.x, dy = area.y - frame.y;
       chain.submit (kernels::bilateral_grid, input, g.extent (dx, area.width),
                     g.extent (dy, area.height), g.depth, g.sigma, g.spatial,

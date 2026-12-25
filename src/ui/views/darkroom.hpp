@@ -178,7 +178,7 @@ private:
   std::shared_ptr<canvas_claim> sampling;
   struct sample_box
   {
-    pixel_point start, end;
+    point_in<space::shown> start, end;
   }; // samples of the shown picture
   std::optional<sample_box> selection;
   std::vector<panel_definition> definitions;

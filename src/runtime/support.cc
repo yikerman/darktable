@@ -17,82 +17,30 @@
 
 namespace dt
 {
-// the corners enclose the window, because straight lines remain straight. an
-// output window beside the picture still receives the nearest sample
-static pixel_rect
-_source (const operation_geometry &geometry, const operation_values &params,
-         pixel_rect frame, pixel_rect output, int radius)
+input_area
+required_input (const settings &params, const operation_frame &frame,
+                output_area window)
 {
-  const double left = output.x - .5, top = output.y - .5;
-  const double right = left + output.width, bottom = top + output.height;
-  double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-  for (const auto corner : { pixel_point{ left, top },
-                             { right, top },
-                             { left, bottom },
-                             { right, bottom } })
-    {
-      const auto p = geometry.reverse (params, frame, corner);
-      x0 = std::min (x0, p.x);
-      y0 = std::min (y0, p.y);
-      x1 = std::max (x1, p.x);
-      y1 = std::max (y1, p.y);
-    }
-  const auto from = [=] (double edge, int start, int extent)
-    {
-      return int (std::clamp<double> (std::floor (edge + .5 - radius), start,
-                                      start + extent - 1.));
-    };
-  const auto to = [=] (double edge, int first, int end)
-    {
-      return int (std::clamp<double> (std::ceil (edge + .5 + radius),
-                                      first + 1., end));
-    };
-  const int x = from (x0, frame.x, frame.width),
-            y = from (y0, frame.y, frame.height);
-  return { x, y, to (x1, x, frame.x + frame.width) - x,
-           to (y1, y, frame.y + frame.height) - y };
-}
-
-pixel_rect
-required_input (const settings &params, pixel_rect frame, pixel_rect output,
-                double scale)
-{
-  if (intersection (output_frame (params, frame), output) != output)
+  if (!contains (change_of_frame (params, frame).bounds, window))
     throw std::invalid_argument ("request outside frame");
   if (const auto *op = std::get_if<operation_values> (&params))
-    if (const auto region = operation (op->name).region)
-      return region (*op, frame, output, scale);
-  if (std::holds_alternative<blur> (params)
-      || std::holds_alternative<operation_values> (params))
-    {
-      const auto *filter = std::get_if<blur> (&params);
-      const std::int64_t r
-          = filter ? filter->radius
-                   : support_for (std::get<operation_values> (params),
-                                  { frame.width, frame.height, scale })
-                         .radius;
-      if (r < 0)
-        return frame;
-      if (const auto *geometry = geometry_of (params))
-        return _source (*geometry, std::get<operation_values> (params), frame,
-                        output, int (r));
-      if (!r)
-        return output;
-      return grown (output, r, frame);
-    }
+    return needed_input (*op, frame, window);
+  if (const auto *filter = std::get_if<blur> (&params))
+    return around (window, filter->radius, frame);
   if (const auto *patch = std::get_if<clone_patch> (&params))
     {
-      const pixel_rect source{ patch->source_x, patch->source_y, patch->width,
+      const input_area source{ patch->source_x, patch->source_y, patch->width,
                                patch->height };
-      if (intersection (frame, source) != source)
+      if (!contains (frame.bounds, source))
         throw std::invalid_argument ("clone source outside frame");
+      const auto same = next (window);
       auto hit = intersection (
-          output, { patch->x, patch->y, patch->width, patch->height });
+          same, { patch->x, patch->y, patch->width, patch->height });
       if (!hit)
-        return output;
-      return hull (output, { source.x + (hit->x - patch->x),
-                             source.y + (hit->y - patch->y), hit->width,
-                             hit->height });
+        return same;
+      return hull (same, { source.x + (hit->x - patch->x),
+                           source.y + (hit->y - patch->y), hit->width,
+                           hit->height });
     }
   if (std::holds_alternative<exposure> (params)
       || std::holds_alternative<color_contrast> (params)
@@ -100,8 +48,8 @@ required_input (const settings &params, pixel_rect frame, pixel_rect output,
       || std::holds_alternative<calibration> (params)
       || std::holds_alternative<white_balance> (params)
       || std::holds_alternative<sigmoid_settings> (params))
-    return output;
-  return frame;
+    return next (window);
+  return frame.bounds;
 }
 
 static void

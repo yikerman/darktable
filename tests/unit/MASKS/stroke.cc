@@ -63,7 +63,7 @@ _pen (GtkWidget *widget)
 }
 
 static std::string
-_move (GtkWidget *canvas, pixel_point sample)
+_move (GtkWidget *canvas, point_in<space::shown> sample)
 {
   const auto p = canvas_mapping (canvas)->forward (sample);
   const graphene_point_t from{ float (p.x), float (p.y) };

@@ -19,13 +19,13 @@
 namespace dt
 {
 pixel_point
-canvas_transform::forward (pixel_point p) const
+canvas_transform::forward (point_in<space::shown> p) const
 {
   return { origin.x + (p.x - bounds.x + .5) * scale,
            origin.y + (p.y - bounds.y + .5) * scale };
 }
 
-pixel_point
+point_in<space::shown>
 canvas_transform::reverse (pixel_point p) const
 {
   return { bounds.x + (p.x - origin.x) / scale - .5,
@@ -36,9 +36,12 @@ std::optional<edit_projection>
 canvas_frame::project (instance_id id) const
 {
   const auto &root = *image->request->closure.root;
-  if (std::ranges::find (root.stack, id, &instance::id) == root.stack.end ())
+  if (!original
+      || std::ranges::find (root.stack, id, &instance::id)
+             == root.stack.end ())
     return {};
-  return edit_projection (root, id, original, image->request->options);
+  return edit_projection (root, id, photo_frame (*original),
+                          image->request->options);
 }
 
 struct canvas_state
@@ -46,7 +49,7 @@ struct canvas_state
   std::shared_ptr<render_view> view;
   std::shared_ptr<const view_frame> displayed;
   gtk::owned<GdkTexture> texture{};
-  pixel_rect original{};
+  std::shared_ptr<const decoded_image> original{};
   std::function<void ()> refresh;
   canvas_claim *owner = nullptr;
   struct grab
@@ -471,7 +474,8 @@ _hover (GtkWidget *canvas, std::optional<pointer_sample> point)
 
 void
 bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
-             pixel_rect original, std::function<void ()> refresh)
+             std::shared_ptr<const decoded_image> original,
+             std::function<void ()> refresh)
 {
   auto &state = _state (canvas);
   if (state.view)
@@ -482,7 +486,7 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
       unbind_input (canvas);
       state.hide ();
     }
-  state.original = original;
+  state.original = std::move (original);
   state.refresh = std::move (refresh);
   state.view = std::move (view);
   state.view->show ();
@@ -511,12 +515,14 @@ bind_canvas (GtkWidget *canvas, std::shared_ptr<render_view> view,
 
 GtkWidget *
 image_canvas (const char *label, std::shared_ptr<render_view> view,
-              pixel_rect original, std::function<void ()> refresh)
+              std::shared_ptr<const decoded_image> original,
+              std::function<void ()> refresh)
 {
   auto *canvas = GTK_WIDGET (g_object_new (dt_canvas_get_type (), nullptr));
   gtk_accessible_update_property (GTK_ACCESSIBLE (canvas),
                                   GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
-  bind_canvas (canvas, std::move (view), original, std::move (refresh));
+  bind_canvas (canvas, std::move (view), std::move (original),
+               std::move (refresh));
   return canvas;
 }
 }

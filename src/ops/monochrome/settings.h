@@ -12,9 +12,9 @@
 namespace dt::ops
 {
 inline bilateral_grid
-monochrome_grid (operation_grid grid)
+monochrome_grid (operation_frame frame)
 {
-  grid.scale = std::min (1., grid.scale);
-  return { grid, 20.f, 250.f };
+  frame.scale = std::min (1., frame.scale);
+  return { frame, 20.f, 250.f };
 }
 }

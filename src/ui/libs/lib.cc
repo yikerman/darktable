@@ -667,7 +667,7 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
                           std::function<void (edit_session::snapshot)> compare,
                           decltype (panel_context::pick) pick,
                           decltype (panel_context::pick_area) pick_area,
-                          std::shared_ptr<const input_facts> source,
+                          std::shared_ptr<const decoded_image> original,
                           decltype (panel_context::take_canvas) take_canvas,
                           module_hooks hooks)
     : binding (std::make_shared<state> (store, std::move (image), events,
@@ -676,7 +676,7 @@ panel_stack::panel_stack (GtkBox *parent, catalog_store &store,
 {
   binding->context.pick = std::move (pick);
   binding->context.pick_area = std::move (pick_area);
-  binding->context.source = std::move (source);
+  binding->context.original = std::move (original);
   if (take_canvas)
     binding->context.take_canvas
         = [weak = std::weak_ptr (binding),

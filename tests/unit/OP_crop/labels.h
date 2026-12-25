@@ -8,9 +8,8 @@
 #pragma once
 
 #include "runtime/cache.h"
-#include "runtime/operation.h"
-#include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <algorithm>
 #include <cmath>
@@ -106,61 +105,87 @@ private:
 };
 
 inline bool
-same (const image_buffer &a, const image_buffer &b)
+same (const image_buffer &a, const image_buffer &b, float tolerance = 1e-3f)
 {
   if (a.bounds () != b.bounds () || a.grid () != b.grid ()
       || a.format () != b.format ())
     return false;
-  const auto r = a.bounds ();
-  for (int c = 0; c < a.channels (); ++c)
-    for (int y = r.y; y < r.y + r.height; ++y)
-      for (int x = r.x; x < r.x + r.width; ++x)
-        if (std::abs (a (x, y, c) - b (x, y, c)) > 1e-3f)
+  const auto u = a.samples (), v = b.samples ();
+  for (int y = 0; y < u.extent (0); ++y)
+    for (int x = 0; x < u.extent (1); ++x)
+      for (int c = 0; c < u.extent (2); ++c)
+        if (!(std::abs (u[y, x, c] - v[y, x, c]) <= tolerance))
           return false;
   return true;
 }
 
-// what every change of frame promises to the code around it
+// what every change of frame promises to the code around it. labels are linear
+// in the place, so a picture that interpolates between samples shows the label
+// of exactly the place that the geometry names
 inline void
 check_geometry (const operation_values &op, const labels &photo)
 {
-  const auto &geometry = *operation (op.name).geometry;
-  check (!operation (op.name).blend && valid_operation (op));
-  const auto input = photo.image.rgb ().bounds ();
-  const auto output = geometry.bounds (op, input);
-  const operation_context context{ .params = op,
-                                   .domain = input,
-                                   .working = DT_COLORSPACE_LIN_REC709,
-                                   .output = output };
-  const auto picture = run_operation (photo.image.rgb (), context,
-                                      backend::cpu, memory_budget (1 << 20))
-                           .pixels;
+  const auto &spec = operation (op.name);
+  check (spec.geometry && spec.needs && valid_operation (op));
+  const auto &image = photo.image.rgb ();
+  auto context = context_of (op, image);
+  const auto frame = context.frame.bounds;
+  const auto change = spec.geometry (op, context.frame);
+  const auto output = change.bounds;
+  const memory_budget pool (1 << 20);
+  context.window = output;
+  const auto run = [&] (const image_buffer &in)
+    { return run_operation (in, context, backend::cpu, pool).pixels; };
+  const auto picture = run (image);
   check (picture.bounds () == output
-         && picture.grid ().scale == photo.image.rgb ().grid ().scale);
+         && picture.grid ().scale == image.grid ().scale);
 
-  for (const auto p : { pixel_point{ -3.25, 1.5 }, { 0, 0 }, { 7.75, 100 } })
-    {
-      const auto back
-          = geometry.reverse (op, input, geometry.forward (op, input, p));
-      check (std::abs (back.x - p.x) < 1e-9 && std::abs (back.y - p.y) < 1e-9);
-    }
-  int seen = 0, inside = 0;
-  for (int y = 0; y < input.height; ++y)
-    for (int x = 0; x < input.width; ++x)
+  auto plane = image_buffer::allocate (
+      frame, { color_model::none, channel_role::coverage }, image.grid ());
+  for (int y = 0; y < frame.height; ++y)
+    for (int x = 0; x < frame.width; ++x)
+      plane (x, y) = label (x, y) / 4096;
+  const auto mask = run (plane);
+  check (mask.bounds () == output && mask.format () == plane.format ());
+
+  int inside = 0;
+  for (int v = output.y; v < output.y + output.height; ++v)
+    for (int u = output.x; u < output.x + output.width; ++u)
       {
-        const auto p
-            = geometry.forward (op, input, { double (x), double (y) });
-        const int u = int (std::lround (p.x)), v = int (std::lround (p.y));
-        if (!intersection (output, { u, v, 1, 1 }))
-          continue;
+        const point_in<space::output> q{ double (u), double (v) };
+        const auto p = change.reverse (q);
+        const auto back = change.forward (p);
+        check (std::abs (back.x - q.x) < 1e-6
+               && std::abs (back.y - q.y) < 1e-6);
+        if (p.x < 0 || p.y < 0 || p.x > frame.width - 1
+            || p.y > frame.height - 1)
+          {
+            // a mask has no color of its own beside the photograph
+            if (p.x <= -1 || p.y <= -1 || p.x >= frame.width
+                || p.y >= frame.height)
+              check (mask (u, v) == 0);
+            continue;
+          }
         ++inside;
-        check (picture (u, v) == label (x, y));
-        check (required_input (op, input, { u, v, 1, 1 })
-               == pixel_rect{ x, y, 1, 1 });
+        const auto expected = 1 + p.x + 100 * p.y;
+        check (std::abs (picture (u, v) - expected) < 2e-3
+               && std::abs (mask (u, v) * 4096 - expected) < 2e-3);
       }
-  for (int y = output.y; y < output.y + output.height; ++y)
-    for (int x = output.x; x < output.x + output.width; ++x)
-      seen += picture (x, y) != 0;
-  check (seen == inside && inside);
+  check (inside);
+
+  // samples outside the stated needs never reach the window
+  for (const auto &window :
+       { output_area{ output.x, output.y, 1, 1 },
+         { output.x + output.width / 2, output.y + output.height / 3, 3, 2 },
+         { output.x, output.y + output.height - 2, output.width, 2 } })
+    {
+      const auto part = intersection (output, window).value ();
+      const auto source = needed_input (op, context.frame, part);
+      check (contains (frame, source));
+      context.window = part;
+      check (same (run (image.crop (source)), picture.crop (part))
+             && same (run (plane.crop (source)), mask.crop (part)));
+      context.window = output;
+    }
 }
 }

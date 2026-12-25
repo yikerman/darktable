@@ -139,18 +139,29 @@ upgrade_operation (operation_values &values, std::uint32_t version)
     }
 }
 
-operation_support
-support_for (const operation_values &values, operation_grid grid)
+input_area
+needed_input (const operation_values &values, const operation_frame &frame,
+              output_area window)
 {
-  const auto support = operation (values.name).support;
-  return support ? support (values, grid) : operation_support{};
+  const auto &spec = operation (values.name);
+  if (spec.needs)
+    return spec.needs (values, frame, window);
+  pre (!spec.geometry);
+  return tag<space::input> (window);
+}
+
+operation_memory
+memory_for (const operation_values &values, const operation_frame &frame)
+{
+  const auto memory = operation (values.name).memory;
+  return memory ? memory (values, frame) : operation_memory{};
 }
 
 std::size_t
 operation_scratch (const operation_values &values, std::size_t pixels,
-                   operation_grid grid)
+                   const operation_frame &frame)
 {
-  const auto s = support_for (values, grid);
+  const auto s = memory_for (values, frame);
   if (s.bytes_per_pixel > SIZE_MAX - s.managed_bytes_per_pixel)
     throw std::bad_alloc ();
   const auto per_pixel = s.bytes_per_pixel + s.managed_bytes_per_pixel;

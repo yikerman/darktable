@@ -66,25 +66,24 @@ _valid (const operation_values &v)
   return v.get ("left") < v.get ("right") && v.get ("top") < v.get ("bottom");
 }
 
-static pixel_rect
-_bounds (const operation_values &v, pixel_rect input)
+static frame_change
+_geometry (const operation_values &v, const operation_frame &input)
 {
-  const auto area = crop_settings::from (v).area (input);
-  return { 0, 0, area.width, area.height };
+  const auto area = crop_settings::from (v).area (input.bounds);
+  return { .bounds = { 0, 0, area.width, area.height },
+           .forward
+           = [area] (point_in<space::input> p) -> point_in<space::output>
+             { return { p.x - area.x, p.y - area.y }; },
+           .reverse
+           = [area] (point_in<space::output> p) -> point_in<space::input>
+             { return { p.x + area.x, p.y + area.y }; } };
 }
 
-static pixel_point
-_forward (const operation_values &v, pixel_rect input, pixel_point p)
+static input_area
+_needs (const operation_values &v, const operation_frame &input,
+        output_area window)
 {
-  const auto area = crop_settings::from (v).area (input);
-  return { p.x - area.x, p.y - area.y };
-}
-
-static pixel_point
-_reverse (const operation_values &v, pixel_rect input, pixel_point p)
-{
-  const auto area = crop_settings::from (v).area (input);
-  return { p.x + area.x, p.y + area.y };
+  return source_area (_geometry (v, input), input.bounds, window);
 }
 
 extern const operation_spec crop_spec{
@@ -103,9 +102,9 @@ extern const operation_spec crop_spec{
                              "original image, turned", "fixed" } },
               { "aspect_width", "aspect width", 1, 1, 1e9, 1, 0 },
               { "aspect_height", "aspect height", 1, 1, 1e9, 1, 0 } },
-  .valid = _valid,
-  .blend = false,
-  .geometry = operation_geometry{ _bounds, _forward, _reverse }
+  .needs = _needs,
+  .geometry = _geometry,
+  .valid = _valid
 };
 }
 }

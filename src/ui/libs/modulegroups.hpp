@@ -16,7 +16,7 @@
 namespace dt
 {
 struct picker_values;
-struct input_facts;
+struct decoded_image;
 enum class measurement_space;
 using sample_receiver = std::function<void (const picker_values &)>;
 
@@ -32,7 +32,7 @@ struct panel_context
       pick{};
   std::function<void (instance_id, measurement_space, sample_receiver)>
       pick_area{};
-  std::shared_ptr<const input_facts> source{};
+  std::shared_ptr<const decoded_image> original{};
   // work on the photograph. unbinding the panel ends the tool
   std::function<std::shared_ptr<canvas_claim> (canvas_tool)> take_canvas{};
 
@@ -102,7 +102,7 @@ public:
                std::function<void (edit_session::snapshot)> compare,
                decltype (panel_context::pick) pick = {},
                decltype (panel_context::pick_area) pick_area = {},
-               std::shared_ptr<const input_facts> source = {},
+               std::shared_ptr<const decoded_image> original = {},
                decltype (panel_context::take_canvas) take_canvas = {},
                module_hooks hooks = {});
   ~panel_stack ();

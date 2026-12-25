@@ -50,16 +50,15 @@ _valid (const operation_values &values)
   return true;
 }
 
-static operation_support
-_support (const operation_values &values, operation_grid)
+static operation_memory
+_memory (const operation_values &values, const operation_frame &)
 {
   const auto n = values.get<std::vector<float>> ("patches").size () / 6;
   // augmented spline system, four orthogonal columns and the two table copies
   const auto rows
       = (n + 4) * ((n + 7) * sizeof (double) + sizeof (std::vector<double>));
-  return { 0, 0,
-           rows + n * (4 * sizeof (double) + sizeof (chart::patch))
-               + 2 * (6 * n + 12) * sizeof (float) };
+  return { 0, rows + n * (4 * sizeof (double) + sizeof (chart::patch))
+                  + 2 * (6 * n + 12) * sizeof (float) };
 }
 
 extern const operation_spec colorchecker_spec{
@@ -67,7 +66,7 @@ extern const operation_spec colorchecker_spec{
   .label = "color look up table",
   .model = color_model::lab,
   .fields = { { "patches", "Lab patches", checker_defaults () } },
-  .support = _support,
+  .memory = _memory,
   .valid = _valid,
   .presets = checker_presets ()
 };

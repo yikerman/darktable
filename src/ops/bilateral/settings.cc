@@ -9,13 +9,22 @@
 
 namespace dt::ops
 {
-static operation_support
-_support (const operation_values &params, operation_grid grid)
+static input_area
+_needs (const operation_values &params, const operation_frame &frame,
+        output_area window)
 {
-  const bilateral_filter filter (params.get ("radius"), grid);
-  if (filter.direct ())
-    return { filter.radius };
-  return lattice<5>::support (grid, filter.sigma);
+  const bilateral_filter filter (params.get ("radius"), frame);
+  return around (
+      window, filter.direct () ? filter.radius : lattice_radius (filter.sigma),
+      frame);
+}
+
+static operation_memory
+_memory (const operation_values &params, const operation_frame &frame)
+{
+  const bilateral_filter filter (params.get ("radius"), frame);
+  return filter.direct () ? operation_memory{}
+                          : lattice<5>::memory (frame.bounds, filter.sigma);
 }
 
 extern const operation_spec bilateral_spec{
@@ -53,6 +62,7 @@ extern const operation_spec bilateral_spec{
       .digits = 4,
       .tooltip = "how much to blur blue",
       .soft_max = .1 } },
-  _support
+  _needs,
+  _memory
 };
 }

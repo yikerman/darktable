@@ -32,7 +32,7 @@ _wait (auto ready,
 }
 
 static std::string
-_move (GtkWidget *canvas, pixel_point point)
+_move (GtkWidget *canvas, point_in<space::shown> point)
 {
   const auto p = canvas_mapping (canvas)->forward (point);
   const graphene_point_t from{ float (p.x), float (p.y) };

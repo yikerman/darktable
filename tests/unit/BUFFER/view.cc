@@ -58,6 +58,15 @@ main ()
     crop (9, 14) = -.25f;
     if (owner.lock ()[stride + 8] != -.25f)
       return 3;
+    const auto rows = std::as_const (crop).samples ();
+    if (rows.extent (0) != 2 || rows.extent (1) != 3 || rows.extent (2) != 4
+        || &rows[0, 0, 0] != &crop (9, 14)
+        || &rows[1, 2, 3] != &crop (11, 15, 3))
+      return 15;
+    crop.samples ()[1, 2, 2] = 3;
+    if (crop (11, 15, 2) != 3)
+      return 16;
+    crop (11, 15, 2) = 2;
     auto result = image_buffer::allocate (tile, rgba, grid);
     if (reinterpret_cast<std::uintptr_t> (result.raw ()->host) % 64)
       return 4;

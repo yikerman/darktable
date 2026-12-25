@@ -8,7 +8,7 @@
 #pragma once
 
 #include "core/color_types.h"
-#include "core/contract.h"
+#include "core/contract.hpp"
 #include "core/identity.h"
 #include "ir/masks/shape.h"
 #include <map>
@@ -21,8 +21,6 @@
 
 namespace dt
 {
-struct pixel_point;
-
 // an ordered list of entries with their own fields, such as strokes
 struct operation_record;
 using field_value = std::variant<float, std::int32_t, bool, std::string,
@@ -93,36 +91,31 @@ struct field_spec
   std::vector<field_spec> record{};
 };
 
-// dimensions cover the full operation input, even for a partial realization
-struct operation_grid
+// the complete input of an operation, even if only a window of it is computed
+struct operation_frame
 {
-  int width, height;
-  double scale = 1;
+  rect_in<space::input> bounds;
+  double scale = 1; // samples of this frame for one of the original
 };
 
-struct operation_support
+// memory for the kernels of an operation besides its input and output
+struct operation_memory
 {
-  // negative radius means the whole domain, including scan-ordered work
-  int radius = 0;
   std::size_t bytes_per_pixel = 0, fixed_bytes = 0;
   std::size_t managed_bytes_per_pixel
       = 0; // reserved by device_chain on allocation
 };
 
-// for an operation whose output has another frame than its input. it never
-// blends. its kernel computes the window in operation_context::output, and is
-// called for each mask and detail plane as well as for the photograph.
-// integers are sample centers, and input is the complete input frame.
-// laws: reverse(forward(p)) == p. an input sample lies in bounds after forward
-// exactly if the output shows it. straight lines remain straight
-struct operation_geometry
+using input_area = rect_in<space::input>;
+using output_area = rect_in<space::output>;
+using frame_change = transform<space::input, space::output>;
+
+// the needs of an operation whose samples depend on a neighborhood
+inline input_area
+around (output_area window, std::int64_t reach, const operation_frame &frame)
 {
-  pixel_rect (*bounds) (const operation_values &, pixel_rect input);
-  pixel_point (*forward) (const operation_values &, pixel_rect input,
-                          pixel_point);
-  pixel_point (*reverse) (const operation_values &, pixel_rect input,
-                          pixel_point);
-};
+  return grown (next (window), reach, frame.bounds);
+}
 
 struct operation_preset
 {
@@ -142,19 +135,25 @@ struct operation_spec
   const char *name, *label;
   color_model model;
   std::vector<field_spec> fields{};
-  operation_support (*support) (const operation_values &, operation_grid grid)
+  // the input samples that decide a window of the output, both in their
+  // complete frames. too many are correct, too few are not. without it, each
+  // sample needs only itself. an operation that depends on everything returns
+  // the frame
+  input_area (*needs) (const operation_values &, const operation_frame &,
+                       output_area window) = nullptr;
+  operation_memory (*memory) (const operation_values &,
+                              const operation_frame &) = nullptr;
+  // for an operation whose output has another frame than its input. it states
+  // its needs as well, and never blends. its kernel computes the window in
+  // operation_context::window, and runs on each mask and detail plane too, so
+  // that they follow the photograph. what a mask shows beside it is 0
+  frame_change (*geometry) (const operation_values &, const operation_frame &)
       = nullptr;
   bool (*valid) (const operation_values &) = nullptr;
   bool uses_target = false;
-  bool blend = true;
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade>
       upgrades{}; // from version 1 to 2, 2 to 3 and so on
-  std::optional<operation_geometry> geometry{};
-  // input samples that decide the output window, both in the frame. it covers
-  // the window. without it, the support radius applies to each sample
-  pixel_rect (*region) (const operation_values &, pixel_rect frame,
-                        pixel_rect output, double scale) = nullptr;
   // settings of a diagnostic picture that a view can request in place of the
   // result. they never belong to an edit. the picture is computed for the
   // whole frame, which it can measure
@@ -180,8 +179,12 @@ bool valid_fields (const operation_fields &values,
 bool valid_operation (const operation_values &values);
 // bring saved values to the current version. they still need validation
 void upgrade_operation (operation_values &values, std::uint32_t version);
-operation_support support_for (const operation_values &values,
-                               operation_grid grid);
+input_area needed_input (const operation_values &values,
+                         const operation_frame &frame, output_area window);
+operation_memory memory_for (const operation_values &values,
+                             const operation_frame &frame);
+// all memory of a call that reads the given number of samples
 std::size_t operation_scratch (const operation_values &values,
-                               std::size_t pixels, operation_grid grid);
+                               std::size_t pixels,
+                               const operation_frame &frame);
 }

@@ -16,9 +16,9 @@ monochrome (device_chain &chain, const image_buffer &input,
             const operation_context &context)
 {
   const auto &p = context.params;
-  const auto frame = context.domain, area = input.bounds ();
-  const auto g
-      = monochrome_grid ({ frame.width, frame.height, input.grid ().scale });
+  const auto frame = context.frame.bounds;
+  const auto area = input.bounds ();
+  const auto g = monochrome_grid (context.frame);
   const auto dx = area.x - frame.x, dy = area.y - frame.y;
   const float sigma = p.get ("size") * 128.f;
   auto out = chain.allocate (area, input.format (), input.grid ());

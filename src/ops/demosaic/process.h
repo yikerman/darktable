@@ -18,7 +18,12 @@ namespace dt
 using sensor_columns = std::array<float, 12>;
 inline constexpr sensor_columns camera_rgb{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
-operation_support demosaic_support (const demosaic &params, bool detail);
+struct demosaic_reach
+{
+  int radius = 0; // negative for the complete sensor
+  std::size_t bytes_per_pixel = 0;
+};
+demosaic_reach demosaic_support (const demosaic &params, bool detail);
 float capture_sensitivity (const input_facts &facts);
 void resolve_sensor (prepared_mosaic &sensor, const input_facts &facts,
                      std::stop_token stop);

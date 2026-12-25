@@ -9,10 +9,17 @@
 
 namespace dt::ops
 {
-static operation_support
-_support (const operation_values &params, operation_grid grid)
+static input_area
+_needs (const operation_values &params, const operation_frame &frame,
+        output_area window)
 {
-  return highpass_blur.support (params.get ("sharpness"), grid.scale);
+  return highpass_blur.needs (params.get ("sharpness"), frame, window);
+}
+
+static operation_memory
+_memory (const operation_values &, const operation_frame &)
+{
+  return highpass_blur.memory;
 }
 
 extern const operation_spec highpass_spec{
@@ -31,6 +38,7 @@ extern const operation_spec highpass_spec{
       .max = 100,
       .step = 1,
       .tooltip = "the contrast of the highpass filter" } },
-  _support
+  _needs,
+  _memory
 };
 }

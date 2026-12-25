@@ -9,10 +9,17 @@
 
 namespace dt::ops
 {
-static operation_support
-_support (const operation_values &params, operation_grid grid)
+static input_area
+_needs (const operation_values &params, const operation_frame &frame,
+        output_area window)
 {
-  return bloom_blur.support (params.get ("size"), grid.scale);
+  return bloom_blur.needs (params.get ("size"), frame, window);
+}
+
+static operation_memory
+_memory (const operation_values &, const operation_frame &)
+{
+  return bloom_blur.memory;
 }
 
 extern const operation_spec bloom_spec{
@@ -37,6 +44,7 @@ extern const operation_spec bloom_spec{
       .max = 100,
       .step = 1,
       .tooltip = "the strength of bloom" } },
-  _support
+  _needs,
+  _memory
 };
 }

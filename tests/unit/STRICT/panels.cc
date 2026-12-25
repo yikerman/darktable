@@ -111,10 +111,12 @@ struct photograph
 static void
 _controls (photograph &photo)
 {
-  const auto facts = std::make_shared<const input_facts> (
-      input_facts{ .decoder = image_decoder::bayer,
-                   .full = { 0, 0, 60, 40 },
-                   .active = { 0, 0, 60, 40 } });
+  const pixel_rect frame{ 0, 0, 60, 40 };
+  const auto source = std::make_shared<const decoded_image> (decoded_image{
+      {},
+      { .decoder = image_decoder::bayer, .full = frame, .active = frame },
+      image_buffer::allocate (frame,
+                              { color_model::none, channel_role::sensor }) });
   for (const auto *name :
        { "splittoning", "monochrome", "colorchecker", "crop", "retouch",
          "velvia", "demosaic", "colorcontrast" })
@@ -133,7 +135,7 @@ _controls (photograph &photo)
           editor.apply (raw);
           raw.stack.erase (raw.stack.begin ());
           const panel_context context{ editor, actions, photo.events, {},
-                                       0,      {},      {},           facts };
+                                       0,      {},      {},           source };
           const auto *def = _panel (name);
           auto panel = def->build (context, id);
           g_object_ref_sink (panel.widget);
@@ -162,7 +164,7 @@ _controls (photograph &photo)
         [&] (instance_id, auto receive) { color = std::move (receive); },
         [&] (instance_id, measurement_space, sample_receiver receive)
           { area = std::move (receive); },
-        facts
+        source
       };
       const auto *def = _panel (name);
       auto panel = def->build (context, id);

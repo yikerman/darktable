@@ -175,7 +175,7 @@ main ()
     auto &actions = image->actions;
     auto &editor = image->document.editor;
     const auto shown = [&] { return canvas_mapping (canvas)->bounds; };
-    const auto at = [&] (pixel_point sample)
+    const auto at = [&] (point_in<space::shown> sample)
       { return _move (canvas, canvas_mapping (canvas)->forward (sample)); };
     _send ("windowraise windowfocus --sync");
     _wait ([&] { return gtk_window_is_active (window); });

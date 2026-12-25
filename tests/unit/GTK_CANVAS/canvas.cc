@@ -123,7 +123,7 @@ main ()
   if (base.bounds != bounds || base.grid != grid
       || !_same (base.forward ({ 9, 14 }), { 125, 90 }))
     return 3;
-  constexpr pixel_point sample{ 8, 13 };
+  constexpr point_in<space::shown> sample{ 8, 13 };
   const auto anchor = base.forward (sample);
   zoom_canvas (a, anchor, 2);
   if (!_same (canvas_mapping (a)->reverse (anchor), sample))

@@ -11,6 +11,7 @@
 #include "runtime/operation.h"
 #include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <set>
@@ -37,7 +38,7 @@ main (int argc, char **argv)
       }
   image (8, 13, 0) = .3f;
   auto p = defaults ("velvia");
-  if (required_input (p, bounds, { 9, 14, 2, 3 }, .5)
+  if (cases::needs (p, bounds, { 9, 14, 2, 3 }, .5)
       != pixel_rect{ 9, 14, 2, 3 })
     return 20;
   const auto muted = preset ("velvia", { "muted", { { "strength", 5.f } } });
@@ -61,13 +62,14 @@ main (int argc, char **argv)
     }
   const memory_budget pool (65536);
   const auto working = DT_COLORSPACE_LIN_REC709;
-  const operation_context context{ p, bounds, working };
+  const auto context = cases::context_of (p, image);
   for (const auto bad :
        { pixel_rect{ 7, 13, 0, 9 }, pixel_rect{ 8, 13, 17, 9 } })
     {
       try
         {
-          run_operation (image, { p, bad, working }, target, pool);
+          run_operation (image, cases::context_of (p, image, bad), target,
+                         pool);
           return 24;
         }
       catch (const std::invalid_argument &)

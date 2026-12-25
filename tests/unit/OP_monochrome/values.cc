@@ -9,6 +9,7 @@
 #include "runtime/operation.h"
 #include "runtime/support.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -47,8 +48,8 @@ main (int argc, char **argv)
   auto input = image_buffer::allocate (strip, lab, { .05 });
   const auto apply = [&]
     {
-      const auto actual = run_operation (
-          input, { p, strip, DT_COLORSPACE_LIN_REC709 }, device, budget);
+      const auto actual = run_operation (input, cases::context_of (p, input),
+                                         device, budget);
       if (actual.stats.target != device || actual.stats.submitted != 1
           || actual.pixels.grid () != input.grid ())
         throw std::runtime_error ("unexpected monochrome execution");
@@ -94,15 +95,16 @@ main (int argc, char **argv)
               }
         }
     }
-  if (support_for (p, { 200, 100, 1.5 }).radius != 80
-      || required_input (p, { 0, 0, 200, 100 }, { 50, 50, 1, 1 }, .5)
+  if (cases::reach (p, 200, 100, 1.5) != 80
+      || cases::needs (p, { 0, 0, 200, 100 }, { 50, 50, 1, 1 }, .5)
              != pixel_rect{ 10, 10, 81, 81 })
     return 3;
-  const auto scratch = operation_scratch (p, 81 * 9, { 81, 9, .05 });
+  const auto scratch
+      = operation_scratch (p, 81 * 9, cases::frame_of (strip, .05));
   try
     {
       run_operation (
-          input, { p, strip, DT_COLORSPACE_LIN_REC709 }, backend::cpu,
+          input, cases::context_of (p, input), backend::cpu,
           memory_budget (scratch + 81 * 9 * 4 * sizeof (float) - 1));
       return 4;
     }

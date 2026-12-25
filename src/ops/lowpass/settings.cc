@@ -9,20 +9,31 @@
 
 namespace dt::ops
 {
-static operation_support
-_support (const operation_values &params, operation_grid grid)
+static input_area
+_needs (const operation_values &params, const operation_frame &frame,
+        output_area window)
 {
-  operation_support s;
+  // a Deriche recurrence depends on both ends of every scan line
+  if (params.get<std::int32_t> ("algorithm") == 0)
+    return frame.bounds;
+  return around (window,
+                 bilateral_grid (frame, params.get ("radius"), 100).reach (),
+                 frame);
+}
+
+static operation_memory
+_memory (const operation_values &params, const operation_frame &frame)
+{
+  operation_memory s;
   if (params.get<std::int32_t> ("algorithm") == 0)
     {
-      // a Deriche recurrence depends on both ends of every scan line
-      s.radius = -1;
       s.bytes_per_pixel = 4 * 4 * sizeof (float);
-      s.fixed_bytes = 2 * 2 * 4 * sizeof (float)
-                      * std::size_t (std::max (grid.width, grid.height));
+      s.fixed_bytes
+          = 2 * 2 * 4 * sizeof (float)
+            * std::size_t (std::max (frame.bounds.width, frame.bounds.height));
     }
   else
-    s = bilateral_grid (grid, params.get ("radius"), 100).support ();
+    s = bilateral_grid (frame, params.get ("radius"), 100).memory ();
   s.managed_bytes_per_pixel = 4 * sizeof (float);
   return s;
 }
@@ -69,7 +80,8 @@ extern const operation_spec lowpass_spec{
                 .max = 2,
                 .step = 1,
                 .choices = { "order 0", "order 1", "order 2" } } },
-  .support = _support,
+  .needs = _needs,
+  .memory = _memory,
   .presets
   = { { "local contrast mask",
         { { "radius", 50.f }, { "contrast", -1.f }, { "saturation", 0.f } } } }

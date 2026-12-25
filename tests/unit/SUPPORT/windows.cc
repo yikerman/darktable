@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/support.h"
+#include "tests/unit/support/operations.h"
 
 using namespace dt;
 
@@ -27,22 +28,22 @@ main ()
 
   const clone_patch a{ 7, 8, 2, 2, 3, 5 }, b{ 12, 10, 2, 2, 7, 8 };
   constexpr pixel_rect tile{ 12, 10, 1, 1 };
-  const auto second = required_input (b, frame, tile);
-  const auto first = required_input (a, frame, second);
+  const auto second = cases::needs (b, frame, tile);
+  const auto first = cases::needs (a, frame, second);
   if (second != pixel_rect{ 7, 8, 6, 3 } || first != pixel_rect{ 3, 5, 10, 6 })
     return 2;
   const auto chain
       = apply_clone (apply_clone (image.crop (first), a, second), b, tile);
   if (chain (12, 10) != 1 || chain (12, 10, 3) != .25f || image (12, 10) != 0)
     return 3;
-  if (required_input (demosaic{}, frame, tile) != frame)
+  if (cases::needs (demosaic{}, frame, tile) != frame)
     return 4;
   constexpr seeded_noise noise{ 842, .02f };
   const auto all = apply_noise (filtered, noise, frame);
   for (int y = 11; y >= 5; --y)
     {
       pixel_rect row{ 3, y, 11, 1 };
-      const auto halo = required_input (blur{}, frame, row);
+      const auto halo = cases::needs (blur{}, frame, row);
       const auto part = apply_noise (
           apply_blur (image.crop (halo), blur{}, row), noise, row);
       for (int x = 3; x < 14; ++x)

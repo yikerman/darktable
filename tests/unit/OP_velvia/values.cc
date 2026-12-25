@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 
@@ -28,7 +29,7 @@ main ()
   auto &params = std::get<operation_values> (image.stack.front ().params);
   const auto apply = [&]
     {
-      return run_operation (input, { params, bounds, image.working },
+      return run_operation (input, cases::context_of (params, input),
                             backend::cpu, memory_budget (1024))
           .pixels;
     };

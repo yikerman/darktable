@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/region.h"
+#include "core/coords.hpp"
 
 #include <array>
 #include <optional>

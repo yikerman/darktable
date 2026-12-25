@@ -9,6 +9,7 @@
 #include "ops/colorchecker/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/operations.h"
 
 #include <cmath>
 #include <cstdio>
@@ -52,8 +53,8 @@ main (int argc, char **argv)
   auto p = defaults ("colorchecker");
   const auto render = [&] (const image_buffer &in)
     {
-      auto result = run_operation (in, { p, bounds, DT_COLORSPACE_LIN_REC709 },
-                                   target, pool);
+      auto result
+          = run_operation (in, cases::context_of (p, in), target, pool);
       if (result.stats.target != target || result.pixels.grid () != in.grid ())
         std::abort ();
       return result.pixels;

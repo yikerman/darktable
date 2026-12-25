@@ -273,7 +273,7 @@ resolve_sensor (prepared_mosaic &sensor, const input_facts &facts,
     }
 }
 
-operation_support
+demosaic_reach
 demosaic_support (const demosaic &p, bool detail)
 {
   int radius = 0;

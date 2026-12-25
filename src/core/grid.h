@@ -8,16 +8,12 @@
 #pragma once
 
 #include "core/buffer.h"
+
 #include <array>
 #include <optional>
 
 namespace dt
 {
-struct pixel_point
-{
-  double x, y;
-};
-
 struct bayer_pattern
 {
   // row-major sites of the 2x2 cell, addressed in absolute sensor coordinates
@@ -42,5 +38,14 @@ struct grid_map
   std::optional<pixel_rect> required (pixel_rect output,
                                       double radius = 0) const;
   bayer_pattern oriented (bayer_pattern sensor) const;
+
+  template <coordinate_space From, coordinate_space To>
+  operator transform<From, To> () const
+  {
+    return { tag<To> (bounds ()), [map = *this] (point_in<From> p)
+               { return tag<To> (map.forward (p)); },
+             [map = *this] (point_in<To> p)
+               { return tag<From> (map.reverse (p)); } };
+  }
 };
 }

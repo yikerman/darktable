@@ -96,7 +96,8 @@ struct controls : std::enable_shared_from_this<controls>
 {
   panel_context context;
   instance_id id;
-  pixel_rect original;
+  operation_frame picture; // see photo_frame
+  pixel_rect original;     // its bounds
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
   GtkWidget *aspect = nullptr, *ratio = nullptr, *turn = nullptr,
             *tool = nullptr;
@@ -116,7 +117,8 @@ struct controls : std::enable_shared_from_this<controls>
   std::optional<guide_kind> guides;
 
   controls (const panel_context &c, instance_id id)
-      : context (c), id (id), original (photo_frame (*c.source))
+      : context (c), id (id), picture (photo_frame (*c.original)),
+        original (picture.bounds)
   {
   }
 
@@ -134,7 +136,7 @@ struct controls : std::enable_shared_from_this<controls>
   pixel_rect
   input () const
   {
-    return edit_projection (*context.editor.current (), id, original).bounds;
+    return edit_projection (*context.editor.current (), id, picture).bounds;
   }
 
   void
@@ -253,7 +255,7 @@ struct controls : std::enable_shared_from_this<controls>
       return {};
     const auto area = current ().area (view->bounds);
     const auto corner = frame.map.forward (
-        view->forward (pixel_point{ area.x - .5, area.y - .5 }));
+        view->forward (point_in<space::input>{ area.x - .5, area.y - .5 }));
     return placement{ *view,
                       view->bounds,
                       area,
@@ -613,7 +615,7 @@ panel_content
 _panel (const panel_context &context, instance_id id, bool quick)
 {
   // proportions and margins in samples need the size of the photograph
-  if (!context.source)
+  if (!context.original)
     return field_panel (context, id, quick);
   auto s = std::make_shared<controls> (context, id);
   _aspect (s);

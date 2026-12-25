@@ -214,7 +214,7 @@ main ()
     const auto arrives
         = [&] (bool proof, const char *connector, const handle &panel)
       {
-        constexpr pixel_point sample{ 1, 2 };
+        constexpr point_in<space::shown> sample{ 1, 2 };
         const auto expected = cases::chart[2 * cases::chart_region.width + 1];
         std::array<std::uint8_t, 3> code{};
         const auto fallback = _rgb ({ r, g, b }, 2.2);

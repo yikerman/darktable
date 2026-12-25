@@ -15,7 +15,7 @@ every `#include`.
 
 | Layer | What it owns | Uses |
 |---|---|---|
-| `core` | identities, image buffers, grids, decoded and encoded pictures, color targets, pinned files, work queue | - |
+| `core` | identities, coordinates, contracts, image buffers, grids, decoded and encoded pictures, color targets, pinned files, work queue | - |
 | `ir` | the edit, its masks and order, saved form, operation fields, render requests and plans | core |
 | `kernels` | Halide generators for all pixel work | core, ir |
 | `codecs` | decoders, encoders, ICC, camera metadata, inference | core, kernels |

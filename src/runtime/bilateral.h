@@ -16,15 +16,16 @@ namespace dt
 {
 struct bilateral_grid
 {
-  operation_grid frame;
+  input_area frame;
   float sigma, spatial, range;
   int depth;
 
-  bilateral_grid (operation_grid frame, float radius, float range_sigma)
-      : frame (frame)
+  bilateral_grid (const operation_frame &input, float radius,
+                  float range_sigma)
+      : frame (input.bounds)
   {
     // fit the requested spatial and Lab range bins once, before tiling
-    const float step = std::max (.5f, float (radius * frame.scale));
+    const float step = std::max (.5f, float (radius * input.scale));
     const auto spacing = [step] (int n)
       { return n / std::clamp (std::round (n / step), 4.f, 3000.f); };
     sigma = std::max (spacing (frame.width), spacing (frame.height));
@@ -49,19 +50,22 @@ struct bilateral_grid
     return -detail * .04f / range;
   }
 
-  operation_support
-  support () const
+  // one tent for splat, two cells for convolution and one tent for slice
+  int
+  reach () const
   {
-    // one tent for splat, two cells for convolution and one tent for slice
-    const double reach = std::ceil (4. * sigma);
-    const int radius = int (
-        std::min (reach, double (std::max (frame.width, frame.height))));
+    return int (std::min (std::ceil (4. * sigma),
+                          double (std::max (frame.width, frame.height))));
+  }
+
+  operation_memory
+  memory () const
+  {
     // each pass holds two grids. allow two tent endpoints and one
     // partial cell per dimension when the tile starts between grid nodes
     const auto pair = 2 * sizeof (float) * depth;
     const double edge = spatial * (double (frame.width) + frame.height);
-    return { radius,
-             std::size_t (std::ceil (pair * double (spatial) * spatial)),
+    return { std::size_t (std::ceil (pair * double (spatial) * spatial)),
              std::size_t (std::ceil (pair * (3 * edge + 9))) };
   }
 };

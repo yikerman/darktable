@@ -464,15 +464,16 @@ darkroom::bind (screen &s)
                                           view_id{ &s == &proof ? 2u : 1u });
   if (&s == &primary)
     sampling.reset ();
-  const auto frame = photo_frame (source);
+  // canvas and tools keep the photograph for as long as they show it
+  const std::shared_ptr<const decoded_image> original (shown, &source);
   const auto refresh = [this, &s] { request (s); };
   if (s.canvas)
-    bind_canvas (s.canvas.get (), s.view, frame, refresh);
+    bind_canvas (s.canvas.get (), s.view, original, refresh);
   else
     {
       s.canvas
           = image_canvas (&s == &proof ? _ ("soft proof") : _ ("photograph"),
-                          s.view, frame, refresh);
+                          s.view, original, refresh);
       if (&s == &proof)
         gtk_window_set_child (s.window.get (), s.canvas.get ());
       else
@@ -564,7 +565,7 @@ darkroom::bind_panels ()
         },
       [this] (instance_id id, measurement_space space, sample_receiver receive)
         { start_sample (id, space, std::move (receive), true); },
-      std::make_shared<const input_facts> (source.facts),
+      std::shared_ptr<const decoded_image> (shown, &source),
       [this] (canvas_tool tool)
         { return claim_canvas (primary.canvas.get (), std::move (tool)); },
       host.modules);
@@ -731,7 +732,8 @@ darkroom::select_scope ()
   else
     observe ({ { selected == 2 ? measurement_kind::histogram
                                : measurement_kind::waveform,
-                 measurement_space::delivery, photo_frame (shown->source) } });
+                 measurement_space::delivery,
+                 photo_frame (shown->source).bounds } });
 }
 
 void
@@ -766,17 +768,18 @@ darkroom::pick (drag_phase phase, pointer_sample p, const canvas_frame &frame)
       return;
     }
   selection.reset ();
-  auto [start, end] = box;
+  const auto [from, to] = box;
   sampling->redraw ();
 
   const auto &stack = shown.request->closure.root->stack;
+  pixel_point start = from, end = to;
   if (picker)
     {
       const auto projection = frame.project (picker->instance);
       if (!projection)
         return;
-      start = projection->reverse (start);
-      end = projection->reverse (end);
+      start = projection->reverse (from);
+      end = projection->reverse (to);
     }
   const auto at = [] (double x) { return int (std::floor (x + .5)); };
   const pixel_rect region{ at (std::min (start.x, end.x)),

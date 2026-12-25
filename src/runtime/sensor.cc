@@ -220,10 +220,13 @@ _mosaic (const prepared_stage &stage, const decoded_image &input,
         continue;
       if (const auto *local = std::get_if<operation_values> (&op.params))
         {
-          const operation_context context{
-            *local,  input.facts.active, stage.image->working, nullptr,
-            nullptr, &input.facts
-          };
+          const operation_context context{ *local,
+                                           { tag<space::input> (
+                                               input.facts.active) },
+                                           stage.image->working,
+                                           nullptr,
+                                           nullptr,
+                                           &input.facts };
           mosaic
               = run_operation (mosaic, context, execution.device,
                                memory_budget (execution.limit), execution.stop)
@@ -262,7 +265,7 @@ prepare_sensor (prepared_stage &stage, const decoded_image &input,
           global = true;
           extra = std::max (
               extra,
-              operation_scratch (*op, count, { frame.width, frame.height }));
+              operation_scratch (*op, count, { tag<space::input> (frame) }));
         }
       if (auto *d = std::get_if<demosaic> (&params))
         global |= demosaic_support (*d, false).radius < 0;

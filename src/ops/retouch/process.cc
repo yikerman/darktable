@@ -116,8 +116,8 @@ struct painter
   image_buffer
   blur (const image_buffer &layer, const retouch_stroke &s, pixel_rect reach)
   {
-    const auto frame = context.domain;
-    const auto scale = input.grid ().scale;
+    const auto frame = context.frame.bounds;
+    const auto scale = context.frame.scale;
     const auto part = image (reach);
     if (!s.bilateral)
       {
@@ -129,8 +129,7 @@ struct painter
     chain.submit (kernels::copy_window, layer, 0, 0, part);
     const auto lab = rgb_to_lab (part, context.working, &chain);
     const auto base = chain.allocate (reach, lab.format (), lab.grid ());
-    const bilateral_grid g ({ frame.width, frame.height, scale }, s.radius,
-                            100);
+    const bilateral_grid g (context.frame, s.radius, 100);
     const int dx = reach.x - frame.x, dy = reach.y - frame.y;
     chain.submit (kernels::bilateral_grid, lab, g.extent (dx, reach.width),
                   g.extent (dy, reach.height), g.depth, g.sigma, g.spatial,
@@ -145,16 +144,16 @@ struct painter
   void
   apply (const image_buffer &layer, const retouch_stroke &s, bool cover)
   {
-    const auto frame = context.domain, window = layer.bounds ();
+    const pixel_rect frame = context.frame.bounds, window = layer.bounds ();
     auto placed = place (s, frame);
     if (!placed)
       return;
 
     // a window that lacks some of the needed input was chosen for an output
-    // that does not depend on this repair, see operation_spec::region
+    // that does not depend on this repair, see operation_spec::needs
     std::optional<pixel_rect> reach;
     if (s.algorithm == repair::blur)
-      reach = blur_area (s, placed->area, frame, input.grid ().scale);
+      reach = blur_area (s, placed->area, context.frame);
     else if (s.algorithm == repair::heal)
       reach = hull (placed->area, placed->source (placed->area, frame));
     if (reach && !contains (window, *reach))
@@ -258,8 +257,7 @@ struct painter
                   int (view && view->coverage), low);
     paint (low, 0);
     std::optional<image_buffer> sum, merged;
-    for (int s = 1;
-         s <= detail_layers (settings.scales, context.domain, scale); ++s)
+    for (int s = 1; s <= detail_layers (settings.scales, context.frame); ++s)
       {
         auto next = image (window), detail = image (window);
         chain.submit<2> (kernels::retouch_wavelet, low,

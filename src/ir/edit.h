@@ -98,15 +98,12 @@ using settings
                    demosaic, calibration, overlay, blur, seeded_noise,
                    clone_patch, sigmoid_settings, operation_values>;
 
-// null for an operation that keeps the frame of its input
-inline const operation_geometry *
-geometry_of (const settings &params)
+// whether the output has another frame than the input
+inline bool
+reframes (const settings &params)
 {
   const auto *op = std::get_if<operation_values> (&params);
-  if (!op)
-    return nullptr;
-  const auto &geometry = operation (op->name).geometry;
-  return geometry ? &*geometry : nullptr;
+  return op && operation (op->name).geometry;
 }
 
 enum class channel
