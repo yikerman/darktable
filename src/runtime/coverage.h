@@ -33,7 +33,5 @@ make_coverage (device_chain &chain, const mask &part,
                std::optional<mask_domain> domain = {});
 image_buffer blend_scene (device_chain &chain, const image_buffer &input,
                           const image_buffer &candidate, const instance &item,
-                          const coverage_planes &planes,
-                          dt_colorspaces_color_profile_type_t working
-                          = DT_COLORSPACE_LIN_REC709);
+                          const coverage_planes &planes);
 }

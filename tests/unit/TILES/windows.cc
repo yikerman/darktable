@@ -204,8 +204,8 @@ main ()
       raw (x, y) = 64 + ((113 * x + 7 * y + x * y) % 920);
   decoded.pixels = raw;
   image = *initial_edit (decoded);
-  image.stack[2].params = demosaic_settings{ reconstruction::ppg };
-  image.stack.back ().params = exposure_settings{ 0, 0, true, 45, -3 };
+  image.stack[1].params = demosaic_settings{ reconstruction::ppg };
+  image.stack[2].params = exposure_settings{ 0, 0, true, 45, -3 };
   image.stack.push_back ({ instance_id{ 5 }, blurs_settings{} });
   options = {};
   options.detail = true;

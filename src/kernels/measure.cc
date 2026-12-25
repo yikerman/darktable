@@ -118,19 +118,24 @@ public:
     dt::interleaved_rgba (reference);
     curve.dim (0).set_bounds (0, 2);
     curve.dim (1).set_min (0);
-    const Expr l = source (i, 0, 0) * .01f;
+    auto xyz = dt::lab_to_xyz (
+        { source (i, 0, 0), source (i, 0, 1), source (i, 0, 2) });
+    const Expr y = xyz[1];
     RDom j (0, curve.dim (1).extent () - 1);
     Func mapped;
-    mapped (i) = l;
-    const Expr t = (l - curve (0, j)) / (curve (0, j + 1) - curve (0, j));
-    mapped (i) = select (l >= curve (0, j) && l <= curve (0, j + 1),
+    mapped (i) = y;
+    const Expr t = (y - curve (0, j)) / (curve (0, j + 1) - curve (0, j));
+    mapped (i) = select (y >= curve (0, j) && y <= curve (0, j + 1),
                          lerp (curve (1, j), curve (1, j + 1), t), mapped (i));
-    const dt::RGB a{ mapped (i) * 100.f, source (i, 0, 1), source (i, 0, 2) };
+    // as an rgb curve that keeps colors by their luminance
+    for (auto &light : xyz)
+      light *= select (y > 0.f, mapped (i) / y, 1.f);
+    const dt::RGB a = dt::xyz_to_lab (xyz);
     const dt::RGB b{ reference (i, 0, 0), reference (i, 0, 1),
                      reference (i, 0, 2) };
     const Expr de = sqrt (_square (a[0] - b[0]) + _square (a[1] - b[1])
                           + _square (a[2] - b[2]));
-    auto rgb = dt::transform (matrix, dt::lab_to_xyz (a));
+    auto rgb = dt::transform (matrix, xyz);
     for (auto &v : rgb)
       v = clamp (dt::encode_srgb (v), 0.f, 1.f);
     output (c, i) = mux (c, { de, _de2000 (a, b), rgb[0], rgb[1], rgb[2] });

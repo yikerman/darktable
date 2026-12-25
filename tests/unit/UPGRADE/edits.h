@@ -15,7 +15,6 @@
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "ops/sigmoid/settings.h"
-#include "ops/temperature/settings.h"
 
 // the values authored in the stored fixtures. they describe files that already
 // exist, so they never follow a change of the application's defaults
@@ -27,21 +26,21 @@ authored_photo ()
   const auto id = [] (std::int64_t n) { return instance_id{ n }; };
   edit image{};
   image.source.bytes.fill (0x31);
+  image.color = { DT_COLORSPACE_ADOBERGB, {}, color_gamut::rec709 };
   image.working = DT_COLORSPACE_LIN_REC2020;
   image.output = { DT_COLORSPACE_FILE, "paper.icc",
                    DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   image.output_profile = asset_id{ { 0x41, 7 } };
   image.stack = {
     { id (1), exposure_settings{ 1.25f, -.125f, false, 30, -2, true, false },
-      true, mask_id{ 1 }, .75f, DEVELOP_BLEND_ADD, "sky", blend_space::scene,
-      1.5f },
+      true, mask_id{ 1 }, .75f, DEVELOP_BLEND_ADD, "sky", 1.5f },
     { id (2),
       operation_values{ "colorize",
                         { { "hue", .125f },
                           { "saturation", .5f },
                           { "lightness", 60.f },
                           { "source_mix", 20.f } } },
-      false, mask_id{ 2 }, .5f, DEVELOP_BLEND_LAB_L, "", blend_space::lab },
+      false, mask_id{ 2 }, .5f, DEVELOP_BLEND_LIGHTNESS },
     { id (3), exposure_settings{ -.5f } },
     { id (4), channelmixerrgb_settings{ scene_illuminant::custom } },
     { id (5),
@@ -49,9 +48,7 @@ authored_photo ()
       true,
       {},
       1,
-      DEVELOP_BLEND_HSV_VALUE,
-      "",
-      blend_space::display },
+      DEVELOP_BLEND_GEOMETRIC_MEAN },
     { id (6), operation_values{ "crop",
                                 { { "left", .25f },
                                   { "top", .125f },
@@ -112,17 +109,19 @@ authored_sensor ()
 {
   edit image{};
   image.source.bytes.fill (0x32);
-  image.input = input_kind::bayer;
+  image.input.kind = input_kind::bayer;
+  image.color = { DT_COLORSPACE_FILE, asset_id{ { 0x42, 3 } } };
+  image.working = DT_COLORSPACE_PROPHOTO_RGB;
   image.stack
-      = { { instance_id{ 1 }, rawprepare_settings{} },
-          { instance_id{ 2 }, temperature_settings{ 2, 1, 1.5f } },
+      = { { instance_id{ 1 }, rawprepare_settings{ { { 2, 1, 1.5f, 1 } } } },
           { instance_id{ 3 },
             demosaic_settings{ reconstruction::amaze_dual, green_match::full,
                                .25f, .5f, 3, 2, 800, true, .75f, .625f, 1.25f,
                                .125f, 12, false } },
           { instance_id{ 4 },
             exposure_settings{ .5f, .125f, true, 30, -2, true, false } },
-          { instance_id{ 5 }, channelmixerrgb_settings{} } };
+          { instance_id{ 5 },
+            channelmixerrgb_settings{ scene_illuminant::as_shot } } };
   return image;
 }
 

@@ -10,6 +10,7 @@
 #include "runtime/spatial.h"
 
 #include "dt_hl_histogram_raw_cpu.h"
+#include "dt_hl_histogram_raw_float_cpu.h"
 #include "dt_hl_raw_quantile_cpu.h"
 #include "kernels/histogram_lab.h"
 #include "kernels/histogram_rgb.h"
@@ -30,24 +31,39 @@ raw_histogram
 analyze_raw (const decoded_image &input)
 {
   const auto &facts = input.facts;
-  if (!input.integer_mosaic () || facts.quality != decode_quality::full)
-    throw std::invalid_argument (
-        "deflicker requires the full integer sensor source");
+  if (!facts.mosaic () || facts.quality != decode_quality::full)
+    throw std::invalid_argument ("the histogram needs the full sensor");
 
-  const auto active = input.raw ().crop (facts.active);
   constexpr int bins = 65536;
   std::vector<std::uint32_t> counts (bins);
   Buffer<std::uint32_t, 2> output (counts.data (), 1, bins);
-  if (dt_hl_histogram_raw_cpu (active.raw (), output.raw_buffer ()))
+  const auto &b = facts.black;
+  float black = (b[0] + b[1] + b[2] + b[3]) * .25f, white = facts.white;
+  int error = 0;
+  if (input.integer_mosaic ())
+    {
+      const auto active = input.raw ().crop (facts.active);
+      error = dt_hl_histogram_raw_cpu (active.raw (), output.raw_buffer ());
+    }
+  else
+    {
+      const auto active
+          = std::get<image_buffer> (input.pixels).crop (facts.active);
+      const float scale = (bins - 1) / white;
+      error = dt_hl_histogram_raw_float_cpu (active.raw (), scale,
+                                             output.raw_buffer ());
+      black *= scale;
+      white = bins - 1;
+    }
+  if (error)
     throw std::runtime_error ("sensor histogram failed");
 
   // deflicker uses the rounded sensor-wide black level
   // (src/iop/rawprepare.c:849-854)
-  const auto &b = facts.black;
-  const auto black = std::round ((b[0] + b[1] + b[2] + b[3]) * .25f);
-  if (!(black < facts.white))
+  black = std::round (black);
+  if (!(black < white))
     throw std::invalid_argument ("invalid deflicker range");
-  return { facts.active, black, facts.white, std::move (counts) };
+  return { facts.active, black, white, std::move (counts) };
 }
 
 float

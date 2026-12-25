@@ -17,8 +17,9 @@ struct calibration
 {
   std::string name, description;
   std::vector<patch> patches;
-  // normalized x,y pairs for a piecewise linear L* curve after the checker.
-  // empty for raw measurements. fitted patch targets exclude this curve
+  // the nodes of an rgb curve after the checker that keeps colors by their
+  // luminance: pairs of linear luminance, from black to white. empty for raw
+  // measurements. fitted patch targets exclude this curve
   std::vector<float> tone{};
   bool operator== (const calibration &) const = default;
 };

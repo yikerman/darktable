@@ -125,12 +125,9 @@ _encode (int fd, const encoder &codec, const pinned_export &job,
   const auto &image = *request.closure.root;
   std::optional<decoded_image> decoded;
   if (!input)
-    input = &decoded.emplace (decode_source (
-        request.original (), decode_quality::full, image.working));
-  if (input->source != image.source
-      || (image.input == input_kind::rgb
-          && input->facts.working != image.working)
-      || input->facts.quality != decode_quality::full)
+    input = &decoded.emplace (
+        decode_original (image, request.closure.resources));
+  if (!matches (image, *input))
     throw std::invalid_argument (
         "decoded image does not match export request");
   check_canceled (stop);

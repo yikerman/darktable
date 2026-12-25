@@ -12,7 +12,6 @@
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
-#include "ops/temperature/settings.h"
 #include <limits>
 
 using namespace dt;
@@ -170,22 +169,20 @@ main ()
           != edit_problem::layer
       || image != original)
     return 21;
-  if (_after (image,
-              insert_instance (image, { added, temperature_settings{} }))
+  if (_after (image, insert_instance (image, { added, demosaic_settings{} }))
           != edit_problem::wrong_picture
       || image != original)
     return 22;
 
   edit raw;
-  raw.input = input_kind::bayer;
+  raw.input.kind = input_kind::bayer;
   raw.stack = { { upstream, rawprepare_settings{} },
-                { producer, temperature_settings{} },
                 { trim, demosaic_settings{} },
                 { consumer, channelmixerrgb_settings{} } };
   if (!validate_order (raw))
     return 23;
   const edit baseline = raw;
-  if (_after (raw, move_instance (raw, producer))
+  if (_after (raw, move_instance (raw, upstream))
           != edit_problem::wrong_picture
       || raw != baseline)
     return 24;
@@ -197,7 +194,7 @@ main ()
       || raw != baseline)
     return 26;
   if (_after (raw, insert_instance (
-                       raw, { added, overlay_settings{ { {}, producer } } }))
+                       raw, { added, overlay_settings{ { {}, upstream } } }))
           != edit_problem::layer
       || raw != baseline)
     return 27;

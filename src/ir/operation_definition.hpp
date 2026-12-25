@@ -222,8 +222,10 @@ template <operation_settings T> struct operation_definition
   std::optional<picture> reads{}, gives{};
   double order = 0; // required, see operation_spec
   std::optional<T> (*initial) (const input_facts &) = nullptr;
-  const char *(*lacks) (const T &, input_kind) = nullptr;
-  sensor_levels (*saturation) (const T &, const sensor_levels &) = nullptr;
+  const char *(*lacks) (const T &, const input_traits &) = nullptr;
+  bool (*unique) (const T &) = nullptr;
+  sensor_levels (*saturation) (const T &, const operation_frame &,
+                               const sensor_levels &) = nullptr;
   bool (*histogram) (const T &) = nullptr;
   struct preset
   {
@@ -281,12 +283,17 @@ template <operation_settings T> struct operation_definition
           return typed_settings (*std::move (settings));
         };
     if (lacks)
-      spec.lacks = [f = lacks] (const typed_settings &x, input_kind kind)
-        { return f (x.as<T> (), kind); };
+      spec.lacks
+          = [f = lacks] (const typed_settings &x, const input_traits &original)
+        { return f (x.as<T> (), original); };
+    if (unique)
+      spec.unique
+          = [f = unique] (const typed_settings &x) { return f (x.as<T> ()); };
     if (saturation)
       spec.saturation = [f = saturation] (const typed_settings &x,
+                                          const operation_frame &frame,
                                           const sensor_levels &levels)
-        { return f (x.as<T> (), levels); };
+        { return f (x.as<T> (), frame, levels); };
     if (histogram)
       spec.histogram = [f = histogram] (const typed_settings &x)
         { return f (x.as<T> ()); };

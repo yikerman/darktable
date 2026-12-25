@@ -124,8 +124,7 @@ main (int argc, char **argv)
       const auto &original = document.resources.originals.at (image.source);
       if (!original)
         throw std::invalid_argument (_ ("original is offline or has changed"));
-      const auto decoded
-          = decode_source (*original, decode_quality::full, image.working);
+      const auto decoded = decode_original (image, document.resources);
       render_options options{ photo_bounds (image, decoded) };
       const auto job = pin_export (document.root, document.resources, options,
                                    { argv[3] });

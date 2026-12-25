@@ -1,1 +1,1 @@
-dt_operation(rawprepare KERNELS rawprepare_mosaic)
+dt_operation(rawprepare KERNELS rawprepare_mosaic sensor_gains)

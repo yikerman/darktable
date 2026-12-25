@@ -25,9 +25,16 @@ struct working_matrices
 const working_matrices &
 working_profile (dt_colorspaces_color_profile_type_t working);
 
+// the linear space with the primaries of a gamut
+const working_matrices &gamut_profile (color_gamut gamut);
+
 // preserve the grid and fourth lane, whether alpha or padding
 image_buffer apply_matrix (device_chain &chain, const image_buffer &rgb,
                            const std::array<float, 9> &columns);
+// moves colors outside of the gamut to its edge, however bright they are
+image_buffer clip_gamut (device_chain &chain, const image_buffer &rgb,
+                         color_gamut gamut,
+                         dt_colorspaces_color_profile_type_t working);
 image_buffer rgb_to_lab (device_chain &chain, const image_buffer &rgb,
                          dt_colorspaces_color_profile_type_t working);
 image_buffer lab_to_rgb (device_chain &chain, const image_buffer &lab,

@@ -12,6 +12,20 @@
 
 namespace dt
 {
+bool
+matches (const edit &image, const decoded_image &original)
+{
+  const auto &facts = original.facts;
+  const auto &[type, icc] = facts.assigned;
+  return original.source == image.source && facts.traits () == image.input
+         && facts.quality == decode_quality::full
+         && type == image.color.profile
+         && (icc ? std::optional{ icc->id () } : std::nullopt)
+                == image.color.icc
+         && (image.input.kind != input_kind::rgb
+             || facts.working == image.working);
+}
+
 const pinned_source &
 render_request::original () const
 {

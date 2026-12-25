@@ -84,8 +84,9 @@ main (int argc, char **argv)
         }
     }
 
-  const auto bytes = cases::read_bytes (fs::path (DT_FIXTURES)
-                                        / "encoding-3/operations.edit");
+  const auto bytes = cases::read_bytes (
+      fs::path (DT_FIXTURES) / ("encoding-" + std::to_string (edit_encoding))
+      / "operations.edit");
   const auto after = [&] (std::string_view tag)
     {
       const auto found = std::ranges::search (bytes, tag);

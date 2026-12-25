@@ -6,31 +6,44 @@
 */
 
 #include "runtime/camera.h"
+#include "codecs/input.h"
+#include "core/contract.hpp"
 #include "runtime/matrix.h"
 #include "runtime/point.h"
 
+#include <algorithm>
+
 namespace dt
 {
-camera_profile
-read_camera (const input_facts &facts)
+static cmsCIEXYZ
+_d65 ()
 {
-  if (facts.kind () == input_kind::monochrome)
-    return {};
-  if (!facts.xyz_to_camera)
-    throw std::invalid_argument ("missing camera matrix");
-  cmsCIEXYZ white;
-  if (facts.calibration_illuminant == 21)
-    {
-      constexpr cmsCIExyY d65{ .31271, .32902, 1. };
-      cmsxyY2XYZ (&white, &d65);
-    }
-  else if (facts.calibration_illuminant == 23)
-    white = *cmsD50_XYZ ();
-  else
-    throw std::invalid_argument ("unsupported camera reference illuminant");
+  constexpr cmsCIExyY white{ DT_D65_X, DT_D65_Y, 1 };
+  cmsCIEXYZ result;
+  cmsxyY2XYZ (&result, &white);
+  return result;
+}
 
-  // normalize the DNG rows so an equal camera response maps to reference white
+sensor_columns
+camera_to_xyz (const input_facts &facts,
+               dt_colorspaces_color_profile_type_t working)
+{
+  sensor_columns result{};
+  if (const auto &[type, icc] = facts.assigned; type != DT_COLORSPACE_NONE)
+    {
+      std::ranges::copy (linear_primaries (icc ? *icc : linear_icc (type)),
+                         result.begin ());
+      return result;
+    }
+  if (!facts.xyz_to_camera)
+    {
+      std::ranges::copy (working_profile (working).to_xyz, result.begin ());
+      return result;
+    }
+
+  // normalize the rows so an equal camera response maps to the white
   // (common/colorspaces.c:2609-2626), then adapt the primaries to the ICC PCS
+  const auto white = _d65 ();
   const int colors = facts.fourth ? 4 : 3;
   std::array<cmsVEC3, 4> camera{};
   for (int i = 0; i < colors; ++i)
@@ -40,7 +53,7 @@ read_camera (const input_facts &facts)
       const double response
           = row[0] * white.X + row[1] * white.Y + row[2] * white.Z;
       if (!(response > 0))
-        throw std::invalid_argument ("invalid camera white response");
+        throw std::invalid_argument ("invalid camera matrix");
       for (int j = 0; j < 3; ++j)
         camera[i].n[j] = row[j] / response;
     }
@@ -59,22 +72,10 @@ read_camera (const input_facts &facts)
           for (int j = 0; j < 3; ++j)
             system.v[i].n[j] += row.n[i] * row.n[j];
     }
-  const auto solved = inverse (system);
-  camera_profile result;
-  if (const auto &n = facts.as_shot_neutral)
-    result.as_shot_neutral = { (*n)[0], (*n)[1], (*n)[2],
-                               facts.fourth ? facts.fourth->neutral : 0 };
+  const auto to_pcs
+      = product (adaptation (white, *cmsD50_XYZ ()), inverse (system));
   for (int i = 0; i < colors; ++i)
-    {
-      const auto column = applied (solved, sites[i]);
-      const cmsCIEXYZ primary{ column.n[0], column.n[1], column.n[2] };
-      cmsCIEXYZ adapted;
-      if (!cmsAdaptToIlluminant (&adapted, &white, cmsD50_XYZ (), &primary))
-        throw std::invalid_argument ("invalid camera primaries");
-      result.to_xyz[3 * i] = adapted.X;
-      result.to_xyz[3 * i + 1] = adapted.Y;
-      result.to_xyz[3 * i + 2] = adapted.Z;
-    }
+    std::ranges::copy (applied (to_pcs, sites[i]).n, &result[3 * i]);
   return result;
 }
 
@@ -82,29 +83,31 @@ sensor_columns
 camera_to_working (const input_facts &facts,
                    dt_colorspaces_color_profile_type_t working)
 {
-  const auto camera = read_camera (facts);
+  const auto camera = camera_to_xyz (facts, working);
   sensor_columns result;
   const auto from_xyz = matrix_of (working_profile (working).from_xyz);
   for (int i = 0; i < 4; ++i)
     {
-      const auto *xyz = camera.to_xyz.data () + 3 * i;
-      const auto rgb = applied (from_xyz, { { xyz[0], xyz[1], xyz[2] } });
-      for (int j = 0; j < 3; ++j)
-        result[3 * i + j] = rgb.n[j];
+      const auto *xyz = camera.data () + 3 * i;
+      std::ranges::copy (applied (from_xyz, { { xyz[0], xyz[1], xyz[2] } }).n,
+                         &result[3 * i]);
     }
   return result;
 }
 
 std::array<float, 3>
-camera_illuminant (const camera_profile &camera, const sensor_levels &gains)
+camera_illuminant (const input_facts &facts, const sensor_levels &gains,
+                   dt_colorspaces_color_profile_type_t working)
 {
-  if (!camera.as_shot_neutral)
-    throw std::invalid_argument ("missing as-shot neutral");
-  const auto &neutral = *camera.as_shot_neutral;
+  const auto camera = camera_to_xyz (facts, working);
+  const auto &n = present (facts.as_shot_neutral);
+  const std::array neutral{ n[0], n[1], n[2],
+                            facts.fourth ? facts.fourth->neutral : 0 };
   cmsVEC3 xyz{};
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j < 3; ++j)
-      xyz.n[j] += camera.to_xyz[3 * i + j] * neutral[i] * gains[i];
+      xyz.n[j] += camera[3 * i + j] * neutral[i] * gains[i];
+  xyz = applied (adaptation (*cmsD50_XYZ (), _d65 ()), xyz);
   if (!(xyz.n[1] > 0))
     throw std::invalid_argument ("invalid scene white");
   return { float (xyz.n[0] / xyz.n[1]), 1.f, float (xyz.n[2] / xyz.n[1]) };

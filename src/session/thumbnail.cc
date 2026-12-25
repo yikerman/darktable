@@ -53,12 +53,14 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
                   std::shared_ptr<render_dispatch> execution)
 {
   check_canceled (stop);
-  const auto &source
-      = *ticket->resources.originals.at (ticket->version.source);
+  const auto &resources = ticket->resources;
+  const auto &source = *resources.originals.at (ticket->version.source);
+  // the camera's own picture is no original of the edit
   const bool embedded = ticket->kind == thumbnail_kind::camera;
-  const auto decoded = decode_source (
-      source, embedded ? decode_quality::camera_preview : decode_quality::full,
-      ticket->root ? (*ticket->root)->working : DT_COLORSPACE_LIN_REC709);
+  const auto decoded
+      = embedded       ? decode_source (source, decode_quality::camera_preview)
+        : ticket->root ? decode_original (**ticket->root, resources)
+                       : decode_source (source);
   check_canceled (stop);
   const auto root = ticket->root ? *ticket->root : initial_edit (decoded);
   const auto full = photo_bounds (*root, decoded);

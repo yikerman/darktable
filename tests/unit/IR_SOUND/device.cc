@@ -150,6 +150,7 @@ _picture (backend device)
 
   edit image{};
   image.source = source.id ();
+  image.color.gamut = color_gamut::rec709;
   mask selection{ first, mask_group{ { outline, DT_MASKS_COMBINE_REPLACE },
                                      { band, DT_MASKS_COMBINE_PRODUCT } } };
   selection.refine = { .feather = 2, .contrast = .2f };
@@ -216,7 +217,6 @@ _picture (backend device)
   same (image, shown);
   image.stack.push_back (
       { layered, overlay_settings{ { {}, cut } }, true, {}, .5f });
-  image.stack.back ().space = blend_space::lab;
   same (image, { frame });
 }
 
@@ -230,7 +230,7 @@ _raw (backend device)
   comparison same{ original, {}, device };
   same.available.originals.emplace (source.id (), source);
   edit image = *initial_edit (original);
-  mask detailed{ image.stack[2].id,
+  mask detailed{ image.stack[1].id,
                  parametric{ guide::candidate, mask_channel::gray } };
   detailed.refine.details = .3f;
   image.masks.emplace (band, detailed);

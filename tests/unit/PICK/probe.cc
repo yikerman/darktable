@@ -110,7 +110,7 @@ main ()
       return 11;
     settle ();
     const auto camera = room.current ();
-    if (camera->document.editor.current ()->input != input_kind::bayer
+    if (camera->document.editor.current ()->input.kind != input_kind::bayer
         || camera->document.editor.undo ()
         || room.view ()->accepted ()->frame->pixels.bounds ()
                != pixel_rect{ 0, 0, 3, 5 })

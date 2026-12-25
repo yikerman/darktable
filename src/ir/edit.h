@@ -94,34 +94,16 @@ drawing (const mask &m)
   return {};
 }
 
-enum class blend_space
-{
-  scene,
-  display,
-  lab
-};
-
 inline bool
-supports_blend (blend_space space, dt_develop_blend_mode_t flags)
+supports_blend (dt_develop_blend_mode_t flags)
 {
   const auto m = unsigned (flags) & ~unsigned (DEVELOP_BLEND_REVERSE);
-  if (m == DEVELOP_BLEND_NORMAL2 || m == DEVELOP_BLEND_DIFFERENCE2
-      || (m >= DEVELOP_BLEND_MULTIPLY && m <= DEVELOP_BLEND_DIFFERENCE)
-      || m == DEVELOP_BLEND_LIGHTNESS || m == DEVELOP_BLEND_CHROMATICITY)
-    return true;
-  if (space != blend_space::lab && m >= DEVELOP_BLEND_RGB_R
-      && m <= DEVELOP_BLEND_RGB_B)
-    return true;
-  if (space == blend_space::scene)
-    return m >= DEVELOP_BLEND_SUBTRACT_INVERSE
-           && m <= DEVELOP_BLEND_HARMONIC_MEAN;
-  if ((m >= DEVELOP_BLEND_LIGHTEN && m <= DEVELOP_BLEND_COLOR)
-      || m == DEVELOP_BLEND_COLORADJUST || m == DEVELOP_BLEND_BOUNDED)
-    return true;
-  if (space == blend_space::display)
-    return m == DEVELOP_BLEND_HSV_VALUE || m == DEVELOP_BLEND_HSV_COLOR;
-  return m == DEVELOP_BLEND_LAB_LIGHTNESS || m == DEVELOP_BLEND_LAB_COLOR
-         || (m >= DEVELOP_BLEND_LAB_L && m <= DEVELOP_BLEND_LAB_B);
+  return m == DEVELOP_BLEND_NORMAL2 || m == DEVELOP_BLEND_DIFFERENCE2
+         || (m >= DEVELOP_BLEND_MULTIPLY && m <= DEVELOP_BLEND_DIFFERENCE)
+         || m == DEVELOP_BLEND_LIGHTNESS || m == DEVELOP_BLEND_CHROMATICITY
+         || (m >= DEVELOP_BLEND_RGB_R && m <= DEVELOP_BLEND_RGB_B)
+         || (m >= DEVELOP_BLEND_SUBTRACT_INVERSE
+             && m <= DEVELOP_BLEND_HARMONIC_MEAN);
 }
 
 struct instance
@@ -133,15 +115,31 @@ struct instance
   float opacity = 1;
   dt_develop_blend_mode_t mode = DEVELOP_BLEND_NORMAL2;
   std::string name{};
-  blend_space space = blend_space::scene;
   float blend_ev = 0;
   bool operator== (const instance &) const = default;
 };
 
+// how the colors of the original enter the edit, before the first operation
+// that reads rgb
+struct input_color
+{
+  // DT_COLORSPACE_NONE takes what the file says, and the camera matrix of a
+  // sensor
+  dt_colorspaces_color_profile_type_t profile = DT_COLORSPACE_NONE;
+  std::optional<asset_id> icc{}; // of DT_COLORSPACE_FILE
+  // colors outside of it move to its edge. bright ones stay as they are,
+  // because light has no upper limit
+  color_gamut gamut = color_gamut::unlimited;
+  bool operator== (const input_color &) const = default;
+};
+
+// the colors of the original, the working space and the output are properties
+// of the document. no instance of the stack can move, mask or disable them
 struct edit
 {
   source_id source{};
-  input_kind input = input_kind::rgb;
+  input_traits input{};
+  input_color color{};
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_LIN_REC709;
   std::vector<instance> stack;
   std::map<mask_id, mask> masks;

@@ -9,13 +9,12 @@ foreach(backend IN LISTS DT_GPUS)
 endforeach()
 
 add_library(dt_point STATIC point.cc)
-target_link_libraries(dt_point PUBLIC dt_buffer dt_device)
-dt_device_kernels(dt_point primaries rgb_to_lab lab_to_rgb)
+target_link_libraries(dt_point PUBLIC dt_buffer dt_device PRIVATE PkgConfig::LCMS2)
+dt_device_kernels(dt_point primaries clip_gamut rgb_to_lab lab_to_rgb)
 
 add_library(dt_cover STATIC coverage.cc masks/draw.cc)
 target_link_libraries(dt_cover PUBLIC dt_buffer dt_point dt_shape)
 dt_device_kernels(dt_cover blend_fill blend_opacity blend_scene blend_threshold blend_mask_rgb blend_mask_lab
-                  blend_display blend_lab
                   mask_combine mask_tone mask_blur mask_feather mask_ellipse mask_gradient mask_stroke
                   scharr detail_mask)
 
@@ -24,10 +23,11 @@ target_link_libraries(dt_spatial PUBLIC dt_grid dt_device)
 dt_device_kernels(dt_spatial reorient resample copy_window)
 
 add_library(dt_camera_profile STATIC camera.cc)
-target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point PkgConfig::LCMS2)
+target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point PkgConfig::LCMS2 PRIVATE dt_input_image)
 
 add_library(dt_analysis STATIC analysis.cc)
-target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_hl_histogram_raw_cpu dt_hl_raw_quantile_cpu)
+target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_hl_histogram_raw_cpu
+  dt_hl_histogram_raw_float_cpu dt_hl_raw_quantile_cpu)
 dt_device_kernels(dt_analysis picker_summary histogram_rgb histogram_lab waveform_rgb waveform_lab)
 
 add_library(dt_frame STATIC frame_output.cc delivery.cc)

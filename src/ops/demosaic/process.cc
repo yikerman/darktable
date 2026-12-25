@@ -60,11 +60,11 @@ _green (device_chain &chain, const image_buffer &raw,
   const auto area = raw.bounds ();
   const int column = _green_column (context);
   auto current = raw;
-  if (p.full_greens ())
-    current = invoke_image (chain, area, raw.format (), raw.grid (),
-                            kernels::demosaic_green_scale, raw, column,
-                            frame.x, frame.y, frame.x + frame.width - 1,
-                            frame.y + frame.height - 1, p.green_ratio);
+  if (p.full_greens () && p.measured->green_ratio)
+    current = invoke_image (
+        chain, area, raw.format (), raw.grid (), kernels::demosaic_green_scale,
+        raw, column, frame.x, frame.y, frame.x + frame.width - 1,
+        frame.y + frame.height - 1, *p.measured->green_ratio);
   if (p.greens == green_match::local || p.greens == green_match::both)
     {
       // choose the first green in column order on the full active sensor
@@ -166,7 +166,10 @@ _sharpen (device_chain &chain, const image_buffer &rgb,
   const auto &g = context.saturation;
   const auto r = raw.bounds ();
   const pixel_rect frame = context.frame.bounds;
-  const float offset = -2.5f + 60 * p.sensitivity * p.sensitivity;
+  const float radius = p.measured ? p.measured->radius : p.radius,
+              sensitivity
+              = p.measured ? p.measured->sensitivity : p.sensitivity;
+  const float offset = -2.5f + 60 * sensitivity * sensitivity;
   const float cutoff = std::expm1 ((offset - std::log (99.f)) / 200);
   const float boost = (1 + 8 * p.center * p.center) * p.boost;
   auto luma = chain.allocate (r, scalar), mask = chain.allocate (r, scalar),
@@ -175,7 +178,7 @@ _sharpen (device_chain &chain, const image_buffer &rgb,
                    .9f * g[0], .9f * g[1], .9f * g[2], offset,
                    cutoff > 0.f ? cutoff * cutoff : -1.f,
                    frame.x + frame.width / 2, frame.y + frame.height / 2,
-                   p.radius, boost, p.center, luma, mask, index);
+                   radius, boost, p.center, luma, mask, index);
 
   auto estimate = luma;
   const int count = demosaic_passes (p);
@@ -220,6 +223,23 @@ _measure_radius (const image_buffer &complete,
   return (*result.pixels) ();
 }
 
+static std::optional<float>
+_measure_greens (const image_buffer &complete,
+                 const operation_context &context)
+{
+  const auto sums = on_host (
+      [&] (device_chain &chain)
+        {
+          auto pair = chain.array<float> ({ 2 });
+          chain.submit (kernels::demosaic_green_sums, complete,
+                        _green_column (context), pair);
+          return pair;
+        });
+  const float a = (*sums) (0), b = (*sums) (1), ratio = b / a;
+  return a > 0 && b > 0 && std::isnormal (ratio) ? std::optional{ ratio }
+                                                 : std::nullopt;
+}
+
 demosaic_settings
 demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
                   const operation_context &context)
@@ -227,33 +247,16 @@ demosaic_resolve (const image_buffer &complete, const demosaic_settings &input,
   auto p = input;
   if (!p.measures ())
     return p;
-  if (p.sharpen && !p.radius)
+  auto &found = p.measured.emplace (p.radius, p.sensitivity);
+  if (p.automatic_radius ())
     {
-      p.sensitivity
+      found.sensitivity
           = std::floor (100 * capture_sensitivity (*context.frame.facts))
             * .01f;
-      p.radius = _measure_radius (complete, context);
+      found.radius = _measure_radius (complete, context);
     }
   if (p.full_greens ())
-    {
-      const auto sums
-          = run_device (backend::cpu, memory_budget (SIZE_MAX), {},
-                        [&] (device_chain &chain)
-                          {
-                            auto pair = chain.array<float> ({ 2 });
-                            chain.submit (kernels::demosaic_green_sums,
-                                          complete, _green_column (context),
-                                          pair);
-                            return pair;
-                          })
-                .pixels;
-      const float a = (*sums) (0), b = (*sums) (1);
-      if (a > 0 && b > 0)
-        p.green_ratio = b / a;
-      else
-        p.greens = p.greens == green_match::both ? green_match::local
-                                                 : green_match::none;
-    }
+    found.green_ratio = _measure_greens (complete, context);
   return p;
 }
 

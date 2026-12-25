@@ -69,8 +69,34 @@ template <typename Decode> struct GreyBins
   }
 };
 
+// the codes of a sensor
 struct RawBins
 {
+  using sample = uint16_t;
+
+  Expr
+  operator() (const Expr &v, const Expr &last) const
+  {
+    return min (cast<int> (v), last);
+  }
+};
+
+// a floating sensor has no codes. its samples count as if they had been
+// rounded to some
+struct FloatBins
+{
+  using sample = float;
+  GeneratorInput<float> scale{ "scale" };
+
+  Expr
+  operator() (const Expr &v, const Expr &last) const
+  {
+    // a sample that is not a number fails the comparison
+    const Expr code = v * scale;
+    const Expr bin
+        = select (code > 0.f, min (round (code), cast<float> (last)), 0.f);
+    return clamp (cast<int> (bin), 0, last);
+  }
 };
 
 static Expr
@@ -82,12 +108,18 @@ _index (const RGB &values, Expr channel, Expr last)
 
 template <typename Bins> class Histogram : public Generator<Histogram<Bins>>
 {
-  static constexpr bool raw = std::is_same_v<Bins, RawBins>;
+  static constexpr bool raw = requires { typename Bins::sample; };
+  static auto
+  _sample ()
+  {
+    if constexpr (raw)
+      return typename Bins::sample{};
+    else
+      return float{};
+  }
 
 public:
-  GeneratorInput<Buffer<std::conditional_t<raw, uint16_t, float>, 3>> input{
-    "input"
-  };
+  GeneratorInput<Buffer<decltype (_sample ()), 3>> input{ "input" };
   Bins bins;
   GeneratorOutput<Buffer<uint32_t, 2>> output{ "output" };
 
@@ -103,7 +135,7 @@ public:
     if constexpr (raw)
       {
         input.dim (2).set_bounds (0, 1);
-        index = min (cast<int> (input (r.x, r.y, 0)), last);
+        index = bins (input (r.x, r.y, 0), last);
       }
     else
       {
@@ -209,6 +241,7 @@ HALIDE_REGISTER_GENERATOR (RawQuantile, dt_raw_quantile)
 HALIDE_REGISTER_GENERATOR (Waveform<RgbBins>, dt_waveform_rgb)
 HALIDE_REGISTER_GENERATOR (Waveform<LabBins>, dt_waveform_lab)
 HALIDE_REGISTER_GENERATOR (Histogram<RawBins>, dt_histogram_raw)
+HALIDE_REGISTER_GENERATOR (Histogram<FloatBins>, dt_histogram_raw_float)
 HALIDE_REGISTER_GENERATOR (Histogram<RgbBins>, dt_histogram_rgb)
 HALIDE_REGISTER_GENERATOR (Histogram<LabBins>, dt_histogram_lab)
 HALIDE_REGISTER_GENERATOR (Histogram<LchBins>, dt_histogram_lch)

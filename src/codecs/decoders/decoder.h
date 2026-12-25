@@ -17,7 +17,7 @@ struct decode_context
 {
   const pinned_source &source;
   decode_quality quality;
-  dt_colorspaces_color_profile_type_t working;
+  const decode_color &color;
   const decode_admission &admit;
 
   encoded_bytes
@@ -34,8 +34,9 @@ struct decode_context
   decoded_image finish_cmyk (input_facts facts, const void *interleaved,
                              int bits, bool inverted) const;
 
-  // input is straight RGBA in the embedded profile or the named fallback,
-  // still in file orientation. output is always oriented linear working RGB.
+  // input is straight RGBA in the assigned or embedded profile or the
+  // fallback, still in file orientation. output is always oriented linear
+  // working RGB.
   decoded_image finish_rgb (input_facts facts, image_buffer pixels,
                             dt_colorspaces_color_profile_type_t fallback
                             = DT_COLORSPACE_LIN_REC709) const;

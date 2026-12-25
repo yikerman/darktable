@@ -112,7 +112,7 @@ main ()
     const auto offline = read_item (restored, camera);
     const auto raw = load_revision (restored, *offline.version.head);
     if (raw.resources.originals.at (offline.version.source)
-        || raw.root->input != input_kind::bayer)
+        || raw.root->input.kind != input_kind::bayer)
       return 8;
     auto one = document_session::open (restored, a);
     auto stale = document_session::open (restored, a);

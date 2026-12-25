@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <ranges>
 #include <utility>
 
 namespace dt
@@ -19,7 +20,7 @@ std::string
 explain (const edit_error &error)
 {
   constexpr const char *problems[]{
-    "invalid working space, output or number of parts",
+    "invalid original, working space, output or number of parts",
     "unknown image operation",
     "invalid settings",
     "missing fact",
@@ -116,18 +117,54 @@ bool
 _valid (const instance &item)
 {
   return _unit (item.opacity) && std::abs (item.blend_ev) <= 18
-         && item.space >= blend_space::scene && item.space <= blend_space::lab
-         && supports_blend (item.space, item.mode);
+         && supports_blend (item.mode);
+}
+
+// whether the profile can replace what such an original says of its colors
+bool
+_assignable (dt_colorspaces_color_profile_type_t type,
+             const input_traits &original)
+{
+  if (type == DT_COLORSPACE_NONE)
+    return true;
+  if (original.kind == input_kind::monochrome)
+    return false;
+  if (type == DT_COLORSPACE_FILE || linear_working (type))
+    return true;
+  // a sensor is linear
+  if (original.color_sensor ())
+    return false;
+  switch (type)
+    {
+    case DT_COLORSPACE_SRGB:
+    case DT_COLORSPACE_ADOBERGB:
+    case DT_COLORSPACE_REC709:
+    case DT_COLORSPACE_DISPLAY_P3:
+    case DT_COLORSPACE_SRGB_TRC_REC2020:
+    case DT_COLORSPACE_PQ_REC2020:
+    case DT_COLORSPACE_HLG_REC2020:
+    case DT_COLORSPACE_PQ_P3:
+    case DT_COLORSPACE_HLG_P3:
+      return true;
+    default:
+      return false;
+    }
 }
 
 bool
 _valid_document (const edit &image)
 {
   const auto &t = image.output;
-  return image.input >= input_kind::rgb
-         && image.input <= input_kind::monochrome
-         && (image.working == DT_COLORSPACE_LIN_REC709
-             || image.working == DT_COLORSPACE_LIN_REC2020)
+  const auto &[kind, recorded] = image.input;
+  const auto &c = image.color;
+  return kind >= input_kind::rgb && kind <= input_kind::monochrome
+         && recorded >= sensor_color::unknown
+         && recorded <= sensor_color::as_shot
+         && (image.input.color_sensor () || recorded == sensor_color::as_shot)
+         && _assignable (c.profile, image.input)
+         && c.icc.has_value () == (c.profile == DT_COLORSPACE_FILE)
+         && c.gamut >= color_gamut::unlimited
+         && c.gamut <= color_gamut::rec2020 && linear_working (image.working)
          && dt_color_output_supported (t.type)
          && strnlen (t.filename, sizeof (t.filename)) < sizeof (t.filename)
          && t.intent >= DT_INTENT_PERCEPTUAL && t.intent < DT_INTENT_LAST
@@ -143,7 +180,7 @@ struct checker
 {
   const std::vector<instance> &stack;
   const std::map<mask_id, mask> &masks;
-  std::optional<input_kind> original;
+  std::optional<input_traits> original;
   std::vector<bound_operation> operations{};
   std::vector<mask_id> children_first{};
   std::map<instance_id, std::size_t> position{};
@@ -158,7 +195,7 @@ struct checker
   std::optional<edit_error>
   steps ()
   {
-    auto now = original ? picture_of (*original) : picture::rgb;
+    auto now = original ? picture_of (original->kind) : picture::rgb;
     for (std::size_t i = 0; i < stack.size (); ++i)
       {
         const instance &item = stack[i];
@@ -222,7 +259,7 @@ struct checker
   coverage ()
   {
     // whether the original is rgb, so that the first step reads it as well
-    const bool rgb_input = !original || *original == input_kind::rgb;
+    const bool rgb_input = !original || original->kind == input_kind::rgb;
     // producer order is independent of enablement. even a bypassed blend may
     // have a demanded side output, and disabled settings must still round-trip
     std::map<mask_id, std::size_t> users;
@@ -393,15 +430,20 @@ _fresh (const std::vector<Id> &originals, Id first)
   return ids;
 }
 
+// the taken copies replace the instances that they name
 static edit_change
-_copy (edit image, std::vector<instance> copies,
+_copy (edit image, const std::vector<instance> &copies,
        const std::map<mask_id, mask> &source, std::size_t position,
-       instance_id first_new, mask_id first_new_mask)
+       instance_id first_new, mask_id first_new_mask,
+       const std::map<instance_id, instance_id> &taken = {})
 {
   std::vector<instance_id> authors;
   for (const auto &item : copies)
-    authors.push_back (item.id);
-  const auto instances = _fresh (authors, first_new);
+    if (!taken.contains (item.id))
+      authors.push_back (item.id);
+  auto instances = _fresh (authors, first_new);
+  if (instances)
+    instances->insert (taken.begin (), taken.end ());
   std::vector<mask_id> produced;
   if (instances)
     for (const auto &[id, part] : source)
@@ -431,18 +473,38 @@ _copy (edit image, std::vector<instance> copies,
         for (auto &member : *group)
           renew (*masks, member.child);
     }
-  for (auto &item : copies)
+  std::vector<instance> added;
+  for (auto item : copies)
     {
+      const bool replaces = taken.contains (item.id);
       renew (*instances, item.id);
       if (item.coverage)
         renew (*masks, *item.coverage);
       if (auto *layer = layer_of (item.params);
           layer && !layer->revision && layer->through)
         renew (*instances, *layer->through);
+      if (replaces)
+        *std::ranges::find (image.stack, item.id, &instance::id)
+            = std::move (item);
+      else
+        added.push_back (std::move (item));
     }
-  image.stack.insert (image.stack.begin () + position, copies.begin (),
-                      copies.end ());
+  image.stack.insert (image.stack.begin () + position, added.begin (),
+                      added.end ());
   return validate_order (std::move (image));
+}
+
+// the instances that do for the whole picture what an edit should do once, by
+// their operation
+static std::map<std::string, std::vector<instance_id>>
+_unique (const std::vector<instance> &stack)
+{
+  std::map<std::string, std::vector<instance_id>> found;
+  for (const auto &item : stack)
+    if (item.enabled && !item.coverage)
+      if (const auto op = bind_operation (item.params); op && op->unique ())
+        found[item.params.name].push_back (item.id);
+  return found;
 }
 
 edit_change
@@ -456,9 +518,28 @@ append_fragment (edit image, const valid_fragment &added)
   constexpr auto end = std::numeric_limits<std::int64_t>::max ();
   if (last == end || mask == end)
     return std::unexpected (edit_error{ edit_problem::identities });
+  std::map<instance_id, instance_id> taken;
+  auto present = _unique (image.stack);
+  for (const auto &[name, next] : _unique (added->stack))
+    for (const auto &[from, to] : std::views::zip (next, present[name]))
+      taken.emplace (from, to);
   const auto position = image.stack.size ();
   return _copy (std::move (image), added->stack, added->masks, position,
-                instance_id{ last + 1 }, mask_id{ mask + 1 });
+                instance_id{ last + 1 }, mask_id{ mask + 1 }, taken);
+}
+
+edit_change
+replace_operations (edit image, const valid_fragment &added)
+{
+  std::erase_if (image.stack,
+                 [&] (const instance &item)
+                   {
+                     return std::ranges::contains (
+                         added->stack, item.params.name,
+                         [] (const instance &other) -> const std::string &
+                           { return other.params.name; });
+                   });
+  return append_fragment (std::move (image), added);
 }
 
 edit_change
@@ -476,7 +557,7 @@ duplicate_instances (edit image, instance_id first, instance_id last,
   std::vector copies (begin, end + 1);
   const auto masks = image.masks;
   const auto position = std::size_t (end + 1 - stack.begin ());
-  return _copy (std::move (image), std::move (copies), masks, position,
-                first_new, first_new_mask);
+  return _copy (std::move (image), copies, masks, position, first_new,
+                first_new_mask);
 }
 }

@@ -435,11 +435,11 @@ darkroom::open (version_id version)
       if (!file)
         throw std::invalid_argument (_ ("original is offline"));
       auto load = workers.submit (
-          [source = *file, working = document.editor.current ()->working] (
-              std::stop_token stop)
+          [root = document.editor.current (),
+           resources = document.resources] (std::stop_token stop)
             {
               check_canceled (stop);
-              return decode_source (source, decode_quality::full, working);
+              return decode_original (*root, resources);
             },
           progress.remote ());
       if (!load)
@@ -496,8 +496,8 @@ darkroom::add_exposure ()
   const bool first
       = std::ranges::none_of (root->stack, [] (const instance &i)
                                 { return i.params.is<exposure_settings> (); });
-  const auto e = default_exposure (first, root->input != input_kind::rgb,
-                                   root->input == input_kind::monochrome,
+  const auto e = default_exposure (first, root->input.kind != input_kind::rgb,
+                                   root->input.kind == input_kind::monochrome,
                                    source.facts.baseline_exposure);
   image->actions.send (image->document.editor.id (),
                        add_default{ { instance_id{ ++last_id }, e } });
@@ -534,7 +534,8 @@ darkroom::bind_panels ()
     last_id = std::max (last_id, item.id.value);
   modules = std::make_unique<panel_stack> (
       (layout ? controls : pages[0]).get (), store, image, events,
-      camera_exposure (source), source.facts.baseline_exposure, definitions,
+      camera_exposure (source.facts), source.facts.baseline_exposure,
+      definitions,
       [this] (auto reference) { show_reference (std::move (reference)); },
       [this] (instance_id id, auto receive)
         {
@@ -816,8 +817,8 @@ darkroom::refresh_readings ()
       receive (*pick);
       return;
     }
-  suggestion = exposure_suggestion::from (*primary.view, 0,
-                                          camera_exposure (shown->source));
+  suggestion = exposure_suggestion::from (
+      *primary.view, 0, camera_exposure (shown->source.facts));
   gtk_widget_set_visible (apply_sample, suggestion.has_value ());
 }
 
@@ -902,7 +903,8 @@ darkroom::poll ()
             ready->image->document.editor.initialize (initial_edit (decoded));
           // old controls can cancel their gestures while being detached
           const auto previous = shown;
-          ready->image->actions.set_exposure_facts (camera_exposure (decoded));
+          ready->image->actions.set_exposure_facts (
+              camera_exposure (decoded.facts));
           (void)save ();
           if (!images.complete (ready->token, ready->image))
             throw std::runtime_error (

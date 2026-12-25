@@ -43,7 +43,8 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
       const auto to = next (change.bounds);
-      const auto levels = apply ? op.saturation (saturation) : saturation;
+      const auto levels
+          = apply ? op.saturation (stage.frame, saturation) : saturation;
       const auto &spec = *op.spec;
       stage.steps.push_back (
           { .index = i,
@@ -139,7 +140,7 @@ prepare_render (request_ptr request,
       _steps (stage, needed, options, rgb);
       const auto last
           = stage.steps.empty ()
-                ? (image.input == input_kind::rgb ? rgb : sample_format{})
+                ? (image.input.kind == input_kind::rgb ? rgb : sample_format{})
                 : stage.steps.back ().output;
       _dependencies (stage, needed, options, root);
       for (auto &step : stage.steps)

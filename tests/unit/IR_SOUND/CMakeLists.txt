@@ -11,3 +11,4 @@ dt_device_tests(IR_SOUND_WARP)
 # what a request can ask for, on a device as well
 dt_test(IR_SOUND_DEVICE device.cc dt_tiles dt_operations dt_input_image TIFF::TIFF)
 dt_device_tests(IR_SOUND_DEVICE)
+dt_test(IR_SOUND_COLOR color.cc dt_cpu dt_operations dt_input_image TIFF::TIFF)

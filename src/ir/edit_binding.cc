@@ -189,15 +189,22 @@ bound_operation::geometry (const operation_frame &frame) const
 }
 
 const char *
-bound_operation::lacks (input_kind input) const
+bound_operation::lacks (const input_traits &original) const
 {
-  return spec->lacks ? spec->lacks (settings, input) : nullptr;
+  return spec->lacks ? spec->lacks (settings, original) : nullptr;
+}
+
+bool
+bound_operation::unique () const
+{
+  return spec->unique && spec->unique (settings);
 }
 
 sensor_levels
-bound_operation::saturation (const sensor_levels &input) const
+bound_operation::saturation (const operation_frame &frame,
+                             const sensor_levels &input) const
 {
-  return spec->saturation ? spec->saturation (settings, input) : input;
+  return spec->saturation ? spec->saturation (settings, frame, input) : input;
 }
 
 bool

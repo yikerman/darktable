@@ -10,9 +10,7 @@
 #include "runtime/masks/draw.h"
 #include "runtime/point.h"
 
-#include "kernels/blend_display.h"
 #include "kernels/blend_fill.h"
-#include "kernels/blend_lab.h"
 #include "kernels/blend_mask_lab.h"
 #include "kernels/blend_mask_rgb.h"
 #include "kernels/blend_opacity.h"
@@ -219,8 +217,7 @@ make_coverage (device_chain &chain, const mask &part,
 image_buffer
 blend_scene (device_chain &chain, const image_buffer &input,
              const image_buffer &candidate, const instance &item,
-             const coverage_planes &planes,
-             dt_colorspaces_color_profile_type_t working)
+             const coverage_planes &planes)
 {
   if (!item.enabled)
     return input;
@@ -229,25 +226,12 @@ blend_scene (device_chain &chain, const image_buffer &input,
     throw std::invalid_argument ("scene blend requires matching RGB images");
   _check_grid (input, candidate);
 
-  if (!supports_blend (item.space, item.mode))
+  if (!supports_blend (item.mode))
     throw std::invalid_argument ("invalid blend mode");
   const auto plane
       = item.coverage ? _lookup (input, planes, *item.coverage) : std::nullopt;
   const auto coverage = plane ? _opacity (chain, *plane, item.opacity, false)
                               : _fill (chain, input, item.opacity);
-  if (item.space == blend_space::lab)
-    {
-      const auto a = rgb_to_lab (chain, input, working),
-                 b = rgb_to_lab (chain, candidate, working);
-      auto out
-          = invoke_image (chain, a.bounds (), a.format (), a.grid (),
-                          kernels::blend_lab, a, b, coverage, item.mode, 1);
-      return lab_to_rgb (chain, out, working);
-    }
-  if (item.space == blend_space::display)
-    return invoke_image (chain, input.bounds (), input.format (),
-                         input.grid (), kernels::blend_display, input,
-                         candidate, coverage, item.mode, 1);
   return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::blend_scene, input, candidate, coverage,
                        item.mode, std::exp2 (item.blend_ev), 1);

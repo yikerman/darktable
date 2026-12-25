@@ -55,10 +55,8 @@ default_exposure (bool first, bool scene_raw, bool monochrome, float baseline)
 static float
 _compensation (const exposure_settings &e, exposure_facts facts)
 {
-  return (e.compensate_highlights ? std::clamp (facts.highlight_bias, 0.f, 4.f)
-                                  : 0.f)
-         - (e.compensate_bias ? std::clamp (facts.camera_bias, -5.f, 5.f)
-                              : 0.f);
+  return (e.compensate_highlights ? facts.highlight_bias : 0.f)
+         - (e.compensate_bias ? facts.camera_bias : 0.f);
 }
 
 std::optional<exposure_settings>
@@ -88,25 +86,19 @@ change_exposure (exposure_settings e, exposure_field field, float value,
       e.compensate_highlights = value != 0;
       break;
     case exposure_field::deflicker:
-      if (value != 0 && !facts.raw_histogram)
+      if (value != 0 && !facts.sensor)
         return {};
       e.deflicker = value != 0;
       break;
     }
 
-  // keep the requested field. a hidden manual white point cannot constrain
-  // automatic black, and a measured adjustment must never replace manual EV.
-  if (!e.deflicker)
+  // keep the requested field and move the other one
+  if (const float white = std::exp2 (-e.ev); !(e.black < white))
     {
-      const float compensation = _compensation (e, facts);
-      const float white = std::exp2 (-(e.ev + compensation));
-      if (e.black >= white)
-        {
-          if (field == exposure_field::black)
-            e.ev = -std::log2 (e.black + .01f) - compensation;
-          else
-            e.black = white - .01f;
-        }
+      if (field == exposure_field::black)
+        e.ev = -std::log2 (e.black + .01f);
+      else
+        e.black = white - .01f;
     }
   return e;
 }
@@ -114,15 +106,9 @@ change_exposure (exposure_settings e, exposure_field field, float value,
 exposure_facts
 camera_exposure (const input_facts &facts)
 {
-  return { facts.camera_bias, facts.highlight_bias };
-}
-
-exposure_facts
-camera_exposure (const decoded_image &image)
-{
-  auto facts = camera_exposure (image.facts);
-  facts.raw_histogram = image.integer_mosaic ();
-  return facts;
+  // files record nonsense at times (iop/exposure.c)
+  return { std::clamp (facts.camera_bias, -5.f, 5.f),
+           std::clamp (facts.highlight_bias, 0.f, 4.f), facts.mosaic () };
 }
 
 exposure_transform
@@ -130,10 +116,9 @@ resolve_exposure (const exposure_settings &e, exposure_facts facts,
                   std::optional<float> measured_ev)
 {
   pre (e.deflicker == measured_ev.has_value ());
-  const float ev
-      = e.deflicker ? *measured_ev : e.ev + _compensation (e, facts);
-  const float white = std::exp2 (-ev);
-  const float black = e.black >= white ? white - .01f : e.black;
-  return { black, 1.f / (white - black) };
+  if (measured_ev)
+    return { e.black, std::exp2 (*measured_ev) };
+  return { e.black, std::exp2 (_compensation (e, facts))
+                        / (std::exp2 (-e.ev) - e.black) };
 }
 }

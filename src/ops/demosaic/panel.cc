@@ -16,7 +16,7 @@ namespace
 demosaic_settings
 _defaults (const panel_context &context)
 {
-  auto p = default_demosaic (context.editor.current ()->input);
+  auto p = default_demosaic (context.editor.current ()->input.kind);
   if (context.original)
     p.sensitivity = capture_sensitivity (context.original->facts);
   return p;
@@ -27,7 +27,7 @@ _build (const panel_context &context, instance_id id, bool quick)
 {
   using enum reconstruction;
   auto defaults = _defaults (context);
-  const auto kind = context.editor.current ()->input;
+  const auto kind = context.editor.current ()->input.kind;
   const bool xtrans = kind == input_kind::xtrans;
   typed_panel<demosaic_settings> panel (context, id);
   std::vector<bauhaus::option> options;

@@ -12,6 +12,11 @@
 namespace dt
 {
 valid_edit initial_edit (const decoded_image &image);
+// the original of an edit, with the colors that the edit gives it. the
+// resources hold both files
+decoded_image decode_original (const edit &image,
+                               const revision_resources &available,
+                               const decode_admission &admit = {});
 pixel_rect photo_bounds (const edit &image, const decoded_image &original,
                          const render_options &options = {});
 // the complete input of a stack, which is the whole sensor or the picture
@@ -38,7 +43,15 @@ struct edit_projection
 
 struct prepared_photo
 {
-  using binding = std::pair<source_id, dt_colorspaces_color_profile_type_t>;
+  // stages share an original if they give it the same colors
+  struct binding
+  {
+    source_id source;
+    dt_colorspaces_color_profile_type_t working, profile;
+    std::optional<asset_id> icc;
+    explicit binding (const edit &image);
+    auto operator<=> (const binding &) const = default;
+  };
   // the plan points to the facts of these originals
   std::map<binding, std::shared_ptr<const decoded_image>> inputs;
   prepared_render plan;

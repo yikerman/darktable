@@ -3,8 +3,8 @@
 ## An edit is a value
 
 `dt::edit` in `src/ir/edit.h` says everything about the look of one photograph: the source, an ordered stack of
-instances, masks, the working space and the output target. It holds no widget, path, connection or history. A change
-makes a new edit.
+instances, masks, the colors of the original, the working space and the output target. It holds no widget, path,
+connection or history. A change makes a new edit.
 
 - Things are named by identity. `source_id` and `asset_id` are the SHA-256 of the bytes. `instance_id` and `mask_id`
   stay the same while the stack is reordered or undone.
@@ -24,6 +24,7 @@ the settings of its instances parsed. `*valid` is the edit.
 - A style holds a `valid_fragment`: instances with their masks, but no original. `detach()` takes one from an edit
   and `append_fragment()` puts it behind another. That fails if the settings follow a fact that the original lacks,
   such as the histogram of a raw file. A batch leaves this photograph as it is, says why, and goes on.
+  `replace_operations()` is for a new edit. The operations of the style take the place of its defaults.
 - In a test, `cases::valid()` from `tests/unit/support/edits.h` does it for an edit that is known to be right.
 
 ## Registered operations
@@ -56,10 +57,13 @@ gives rgb. That alone puts raw black and white point before demosaic, and a new 
 An operation that gives something else than it reads cannot be disabled, and only rgb is blended. These concern
 operations that follow the sensor:
 
-- `lacks` names the fact that the settings need and this kind of original does not have.
+- `lacks` names the fact that the settings need and this original does not have. The defaults of a settings struct need
+  none, so that a user can add the operation to any photograph.
+- `unique` says whether the settings do what an edit should do once, such as adapting the light of the scene. When a
+  style is added, they take the place of those in the edit. Everything else adds up. A user can still have several.
 - `saturation` says how the operation moves the levels where the colors of the sensor clip. A later operation reads the
   sum of it in `operation_context::saturation`.
-- `histogram` asks for the histogram of the codes in `operation_context::histogram`.
+- `histogram` asks for the histogram of the sensor in `operation_context::histogram`.
 - An operation that measures the complete sensor is declared with `RESOLVE` in its `CMakeLists.txt` and defines
   `NAME_resolve()`. It returns settings that hold the measured values, in members without a field, and the kernel of
   these on a window equals this window of the whole.
@@ -77,6 +81,24 @@ that cannot work, such as a preset out of range, ends the program when it starts
 
 Alpha is the fourth channel of a picture. Keep it, and keep negative values and values above one, unless
 the operation says otherwise.
+
+## Color
+
+The picture between two operations is linear light in the working space, without an upper or a lower limit. How it
+gets there and how it leaves belongs to the document. No instance can move, mask or disable it:
+
+- `edit::color` says how the colors of the original are read. Without a profile it is what the file says, and the
+  camera matrix for a sensor. A gamut moves only colors outside of it to its edge. Light above white stays.
+- `edit::working` is linear Rec. 709, Rec. 2020 or ProPhoto RGB.
+- `edit::output` with `output_profile` is the target of a delivery.
+
+`decode_original()` decodes for an edit, and `matches()` tells whether an original was decoded for it. `edit::input` is
+what the edit knows of the file, so validation needs no pixels. Rendering refuses an original that differs.
+
+`rawprepare` multiplies the colors of a sensor so that D65 is neutral. The gains follow from the camera matrix and
+never from the photograph. A sensor without a matrix has them in `reference_gains`. The light of the scene is up to
+`channelmixerrgb`, which adapts it to D65. A new edit of a raw file that recorded its neutral begins with that light.
+An operation gets linear light of a scene and must not ask for the white balance again.
 
 ## Coordinates
 

@@ -11,7 +11,6 @@
 #include "ir/edit_order.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/edit.h"
-#include "ops/temperature/settings.h"
 #include "runtime/analysis.h"
 #include "runtime/cache.h"
 #include "runtime/camera.h"
@@ -19,6 +18,8 @@
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
+
+#include <numeric>
 
 #include <cmath>
 #include <cstdio>
@@ -194,7 +195,7 @@ _monochrome (const std::filesystem::path &path, backend device)
 
         // no filters to balance, and exposure defaults without the color
         // offset (iop/exposure.c:358-362)
-        _check (photo.image.input == input_kind::monochrome
+        _check (photo.image.input.kind == input_kind::monochrome
                 && photo.image.stack.size () == 3);
         _check (photo.method ().as<demosaic_settings> ().method
                 == reconstruction::monochrome);
@@ -219,8 +220,7 @@ _monochrome (const std::filesystem::path &path, backend device)
 
   photograph photo (path);
   auto invalid = photo.image;
-  invalid.stack.insert (invalid.stack.begin () + 1,
-                        { instance_id{ 9 }, temperature_settings{} });
+  invalid.stack.front ().params = rawprepare_settings{ unbalanced };
   _check (validate_order (invalid).error ().what
           == edit_problem::missing_fact);
   photo.use (reconstruction::vng4);
@@ -253,17 +253,36 @@ _floating (const std::filesystem::path &path, backend device)
       _close (raw (x, y), signal (x, y), 0x1p-22);
   _consistent (photo, device, .002f);
 
-  // the histogram counts integer codes, see iop/rawprepare.c:849-854
-  _rejects ([&] { analyze_raw (photo.decoded); });
-  _check (!camera_exposure (photo.decoded).raw_histogram);
-  cases::set (photo.image.stack.back ().params, &exposure_settings::deflicker,
-              true);
-  _rejects ([&] { evaluate_photo (photo.request (), photo.decoded); });
+  // automatic exposure measures the samples as it does integer codes
+  const auto h = analyze_raw (photo.decoded);
+  _check (std::reduce (h.counts.begin (), h.counts.end ())
+          == std::uint32_t (r.width) * r.height);
+  // an even light at a quarter of the range, whatever the type of the samples
+  constexpr float level = .25f;
+  for (const bool floating : { false, true })
+    {
+      write_sensor (path, { input_kind::bayer, floating ? 32 : 16, floating },
+                    [&] (int, int) { return level; });
+      photograph automatic (path);
+      const auto &f = automatic.decoded.facts;
+      const auto [low, high] = std::ranges::minmax (f.black);
+      const float black = std::reduce (f.black.begin (), f.black.end ()) / 4,
+                  top = high + level * (f.white - high);
+      _check (low < high);
+      _close (deflicker_ev (analyze_raw (automatic.decoded), 100, -3),
+              -3 - std::log2 ((top - black) / (f.white - black)), .001);
+      exposure_settings e{ .deflicker = true, .percentile = 25, .target = -3 };
+      for (auto &item : automatic.image.stack)
+        if (item.params.is<exposure_settings> ())
+          item.params = e;
+      _check (camera_exposure (f).sensor);
+      _consistent (automatic, device, .002f);
+    }
 
   write_sensor (path, { input_kind::monochrome });
-  const auto codes = decode_source (pinned_source::read (path).value ());
-  _check (camera_exposure (codes).raw_histogram
-          && analyze_raw (codes).black == 160);
+  _check (
+      analyze_raw (decode_source (pinned_source::read (path).value ())).black
+      == 160);
 
   // only the camera libraries read 24-bit floats
   for (const auto kind : { input_kind::bayer, input_kind::monochrome })
@@ -302,25 +321,33 @@ _four_color (const std::filesystem::path &path, backend device)
   photograph photo (path);
   const auto &f = photo.decoded.facts;
   _check (f.kind () == input_kind::four_color
-          && photo.image.input == input_kind::four_color);
+          && photo.image.input.kind == input_kind::four_color);
   // G M / Y C starts at (3,1), so the absolute cell begins with cyan
   _check (f.cfa.sites == std::array<std::uint8_t, 4>{ 2, 3, 1, 0 });
   _check (f.fourth && f.fourth->neutral == .625f);
   for (int i = 0; i < 3; ++i)
     _close (f.fourth->xyz[i], four_matrix[9 + i]);
-  const auto &wb = photo.image.stack[1].params.as<temperature_settings> ();
-  constexpr float gains[]{ 2, 1, 4 / 3.f, 1.6f };
-  const float authored[]{ wb.red, wb.green, wb.blue, wb.various };
+  // the response to D65 makes the colors equal, whatever the as-shot neutral
+  const auto gains = sensor_gains (
+      photo.image.stack[0].params.as<rawprepare_settings> (), f);
+  constexpr float d65[]{ .950428f, 1, 1.088900f };
+  std::array<float, 4> daylight{};
   for (int c = 0; c < 4; ++c)
-    _close (authored[c], gains[c]);
+    for (int j = 0; j < 3; ++j)
+      daylight[c] += four_matrix[3 * c + j] * d65[j];
+  for (int c = 0; c < 4; ++c)
+    _close (gains[c], daylight[1] / daylight[c], .0001);
+  // the numbers below belong to the gains of the as-shot neutral
+  constexpr std::array<float, 4> scene{ 2, 1, 4 / 3.f, 1.6f };
+  photo.image.stack[0].params = rawprepare_settings{ scene };
+  photo.image.stack.pop_back ();
   const auto balanced
-      = on_sensor (wb, normalized (photo.decoded), photo.decoded, device);
+      = on_sensor (rawprepare_settings{ scene }, sensor_codes (photo.decoded),
+                   photo.decoded, device);
   for (int y = 20; y < 22; ++y)
     for (int x = 20; x < 22; ++x)
-      _close (balanced (x, y), sensor_signal (x, y) * gains[f.cfa.at (x, y)]);
-  auto broken = wb;
-  broken.various = 0;
-  _check (!valid_operation (broken));
+      _close (balanced (x, y), sensor_signal (x, y) * scene[f.cfa.at (x, y)]);
+  _check (!valid_operation (rawprepare_settings{ { { 2, 1, 1, 0 } } }));
 
   // from a separate evaluation of iop/demosaicing/vng.c:20-335 followed by the
   // pseudoinverse of common/colorspaces.c:2495-2645, relative to the active
@@ -395,11 +422,8 @@ _four_color (const std::filesystem::path &path, backend device)
     {
       photograph patch (path);
       patch.image.working = working;
+      patch.image.stack.pop_back ();
       patch.image.stack.back ().enabled = false;
-      const temperature_settings daylight{ white[1] / white[0], 1,
-                                           white[1] / white[2],
-                                           white[1] / white[3] };
-      patch.image.stack[1].params = daylight;
       const auto result = _consistent (patch, device, .00001f);
       // ITU-R BT.2087, linear BT.709 to BT.2020
       constexpr float wide[3][3]{ { .6274f, .3293f, .0433f },
@@ -415,16 +439,14 @@ _four_color (const std::filesystem::path &path, backend device)
           _close (result (40, 40, c), target * white[1], .0005);
           _close (result (0, 0, c), target * white[1], .0005);
         }
-      // the as-shot neutral is the camera's response to its illuminant. an
-      // exact match for daylight adapts D65 to the D50 connection space
+      // the as-shot neutral is the camera's response to its illuminant
       auto neutral = patch.decoded.facts;
       neutral.as_shot_neutral = { white[0], white[1], white[2] };
       neutral.fourth->neutral = white[3];
-      const auto scene = camera_illuminant (
-          read_camera (neutral),
-          { daylight.red, daylight.green, daylight.blue, daylight.various });
-      _close (scene[0], .9642, .001);
-      _close (scene[2], .8249, .001);
+      const auto scene
+          = camera_illuminant (neutral, sensor_gains ({}, neutral), working);
+      _close (scene[0], d65[0], .001);
+      _close (scene[2], d65[2], .001);
       revision_resources available;
       available.originals.emplace (patch.source.id (), patch.source);
       render_options options{ photo_bounds (patch.image, patch.decoded) };

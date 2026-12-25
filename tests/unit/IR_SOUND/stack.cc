@@ -62,8 +62,8 @@ _pictures ()
   for (int i = 0; i < 20000; ++i)
     {
       edit image{};
-      image.input = kinds[random () % std::size (kinds)];
-      auto now = picture_of (image.input);
+      image.input.kind = kinds[random () % std::size (kinds)];
+      auto now = picture_of (image.input.kind);
       bool expected = true;
       for (int n = 0, size = random () % 5; n < size; ++n)
         {
@@ -74,7 +74,7 @@ _pictures ()
           while (random () % 8 && spec->reads != now);
           auto params = defaults (spec->name);
           if (spec->name == demosaic_settings::name)
-            params = default_demosaic (image.input);
+            params = default_demosaic (image.input.kind);
           if (layer_of (params))
             layer_of (params)->revision = revision_id{ 1 };
           const bool enabled = random () % 8;
@@ -110,7 +110,7 @@ _initial ()
                                 { color_model::none, channel_role::sensor })
       };
       const auto image = initial_edit (original);
-      _check (image->input == kind);
+      _check (image->input.kind == kind);
       double order = 0;
       for (const auto &op : image.operations ())
         {
@@ -131,7 +131,8 @@ _initial ()
               = insert_default (*image, { instance_id{ 99 }, params });
           _check (
               next.has_value ()
-              == (reads && !present (bind_operation (params)).lacks (kind)));
+              == (reads
+                  && !present (bind_operation (params)).lacks (image->input)));
           if (!next)
             continue;
           // the order stays complete, and removing it gives the edit back

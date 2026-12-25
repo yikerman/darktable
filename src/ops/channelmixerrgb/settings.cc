@@ -6,11 +6,22 @@
 */
 
 #include "ops/channelmixerrgb/settings.h"
+#include "core/decoded_image.h"
 #include "ir/operation_definition.hpp"
 
 namespace dt::ops
 {
 using s = channelmixerrgb_settings;
+
+static std::optional<s>
+_initial (const input_facts &facts)
+{
+  const auto original = facts.traits ();
+  return original.color_sensor () && original.color == sensor_color::as_shot
+             ? std::optional{ s{ .illuminant = scene_illuminant::as_shot } }
+             : std::nullopt;
+}
+
 extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
   .label = "color calibration",
   .model = color_model::rgb,
@@ -22,14 +33,21 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
               { "y", &s::y, "y chromaticity", .15, .7, .0001, 4 } },
   .valid = [] (const s &p) { return p.x + p.y < 1; },
   .order = 28.5,
+  .initial = _initial,
   .lacks =
-      [] (const s &p, input_kind kind)
+      [] (const s &p, const input_traits &original)
     {
-      return p.illuminant != scene_illuminant::custom
-                     && (kind == input_kind::rgb
-                         || kind == input_kind::monochrome)
+      return p.illuminant == scene_illuminant::as_shot
+                     && original.color != sensor_color::as_shot
                  ? N_ ("the white balance of a raw file")
                  : nullptr;
+    },
+  // D65 changes nothing, so it adapts no light
+  .unique =
+      [] (const s &p)
+    {
+      return p.illuminant == scene_illuminant::as_shot || p.x != s{}.x
+             || p.y != s{}.y;
     }
 };
 }

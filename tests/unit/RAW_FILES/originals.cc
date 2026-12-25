@@ -7,7 +7,6 @@
 
 #include "codecs/input.h"
 #include "ops/demosaic/settings.h"
-#include "ops/temperature/settings.h"
 #include "runtime/photo.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -106,8 +105,9 @@ _camera (const std::filesystem::path &dir)
               (2814.f - f.black[0]) / (f.white - f.black[0])))
     return 23;
   auto root = initial_edit (decoded);
-  const auto &wb = root->stack.at (1).params.as<temperature_settings> ();
-  if (!_near (wb.red, 2166.f / 1024) || !_near (wb.blue, 1432.f / 1024))
+  const auto &neutral = decoded.facts.as_shot_neutral.value ();
+  if (!_near (1 / neutral[0], 2166.f / 1024)
+      || !_near (1 / neutral[2], 1432.f / 1024))
     return 24;
   revision_resources available;
   available.originals.emplace (canon.id (), canon);
@@ -146,8 +146,8 @@ _camera (const std::filesystem::path &dir)
           || x.facts.black[0] != 1022 || x.raw () (100, 100) != 1060)
         return 22;
       const auto root = initial_edit (x);
-      if (root->input != input_kind::xtrans
-          || root->stack[2].params.as<demosaic_settings> ().method
+      if (root->input.kind != input_kind::xtrans
+          || root->stack[1].params.as<demosaic_settings> ().method
                  != reconstruction::markesteijn)
         return 25;
       available.originals.emplace (x.source, *fuji);

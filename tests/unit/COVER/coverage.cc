@@ -167,7 +167,7 @@ main ()
 
   plus.enabled = true;
   plus.coverage.reset ();
-  plus.mode = DEVELOP_BLEND_LAB_L;
+  plus.mode = dt_develop_blend_mode_t (0x1e);
   if (!_rejects ([&] { cases::blend_scene (input, candidate, plus, {}); }))
     return 19;
   plus.mode = static_cast<dt_develop_blend_mode_t> (DEVELOP_BLEND_REVERSE

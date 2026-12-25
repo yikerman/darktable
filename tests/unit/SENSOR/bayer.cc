@@ -9,7 +9,6 @@
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/demosaic/settings.h"
 #include "ops/rawprepare/settings.h"
-#include "ops/temperature/settings.h"
 #include "runtime/camera.h"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
@@ -72,11 +71,12 @@ main ()
   auto sensor = decode_source (source);
   edit image{};
   image.source = source.id ();
-  image.input = input_kind::bayer;
-  image.stack = { { instance_id{ 3 }, rawprepare_settings{} },
-                  { instance_id{ 6 }, temperature_settings{} },
-                  { instance_id{ 4 }, demosaic_settings{} },
-                  { instance_id{ 5 }, channelmixerrgb_settings{} } };
+  image.input.kind = input_kind::bayer;
+  image.stack
+      = { { instance_id{ 3 }, rawprepare_settings{ cases::unbalanced } },
+          { instance_id{ 4 }, demosaic_settings{} },
+          { instance_id{ 5 },
+            channelmixerrgb_settings{ scene_illuminant::as_shot } } };
   const auto raw = cases::normalized (sensor);
   if (raw.bounds () != pixel_rect{ 1, 1, 5, 3 }
       || raw.format ().role != channel_role::sensor
@@ -100,32 +100,36 @@ main ()
   // average of both neighbors. Bradford D65 to D50, then linear Rec.709
   if (!_matches (first.pixels, 2, 0, { -.26923683f, .17959143f, .26491175f }))
     return 3;
+  // CAT16 from the light of the neutral to D65, between XYZ relative to D65.
+  // the camera of this file measures XYZ, so its neutral .5, 1, .75 is the
+  // light
   const auto before = _render (source, sensor, image, { region }).pixels;
-  if (!_matches (before, 2, 0, { -.17603045f, .13768207f, .35158289f }))
+  if (!_matches (before, 2, 0, { -.16847518f, .13464590f, .35853097f }))
     return 4;
 
-  const temperature_settings custom{ 1.5f, 1.f, 1.25f, 1.f };
   auto edited = image;
-  edited.stack[1].params = custom;
-  const auto again = _render (source, sensor, edited, { region }).pixels;
-  if (!_matches (again, 2, 0, { -.25511507f, .16222366f, .35682748f }))
-    return 5;
-  const auto illuminant
-      = camera_illuminant (read_camera (sensor.facts), { 1.5f, 1, 1.25f, 1 });
-  if (!_near (illuminant[0], .72287339f) || illuminant[1] != 1.f
-      || !_near (illuminant[2], .78051334f))
-    return 7;
-  const float sum = illuminant[0] + illuminant[1] + illuminant[2];
-  edited.stack.back ().params
-      = channelmixerrgb_settings{ scene_illuminant::custom,
-                                  illuminant[0] / sum, 1 / sum };
+  edited.stack[0].params = rawprepare_settings{ { { 1.5f, 1, 1.25f, 1 } } };
+  constexpr std::array scene{ -.25033833f, .16083256f, .36008821f };
   if (!_matches (_render (source, sensor, edited, { region }).pixels, 2, 0,
-                 { -.25511507f, .16222366f, .35682748f }))
+                 scene))
+    return 5;
+  // the same light by its chromaticity
+  edited.stack.back ().params
+      = channelmixerrgb_settings{ scene_illuminant::custom, .26075663f,
+                                  .36580920f };
+  if (!_matches (_render (source, sensor, edited, { region }).pixels, 2, 0,
+                 scene))
     return 8;
+  // the gains of the camera matrix
+  edited.stack.front ().params = rawprepare_settings{};
+  edited.stack.back ().params
+      = channelmixerrgb_settings{ scene_illuminant::as_shot };
+  if (!_matches (_render (source, sensor, edited, { region }).pixels, 2, 0,
+                 { -.16583121f, .13424815f, .35717748f }))
+    return 7;
 
   auto wide = image;
   wide.working = DT_COLORSPACE_LIN_REC2020;
-  wide.stack[1].enabled = false;
   auto alternate = sensor;
   alternate.facts.xyz_to_camera
       = std::array{ .80f, -.10f, .05f, -.03f, .9f, .15f, .025f, -.14f, .7f };
@@ -156,7 +160,7 @@ main ()
   auto mosaic = sample_buffer<std::uint16_t>::allocate (
       sensor.facts.full, { color_model::none, channel_role::sensor });
   sensor.pixels = mosaic;
-  image.stack[1].params = temperature_settings{ 8, 4, 16.f / 3, 1 };
+  image.stack[0].params = rawprepare_settings{ { { 8, 4, 16.f / 3, 1 } } };
   for (const auto cfa :
        { bayer_pattern{ { 0, 1, 1, 2 } }, bayer_pattern{ { 1, 0, 2, 1 } },
          bayer_pattern{ { 1, 2, 0, 1 } }, bayer_pattern{ { 2, 1, 1, 0 } } })
@@ -179,8 +183,7 @@ main ()
   mosaic (3, 1) = 0;
   if (!_near (cases::normalized (sensor) (3, 1), -128.f / (2048 - 128)))
     return 11;
-  if (!_rejects ([&] { camera_illuminant ({}, { 1.5f, 1, 1.25f, 1 }); })
-      || valid_operation (temperature_settings{ 1, 0 }))
+  if (valid_operation (rawprepare_settings{ { { 1, 0, 1, 1 } } }))
     return 12;
   sensor.facts.xyz_to_camera
       = std::array<float, 9>{ 1, 0, 0, 1, 0, 0, 0, 0, 1 };

@@ -277,8 +277,7 @@ run_batch (const photo_batch &batch, std::stop_token stop,
             profile = resources.assets.at (*image.output_profile);
           const auto target = bind_delivery (image.output, std::move (profile),
                                              delivery.profile);
-          decoded
-              = decode_source (*source, decode_quality::full, image.working);
+          decoded = decode_original (image, resources);
           check_canceled (stop);
           const auto options
               = delivery_options (delivery, image, *decoded, target.model);

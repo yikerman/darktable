@@ -12,9 +12,9 @@
 #include "ops/crop/settings.h"
 #include "ops/exposure/edit.h"
 #include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
 #include "ops/retouch/settings.h"
 #include "ops/sigmoid/settings.h"
-#include "ops/temperature/settings.h"
 #include "runtime/delivery.h"
 #include "runtime/photo.h"
 #include "session/edited_export.h"
@@ -22,6 +22,7 @@
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <cmath>
 #include <spawn.h>
@@ -59,11 +60,11 @@ main ()
       = doc.resources.originals.at (doc.version ().source).value ();
   const auto decoded = decode_source (original);
   edit value = *initial_edit (decoded);
-  if (value.input != input_kind::bayer || value.stack.size () != 4
-      || value.stack.back ().params.as<exposure_settings> ().ev != .95f)
+  if (value.input.kind != input_kind::bayer || value.stack.size () != 4
+      || value.stack[2].params.as<exposure_settings> ().ev != .95f)
     return 1;
-  value.stack[1].params = temperature_settings{};
-  value.stack[3].params = channelmixerrgb_settings{};
+  value.stack[0].params = rawprepare_settings{ cases::unbalanced };
+  value.stack.erase (value.stack.begin () + 2);
   value.output.type = DT_COLORSPACE_LIN_REC709;
   doc.editor.apply (cases::valid (value));
   const auto full = photo_bounds (value, decoded);
@@ -84,16 +85,16 @@ main ()
   const auto &read
       = std::get<picker_values> (first.observations.at (0).values);
   if (!first.detail || !(first.detail.value () (1, 2) > 0)
-      || !(std::abs (read.mean[0] + .17603045f) < 5e-6f)
-      || !(std::abs (read.mean[1] - .13768207f) < 5e-6f)
-      || !(std::abs (read.mean[2] - .35158289f) < 5e-6f))
+      || !(std::abs (read.mean[0] + .16847518f) < 5e-6f)
+      || !(std::abs (read.mean[1] - .13464590f) < 5e-6f)
+      || !(std::abs (read.mean[2] - .35853097f) < 5e-6f))
     return 3;
 
   auto updated = value;
-  updated.stack[1].params = temperature_settings{ 1.5f, 1, 1.25f };
+  updated.stack[0].params = rawprepare_settings{ { { 1.5f, 1, 1.25f, 1 } } };
   doc.editor.apply (cases::valid (updated));
   const auto changed = evaluate_photo (capture (), decoded);
-  if (!(std::abs (changed.pixels (2, 0, 0) + .25511507f) < 5e-6f)
+  if (!(std::abs (changed.pixels (2, 0, 0) + .25033833f) < 5e-6f)
       || _same (changed.pixels, first.pixels))
     return 4;
   if (!doc.editor.undo ()

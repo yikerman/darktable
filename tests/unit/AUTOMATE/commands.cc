@@ -506,7 +506,7 @@ raw (workspace &w)
          == outcome::invalid);
 
   done (w.run ("save_style", { { "name", "raw look" }, { "image", id } }));
-  check (load_style (w.store, "raw look").fragment->stack.size () == 2);
+  check (load_style (w.store, "raw look").fragment->stack.size () == 3);
   // the one that lacks the histogram stays as it is, the others go on
   const auto rgb_head = w.head (1), raw_head = w.head (id);
   for (const bool overwrite : { false, true })
@@ -531,8 +531,9 @@ raw (workspace &w)
   done (w.run ("apply_style", { { "name", "raw look" },
                                 { "images", list{ id } },
                                 { "overwrite", true } }));
+  // the style holds all that the new edit has after the sensor, and velvia
   check (load_revision (w.store, w.head (id)).root->stack.size ()
-         == imported.size () + 2);
+         == imported.size () + 1);
   done (w.run ("render", { { "photo", id } }));
 }
 

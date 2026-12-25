@@ -51,6 +51,25 @@ applied (const cmsMAT3 &m, const cmsVEC3 &v)
   return result;
 }
 
+// the change of white that ICC profiles use
+inline cmsMAT3
+adaptation (const cmsCIEXYZ &from, const cmsCIEXYZ &to)
+{
+  cmsMAT3 result;
+  for (int j = 0; j < 3; ++j)
+    {
+      const cmsCIEXYZ unit{ double (j == 0), double (j == 1),
+                            double (j == 2) };
+      cmsCIEXYZ column;
+      if (!cmsAdaptToIlluminant (&column, &from, &to, &unit))
+        throw std::invalid_argument ("invalid white");
+      result.v[0].n[j] = column.X;
+      result.v[1].n[j] = column.Y;
+      result.v[2].n[j] = column.Z;
+    }
+  return result;
+}
+
 inline std::array<float, 9>
 columns (const cmsMAT3 &m)
 {

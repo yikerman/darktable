@@ -19,8 +19,8 @@ initial_edit (const decoded_image &image)
 {
   edit value{};
   value.source = image.source;
-  value.input = image.facts.kind ();
-  if (value.input == input_kind::rgb)
+  value.input = image.facts.traits ();
+  if (value.input.kind == input_kind::rgb)
     value.working = image.facts.working;
   const auto all = operations ();
   std::vector<const operation_spec *> ordered (all.begin (), all.end ());
@@ -33,6 +33,25 @@ initial_edit (const decoded_image &image)
             { spec->name, spec->write (*settings) } });
   // the settings follow what the file says of itself
   return checked (validate_order (std::move (value)));
+}
+
+decoded_image
+decode_original (const edit &image, const revision_resources &available,
+                 const decode_admission &admit)
+{
+  const auto &[profile, icc, gamut] = image.color;
+  assigned_profile assigned{ profile };
+  if (icc)
+    assigned.icc = available.assets.at (*icc);
+  return decode_source (present (available.originals.at (image.source)),
+                        decode_quality::full, { image.working, assigned },
+                        admit);
+}
+
+prepared_photo::binding::binding (const edit &image)
+    : source (image.source), working (image.working),
+      profile (image.color.profile), icc (image.color.icc)
+{
 }
 
 operation_frame
@@ -174,7 +193,7 @@ prepare_input (const prepared_stage &stage, const decoded_image &input,
 const decoded_image &
 prepared_photo::source (const prepared_stage &stage) const
 {
-  return *inputs.at ({ stage.image->source, stage.image->working });
+  return *inputs.at (binding (*stage.image));
 }
 
 // before rgb, only the input of the last step that measures the complete
@@ -254,31 +273,26 @@ prepare_photo (request_ptr request, const decoded_image &original,
   using key = prepared_photo::binding;
   prepared_photo photo;
   auto &inputs = photo.inputs;
-  if (original.source != closure.root->source)
-    throw std::invalid_argument ("wrong source for edit");
-  inputs.emplace (key{ original.source, closure.root->working },
+  if (!matches (*closure.root, original))
+    throw std::invalid_argument ("the original was not decoded for the edit");
+  inputs.emplace (key (*closure.root),
                   std::make_shared<const decoded_image> (original));
   for (const auto &[id, image] : closure.resources.revisions)
     {
-      const key binding{ image->source, image->working };
+      const key binding (*image);
       if (!inputs.contains (binding))
-        inputs.emplace (binding,
-                        std::make_shared<const decoded_image> (decode_source (
-                            *closure.resources.originals.at (image->source),
-                            decode_quality::full, image->working, admit)));
+        inputs.emplace (
+            binding, std::make_shared<const decoded_image> (
+                         decode_original (*image, closure.resources, admit)));
     }
 
   photo.plan = prepare_render (
       std::move (request),
       [&] (const edit &image)
         {
-          const auto &input = *inputs.at ({ image.source, image.working });
-          if (input.facts.quality != decode_quality::full
-              || input.facts.kind () != image.input)
-            throw std::invalid_argument ("wrong quality or kind for edit");
-          if (image.input == input_kind::rgb
-              && input.facts.working != image.working)
-            throw std::invalid_argument ("wrong working space");
+          const auto &input = *inputs.at (key (image));
+          if (!matches (image, input))
+            throw std::invalid_argument ("the original of a layer changed");
           return original_frame (input);
         });
   photo.plan.stop = stop;
@@ -293,9 +307,6 @@ prepare_photo (request_ptr request, const decoded_image &original,
           auto &histogram = histograms[decoded.source];
           if (!histogram)
             {
-              if (!decoded.integer_mosaic ())
-                throw std::invalid_argument (
-                    "deflicker requires a raw histogram");
               // histogram_raw keeps a 65536-bin partial per 64-row stripe on
               // CPU
               if (analysis)

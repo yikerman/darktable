@@ -398,7 +398,7 @@ struct checker : std::enable_shared_from_this<checker>
                           if (!chart.tone.empty ())
                             gtk_label_set_text (
                                 s->status,
-                                _ ("load the same calibration in tone curve "
+                                _ ("load the same calibration in rgb curve "
                                    "after this operation"));
                         }
                       catch (const std::exception &e)

@@ -11,12 +11,12 @@ namespace
 {
 using namespace Halide;
 
-class Temperature : public Generator<Temperature>
+class SensorGains : public Generator<SensorGains>
 {
 public:
   Input<Buffer<float, 3>> input{ "input" };
   dt::Sensor sensor;
-  Input<float[4]> coeffs{ "coeffs" };
+  Input<float[4]> gains{ "gains" };
   Output<Buffer<float, 3>> output{ "output" };
 
   void
@@ -27,7 +27,7 @@ public:
     const Expr color = select (sensor.filters == 0, c, sensor.color (x, y));
     output (x, y, c)
         = input (x, y, c)
-          * mux (color, { coeffs[0], coeffs[1], coeffs[2], coeffs[3] });
+          * mux (color, { gains[0], gains[1], gains[2], gains[3] });
     input.dim (0).set_stride (channels);
     input.dim (2).set_bounds (0, channels).set_stride (1);
     output.dim (0).set_stride (channels);
@@ -47,7 +47,7 @@ public:
 };
 }
 
-HALIDE_REGISTER_GENERATOR (Temperature, dt_temperature)
+HALIDE_REGISTER_GENERATOR (SensorGains, dt_sensor_gains)
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent

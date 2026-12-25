@@ -9,6 +9,7 @@
 
 #include "core/input_kind.h"
 #include <cstdint>
+#include <optional>
 
 namespace dt
 {
@@ -53,9 +54,15 @@ struct demosaic_settings
   float radius = .5f, sensitivity = .4f, boost = 0, center = 0;
   std::int32_t iterations = 8;
   bool gain_map = true;
-  // between both greens of the complete sensor. measured by demosaic_resolve
-  // and not a part of the edit
-  float green_ratio = 0;
+  // what the settings leave to be measured in the complete sensor. no part of
+  // the edit, demosaic_resolve() adds it
+  struct measurement
+  {
+    float radius, sensitivity;        // in effect
+    std::optional<float> green_ratio; // empty if the sensor has none
+    bool operator== (const measurement &) const = default;
+  };
+  std::optional<measurement> measured{};
   bool operator== (const demosaic_settings &) const = default;
 
   bool
@@ -79,12 +86,18 @@ struct demosaic_settings
     return greens == green_match::full || greens == green_match::both;
   }
 
+  bool
+  automatic_radius () const
+  {
+    return sharpen && radius == 0;
+  }
+
   // whether something is still to be measured in the complete sensor
   bool
   measures () const
   {
-    return !passthrough ()
-           && ((full_greens () && !green_ratio) || (sharpen && !radius));
+    return !passthrough () && !measured
+           && (full_greens () || automatic_radius ());
   }
 
   bool valid (input_kind input) const;

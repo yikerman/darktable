@@ -7,13 +7,13 @@
 
 #include "tests/unit/support/edits.h"
 #include "ir/edit_codec.h"
+#include "ops/channelmixerrgb/settings.h"
 #include "ops/crop/settings.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "ops/retouch/settings.h"
-#include "ops/temperature/settings.h"
 
 #include <array>
 #include <cstdio>
@@ -64,10 +64,9 @@ static edit
 _raw ()
 {
   edit image{};
-  image.input = input_kind::bayer;
+  image.input.kind = input_kind::bayer;
   image.stack
       = { { first, rawprepare_settings{} },
-          { second, temperature_settings{} },
           { third, demosaic_settings{} },
           { instance_id{ 4 }, exposure_settings{ .deflicker = true } } };
   return image;
@@ -128,7 +127,7 @@ _rules ()
           [] (edit &e) { e.stack[0].params.name = "no such operation"; });
   breaks (problem::blending, [] (edit &e) { e.stack[3].opacity = .5f; });
   breaks (problem::blending,
-          [] (edit &e) { e.stack[0].space = blend_space (9); });
+          [] (edit &e) { e.stack[0].mode = dt_develop_blend_mode_t (9); });
   breaks (problem::blending,
           [] (edit &e) { e.stack[0].mode = dt_develop_blend_mode_t (0x7f); });
   breaks (problem::layer, [] (edit &e)
@@ -149,7 +148,7 @@ _rules ()
   breaks (problem::mask_values, [] (edit &e)
             { e.masks.at (band).value = threshold{ guide (7), {}, 0 }; });
   breaks (problem::document, [] (edit &e) { e.working = DT_COLORSPACE_SRGB; });
-  breaks (problem::document, [] (edit &e) { e.input = input_kind (9); });
+  breaks (problem::document, [] (edit &e) { e.input.kind = input_kind (9); });
   breaks (problem::document,
           [] (edit &e) { e.output.type = DT_COLORSPACE_FILE; });
   breaks (problem::document,
@@ -159,14 +158,57 @@ _rules ()
       problem::wrong_picture,
       [] (edit &e) { std::swap (e.stack[0], e.stack[1]); }, _raw ());
   breaks (
-      problem::wrong_picture, [] (edit &e) { e.stack[2].enabled = false; },
+      problem::wrong_picture, [] (edit &e) { e.stack[1].enabled = false; },
       _raw ());
   breaks (
       problem::mask_stage,
-      [] (edit &e) { e.masks = { { band, { second, .5f } } }; }, _raw ());
+      [] (edit &e) { e.masks = { { band, { first, .5f } } }; }, _raw ());
   breaks (
-      problem::missing_fact, [] (edit &e) { e.input = input_kind::xtrans; },
-      _raw ());
+      problem::missing_fact,
+      [] (edit &e) { e.input.kind = input_kind::xtrans; }, _raw ());
+  // what a file does not record cannot be asked for
+  const auto unknown = [] (edit &e) { e.input.color = sensor_color::unknown; };
+  breaks (problem::missing_fact, unknown, _raw ());
+  auto balanced = _raw ();
+  balanced.stack[0].params = rawprepare_settings{ { { 2, 1, 1, 1 } } };
+  unknown (balanced);
+  _check (validate_order (balanced).has_value ());
+  for (const auto color : { sensor_color::unknown, sensor_color::calibrated })
+    breaks (
+        problem::missing_fact,
+        [&] (edit &e)
+          {
+            e.input.color = color;
+            e.stack.push_back (
+                { instance_id{ 7 },
+                  channelmixerrgb_settings{ scene_illuminant::as_shot } });
+          },
+        balanced);
+  // an operation that is added by hand fits any original
+  for (const auto kind : { input_kind::rgb, input_kind::bayer })
+    {
+      auto image = kind == input_kind::rgb ? _picture () : balanced;
+      for (const auto *spec : operations ())
+        if (spec->reads == picture::rgb
+            && spec->name != std::string ("overlay"))
+          _check (insert_default (image,
+                                  { instance_id{ 9 }, defaults (spec->name) })
+                      .has_value ());
+    }
+  // profiles that can replace what the original says
+  const auto assigned
+      = [] (edit image, dt_colorspaces_color_profile_type_t type)
+    {
+      image.color.profile = type;
+      return validate_order (image).has_value ();
+    };
+  _check (assigned (_picture (), DT_COLORSPACE_ADOBERGB)
+          && assigned (_picture (), DT_COLORSPACE_PQ_P3)
+          && !assigned (_picture (), DT_COLORSPACE_LAB)
+          && !assigned (_picture (), DT_COLORSPACE_FILE));
+  // a sensor is linear
+  _check (assigned (_raw (), DT_COLORSPACE_LIN_REC2020)
+          && !assigned (_raw (), DT_COLORSPACE_SRGB));
   // the message for the user names the operation and what it needs
   auto rgb = _picture ();
   rgb.stack[0].params = exposure_settings{ .deflicker = true };
@@ -248,7 +290,7 @@ struct garbage
   change (instance &item)
   {
     auto &fields = item.params.fields;
-    switch (below (9))
+    switch (below (8))
       {
       case 0:
         item.id.value = below (7);
@@ -272,9 +314,6 @@ struct garbage
         item.mode = dt_develop_blend_mode_t (below (128));
         break;
       case 6:
-        item.space = blend_space (below (5));
-        break;
-      case 7:
         item.blend_ev = number ();
         break;
       default:
@@ -328,8 +367,13 @@ struct garbage
     else if (what == 8 && image.stack.size () > 1)
       std::swap (image.stack[below (image.stack.size ())],
                  image.stack[below (image.stack.size ())]);
+    else if (below (2))
+      image.input = { input_kind (below (6)), sensor_color (below (4)) };
     else
-      image.input = input_kind (below (6));
+      image.color
+          = { dt_colorspaces_color_profile_type_t (int (below (32)) - 1),
+              below (2) ? std::optional{ asset_id{ { 3 } } } : std::nullopt,
+              color_gamut (below (5)) };
   }
 };
 
@@ -467,10 +511,77 @@ _fragments ()
 
   const auto joined = present (append_fragment (*raw, part));
   _check (
-      joined->stack.size () == 8 && joined->masks.size () == 3
-      && std::ranges::equal (raw->stack, std::span (joined->stack).first (4)));
+      joined->stack.size () == 7 && joined->masks.size () == 3
+      && std::ranges::equal (raw->stack, std::span (joined->stack).first (3)));
   const auto again = present (append_fragment (*joined, part));
-  _check (again->stack.size () == 12 && again->masks.size () == 6);
+  _check (again->stack.size () == 11 && again->masks.size () == 6);
+
+  // what a new edit already does is not done twice
+  auto fresh = _raw ();
+  const auto look = present (detach (cases::valid (fresh)));
+  fresh.stack.back ().params = exposure_settings{ 2 };
+  const auto restored = present (replace_operations (fresh, look));
+  _check (restored->stack.size () == fresh.stack.size ()
+          && restored->stack.back ().params == _raw ().stack.back ().params);
+
+  // the light of the scene is adapted once, and all else adds up
+  auto lit = _raw ();
+  lit.stack.push_back ({ instance_id{ 5 }, channelmixerrgb_settings{
+                                               scene_illuminant::as_shot } });
+  lit.stack.push_back ({ instance_id{ 6 }, exposure_settings{ 1 } });
+  auto warm = lit;
+  warm.stack[3].params
+      = channelmixerrgb_settings{ scene_illuminant::custom, .4f, .4f };
+  const auto style = present (detach (cases::valid (warm)));
+  const auto count = [] (const edit &e, std::string_view name)
+    {
+      return std::ranges::count (
+          e.stack, name,
+          [] (const instance &i) { return std::string_view (i.params.name); });
+    };
+  // what refers to the replaced instance refers to its successor
+  lit.masks = { { band, { instance_id{ 5 }, parametric{} } } };
+  lit.stack.back ().coverage = band;
+  const auto once = present (append_fragment (lit, style));
+  const auto twice = present (append_fragment (*once, style));
+  for (const auto *e : { &once, &twice })
+    _check (count (**e, "channelmixerrgb") == 1
+            && (*e)->stack[3].id == instance_id{ 5 }
+            && (*e)->stack[3].params == warm.stack[3].params
+            && (*e)->masks == lit.masks);
+  _check (count (lit, "exposure") == 2 && count (*once, "exposure") == 4
+          && count (*twice, "exposure") == 6);
+  // in a part of the picture it is a second light. one that changes nothing or
+  // is off has no light to give or to take
+  const auto after = [&] (auto change)
+    {
+      auto other = warm;
+      change (other);
+      return count (*present (append_fragment (
+                        lit, present (detach (cases::valid (other))))),
+                    "channelmixerrgb");
+    };
+  _check (after ([] (edit &) {}) == 1);
+  _check (after (
+              [] (edit &e)
+                {
+                  e.masks = { { outline, { instance_id{ 5 }, .5f } } };
+                  e.stack[3].coverage = outline;
+                })
+          == 2);
+  _check (after ([] (edit &e) { e.stack[3].enabled = false; }) == 2);
+  _check (
+      after ([] (edit &e) { e.stack[3].params = channelmixerrgb_settings{}; })
+      == 2);
+  // two that were added by hand are valid, and so is a style of them
+  auto both_lights = warm;
+  both_lights.stack.push_back ({ instance_id{ 9 }, lit.stack[3].params });
+  const auto pair = present (detach (cases::valid (both_lights)));
+  const auto paired = present (append_fragment (lit, pair));
+  _check (
+      count (*paired, "channelmixerrgb") == 2
+      && count (*present (append_fragment (*paired, pair)), "channelmixerrgb")
+             == 2);
 
   // a fragment can follow a fact that only some originals have
   const auto measured = present (detach (raw));

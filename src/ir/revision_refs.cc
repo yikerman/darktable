@@ -77,6 +77,8 @@ struct resolver
 
     const bool requested
         = !stage.revision && render && stage.through == render->through;
+    if (image.color.icc)
+      asset (*image.color.icc);
     if (image.output_profile
         && (!render || (requested && render->use_output_profile)))
       asset (*image.output_profile);

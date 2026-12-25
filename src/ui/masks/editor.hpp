@@ -44,8 +44,8 @@ private:
   std::shared_ptr<bound_image> image;
   gtk::owned<GtkWidget> canvas;
   gtk::owned<GtkBox> root;
-  GtkDropDown *target, *tools, *operation, *forms, *space, *mode, *channel,
-      *source, *guide, *pressure;
+  GtkDropDown *target, *tools, *operation, *forms, *mode, *channel, *source,
+      *guide, *pressure;
   GtkSpinButton *radius, *hardness, *density, *opacity, *feather, *blur,
       *contrast, *brightness, *detail;
   GtkSpinButton *mix, *gain;

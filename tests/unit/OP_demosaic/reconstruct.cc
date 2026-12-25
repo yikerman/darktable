@@ -10,7 +10,6 @@
 #include "fixtures.h"
 #include "ir/edit_codec.h"
 #include "ops/demosaic/settings.h"
-#include "ops/temperature/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
 #include "tests/unit/support/edits.h"
@@ -121,14 +120,15 @@ main (int argc, char **argv)
       auto decoded = decode_source (source);
       decoded.facts.iso = 800;
       edit image = *initial_edit (decoded);
-      _check (xtrans == (image.input == input_kind::xtrans));
-      auto &settings = image.stack[2].params;
+      _check (xtrans == (image.input.kind == input_kind::xtrans));
+      auto &settings = image.stack[1].params;
       _check (settings.as<demosaic_settings> ().method
               == (xtrans ? reconstruction::markesteijn : reconstruction::rcd));
       const auto raw = cases::normalized (decoded);
       const auto &facts = decoded.facts;
-      const auto balanced = cases::on_sensor (temperature_settings{ 2, 1, 3 },
-                                              raw, decoded, device);
+      const auto balanced
+          = cases::on_sensor (rawprepare_settings{ { { 2, 1, 3, 1 } } },
+                              cases::sensor_codes (decoded), decoded, device);
       for (int y = 0; y < 6; ++y)
         for (int x = 0; x < 6; ++x)
           {
@@ -170,7 +170,7 @@ main (int argc, char **argv)
       for (int index = 0; index <= int (reconstruction::photosites); ++index)
         {
           demosaic_settings p{ reconstruction (index) };
-          if (!p.valid (image.input))
+          if (!p.valid (image.input.kind))
             {
               settings = p;
               if (validate_order (image))
@@ -226,6 +226,19 @@ main (int argc, char **argv)
       large, f, { .sharpen = true, .radius = 0.f, .iterations = 1 }, device);
   for (int c = 0; c < 4; ++c)
     _close (sharp (500, 500, c), c == 3 ? 1 : .25f);
+  // a floating sensor can hold what no radius or ratio follows from
+  for (const float extreme :
+       { 1e37f, 3e38f, std::numeric_limits<float>::infinity () })
+    {
+      large (300, 301) = extreme;
+      const auto measured = run (large, f,
+                                 { .greens = green_match::full,
+                                   .sharpen = true,
+                                   .radius = 0,
+                                   .iterations = 1 },
+                                 device);
+      _check (std::isfinite (measured (900, 900, 1)));
+    }
   // estimating radius and green ratio is global, but reconstructing a small
   // selection should not require full RGB storage for every iteration
   auto large_input = decoded;
@@ -239,12 +252,12 @@ main (int argc, char **argv)
       codes (x, y) = 1024;
   large_input.pixels = codes;
   edit edit = *initial_edit (large_input);
-  auto d = edit.stack[2].params.as<demosaic_settings> ();
+  auto d = edit.stack[1].params.as<demosaic_settings> ();
   d.sharpen = true;
   d.radius = 0;
   d.greens = green_match::both;
   d.iterations = 2;
-  edit.stack[2].params = d;
+  edit.stack[1].params = d;
   revision_resources available;
   available.originals.emplace (edit.source, pinned_source::read (path));
   const auto request = capture_request (cases::valid (edit), available,

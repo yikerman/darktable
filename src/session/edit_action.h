@@ -51,7 +51,6 @@ struct set_blend
   instance_id target;
   float opacity;
   dt_develop_blend_mode_t mode;
-  blend_space space = blend_space::scene;
   float gain_ev = 0;
 };
 struct set_enabled

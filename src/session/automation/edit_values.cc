@@ -487,7 +487,7 @@ change (edit_session &session, edit_actions &actions, const list &changes)
         send (set_enabled{ id, *enabled });
       if (c->contains ("opacity"))
         send (set_blend{ id, float (number (c->at ("opacity")).value_or (-1)),
-                         item->mode, item->space, item->blend_ev });
+                         item->mode, item->blend_ev });
       if (c->contains ("before"))
         send (reorder{ id, before });
     }

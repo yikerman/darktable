@@ -57,6 +57,14 @@ struct gain_map
   std::vector<float> values;
 };
 
+// a profile that replaces what a file says of its colors
+struct assigned_profile
+{
+  dt_colorspaces_color_profile_type_t type = DT_COLORSPACE_NONE;
+  std::optional<pinned_asset> icc{}; // of DT_COLORSPACE_FILE
+  bool operator== (const assigned_profile &) const = default;
+};
+
 // completes xyz_to_camera and as_shot_neutral for sensors with four distinct
 // filters
 struct fourth_channel
@@ -87,6 +95,7 @@ struct input_facts
   std::optional<dt_colorspaces_color_profile_type_t> cicp{};
   std::optional<pinned_asset> embedded_profile{};
   dt_colorspaces_color_profile_type_t working = DT_COLORSPACE_NONE;
+  assigned_profile assigned{};
   raw_backend backend = raw_backend::tiff;
   float iso = 0;
   std::shared_ptr<const gain_map> post_gain{};
@@ -111,6 +120,16 @@ struct input_facts
   mosaic () const
   {
     return kind () != input_kind::rgb;
+  }
+  input_traits
+  traits () const
+  {
+    input_traits result{ kind () };
+    if (result.color_sensor ())
+      result.color = !xyz_to_camera     ? sensor_color::unknown
+                     : !as_shot_neutral ? sensor_color::calibrated
+                                        : sensor_color::as_shot;
+    return result;
   }
   // the gain maps of two decodings are never equal
   bool operator== (const input_facts &) const = default;

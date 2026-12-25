@@ -38,7 +38,8 @@ _target (const bound_target &target)
 struct branch
 {
   source_id source;
-  input_kind input;
+  input_traits input;
+  input_color color;
   dt_colorspaces_color_profile_type_t working;
   std::vector<instance> stack;
   std::map<mask_id, mask> masks;
@@ -82,9 +83,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
   const auto &closure = request.closure;
   const auto &o = request.options;
   const auto &f = original.facts;
-  if (original.source != closure.root->source
-      || (closure.root->input == input_kind::rgb
-          && f.working != closure.root->working))
+  if (!matches (*closure.root, original))
     throw std::invalid_argument ("cache input does not match edit");
 
   auto key = std::make_shared<cache_key::inputs> ();
@@ -123,6 +122,7 @@ make_cache_key (const render_request &request, const decoded_image &original,
       auto &part = key->upstream.emplace_back ();
       part.source = image.source;
       part.input = image.input;
+      part.color = image.color;
       part.working = image.working;
       std::set<instance_id> producers;
       for (auto id : needed.masks)
@@ -145,7 +145,6 @@ make_cache_key (const render_request &request, const decoded_image &original,
                   op.coverage = item.coverage;
                   op.opacity = item.opacity;
                   op.mode = item.mode;
-                  op.space = item.space;
                   op.blend_ev = item.blend_ev;
                 }
               if (operation (item.params.name).uses_target)

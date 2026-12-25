@@ -13,8 +13,8 @@
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
-#include "ops/temperature/settings.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/render.h"
 
 #include <stdexcept>
 
@@ -40,7 +40,7 @@ main ()
   const pinned_source a (std::array<std::uint8_t, 1>{ 1 }),
       b (std::array<std::uint8_t, 1>{ 2 });
   revision_resources available{ {}, {}, { { a.id (), a }, { b.id (), b } } };
-  constexpr instance_id first{ 4 }, second{ 1 }, last{ 9 }, unprepared{ 2 };
+  constexpr instance_id first{ 4 }, second{ 1 }, last{ 9 };
   constexpr mask_id shared{ 11 }, red{ 3 }, unused{ 14 };
   render_options options{ { 7, 13, 5, 3 } };
   edit image{};
@@ -106,23 +106,22 @@ main ()
   // the levels where the sensor clips follow the enabled operations
   facts.active = { 3, 1, 30, 50 };
   facts.exif_orientation = 6;
-  image.input = input_kind::bayer;
-  image.stack = { { unprepared, rawprepare_settings{} },
-                  { first, temperature_settings{ 2, 1, 3, 1 } },
+  image.input.kind = input_kind::bayer;
+  image.stack = { { first, rawprepare_settings{ { { 2, 1, 3, 1 } } } },
                   { second, demosaic_settings{} },
                   { last, channelmixerrgb_settings{} } };
   auto sensor = prepare ();
   const auto &raw = sensor.stages.back ().steps;
-  if (raw.size () != 4 || raw[1].input.role != channel_role::sensor
-      || !raw[0].replaces () || !raw[0].moves () || raw[1].replaces ()
+  if (raw.size () != 3 || raw[1].input.role != channel_role::sensor
+      || !raw[0].replaces () || !raw[0].moves ()
       || raw[1].frame.bounds != rect_in<space::input>{ 3, 1, 30, 50 }
-      || raw[2].output != rgb || !raw[2].replaces ()
-      || raw[3].frame.bounds != rect_in<space::input>{ 0, 0, 50, 30 }
-      || raw[1].saturation != sensor_levels{ 1, 1, 1, 1 }
-      || raw[2].saturation != sensor_levels{ 2, 1, 3, 1 }
-      || raw[3].saturation != sensor_levels{ 2, 1, 3, 1 })
+      || raw[1].output != rgb || !raw[1].replaces ()
+      || raw[2].frame.bounds != rect_in<space::input>{ 0, 0, 50, 30 }
+      || raw[0].saturation != sensor_levels{ 1, 1, 1, 1 }
+      || raw[1].saturation != sensor_levels{ 2, 1, 3, 1 }
+      || raw[2].saturation != sensor_levels{ 2, 1, 3, 1 })
     return 8;
-  image.stack[1].enabled = false;
+  image.stack[0].params = rawprepare_settings{ cases::unbalanced };
   if (prepare ().stages.back ().steps.back ().saturation
       != sensor_levels{ 1, 1, 1, 1 })
     return 9;
@@ -130,7 +129,7 @@ main ()
   if (!prepare ().stages.back ().steps.back ().op.histogram ())
     return 11;
   // what is measured in the complete sensor needs all of it
-  image.stack[2].params = demosaic_settings{ .greens = green_match::full };
+  image.stack[1].params = demosaic_settings{ .greens = green_match::full };
   if (!prepare ().stages.back ().steps[1].needs_everything ())
     return 10;
 
@@ -139,7 +138,7 @@ main ()
   layer.source = b.id ();
   layer.stack = { { first, exposure_settings{} } };
   available.revisions.insert_or_assign (other, cases::valid (layer));
-  image.input = input_kind::rgb;
+  image.input.kind = input_kind::rgb;
   image.stack = { { first, exposure_settings{} },
                   { second, overlay_settings{ { other, {} } } },
                   { last, crop_settings{ .25f } } };

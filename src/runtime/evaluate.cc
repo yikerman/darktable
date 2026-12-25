@@ -135,12 +135,20 @@ struct stage_run
                                current.grid (), kernels::scharr, current,
                                1 / g[0], 1 / g[1], 1 / g[2]);
       }
-    if (combined)
-      return;
-    const auto matrix = camera_to_working (facts, image.working);
-    std::array<float, 9> columns;
-    std::copy_n (matrix.begin (), columns.size (), columns.begin ());
-    current = apply_matrix (chain, current, columns);
+    if (!combined)
+      {
+        const auto matrix = camera_to_working (facts, image.working);
+        std::array<float, 9> columns;
+        std::copy_n (matrix.begin (), columns.size (), columns.begin ());
+        current = apply_matrix (chain, current, columns);
+      }
+    limit_colors ();
+  }
+
+  void
+  limit_colors ()
+  {
+    current = clip_gamut (chain, current, image.color.gamut, image.working);
   }
 
   // the step takes the place of the picture and of all that follows it
@@ -216,8 +224,7 @@ struct stage_run
                         || (!item.coverage && item.opacity == 1
                             && item.mode == DEVELOP_BLEND_NORMAL2)
                     ? *result
-                    : blend_scene (chain, current, *result, item, planes,
-                                   image.working);
+                    : blend_scene (chain, current, *result, item, planes);
     for (const auto id : step.release)
       planes.erase (id);
     observe (step, false);
@@ -226,6 +233,8 @@ struct stage_run
   void
   steps (const render_input &input)
   {
+    if (image.input.kind == input_kind::rgb)
+      limit_colors ();
     for (std::size_t i = input.first_step; i < stage.steps.size (); ++i)
       {
         check_canceled (plan.stop);

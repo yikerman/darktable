@@ -44,13 +44,13 @@ main ()
           g_error ("cannot open test original");
         wait ();
         const auto &stack = room.current ()->document.editor.current ()->stack;
-        return GTK_DROP_DOWN (room.panels ()->control (stack[2].id));
+        return GTK_DROP_DOWN (room.panels ()->control (stack[1].id));
       };
     const auto settings = [&]
       {
         return room.current ()
             ->document.editor.current ()
-            ->stack[2]
+            ->stack[1]
             .params.as<demosaic_settings> ();
       };
     auto *bayer = open (0);
@@ -71,7 +71,7 @@ main ()
     if (settings ().method != reconstruction::markesteijn)
       return 5;
     auto &editor = room.current ()->document.editor;
-    const auto id = editor.current ()->stack[2].id;
+    const auto id = editor.current ()->stack[1].id;
     const auto before = editor.current ();
     auto invalid = settings ();
     invalid.method = reconstruction::ppg;

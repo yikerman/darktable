@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/bound_target.h"
+#include "core/decoded_image.h"
 #include "core/encoded_image.h"
 #include "ir/revision_refs.h"
 #include <set>
@@ -25,6 +26,10 @@ enum class render_quality
   full,
   proxy
 };
+
+// whether the samples were decoded for this edit, in their full quality, and
+// their file has what the edit recorded of it
+bool matches (const edit &image, const decoded_image &original);
 
 // a diagnostic picture replaces the blended result of one operation
 struct operation_view

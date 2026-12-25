@@ -81,8 +81,8 @@ main ()
   if (apply_style (other, events, frozen, style) || changes.size () != 4)
     return 9;
   const auto raw = load_revision (other, batch->updates[1].after);
-  if (raw.root->input != input_kind::bayer
-      || !raw.root->stack[2].params.is<demosaic_settings> ()
+  if (raw.root->input.kind != input_kind::bayer
+      || !raw.root->stack[1].params.is<demosaic_settings> ()
       || raw.root->stack.back ().params.as<exposure_settings> ().ev != 2)
     return 10;
   if (!undo_style (store, events, *batch))

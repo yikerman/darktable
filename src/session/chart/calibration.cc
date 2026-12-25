@@ -84,6 +84,34 @@ _numbers (std::string_view line)
   return result;
 }
 
+// CIE 15, from L* to Y
+double
+_luminance (double lightness)
+{
+  const double t = (lightness + 16) / 116;
+  return t > 6. / 29 ? t * t * t : lightness * 27 / 24389;
+}
+
+// the same color with all of its light multiplied
+lab
+_multiplied (const lab &color, double factor)
+{
+  const auto encode = [&] (double light)
+    {
+      return light > 216. / 24389 ? std::cbrt (light)
+                                  : (light * 24389 / 27 + 16) / 116;
+    };
+  const auto decode = [] (double t)
+    { return t > 6. / 29 ? t * t * t : (116 * t - 16) * 27 / 24389; };
+  const double y = (color[0] + 16) / 116, x = y + color[1] / 500,
+               z = y - color[2] / 200;
+  const double fx = encode (decode (x) * factor),
+               fy = encode (decode (y) * factor),
+               fz = encode (decode (z) * factor);
+  return { float (116 * fy - 16), float (500 * (fx - fy)),
+           float (200 * (fy - fz)) };
+}
+
 // pool neighboring gray measurements that disagree on their ordering.
 // strictly increasing knots make the compensation invertible
 std::vector<float>
@@ -98,7 +126,8 @@ _curve (const calibration &raw)
     { return v[0] > 0 && v[0] < 100 && v[1] * v[1] + v[2] * v[2] < 15; };
   for (const auto &p : raw.patches)
     if (neutral (p.source) && neutral (p.reference))
-      samples.push_back ({ p.source[0] / 100., p.reference[0] / 100., 1 });
+      samples.push_back (
+          { _luminance (p.source[0]), _luminance (p.reference[0]), 1 });
   std::ranges::sort (samples, {}, &pool::x);
   std::vector<pool> blocks;
   for (auto p : samples)
@@ -128,17 +157,19 @@ _curve (const calibration &raw)
   return t;
 }
 
-float
-_inverse (const std::vector<float> &t, float lightness)
+// the color that the curve turns into this one
+lab
+_before (const std::vector<float> &t, const lab &color)
 {
-  if (lightness <= 0 || lightness >= 100)
-    return lightness;
-  const float y = lightness / 100.f;
+  const double y = _luminance (color[0]);
+  if (y <= 0 || y >= 1)
+    return color;
   std::size_t i = 3;
   while (t[i] < y)
     i += 2;
-  return 100.f
-         * std::lerp (t[i - 3], t[i - 1], (y - t[i - 2]) / (t[i] - t[i - 2]));
+  const double x
+      = std::lerp (t[i - 3], t[i - 1], (y - t[i - 2]) / (t[i] - t[i - 2]));
+  return _multiplied (color, x / y);
 }
 }
 
@@ -288,7 +319,7 @@ fit (const calibration &raw, std::size_t max_patches)
       else
         {
           auto p = *std::ranges::find (raw.patches, white, &patch::source);
-          p.reference[0] = _inverse (out.tone, p.reference[0]);
+          p.reference = _before (out.tone, p.reference);
           out.patches.push_back (p);
           samples.erase (it);
         }
@@ -305,7 +336,7 @@ fit (const calibration &raw, std::size_t max_patches)
                 || errors[i].cie2000 > errors[best].cie2000))
           best = i;
       auto p = raw.patches.at (best);
-      p.reference[0] = _inverse (out.tone, p.reference[0]);
+      p.reference = _before (out.tone, p.reference);
       samples.erase (p.source);
       out.patches.push_back (std::move (p));
     }

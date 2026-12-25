@@ -145,6 +145,30 @@ main ()
           || !_near (after[i].cie76, 0))
         return 13;
     }
+  // the curve multiplies all light of a color by what a gray of its luminance
+  // gets
+  const calibration doubled{ "tone",
+                             {},
+                             { { "white", { 100, 0, 0 }, { 100, 0, 0 } } },
+                             { 0, 0, .25f, .5f, 1, 1 } };
+  const auto light = [] (double l, double a, double b, double factor)
+    {
+      const cmsCIELab in{ l, a, b };
+      cmsCIEXYZ xyz;
+      cmsLab2XYZ (nullptr, &xyz, &in);
+      xyz = { xyz.X * factor, xyz.Y * factor, xyz.Z * factor };
+      cmsCIELab out;
+      cmsXYZ2Lab (nullptr, &out, &xyz);
+      return lab{ float (out.L), float (out.a), float (out.b) };
+    };
+  for (const lab &color :
+       { lab{ 50, 0, 0 }, { 45, 20, -30 }, { 30, -12, 25 } })
+    if (const calibration probe{
+            "probe",
+            {},
+            { { "probe", color, light (color[0], color[1], color[2], 2) } } };
+        !_near (differences (probe, &doubled)[0].cie76, 0))
+      return 19;
   const auto one = checker_table (std::span (raw.patches).first (1));
   if (one.size () != 18
       || std::ranges::any_of (one,

@@ -49,8 +49,9 @@ _exposure_defaults (const panel_context &c, instance_id id)
       = std::ranges::find_if (image->stack, [] (const instance &i)
                                 { return i.params.is<exposure_settings> (); });
   return default_exposure (first != image->stack.end () && first->id == id,
-                           image->input != input_kind::rgb,
-                           image->input == input_kind::monochrome, c.baseline);
+                           image->input.kind != input_kind::rgb,
+                           image->input.kind == input_kind::monochrome,
+                           c.baseline);
 }
 
 panel_content

@@ -9,13 +9,14 @@
 #include "ops/channelmixerrgb/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
 #include "ops/sigmoid/settings.h"
-#include "ops/temperature/settings.h"
 #include "runtime/cache.h"
 #include "runtime/delivery.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
+#include "tests/unit/support/render.h"
 
 #include <barrier>
 #include <fstream>
@@ -277,7 +278,7 @@ main ()
   const auto raw = decode_source (raw_source);
   available.originals.emplace (raw.source, raw_source);
   image = *initial_edit (raw);
-  image.stack.back ().params = channelmixerrgb_settings{};
+  image.stack.erase (image.stack.begin () + 2);
   image.stack.push_back (
       { instance_id{ 5 }, exposure_settings{ 0, 0, true, 40 } });
   options = { photo_bounds (image, raw) };
@@ -292,12 +293,12 @@ main ()
   other.facts.active.width--;
   if (original == make_cache_key (*capture (), other))
     return 28;
-  const auto saved = image.stack[1].params;
-  cases::set (image.stack[1].params, &temperature_settings::red, 1.25f);
+  const auto saved = image.stack[0].params;
+  image.stack[0].params = rawprepare_settings{ { { 1.25f, 1, 1, 1 } } };
   if (cache.find (raw_key ())
       || _same (raw_image.pixels, evaluate_photo (capture (), raw).pixels))
     return 29;
-  image.stack[1].params = saved;
+  image.stack[0].params = saved;
   if (!_same (cache.find (raw_key ())->pixels,
               evaluate_photo (capture (), raw).pixels))
     return 30;

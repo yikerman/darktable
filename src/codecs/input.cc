@@ -6,6 +6,7 @@
 */
 
 #include "codecs/decoders/decoder.h"
+#include "codecs/icc.h"
 
 #include "dt_hl_hdr_to_hdr_cpu.h"
 #include "dt_hl_restore_alpha_cpu.h"
@@ -106,10 +107,49 @@ builtin_icc (dt_colorspaces_color_profile_type_t type)
 pinned_asset
 linear_icc (dt_colorspaces_color_profile_type_t working)
 {
-  if (working != DT_COLORSPACE_LIN_REC709
-      && working != DT_COLORSPACE_LIN_REC2020)
+  if (!linear_working (working))
     throw std::invalid_argument ("unsupported linear working profile");
   return builtin_icc (working);
+}
+
+std::array<float, 9>
+linear_primaries (const pinned_asset &profile)
+{
+  const auto from = icc::open (profile);
+  const icc_handle xyz (cmsCreateXYZProfile (), cmsCloseProfile);
+  if (cmsGetColorSpace (from.get ()) != cmsSigRgbData)
+    throw std::invalid_argument ("expected an RGB profile");
+  const std::unique_ptr<void, decltype (&cmsDeleteTransform)> transform (
+      cmsCreateTransform (from.get (), TYPE_RGB_DBL, xyz.get (), TYPE_XYZ_DBL,
+                          INTENT_RELATIVE_COLORIMETRIC,
+                          cmsFLAGS_NOCACHE | cmsFLAGS_NOOPTIMIZE),
+      cmsDeleteTransform);
+  if (!transform)
+    throw std::invalid_argument ("unsupported input profile transform");
+  using triple = std::array<double, 3>;
+  const auto at = [&] (const triple &rgb)
+    {
+      triple out;
+      cmsDoTransform (transform.get (), rgb.data (), out.data (), 1);
+      return out;
+    };
+  const triple columns[]{ at ({ 1, 0, 0 }), at ({ 0, 1, 0 }),
+                          at ({ 0, 0, 1 }) };
+  for (const triple &probe :
+       { triple{ 0, 0, 0 }, { .5, .25, .125 }, { .1, .7, .3 } })
+    {
+      const auto found = at (probe);
+      for (int j = 0; j < 3; ++j)
+        if (!(std::abs (found[j] - probe[0] * columns[0][j]
+                        - probe[1] * columns[1][j] - probe[2] * columns[2][j])
+              < 1e-3))
+          throw std::invalid_argument (
+              "the profile of a sensor must be linear");
+    }
+  std::array<float, 9> result;
+  for (int i = 0; i < 9; ++i)
+    result[i] = float (columns[i / 3][i % 3]);
+  return result;
 }
 
 pinned_asset
@@ -329,10 +369,13 @@ decoded_image
 decode_context::finish_cmyk (input_facts f, const void *interleaved, int bits,
                              bool inverted) const
 {
-  if (!f.embedded_profile)
+  const auto &chosen = color.assigned.type == DT_COLORSPACE_NONE
+                           ? f.embedded_profile
+                           : color.assigned.icc;
+  if (!chosen)
     throw std::invalid_argument ("CMYK input requires an ICC profile");
-  const auto profile = f.embedded_profile->bytes ();
-  const auto working_profile = linear_icc (working);
+  const auto profile = chosen->bytes ();
+  const auto working_profile = linear_icc (color.working);
   const auto linear = working_profile.bytes ();
   const icc_handle input (
       cmsOpenProfileFromMem (profile.data (), profile.size ()),
@@ -352,7 +395,7 @@ decode_context::finish_cmyk (input_facts f, const void *interleaved, int bits,
   if (!transform)
     throw std::invalid_argument ("unsupported CMYK input transform");
   const auto count = f.full.width * f.full.height;
-  f.working = working;
+  f.working = color.working;
   auto convert = [&]
     {
       std::vector<float> rgb (3 * count);
@@ -371,8 +414,15 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
       || pixels.format ()
              != sample_format{ color_model::rgb, channel_role::alpha })
     throw std::invalid_argument ("invalid decoded RGB frame");
-  const auto target = linear_icc (working);
-  f.working = working;
+  const auto &assigned = color.assigned;
+  const bool replaced = assigned.type != DT_COLORSPACE_NONE;
+  if (replaced && fallback == DT_COLORSPACE_LAB)
+    throw std::invalid_argument ("Lab samples take no input profile");
+  if (replaced)
+    fallback = assigned.type;
+  const auto &profile = replaced ? assigned.icc : f.embedded_profile;
+  const auto target = linear_icc (color.working);
+  f.working = color.working;
   if (fallback == DT_COLORSPACE_LAB)
     {
       const auto bytes = target.bytes ();
@@ -395,8 +445,8 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
       rgb.raw ()->set_host_dirty ();
       pixels = std::move (rgb);
     }
-  else if (f.embedded_profile)
-    pixels = _to_working (pixels, *f.embedded_profile, target, admit);
+  else if (profile)
+    pixels = _to_working (pixels, *profile, target, admit);
   else if (const auto transfer = dt_colorspaces_hdr_transfer (fallback))
     {
       auto linear = image_buffer::allocate (f.full, pixels.format ());
@@ -420,10 +470,11 @@ decode_context::finish_rgb (input_facts f, image_buffer pixels,
 
 decoded_image
 decode_source (const pinned_source &source, decode_quality quality,
-               dt_colorspaces_color_profile_type_t working,
-               const decode_admission &admit)
+               const decode_color &color, const decode_admission &admit)
 {
   const auto &codec = select_decoder (source.bytes ());
-  return codec.read ({ source, quality, working, admit });
+  auto image = codec.read ({ source, quality, color, admit });
+  image.facts.assigned = color.assigned;
+  return image;
 }
 }

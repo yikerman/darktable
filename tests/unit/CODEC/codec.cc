@@ -14,7 +14,6 @@
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "ops/sigmoid/settings.h"
-#include "ops/temperature/settings.h"
 #include "tests/unit/support/edits.h"
 
 #include <algorithm>
@@ -85,12 +84,13 @@ main ()
     return 2;
 
   edit raw{};
-  raw.input = input_kind::bayer;
-  raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
-                { instance_id{ 2 }, temperature_settings{ 2, 1, 1.5f } },
-                { instance_id{ 3 }, demosaic_settings{} },
-                { instance_id{ 4 }, channelmixerrgb_settings{} },
-                { instance_id{ 5 }, exposure_settings{ .deflicker = true } } };
+  raw.input.kind = input_kind::bayer;
+  raw.color = { DT_COLORSPACE_FILE, asset_id{ { 31 } }, color_gamut::rec2020 };
+  raw.stack
+      = { { instance_id{ 1 }, rawprepare_settings{ { { 2, 1, 1.5f, 1 } } } },
+          { instance_id{ 3 }, demosaic_settings{} },
+          { instance_id{ 4 }, channelmixerrgb_settings{} },
+          { instance_id{ 5 }, exposure_settings{ .deflicker = true } } };
   if (*decode_edit (encode_edit (cases::valid (raw))) != raw
       || *decode_edit (encode_edit (cases::valid (edit{}))) != edit{})
     return 3;

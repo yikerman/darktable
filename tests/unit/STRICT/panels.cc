@@ -125,7 +125,7 @@ _controls (photograph &photo)
       = std::make_shared<const decoded_image> (std::move (original));
   for (const auto *name :
        { "splittoning", "monochrome", "colorchecker", "crop", "retouch",
-         "velvia", "demosaic", "temperature", "exposure" })
+         "velvia", "demosaic", "exposure" })
     {
       auto document = document_session::open (photo.store, photo.version);
       auto &editor = document.editor;
@@ -136,14 +136,11 @@ _controls (photograph &photo)
       if (operation (name).reads != picture::rgb)
         {
           auto raw = *original;
-          raw.input = input_kind::bayer;
+          raw.input.kind = input_kind::bayer;
           raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
                         { instance_id{ 2 }, demosaic_settings{} },
                         other };
-          if (raw.stack[1].params.name == name)
-            raw.stack[1].id = id;
-          else
-            raw.stack.insert (raw.stack.begin () + 1, { id, defaults (name) });
+          raw.stack[1].id = id;
           editor.apply (cases::valid (raw));
           const panel_context context{ editor, actions, photo.events, {},
                                        0,      {},      {},           source };

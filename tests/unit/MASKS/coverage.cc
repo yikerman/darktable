@@ -212,16 +212,15 @@ main (int argc, char **argv)
   _check (
       _rejected ([&] { cases::make_coverage (folded, input, nullptr, {}); }));
 
+  // a mode acts on linear light without a limit, and alpha stays
   instance op{ creator, exposure_settings{ 1 }, true, left,
-               1,       DEVELOP_BLEND_SCREEN };
-  op.space = blend_space::display;
-  auto display = cases::blend_scene (input, candidate, op, children);
-  _close (display (27, 26), .875f);
-  _close (display (27, 26, 3), .3125f);
-  op.space = blend_space::lab;
-  op.mode = DEVELOP_BLEND_LAB_L;
-  auto lab = cases::blend_scene (input, candidate, op, children);
-  _check (lab (27, 26) > input (27, 26) && lab (27, 26, 3) == .3125f);
+               1,       DEVELOP_BLEND_RGB_G };
+  const auto green = cases::blend_scene (input, candidate, op, children);
+  for (int c = 0; c < 4; ++c)
+    _close (green (27, 26, c),
+            c == 1 ? std::lerp (input (27, 26, 1), candidate (27, 26, 1),
+                                children.at (left).value () (27, 26))
+                   : input (27, 26, c));
 
   const pinned_source source (std::array<std::uint8_t, 1>{ 81 });
   input_facts facts{};

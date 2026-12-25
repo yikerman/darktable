@@ -10,6 +10,8 @@
 
 #include "ir/operation_definition.hpp"
 
+#include <cmath>
+
 namespace dt::ops
 {
 static std::optional<exposure_settings>
@@ -34,12 +36,14 @@ extern const operation_spec exposure_spec = operation_definition<s>{
       { "compensate_bias", &s::compensate_bias, "compensate camera exposure" },
       { "compensate_highlights", &s::compensate_highlights,
         "compensate highlight preservation" } },
+  // black stays below the white
+  .valid = [] (const s &p) { return p.black < std::exp2 (-p.ev); },
   .order = 21,
   .initial = _initial,
   .lacks =
-      [] (const s &p, input_kind kind)
+      [] (const s &p, const input_traits &original)
     {
-      return p.deflicker && kind == input_kind::rgb
+      return p.deflicker && original.kind == input_kind::rgb
                  ? N_ ("the histogram of a raw file")
                  : nullptr;
     },

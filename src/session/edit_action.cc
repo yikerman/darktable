@@ -131,7 +131,6 @@ edit_actions::apply (const edit_command &command)
         return edit_result::rejected;
       item->opacity = change->opacity;
       item->mode = change->mode;
-      item->space = change->space;
       item->blend_ev = change->gain_ev;
       return store (std::move (next), {});
     }

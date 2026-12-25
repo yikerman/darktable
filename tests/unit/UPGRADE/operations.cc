@@ -117,7 +117,8 @@ _decode ()
       }
 
   // a damaged field is an invalid edit in every step that meets it
-  auto damaged = cases::read_bytes (dir / "encoding-3/sample-1.edit");
+  auto damaged = cases::read_bytes (
+      dir / ("encoding-" + std::to_string (edit_encoding)) / "sample-1.edit");
   *std::ranges::search (damaged, std::string_view ("amount")).begin () = 'b';
   if (_failure ([&] { decode_edit (damaged); }).empty ())
     return 6;

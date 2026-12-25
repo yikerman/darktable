@@ -211,8 +211,7 @@ image_stats (context &c, const record &a)
       {
         const auto p = open (from, stop);
         const auto root = adjusted (p, a);
-        const auto decoded = decode_source (original (p), decode_quality::full,
-                                            root->working);
+        const auto decoded = decode_original (*root, p.resources);
         check_canceled (stop);
         auto options
             = delivery_options (delivery, *root, decoded, color_model::rgb);
@@ -345,9 +344,9 @@ _replace (context &c, const std::vector<version_info> &versions,
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
             fresh.output_profile = p.root->output_profile;
-            const auto change
-                = style ? append_fragment (std::move (fresh), style->fragment)
-                        : validate_order (std::move (fresh));
+            const auto change = style ? replace_operations (std::move (fresh),
+                                                            style->fragment)
+                                      : validate_order (std::move (fresh));
             if (!change)
               {
                 refused.push_back (describe (

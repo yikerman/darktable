@@ -250,11 +250,17 @@ struct operation_spec : parameter_spec
   double order = 0;
   // the settings of a new edit of this original, if it has the operation
   std::function<std::optional<typed_settings> (const input_facts &)> initial{};
-  // the fact that the settings follow and an original of this kind lacks, or
-  // null. an edit with such settings is invalid
-  std::function<const char *(const typed_settings &, input_kind)> lacks{};
+  // the fact that the settings follow and such an original lacks, or null. an
+  // edit with such settings is invalid
+  std::function<const char *(const typed_settings &, const input_traits &)>
+      lacks{};
+  // whether the settings do what an edit should do once, such as adapting the
+  // light of the scene. those of a style then take the place of those of the
+  // photograph. an edit can still hold several
+  std::function<bool (const typed_settings &)> unique{};
   // how the operation changes where the sensor clips
-  std::function<sensor_levels (const typed_settings &, const sensor_levels &)>
+  std::function<sensor_levels (const typed_settings &, const operation_frame &,
+                               const sensor_levels &)>
       saturation{};
   // whether it reads operation_context::histogram
   std::function<bool (const typed_settings &)> histogram{};
@@ -308,8 +314,10 @@ struct bound_operation
   // all memory of a call that reads the given number of samples
   std::size_t scratch (std::size_t pixels, const operation_frame &frame) const;
   frame_change geometry (const operation_frame &frame) const;
-  const char *lacks (input_kind input) const;
-  sensor_levels saturation (const sensor_levels &input) const;
+  const char *lacks (const input_traits &original) const;
+  bool unique () const;
+  sensor_levels saturation (const operation_frame &frame,
+                            const sensor_levels &input) const;
   bool histogram () const;
 };
 

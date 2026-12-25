@@ -27,9 +27,11 @@ main ()
     original.source = source_id{ { 3 } };
     original.output = print;
     original.output_profile = profile;
-    original.stack = { { first, exposure_settings{ 1 }, true, shared },
-                       { second, exposure_settings{ -1 }, false, shared },
-                       { instance_id{ 6 }, channelmixerrgb_settings{} } };
+    original.stack
+        = { { first, exposure_settings{ 1 }, true, shared },
+            { second, exposure_settings{ -1 }, false, shared },
+            { instance_id{ 6 },
+              channelmixerrgb_settings{ scene_illuminant::as_shot } } };
     original.masks
         = { { shared, { first, members } },
             { red,

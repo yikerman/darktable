@@ -82,7 +82,7 @@ main ()
     if (selected->document.version ().id != page.cell (1).id)
       return 8;
     const auto root = selected->document.editor.current ();
-    auto *control = library.editor ()->exposure_slider (instance_id{ 4 });
+    auto *control = library.editor ()->exposure_slider (instance_id{ 3 });
     if (!control)
       return 9;
     gtk_spin_button_spin (bauhaus::entry (control), GTK_SPIN_STEP_FORWARD, .1);

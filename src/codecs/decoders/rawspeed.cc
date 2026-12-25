@@ -179,8 +179,8 @@ _preview (const decode_context &ctx, const Exiv2::Image &file,
     throw std::invalid_argument ("invalid embedded JPEG");
   const pinned_source data (
       encoded_bytes{ preview.pData (), preview.size () });
-  auto result
-      = decode_source (data, decode_quality::full, ctx.working, ctx.admit);
+  auto result = decode_source (data, decode_quality::full, ctx.color.working,
+                               ctx.admit);
   auto &f = result.facts;
   result.source = ctx.source.id ();
   f.quality = ctx.quality;
@@ -346,12 +346,20 @@ _sensor (const decode_context &ctx, rawspeed::RawDecoder &decoder,
   if (!mono)
     {
       f.calibration_illuminant = 21;
-      auto &matrix = f.xyz_to_camera.emplace ();
-      for (int i = 0; i < 9; ++i)
-        matrix[i] = float (m.colorMatrix[i]);
-      auto &neutral = f.as_shot_neutral.emplace ();
-      for (int i = 0; i < 3; ++i)
-        neutral[i] = (*m.wbCoeffs)[1] / (*m.wbCoeffs)[i];
+      if (four && !m.wbCoeffs)
+        throw std::invalid_argument ("invalid four-color sensor calibration");
+      if (m.colorMatrix.size () >= 9)
+        {
+          auto &matrix = f.xyz_to_camera.emplace ();
+          for (int i = 0; i < 9; ++i)
+            matrix[i] = float (m.colorMatrix[i]);
+        }
+      if (m.wbCoeffs)
+        {
+          auto &neutral = f.as_shot_neutral.emplace ();
+          for (int i = 0; i < 3; ++i)
+            neutral[i] = (*m.wbCoeffs)[1] / (*m.wbCoeffs)[i];
+        }
       if (four)
         {
           auto &fourth = f.fourth.emplace ();
@@ -439,13 +447,19 @@ _read ([[maybe_unused]] const decode_context &ctx)
       }
   if (facts.decoder == image_decoder::monochrome)
     return decoded;
-  if (!std::ranges::all_of (*facts.as_shot_neutral, [] (float n)
-                              { return n > 0 && std::isfinite (n); })
-      || !std::ranges::all_of (*facts.xyz_to_camera,
-                               [] (float n) { return std::isfinite (n); })
-      || std::ranges::all_of (*facts.xyz_to_camera,
-                              [] (float n) { return n == 0; }))
-    throw std::invalid_argument ("invalid camera calibration");
+  // a library fills in zeros for what the file or its camera list lacks
+  if (auto &n = facts.as_shot_neutral;
+      n
+      && !std::ranges::all_of (*n, [] (float v)
+                                 { return v > 0 && std::isfinite (v); }))
+    n.reset ();
+  if (auto &m = facts.xyz_to_camera;
+      m
+      && (!std::ranges::all_of (*m, [] (float v) { return std::isfinite (v); })
+          || std::ranges::all_of (*m, [] (float v) { return v == 0; })))
+    m.reset ();
+  if (facts.fourth && !(facts.as_shot_neutral && facts.xyz_to_camera))
+    throw std::invalid_argument ("invalid four-color sensor calibration");
   return decoded;
 #else
   throw std::invalid_argument ("camera decoders disabled");

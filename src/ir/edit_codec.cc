@@ -406,7 +406,6 @@ _parts (IO &io, auto &image)
         _number (io, item.coverage->value);
       _number (io, item.opacity);
       _enum (io, item.mode, UINT32_MAX);
-      _enum (io, item.space, std::uint32_t (blend_space::lab));
       _number (io, item.blend_ev);
       _text (io, item.name, 4096);
     }
@@ -439,7 +438,16 @@ _edit (IO &io, auto &image)
   _version (io);
   _require (io.tag ("source"));
   io.bytes (image.source.bytes.data (), image.source.bytes.size ());
-  _enum (io, image.input, std::uint32_t (input_kind::monochrome));
+  _enum (io, image.input.kind, std::uint32_t (input_kind::monochrome));
+  _enum (io, image.input.color, std::uint32_t (sensor_color::as_shot));
+  _require (io.tag ("color"));
+  bool replaced = image.color.profile != DT_COLORSPACE_NONE;
+  _flag (io, replaced);
+  if (replaced)
+    _enum (io, image.color.profile, DT_COLORSPACE_LAST - 1);
+  if (_present (io, image.color.icc))
+    io.bytes (image.color.icc->bytes.data (), image.color.icc->bytes.size ());
+  _enum (io, image.color.gamut, std::uint32_t (color_gamut::rec2020));
   _enum (io, image.working, DT_COLORSPACE_LAST - 1);
   auto &t = image.output;
   _require (io.tag ("output"));

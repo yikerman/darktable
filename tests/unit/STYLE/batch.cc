@@ -198,7 +198,7 @@ main ()
   std::ofstream (shot) << "b";
   const auto c = import_source (store, events, shot);
   edit raw{};
-  raw.input = input_kind::bayer;
+  raw.input.kind = input_kind::bayer;
   raw.source = find_version (store, c)->source;
   raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
                 { instance_id{ 2 }, demosaic_settings{} } };

@@ -82,6 +82,30 @@ typedef enum dt_colorspaces_color_profile_type_t
   DT_COLORSPACE_LAST = 30
 } dt_colorspaces_color_profile_type_t;
 
+// the linear RGB spaces that a picture can be edited in
+static inline bool
+linear_working (const dt_colorspaces_color_profile_type_t type)
+{
+  return type == DT_COLORSPACE_LIN_REC709 || type == DT_COLORSPACE_LIN_REC2020
+         || type == DT_COLORSPACE_PROPHOTO_RGB;
+}
+
+// how far the colors of an original may reach
+namespace dt
+{
+enum class color_gamut
+{
+  unlimited,
+  rec709,
+  adobe_rgb,
+  rec2020
+};
+}
+
+/* CIE 1931 chromaticity, with the digits of the built-in profiles */
+#define DT_D65_X .31271
+#define DT_D65_Y .32902
+
 /* Built-in CICP HDR profiles use RGB transfer functions, not ICC shapers. */
 static inline int
 dt_colorspaces_hdr_transfer (const dt_colorspaces_color_profile_type_t type)

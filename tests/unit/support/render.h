@@ -49,19 +49,29 @@ on_sensor (const operation_values &op, const image_buffer &input,
       .pixels;
 }
 
-// the sensor's samples as fractions between black and white
+// gains that leave the colors of a sensor as they are
+inline constexpr std::array<float, 4> unbalanced{ 1, 1, 1, 1 };
+
+// the complete plane of a sensor as numbers
 inline image_buffer
-normalized (const decoded_image &original)
+sensor_codes (const decoded_image &original)
 {
   if (!original.integer_mosaic ())
-    return on_sensor (rawprepare_settings{},
-                      std::get<image_buffer> (original.pixels), original);
+    return std::get<image_buffer> (original.pixels);
   const auto &codes = original.raw ();
   const auto r = codes.bounds ();
   auto samples = image_buffer::allocate (r, codes.format ());
   for (int y = r.y; y < r.y + r.height; ++y)
     for (int x = r.x; x < r.x + r.width; ++x)
       samples (x, y) = codes (x, y);
-  return on_sensor (rawprepare_settings{}, samples, original);
+  return samples;
+}
+
+// the sensor's samples as fractions between black and white
+inline image_buffer
+normalized (const decoded_image &original)
+{
+  return on_sensor (rawprepare_settings{ unbalanced }, sensor_codes (original),
+                    original);
 }
 }

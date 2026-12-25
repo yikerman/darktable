@@ -44,8 +44,7 @@ _render (const sheet &images, const box &item, double density,
   const auto &original = photo.resources.originals.at (photo.root->source);
   if (!original)
     throw std::invalid_argument (_ ("original is offline or has changed"));
-  const auto decoded
-      = decode_source (*original, decode_quality::full, photo.root->working);
+  const auto decoded = decode_original (*photo.root, photo.resources);
   check_canceled (stop);
   const auto full = photo_bounds (*photo.root, decoded);
   const auto position = place (measure (plan.setup), item, full);
@@ -244,13 +243,15 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
               if (!file)
                 throw std::invalid_argument (
                     _ ("original is offline or has changed"));
-              const auto fresh = initial_edit (
-                  decode_source (*file, decode_quality::full, root.working));
+              const auto fresh
+                  = initial_edit (decode_original (root, photo.resources));
               root.stack = fresh->stack;
               root.masks.clear ();
             }
-          const auto styled
-              = checked (append_fragment (std::move (root), style.fragment));
+          const auto styled = checked (
+              result.plan.append
+                  ? append_fragment (std::move (root), style.fragment)
+                  : replace_operations (std::move (root), style.fragment));
           auto &r = photo.resources;
           r.originals.insert (style.resources.originals.begin (),
                               style.resources.originals.end ());

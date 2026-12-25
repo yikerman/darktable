@@ -76,7 +76,7 @@ _raw (const cases::profile &paths)
       if (!stage.histogram || stage.histogram->counts != h.counts)
         return 7;
       const auto transform = resolve_exposure (
-          e, camera_exposure (recorded),
+          e, camera_exposure (recorded.facts),
           deflicker_ev (*stage.histogram, e.percentile, e.target));
       if (transform.scale != .25f)
         return 8;

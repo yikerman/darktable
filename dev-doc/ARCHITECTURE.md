@@ -34,7 +34,8 @@ every `#include`.
 
 ## From a file to pixels
 
-1. `decode_source()` turns the pinned bytes of an original into a `decoded_image`.
+1. `decode_source()` turns the pinned bytes of an original into a `decoded_image`, and `decode_original()` with the
+   colors that an edit gives it.
 2. A `document_session` holds the edit of one version, with undo and saving.
 3. `capture_request()` freezes the edit, everything it refers to, the target, the region and the measurements.
 4. `prepare_render()` derives the steps. `prepare_photo()` adds decoded nested originals and whole-image analysis.

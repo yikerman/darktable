@@ -160,9 +160,17 @@ insert_instance (edit image, instance item,
                                          std::optional<instance_id> before
                                          = {});
 
-// at the end of the stack, under identities that the edit does not use
+// at the end of the stack, under identities that the edit does not use. an
+// instance for the whole picture whose settings are unique takes the place and
+// the identity of such a one in the edit, the first that of the first
 [[nodiscard]] edit_change append_fragment (edit image,
                                            const valid_fragment &added);
+
+// the same, but the added operations take the place of those with their name.
+// a new edit already holds some, and exposure or the adaptation to the light
+// of the scene must not act twice
+[[nodiscard]] edit_change replace_operations (edit image,
+                                              const valid_fragment &added);
 
 // copy [first, last] immediately after last. the caller reserves consecutive
 // fresh IDs across history branches, in stack order for instances and ID order

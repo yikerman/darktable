@@ -150,8 +150,6 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
       { _ ("radius"), _ ("density"), _ ("hardness"), _ ("ignore") });
 
   auto *blend = _section (root.get (), _ ("blending"));
-  space = _choice (blend, _ ("space"),
-                   { _ ("scene RGB"), _ ("display RGB"), _ ("Lab") });
   mode = _choice (blend, _ ("blend mode"));
   reverse = _check (blend, _ ("reverse"));
   mix = _number (blend, _ ("opacity (%)"), 0, 100, .1, 100);
@@ -168,9 +166,7 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
                 flags = dt_develop_blend_mode_t (
                     unsigned (flags) | unsigned (DEVELOP_BLEND_REVERSE));
               send (
-                  set_blend{ *id, _value (mix) / 100, flags,
-                             blend_space (gtk_drop_down_get_selected (space)),
-                             _value (gain) });
+                  set_blend{ *id, _value (mix) / 100, flags, _value (gain) });
             });
   forms = _choice (root.get (), _ ("mask"));
   auto *link = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4));
@@ -246,12 +242,6 @@ mask_editor::mask_editor (GtkBox *page, GtkWidget *canvas,
                take_canvas ();
                refresh (form ());
              });
-  connect (space, "notify::selected",
-           [this]
-             {
-               if (!updating)
-                 refresh_modes (DEVELOP_BLEND_NORMAL2);
-             });
   connect (tools, "notify::selected",
            [this]
              {
@@ -309,62 +299,35 @@ mask_editor::item (instance_id id) const
 void
 mask_editor::refresh_modes (dt_develop_blend_mode_t flags)
 {
-  static const char *labels[]{ nullptr,
-                               nullptr,
-                               N_ ("lighten"),
-                               N_ ("darken"),
-                               N_ ("multiply"),
-                               N_ ("average"),
-                               N_ ("add"),
-                               N_ ("subtract"),
-                               N_ ("difference"),
-                               N_ ("screen"),
-                               N_ ("overlay"),
-                               N_ ("soft light"),
-                               N_ ("hard light"),
-                               N_ ("vivid light"),
-                               N_ ("linear light"),
-                               N_ ("pin light"),
-                               N_ ("lightness"),
-                               N_ ("chromaticity"),
-                               N_ ("hue"),
-                               N_ ("color"),
-                               nullptr,
-                               nullptr,
-                               N_ ("color adjustment"),
-                               N_ ("absolute difference"),
-                               N_ ("normal"),
-                               N_ ("bounded"),
-                               N_ ("Lab lightness"),
-                               N_ ("Lab color"),
-                               N_ ("HSV value"),
-                               N_ ("HSV color"),
-                               "L*",
-                               "a*",
-                               "b*",
-                               N_ ("red"),
-                               N_ ("green"),
-                               N_ ("blue"),
-                               nullptr,
-                               N_ ("subtract inverse"),
-                               N_ ("divide"),
-                               N_ ("divide inverse"),
-                               N_ ("geometric mean"),
-                               N_ ("harmonic mean") };
-  static_assert (std::size (labels) == DEVELOP_BLEND_HARMONIC_MEAN + 1);
+  static constexpr std::pair<dt_develop_blend_mode_t, const char *> choices[]{
+    { DEVELOP_BLEND_NORMAL2, N_ ("normal") },
+    { DEVELOP_BLEND_MULTIPLY, N_ ("multiply") },
+    { DEVELOP_BLEND_AVERAGE, N_ ("average") },
+    { DEVELOP_BLEND_ADD, N_ ("add") },
+    { DEVELOP_BLEND_SUBTRACT, N_ ("subtract") },
+    { DEVELOP_BLEND_DIFFERENCE, N_ ("difference") },
+    { DEVELOP_BLEND_DIFFERENCE2, N_ ("absolute difference") },
+    { DEVELOP_BLEND_LIGHTNESS, N_ ("lightness") },
+    { DEVELOP_BLEND_CHROMATICITY, N_ ("chromaticity") },
+    { DEVELOP_BLEND_RGB_R, N_ ("red") },
+    { DEVELOP_BLEND_RGB_G, N_ ("green") },
+    { DEVELOP_BLEND_RGB_B, N_ ("blue") },
+    { DEVELOP_BLEND_SUBTRACT_INVERSE, N_ ("subtract inverse") },
+    { DEVELOP_BLEND_DIVIDE, N_ ("divide") },
+    { DEVELOP_BLEND_DIVIDE_INVERSE, N_ ("divide inverse") },
+    { DEVELOP_BLEND_GEOMETRIC_MEAN, N_ ("geometric mean") },
+    { DEVELOP_BLEND_HARMONIC_MEAN, N_ ("harmonic mean") }
+  };
   modes.clear ();
   std::vector<std::string> names;
-  const auto model = blend_space (gtk_drop_down_get_selected (space));
-  gtk_widget_set_sensitive (GTK_WIDGET (gain), model == blend_space::scene);
   guint n = 0;
-  for (guint i = 0; i < std::size (labels); ++i)
-    if (supports_blend (model, dt_develop_blend_mode_t (i)))
-      {
-        if (i == (flags & DEVELOP_BLEND_MODE_MASK))
-          n = modes.size ();
-        modes.push_back (dt_develop_blend_mode_t (i));
-        names.push_back (_ (labels[i]));
-      }
+  for (const auto &[choice, label] : choices)
+    {
+      if (unsigned (choice) == (flags & DEVELOP_BLEND_MODE_MASK))
+        n = modes.size ();
+      modes.push_back (choice);
+      names.push_back (_ (label));
+    }
   _options (mode, names, n);
 }
 
@@ -393,7 +356,6 @@ mask_editor::refresh (std::optional<mask_id> focus)
       const auto &entry = present (find_instance (doc, *id));
       if (!focus)
         focus = entry.coverage;
-      gtk_drop_down_set_selected (space, unsigned (entry.space));
       refresh_modes (entry.mode);
       gtk_check_button_set_active (reverse,
                                    (entry.mode & DEVELOP_BLEND_REVERSE) != 0);

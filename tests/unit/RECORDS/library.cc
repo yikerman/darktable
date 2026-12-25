@@ -274,9 +274,9 @@ _library (const cases::profile &paths, edit_events &events)
     {
       auto document = document_session::open (store, id);
       auto image = *document.editor.current ();
-      auto light = image.stack.back ().params.as<exposure_settings> ();
+      auto light = image.stack[2].params.as<exposure_settings> ();
       light.ev += .125f;
-      image.stack.back ().params = light;
+      image.stack[2].params = light;
       document.editor.apply (cases::valid (image));
       check (document.save (store, events));
       return *document.version ().head;
