@@ -81,7 +81,7 @@ mkdir -p build/try && env -u WAYLAND_DISPLAY -u DISPLAY GDK_BACKEND=x11 GSK_REND
 
 - One logical change each. Say briefly what you ran and what you did not, and that AI helped write it. Use the
   [template](.github/pull_request_template.md).
-- New visible strings need `_()`. New preferences need an entry in `data/darktableconfig.xml.in`.
+- New visible strings need `_()`.
 - What a user can notice needs an entry in `RELEASE_NOTES.md`, in the same pull request but a commit of its own
   (`RELEASE_NOTES.md: what changed`), under a heading that exists, worded like its neighbors. Refactoring, tests, CI,
   translations and regressions of the same cycle need none. Leave the camera support sections alone. If you cannot
