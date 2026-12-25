@@ -41,10 +41,6 @@ void fields(auto &params, auto visit)
   }
   else if constexpr(std::is_same_v<T, white_balance>) visit("gains", p.gains);
   else if constexpr(std::is_same_v<T, calibration>) visit("illuminant", p.illuminant);
-  else if constexpr(std::is_same_v<T, crop>)
-  {
-    visit("left", p.left); visit("top", p.top); visit("right", p.right); visit("bottom", p.bottom);
-  }
   else if constexpr(std::is_same_v<T, overlay>) { visit("revision", p.revision); visit("through", p.through); }
   else if constexpr(std::is_same_v<T, sigmoid_settings>)
   {
@@ -154,7 +150,7 @@ struct core_operation
 
 const core_operation core[]{
   {"rawprepare", raw_prepare{}}, {"temperature", white_balance{}}, {"demosaic", demosaic{}},
-  {"exposure", exposure{}}, {"calibration", calibration{}}, {"crop", crop{}}, {"overlay", overlay{}},
+  {"exposure", exposure{}}, {"calibration", calibration{}}, {"overlay", overlay{}},
   {"colorcontrast", color_contrast{}}, {"sigmoid", sigmoid_settings{}}, {"blur", blur{}},
   {"noise", seeded_noise{0, 0}}, {"clone", clone_patch{0, 0, 1, 1, 0, 0}}
 };

@@ -4,7 +4,7 @@ add_library(dt_operations STATIC ${DT_SRC}/develop/render/operation.cc)
 target_link_libraries(dt_operations PUBLIC dt_fields dt_device dt_target dt_input_image)
 
 function(dt_operation name)
-  cmake_parse_arguments(OP "PANEL" "" "KERNELS;LIBRARIES" ${ARGN})
+  cmake_parse_arguments(OP "PANEL;QUICK" "" "KERNELS;LIBRARIES" ${ARGN})
   if(OP_UNPARSED_ARGUMENTS OR NOT name MATCHES "^[a-z][a-z0-9_]*$")
     message(FATAL_ERROR "Invalid operation declaration: ${name}")
   endif()
@@ -21,18 +21,23 @@ function(dt_operation name)
   if(BUILD_DESKTOP AND OP_PANEL)
     target_sources(dt_panels PRIVATE "${dir}/panel.cc")
     set_property(TARGET dt_fields APPEND PROPERTY DT_CUSTOM_PANELS "${name}")
+    if(OP_QUICK)
+      set_property(TARGET dt_fields APPEND PROPERTY DT_CUSTOM_QUICK "${name}")
+    endif()
   endif()
 endfunction()
 
 function(dt_bind_operations)
   get_property(names TARGET dt_fields PROPERTY DT_OPERATIONS)
   get_property(panels TARGET dt_fields PROPERTY DT_CUSTOM_PANELS)
+  get_property(quick TARGET dt_fields PROPERTY DT_CUSTOM_QUICK)
   set(declarations "")
   set(specs "")
   set(kernels "")
   set(lookups "")
   set(custom "")
   set(builders "")
+  set(quick_builders "")
   foreach(name IN LISTS names)
     string(APPEND declarations "extern const operation_spec ${name}_spec;\n")
     string(APPEND specs "  &ops::${name}_spec,\n")
@@ -41,6 +46,10 @@ function(dt_bind_operations)
     if(name IN_LIST panels)
       string(APPEND custom "panel_content ${name}_panel(const panel_context &, instance_id);\n")
       string(APPEND builders "  if(name == \"${name}\") return ops::${name}_panel;\n")
+    endif()
+    if(name IN_LIST quick)
+      string(APPEND custom "panel_content ${name}_quick(const panel_context &, instance_id);\n")
+      string(APPEND quick_builders "  if(name == \"${name}\") return ops::${name}_quick;\n")
     endif()
   endforeach()
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/operation_fields.inc" CONTENT
@@ -73,6 +82,10 @@ namespace dt {
 static auto _builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::build)
 {
 @builders@  return nullptr;
+}
+static auto _quick_builder([[maybe_unused]] std::string_view name) -> decltype(panel_definition::quick)
+{
+@quick_builders@  return nullptr;
 }
 }
 " @ONLY)

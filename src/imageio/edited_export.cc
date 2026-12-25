@@ -83,7 +83,7 @@ const encoder *_check(const pinned_export &job)
   const auto format = ink ? sample_format{color_model::cmyk, channel_role::ink}
                           : sample_format{color_model::rgb, channel_role::alpha};
   const bool ink_depth = options.depth == precision::u8 || options.depth == precision::u16;
-  if(options.quality != render_quality::full || options.display || options.uncropped
+  if(options.quality != render_quality::full || options.display || !options.unframed.empty()
      || options.format != format || (ink && (out.discard_alpha || !ink_depth)))
     throw std::invalid_argument("unsupported file delivery");
   if(out.mask_name && (!options.plane || out.mask_name->empty() || !_text(*out.mask_name)))

@@ -59,13 +59,6 @@ struct calibration
   bool operator==(const calibration &) const = default;
 };
 
-struct crop
-{
-  // half-open edges in the input's normalized coordinates
-  float left = 0, top = 0, right = 1, bottom = 1;
-  bool operator==(const crop &) const = default;
-};
-
 struct overlay
 {
   // no revision denotes this edit. no stage denotes the final working image.
@@ -100,8 +93,17 @@ struct clone_patch
 };
 
 using settings = std::variant<exposure, color_contrast, raw_prepare, white_balance, demosaic,
-                              calibration, crop, overlay, blur, seeded_noise, clone_patch, sigmoid_settings,
+                              calibration, overlay, blur, seeded_noise, clone_patch, sigmoid_settings,
                               operation_values>;
+
+// null for an operation that keeps the frame of its input
+inline const operation_geometry *geometry_of(const settings &params)
+{
+  const auto *op = std::get_if<operation_values>(&params);
+  if(!op) return nullptr;
+  const auto &geometry = operation(op->name).geometry;
+  return geometry ? &*geometry : nullptr;
+}
 
 enum class channel { red, green, blue };
 

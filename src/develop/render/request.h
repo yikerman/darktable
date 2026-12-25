@@ -11,6 +11,7 @@
 #include "common/revision_refs.h"
 #include "develop/exposure_edit.h"
 #include "develop/render/buffer.h"
+#include <set>
 #include <stdexcept>
 
 namespace dt
@@ -63,12 +64,18 @@ struct render_options
   dither dithering = dither::none;
   std::map<source_id, exposure_facts> exposure{};
   std::optional<instance_id> through{};
-  std::optional<instance_id> uncropped{};
+  // instances of this edit whose change of frame the view leaves out, such as
+  // a crop while its edges are adjusted
+  std::set<instance_id> unframed{};
   std::optional<mask_id> plane{};
   std::optional<display_targets> display{};
   std::vector<measurement_request> measurements{};
   bool detail = false;
 };
+
+// show the frame at the input of an instance: leave out every change of frame from
+// there on. no effect if the edit lacks the instance
+void unframe(render_options &options, const edit &image, instance_id from);
 
 struct render_request
 {

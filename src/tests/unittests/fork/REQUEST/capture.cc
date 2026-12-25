@@ -6,6 +6,7 @@
 */
 
 #include "develop/render/request.h"
+#include "develop/operations/crop/settings.h"
 
 #include <stdexcept>
 
@@ -18,7 +19,7 @@ int main()
   available.originals.emplace(source.id(), source);
   edit image{};
   image.source = source.id();
-  image.stack = {{instance_id{5}, exposure{1}}, {instance_id{7}, crop{.25f}}};
+  image.stack = {{instance_id{5}, exposure{1}}, {instance_id{7}, crop_settings{.25f}.values()}};
   auto root = std::make_shared<const edit>(image);
 
   render_options options{{7, 13, 5, 3}};
@@ -30,7 +31,7 @@ int main()
   options.purpose = render_purpose::preview;
   options.grid.scale = .5;
   options.depth = precision::f32;
-  options.uncropped = instance_id{7};
+  options.unframed = {instance_id{7}};
   options.measurements.push_back({measurement_kind::picker, measurement_space::working,
                                    {7, 13, 1, 1}, instance_id{5}});
   const dt_color_target_t hdr{DT_COLORSPACE_PQ_REC2020, "", DT_INTENT_PERCEPTUAL, 0, 2000};
@@ -44,10 +45,10 @@ int main()
   available = {};
 
   if(file->options.depth != precision::u16 || file->options.dithering != dither::automatic
-     || file->options.grid.scale != 1 || file->options.uncropped || !file->options.measurements.empty())
+     || file->options.grid.scale != 1 || !file->options.unframed.empty() || !file->options.measurements.empty())
     return 2;
   if(preview->options.measurements.size() != 1 || preview->options.grid.scale != .5
-     || preview->options.uncropped != instance_id{7} || preview->delivery.settings != hdr) return 3;
+     || preview->options.unframed != std::set{instance_id{7}} || preview->delivery.settings != hdr) return 3;
   if(preview->closure.root != file->closure.root || file->delivery.settings.type != DT_COLORSPACE_SRGB
      || file->closure.root->stack.size() != 2 || file->original().bytes()[1] != 3) return 4;
 }

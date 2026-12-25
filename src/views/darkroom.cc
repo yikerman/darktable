@@ -637,9 +637,6 @@ void darkroom::request(screen &s)
     const auto root = s.reference ? s.reference : doc.editor.current();
     render_options options{};
     if(&s == &primary) adjust_view(s.canvas, options);
-    // the panels hear of a removed instance after this view
-    if(options.uncropped && std::ranges::find(root->stack, *options.uncropped, &instance::id) == root->stack.end())
-      options.uncropped.reset();
     options.region = photo_bounds(*root, *source, options);
     for(auto &reading : s.readings)
       if(reading.kind != measurement_kind::picker) reading.region = options.region;

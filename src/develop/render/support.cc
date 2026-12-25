@@ -12,19 +12,48 @@
 
 #include <HalideBuffer.h>
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace dt
 {
+// the corners enclose the window, because straight lines remain straight. an
+// output window beside the picture still receives the nearest sample
+static pixel_rect _source(const operation_geometry &geometry, const operation_values &params, pixel_rect frame,
+                          pixel_rect output, int radius)
+{
+  const double left = output.x - .5, top = output.y - .5;
+  const double right = left + output.width, bottom = top + output.height;
+  double x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+  for(const auto corner : {pixel_point{left, top}, {right, top}, {left, bottom}, {right, bottom}})
+  {
+    const auto p = geometry.reverse(params, frame, corner);
+    x0 = std::min(x0, p.x);
+    y0 = std::min(y0, p.y);
+    x1 = std::max(x1, p.x);
+    y1 = std::max(y1, p.y);
+  }
+  const auto from = [=](double edge, int start, int extent) {
+    return int(std::clamp<double>(std::floor(edge + .5 - radius), start, start + extent - 1.));
+  };
+  const auto to = [=](double edge, int first, int end) {
+    return int(std::clamp<double>(std::ceil(edge + .5 + radius), first + 1., end));
+  };
+  const int x = from(x0, frame.x, frame.width), y = from(y0, frame.y, frame.height);
+  return {x, y, to(x1, x, frame.x + frame.width) - x, to(y1, y, frame.y + frame.height) - y};
+}
+
 pixel_rect required_input(const settings &params, pixel_rect frame, pixel_rect output, double scale)
 {
-  if(intersection(frame, output) != output) throw std::invalid_argument("request outside frame");
+  if(intersection(output_frame(params, frame), output) != output) throw std::invalid_argument("request outside frame");
   if(std::holds_alternative<blur>(params) || std::holds_alternative<operation_values>(params))
   {
     const auto *filter = std::get_if<blur>(&params);
     const std::int64_t r = filter ? filter->radius : support_for(
         std::get<operation_values>(params), {frame.width, frame.height, scale}).radius;
     if(r < 0) return frame;
+    if(const auto *geometry = geometry_of(params))
+      return _source(*geometry, std::get<operation_values>(params), frame, output, int(r));
     if(!r) return output;
     const auto x = std::max<std::int64_t>(frame.x, output.x - r);
     const auto y = std::max<std::int64_t>(frame.y, output.y - r);

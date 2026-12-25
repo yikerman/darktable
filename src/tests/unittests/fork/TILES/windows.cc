@@ -6,6 +6,7 @@
 */
 
 #include "develop/render/tiles.h"
+#include "develop/operations/crop/settings.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
 
@@ -104,7 +105,7 @@ int main()
     if(remote.pixels(54, 49, c) != cold.pixels(8, 13, c)) return 6;
 
   image.stack.resize(5);
-  image.stack.insert(image.stack.begin() + 2, {instance_id{8}, crop{.11f, .17f, .93f, .89f}});
+  image.stack.insert(image.stack.begin() + 2, {instance_id{8}, crop_settings{.11f, .17f, .93f, .89f}.values()});
   for(double scale : {.375, 1., 1.75})
   {
     options.grid = {scale, .25, -.125};

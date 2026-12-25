@@ -6,6 +6,7 @@
 */
 
 #include "develop/edit_order.h"
+#include "develop/operations/crop/settings.h"
 #include <limits>
 
 using namespace dt;
@@ -18,7 +19,7 @@ int main()
 
   edit image;
   image.stack = {{upstream, exposure{}}, {producer, exposure{1}, false, group},
-                 {trim, crop{.25f, .25f, .75f, .75f}}, {consumer, exposure{-1}, true, group},
+                 {trim, crop_settings{.25f, .25f, .75f, .75f}.values()}, {consumer, exposure{-1}, true, group},
                  {self, overlay{{}, trim}}, {external, overlay{revision_id{19}, trim}}};
   image.masks = {{shared, {upstream, .5f}},
                  {group, {producer, mask_group{{nested, DT_MASKS_COMBINE_REPLACE},

@@ -6,6 +6,7 @@
 */
 
 #include "views/darkroom.hpp"
+#include "develop/operations/crop/settings.h"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
 
@@ -57,6 +58,8 @@ static std::string _move(GtkWidget *widget, pixel_point p)
   return "mousemove --window %1 " + std::to_string(int(to.x)) + " " + std::to_string(int(to.y)) + " ";
 }
 
+static std::optional<panel_context> panel;
+
 // records what a tool is told
 struct probe
 {
@@ -66,7 +69,7 @@ struct probe
   std::optional<pixel_point> input{}; // the pointer in the input of the target
   std::shared_ptr<canvas_claim> claim{};
 
-  canvas_tool tool(std::optional<instance_id> uncropped = {})
+  canvas_tool tool(std::optional<instance_id> unframed = {})
   {
     canvas_tool t{
       .drag = [this](drag_phase phase, pointer_sample p, const canvas_frame &frame) {
@@ -82,12 +85,12 @@ struct probe
       .key = [this](tool_key key) { return key == tool_key::accept && ++accepted; },
       .ended = [this] { ++ended; }
     };
-    if(uncropped) t.view = [uncropped](render_options &options) { options.uncropped = uncropped; };
+    if(unframed)
+      t.view = [unframed](render_options &options) { unframe(options, *panel->editor.current(), *unframed); };
     return t;
   }
 };
 
-static std::optional<panel_context> panel;
 static panel_content _panel(const panel_context &context, instance_id)
 {
   panel.emplace(context);
@@ -113,13 +116,13 @@ int main()
   const instance_id light{1}, frame{2};
   auto doc = document_session::open(store, photo);
   auto initial = *doc.editor.current();
-  initial.stack = {{light, exposure{1}}, {frame, crop{.2f, 0, .8f, 1}}};
+  initial.stack = {{light, exposure{1}}, {frame, crop_settings{.2f, 0, .8f, 1}.values()}};
   doc.editor.apply(initial);
   _check(doc.save(store, events));
 
   const panel_definition panels[]{
     {"exposure", "exposure", std::holds_alternative<exposure>, nullptr},
-    {"crop", "crop", std::holds_alternative<crop>, _panel}
+    {"crop", "crop", nullptr, _panel}
   };
   auto *window = GTK_WINDOW(gtk_application_window_new(app));
   gtk_window_set_title(window, "dt-canvas");
@@ -167,7 +170,7 @@ int main()
     entered.acquire();
     b.claim = panel->take_canvas(b.tool());
     _check(a.ended == 1 && !a.claim->active() && b.claim->active() && !b.ended);
-    actions.send(editor.id(), replace_settings{frame, crop{.4f, 0, .8f, 1}});
+    actions.send(editor.id(), replace_settings{frame, crop_settings{.4f, 0, .8f, 1}.values()});
     _check(room.busy() && shown() == pixel_rect{0, 0, 5, 3});
     _send(at({4, 1}) + "click 1");
     _wait([&] { return b.finished == 1; });
@@ -226,7 +229,7 @@ int main()
     actions.send(editor.id(), delete_instance{frame});
     _check(a.ended == 1 && !a.claim->active());
     _wait([&] { return !room.busy(); });
-    _check(room.error().empty() && !room.view()->accepted()->request->options.uncropped);
+    _check(room.error().empty() && room.view()->accepted()->request->options.unframed.empty());
     actions.send(editor.id(), undo{});
     _wait(ready);
 
@@ -268,7 +271,7 @@ int main()
     _check(c.canceled == 1 && c.ended == 1 && !c.claim->active());
     const auto plain = [](const darkroom &room) {
       const auto image = room.view()->accepted();
-      return !image->request->options.uncropped && image->frame->pixels.bounds() == pixel_rect{0, 0, 2, 3};
+      return image->request->options.unframed.empty() && image->frame->pixels.bounds() == pixel_rect{0, 0, 2, 3};
     };
     _check(plain(room));
     _send("mouseup 1");

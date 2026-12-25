@@ -47,7 +47,7 @@ static void _dependencies(prepared_stage &stage, const stage_inputs &needed,
   {
     const auto i = stage.steps.size();
     position.emplace(item.id, i);
-    const bool bypass = root && item.id == options.uncropped;
+    const bool bypass = !stage.key.revision && options.unframed.contains(item.id);
     stage.steps.push_back({i, item.enabled && !bypass, needed.candidates.contains(item.id) && !bypass,
                            {}, {}, {}});
     if(item.id == stage.key.through) break;
@@ -109,7 +109,7 @@ static void _windows(prepared_stage &stage, const render_options &options, bool 
     for(auto index : it->measurements) _include(window, options.measurements[index].region);
     const auto &params = stage.image->stack[it->index].params;
     // geometry and sensor support depend on the decoded full frame
-    if(it->candidate && (std::holds_alternative<crop>(params)
+    if(it->candidate && (geometry_of(params)
                          || std::holds_alternative<raw_prepare>(params)
                          || std::holds_alternative<demosaic>(params)))
       window.reset();
@@ -144,9 +144,6 @@ prepared_render prepare_render(request_ptr request)
       step.input = step.operation = step.output = format;
       if(!step.candidate) continue;
       const auto &p = item.params;
-      if(std::holds_alternative<crop>(p)
-         && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
-        throw std::invalid_argument("geometry cannot blend incompatible grids");
       if(auto *e = std::get_if<exposure>(&p)) _exposure(step, *e, image, options);
       else if(std::holds_alternative<color_contrast>(p)
               || (std::holds_alternative<operation_values>(p)

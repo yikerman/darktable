@@ -280,7 +280,7 @@ void mask_editor::refresh(std::optional<mask_id> focus)
   for(const auto &entry : doc.stack)
   {
     if(std::holds_alternative<demosaic>(entry.params)) { sensor = false; continue; }
-    if(sensor || std::holds_alternative<crop>(entry.params) || std::holds_alternative<white_balance>(entry.params))
+    if(sensor || std::holds_alternative<white_balance>(entry.params))
       continue;
     const auto *op = std::get_if<operation_values>(&entry.params);
     if(op && !dt::operation(op->name).blend) continue;

@@ -6,6 +6,7 @@
 */
 
 #include "common/edit_codec.h"
+#include "develop/operations/crop/settings.h"
 #include "develop/render/operation.h"
 #include "develop/render/support.h"
 #include "develop/render/tiles.h"
@@ -132,17 +133,18 @@ int main(int argc, char **argv)
   for(int y = 0; y < bounds.height; ++y)
     for(int x = 0; x < bounds.width; ++x)
       for(int c = 0; c < 4; ++c) _expect(tiled.pixels(x, y, c), reference.pixels(x, y, c));
-  // the two filters see different sampling grids on either side of the crop
+  // a crop keeps the sampling grid, so both filters have the radius of half size.
+  // the result is taken at full size, with one more sample for its resampling
   auto small = image_buffer::allocate(bounds, rgb.format(), {.5});
   for(int y = 0; y < bounds.height; ++y)
     for(int x = 0; x < bounds.width; ++x)
       for(int c = 0; c < 4; ++c) small(x, y, c) = rgb(x, y, c);
-  image.stack.push_back({instance_id{2}, crop{.1f, .05f, .9f, .95f}});
+  image.stack.push_back({instance_id{2}, crop_settings{.1f, .05f, .9f, .95f}.values()});
   image.stack.push_back({instance_id{3}, params});
   const decoded_image scaled{source.id(), facts, small};
   request = capture_request(std::make_shared<const edit>(image), available, {{23, 22, 3, 2}});
   const auto center = evaluate_tiled(request, scaled, budget, {3, 2, false, &stats});
-  if(stats.max_input_pixels != (3 + 2 * (8 + 16)) * (2 + 2 * (8 + 16))) return 11;
+  if(stats.max_input_pixels != (3 + 2 * (8 + 8 + 1)) * (2 + 2 * (8 + 8 + 1))) return 11;
   const auto whole = evaluate_photo(request, scaled);
   for(int y = 22; y < 24; ++y)
     for(int x = 23; x < 26; ++x)

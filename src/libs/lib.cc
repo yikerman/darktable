@@ -129,7 +129,6 @@ std::span<const panel_definition> editor_panels()
     {"temperature", N_("white balance"), std::holds_alternative<white_balance>, nullptr},
     demosaic_panel(),
     {"channelmixerrgb", N_("color calibration"), std::holds_alternative<calibration>, nullptr},
-    {"crop", N_("crop"), std::holds_alternative<crop>, nullptr},
     {"overlay", N_("overlay"), std::holds_alternative<overlay>, nullptr},
     {"blurs", N_("blurs"), std::holds_alternative<blur>, nullptr},
     {"grain", N_("grain"), std::holds_alternative<seeded_noise>, nullptr},

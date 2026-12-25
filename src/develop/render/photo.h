@@ -16,6 +16,7 @@ pixel_rect photo_bounds(const edit &image, const decoded_image &original,
                         const render_options &options = {});
 exposure_facts camera_exposure(const decoded_image &image);
 // the picture before the first geometry step of the stack
+pixel_rect photo_frame(const input_facts &facts);
 pixel_rect photo_frame(const decoded_image &original);
 
 // between the full input of one instance and the picture that options show.
@@ -23,7 +24,9 @@ pixel_rect photo_frame(const decoded_image &original);
 struct edit_projection
 {
   pixel_rect bounds;
-  std::vector<grid_map> downstream;
+  struct change { operation_values op; pixel_rect input; };
+  std::vector<change> downstream;
+  std::optional<grid_map> sampling;
 
   edit_projection(const edit &image, instance_id instance, pixel_rect frame, const render_options &options = {});
   pixel_point forward(pixel_point input) const;

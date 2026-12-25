@@ -199,6 +199,23 @@ void _fields(reader &io, operation_values &values)
   upgrade_operation(values, version);
 }
 
+// crop had settings of its own before it was a registered operation
+template<typename IO>
+bool _former_crop(IO &io, auto &params)
+{
+  if constexpr(std::is_same_v<IO, reader>)
+    if(io.tag("crop"))
+    {
+      operation_values values{"crop", {{"aspect", 0}, {"aspect_width", 1}, {"aspect_height", 1}}};
+      for(const auto *edge : {"left", "top", "right", "bottom"})
+        _number(io, std::get<float>(values.fields[edge] = 0.f));
+      upgrade_operation(values, 1);
+      params = std::move(values);
+      return true;
+    }
+  return false;
+}
+
 void _settings(auto &io, auto &params)
 {
   if(auto e = _choice<exposure>(io, params, "exposure"))
@@ -228,15 +245,6 @@ void _settings(auto &io, auto &params)
   {
     if(_present(io, c->illuminant))
       for(auto &component : *c->illuminant) _number(io, component);
-  }
-  else if(auto c = _choice<crop>(io, params, "crop"))
-  {
-    _number(io, c->left);
-    _number(io, c->top);
-    _number(io, c->right);
-    _number(io, c->bottom);
-    _require(c->left >= 0 && c->left < c->right && c->right <= 1
-             && c->top >= 0 && c->top < c->bottom && c->bottom <= 1);
   }
   else if(auto layer = _choice<overlay>(io, params, "overlay"))
   {
@@ -292,7 +300,7 @@ void _settings(auto &io, auto &params)
     _number(io, d->iterations);
     _flag(io, d->gain_map);
   }
-  else _require(_choice<raw_prepare>(io, params, "rawprepare"));
+  else if(!_former_crop(io, params)) _require(_choice<raw_prepare>(io, params, "rawprepare"));
 }
 
 void _opacity(auto &io, auto &value)

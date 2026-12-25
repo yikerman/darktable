@@ -6,6 +6,7 @@
 */
 
 #include "develop/render/prepare.h"
+#include "develop/operations/crop/settings.h"
 
 #include <stdexcept>
 
@@ -90,17 +91,17 @@ int main()
   layer.stack = {{first, exposure{}}};
   available.revisions[other] = std::make_shared<const edit>(layer);
   image.input = input_kind::rgb;
-  image.stack = {{first, exposure{}}, {second, overlay{other, {}}}, {last, crop{.25f}}};
+  image.stack = {{first, exposure{}}, {second, overlay{other, {}}}, {last, crop_settings{.25f}.values()}};
   options.exposure[b.id()] = {0, 1, false};
   auto composite = prepare();
   const auto &layers = composite.stages;
   if(layers.size() != 2 || layers.front().steps[0].transform->scale != 2
      || layers.back().steps[0].transform->scale != 4 || layers.front().last_reader != 1
      || layers.back().steps[1].secondary != 0 || layers.back().steps[0].input_window) return 12;
-  options.uncropped = last;
+  options.unframed = {last};
   if(prepare().stages.back().steps.size() != 2) return 13;
 
-  options.uncropped.reset();
+  options.unframed.clear();
   options.through = first;
   if(prepare().stages.size() != 1) return 14;
   options.measurements.push_back({measurement_kind::picker, measurement_space::working,

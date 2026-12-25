@@ -286,9 +286,11 @@ void append_operation_panels(std::vector<panel_definition> &panels)
   {
     auto build = _builder(spec->name);
     if(!build) build = [](const panel_context &context, instance_id id) { return field_panel(context, id); };
+    auto quick = _quick_builder(spec->name);
+    if(!quick) quick = [](const panel_context &c, instance_id id) { return field_panel(c, id, true); };
     panels.push_back({spec->name, spec->label, nullptr, build,
         [](const panel_context &c, instance_id id) -> settings { return defaults(_values(c, id).name); },
-        [](const panel_context &c, instance_id id) { return field_panel(c, id, true); }});
+        quick});
   }
 }
 }

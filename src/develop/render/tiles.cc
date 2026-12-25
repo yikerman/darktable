@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <ranges>
 
 namespace dt
 {
@@ -22,6 +23,11 @@ namespace
 std::size_t _pixels(pixel_rect r)
 {
   return std::size_t(r.width) * r.height;
+}
+
+std::size_t _largest(const std::vector<pixel_rect> &windows)
+{
+  return std::ranges::max(windows | std::views::transform(_pixels));
 }
 
 struct footprint
@@ -36,7 +42,7 @@ struct footprint
   std::vector<domain> domains; // before each step, then before final resampling
   std::size_t first = 0;
   bool whole = false;
-  std::size_t planes = 0;
+  std::size_t planes = 0, reframed = 0;
   std::size_t mask_scratch = 0, mask_tables = 0;
   bool detail = false;
   operation_support reconstruction{};
@@ -55,10 +61,11 @@ struct footprint
       const auto &p = stage.image->stack[step.index].params;
       if(const auto *op = std::get_if<operation_values>(&p); op && step.candidate && step.input.role != channel_role::sensor)
         whole |= support_for(*op, {frame.width, frame.height, grid.scale}).radius < 0;
-      if(const auto *edges = std::get_if<crop>(&p); edges && step.apply)
+      if(geometry_of(p) && step.apply)
       {
-        frame = grid_map(crop_area(frame, *edges), 1).bounds();
-        grid = {};
+        frame = output_frame(p, frame);
+        grid = {grid.scale};
+        ++reframed;
       }
       for(const auto id : step.produce)
       {
@@ -105,8 +112,17 @@ struct footprint
     }
   }
 
-  pixel_rect source(pixel_rect wanted, const render_options &options) const
+  std::vector<pixel_rect> frames() const
   {
+    std::vector<pixel_rect> result;
+    for(const auto &d : domains) result.push_back(d.bounds);
+    return result;
+  }
+
+  // the part of each domain that a window of the result depends on
+  std::vector<pixel_rect> windows(pixel_rect wanted, const render_options &options) const
+  {
+    std::vector<pixel_rect> result(domains.size());
     // preserve the sampling phase of the complete image. the tent broadens
     // for minification and the input window must enclose both edge taps.
     if(options.grid != domains.back().grid)
@@ -119,15 +135,12 @@ struct footprint
         wanted = grid_map(domains[i].bounds, 1).required(
             {wanted.x - domains[i].bounds.x, wanted.y - domains[i].bounds.y, wanted.width, wanted.height},
             radius).value();
+      result[i] = wanted;
       if(i <= first) break;
       if(!step.candidate) continue;
       const auto &params = stage.image->stack[step.index].params;
       const auto &[frame, grid, radius] = domains[i - 1];
-      if(const auto *edges = std::get_if<crop>(&params))
-      {
-        if(step.apply) wanted = grid_map(crop_area(frame, *edges), 1).required(wanted).value();
-      }
-      else wanted = required_input(params, frame, wanted, grid.scale);
+      if(step.apply || !geometry_of(params)) wanted = required_input(params, frame, wanted, grid.scale);
     }
     if(first)
     {
@@ -135,14 +148,15 @@ struct footprint
       const auto halo = reconstruction.radius + (options.detail && !detail ? 2 : 0);
       wanted = grid_map(frame, 1).required(wanted, halo).value();
     }
-    return wanted;
+    std::fill(result.begin(), result.begin() + std::max<std::size_t>(first, 1), wanted);
+    return result;
   }
 
-  std::size_t scratch(pixel_rect input, pixel_rect output, const render_options &options) const
+  std::size_t scratch(const std::vector<pixel_rect> &windows, pixel_rect output, const render_options &options) const
   {
     // conservative peak across the step loop: source, current, converted
     // input, candidate and converted output, plus scalar planes during transport.
-    const auto count = std::max(_pixels(input), _pixels(output));
+    const auto count = std::max(_largest(windows), _pixels(output));
     const auto lanes = 5 * 4 + 2 * (planes + 2);
     constexpr auto limit = std::numeric_limits<std::size_t>::max();
     if(count > limit / sizeof(float) / lanes) throw std::bad_alloc();
@@ -168,7 +182,7 @@ struct footprint
       // geometry.cc computes both tap tables and the horizontal rows at root
       const auto pitch = std::ceil(2. / std::min(1., options.grid.scale));
       const auto extra = pitch * 8 * (double(output.width) + output.height)
-                         + 16. * output.width * input.height;
+                         + 16. * output.width * windows.back().height;
       if(extra >= double(limit - bytes)) throw std::bad_alloc();
       bytes += std::size_t(extra);
     }
@@ -231,8 +245,7 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     for(const auto &s : photo.plan.stages)
     {
       const footprint f(s, photo.source(s));
-      const auto frame = f.domains.front().bounds;
-      admit(f.scratch(frame, &s == &stage ? full : frame, settings));
+      admit(f.scratch(f.frames(), &s == &stage ? full : f.domains.back().bounds, settings));
     }
     std::vector<memory_budget::claim> readings;
     for(const auto &m : settings.measurements)
@@ -268,15 +281,17 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
     photo.plan.device = options.device;
     const auto render = [&](auto &self, pixel_rect tile) -> void {
       check_canceled(stop);
-      const auto source = support.source(tile, settings);
+      const auto windows = support.windows(tile, settings);
+      const auto source = windows.front();
       memory_budget::claim scratch;
-      auto bytes = support.scratch(source, tile, settings);
+      auto bytes = support.scratch(windows, tile, settings);
       if(options.device != backend::cpu)
       {
         // a resident chain holds every submitted image and its private
         // device view until the last fence, including padded input spans
-        const auto frames = 2 + stage.steps.size() * 4 + support.planes * 2;
-        const auto pixels = _pixels(source);
+        const auto frames = 2 + stage.steps.size() * 4 + support.planes * 2
+                          + support.reframed * (support.planes + 1);
+        const auto pixels = _largest(windows);
         if(frames > SIZE_MAX / pixels / 32) throw std::bad_alloc();
         bytes = std::max(bytes, pixels * frames * 32);
         if(stage.sensor)
@@ -315,8 +330,9 @@ evaluated_image evaluate_tiled(request_ptr request, const decoded_image &origina
         return;
       }
       device_stats sensor{backend::cpu};
-      const auto input = prepare_input(stage, original, settings.detail, source,
-                                       {options.device, bytes, stop, &sensor});
+      auto input = prepare_input(stage, original, settings.detail, source,
+                                 {options.device, bytes, stop, &sensor});
+      input.windows = windows;
       device_stats device{backend::cpu};
       collect(evaluate_window(photo.plan, input, tile, &device, bytes), source);
       stats.device_tiles += device.target != backend::cpu || sensor.target != backend::cpu;

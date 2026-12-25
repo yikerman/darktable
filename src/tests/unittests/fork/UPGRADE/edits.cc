@@ -26,7 +26,9 @@ static bool _explained(std::span<const std::uint8_t> bytes, std::string_view rea
 // build. a new encoding needs its files: run this program with their directory
 int main(int argc, char **argv)
 {
+  // photo-2.edit has the same values as photo.edit, saved after crop became a registered operation
   const std::pair<const char *, edit> authored[]{{"photo.edit", cases::authored_photo()},
+                                                 {"photo-2.edit", cases::authored_photo()},
                                                  {"sensor.edit", cases::authored_sensor()},
                                                  {"operations.edit", cases::authored_operations()}};
   if(argc == 2)
@@ -40,13 +42,15 @@ int main(int argc, char **argv)
     const auto dir = fs::path(DT_FIXTURES) / ("encoding-" + std::to_string(encoding));
     for(const auto &[name, image] : authored)
     {
+      const bool former_crop = encoding <= 2 && std::string_view(name) == "photo.edit";
+      if(encoding == 1 && std::string_view(name) == "photo-2.edit") continue;
       const auto stored = cases::read_bytes(dir / name);
       const auto decoded = decode_edit(stored);
       const auto saved = encode_edit(decoded);
       if(decode_edit(saved) != decoded) return 1;
 
       auto expected = image;
-      bool current = encoding == edit_encoding;
+      bool current = encoding == edit_encoding && !former_crop;
       for(std::size_t i = 0; i < expected.stack.size(); ++i)
         if(const auto *local = std::get_if<operation_values>(&expected.stack[i].params))
           if(operation(local->name).version() > 1)

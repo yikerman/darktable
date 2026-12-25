@@ -19,7 +19,9 @@ device_result<image_buffer> run_operation(const image_buffer &input, const opera
   if(window.x < frame.x || window.y < frame.y || window.x + window.width > frame.x + frame.width
      || window.y + window.height > frame.y + frame.height)
     throw std::invalid_argument("operation window outside input frame");
-  if(!valid_operation(context.params) || input.format().model != spec.model || (spec.uses_target && !context.delivery)
+  const bool plane = spec.geometry && input.format().role == channel_role::coverage;
+  if(!valid_operation(context.params) || (input.format().model != spec.model && !plane)
+     || spec.geometry.has_value() != context.output.has_value() || (spec.uses_target && !context.delivery)
      || (spec.model == color_model::none && !context.sensor))
     throw std::invalid_argument("operation input requirements not met");
 

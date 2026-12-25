@@ -21,6 +21,8 @@ struct render_input
   std::optional<camera_profile> camera{};
   std::optional<image_buffer> detail{};
   std::optional<pixel_rect> domain{}; // complete stage bounds for a partial source
+  // the window before each step and after the last. empty for complete frames
+  std::vector<pixel_rect> windows{};
 };
 
 struct evaluated_image

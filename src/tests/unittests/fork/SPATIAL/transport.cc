@@ -7,6 +7,7 @@
 
 #include "develop/render/spatial.h"
 #include "develop/render/prepare.h"
+#include "develop/operations/crop/settings.h"
 
 #include <cmath>
 
@@ -28,9 +29,7 @@ int main()
       image(x, y, 3) = .75f;
     }
   const spatial_image source{image, {{shared, plane}, {skipped, {}}}};
-  const crop edges{.2f, 0, 1, 1};
-  const auto area = crop_area(full, edges);
-  if(area != pixel_rect{8, 13, 4, 3}) return 1;
+  const pixel_rect area{8, 13, 4, 3};
   const grid_map mirror(area, 2);
   if(transport(source, mirror, pixel_rect{-8, 0, 4, 4})) return 2;
   const auto proof = transport(source, mirror).value();
@@ -59,9 +58,9 @@ int main()
   resources.originals.emplace(original.id(), original);
   auto value = std::make_shared<edit>();
   value->source = original.id();
-  value->stack = {{instance_id{3}, edges}};
+  value->stack = {{instance_id{3}, crop_settings{.2f}.values()}};
   render_options tool{full};
-  tool.uncropped = instance_id{3};
+  tool.unframed = {instance_id{3}};
   const auto preview = prepare_render(capture_request(value, resources, tool));
   const auto committed = prepare_render(capture_request(value, resources, {mirror.bounds()}));
   if(!preview.stages.back().steps.empty() || !committed.stages.back().steps.at(0).apply) return 8;

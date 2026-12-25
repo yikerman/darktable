@@ -22,6 +22,7 @@ struct operation_context
   const bound_target *delivery = nullptr;
   const std::map<asset_id, pinned_asset> *assets = nullptr;
   const input_facts *sensor = nullptr;
+  std::optional<pixel_rect> output{}; // window to compute, set for an operation with geometry
 };
 
 using operation_kernel = image_buffer(device_chain &, const image_buffer &, const operation_context &);

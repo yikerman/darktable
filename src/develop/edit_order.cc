@@ -58,8 +58,7 @@ order_error validate_order(const edit &image, std::vector<mask_id> *children_fir
     if(!position.emplace(item.id, i).second) return order_error::duplicate_instance;
     if(!(item.opacity >= 0 && item.opacity <= 1 && std::abs(item.blend_ev) <= 18)
        || !supports_blend(item.space, item.mode)) return order_error::invalid_range;
-    if((mosaic || std::holds_alternative<crop>(item.params))
-       && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
+    if(mosaic && (item.coverage || item.opacity != 1 || item.mode != DEVELOP_BLEND_NORMAL2))
       return order_error::wrong_stage;
     if(auto *local = std::get_if<operation_values>(&item.params))
     {

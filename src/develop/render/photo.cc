@@ -10,6 +10,7 @@
 #include "develop/render/spatial.h"
 
 #include <algorithm>
+#include <ranges>
 #include <stdexcept>
 
 namespace dt
@@ -43,17 +44,19 @@ exposure_facts camera_exposure(const decoded_image &image)
   return {image.facts.camera_bias, 0, image.integer_mosaic()};
 }
 
-pixel_rect photo_frame(const decoded_image &original)
+pixel_rect photo_frame(const input_facts &facts)
 {
-  return original.facts.mosaic() ? grid_map(original.facts.active, original.facts.exif_orientation).bounds()
-                                 : original.rgb().bounds();
+  return grid_map(facts.active, facts.exif_orientation).bounds();
 }
 
-static std::optional<grid_map> _geometry(const instance &item, pixel_rect input, const render_options &options)
+pixel_rect photo_frame(const decoded_image &original)
 {
-  const auto *s = std::get_if<crop>(&item.params);
-  if(!s || !item.enabled || item.id == options.uncropped) return {};
-  return grid_map(crop_area(input, *s), 1);
+  return original.facts.mosaic() ? photo_frame(original.facts) : original.rgb().bounds();
+}
+
+static const operation_geometry *_geometry(const instance &item, const render_options &options)
+{
+  return item.enabled && !options.unframed.contains(item.id) ? geometry_of(item.params) : nullptr;
 }
 
 pixel_rect photo_bounds(const edit &image, const decoded_image &original, const render_options &options)
@@ -61,7 +64,7 @@ pixel_rect photo_bounds(const edit &image, const decoded_image &original, const 
   auto r = photo_frame(original);
   for(const auto &item : image.stack)
   {
-    if(const auto step = _geometry(item, r, options)) r = step->bounds();
+    if(_geometry(item, options)) r = output_frame(item.params, r);
     if(item.id == options.through) break;
   }
   return options.grid == sample_grid{} ? r : grid_map(r, 1, options.grid).bounds();
@@ -79,25 +82,26 @@ edit_projection::edit_projection(const edit &image, instance_id instance, pixel_
       bounds = frame;
       after = true;
     }
-    if(const auto step = _geometry(item, frame, options))
+    if(_geometry(item, options))
     {
-      if(after) downstream.push_back(*step);
-      frame = step->bounds();
+      if(after) downstream.push_back({std::get<operation_values>(item.params), frame});
+      frame = output_frame(item.params, frame);
     }
     if(item.id == options.through) break;
   }
-  if(options.grid != sample_grid{}) downstream.emplace_back(frame, 1, options.grid);
+  if(options.grid != sample_grid{}) sampling.emplace(frame, 1, options.grid);
 }
 
 pixel_point edit_projection::forward(pixel_point p) const
 {
-  for(const auto &step : downstream) p = step.forward(p);
-  return p;
+  for(const auto &[op, frame] : downstream) p = operation(op.name).geometry->forward(op, frame, p);
+  return sampling ? sampling->forward(p) : p;
 }
 
 pixel_point edit_projection::reverse(pixel_point p) const
 {
-  for(auto i = downstream.rbegin(); i != downstream.rend(); ++i) p = i->reverse(p);
+  if(sampling) p = sampling->reverse(p);
+  for(const auto &[op, frame] : std::views::reverse(downstream)) p = operation(op.name).geometry->reverse(op, frame, p);
   return p;
 }
 

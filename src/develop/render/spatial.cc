@@ -16,18 +16,10 @@
 
 namespace dt
 {
-pixel_rect crop_area(pixel_rect input, const crop &s)
+pixel_rect output_frame(const settings &params, pixel_rect input)
 {
-  input.validate();
-  if(!(s.left >= 0 && s.left < s.right && s.right <= 1
-     && s.top >= 0 && s.top < s.bottom && s.bottom <= 1))
-    throw std::invalid_argument("invalid crop");
-  const auto edge = [](float f, int extent) { return int(std::round(double(f) * extent)); };
-  const auto x = edge(s.left, input.width), y = edge(s.top, input.height);
-  pixel_rect result{input.x + x, input.y + y,
-                    edge(s.right, input.width) - x, edge(s.bottom, input.height) - y};
-  result.validate();
-  return result;
+  const auto *geometry = geometry_of(params);
+  return geometry ? geometry->bounds(std::get<operation_values>(params), input) : input;
 }
 
 std::optional<pixel_rect> intersection(pixel_rect a, pixel_rect b)

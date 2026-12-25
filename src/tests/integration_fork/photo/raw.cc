@@ -6,6 +6,7 @@
 */
 
 #include "common/edit_codec.h"
+#include "develop/operations/crop/settings.h"
 #include "develop/render/delivery.h"
 #include "develop/render/photo.h"
 #include "develop/session_store.h"
@@ -76,7 +77,7 @@ int main()
   value.masks.emplace(shared, mask{effect, threshold{guide::candidate, channel::red, .25f}});
   value.stack.push_back({instance_id{7}, blur{}});
   value.stack.push_back({instance_id{8}, clone_patch{0, 0, 1, 1, 2, 4}});
-  value.stack.push_back({instance_id{9}, crop{0, 0, 1, .8f}});
+  value.stack.push_back({instance_id{9}, crop_settings{0, 0, 1, .8f}.values()});
   value.stack.push_back({instance_id{10}, exposure{-.2f}, true, shared});
   doc.editor.apply(value);
   options.plane = shared;
@@ -86,12 +87,12 @@ int main()
   if(!cropped.plane || cropped.plane->bounds() != pixel_rect{0, 0, 3, 4}
      || cropped.detail->bounds() != cropped.plane->bounds()) return 6;
 
-  options.uncropped = instance_id{9};
+  options.unframed = {instance_id{9}};
   options.region = full;
   const auto tool = evaluate_photo(capture(), decoded);
   if(!_same(cropped.pixels, tool.pixels.crop(cropped.pixels.bounds()))
      || !_same(*cropped.plane, tool.plane->crop(cropped.pixels.bounds()))) return 7;
-  options.uncropped.reset();
+  options.unframed.clear();
   options.region = {0, 1, 2, 2};
   const auto partial = evaluate_photo(capture(), decoded);
   if(!_same(cropped.pixels.crop(options.region), partial.pixels)) return 8;

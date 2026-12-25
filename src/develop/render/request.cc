@@ -17,13 +17,20 @@ const pinned_source &render_request::original() const
   return *closure.resources.originals.at(closure.root->source);
 }
 
+void unframe(render_options &options, const edit &image, instance_id from)
+{
+  const auto first = std::ranges::find(image.stack, from, &instance::id);
+  for(const auto &item : std::ranges::subrange(first, image.stack.end()))
+    if(geometry_of(item.params)) options.unframed.insert(item.id);
+}
+
 request_ptr capture_request(std::shared_ptr<const edit> root, const revision_resources &available,
                             render_options options, std::optional<bound_target> replacement)
 {
   options.region.validate();
   options.grid.validate();
   options.format.channels();
-  if(options.purpose == render_purpose::export_file && (options.display || options.uncropped))
+  if(options.purpose == render_purpose::export_file && (options.display || !options.unframed.empty()))
     throw std::invalid_argument("view-only options on an export");
   if(options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument("display requires RGB");
@@ -34,11 +41,11 @@ request_ptr capture_request(std::shared_ptr<const edit> root, const revision_res
   const auto &stack = image.stack;
   auto end = stack.end();
   if(options.through) end = std::ranges::find(stack, *options.through, &instance::id) + 1;
-  if(options.uncropped)
+  for(const auto id : options.unframed)
   {
-    const auto item = std::ranges::find(stack.begin(), end, *options.uncropped, &instance::id);
-    if(item == end || !std::holds_alternative<crop>(item->params))
-      throw std::invalid_argument("missing crop tool stage");
+    const auto item = std::ranges::find(stack, id, &instance::id);
+    if(item == stack.end() || !geometry_of(item->params))
+      throw std::invalid_argument("missing geometry stage");
   }
   for(const auto &m : options.measurements)
   {

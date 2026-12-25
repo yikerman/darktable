@@ -19,6 +19,9 @@
 
 namespace dt
 {
+struct pixel_rect;
+struct pixel_point;
+
 using field_value = std::variant<float, std::int32_t, bool, std::string, std::vector<float>,
                                  std::optional<asset_id>>;
 
@@ -64,6 +67,19 @@ struct operation_support
   std::size_t managed_bytes_per_pixel = 0; // reserved by device_chain on allocation
 };
 
+// for an operation whose output has another frame than its input. it never
+// blends. its kernel computes the window in operation_context::output, and is
+// called for each mask and detail plane as well as for the photograph.
+// integers are sample centers, and input is the complete input frame.
+// laws: reverse(forward(p)) == p. an input sample lies in bounds after forward
+// exactly if the output shows it. straight lines remain straight
+struct operation_geometry
+{
+  pixel_rect (*bounds)(const operation_values &, pixel_rect input);
+  pixel_point (*forward)(const operation_values &, pixel_rect input, pixel_point);
+  pixel_point (*reverse)(const operation_values &, pixel_rect input, pixel_point);
+};
+
 struct operation_preset
 {
   const char *label;
@@ -87,6 +103,7 @@ struct operation_spec
   bool blend = true;
   std::vector<operation_preset> presets{};
   std::vector<operation_upgrade> upgrades{}; // from version 1 to 2, 2 to 3 and so on
+  std::optional<operation_geometry> geometry{};
 
   std::uint32_t version() const { return 1 + upgrades.size(); }
 };

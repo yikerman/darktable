@@ -157,7 +157,7 @@ cache_key make_cache_key(const render_request &request, const decoded_image &ori
 
     for(const auto &item : image.stack)
     {
-      const bool bypass = prefix == closure.order.back() && o.uncropped == item.id;
+      const bool bypass = !prefix.revision && o.unframed.contains(item.id);
       if(needed.candidates.contains(item.id) && !bypass)
       {
         // a disabled producer can supply a candidate without its blend

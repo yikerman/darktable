@@ -6,6 +6,7 @@
 */
 
 #include "views/darkroom.hpp"
+#include "develop/operations/crop/settings.h"
 #include "develop/masks/editor.hpp"
 #include "tests/unittests/fork/INPUT/fixtures.h"
 #include "tests/unittests/fork/support/profile.h"
@@ -75,7 +76,7 @@ int main()
     const instance_id operation{1};
     auto doc = document_session::open(store, a);
     auto initial = *doc.editor.current();
-    initial.stack = {{operation, exposure{1}}, {instance_id{2}, crop{.2f, 0, .8f, 1}}};
+    initial.stack = {{operation, exposure{1}}, {instance_id{2}, crop_settings{.2f, 0, .8f, 1}.values()}};
     doc.editor.apply(initial);
     if(!doc.save(store, events)) return 2;
 

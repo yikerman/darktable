@@ -92,6 +92,10 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     if(detail) detail = transport({*detail, {}}, map, window)->pixels;
     domain = map.bounds();
   };
+  const auto run = [&](const image_buffer &in, const operation_context &context) {
+    return chain ? kernel_for(context.params.name)(*chain, in, context)
+                 : run_operation(in, context, plan.device, memory_budget(SIZE_MAX), plan.stop).pixels;
+  };
   const auto produce = [&](const prepared_step &step, const image_buffer *candidate) {
     const mask_domain frame{domain, image.working, detail ? &*detail : nullptr};
     for(const auto id : step.produce)
@@ -119,26 +123,32 @@ static evaluated_image _stage(const prepared_render &plan, const prepared_stage 
     for(auto index : step.measurements)
       if(options.measurements[index].before)
         readings[index] = _observe(request, current, options.measurements[index]);
-    const auto *edges = std::get_if<crop>(&item.params);
-    if(edges && step.apply)
+    const auto *op = std::get_if<operation_values>(&item.params);
+    const bool reframes = geometry_of(item.params);
+    if(reframes && step.apply)
     {
-      const auto area = crop_area(domain, *edges);
-      const auto part = intersection(current.bounds(), area).value();
-      map_to({area, 1}, {part.x - area.x, part.y - area.y, part.width, part.height});
+      // masks and detail follow the photograph into the new frame
+      const auto next = output_frame(item.params, domain);
+      const operation_context context{.params = *op, .domain = domain, .working = image.working,
+                                      .delivery = &request.delivery,
+                                      .output = input.windows.empty() ? next : input.windows[i + 1]};
+      current = run(current, context);
+      for(auto &[id, plane] : planes)
+        if(plane) plane = run(*plane, context);
+      if(detail) detail = run(*detail, context);
+      domain = next;
     }
 
     std::optional<image_buffer> candidate;
-    if(edges) candidate = current;
+    if(reframes) candidate = current;
     else if(step.candidate)
     {
       const auto in = _convert(current, step.enter, image.working, chain);
-      if(auto *op = std::get_if<operation_values>(&item.params))
+      if(op)
       {
         const operation_context context{*op, domain, image.working, &request.delivery,
                                         &request.closure.resources.assets};
-        const auto result = chain ? kernel_for(op->name)(*chain, in, context)
-                                  : run_operation(in, context, plan.device, memory_budget(SIZE_MAX), plan.stop).pixels;
-        candidate = _convert(result, step.leave, image.working, chain);
+        candidate = _convert(run(in, context), step.leave, image.working, chain);
       }
       else if(step.secondary)
         candidate = apply_overlay(in, domain, layers.at(*step.secondary),
