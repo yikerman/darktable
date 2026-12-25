@@ -65,6 +65,23 @@ static canvas_state &_state(GtkWidget *widget)
 
 }
 
+std::shared_ptr<cairo_surface_t> texture_surface(GdkTexture *texture)
+{
+  const int w = gdk_texture_get_width(texture), h = gdk_texture_get_height(texture);
+  std::shared_ptr<cairo_surface_t> result(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h), cairo_surface_destroy);
+  if(cairo_surface_status(result.get()) != CAIRO_STATUS_SUCCESS) throw std::bad_alloc();
+  auto *download = gdk_texture_downloader_new(texture);
+  gdk_texture_downloader_set_format(download, GDK_MEMORY_DEFAULT);
+  auto *srgb = gdk_color_state_get_srgb();
+  gdk_texture_downloader_set_color_state(download, srgb);
+  gdk_color_state_unref(srgb);
+  gdk_texture_downloader_download_into(download, cairo_image_surface_get_data(result.get()),
+                                       cairo_image_surface_get_stride(result.get()));
+  gdk_texture_downloader_free(download);
+  cairo_surface_mark_dirty(result.get());
+  return result;
+}
+
 GdkTexture *frame_texture(const render_frame &frame)
 {
   const auto &pixels = frame.pixels;

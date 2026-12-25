@@ -1,0 +1,291 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "libs/camera.hpp"
+#include "develop/render/photo.h"
+
+#include <utility>
+
+namespace dt::camera
+{
+namespace
+{
+render_frame _preview(const pinned_source &source, const bound_target &monitor, std::stop_token stop)
+{
+  check_canceled(stop);
+  const auto decoded = decode_source(source);
+  const auto root = std::make_shared<const edit>(initial_edit(decoded));
+  revision_resources resources;
+  resources.originals.emplace(source.id(), source);
+  const auto bounds = photo_bounds(*root, decoded);
+  render_options options{bounds};
+  options.display = display_targets{monitor, {}};
+  options.measurements.push_back({measurement_kind::histogram, measurement_space::delivery, bounds});
+  const auto request = capture_request(root, resources, options);
+  check_canceled(stop);
+  auto result = make_frame(*request, evaluate_photo(request, decoded));
+  check_canceled(stop);
+  return result;
+}
+
+struct link
+{
+  std::filesystem::path database;
+  std::unique_ptr<session> active;
+  std::mutex mutex;
+  std::vector<arrival> received;
+
+  void post(arrival file)
+  {
+    std::lock_guard lock(mutex);
+    received.push_back(std::move(file));
+  }
+};
+
+using command = std::function<void(link &, report &, std::stop_token)>;
+using clock = std::chrono::steady_clock;
+}
+
+struct controller::state
+{
+  std::filesystem::path database;
+  work_queue &workers;
+  bound_target monitor;
+  provider driver;
+  std::shared_ptr<link> channel;
+  std::optional<job<report>> pending;
+  command next{};
+  bool foreground = false, online = false, live = false;
+  clock::time_point due{};
+  std::chrono::milliseconds period{67};
+  std::uint64_t generation = 0, requested = 0;
+  clock::time_point next_frame{};
+
+  void submit(command op, bool user)
+  {
+    foreground = user;
+    requested = generation;
+    pending = workers.submit([owner = channel, op = std::move(op), user](std::stop_token stop) {
+      report reply;
+      reply.completed = user;
+      try { op(*owner, reply, stop); }
+      catch(const job_canceled &) { reply.canceled = true; }
+      catch(const disconnected &error) { reply.lost = true; reply.error = error.what(); }
+      catch(const std::exception &error) { reply.error = error.what(); }
+      return reply;
+    });
+    if(!pending) throw std::runtime_error("camera queue closed");
+  }
+
+  void enqueue(command op)
+  {
+    if(!online) throw std::logic_error("no camera connected");
+    if(next || (pending && foreground)) throw std::logic_error("camera busy");
+    if(pending) next = std::move(op);
+    else submit(std::move(op), true);
+  }
+};
+
+controller::controller(std::filesystem::path path, work_queue &workers, bound_target monitor, provider driver)
+  : impl(new state{std::move(path), workers, std::move(monitor), std::move(driver), {}, {}})
+{
+}
+
+controller::~controller() { disconnect(); }
+bool controller::available() const { return impl->driver.detect && impl->driver.connect; }
+bool controller::connected() const { return impl->online; }
+bool controller::busy() const { return impl->next || (impl->foreground && impl->pending); }
+
+void controller::disconnect()
+{
+  auto &s = *impl;
+  ++s.generation;
+  s.next = {};
+  if(s.pending) s.pending->cancel();
+  s.online = s.live = false;
+  s.due = s.next_frame = {};
+  s.pending.reset();
+  // idle devices also need an off-UI-thread close. an in-flight task
+  // retains the old handle until its final access, independent of this job
+  if(s.channel) (void)s.workers.submit([owner = std::exchange(s.channel, {})](std::stop_token) {});
+}
+
+void controller::cancel()
+{
+  if(!impl->online) { disconnect(); return; }
+  ++impl->generation;
+  impl->next = {};
+  if(impl->pending) impl->pending->cancel();
+}
+
+void controller::detect()
+{
+  if(!available()) throw std::runtime_error("camera support unavailable");
+  disconnect();
+  impl->channel = std::make_shared<link>();
+  impl->submit([scan = impl->driver.detect](link &, report &r, std::stop_token stop) {
+    r.devices = scan(stop);
+  }, true);
+}
+
+void controller::connect(address id, destination settings)
+{
+  if(!available()) throw std::runtime_error("camera support unavailable");
+  disconnect();
+  impl->channel = std::make_shared<link>();
+  impl->channel->database = impl->database;
+  impl->submit([id = std::move(id), settings = std::move(settings), open = impl->driver.connect]
+               (link &w, report &r, std::stop_token stop) {
+    auto active = std::make_unique<session>(id, open(id, stop), settings);
+    r.properties = active->settings(stop);
+    r.opened = active->supports();
+    w.active = std::move(active);
+  }, true);
+}
+
+void controller::start(destination settings)
+{
+  impl->enqueue([settings = std::move(settings)](link &w, report &, std::stop_token stop) {
+    check_canceled(stop);
+    w.active->start(settings);
+  });
+}
+
+void controller::change(std::string key, value setting)
+{
+  impl->enqueue([key = std::move(key), setting = std::move(setting)](link &w, report &r, std::stop_token stop) {
+    w.active->set(key, setting, stop);
+    r.properties = w.active->settings(stop);
+  });
+}
+
+void controller::read_settings()
+{
+  impl->enqueue([](link &w, report &r, std::stop_token stop) {
+    r.properties = w.active->settings(stop);
+  });
+}
+
+void controller::capture(sequence settings)
+{
+  impl->enqueue([shots = std::move(settings)](link &w, report &, std::stop_token stop) {
+    catalog_store store(w.database);
+    w.active->capture(store, shots, [&](arrival file) { w.post(std::move(file)); }, stop);
+  });
+}
+
+void controller::list()
+{
+  impl->enqueue([](link &w, report &r, std::stop_token stop) { r.files = w.active->files(stop); });
+}
+
+void controller::download(std::vector<object> files)
+{
+  impl->enqueue([files = std::move(files)](link &w, report &r, std::stop_token stop) {
+    catalog_store store(w.database);
+    for(const auto &file : files)
+    {
+      try { w.post(w.active->receive(store, file, stop)); }
+      catch(const job_canceled &) { throw; }
+      catch(const disconnected &) { throw; }
+      catch(const std::exception &e)
+      {
+        if(!r.error.empty()) r.error += "\n";
+        r.error += file.name + " - " + e.what();
+      }
+    }
+  });
+}
+
+void controller::thumbnail(object file)
+{
+  impl->enqueue([file = std::move(file), monitor = impl->monitor](link &w, report &r, std::stop_token stop) {
+    r.image = _preview(w.active->thumbnail(file, stop), monitor, stop);
+  });
+}
+
+void controller::live(bool enabled)
+{
+  impl->enqueue([enabled](link &w, report &r, std::stop_token stop) {
+    w.active->live(enabled, stop);
+    r.streaming = enabled;
+  });
+  ++impl->generation;
+}
+
+void controller::frame_rate(int fps)
+{
+  if(fps < 1 || fps > 60) throw std::invalid_argument("invalid live view frame rate");
+  impl->period = std::chrono::milliseconds((1000 + fps - 1) / fps);
+}
+
+void controller::set_monitor(bound_target monitor)
+{
+  impl->monitor = std::move(monitor);
+  ++impl->generation;
+}
+
+report controller::poll()
+{
+  auto &s = *impl;
+  report r;
+  if(!s.channel) return r;
+  if(s.pending)
+  {
+    const auto status = s.pending->status();
+    if(status != job_status::accepted && status != job_status::running)
+    {
+      auto done = std::exchange(s.pending, {});
+      try { r = done->get(); }
+      catch(const job_canceled &) { r.canceled = true; r.completed = s.foreground; }
+      if(r.image && (s.requested != s.generation || r.image->target() != s.monitor)) r.image.reset();
+      if(r.opened) s.online = true;
+      if(r.streaming) s.live = *r.streaming;
+    }
+  }
+  {
+    std::lock_guard lock(s.channel->mutex);
+    r.arrivals = std::exchange(s.channel->received, {});
+  }
+  if(r.lost)
+  {
+    disconnect();
+    return r;
+  }
+  if(!s.online || s.pending) return r;
+  if(s.next) s.submit(std::exchange(s.next, {}), true);
+  else if(clock::now() >= s.due)
+  {
+    const auto now = clock::now();
+    const bool preview = s.live && now >= s.next_frame;
+    if(preview) s.next_frame = now + s.period;
+    s.due = std::min(now + std::chrono::milliseconds(75), s.live ? s.next_frame : clock::time_point::max());
+    s.submit([monitor = s.monitor, live = preview](link &w, report &r, std::stop_token stop) {
+      auto event = w.active->listen(stop);
+      if(auto *file = std::get_if<object>(&event))
+      {
+        catalog_store store(w.database);
+        w.post(w.active->receive(store, *file, stop));
+      }
+      else if(std::holds_alternative<settings_changed>(event)) r.properties = w.active->settings(stop);
+      if(live)
+      {
+        try { r.image = _preview(w.active->preview(stop), monitor, stop); }
+        catch(const job_canceled &) { throw; }
+        catch(const disconnected &) { throw; }
+        catch(...)
+        {
+          r.streaming = false;
+          w.active->live(false, {});
+          throw;
+        }
+      }
+    }, false);
+  }
+  return r;
+}
+}

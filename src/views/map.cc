@@ -27,30 +27,13 @@ using geo::point;
 using geo::screen_point;
 using surface = std::shared_ptr<cairo_surface_t>;
 
-surface _surface(GdkTexture *texture)
-{
-  const int w = gdk_texture_get_width(texture), h = gdk_texture_get_height(texture);
-  surface result(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h), cairo_surface_destroy);
-  if(cairo_surface_status(result.get()) != CAIRO_STATUS_SUCCESS) throw std::bad_alloc();
-  auto *download = gdk_texture_downloader_new(texture);
-  gdk_texture_downloader_set_format(download, GDK_MEMORY_DEFAULT);
-  auto *srgb = gdk_color_state_get_srgb();
-  gdk_texture_downloader_set_color_state(download, srgb);
-  gdk_color_state_unref(srgb);
-  gdk_texture_downloader_download_into(download, cairo_image_surface_get_data(result.get()),
-                                       cairo_image_surface_get_stride(result.get()));
-  gdk_texture_downloader_free(download);
-  cairo_surface_mark_dirty(result.get());
-  return result;
-}
-
 surface _decode(const std::string &bytes)
 {
   g_autoptr(GBytes) data = g_bytes_new_static(bytes.data(), bytes.size());
   g_autoptr(GError) error = nullptr;
   g_autoptr(GdkTexture) texture = gdk_texture_new_from_bytes(data, &error);
   if(!texture) throw std::runtime_error(error->message);
-  return _surface(texture);
+  return texture_surface(texture);
 }
 
 void _draw(cairo_t *cr, const surface &image, double x, double y, double side)
@@ -279,7 +262,7 @@ struct map_view::state : std::enable_shared_from_this<state>
     thumbs.collect([&](const thumbnail_result &result) {
       if(!browse.current(result.ticket->cell)) return surface{};
       g_autoptr(GdkTexture) image = frame_texture(result.frame);
-      return _surface(image);
+      return texture_surface(image);
     }, fail);
     request();
     gtk_widget_queue_draw(canvas);

@@ -30,6 +30,8 @@ struct canvas_transform
 using canvas_overlay = std::function<void(GtkSnapshot *, const canvas_transform &)>;
 
 GdkTexture *frame_texture(const render_frame &frame);
+// premultiplied sRGB for Cairo display composition
+std::shared_ptr<cairo_surface_t> texture_surface(GdkTexture *texture);
 GtkWidget *image_canvas(const char *label, std::shared_ptr<render_view> view);
 void bind_canvas(GtkWidget *canvas, std::shared_ptr<render_view> view);
 bool present_canvas(GtkWidget *canvas);
