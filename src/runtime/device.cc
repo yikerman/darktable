@@ -10,6 +10,7 @@
 #include <HalideRuntimeOpenCL.h>
 #include <HalideRuntimeVulkan.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 // the default AOT handler aborts before the caller can act on the return code
@@ -106,14 +107,14 @@ device_chain::upload (halide_buffer_t &view)
 }
 
 halide_buffer_t *
-device_chain::bind (halide_buffer_t *image, std::shared_ptr<void> owner,
+device_chain::bind (halide_buffer_t *image, std::weak_ptr<const void> host,
                     bool output)
 {
   if (image->device_dirty ())
     throw std::invalid_argument ("device input requires a valid host copy");
   const auto use = output ? binding::state::empty : binding::state::external;
   auto &entry
-      = buffers.emplace (image, binding{ std::move (owner), {}, *image, use })
+      = buffers.emplace (image, binding{ std::move (host), {}, *image, use })
             .first->second;
   auto &view = entry.view;
   view.device = 0;
@@ -121,7 +122,8 @@ device_chain::bind (halide_buffer_t *image, std::shared_ptr<void> owner,
   view.set_host_dirty (!output);
   if (interface)
     {
-      entry.memory = budget.reserve (view.size_in_bytes (), stop);
+      entry.memory = with_room (
+          [&] { return budget.reserve (view.size_in_bytes (), stop); });
       if (!output)
         upload (view);
     }
@@ -137,17 +139,25 @@ device_chain::reuse (halide_buffer_t *image)
   it->second.use = binding::state::empty;
 }
 
-void
-device_chain::release (halide_buffer_t *image)
+bool
+device_chain::reclaim ()
 {
-  const auto it = buffers.find (image);
-  if (it == buffers.end () || it->second.use == binding::state::external)
-    throw std::invalid_argument ("buffer must be owned by this attempt");
+  const auto gone = [] (const auto &item)
+    { return item.second.host.expired () && item.second.memory; };
+  if (std::ranges::none_of (buffers, gone))
+    return false;
   // submitted kernels can still use it
   check (synchronize ());
-  if (it->second.view.device)
-    halide_device_free (nullptr, &it->second.view);
-  buffers.erase (it);
+  std::erase_if (buffers,
+                 [&] (auto &item)
+                   {
+                     if (!gone (item))
+                       return false;
+                     if (item.second.view.device)
+                       halide_device_free (nullptr, &item.second.view);
+                     return true;
+                   });
+  return true;
 }
 
 void
@@ -165,6 +175,9 @@ device_chain::read_host (halide_buffer_t *input)
     finish (input);
 }
 
+// waits for the kernels of all chains. Halide 23 (6e4f6288) has one queue for
+// each device API and ignores the buffer of halide_device_sync(), see
+// src/runtime/opencl.cpp:848. halide_vulkan_run() waits after every kernel
 int
 device_chain::synchronize ()
 {
@@ -181,8 +194,11 @@ device_chain::finish (halide_buffer_t *result)
   check (synchronize ());
   check_canceled (stop);
   auto it = buffers.find (result);
-  if (it == buffers.end () || it->second.use != binding::state::written)
-    throw std::invalid_argument ("result must be owned by this attempt");
+  // what the attempt got from outside is on the host already
+  if (it == buffers.end () || it->second.use == binding::state::external)
+    return;
+  if (it->second.use != binding::state::written)
+    throw std::invalid_argument ("unwritten result");
   auto &view = it->second.view;
   if (view.device_dirty ())
     {

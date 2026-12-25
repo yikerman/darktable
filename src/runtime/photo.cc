@@ -150,8 +150,12 @@ _window (const decoded_image &input, pixel_rect window)
   if (!input.integer_mosaic ())
     return std::get<image_buffer> (input.pixels).crop (window);
   const auto codes = input.raw ().crop (window);
-  return invoke_image (nullptr, window, codes.format (), codes.grid (),
-                       kernels::sensor_codes, codes);
+  return on_host (
+      [&] (device_chain &chain)
+        {
+          return invoke_image (chain, window, codes.format (), codes.grid (),
+                               kernels::sensor_codes, codes);
+        });
 }
 
 render_input
@@ -308,20 +312,18 @@ prepare_photo (request_ptr request, const decoded_image &original,
   return photo;
 }
 
-evaluated_image
-evaluate_photo (const prepared_photo &photo, std::size_t retained_limit)
+device_result<evaluated_image>
+evaluate_photo (const prepared_photo &photo, const memory_budget &budget)
 {
-  return evaluate_frame (
+  return evaluate (
       photo.plan, [&] (const prepared_stage &stage)
         { return prepare_input (stage, photo.source (stage)); },
-      retained_limit);
+      photo.plan.request->options.region, budget);
 }
 
 evaluated_image
-evaluate_photo (request_ptr request, const decoded_image &original,
-                std::size_t retained_limit)
+evaluate_photo (request_ptr request, const decoded_image &original)
 {
-  return evaluate_photo (prepare_photo (std::move (request), original),
-                         retained_limit);
+  return evaluate_photo (prepare_photo (std::move (request), original)).pixels;
 }
 }

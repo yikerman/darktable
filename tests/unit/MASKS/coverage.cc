@@ -15,6 +15,7 @@
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/host.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -101,17 +102,17 @@ main (int argc, char **argv)
       }
   auto plane = [&] (const mask &part)
     {
-      auto expected = make_coverage (part, input, &candidate, {}).value ();
+      auto expected
+          = cases::make_coverage (part, input, &candidate, {}).value ();
       if (device != backend::cpu)
         {
-          const auto actual
-              = run_device (device, budget, {},
-                            [&] (device_chain &chain)
-                              {
-                                return make_coverage (part, input, &candidate,
-                                                      {}, nullptr, &chain)
-                                    .value ();
-                              });
+          const auto actual = run_device (
+              device, budget, {},
+              [&] (device_chain &chain)
+                {
+                  return make_coverage (chain, part, input, &candidate, {})
+                      .value ();
+                });
           _check (actual.stats.target == device
                   && actual.stats.downloaded == 41 * 31 * sizeof (float));
           _same (actual.pixels, expected, .00025f);
@@ -182,7 +183,8 @@ main (int argc, char **argv)
   softened.refine.from = guide::candidate;
   auto by_output = plane (softened);
   _check (by_output (27, 26) > by_input (27, 26) + .05f);
-  _check (_rejected ([&] { make_coverage (softened, input, nullptr, {}); }));
+  _check (_rejected (
+      [&] { cases::make_coverage (softened, input, nullptr, {}); }));
   softened.refine.blur = 1.5f;
   softened.refine.brightness = .05f;
   softened.refine.contrast = .2f;
@@ -204,19 +206,21 @@ main (int argc, char **argv)
                    { right, DT_MASKS_COMBINE_DIFFERENCE, true, .5f, true } },
                .75f, true };
   const float expected = .75f * (1 - .375f * (1 - .375f));
-  _close (make_coverage (folded, input, nullptr, children).value () (7, 11),
-          expected);
-  _check (_rejected ([&] { make_coverage (folded, input, nullptr, {}); }));
+  _close (
+      cases::make_coverage (folded, input, nullptr, children).value () (7, 11),
+      expected);
+  _check (
+      _rejected ([&] { cases::make_coverage (folded, input, nullptr, {}); }));
 
   instance op{ creator, exposure_settings{ 1 }, true, left,
                1,       DEVELOP_BLEND_SCREEN };
   op.space = blend_space::display;
-  auto display = blend_scene (input, candidate, op, children);
+  auto display = cases::blend_scene (input, candidate, op, children);
   _close (display (27, 26), .875f);
   _close (display (27, 26, 3), .3125f);
   op.space = blend_space::lab;
   op.mode = DEVELOP_BLEND_LAB_L;
-  auto lab = blend_scene (input, candidate, op, children);
+  auto lab = cases::blend_scene (input, candidate, op, children);
   _check (lab (27, 26) > input (27, 26) && lab (27, 26, 3) == .3125f);
 
   const pinned_source source (std::array<std::uint8_t, 1>{ 81 });

@@ -8,17 +8,19 @@
 #pragma once
 
 #include "core/grid.h"
-#include "runtime/coverage.h"
+#include "runtime/device.h"
 
 namespace dt
 {
-struct spatial_image
-{
-  image_buffer pixels;
-  coverage_planes masks;
-};
+// a part of an image. image_buffer::crop() makes a view of the host samples,
+// which are not there yet while a device computes them
+image_buffer window_of (device_chain &chain, const image_buffer &image,
+                        pixel_rect region);
 
-std::optional<spatial_image> transport (const spatial_image &image,
-                                        const grid_map &map,
-                                        std::optional<pixel_rect> window = {});
+// an image or a plane on another lattice, or nothing if none of the window
+// lies in the image. the input can be a halo around what the window needs
+std::optional<image_buffer> transport (device_chain &chain,
+                                       const image_buffer &image,
+                                       const grid_map &map,
+                                       std::optional<pixel_rect> window = {});
 }

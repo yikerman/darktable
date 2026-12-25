@@ -22,7 +22,7 @@ exposure (device_chain &chain, const image_buffer &input,
     measured = deflicker_ev (*context.histogram, p.percentile, p.target);
   const auto [black, scale]
       = resolve_exposure (p, camera_exposure (*context.frame.facts), measured);
-  return invoke_image (&chain, input.bounds (), input.format (), input.grid (),
+  return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::exposure, input, black, scale);
 }
 }

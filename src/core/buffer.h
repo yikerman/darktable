@@ -46,7 +46,8 @@ struct sample_format
 };
 
 // copies share one Halide descriptor, including its device and dirty flags.
-// crop creates a distinct descriptor over the same host samples.
+// crop creates a distinct descriptor over the same host samples. for an image
+// of a device_chain see window_of() in runtime/spatial.h
 template <typename T> class sample_buffer
 {
   static_assert (std::is_same_v<T, float> || std::is_same_v<T, std::uint16_t>
@@ -85,6 +86,14 @@ public:
 
   T &operator() (int x, int y, int c = 0);
   const T &operator() (int x, int y, int c = 0) const;
+
+  // expires with the last copy. no other image gets the address of raw()
+  // while somebody holds it
+  std::weak_ptr<const void>
+  lifetime () const
+  {
+    return data;
+  }
 
   // AOT calls can update residency even on inputs. retain the view through
   // completion.

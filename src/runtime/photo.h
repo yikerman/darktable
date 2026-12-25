@@ -57,9 +57,11 @@ prepared_photo prepare_photo (request_ptr request,
 render_input prepare_input (const prepared_stage &stage,
                             const decoded_image &input,
                             std::vector<pixel_rect> windows = {});
-evaluated_image evaluate_photo (const prepared_photo &photo,
-                                std::size_t retained_limit);
-evaluated_image
-evaluate_photo (request_ptr request, const decoded_image &original,
-                std::size_t retained_limit = 512u * 1024 * 1024);
+// complete frames, on the device of the plan
+device_result<evaluated_image> evaluate_photo (const prepared_photo &photo,
+                                               const memory_budget &budget
+                                               = memory_budget (SIZE_MAX));
+// on the host
+evaluated_image evaluate_photo (request_ptr request,
+                                const decoded_image &original);
 }

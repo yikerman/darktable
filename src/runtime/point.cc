@@ -46,8 +46,8 @@ working_profile (dt_colorspaces_color_profile_type_t working)
 }
 
 static image_buffer
-_point (const image_buffer &input, color_model from, color_model to,
-        device_chain *chain, const auto &kernel, auto... args)
+_point (device_chain &chain, const image_buffer &input, color_model from,
+        color_model to, const auto &kernel, auto... args)
 {
   if (input.format ().model != from)
     throw std::invalid_argument ("wrong point operation color model");
@@ -56,30 +56,30 @@ _point (const image_buffer &input, color_model from, color_model to,
 }
 
 image_buffer
-apply_matrix (const image_buffer &rgb, const std::array<float, 9> &m,
-              device_chain *chain)
+apply_matrix (device_chain &chain, const image_buffer &rgb,
+              const std::array<float, 9> &m)
 {
-  return _point (rgb, color_model::rgb, color_model::rgb, chain,
+  return _point (chain, rgb, color_model::rgb, color_model::rgb,
                  kernels::primaries, m[0], m[1], m[2], m[3], m[4], m[5], m[6],
                  m[7], m[8]);
 }
 
 image_buffer
-rgb_to_lab (const image_buffer &rgb,
-            dt_colorspaces_color_profile_type_t working, device_chain *chain)
+rgb_to_lab (device_chain &chain, const image_buffer &rgb,
+            dt_colorspaces_color_profile_type_t working)
 {
   const auto &m = working_profile (working).to_xyz;
-  return _point (rgb, color_model::rgb, color_model::lab, chain,
+  return _point (chain, rgb, color_model::rgb, color_model::lab,
                  kernels::rgb_to_lab, m[0], m[1], m[2], m[3], m[4], m[5], m[6],
                  m[7], m[8]);
 }
 
 image_buffer
-lab_to_rgb (const image_buffer &lab,
-            dt_colorspaces_color_profile_type_t working, device_chain *chain)
+lab_to_rgb (device_chain &chain, const image_buffer &lab,
+            dt_colorspaces_color_profile_type_t working)
 {
   const auto &m = working_profile (working).from_xyz;
-  return _point (lab, color_model::lab, color_model::rgb, chain,
+  return _point (chain, lab, color_model::lab, color_model::rgb,
                  kernels::lab_to_rgb, m[0], m[1], m[2], m[3], m[4], m[5], m[6],
                  m[7], m[8]);
 }

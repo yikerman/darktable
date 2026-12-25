@@ -382,9 +382,14 @@ struct tether_view::state : std::enable_shared_from_this<state>
             auto frame = load (page, 1600, stop).frame;
             check_canceled (stop);
             auto codes = encode_frame (frame);
-            frame.observations.push_back (measure (
-                codes, { measurement_kind::histogram,
-                         measurement_space::delivery, codes.bounds () }));
+            frame.observations.push_back (on_host (
+                [&] (device_chain &chain)
+                  {
+                    return measure (chain, codes,
+                                    { measurement_kind::histogram,
+                                      measurement_space::delivery,
+                                      codes.bounds () });
+                  }));
             return frame;
           },
         news.remote ());

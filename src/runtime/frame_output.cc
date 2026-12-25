@@ -9,6 +9,7 @@
 #include "codecs/input.h"
 #include "codecs/output_tags.h"
 #include "runtime/delivery.h"
+#include "runtime/device.h"
 #include "runtime/point.h"
 
 #include "dt_hl_frame_rgb_cpu.h"
@@ -295,8 +296,11 @@ gamut_flags (const image_buffer &input, profile_type working,
     throw std::invalid_argument ("invalid gamut check");
   const auto space = _linear (target);
   const auto transfer = dt_colorspaces_hdr_transfer (target.settings.type);
-  auto wanted = space == DT_COLORSPACE_NONE ? rgb_to_lab (input, working)
-                                            : _convert (input, working, space);
+  auto wanted
+      = space == DT_COLORSPACE_NONE
+            ? on_host ([&] (device_chain &chain)
+                         { return rgb_to_lab (chain, input, working); })
+            : _convert (input, working, space);
   auto made = wanted;
   constexpr float tolerance = 8.f / 65536;
   float high = (transfer == DT_HDR_PQ ? DT_HDR_PQ_PEAK_SCALE : 1.f)

@@ -6,24 +6,46 @@
 */
 
 #include "runtime/spatial.h"
-#include "dt_hl_reorient_cpu.h"
-#include "dt_hl_resample_cpu.h"
+#include "kernels/copy_window.h"
+#include "kernels/reorient.h"
+#include "kernels/resample.h"
 
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace dt
 {
-static image_buffer
-_map (const image_buffer &input, const grid_map &map, pixel_rect window)
+image_buffer
+window_of (device_chain &chain, const image_buffer &image, pixel_rect region)
 {
+  if (region == image.bounds ())
+    return image;
+  if (!contains (image.bounds (), region))
+    throw std::out_of_range ("window outside image");
+  if (chain.target () == backend::cpu)
+    return image.crop (region);
+  return invoke_image (chain, region, image.format (), image.grid (),
+                       kernels::copy_window, image, 0, 0);
+}
+
+std::optional<image_buffer>
+transport (device_chain &chain, const image_buffer &input, const grid_map &map,
+           std::optional<pixel_rect> wanted)
+{
+  const auto bounds = map.bounds ();
+  const auto window
+      = wanted ? intersection (bounds, *wanted) : std::optional{ bounds };
+  if (!window)
+    return {};
+
   // an available input can be a halo around a small output tile. keep its
   // coordinates on the full oriented lattice so taps agree across tile
   // boundaries.
-  const auto r = intersection (input.bounds (), map.area).value ();
-  const auto source = input.crop (r);
+  const auto given = input.bounds ();
+  const auto r = intersection (given, map.area).value ();
   int x = r.x - map.area.x, y = r.y - map.area.y;
   if (map.dx < 0)
     x = map.area.width - r.width - x;
@@ -32,47 +54,30 @@ _map (const image_buffer &input, const grid_map &map, pixel_rect window)
   const pixel_rect rect = map.transpose
                               ? pixel_rect{ y, x, r.height, r.width }
                               : pixel_rect{ x, y, r.width, r.height };
-  auto oriented = image_buffer::allocate (rect, input.format ());
-  if (dt_hl_reorient_cpu (
-          source.raw (), map.transpose, map.dx < 0 ? r.width - 1 : 0,
-          map.dy < 0 ? r.height - 1 : 0, map.dx, map.dy, oriented.raw ()))
-    throw std::runtime_error ("orientation failed");
-  if (map.grid == sample_grid{})
-    return oriented.crop (window);
+  const bool resampled = map.grid != sample_grid{};
+  if (!resampled && !contains (rect, *window))
+    throw std::invalid_argument ("window outside the available samples");
+  const auto area = resampled ? rect : *window;
+
+  // the sample of the input for the first one of the area
+  const int along = map.transpose ? area.y - rect.y : area.x - rect.x,
+            across = map.transpose ? area.x - rect.x : area.y - rect.y;
+  const int first
+      = r.x - given.x + (map.dx < 0 ? r.width - 1 : 0) + map.dx * along,
+      row = r.y - given.y + (map.dy < 0 ? r.height - 1 : 0) + map.dy * across;
+  const auto oriented
+      = invoke_image (chain, area, input.format (), {}, kernels::reorient,
+                      input, map.transpose, first, row, map.dx, map.dy);
+  if (!resampled)
+    return oriented;
 
   // the same tent support applies to all channels, including shared coverage
   const auto scale = map.grid.scale;
   const auto taps = std::ceil (2 / std::min (1., scale));
   if (taps > INT_MAX || scale > std::numeric_limits<float>::max ())
     throw std::length_error ("unrepresentable sampling support");
-  auto result = image_buffer::allocate (window, input.format (), map.grid);
-  if (dt_hl_resample_cpu (oriented.raw (), 0, 0, map.grid.offset_x,
-                          map.grid.offset_y, scale, 1, 0, int (taps),
-                          result.raw ()))
-    throw std::runtime_error ("resampling failed");
-  return result;
-}
-
-std::optional<spatial_image>
-transport (const spatial_image &image, const grid_map &map,
-           std::optional<pixel_rect> window)
-{
-  const auto bounds = map.bounds ();
-  const auto region
-      = window ? intersection (bounds, *window) : std::optional{ bounds };
-  if (!region)
-    return {};
-  spatial_image output{ _map (image.pixels, map, *region), {} };
-  for (const auto &[id, plane] : image.masks)
-    {
-      if (plane
-          && (plane->grid () != image.pixels.grid ()
-              || plane->bounds () != image.pixels.bounds ()))
-        throw std::invalid_argument ("unregistered coverage plane");
-      output.masks.emplace (
-          id,
-          plane ? std::optional{ _map (*plane, map, *region) } : std::nullopt);
-    }
-  return output;
+  return invoke_image (chain, *window, input.format (), map.grid,
+                       kernels::resample, oriented, 0, 0, map.grid.offset_x,
+                       map.grid.offset_y, scale, 1, 0, int (taps));
 }
 }

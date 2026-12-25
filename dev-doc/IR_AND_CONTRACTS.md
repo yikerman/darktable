@@ -35,6 +35,9 @@ the controls follow from that list. The range of a choice is that of its names. 
 - `needs` answers which input samples decide a window of the output. Without it each sample needs only itself.
   `around()` is the answer of a filter, `source_area()` that of a changed frame, and the whole frame that of an
   operation that depends on everything. Too much is correct, too little is not.
+  A tile and the whole picture are equal only up to rounding. The last samples of a row go through the scalar tail of a
+  vectorized kernel, and with another window these are other samples. Compare with a tolerance relative to the value,
+  about 1e-6 of it. Up to 3e-7 was measured for values around one.
 - `memory` states the scratch memory.
 - `geometry` is for an operation whose output has another frame. It returns the new bounds with `forward` and
   `reverse`. Both are continuous but may bend lines, and `forward(reverse(q)) == q` for every point of the new

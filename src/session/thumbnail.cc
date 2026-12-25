@@ -77,12 +77,17 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
   if (!execution)
     execution = std::make_shared<render_dispatch> ();
   evaluated_image image
-      = embedded
-            ? evaluated_image{ transport ({ decoded.rgb (), {} },
-                                          grid_map (full, 1, options.grid))
-                                   ->pixels,
-                               {} }
-            : execution->render (request, decoded, stop);
+      = embedded ? evaluated_image{ on_host (
+                                        [&] (device_chain &chain)
+                                          {
+                                            return transport (
+                                                       chain, decoded.rgb (),
+                                                       grid_map (full, 1,
+                                                                 options.grid))
+                                                .value ();
+                                          }),
+                                    {} }
+                 : execution->render (request, decoded, stop);
   check_canceled (stop);
   return { std::move (ticket), make_frame (*request, image) };
 }

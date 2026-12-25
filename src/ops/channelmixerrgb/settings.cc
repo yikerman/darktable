@@ -28,7 +28,7 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
       return p.illuminant != scene_illuminant::custom
                      && (kind == input_kind::rgb
                          || kind == input_kind::monochrome)
-                 ? "the white balance of a raw file"
+                 ? N_ ("the white balance of a raw file")
                  : nullptr;
     }
 };

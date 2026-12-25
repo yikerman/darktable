@@ -17,8 +17,8 @@
 namespace dt
 {
 image_buffer
-draw_shape (const drawn_shape &shape, pixel_rect domain, pixel_rect window,
-            sample_grid grid, device_chain *chain)
+draw_shape (device_chain &chain, const drawn_shape &shape, pixel_rect domain,
+            pixel_rect window, sample_grid grid)
 {
   const float side = std::min (domain.width, domain.height);
   const auto pixel = [&] (mask_point p)

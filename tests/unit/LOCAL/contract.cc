@@ -102,7 +102,7 @@ main (int argc, char **argv)
   const auto original = cases::rgb_original (source.id (), image, working);
   auto photo = prepare_photo (request, original);
   photo.plan.device = target;
-  const auto result = evaluate_photo (photo, SIZE_MAX);
+  const auto result = evaluate_photo (photo).pixels;
   if (!(std::abs (result.pixels (8, 13, 0) - .28828115f) < .000002f))
     return 7;
   {

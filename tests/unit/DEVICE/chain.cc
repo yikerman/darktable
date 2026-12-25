@@ -189,8 +189,8 @@ main (int argc, char **argv)
   if (pool.used ())
     return 21;
 
-  // two buffers carry any number of iterations. giving them back leaves the
-  // result
+  // two buffers carry any number of iterations. one that nobody refers to any
+  // more makes room for the next
   fences = 0;
   {
     const memory_budget tight (gpu ? 6 * bytes : 3 * bytes);
@@ -215,21 +215,17 @@ main (int argc, char **argv)
                 chain.submit (kernels::exposure, a, 0.f, i % 2 ? 2.f : .5f, b);
                 std::swap (a, b);
               }
-            chain.release (b);
-            try
+            // the second one finds the budget full
+            for (int i = 0; i < 2; ++i)
               {
-                chain.release (input);
-                throw std::logic_error ("external input released");
+                b = a;
+                a = chain.allocate (bounds, rgba, grid);
+                chain.submit (kernels::exposure, b, 0.f, 1.f, a);
               }
-            catch (const std::invalid_argument &)
-              {
-              }
-            b = chain.allocate (bounds, rgba, grid);
-            chain.submit (kernels::exposure, a, 0.f, 1.f, b);
-            return b;
+            return a;
           });
-    // one fence for the release and one for the result
-    if (result.stats.target != target || result.stats.submitted != 6
+    // one fence to make room and one for the result
+    if (result.stats.target != target || result.stats.submitted != 7
         || fences != 2 * int (gpu) || result.pixels (20, 13, 0) != 1.75f
         || result.pixels (20, 13, 3) != .75f)
       return 22;

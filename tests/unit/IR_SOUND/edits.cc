@@ -396,6 +396,62 @@ _bytes ()
   _check (refused > 1000 && read > 1000);
 }
 
+// the longest parts that are valid can be saved and read, and one more is
+// refused before
+static void
+_limits ()
+{
+  constexpr std::size_t many = 65536;
+  const auto fits = [] (std::size_t limit, auto fill)
+    {
+      auto image = _picture ();
+      fill (image, limit);
+      const auto valid = validate_order (image);
+      _check (valid && *decode_edit (encode_edit (*valid)) == image);
+      fill (image, limit + 1);
+      _check (!validate_order (image));
+    };
+  fits (4096,
+        [] (edit &e, std::size_t n) { e.stack[0].name.assign (n, 'x'); });
+  fits (1024, [] (edit &e, std::size_t n)
+          { e.masks.at (band).name.assign (n, 'x'); });
+  fits (many,
+        [] (edit &e, std::size_t n)
+          {
+            stroke s{ { n, { { .5f, .5f }, .1f } }, false };
+            e.masks.at (outline).value = s;
+          });
+  fits (many,
+        [] (edit &e, std::size_t n)
+          {
+            e.masks.at (both).value
+                = mask_group (n, { outline, DT_MASKS_COMBINE_MAXIMUM });
+          });
+  fits (many,
+        [] (edit &e, std::size_t n)
+          {
+            auto &list = std::get<std::vector<operation_record>> (
+                e.stack[2].params.fields.at ("strokes"));
+            list.resize (n, list.front ());
+          });
+  fits (many,
+        [] (edit &e, std::size_t n)
+          {
+            for (auto i = e.stack.size (); i < n; ++i)
+              e.stack.push_back ({ instance_id{ std::int64_t (i) + 1 },
+                                   exposure_settings{} });
+          });
+  fits (many,
+        [] (edit &e, std::size_t n)
+          {
+            for (auto i = e.masks.size (); i < n; ++i)
+              e.masks.emplace (mask_id{ std::int64_t (i) + 1 },
+                               mask{ first, .5f });
+          });
+  fits (sizeof (dt_color_target_t::filename) - 1, [] (edit &e, std::size_t n)
+          { std::memset (e.output.filename, 'x', n); });
+}
+
 // fragments add up behind an edit
 static void
 _fragments ()
@@ -438,5 +494,6 @@ main ()
   _rules ();
   _total ();
   _bytes ();
+  _limits ();
   _fragments ();
 }

@@ -13,6 +13,12 @@
 #include <array>
 #include <utility>
 
+// marks a text for the translators. the desktop looks it up, and the headless
+// layers do without GLib
+#ifndef N_
+#define N_(text) text
+#endif
+
 // what an author of an operation writes. a plain struct NAME_settings holds
 // the settings with their defaults, and one list of fields says how each is
 // saved, limited and shown. reading, writing and checking follow from it

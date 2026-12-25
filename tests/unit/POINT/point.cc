@@ -8,6 +8,7 @@
 #include "runtime/point.h"
 #include "ops/exposure/settings.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/host.h"
 #include "tests/unit/support/operations.h"
 
 #include <stdexcept>
@@ -59,7 +60,7 @@ main ()
     return 2;
   try
     {
-      rgb_to_lab (image, DT_COLORSPACE_SRGB);
+      cases::rgb_to_lab (image, DT_COLORSPACE_SRGB);
       return 4;
     }
   catch (const std::invalid_argument &)
@@ -68,7 +69,7 @@ main ()
 
   for (auto profile : { DT_COLORSPACE_LIN_REC709, DT_COLORSPACE_LIN_REC2020 })
     {
-      const auto lab = rgb_to_lab (image, profile);
+      const auto lab = cases::rgb_to_lab (image, profile);
       if (lab.format ().model != color_model::lab || lab.grid () != grid
           || lab.bounds () != region)
         return 5;
@@ -89,20 +90,21 @@ main ()
                     .0002f))
           return 7;
 
-      const auto roundtrip = lab_to_rgb (lab, profile);
+      const auto roundtrip = cases::lab_to_rgb (lab, profile);
       for (int i = 0; i < r.width * r.height; ++i)
         if (!_near (_patch (roundtrip, i), chart[i], .000005f))
           return 8;
 
-      const auto chain = lab_to_rgb (rgb_to_lab (exposed, profile), profile);
+      const auto chain
+          = cases::lab_to_rgb (cases::rgb_to_lab (exposed, profile), profile);
       for (int i = 0; i < r.width * r.height; ++i)
         if (!_near (_patch (chain, i), _patch (exposed, i), .00001f))
           return 9;
 
       // an identity through the matrix of a color space and back
       const auto &m = working_profile (profile);
-      const auto xyz = apply_matrix (image, m.to_xyz);
-      const auto back = apply_matrix (xyz, m.from_xyz);
+      const auto xyz = cases::apply_matrix (image, m.to_xyz);
+      const auto back = cases::apply_matrix (xyz, m.from_xyz);
       for (int i = 0; i < r.width * r.height; ++i)
         if (!_near (_patch (back, i), chart[i], .000005f))
           return 10;

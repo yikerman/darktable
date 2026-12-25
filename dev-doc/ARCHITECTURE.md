@@ -134,6 +134,12 @@ declares the kernel `NAME`. Host code lists it in `KERNELS` or `dt_device_kernel
 `kernels/NAME.h`. An optional device capability is set in `SOURCE.cmake` beside the generator. A build makes only
 the kernels that something links, the target `dt_kernels` makes all.
 
+**A device chain** runs all of an evaluation, on the CPU as well: sensor steps, masks, layers, changes of frame,
+resampling and measurements. Only the encoding for a file or a screen reads samples back, because LittleCMS works on
+the host. An image of a chain has no samples on the host until `read_host()` or the end, so take a part of it with
+`window_of()` and never with `image_buffer::crop()`. It lives as long as something refers to it. A whole picture on a
+device needs twice the memory of the host. If the budget has less, the CPU does it and `retry_code` says so.
+
 **A codec** is `src/codecs/decoders/NAME.cc` with a `decoder NAME_decoder`, or `encoders/NAME.cc` with an
 `encoder NAME_encoder`, and `NAME.cmake` beside it. That file looks for the library and calls
 `dt_decoder(NAME PRIORITY libraries)` or `dt_encoder(NAME libraries)`.

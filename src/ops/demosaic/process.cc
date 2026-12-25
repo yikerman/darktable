@@ -61,7 +61,7 @@ _green (device_chain &chain, const image_buffer &raw,
   const int column = _green_column (context);
   auto current = raw;
   if (p.full_greens ())
-    current = invoke_image (&chain, area, raw.format (), raw.grid (),
+    current = invoke_image (chain, area, raw.format (), raw.grid (),
                             kernels::demosaic_green_scale, raw, column,
                             frame.x, frame.y, frame.x + frame.width - 1,
                             frame.y + frame.height - 1, p.green_ratio);
@@ -70,7 +70,7 @@ _green (device_chain &chain, const image_buffer &raw,
       // choose the first green in column order on the full active sensor
       const int x = (area.x - frame.x) & 1,
                 y = ((area.y - frame.y) & 1) ^ column;
-      current = invoke_image (&chain, area, raw.format (), raw.grid (),
+      current = invoke_image (chain, area, raw.format (), raw.grid (),
                               kernels::demosaic_green_local, current, x, y,
                               .0001f * context.frame.facts->iso);
     }
@@ -87,7 +87,7 @@ _interpolate (device_chain &chain, const image_buffer &raw,
   const float scale = std::max ({ g[0], g[1], g[2] });
   const auto run = [&] (const auto &kernel, auto... args)
     {
-      return invoke_image (&chain, raw.bounds (), output, raw.grid (), kernel,
+      return invoke_image (chain, raw.bounds (), output, raw.grid (), kernel,
                            raw, sites.filters, args...);
     };
   const auto combine = [&] (const auto &kernel, int mode)
@@ -133,7 +133,7 @@ image_buffer
 _smooth (device_chain &chain, image_buffer rgb, int count)
 {
   for (int i = 0; i < count; ++i)
-    rgb = invoke_image (&chain, rgb.bounds (), rgb.format (), rgb.grid (),
+    rgb = invoke_image (chain, rgb.bounds (), rgb.format (), rgb.grid (),
                         kernels::demosaic_smooth, rgb);
   return rgb;
 }
@@ -143,18 +143,17 @@ _dual (device_chain &chain, const image_buffer &rgb, const image_buffer &raw,
        const mosaic_pattern &sites, const sensor_levels &g, float level)
 {
   const auto area = raw.bounds ();
-  auto edges
-      = invoke_image (&chain, area, scalar, raw.grid (), kernels::scharr, rgb,
-                      1 / g[0], 1 / g[1], 1 / g[2]);
+  auto edges = invoke_image (chain, area, scalar, raw.grid (), kernels::scharr,
+                             rgb, 1 / g[0], 1 / g[1], 1 / g[2]);
   const auto weights
-      = invoke_image (&chain, area, scalar, raw.grid (), kernels::detail_mask,
+      = invoke_image (chain, area, scalar, raw.grid (), kernels::detail_mask,
                       edges, .005f * std::pow (level, 1.1f), 1);
   const auto [a, b, c] = sites.words;
   auto low
-      = invoke_image (&chain, area, rgb.format (), raw.grid (),
+      = invoke_image (chain, area, rgb.format (), raw.grid (),
                       kernels::demosaic_linear, raw, sites.filters, a, b, c);
   low = _smooth (chain, low, 2);
-  return invoke_image (&chain, area, rgb.format (), raw.grid (),
+  return invoke_image (chain, area, rgb.format (), raw.grid (),
                        kernels::demosaic_mix, rgb, low, weights, 0);
 }
 
@@ -182,14 +181,14 @@ _sharpen (device_chain &chain, const image_buffer &rgb,
   const int count = demosaic_passes (p);
   for (int i = 0; i < count; ++i)
     {
-      auto ratio = invoke_image (&chain, r, scalar, raw.grid (),
-                                 kernels::capture_step, estimate, luma, mask,
-                                 index, 1);
-      estimate = invoke_image (&chain, r, scalar, raw.grid (),
-                               kernels::capture_step, ratio, estimate, mask,
-                               index, 0);
+      auto ratio
+          = invoke_image (chain, r, scalar, raw.grid (), kernels::capture_step,
+                          estimate, luma, mask, index, 1);
+      estimate
+          = invoke_image (chain, r, scalar, raw.grid (), kernels::capture_step,
+                          ratio, estimate, mask, index, 0);
     }
-  return invoke_image (&chain, r, rgb.format (), raw.grid (),
+  return invoke_image (chain, r, rgb.format (), raw.grid (),
                        kernels::capture_result, rgb, luma, estimate, mask,
                        0.f);
 }
@@ -284,7 +283,7 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
           table::make_interleaved (const_cast<float *> (map.values.data ()),
                                    map.width, map.height, map.channels));
       const auto r = raw.bounds ();
-      rgb = invoke_image (&chain, r, rgb.format (), rgb.grid (),
+      rgb = invoke_image (chain, r, rgb.format (), rgb.grid (),
                           kernels::dng_gain_map, rgb, gains, float (r.x),
                           float (r.y), 1.f, float (facts.full.width),
                           float (facts.full.height), map.origin_x,
@@ -299,7 +298,7 @@ demosaic (device_chain &chain, const image_buffer &mosaic,
                          .value ();
   const grid_map turn (shown, facts.exif_orientation);
   const auto area = rgb.bounds ();
-  return invoke_image (&chain, context.window, rgb.format (), rgb.grid (),
+  return invoke_image (chain, context.window, rgb.format (), rgb.grid (),
                        kernels::reorient, rgb, turn.transpose,
                        turn.x0 + shown.x - area.x, turn.y0 + shown.y - area.y,
                        turn.dx, turn.dy);

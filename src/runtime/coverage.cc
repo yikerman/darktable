@@ -50,15 +50,15 @@ _check_plane (const image_buffer &input, const image_buffer &plane)
 }
 
 static image_buffer
-_fill (const image_buffer &input, float value, device_chain *chain)
+_fill (device_chain &chain, const image_buffer &input, float value)
 {
   return invoke_image (chain, input.bounds (), _coverage, input.grid (),
                        kernels::blend_fill, value);
 }
 
 static image_buffer
-_opacity (const image_buffer &plane, float opacity, bool invert,
-          device_chain *chain)
+_opacity (device_chain &chain, const image_buffer &plane, float opacity,
+          bool invert)
 {
   if (!invert && opacity == 1.f)
     return plane;
@@ -78,8 +78,8 @@ _lookup (const image_buffer &input, const coverage_planes &planes, mask_id id)
 }
 
 static image_buffer
-_band (const parametric &band, const image_buffer &guide,
-       const mask_domain &domain, device_chain *chain)
+_band (device_chain &chain, const parametric &band, const image_buffer &guide,
+       const mask_domain &domain)
 {
   constexpr int slots[]{ 0, 1, 2, 3, 8, 9, 10, 8, 9, 10, 0, 1, 2, 8, 9 };
   const int channel = slots[int (band.component)];
@@ -93,10 +93,10 @@ _band (const parametric &band, const image_buffer &guide,
     v[4] = 1.f / (v[1] - v[0]);
   if (v[3] > v[2])
     v[5] = 1.f / (v[3] - v[2]);
-  auto full = _fill (guide, 1.f, chain);
+  auto full = _fill (chain, guide, 1.f);
   if (band.component >= mask_channel::lab_l)
     {
-      const auto lab = rgb_to_lab (guide, domain.working, chain);
+      const auto lab = rgb_to_lab (chain, guide, domain.working);
       return invoke_image (chain, guide.bounds (), _coverage, guide.grid (),
                            kernels::blend_mask_lab, lab, lab, full, table,
                            flags, 0, 0, 1.f);
@@ -118,9 +118,9 @@ feather_radius (float radius, double scale, pixel_rect frame)
 }
 
 std::optional<image_buffer>
-make_coverage (const mask &part, const image_buffer &input,
-               const image_buffer *candidate, const coverage_planes &planes,
-               const image_buffer *raster, device_chain *chain,
+make_coverage (device_chain &chain, const mask &part,
+               const image_buffer &input, const image_buffer *candidate,
+               const coverage_planes &planes, const image_buffer *raster,
                std::optional<mask_domain> domain)
 {
   if (!part.enabled)
@@ -142,12 +142,12 @@ make_coverage (const mask &part, const image_buffer &input,
     };
   std::optional<image_buffer> plane;
   if (const auto *value = std::get_if<float> (&part.value))
-    plane = _fill (input, *value, chain);
+    plane = _fill (chain, input, *value);
   else if (const auto *t = std::get_if<threshold> (&part.value))
     plane = apply (kernels::blend_threshold, guided (t->from),
                    int (t->component), t->minimum);
   else if (const auto *p = std::get_if<parametric> (&part.value))
-    plane = _band (*p, guided (p->from), frame, chain);
+    plane = _band (chain, *p, guided (p->from), frame);
   else if (const auto *group = std::get_if<mask_group> (&part.value))
     {
       for (const auto &member : *group)
@@ -158,7 +158,7 @@ make_coverage (const mask &part, const image_buffer &input,
           if (!child)
             continue;
           if (!plane || member.combine == DT_MASKS_COMBINE_REPLACE)
-            plane = _opacity (*child, member.opacity, member.invert, chain);
+            plane = _opacity (chain, *child, member.opacity, member.invert);
           else
             plane
                 = apply (kernels::mask_combine, *plane, *child, member.combine,
@@ -173,8 +173,8 @@ make_coverage (const mask &part, const image_buffer &input,
       plane = *raster;
     }
   else
-    plane = draw_shape (*drawing (part), frame.bounds, input.bounds (),
-                        input.grid (), chain);
+    plane = draw_shape (chain, *drawing (part), frame.bounds, input.bounds (),
+                        input.grid ());
   if (!plane)
     return {};
   const auto &r = part.refine;
@@ -213,13 +213,14 @@ make_coverage (const mask &part, const image_buffer &input,
   if (r.contrast != 0 || r.brightness != 0)
     plane = apply (kernels::mask_tone, *plane, std::exp (3.f * r.contrast),
                    r.brightness, 1.f);
-  return _opacity (*plane, part.opacity, part.invert, chain);
+  return _opacity (chain, *plane, part.opacity, part.invert);
 }
 
 image_buffer
-blend_scene (const image_buffer &input, const image_buffer &candidate,
-             const instance &item, const coverage_planes &planes,
-             device_chain *chain, dt_colorspaces_color_profile_type_t working)
+blend_scene (device_chain &chain, const image_buffer &input,
+             const image_buffer &candidate, const instance &item,
+             const coverage_planes &planes,
+             dt_colorspaces_color_profile_type_t working)
 {
   if (!item.enabled)
     return input;
@@ -232,16 +233,16 @@ blend_scene (const image_buffer &input, const image_buffer &candidate,
     throw std::invalid_argument ("invalid blend mode");
   const auto plane
       = item.coverage ? _lookup (input, planes, *item.coverage) : std::nullopt;
-  const auto coverage = plane ? _opacity (*plane, item.opacity, false, chain)
-                              : _fill (input, item.opacity, chain);
+  const auto coverage = plane ? _opacity (chain, *plane, item.opacity, false)
+                              : _fill (chain, input, item.opacity);
   if (item.space == blend_space::lab)
     {
-      const auto a = rgb_to_lab (input, working, chain),
-                 b = rgb_to_lab (candidate, working, chain);
+      const auto a = rgb_to_lab (chain, input, working),
+                 b = rgb_to_lab (chain, candidate, working);
       auto out
           = invoke_image (chain, a.bounds (), a.format (), a.grid (),
                           kernels::blend_lab, a, b, coverage, item.mode, 1);
-      return lab_to_rgb (out, working, chain);
+      return lab_to_rgb (chain, out, working);
     }
   if (item.space == blend_space::display)
     return invoke_image (chain, input.bounds (), input.format (),

@@ -13,6 +13,9 @@
 #include <HalideBuffer.h>
 #include <array>
 #include <climits>
+#include <memory>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -29,22 +32,11 @@ struct device_stats
   std::size_t submitted = 0, uploaded = 0, downloaded = 0;
   int retry_code
       = 0; // Halide failure of the first attempt, if replayed on CPU
-
-  // of several chains, some of which may have been replayed
-  device_stats &
-  operator+= (const device_stats &other)
-  {
-    if (other.target != backend::cpu)
-      target = other.target;
-    submitted += other.submitted;
-    uploaded += other.uploaded;
-    downloaded += other.downloaded;
-    if (other.retry_code)
-      retry_code = other.retry_code;
-    return *this;
-  }
 };
 
+// the kernels of one evaluation, on a device or on the host. an image lives as
+// long as something outside refers to it. what the evaluation has let go makes
+// room on the device as soon as the budget needs it
 class device_chain
 {
 public:
@@ -63,8 +55,9 @@ public:
   sample_buffer<T>
   allocate (pixel_rect bounds, sample_format format, sample_grid grid = {})
   {
-    auto image = budget.allocate<T> (bounds, format, grid, stop);
-    bind (image.raw (), std::make_shared<sample_buffer<T>> (image), true);
+    auto image = with_room (
+        [&] { return budget.allocate<T> (bounds, format, grid, stop); });
+    bind (image.raw (), image.lifetime (), true);
     return image;
   }
 
@@ -87,7 +80,8 @@ public:
       Halide::Runtime::Buffer<T> buffer;
     };
     auto data = std::make_shared<storage> ();
-    data->held = budget.reserve (count * sizeof (T), stop);
+    data->held = with_room (
+        [&] { return budget.reserve (count * sizeof (T), stop); });
     data->host = std::make_unique_for_overwrite<T[]> (count);
     data->buffer = Halide::Runtime::Buffer<T> (data->host.get (), extents);
     auto table
@@ -132,14 +126,6 @@ public:
     reuse (table->raw_buffer ());
   }
 
-  // give back an intermediate that no later kernel reads
-  template <typename T>
-  void
-  release (const sample_buffer<T> &image)
-  {
-    release (image.raw ());
-  }
-
   template <typename T>
   void
   complete (const sample_buffer<T> &result)
@@ -176,7 +162,7 @@ public:
 private:
   struct binding
   {
-    std::shared_ptr<void> owner;
+    std::weak_ptr<const void> host;
     memory_budget::claim memory;
     halide_buffer_t view;
     enum class state
@@ -193,8 +179,7 @@ private:
   {
     if (auto *view = lookup (image.raw (), output))
       return view;
-    return bind (image.raw (), std::make_shared<sample_buffer<T>> (image),
-                 false);
+    return bind (image.raw (), image.lifetime (), false);
   }
 
   template <typename T>
@@ -216,11 +201,26 @@ private:
   }
 
   halide_buffer_t *lookup (halide_buffer_t *image, bool output);
-  halide_buffer_t *bind (halide_buffer_t *image, std::shared_ptr<void> owner,
-                         bool output);
+  halide_buffer_t *bind (halide_buffer_t *image,
+                         std::weak_ptr<const void> host, bool output);
+
+  auto
+  with_room (const auto &reserve)
+  {
+    try
+      {
+        return reserve ();
+      }
+    catch (const std::bad_alloc &)
+      {
+        if (!reclaim ())
+          throw;
+      }
+    return reserve ();
+  }
+  bool reclaim ();
   void upload (halide_buffer_t &view);
   void reuse (halide_buffer_t *image);
-  void release (halide_buffer_t *image);
   void read_host (halide_buffer_t *input);
   void check (int status) const;
   int synchronize ();
@@ -240,6 +240,21 @@ template <typename Buffer> struct device_result
   device_stats stats;
 };
 
+// brings a result to the host. a type with several images overloads it
+template <typename Result>
+void
+complete (device_chain &chain, const Result &result)
+{
+  chain.complete (result);
+}
+template <typename T>
+void
+complete (device_chain &chain, const std::optional<sample_buffer<T>> &result)
+{
+  if (result)
+    chain.complete (*result);
+}
+
 // evaluate replays the same immutable inputs. publication follows completion
 // of the terminal transfer, including any deferred device error.
 template <typename Evaluate>
@@ -253,7 +268,7 @@ run_device (backend target, const memory_budget &budget, std::stop_token stop,
       check_canceled (stop);
       device_chain chain (stats, budget, stop);
       auto result = evaluate (chain);
-      chain.complete (result);
+      complete (chain, result);
       return device_result{ std::move (result), stats };
     };
   try
@@ -274,21 +289,23 @@ run_device (backend target, const memory_budget &budget, std::stop_token stop,
   return attempt ();
 }
 
-// the same invocation can stand alone or append a resident output to a chain
+// on the host, for a caller without a chain
+template <typename Evaluate>
+auto
+on_host (const Evaluate &evaluate)
+{
+  return run_device (backend::cpu, memory_budget (SIZE_MAX), {}, evaluate)
+      .pixels;
+}
+
 template <typename F, typename... Args>
 image_buffer
-invoke_image (device_chain *chain, pixel_rect bounds, sample_format format,
+invoke_image (device_chain &chain, pixel_rect bounds, sample_format format,
               sample_grid grid, const kernel_set<F> &kernels,
               const Args &...args)
 {
-  auto run = [&] (device_chain &attempt)
-    {
-      auto out = attempt.allocate (bounds, format, grid);
-      attempt.submit (kernels, args..., out);
-      return out;
-    };
-  if (chain)
-    return run (*chain);
-  return run_device (backend::cpu, memory_budget (SIZE_MAX), {}, run).pixels;
+  auto out = chain.allocate (bounds, format, grid);
+  chain.submit (kernels, args..., out);
+  return out;
 }
 }

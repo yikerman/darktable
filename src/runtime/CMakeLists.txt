@@ -20,15 +20,15 @@ dt_device_kernels(dt_cover blend_fill blend_opacity blend_scene blend_threshold 
                   scharr detail_mask)
 
 add_library(dt_spatial STATIC spatial.cc)
-target_link_libraries(dt_spatial PUBLIC dt_grid dt_cover PRIVATE dt_hl_reorient_cpu dt_hl_resample_cpu)
+target_link_libraries(dt_spatial PUBLIC dt_grid dt_device)
+dt_device_kernels(dt_spatial reorient resample copy_window)
 
 add_library(dt_camera_profile STATIC camera.cc)
 target_link_libraries(dt_camera_profile PUBLIC dt_grid dt_point PkgConfig::LCMS2)
 
 add_library(dt_analysis STATIC analysis.cc)
-target_link_libraries(dt_analysis PUBLIC dt_request PRIVATE
-  dt_hl_histogram_raw_cpu dt_hl_raw_quantile_cpu dt_hl_picker_summary_cpu
-  dt_hl_histogram_rgb_cpu dt_hl_histogram_lab_cpu dt_hl_waveform_rgb_cpu dt_hl_waveform_lab_cpu)
+target_link_libraries(dt_analysis PUBLIC dt_request dt_spatial PRIVATE dt_hl_histogram_raw_cpu dt_hl_raw_quantile_cpu)
+dt_device_kernels(dt_analysis picker_summary histogram_rgb histogram_lab waveform_rgb waveform_lab)
 
 add_library(dt_frame STATIC frame_output.cc delivery.cc)
 target_link_libraries(dt_frame PUBLIC dt_prepare dt_point PRIVATE dt_input_image dt_output_tags PkgConfig::LCMS2

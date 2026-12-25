@@ -25,7 +25,7 @@ blurs (device_chain &chain, const image_buffer &input, const blurs_settings &p,
         (*taps) (i++) = y * p.radius;
         (*taps) (i++) = (x ? .25f : .5f) * (y ? .25f : .5f);
       }
-  return invoke_image (&chain, input.bounds (), input.format (), input.grid (),
+  return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::blurs_convolve, input, taps);
 }
 }

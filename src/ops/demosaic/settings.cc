@@ -211,6 +211,6 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
   .order = 8,
   .initial = _initial,
   .lacks = [] (const s &p, input_kind kind)
-    { return p.valid (kind) ? nullptr : "a sensor of another kind"; }
+    { return p.valid (kind) ? nullptr : N_ ("a sensor of another kind"); }
 };
 }

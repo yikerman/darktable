@@ -45,7 +45,7 @@ sigmoid (device_chain &chain, const image_buffer &input,
          const sigmoid_settings &p, const operation_context &context)
 {
   const auto curve = prepare_sigmoid (*context.delivery, p);
-  return invoke_image (&chain, input.bounds (), input.format (), input.grid (),
+  return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::sigmoid_ratio, input, curve.white,
                        curve.relation, curve.fog, curve.film_power,
                        curve.paper_power, curve.black);

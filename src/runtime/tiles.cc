@@ -142,7 +142,8 @@ struct footprint
   {
     // conservative peak across the step loop: source, current, converted
     // input, candidate and converted output, plus scalar planes during
-    // transport.
+    // transport. a measurement between two steps needs no more, because it
+    // has only the current picture beside its window and two conversions
     const auto count = std::max (_largest (windows, start), _pixels (output));
     const auto lanes = 5 * 4 + 2 * (planes + 2);
     constexpr auto limit = std::numeric_limits<std::size_t>::max ();
@@ -171,6 +172,24 @@ struct footprint
         bytes += std::size_t (extra);
       }
     return bytes;
+  }
+
+  // a device has a copy of its own of each image. the view of a window in a
+  // larger image spans its full rows
+  std::size_t
+  on_device (std::size_t bytes, const decoded_image &original,
+             pixel_rect source) const
+  {
+    const auto row
+        = stage.retained ? stage.retained->pixels.row_stride ()
+          : original.integer_mosaic ()
+              ? source.width
+              : std::get<image_buffer> (original.pixels).row_stride ();
+    constexpr auto limit = std::numeric_limits<std::size_t>::max ();
+    const auto span = std::size_t (row) * sizeof (float) * source.height;
+    if (bytes > (limit - span) / 2)
+      throw std::bad_alloc ();
+    return 2 * bytes + span;
   }
 };
 
@@ -237,6 +256,16 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
           = std::max (stats.max_input_pixels, _pixels (source));
     };
 
+  const auto count = [&] (const device_stats &device)
+    {
+      stats.device_tiles += device.target != backend::cpu;
+      stats.submitted += device.submitted;
+      stats.uploaded += device.uploaded;
+      stats.downloaded += device.downloaded;
+      if (device.retry_code)
+        stats.retry_code = device.retry_code;
+    };
+
   if (options.serial || support.whole || photo.plan.stages.size () != 1
       || !settings.measurements.empty () || settings.view)
     {
@@ -244,13 +273,32 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
       // complete in their original order. never restart a scan at a tile
       // boundary.
       stats.whole_frame = true;
+      std::size_t host = 0, device = 0;
       for (const auto &s : photo.plan.stages)
         {
           const footprint f (s);
-          admit (f.scratch (f.frames (),
-                            &s == &stage ? full : pixel_rect (s.frame.bounds),
-                            settings));
+          const auto bytes = f.scratch (
+              f.frames (), &s == &stage ? full : pixel_rect (s.frame.bounds),
+              settings);
+          host += bytes;
+          if (options.device != backend::cpu)
+            device
+                += f.on_device (bytes, photo.source (s), f.frames ()[f.start]);
         }
+      try
+        {
+          if (options.device != backend::cpu)
+            {
+              admit (device);
+              photo.plan.device = options.device;
+            }
+        }
+      catch (const std::bad_alloc &)
+        {
+          stats.retry_code = halide_error_code_out_of_memory;
+        }
+      if (photo.plan.device == backend::cpu)
+        admit (host);
       std::vector<memory_budget::claim> readings;
       for (const auto &m : settings.measurements)
         {
@@ -268,7 +316,11 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
                   (histogram ? 1 : m.region.width) * column, stop));
             }
         }
-      auto image = evaluate_photo (photo, budget.capacity ());
+      auto rendered = evaluate_photo (
+          photo, memory_budget (photo.plan.device == backend::cpu ? SIZE_MAX
+                                                                  : device));
+      count (rendered.stats);
+      auto &image = rendered.pixels;
       collect (image, stage.frame.bounds);
       result.observations = std::move (image.observations);
       auto held = readings.begin ();
@@ -294,30 +346,10 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
           const auto source = windows[support.start];
           memory_budget::claim scratch;
           auto bytes = support.scratch (windows, tile, settings);
+          const auto input = [&] (const prepared_stage &s)
+            { return prepare_input (s, original, windows); };
           if (options.device != backend::cpu)
-            {
-              // a resident chain holds every submitted image and its private
-              // device view until the last fence, including padded input spans
-              const auto frames = 2 + stage.steps.size () * 4
-                                  + support.planes * 2
-                                  + support.reframed * (support.planes + 1);
-              const auto pixels = _largest (windows, support.start);
-              if (frames > (SIZE_MAX - bytes) / pixels / 32)
-                throw std::bad_alloc ();
-              bytes += pixels * frames * 32;
-              // the view of a window in a larger image spans its full rows
-              const auto kept = stage.retained
-                                    ? stage.retained->pixels.row_stride ()
-                                : original.integer_mosaic ()
-                                    ? 0
-                                    : std::get<image_buffer> (original.pixels)
-                                          .row_stride ();
-              const auto span
-                  = std::size_t (kept) * sizeof (float) * source.height;
-              if (span > SIZE_MAX - bytes)
-                throw std::bad_alloc ();
-              bytes += span;
-            }
+            bytes = support.on_device (bytes, original, source);
           try
             {
               scratch = budget.reserve (bytes, stop);
@@ -343,17 +375,12 @@ evaluate_tiled (request_ptr request, const decoded_image &original,
               self (self, b);
               return;
             }
-          device_stats device{ backend::cpu };
-          collect (evaluate_window (photo.plan,
-                                    prepare_input (stage, original, windows),
-                                    tile, &device, bytes),
-                   source);
-          stats.device_tiles += device.target != backend::cpu;
-          stats.submitted += device.submitted;
-          stats.uploaded += device.uploaded;
-          stats.downloaded += device.downloaded;
-          if (device.retry_code)
-            stats.retry_code = device.retry_code;
+          const auto rendered = evaluate (
+              photo.plan, input, tile,
+              memory_budget (options.device == backend::cpu ? SIZE_MAX
+                                                            : bytes));
+          count (rendered.stats);
+          collect (rendered.pixels, source);
         };
       for (int y = 0; y < region.height;)
         {

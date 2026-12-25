@@ -426,7 +426,7 @@ struct panel : std::enable_shared_from_this<panel>
                        p.history.emplace_back (std::move (*change));
                      p.refresh ();
                      if (!refused.empty ())
-                       throw std::invalid_argument (refused);
+                       p.message (refused);
                    }) } });
   }
 

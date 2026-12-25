@@ -10,6 +10,7 @@
 #include "runtime/point.h"
 #include "tests/unit/support/cases.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/host.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/render.h"
 
@@ -82,8 +83,8 @@ main ()
 
   const auto mixed = _request (input.source, true);
   const auto result = evaluate_photo (mixed, input);
-  const auto lab = rgb_to_lab (image.pixels, DT_COLORSPACE_LIN_REC709);
-  const auto direct = lab_to_rgb (
+  const auto lab = cases::rgb_to_lab (image.pixels, DT_COLORSPACE_LIN_REC709);
+  const auto direct = cases::lab_to_rgb (
       apply (ops::colorize_settings{}, lab, backend::cpu, memory_budget (4096))
           .pixels,
       DT_COLORSPACE_LIN_REC709);

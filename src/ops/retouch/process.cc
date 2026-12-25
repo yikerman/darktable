@@ -107,8 +107,6 @@ struct painter
       }
     auto result = image (mask.bounds ());
     chain.submit (kernels::retouch_combine, source, diff[now], 1.f, result);
-    chain.release (diff[0]);
-    chain.release (diff[1]);
     return result;
   }
 
@@ -126,18 +124,14 @@ struct painter
         return part;
       }
     chain.submit (kernels::copy_window, layer, 0, 0, part);
-    const auto lab = rgb_to_lab (part, context.working, &chain);
+    const auto lab = rgb_to_lab (chain, part, context.working);
     const auto base = chain.allocate (reach, lab.format (), lab.grid ());
     const bilateral_grid g (context.frame, s.radius, 100);
     const int dx = reach.x - frame.x, dy = reach.y - frame.y;
     chain.submit (kernels::bilateral_grid, lab, g.extent (dx, reach.width),
                   g.extent (dy, reach.height), g.depth, g.sigma, g.spatial,
                   g.range, g.gain (-1), dx, dy, 0, base);
-    chain.release (part);
-    chain.release (lab);
-    auto result = lab_to_rgb (base, context.working, &chain);
-    chain.release (base);
-    return result;
+    return lab_to_rgb (chain, base, context.working);
   }
 
   void
@@ -167,18 +161,14 @@ struct painter
     placed->area = *part;
 
     const auto mask
-        = draw_shape (s.shape, frame, placed->area, input.grid (), &chain);
+        = draw_shape (chain, s.shape, frame, placed->area, input.grid ());
     auto patch = layer;
     if (s.algorithm == repair::blur)
       patch = blur (layer, s, *reach);
     else if (s.algorithm != repair::fill)
       patch = copy_source (layer, *placed);
     if (s.algorithm == repair::heal)
-      {
-        const auto source = patch;
-        patch = heal (layer, source, mask);
-        chain.release (source);
-      }
+      patch = heal (layer, patch, mask);
 
     // finish reading the source before writing any part of an overlapping
     // destination
@@ -189,10 +179,6 @@ struct painter
                   color[1], color[2], result);
     chain.reuse (layer);
     chain.submit (kernels::retouch_stamp, result, layer);
-    chain.release (result);
-    chain.release (mask);
-    if (s.algorithm != repair::fill)
-      chain.release (patch);
   }
 
   void
@@ -215,15 +201,13 @@ struct painter
       }
     const auto total = image (part.bounds ());
     chain.submit (kernels::retouch_combine, *sum, part, 1.f, total);
-    chain.release (*sum);
-    chain.release (part);
     sum = total;
   }
 
   image_buffer
   stretch (const image_buffer &detail)
   {
-    const auto lab = rgb_to_lab (detail, context.working, &chain);
+    const auto lab = rgb_to_lab (chain, detail, context.working);
     auto levels = view->levels;
     if (levels.empty ())
       {
@@ -241,7 +225,7 @@ struct painter
         = chain.allocate (detail.bounds (), lab.format (), lab.grid ());
     chain.submit (kernels::retouch_levels, lab, levels[0], levels[2], gamma,
                   adjusted);
-    return lab_to_rgb (adjusted, context.working, &chain);
+    return lab_to_rgb (chain, adjusted, context.working);
   }
 
   // the image is the sum of its details and the residual. repairs of merged
@@ -262,7 +246,6 @@ struct painter
         auto next = image (window), detail = image (window);
         chain.submit<2> (kernels::retouch_wavelet, low,
                          wavelet_step (s, scale), next, detail);
-        chain.release (low);
         low = next;
         const bool merging = settings.merge > 0 && s >= settings.merge;
         if (merging)

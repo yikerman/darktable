@@ -18,7 +18,7 @@ temperature (device_chain &chain, const image_buffer &input,
 {
   const mosaic_pattern sites (*context.frame.facts);
   const auto [a, b, c] = sites.words;
-  return invoke_image (&chain, input.bounds (), input.format (), input.grid (),
+  return invoke_image (chain, input.bounds (), input.format (), input.grid (),
                        kernels::temperature, input, sites.filters, a, b, c,
                        p.red, p.green, p.blue, p.various);
 }

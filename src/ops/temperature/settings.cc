@@ -80,7 +80,7 @@ extern const operation_spec temperature_spec = operation_definition<s>{
       [] (const s &, input_kind kind)
     {
       return kind == input_kind::rgb || kind == input_kind::monochrome
-                 ? "a color sensor"
+                 ? N_ ("a color sensor")
                  : nullptr;
     },
   .saturation = _saturation

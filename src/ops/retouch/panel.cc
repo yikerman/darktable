@@ -7,6 +7,7 @@
 
 #include "ops/retouch/settings.h"
 #include "ops/retouch/tool.h"
+#include "runtime/device.h"
 #include "runtime/point.h"
 #include "ui/dtgtk/paint.hpp"
 #include "ui/gtk_ffi.hpp"
@@ -55,7 +56,9 @@ _convert (rgb color, dt_colorspaces_color_profile_type_t from,
       { 0, 0, 1, 1 }, { color_model::rgb, channel_role::alpha });
   for (int c = 0; c < 4; ++c)
     pixel (0, 0, c) = c < 3 ? color[c] : 1;
-  const auto out = lab_to_rgb (rgb_to_lab (pixel, from), to);
+  const auto out = on_host (
+      [&] (device_chain &chain)
+        { return lab_to_rgb (chain, rgb_to_lab (chain, pixel, from), to); });
   return { out (0, 0, 0), out (0, 0, 1), out (0, 0, 2) };
 }
 

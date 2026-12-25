@@ -13,6 +13,7 @@
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/support/edits.h"
+#include "tests/unit/support/host.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -100,7 +101,7 @@ main ()
                                measurement_space::working,
                                { 7, 13, 2, 2 },
                                instance_id{ 19 } };
-  const auto result = measure (image, request);
+  const auto result = cases::measure (image, request);
   const auto &p = std::get<picker_values> (result.values);
   if (result.request != request || result.format != image.format ()
       || result.grid != grid)
@@ -110,7 +111,7 @@ main ()
       || p.mean != std::array{ .359375f, .4375f, .375f })
     return 10;
   request.region = { 10, 15, 1, 1 };
-  const auto moved = measure (image, request);
+  const auto moved = cases::measure (image, request);
   if (std::get<picker_values> (moved.values).mean
           != std::array{ 4.f, 2.f, .5f }
       || p.mean[0] != .359375f || image (10, 15, 0) != 4.f
@@ -120,7 +121,7 @@ main ()
   request = { measurement_kind::histogram,
               measurement_space::delivery,
               { 7, 13, 2, 2 } };
-  const auto histogram = measure (image, request);
+  const auto histogram = cases::measure (image, request);
   const auto &counts = std::get<scope_counts> (histogram.values);
   if (histogram.request != request || counts.columns != 1
       || counts.at (0, 79) != 1 || counts.at (0, 31) != 1
@@ -128,7 +129,7 @@ main ()
     return 12;
   request.kind = measurement_kind::waveform;
   request.space = measurement_space::proof;
-  const auto wave = measure (image, request);
+  const auto wave = cases::measure (image, request);
   const auto &columns = std::get<scope_counts> (wave.values);
   if (wave.request != request || columns.columns != 2
       || columns.at (0, 79, 0) != 1 || columns.at (0, 79, 1)
@@ -146,7 +147,7 @@ main ()
   lab (-3, 4, 2) = 128;
   request = { measurement_kind::histogram, measurement_space::working,
               lab.bounds () };
-  const auto lab_histogram = measure (lab, request);
+  const auto lab_histogram = cases::measure (lab, request);
   const auto &bins = std::get<scope_counts> (lab_histogram.values);
   if (lab_histogram.format != lab.format () || bins.at (0, 127) != 1
       || bins.at (1, 0) != 1 || bins.at (2, 255) != 1)
@@ -155,7 +156,7 @@ main ()
       lab.bounds (), { color_model::cmyk, channel_role::ink });
   try
     {
-      measure (inks, request);
+      cases::measure (inks, request);
       return 16;
     }
   catch (const std::invalid_argument &)
@@ -163,7 +164,7 @@ main ()
     }
   try
     {
-      measure (image, request);
+      cases::measure (image, request);
       return 17;
     }
   catch (const std::out_of_range &)

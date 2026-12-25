@@ -14,6 +14,7 @@
 
 namespace dt
 {
+class device_chain;
 struct raw_histogram
 {
   pixel_rect domain;
@@ -55,7 +56,12 @@ struct observation
   std::variant<picker_values, scope_counts> values;
 };
 
-// supply the exact stage in the requested space, before any viewport clipping
-observation measure (const image_buffer &pixels,
+// supply the exact stage in the requested space, before any viewport clipping.
+// the values are on the host
+observation measure (device_chain &chain, const image_buffer &pixels,
                      const measurement_request &request);
+inline void
+complete (device_chain &, const observation &)
+{
+}
 }

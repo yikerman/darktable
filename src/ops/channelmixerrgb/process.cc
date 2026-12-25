@@ -42,9 +42,8 @@ channelmixerrgb (device_chain &chain, const image_buffer &input,
       for (double &value : adapted.v[c].n)
         value *= white.n[c] / origin.n[c];
     }
-  return apply_matrix (input,
+  return apply_matrix (chain, input,
                        columns (product (matrix_of (profile.from_xyz),
-                                         product (inverse (cat), adapted))),
-                       &chain);
+                                         product (inverse (cat), adapted))));
 }
 }

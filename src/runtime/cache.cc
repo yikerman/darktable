@@ -302,7 +302,9 @@ render_cache::reuse (const cache_key &key, const render_request &request)
 
   auto result = *stored;
   for (const auto &m : readings)
-    result.observations.push_back (measure (result.pixels, m));
+    result.observations.push_back (
+        on_host ([&] (device_chain &chain)
+                   { return measure (chain, result.pixels, m); }));
   return result;
 }
 }

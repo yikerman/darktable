@@ -66,13 +66,14 @@ main ()
     return 1;
   const auto before = pinned_source::read (paths.database)->id ();
   resources.revisions.clear ();
-  const auto result = evaluate_frame (plan, load, 16);
+  constexpr pixel_rect point{ 0, 0, 1, 1 };
+  const auto result = evaluate (plan, load, point).pixels;
   if (result.pixels (0, 0, 0) != .625f || result.pixels (0, 0, 3) != .875f
       || base (0, 0, 0) != .25f)
     return 2;
   try
     {
-      evaluate_frame (plan, load, 15);
+      evaluate (plan, load, point, memory_budget (15));
       return 4;
     }
   catch (const std::bad_alloc &)
@@ -87,7 +88,7 @@ main ()
   const auto local = cases::plan (
       capture_request (cases::valid (self), resources, { { 0, 0, 1, 1 } }),
       shape);
-  if (evaluate_frame (local, load).pixels (0, 0, 0) != .46875f)
+  if (evaluate (local, load, point).pixels.pixels (0, 0, 0) != .46875f)
     return 5;
   if (pinned_source::read (paths.database)->id () != before)
     return 6;

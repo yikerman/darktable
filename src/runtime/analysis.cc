@@ -7,17 +7,18 @@
 
 #include "runtime/analysis.h"
 
-#include "dt_hl_histogram_lab_cpu.h"
+#include "runtime/spatial.h"
+
 #include "dt_hl_histogram_raw_cpu.h"
-#include "dt_hl_histogram_rgb_cpu.h"
-#include "dt_hl_picker_summary_cpu.h"
 #include "dt_hl_raw_quantile_cpu.h"
-#include "dt_hl_waveform_lab_cpu.h"
-#include "dt_hl_waveform_rgb_cpu.h"
+#include "kernels/histogram_lab.h"
+#include "kernels/histogram_rgb.h"
+#include "kernels/picker_summary.h"
+#include "kernels/waveform_lab.h"
+#include "kernels/waveform_rgb.h"
 
 #include <HalideBuffer.h>
 #include <algorithm>
-#include <climits>
 #include <cmath>
 #include <stdexcept>
 
@@ -78,60 +79,53 @@ scope_counts::at (int channel, int bin, int column) const
 }
 
 static picker_values
-_pick (const image_buffer &region)
+_pick (device_chain &chain, const image_buffer &region)
 {
   const auto r = region.bounds ();
-  Buffer<float, 2> out (3, 3);
-  if (dt_hl_picker_summary_cpu (region.raw (), r.x, r.width,
-                                out.raw_buffer ()))
-    throw std::runtime_error ("color picker failed");
+  const auto table = chain.array<float> ({ 3, 3 });
+  chain.submit (kernels::picker_summary, region, r.x, r.width, table);
+  chain.read_host (table);
+  const auto &out = *table;
   return { { out (0, 0), out (1, 0), out (2, 0) },
            { out (0, 1), out (1, 1), out (2, 1) },
            { out (0, 2), out (1, 2), out (2, 2) } };
 }
 
 static scope_counts
-_scope (const image_buffer &region, bool waveform)
+_scope (device_chain &chain, const image_buffer &region, bool waveform)
 {
   const bool rgb = region.format ().model == color_model::rgb;
   const int columns = waveform ? region.bounds ().width : 1;
-  constexpr int bins = scope_counts::bins;
-  constexpr int max_columns = INT_MAX / (4 * bins * sizeof (std::uint32_t));
-  if (columns > max_columns)
-    throw std::length_error ("scope too wide");
-  auto counts
-      = std::make_shared_for_overwrite<std::uint32_t[]> (columns * 4 * bins);
-  int error;
+  std::vector<int> extents{ 4, scope_counts::bins };
+  if (waveform)
+    extents.push_back (columns);
+  const auto table = chain.array<std::uint32_t> (extents);
   if (waveform)
     {
-      Buffer<std::uint32_t, 3> out (counts.get (), 4, bins, columns);
-      out.set_min (0, 0, region.bounds ().x);
-      const auto kernel
-          = rgb ? dt_hl_waveform_rgb_cpu : dt_hl_waveform_lab_cpu;
-      error = kernel (region.raw (), out.raw_buffer ());
+      table->set_min (0, 0, region.bounds ().x);
+      chain.submit (rgb ? kernels::waveform_rgb : kernels::waveform_lab,
+                    region, table);
     }
   else
-    {
-      Buffer<std::uint32_t, 2> out (counts.get (), 4, bins);
-      const auto kernel
-          = rgb ? dt_hl_histogram_rgb_cpu : dt_hl_histogram_lab_cpu;
-      error = kernel (region.raw (), out.raw_buffer ());
-    }
-  if (error)
-    throw std::runtime_error ("scope reduction failed");
-  return { columns, std::move (counts) };
+    chain.submit (rgb ? kernels::histogram_rgb : kernels::histogram_lab,
+                  region, table);
+  chain.read_host (table);
+  return { columns, { table, table->data () } };
 }
 
 observation
-measure (const image_buffer &pixels, const measurement_request &request)
+measure (device_chain &chain, const image_buffer &pixels,
+         const measurement_request &request)
 {
   if (pixels.format ().model != color_model::rgb
       && pixels.format ().model != color_model::lab)
     throw std::invalid_argument ("measurement requires RGB or Lab samples");
-  const auto region = pixels.crop (request.region);
+  const auto region = window_of (chain, pixels, request.region);
   if (request.kind == measurement_kind::picker)
-    return { request, pixels.format (), pixels.grid (), _pick (region) };
+    return { request, pixels.format (), pixels.grid (),
+             _pick (chain, region) };
   return { request, pixels.format (), pixels.grid (),
-           _scope (region, request.kind == measurement_kind::waveform) };
+           _scope (chain, region,
+                   request.kind == measurement_kind::waveform) };
 }
 }
