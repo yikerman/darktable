@@ -8,6 +8,7 @@
 #include "codecs/input.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #ifdef DT_TEST_AVIF
@@ -271,9 +272,10 @@ main ()
   cases::write_chart (input, 1, true,
                       linear_icc (DT_COLORSPACE_LIN_REC2020).bytes ());
   const auto source = pinned_source::read (input).value ();
-  auto root = std::make_shared<edit> ();
-  root->source = source.id ();
-  root->working = DT_COLORSPACE_LIN_REC2020;
+  edit image{};
+  image.source = source.id ();
+  image.working = DT_COLORSPACE_LIN_REC2020;
+  const auto root = cases::valid (image);
   revision_resources available;
   available.originals.emplace (source.id (), source);
   auto job = [&] (export_format format, precision depth, const char *name,

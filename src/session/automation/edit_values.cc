@@ -358,9 +358,7 @@ field_schema (std::span<const field_spec> specs)
 settings
 default_settings (std::string_view name)
 {
-  const auto found
-      = std::ranges::find (operations (), name, &operation_spec::name);
-  if (found == operations ().end ())
+  if (!find_operation (name))
     throw rejection (outcome::unavailable, "operation " + std::string (name)
                                                + " is not part of this build");
   return defaults (name);
@@ -461,10 +459,10 @@ change (edit_session &session, edit_actions &actions, const list &changes)
               number (c->contains ("opacity") ? c->at ("opacity") : value (1.))
                   .value_or (-1));
           item.name = get<std::string> (*c, "name");
-          auto place = before;
-          if (!place)
-            place = place_for (*root, operation (name));
-          send (add_instance{ std::move (item), place });
+          if (before)
+            send (add_instance{ std::move (item), before });
+          else
+            send (add_default{ std::move (item) });
           continue;
         }
 

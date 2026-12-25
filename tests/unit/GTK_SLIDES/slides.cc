@@ -90,8 +90,8 @@ main ()
   cases::write_chart (b);
   cases::write_chart (c, 6);
   auto edited = prepare_import (b);
-  edited.defaults.stack.push_back (
-      { instance_id{ 1 }, exposure_settings{ 1 } });
+  edited.defaults = present (insert_default (
+      *edited.defaults, { instance_id{ 1 }, exposure_settings{ 1 } }));
   auto ids = import_photos (
       store, events,
       std::array{ prepare_import (a), edited, prepare_import (c) });

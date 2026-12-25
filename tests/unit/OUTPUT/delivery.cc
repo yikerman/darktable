@@ -10,6 +10,7 @@
 #include "ops/sigmoid/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
@@ -48,8 +49,7 @@ _request (const bound_target &target, pixel_rect area,
   options.display = display;
   if (!display && target.model == color_model::cmyk)
     options.format = { color_model::cmyk, channel_role::ink };
-  return capture_request (std::make_shared<const edit> (image), available,
-                          options, target);
+  return capture_request (cases::valid (image), available, options, target);
 }
 
 static image_buffer
@@ -316,7 +316,7 @@ _proof (const image_buffer &ramp, const pinned_asset &asset)
   edit image{};
   image.source = original.id ();
   image.working = DT_COLORSPACE_LIN_REC2020;
-  auto root = std::make_shared<const edit> (image);
+  auto root = cases::valid (image);
   revision_resources resources;
   resources.originals.emplace (image.source, original);
   render_options options{ { 0, 0, 5, 3 } };

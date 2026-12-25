@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include <fstream>
 
@@ -71,7 +72,7 @@ main ()
     return 7;
   edit fragment{};
   fragment.stack = { { instance_id{ 7 }, exposure_settings{ 2 } } };
-  save_style (store, "push", fragment);
+  save_style (store, "push", cases::fragment (fragment));
   const auto style = load_style (other, "push");
   const auto frozen = freeze_style_targets (store, { 1, ids });
   auto batch = apply_style (store, events, frozen, style);

@@ -8,6 +8,7 @@
 #include "tests/unit/UPGRADE/edits.h"
 #include "ir/edit_codec.h"
 #include "tests/unit/UPGRADE/sample.h"
+#include "tests/unit/support/edits.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -43,7 +44,8 @@ main (int argc, char **argv)
   if (argc == 2)
     {
       for (const auto &[name, image] : authored)
-        cases::write_bytes (fs::path (argv[1]) / name, encode_edit (image));
+        cases::write_bytes (fs::path (argv[1]) / name,
+                            encode_edit (cases::valid (image)));
       return 0;
     }
 
@@ -57,7 +59,7 @@ main (int argc, char **argv)
           const auto stored = cases::read_bytes (dir / name);
           const auto decoded = decode_edit (stored);
           const auto saved = encode_edit (decoded);
-          if (decode_edit (saved) != decoded)
+          if (*decode_edit (saved) != *decoded)
             return 1;
 
           auto expected = image;
@@ -67,10 +69,10 @@ main (int argc, char **argv)
               {
                 // the operation's own test knows what its steps make of these
                 // fields
-                expected.stack[i].params = decoded.stack.at (i).params;
+                expected.stack[i].params = decoded->stack.at (i).params;
                 current = false;
               }
-          if (decoded != expected)
+          if (*decoded != expected)
             {
               std::fprintf (stderr, "%s of encoding %u changed\n", name,
                             encoding);

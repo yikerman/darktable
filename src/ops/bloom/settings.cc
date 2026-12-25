@@ -48,5 +48,6 @@ extern const operation_spec bloom_spec
                                      .step = 1,
                                      .tooltip = "the strength of bloom" } },
                                .needs = _needs,
-                               .memory = _memory };
+                               .memory = _memory,
+                               .order = 61 };
 }

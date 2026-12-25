@@ -8,7 +8,7 @@
 #pragma once
 
 #include "core/source.h"
-#include "ir/edit.h"
+#include "ir/edit_order.h"
 
 #include <set>
 
@@ -16,7 +16,7 @@ namespace dt
 {
 struct revision_resources
 {
-  std::map<revision_id, std::shared_ptr<const edit>> revisions;
+  std::map<revision_id, valid_edit> revisions;
   std::map<asset_id, pinned_asset> assets;
   // an empty value identifies an explicitly offline original
   std::map<source_id, std::optional<pinned_source>> originals;
@@ -38,7 +38,7 @@ struct stage_inputs
 
 struct revision_closure
 {
-  std::shared_ptr<const edit> root;
+  valid_edit root;
   revision_resources resources;
   std::map<revision_stage, stage_inputs> inputs;
   std::vector<revision_stage> order; // dependencies before users
@@ -51,9 +51,12 @@ struct render_selection
   bool use_output_profile = true;
 };
 
-revision_closure resolve_authored (std::shared_ptr<const edit> root,
+revision_closure resolve_authored (const valid_edit &root,
                                    const revision_resources &available);
-revision_closure resolve_render (std::shared_ptr<const edit> root,
+// all that a fragment refers to
+revision_resources resolve_fragment (const valid_fragment &parts,
+                                     const revision_resources &available);
+revision_closure resolve_render (const valid_edit &root,
                                  const revision_resources &available,
                                  render_selection selection = {});
 }

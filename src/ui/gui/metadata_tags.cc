@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <glib/gi18n.h>
+#include <set>
 #include <utility>
 
 namespace dt
@@ -54,6 +55,36 @@ _label (GtkBox *box)
   gtk_label_set_max_width_chars (label, 32);
   gtk_box_append (box, GTK_WIDGET (label));
   return label;
+}
+
+// why a style stayed off some photographs, each reason once
+static std::string
+_refusals (const style_change &change)
+{
+  if (change.refused.empty ())
+    return {};
+  std::set<std::string> reasons;
+  for (const auto &[target, error] : change.refused)
+    {
+      if (!error.fact)
+        {
+          reasons.insert (explain (error));
+          continue;
+        }
+      g_autofree char *text = g_strdup_printf (
+          _ ("%s needs %s"), _ (operation (error.operation).label),
+          _ (error.fact));
+      reasons.insert (text);
+    }
+  const int count = change.refused.size ();
+  g_autofree char *title = g_strdup_printf (
+      ngettext ("style not applied to %d photograph",
+                "style not applied to %d photographs", count),
+      count);
+  std::string text = title;
+  for (const auto &reason : reasons)
+    text += "\n" + reason;
+  return text;
 }
 
 struct panel : std::enable_shared_from_this<panel>
@@ -343,11 +374,9 @@ struct panel : std::enable_shared_from_this<panel>
     if (!version || !version->head)
       throw std::invalid_argument (_ ("save the edit first"));
     auto owned = load_owned_revision (store, *version->head);
-    edit body = *owned.root;
     // the destination retains its own sensor setup
-    body.stack.erase (body.stack.begin (),
-                      body.stack.begin () + sensor_steps (body));
-    if (body.stack.empty ())
+    auto body = checked (detach (owned.root));
+    if (body->stack.empty ())
       throw std::invalid_argument (_ ("no edits to copy"));
     return std::make_shared<const edit_style> (std::move (body),
                                                std::move (owned.resources));
@@ -392,8 +421,12 @@ struct panel : std::enable_shared_from_this<panel>
                      if (!change)
                        throw std::invalid_argument (
                            _ ("an edit changed before the style was applied"));
-                     p.history.emplace_back (std::move (*change));
+                     const auto refused = _refusals (*change);
+                     if (!change->updates.empty ())
+                       p.history.emplace_back (std::move (*change));
                      p.refresh ();
+                     if (!refused.empty ())
+                       throw std::invalid_argument (refused);
                    }) } });
   }
 

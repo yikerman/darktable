@@ -93,7 +93,7 @@ export_output file_destination (const export_settings &settings,
 struct photo_export
 {
   version_id version;
-  std::shared_ptr<const edit> root;
+  valid_edit root;
   revision_resources resources;
   export_output output;
 };

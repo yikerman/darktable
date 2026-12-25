@@ -14,6 +14,7 @@
 #include "ops/retouch/settings.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -86,7 +87,7 @@ main ()
   facts.working = DT_COLORSPACE_LIN_REC709;
   facts.exif_orientation = 1;
   const decoded_image original{ source.id (), facts, rgb };
-  auto image = initial_edit (original);
+  edit image = *initial_edit (original);
   const instance_id producer{ 1 };
   const mask_id shared{ 1 };
   image.stack
@@ -99,10 +100,7 @@ main ()
       shared, mask{ producer,
                     threshold{ guide::candidate, channel::red, .75f }, .5f });
   const auto capture = [&] (render_options options)
-    {
-      return capture_request (std::make_shared<const edit> (image), available,
-                              options);
-    };
+    { return capture_request (cases::valid (image), available, options); };
   const memory_budget pool (16 << 20);
   render_options options{ frame };
   options.plane = shared;
@@ -205,7 +203,7 @@ main ()
     for (int x = 0; x < 36; ++x)
       raw (x, y) = 64 + ((113 * x + 7 * y + x * y) % 920);
   decoded.pixels = raw;
-  image = initial_edit (decoded);
+  image = *initial_edit (decoded);
   image.stack[2].params = demosaic_settings{ reconstruction::ppg };
   image.stack.back ().params = exposure_settings{ 0, 0, true, 45, -3 };
   image.stack.push_back ({ instance_id{ 5 }, blurs_settings{} });
@@ -277,10 +275,11 @@ main ()
   cases::write_chart (asset);
   const auto layer = pinned_source::read (asset).value ();
   available.originals.emplace (layer.id (), layer);
-  auto other = std::make_shared<edit> ();
-  other->source = layer.id ();
+  edit plain{};
+  plain.source = layer.id ();
+  const auto other = cases::valid (plain);
   available.revisions.emplace (revision_id{ 7 }, other);
-  image = initial_edit (original);
+  image = *initial_edit (original);
   image.stack.push_back (
       { instance_id{ 9 }, overlay_settings{ { revision_id{ 7 }, {} } } });
   request = capture ({ frame });

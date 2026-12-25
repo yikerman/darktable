@@ -15,6 +15,7 @@ extern const operation_spec velvia_spec = operation_definition<s>{
   .label = "velvia",
   .model = color_model::rgb,
   .fields = { { "strength", &s::strength, "strength (%)", 0, 100, 1 },
-              { "bias", &s::bias, "mid-tones bias" } }
+              { "bias", &s::bias, "mid-tones bias" } },
+  .order = 57
 };
 }

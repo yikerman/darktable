@@ -237,19 +237,20 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
       if (result.style)
         {
           const auto &style = *result.style;
-          auto root = *photo.root;
+          edit root = *photo.root;
           if (!result.plan.append)
             {
               const auto &file = photo.resources.originals.at (root.source);
               if (!file)
                 throw std::invalid_argument (
                     _ ("original is offline or has changed"));
-              auto fresh = initial_edit (
+              const auto fresh = initial_edit (
                   decode_source (*file, decode_quality::full, root.working));
-              root.stack = std::move (fresh.stack);
+              root.stack = fresh->stack;
               root.masks.clear ();
             }
-          append_style (root, style.fragment);
+          const auto styled
+              = checked (append_fragment (std::move (root), style.fragment));
           auto &r = photo.resources;
           r.originals.insert (style.resources.originals.begin (),
                               style.resources.originals.end ());
@@ -257,8 +258,7 @@ capture (catalog_store &store, layout plan, std::stop_token stop)
                            style.resources.assets.end ());
           r.revisions.insert (style.resources.revisions.begin (),
                               style.resources.revisions.end ());
-          photo = resolve_authored (
-              std::make_shared<const edit> (std::move (root)), r);
+          photo = resolve_authored (styled, r);
         }
       result.photos.emplace (v.id, std::move (photo));
     }

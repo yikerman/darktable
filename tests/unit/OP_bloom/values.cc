@@ -9,6 +9,7 @@
 #include "ops/crop/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -135,12 +136,11 @@ main (int argc, char **argv)
   image.source = source.id ();
   image.stack = { { instance_id{ 1 }, params, true, mask_id{ 2 } } };
   image.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 1 }, .5f });
-  if (decode_edit (encode_edit (image)) != image)
+  if (*decode_edit (encode_edit (cases::valid (image))) != image)
     return 7;
   revision_resources available;
   available.originals.emplace (source.id (), source);
-  auto request = capture_request (std::make_shared<const edit> (image),
-                                  available, { bounds });
+  auto request = capture_request (cases::valid (image), available, { bounds });
   input_facts facts{};
   facts.decoder = image_decoder::tiff;
   facts.full = facts.active = bounds;
@@ -172,7 +172,7 @@ main (int argc, char **argv)
       { instance_id{ 2 }, crop_settings{ .1f, .05f, .9f, .95f } });
   image.stack.push_back ({ instance_id{ 3 }, params });
   const decoded_image scaled{ source.id (), facts, small };
-  request = capture_request (std::make_shared<const edit> (image), available,
+  request = capture_request (cases::valid (image), available,
                              { { 23, 22, 3, 2 } });
   const auto center
       = evaluate_tiled (request, scaled, budget, { 3, 2, false, &stats });

@@ -11,7 +11,7 @@
 
 namespace dt
 {
-edit initial_edit (const decoded_image &image);
+valid_edit initial_edit (const decoded_image &image);
 pixel_rect photo_bounds (const edit &image, const decoded_image &original,
                          const render_options &options = {});
 // the complete input of a stack, which is the whole sensor or the picture

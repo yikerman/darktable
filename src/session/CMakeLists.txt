@@ -1,4 +1,5 @@
 add_library(dt_session STATIC edit_session.cc)
+target_link_libraries(dt_session PUBLIC dt_order)
 
 add_library(dt_document STATIC session_store.cc)
 target_link_libraries(dt_document PUBLIC dt_revision dt_session)

@@ -12,10 +12,11 @@
 
 namespace dt
 {
-document_session::document_session (version_info version, edit initial,
+document_session::document_session (version_info version,
+                                    const valid_edit &initial,
                                     revision_resources resources)
-    : editor (std::move (initial)), resources (std::move (resources)),
-      binding (version), durable (version.head ? editor.accepted () : nullptr)
+    : editor (initial), resources (std::move (resources)), binding (version),
+      durable (version.head ? std::optional (initial) : std::nullopt)
 {
 }
 
@@ -28,7 +29,7 @@ document_session::open (catalog_store &store, version_id id)
   if (version->head)
     {
       auto loaded = load_revision (store, *version->head);
-      return document_session (*version, *loaded.root,
+      return document_session (*version, loaded.root,
                                std::move (loaded.resources));
     }
 
@@ -40,7 +41,7 @@ document_session::open (catalog_store &store, version_id id)
     resources.originals.emplace (initial.source, found->source);
   else
     resources.originals.emplace (initial.source, std::nullopt);
-  return document_session (*version, std::move (initial),
+  return document_session (*version, present (validate_order (initial)),
                            std::move (resources));
 }
 
@@ -48,14 +49,14 @@ bool
 document_session::dirty () const
 {
   const auto live = editor.current ();
-  return !durable || (live != durable && *live != *durable);
+  return !durable || (live != *durable && *live != **durable);
 }
 
 bool
 document_session::unsaved () const
 {
   const auto live = editor.accepted ();
-  return !durable || (live != durable && *live != *durable);
+  return !durable || (live != *durable && *live != **durable);
 }
 
 save_snapshot

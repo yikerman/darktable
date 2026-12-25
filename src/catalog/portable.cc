@@ -82,14 +82,15 @@ _copy (catalog_write &tx, const revision_closure &document, bool embed,
 
   revision_resources local{ {}, available.assets, available.originals };
   std::map<revision_id, revision_id> ids;
-  const auto insert = [&] (const edit &image)
+  const auto insert = [&] (edit image)
     {
-      auto copy = std::make_shared<edit> (image);
-      for (auto &item : copy->stack)
+      for (auto &item : image.stack)
         if (auto *layer = layer_of (item.params); layer && layer->revision)
           layer->revision = ids.at (*layer->revision);
+      // a reference to another revision has no rule within the edit
+      const auto copy = present (validate_order (std::move (image)));
       const auto id = insert_revision (tx, copy, local);
-      local.revisions.emplace (id, std::move (copy));
+      local.revisions.emplace (id, copy);
       return id;
     };
   while (!ready.empty ())

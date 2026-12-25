@@ -8,6 +8,7 @@
 #include "ir/prepare.h"
 #include "ops/crop/settings.h"
 #include "runtime/spatial.h"
+#include "tests/unit/support/edits.h"
 
 #include <cmath>
 
@@ -69,9 +70,10 @@ main ()
   const pinned_source original (std::array<std::uint8_t, 1>{ 1 });
   revision_resources resources;
   resources.originals.emplace (original.id (), original);
-  auto value = std::make_shared<edit> ();
-  value->source = original.id ();
-  value->stack = { { instance_id{ 3 }, crop_settings{ .2f } } };
+  edit cropped{};
+  cropped.source = original.id ();
+  cropped.stack = { { instance_id{ 3 }, crop_settings{ .2f } } };
+  const auto value = cases::valid (cropped);
   render_options tool{ full };
   tool.unframed = { instance_id{ 3 } };
   const auto frame_of

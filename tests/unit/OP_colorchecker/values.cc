@@ -9,6 +9,7 @@
 #include "ops/colorchecker/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -92,13 +93,12 @@ main (int argc, char **argv)
   image.source = original.id ();
   image.stack = { { instance_id{ 8 }, p, true, mask_id{ 1 } } };
   image.masks.emplace (mask_id{ 1 }, mask{ instance_id{ 8 }, .4f });
-  if (decode_edit (encode_edit (image)) != image)
+  if (*decode_edit (encode_edit (cases::valid (image))) != image)
     return 4;
 
   revision_resources resources;
   resources.originals.emplace (original.id (), original);
-  auto request = capture_request (std::make_shared<const edit> (image),
-                                  resources, { bounds });
+  auto request = capture_request (cases::valid (image), resources, { bounds });
   auto rgb = image_buffer::allocate (
       bounds, { color_model::rgb, channel_role::alpha });
   for (int i = -7; i < 0; ++i)
@@ -136,7 +136,7 @@ main (int argc, char **argv)
         for (int c = 0; c < 3; ++c)
           _near (corrected (i - 7, 2, c), list[i].reference[c], .004f);
       image.stack[0].params = p;
-      if (decode_edit (encode_edit (image)) != image)
+      if (*decode_edit (encode_edit (cases::valid (image))) != image)
         return 8;
     }
   p.fields.at ("patches") = std::vector<float>{};

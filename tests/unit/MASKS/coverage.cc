@@ -14,6 +14,7 @@
 #include "session/edit_action.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -241,19 +242,13 @@ main (int argc, char **argv)
       .push_back ({ object, DT_MASKS_COMBINE_SCREEN, false });
   root.name = "subject";
   root.refine = { .from = guide::candidate, .feather = 1 };
-  _check (decode_edit (encode_edit (image)) == image);
+  _check (*decode_edit (encode_edit (cases::valid (image))) == image);
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
   auto capture = [&]
-    {
-      return capture_request (std::make_shared<const edit> (image), resources,
-                              { bounds });
-    };
-  _check (_rejected (
-      [&]
-        {
-          resolve_authored (std::make_shared<const edit> (image), resources);
-        }));
+    { return capture_request (cases::valid (image), resources, { bounds }); };
+  _check (
+      _rejected ([&] { resolve_authored (cases::valid (image), resources); }));
   auto compare = [&] (bool whole)
     {
       const auto request = capture ();
@@ -277,18 +272,18 @@ main (int argc, char **argv)
   compare (false);
   root.enabled = false;
   _check (capture ()->closure.resources.assets.empty ());
-  _check (resolve_authored (std::make_shared<const edit> (image), resources)
+  _check (resolve_authored (cases::valid (image), resources)
               .resources.assets.size ()
           == 1);
   root.enabled = true;
   image.masks.at (mask_id{ 8 }).value
       = parametric{ guide::input, mask_channel::red, { 1, 0, .4f, 1 } };
-  _check (_rejected ([&] { capture (); }));
+  _check (!validate_order (image));
 
   cases::write_bayer (paths.home / "sensor.dng");
   const auto bayer = pinned_source::read (paths.home / "sensor.dng").value ();
   const auto decoded = decode_source (bayer);
-  auto raw = initial_edit (decoded);
+  edit raw = *initial_edit (decoded);
   resources.originals.emplace (bayer.id (), bayer);
   mask sensor_selection{ raw.stack[2].id, parametric{ guide::candidate,
                                                       mask_channel::gray,
@@ -298,16 +293,16 @@ main (int argc, char **argv)
   raw.stack.back ().coverage = group;
   render_options sensor_options{ photo_bounds (raw, decoded) };
   sensor_options.plane = group;
-  const auto shot = capture_request (std::make_shared<const edit> (raw),
-                                     resources, sensor_options);
+  const auto shot
+      = capture_request (cases::valid (raw), resources, sensor_options);
   const auto sensor_plane = evaluate_photo (shot, decoded);
   _check (sensor_plane.plane && !sensor_plane.detail);
   _same (*sensor_plane.plane,
          *evaluate_tiled (shot, decoded, budget, { 2, 2 }).plane);
   auto with_detail = sensor_options;
   with_detail.detail = true;
-  const auto detailed = capture_request (std::make_shared<const edit> (raw),
-                                         resources, with_detail);
+  const auto detailed
+      = capture_request (cases::valid (raw), resources, with_detail);
   const auto both = evaluate_photo (detailed, decoded);
   _check (both.detail.has_value ());
   _same (*both.plane, *sensor_plane.plane);
@@ -325,8 +320,7 @@ main (int argc, char **argv)
   options.plane = left;
   export_output output{ paths.output / "mask.tif" };
   output.mask_name = "subject";
-  auto job = pin_export (std::make_shared<const edit> (image), resources,
-                         options, output);
+  auto job = pin_export (cases::valid (image), resources, options, output);
   _check (deliver_file (job).status == file_status::delivered);
   std::unique_ptr<TIFF, decltype (&TIFFClose)> tiff (
       TIFFOpen (output.path.c_str (), "r"), TIFFClose);

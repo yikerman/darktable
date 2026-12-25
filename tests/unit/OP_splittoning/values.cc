@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <stdexcept>
@@ -58,7 +59,7 @@ main (int argc, char **argv)
       if (ramp (x, 7, 3) != input (x, 7, 3))
         return 2;
     }
-  if (decode_edit (encode_edit (image)) != image)
+  if (*decode_edit (encode_edit (cases::valid (image))) != image)
     return 3;
 
   // HSL lightness of this out-of-gamut sample is .5. the midtone band bypasses
@@ -93,7 +94,8 @@ main (int argc, char **argv)
   for (const auto &choice : presets)
     {
       p = preset ("splittoning", choice);
-      if (!valid_operation (p) || decode_edit (encode_edit (image)) != image)
+      if (!valid_operation (p)
+          || *decode_edit (encode_edit (cases::valid (image))) != image)
         return 8;
       if (apply () (0, 7, 3) != input (0, 7, 3))
         return 9;

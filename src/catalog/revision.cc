@@ -28,7 +28,7 @@ store_resources (catalog_write &tx, const revision_resources &resources)
                         id.value, image->source.bytes);
       if (!stored.step ()
           || encode_edit (decode_edit (stored.blob (0)))
-                 != encode_edit (*image))
+                 != encode_edit (image))
         throw std::invalid_argument (
             "missing or replaced referenced revision");
     }
@@ -51,7 +51,7 @@ static revision_id
 _insert (catalog_write &tx, const revision_closure &document)
 {
   const auto &resources = document.resources;
-  const auto bytes = encode_edit (*document.root);
+  const auto bytes = encode_edit (document.root);
   store_resources (tx, resources);
   revision_id revision;
   {
@@ -73,10 +73,10 @@ _insert (catalog_write &tx, const revision_closure &document)
 }
 
 revision_id
-insert_revision (catalog_write &tx, std::shared_ptr<const edit> root,
+insert_revision (catalog_write &tx, const valid_edit &root,
                  const revision_resources &available)
 {
-  return _insert (tx, resolve_authored (std::move (root), available));
+  return _insert (tx, resolve_authored (root, available));
 }
 
 static std::optional<revision_id>
@@ -109,18 +109,17 @@ _save (catalog_write &tx, const version_info &expected,
 
 std::optional<revision_id>
 save_revision (catalog_write &tx, const version_info &expected,
-               std::shared_ptr<const edit> root,
-               const revision_resources &available)
+               const valid_edit &root, const revision_resources &available)
 {
-  return _save (tx, expected, resolve_authored (std::move (root), available));
+  return _save (tx, expected, resolve_authored (root, available));
 }
 
 std::optional<revision_id>
 save_revision (catalog_store &store, edit_events &events,
-               const version_info &expected, std::shared_ptr<const edit> root,
+               const version_info &expected, const valid_edit &root,
                const revision_resources &available)
 {
-  const auto document = resolve_authored (std::move (root), available);
+  const auto document = resolve_authored (root, available);
   catalog_write tx (store);
   const auto id = _save (tx, expected, document);
   if (!id)
@@ -130,10 +129,10 @@ save_revision (catalog_store &store, edit_events &events,
   return id;
 }
 
-static std::shared_ptr<const edit>
+static valid_edit
 _read (const statement &row)
 {
-  auto image = std::make_shared<const edit> (decode_edit (row.blob (1)));
+  const auto image = decode_edit (row.blob (1));
   if (!std::ranges::equal (image->source.bytes, row.blob (0)))
     throw catalog_error (SQLITE_CORRUPT, "inconsistent revision source");
   return image;
@@ -193,7 +192,7 @@ load_owned_revision (catalog_store &store, revision_id id)
   auto root = _read (head);
   auto available = _resources (store, id.value, false);
   available.originals.try_emplace (root->source);
-  return resolve_authored (std::move (root), available);
+  return resolve_authored (root, available);
 }
 
 revision_closure

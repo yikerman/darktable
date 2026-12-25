@@ -109,7 +109,7 @@ struct render_request
 // a view owns its request_id separately. reusing a render never authorizes a
 // callback.
 using request_ptr = std::shared_ptr<const render_request>;
-request_ptr capture_request (std::shared_ptr<const edit> root,
+request_ptr capture_request (const valid_edit &root,
                              const revision_resources &available,
                              render_options options,
                              std::optional<bound_target> replacement = {});

@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/revision.h"
 #include "ops/exposure/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <csignal>
@@ -32,7 +33,7 @@ _edit (const version_info &version, int number)
   image.stack = { { instance_id{ 9 }, exposure_settings{ float (number) },
                     true, mask_id{ 3 } } };
   image.masks = { { mask_id{ 3 }, { instance_id{ 9 }, mask_data.id () } } };
-  return std::pair{ std::make_shared<const edit> (image), resources };
+  return std::pair{ cases::valid (image), resources };
 }
 
 static bool

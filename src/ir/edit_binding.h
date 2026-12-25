@@ -250,10 +250,9 @@ struct operation_spec : parameter_spec
   double order = 0;
   // the settings of a new edit of this original, if it has the operation
   std::function<std::optional<typed_settings> (const input_facts &)> initial{};
-  // whether the settings suit an original of this kind. a style can carry
-  // some that do not suit each of its targets, so only operations before rgb
-  // make an edit invalid with them
-  std::function<bool (const typed_settings &, input_kind)> accepts{};
+  // the fact that the settings follow and an original of this kind lacks, or
+  // null. an edit with such settings is invalid
+  std::function<const char *(const typed_settings &, input_kind)> lacks{};
   // how the operation changes where the sensor clips
   std::function<sensor_levels (const typed_settings &, const sensor_levels &)>
       saturation{};
@@ -309,7 +308,7 @@ struct bound_operation
   // all memory of a call that reads the given number of samples
   std::size_t scratch (std::size_t pixels, const operation_frame &frame) const;
   frame_change geometry (const operation_frame &frame) const;
-  bool accepts (input_kind input) const;
+  const char *lacks (input_kind input) const;
   sensor_levels saturation (const sensor_levels &input) const;
   bool histogram () const;
 };
@@ -317,6 +316,9 @@ struct bound_operation
 // the generated list of src/ops, linked by the program. a test can define its
 // own
 std::span<const operation_spec *const> operations ();
+// null for an unknown name
+const operation_spec *find_operation (std::string_view name);
+// of an operation that is known to exist
 const operation_spec &operation (std::string_view name);
 operation_fields defaults (std::span<const field_spec> fields);
 operation_values defaults (std::string_view name);
@@ -327,7 +329,8 @@ bool valid_fields (const operation_fields &values,
 bool valid_operation (const operation_values &values);
 // bring saved values to the current version. they still need validation
 void upgrade_operation (operation_values &values, std::uint32_t version);
-// empty if a setting is missing, has another type or is out of range
+// empty if the operation is unknown, or a setting is missing, has another type
+// or is out of range
 std::optional<bound_operation> bind_operation (const operation_values &values);
 
 template <operation_settings T>

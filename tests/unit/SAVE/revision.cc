@@ -9,6 +9,7 @@
 #include "catalog/catalog_schema/sql.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <algorithm>
@@ -72,8 +73,7 @@ _race (const cases::profile &paths, catalog_store &reader,
           { instance_id{ 99 }, exposure_settings{ float (index) } });
       start.arrive_and_wait ();
       writers[index].revision = save_revision (
-          writer, events, expected, std::make_shared<const edit> (next),
-          image.resources);
+          writer, events, expected, cases::valid (next), image.resources);
     };
   {
     std::jthread a (race, 0), b (race, 1);
@@ -131,7 +131,7 @@ main ()
   nested.source = b.source;
   nested.stack = { { first, exposure_settings{}, false, shape } };
   nested.masks = { { shape, { first, matte.id () } } };
-  const auto child = std::make_shared<const edit> (nested);
+  const auto child = cases::valid (nested);
   revision_resources resources;
   resources.originals.emplace (a.source, pinned_source::read (a_path));
   resources.originals.emplace (b.source, std::nullopt);
@@ -167,12 +167,12 @@ main ()
   const pinned_asset detached (std::array<std::uint8_t, 2>{ 7, 9 });
   parent.masks.emplace (mask_id{ 12 }, mask{ first, detached.id () });
   resources.assets.emplace (detached.id (), detached);
-  const auto root = std::make_shared<const edit> (parent);
-  resources.revisions[b1] = root;
+  const auto root = cases::valid (parent);
+  resources.revisions.insert_or_assign (b1, root);
   if (!_rejects (
           [&] { (void)save_revision (store, events, a, root, resources); }))
     return 7;
-  resources.revisions[b1] = child;
+  resources.revisions.insert_or_assign (b1, child);
   {
     catalog_write tx (observer);
     statement (tx, "INSERT INTO assets(id,payload) VALUES(?,?)",
@@ -214,9 +214,8 @@ main ()
     tx.commit ();
   }
   parent.stack.back ().params = overlay_settings{ missing, {} };
-  resources.revisions[missing] = child;
-  auto pending
-      = resolve_authored (std::make_shared<const edit> (parent), resources);
+  resources.revisions.insert_or_assign (missing, child);
+  auto pending = resolve_authored (cases::valid (parent), resources);
   {
     catalog_write tx (observer);
     statement (tx, "DELETE FROM revisions WHERE id=?", missing.value).run ();
@@ -246,8 +245,7 @@ main ()
     if (!_fails (SQLITE_CORRUPT,
                  [&]
                    {
-                     (void)save_revision (tx, head,
-                                          std::make_shared<const edit> (copy),
+                     (void)save_revision (tx, head, cases::valid (copy),
                                           supplied);
                    }))
       return 17;
@@ -288,8 +286,7 @@ main ()
                  [&]
                    {
                      (void)save_revision (limited, events, head,
-                                          std::make_shared<const edit> (next),
-                                          resources);
+                                          cases::valid (next), resources);
                    }))
       return 15;
     if (notices != 2 || find_version (observer, a.id)->head != a1

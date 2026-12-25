@@ -4,7 +4,7 @@
 
 `dt::edit` in `src/ir/edit.h` says everything about the look of one photograph: the source, an ordered stack of
 instances, masks, the working space and the output target. It holds no widget, path, connection or history. A change
-makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<const edit>`.
+makes a new edit.
 
 - Things are named by identity. `source_id` and `asset_id` are the SHA-256 of the bytes. `instance_id` and `mask_id`
   stay the same while the stack is reordered or undone.
@@ -14,8 +14,17 @@ makes a new edit. Revisions, undo and queued exports share `std::shared_ptr<cons
   every callback has to check.
 - A mask belongs to the instance that produces it. Groups refer to other masks.
 
-`validate_order()` decides whether a stack is valid. `insert_instance()`, `move_instance()` and the others in
-`src/ir/edit_order.h` return an `order_error` and leave the edit alone if the result would be invalid.
+`validate_order()` in `src/ir/edit_order.h` turns an `edit` into a `valid_edit`, or says what is wrong with an
+`edit_error`. It never throws, whatever the edit holds. Everything behind it takes the `valid_edit` and asks nothing
+again: sessions, revisions, requests, the codec and the runtime. A `valid_edit` is immutable, cheap to copy, and has
+the settings of its instances parsed. `*valid` is the edit.
+
+- `insert_instance()`, `move_instance()` and the others give a `valid_edit` or the error. `insert_default()` finds the
+  place by `operation_spec::order`.
+- A style holds a `valid_fragment`: instances with their masks, but no original. `detach()` takes one from an edit
+  and `append_fragment()` puts it behind another. That fails if the settings follow a fact that the original lacks,
+  such as the histogram of a raw file. A batch leaves this photograph as it is, says why, and goes on.
+- In a test, `cases::valid()` from `tests/unit/support/edits.h` does it for an edit that is known to be right.
 
 ## Registered operations
 
@@ -34,17 +43,17 @@ the controls follow from that list. The range of a choice is that of its names. 
   they follow the photograph. A mask is 0 beside it.
 - `view` declares the settings of a diagnostic picture. They never belong to an edit.
 - `uses_target` is set if the result depends on the output.
-- `order` is the place in a new edit, and `initial` gives the settings there from the facts of the original, or nothing
-  if a new edit goes without the operation.
+- `order` is the default place in the stack, and required. `initial` gives the settings in a new edit from the facts of
+  the original, or nothing if a new edit goes without the operation.
 
 A stack leads from what the original holds to a picture. `reads` and `gives` say which `picture` an operation takes and
 makes: the `codes` of a sensor, a `mosaic` between black and white, or `rgb`. Without them it is a mosaic for
 `color_model::none` and rgb otherwise. A stack is valid if each instance reads what the one before gives and the last
 gives rgb. That alone puts raw black and white point before demosaic, and a new operation on the mosaic between them.
 An operation that gives something else than it reads cannot be disabled, and only rgb is blended. These concern
-operations on a sensor:
+operations that follow the sensor:
 
-- `accepts` says which kinds of sensor the settings suit.
+- `lacks` names the fact that the settings need and this kind of original does not have.
 - `saturation` says how the operation moves the levels where the colors of the sensor clip. A later operation reads the
   sum of it in `operation_context::saturation`.
 - `histogram` asks for the histogram of the codes in `operation_context::histogram`.
@@ -118,7 +127,7 @@ opens its own. Changes go through a `catalog_write`. It takes effect with `commi
 
 ## Errors
 
-- What a caller can expect is a return value: `std::optional`, an enum such as `order_error`, or a result such as
+- What a caller can expect is a return value: `std::optional`, `std::expected` with an `edit_error`, or a result such as
   `file_result`.
 - What stops the work is an exception: a file, SQLite, a codec, memory, `job_canceled`. Destructors undo what was
   begun.

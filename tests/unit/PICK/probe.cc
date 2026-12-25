@@ -7,6 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
@@ -32,7 +33,7 @@ main ()
     auto doc = document_session::open (store, a);
     edit value = *doc.editor.current ();
     value.stack.push_back ({ target, exposure_settings{} });
-    doc.editor.apply (value);
+    doc.editor.apply (cases::valid (value));
     if (!doc.save (store, events))
       return 1;
   }

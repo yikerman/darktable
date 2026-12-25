@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -192,15 +193,16 @@ main (int argc, char **argv)
   const auto original = paths.home / "chart.tif";
   cases::write_chart (original);
   const auto source = pinned_source::read (original).value ();
-  auto edit_value = std::make_shared<edit> ();
-  edit_value->source = source.id ();
-  edit_value->output.type = DT_COLORSPACE_LIN_REC709;
-  edit_value->stack
+  edit image{};
+  image.source = source.id ();
+  image.output.type = DT_COLORSPACE_LIN_REC709;
+  image.stack
       = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 2 } } };
-  edit_value->masks
+  image.masks
       = { { mask_id{ 2 },
             { instance_id{ 1 },
               threshold{ guide::candidate, channel::red, .25f }, .5f } } };
+  const auto edit_value = cases::valid (image);
   revision_resources available;
   available.originals.emplace (source.id (), source);
 

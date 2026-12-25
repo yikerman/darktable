@@ -11,6 +11,7 @@
 #include "ops/exposure/settings.h"
 #include "session/storage/share.hpp"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include <cstdio>
 #include <fstream>
@@ -56,9 +57,10 @@ pictures (const profile &paths, const char *folder)
   const auto original = dir / "original.tif";
   write_chart (original);
   const auto source = pinned_source::read (original).value ();
-  auto root = std::make_shared<edit> ();
-  root->source = source.id ();
-  root->stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
+  edit image{};
+  image.source = source.id ();
+  image.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
+  const auto root = cases::valid (image);
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
   photo_batch batch{};

@@ -32,7 +32,7 @@ capture_thumbnail (catalog_store &store, const browse_page &page,
   if (row.head && kind == thumbnail_kind::edited)
     {
       auto revision = load_revision (store, *row.head);
-      request.root = std::move (revision.root);
+      request.root = revision.root;
       request.resources = std::move (revision.resources);
     }
   else
@@ -58,11 +58,9 @@ render_thumbnail (thumbnail_ticket ticket, std::stop_token stop,
   const bool embedded = ticket->kind == thumbnail_kind::camera;
   const auto decoded = decode_source (
       source, embedded ? decode_quality::camera_preview : decode_quality::full,
-      ticket->root ? ticket->root->working : DT_COLORSPACE_LIN_REC709);
+      ticket->root ? (*ticket->root)->working : DT_COLORSPACE_LIN_REC709);
   check_canceled (stop);
-  const auto root
-      = ticket->root ? ticket->root
-                     : std::make_shared<const edit> (initial_edit (decoded));
+  const auto root = ticket->root ? *ticket->root : initial_edit (decoded);
   const auto full = photo_bounds (*root, decoded);
   const auto scale = std::min (ticket->kind == thumbnail_kind::proxy ? .5 : 1.,
                                double (ticket->extent)

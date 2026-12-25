@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "runtime/point.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/render.h"
 
@@ -39,8 +40,7 @@ _request (source_id source, bool tint)
   const pinned_source original (std::array<std::uint8_t, 1>{ 5 });
   revision_resources resources;
   resources.originals.emplace (source, original);
-  return capture_request (std::make_shared<const edit> (value), resources,
-                          options);
+  return capture_request (cases::valid (value), resources, options);
 }
 
 static rgba

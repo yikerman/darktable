@@ -65,7 +65,8 @@ extern const operation_spec bend_spec
                                = { { "depth", &s::depth, "depth", 0, 100 },
                                    { "rate", &s::rate, "rate" } },
                                .needs = _needs,
-                               .geometry = _bend };
+                               .geometry = _bend,
+                               .order = 1 };
 
 image_buffer
 bend (device_chain &chain, const image_buffer &input, const bend_settings &b,

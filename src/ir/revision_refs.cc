@@ -6,7 +6,6 @@
 */
 
 #include "ir/revision_refs.h"
-#include "ir/edit_order.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -18,10 +17,13 @@ namespace
 struct resolver
 {
   const revision_resources &available;
-  const std::optional<render_selection> render;
-  revision_closure result;
-  std::set<revision_stage> visiting;
-  std::vector<revision_id> archived;
+  const std::optional<render_selection> render{};
+  const valid_edit *root = nullptr; // a fragment has none
+  revision_resources resources{};
+  std::map<revision_stage, stage_inputs> inputs{};
+  std::vector<revision_stage> order{};
+  std::set<revision_stage> visiting{};
+  std::vector<revision_id> archived{};
 
   void
   asset (asset_id id)
@@ -29,22 +31,27 @@ struct resolver
     const auto it = available.assets.find (id);
     if (it == available.assets.end () || it->second.id () != id)
       throw std::invalid_argument ("missing or replaced edit asset");
-    result.resources.assets.insert (*it);
+    resources.assets.insert (*it);
+  }
+
+  void
+  assets (const settings &params)
+  {
+    for (const auto &[name, field] : params.fields)
+      if (const auto *binding = std::get_if<std::optional<asset_id>> (&field);
+          binding && *binding)
+        asset (**binding);
   }
 
   const edit &
   bind (std::optional<revision_id> id)
   {
     if (!id)
-      {
-        if (!result.root)
-          throw std::invalid_argument ("missing root edit");
-        return *result.root;
-      }
+      return **root;
     const auto it = available.revisions.find (*id);
-    if (it == available.revisions.end () || !it->second)
+    if (it == available.revisions.end ())
       throw std::invalid_argument ("missing referenced revision");
-    if (result.resources.revisions.insert (*it).second && !render)
+    if (resources.revisions.insert (*it).second && !render)
       archived.push_back (*id);
     return *it->second;
   }
@@ -52,7 +59,7 @@ struct resolver
   void
   visit (revision_stage stage)
   {
-    if (result.inputs.contains (stage))
+    if (inputs.contains (stage))
       return;
     if (!visiting.insert (stage).second)
       throw std::invalid_argument ("cyclic revision reference");
@@ -60,15 +67,13 @@ struct resolver
       throw std::length_error ("nested revision limit exceeded");
 
     const edit &image = bind (stage.revision);
-    if (validate_order (image) != order_error::none)
-      throw std::invalid_argument ("invalid edit order");
     const auto original = available.originals.find (image.source);
     if (original == available.originals.end ()
         || (original->second && original->second->id () != image.source))
       throw std::invalid_argument ("unbound original");
     if (render && !original->second)
       throw std::invalid_argument ("offline original");
-    result.resources.originals.insert (*original);
+    resources.originals.insert (*original);
 
     const bool requested
         = !stage.revision && render && stage.through == render->through;
@@ -134,42 +139,65 @@ struct resolver
         if (const auto *layer = layer_of (item->params))
           visit ({ layer->revision ? layer->revision : stage.revision,
                    layer->through });
-        for (const auto &[name, field] : item->params.fields)
-          if (const auto *binding
-              = std::get_if<std::optional<asset_id>> (&field);
-              binding && *binding)
-            asset (**binding);
+        assets (item->params);
       }
 
     visiting.erase (stage);
-    result.inputs.emplace (stage, std::move (needed));
-    result.order.push_back (stage);
+    inputs.emplace (stage, std::move (needed));
+    order.push_back (stage);
+  }
+
+  // a requested prefix can terminate a self-reference, but the complete
+  // referenced document still owns its later and disabled settings
+  void
+  complete ()
+  {
+    for (std::size_t i = 0; i < archived.size (); ++i)
+      visit ({ archived[i], {} });
+  }
+
+  revision_closure
+  closure () &&
+  {
+    return { *root, std::move (resources), std::move (inputs),
+             std::move (order) };
   }
 };
 }
 
 revision_closure
-resolve_authored (std::shared_ptr<const edit> root,
+resolve_authored (const valid_edit &root, const revision_resources &available)
+{
+  resolver walk{ .available = available, .root = &root };
+  walk.visit ({});
+  walk.complete ();
+  return std::move (walk).closure ();
+}
+
+revision_resources
+resolve_fragment (const valid_fragment &parts,
                   const revision_resources &available)
 {
-  resolver walk{ available, {}, { std::move (root), {}, {}, {} }, {}, {} };
-  walk.visit ({});
-  // a requested prefix can terminate a self-reference, but the complete
-  // referenced document still owns its later and disabled settings
-  for (std::size_t i = 0; i < walk.archived.size (); ++i)
-    walk.visit ({ walk.archived[i], {} });
-  return std::move (walk.result);
+  resolver walk{ .available = available };
+  for (const auto &[id, part] : parts->masks)
+    if (const auto *raster = std::get_if<asset_id> (&part.value))
+      walk.asset (*raster);
+  for (const auto &item : parts->stack)
+    {
+      if (const auto *layer = layer_of (item.params); layer && layer->revision)
+        walk.visit ({ layer->revision, layer->through });
+      walk.assets (item.params);
+    }
+  walk.complete ();
+  return std::move (walk.resources);
 }
 
 revision_closure
-resolve_render (std::shared_ptr<const edit> root,
-                const revision_resources &available,
+resolve_render (const valid_edit &root, const revision_resources &available,
                 render_selection selection)
 {
-  resolver walk{
-    available, selection, { std::move (root), {}, {}, {} }, {}, {}
-  };
+  resolver walk{ .available = available, .render = selection, .root = &root };
   walk.visit ({ {}, selection.through });
-  return std::move (walk.result);
+  return std::move (walk).closure ();
 }
 }

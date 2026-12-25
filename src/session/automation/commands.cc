@@ -152,6 +152,13 @@ _conflict (version_id id, std::string &message)
   return outcome::conflict;
 }
 
+value
+describe (const style_change::refusal &refused)
+{
+  return record{ { "id", refused.target.id.value },
+                 { "reason", explain (refused.reason) } };
+}
+
 reply
 save_all (context &c, const std::vector<photo> &photos)
 {
@@ -579,13 +586,14 @@ get_history (context &c, const record &a)
   original_bindings originals;
   const auto live = _live (c, version.id);
   // an offline original does not hide its edit
-  const auto root = live ? live->document.editor.current ()
-                    : version.head
-                        ? load_owned_revision (c.store, *version.head).root
-                        : nullptr;
+  std::optional<valid_edit> root;
+  if (live)
+    root = live->document.editor.current ();
+  else if (version.head)
+    root = load_owned_revision (c.store, *version.head).root;
   list stack;
   if (root)
-    for (const auto &item : root->stack)
+    for (const auto &item : (*root)->stack)
       stack.push_back (describe (item));
   auto body = *_saved (version.id, version.head).as<record> ();
   body.emplace ("stack", std::move (stack));
@@ -603,7 +611,7 @@ commit_edit (context &c, live_document open, const list &changes)
   // validate the whole list first, so a late error leaves the visible edit
   // alone
   {
-    edit_session scratch (*document.editor.current ());
+    edit_session scratch (document.editor.current ());
     edit_events unheard;
     edit_actions actions (scratch, unheard);
     change (scratch, actions, changes);
@@ -663,7 +671,7 @@ get_style (context &c, const record &a)
 {
   const auto name = *find<std::string> (a, "name");
   list stack;
-  for (const auto &item : load_style (c.store, name).fragment.stack)
+  for (const auto &item : load_style (c.store, name).fragment->stack)
     stack.push_back (describe (item));
   return reply{ .body
                 = record{ { "name", name }, { "stack", std::move (stack) } } };
@@ -688,13 +696,13 @@ save_style (context &c, const record &a)
   if (!version.head)
     reject ("the image has no saved edit");
   const auto document = load_owned_revision (c.store, *version.head);
-  edit fragment = *document.root;
-  // sensor stages belong to the original. a target always keeps its own.
-  fragment.stack.erase (fragment.stack.begin (),
-                        fragment.stack.begin () + sensor_steps (fragment));
-  if (fragment.stack.empty ())
+  // the steps before rgb belong to the original
+  const auto fragment = detach (document.root);
+  if (!fragment)
+    reject ("the edit refers to the steps before rgb");
+  if ((*fragment)->stack.empty ())
     reject ("the edit has nothing to save as a style");
-  dt::save_style (c.store, name, fragment, document.resources);
+  dt::save_style (c.store, name, *fragment, document.resources);
   return reply{ .body = record{ { "name", name } } };
 }
 

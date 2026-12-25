@@ -6,11 +6,9 @@
 */
 
 #include "ir/edit_codec.h"
-#include "ir/edit_order.h"
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstring>
 #include <set>
 #include <stdexcept>
@@ -21,9 +19,9 @@ namespace dt
 namespace
 {
 // raster and profile payloads live outside the edit, addressed by content
-constexpr std::size_t max_bytes = 16 * 1024 * 1024;
 constexpr std::size_t max_items = 65536;
 
+// for what cannot become an edit at all. its rules are in validate_order()
 void
 _require (bool valid)
 {
@@ -39,7 +37,6 @@ struct writer
   void
   bytes (const void *source, std::size_t n)
   {
-    _require (n <= max_bytes - data.size ());
     const auto first = static_cast<const std::uint8_t *> (source);
     data.insert (data.end (), first, first + n);
   }
@@ -97,20 +94,19 @@ _number (IO &io, T &value)
         std::ranges::reverse (bytes);
       value = std::bit_cast<U> (bytes);
     }
-  if constexpr (std::is_same_v<U, float>)
-    _require (std::isfinite (value));
 }
 
 template <typename IO, typename T>
 void
 _flag (IO &io, T &value)
 {
-  _require (value == 0 || value == 1);
   std::uint8_t bit = value;
   _number (io, bit);
-  _require (bit <= 1);
   if constexpr (std::is_same_v<IO, reader>)
-    value = bit;
+    {
+      _require (bit <= 1);
+      value = bit;
+    }
 }
 
 template <typename IO, typename T>
@@ -119,18 +115,22 @@ _enum (IO &io, T &value, std::uint32_t last)
 {
   auto code = static_cast<std::uint32_t> (value);
   _number (io, code);
-  _require (code <= last);
   if constexpr (std::is_same_v<IO, reader>)
-    value = static_cast<T> (code);
+    {
+      _require (code <= last);
+      value = static_cast<T> (code);
+    }
 }
 
+template <typename IO>
 std::size_t
-_count (auto &io, std::size_t size, std::size_t limit = max_items)
+_count (IO &io, std::size_t size, std::size_t limit = max_items)
 {
-  _require (size <= limit);
   auto n = static_cast<std::uint32_t> (size);
   _number (io, n);
-  _require (n <= limit);
+  // each item takes a byte or more, so a false number reserves no memory
+  if constexpr (std::is_same_v<IO, reader>)
+    _require (n <= limit && n <= io.data.size ());
   return n;
 }
 
@@ -142,7 +142,8 @@ _text (IO &io, auto &s, std::size_t limit)
   if constexpr (std::is_same_v<IO, reader>)
     s.resize (n);
   io.bytes (s.data (), n);
-  _require (s.find ('\0') == std::string::npos);
+  if constexpr (std::is_same_v<IO, reader>)
+    _require (s.find ('\0') == std::string::npos);
 }
 
 template <typename IO>
@@ -175,13 +176,6 @@ _choice (IO &io, V &value, const char (&name)[N])
         io.tag (name);
       return p;
     }
-}
-
-void
-_opacity (auto &io, auto &value)
-{
-  _number (io, value);
-  _require (value >= 0 && value <= 1);
 }
 
 void _fields (writer &io, const operation_fields &fields, bool entry);
@@ -224,8 +218,8 @@ _drawing (IO &io, auto &shape)
         {
           point (k.point);
           _number (io, k.radius);
-          _opacity (io, k.hardness);
-          _opacity (io, k.density);
+          _number (io, k.hardness);
+          _number (io, k.density);
           if (_present (io, k.in))
             point (*k.in);
           if (_present (io, k.out))
@@ -335,7 +329,7 @@ void
 _mask (IO &io, auto &part)
 {
   _number (io, part.producer.value);
-  _opacity (io, part.opacity);
+  _number (io, part.opacity);
   _flag (io, part.invert);
   _flag (io, part.enabled);
   _text (io, part.name, 1024);
@@ -348,7 +342,7 @@ _mask (IO &io, auto &part)
   _number (io, r.details);
   _flag (io, r.feather_first);
   if (auto constant = _choice<float> (io, part.value, "constant"))
-    _opacity (io, *constant);
+    _number (io, *constant);
   else if (auto t = _choice<threshold> (io, part.value, "threshold"))
     {
       _enum (io, t->from, 1);
@@ -374,7 +368,7 @@ _mask (IO &io, auto &part)
           _number (io, member.child.value);
           _enum (io, member.combine, DT_MASKS_COMBINE_SCREEN);
           _flag (io, member.enabled);
-          _opacity (io, member.opacity);
+          _number (io, member.opacity);
           _flag (io, member.invert);
         }
     }
@@ -398,36 +392,8 @@ _version (auto &io)
 
 template <typename IO>
 void
-_edit (IO &io, auto &image)
+_parts (IO &io, auto &image)
 {
-  _require (io.tag ("darktable-edit"));
-  _version (io);
-  _require (io.tag ("source"));
-  io.bytes (image.source.bytes.data (), image.source.bytes.size ());
-  _enum (io, image.input, std::uint32_t (input_kind::monochrome));
-  _enum (io, image.working, DT_COLORSPACE_LAST - 1);
-  _require (image.working == DT_COLORSPACE_LIN_REC709
-            || image.working == DT_COLORSPACE_LIN_REC2020);
-  auto &t = image.output;
-  _require (io.tag ("output"));
-  _enum (io, t.type, DT_COLORSPACE_LAST - 1);
-  _require (dt_color_output_supported (t.type));
-  const auto length = strnlen (t.filename, sizeof (t.filename));
-  std::string name (t.filename, length);
-  _text (io, name, sizeof (t.filename) - 1);
-  if constexpr (std::is_same_v<IO, reader>)
-    std::memcpy (t.filename, name.c_str (), name.size () + 1);
-  _enum (io, t.intent, DT_INTENT_LAST - 1);
-  _flag (io, t.bpc);
-  _number (io, t.peak);
-  _require (t.peak >= 0 && t.peak <= DT_HDR_PQ_PEAK_NITS);
-  const bool external = dt_color_target_uses_profile (t.type);
-  _require (io.tag ("profile")
-            && _present (io, image.output_profile) == external);
-  if (image.output_profile)
-    io.bytes (image.output_profile->bytes.data (),
-              image.output_profile->bytes.size ());
-
   const auto count = _count (io, image.stack.size ());
   if constexpr (std::is_same_v<IO, reader>)
     image.stack.resize (count);
@@ -438,7 +404,7 @@ _edit (IO &io, auto &image)
       _flag (io, item.enabled);
       if (_present (io, item.coverage))
         _number (io, item.coverage->value);
-      _opacity (io, item.opacity);
+      _number (io, item.opacity);
       _enum (io, item.mode, UINT32_MAX);
       _enum (io, item.space, std::uint32_t (blend_space::lab));
       _number (io, item.blend_ev);
@@ -463,7 +429,45 @@ _edit (IO &io, auto &image)
         _number (io, id.value);
         _mask (io, part);
       }
-  _require (validate_order (image) == order_error::none);
+}
+
+template <typename IO>
+void
+_edit (IO &io, auto &image)
+{
+  _require (io.tag ("darktable-edit"));
+  _version (io);
+  _require (io.tag ("source"));
+  io.bytes (image.source.bytes.data (), image.source.bytes.size ());
+  _enum (io, image.input, std::uint32_t (input_kind::monochrome));
+  _enum (io, image.working, DT_COLORSPACE_LAST - 1);
+  auto &t = image.output;
+  _require (io.tag ("output"));
+  _enum (io, t.type, DT_COLORSPACE_LAST - 1);
+  const auto length = strnlen (t.filename, sizeof (t.filename));
+  std::string name (t.filename, length);
+  _text (io, name, sizeof (t.filename) - 1);
+  if constexpr (std::is_same_v<IO, reader>)
+    std::memcpy (t.filename, name.c_str (), name.size () + 1);
+  _enum (io, t.intent, DT_INTENT_LAST - 1);
+  _flag (io, t.bpc);
+  _number (io, t.peak);
+  _require (io.tag ("profile"));
+  if (_present (io, image.output_profile))
+    io.bytes (image.output_profile->bytes.data (),
+              image.output_profile->bytes.size ());
+  _parts (io, image);
+}
+
+bool
+_valid (const partial_settings &preset)
+{
+  const std::set<std::string> keys (preset.keys.begin (), preset.keys.end ());
+  return !keys.empty () && keys.size () == preset.keys.size ()
+         && std::ranges::all_of (
+             keys, [&] (const std::string &key)
+               { return preset.values.fields.contains (key); })
+         && valid_operation (preset.values);
 }
 
 template <typename IO>
@@ -476,39 +480,59 @@ _preset (IO &io, auto &preset)
   const auto n = _count (io, preset.keys.size ());
   if constexpr (std::is_same_v<IO, reader>)
     preset.keys.resize (n);
-  std::set<std::string> seen;
   for (auto &key : preset.keys)
-    {
-      _text (io, key, 128);
-      _require (preset.values.fields.contains (key)
-                && seen.insert (key).second);
-    }
-  _require (n && valid_operation (preset.values));
+    _text (io, key, 128);
+}
+
+template <typename T>
+T
+_decode (std::span<const std::uint8_t> bytes, void (*read) (reader &, T &))
+{
+  reader in{ bytes };
+  T value{};
+  read (in, value);
+  _require (in.data.empty ());
+  return value;
 }
 }
 
 std::vector<std::uint8_t>
-encode_edit (const edit &image)
+encode_edit (const valid_edit &image)
 {
   writer out;
-  _edit (out, image);
+  _edit (out, *image);
   return std::move (out.data);
 }
 
-edit
+valid_edit
 decode_edit (std::span<const std::uint8_t> bytes)
 {
-  _require (bytes.size () <= max_bytes);
-  reader in{ bytes };
+  return checked (validate_order (_decode<edit> (bytes, _edit)));
+}
+
+std::vector<std::uint8_t>
+encode_fragment (const valid_fragment &parts)
+{
+  writer out;
   edit image{};
-  _edit (in, image);
-  _require (in.data.empty ());
-  return image;
+  image.stack = parts->stack;
+  image.masks = parts->masks;
+  _edit (out, std::as_const (image));
+  return std::move (out.data);
+}
+
+valid_fragment
+decode_fragment (std::span<const std::uint8_t> bytes)
+{
+  auto image = _decode<edit> (bytes, _edit);
+  return checked (validate_fragment (
+      { std::move (image.stack), std::move (image.masks) }));
 }
 
 std::vector<std::uint8_t>
 encode_settings (const partial_settings &preset)
 {
+  pre (_valid (preset));
   writer out;
   _preset (out, preset);
   return std::move (out.data);
@@ -517,11 +541,8 @@ encode_settings (const partial_settings &preset)
 partial_settings
 decode_settings (std::span<const std::uint8_t> bytes)
 {
-  _require (bytes.size () <= max_bytes);
-  reader in{ bytes };
-  partial_settings preset;
-  _preset (in, preset);
-  _require (in.data.empty ());
+  auto preset = _decode<partial_settings> (bytes, _preset);
+  _require (_valid (preset));
   return preset;
 }
 }

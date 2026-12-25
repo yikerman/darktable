@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <csignal>
@@ -41,10 +42,11 @@ main ()
   const auto original = paths.home / "source.tif";
   cases::write_chart (original);
   const auto source = pinned_source::read (original).value ();
-  auto value = std::make_shared<edit> ();
-  value->source = source.id ();
-  value->output.type = DT_COLORSPACE_LIN_REC709;
-  value->stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
+  edit image{};
+  image.source = source.id ();
+  image.output.type = DT_COLORSPACE_LIN_REC709;
+  image.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
+  const auto value = cases::valid (image);
   revision_resources available;
   available.originals.emplace (source.id (), source);
   render_options options{ { 0, 0, 5, 3 } };

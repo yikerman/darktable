@@ -30,7 +30,7 @@ _pair (catalog_write &tx, version_id id, const photo_import &photo)
                     "offline=0 AND removed=0 AND l.source<>?"
                     " ORDER BY v.id",
                     folder.native (), stem + ".", stem + "/",
-                    photo.defaults.source.bytes);
+                    photo.defaults->source.bytes);
     while (!group && rows.step ())
       if (std::filesystem::path (rows.text (0)).stem () == stem)
         group = rows.integer (1);
@@ -59,7 +59,7 @@ import_photos (catalog_store &store, edit_events &events,
   catalog_write tx (store);
   for (const auto &photo : photos)
     {
-      const auto source = photo.defaults.source;
+      const auto source = photo.defaults->source;
       const auto id
           = catalog_detail::bind_source (tx, source, photo.location, notice);
       if (read_metadata (store, source) != photo.metadata)
@@ -82,9 +82,7 @@ import_photos (catalog_store &store, edit_events &events,
         {
           revision_resources available;
           available.originals.try_emplace (source);
-          if (!save_revision (tx, version,
-                              std::make_shared<const edit> (photo.defaults),
-                              available))
+          if (!save_revision (tx, version, photo.defaults, available))
             throw std::logic_error ("lost imported version");
           mark_initial (tx, id);
           facts_change described;
@@ -113,16 +111,16 @@ refresh_photos (catalog_store &store, edit_events &events,
   catalog_detail::record_scope scope;
   for (const auto &photo : photos)
     {
-      if (source_versions (store, photo.defaults.source).empty ())
+      if (source_versions (store, photo.defaults->source).empty ())
         throw std::invalid_argument ("unknown original");
-      scope.sources.insert (photo.defaults.source);
+      scope.sources.insert (photo.defaults->source);
     }
   const auto change = catalog_detail::observe (
       tx, scope,
       [&]
         {
           for (const auto &photo : photos)
-            catalog_detail::write_source (tx, photo.defaults.source,
+            catalog_detail::write_source (tx, photo.defaults->source,
                                           photo.metadata);
         });
   catalog_detail::publish (tx, events, change);

@@ -131,7 +131,7 @@ private:
     bool paper = false;
     std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
-    edit_session::snapshot reference{};
+    std::optional<edit_session::snapshot> reference{};
   };
   struct loading
   {
@@ -214,7 +214,7 @@ private:
   void poll ();
   void bind (screen &s);
   void bind_panels ();
-  void show_reference (edit_session::snapshot reference);
+  void show_reference (std::optional<edit_session::snapshot> reference);
   void request (screen &s);
   void follow_display (screen &s);
   void disconnect ();

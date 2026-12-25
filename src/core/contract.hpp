@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdio>
+#include <expected>
 #include <optional>
 #include <source_location>
 #include <string_view>
@@ -65,6 +66,16 @@ present (const T *found,
 template <class T>
 constexpr T
 present (std::optional<T> found,
+         std::source_location at = std::source_location::current ())
+{
+  if (!found)
+    broken_contract ("a required value is missing", at);
+  return *std::move (found);
+}
+
+template <class T, class E>
+constexpr T
+present (std::expected<T, E> found,
          std::source_location at = std::source_location::current ())
 {
   if (!found)

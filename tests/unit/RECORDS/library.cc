@@ -14,6 +14,7 @@
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/RECORDS/state.h"
+#include "tests/unit/support/edits.h"
 
 #include <cstdio>
 #include <exiv2/exiv2.hpp>
@@ -276,7 +277,7 @@ _library (const cases::profile &paths, edit_events &events)
       auto light = image.stack.back ().params.as<exposure_settings> ();
       light.ev += .125f;
       image.stack.back ().params = light;
-      document.editor.apply (image);
+      document.editor.apply (cases::valid (image));
       check (document.save (store, events));
       return *document.version ().head;
     };
@@ -299,7 +300,7 @@ _library (const cases::profile &paths, edit_events &events)
   stranger.inputs = { { source, "denoise 0.5" },
                       { find_version (reader, ids[1])->source, "shift 1" } };
   const auto merged = import_photos (store, events, { &stranger, 1 }).front ();
-  check (derived_from (reader, stranger.defaults.source) == stranger.inputs
+  check (derived_from (reader, stranger.defaults->source) == stranger.inputs
          && derived_from (reader, source).empty ());
 
   // a portable copy describes the photograph. what this catalog knows wins
@@ -361,7 +362,8 @@ _maintenance (const cases::profile &paths, edit_events &events,
   {
     catalog_store store (paths.database);
     check (find_version (store, raw)->head == last
-           && load_revision (store, start).root
+           && load_revision (store, start).root->source
+                  == find_version (store, raw)->source
            && read_activity (store, raw).edited);
     check (undo_facts (store, events, dropped));
     check (undo_facts (store, events, inverse (dropped)));
@@ -409,7 +411,8 @@ _maintenance (const cases::profile &paths, edit_events &events,
          && fs::exists (paths.home / "camera.jpg"));
   catalog_store store (paths.database);
   check (!undo_facts (store, events, dropped)
-         && load_revision (store, last).root);
+         && load_revision (store, last).root->source
+                == find_version (store, raw)->source);
   cases::check_groups (store);
 }
 

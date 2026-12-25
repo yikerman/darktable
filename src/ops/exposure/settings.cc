@@ -36,8 +36,13 @@ extern const operation_spec exposure_spec = operation_definition<s>{
         "compensate highlight preservation" } },
   .order = 21,
   .initial = _initial,
-  .accepts = [] (const s &p, input_kind kind)
-    { return !p.deflicker || kind != input_kind::rgb; },
+  .lacks =
+      [] (const s &p, input_kind kind)
+    {
+      return p.deflicker && kind == input_kind::rgb
+                 ? "the histogram of a raw file"
+                 : nullptr;
+    },
   .histogram = [] (const s &p) { return p.deflicker; }
 };
 }

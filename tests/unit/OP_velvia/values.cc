@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -44,7 +45,7 @@ main ()
           || !(std::abs (out (1, 0, 2) - (bias ? .8f : .8525014f)) < 1e-6f)
           || out (0, 0, 3) != .25f || out (1, 0, 3) != .5f)
         return 1;
-      if (decode_edit (encode_edit (image)) != image)
+      if (*decode_edit (encode_edit (cases::valid (image))) != image)
         return 2;
     }
   params.fields.at ("strength") = 0.f;

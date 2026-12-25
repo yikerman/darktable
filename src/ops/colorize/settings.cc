@@ -25,6 +25,7 @@ extern const operation_spec colorize_spec = operation_definition<s>{
                 {},
                 100 },
               { "lightness", &s::lightness, "lightness (%)", 0, 100, 1 },
-              { "source_mix", &s::source_mix, "source mix (%)", 0, 100, 1 } }
+              { "source_mix", &s::source_mix, "source mix (%)", 0, 100, 1 } },
+  .order = 62
 };
 }

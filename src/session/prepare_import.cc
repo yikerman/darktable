@@ -14,6 +14,14 @@
 
 namespace dt
 {
+void
+set_output (photo_import &photo, dt_colorspaces_color_profile_type_t type)
+{
+  edit next = *photo.defaults;
+  next.output.type = type;
+  photo.defaults = checked (validate_order (std::move (next)));
+}
+
 photo_import
 prepare_import (const std::filesystem::path &file, std::stop_token stop)
 {
@@ -36,7 +44,7 @@ prepare_import (const std::filesystem::path &file, std::stop_token stop)
     fields["make"] = facts.make;
   if (!facts.model.empty ())
     fields["model"] = facts.model;
-  const auto shown = photo_bounds (photo.defaults, decoded);
+  const auto shown = photo_bounds (*photo.defaults, decoded);
   fields["width"] = std::to_string (shown.width);
   fields["height"] = std::to_string (shown.height);
   fields["full_width"] = std::to_string (facts.full.width);

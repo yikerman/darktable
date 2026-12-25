@@ -7,6 +7,7 @@
 
 #include "runtime/frame_output.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/render.h"
 #include "ui/gui/presenter.hpp"
 
@@ -67,7 +68,7 @@ main ()
   image.source = source.id ();
   image.working = DT_COLORSPACE_LIN_REC2020;
   image.output = wide.settings;
-  const auto root = std::make_shared<const edit> (image);
+  const auto root = cases::valid (image);
   render_options options{ bounds, grid };
   options.display = display_targets{ wide, {} };
   const auto preview = capture_request (root, resources, options);

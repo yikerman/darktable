@@ -23,7 +23,7 @@ struct derived_input
 struct photo_import
 {
   std::filesystem::path location;
-  edit defaults;
+  valid_edit defaults;
   metadata_fields metadata; // what the file says
   facts_patch
       initial{}; // what the user says, for a photograph new to the library

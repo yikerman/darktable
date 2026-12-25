@@ -21,7 +21,7 @@ _preview (const pinned_source &source, const bound_target &monitor,
 {
   check_canceled (stop);
   const auto decoded = decode_source (source);
-  const auto root = std::make_shared<const edit> (initial_edit (decoded));
+  const auto root = initial_edit (decoded);
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
   const auto bounds = photo_bounds (*root, decoded);

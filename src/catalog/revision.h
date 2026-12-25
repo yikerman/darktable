@@ -18,19 +18,17 @@ void store_resources (catalog_write &tx, const revision_resources &resources);
 
 // insertion is independent of version visibility. referenced IDs must already
 // name the same edits in this catalog, including on a portable import.
-revision_id insert_revision (catalog_write &tx,
-                             std::shared_ptr<const edit> root,
+revision_id insert_revision (catalog_write &tx, const valid_edit &root,
                              const revision_resources &available);
 
 // a stale or removed version returns no revision. the owner of a larger
 // transaction publishes its own change only after the outer commit.
 [[nodiscard]] std::optional<revision_id>
 save_revision (catalog_write &tx, const version_info &expected,
-               std::shared_ptr<const edit> root,
-               const revision_resources &available);
+               const valid_edit &root, const revision_resources &available);
 [[nodiscard]] std::optional<revision_id>
 save_revision (catalog_store &store, edit_events &events,
-               const version_info &expected, std::shared_ptr<const edit> root,
+               const version_info &expected, const valid_edit &root,
                const revision_resources &available);
 
 // catalog-only transformations need the authored values even when originals

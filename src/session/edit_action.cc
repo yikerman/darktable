@@ -35,13 +35,6 @@ edit_actions::begin (session_id id, instance_id target,
   return token;
 }
 
-static bool
-_suits (const settings &params, input_kind input)
-{
-  const auto op = bind_operation (params);
-  return op && op->accepts (input);
-}
-
 edit_result
 edit_actions::apply (const edit_command &command)
 {
@@ -65,18 +58,33 @@ edit_actions::apply (const edit_command &command)
   if (const auto *select = std::get_if<select_revision> (&command))
     return session.select (select->root);
 
+  // a change of an existing instance, in a gesture or on its own
+  const auto store = [&] (edit next, const std::optional<gesture> &drag)
+    {
+      const auto valid = validate_order (std::move (next));
+      return !valid ? edit_result::rejected
+             : drag ? session.update (*drag, *valid)
+                    : session.apply (*valid);
+    };
   edit next = *session.current ();
+  const auto find = [&next] (instance_id id) -> instance *
+    {
+      const auto item = std::ranges::find (next.stack, id, &instance::id);
+      return item == next.stack.end () ? nullptr : &*item;
+    };
+  const auto allows
+      = [this] (const std::optional<gesture> &drag, instance_id target,
+                std::optional<exposure_field> field = {})
+    {
+      return drag == session.dragging ()
+             && (!drag || (target == drag->instance && field == active_field));
+    };
+
   if (const auto *change = std::get_if<set_masks> (&command))
     {
-      if (change->drag != session.dragging ()
-          || (change->drag
-              && (active_field || change->target != change->drag->instance)))
-        return edit_result::rejected;
-      auto item
-          = std::ranges::find (next.stack, change->target, &instance::id);
-      if (item == next.stack.end ())
-        return edit_result::rejected;
-      if (change->remove && !next.masks.erase (*change->remove))
+      auto *item = find (change->target);
+      if (!item || !allows (change->drag, change->target)
+          || (change->remove && !next.masks.erase (*change->remove)))
         return edit_result::rejected;
       for (const auto &[id, part] : change->changes)
         {
@@ -88,95 +96,70 @@ edit_actions::apply (const edit_command &command)
           next.masks.insert_or_assign (id, part);
         }
       item->coverage = change->coverage;
-      if (validate_order (next) != order_error::none)
-        return edit_result::rejected;
-      return change->drag ? session.update (*change->drag, std::move (next))
-                          : session.apply (std::move (next));
+      return store (std::move (next), change->drag);
     }
   if (const auto *change = std::get_if<replace_settings> (&command))
     {
-      if (change->drag != session.dragging ()
-          || (change->drag
-              && (active_field || change->target != change->drag->instance)))
-        return edit_result::rejected;
-      auto item
-          = std::ranges::find (next.stack, change->target, &instance::id);
-      if (item == next.stack.end ()
+      auto *item = find (change->target);
+      if (!item || !allows (change->drag, change->target)
           || change->params.name != item->params.name)
         return edit_result::rejected;
       item->params = change->params;
-      if (!_suits (item->params, next.input))
-        return edit_result::rejected;
-      if (validate_order (next) != order_error::none)
-        return edit_result::rejected;
-      if (change->drag)
-        return session.update (*change->drag, std::move (next));
-      return session.apply (std::move (next));
+      return store (std::move (next), change->drag);
     }
   if (const auto *set = std::get_if<set_exposure> (&command))
     {
-      if (set->drag != session.dragging ()
-          || (set->drag
-              && (set->target != set->drag->instance
-                  || set->field != active_field)))
-        return edit_result::rejected;
-      auto item = std::ranges::find (next.stack, set->target, &instance::id);
-      if (item == next.stack.end ())
+      auto *item = find (set->target);
+      if (!item || !allows (set->drag, set->target, set->field))
         return edit_result::rejected;
       const auto params = item->params.find<exposure_settings> ();
-      if (!params)
-        return edit_result::rejected;
       const auto value
-          = change_exposure (*params, set->field, set->value, facts);
+          = params ? change_exposure (*params, set->field, set->value, facts)
+                   : std::nullopt;
       if (!value)
         return edit_result::rejected;
       item->params = *value;
-      if (set->drag)
-        return session.update (*set->drag, std::move (next));
-      return session.apply (std::move (next));
+      return store (std::move (next), set->drag);
     }
   if (session.dragging ())
     return edit_result::rejected;
 
-  order_error error;
   if (const auto *change = std::get_if<set_blend> (&command))
     {
-      auto item
-          = std::ranges::find (next.stack, change->target, &instance::id);
-      if (item == next.stack.end ())
+      auto *item = find (change->target);
+      if (!item)
         return edit_result::rejected;
       item->opacity = change->opacity;
       item->mode = change->mode;
       item->space = change->space;
       item->blend_ev = change->gain_ev;
-      error = validate_order (next);
+      return store (std::move (next), {});
     }
-  else if (const auto *change = std::get_if<set_enabled> (&command))
+  if (const auto *change = std::get_if<set_enabled> (&command))
     {
-      auto item
-          = std::ranges::find (next.stack, change->target, &instance::id);
-      if (item == next.stack.end ())
+      auto *item = find (change->target);
+      if (!item)
         return edit_result::rejected;
       item->enabled = change->enabled;
-      error = validate_order (next);
+      return store (std::move (next), {});
     }
-  else if (const auto *add = std::get_if<add_instance> (&command))
-    error = _suits (add->item.params, next.input)
-                ? insert_instance (next, add->item, add->before, add->masks)
-                : order_error::wrong_stage;
-  else if (const auto *remove = std::get_if<delete_instance> (&command))
-    error = remove_instance (next, remove->target);
-  else if (const auto *move = std::get_if<reorder> (&command))
-    error = move_instance (next, move->target, move->before);
-  else
+
+  const auto changed = [&]
     {
+      if (const auto *add = std::get_if<add_instance> (&command))
+        return insert_instance (std::move (next), add->item, add->before,
+                                add->masks);
+      if (const auto *add = std::get_if<add_default> (&command))
+        return insert_default (std::move (next), add->item);
+      if (const auto *remove = std::get_if<delete_instance> (&command))
+        return remove_instance (std::move (next), remove->target);
+      if (const auto *move = std::get_if<reorder> (&command))
+        return move_instance (std::move (next), move->target, move->before);
       const auto &copy = std::get<duplicate_group> (command);
-      error = duplicate_instances (next, copy.first, copy.last, copy.new_first,
-                                   copy.new_mask);
-    }
-  if (error != order_error::none)
-    return edit_result::rejected;
-  return session.apply (std::move (next));
+      return duplicate_instances (std::move (next), copy.first, copy.last,
+                                  copy.new_first, copy.new_mask);
+    }();
+  return changed ? session.apply (*changed) : edit_result::rejected;
 }
 
 static std::vector<instance_id>

@@ -8,6 +8,7 @@
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -55,7 +56,7 @@ main ()
               || out (x - 2, 7, 3) != x * .25f)
             return 1;
         }
-      if (decode_edit (encode_edit (image)) != image)
+      if (*decode_edit (encode_edit (cases::valid (image))) != image)
         return 2;
     }
   p.fields.at ("saturation") = 0.f;
@@ -79,8 +80,8 @@ main ()
   image.source = source.id ();
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
-  const auto request = capture_request (std::make_shared<const edit> (image),
-                                        resources, { bounds });
+  const auto request
+      = capture_request (cases::valid (image), resources, { bounds });
   auto input = image_buffer::allocate (
       bounds, { color_model::rgb, channel_role::alpha });
   for (int x = -2; x < 3; ++x)

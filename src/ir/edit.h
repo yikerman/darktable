@@ -151,6 +151,15 @@ struct edit
   bool operator== (const edit &) const = default;
 };
 
+// operations with their masks, without an original. a style carries them from
+// one photograph to another
+struct edit_fragment
+{
+  std::vector<instance> stack;
+  std::map<mask_id, mask> masks;
+  bool operator== (const edit_fragment &) const = default;
+};
+
 // null if the edit has no such instance. it points into the edit
 inline const instance *
 find_instance (const edit &image, instance_id id)

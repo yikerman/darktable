@@ -69,7 +69,8 @@ extern const operation_spec margins_spec = operation_definition<s>{
   .fields = { { "left", &s::left, "left", 0, 100 },
               { "bottom", &s::bottom, "bottom", 0, 100 } },
   .needs = _needs<s, _shift>,
-  .geometry = _shift
+  .geometry = _shift,
+  .order = 1
 };
 
 // the margin is transparent black
@@ -89,7 +90,8 @@ extern const operation_spec quarter_turn_spec
         .label = "quarter turn",
         .model = color_model::rgb,
         .needs = _needs<quarter_turn_settings, _turn>,
-        .geometry = _turn
+        .geometry = _turn,
+        .order = 2
       };
 
 image_buffer

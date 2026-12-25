@@ -13,6 +13,7 @@
 #include "ops/overlay/settings.h"
 #include "session/session_store.h"
 #include "tests/unit/UPGRADE/stored.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <algorithm>
@@ -91,19 +92,19 @@ _decode ()
             dir / ("encoding-" + std::to_string (encoding))
             / ("sample-" + std::to_string (version) + ".edit"));
         const auto image = decode_edit (stored);
-        if (image != expected[version - 1])
+        if (*image != expected[version - 1])
           return 2;
         const auto saved = encode_edit (image);
-        if (decode_edit (saved) != image
+        if (*decode_edit (saved) != *image
             || encode_edit (decode_edit (saved)) != saved)
           return 3;
 
         // the build that stored it reads its own values, an earlier one reads
         // nothing
         cases::sample_version = version;
-        if (decode_edit (stored) != _authored (version)
+        if (*decode_edit (stored) != _authored (version)
             || (encoding == edit_encoding
-                && encode_edit (_authored (version)) != stored))
+                && encode_edit (cases::valid (_authored (version))) != stored))
           return 4;
         if (version > 1)
           {
@@ -165,7 +166,7 @@ _catalog (const cases::profile &paths)
   // encoding
   auto next = latest;
   next.stack[1].enabled = true;
-  if (session.editor.apply (next) != edit_result::changed
+  if (session.editor.apply (cases::valid (next)) != edit_result::changed
       || !session.save (store, events))
     return 12;
   const auto saved = *session.version ().head;
@@ -177,21 +178,20 @@ _catalog (const cases::profile &paths)
     statement row (store, "SELECT edit FROM revisions WHERE id=?",
                    saved.value);
     row.step ();
-    if (!std::ranges::equal (row.blob (0), encode_edit (next)))
+    if (!std::ranges::equal (row.blob (0), encode_edit (cases::valid (next))))
       return 14;
   }
 
   const auto style = load_style (store, "look");
-  auto fragment = latest;
-  fragment.source = {};
-  if (style.fragment != fragment)
+  const edit_fragment fragment{ latest.stack, latest.masks };
+  if (*style.fragment != fragment)
     return 15;
   const auto boost = load_preset (store, "boost");
   if (boost.values != exposure_settings{ 2, -.5f }
       || boost.keys != std::vector<std::string>{ "ev" })
     return 16;
   save_style (store, "again", style.fragment, style.resources);
-  if (load_style (store, "again").fragment != fragment)
+  if (*load_style (store, "again").fragment != fragment)
     return 17;
 
   // return to an earlier build's revision through the version and through undo
@@ -234,8 +234,7 @@ _catalog (const cases::profile &paths)
   if (_failure ([&] { load_style (store, "again"); }).find ("newer version")
       == std::string::npos)
     return 23;
-  if (_failure ([&] { save_style (store, "bad", fragment, style.resources); })
-          .empty ())
+  if (validate_fragment (fragment))
     return 24;
   load_owned_revision (store, head);
   cases::sample_version = cases::last_sample;
@@ -252,11 +251,11 @@ main (int argc, char **argv)
       for (cases::sample_version = 1;
            cases::sample_version <= cases::last_sample;
            ++cases::sample_version)
-        cases::write_bytes (fs::path (argv[1])
-                                / ("sample-"
-                                   + std::to_string (cases::sample_version)
-                                   + ".edit"),
-                            encode_edit (_authored (cases::sample_version)));
+        cases::write_bytes (
+            fs::path (argv[1])
+                / ("sample-" + std::to_string (cases::sample_version)
+                   + ".edit"),
+            encode_edit (cases::valid (_authored (cases::sample_version))));
       return 0;
     }
   const cases::profile paths;

@@ -77,6 +77,7 @@ struct photo
 // the accepted edit, or the current one of a live session
 photo capture (context &c, const version_info &version,
                original_bindings &originals);
+value describe (const style_change::refusal &refused);
 // one transaction for all heads. any version changed since it was named
 // rejects the whole group.
 reply save_all (context &c, const std::vector<photo> &photos);

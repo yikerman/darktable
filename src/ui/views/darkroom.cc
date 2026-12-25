@@ -500,7 +500,7 @@ darkroom::add_exposure ()
                                    root->input == input_kind::monochrome,
                                    source.facts.baseline_exposure);
   image->actions.send (image->document.editor.id (),
-                       add_instance{ { instance_id{ ++last_id }, e } });
+                       add_default{ { instance_id{ ++last_id }, e } });
 }
 
 bool
@@ -509,11 +509,9 @@ darkroom::add_operation (std::string_view name)
   const auto image = current ();
   if (!image || last_id == std::numeric_limits<std::int64_t>::max ())
     return false;
-  const auto root = image->document.editor.current ();
   const auto result = image->actions.send (
       image->document.editor.id (),
-      add_instance{ { instance_id{ ++last_id }, defaults (name) },
-                    place_for (*root, operation (name)) });
+      add_default{ { instance_id{ ++last_id }, defaults (name) } });
   return result == action_result::changed;
 }
 
@@ -579,7 +577,7 @@ darkroom::show_proof (display_targets targets)
 }
 
 void
-darkroom::show_reference (edit_session::snapshot reference)
+darkroom::show_reference (std::optional<edit_session::snapshot> reference)
 {
   proof.reference = std::move (reference);
   if (!proof.window)
@@ -833,7 +831,7 @@ darkroom::request (screen &s)
     {
       const auto &[image, source] = *shown;
       const auto &doc = image->document;
-      const auto root = s.reference ? s.reference : doc.editor.current ();
+      const auto root = s.reference.value_or (doc.editor.current ());
       render_options options{};
       if (&s == &primary)
         adjust_view (s.canvas.get (), options);

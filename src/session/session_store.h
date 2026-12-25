@@ -59,9 +59,9 @@ public:
   revision_resources resources;
 
 private:
-  document_session (version_info version, edit initial,
+  document_session (version_info version, const valid_edit &initial,
                     revision_resources resources);
   version_info binding;
-  edit_session::snapshot durable;
+  std::optional<valid_edit> durable; // what the catalog holds
 };
 }

@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "core/identity.h"
+#include "ir/edit_order.h"
 
 #include <deque>
 #include <functional>
@@ -17,12 +17,10 @@
 
 namespace dt
 {
-struct edit;
-
 struct live_edit
 {
   session_id session;
-  std::shared_ptr<const edit> root;
+  valid_edit root;
   std::vector<instance_id> affected;
 };
 

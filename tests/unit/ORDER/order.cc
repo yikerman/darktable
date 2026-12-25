@@ -17,13 +17,23 @@
 
 using namespace dt;
 
+// what a change answers. an accepted one becomes the edit
+static std::optional<edit_problem>
+_after (edit &image, const edit_change &change)
+{
+  if (!change)
+    return change.error ().what;
+  image = **change;
+  return {};
+}
+
 int
 main ()
 {
   constexpr instance_id upstream{ 60 }, producer{ 30 }, trim{ 5 },
       consumer{ 1 }, self{ 4 }, external{ 2 };
   constexpr mask_id shared{ 5 }, group{ 2 }, leaf{ 3 }, nested{ 4 };
-  constexpr auto ok = order_error::none;
+  constexpr std::optional<edit_problem> ok{};
 
   edit image;
   image.stack
@@ -41,68 +51,82 @@ main ()
     { leaf, { producer, threshold{ guide::candidate, channel::red, .5f } } },
     { nested, { producer, mask_group{ { leaf, DT_MASKS_COMBINE_REPLACE } } } }
   };
-  if (validate_order (image) != ok)
+  if (!validate_order (image))
     return 1;
   const edit original = image;
-  if (move_instance (image, consumer, producer) != order_error::forward_mask
+  if (_after (image, move_instance (image, consumer, producer))
+          != edit_problem::forward_mask
       || image != original)
     return 2;
-  if (remove_instance (image, producer) != order_error::missing_mask
+  if (_after (image, remove_instance (image, producer))
+          != edit_problem::missing_mask
       || image != original)
     return 3;
-  if (remove_instance (image, trim) != order_error::invalid_overlay
+  if (_after (image, remove_instance (image, trim)) != edit_problem::layer
       || image != original)
     return 4;
-  if (move_instance (image, trim, self) != ok
-      || move_instance (image, trim, consumer) != ok || image != original)
+  if (_after (image, move_instance (image, trim, self)) != ok
+      || _after (image, move_instance (image, trim, consumer)) != ok
+      || image != original)
     return 5;
 
   constexpr instance_id added{ 7 };
   constexpr mask_id extra{ 8 };
-  if (insert_instance (image, { added, exposure_settings{}, true, extra })
-          != order_error::missing_mask
+  if (_after (image, insert_instance (
+                         image, { added, exposure_settings{}, true, extra }))
+          != edit_problem::missing_mask
       || image != original)
     return 6;
-  if (insert_instance (
-          image, { added, exposure_settings{}, true, extra }, {},
-          { { extra,
-              { added, mask_group{ { extra, DT_MASKS_COMBINE_REPLACE } } } } })
-          != order_error::cyclic_mask
+  if (_after (
+          image,
+          insert_instance (
+              image, { added, exposure_settings{}, true, extra }, {},
+              { { extra,
+                  { added,
+                    mask_group{ { extra, DT_MASKS_COMBINE_REPLACE } } } } }))
+          != edit_problem::cyclic_mask
       || image != original)
     return 7;
-  if (insert_instance (
-          image, { added, exposure_settings{}, true, extra }, upstream,
-          { { extra,
-              { added,
-                mask_group{ { shared, DT_MASKS_COMBINE_REPLACE } } } } })
-          != order_error::forward_mask
+  if (_after (
+          image,
+          insert_instance (
+              image, { added, exposure_settings{}, true, extra }, upstream,
+              { { extra,
+                  { added,
+                    mask_group{ { shared, DT_MASKS_COMBINE_REPLACE } } } } }))
+          != edit_problem::forward_mask
       || image != original)
     return 8;
-  if (insert_instance (image, { added, exposure_settings{}, true, extra },
-                       consumer, { { extra, { added, .8f } } })
+  if (_after (image, insert_instance (
+                         image, { added, exposure_settings{}, true, extra },
+                         consumer, { { extra, { added, .8f } } }))
           != ok
-      || image.stack[3].id != added || remove_instance (image, added) != ok
+      || image.stack[3].id != added
+      || _after (image, remove_instance (image, added)) != ok
       || image != original)
     return 9;
 
-  if (duplicate_instances (image, producer, external, trim, mask_id{ 10 })
-          != order_error::duplicate_instance
+  if (_after (image, duplicate_instances (image, producer, external, trim,
+                                          mask_id{ 10 }))
+          != edit_problem::duplicate_instance
       || image != original)
     return 10;
-  if (duplicate_instances (image, producer, external, instance_id{ 80 }, leaf)
-          != order_error::duplicate_mask
+  if (_after (image, duplicate_instances (image, producer, external,
+                                          instance_id{ 80 }, leaf))
+          != edit_problem::duplicate_mask
       || image != original)
     return 11;
-  if (duplicate_instances (
-          image, producer, external,
-          instance_id{ std::numeric_limits<std::int64_t>::max () },
-          mask_id{ 10 })
-          != order_error::invalid_range
+  if (_after (image,
+              duplicate_instances (
+                  image, producer, external,
+                  instance_id{ std::numeric_limits<std::int64_t>::max () },
+                  mask_id{ 10 }))
+          != edit_problem::identities
       || image != original)
     return 12;
 
-  if (duplicate_instances (image, producer, external, instance_id{ 80 },
-                           mask_id{ 10 })
+  if (_after (image, duplicate_instances (image, producer, external,
+                                          instance_id{ 80 }, mask_id{ 10 }))
       != ok)
     return 13;
   if (image.stack.size () != 11 || image.masks.size () != 7
@@ -126,26 +150,29 @@ main ()
       || image.stack[10].params != original.stack[5].params)
     return 16;
   for (int id : { 84, 83, 82, 81, 80 })
-    if (remove_instance (image, instance_id{ id }) != ok)
+    if (_after (image, remove_instance (image, instance_id{ id })) != ok)
       return 17;
   if (image != original)
     return 18;
 
   image.masks.at (leaf).value
       = mask_group{ { group, DT_MASKS_COMBINE_REPLACE } };
-  if (validate_order (image) != order_error::cyclic_mask)
+  if (validate_order (image).error ().what != edit_problem::cyclic_mask)
     return 19;
   image = original;
-  if (insert_instance (image, { added, overlay_settings{} }, {})
-          != order_error::invalid_overlay
+  if (_after (image,
+              insert_instance (image, { added, overlay_settings{} }, {}))
+          != edit_problem::layer
       || image != original)
     return 20;
-  if (insert_instance (image, { added, overlay_settings{ { {}, added } } })
-          != order_error::invalid_overlay
+  if (_after (image, insert_instance (
+                         image, { added, overlay_settings{ { {}, added } } }))
+          != edit_problem::layer
       || image != original)
     return 21;
-  if (insert_instance (image, { added, temperature_settings{} })
-          != order_error::wrong_stage
+  if (_after (image,
+              insert_instance (image, { added, temperature_settings{} }))
+          != edit_problem::wrong_picture
       || image != original)
     return 22;
 
@@ -155,27 +182,32 @@ main ()
                 { producer, temperature_settings{} },
                 { trim, demosaic_settings{} },
                 { consumer, channelmixerrgb_settings{} } };
-  if (validate_order (raw) != ok)
+  if (!validate_order (raw))
     return 23;
   const edit baseline = raw;
-  if (move_instance (raw, producer) != order_error::wrong_stage
+  if (_after (raw, move_instance (raw, producer))
+          != edit_problem::wrong_picture
       || raw != baseline)
     return 24;
-  if (move_instance (raw, consumer, trim) != order_error::wrong_stage
+  if (_after (raw, move_instance (raw, consumer, trim))
+          != edit_problem::wrong_picture
       || raw != baseline)
     return 25;
-  if (remove_instance (raw, trim) != order_error::wrong_stage
+  if (_after (raw, remove_instance (raw, trim)) != edit_problem::wrong_picture
       || raw != baseline)
     return 26;
-  if (insert_instance (raw, { added, overlay_settings{ { {}, producer } } })
-          != order_error::invalid_overlay
+  if (_after (raw, insert_instance (
+                       raw, { added, overlay_settings{ { {}, producer } } }))
+          != edit_problem::layer
       || raw != baseline)
     return 27;
-  if (insert_instance (
-          raw, { added, exposure_settings{}, true, extra }, {},
-          { { extra,
-              { trim, threshold{ guide::input, channel::blue, .1f } } } })
-          != order_error::wrong_stage
+  if (_after (
+          raw,
+          insert_instance (
+              raw, { added, exposure_settings{}, true, extra }, {},
+              { { extra,
+                  { trim, threshold{ guide::input, channel::blue, .1f } } } }))
+          != edit_problem::mask_stage
       || raw != baseline)
     return 28;
 }

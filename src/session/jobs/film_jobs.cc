@@ -78,13 +78,13 @@ prepare_imports (
       try
         {
           auto photo = prepare_import (path, stop);
-          photo.defaults.output.type = settings.output;
+          set_output (photo, settings.output);
           photo.initial.metadata.insert (settings.metadata.begin (),
                                          settings.metadata.end ());
           if (!settings.copy_to.empty ())
             {
               const auto bytes = pinned_source::read (photo.location);
-              if (!bytes || bytes->id () != photo.defaults.source)
+              if (!bytes || bytes->id () != photo.defaults->source)
                 throw std::runtime_error ("original changed during import");
               photo.location = settings.copy_to / photo.location.filename ();
               copy_original (photo.location, *bytes, stop);

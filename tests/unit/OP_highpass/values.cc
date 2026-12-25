@@ -8,6 +8,7 @@
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -130,12 +131,12 @@ main (int argc, char **argv)
   image.source = source.id ();
   image.stack = { { instance_id{ 1 }, params, true, mask_id{ 2 } } };
   image.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 1 }, .5f });
-  if (decode_edit (encode_edit (image)) != image)
+  if (*decode_edit (encode_edit (cases::valid (image))) != image)
     return 9;
   revision_resources available;
   available.originals.emplace (source.id (), source);
-  const auto request = capture_request (std::make_shared<const edit> (image),
-                                        available, { frame });
+  const auto request
+      = capture_request (cases::valid (image), available, { frame });
   input_facts facts{};
   facts.decoder = image_decoder::tiff;
   facts.full = facts.active = frame;

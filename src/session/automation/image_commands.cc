@@ -61,11 +61,11 @@ open (source from, std::stop_token stop)
   if (auto *stored = std::get_if<photo> (&from))
     return std::move (*stored);
   const auto prepared = prepare_import (std::get<fs::path> (from), stop);
-  photo result{ {}, std::make_shared<const edit> (prepared.defaults), {} };
+  photo result{ {}, prepared.defaults, {} };
   auto bytes = pinned_source::read (prepared.location);
-  if (!bytes || bytes->id () != prepared.defaults.source)
+  if (!bytes || bytes->id () != prepared.defaults->source)
     throw std::runtime_error ("the original changed while it was read");
-  result.resources.originals.emplace (prepared.defaults.source,
+  result.resources.originals.emplace (prepared.defaults->source,
                                       std::move (bytes));
   return result;
 }
@@ -87,17 +87,22 @@ adjusted (const photo &p, const record &a)
       = get_int (a, "history_end", std::numeric_limits<int>::max (), 0,
                  std::numeric_limits<int>::max ());
   while (next.stack.size () > std::size_t (last))
-    if (remove_instance (next, next.stack.back ().id) != order_error::none)
-      reject ("the edit cannot be shown at this point of its history");
+    {
+      auto shorter = remove_instance (next, next.stack.back ().id);
+      if (!shorter)
+        reject ("the edit cannot be shown at this point of its history");
+      next = **shorter;
+    }
   if (get (a, "disable_tone_mappers", false))
     for (auto &item : next.stack)
       if (item.params.is<sigmoid_settings> ())
         item.enabled = false;
   const auto changes = get<list> (a, "changes");
+  const auto start = present (validate_order (std::move (next)));
   if (changes.empty ())
-    return std::make_shared<const edit> (std::move (next));
+    return start;
 
-  edit_session session (std::move (next));
+  edit_session session (start);
   edit_events unheard;
   edit_actions actions (session, unheard);
   change (session, actions, changes);
@@ -331,33 +336,41 @@ _replace (context &c, const std::vector<version_info> &versions,
   return work{
     [=] (std::stop_token stop) -> finish
       {
-        auto next = photos;
-        for (auto &p : next)
+        std::vector<photo> next;
+        list refused;
+        for (auto p : photos)
           {
             check_canceled (stop);
-            auto fresh = initial_edit (decode_source (original (p)));
+            edit fresh = *initial_edit (decode_source (original (p)));
             // the delivery target is not part of the edit history
             fresh.output = p.root->output;
             fresh.output_profile = p.root->output_profile;
+            const auto change
+                = style ? append_fragment (std::move (fresh), style->fragment)
+                        : validate_order (std::move (fresh));
+            if (!change)
+              {
+                refused.push_back (describe (
+                    style_change::refusal{ p.version, change.error () }));
+                continue;
+              }
+            p.root = *change;
             if (style)
               {
-                const auto first = fresh.stack.empty ()
-                                       ? 1
-                                       : fresh.stack.back ().id.value + 1;
-                if (append_instances (fresh, style->fragment,
-                                      instance_id{ first }, mask_id{ 1 })
-                    != order_error::none)
-                  reject ("the style does not fit image "
-                          + std::to_string (p.version.id.value));
                 auto extra = style->resources;
                 p.resources.revisions.merge (extra.revisions);
                 p.resources.assets.merge (extra.assets);
                 p.resources.originals.merge (extra.originals);
               }
-            p.root = std::make_shared<const edit> (std::move (fresh));
+            next.push_back (std::move (p));
           }
-        return [next = std::move (next)] (context &now)
-          { return save_all (now, next); };
+        return [next = std::move (next), refused, style] (context &now)
+          {
+            auto result = save_all (now, next);
+            if (auto *body = std::get_if<record> (&result.body); body && style)
+              body->emplace ("refused", refused);
+            return result;
+          };
       }
   };
 }
@@ -383,7 +396,11 @@ apply_style (context &c, const record &a)
   for (const auto &update : change->updates)
     heads.push_back (record{ { "id", update.before.id.value },
                              { "revision", update.after.value } });
-  return reply{ .body = record{ { "images", std::move (heads) } } };
+  list refused;
+  for (const auto &item : change->refused)
+    refused.push_back (describe (item));
+  return reply{ .body = record{ { "images", std::move (heads) },
+                                { "refused", std::move (refused) } } };
 }
 
 constexpr const char *format_names[]{ "tiff", "png", "jpeg", "ppm",  "pfm",

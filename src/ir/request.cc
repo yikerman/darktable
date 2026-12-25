@@ -28,8 +28,8 @@ unframe (render_options &options, const edit &image, instance_id from)
 }
 
 request_ptr
-capture_request (std::shared_ptr<const edit> root,
-                 const revision_resources &available, render_options options,
+capture_request (const valid_edit &root, const revision_resources &available,
+                 render_options options,
                  std::optional<bound_target> replacement)
 {
   options.region.validate ();
@@ -41,9 +41,8 @@ capture_request (std::shared_ptr<const edit> root,
   if (options.display && options.display->monitor.model != color_model::rgb)
     throw std::invalid_argument ("display requires RGB");
 
-  auto closure
-      = resolve_render (std::move (root), available,
-                        { options.through, options.plane, !replacement });
+  auto closure = resolve_render (
+      root, available, { options.through, options.plane, !replacement });
   const edit &image = *closure.root;
   const auto &stack = image.stack;
   auto end = stack.end ();

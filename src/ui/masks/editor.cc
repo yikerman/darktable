@@ -376,10 +376,10 @@ mask_editor::refresh (std::optional<mask_id> focus)
   updating = true;
   std::vector<std::string> names;
   targets.clear ();
-  for (const auto &entry : std::span (doc.stack).subspan (sensor_steps (doc)))
+  for (const auto &entry : doc.stack)
     {
       const auto &spec = dt::operation (entry.params.name);
-      if (spec.geometry)
+      if (spec.reads != picture::rgb || spec.geometry)
         continue;
       targets.push_back (entry.id);
       const auto *title = _ (spec.label);

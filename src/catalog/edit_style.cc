@@ -7,10 +7,8 @@
 
 #include "catalog/edit_style.h"
 #include "catalog/catalog_schema/sql.h"
-#include "ir/edit_order.h"
 
 #include <algorithm>
-#include <limits>
 
 namespace dt
 {
@@ -47,44 +45,35 @@ load_preset (catalog_store &store, std::string_view name)
   return decode_settings (row.blob (0));
 }
 
-bool
-apply_preset (edit &image, instance_id target, const partial_settings &preset)
+edit_change
+apply_preset (edit image, instance_id target, const partial_settings &preset)
 {
   const auto item = std::ranges::find (image.stack, target, &instance::id);
   if (item == image.stack.end () || item->params.name != preset.values.name)
-    return false;
-  auto next = item->params;
+    return std::unexpected (edit_error{
+        edit_problem::missing_instance, target, {}, preset.values.name });
   for (const auto &key : preset.keys)
-    next.fields.at (key) = preset.values.fields.at (key);
-  const auto op = bind_operation (next);
-  if (!op || !op->accepts (image.input))
-    return false;
-  item->params = std::move (next);
-  return true;
+    item->params.fields.at (key) = preset.values.fields.at (key);
+  return validate_order (std::move (image));
 }
 
 void
-save_style (catalog_store &store, std::string_view name, const edit &fragment,
+save_style (catalog_store &store, std::string_view name,
+            const valid_fragment &fragment,
             const revision_resources &resources)
 {
-  if (fragment.stack.empty ())
+  if (fragment->stack.empty ())
     throw std::invalid_argument ("empty style");
-  edit detached{};
-  detached.stack = fragment.stack;
-  detached.masks = fragment.masks;
-  auto bytes = encode_edit (detached);
-  auto available = resources;
-  available.originals.try_emplace (detached.source);
-  const auto style = resolve_authored (
-      std::make_shared<const edit> (std::move (detached)), available);
+  const auto bytes = encode_fragment (fragment);
+  const auto owned = resolve_fragment (fragment, resources);
   catalog_write tx (store);
   const auto key = _store (tx, name, bytes, {});
-  store_resources (tx, style.resources);
-  for (const auto &[id, asset] : style.resources.assets)
+  store_resources (tx, owned);
+  for (const auto &[id, asset] : owned.assets)
     statement (tx, "INSERT INTO style_assets(style,asset) VALUES(?,?)", key,
                id.bytes)
         .run ();
-  for (const auto &[id, nested] : style.resources.revisions)
+  for (const auto &[id, nested] : owned.revisions)
     statement (tx, "INSERT INTO style_refs(style,target) VALUES(?,?)", key,
                id.value)
         .run ();
@@ -98,7 +87,7 @@ load_style (catalog_store &store, std::string_view name)
       store, "SELECT id,edit FROM styles WHERE name=? AND operation=''", name);
   if (!row.step ())
     throw std::invalid_argument ("missing style");
-  edit_style result{ decode_edit (row.blob (1)),
+  edit_style result{ decode_fragment (row.blob (1)),
                      load_style_resources (store, row.integer (0)) };
   return result;
 }
@@ -148,27 +137,11 @@ freeze_style_targets (catalog_store &store, const browse_targets &targets)
   return result;
 }
 
-void
-append_style (edit &image, const edit &fragment)
-{
-  std::int64_t last = 0;
-  for (const auto &item : image.stack)
-    last = std::max (last, item.id.value);
-  const auto mask
-      = image.masks.empty () ? 0 : image.masks.rbegin ()->first.value;
-  if (last == std::numeric_limits<std::int64_t>::max ()
-      || mask == std::numeric_limits<std::int64_t>::max ()
-      || append_instances (image, fragment, instance_id{ last + 1 },
-                           mask_id{ mask + 1 })
-             != order_error::none)
-    throw std::invalid_argument ("incompatible style");
-}
-
 std::optional<style_change>
 apply_style (catalog_store &store, edit_events &events,
              std::span<const version_info> targets, const edit_style &style)
 {
-  if (style.fragment.stack.empty ())
+  if (style.fragment->stack.empty ())
     throw std::invalid_argument ("empty style");
   catalog_write tx (store);
   style_change change;
@@ -187,10 +160,13 @@ apply_style (catalog_store &store, edit_events &events,
         }
       image.source = target.source;
       available.originals.try_emplace (target.source);
-      append_style (image, style.fragment);
-      auto head = save_revision (
-          tx, target, std::make_shared<const edit> (std::move (image)),
-          available);
+      const auto styled = append_fragment (std::move (image), style.fragment);
+      if (!styled)
+        {
+          change.refused.push_back ({ target, styled.error () });
+          continue;
+        }
+      const auto head = save_revision (tx, target, *styled, available);
       if (!head)
         return {};
       change.updates.push_back ({ target, *head });

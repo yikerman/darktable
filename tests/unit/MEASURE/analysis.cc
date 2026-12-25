@@ -12,6 +12,7 @@
 #include "ops/exposure/edit.h"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -59,7 +60,7 @@ _raw (const cases::profile &paths)
     return 6;
 
   // the measurement covers the whole sensor, whatever a view shows
-  auto image = initial_edit (decoded);
+  edit image = *initial_edit (decoded);
   image.stack.back ().params = e;
   revision_resources available;
   available.originals.emplace (image.source, original);
@@ -68,8 +69,7 @@ _raw (const cases::profile &paths)
   for (auto view : { pixel_rect{ 0, 0, 3, 5 }, pixel_rect{ 1, 2, 1, 1 } })
     {
       const auto photo = prepare_photo (
-          capture_request (std::make_shared<const edit> (image), available,
-                           { view }),
+          capture_request (cases::valid (image), available, { view }),
           recorded);
       const auto &stage = photo.plan.stages.back ();
       if (!stage.histogram || stage.histogram->counts != h.counts)

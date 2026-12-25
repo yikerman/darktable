@@ -9,6 +9,7 @@
 
 #include "runtime/cache.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <algorithm>
@@ -75,8 +76,7 @@ struct labels
   {
     if (options.region == pixel_rect{})
       options.region = photo_bounds (e, image, options);
-    return capture_request (std::make_shared<const edit> (e), resources,
-                            std::move (options));
+    return capture_request (cases::valid (e), resources, std::move (options));
   }
 
   evaluated_image

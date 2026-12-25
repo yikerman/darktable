@@ -7,6 +7,7 @@
 
 #include "ir/edit_codec.h"
 #include "ops/blurs/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 using namespace dt;
@@ -50,6 +51,6 @@ main ()
   edit value{};
   value.stack = { { instance_id{ 1 }, blurs_settings{} },
                   { instance_id{ 2 }, blurs_settings{ 2 } } };
-  if (decode_edit (encode_edit (value)) != value)
+  if (*decode_edit (encode_edit (cases::valid (value))) != value)
     return 4;
 }

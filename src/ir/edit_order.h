@@ -9,53 +9,165 @@
 
 #include "ir/edit.h"
 
+#include <expected>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
 namespace dt
 {
-enum class order_error
+enum class edit_problem
 {
-  none,
+  document, // the working space, the output or the number of parts
+  unknown_operation,
+  settings,
+  missing_fact,  // that the settings follow, see edit_error::fact
+  wrong_picture, // the operation cannot read what it gets there
+  blending,
+  layer, // has to be a complete rgb picture from below
   missing_instance,
   duplicate_instance,
-  wrong_stage,
-  invalid_overlay,
+  mask_values,
+  mask_stage, // the producer has no rgb to make the mask from
   missing_mask,
   duplicate_mask,
   forward_mask,
   cyclic_mask,
-  invalid_range
+  identities // no unused ones are left
 };
 
-[[nodiscard]] order_error validate_order (const edit &image,
-                                          std::vector<mask_id> *children_first
-                                          = nullptr);
+struct edit_error
+{
+  edit_problem what;
+  std::optional<instance_id> instance{};
+  std::optional<mask_id> mask{};
+  std::string operation{};    // of the instance
+  const char *fact = nullptr; // what the original lacks, to be translated
+};
 
-// the leading instances that turn the codes of a sensor into rgb
-[[nodiscard]] std::size_t sensor_steps (const edit &image);
-// the instance before which an operation finds the picture that it reads, or
-// none for the end of the stack
-[[nodiscard]] std::optional<instance_id>
-place_for (const edit &image, const operation_spec &added);
+// for a log or an exception
+std::string explain (const edit_error &error);
 
-// a missing destination means the end of the stack. rejected changes leave the
-// edit intact
-[[nodiscard]] order_error
-insert_instance (edit &image, instance item,
+// for an edit from outside the program, where an exception is the answer
+template <class T>
+T
+checked (std::expected<T, edit_error> result)
+{
+  if (!result)
+    throw std::invalid_argument (explain (result.error ()));
+  return *std::move (result);
+}
+
+// an edit that keeps every rule, so that nothing after validate_order() has
+// to ask again. it is immutable and cheap to copy
+class valid_edit
+{
+public:
+  // no move: it would leave an object without an edit
+  valid_edit (const valid_edit &) = default;
+  valid_edit &operator= (const valid_edit &) = default;
+
+  const edit &
+  operator* () const
+  {
+    return data->image;
+  }
+  const edit *
+  operator->() const
+  {
+    return &data->image;
+  }
+  // one for each instance of the stack
+  std::span<const bound_operation>
+  operations () const
+  {
+    return data->operations;
+  }
+  // all masks, each after those that it combines
+  std::span<const mask_id>
+  masks () const
+  {
+    return data->children_first;
+  }
+  // the same object. compare what they point to for equal edits
+  bool operator== (const valid_edit &) const = default;
+
+private:
+  struct contents
+  {
+    edit image;
+    std::vector<bound_operation> operations;
+    std::vector<mask_id> children_first;
+  };
+  explicit valid_edit (contents parts)
+      : data (std::make_shared<const contents> (std::move (parts)))
+  {
+  }
+  friend std::expected<valid_edit, edit_error> validate_order (edit image);
+
+  std::shared_ptr<const contents> data;
+};
+
+// a fragment that keeps every rule which does not depend on the original
+class valid_fragment
+{
+public:
+  const edit_fragment &
+  operator* () const
+  {
+    return parts;
+  }
+  const edit_fragment *
+  operator->() const
+  {
+    return &parts;
+  }
+
+private:
+  explicit valid_fragment (edit_fragment parts) : parts (std::move (parts)) {}
+  friend std::expected<valid_fragment, edit_error>
+  validate_fragment (edit_fragment parts);
+
+  edit_fragment parts;
+};
+
+// total: every value of these types has an answer
+[[nodiscard]] std::expected<valid_edit, edit_error>
+validate_order (edit image);
+[[nodiscard]] std::expected<valid_fragment, edit_error>
+validate_fragment (edit_fragment parts);
+
+// what another original can take over: all but the steps that turn the codes
+// of the sensor into rgb. fails if something refers to these
+[[nodiscard]] std::expected<valid_fragment, edit_error>
+detach (const valid_edit &image);
+
+// every change gives a valid edit or the reason why there is none
+using edit_change = std::expected<valid_edit, edit_error>;
+
+// a missing destination means the end of the stack
+[[nodiscard]] edit_change
+insert_instance (edit image, instance item,
                  std::optional<instance_id> before = {},
                  std::map<mask_id, mask> produced = {});
-[[nodiscard]] order_error remove_instance (edit &image, instance_id id);
-[[nodiscard]] order_error move_instance (edit &image, instance_id id,
+// before the first instance that reads the same picture and comes later by
+// operation_spec::order
+[[nodiscard]] edit_change insert_default (edit image, instance item);
+[[nodiscard]] edit_change remove_instance (edit image, instance_id id);
+[[nodiscard]] edit_change move_instance (edit image, instance_id id,
                                          std::optional<instance_id> before
                                          = {});
 
-// a detached fragment must close over its own mask and local stage references
-[[nodiscard]] order_error append_instances (edit &image, const edit &fragment,
-                                            instance_id first_new,
-                                            mask_id first_new_mask);
+// at the end of the stack, under identities that the edit does not use
+[[nodiscard]] edit_change append_fragment (edit image,
+                                           const valid_fragment &added);
 
 // copy [first, last] immediately after last. the caller reserves consecutive
 // fresh IDs across history branches, in stack order for instances and ID order
 // for their masks
-[[nodiscard]] order_error duplicate_instances (edit &image, instance_id first,
+[[nodiscard]] edit_change duplicate_instances (edit image, instance_id first,
                                                instance_id last,
                                                instance_id first_new,
                                                mask_id first_new_mask);

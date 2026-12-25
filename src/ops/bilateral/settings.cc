@@ -64,6 +64,7 @@ extern const operation_spec bilateral_spec = operation_definition<s>{
                 .tooltip = "how much to blur blue",
                 .soft_max = .1 } },
   .needs = _needs,
-  .memory = _memory
+  .memory = _memory,
+  .order = 10
 };
 }

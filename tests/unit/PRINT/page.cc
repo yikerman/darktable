@@ -12,6 +12,7 @@
 #include "session/cups_print.hpp"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/press.h"
 #include "tests/unit/support/profile.h"
 
@@ -164,8 +165,7 @@ _color (const pinned_asset &press)
   inputs.originals.emplace (source.id (), source);
   render_options options{ extent };
   options.depth = depth;
-  auto req = capture_request (std::make_shared<const edit> (image), inputs,
-                              options, linear);
+  auto req = capture_request (cases::valid (image), inputs, options, linear);
   const color_settings driver{ linear, {}, depth };
   const auto rgb = print_pixels (*req, { scene, {} }, driver);
   const auto &pixels = std::get<sample_buffer<T>> (rgb.pixels);
@@ -278,7 +278,7 @@ _document (const cases::profile &paths, const pinned_asset &ink)
   const auto prior = load_owned_revision (db, *a.head).root;
   edit fragment{};
   fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1.f } } };
-  save_style (db, "raise", fragment);
+  save_style (db, "raise", cases::fragment (fragment));
 
   layout plan;
   plan.setup = { { "test-card", 50.8, 101.6 }, true, {}, 25 };

@@ -20,6 +20,7 @@
 #include "session/edited_export.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -57,14 +58,14 @@ main ()
   const auto &original
       = doc.resources.originals.at (doc.version ().source).value ();
   const auto decoded = decode_source (original);
-  auto value = initial_edit (decoded);
+  edit value = *initial_edit (decoded);
   if (value.input != input_kind::bayer || value.stack.size () != 4
       || value.stack.back ().params.as<exposure_settings> ().ev != .95f)
     return 1;
   value.stack[1].params = temperature_settings{};
   value.stack[3].params = channelmixerrgb_settings{};
   value.output.type = DT_COLORSPACE_LIN_REC709;
-  doc.editor.apply (value);
+  doc.editor.apply (cases::valid (value));
   const auto full = photo_bounds (value, decoded);
   if (full != pixel_rect{ 0, 0, 3, 5 })
     return 2;
@@ -90,7 +91,7 @@ main ()
 
   auto updated = value;
   updated.stack[1].params = temperature_settings{ 1.5f, 1, 1.25f };
-  doc.editor.apply (updated);
+  doc.editor.apply (cases::valid (updated));
   const auto changed = evaluate_photo (capture (), decoded);
   if (!(std::abs (changed.pixels (2, 0, 0) + .25511507f) < 5e-6f)
       || _same (changed.pixels, first.pixels))
@@ -115,7 +116,7 @@ main ()
   value.stack.push_back ({ instance_id{ 9 }, crop_settings{ 0, 0, 1, .8f } });
   value.stack.push_back (
       { instance_id{ 10 }, exposure_settings{ -.2f }, true, shared });
-  doc.editor.apply (value);
+  doc.editor.apply (cases::valid (value));
   options.plane = shared;
   options.region = photo_bounds (value, decoded);
   const auto cropped = evaluate_photo (capture (), decoded);
@@ -141,7 +142,7 @@ main ()
                            {},
                            .25f });
   value.stack.push_back ({ instance_id{ 12 }, sigmoid_settings{} });
-  doc.editor.apply (value);
+  doc.editor.apply (cases::valid (value));
   if (!doc.save (store, events) || doc.dirty ())
     return 9;
   auto reopened = document_session::open (store, id);

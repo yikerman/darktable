@@ -10,6 +10,7 @@
 #include "ops/exposure/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -203,7 +204,7 @@ main (int argc, char **argv)
       image.stack = { { instance_id{ 1 }, exposure_settings{ .25f } },
                       { instance_id{ 2 }, p, true, mask_id{ 1 } } };
       auto saved
-          = std::make_shared<const edit> (decode_edit (encode_edit (image)));
+          = cases::valid (*decode_edit (encode_edit (cases::valid (image))));
       if (*saved != image)
         return 8;
       auto request = capture_request (saved, resources, { frame });

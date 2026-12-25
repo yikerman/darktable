@@ -76,8 +76,13 @@ extern const operation_spec temperature_spec = operation_definition<s>{
                 .soft_max = 8 } },
   .order = 3,
   .initial = _initial,
-  .accepts = [] (const s &, input_kind kind)
-    { return kind != input_kind::rgb && kind != input_kind::monochrome; },
+  .lacks =
+      [] (const s &, input_kind kind)
+    {
+      return kind == input_kind::rgb || kind == input_kind::monochrome
+                 ? "a color sensor"
+                 : nullptr;
+    },
   .saturation = _saturation
 };
 }

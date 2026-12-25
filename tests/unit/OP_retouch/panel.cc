@@ -7,6 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
@@ -143,7 +144,7 @@ main ()
     auto initial = *doc.editor.current ();
     initial.stack = { { retouch, defaults ("retouch") },
                       { light, exposure_settings{ 1 } } };
-    doc.editor.apply (initial);
+    doc.editor.apply (cases::valid (initial));
     _check (doc.save (store, events));
   }
   auto *window = GTK_WINDOW (gtk_application_window_new (app));

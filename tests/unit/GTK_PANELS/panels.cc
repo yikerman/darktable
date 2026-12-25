@@ -7,6 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/curve.h"
 #include "ui/gui/desktop/theme.h"
@@ -99,7 +100,7 @@ main ()
                   { second, exposure_settings{ -1 }, true, mask_id{ 6 } } };
   image.stack[1].name = std::string (140, 'x');
   image.masks = { { mask_id{ 6 }, { first, .5f } } };
-  initial.editor.apply (image);
+  initial.editor.apply (cases::valid (image));
   if (!initial.save (store, events))
     return 3;
   save_preset (store, "raised_light",

@@ -14,6 +14,7 @@
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
 #include "ops/temperature/settings.h"
+#include "tests/unit/support/edits.h"
 
 #include <stdexcept>
 
@@ -59,8 +60,7 @@ main ()
   const auto prepare = [&] ()
     {
       return prepare_render (
-          capture_request (std::make_shared<const edit> (image), available,
-                           options),
+          capture_request (cases::valid (image), available, options),
           [&] (const edit &)
             { return operation_frame{ { 0, 0, 40, 60 }, 1, &facts }; });
     };
@@ -94,12 +94,12 @@ main ()
     return 5;
 
   image.working = DT_COLORSPACE_NONE;
-  if (!_rejects (prepare))
+  if (validate_order (image))
     return 6;
   image.working = DT_COLORSPACE_LIN_REC2020;
   image.masks.at (red).value
       = mask_group{ { shared, DT_MASKS_COMBINE_REPLACE } };
-  if (!_rejects (prepare))
+  if (validate_order (image))
     return 7;
   image.masks.clear ();
 
@@ -138,7 +138,7 @@ main ()
   edit layer{};
   layer.source = b.id ();
   layer.stack = { { first, exposure_settings{} } };
-  available.revisions[other] = std::make_shared<const edit> (layer);
+  available.revisions.insert_or_assign (other, cases::valid (layer));
   image.input = input_kind::rgb;
   image.stack = { { first, exposure_settings{} },
                   { second, overlay_settings{ { other, {} } } },

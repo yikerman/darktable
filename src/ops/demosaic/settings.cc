@@ -210,6 +210,7 @@ extern const operation_spec demosaic_spec = operation_definition<s>{
   .gives = picture::rgb,
   .order = 8,
   .initial = _initial,
-  .accepts = [] (const s &p, input_kind kind) { return p.valid (kind); }
+  .lacks = [] (const s &p, input_kind kind)
+    { return p.valid (kind) ? nullptr : "a sensor of another kind"; }
 };
 }

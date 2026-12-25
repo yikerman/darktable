@@ -1,6 +1,7 @@
 # what must not compile, and the laws of coordinates
 dt_test(IR_SOUND_COORDS coords.cc dt_grid)
 dt_test(IR_SOUND_DEFINITION definition.cc dt_fields)
+dt_test(IR_SOUND_EDITS edits.cc dt_codec dt_operation_specs)
 dt_test(IR_SOUND_STACK stack.cc dt_codec dt_cpu dt_operations)
 # defines its own operations in place of the generated lists
 dt_test(IR_SOUND_WARP warp.cc dt_tiles dt_cache dt_operation_code)

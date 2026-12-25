@@ -15,6 +15,7 @@
 #include "ops/rawprepare/settings.h"
 #include "ops/sigmoid/settings.h"
 #include "ops/temperature/settings.h"
+#include "tests/unit/support/edits.h"
 
 #include <algorithm>
 #include <limits>
@@ -74,13 +75,13 @@ main ()
           { raster, { first, asset_id{ { 25 } } } },
           { constant, { first, .5f } } };
 
-  const auto bytes = encode_edit (image);
+  const auto bytes = encode_edit (cases::valid (image));
   auto decoded = decode_edit (bytes);
-  if (decoded != image || encode_edit (decoded) != bytes)
+  if (*decoded != image || encode_edit (decoded) != bytes)
     return 1;
-  if (decoded.stack[3].params.as<channelmixerrgb_settings> ().x != .35f
-      || decoded.stack[1].enabled
-      || decoded.stack[1].coverage != decoded.stack[0].coverage)
+  if (decoded->stack[3].params.as<channelmixerrgb_settings> ().x != .35f
+      || decoded->stack[1].enabled
+      || decoded->stack[1].coverage != decoded->stack[0].coverage)
     return 2;
 
   edit raw{};
@@ -90,8 +91,8 @@ main ()
                 { instance_id{ 3 }, demosaic_settings{} },
                 { instance_id{ 4 }, channelmixerrgb_settings{} },
                 { instance_id{ 5 }, exposure_settings{ .deflicker = true } } };
-  if (decode_edit (encode_edit (raw)) != raw
-      || decode_edit (encode_edit (edit{})) != edit{})
+  if (*decode_edit (encode_edit (cases::valid (raw))) != raw
+      || *decode_edit (encode_edit (cases::valid (edit{}))) != edit{})
     return 3;
 
   for (std::size_t n = 0; n < bytes.size (); ++n)
@@ -145,24 +146,24 @@ main ()
   bad.at (find ("output") + 7) = 17;
   if (!_rejects ([&] { decoded = decode_edit (bad); }))
     return 18;
-  if (decoded != image)
+  if (*decoded != image)
     return 13;
 
   auto invalid = image;
   invalid.stack[1].id = first;
-  if (!_rejects ([&] { encode_edit (invalid); }))
+  if (validate_order (invalid))
     return 14;
   invalid = image;
   invalid.stack[1].opacity = std::numeric_limits<float>::quiet_NaN ();
-  if (!_rejects ([&] { encode_edit (invalid); }))
+  if (validate_order (invalid))
     return 15;
   invalid = image;
   invalid.output_profile.reset ();
-  if (!_rejects ([&] { encode_edit (invalid); }))
+  if (validate_order (invalid))
     return 16;
   invalid = image;
   std::ranges::fill (invalid.output.filename, 'x');
-  if (!_rejects ([&] { encode_edit (invalid); }))
+  if (validate_order (invalid))
     return 17;
 
   // a preset names some of the complete settings of its operation
@@ -175,8 +176,4 @@ main ()
   for (std::size_t n = 0; n < stored.size (); ++n)
     if (!_rejects ([&] { decode_settings (std::span (stored).first (n)); }))
       return 20;
-  for (const auto &keys :
-       { std::vector<std::string>{}, { "ev", "ev" }, { "brightness" } })
-    if (!_rejects ([&] { encode_settings ({ preset.values, keys }); }))
-      return 21;
 }

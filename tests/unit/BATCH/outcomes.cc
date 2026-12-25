@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/jobs/export_batch.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -220,8 +221,8 @@ _batch (const cases::profile &paths)
       root.output.type = DT_COLORSPACE_LIN_REC709;
       root.stack
           = { { instance_id{ 1 }, exposure_settings{ float (id.value) } } };
-      return pin_export (std::make_shared<const edit> (std::move (root)),
-                         resources, { { 0, 0, 5, 3 } }, { path });
+      return pin_export (cases::valid (std::move (root)), resources,
+                         { { 0, 0, 5, 3 } }, { path });
     };
 
   const auto first = paths.output / "first.tif";

@@ -88,7 +88,7 @@ main ()
   auto gate = exports.submit ([wait = release.get_future ()] (std::stop_token)
                                 { wait.wait (); });
   std::optional<job<file_result>> delivery;
-  std::weak_ptr<const edit> pending;
+  std::weak_ptr<const render_request> pending;
   version_id version;
   edit saved;
   constexpr instance_id first{ 4 }, second{ 7 }, lab{ 2 };
@@ -107,7 +107,7 @@ main ()
       { shared,
         { first, threshold{ guide::candidate, channel::red, .5f }, .5f } }
     };
-    seed.editor.apply (saved);
+    seed.editor.apply (cases::valid (saved));
     if (!seed.save (store, events))
       return 2;
 
@@ -127,11 +127,10 @@ main ()
     cases::set (saved.stack[1].params, &exposure_settings::ev, -1);
     if (!doc.dirty () || *doc.editor.current () != saved)
       return 4;
-    pending = doc.editor.current ();
-    delivery = submit_export (exports,
-                              pin_export (doc.editor.current (), doc.resources,
-                                          { { 0, 0, 5, 3 } }, { queued }),
-                              deliver_file);
+    auto pinned = pin_export (doc.editor.current (), doc.resources,
+                              { { 0, 0, 5, 3 } }, { queued });
+    pending = pinned.request;
+    delivery = submit_export (exports, std::move (pinned), deliver_file);
 
     if (image->actions.send (id, set_enabled{ lab, true })
         != action_result::changed)

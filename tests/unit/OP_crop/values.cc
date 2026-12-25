@@ -14,6 +14,7 @@
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
 #include "tests/unit/OP_crop/labels.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <iterator>
@@ -96,7 +97,7 @@ _stored (const cases::labels &photo)
   _pixels (photo.render (expected).pixels, 24, 6, 10, 6);
 
   expected.stack[1].params = edges (.25f, 0, .5f, 1, 3, 2, 3);
-  check (decode_edit (encode_edit (expected)) == expected);
+  check (*decode_edit (encode_edit (cases::valid (expected))) == expected);
 }
 
 static void
@@ -174,7 +175,7 @@ _view (const cases::labels &photo, backend device)
   tool.purpose = render_purpose::export_file;
   check (cases::rejects ([&] { photo.request (image, tool); }));
   image.stack[1].opacity = .5f;
-  check (validate_order (image) == order_error::wrong_stage);
+  check (validate_order (image).error ().what == edit_problem::blending);
 }
 
 static void

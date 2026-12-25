@@ -14,7 +14,7 @@
 
 namespace dt
 {
-edit
+valid_edit
 initial_edit (const decoded_image &image)
 {
   edit value{};
@@ -31,7 +31,8 @@ initial_edit (const decoded_image &image)
       value.stack.push_back (
           { instance_id{ std::int64_t (value.stack.size () + 1) },
             { spec->name, spec->write (*settings) } });
-  return value;
+  // the settings follow what the file says of itself
+  return checked (validate_order (std::move (value)));
 }
 
 operation_frame

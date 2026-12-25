@@ -8,6 +8,7 @@
 #include "codecs/decoders/decoder.h"
 #include "codecs/input.h"
 #include "runtime/photo.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #ifdef DT_READ_AVIF
@@ -107,8 +108,7 @@ _decode (const pinned_source &source, image_decoder codec,
   const auto full = decoded.rgb ().bounds ();
   const pixel_rect corner{ full.width - 1, full.height - 1, 1, 1 };
   auto request
-      = capture_request (std::make_shared<const edit> (initial_edit (decoded)),
-                         resources, { corner });
+      = capture_request (initial_edit (decoded), resources, { corner });
   const auto cold
       = decode_source (request->original (), decode_quality::full, working);
   auto evaluated = evaluate_photo (request, cold);

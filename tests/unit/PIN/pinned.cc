@@ -8,6 +8,7 @@
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "session/jobs/pinned_export.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <latch>
@@ -54,7 +55,7 @@ main ()
   auto gate = queue.submit ([ready = release.get_future ()] (std::stop_token)
                               { ready.wait (); });
   std::optional<job<bool>> queued;
-  std::weak_ptr<const edit> live, nested;
+  std::weak_ptr<const render_request> live; // owns both edits
   std::optional<job<int>> late;
   {
     const pinned_source a (std::array<std::uint8_t, 1>{ 11 }),
@@ -68,16 +69,15 @@ main ()
     background.stack = { { first, exposure_settings{ -1 }, true, raster },
                          { second, exposure_settings{ 2 } } };
     background.masks = { { raster, { first, asset.id () } } };
-    edit_session editor (foreground), other (background);
+    edit_session editor (cases::valid (foreground)),
+        other (cases::valid (background));
     revision_resources available{ { { layer, other.accepted () } },
                                   { { asset.id (), asset } },
                                   { { a.id (), a }, { b.id (), b } } };
     auto *selected = &editor;
     const auto drag = editor.begin (first).value ();
     foreground.stack.front ().params = exposure_settings{ 1 };
-    editor.update (drag, foreground);
-    live = editor.current ();
-    nested = other.current ();
+    editor.update (drag, cases::valid (foreground));
 
     render_options options{ { 7, 13, 5, 3 } };
     options.depth = precision::u16;
@@ -86,15 +86,15 @@ main ()
     output.metadata["artist"] = "Ada";
     auto target = bind_target (
         { DT_COLORSPACE_PQ_REC2020, "", DT_INTENT_PERCEPTUAL, 0, 1500 });
-    queued = submit_export (
-        queue,
-        pin_export (selected->current (), available, options, output, target),
-        _inspect);
+    auto pinned = pin_export (selected->current (), available, options, output,
+                              target);
+    live = pinned.request;
+    queued = submit_export (queue, std::move (pinned), _inspect);
 
     selected = &other;
     editor.cancel (drag);
     background.stack.front ().params = exposure_settings{ 4 };
-    selected->apply (background);
+    selected->apply (cases::valid (background));
     options.depth = precision::u8;
     output.path = paths.output / "B.tiff";
     output.collision = collision_policy::replace;
@@ -131,8 +131,7 @@ main ()
       }
   }
 
-  if (live.expired () || nested.expired ()
-      || queued->status () != job_status::accepted)
+  if (live.expired () || queued->status () != job_status::accepted)
     return 3;
   queue.close ();
   release.set_value ();
@@ -141,7 +140,7 @@ main ()
   finish.set_value ();
   queue.drain ();
   gate->get ();
-  if (!queued->get () || !live.expired () || !nested.expired ())
+  if (!queued->get () || !live.expired ())
     return 4;
   if (late->get () != 42 || late->status () != job_status::completed)
     return 5;

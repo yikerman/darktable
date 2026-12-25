@@ -9,6 +9,7 @@
 #include "session/prepare_import.h"
 #include "session/thumbnail.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 using namespace dt;
@@ -53,10 +54,10 @@ main ()
           release.get_future ().wait ();
           return render_thumbnail (edited, stop);
         });
-  auto updated = std::make_shared<edit> (*edited->root);
-  updated->stack.push_back ({ instance_id{ 50 }, exposure_settings{ 2 } });
-  const auto head = save_revision (store, events, edited->version, updated,
-                                   edited->resources);
+  edit updated = **edited->root;
+  updated.stack.push_back ({ instance_id{ 50 }, exposure_settings{ 2 } });
+  const auto head = save_revision (store, events, edited->version,
+                                   cases::valid (updated), edited->resources);
   cases::write_chart (a);
   session.refresh (store);
   release.set_value ();

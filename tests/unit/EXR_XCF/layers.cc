@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #ifdef DT_TEST_EXR
@@ -268,13 +269,14 @@ main ()
   const auto original = paths.home / "source.tif";
   cases::write_chart (original);
   const auto bytes = pinned_source::read (original).value ();
-  auto root = std::make_shared<edit> ();
-  root->source = bytes.id ();
-  root->stack
+  edit image{};
+  image.source = bytes.id ();
+  image.stack
       = { { instance_id{ 1 }, exposure_settings{}, true, mask_id{ 2 } } };
-  root->masks = { { mask_id{ 2 },
+  image.masks = { { mask_id{ 2 },
                     { instance_id{ 1 },
                       threshold{ guide::input, channel::red, .25f }, .5f } } };
+  const auto root = cases::valid (image);
   revision_resources assets;
   assets.originals.emplace (root->source, bytes);
   const auto job

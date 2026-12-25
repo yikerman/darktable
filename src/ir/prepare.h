@@ -61,7 +61,7 @@ struct retained_input
 struct prepared_stage
 {
   revision_stage key;
-  std::shared_ptr<const edit> image;
+  valid_edit image;
   operation_frame frame; // of the complete result
   bool detail = false;   // whether the sensor's detail plane is needed
   std::vector<prepared_step> steps{};

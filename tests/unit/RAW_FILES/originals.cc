@@ -11,6 +11,7 @@
 #include "runtime/photo.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 
@@ -104,7 +105,7 @@ _camera (const std::filesystem::path &dir)
   if (!_near (normalized (100, 100),
               (2814.f - f.black[0]) / (f.white - f.black[0])))
     return 23;
-  auto root = std::make_shared<const edit> (initial_edit (decoded));
+  auto root = initial_edit (decoded);
   const auto &wb = root->stack.at (1).params.as<temperature_settings> ();
   if (!_near (wb.red, 2166.f / 1024) || !_near (wb.blue, 1432.f / 1024))
     return 24;
@@ -144,7 +145,7 @@ _camera (const std::filesystem::path &dir)
       if (x.facts.decoder != image_decoder::xtrans || x.facts.xtrans != sites
           || x.facts.black[0] != 1022 || x.raw () (100, 100) != 1060)
         return 22;
-      const auto root = std::make_shared<const edit> (initial_edit (x));
+      const auto root = initial_edit (x);
       if (root->input != input_kind::xtrans
           || root->stack[2].params.as<demosaic_settings> ().method
                  != reconstruction::markesteijn)

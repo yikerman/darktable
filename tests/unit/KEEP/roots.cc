@@ -12,6 +12,7 @@
 #include "ops/overlay/settings.h"
 #include "session/jobs/pinned_export.h"
 #include "session/session_store.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -43,7 +44,7 @@ main ()
     value.masks.emplace (mask_id{ 3 },
                          mask{ instance_id{ 1 }, mask_data.id () });
     child.resources.assets.emplace (mask_data.id (), mask_data);
-    child.editor.apply (value);
+    child.editor.apply (cases::valid (value));
     if (!child.save (store, events))
       return 1;
     nested = *child.version ().head;
@@ -53,7 +54,7 @@ main ()
         { instance_id{ 9 }, overlay_settings{ nested, {} } });
     parent.resources.assets = child.resources.assets;
     parent.resources.revisions.emplace (nested, child.editor.current ());
-    parent.editor.apply (next);
+    parent.editor.apply (cases::valid (next));
     if (!parent.save (store, events))
       return 2;
     head = *parent.version ().head;
@@ -66,7 +67,7 @@ main ()
     value.masks.at (mask_id{ 3 }).value = style_mask.id ();
     revision_resources style;
     style.assets.emplace (style_mask.id (), style_mask);
-    save_style (store, "style", value, style);
+    save_style (store, "style", cases::fragment (value), style);
 
     try
       {

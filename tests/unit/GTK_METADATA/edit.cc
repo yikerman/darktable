@@ -9,6 +9,7 @@
 #include "ops/exposure/settings.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/gui/desktop/theme.h"
 #include "ui/gui/metadata_tags.hpp"
@@ -88,7 +89,7 @@ main ()
                 { .metadata = { { "title", "evening" } } });
   edit fragment{};
   fragment.stack = { { instance_id{ 1 }, exposure_settings{ 1 } } };
-  save_style (store, "dusk_2", fragment);
+  save_style (store, "dusk_2", cases::fragment (fragment));
 
   std::vector<catalog_change> notices;
   auto watch = events.subscribe (
@@ -227,7 +228,7 @@ main ()
   _enter (panel, "saved contrast");
   select (b);
   _click (panel, _ ("apply"));
-  if (load_style (other, "saved contrast").fragment.stack != fragment.stack
+  if (load_style (other, "saved contrast").fragment->stack != fragment.stack
       || notices.size () != 12)
     return 16;
   _click (panel, _ ("paste edits"));
@@ -257,6 +258,23 @@ main ()
       || find_version (other, a)->head != before
       || find_version (other, b)->head != concurrent.updates.front ().after)
     return 19;
+  error.clear ();
+
+  // a style of a raw file does not fit this one, and the user reads why
+  save_style (
+      store, "a raw look",
+      present (validate_fragment (
+          { { { instance_id{ 1 }, exposure_settings{ .deflicker = true } } },
+            {} })));
+  gtk_widget_set_visible (panel, false);
+  gtk_widget_set_visible (panel, true);
+  select (a);
+  _click (panel, _ ("apply style"));
+  _click (GTK_WIDGET (_prompt (window)), _ ("apply"));
+  if (error.find ("exposure needs the histogram of a raw file")
+          == std::string::npos
+      || notices.size () != 15 || find_version (other, a)->head != before)
+    return 21;
   error.clear ();
 
   select (c);

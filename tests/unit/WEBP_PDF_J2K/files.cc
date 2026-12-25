@@ -8,6 +8,7 @@
 #include "codecs/input.h"
 #include "session/edited_export.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #ifdef DT_TEST_WEBP
@@ -218,10 +219,10 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
   const cases::profile paths;
   const auto input = paths.home / "source.tif";
   cases::write_chart (input);
-  auto photo = std::make_shared<edit> ();
+  edit photo{};
   const auto source = pinned_source::read (input).value ();
-  photo->source = source.id ();
-  photo->output.type = DT_COLORSPACE_LIN_REC709;
+  photo.source = source.id ();
+  photo.output.type = DT_COLORSPACE_LIN_REC709;
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
   const auto job
@@ -231,7 +232,7 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
       options.depth = depth;
       export_output output{ paths.output / filename, format };
       output.metadata["title"] = "a & b (daylight)";
-      return pin_export (photo, resources, options, output);
+      return pin_export (cases::valid (photo), resources, options, output);
     };
 
   auto web = job (export_format::webp, precision::u8, "image.webp");
@@ -284,7 +285,7 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
       options.format = { color_model::cmyk, channel_role::ink };
       options.depth = precision::u16;
       auto ink = pin_export (
-          photo, resources, options,
+          cases::valid (photo), resources, options,
           { paths.output / "print.pdf", export_format::pdf }, target);
       const auto document = _write (ink);
       const auto text = _text (document.bytes ());
@@ -334,7 +335,7 @@ main ([[maybe_unused]] int argc, [[maybe_unused]] char **argv)
   wrong.output.cinema = cinema_preset::none;
   wrong.output.webp = webp_hint::graphic;
   CHECK (_rejected (wrong));
-  photo->output.type = DT_COLORSPACE_PQ_REC2020;
+  photo.output.type = DT_COLORSPACE_PQ_REC2020;
   CHECK (_rejected (job (export_format::pdf, precision::u16, "hdr.pdf")));
   CHECK (_rejected (job (export_format::webp, precision::u8, "hdr.webp")));
   auto hdr = job (export_format::j2k, precision::u12, "hdr.jp2");

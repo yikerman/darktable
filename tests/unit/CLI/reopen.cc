@@ -10,6 +10,7 @@
 #include "session/edited_export.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <spawn.h>
@@ -67,7 +68,7 @@ main ()
         = { { shared,
               { instance_id{ 2 },
                 threshold{ guide::candidate, channel::red, .5f }, .5f } } };
-    doc.editor.apply (image);
+    doc.editor.apply (cases::valid (image));
     if (!doc.save (store, events))
       return 1;
     blank = duplicate_version (store, events, id, false);

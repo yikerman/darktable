@@ -83,7 +83,7 @@ main (int argc, char **argv)
   const decoded_image decoded{ original.id (), facts, pixels };
   revision_resources available;
   available.originals.emplace (original.id (), original);
-  edit_session editor (_image (original.id ()));
+  edit_session editor (cases::valid (_image (original.id ())));
   auto request = capture_request (editor.current (), available, { region });
   const auto cold = evaluate_photo (request, decoded);
   render_stats stats;
@@ -99,7 +99,7 @@ main (int argc, char **argv)
   const auto traffic = stats.tiles;
   auto changed = *editor.current ();
   cases::set (changed.stack[0].params, &exposure_settings::ev, .5f);
-  editor.apply (changed);
+  editor.apply (cases::valid (changed));
   auto other = capture_request (editor.current (), available, { region });
   if (_same (engine->render (other, decoded).pixels, cold.pixels))
     return 3;
@@ -148,7 +148,7 @@ main (int argc, char **argv)
     const auto a = import_source (store, events, path);
     const auto b = duplicate_version (store, events, a);
     auto layer = document_session::open (store, b);
-    layer.editor.apply (_image (layer.version ().source));
+    layer.editor.apply (cases::valid (_image (layer.version ().source)));
     if (!layer.save (store, events))
       return 7;
     auto unsaved = document_session::open (store, a);
@@ -157,7 +157,7 @@ main (int argc, char **argv)
     edit.stack
         = { { instance_id{ 20 }, overlay_settings{ { layer.version ().head,
                                                      instance_id{ 4 } } } } };
-    unsaved.editor.apply (edit);
+    unsaved.editor.apply (cases::valid (edit));
     unsaved.resources.revisions.emplace (*layer.version ().head,
                                          layer.editor.current ());
     captured = pin_export (unsaved.editor.current (), unsaved.resources,

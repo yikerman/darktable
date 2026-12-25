@@ -94,14 +94,11 @@ main ()
                   DT_INTENT_RELATIVE_COLORIMETRIC, 1, 203 };
   root.output_profile = profile.id ();
   revision_resources resources;
-  resources.revisions.emplace (revision_id{ 1 },
-                               std::make_shared<const edit> (layer));
-  resources.revisions.emplace (revision_id{ 90 },
-                               std::make_shared<const edit> (child));
+  resources.revisions.emplace (revision_id{ 1 }, cases::valid (layer));
+  resources.revisions.emplace (revision_id{ 90 }, cases::valid (child));
   resources.originals = { { a.id (), a }, { b.id (), b }, { c.id (), c } };
   resources.assets = { { raster.id (), raster }, { profile.id (), profile } };
-  const auto document
-      = resolve_authored (std::make_shared<const edit> (root), resources);
+  const auto document = resolve_authored (cases::valid (root), resources);
 
   const auto embedded = paths.output / "embedded",
              referenced = paths.output / "referenced";
@@ -138,9 +135,8 @@ main ()
         = *find_version (store, import_source (store, events, path));
     edit initial{};
     initial.source = a.id ();
-    existing
-        = *save_revision (store, events, original,
-                          std::make_shared<const edit> (initial), resources);
+    existing = *save_revision (store, events, original, cases::valid (initial),
+                               resources);
     if (existing.value != 1)
       return 4;
     const auto saved = pinned_source::read (paths.database)->id ();

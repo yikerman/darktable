@@ -13,6 +13,7 @@
 #include "runtime/camera.h"
 #include "runtime/photo.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 
@@ -56,9 +57,9 @@ _render (const pinned_source &source, const decoded_image &input,
 {
   revision_resources resources;
   resources.originals.emplace (source.id (), source);
-  return evaluate_photo (capture_request (std::make_shared<const edit> (image),
-                                          resources, std::move (options)),
-                         input);
+  return evaluate_photo (
+      capture_request (cases::valid (image), resources, std::move (options)),
+      input);
 }
 
 int

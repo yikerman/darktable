@@ -6,6 +6,7 @@
 */
 
 #include "ops/exposure/settings.h"
+#include "tests/unit/support/edits.h"
 #include "ui/panels/imageop_gui.hpp"
 
 #include <source_location>
@@ -67,7 +68,8 @@ main ()
   edit initial{};
   initial.stack
       = { { a, exposure_settings{ 1 } }, { b, exposure_settings{ -1 } } };
-  edit_session session (initial), reopened (initial);
+  edit_session session (cases::valid (initial)),
+      reopened (cases::valid (initial));
   edit_events events;
   edit_actions actions (session, events), other (reopened, events);
   const auto id = session.id ();

@@ -88,6 +88,7 @@ _spec ()
                                  .fields = _fields (),
                                  .valid
                                  = [] (const s &x) { return x.low < x.high; },
+                                 .order = 1,
                                  .presets = { { "more", { .amount = 4 } } } };
   return spec;
 }
@@ -204,7 +205,17 @@ main ()
         }));
   _check (_traps ([&] { (void)typed_settings (s{}).as<other_settings> (); }));
   const auto define = [] (operation_definition<s> definition)
-    { (void)operation_spec (definition); };
+    {
+      definition.order = 1;
+      (void)operation_spec (definition);
+    };
+  _check (_traps (
+      [&]
+        {
+          const operation_definition<s> unplaced{ "a", color_model::rgb,
+                                                  _fields () };
+          (void)operation_spec (unplaced);
+        }));
   _check (!_traps ([&] { define ({ "a", color_model::rgb, _fields () }); }));
   _check (_traps (
       [&]

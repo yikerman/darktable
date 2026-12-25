@@ -58,6 +58,7 @@ extern const operation_spec splittoning_spec = operation_definition<s>{
                 .step = 1,
                 .digits = 2,
                 .tooltip = "preserve mid-tones" } },
+  .order = 67,
   .presets
   = { { "authentic sepia", { 26.f / 360, .92f, 40.f / 360, .92f, 37, 0 } },
       { "authentic cyanotype",

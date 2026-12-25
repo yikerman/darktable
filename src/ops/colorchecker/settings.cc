@@ -98,6 +98,7 @@ extern const operation_spec colorchecker_spec = definition{
                 .label = "Lab patches" } },
   .memory = _memory,
   .valid = _valid,
+  .order = 30,
   .presets = _presets ()
 };
 }

@@ -9,6 +9,7 @@
 // exist only in this process and its temporary profile
 
 #include "fixtures.h"
+#include "tests/unit/support/edits.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -298,9 +299,9 @@ open_draft (const cases::profile &paths)
       file->setExifData (exif);
       file->writeMetadata ();
       const auto source = pinned_source::read (original).value ();
-      auto root = std::make_shared<edit> (*batch.items[0].root);
-      root->source = source.id ();
-      batch.items[0].root = root;
+      edit root = *batch.items[0].root;
+      root.source = source.id ();
+      batch.items[0].root = cases::valid (root);
       batch.items[0].resources.originals.clear ();
       batch.items[0].resources.originals.emplace (source.id (), source);
       return publish (store, batch, { settings }, stop);

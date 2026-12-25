@@ -58,6 +58,7 @@ extern const operation_spec monochrome_spec = operation_definition<s>{
                 .step = .1 } },
   .needs = _needs,
   .memory = _memory,
+  .order = 64,
   .presets = { { "red filter", { .a = 32, .b = 64, .size = 2.3f } } }
 };
 }

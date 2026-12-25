@@ -41,6 +41,7 @@ extern const operation_spec highpass_spec = operation_definition<s>{
                 .step = 1,
                 .tooltip = "the contrast of the highpass filter" } },
   .needs = _needs,
-  .memory = _memory
+  .memory = _memory,
+  .order = 34
 };
 }

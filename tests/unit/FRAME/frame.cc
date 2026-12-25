@@ -7,6 +7,7 @@
 
 #include "runtime/frame_output.h"
 #include "tests/unit/support/cases.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/render.h"
 
 #include <stdexcept>
@@ -42,7 +43,7 @@ main ()
   image.source = original.id ();
   image.working = DT_COLORSPACE_LIN_REC2020;
   image.output = wide.settings;
-  const auto root = std::make_shared<const edit> (image);
+  const auto root = cases::valid (image);
   auto pixels = image_buffer::allocate (
       { 5, 11, 8, 7 }, { color_model::rgb, channel_role::alpha }, grid);
   for (int i = 0; i < 15; ++i)

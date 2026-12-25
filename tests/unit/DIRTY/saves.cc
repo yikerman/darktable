@@ -55,7 +55,7 @@ main ()
     return 6;
   auto other = *competitor.editor.current ();
   cases::set (other.stack.front ().params, &exposure_settings::ev, 3);
-  competitor.editor.apply (other);
+  competitor.editor.apply (cases::valid (other));
   int published = 0;
   auto watch = events.subscribe (
       [&] (const edit_event &event)
@@ -78,7 +78,7 @@ main ()
       || reopened.editor.undo ())
     return 10;
   const auto drag = reopened.editor.begin (first).value ();
-  reopened.editor.update (drag, *b);
+  reopened.editor.update (drag, b);
   if (reopened.save (store, events) || !reopened.dirty ()
       || reopened.capture_save ().root != reopened.editor.accepted ())
     return 11;
@@ -87,7 +87,7 @@ main ()
     return 12;
 
   // publication may start a gesture even before its first value arrives
-  reopened.editor.apply (*b);
+  reopened.editor.apply (b);
   auto begin = events.subscribe (
       [&] (const edit_event &e)
         {
@@ -107,12 +107,12 @@ main ()
   change_facts (store, events, std::array{ version }, { .rating = 3 });
   auto stale = document_session::open (store, version);
   auto rival = document_session::open (store, version);
-  rival.editor.apply (other);
+  rival.editor.apply (cases::valid (other));
   if (!rival.save (store, events))
     return 15;
   auto mine = *stale.editor.current ();
   cases::set (mine.stack.front ().params, &exposure_settings::ev, -1);
-  stale.editor.apply (mine);
+  stale.editor.apply (cases::valid (mine));
   const auto lost = stale.capture_save ();
   if (commit_save (store, lost))
     return 16;
@@ -127,7 +127,7 @@ main ()
     return 18;
   // a save never brings back a removed one
   auto gone = document_session::open (store, version);
-  gone.editor.apply (mine);
+  gone.editor.apply (cases::valid (mine));
   if (!remove_version (store, events, version)
       || save_apart (store, gone.capture_save ())
       || find_version (store, version))

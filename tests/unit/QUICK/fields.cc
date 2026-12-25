@@ -23,7 +23,7 @@ main ()
   edit original{};
   for (auto target : targets)
     original.stack.push_back ({ target.instance, exposure_settings{} });
-  edit_session editor (original);
+  edit_session editor (cases::valid (original));
   edit_events events;
   edit_actions actions (editor, events);
   auto *quick = quick_access (targets, editor, actions, events);

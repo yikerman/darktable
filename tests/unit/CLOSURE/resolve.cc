@@ -8,6 +8,7 @@
 #include "ir/revision_refs.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
+#include "tests/unit/support/edits.h"
 
 #include <stdexcept>
 
@@ -45,18 +46,17 @@ main ()
   main.source = a.id ();
   main.stack = { { first, exposure_settings{} },
                  { last, overlay_settings{ { other, {} } } } };
-  revision_resources all{ { { other, std::make_shared<const edit> (nested) } },
+  revision_resources all{ { { other, cases::valid (nested) } },
                           { { matte.id (), matte } },
                           { { a.id (), a }, { b.id (), b } } };
-  auto root = std::make_shared<const edit> (main);
+  auto root = cases::valid (main);
   auto captured = resolve_render (root, all);
-  root.reset ();
   if (captured.order.size () != 2
       || captured.order.front () != revision_stage{ other, {} }
       || captured.order.back () != revision_stage{})
     return 1;
   main.stack.back ().enabled = false;
-  root = std::make_shared<const edit> (main);
+  root = cases::valid (main);
   all.originals.at (b.id ()).reset ();
   const auto saved = resolve_authored (root, all);
   if (saved.resources.originals.at (b.id ())
@@ -68,7 +68,7 @@ main ()
     return 4;
 
   main.stack.back () = { last, overlay_settings{ { other, first } } };
-  root = std::make_shared<const edit> (main);
+  root = cases::valid (main);
   all.originals.at (b.id ()) = b;
   all.assets.clear ();
   if (!resolve_render (root, all).resources.assets.empty ())
@@ -78,15 +78,14 @@ main ()
 
   nested.stack = { { first, overlay_settings{ { third, {} } } } };
   nested.masks.clear ();
-  all.revisions[other] = std::make_shared<const edit> (nested);
+  all.revisions.insert_or_assign (other, cases::valid (nested));
   nested.stack = { { last, overlay_settings{ { other, first } } } };
-  all.revisions[third] = std::make_shared<const edit> (nested);
+  all.revisions.insert_or_assign (third, cases::valid (nested));
   if (!_rejects ([&] { resolve_render (root, all); }))
     return 7;
   main.stack.back () = { last, overlay_settings{ { {}, first } } };
   all.revisions.clear ();
-  if (resolve_render (std::make_shared<const edit> (main), all).order.size ()
-      != 2)
+  if (resolve_render (cases::valid (main), all).order.size () != 2)
     return 8;
 
   all = {};

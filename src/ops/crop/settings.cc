@@ -80,6 +80,7 @@ extern const operation_spec crop_spec = operation_definition<s>{
         "aspect height", 1, 1e9, 1, 0 } },
   .needs = _needs,
   .geometry = _geometry,
-  .valid = _valid
+  .valid = _valid,
+  .order = 24.5
 };
 }

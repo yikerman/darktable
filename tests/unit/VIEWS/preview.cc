@@ -8,6 +8,7 @@
 #include "ops/exposure/settings.h"
 #include "session/edit_session.h"
 #include "session/render_view.h"
+#include "tests/unit/support/edits.h"
 
 #include <latch>
 #include <stdexcept>
@@ -34,11 +35,11 @@ main ()
   edit image{};
   image.source = source.id ();
   image.stack = { { instance_id{ 5 }, exposure_settings{ 1 } } };
-  edit_session session (image);
+  edit_session session (cases::valid (image));
   const auto a
       = capture_request (session.current (), resources, { { 7, 13, 5, 3 } });
   image.stack[0].params = exposure_settings{ 2 };
-  session.apply (image);
+  session.apply (cases::valid (image));
   const auto b
       = capture_request (session.current (), resources, { { 7, 13, 5, 3 } });
   session.undo ();
@@ -172,8 +173,8 @@ main ()
   if (!canceled || notifications || closing)
     return 10;
   proof.show ();
-  events.publish (
-      live_edit{ edit_session (image).id (), session.current (), {} });
+  events.publish (live_edit{
+      edit_session (cases::valid (image)).id (), session.current (), {} });
   events.publish (live_edit{ session.id (), session.current (), {} });
   if (notifications != 1)
     return 11;

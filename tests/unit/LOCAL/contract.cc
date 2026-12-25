@@ -10,6 +10,7 @@
 #include "kernels/histogram_rgb.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 #include "tests/unit/support/render.h"
 
@@ -73,14 +74,8 @@ main (int argc, char **argv)
   }
   if (pool.used ())
     return 3;
-  try
-    {
-      operation ("unregistered");
-      return 4;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  if (find_operation ("unregistered"))
+    return 4;
   try
     {
       cases::apply (p,
@@ -98,12 +93,12 @@ main (int argc, char **argv)
   authored.source = source.id ();
   authored.stack = { { instance_id{ 8 }, p, true, mask_id{ 2 } } };
   authored.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 8 }, .5f });
-  if (decode_edit (encode_edit (authored)) != authored)
+  if (*decode_edit (encode_edit (cases::valid (authored))) != authored)
     return 6;
   revision_resources available;
   available.originals.emplace (source.id (), source);
-  const auto request = capture_request (
-      std::make_shared<const edit> (authored), available, { bounds });
+  const auto request
+      = capture_request (cases::valid (authored), available, { bounds });
   const auto original = cases::rgb_original (source.id (), image, working);
   auto photo = prepare_photo (request, original);
   photo.plan.device = target;
@@ -121,14 +116,8 @@ main (int argc, char **argv)
   }
   auto invalid = authored;
   invalid.stack[0].params.fields["bias"] = 3.f;
-  try
-    {
-      encode_edit (invalid);
-      return 9;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  if (validate_order (invalid))
+    return 9;
 
   // the two horizontal taps repeat the left edge. the full-domain
   // histogram must see that corner once, independently of the tile size.

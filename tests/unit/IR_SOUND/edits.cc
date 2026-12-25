@@ -1,0 +1,442 @@
+/*
+    This file is part of darktable,
+    Copyright (C) 2026 darktable developers.
+
+    SPDX-License-Identifier: GPL-3.0-or-later
+*/
+
+#include "tests/unit/support/edits.h"
+#include "ir/edit_codec.h"
+#include "ops/crop/settings.h"
+#include "ops/demosaic/settings.h"
+#include "ops/exposure/settings.h"
+#include "ops/overlay/settings.h"
+#include "ops/rawprepare/settings.h"
+#include "ops/retouch/settings.h"
+#include "ops/temperature/settings.h"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <set>
+#include <source_location>
+
+using namespace dt;
+
+static void
+_check (bool value, std::source_location at = std::source_location::current ())
+{
+  if (!value)
+    {
+      std::fprintf (stderr, "failed line %u\n", at.line ());
+      std::abort ();
+    }
+}
+
+constexpr float not_a_number = std::numeric_limits<float>::quiet_NaN (),
+                infinite = std::numeric_limits<float>::infinity ();
+constexpr instance_id first{ 1 }, second{ 2 }, third{ 3 };
+constexpr mask_id outline{ 1 }, band{ 2 }, both{ 3 };
+
+static edit
+_picture ()
+{
+  edit image{};
+  image.stack = { { first, exposure_settings{ 1 }, true, both },
+                  { second, overlay_settings{ { {}, first } } },
+                  { third,
+                    ops::retouch_settings{
+                        { { .shape = ellipse{ { .2f, .1f }, .1f, .1f } } } } },
+                  { instance_id{ 4 }, crop_settings{ .1f, .1f, .8f, .9f } } };
+  image.masks
+      = { { outline, { first, ellipse{ { .5f, .5f }, .2f, .1f } } },
+          { band, { first, parametric{} } },
+          { both,
+            { first, mask_group{ { outline, DT_MASKS_COMBINE_REPLACE },
+                                 { band, DT_MASKS_COMBINE_PRODUCT } } } } };
+  return image;
+}
+
+static edit
+_raw ()
+{
+  edit image{};
+  image.input = input_kind::bayer;
+  image.stack
+      = { { first, rawprepare_settings{} },
+          { second, temperature_settings{} },
+          { third, demosaic_settings{} },
+          { instance_id{ 4 }, exposure_settings{ .deflicker = true } } };
+  return image;
+}
+
+// every rule has its own answer
+static void
+_rules ()
+{
+  using problem = edit_problem;
+  const auto breaks
+      = [] (problem what, auto change, edit image = _picture (),
+            std::source_location at = std::source_location::current ())
+    {
+      _check (validate_order (image).has_value (), at);
+      change (image);
+      const auto result = validate_order (image);
+      _check (!result && result.error ().what == what
+                  && !explain (result.error ()).empty (),
+              at);
+    };
+  const auto field
+      = [&] (std::size_t i, const char *key, field_value value,
+             std::source_location at = std::source_location::current ())
+    {
+      breaks (
+          problem::settings, [&] (edit &e)
+            { e.stack[i].params.fields[key] = value; }, _picture (), at);
+    };
+  for (const float bad : std::array{ not_a_number, infinite, -infinite })
+    {
+      field (0, "ev", bad);
+      field (3, "left", bad);
+      field (
+          2, "strokes",
+          std::vector{ operation_record{
+              { { "shape", drawn_shape (ellipse{ { bad, 0 }, 1, 1 }) } } } });
+      breaks (problem::blending, [&] (edit &e) { e.stack[0].opacity = bad; });
+      breaks (problem::blending, [&] (edit &e) { e.stack[0].blend_ev = bad; });
+      breaks (problem::mask_values,
+              [&] (edit &e) { e.masks.at (outline).opacity = bad; });
+      breaks (problem::mask_values,
+              [&] (edit &e) { e.masks.at (band).refine.feather = bad; });
+      breaks (problem::mask_values, [&] (edit &e)
+                { e.masks.at (band).value = threshold{ {}, {}, bad }; });
+      breaks (problem::document, [&] (edit &e) { e.output.peak = bad; });
+    }
+  // an empty and an inverted crop
+  field (3, "right", .1f);
+  field (3, "bottom", .05f);
+  field (0, "ev", std::int32_t (1));
+  field (0, "unknown", 1.f);
+  breaks (problem::settings,
+          [] (edit &e) { e.stack[0].params.fields.erase ("ev"); });
+  breaks (problem::settings,
+          [] (edit &e) { e.stack[0].name = std::string ("a\0b", 3); });
+  breaks (problem::unknown_operation,
+          [] (edit &e) { e.stack[0].params.name = "no such operation"; });
+  breaks (problem::blending, [] (edit &e) { e.stack[3].opacity = .5f; });
+  breaks (problem::blending,
+          [] (edit &e) { e.stack[0].space = blend_space (9); });
+  breaks (problem::blending,
+          [] (edit &e) { e.stack[0].mode = dt_develop_blend_mode_t (0x7f); });
+  breaks (problem::layer, [] (edit &e)
+            { e.stack[1].params = overlay_settings{ { {}, third } }; });
+  breaks (problem::duplicate_instance,
+          [] (edit &e) { e.stack[1].id = first; });
+  breaks (problem::missing_instance,
+          [] (edit &e) { e.masks.at (band).producer = instance_id{ 9 }; });
+  breaks (problem::missing_mask, [] (edit &e) { e.masks.erase (band); });
+  breaks (problem::forward_mask,
+          [] (edit &e) { e.masks.at (band).producer = second; });
+  breaks (problem::cyclic_mask,
+          [] (edit &e)
+            {
+              e.masks.at (band).value
+                  = mask_group{ { both, DT_MASKS_COMBINE_REPLACE } };
+            });
+  breaks (problem::mask_values, [] (edit &e)
+            { e.masks.at (band).value = threshold{ guide (7), {}, 0 }; });
+  breaks (problem::document, [] (edit &e) { e.working = DT_COLORSPACE_SRGB; });
+  breaks (problem::document, [] (edit &e) { e.input = input_kind (9); });
+  breaks (problem::document,
+          [] (edit &e) { e.output.type = DT_COLORSPACE_FILE; });
+  breaks (problem::document,
+          [] (edit &e) { std::memset (e.output.filename, 'x', 512); });
+
+  breaks (
+      problem::wrong_picture,
+      [] (edit &e) { std::swap (e.stack[0], e.stack[1]); }, _raw ());
+  breaks (
+      problem::wrong_picture, [] (edit &e) { e.stack[2].enabled = false; },
+      _raw ());
+  breaks (
+      problem::mask_stage,
+      [] (edit &e) { e.masks = { { band, { second, .5f } } }; }, _raw ());
+  breaks (
+      problem::missing_fact, [] (edit &e) { e.input = input_kind::xtrans; },
+      _raw ());
+  // the message for the user names the operation and what it needs
+  auto rgb = _picture ();
+  rgb.stack[0].params = exposure_settings{ .deflicker = true };
+  const auto error = validate_order (rgb).error ();
+  _check (error.what == problem::missing_fact && error.operation == "exposure"
+          && error.instance == first && error.fact);
+}
+
+struct garbage
+{
+  std::mt19937 random;
+
+  std::uint32_t
+  below (std::uint32_t n)
+  {
+    return random () % n;
+  }
+
+  float
+  number ()
+  {
+    constexpr float values[]{ not_a_number, infinite, -infinite, 0,
+                              -0.f,         1,        -1,        .5f,
+                              1e30f,        1e-40f };
+    const auto n = below (std::size (values) + 2);
+    return n < std::size (values)
+               ? values[n]
+               : std::uniform_real_distribution<float> (-2, 2) (random);
+  }
+
+  mask_point
+  point ()
+  {
+    return { number (), number () };
+  }
+
+  drawn_shape
+  shape ()
+  {
+    switch (below (3))
+      {
+      case 0:
+        return ellipse{ point (), number (), number (), number (), number () };
+      case 1:
+        return gradient{ point (), number (), number (), number () };
+      default:
+        stroke s{ {}, bool (below (2)) };
+        for (auto n = below (5); n; --n)
+          s.knots.push_back ({ point (), number (), number (), number () });
+        return s;
+      }
+  }
+
+  field_value
+  value ()
+  {
+    switch (below (8))
+      {
+      case 0:
+        return std::int32_t (random ());
+      case 1:
+        return bool (below (2));
+      case 2:
+        return std::string (below (3), char (below (3)));
+      case 3:
+        return std::vector<float> (below (4), number ());
+      case 4:
+        return shape ();
+      case 5:
+        return layer_source{ {}, instance_id{ below (6) } };
+      case 6:
+        return std::vector<operation_record> (below (3));
+      default:
+        return number ();
+      }
+  }
+
+  void
+  change (instance &item)
+  {
+    auto &fields = item.params.fields;
+    switch (below (9))
+      {
+      case 0:
+        item.id.value = below (7);
+        break;
+      case 1:
+        item.params
+            = defaults (operations ()[below (operations ().size ())]->name);
+        break;
+      case 2:
+        if (!fields.empty ())
+          std::next (fields.begin (), below (fields.size ()))->second
+              = value ();
+        break;
+      case 3:
+        item.params.name.resize (below (12), 'x');
+        break;
+      case 4:
+        item.opacity = number ();
+        break;
+      case 5:
+        item.mode = dt_develop_blend_mode_t (below (128));
+        break;
+      case 6:
+        item.space = blend_space (below (5));
+        break;
+      case 7:
+        item.blend_ev = number ();
+        break;
+      default:
+        item.enabled = !item.enabled;
+      }
+  }
+
+  void
+  change (mask &part)
+  {
+    switch (below (7))
+      {
+      case 0:
+        part.producer.value = below (6);
+        break;
+      case 1:
+        part.value
+            = parametric{ guide (below (3)),
+                          mask_channel (below (20)),
+                          { number (), number (), number (), number () } };
+        break;
+      case 2:
+        part.value = mask_group{ { mask_id{ below (5) },
+                                   dt_masks_combine_t (below (8)), true,
+                                   number () } };
+        break;
+      case 3:
+        part.value
+            = threshold{ guide (below (3)), channel (below (4)), number () };
+        break;
+      case 4:
+        part.refine.contrast = number ();
+        break;
+      case 5:
+        part.opacity = number ();
+        break;
+      default:
+        std::visit ([&] (auto s) { part.value = s; }, shape ());
+      }
+  }
+
+  void
+  change (edit &image)
+  {
+    const auto what = below (10);
+    if (what < 5 && !image.stack.empty ())
+      change (image.stack[below (image.stack.size ())]);
+    else if (what < 8 && !image.masks.empty ())
+      change (std::next (image.masks.begin (), below (image.masks.size ()))
+                  ->second);
+    else if (what == 8 && image.stack.size () > 1)
+      std::swap (image.stack[below (image.stack.size ())],
+                 image.stack[below (image.stack.size ())]);
+    else
+      image.input = input_kind (below (6));
+  }
+};
+
+// any value of the type has an answer, and the valid ones are those that can
+// be saved and read
+static void
+_total ()
+{
+  garbage g{ std::mt19937 (11) };
+  int valid = 0, invalid = 0;
+  for (int i = 0; i < 40000; ++i)
+    {
+      auto image = i % 2 ? _raw () : _picture ();
+      for (auto n = g.below (4); n; --n)
+        g.change (image);
+      const auto result = validate_order (image);
+      (result ? valid : invalid)++;
+      if (!result)
+        {
+          explain (result.error ());
+          continue;
+        }
+      const auto bytes = encode_edit (*result);
+      const auto read = decode_edit (bytes);
+      _check (*read == image && encode_edit (read) == bytes);
+      // each mask comes after its parts, so that one pass computes them
+      std::set<mask_id> before;
+      for (const auto id : result->masks ())
+        {
+          if (const auto *group
+              = std::get_if<mask_group> (&image.masks.at (id).value))
+            for (const auto &member : *group)
+              _check (before.contains (member.child));
+          _check (before.insert (id).second);
+        }
+      _check (before.size () == image.masks.size ()
+              && result->operations ().size () == image.stack.size ());
+    }
+  _check (valid > 5000 && invalid > 5000);
+}
+
+// damaged bytes are refused or make another valid edit
+static void
+_bytes ()
+{
+  std::mt19937 random (5);
+  int refused = 0, read = 0;
+  for (int i = 0; i < 20000; ++i)
+    {
+      auto bytes = encode_edit (cases::valid (i % 2 ? _raw () : _picture ()));
+      for (auto n = 1 + random () % 3; n; --n)
+        bytes[random () % bytes.size ()] = random ();
+      try
+        {
+          const auto image = decode_edit (bytes);
+          _check (*decode_edit (encode_edit (image)) == *image);
+          ++read;
+        }
+      catch (const std::invalid_argument &)
+        {
+          ++refused;
+        }
+    }
+  _check (refused > 1000 && read > 1000);
+}
+
+// fragments add up behind an edit
+static void
+_fragments ()
+{
+  const auto picture = cases::valid (_picture ()),
+             raw = cases::valid (_raw ());
+  _check (*present (append_fragment (*picture, cases::fragment (edit{})))
+          == *picture);
+  const auto part = present (detach (picture));
+  _check (part->stack == picture->stack && part->masks == picture->masks);
+  const auto saved = encode_fragment (part);
+  _check (*decode_fragment (saved) == *part);
+
+  const auto joined = present (append_fragment (*raw, part));
+  _check (
+      joined->stack.size () == 8 && joined->masks.size () == 3
+      && std::ranges::equal (raw->stack, std::span (joined->stack).first (4)));
+  const auto again = present (append_fragment (*joined, part));
+  _check (again->stack.size () == 12 && again->masks.size () == 6);
+
+  // a fragment can follow a fact that only some originals have
+  const auto measured = present (detach (raw));
+  _check (measured->stack.size () == 1
+          && append_fragment (*raw, measured).has_value ()
+          && append_fragment (*picture, measured).error ().what
+                 == edit_problem::missing_fact);
+
+  auto full = _picture ();
+  full.stack[0].id.value = std::numeric_limits<std::int64_t>::max ();
+  full.stack[1].params = overlay_settings{ { {}, full.stack[0].id } };
+  for (auto &[id, m] : full.masks)
+    m.producer = full.stack[0].id;
+  _check (append_fragment (full, part).error ().what
+          == edit_problem::identities);
+}
+
+int
+main ()
+{
+  _rules ();
+  _total ();
+  _bytes ();
+  _fragments ();
+}

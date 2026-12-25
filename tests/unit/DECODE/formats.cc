@@ -10,6 +10,7 @@
 #include "runtime/cache.h"
 #include "session/prepare_import.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <bit>
@@ -263,9 +264,8 @@ main ()
   auto decoded = decode_source (raw);
   revision_resources resources;
   resources.originals.emplace (raw.id (), raw);
-  auto request
-      = capture_request (std::make_shared<const edit> (initial_edit (decoded)),
-                         resources, { { 0, 0, 3, 5 } });
+  auto request = capture_request (initial_edit (decoded), resources,
+                                  { { 0, 0, 3, 5 } });
   const auto first = make_cache_key (*request, decoded);
   decoded.facts.backend = raw_backend::rawspeed;
   if (make_cache_key (*request, decoded) == first)

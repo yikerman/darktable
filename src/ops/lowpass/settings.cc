@@ -80,6 +80,7 @@ extern const operation_spec lowpass_spec = operation_definition<s>{
                 .choices = { "order 0", "order 1", "order 2" } } },
   .needs = _needs,
   .memory = _memory,
+  .order = 33,
   .presets = { { "local contrast mask",
                  { .radius = 50, .contrast = -1, .saturation = 0 } } }
 };

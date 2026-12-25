@@ -22,7 +22,7 @@ pin_export (edit_session::snapshot root, const revision_resources &available,
     throw std::invalid_argument ("missing or invalid export filename");
   output.path = std::filesystem::absolute (output.path);
   options.purpose = render_purpose::export_file;
-  return { capture_request (std::move (root), available, std::move (options),
+  return { capture_request (root, available, std::move (options),
                             std::move (replacement)),
            std::move (output) };
 }

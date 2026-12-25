@@ -85,7 +85,7 @@ struct photograph
 
   explicit photograph (const std::filesystem::path &path)
       : source (pinned_source::read (path).value ()),
-        decoded (decode_source (source)), image (initial_edit (decoded))
+        decoded (decode_source (source)), image (*initial_edit (decoded))
   {
   }
 
@@ -109,7 +109,7 @@ struct photograph
     revision_resources available;
     available.originals.emplace (source.id (), source);
     return capture_request (
-        std::make_shared<const edit> (image), available,
+        cases::valid (image), available,
         { region.value_or (photo_bounds (image, decoded)) });
   }
 };
@@ -120,9 +120,10 @@ static image_buffer
 _consistent (const photograph &photo, backend device, float eps,
              std::optional<pixel_rect> region = {})
 {
-  _check (decode_edit (encode_edit (photo.image)) == photo.image);
+  _check (*decode_edit (encode_edit (cases::valid (photo.image)))
+          == photo.image);
   auto reopened = photo;
-  reopened.image = decode_edit (encode_edit (photo.image));
+  reopened.image = *decode_edit (encode_edit (cases::valid (photo.image)));
   const memory_budget budget (std::size_t (1) << 30);
   const auto request = photo.request (region);
   tile_stats tiled;
@@ -220,9 +221,11 @@ _monochrome (const std::filesystem::path &path, backend device)
   auto invalid = photo.image;
   invalid.stack.insert (invalid.stack.begin () + 1,
                         { instance_id{ 9 }, temperature_settings{} });
-  _check (validate_order (invalid) == order_error::wrong_stage);
+  _check (validate_order (invalid).error ().what
+          == edit_problem::missing_fact);
   photo.use (reconstruction::vng4);
-  _check (validate_order (photo.image) == order_error::wrong_stage);
+  _check (validate_order (photo.image).error ().what
+          == edit_problem::missing_fact);
 }
 
 static void
@@ -362,11 +365,13 @@ _four_color (const std::filesystem::path &path, backend device)
                        reconstruction::markesteijn })
     {
       photo.use (method);
-      _check (validate_order (photo.image) == order_error::wrong_stage);
+      _check (validate_order (photo.image).error ().what
+              == edit_problem::missing_fact);
     }
   photo.method ()
       = demosaic_settings{ .method = reconstruction::vng4, .sharpen = true };
-  _check (validate_order (photo.image) == order_error::wrong_stage);
+  _check (validate_order (photo.image).error ().what
+          == edit_problem::missing_fact);
   photo.method () = demosaic_settings{ .method = reconstruction::vng4 };
 
   // a uniform patch returns its own linear Rec. 709 color, scaled by the green
@@ -425,8 +430,7 @@ _four_color (const std::filesystem::path &path, backend device)
       render_options options{ photo_bounds (patch.image, patch.decoded) };
       options.detail = true;
       const auto flat = evaluate_photo (
-          capture_request (std::make_shared<const edit> (patch.image),
-                           available, options),
+          capture_request (cases::valid (patch.image), available, options),
           patch.decoded);
       _check (flat.detail.has_value ());
       _close ((*flat.detail) (40, 40), 0);

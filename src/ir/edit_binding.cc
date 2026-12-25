@@ -13,14 +13,19 @@
 
 namespace dt
 {
-const operation_spec &
-operation (std::string_view name)
+const operation_spec *
+find_operation (std::string_view name)
 {
   for (const auto *spec : operations ())
     if (spec->name == name)
-      return *spec;
-  throw std::invalid_argument ("unknown image operation: "
-                               + std::string (name));
+      return spec;
+  return nullptr;
+}
+
+const operation_spec &
+operation (std::string_view name)
+{
+  return present (find_operation (name));
 }
 
 operation_fields
@@ -45,6 +50,9 @@ preset (std::string_view name, const operation_preset &choice)
   return { std::string (name), choice.fields };
 }
 
+// of a text, an array or a list
+static constexpr std::size_t max_field_items = 65536;
+
 bool
 valid_fields (const operation_fields &values,
               std::span<const field_spec> fields)
@@ -65,18 +73,19 @@ valid_fields (const operation_fields &values,
           i && (*i < field.min || *i > field.max))
         return false;
       if (const auto *a = std::get_if<std::vector<float>> (&v))
-        if (!std::ranges::all_of (*a,
-                                  [] (float x) { return std::isfinite (x); }))
+        if (a->size () > max_field_items
+            || !std::ranges::all_of (*a, [] (float x)
+                                       { return std::isfinite (x); }))
           return false;
       if (const auto *s = std::get_if<std::string> (&v);
-          s && s->find ('\0') != s->npos)
+          s && (s->size () > max_field_items || s->find ('\0') != s->npos))
         return false;
       if (const auto *shape = std::get_if<drawn_shape> (&v);
           shape && !valid_shape (*shape))
         return false;
       if (const auto *entries
           = std::get_if<std::vector<operation_record>> (&v))
-        if (entries->size () > 65536
+        if (entries->size () > max_field_items
             || !std::ranges::all_of (
                 *entries, [&] (const auto &e)
                   { return valid_fields (e.fields, field.record); }))
@@ -94,11 +103,11 @@ parameter_spec::parse (const operation_fields &saved) const
 std::optional<bound_operation>
 bind_operation (const operation_values &values)
 {
-  const auto &spec = operation (values.name);
-  auto settings = spec.parse (values.fields);
+  const auto *spec = find_operation (values.name);
+  auto settings = spec ? spec->parse (values.fields) : std::nullopt;
   if (!settings)
     return {};
-  return bound_operation{ &spec, *std::move (settings) };
+  return bound_operation{ spec, *std::move (settings) };
 }
 
 const layer_source *
@@ -137,15 +146,17 @@ rename_field (operation_fields &fields, const std::string &from,
 void
 upgrade_operation (operation_values &values, std::uint32_t version)
 {
-  const auto &spec = operation (values.name);
+  const auto *spec = find_operation (values.name);
+  if (!spec)
+    throw std::invalid_argument ("unknown image operation: " + values.name);
   if (version < 1)
     throw std::invalid_argument ("invalid operation version");
-  if (version > spec.version ())
+  if (version > spec->version ())
     throw std::invalid_argument (
         values.name + " settings were saved by a newer version of darktable");
   try
     {
-      for (const auto step : std::span (spec.upgrades).subspan (version - 1))
+      for (const auto step : std::span (spec->upgrades).subspan (version - 1))
         step (values.fields);
     }
   catch (const std::out_of_range &)
@@ -177,10 +188,10 @@ bound_operation::geometry (const operation_frame &frame) const
                         : unchanged (frame.bounds);
 }
 
-bool
-bound_operation::accepts (input_kind input) const
+const char *
+bound_operation::lacks (input_kind input) const
 {
-  return !spec->accepts || spec->accepts (settings, input);
+  return spec->lacks ? spec->lacks (settings, input) : nullptr;
 }
 
 sensor_levels

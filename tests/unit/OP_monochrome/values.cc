@@ -8,6 +8,7 @@
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -126,7 +127,7 @@ main (int argc, char **argv)
   p.fields.at ("highlights") = .35f;
   image.stack = { { instance_id{ 1 }, p, true, mask_id{ 2 } } };
   image.masks.emplace (mask_id{ 2 }, mask{ instance_id{ 1 }, .5f });
-  if (decode_edit (encode_edit (image)) != image)
+  if (*decode_edit (encode_edit (cases::valid (image))) != image)
     return 5;
   revision_resources available;
   available.originals.emplace (source.id (), source);
@@ -135,8 +136,8 @@ main (int argc, char **argv)
   facts.full = facts.active = frame;
   facts.working = image.working;
   const decoded_image original{ source.id (), facts, rgb };
-  const auto request = capture_request (std::make_shared<const edit> (image),
-                                        available, { frame });
+  const auto request
+      = capture_request (cases::valid (image), available, { frame });
   const auto reference = evaluate_photo (request, original);
   tile_stats stats;
   const auto tiled = evaluate_tiled (request, original, budget,

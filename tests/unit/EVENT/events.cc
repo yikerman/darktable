@@ -6,6 +6,7 @@
 */
 
 #include "ir/edit_events.h"
+#include "tests/unit/support/edits.h"
 
 using namespace dt;
 
@@ -40,7 +41,8 @@ main ()
           else
             calls.push_back (3);
         });
-  events.publish (live_edit{ session_id{ 7 }, {}, { instance_id{ 2 } } });
+  events.publish (
+      live_edit{ session_id{ 7 }, cases::valid (), { instance_id{ 2 } } });
   if (calls != std::vector{ 1, 2, 3, 4, 8, 5 })
     return 1;
 

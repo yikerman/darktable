@@ -21,37 +21,36 @@ _next_session ()
   return session_id{ next.fetch_add (1, std::memory_order_relaxed) };
 }
 
-edit_session::edit_session (edit initial)
-    : identity (_next_session ()),
-      history{ std::make_shared<const edit> (std::move (initial)) }
+edit_session::edit_session (snapshot initial)
+    : identity (_next_session ()), history{ initial }
 {
 }
 
 void
-edit_session::initialize (edit initial)
+edit_session::initialize (snapshot initial)
 {
   if (active || history.size () != 1 || !accepted ()->stack.empty ()
-      || initial.source != accepted ()->source)
+      || initial->source != accepted ()->source)
     throw std::logic_error ("cannot replace an active session");
-  history.front () = std::make_shared<const edit> (std::move (initial));
+  history.front () = initial;
 }
 
 void
 edit_session::append (snapshot next)
 {
-  history.resize (cursor + 1);
-  history.push_back (std::move (next));
+  history.erase (history.begin () + cursor + 1, history.end ());
+  history.push_back (next);
   ++cursor;
 }
 
 edit_result
-edit_session::apply (edit next)
+edit_session::apply (snapshot next)
 {
   if (active)
     return edit_result::rejected;
-  if (next == *accepted ())
+  if (*next == *accepted ())
     return edit_result::unchanged;
-  append (std::make_shared<const edit> (std::move (next)));
+  append (next);
   return edit_result::changed;
 }
 
@@ -68,13 +67,13 @@ edit_session::begin (instance_id target)
 }
 
 edit_result
-edit_session::update (gesture token, edit next)
+edit_session::update (gesture token, snapshot next)
 {
   if (active != token)
     return edit_result::rejected;
-  if (next == *preview)
+  if (*next == **preview)
     return edit_result::unchanged;
-  preview = std::make_shared<const edit> (std::move (next));
+  preview = next;
   return edit_result::changed;
 }
 
@@ -83,9 +82,9 @@ edit_session::finish (gesture token)
 {
   if (active != token)
     return edit_result::rejected;
-  const bool changed = *preview != *accepted ();
+  const bool changed = **preview != *accepted ();
   if (changed)
-    append (preview);
+    append (*preview);
   active.reset ();
   preview.reset ();
   return changed ? edit_result::changed : edit_result::unchanged;
@@ -96,7 +95,7 @@ edit_session::cancel (gesture token)
 {
   if (active != token)
     return edit_result::rejected;
-  const bool changed = *preview != *accepted ();
+  const bool changed = **preview != *accepted ();
   active.reset ();
   preview.reset ();
   return changed ? edit_result::changed : edit_result::unchanged;

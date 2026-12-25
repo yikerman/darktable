@@ -7,6 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/bauhaus/controls.h"
 #include "ui/gui/workspace.hpp"
@@ -94,7 +95,7 @@ main ()
     { shared,
       { first, threshold{ guide::candidate, channel::red, .5f }, .5f } }
   };
-  doc.editor.apply (initial);
+  doc.editor.apply (cases::valid (initial));
   if (!doc.save (store, events))
     return 2;
   const auto b = duplicate_version (store, events, a);

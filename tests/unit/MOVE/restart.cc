@@ -8,6 +8,7 @@
 #include "catalog/file_ops.h"
 #include "catalog/revision.h"
 #include "core/work_queue.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <csignal>
@@ -68,12 +69,12 @@ main ()
   {
     catalog_store store (paths.database);
     a = import_source (store, events, original);
-    auto image = std::make_shared<edit> ();
-    image->source = source;
+    edit image{};
+    image.source = source;
     revision_resources resources;
     resources.originals.emplace (source, photo);
-    head = save_revision (store, events, *find_version (store, a), image,
-                          resources)
+    head = save_revision (store, events, *find_version (store, a),
+                          cases::valid (image), resources)
                .value ();
     b = duplicate_version (store, events, a);
     moving

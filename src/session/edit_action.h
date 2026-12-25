@@ -65,6 +65,11 @@ struct add_instance
   std::optional<instance_id> before{};
   std::map<mask_id, mask> masks{};
 };
+// where the operation belongs by its order
+struct add_default
+{
+  instance item;
+};
 struct delete_instance
 {
   instance_id target;
@@ -88,8 +93,9 @@ struct redo
 
 using edit_command
     = std::variant<set_exposure, end_drag, set_enabled, add_instance,
-                   delete_instance, reorder, duplicate_group, undo, redo,
-                   replace_settings, select_revision, set_masks, set_blend>;
+                   add_default, delete_instance, reorder, duplicate_group,
+                   undo, redo, replace_settings, select_revision, set_masks,
+                   set_blend>;
 
 enum class action_result
 {

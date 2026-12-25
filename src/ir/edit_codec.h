@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "ir/edit.h"
+#include "ir/edit_order.h"
 #include <span>
 
 namespace dt
@@ -19,13 +19,16 @@ inline constexpr std::uint32_t edit_encoding = 3;
 // before it, some operations had a layout of their own
 inline constexpr std::uint32_t oldest_encoding = 3;
 
-// always writes current versions. invalid or unsupported edits throw
-// std::invalid_argument before publication
-std::vector<std::uint8_t> encode_edit (const edit &image);
-// any readable version becomes a current edit. stored bytes stay as they are
-edit decode_edit (std::span<const std::uint8_t> bytes);
+// always writes current versions
+std::vector<std::uint8_t> encode_edit (const valid_edit &image);
+// any readable version becomes a current edit. stored bytes stay as they are.
+// damaged, invalid or unsupported ones throw std::invalid_argument
+valid_edit decode_edit (std::span<const std::uint8_t> bytes);
+// a fragment is saved as an edit of no original
+std::vector<std::uint8_t> encode_fragment (const valid_fragment &parts);
+valid_fragment decode_fragment (std::span<const std::uint8_t> bytes);
 
-// some settings of an operation, chosen from complete ones
+// some settings of an operation, chosen from complete and valid ones
 struct partial_settings
 {
   operation_values values;

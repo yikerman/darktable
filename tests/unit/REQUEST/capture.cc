@@ -8,6 +8,7 @@
 #include "ir/request.h"
 #include "ops/crop/settings.h"
 #include "ops/exposure/settings.h"
+#include "tests/unit/support/edits.h"
 
 #include <stdexcept>
 
@@ -23,7 +24,7 @@ main ()
   image.source = source.id ();
   image.stack = { { instance_id{ 5 }, exposure_settings{ 1 } },
                   { instance_id{ 7 }, crop_settings{ .25f } } };
-  auto root = std::make_shared<const edit> (image);
+  const auto root = cases::valid (image);
 
   render_options options{ { 7, 13, 5, 3 } };
   options.purpose = render_purpose::export_file;
@@ -53,7 +54,6 @@ main ()
   catch (const std::invalid_argument &)
     {
     }
-  root.reset ();
   available = {};
 
   if (file->options.depth != precision::u16

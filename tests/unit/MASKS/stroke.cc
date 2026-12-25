@@ -8,6 +8,7 @@
 #include "ops/crop/settings.h"
 #include "ops/exposure/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/masks/editor.hpp"
 #include "ui/views/darkroom.hpp"
@@ -97,7 +98,7 @@ main ()
     auto initial = *doc.editor.current ();
     initial.stack = { { operation, exposure_settings{ 1 } },
                       { instance_id{ 2 }, crop_settings{ .2f, 0, .8f, 1 } } };
-    doc.editor.apply (initial);
+    doc.editor.apply (cases::valid (initial));
     if (!doc.save (store, events))
       return 2;
 

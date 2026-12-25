@@ -38,7 +38,7 @@ struct filter
   instance_id id;
   GtkWidget *area = nullptr;
   std::optional<gesture> active{};
-  std::shared_ptr<edit_session::snapshot> pending{};
+  std::shared_ptr<const edit_session::snapshot> pending{};
   float a = 0, b = 0, size = 2;
   gtk::connection picking{};
 
@@ -176,15 +176,17 @@ struct filter
   void
   pick ()
   {
-    pending
-        = std::make_shared<edit_session::snapshot> (context.editor.current ());
+    pending = std::make_shared<const edit_session::snapshot> (
+        context.editor.current ());
     context.pick_area (
         id, measurement_space::lab,
         [weak = std::weak_ptr (pending), this] (const picker_values &v)
           {
-            auto request = weak.lock ();
-            if (!request
-                || std::exchange (*request, {}) != context.editor.current ())
+            const auto request = weak.lock ();
+            if (!request)
+              return;
+            pending.reset ();
+            if (*request != context.editor.current ())
               return;
             const float spread = (v.maximum[1] - v.minimum[1])
                                  + (v.maximum[2] - v.minimum[2]);

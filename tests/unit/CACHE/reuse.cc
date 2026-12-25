@@ -49,7 +49,7 @@ main ()
   available.originals.emplace (source.id (), source);
   const instance_id first{ 3 }, second{ 4 };
   const mask_id shared{ 8 };
-  auto image = initial_edit (input);
+  edit image = *initial_edit (input);
   image.stack = { { first, exposure_settings{ 1 }, true, shared },
                   { second, exposure_settings{ -1 }, true, shared } };
   image.masks.emplace (
@@ -61,10 +61,7 @@ main ()
                                     measurement_space::working,
                                     { 0, 0, 1, 1 } });
   auto capture = [&]
-    {
-      return capture_request (std::make_shared<const edit> (image), available,
-                              options);
-    };
+    { return capture_request (cases::valid (image), available, options); };
   auto key = [&] { return make_cache_key (*capture (), input); };
 
   const auto a = capture ();
@@ -192,8 +189,8 @@ main ()
   auto two = bind (DT_COLORSPACE_LIN_REC2020);
   auto requested = [&] (const bound_target &target)
     {
-      return capture_request (std::make_shared<const edit> (image), available,
-                              options, target);
+      return capture_request (cases::valid (image), available, options,
+                              target);
     };
   auto differs =
       [&] (const bound_target &lhs, const bound_target &rhs, cache_stage stage)
@@ -249,15 +246,15 @@ main ()
   cache.clear ();
 
   options = { input.rgb ().bounds () };
-  image = initial_edit (input);
+  image = *initial_edit (input);
   const revision_id nested{ 12 };
   image.stack = { { first, overlay_settings{ { nested, first } } } };
-  auto layer = initial_edit (input);
+  edit layer = *initial_edit (input);
   layer.stack = { { first, exposure_settings{ 1 } },
                   { second, exposure_settings{ 2 } } };
   auto nested_key = [&]
     {
-      available.revisions[nested] = std::make_shared<const edit> (layer);
+      available.revisions.insert_or_assign (nested, cases::valid (layer));
       return key ();
     };
   const auto kl = nested_key ();
@@ -279,7 +276,7 @@ main ()
   const auto raw_source = pinned_source::read (raw_path).value ();
   const auto raw = decode_source (raw_source);
   available.originals.emplace (raw.source, raw_source);
-  image = initial_edit (raw);
+  image = *initial_edit (raw);
   image.stack.back ().params = channelmixerrgb_settings{};
   image.stack.push_back (
       { instance_id{ 5 }, exposure_settings{ 0, 0, true, 40 } });
@@ -326,7 +323,7 @@ main ()
     return 33;
 
   options = { { 1, 1, 2, 1 } };
-  image = initial_edit (input);
+  image = *initial_edit (input);
   image.stack.push_back (
       { first, exposure_settings{ .compensate_bias = true } });
   const auto manual = key ();
@@ -374,13 +371,13 @@ main ()
   if (irrelevant != key ())
     return 39;
 
-  image = initial_edit (input);
+  image = *initial_edit (input);
   const auto prior = key ();
   cases::write_chart (chart, 1, false);
   const auto changed = pinned_source::read (chart).value ();
   const auto replaced = decode_source (changed);
   available.originals.emplace (changed.id (), changed);
-  image = initial_edit (replaced);
+  image = *initial_edit (replaced);
   if (make_cache_key (*capture (), replaced) == prior
       || _same (input.rgb (), replaced.rgb ()))
     return 40;

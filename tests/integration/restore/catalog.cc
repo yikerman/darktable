@@ -11,6 +11,7 @@
 #include "session/prepare_import.h"
 #include "session/session_store.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <fstream>
@@ -52,7 +53,7 @@ main ()
             { instance_id{ 2 }, exposure_settings{ -1 }, false, matte } };
     value.masks.emplace (matte, mask{ instance_id{ 1 }, pixels.id () });
     doc.resources.assets.emplace (pixels.id (), pixels);
-    doc.editor.apply (value);
+    doc.editor.apply (cases::valid (value));
     if (!doc.save (store, events))
       return 1;
     first = doc.version ().head.value ();
@@ -61,7 +62,7 @@ main ()
                   { .rating = 5,
                     .tags = { { "portrait", true } },
                     .metadata = { { "title", "window" } } });
-    save_style (store, "soft", value, doc.resources);
+    save_style (store, "soft", cases::fragment (value), doc.resources);
     auto targets = freeze_style_targets (store, { 1, { a, b } });
     const auto change
         = apply_style (store, events, targets, load_style (store, "soft"));
@@ -117,11 +118,11 @@ main ()
     auto stale = document_session::open (restored, a);
     auto next = *one.editor.current ();
     next.stack.front ().name = "new";
-    one.editor.apply (next);
+    one.editor.apply (cases::valid (next));
     if (!one.save (restored, events))
       return 9;
     next.stack.front ().name = "competing";
-    stale.editor.apply (next);
+    stale.editor.apply (cases::valid (next));
     if (stale.save (restored, events) || !stale.dirty ())
       return 10;
   }

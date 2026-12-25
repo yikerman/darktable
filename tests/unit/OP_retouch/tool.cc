@@ -8,6 +8,7 @@
 #include "ops/retouch/tool.h"
 #include "ops/retouch/settings.h"
 #include "session/edit_session.h"
+#include "tests/unit/support/edits.h"
 
 #include <cmath>
 #include <cstdio>
@@ -41,7 +42,7 @@ main ()
   const instance_id id{ 1 };
   edit image{};
   image.stack = { { id, defaults ("retouch") } };
-  edit_session session (image);
+  edit_session session (cases::valid (image));
   const auto values = [&] (const edit &e)
     { return e.stack[0].params.as<retouch_settings> (); };
   const auto change = [&] (const retouch_settings &v)
@@ -49,7 +50,7 @@ main ()
       auto next = *session.accepted ();
       next.stack[0].params = v;
       _check (valid_operation (v));
-      return next;
+      return cases::valid (next);
     };
 
   // start a clone circle, cancel, then draw a healing path

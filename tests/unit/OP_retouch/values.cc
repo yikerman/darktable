@@ -12,6 +12,7 @@
 #include "runtime/tiles.h"
 #include "session/automation/handlers.h"
 #include "session/edit_session.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -201,7 +202,7 @@ struct photograph
   {
     revision_resources available;
     available.originals.emplace (source.id (), source);
-    return capture_request (std::make_shared<const edit> (root), available,
+    return capture_request (cases::valid (root), available,
                             std::move (options));
   }
 
@@ -739,22 +740,23 @@ _state ()
   const pixel_rect frame{ 0, 0, 40, 30 };
   photograph photo (_image (frame, _texture),
                     { _retouch (_many (frame, 5, 9, 4), 4, 2) });
-  const auto saved = encode_edit (photo.root);
-  _check (decode_edit (saved) == photo.root);
+  const auto saved = encode_edit (cases::valid (photo.root));
+  _check (*decode_edit (saved) == photo.root);
 
   // undo restores the shape together with its algorithm and its place in the
   // order
-  edit_session session (photo.root);
+  edit_session session (cases::valid (photo.root));
   auto next = photo.root;
   auto &list = std::get<std::vector<operation_record>> (
       next.stack[0].params.fields.at ("strokes"));
   std::rotate (list.begin (), list.begin () + 3, list.end ());
   list.pop_back ();
   move_shape (std::get<drawn_shape> (list[0].fields.at ("shape")), .1f, 0);
-  _check (next != photo.root && session.apply (next) == edit_result::changed);
+  _check (next != photo.root
+          && session.apply (cases::valid (next)) == edit_result::changed);
   _check (session.undo () && *session.current () == photo.root
           && session.redo () && *session.current () == next);
-  _check (decode_edit (encode_edit (*session.current ())) == next);
+  _check (*decode_edit (encode_edit (session.current ())) == next);
 
   auto p = _retouch ({ _repair (healed, frame, 5, 5, 2) }, 3, 3);
   const auto invalid = [&] (const char *key, field_value value, bool entry)
@@ -766,8 +768,6 @@ _state ()
                            : bad.fields;
       fields[key] = std::move (value);
       _check (!valid_operation (bad));
-      photo.root.stack[0].params = bad;
-      _rejects ([&] { encode_edit (photo.root); });
     };
   invalid ("layer", 17, true);
   invalid ("algorithm", 4, true);

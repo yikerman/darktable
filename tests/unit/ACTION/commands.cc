@@ -7,6 +7,7 @@
 
 #include "ops/exposure/settings.h"
 #include "session/edit_action.h"
+#include "tests/unit/support/edits.h"
 using namespace dt;
 
 int
@@ -20,7 +21,7 @@ main ()
   image.masks
       = { { shared,
             { a, threshold{ guide::candidate, channel::red, .5f } } } };
-  edit_session session (image), reopened (image);
+  edit_session session (cases::valid (image)), reopened (cases::valid (image));
   const auto id = session.id ();
   edit_events events;
   edit_actions actions (session, events);

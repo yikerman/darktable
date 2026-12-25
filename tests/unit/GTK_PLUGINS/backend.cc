@@ -60,7 +60,7 @@ main ()
     return 1;
   if (operation ("velvia").name != std::string_view ("velvia")
       || !_rejects ([] { kernel_for ("libvelvia.so"); })
-      || !_rejects ([] { operation ("../../../plugins/velvia"); }))
+      || find_operation ("../../../plugins/velvia"))
     return 2;
   for (const auto *op : operations ())
     {

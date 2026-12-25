@@ -1,4 +1,5 @@
 add_library(dt_events STATIC edit_events.cc)
+target_link_libraries(dt_events PUBLIC dt_order)
 
 add_library(dt_shape STATIC masks/shape.cc)
 

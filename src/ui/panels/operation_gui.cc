@@ -57,7 +57,7 @@ struct fields
   GtkWidget *presets = nullptr;
   std::list<tint_picker> tints{};
   // a second picker supersedes the first even when the edit stays the same
-  std::shared_ptr<edit_session::snapshot> pending{};
+  std::shared_ptr<const edit_session::snapshot> pending{};
 
   void
   replace (const char *key, field_value value)
@@ -171,7 +171,7 @@ _pick (tint_picker *p)
 {
   auto &owner = p->owner;
   const auto request = owner.context.pick;
-  owner.pending = std::make_shared<edit_session::snapshot> (
+  owner.pending = std::make_shared<const edit_session::snapshot> (
       owner.context.editor.current ());
   request (owner.id,
            [weak = std::weak_ptr (owner.pending), p] (std::array<float, 3> rgb)
@@ -179,8 +179,8 @@ _pick (tint_picker *p)
                const auto ticket = weak.lock ();
                if (!ticket)
                  return;
-               const auto root = std::exchange (*ticket, {});
-               if (root && root == p->owner.context.editor.current ())
+               p->owner.pending.reset ();
+               if (*ticket == p->owner.context.editor.current ())
                  p->apply (rgb);
              });
 }

@@ -6,7 +6,6 @@
 */
 
 #include "ir/prepare.h"
-#include "ir/edit_order.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -26,7 +25,7 @@ static void
 _steps (prepared_stage &stage, const stage_inputs &needed,
         const render_options &options, sample_format rgb)
 {
-  const auto &image = *stage.image;
+  const auto &stack = stage.image->stack;
   const auto format = [&] (picture p)
     {
       return p == picture::rgb
@@ -34,22 +33,23 @@ _steps (prepared_stage &stage, const stage_inputs &needed,
                  : sample_format{ color_model::none, channel_role::sensor };
     };
   sensor_levels saturation{ 1, 1, 1, 1 };
-  for (const auto &item : image.stack)
+  for (std::size_t i = 0; i < stack.size (); ++i)
     {
+      const auto &item = stack[i];
       const bool bypass
           = !stage.key.revision && options.unframed.contains (item.id);
       const bool apply = item.enabled && !bypass;
-      auto op = present (bind_operation (item.params));
+      const auto &op = stage.image.operations ()[i];
       auto change
           = apply ? op.geometry (stage.frame) : unchanged (stage.frame.bounds);
       const auto to = next (change.bounds);
       const auto levels = apply ? op.saturation (saturation) : saturation;
       const auto &spec = *op.spec;
       stage.steps.push_back (
-          { .index = stage.steps.size (),
+          { .index = i,
             .apply = apply,
             .candidate = needed.candidates.contains (item.id) && !bypass,
-            .op = std::move (op),
+            .op = op,
             .frame = stage.frame,
             .change = std::move (change),
             .saturation = saturation,
@@ -68,15 +68,11 @@ _dependencies (prepared_stage &stage, const stage_inputs &needed,
                const render_options &options, bool root)
 {
   const auto &image = *stage.image;
-  std::vector<mask_id> ordered;
-  if (validate_order (image, &ordered) != order_error::none)
-    throw std::invalid_argument ("invalid edit order");
-
   std::map<instance_id, std::size_t> position;
   for (const auto &step : stage.steps)
     position.emplace (image.stack[step.index].id, step.index);
   std::map<mask_id, std::size_t> last;
-  for (auto id : ordered)
+  for (auto id : stage.image.masks ())
     {
       if (!needed.masks.contains (id))
         continue;
@@ -138,10 +134,6 @@ prepare_render (request_ptr request,
                             {} };
       const auto &image = *stage.image;
       const auto &needed = closure.inputs.at (key);
-      if (image.working != DT_COLORSPACE_LIN_REC709
-          && image.working != DT_COLORSPACE_LIN_REC2020)
-        throw std::invalid_argument ("unsupported working profile");
-
       stage.frame = original (image);
       stage.detail = root && options.detail;
       _steps (stage, needed, options, rgb);

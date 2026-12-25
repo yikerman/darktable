@@ -9,6 +9,7 @@
 #include "fixture.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
+#include "tests/unit/support/edits.h"
 
 #include <fstream>
 
@@ -126,7 +127,7 @@ versions (workspace &w, std::int64_t a, std::int64_t b)
   auto document = document_session::open (w.store, version_id{ a });
   auto next = *document.editor.current ();
   next.stack.back ().enabled = false;
-  document.editor.apply (next);
+  document.editor.apply (cases::valid (next));
   check (document.save (w.store, w.events));
   const auto winner = w.head (a);
   while (!outcome_b)
@@ -505,7 +506,26 @@ raw (workspace &w)
          == outcome::invalid);
 
   done (w.run ("save_style", { { "name", "raw look" }, { "image", id } }));
-  check (load_style (w.store, "raw look").fragment.stack.size () == 2);
+  check (load_style (w.store, "raw look").fragment->stack.size () == 2);
+  // the one that lacks the histogram stays as it is, the others go on
+  const auto rgb_head = w.head (1), raw_head = w.head (id);
+  for (const bool overwrite : { false, true })
+    {
+      const auto applied
+          = w.run ("apply_style", { { "name", "raw look" },
+                                    { "images", list{ std::int64_t (1), id } },
+                                    { "overwrite", overwrite } });
+      done (applied);
+      const auto &body = *applied.body.as<record> ();
+      const auto &refused = *body.at ("refused").as<list> ();
+      check (body.at ("images").as<list> ()->size () == 1
+             && refused.size () == 1);
+      const auto &reason = *refused[0].as<record> ();
+      check (reason.at ("id") == value (std::int64_t (1))
+             && *reason.at ("reason").as<std::string> ()
+                    == "exposure needs the histogram of a raw file");
+      check (w.head (1) == rgb_head && w.head (id) != raw_head);
+    }
   done (w.run ("reset_history", { { "images", list{ id } } }));
   check (load_revision (w.store, w.head (id)).root->stack == imported);
   done (w.run ("apply_style", { { "name", "raw look" },

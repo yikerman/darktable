@@ -7,6 +7,7 @@
 
 #include "ops/crop/settings.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "ui/views/darkroom.hpp"
 
@@ -77,7 +78,7 @@ main ()
     const instance_id id{ 7 };
     image.stack = { { id, defaults ("monochrome") },
                     { instance_id{ 8 }, crop_settings{ .2f, 0, .8f, 1 } } };
-    doc.editor.apply (image);
+    doc.editor.apply (cases::valid (image));
     if (!doc.save (store, events))
       return 2;
     darkroom room (app, store, events, queue);

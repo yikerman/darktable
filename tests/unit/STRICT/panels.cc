@@ -8,7 +8,9 @@
 #include "codecs/input.h"
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
+#include "ops/rawprepare/settings.h"
 #include "runtime/photo.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 #include "ui/bauhaus/controls.h"
@@ -135,15 +137,20 @@ _controls (photograph &photo)
         {
           auto raw = *original;
           raw.input = input_kind::bayer;
-          raw.stack = { { id, defaults (name) }, other };
-          editor.apply (raw);
-          raw.stack.erase (raw.stack.begin ());
+          raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
+                        { instance_id{ 2 }, demosaic_settings{} },
+                        other };
+          if (raw.stack[1].params.name == name)
+            raw.stack[1].id = id;
+          else
+            raw.stack.insert (raw.stack.begin () + 1, { id, defaults (name) });
+          editor.apply (cases::valid (raw));
           const panel_context context{ editor, actions, photo.events, {},
                                        0,      {},      {},           source };
           const auto *def = _panel (name);
           auto panel = def->build (context, id);
           g_object_ref_sink (panel.widget);
-          editor.apply (raw);
+          editor.apply (original);
           const auto before = editor.current ();
           check (_operate (panel.widget) > 1 && editor.current () == before);
           panel.unbind ();

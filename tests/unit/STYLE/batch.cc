@@ -7,6 +7,7 @@
 
 #include "catalog/catalog_schema/sql.h"
 #include "catalog/edit_style.h"
+#include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
 #include "ops/rawprepare/settings.h"
@@ -69,12 +70,11 @@ main ()
   revision_resources resources;
   resources.originals.try_emplace (initial.source);
   const auto layer
-      = save_revision (store, events, initial,
-                       std::make_shared<const edit> (base), resources)
+      = save_revision (store, events, initial, cases::valid (base), resources)
             .value ();
   const pinned_asset raster (std::array<std::uint8_t, 2>{ 42, 13 });
   resources.assets.emplace (raster.id (), raster);
-  resources.revisions[layer] = std::make_shared<const edit> (base);
+  resources.revisions.insert_or_assign (layer, cases::valid (base));
 
   auto fragment = base;
   fragment.stack.push_back (
@@ -89,11 +89,11 @@ main ()
   fragment.masks.emplace (mask_id{ 3 }, mask{ instance_id{ 1 }, .25f });
   fragment.masks.emplace (mask_id{ 8 },
                           mask{ instance_id{ 1 }, raster.id () });
-  save_style (store, "shared", fragment, resources);
+  save_style (store, "shared", cases::fragment (fragment), resources);
   save_preset (store, "boost", { exposure_settings{ 2, -.5f }, { "ev" } });
   try
     {
-      save_style (store, "missing", fragment);
+      save_style (store, "missing", cases::fragment (fragment));
       return 1;
     }
   catch (const std::invalid_argument &)
@@ -101,14 +101,8 @@ main ()
     }
   auto sensor = fragment;
   sensor.stack[0].params = rawprepare_settings{};
-  try
-    {
-      save_style (store, "unsupported", sensor, resources);
-      return 2;
-    }
-  catch (const std::invalid_argument &)
-    {
-    }
+  if (validate_fragment ({ sensor.stack, sensor.masks }))
+    return 2;
   if (style_names (store) != std::vector<std::string>{ "shared" }
       || preset_names (store, "exposure")
              != std::vector<std::string>{ "boost" })
@@ -121,17 +115,16 @@ main ()
       || !style.resources.revisions.contains (layer))
     return 4;
   auto preset = load_preset (reopened, "boost");
-  auto partial = fragment;
-  if (!apply_preset (partial, instance_id{ 7 }, preset))
-    return 5;
   auto expected = fragment;
   cases::set (expected.stack[1].params, &exposure_settings::ev, 2);
-  if (partial != expected || apply_preset (partial, instance_id{ 9 }, preset))
+  if (*present (apply_preset (fragment, instance_id{ 7 }, preset)) != expected
+      || apply_preset (fragment, instance_id{ 9 }, preset))
     return 6;
   // an RGB picture has no sensor codes to measure
   preset.values = exposure_settings{ .ev = 4, .deflicker = true };
   preset.keys.push_back ("deflicker");
-  if (apply_preset (partial, instance_id{ 7 }, preset) || partial != expected)
+  if (apply_preset (fragment, instance_id{ 7 }, preset).error ().what
+      != edit_problem::missing_fact)
     return 7;
 
   browse_session browse;
@@ -199,4 +192,35 @@ main ()
   if (!overlap || undo_style (store, events, current)
       || find_version (store, a)->head != original_a || changes.size () != 8)
     return 15;
+
+  // a photograph that lacks what the style follows keeps its edit
+  const auto shot = paths.output / "shot";
+  std::ofstream (shot) << "b";
+  const auto c = import_source (store, events, shot);
+  edit raw{};
+  raw.input = input_kind::bayer;
+  raw.source = find_version (store, c)->source;
+  raw.stack = { { instance_id{ 1 }, rawprepare_settings{} },
+                { instance_id{ 2 }, demosaic_settings{} } };
+  revision_resources offline;
+  offline.originals.try_emplace (raw.source);
+  if (!save_revision (store, events, *find_version (store, c),
+                      cases::valid (raw), offline))
+    return 16;
+  edit measured{};
+  measured.stack
+      = { { instance_id{ 1 }, exposure_settings{ .deflicker = true } } };
+  const edit_style follows{ cases::fragment (measured), {} };
+  const auto unchanged = find_version (store, a)->head;
+  const auto partly = apply_style (
+      store, events,
+      std::array{ *find_version (store, a), *find_version (store, c) },
+      follows);
+  if (!partly || partly->updates.size () != 1
+      || partly->updates[0].before.id != c || partly->refused.size () != 1
+      || partly->refused[0].target.id != a
+      || partly->refused[0].reason.what != edit_problem::missing_fact
+      || partly->refused[0].reason.operation != "exposure"
+      || find_version (store, a)->head != unchanged)
+    return 17;
 }

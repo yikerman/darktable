@@ -22,11 +22,14 @@ extern const operation_spec channelmixerrgb_spec = operation_definition<s>{
               { "y", &s::y, "y chromaticity", .15, .7, .0001, 4 } },
   .valid = [] (const s &p) { return p.x + p.y < 1; },
   .order = 28.5,
-  .accepts =
+  .lacks =
       [] (const s &p, input_kind kind)
     {
-      return p.illuminant == scene_illuminant::custom
-             || (kind != input_kind::rgb && kind != input_kind::monochrome);
+      return p.illuminant != scene_illuminant::custom
+                     && (kind == input_kind::rgb
+                         || kind == input_kind::monochrome)
+                 ? "the white balance of a raw file"
+                 : nullptr;
     }
 };
 }

@@ -8,6 +8,7 @@
 #include "ir/edit_codec.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/operations.h"
 
 #include <cmath>
@@ -205,10 +206,10 @@ main (int argc, char **argv)
   for (int choice : { 0, 1 })
     {
       local.fields.at ("algorithm") = choice;
-      if (decode_edit (encode_edit (image)) != image)
+      if (*decode_edit (encode_edit (cases::valid (image))) != image)
         return 8;
-      const auto request = capture_request (
-          std::make_shared<const edit> (image), available, { bounds });
+      const auto request
+          = capture_request (cases::valid (image), available, { bounds });
       const auto reference = evaluate_photo (request, original);
       tile_stats stats;
       const auto tiled = evaluate_tiled (request, original, budget,

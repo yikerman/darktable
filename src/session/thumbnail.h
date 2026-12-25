@@ -29,7 +29,7 @@ struct thumbnail_request
   thumbnail_kind kind;
   int extent;
   bound_target monitor;
-  std::shared_ptr<const edit> root;
+  std::optional<valid_edit> root; // null for the default edit
   revision_resources resources;
 };
 

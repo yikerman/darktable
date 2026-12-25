@@ -312,11 +312,11 @@ struct panel_stack::state : std::enable_shared_from_this<state>
   bool
   preset (instance_id id, const std::string &name)
   {
-    auto next = *context.editor.current ();
-    if (!apply_preset (next, id, load_preset (store, name)))
-      return false;
-    return send (
-        replace_settings{ id, present (find_instance (next, id)).params });
+    const auto next = apply_preset (*context.editor.current (), id,
+                                    load_preset (store, name));
+    return next
+           && send (replace_settings{
+               id, present (find_instance (**next, id)).params });
   }
 
   GtkPopover *

@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "ir/edit.h"
+#include "ir/edit_order.h"
 #include <memory>
 #include <span>
 
@@ -32,9 +32,9 @@ enum class edit_result
 class edit_session
 {
 public:
-  using snapshot = std::shared_ptr<const edit>;
+  using snapshot = valid_edit;
 
-  explicit edit_session (edit initial);
+  explicit edit_session (snapshot initial);
   edit_session (const edit_session &) = delete;
   session_id
   id () const
@@ -44,7 +44,7 @@ public:
   snapshot
   current () const
   {
-    return active ? preview : history[cursor];
+    return active ? *preview : history[cursor];
   }
   snapshot
   accepted () const
@@ -57,10 +57,10 @@ public:
     return active;
   }
 
-  void initialize (edit initial);
-  edit_result apply (edit next);
+  void initialize (snapshot initial);
+  edit_result apply (snapshot next);
   std::optional<gesture> begin (instance_id instance);
-  edit_result update (gesture token, edit next);
+  edit_result update (gesture token, snapshot next);
   edit_result finish (gesture token);
   edit_result cancel (gesture token);
   std::span<const snapshot>
@@ -80,6 +80,6 @@ private:
   std::size_t cursor = 0;
   std::uint64_t sequence = 0;
   std::optional<gesture> active;
-  snapshot preview;
+  std::optional<snapshot> preview; // while a gesture is active
 };
 }

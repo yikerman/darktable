@@ -309,6 +309,7 @@ extern const operation_spec retouch_spec = operation_definition<s>{
                 .digits = 0 } },
   .needs = _needs,
   .memory = _memory,
+  .order = 20,
   .view = parameters<v> (
       { { .key = "layer",
           .value = &v::layer,

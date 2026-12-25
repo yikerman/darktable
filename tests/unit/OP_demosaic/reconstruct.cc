@@ -13,6 +13,7 @@
 #include "ops/temperature/settings.h"
 #include "runtime/operation.h"
 #include "runtime/tiles.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 #include "tests/unit/support/render.h"
 
@@ -119,7 +120,7 @@ main (int argc, char **argv)
       auto source = pinned_source::read (path).value ();
       auto decoded = decode_source (source);
       decoded.facts.iso = 800;
-      auto image = initial_edit (decoded);
+      edit image = *initial_edit (decoded);
       _check (xtrans == (image.input == input_kind::xtrans));
       auto &settings = image.stack[2].params;
       _check (settings.as<demosaic_settings> ().method
@@ -142,15 +143,14 @@ main (int argc, char **argv)
       const auto frame = photo_bounds (image, decoded);
       const auto render = [&]
         {
-          return capture_request (std::make_shared<const edit> (image),
-                                  resources, { frame });
+          return capture_request (cases::valid (image), resources, { frame });
         };
       const auto verify = [&] (const demosaic_settings &p)
         {
           std::fprintf (stderr, "method %u, green %u, sharpen %d\n",
                         unsigned (p.method), unsigned (p.greens), p.sharpen);
           settings = p;
-          _check (decode_edit (encode_edit (image)) == image);
+          _check (*decode_edit (encode_edit (cases::valid (image))) == image);
           const auto expected = run (raw, facts, p, backend::cpu);
           _same (run (raw, facts, p, device), expected, .0004f);
           const auto request = render ();
@@ -173,14 +173,8 @@ main (int argc, char **argv)
           if (!p.valid (image.input))
             {
               settings = p;
-              try
-                {
-                  render ();
-                  return 2;
-                }
-              catch (const std::invalid_argument &)
-                {
-                }
+              if (validate_order (image))
+                return 2;
               continue;
             }
           verify (p);
@@ -244,7 +238,7 @@ main (int argc, char **argv)
     for (int x = 0; x < 1007; ++x)
       codes (x, y) = 1024;
   large_input.pixels = codes;
-  auto edit = initial_edit (large_input);
+  edit edit = *initial_edit (large_input);
   auto d = edit.stack[2].params.as<demosaic_settings> ();
   d.sharpen = true;
   d.radius = 0;
@@ -253,9 +247,8 @@ main (int argc, char **argv)
   edit.stack[2].params = d;
   revision_resources available;
   available.originals.emplace (edit.source, pinned_source::read (path));
-  const auto request
-      = capture_request (std::make_shared<const dt::edit> (edit), available,
-                         { { 501, 503, 29, 31 } });
+  const auto request = capture_request (cases::valid (edit), available,
+                                        { { 501, 503, 29, 31 } });
   tile_stats statistics;
   const auto cropped
       = evaluate_tiled (request, large_input, memory_budget (32 << 20),

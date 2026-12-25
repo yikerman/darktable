@@ -10,6 +10,7 @@
 #include "ops/demosaic/settings.h"
 #include "ops/exposure/settings.h"
 #include "ops/overlay/settings.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/render.h"
 
 #include <cstdio>
@@ -80,8 +81,7 @@ _pictures ()
           const float opacity = random () % 8 ? 1 : .5f;
           const auto op = present (bind_operation (params));
           expected
-              = expected && spec->reads == now
-                && (now == picture::rgb || op.accepts (image.input))
+              = expected && spec->reads == now && !op.lacks (image.input)
                 && (enabled || spec->reads == spec->gives)
                 && (opacity == 1 || (now == picture::rgb && !spec->geometry));
           now = spec->gives;
@@ -89,10 +89,10 @@ _pictures ()
               { instance_id{ n + 1 }, params, enabled, {}, opacity });
         }
       expected = expected && now == picture::rgb;
-      _check ((validate_order (image) == order_error::none) == expected);
+      _check (validate_order (image).has_value () == expected);
       valid += expected && image.stack.size () > 2;
       if (expected)
-        _check (decode_edit (encode_edit (image)) == image);
+        _check (*decode_edit (encode_edit (cases::valid (image))) == image);
     }
   _check (valid > 100);
 }
@@ -110,34 +110,42 @@ _initial ()
                                 { color_model::none, channel_role::sensor })
       };
       const auto image = initial_edit (original);
-      _check (image.input == kind
-              && validate_order (image) == order_error::none);
+      _check (image->input == kind);
       double order = 0;
-      for (const auto &item : image.stack)
+      for (const auto &op : image.operations ())
         {
-          const auto &spec = operation (item.params.name);
-          _check (spec.order >= order);
-          order = spec.order;
+          _check (op.spec->order >= order);
+          order = op.spec->order;
         }
-      _check (sensor_steps (image)
-              == (kind == input_kind::rgb          ? 0
-                  : kind == input_kind::monochrome ? 2
-                                                   : 3));
       for (const auto *spec : operations ())
         {
-          auto next = image;
           auto params = defaults (spec->name);
+          if (spec->name == demosaic_settings::name)
+            params = default_demosaic (kind);
           if (layer_of (params))
             layer_of (params)->revision = revision_id{ 1 };
-          const bool fits
-              = present (bind_operation (params)).accepts (kind)
-                && spec->reads == spec->gives
+          const bool reads
+              = spec->reads == spec->gives
                 && (spec->reads == picture::rgb || kind != input_kind::rgb);
-          const auto result = insert_instance (
-              next, { instance_id{ 99 }, params }, place_for (image, *spec));
-          _check ((result == order_error::none) == fits
-                  || spec->reads == picture::rgb);
+          const auto next
+              = insert_default (*image, { instance_id{ 99 }, params });
+          _check (
+              next.has_value ()
+              == (reads && !present (bind_operation (params)).lacks (kind)));
+          if (!next)
+            continue;
+          // the order stays complete, and removing it gives the edit back
+          _check (std::ranges::is_sorted (
+              next->operations (), {}, [] (const bound_operation &op)
+                { return std::pair (op.spec->reads, op.spec->order); }));
+          _check (*present (remove_instance (**next, instance_id{ 99 }))
+                  == *image);
         }
+      // another original takes over what follows the sensor
+      const auto rest = present (detach (image));
+      _check (std::ranges::all_of (
+          rest->stack, [] (const instance &item)
+            { return operation (item.params.name).reads == picture::rgb; }));
     }
 }
 
@@ -156,7 +164,7 @@ _frames ()
           image_buffer::allocate ({ 0, 0, 21, 14 },
                                   { color_model::none, channel_role::sensor })
         };
-        const auto image = initial_edit (original);
+        const edit image = *initial_edit (original);
         auto frame = original_frame (original);
         std::optional<frame_change> all;
         for (const auto &item : image.stack)

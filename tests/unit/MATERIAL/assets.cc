@@ -11,6 +11,7 @@
 #include "ops/exposure/settings.h"
 #include "runtime/tiles.h"
 #include "tests/unit/INPUT/fixtures.h"
+#include "tests/unit/support/edits.h"
 #include "tests/unit/support/profile.h"
 
 #include <cmath>
@@ -171,14 +172,16 @@ main ()
         plane (x, y) = ((x + y) % 5) * .25f;
 
     const auto raster = encode_raster (plane);
-    auto image = std::make_shared<edit> ();
-    image->source = version.source;
-    image->stack = { { producer, exposure_settings{ 1 }, true, selected } };
-    image->masks.emplace (selected, mask{ producer, raster.id () });
+    edit image{};
+    image.source = version.source;
+    image.stack = { { producer, exposure_settings{ 1 }, true, selected } };
+    image.masks.emplace (selected, mask{ producer, raster.id () });
     revision_resources resources;
     resources.originals.emplace (version.source, pinned_source::read (file));
     resources.assets.emplace (raster.id (), raster);
-    head = save_revision (store, events, version, image, resources).value ();
+    head = save_revision (store, events, version, cases::valid (image),
+                          resources)
+               .value ();
   }
 
   auto reopened = catalog_store::read_only (paths.database);

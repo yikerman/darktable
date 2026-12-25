@@ -19,22 +19,20 @@ namespace dt
 void save_preset (catalog_store &store, std::string_view name,
                   const partial_settings &preset);
 partial_settings load_preset (catalog_store &store, std::string_view name);
-bool apply_preset (edit &image, instance_id target,
-                   const partial_settings &preset);
+[[nodiscard]] edit_change apply_preset (edit image, instance_id target,
+                                        const partial_settings &preset);
 std::vector<std::string> preset_names (catalog_store &store,
                                        std::string_view operation);
 
+// the target keeps its own original, working space and output profile
 struct edit_style
 {
-  edit fragment;
+  valid_fragment fragment;
   revision_resources resources;
 };
 
-// the fragment contributes operations and masks. the target keeps its own
-// original, working space and output profile
-void append_style (edit &image, const edit &fragment);
 void save_style (catalog_store &store, std::string_view name,
-                 const edit &fragment,
+                 const valid_fragment &fragment,
                  const revision_resources &resources = {});
 edit_style load_style (catalog_store &store, std::string_view name);
 bool remove_style (catalog_store &store, std::string_view name);
@@ -49,7 +47,14 @@ struct style_change
     version_info before;
     revision_id after;
   };
+  struct refusal
+  {
+    version_info target;
+    edit_error reason;
+  };
   std::vector<update> updates;
+  // of targets that the style does not fit. they stay as they are
+  std::vector<refusal> refused{};
 };
 
 // a conflict leaves all heads unchanged and publishes nothing

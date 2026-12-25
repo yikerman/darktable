@@ -102,8 +102,7 @@ _within_bound (GtkApplication *app, const std::filesystem::path &catalog,
   // undo works across saves and is saved itself
   check (d.run ("undo"));
   wait ([&] { return _stored (other, id) == 2; }, bound + slack);
-  check (d.run ("redo")
-         && d.editor ()->current ()->document.editor.accepted ());
+  check (d.run ("redo"));
 
   // leaving does not wait for the timer, and does not ask
   check (d.show ("lighttable") && _stored (other, id) == 2.5f);
@@ -261,7 +260,7 @@ _conflict (GtkApplication *app, const std::filesystem::path &catalog,
     auto rival = document_session::open (store, id);
     auto image = *rival.editor.current ();
     cases::set (image.stack.front ().params, &exposure_settings::ev, -2);
-    rival.editor.apply (image);
+    rival.editor.apply (cases::valid (image));
     check (rival.save (store, events));
   }
   _set (d, .5f);
@@ -413,7 +412,7 @@ main (int argc, char **argv)
     auto doc = document_session::open (store, id);
     auto image = *doc.editor.current ();
     image.stack = { { light, exposure_settings{} } };
-    doc.editor.apply (image);
+    doc.editor.apply (cases::valid (image));
     check (doc.save (store, events));
   }
   _within_bound (app, paths.database, id);

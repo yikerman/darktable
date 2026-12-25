@@ -7,6 +7,7 @@
 
 #include "runtime/frame_output.h"
 #include "screen.h"
+#include "tests/unit/support/edits.h"
 #include "ui/gui/display.hpp"
 #include "ui/gui/presenter.hpp"
 #include "ui/gui/presenter_wayland.hpp"
@@ -135,9 +136,8 @@ main ()
   image.working = DT_COLORSPACE_LIN_REC2020;
   image.output = { DT_COLORSPACE_LIN_REC2020, "",
                    DT_INTENT_RELATIVE_COLORIMETRIC, 0, 1000 };
-  const auto request
-      = capture_request (std::make_shared<const edit> (image), resources,
-                         render_options{ { 0, 0, 64, 64 } });
+  const auto request = capture_request (cases::valid (image), resources,
+                                        render_options{ { 0, 0, 64, 64 } });
 
   view plain (1, "Virtual-0", 1), dense (2, "Virtual-1", 1.5);
   for (auto *v : { &plain, &dense })
