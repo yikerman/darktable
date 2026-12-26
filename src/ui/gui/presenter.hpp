@@ -133,5 +133,6 @@ bool present_canvas (GtkWidget *canvas);
 std::optional<canvas_transform> canvas_mapping (GtkWidget *canvas);
 void pan_canvas (GtkWidget *canvas, double dx, double dy);
 void zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor);
+void set_assessment (GtkWidget *canvas, bool enabled);
 void fit_canvas (GtkWidget *canvas);
 }

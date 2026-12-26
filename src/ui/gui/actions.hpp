@@ -22,7 +22,7 @@ class desk;
 struct action_call
 {
   desk &host;
-  browse_targets photos; // in an editor the photograph shown
+  browse_targets photos;
   std::optional<instance_id> module{};
 };
 
@@ -57,6 +57,8 @@ struct action_spec
   std::function<bool (desk &)> active{}; // makes it a switch
 
   painter icon{};
+  std::function<GtkWidget *(desk &)>
+      options{}; // secondary press on a toolbar button
 
   bool available (std::string_view view) const;
 };

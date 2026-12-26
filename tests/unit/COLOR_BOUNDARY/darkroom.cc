@@ -133,7 +133,7 @@ main ()
            == document.editor.current ());
 
     // two windows with originals of their own
-    room.soft_proof ();
+    room.toggle_second ();
     _settle (room);
     send (set_colors{ { .input = input_color{} } });
     _settle (room);

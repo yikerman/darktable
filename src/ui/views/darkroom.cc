@@ -52,13 +52,43 @@ darkroom::darkroom (editor_host place, catalog_store &store,
       host (std::move (place)), execution (std::move (engine)),
       images (events), owned (false),
       primary{ host.window, nullptr, {}, _profile (DT_COLORSPACE_LIN_REC709) },
-      proof{
-        nullptr, nullptr, {}, primary.monitor, _profile (DT_COLORSPACE_SRGB)
-      },
-      center (_column ()), controls (_column ()),
+      second{ nullptr, nullptr, {}, primary.monitor },
+      center (gtk::hold (GTK_OVERLAY (gtk_overlay_new ()))),
+      controls (_column ()),
       pages{ _column (), _column (), _column (), _column () }
 {
   follow_display (primary);
+  proof_label = gtk_drawing_area_new ();
+  gtk::attach<std::string> (proof_label);
+  gtk::draw (
+      GTK_DRAWING_AREA (proof_label),
+      [] (GtkDrawingArea *area, cairo_t *cr, int width, int height)
+        {
+          g_autoptr (PangoLayout) layout = gtk_widget_create_pango_layout (
+              GTK_WIDGET (area), gtk::attached<std::string> (area)->c_str ());
+          g_autoptr (PangoFontDescription) font = pango_font_description_copy (
+              pango_context_get_font_description (
+                  pango_layout_get_context (layout)));
+          pango_font_description_set_weight (font, PANGO_WEIGHT_BOLD);
+          pango_font_description_set_absolute_size (font, 20 * PANGO_SCALE);
+          pango_layout_set_font_description (layout, font);
+          pango_layout_set_width (layout,
+                                  std::max (1, width - 48) * PANGO_SCALE);
+          pango_layout_set_ellipsize (layout, PANGO_ELLIPSIZE_MIDDLE);
+          PangoRectangle ink;
+          pango_layout_get_pixel_extents (layout, &ink, nullptr);
+          cairo_move_to (cr, 24, height - ink.height - 32);
+          pango_cairo_layout_path (cr, layout);
+          cairo_set_source_rgb (cr, .7, .7, .7);
+          cairo_fill_preserve (cr);
+          cairo_set_line_width (cr, .7);
+          cairo_set_source_rgb (cr, .3, .3, .3);
+          cairo_stroke (cr);
+        });
+  gtk_widget_set_can_target (proof_label, false);
+  gtk_widget_set_visible (proof_label, false);
+  gtk_overlay_add_overlay (center.get (), proof_label);
+  gtk_widget_set_vexpand (widget (), true);
   definitions.assign (editor_panels ().begin (), editor_panels ().end ());
   const char *items[]{ _ ("scopes off"), _ ("color picker"), _ ("histogram"),
                        _ ("waveform"), nullptr };
@@ -158,8 +188,8 @@ darkroom::darkroom (editor_host place, catalog_store &store,
             last_id = std::max (last_id, item.id.value);
           clear_sample ();
           request (primary);
-          if (!proof.reference)
-            request (proof);
+          if (!second.reference)
+            request (second);
           // the end of a gesture has no event of its own
           if (document.editor.dragging () || document.unsaved ())
             plan_save ();
@@ -190,20 +220,16 @@ darkroom::arrange ()
   button (_ ("undo"), [this] { history (false); });
   button (_ ("redo"), [this] { history (true); });
   button (_ ("add exposure"), [this] { add_exposure (); });
-  bind_input (
-      layout,
-      { .key = [this] (guint key, GdkModifierType modifiers)
-          {
-            if (key == GDK_KEY_z
-                && (modifiers == GDK_CONTROL_MASK
-                    || modifiers == (GDK_CONTROL_MASK | GDK_SHIFT_MASK)))
-              history (modifiers & GDK_SHIFT_MASK);
-            else if (key == GDK_KEY_s && modifiers == GDK_CONTROL_MASK)
-              (void)save ();
-            else
-              return this->key (key, modifiers);
-            return true;
-          } });
+  bind_input (layout, { .key = [this] (guint key, GdkModifierType modifiers)
+                          {
+                            if (modifiers != GDK_CONTROL_MASK)
+                              return this->key (key, modifiers);
+                            if (key == GDK_KEY_z || key == GDK_KEY_y)
+                              history (key == GDK_KEY_y);
+                            else
+                              return this->key (key, modifiers);
+                            return true;
+                          } });
   links.push_back (gtk::connect (window, "close-request",
                                  [this]
                                    {
@@ -236,12 +262,15 @@ darkroom::disconnect ()
   modules.reset ();
   if (primary.view)
     primary.view->hide ();
-  if (proof.view)
-    proof.view->hide ();
+  if (second.view)
+    second.view->hide ();
   primary.display.reset ();
-  proof.display.reset ();
-  if (proof.window)
-    gtk_window_destroy (proof.window.get ());
+  second.display.reset ();
+  if (second.window)
+    {
+      unbind_input (GTK_WIDGET (second.window.get ()));
+      gtk_window_destroy (second.window.get ());
+    }
   if (auto *window = primary.window.get ();
       window && layout && gtk_window_get_child (window) == layout)
     {
@@ -461,7 +490,7 @@ darkroom::bind (screen &s)
 {
   const auto &image = shown->edit;
   s.view = std::make_shared<render_view> (image->document.editor.id (),
-                                          view_id{ &s == &proof ? 2u : 1u });
+                                          view_id{ &s == &second ? 2u : 1u });
   if (&s == &primary)
     sampling.reset ();
   const auto &original = shown->originals.first ();
@@ -470,13 +499,16 @@ darkroom::bind (screen &s)
     bind_canvas (s.canvas.get (), s.view, original, refresh);
   else
     {
-      s.canvas
-          = image_canvas (&s == &proof ? _ ("soft proof") : _ ("photograph"),
-                          s.view, original, refresh);
-      if (&s == &proof)
-        gtk_window_set_child (s.window.get (), s.canvas.get ());
+      s.canvas = image_canvas (&s == &second ? _ ("second preview")
+                                             : _ ("photograph"),
+                               s.view, original, refresh);
+      if (&s == &second)
+        {
+          gtk_window_set_child (s.window.get (), s.canvas.get ());
+          set_assessment (s.canvas.get (), second_assessment);
+        }
       else
-        gtk_box_append (center.get (), s.canvas.get ());
+        gtk_overlay_set_child (center.get (), s.canvas.get ());
     }
   s.readings.clear ();
   if (&s == &primary)
@@ -565,48 +597,74 @@ darkroom::bind_panels ()
 }
 
 void
-darkroom::show_proof (display_targets targets)
+darkroom::set_proof (std::optional<bound_target> target, bool paper,
+                     const std::string &name)
 {
-  proof.simulation = std::move (targets.proof);
-  proof.paper = targets.paper;
-  proof.monitor = std::move (targets.monitor);
-  if (proof.display)
-    proof.display->prefer (proof.monitor);
-  show_reference ({});
+  simulation = std::move (target);
+  simulate_paper = proofing () && paper;
+  proof_name = name;
+  if (host.display_changed)
+    host.display_changed ();
+  request (primary);
+  request (second);
+}
+
+void
+darkroom::assess_second (bool enabled)
+{
+  second_assessment = enabled;
+  if (second.canvas)
+    set_assessment (second.canvas.get (), enabled);
+}
+
+void
+darkroom::toggle_second ()
+{
+  if (second.window
+      && gtk_widget_get_visible (GTK_WIDGET (second.window.get ())))
+    gtk_window_close (second.window.get ());
+  else
+    show_reference ({});
 }
 
 void
 darkroom::show_reference (std::optional<edit_session::snapshot> reference)
 {
-  proof.reference = std::move (reference);
-  if (!proof.window)
+  second.reference = std::move (reference);
+  if (!second.window)
     {
-      proof.canvas = nullptr;
-      proof.window
+      second.canvas = nullptr;
+      second.window
           = open_window (gtk_window_get_application (primary.window.get ()),
-                         _ ("soft proof"));
-      auto *window = proof.window.get ();
+                         _ ("second preview"));
+      auto *window = second.window.get ();
       gtk_window_set_transient_for (window, primary.window.get ());
       gtk_window_set_destroy_with_parent (window, true);
       gtk_window_set_hide_on_close (window, true);
-      follow_display (proof);
+      follow_display (second);
+      if (host.shortcut)
+        bind_input (GTK_WIDGET (window), { .key = host.shortcut });
+      if (host.display_changed)
+        links.push_back (
+            gtk::connect (window, "notify::visible", host.display_changed));
     }
-  gtk_window_set_title (proof.window.get (),
-                        proof.reference ? _ ("snapshot") : _ ("soft proof"));
-  gtk_window_present (proof.window.get ());
+  gtk_window_set_title (second.window.get (), second.reference
+                                                  ? _ ("snapshot")
+                                                  : _ ("second preview"));
+  gtk_window_present (second.window.get ());
   if (shown)
     {
-      if (!proof.canvas)
-        bind (proof);
+      if (!second.canvas)
+        bind (second);
       else
-        request (proof);
+        request (second);
     }
 }
 
 void
 darkroom::set_monitor (bound_target preference)
 {
-  for (auto *s : { &primary, &proof })
+  for (auto *s : { &primary, &second })
     {
       s->monitor = preference;
       if (s->display)
@@ -630,7 +688,7 @@ void
 darkroom::observe (std::vector<measurement_request> measurements,
                    bool secondary)
 {
-  auto &s = secondary ? proof : primary;
+  auto &s = secondary ? second : primary;
   s.readings = std::move (measurements);
   if (s.view)
     request (s);
@@ -791,6 +849,19 @@ darkroom::refresh_readings ()
 {
   gtk_widget_queue_draw (scope);
   const auto result = primary.view->accepted ();
+  const bool active = result->frame->display->proof.has_value ();
+  if (active)
+    {
+      auto &caption = *gtk::attached<std::string> (proof_label);
+      g_autofree char *text
+          = g_strdup_printf (_ ("proof: %s"), proof_name.c_str ());
+      caption = proof_name.empty () ? _ ("soft proof") : text;
+      gtk_accessible_update_property (GTK_ACCESSIBLE (proof_label),
+                                      GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                      caption.c_str (), -1);
+      gtk_widget_queue_draw (proof_label);
+    }
+  gtk_widget_set_visible (proof_label, active);
   if (result->frame->observations.empty ())
     return;
   const auto *pick = std::get_if<picker_values> (
@@ -852,12 +923,8 @@ darkroom::request (screen &s)
       for (auto &reading : s.readings)
         if (reading.kind != measurement_kind::picker)
           reading.region = options.region;
-      options.display = display_targets{ s.display->output ().image };
-      if (!s.reference)
-        {
-          options.display->proof = s.simulation;
-          options.display->paper = s.paper;
-        }
+      options.display = display_targets{ s.display->output ().image,
+                                         simulation, simulate_paper };
       std::erase_if (s.readings,
                      [&] (const auto &reading)
                        {
@@ -890,7 +957,7 @@ darkroom::decode_missing ()
     return;
   std::vector<edit_session::snapshot> roots;
   const auto &doc = shown->edit->document;
-  for (const auto *s : { &primary, &proof })
+  for (const auto *s : { &primary, &second })
     if (s->window && gtk_widget_get_visible (GTK_WIDGET (s->window.get ())))
       roots.push_back (s->reference.value_or (doc.editor.current ()));
   shown->originals.want (roots, doc.resources, workers, progress.remote ());
@@ -901,7 +968,7 @@ darkroom::busy () const
 {
   return pending || (shown && shown->originals.busy ())
          || (primary.view && primary.view->busy ())
-         || (proof.view && proof.view->busy ());
+         || (second.view && second.view->busy ());
 }
 
 void
@@ -911,7 +978,6 @@ darkroom::poll ()
     return;
   if (auto done = take_finished (committing, &saving::result))
     finish_save (std::move (*done));
-
   // a gesture on the photograph still shown ends first
   const bool dragging = shown && shown->edit->document.editor.dragging ();
   if (auto ready
@@ -936,9 +1002,9 @@ darkroom::poll ()
           masks.reset ();
           bind (primary);
           bind_panels ();
-          proof.reference.reset ();
-          if (proof.window)
-            bind (proof);
+          second.reference.reset ();
+          if (second.window)
+            bind (second);
           if (host.changed)
             host.changed ();
         }
@@ -964,11 +1030,11 @@ darkroom::poll ()
     }
   if (arrived)
     decode_missing ();
-  for (auto *s : { &primary, &proof })
+  for (auto *s : { &primary, &second })
     if (arrived && s->waiting)
       request (*s);
 
-  for (auto *s : { &primary, &proof })
+  for (auto *s : { &primary, &second })
     if (s->view && s->view->busy ())
       {
         try
@@ -1001,17 +1067,17 @@ darkroom::poll ()
 GtkWindow *
 darkroom::window (bool secondary) const
 {
-  return (secondary ? proof : primary).window.get ();
+  return (secondary ? second : primary).window.get ();
 }
 GtkWidget *
 darkroom::canvas (bool secondary) const
 {
-  return (secondary ? proof : primary).canvas.get ();
+  return (secondary ? second : primary).canvas.get ();
 }
 std::shared_ptr<render_view>
 darkroom::view (bool secondary) const
 {
-  return (secondary ? proof : primary).view;
+  return (secondary ? second : primary).view;
 }
 
 GtkWidget *

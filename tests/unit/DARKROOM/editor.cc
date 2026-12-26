@@ -115,7 +115,7 @@ main ()
     const auto monitor = bind_target (initial.output);
     const auto proof = bind_target (
         { DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 });
-    room.show_proof ({ monitor, proof });
+    room.toggle_second ();
     gtk_window_set_title (room.window (true), "dt-proof");
     settle ();
     if (!room.current () || !room.exposure_slider (first)
@@ -124,10 +124,14 @@ main ()
     const auto old = room.current ();
     const auto original = old->document.editor.current ();
     const auto screen = room.view ()->accepted ();
+    room.set_proof (proof);
+    settle ();
+    const auto simulated = room.view ()->accepted ();
     const auto paper = room.view (true)->accepted ();
     if (!screen || !paper || screen->request->closure.root != original
         || paper->request->closure.root != original
-        || screen->frame->delivery != monitor
+        || screen->frame->delivery != monitor || !simulated
+        || simulated->frame->display->proof != proof
         || paper->frame->display->proof != proof
         || screen->frame->display->proof)
       return 5;
@@ -153,7 +157,7 @@ main ()
     _wait ([&] { return canvas_mapping (canvas)->origin.x > zoom.origin.x; });
     gtk_widget_queue_draw (canvas);
     gtk_test_widget_wait_for_draw (canvas);
-    if (room.busy () || room.view ()->accepted () != screen
+    if (room.busy () || room.view ()->accepted () != simulated
         || room.view (true)->accepted () != paper || old->document.dirty ())
       return 7;
 
@@ -212,7 +216,7 @@ main ()
     gtk_window_close (room.window (true));
     if (room.view (true)->accepted () || !room.view ()->accepted ())
       return 14;
-    room.show_proof ({ monitor, proof });
+    room.toggle_second ();
     settle ();
     if (!room.view (true)->accepted ())
       return 15;
@@ -252,7 +256,6 @@ main ()
       return 23;
     gtk_spin_button_set_value (bauhaus::entry (room.exposure_slider (new_id)),
                                .75);
-    _send ("key ctrl+s");
     _wait ([&] { return !room.current ()->document.dirty (); });
     settle ();
     const auto saved = document_session::open (store, imported);

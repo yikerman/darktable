@@ -77,7 +77,9 @@ main ()
         { DT_COLORSPACE_LIN_REC709, "", DT_INTENT_PERCEPTUAL, 0, 203 });
     const auto paper = bind_target (
         { DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 });
-    room.show_proof ({ monitor, paper });
+    room.set_monitor (monitor);
+    room.set_proof (paper);
+    room.toggle_second ();
     room.observe ({ { measurement_kind::histogram,
                       measurement_space::proof,
                       { 0, 0, 5, 3 } } },

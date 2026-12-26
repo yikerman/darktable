@@ -124,7 +124,23 @@ desk::desk (GtkApplication *app, options options)
           registered.push_back (commands.add (
               { "view/" + name,
                 view.label,
-                [name] (const action_call &c) { c.host.show (name); },
+                [name] (const action_call &c)
+                  {
+                    auto &d = c.host;
+                    auto &browse = d.browse ();
+                    if (name == "darkroom" && d.view () == "lighttable"
+                        && browse.size ())
+                      {
+                        const auto hover = browse.hovering ();
+                        const auto id = hover ? *hover
+                                        : c.photos.versions.empty ()
+                                            ? browse.page (0, 1).cell (0).id
+                                            : c.photos.versions.front ();
+                        d.open (id);
+                      }
+                    else
+                      d.show (name);
+                  },
                 {},
                 view.keys,
                 {},
@@ -182,9 +198,26 @@ desk::desk (GtkApplication *app, options options)
                 tiles->reload (saved->version);
             }
         });
+  // reserve the grid's selection keys and workspace traversal before GTK
+  // handles them. controls elsewhere get first refusal
   bind_input (GTK_WIDGET (host.get ()),
+              { .key =
+                    [this] (guint key, GdkModifierType modifiers)
+                  {
+                    auto *focus = gtk_window_get_focus (host.get ());
+                    return (key == GDK_KEY_Tab
+                            || (focus && table ()
+                                && gtk_widget_is_ancestor (
+                                    focus, table ()->widget ())))
+                           && this->key (key, modifiers);
+                  },
+                .capture = true });
+  bind_input (gtk_window_get_child (host.get ()),
               { .key = [this] (guint key, GdkModifierType modifiers)
-                  { return this->key (key, modifiers); } });
+                  {
+                    return this->key (key, modifiers)
+                           || (shown.key && shown.key (key, modifiers));
+                  } });
   closer = gtk::connect (host.get (), "close-request",
                          [this] (GtkWindow *window)
                            {
@@ -249,7 +282,7 @@ desk::let_go ()
   host = {};
   closer = {};
   switch_links.clear ();
-  bar_links.clear ();
+  clear_toolbar ();
   for (const auto &r : shell.regions)
     {
       if (r.handle)
@@ -257,6 +290,7 @@ desk::let_go ()
       if (r.border)
         unbind_input (r.border);
     }
+  unbind_input (gtk_window_get_child (window));
   unbind_input (GTK_WIDGET (window));
   gtk_window_set_child (window, nullptr);
 }
@@ -467,7 +501,9 @@ desk::mount (view_instance next, const view_spec &view)
 void
 desk::unmount ()
 {
+  clear_toolbar ();
   utilities->close ();
+  collection.hover ({});
   strip = nullptr;
   auto last = std::exchange (shown, {});
   if (last.widget)
@@ -489,17 +525,23 @@ browse_targets
 desk::targets () const
 {
   const auto image = shown.editor ? shown.editor->current () : nullptr;
-  return image ? browse_targets{ collection.generation (),
-                                 { image->document.version ().id } }
-               : collection.freeze ();
+  if (collection.hovering ())
+    return collection.freeze ();
+  if (image)
+    return { collection.generation (), { image->document.version ().id } };
+  if (shown.editor
+      || (current == "lighttable" && collection.selection ().empty ()))
+    return { collection.generation (), {} };
+  return collection.freeze ();
 }
 
-void
+bool
 desk::run (const action_spec &action, std::optional<instance_id> module)
 {
   const action_call call{ *this, targets (), module };
-  if (action.enabled && !action.enabled (call))
-    return;
+  if (!action.available (current)
+      || (action.enabled && !action.enabled (call)))
+    return false;
   // an action can close its own view
   const auto work = action.run;
   try
@@ -512,34 +554,38 @@ desk::run (const action_spec &action, std::optional<instance_id> module)
     }
   if (host)
     toolbar_state ();
+  return true;
 }
 
 bool
 desk::run (std::string_view name)
 {
   const auto action = commands.find (name);
-  if (!action || !action->available (current)
-      || (action->enabled && !action->enabled ({ *this, targets () })))
-    return false;
-  run (*action);
-  return true;
+  return action && run (*action);
 }
 
 bool
 desk::key (guint key, GdkModifierType modifiers)
 {
-  if (shown.key && shown.key (key, modifiers))
-    return true;
-  // outside the view it moves the focus
-  if (auto *focus = gtk_window_get_focus (host.get ());
-      key == GDK_KEY_Tab && focus && focus != shell.center
-      && !gtk_widget_is_ancestor (focus, shell.center))
+  auto *focus = gtk_window_get_focus (host.get ());
+  if (GTK_IS_EDITABLE (focus) || GTK_IS_TEXT_VIEW (focus))
     return false;
+  const bool center = !focus || focus == shell.center
+                      || gtk_widget_is_ancestor (focus, shell.center);
+  if (!center
+      && (key == GDK_KEY_Tab
+          || ((key == GDK_KEY_Return || key == GDK_KEY_space)
+              && !(table ()
+                   && gtk_widget_is_ancestor (focus, table ()->widget ())))))
+    return false;
+  return shortcut (key, modifiers);
+}
+
+bool
+desk::shortcut (guint key, GdkModifierType modifiers)
+{
   const auto action = commands.match ({ key, modifiers }, current);
-  if (!action || (action->enabled && !action->enabled ({ *this, targets () })))
-    return false;
-  run (*action);
-  return true;
+  return action && run (*action);
 }
 
 static void
@@ -611,12 +657,58 @@ desk::switch_views ()
 }
 
 void
+desk::show_options (std::string_view name)
+{
+  for (const auto &[action, button] : buttons)
+    if (action->name == name && action->options)
+      {
+        close_options ();
+        auto *content = action->options (*this);
+        auto *popup = GTK_POPOVER (gtk_popover_new ());
+        options_popup = popup;
+        gtk_popover_set_position (popup, GTK_POS_TOP);
+        gtk_popover_set_child (popup, content);
+        gtk_widget_set_parent (GTK_WIDGET (popup), button);
+        bind_input (GTK_WIDGET (popup),
+                    { .key = [this] (guint key, GdkModifierType mods)
+                        { return this->key (key, mods); } });
+        options_closed
+            = gtk::connect (popup, "closed", [this] { close_options (); });
+        gtk_popover_popup (popup);
+        return;
+      }
+}
+
+void
+desk::close_options ()
+{
+  if (auto *popup = options_popup.get ())
+    {
+      options_popup = {};
+      options_closed = {};
+      unbind_input (GTK_WIDGET (popup));
+      gtk_popover_popdown (popup);
+      gtk_widget_unparent (GTK_WIDGET (popup));
+    }
+}
+
+void
+desk::clear_toolbar ()
+{
+  close_options ();
+  for (const auto &[action, button] : buttons)
+    if (action->options)
+      unbind_input (button);
+  bar_links.clear ();
+  buttons.clear ();
+}
+
+void
 desk::toolbar ()
 {
   if (!host)
     return;
-  bar_links.clear ();
-  buttons.clear ();
+  clear_toolbar ();
   for (auto *bar : bars)
     _clear (bar);
   for (const auto &action : commands.list (current))
@@ -655,6 +747,10 @@ desk::toolbar ()
               (std::string (_ (action->label.c_str ())) + " (" + keys + ")")
                   .c_str ());
         }
+      if (action->options)
+        bind_input (button,
+                    { .secondary = [this, name = action->name] (pointer_sample)
+                        { show_options (name); } });
       bar_links.push_back (gtk::connect (button, "clicked", start));
       gtk_box_append (bars[unsigned (*action->place)], button);
       buttons.emplace_back (action, button);

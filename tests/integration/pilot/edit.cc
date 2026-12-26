@@ -169,17 +169,20 @@ main ()
     const auto monitor = bind_target (saved.output);
     const auto proof = bind_target (
         { DT_COLORSPACE_SRGB, "", DT_INTENT_PERCEPTUAL, 0, 203 });
-    room.show_proof ({ monitor, proof });
+    room.toggle_second ();
     _settle (room);
     const auto root = room.current ()->document.editor.current ();
-    const auto primary = room.view ()->accepted (),
-               secondary = room.view (true)->accepted ();
+    const auto primary = room.view ()->accepted ();
+    room.set_proof (proof);
+    _settle (room);
+    const auto secondary = room.view (true)->accepted ();
     if (*root != saved || !primary || !secondary
         || primary->request->closure.root != root
         || secondary->request->closure.root != root
         || primary->id.view == secondary->id.view
         || primary->frame->delivery != monitor
         || primary->frame->display->proof
+        || room.view ()->accepted ()->frame->display->proof != proof
         || secondary->frame->display->proof != proof)
       return 11;
     if (dl_iterate_phdr (

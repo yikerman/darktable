@@ -30,7 +30,7 @@ struct view_instance
       update{}; // the collection, selection or current photograph changed
   std::function<void ()>
       display{}; // the window has another monitor, profile or engine
-  std::function<bool (guint, GdkModifierType)> key{}; // before the actions
+  std::function<bool (guint, GdkModifierType)> key{}; // unhandled by widgets
   std::function<bool ()> busy{};
   darkroom *editor = nullptr;
   thumb_table *table = nullptr;
@@ -169,8 +169,10 @@ public:
   browse_targets targets () const;
   bool
   run (std::string_view action); // false if it is unknown or not available now
-  void run (const action_spec &action, std::optional<instance_id> module = {});
+  bool run (const action_spec &action, std::optional<instance_id> module = {});
   void filter (browse_query next);
+  void show_options (std::string_view action);
+  bool shortcut (guint key, GdkModifierType modifiers);
   void changed (); // refresh panels and view once, soon
   void
   report (const std::string &text, severity level = severity::note)
@@ -223,6 +225,8 @@ private:
   void unmount ();
   void finish ();
   void let_go (); // of the window
+  void close_options ();
+  void clear_toolbar ();
   void toolbar ();
   void toolbar_state ();
   void refresh_collection ();
@@ -251,6 +255,8 @@ private:
   GtkBox *switcher = nullptr;
   std::array<GtkBox *, unsigned (action_place::menu)> bars{};
   gtk::connections switch_links, bar_links;
+  gtk::weak<GtkPopover> options_popup;
+  gtk::connection options_closed;
   void switch_views ();
   std::unique_ptr<window_display> screen;
   std::unique_ptr<panel_host> utilities;

@@ -103,6 +103,22 @@ _filter (const char *name, const char *label, bool browse_query::*field,
            std::move (icon) };
 }
 
+action_spec
+_select (const char *name, const char *label, guint key, selection_mode mode)
+{
+  return { name,
+           label,
+           [mode] (const action_call &c)
+             {
+               auto &browse = c.host.browse ();
+               const auto hover = browse.hovering ();
+               if (const auto id = hover ? hover : browse.anchor ())
+                 browse.select ({ browse.generation (), *id }, mode);
+             },
+           { "lighttable" },
+           { { key } } };
+}
+
 std::vector<action_spec>
 _ratings ()
 {
@@ -131,13 +147,19 @@ _ratings ()
 
 namespace parts
 {
-extern const part lighttable{ .views = { { "lighttable",
-                                           N_ ("lighttable"),
-                                           0,
-                                           _build,
-                                           { { GDK_KEY_l } },
-                                           false,
-                                           "lighttable/overview/" } } };
+extern const part lighttable{
+  .views = { { "lighttable",
+               N_ ("lighttable"),
+               0,
+               _build,
+               { { GDK_KEY_l } },
+               false,
+               "lighttable/overview/" } },
+  .actions = { _select ("select", N_ ("select single image"), GDK_KEY_Return,
+                        selection_mode::replace),
+               _select ("toggle", N_ ("select toggle image"), GDK_KEY_space,
+                        selection_mode::toggle) }
+};
 
 extern const part collection{
   .actions

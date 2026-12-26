@@ -1,0 +1,5 @@
+if(BUILD_DESKTOP)
+  dt_gtk_test(INTERACTIONS interactions.cc TIFF::TIFF PkgConfig::LCMS2)
+  dt_desktop(test_INTERACTIONS)
+  set_tests_properties(INTERACTIONS PROPERTIES TIMEOUT 60)
+endif()

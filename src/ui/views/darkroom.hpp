@@ -32,6 +32,8 @@ struct editor_host
       changed{}; // another photograph is bound, or another version of it
   std::function<void (panel_page)> reveal{};
   module_hooks modules{};
+  std::function<void ()> display_changed{};
+  std::function<bool (guint, GdkModifierType)> shortcut{};
 };
 
 // the application owns catalog, events and workers. completed edits are saved
@@ -62,12 +64,11 @@ public:
   {
     return failure;
   }
-  void show_proof (display_targets targets);
   // the preference of both windows, see window_display
   void set_monitor (bound_target monitor);
   // scopes measure the whole picture shown
   void observe (std::vector<measurement_request> measurements,
-                bool proof = false);
+                bool secondary = false);
   bool busy () const;
   const std::string &
   error () const
@@ -80,9 +81,9 @@ public:
   {
     return shown ? shown->edit : nullptr;
   }
-  GtkWindow *window (bool proof = false) const;
-  GtkWidget *canvas (bool proof = false) const;
-  std::shared_ptr<render_view> view (bool proof = false) const;
+  GtkWindow *window (bool secondary = false) const;
+  GtkWidget *canvas (bool secondary = false) const;
+  std::shared_ptr<render_view> view (bool secondary = false) const;
   GtkWidget *exposure_slider (instance_id target) const;
   GtkWidget *
   widget () const
@@ -101,11 +102,15 @@ public:
   }
   bool key (guint key, GdkModifierType modifiers);
   void history (bool redo);
-  void
-  soft_proof ()
+  bool
+  proofing () const
   {
-    show_reference ({});
+    return simulation.has_value ();
   }
+  void set_proof (std::optional<bound_target> target, bool paper = false,
+                  const std::string &name = {});
+  void assess_second (bool enabled);
+  void toggle_second ();
   void add_exposure ();
   bool add_operation (std::string_view name);
   void set_panels (std::span<const panel_definition> definitions);
@@ -141,8 +146,6 @@ private:
     gtk::weak<GtkWidget> canvas;
     std::shared_ptr<render_view> view;
     bound_target monitor;                     // preference
-    std::optional<bound_target> simulation{}; // soft proof
-    bool paper = false;
     std::unique_ptr<window_display> display{};
     std::vector<measurement_request> readings{};
     std::optional<edit_session::snapshot> reference{};
@@ -172,10 +175,15 @@ private:
   std::shared_ptr<render_dispatch> execution;
   edit_switch images;
   bool owned;
-  screen primary, proof;
-  gtk::owned<GtkBox> center, controls;
+  screen primary, second;
+  std::optional<bound_target> simulation;
+  bool simulate_paper = false;
+  std::string proof_name;
+  gtk::owned<GtkOverlay> center;
+  gtk::owned<GtkBox> controls;
   std::array<gtk::owned<GtkBox>, 4> pages; // by panel_page
   GtkWidget *layout = nullptr;   // the workspace of its own
+  GtkWidget *proof_label;
   GtkLabel *status = nullptr;
   GtkLabel *sample;
   GtkWidget *apply_sample;
@@ -201,6 +209,7 @@ private:
   std::unique_ptr<panel_stack> modules;
   std::unique_ptr<mask_editor> masks;
   std::optional<loading> pending;
+  bool second_assessment = false;
   std::shared_ptr<photograph> shown; // null before the first one
   edit_events::subscription listener;
   std::string message, failure;

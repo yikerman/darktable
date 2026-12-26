@@ -60,6 +60,13 @@ struct canvas_state
   std::optional<grab> held; // the drag the owner took
   std::unique_ptr<wayland_layer>
       layer; // while mapped, where the compositor converts
+  bool assessment = false;
+  double
+  border (double width, double height) const
+  {
+    return assessment ? std::floor (.2 * std::min (width, height)) : 0;
+  }
+
   bool panning = false;
   double zoom = 1;
   pixel_point pan{}, initial{}, start{};
@@ -205,10 +212,29 @@ _snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   graphene_rect_init (&rect, map->origin.x, map->origin.y,
                       map->bounds.width * map->scale,
                       map->bounds.height * map->scale);
+  if (state.assessment)
+    {
+      const auto w = gtk_widget_get_width (widget),
+                 h = gtk_widget_get_height (widget);
+      const float border = state.border (w, h);
+      const GdkRGBA gray{ .4663f, .4663f, .4663f, 1 }, white{ 1, 1, 1, 1 };
+      graphene_rect_t area, visible;
+      graphene_rect_init (&area, 0, 0, w, h);
+      gtk_snapshot_append_color (snapshot, &gray, &area);
+      graphene_rect_inset (&area, border, border);
+      if (graphene_rect_intersection (&area, &rect, &visible))
+        {
+          graphene_rect_inset (&visible, -.4f * border, -.4f * border);
+          gtk_snapshot_append_color (snapshot, &white, &visible);
+        }
+      gtk_snapshot_push_clip (snapshot, &area);
+    }
   if (!state.layer
       || !state.layer->draw (snapshot, state.texture.get (),
                              *state.displayed->frame, rect))
     gtk_snapshot_append_texture (snapshot, state.texture.get (), &rect);
+  if (state.assessment)
+    gtk_snapshot_pop (snapshot);
   if (const auto tool = state.tool (); tool->overlay)
     tool->overlay (snapshot, { *map, state.displayed, state.original });
 }
@@ -272,8 +298,10 @@ canvas_mapping (GtkWidget *canvas)
     return {};
   const auto &pixels = state.displayed->frame->pixels;
   const auto bounds = pixels.bounds ();
-  const double factor
-      = state.zoom * std::min (w / bounds.width, h / bounds.height);
+  const auto border = state.border (w, h);
+  const double factor = state.zoom
+                        * std::min ((w - 2 * border) / bounds.width,
+                                    (h - 2 * border) / bounds.height);
   const pixel_point origin{ (w - factor * bounds.width) * .5 + state.pan.x,
                             (h - factor * bounds.height) * .5 + state.pan.y };
   return canvas_transform{ bounds, pixels.grid (), origin, factor };
@@ -301,6 +329,13 @@ zoom_canvas (GtkWidget *canvas, pixel_point anchor, double factor)
     return;
   const auto moved = after->forward (before->reverse (anchor));
   pan_canvas (canvas, anchor.x - moved.x, anchor.y - moved.y);
+}
+
+void
+set_assessment (GtkWidget *canvas, bool enabled)
+{
+  _state (canvas).assessment = enabled;
+  gtk_widget_queue_draw (canvas);
 }
 
 void

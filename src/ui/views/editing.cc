@@ -5,11 +5,18 @@
     SPDX-License-Identifier: GPL-3.0-or-later
 */
 
+#include "codecs/icc.h"
+#include "codecs/input.h"
+#include "ui/bauhaus/controls.h"
+#include "ui/gui/preferences_dialogs.hpp"
 #include "ui/gui/view_router.hpp"
 #include "ui/panels/color_boundary.hpp"
 #include "ui/views/darkroom.hpp"
 
+#include <algorithm>
+#include <format>
 #include <glib/gi18n.h>
+#include <sstream>
 
 namespace dt
 {
@@ -17,6 +24,373 @@ namespace
 {
 constexpr const char *page_names[]{ "modules", "quick", "history",
                                     "masks" }; // by panel_page
+
+constexpr std::array displays{
+  files::profile_choice{ DT_COLORSPACE_SRGB, N_ ("sRGB (web-safe)") },
+  files::profile_choice{ DT_COLORSPACE_ADOBERGB,
+                         N_ ("Adobe RGB (compatible)") },
+  files::profile_choice{ DT_COLORSPACE_LIN_REC2020,
+                         N_ ("linear Rec2020 RGB") },
+  files::profile_choice{ DT_COLORSPACE_DISPLAY_P3, N_ ("Display P3 RGB") }
+};
+
+struct proof_device
+{
+  std::string name;
+  bound_target target;
+  bool bpc = true;
+  std::array<bool, DT_INTENT_LAST> intents{ false, true, false, false };
+
+  bool
+  configure (dt_iop_color_intent_t intent, bool compensate, float peak)
+  {
+    if (!intents.at (intent))
+      return false;
+    bpc = compensate;
+    auto &t = target.settings;
+    t.intent = intent;
+    t.bpc = bpc && intent == DT_INTENT_RELATIVE_COLORIMETRIC;
+    if (target.device == device_kind::matrix_display)
+      t.peak = std::clamp (peak, DT_HDR_REFERENCE_WHITE_NITS,
+                           DT_HDR_PQ_PEAK_NITS);
+    return true;
+  }
+
+  std::string
+  key () const
+  {
+    const auto &t = target.settings;
+    if (t.type != DT_COLORSPACE_FILE)
+      return std::to_string (t.type);
+    g_autofree char *escaped = g_uri_escape_string (t.filename, "/", false);
+    return escaped;
+  }
+};
+
+std::vector<proof_device>
+_displays ()
+{
+  std::vector<proof_device> devices;
+  for (const auto &[type, label] : displays)
+    devices.push_back (
+        { _ (label), bind_proof ({ type, "", DT_INTENT_RELATIVE_COLORIMETRIC,
+                                   1, DT_HDR_REFERENCE_WHITE_NITS }) });
+  return devices;
+}
+
+std::vector<proof_device>
+_profiles (const std::filesystem::path &folder, std::stop_token stop)
+{
+  std::vector<proof_device> devices;
+  std::error_code error;
+  std::filesystem::directory_iterator it (folder, error);
+  for (; it != std::filesystem::directory_iterator (); it.increment (error))
+    {
+      check_canceled (stop);
+      const auto &entry = *it;
+      const auto &file = entry.path ();
+      const auto suffix = file.extension ().string ();
+      dt_color_target_t t{ DT_COLORSPACE_FILE, "",
+                           DT_INTENT_RELATIVE_COLORIMETRIC, 1,
+                           DT_HDR_REFERENCE_WHITE_NITS };
+      if ((g_ascii_strcasecmp (suffix.c_str (), ".icc")
+           && g_ascii_strcasecmp (suffix.c_str (), ".icm"))
+          || !entry.is_regular_file (error)
+          || file.string ().size () >= sizeof t.filename)
+        continue;
+      try
+        {
+          if (auto asset = pinned_asset::read (file))
+            {
+              const auto name = profile_name (*asset);
+              g_strlcpy (t.filename, file.string ().c_str (),
+                         sizeof t.filename);
+              devices.push_back (
+                  { name.empty () ? file.filename ().string () : name,
+                    bind_proof (t, asset) });
+              auto &device = devices.back ();
+              if (device.target.device == device_kind::printer)
+                {
+                  const auto profile = icc::open (*asset);
+                  for (int i = 0; i < DT_INTENT_LAST; ++i)
+                    device.intents[i] = cmsIsIntentSupported (
+                        profile.get (), i, LCMS_USED_AS_OUTPUT);
+                }
+            }
+        }
+      catch (const std::invalid_argument &)
+        {
+          // a profile without both directions is not a proof device
+        }
+    }
+  std::ranges::sort (devices, {}, &proof_device::name);
+  std::stable_partition (
+      devices.begin (), devices.end (),
+      [] (const auto &p) { return p.target.device != device_kind::printer; });
+  return devices;
+}
+
+// selection and individual adjustments survive a restart. proof and paper
+// belong to the open desk, even when it leaves the darkroom
+struct proof_session
+{
+  std::vector<proof_device> devices;
+  unsigned selected = GTK_INVALID_LIST_POSITION;
+  bool enabled = false, paper = false;
+  gtk::weak<GtkWidget> popup;
+  gtk::weak<GtkCheckButton> second;
+
+  void
+  add (const settings_store &s, std::vector<proof_device> incoming)
+  {
+    const auto key = s.text ("proof", "device");
+    for (auto &device : incoming)
+      {
+        if (device.key () == key)
+          selected = devices.size ();
+        std::istringstream stored (s.text ("proof", device.key ()));
+        int intent, bpc, nits;
+        if (stored >> intent >> bpc >> nits && intent >= 0
+            && intent < DT_INTENT_LAST)
+          device.configure (dt_iop_color_intent_t (intent), bpc != 0, nits);
+        devices.push_back (std::move (device));
+      }
+  }
+
+  void
+  apply (darkroom &room) const
+  {
+    if (!enabled)
+      return room.set_proof ({});
+    const auto &profile = devices.at (selected);
+    room.set_proof (profile.target,
+                    paper && profile.target.device == device_kind::printer,
+                    profile.name);
+  }
+
+  void
+  select (desk &d, unsigned index)
+  {
+    const auto &device = devices.at (index);
+    const auto &t = device.target.settings;
+    const auto key = device.key ();
+    d.settings ().set_text ("proof", "device", key);
+    d.settings ().set_text ("proof", key,
+                            std::format ("{} {} {:.0f}", int (t.intent),
+                                         int (device.bpc), t.peak));
+    selected = index;
+    enabled = true;
+    apply (*d.editor ());
+  }
+};
+
+proof_session &
+_proof (desk &d)
+{
+  return *gtk::attached<proof_session> (d.window ());
+}
+
+std::shared_ptr<void>
+_start_proof (desk &d)
+{
+  gtk::attach<proof_session> (d.window ()).add (d.settings (), _displays ());
+  d.jobs ().start (
+      _ ("softproof ICC profiles"),
+      [folder = d.settings ().file ().parent_path () / "color"
+                / "out"] (std::stop_token stop, job_progress &)
+        { return _profiles (folder, stop); },
+      [&d] (std::optional<std::vector<proof_device>> result, bool canceled)
+        {
+          if (!d.window ())
+            return job_report{};
+          auto &state = _proof (d);
+          if (!canceled && result && !result->empty ())
+            {
+              state.add (d.settings (), std::move (*result));
+              if (state.popup && gtk_widget_get_mapped (state.popup.get ()))
+                d.show_options ("proof");
+            }
+          if (!d.settings ().text ("proof", "device").empty ()
+              && state.selected == GTK_INVALID_LIST_POSITION)
+            return job_report{ _ ("softproof profile unavailable"),
+                               severity::warning };
+          return job_report{};
+        });
+  return {};
+}
+
+GtkWidget *
+_profile_options (desk &d)
+{
+  auto &state = _proof (d);
+  auto *body = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+  state.popup = GTK_WIDGET (body);
+  gtk_widget_set_size_request (GTK_WIDGET (body), 280, -1);
+  auto *choice = GTK_MENU_BUTTON (gtk_menu_button_new ());
+  auto *row = GTK_BOX (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6));
+  gtk_box_append (row, gtk_label_new (_ ("device")));
+  gtk_widget_set_hexpand (GTK_WIDGET (choice), true);
+  gtk_menu_button_set_always_show_arrow (choice, true);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (choice),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, _ ("device"),
+                                  -1);
+  auto *label = GTK_LABEL (gtk_label_new (nullptr));
+  gtk_label_set_xalign (label, 1);
+  gtk_label_set_ellipsize (label, PANGO_ELLIPSIZE_MIDDLE);
+  gtk_menu_button_set_child (choice, GTK_WIDGET (label));
+  gtk_box_append (row, GTK_WIDGET (choice));
+  gtk_box_append (body, GTK_WIDGET (row));
+  auto *printer = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 3));
+  auto *intent = files::choice (
+      printer, _ ("rendering intent"),
+      { _ ("perceptual"), _ ("relative colorimetric"),
+        C_ ("rendering intent", "saturation"), _ ("absolute colorimetric") },
+      DT_INTENT_RELATIVE_COLORIMETRIC);
+  auto *bpc = files::toggle (printer, _ ("black point compensation"), true);
+  auto *paper = files::toggle (printer, _ ("simulate paper"), state.paper);
+  auto *peak = bauhaus::slider (_ ("peak brightness"),
+                                { .min = DT_HDR_REFERENCE_WHITE_NITS,
+                                  .max = DT_HDR_PQ_PEAK_NITS,
+                                  .reset = DT_HDR_REFERENCE_WHITE_NITS,
+                                  .suffix = _ (" nits"),
+                                  .logarithmic = true },
+                                DT_HDR_REFERENCE_WHITE_NITS, {});
+  gtk_box_append (body, peak);
+  gtk_box_append (body, GTK_WIDGET (printer));
+
+  auto &links = gtk::attach<gtk::connections> (body);
+  auto &updating = gtk::attach<bool> (body);
+  const auto sync = [=, &state, &updating]
+    {
+      updating = true;
+      const auto selected = state.selected != GTK_INVALID_LIST_POSITION;
+      const auto *device
+          = selected ? &state.devices.at (state.selected) : nullptr;
+      gtk_widget_set_visible (peak, device
+                                        && device->target.device
+                                               == device_kind::matrix_display);
+      gtk_widget_set_visible (
+          GTK_WIDGET (printer),
+          device && device->target.device == device_kind::printer);
+      gtk_label_set_text (label, device ? device->name.c_str () : "");
+      if (device)
+        {
+          const auto &t = device->target.settings;
+          gtk_widget_set_visible (GTK_WIDGET (bpc),
+                                  t.intent == DT_INTENT_RELATIVE_COLORIMETRIC);
+          gtk_drop_down_set_selected (intent, t.intent);
+          gtk_check_button_set_active (bpc, device->bpc);
+          bauhaus::set_value (peak, t.peak);
+        }
+      updating = false;
+    };
+  sync ();
+  auto *popup = GTK_POPOVER (gtk_popover_new ());
+  auto *list = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+  auto *scroll = GTK_SCROLLED_WINDOW (gtk_scrolled_window_new ());
+  gtk_scrolled_window_set_policy (scroll, GTK_POLICY_NEVER,
+                                  GTK_POLICY_AUTOMATIC);
+  gtk_widget_set_size_request (GTK_WIDGET (scroll), 258, -1);
+  gtk_scrolled_window_set_max_content_height (scroll, 360);
+  gtk_scrolled_window_set_propagate_natural_height (scroll, true);
+  gtk_scrolled_window_set_child (scroll, GTK_WIDGET (list));
+  gtk_popover_set_child (popup, GTK_WIDGET (scroll));
+  gtk_menu_button_set_popover (choice, GTK_WIDGET (popup));
+  bool printers = false;
+  for (unsigned i = 0; i < state.devices.size (); ++i)
+    {
+      const auto &device = state.devices[i];
+      const bool print = device.target.device == device_kind::printer;
+      if (i == 0 || print != printers)
+        {
+          printers = print;
+          auto *heading
+              = gtk_label_new (print ? _ ("printers") : _ ("displays"));
+          gtk_widget_add_css_class (heading, "heading");
+          gtk_widget_set_halign (heading, GTK_ALIGN_START);
+          gtk_box_append (list, heading);
+        }
+      auto *button = gtk_button_new_with_label (device.name.c_str ());
+      auto *name = GTK_LABEL (gtk_button_get_child (GTK_BUTTON (button)));
+      gtk_label_set_max_width_chars (name, 36);
+      gtk_label_set_ellipsize (name, PANGO_ELLIPSIZE_MIDDLE);
+      gtk_label_set_xalign (name, 1);
+      gtk_widget_add_css_class (button, "flat");
+      gtk_box_append (list, button);
+      links.push_back (gtk::connect (button, "clicked",
+                                     [=, &state, &d]
+                                       {
+                                         gtk_menu_button_popdown (choice);
+                                         state.select (d, i);
+                                         sync ();
+                                       }));
+    }
+  const auto update = [=, &state, &d, &updating]
+    {
+      if (updating)
+        return;
+      auto &device = state.devices.at (state.selected);
+      const auto next = dt_iop_color_intent_t (files::read (intent));
+      if (!device.configure (next, files::read (bpc),
+                             device.target.settings.peak))
+        {
+          sync ();
+          d.report (_ ("unsupported ICC output intent"), severity::warning);
+          return;
+        }
+      state.paper = files::read (paper);
+      state.select (d, state.selected);
+      gtk_widget_set_visible (GTK_WIDGET (bpc),
+                              next == DT_INTENT_RELATIVE_COLORIMETRIC);
+    };
+  links.push_back (gtk::connect (intent, "notify::selected", update));
+  links.push_back (gtk::connect (bpc, "toggled", update));
+  links.push_back (gtk::connect (paper, "toggled", update));
+  bauhaus::set_change (
+      peak,
+      [&state, &d] (drag_phase phase, double value)
+        {
+          if (phase == drag_phase::end)
+            {
+              state.devices.at (state.selected).target.settings.peak = value;
+              state.select (d, state.selected);
+            }
+        });
+  links.push_back (gtk::connect (body, "unmap",
+                                 [&links, peak]
+                                   {
+                                     bauhaus::set_change (peak, {});
+                                     links.clear ();
+                                   }));
+  return GTK_WIDGET (body);
+}
+
+const setting<bool> last_visible{ "second_window", "last_visible",
+                                  N_ ("second preview window") };
+const setting<bool> assessment{
+  "second_window", "color_assessment",
+  N_ ("second preview window color assessment")
+};
+
+GtkWidget *
+_second_options (desk &d)
+{
+  auto *check = gtk_check_button_new_with_label (_ (assessment.label));
+  gtk_check_button_set_active (GTK_CHECK_BUTTON (check),
+                               d.settings ().get (assessment));
+  _proof (d).second = GTK_CHECK_BUTTON (check);
+  auto &links = gtk::attach<gtk::connections> (check);
+  links.push_back (gtk::connect (check, "toggled",
+                                 [&d] (GtkCheckButton *self)
+                                   {
+                                     if (d.settings ().get (assessment)
+                                         != files::read (self))
+                                       d.run ("second_assessment");
+                                   }));
+  links.push_back (
+      gtk::connect (check, "unmap", [&links] { links.clear (); }));
+  return check;
+}
 
 // binds the editor to the current photograph of the desk, in both directions
 struct editing
@@ -46,9 +420,26 @@ struct editing
             .changed = [this] { follow (); },
             .reveal = [&d] (panel_page page)
               { d.panels ().reveal (page_names[unsigned (page)]); },
-            .modules = d.modules () },
+            .modules = d.modules (),
+            .display_changed =
+                [this, &d]
+              {
+                auto *window = room->window (true);
+                d.settings ().set (
+                    last_visible,
+                    window && gtk_widget_get_visible (GTK_WIDGET (window)));
+                d.changed ();
+              },
+            .shortcut = [&d] (guint key, GdkModifierType modifiers)
+              { return d.shortcut (key, modifiers); } },
         d.store (), d.events (), d.workers (), d.engine ());
     room->set_monitor (d.monitor ());
+    room->assess_second (d.settings ().get (assessment));
+    if (d.settings ().get (last_visible))
+      room->toggle_second ();
+    if (const auto *state = gtk::attached<proof_session> (d.window ());
+        state && state->enabled)
+      state->apply (*room);
   }
 
   void
@@ -207,34 +598,21 @@ extern const part darkroom{
   .actions
   = { _edit ("undo", N_ ("undo"), { { GDK_KEY_z, GDK_CONTROL_MASK } }, 50,
              [] (dt::darkroom &r) { r.history (false); }),
-      _edit (
-          "redo", N_ ("redo"),
-          { { GDK_KEY_z, GdkModifierType (GDK_CONTROL_MASK | GDK_SHIFT_MASK) },
-            { GDK_KEY_y, GDK_CONTROL_MASK } },
-          51, [] (dt::darkroom &r) { r.history (true); }),
+      _edit ("redo", N_ ("redo"), { { GDK_KEY_y, GDK_CONTROL_MASK } }, 51,
+             [] (dt::darkroom &r) { r.history (true); }),
       _edit ("add_exposure", N_ ("add exposure"), {}, 60,
              [] (dt::darkroom &r) { r.add_exposure (); }),
-      _edit ("fit", N_ ("fit"), {}, 70,
+      _edit ("fit", N_ ("fit"), { { GDK_KEY_3, GDK_ALT_MASK } }, 70,
              [] (dt::darkroom &r)
                {
                  if (auto *canvas = r.canvas ())
                    fit_canvas (canvas);
                }),
-      { "save",
-        N_ ("save now"),
-        [] (const action_call &c) { (void)c.host.editor ()->save (); },
-        { "darkroom" },
-        { { GDK_KEY_s, GDK_CONTROL_MASK } } },
-      { "lighttable",
-        N_ ("back to lighttable"),
-        [] (const action_call &c) { c.host.show ("lighttable"); },
-        { "darkroom", "map" },
-        { { GDK_KEY_Escape } } },
       { "next",
         N_ ("next photograph"),
         [] (const action_call &c) { c.host.table ()->step (1); },
         { "darkroom" },
-        { { GDK_KEY_Page_Down }, { GDK_KEY_space } },
+        { { GDK_KEY_space } },
         {},
         0,
         [] (const action_call &c) { return c.host.table () != nullptr; } },
@@ -242,7 +620,7 @@ extern const part darkroom{
         N_ ("previous photograph"),
         [] (const action_call &c) { c.host.table ()->step (-1); },
         { "darkroom" },
-        { { GDK_KEY_Page_Up }, { GDK_KEY_BackSpace } },
+        { { GDK_KEY_BackSpace } },
         {},
         0,
         [] (const action_call &c) { return c.host.table () != nullptr; } } }
@@ -258,22 +636,82 @@ extern const part colors{
 namespace parts
 {
 extern const part proof{
-  .actions = { _edit (
-      "proof", N_ ("soft proof"), { { GDK_KEY_s, GDK_ALT_MASK } }, 71,
-      [] (dt::darkroom &r) { r.soft_proof (); }, action_place::footer_end,
-      [] (const paint_context &ctx)
-        {
-          auto *cr = ctx.cr;
-          cairo_move_to (cr, .3, 1);
-          cairo_curve_to (cr, .14, .91, .03, .12, .18, 0);
-          cairo_curve_to (cr, .32, -.08, .69, .37, .97, .68);
-          cairo_close_path (cr);
-          cairo_move_to (cr, .28, .93);
-          cairo_line_to (cr, .37, .25);
-          cairo_line_to (cr, .82, .58);
-          cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
-          cairo_fill (cr);
-        }) }
+  .actions
+  = { { "second_window",
+        N_ ("second preview window"),
+        [] (const action_call &c) { c.host.editor ()->toggle_second (); },
+        { "darkroom" },
+        {},
+        action_place::footer,
+        60,
+        {},
+        [] (desk &d)
+          {
+            auto *window = d.editor ()->window (true);
+            return window && gtk_widget_get_visible (GTK_WIDGET (window));
+          },
+        [] (const paint_context &ctx)
+          {
+            auto *cr = ctx.cr;
+            cairo_move_to (cr, .225, .95);
+            cairo_line_to (cr, .575, .95);
+            cairo_rectangle (cr, .05, .25, .7, .5);
+            cairo_move_to (cr, .25, .15);
+            cairo_line_to (cr, .25, .05);
+            cairo_line_to (cr, .95, .05);
+            cairo_line_to (cr, .95, .55);
+            cairo_line_to (cr, .85, .55);
+            cairo_move_to (cr, .4, .8);
+            cairo_line_to (cr, .4, .9);
+            cairo_stroke (cr);
+          },
+        _second_options },
+      { "second_assessment",
+        N_ ("color assessment second preview"),
+        [] (const action_call &c)
+          {
+            auto &settings = c.host.settings ();
+            const bool enabled = !settings.get (assessment);
+            settings.set (assessment, enabled);
+            c.host.editor ()->assess_second (enabled);
+            if (auto *check = _proof (c.host).second.get ())
+              gtk_check_button_set_active (check, enabled);
+          },
+        { "darkroom" },
+        { { GDK_KEY_b, GDK_ALT_MASK } } },
+      { "proof",
+        N_ ("toggle softproofing\nright-click for profile options"),
+        [] (const action_call &c)
+          {
+            auto &state = _proof (c.host);
+            auto &room = *c.host.editor ();
+            if (!room.proofing ()
+                && state.selected == GTK_INVALID_LIST_POSITION)
+              return c.host.show_options ("proof");
+            state.enabled = !room.proofing ();
+            state.apply (room);
+          },
+        { "darkroom" },
+        { { GDK_KEY_s, GDK_CONTROL_MASK } },
+        action_place::footer_end,
+        71,
+        {},
+        [] (desk &d) { return d.editor ()->proofing (); },
+        [] (const paint_context &ctx)
+          {
+            auto *cr = ctx.cr;
+            cairo_move_to (cr, .3, 1);
+            cairo_curve_to (cr, .14, .91, .03, .12, .18, 0);
+            cairo_curve_to (cr, .32, -.08, .69, .37, .97, .68);
+            cairo_close_path (cr);
+            cairo_move_to (cr, .28, .93);
+            cairo_line_to (cr, .37, .25);
+            cairo_line_to (cr, .82, .58);
+            cairo_set_fill_rule (cr, CAIRO_FILL_RULE_EVEN_ODD);
+            cairo_fill (cr);
+          },
+        _profile_options } },
+  .start = _start_proof
 };
 extern const part scopes{
   .panels

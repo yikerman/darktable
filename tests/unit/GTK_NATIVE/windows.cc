@@ -165,10 +165,8 @@ main ()
     settle ();
     const auto srgb = bind_target (
         { DT_COLORSPACE_SRGB, "", DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 });
-    room.show_proof (
-        { bind_target ({ DT_COLORSPACE_LIN_REC709, "",
-                         DT_INTENT_RELATIVE_COLORIMETRIC, 0, 203 }),
-          srgb });
+    room.set_proof (srgb);
+    room.toggle_second ();
     place (false, "Virtual-0");
     place (true, "Virtual-1");
     wait (
@@ -178,7 +176,7 @@ main ()
                    && made_for (true, right);
           });
     check (shown (true)->frame->display->proof == srgb
-           && !shown (false)->frame->display->proof);
+           && shown (false)->frame->display->proof == srgb);
 
     const auto source = decode_source (
         *room.current ()->document.resources.originals.begin ()->second,
