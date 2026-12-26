@@ -61,7 +61,8 @@ _weights ()
       return dt_hl_permutohedral_project_cpu (input, .5f, 10000, 10000, 10000,
                                               keys, weights);
     };
-  for (float level : { 1600.f, -4000.f, 4000.f })
+  // the last ones have no key of their own
+  for (float level : { 1600.f, -4000.f, 4000.f, 1e6f, -1e9f })
     {
       input.fill (level);
       if (project ())
@@ -79,9 +80,6 @@ _weights ()
           _expect (total, 1);
         }
     }
-  input (0, 0, 0) = 1e6f;
-  if (project () != halide_error_code_requirement_failed)
-    throw std::runtime_error ("unrepresentable lattice key");
 }
 
 int

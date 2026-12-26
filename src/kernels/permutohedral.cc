@@ -85,12 +85,8 @@ template <int D> struct Project
       {
         const Expr v = elevated[i] * reciprocal;
         const Expr lo = floor (v) * n, hi = ceil (v) * n;
-        Expr nearest = select (hi - elevated[i] < elevated[i] - lo, hi, lo);
-        if constexpr (D == 5)
-          // reserve room for the rank correction, simplex offsets and neighbor
-          // lookup
-          nearest = require (abs (nearest) < INT32_MAX - 3 * n, nearest,
-                             "bilateral lattice key out of range");
+        const Expr nearest
+            = select (hi - elevated[i] < elevated[i] - lo, hi, lo);
         greedy[i] = cast<int> (nearest);
         total += greedy[i];
         residual[i] = elevated[i] - greedy[i];
@@ -155,14 +151,21 @@ public:
   {
     Var x, y;
     dt::interleaved_rgba (input);
+    // a key moves by less than 30 for each unit of a position, so its integers
+    // and those of its neighbors do not overflow. colors beyond the limit
+    // count as equal
+    const auto color = [&] (int c)
+      {
+        constexpr double limit = INT32_MAX / 40;
+        return clamp (cast<double> (input (x, y, c)) * range[c], Expr (-limit),
+                      Expr (limit));
+      };
     // absolute positions preserve the same lattice phase on every tile.
     // at small range sigmas, HDR colors can exceed 2^24 lattice units.
     // keep the fractional part until the simplex weights have been formed
     project (get_target (), x, y,
              { cast<double> (x) * spatial, cast<double> (y) * spatial,
-               cast<double> (input (x, y, 0)) * range[0],
-               cast<double> (input (x, y, 1)) * range[1],
-               cast<double> (input (x, y, 2)) * range[2] });
+               color (0), color (1), color (2) });
   }
 };
 
